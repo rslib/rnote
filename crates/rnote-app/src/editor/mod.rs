@@ -1,0 +1,1068 @@
+//! The source-mode editor: a gpui view over `rnote_editor::Editor`.
+//! Markdown marks stay visible but muted; headings are set by size and weight.
+
+// The panes use the editor once the shell wires it in; until then the bin has no caller.
+#![allow(dead_code)]
+
+pub mod bench;
+mod layout;
+mod style;
+#[cfg(test)]
+mod tests;
+
+use std::ops::Range;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementInputHandler,
+    EntityInputHandler, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Subscription, Task,
+    TextAlign, UTF16Selection, Window, canvas, div, fill, point, px, size,
+};
+use rnote_editor::{Conflict, Editor, Selection, Selections, merge3, motion::Motion};
+
+use layout::{LaidLine, LineCache};
+pub use style::EditorStyle;
+
+/// Edits this long apart end a save pause.
+pub const SAVE_PAUSE: Duration = Duration::from_secs(1);
+/// A save that has not landed this long after it was due marks the tab.
+pub const SAVE_LATE: Duration = Duration::from_secs(2);
+const BLINK: Duration = Duration::from_millis(500);
+/// The caret stops blinking (stays on) this long after the last input.
+const BLINK_FOR: Duration = Duration::from_secs(5);
+/// What Tab inserts; spaces shape the same in every font.
+const TAB: &str = "    ";
+
+/// What the editor asks of its caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EditorEvent {
+    /// Cmd+click on a wiki link; `split` with Option held too.
+    OpenLink { target: String, split: bool },
+    /// Write `text` over the note whose hash is `base`. Answer with `saved` or `conflict`.
+    SaveRequested { text: String, base: String },
+    /// A merge left conflicts, or a retry conflicted again; autosave waits for `conflicts_resolved`.
+    ConflictShown,
+}
+
+struct FrameLine {
+    ix: usize,
+    start: usize,
+    /// From the top of the text area.
+    y: Pixels,
+    laid: Rc<LaidLine>,
+}
+
+#[derive(Default)]
+struct Frame {
+    bounds: Bounds<Pixels>,
+    lines: Vec<FrameLine>,
+}
+
+/// The source editor of one note.
+pub struct EditorView {
+    editor: Editor,
+    style: EditorStyle,
+    wrap_width: Pixels,
+    laid_width: Pixels,
+    focus: FocusHandle,
+    cache: LineCache,
+    frame: Frame,
+    top_line: usize,
+    /// How far the top line is scrolled out above the view.
+    offset: Pixels,
+    autoscroll: bool,
+    marked: Option<Range<usize>>,
+    dragging: bool,
+    caret_on: bool,
+    blink_epoch: u64,
+    blink_task: Option<Task<()>>,
+    base: String,
+    base_text: String,
+    /// The text of the save on the way.
+    in_flight: Option<String>,
+    /// Edits that no save holds yet.
+    dirty: bool,
+    /// The pause ended while a save was on the way.
+    save_again: bool,
+    edit_epoch: u64,
+    save_task: Option<Task<()>>,
+    due_at: Option<Instant>,
+    failed: bool,
+    retried: bool,
+    paused: bool,
+    conflicts: Vec<Conflict>,
+    _subs: Vec<Subscription>,
+}
+
+impl EventEmitter<EditorEvent> for EditorView {}
+
+impl Focusable for EditorView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl EditorView {
+    /// An editor over `text`, whose hash on disk is `base`, wrapped at `wrap_width`.
+    pub fn new(
+        text: &str,
+        base: String,
+        style: EditorStyle,
+        wrap_width: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        let subs = vec![
+            cx.on_focus(&focus, window, |this, _, cx| this.reset_blink(cx)),
+            cx.on_blur(&focus, window, |this, _, cx| {
+                this.blink_task = None;
+                this.caret_on = true;
+                cx.notify();
+            }),
+        ];
+        EditorView {
+            editor: Editor::new(text),
+            style,
+            wrap_width,
+            laid_width: px(0.0),
+            focus,
+            cache: LineCache::default(),
+            frame: Frame::default(),
+            top_line: 0,
+            offset: px(0.0),
+            autoscroll: false,
+            marked: None,
+            dragging: false,
+            caret_on: true,
+            blink_epoch: 0,
+            blink_task: None,
+            base,
+            base_text: text.to_string(),
+            in_flight: None,
+            dirty: false,
+            save_again: false,
+            edit_epoch: 0,
+            save_task: None,
+            due_at: None,
+            failed: false,
+            retried: false,
+            paused: false,
+            conflicts: Vec::new(),
+            _subs: subs,
+        }
+    }
+
+    /// The whole text.
+    pub fn text(&self) -> String {
+        self.editor.text()
+    }
+
+    /// The text model under the view.
+    pub fn editor(&self) -> &Editor {
+        &self.editor
+    }
+
+    /// The selections, sorted by start.
+    pub fn selections(&self) -> &Selections {
+        self.editor.selections()
+    }
+
+    /// Replaces the selections and scrolls the caret into view.
+    pub fn set_selections(&mut self, s: Selections, cx: &mut Context<Self>) {
+        self.editor.set_selections(s);
+        self.autoscroll = true;
+        cx.notify();
+    }
+
+    /// Restyles the text; every line shapes again.
+    pub fn set_style(&mut self, style: EditorStyle, cx: &mut Context<Self>) {
+        if style != self.style {
+            self.style = style;
+            self.cache.clear();
+            cx.notify();
+        }
+    }
+
+    /// The width of the text column; the view wraps at the smaller of it and its own width.
+    pub fn set_wrap_width(&mut self, w: Pixels, cx: &mut Context<Self>) {
+        if w != self.wrap_width {
+            self.wrap_width = w;
+            cx.notify();
+        }
+    }
+
+    /// Scrolls so `line` is at the top.
+    pub fn scroll_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        self.top_line = line.min(self.editor.buffer().line_count().saturating_sub(1));
+        self.offset = px(0.0);
+        cx.notify();
+    }
+
+    /// The first line in view.
+    pub fn top_line(&self) -> usize {
+        self.top_line
+    }
+
+    /// Replaces the text and keeps the selections where the change lets them stay.
+    /// The change is one undo step.
+    pub fn set_text(&mut self, new: &str, cx: &mut Context<Self>) {
+        self.replace_text(new, cx);
+        self.after_edit(cx);
+    }
+
+    /// The conflicts of the last merge that the caller has not settled.
+    pub fn conflicts(&self) -> &[Conflict] {
+        &self.conflicts
+    }
+
+    /// The caller settled the conflicts (with `set_text`); autosave starts again.
+    pub fn conflicts_resolved(&mut self, cx: &mut Context<Self>) {
+        self.conflicts.clear();
+        self.paused = false;
+        self.retried = false;
+        self.dirty = true;
+        self.request_save(cx);
+    }
+
+    /// The save landed as `new_hash`.
+    pub fn saved(&mut self, new_hash: String, cx: &mut Context<Self>) {
+        let Some(text) = self.in_flight.take() else {
+            return;
+        };
+        self.base = new_hash;
+        self.base_text = text;
+        self.failed = false;
+        self.retried = false;
+        if !self.dirty {
+            self.due_at = None;
+        } else if std::mem::take(&mut self.save_again) {
+            self.request_save(cx);
+        }
+        cx.notify();
+    }
+
+    /// The save failed for a reason other than a conflict; the next edit saves again.
+    pub fn save_failed(&mut self, cx: &mut Context<Self>) {
+        if self.in_flight.take().is_some() {
+            self.dirty = true;
+            self.failed = true;
+            cx.notify();
+        }
+    }
+
+    /// The save met a newer note on disk: merge with it and save once more.
+    pub fn conflict(&mut self, theirs_text: String, theirs_hash: String, cx: &mut Context<Self>) {
+        self.in_flight = None;
+        self.save_again = false;
+        let mine = self.editor.text();
+        let merged = merge3(&self.base_text, &mine, &theirs_text);
+        self.replace_text(&merged.text, cx);
+        self.base = theirs_hash;
+        let same = merged.text == theirs_text;
+        self.base_text = theirs_text;
+        self.marked = None;
+        self.autoscroll = true;
+        cx.notify();
+        if merged.conflicts.is_empty() && same {
+            self.dirty = false;
+            self.due_at = None;
+            self.failed = false;
+            self.retried = false;
+            return;
+        }
+        self.dirty = true;
+        if merged.conflicts.is_empty() && !self.retried {
+            self.retried = true;
+            self.request_save(cx);
+            return;
+        }
+        self.conflicts = merged.conflicts;
+        self.paused = true;
+        self.failed = true;
+        cx.emit(EditorEvent::ConflictShown);
+    }
+
+    /// True when a save is more than `SAVE_LATE` past due, or failed.
+    pub fn is_save_late(&self, cx: &App) -> bool {
+        if self.failed {
+            return true;
+        }
+        let pending = self.dirty || self.in_flight.is_some();
+        let now = cx.background_executor().now();
+        pending && self.due_at.is_some_and(|d| now > d + SAVE_LATE)
+    }
+
+    /// True while some edits are not on disk.
+    pub fn is_dirty(&self) -> bool {
+        self.dirty || self.in_flight.is_some()
+    }
+
+    /// True from `ConflictShown` until `conflicts_resolved`.
+    pub fn is_autosave_paused(&self) -> bool {
+        self.paused
+    }
+
+    /// Lines shaped since the editor opened.
+    pub fn shaped_lines(&self) -> usize {
+        self.cache.misses
+    }
+
+    /// Where the caret before `byte` is drawn, in window coordinates, if it is in view.
+    pub fn caret_bounds(&self, byte: usize) -> Option<Bounds<Pixels>> {
+        let buf = self.editor.buffer();
+        let ix = buf.byte_to_line(byte);
+        let l = self.frame.lines.iter().find(|l| l.ix == ix)?;
+        let p = l.laid.position(byte.saturating_sub(l.start));
+        let o = self.frame.bounds.origin;
+        Some(Bounds::new(
+            point(o.x + p.x, o.y + l.y + p.y),
+            size(self.style.caret_width, l.laid.row_h),
+        ))
+    }
+
+    /// The rows of each line in view, by line index.
+    pub fn rows_in_view(&self) -> Vec<(usize, usize)> {
+        self.frame
+            .lines
+            .iter()
+            .map(|l| (l.ix, l.laid.rows()))
+            .collect()
+    }
+
+    /// The font size of a line in view.
+    pub fn font_size_of_line(&self, ix: usize) -> Option<Pixels> {
+        let l = self.frame.lines.iter().find(|l| l.ix == ix)?;
+        Some(l.laid.wrapped.font_size())
+    }
+
+    /// False in the off half of a blink.
+    pub fn caret_visible(&self) -> bool {
+        self.caret_on
+    }
+
+    /// True while the caret blinks.
+    pub fn is_blinking(&self) -> bool {
+        self.blink_task.is_some()
+    }
+
+    fn now(&self, cx: &App) -> Instant {
+        cx.background_executor().now()
+    }
+
+    fn line_text(&self, ix: usize) -> String {
+        let rope = self.editor.buffer().rope();
+        if ix >= rope.len_lines() {
+            return String::new();
+        }
+        let mut s = rope.line(ix).to_string();
+        if s.ends_with('\n') {
+            s.pop();
+            if s.ends_with('\r') {
+                s.pop();
+            }
+        }
+        s
+    }
+
+    fn laid(&mut self, ix: usize, window: &Window) -> Rc<LaidLine> {
+        let text = self.line_text(ix);
+        let start = self.editor.buffer().line_to_byte(ix);
+        let end = start + text.len();
+        let marked = self.marked.as_ref().and_then(|m| {
+            let (a, b) = (m.start.max(start), m.end.min(end));
+            (a < b).then(|| a - start..b - start)
+        });
+        let (width, style) = (self.laid_width, &self.style);
+        self.cache.get(text, marked, |t, m| {
+            LaidLine::shape(t, m, width, style, window)
+        })
+    }
+
+    fn layout(&mut self, bounds: Bounds<Pixels>, window: &Window) {
+        let width = self.wrap_width.min(bounds.size.width).max(px(1.0));
+        if width != self.laid_width {
+            self.cache.clear();
+            self.laid_width = width;
+        }
+        self.cache.begin_frame();
+        let count = self.editor.buffer().line_count();
+        self.top_line = self.top_line.min(count.saturating_sub(1));
+        let view_h = bounds.size.height;
+
+        while self.offset < px(0.0) && self.top_line > 0 {
+            self.top_line -= 1;
+            let h = self.laid(self.top_line, window).height();
+            self.offset += h;
+        }
+        loop {
+            let h = self.laid(self.top_line, window).height();
+            if self.top_line + 1 < count && self.offset >= h {
+                self.offset -= h;
+                self.top_line += 1;
+            } else {
+                self.offset = self.offset.min(h - px(1.0)).max(px(0.0));
+                break;
+            }
+        }
+
+        if std::mem::take(&mut self.autoscroll) {
+            self.scroll_to_caret(view_h, window);
+        }
+
+        let mut lines = Vec::new();
+        let mut y = -self.offset;
+        let mut ix = self.top_line;
+        while ix < count && y < view_h {
+            let laid = self.laid(ix, window);
+            let h = laid.height();
+            lines.push(FrameLine {
+                ix,
+                start: self.editor.buffer().line_to_byte(ix),
+                y,
+                laid,
+            });
+            y += h;
+            ix += 1;
+        }
+        self.frame = Frame { bounds, lines };
+    }
+
+    fn head(&self) -> usize {
+        self.editor
+            .selections()
+            .iter()
+            .next_back()
+            .map_or(0, |s| s.head)
+    }
+
+    fn scroll_to_caret(&mut self, view_h: Pixels, window: &Window) {
+        let head = self.head();
+        let buf = self.editor.buffer();
+        let c = buf.byte_to_line(head);
+        let c_start = buf.line_to_byte(c);
+        let laid = self.laid(c, window);
+        let caret_top = laid.position(head - c_start).y;
+        let caret_bottom = caret_top + laid.row_h;
+        if c < self.top_line || (c == self.top_line && caret_top < self.offset) {
+            self.top_line = c;
+            self.offset = caret_top;
+            return;
+        }
+        let mut y = -self.offset;
+        for i in self.top_line..c {
+            y += self.laid(i, window).height();
+            if y > view_h {
+                break;
+            }
+        }
+        if y + caret_bottom <= view_h {
+            return;
+        }
+        let mut top = c;
+        let mut line_y = view_h - caret_bottom;
+        while line_y > px(0.0) && top > 0 {
+            top -= 1;
+            line_y -= self.laid(top, window).height();
+        }
+        self.top_line = top;
+        self.offset = (-line_y).max(px(0.0));
+    }
+
+    /// The byte under a window point, from the last frame.
+    fn hit(&self, p: Point<Pixels>, floor: bool) -> usize {
+        let o = self.frame.bounds.origin;
+        let local = point(p.x - o.x, p.y - o.y);
+        let lines = &self.frame.lines;
+        let Some(first) = lines.first() else {
+            return 0;
+        };
+        let line = lines
+            .iter()
+            .find(|l| local.y < l.y + l.laid.height())
+            .unwrap_or_else(|| lines.last().unwrap_or(first));
+        if local.y < first.y {
+            return first.start;
+        }
+        let at = line.laid.index_at(point(local.x, local.y - line.y), floor);
+        line.start + at.min(line.laid.len())
+    }
+
+    fn link_at(&self, byte: usize) -> Option<String> {
+        let buf = self.editor.buffer();
+        let ix = buf.byte_to_line(byte);
+        let start = buf.line_to_byte(ix);
+        let o = byte - start;
+        layout::marks(&self.line_text(ix))
+            .wiki_links
+            .into_iter()
+            .find(|l| l.range.start <= o && o < l.range.end)
+            .map(|l| l.target)
+    }
+
+    fn after_edit(&mut self, cx: &mut Context<Self>) {
+        self.dirty = true;
+        self.autoscroll = true;
+        self.reset_blink(cx);
+        self.schedule_save(cx);
+        cx.notify();
+    }
+
+    fn after_move(&mut self, cx: &mut Context<Self>) {
+        self.marked = None;
+        self.autoscroll = true;
+        self.reset_blink(cx);
+        cx.notify();
+    }
+
+    fn reset_blink(&mut self, cx: &mut Context<Self>) {
+        self.caret_on = true;
+        self.blink_epoch += 1;
+        let epoch = self.blink_epoch;
+        let ticks = (BLINK_FOR.as_millis() / BLINK.as_millis()) as usize;
+        self.blink_task = Some(cx.spawn(async move |this, cx| {
+            for _ in 0..ticks {
+                cx.background_executor().timer(BLINK).await;
+                let alive = this.update(cx, |this, cx| {
+                    if this.blink_epoch != epoch {
+                        return false;
+                    }
+                    this.caret_on = !this.caret_on;
+                    cx.notify();
+                    true
+                });
+                if !matches!(alive, Ok(true)) {
+                    return;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                if this.blink_epoch == epoch {
+                    this.caret_on = true;
+                    this.blink_task = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn schedule_save(&mut self, cx: &mut Context<Self>) {
+        self.edit_epoch += 1;
+        let epoch = self.edit_epoch;
+        self.due_at = Some(self.now(cx) + SAVE_PAUSE);
+        if self.paused {
+            return;
+        }
+        self.save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_PAUSE).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.edit_epoch == epoch {
+                    this.request_save(cx);
+                }
+            });
+        }));
+    }
+
+    fn request_save(&mut self, cx: &mut Context<Self>) {
+        if self.paused || !self.dirty {
+            return;
+        }
+        if self.in_flight.is_some() {
+            self.save_again = true;
+            return;
+        }
+        let text = self.editor.text();
+        self.in_flight = Some(text.clone());
+        self.dirty = false;
+        if self.due_at.is_none() {
+            self.due_at = Some(self.now(cx));
+        }
+        cx.emit(EditorEvent::SaveRequested {
+            text,
+            base: self.base.clone(),
+        });
+    }
+
+    /// Replaces the text with `new` as one edit of the part that differs, and maps the
+    /// selections through that edit.
+    fn replace_text(&mut self, new: &str, cx: &mut Context<Self>) {
+        let old = self.editor.text();
+        let mut p = old
+            .bytes()
+            .zip(new.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        while !old.is_char_boundary(p) || !new.is_char_boundary(p) {
+            p -= 1;
+        }
+        let max_s = old.len().min(new.len()) - p;
+        let mut s = old
+            .bytes()
+            .rev()
+            .zip(new.bytes().rev())
+            .take(max_s)
+            .take_while(|(a, b)| a == b)
+            .count();
+        while !old.is_char_boundary(old.len() - s) || !new.is_char_boundary(new.len() - s) {
+            s -= 1;
+        }
+        let range = p..old.len() - s;
+        let inserted = &new[p..new.len() - s];
+        if range.is_empty() && inserted.is_empty() {
+            return;
+        }
+        let mut sels = self.editor.selections().clone();
+        sels.map_edit(range.clone(), inserted.len());
+        self.editor
+            .set_selections(Selections::new(vec![Selection::new(
+                range.start,
+                range.end,
+            )]));
+        let now = self.now(cx);
+        if inserted.is_empty() {
+            self.editor.backspace(now);
+        } else {
+            self.editor.insert(inserted, now);
+        }
+        self.editor.set_selections(sels);
+    }
+
+    fn on_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.handle_key(e, cx) {
+            cx.stop_propagation();
+        }
+    }
+
+    fn handle_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
+        let m = &e.keystroke.modifiers;
+        if m.control || m.function {
+            return false;
+        }
+        let (cmd, alt, shift) = (m.platform, m.alt, m.shift);
+        let now = self.now(cx);
+        let motion = match e.keystroke.key.as_str() {
+            "left" if cmd => Some(Motion::LineStart),
+            "left" if alt => Some(Motion::WordLeft),
+            "left" => Some(Motion::CharLeft),
+            "right" if cmd => Some(Motion::LineEnd),
+            "right" if alt => Some(Motion::WordRight),
+            "right" => Some(Motion::CharRight),
+            "up" if cmd => Some(Motion::DocStart),
+            "up" => Some(Motion::LineUp),
+            "down" if cmd => Some(Motion::DocEnd),
+            "down" => Some(Motion::LineDown),
+            "home" => Some(Motion::LineStart),
+            "end" => Some(Motion::LineEnd),
+            _ => None,
+        };
+        if let Some(mo) = motion {
+            if shift {
+                self.editor.extend_by(mo);
+            } else {
+                self.editor.move_by(mo);
+            }
+            self.after_move(cx);
+            return true;
+        }
+        let changed = match e.keystroke.key.as_str() {
+            "backspace" if cmd => {
+                self.editor.extend_by(Motion::LineStart);
+                self.editor.backspace(now)
+            }
+            "backspace" if alt => self.editor.backspace_word(now),
+            "backspace" => self.editor.backspace(now),
+            "delete" if alt => self.editor.delete_word_forward(now),
+            "delete" => self.editor.delete_forward(now),
+            "enter" if !cmd => self.editor.newline(now),
+            "tab" if !cmd && !alt => self.editor.insert(TAB, now),
+            "a" if cmd && !shift => {
+                self.editor.select_all();
+                self.after_move(cx);
+                return true;
+            }
+            "c" if cmd && !shift => {
+                let text = self.editor.copy();
+                if !text.is_empty() {
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+                return true;
+            }
+            "x" if cmd && !shift => {
+                let text = self.editor.cut(now);
+                if text.is_empty() {
+                    return true;
+                }
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                true
+            }
+            "v" if cmd && !shift => match cx.read_from_clipboard().and_then(|c| c.text()) {
+                Some(t) => self.editor.insert(&t, now),
+                None => return true,
+            },
+            "z" if cmd && shift => self.editor.redo(),
+            "z" if cmd => self.editor.undo(),
+            _ => return false,
+        };
+        self.marked = None;
+        if changed {
+            self.after_edit(cx);
+        } else {
+            self.after_move(cx);
+        }
+        true
+    }
+
+    fn on_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus, cx);
+        if e.modifiers.platform {
+            let at = self.hit(e.position, true);
+            if let Some(target) = self.link_at(at) {
+                cx.emit(EditorEvent::OpenLink {
+                    target,
+                    split: e.modifiers.alt,
+                });
+                return;
+            }
+        }
+        let at = self.hit(e.position, false);
+        let sel = match e.click_count {
+            0 | 1 if e.modifiers.shift => {
+                let anchor = self
+                    .editor
+                    .selections()
+                    .iter()
+                    .next_back()
+                    .map_or(at, |s| s.anchor);
+                Selection::new(anchor, at)
+            }
+            0 | 1 => Selection::cursor(at),
+            2 => {
+                let r = self.word_at(at);
+                Selection::new(r.start, r.end)
+            }
+            _ => {
+                let buf = self.editor.buffer();
+                let ix = buf.byte_to_line(at);
+                Selection::new(buf.line_to_byte(ix), buf.line_to_byte(ix + 1))
+            }
+        };
+        self.editor.set_selections(Selections::new(vec![sel]));
+        self.dragging = true;
+        self.after_move(cx);
+    }
+
+    fn on_mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.dragging || e.pressed_button != Some(MouseButton::Left) {
+            return;
+        }
+        let at = self.hit(e.position, false);
+        let anchor = self
+            .editor
+            .selections()
+            .iter()
+            .next_back()
+            .map_or(at, |s| s.anchor);
+        self.editor
+            .set_selections(Selections::new(vec![Selection::new(anchor, at)]));
+        self.after_move(cx);
+    }
+
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.dragging = false;
+    }
+
+    fn on_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let d = e.delta.pixel_delta(self.style.body_line_height());
+        self.offset -= d.y;
+        cx.notify();
+    }
+
+    /// The word around `at`, or the char at it when it is not in a word.
+    fn word_at(&self, at: usize) -> Range<usize> {
+        let buf = self.editor.buffer();
+        let ix = buf.byte_to_line(at);
+        let start = buf.line_to_byte(ix);
+        let text = self.line_text(ix);
+        let o = (at - start).min(text.len());
+        let word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut a = o;
+        for (i, c) in text[..o].char_indices().rev() {
+            if !word(c) {
+                break;
+            }
+            a = i;
+        }
+        let mut b = o;
+        for (i, c) in text[o..].char_indices() {
+            if !word(c) {
+                break;
+            }
+            b = o + i + c.len_utf8();
+        }
+        if a == b {
+            b = text[o..].chars().next().map_or(o, |c| o + c.len_utf8());
+        }
+        start + a..start + b
+    }
+
+    /// The selection boxes in window coordinates, one per row each selection covers.
+    fn selection_rects(&self) -> Vec<Bounds<Pixels>> {
+        let o = self.frame.bounds.origin;
+        let mut out = Vec::new();
+        for l in &self.frame.lines {
+            let laid = &l.laid;
+            let end = l.start + laid.len();
+            for s in self.editor.selections().iter().filter(|s| !s.is_empty()) {
+                let r = s.range();
+                if r.end < l.start || r.start > end {
+                    continue;
+                }
+                let a = r.start.max(l.start) - l.start;
+                let b = r.end.min(end) - l.start;
+                for row in laid.row_of(a)..=laid.row_of(b) {
+                    let last = row + 1 == laid.rows();
+                    let row_end = laid.starts.get(row + 1).copied().unwrap_or(laid.len());
+                    let x0 = laid.x_in_row(a.max(laid.starts[row]), row);
+                    let mut x1 = laid.x_in_row(b.min(row_end), row);
+                    // A selection that takes the line break shows past the text.
+                    if last && r.end > end {
+                        x1 += self.style.body_size * 0.3;
+                    }
+                    if x1 <= x0 {
+                        continue;
+                    }
+                    let y = o.y + l.y + laid.row_h * row as f32;
+                    out.push(Bounds::from_corners(
+                        point(o.x + x0, y),
+                        point(o.x + x1, y + laid.row_h),
+                    ));
+                }
+            }
+        }
+        out
+    }
+
+    fn paint(&mut self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = self.focus.is_focused(window);
+        let o = bounds.origin;
+        let style = self.style.clone();
+        let rects = self.selection_rects();
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for r in rects {
+                window.paint_quad(fill(r, style.selection));
+            }
+            for l in &self.frame.lines {
+                // A glyph that fails to raster leaves a gap; the rest still paints.
+                let _ = l.laid.wrapped.paint(
+                    point(o.x, o.y + l.y),
+                    l.laid.row_h,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            if focused && self.caret_on {
+                for s in self.editor.selections().iter() {
+                    if let Some(b) = self.caret_bounds(s.head) {
+                        window.paint_quad(fill(b, style.rule));
+                    }
+                }
+            }
+        });
+        window.handle_input(
+            &self.focus,
+            ElementInputHandler::new(bounds, cx.entity()),
+            cx,
+        );
+    }
+
+    fn utf16_to_byte(&self, u: usize) -> usize {
+        let rope = self.editor.buffer().rope();
+        let c = rope.utf16_cu_to_char(u.min(rope.len_utf16_cu()));
+        rope.char_to_byte(c)
+    }
+
+    fn byte_to_utf16(&self, b: usize) -> usize {
+        let rope = self.editor.buffer().rope();
+        rope.char_to_utf16_cu(rope.byte_to_char(b.min(rope.len_bytes())))
+    }
+
+    fn range_from_utf16(&self, r: &Range<usize>) -> Range<usize> {
+        let (a, b) = (self.utf16_to_byte(r.start), self.utf16_to_byte(r.end));
+        a.min(b)..a.max(b)
+    }
+
+    fn range_to_utf16(&self, r: &Range<usize>) -> Range<usize> {
+        self.byte_to_utf16(r.start)..self.byte_to_utf16(r.end)
+    }
+}
+
+impl EntityInputHandler for EditorView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<String> {
+        let r = self.range_from_utf16(&range);
+        *adjusted = Some(self.range_to_utf16(&r));
+        self.editor.buffer().slice(r)
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _: bool,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let s = *self.editor.selections().iter().next_back()?;
+        Some(UTF16Selection {
+            range: self.range_to_utf16(&s.range()),
+            reversed: s.head < s.anchor,
+        })
+    }
+
+    fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked.as_ref().map(|r| self.range_to_utf16(r))
+    }
+
+    fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target = range
+            .map(|r| self.range_from_utf16(&r))
+            .or(self.marked.take());
+        if let Some(r) = target {
+            self.editor
+                .set_selections(Selections::new(vec![Selection::new(r.start, r.end)]));
+        }
+        self.marked = None;
+        let now = self.now(cx);
+        if self.editor.insert(text, now) {
+            self.after_edit(cx);
+        } else {
+            self.after_move(cx);
+        }
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<Range<usize>>,
+        new_text: &str,
+        new_selected: Option<Range<usize>>,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let r = range
+            .map(|r| self.range_from_utf16(&r))
+            .or(self.marked.clone())
+            .unwrap_or_else(|| {
+                self.editor
+                    .selections()
+                    .iter()
+                    .next_back()
+                    .map_or(0..0, |s| s.range())
+            });
+        self.editor
+            .set_selections(Selections::new(vec![Selection::new(r.start, r.end)]));
+        let now = self.now(cx);
+        let changed = self.editor.insert(new_text, now);
+        let mark = r.start..r.start + new_text.len();
+        if let Some(sel) = new_selected {
+            let local = |u: usize| {
+                new_text
+                    .char_indices()
+                    .scan(0usize, |acc, (i, c)| {
+                        let at = *acc;
+                        *acc += c.len_utf16();
+                        Some((at, i))
+                    })
+                    .find(|(at, _)| *at >= u)
+                    .map_or(new_text.len(), |(_, i)| i)
+            };
+            let (a, b) = (mark.start + local(sel.start), mark.start + local(sel.end));
+            self.editor
+                .set_selections(Selections::new(vec![Selection::new(a, b)]));
+        }
+        self.marked = (!new_text.is_empty()).then_some(mark);
+        if changed {
+            self.after_edit(cx);
+        } else {
+            self.autoscroll = true;
+            cx.notify();
+        }
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        _: Bounds<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let r = self.range_from_utf16(&range_utf16);
+        let a = self.caret_bounds(r.start)?;
+        let b = self.caret_bounds(r.end).unwrap_or(a);
+        let right = if b.origin.y == a.origin.y {
+            b.origin.x
+        } else {
+            a.origin.x
+        };
+        Some(Bounds::from_corners(
+            a.origin,
+            point(right.max(a.origin.x + px(1.0)), a.origin.y + a.size.height),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        p: Point<Pixels>,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) -> Option<usize> {
+        Some(self.byte_to_utf16(self.hit(p, false)))
+    }
+}
+
+impl Render for EditorView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity();
+        let paint_view = view.clone();
+        div()
+            .id("rnote-editor")
+            .track_focus(&self.focus)
+            .key_context("Editor")
+            .size_full()
+            .cursor(CursorStyle::IBeam)
+            .on_key_down(cx.listener(Self::on_key))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_scroll(cx.listener(Self::on_scroll))
+            .child(
+                canvas(
+                    move |bounds, window, cx| {
+                        view.update(cx, |this, _| this.layout(bounds, window));
+                    },
+                    move |bounds, (), window, cx| {
+                        paint_view.update(cx, |this, cx| this.paint(bounds, window, cx));
+                    },
+                )
+                .size_full(),
+            )
+    }
+}

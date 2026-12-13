@@ -1,0 +1,86 @@
+use gpui_kit::{FontWeight, Hsla, Pixels, SharedString, px, rgb, rgba};
+
+/// How the editor sets the text. The caller passes it; nothing in the editor is hard-coded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct EditorStyle {
+    /// The body text and H3.
+    pub text_family: SharedString,
+    /// H1 and H2.
+    pub display_family: SharedString,
+    pub ui_family: SharedString,
+    pub body_size: Pixels,
+    /// Line height as a factor of the body size.
+    pub line_height: f32,
+    /// The height of an empty line, so source text keeps the paragraph rhythm.
+    pub paragraph_gap: Pixels,
+    /// H1, H2 and H3.
+    pub heading_sizes: [Pixels; 3],
+    /// Line height factors of H1, H2 and H3.
+    pub heading_line_heights: [f32; 3],
+    pub body_weight: FontWeight,
+    pub heading_weight: FontWeight,
+    /// The weight inside `**`.
+    pub strong_weight: FontWeight,
+    pub ink: Hsla,
+    /// Markdown marks such as `#`, `**` and `[[`.
+    pub muted: Hsla,
+    /// The caret.
+    pub rule: Hsla,
+    pub selection: Hsla,
+    /// The thin underline of a wiki link.
+    pub link_line: Hsla,
+    pub caret_width: Pixels,
+}
+
+impl EditorStyle {
+    /// The light mockup values.
+    pub fn default_light() -> Self {
+        EditorStyle {
+            ink: rgb(0x1A1C1F).into(),
+            muted: rgb(0x6E7279).into(),
+            rule: rgb(0xD64545).into(),
+            selection: rgba(0xD645452E).into(),
+            link_line: rgba(0x1A1C1F59).into(),
+            ..Self::base()
+        }
+    }
+
+    /// The dark mockup values.
+    pub fn default_dark() -> Self {
+        EditorStyle {
+            ink: rgb(0xE8E6E3).into(),
+            muted: rgb(0x8E9196).into(),
+            rule: rgb(0xF0716B).into(),
+            selection: rgba(0xF0716B47).into(),
+            link_line: rgba(0xE8E6E373).into(),
+            ..Self::base()
+        }
+    }
+
+    fn base() -> Self {
+        EditorStyle {
+            text_family: "Literata".into(),
+            display_family: "Literata".into(),
+            ui_family: ".SystemUIFont".into(),
+            body_size: px(17.5),
+            line_height: 1.62,
+            paragraph_gap: px(17.5),
+            heading_sizes: [px(40.0), px(24.0), px(19.5)],
+            heading_line_heights: [1.1, 1.3, 1.3],
+            body_weight: FontWeight::NORMAL,
+            heading_weight: FontWeight::SEMIBOLD,
+            strong_weight: FontWeight::BOLD,
+            ink: Hsla::default(),
+            muted: Hsla::default(),
+            rule: Hsla::default(),
+            selection: Hsla::default(),
+            link_line: Hsla::default(),
+            caret_width: px(2.0),
+        }
+    }
+
+    /// The body row height.
+    pub fn body_line_height(&self) -> Pixels {
+        self.body_size * self.line_height
+    }
+}

@@ -4,6 +4,7 @@
 extern crate gpui_kit as gpui;
 
 mod actions;
+mod editor;
 mod engine;
 mod fonts;
 mod note_view;
