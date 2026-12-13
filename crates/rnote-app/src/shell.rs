@@ -11,15 +11,17 @@ use gpui_kit::{
 };
 
 use crate::actions::{
-    self, CloseTab, FocusDown, FocusLeft, FocusRight, FocusUp, NewNote, OpenRecent, OpenVault,
-    SelectTab, SplitDown, SplitRight,
+    self, CloseTab, FocusDown, FocusLeft, FocusRight, FocusUp, NewNote, OpenFinder, OpenRecent,
+    OpenThemeFile, OpenVault, SelectTab, SplitDown, SplitRight,
 };
+use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::{UI, tabular};
 use crate::sidebar::Sidebar;
 use crate::smoke;
 use crate::state::Saved;
 use crate::style::{HEADER_H, UI_PX};
 use crate::theme::{self, Look, fill};
+use crate::vault::EngineHandle;
 use crate::vault::Vault;
 use crate::workspace::layout::{Axis, Dir};
 use crate::workspace::{Draft, Workspace};
@@ -33,6 +35,8 @@ struct Open {
 
 pub struct Shell {
     open: Option<Open>,
+    /// The Cmd+K box while it is open, and where the keyboard was before it.
+    finder: Option<(Entity<Finder>, Subscription, Option<FocusHandle>)>,
     /// Workspaces of vaults this window left, until their last edits are saved.
     closing: Vec<Entity<Workspace>>,
     /// The drafts the last close warned about, and a close is on its way.
@@ -198,6 +202,7 @@ impl Shell {
         });
         let mut shell = Shell {
             open: None,
+            finder: None,
             closing: Vec::new(),
             close: Attempt::default(),
             focus: cx.focus_handle(),
@@ -302,6 +307,69 @@ impl Shell {
         }
     }
 
+    /// Cmd+K: the finder over this window's vault.
+    fn open_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(o) = &self.open else {
+            return;
+        };
+        if let Some((f, _, _)) = &self.finder {
+            window.focus(&f.focus_handle(cx), cx);
+            return;
+        }
+        let v = o.vault.read(cx);
+        let paths = v.files.clone();
+        let name = v.name.clone();
+        let engine = cx.global::<EngineHandle>().0.clone();
+        let call: crate::finder::EngineCall = std::rc::Rc::new(move |op| {
+            Box::pin(engine.call::<serde_json::Value>(name.as_deref(), op))
+        });
+        let commands = commands();
+        let finder = cx.new(|cx| Finder::new(paths, commands, call, window, cx));
+        let sub = cx.subscribe_in(&finder, window, Self::on_finder_event);
+        let before = window.focused(cx);
+        window.focus(&finder.focus_handle(cx), cx);
+        self.finder = Some((finder, sub, before));
+        cx.notify();
+    }
+
+    fn close_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((_, _, before)) = self.finder.take() {
+            let to = before.unwrap_or_else(|| self.focus.clone());
+            window.focus(&to, cx);
+            cx.notify();
+        }
+    }
+
+    fn on_finder_event(
+        &mut self,
+        finder: &Entity<Finder>,
+        ev: &FinderEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            FinderEvent::Open { path, split, .. } => {
+                self.close_finder(window, cx);
+                let (path, split) = (path.clone(), *split);
+                self.with_vault(cx, |v, cx| {
+                    if split {
+                        v.split(Axis::Row, cx);
+                    }
+                    v.open_note(&path, cx);
+                });
+            }
+            FinderEvent::InsertLink { .. } => self.close_finder(window, cx),
+            FinderEvent::Run(ix) => {
+                let action = finder.read(cx).command(*ix).map(|c| c.action.boxed_clone());
+                self.close_finder(window, cx);
+                if let Some(a) = action {
+                    window.dispatch_action(a, cx);
+                }
+            }
+            FinderEvent::Dismiss => self.close_finder(window, cx),
+        }
+    }
+
     fn on_open_vault(&mut self, _: &OpenVault, window: &mut Window, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -326,6 +394,23 @@ impl Shell {
             self.open_vault(p, window, cx);
         }
     }
+}
+
+/// The commands Cmd+K lists, with the keys `actions::bind_keys` gives them.
+fn commands() -> Vec<Command> {
+    let c = |name: &'static str, key: &'static str, action: Box<dyn gpui_kit::Action>| Command {
+        name: name.into(),
+        key_hint: key.into(),
+        action,
+    };
+    vec![
+        c("New note", "Cmd+N", Box::new(NewNote)),
+        c("Split right", "Cmd+\\", Box::new(SplitRight)),
+        c("Split down", "Cmd+Shift+\\", Box::new(SplitDown)),
+        c("Close tab", "Cmd+W", Box::new(CloseTab)),
+        c("Open vault", "Cmd+O", Box::new(OpenVault)),
+        c("Open theme file", "Cmd+,", Box::new(OpenThemeFile)),
+    ]
 }
 
 impl Render for Shell {
@@ -373,7 +458,12 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, a: &SelectTab, _, cx| {
                 this.with_vault(cx, |v, cx| v.select_tab(a.0, cx));
-            }));
+            }))
+            .on_action(cx.listener(|this, _: &OpenFinder, window, cx| {
+                this.open_finder(window, cx);
+            }))
+            .relative()
+            .when_some(self.finder.as_ref(), |d, (f, _, _)| d.child(f.clone()));
         match &self.open {
             Some(o) => root.child(o.sidebar.clone()).child(o.workspace.clone()),
             None => root.child(

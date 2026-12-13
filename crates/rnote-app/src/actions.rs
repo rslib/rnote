@@ -26,6 +26,7 @@ gpui_kit::actions!(
         TreeRename,
         TreeDelete,
         TreeUndo,
+        OpenFinder,
     ]
 );
 
@@ -45,6 +46,7 @@ pub const TREE: &str = "Tree";
 pub fn bind_keys(cx: &mut App) {
     let mut keys = vec![
         KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-k", OpenFinder, None),
         KeyBinding::new("cmd-,", OpenThemeFile, None),
         KeyBinding::new("cmd-n", NewNote, None),
         KeyBinding::new("cmd-o", OpenVault, None),
@@ -79,6 +81,7 @@ pub fn bind_keys(cx: &mut App) {
         .map(|(k, n)| KeyBinding::new(k, SelectTab(n), None)),
     );
     cx.bind_keys(keys);
+    crate::finder::bind_keys(cx);
 }
 
 /// Sets the menu bar. Call it again when the recent list changes.

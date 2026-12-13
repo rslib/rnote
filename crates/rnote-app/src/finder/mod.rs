@@ -1,9 +1,6 @@
 //! The Cmd+K finder: one box over the window for notes, text in notes and commands.
 //! Note names rank on the UI thread with nucleo; text search and the preview go to the engine.
 
-// No caller yet: the shell opens the finder in its own change.
-#![allow(dead_code)]
-
 mod rank;
 #[cfg(test)]
 mod tests;
