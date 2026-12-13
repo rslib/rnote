@@ -1,0 +1,486 @@
+//! Change records and the rename journal. Every commit here is fsynced, so a
+//! record exists on disk before the file change it describes.
+
+use std::path::Path;
+use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rnote_core::Hash;
+use rusqlite::{Connection, OptionalExtension, params};
+
+use crate::Result;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS changes(
+    id INTEGER PRIMARY KEY,
+    grp INTEGER,
+    kind TEXT NOT NULL,
+    path TEXT NOT NULL,
+    path2 TEXT,
+    tmp TEXT,
+    parent BLOB,
+    new BLOB,
+    writer TEXT NOT NULL,
+    reason TEXT,
+    time_ms INTEGER NOT NULL,
+    state TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS changes_path ON changes(path);
+CREATE INDEX IF NOT EXISTS changes_state ON changes(state);
+CREATE INDEX IF NOT EXISTS changes_grp ON changes(grp);
+CREATE INDEX IF NOT EXISTS changes_parent ON changes(parent);
+CREATE INDEX IF NOT EXISTS changes_new ON changes(new);
+CREATE TABLE IF NOT EXISTS groups(id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS journal(
+    grp INTEGER PRIMARY KEY,
+    old TEXT NOT NULL,
+    new TEXT NOT NULL,
+    notes TEXT NOT NULL,
+    state TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Write,
+    Create,
+    Delete,
+    Move,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    Pending,
+    Done,
+    /// Recovery could not tell what happened; the owner resolves it in the app.
+    Kept,
+    /// A move recovery gave up on; shown in the app.
+    Aborted,
+}
+
+fn enum_text<T: serde::Serialize>(v: T) -> String {
+    serde_json::to_value(v)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn enum_from<T: serde::de::DeserializeOwned>(s: String) -> rusqlite::Result<T> {
+    serde_json::from_value(serde_json::Value::String(s.clone()))
+        .map_err(|_| rusqlite::Error::InvalidColumnType(0, s, rusqlite::types::Type::Text))
+}
+
+/// Who made a change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Writer {
+    App,
+    Agent(String),
+    Outside,
+}
+
+impl Writer {
+    pub fn label(&self) -> String {
+        match self {
+            Writer::App => "app".into(),
+            Writer::Agent(a) => format!("agent:{a}"),
+            Writer::Outside => "outside".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Record {
+    pub id: i64,
+    pub group: Option<i64>,
+    pub kind: Kind,
+    pub path: String,
+    /// The new path of a move.
+    pub path2: Option<String>,
+    /// The temporary name of a case-only move.
+    pub tmp: Option<String>,
+    pub parent: Option<Hash>,
+    pub new: Option<Hash>,
+    pub writer: String,
+    pub reason: Option<String>,
+    pub time_ms: i64,
+    pub state: State,
+}
+
+/// The fields of a record that the caller chooses.
+#[derive(Debug, Clone)]
+pub struct NewRecord<'a> {
+    pub group: Option<i64>,
+    pub kind: Kind,
+    pub path: &'a str,
+    pub path2: Option<&'a str>,
+    pub parent: Option<Hash>,
+    pub new: Option<Hash>,
+    pub writer: &'a Writer,
+    pub reason: Option<&'a str>,
+}
+
+/// One note whose links a rename rewrites, with its text hash before and after.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct JournalNote {
+    pub path: String,
+    pub before: Hash,
+    pub after: Hash,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum JournalState {
+    Running,
+    Done,
+    Aborted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Journal {
+    pub group: i64,
+    pub old: String,
+    pub new: String,
+    pub notes: Vec<JournalNote>,
+    pub state: JournalState,
+}
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+fn hash_col(v: Option<Vec<u8>>) -> Option<Hash> {
+    v.and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        .map(Hash)
+}
+
+const COLS: &str = "id, grp, kind, path, path2, tmp, parent, new, writer, reason, time_ms, state";
+
+fn record(r: &rusqlite::Row) -> rusqlite::Result<Record> {
+    Ok(Record {
+        id: r.get(0)?,
+        group: r.get(1)?,
+        kind: enum_from(r.get(2)?)?,
+        path: r.get(3)?,
+        path2: r.get(4)?,
+        tmp: r.get(5)?,
+        parent: hash_col(r.get(6)?),
+        new: hash_col(r.get(7)?),
+        writer: r.get(8)?,
+        reason: r.get(9)?,
+        time_ms: r.get(10)?,
+        state: enum_from(r.get(11)?)?,
+    })
+}
+
+pub struct History {
+    conn: Mutex<Connection>,
+}
+
+impl History {
+    pub fn open(db: &Path) -> Result<History> {
+        let c = Connection::open(db)?;
+        c.execute_batch(
+            "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-1024; PRAGMA mmap_size=0;",
+        )?;
+        c.execute_batch(SCHEMA)?;
+        Ok(History {
+            conn: Mutex::new(c),
+        })
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
+        Ok(f(&self.conn.lock().unwrap())?)
+    }
+
+    pub fn new_group(&self) -> Result<i64> {
+        self.with(|c| {
+            c.execute("INSERT INTO groups DEFAULT VALUES", [])?;
+            Ok(c.last_insert_rowid())
+        })
+    }
+
+    /// Writes a pending record and returns its ID.
+    pub fn begin(&self, r: &NewRecord) -> Result<i64> {
+        self.insert(r, State::Pending)
+    }
+
+    /// Writes a finished record, for changes the engine only saw, such as outside writes.
+    pub fn record_done(&self, r: &NewRecord) -> Result<i64> {
+        self.insert(r, State::Done)
+    }
+
+    fn insert(&self, r: &NewRecord, state: State) -> Result<i64> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO changes(grp, kind, path, path2, parent, new, writer, reason, time_ms, state)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    r.group,
+                    enum_text(r.kind),
+                    r.path,
+                    r.path2,
+                    r.parent.map(|h| h.0.to_vec()),
+                    r.new.map(|h| h.0.to_vec()),
+                    r.writer.label(),
+                    r.reason,
+                    now_ms(),
+                    enum_text(state)
+                ],
+            )?;
+            Ok(c.last_insert_rowid())
+        })
+    }
+
+    pub fn set_state(&self, id: i64, s: State) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE changes SET state = ?2 WHERE id = ?1",
+                params![id, enum_text(s)],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn set_tmp(&self, id: i64, tmp: &str) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE changes SET tmp = ?2 WHERE id = ?1",
+                params![id, tmp],
+            )
+            .map(drop)
+        })
+    }
+
+    /// Removes a record of a change that never landed.
+    pub fn drop_record(&self, id: i64) -> Result<()> {
+        self.with(|c| {
+            c.execute("DELETE FROM changes WHERE id = ?1", [id])
+                .map(drop)
+        })
+    }
+
+    pub fn get(&self, id: i64) -> Result<Option<Record>> {
+        self.with(|c| {
+            c.query_row(
+                &format!("SELECT {COLS} FROM changes WHERE id = ?1"),
+                [id],
+                record,
+            )
+            .optional()
+        })
+    }
+
+    fn query(&self, sql: &str, p: impl rusqlite::Params) -> Result<Vec<Record>> {
+        self.with(|c| c.prepare(sql)?.query_map(p, record)?.collect())
+    }
+
+    pub fn pending(&self) -> Result<Vec<Record>> {
+        self.query(
+            &format!("SELECT {COLS} FROM changes WHERE state = 'pending' ORDER BY id"),
+            [],
+        )
+    }
+
+    pub fn group(&self, g: i64) -> Result<Vec<Record>> {
+        self.query(
+            &format!("SELECT {COLS} FROM changes WHERE grp = ?1 ORDER BY id"),
+            [g],
+        )
+    }
+
+    /// Records newest first, for one path (as source or move target) or for the whole vault.
+    pub fn list(&self, path: Option<&str>, limit: usize) -> Result<Vec<Record>> {
+        match path {
+            Some(p) => self.query(
+                &format!("SELECT {COLS} FROM changes WHERE path = ?1 OR path2 = ?1 ORDER BY id DESC LIMIT ?2"),
+                params![p, limit as i64],
+            ),
+            None => self.query(&format!("SELECT {COLS} FROM changes ORDER BY id DESC LIMIT ?1"), [limit as i64]),
+        }
+    }
+
+    pub fn journal_begin(&self, j: &Journal) -> Result<()> {
+        let notes = serde_json::to_string(&j.notes).unwrap_or_default();
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO journal(grp, old, new, notes, state) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![j.group, j.old, j.new, notes, enum_text(j.state)],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn journal_set(&self, group: i64, s: JournalState) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE journal SET state = ?2 WHERE grp = ?1",
+                params![group, enum_text(s)],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn journal_running(&self) -> Result<Vec<Journal>> {
+        self.with(|c| {
+            c.prepare("SELECT grp, old, new, notes, state FROM journal WHERE state = 'running' ORDER BY grp")?
+                .query_map([], |r| {
+                    let notes: String = r.get(3)?;
+                    Ok(Journal {
+                        group: r.get(0)?,
+                        old: r.get(1)?,
+                        new: r.get(2)?,
+                        notes: serde_json::from_str(&notes).unwrap_or_default(),
+                        state: enum_from(r.get(4)?)?,
+                    })
+                })?
+                .collect()
+        })
+    }
+
+    pub fn add_store_bytes(&self, n: i64) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO meta(key, value) VALUES ('store_bytes', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = max(0, value + excluded.value)",
+                [n],
+            )
+            .map(drop)
+        })
+    }
+
+    pub fn store_bytes(&self) -> Result<i64> {
+        self.with(|c| {
+            Ok(c.query_row(
+                "SELECT value FROM meta WHERE key = 'store_bytes'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0))
+        })
+    }
+
+    /// Groups or single records older than `before_ms`, oldest first, as lists of record IDs.
+    /// A group counts by its newest record, so a rename group goes only as a whole,
+    /// and a group with a pending or kept record never goes.
+    pub fn old_units(&self, before_ms: i64) -> Result<Vec<Vec<i64>>> {
+        self.with(|c| {
+            let mut st = c.prepare(
+                "SELECT coalesce(grp, -id) AS unit, max(time_ms) AS t, group_concat(id) FROM changes
+                 GROUP BY unit HAVING t < ?1 AND sum(state IN ('pending', 'kept')) = 0 ORDER BY t",
+            )?;
+            st.query_map([before_ms], |r| {
+                let ids: String = r.get(2)?;
+                Ok(ids.split(',').filter_map(|s| s.parse().ok()).collect())
+            })?
+            .collect()
+        })
+    }
+
+    pub fn delete_records(&self, ids: &[i64]) -> Result<()> {
+        let mut c = self.conn.lock().unwrap();
+        let tx = c.transaction()?;
+        for id in ids {
+            tx.execute("DELETE FROM changes WHERE id = ?1", [id])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_store_bytes(&self, n: i64) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "INSERT INTO meta(key, value) VALUES ('store_bytes', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                [n],
+            )
+            .map(drop)
+        })
+    }
+
+    /// True when a record uses `h` as its parent or new text.
+    pub fn uses(&self, h: &Hash) -> Result<bool> {
+        let b = h.0.to_vec();
+        self.with(|c| {
+            c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM changes WHERE parent = ?1) OR EXISTS(SELECT 1 FROM changes WHERE new = ?1)",
+                [b],
+                |r| r.get(0),
+            )
+        })
+    }
+
+    /// Every hash a kept record uses as parent or new text.
+    pub fn referenced(&self) -> Result<std::collections::HashSet<Hash>> {
+        self.with(|c| {
+            let mut st = c.prepare("SELECT parent FROM changes UNION SELECT new FROM changes")?;
+            let rows = st.query_map([], |r| r.get::<_, Option<Vec<u8>>>(0))?;
+            let mut out = std::collections::HashSet::new();
+            for r in rows {
+                if let Some(h) = hash_col(r?) {
+                    out.insert(h);
+                }
+            }
+            Ok(out)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn records_and_journal_round_trip() {
+        let d = tempfile::tempdir().unwrap();
+        let h = History::open(&d.path().join("h.db")).unwrap();
+        let w = Writer::Agent("codex".into());
+        let g = h.new_group().unwrap();
+        let id = h
+            .begin(&NewRecord {
+                group: Some(g),
+                kind: Kind::Move,
+                path: "a.md",
+                path2: Some("b.md"),
+                parent: Some(rnote_core::hash(b"x")),
+                new: None,
+                writer: &w,
+                reason: Some("tidy"),
+            })
+            .unwrap();
+        assert_eq!(h.pending().unwrap().len(), 1);
+        h.set_tmp(id, ".rnote-mv-1").unwrap();
+        h.set_state(id, State::Done).unwrap();
+        let r = h.get(id).unwrap().unwrap();
+        assert_eq!(
+            (r.kind, r.state, r.writer.as_str()),
+            (Kind::Move, State::Done, "agent:codex")
+        );
+        assert_eq!(r.tmp.as_deref(), Some(".rnote-mv-1"));
+        assert_eq!(h.list(Some("b.md"), 10).unwrap().len(), 1);
+        let j = Journal {
+            group: g,
+            old: "a.md".into(),
+            new: "b.md".into(),
+            notes: vec![JournalNote {
+                path: "c.md".into(),
+                before: rnote_core::hash(b"1"),
+                after: rnote_core::hash(b"2"),
+            }],
+            state: JournalState::Running,
+        };
+        h.journal_begin(&j).unwrap();
+        assert_eq!(h.journal_running().unwrap(), [j]);
+        h.journal_set(g, JournalState::Done).unwrap();
+        assert!(h.journal_running().unwrap().is_empty());
+        assert_eq!(h.old_units(i64::MAX).unwrap(), [vec![id]]);
+    }
+}

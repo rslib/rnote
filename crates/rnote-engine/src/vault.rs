@@ -57,13 +57,35 @@ pub fn is_text(rel: &str) -> bool {
     is_note(rel) || ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("canvas")
 }
 
-/// Joins a vault path to the vault root, refusing absolute paths and `..`.
+/// Joins a vault path to the vault root. The path must be in the form the index
+/// keeps: `/` separators, no empty, `.` or `..` segment, no leading `/`.
 pub fn join(root: &Path, rel: &str) -> Option<PathBuf> {
-    let p = Path::new(rel);
     let safe = !rel.is_empty()
-        && p.components()
-            .all(|c| matches!(c, std::path::Component::Normal(_)));
-    safe.then(|| root.join(p))
+        && !rel.contains('\0')
+        && rel
+            .split('/')
+            .all(|p| !p.is_empty() && p != "." && p != "..");
+    safe.then(|| root.join(rel))
+}
+
+/// Every `.rnote-tmp-*` file in the vault, for recovery to delete.
+pub fn temp_files(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() && !matches!(&*name, ".rnote" | ".obsidian" | ".git" | ".trash") {
+                stack.push(e.path());
+            } else if ft.is_file() && name.starts_with(TMP_PREFIX) {
+                out.push(e.path());
+            }
+        }
+    }
+    out
 }
 
 /// Every file in the vault that is not ignored.
@@ -137,6 +159,9 @@ mod tests {
         assert!(join(r, "../x.md").is_none());
         assert!(join(r, "/etc/passwd").is_none());
         assert!(join(r, "").is_none());
+        assert!(join(r, "a//b.md").is_none());
+        assert!(join(r, "a/./b.md").is_none());
+        assert!(join(r, "a/").is_none());
         assert_eq!(join(r, "a/b.md").unwrap(), Path::new("/v/a/b.md"));
     }
 }

@@ -418,6 +418,39 @@ impl Index {
         Ok(())
     }
 
+    /// Paths equal to `path` when case is ignored, `path` itself included.
+    pub fn same_fold(&self, path: &str) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut st =
+                c.prepare_cached("SELECT path FROM files WHERE path_fold = ?1 ORDER BY path")?;
+            let rows = st.query_map([path.to_lowercase()], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Files whose last name segment, case-folded and without `.md`, is `name`.
+    pub fn named(&self, name: &str) -> Result<Vec<String>> {
+        self.read(|c| {
+            let mut st =
+                c.prepare_cached("SELECT path FROM files WHERE name_key = ?1 ORDER BY path")?;
+            let rows = st.query_map([name], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Notes with a link by name that resolves to `path`, `path` itself included.
+    pub fn linking_notes(&self, path: &str) -> Result<Vec<String>> {
+        self.read(|c| {
+            let id = Self::id_of(c, path)?;
+            let mut st = c.prepare_cached(
+                "SELECT DISTINCT s.path FROM links l JOIN files s ON s.id = l.src
+                 WHERE l.dst = ?1 AND l.target != '' ORDER BY s.path",
+            )?;
+            let rows = st.query_map([id], |r| r.get(0))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     pub fn resolve(&self, target: &str) -> Result<Resolution> {
         self.read(|c| Ok(resolve_in(c, target)?.map_or(Resolution::Missing, |(_, r)| r)))
     }

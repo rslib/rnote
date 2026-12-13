@@ -1,0 +1,129 @@
+//! Recovery at start: settle each pending change record against the disk with
+//! the design's table, finish or abort running renames, then delete leftover
+//! `.rnote-tmp-*` files. Moves are settled before the temp files go, and
+//! `.rnote-mv-*` names are never deleted here.
+
+use std::collections::BTreeSet;
+
+use rnote_core::Hash;
+
+use crate::Result;
+use crate::fsutil;
+use crate::history::{Kind, Record, State};
+use crate::vault;
+use crate::write::Vault;
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Recovered {
+    pub done: Vec<i64>,
+    pub dropped: Vec<i64>,
+    /// Records left for the owner: the note changed during a crash.
+    pub kept: Vec<i64>,
+    /// Moves that could not finish; their renames are aborted.
+    pub aborted: Vec<i64>,
+    /// Notes whose link update a running rename finished.
+    pub relinked: Vec<String>,
+    pub temp_removed: usize,
+}
+
+/// What a path holds on disk, by its exact name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum At {
+    Gone,
+    Text(Hash),
+    Unknown,
+}
+
+enum Outcome {
+    Done,
+    Drop,
+    Keep,
+    Abort,
+}
+
+impl Vault {
+    fn at(&self, rel: &str) -> At {
+        match self.exists_exact(rel) {
+            Ok(false) => At::Gone,
+            Ok(true) => match self.read_disk(rel) {
+                Ok(Some(d)) => At::Text(d.hash),
+                _ => At::Unknown,
+            },
+            Err(_) => At::Unknown,
+        }
+    }
+
+    fn settle(&self, r: &Record) -> Result<Outcome> {
+        let at = self.at(&r.path);
+        let new = r.new.map(At::Text);
+        let parent = r.parent.map(At::Text);
+        Ok(match r.kind {
+            Kind::Write if Some(at) == new => Outcome::Done,
+            Kind::Write if Some(at) == parent => Outcome::Drop,
+            Kind::Create if at == At::Gone => Outcome::Drop,
+            Kind::Create if Some(at) == new => Outcome::Done,
+            Kind::Delete if at == At::Gone => Outcome::Done,
+            Kind::Delete if Some(at) == parent => Outcome::Drop,
+            Kind::Move => {
+                let to = r.path2.as_deref().unwrap_or_default();
+                let dst = self.at(to);
+                let tmp = r.tmp.as_deref().map_or(At::Gone, |t| self.at(t));
+                if at == At::Gone && Some(dst) == new {
+                    Outcome::Done
+                } else if at == At::Gone && Some(tmp) == new && dst == At::Gone {
+                    let t = r.tmp.as_deref().unwrap_or_default();
+                    fsutil::rename_synced(&self.full_any(t)?, &self.full(to)?, true)?;
+                    Outcome::Done
+                } else if Some(at) == new && dst == At::Gone && tmp == At::Gone {
+                    Outcome::Drop
+                } else {
+                    Outcome::Abort
+                }
+            }
+            _ => Outcome::Keep,
+        })
+    }
+
+    /// Runs once at start, before the file watch is handled and before the start passes.
+    pub fn recover(&self) -> Result<Recovered> {
+        let _w = self.lock();
+        let mut rep = Recovered::default();
+        let mut touched = BTreeSet::new();
+        for r in self.history.pending()? {
+            touched.insert(r.path.clone());
+            touched.extend(r.path2.clone());
+            match self.settle(&r)? {
+                Outcome::Done => {
+                    self.history.set_state(r.id, State::Done)?;
+                    rep.done.push(r.id);
+                }
+                Outcome::Drop => {
+                    self.history.drop_record(r.id)?;
+                    rep.dropped.push(r.id);
+                }
+                Outcome::Keep => {
+                    self.history.set_state(r.id, State::Kept)?;
+                    rep.kept.push(r.id);
+                }
+                Outcome::Abort => {
+                    self.history.set_state(r.id, State::Aborted)?;
+                    rep.aborted.push(r.id);
+                }
+            }
+        }
+        rep.relinked = self.recover_renames()?;
+        for t in vault::temp_files(&self.root) {
+            std::fs::remove_file(&t)?;
+            if let Some(dir) = t.parent() {
+                fsutil::sync_dir(dir)?;
+            }
+            rep.temp_removed += 1;
+        }
+        for p in touched {
+            if vault::join(&self.root, &p).is_some() && !vault::is_ignored(&p) {
+                self.reindex(&p)?;
+            }
+        }
+        Ok(rep)
+    }
+}

@@ -1,8 +1,19 @@
 //! The rnote engine: one process that owns the vaults, their index and their history.
 
 pub mod fsutil;
+pub mod history;
 pub mod index;
+pub mod recover;
+pub mod rename;
+pub mod rules;
+pub mod store;
 pub mod vault;
+pub mod write;
+
+pub use write::{Change, Vault, Who};
+
+#[cfg(test)]
+mod write_tests;
 
 /// Errors that reach a client, so each kind maps to one reply the client can act on.
 #[derive(Debug, thiserror::Error)]
