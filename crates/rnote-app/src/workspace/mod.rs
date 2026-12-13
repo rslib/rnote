@@ -805,6 +805,52 @@ impl Workspace {
                 return;
             }
             cx.update(|_, cx| smoke::mark(cx, "finder")).ok();
+
+            // Cmd+F, a word of the note: the selection lands on it; Escape closes the field.
+            let body = next.read_with(cx, |e, _| e.text());
+            let word = body
+                .split(|c: char| !c.is_alphabetic())
+                .find(|w| w.chars().count() >= 4)
+                .unwrap_or_default()
+                .to_string();
+            if word.is_empty() {
+                cx.update(|_, cx| smoke::fail(cx, "the note has no word to find"))
+                    .ok();
+                return;
+            }
+            cx.update(|window, cx| bench_key(&next, "cmd-f", window, cx))
+                .ok();
+            wait(FOCUS_SETTLE_MS).await;
+            for c in word.chars() {
+                press(&c.to_string(), cx);
+                wait(STEP_MS / 4).await;
+            }
+            let mut found = false;
+            for _ in 0..40 {
+                found = next.read_with(cx, |e, _| {
+                    let text = e.text();
+                    e.selection_range()
+                        .and_then(|r| text.get(r))
+                        .is_some_and(|s| s == word)
+                });
+                if found {
+                    break;
+                }
+                wait(STEP_MS).await;
+            }
+            if !found {
+                cx.update(|_, cx| smoke::fail(cx, &format!("Cmd+F did not select {word:?}")))
+                    .ok();
+                return;
+            }
+            press("escape", cx);
+            wait(STEP_MS).await;
+            if next.read_with(cx, |e, _| e.find_label().is_some()) {
+                cx.update(|_, cx| smoke::fail(cx, "Escape did not close the find field"))
+                    .ok();
+                return;
+            }
+            cx.update(|_, cx| smoke::mark(cx, "find")).ok();
             cx.update(|window, cx| {
                 bench_key(&next, "q", window, cx);
                 crate::shell::quit(cx);

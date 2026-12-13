@@ -130,6 +130,18 @@ pub const RECENT_GAP: f32 = 10.0;
 /// The agent ink dot before an agent's name in Recent and in the sidebar foot.
 pub const AGENT_DOT: f32 = 7.0;
 
+/// The Cmd+F field at the top right of a note: its width, text and space.
+pub const FIND_W: f32 = 280.0;
+pub const FIND_PX: f32 = 13.0;
+pub const FIND_PAD_X: f32 = 12.0;
+pub const FIND_PAD_Y: f32 = 6.0;
+pub const FIND_GAP: f32 = 10.0;
+/// The field's space from the top and right edges of the note.
+pub const FIND_INSET: f32 = 12.0;
+/// Every match, and the current one, as the highlighter color at this strength.
+pub const FIND_MATCH: f32 = 0.45;
+pub const FIND_CURRENT: f32 = 1.0;
+
 /// Where the parts of the page go in a pane, in px from the pane's left edge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Page {

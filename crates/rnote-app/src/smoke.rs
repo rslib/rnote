@@ -42,6 +42,7 @@ const EDIT_STEPS: &[&str] = &[
     "kept",
     "link",
     "finder",
+    "find",
 ];
 
 struct Smoke {

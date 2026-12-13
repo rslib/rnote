@@ -1229,3 +1229,173 @@ fn a_save_on_the_way_replays_a_newer_read_after_the_reply(cx: &mut TestAppContex
         "a read newer than the save lands"
     );
 }
+
+/// An editor whose find field can open: the input widget needs gpui-kit's setup.
+fn open_findable<'a>(
+    cx: &'a mut TestAppContext,
+    text: &str,
+) -> (Entity<EditorView>, &'a mut VisualTestContext) {
+    cx.update(gpui_kit::init);
+    open(cx, text)
+}
+
+fn sel(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Range<usize> {
+    cx.update(|_, cx| view.read(cx).selection_range().unwrap_or(0..0))
+}
+
+fn find_label(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Option<String> {
+    cx.update(|_, cx| view.read(cx).find_label())
+}
+
+fn editor_focused(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> bool {
+    cx.update(|window, cx| view.read(cx).focus.is_focused(window))
+}
+
+#[gpui_kit::test]
+fn cmd_f_starts_with_the_selection_and_typing_selects_the_first_match(cx: &mut TestAppContext) {
+    let (view, cx) = open_findable(cx, "Alpha beta alpha\nALPHA gamma");
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_selections(Selections::new(vec![Selection::new(6, 10)]), cx)
+        })
+    });
+    assert_eq!(find_label(&view, cx), None);
+    cx.simulate_keystrokes("cmd-f");
+    draw(cx);
+    assert_eq!(find_label(&view, cx).as_deref(), Some("1 of 1"));
+    assert!(!editor_focused(&view, cx), "the field takes the keyboard");
+    // The field starts with "beta" selected, so typing replaces it.
+    cx.simulate_input("alpha");
+    draw(cx);
+    assert_eq!(
+        text(&view, cx),
+        "Alpha beta alpha\nALPHA gamma",
+        "the note is untouched"
+    );
+    assert_eq!(find_label(&view, cx).as_deref(), Some("2 of 3"));
+    assert_eq!(
+        sel(&view, cx),
+        11..16,
+        "the first match from the caret; no capital, so ALPHA too"
+    );
+    cx.simulate_keystrokes("backspace backspace backspace backspace backspace");
+    cx.simulate_input("ALPHA");
+    draw(cx);
+    assert_eq!(
+        find_label(&view, cx).as_deref(),
+        Some("1 of 1"),
+        "a capital matches case"
+    );
+    assert_eq!(sel(&view, cx), 17..22);
+    cx.simulate_input("zz");
+    draw(cx);
+    assert_eq!(find_label(&view, cx).as_deref(), Some("No matches"));
+    assert_eq!(sel(&view, cx), 17..22, "no match keeps the selection");
+}
+
+#[gpui_kit::test]
+fn a_multi_line_selection_does_not_seed_the_field(cx: &mut TestAppContext) {
+    let (view, cx) = open_findable(cx, "one\ntwo one");
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_selections(Selections::new(vec![Selection::new(0, 7)]), cx)
+        })
+    });
+    cx.simulate_keystrokes("cmd-f");
+    draw(cx);
+    assert_eq!(find_label(&view, cx).as_deref(), Some(""));
+    assert_eq!(sel(&view, cx), 0..7);
+}
+
+#[gpui_kit::test]
+fn return_and_cmd_g_step_through_matches_and_wrap(cx: &mut TestAppContext) {
+    let (view, cx) = open_findable(cx, "ab x ab y ab");
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input("ab");
+    draw(cx);
+    assert_eq!(sel(&view, cx), 0..2);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(sel(&view, cx), 5..7);
+    assert_eq!(find_label(&view, cx).as_deref(), Some("2 of 3"));
+    cx.simulate_keystrokes("cmd-g");
+    assert_eq!(sel(&view, cx), 10..12);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(sel(&view, cx), 0..2, "next wraps to the first");
+    cx.simulate_keystrokes("shift-enter");
+    assert_eq!(sel(&view, cx), 10..12, "previous wraps to the last");
+    cx.simulate_keystrokes("cmd-shift-g");
+    assert_eq!(sel(&view, cx), 5..7);
+    assert_eq!(text(&view, cx), "ab x ab y ab");
+}
+
+#[gpui_kit::test]
+fn escape_gives_the_keyboard_back_and_cmd_g_still_finds(cx: &mut TestAppContext) {
+    let (view, cx) = open_findable(cx, "ab x ab y ab");
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input("ab");
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    assert_eq!(sel(&view, cx), 5..7);
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert_eq!(find_label(&view, cx), None, "the field is closed");
+    assert!(editor_focused(&view, cx));
+    assert_eq!(sel(&view, cx), 5..7, "the selection stays on the match");
+    cx.simulate_keystrokes("cmd-g");
+    assert_eq!(
+        sel(&view, cx),
+        10..12,
+        "the last query, with the field closed"
+    );
+    cx.simulate_keystrokes("cmd-shift-g");
+    assert_eq!(sel(&view, cx), 5..7);
+    cx.simulate_input("Z");
+    assert_eq!(
+        text(&view, cx),
+        "ab x Z y ab",
+        "typing reaches the note again"
+    );
+    cx.simulate_keystrokes("cmd-f");
+    draw(cx);
+    assert_eq!(
+        find_label(&view, cx).as_deref(),
+        Some("2 of 2"),
+        "the last query comes back, from the caret"
+    );
+}
+
+#[gpui_kit::test]
+fn the_matches_follow_local_outside_and_undo_edits(cx: &mut TestAppContext) {
+    let (view, cx) = open_findable(cx, "ab x ab");
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input("ab");
+    draw(cx);
+    assert_eq!(find_label(&view, cx).as_deref(), Some("1 of 2"));
+    let matches = |view: &Entity<EditorView>, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| view.read(cx).find.matches.clone())
+    };
+    disk(&view, "x ab x ab ab", "h1", cx);
+    assert_eq!(matches(&view, cx), [2..4, 7..9, 10..12], "an outside edit");
+    assert_eq!(find_label(&view, cx).as_deref(), Some("1 of 3"));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_selections(Selections::new(vec![Selection::cursor(0)]), cx);
+            v.insert("ab\u{e9} ", cx);
+        })
+    });
+    assert_eq!(text(&view, cx), "ab\u{e9} x ab x ab ab");
+    assert_eq!(
+        matches(&view, cx),
+        [0..2, 7..9, 12..14, 15..17],
+        "a local edit"
+    );
+    // The field stays open while the note takes the keyboard back.
+    cx.update(|window, cx| {
+        let f = view.read(cx).focus.clone();
+        window.focus(&f, cx);
+    });
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(text(&view, cx), "x ab x ab ab");
+    assert_eq!(matches(&view, cx), [2..4, 7..9, 10..12], "after an undo");
+    assert_eq!(find_label(&view, cx).as_deref(), Some("1 of 3"));
+}

@@ -2,6 +2,7 @@
 //! Markdown marks stay visible but muted; headings are set by size and weight.
 
 pub mod bench;
+mod find;
 mod layout;
 mod style;
 #[cfg(test)]
@@ -11,9 +12,10 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementInputHandler,
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementInputHandler, Entity,
     EntityInputHandler, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Subscription, Task,
     TextAlign, UTF16Selection, Window, canvas, div, fill, point, px, size,
@@ -23,6 +25,11 @@ use rnote_editor::{
     Conflict, Editor, Merged, Pick, Replace, Selection, Selections, changed_range, merge3, resolve,
 };
 
+use crate::style::{
+    FIND_CURRENT, FIND_GAP, FIND_INSET, FIND_MATCH, FIND_PAD_X, FIND_PAD_Y, FIND_PX, FIND_W,
+};
+use crate::theme::{self, Look, Palette};
+use find::Find;
 use layout::{LaidLine, LineCache};
 pub use style::EditorStyle;
 
@@ -118,6 +125,13 @@ pub struct EditorView {
     retried: bool,
     paused: bool,
     conflicts: Vec<Conflict>,
+    /// The last query and its matches; they stay when the field closes, for Cmd+G.
+    find: Find,
+    /// The find field, made at the first Cmd+F.
+    find_input: Option<Entity<InputState>>,
+    find_open: bool,
+    /// The selection start when the field opened: typing finds from here.
+    find_origin: usize,
     _subs: Vec<Subscription>,
 }
 
@@ -184,6 +198,10 @@ impl EditorView {
             retried: false,
             paused: false,
             conflicts: Vec::new(),
+            find: Find::default(),
+            find_input: None,
+            find_open: false,
+            find_origin: 0,
             _subs: subs,
         }
     }
@@ -248,6 +266,113 @@ impl EditorView {
     /// Types `text` over the selection, as a paste does.
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
         self.insert_over(None, text, cx);
+    }
+
+    /// The range of the last selection.
+    pub fn selection_range(&self) -> Option<Range<usize>> {
+        self.editor
+            .selections()
+            .iter()
+            .next_back()
+            .map(|s| s.range())
+    }
+
+    /// What the open find field shows after the query ("2 of 5", "No matches"), or
+    /// `None` while the field is closed.
+    pub fn find_label(&self) -> Option<String> {
+        self.find_open.then(|| self.find.label())
+    }
+
+    /// Opens the find field with the selected text when it is one line, else with the
+    /// last query, and gives it the keyboard.
+    pub fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = match &self.find_input {
+            Some(i) => i.clone(),
+            None => {
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find"));
+                let sub = cx.subscribe(&input, |this, input, ev: &InputEvent, cx| {
+                    if let InputEvent::Change = ev {
+                        let q = input.read(cx).value().to_string();
+                        this.find_typed(&q, cx);
+                    }
+                });
+                self._subs.push(sub);
+                self.find_input = Some(input.clone());
+                input
+            }
+        };
+        let sel = self.selection_range().unwrap_or(0..0);
+        let picked = self
+            .editor
+            .buffer()
+            .slice(sel.clone())
+            .filter(|t| !t.is_empty() && !t.contains('\n'));
+        let query = picked.unwrap_or_else(|| self.find.query.clone());
+        input.update(cx, |s, cx| {
+            s.set_value(query.clone(), window, cx);
+            s.select_all(window, cx);
+        });
+        self.find_open = true;
+        self.find_origin = sel.start;
+        self.find.search(&self.editor.text(), &query, sel.start);
+        window.focus(&input.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Closes the find field; the selection stays and the note takes the keyboard.
+    pub fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !std::mem::take(&mut self.find_open) {
+            return;
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    /// The query changed: select the first match from where the field opened.
+    fn find_typed(&mut self, query: &str, cx: &mut Context<Self>) {
+        self.find
+            .search(&self.editor.text(), query, self.find_origin);
+        if let Some(r) = self.find.current_range() {
+            self.select_match(r, cx);
+        }
+        cx.notify();
+    }
+
+    /// Selects the next (or previous) match of the last query, wrapping.
+    fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let sel = self.selection_range().unwrap_or(0..0);
+        if !self.find_open {
+            self.find.refresh(&self.editor.text(), sel.start);
+        }
+        if let Some(r) = self.find.step(sel, forward) {
+            self.select_match(r, cx);
+        }
+        cx.notify();
+    }
+
+    fn select_match(&mut self, r: Range<usize>, cx: &mut Context<Self>) {
+        self.editor
+            .set_selections(Selections::new(vec![Selection::new(r.start, r.end)]));
+        self.after_move(cx);
+    }
+
+    /// The text changed: the frame is old and the open field finds again.
+    fn text_changed(&mut self) {
+        self.frame.stale = true;
+        if self.find_open {
+            let from = self.selection_range().map_or(0, |r| r.start);
+            self.find.refresh(&self.editor.text(), from);
+        }
+    }
+
+    fn on_find_enter(&mut self, e: &Enter, _: &mut Window, cx: &mut Context<Self>) {
+        self.find_step(!e.shift, cx);
+        cx.stop_propagation();
+    }
+
+    fn on_find_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_find(window, cx);
+        cx.stop_propagation();
     }
 
     /// The first line in view.
@@ -323,7 +448,7 @@ impl EditorView {
         }
         let edits = self.editor.apply_remote(&text);
         self.map_marks(&edits);
-        self.frame.stale = true;
+        self.text_changed();
         self.base = hash;
         self.base_text = text;
         cx.notify();
@@ -403,7 +528,7 @@ impl EditorView {
             .editor
             .apply_merge(&merged.text, &self.base_text, &theirs_text);
         self.map_marks(&edits);
-        self.frame.stale = true;
+        self.text_changed();
         self.base = theirs_hash;
         let same = merged.text == theirs_text;
         self.base_text = theirs_text;
@@ -706,7 +831,7 @@ impl EditorView {
 
     /// `edits` are the replaces that the edit made, as `edit_with` gives them.
     fn after_edit(&mut self, edits: &[Replace], cx: &mut Context<Self>) {
-        self.frame.stale = true;
+        self.text_changed();
         self.upstream = false;
         self.map_marks(edits);
         self.dirty = true;
@@ -939,8 +1064,28 @@ impl EditorView {
         Some((range, new_len))
     }
 
-    fn on_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
-        if self.handle_key(e, cx) {
+    fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let k = &e.keystroke;
+        let m = &k.modifiers;
+        let cmd_only = m.platform && !m.control && !m.alt && !m.function;
+        let done = match k.key.as_str() {
+            "f" if cmd_only && !m.shift => {
+                self.open_find(window, cx);
+                true
+            }
+            "g" if cmd_only => {
+                self.find_step(!m.shift, cx);
+                true
+            }
+            // Keys that reach here from the find field are not for the note.
+            _ if !self.focus.is_focused(window) => false,
+            "escape" if self.find_open && !m.modified() => {
+                self.close_find(window, cx);
+                true
+            }
+            _ => self.handle_key(e, cx),
+        };
+        if done {
             cx.stop_propagation();
         }
     }
@@ -1139,36 +1284,43 @@ impl EditorView {
 
     /// The selection boxes in window coordinates, one per row each selection covers.
     fn selection_rects(&self) -> Vec<Bounds<Pixels>> {
+        self.editor
+            .selections()
+            .iter()
+            .filter(|s| !s.is_empty())
+            .flat_map(|s| self.range_rects(&s.range()))
+            .collect()
+    }
+
+    /// The boxes of the bytes `r` in window coordinates, one per row in view it covers.
+    fn range_rects(&self, r: &Range<usize>) -> Vec<Bounds<Pixels>> {
         let o = self.frame.bounds.origin;
         let mut out = Vec::new();
         for l in &self.frame.lines {
             let laid = &l.laid;
             let end = l.start + laid.len();
-            for s in self.editor.selections().iter().filter(|s| !s.is_empty()) {
-                let r = s.range();
-                if r.end < l.start || r.start > end {
+            if r.end < l.start || r.start > end {
+                continue;
+            }
+            let a = r.start.max(l.start) - l.start;
+            let b = r.end.min(end) - l.start;
+            for row in laid.row_of(a)..=laid.row_of(b) {
+                let last = row + 1 == laid.rows();
+                let row_end = laid.starts.get(row + 1).copied().unwrap_or(laid.len());
+                let x0 = laid.x_in_row(a.max(laid.starts[row]), row);
+                let mut x1 = laid.x_in_row(b.min(row_end), row);
+                // A range that takes the line break shows past the text.
+                if last && r.end > end {
+                    x1 += self.style.body_size * 0.3;
+                }
+                if x1 <= x0 {
                     continue;
                 }
-                let a = r.start.max(l.start) - l.start;
-                let b = r.end.min(end) - l.start;
-                for row in laid.row_of(a)..=laid.row_of(b) {
-                    let last = row + 1 == laid.rows();
-                    let row_end = laid.starts.get(row + 1).copied().unwrap_or(laid.len());
-                    let x0 = laid.x_in_row(a.max(laid.starts[row]), row);
-                    let mut x1 = laid.x_in_row(b.min(row_end), row);
-                    // A selection that takes the line break shows past the text.
-                    if last && r.end > end {
-                        x1 += self.style.body_size * 0.3;
-                    }
-                    if x1 <= x0 {
-                        continue;
-                    }
-                    let y = o.y + l.y + laid.row_h * row as f32;
-                    out.push(Bounds::from_corners(
-                        point(o.x + x0, y),
-                        point(o.x + x1, y + laid.row_h),
-                    ));
-                }
+                let y = o.y + l.y + laid.row_h * row as f32;
+                out.push(Bounds::from_corners(
+                    point(o.x + x0, y),
+                    point(o.x + x1, y + laid.row_h),
+                ));
             }
         }
         out
@@ -1179,7 +1331,11 @@ impl EditorView {
         let o = bounds.origin;
         let style = self.style.clone();
         let rects = self.selection_rects();
+        let found = self.match_rects(cx);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for (r, c) in found {
+                window.paint_quad(fill(r, c));
+            }
             for r in rects {
                 window.paint_quad(fill(r, style.selection));
             }
@@ -1413,10 +1569,12 @@ impl Render for EditorView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let paint_view = view.clone();
+        let field = self.render_find(cx);
         div()
             .id("rnote-editor")
             .track_focus(&self.focus)
             .key_context("Editor")
+            .relative()
             .size_full()
             .cursor(CursorStyle::IBeam)
             .on_key_down(cx.listener(Self::on_key))
@@ -1436,5 +1594,87 @@ impl Render for EditorView {
                 )
                 .size_full(),
             )
+            .children(field)
+    }
+}
+
+impl EditorView {
+    /// The palette of the app, or the light one where no theme is set (tests).
+    fn palette(cx: &App) -> Palette {
+        cx.try_global::<Look>()
+            .map_or(Palette::LIGHT, |l| l.palette)
+    }
+
+    /// The find field: the query, then "i of N" or "No matches", over a hairline box.
+    fn render_find(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let input = self.find_input.as_ref().filter(|_| self.find_open)?;
+        let p = Self::palette(cx);
+        Some(
+            div()
+                .id("rnote-find")
+                .absolute()
+                .top(px(FIND_INSET))
+                .right(px(FIND_INSET))
+                .w(px(FIND_W))
+                .flex()
+                .items_center()
+                .gap(px(FIND_GAP))
+                .px(px(FIND_PAD_X))
+                .py(px(FIND_PAD_Y))
+                .bg(theme::fill(p.paper))
+                .border_1()
+                .border_color(theme::fill(p.hairline))
+                .font_family(self.style.ui_family.clone())
+                .text_size(px(FIND_PX))
+                .text_color(theme::fill(p.ink))
+                .cursor(CursorStyle::Arrow)
+                .capture_action(cx.listener(Self::on_find_enter))
+                .capture_action(cx.listener(Self::on_find_escape))
+                // A click in the field must not move the note's caret.
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div().flex_1().min_w_0().child(
+                        Input::new(input)
+                            .appearance(false)
+                            .bordered(false)
+                            .focus_bordered(false),
+                    ),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_color(theme::fill(p.muted))
+                        .child(self.find.label()),
+                ),
+        )
+    }
+
+    /// The highlight boxes of the matches in view, the current one last, with their colors.
+    fn match_rects(&self, cx: &App) -> Vec<(Bounds<Pixels>, gpui_kit::Hsla)> {
+        let (Some(first), Some(last)) = (self.frame.lines.first(), self.frame.lines.last()) else {
+            return Vec::new();
+        };
+        if !self.find_open {
+            return Vec::new();
+        }
+        let p = Self::palette(cx);
+        let (from, to) = (first.start, last.start + last.laid.len());
+        let ms = &self.find.matches;
+        let a = ms.partition_point(|m| m.end < from);
+        let b = ms.partition_point(|m| m.start <= to);
+        let mut out = Vec::new();
+        for (i, m) in ms.iter().enumerate().take(b).skip(a) {
+            if Some(i) == self.find.current {
+                continue;
+            }
+            let c = theme::tint(p.highlighter, FIND_MATCH);
+            out.extend(self.range_rects(m).into_iter().map(|r| (r, c)));
+        }
+        if let Some(m) = self.find.current_range() {
+            let c = theme::tint(p.highlighter, FIND_CURRENT);
+            out.extend(self.range_rects(&m).into_iter().map(|r| (r, c)));
+        }
+        out
     }
 }
