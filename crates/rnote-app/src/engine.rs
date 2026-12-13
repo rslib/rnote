@@ -49,14 +49,9 @@ pub struct NoteText {
     /// The hash of the text on disk, as hex: the base of the next write.
     pub hash: String,
     /// Bytes that are not valid UTF-8 became U+FFFD, so `text` does not hash to `hash`.
+    /// An older engine sends no such field.
     #[serde(default)]
-    pub lossy: bool,
-}
-
-/// The reply of a delete: the id of its change record.
-#[derive(Debug, Clone, Deserialize)]
-pub struct Deleted {
-    pub record: i64,
+    pub lossy: Option<bool>,
 }
 
 /// The reply of a write: the hash of the new text.

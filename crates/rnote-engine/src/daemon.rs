@@ -624,6 +624,14 @@ impl Drop for ConnAgent<'_> {
 }
 
 impl Engine {
+    /// A watch of the agent list and the list it has seen, taken together so a
+    /// change after this call wakes the watch.
+    fn watch_agents(&self) -> (watch::Receiver<Vec<String>>, Vec<String>) {
+        let mut rx = self.agent_list.subscribe();
+        let seen = rx.borrow_and_update().clone();
+        (rx, seen)
+    }
+
     /// Called with `agents` locked, so two updates cannot publish out of order.
     fn publish_agents(&self, a: &HashMap<u64, String>) {
         let mut list: Vec<String> = a.values().cloned().collect();
@@ -648,14 +656,18 @@ struct Stream {
     rx: tokio::sync::broadcast::Receiver<i64>,
     closed: watch::Receiver<bool>,
     agents: watch::Receiver<Vec<String>>,
+    /// The agents as they were when the stream was made: a later change is sent.
+    sent: Vec<String>,
 }
 
 impl Stream {
     fn new(slot: Arc<Slot>, agent: Option<String>, engine: &Engine) -> Stream {
+        let (agents, sent) = engine.watch_agents();
         Stream {
             rx: slot.vault.history.events(),
             closed: slot.closed.subscribe(),
-            agents: engine.agent_list.subscribe(),
+            agents,
+            sent,
             slot,
             agent,
         }
@@ -696,9 +708,9 @@ async fn stream_events(
         mut rx,
         mut closed,
         mut agents,
+        mut sent,
     } = st;
     let who = who(&agent, None);
-    let mut sent = agents.borrow_and_update().clone();
     let mut line = Vec::new();
     let mut sink = [0u8; 64];
     while !*closed.borrow_and_update() {
@@ -931,5 +943,19 @@ mod tests {
         line.clear();
         change_line(Ok(Ok(None)), &mut line);
         assert!(line.is_empty(), "a hidden or gone record sends nothing");
+    }
+
+    #[test]
+    fn a_stream_sends_an_agents_change_made_after_its_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Engine::new(dir.path().to_path_buf()).unwrap();
+        let (mut rx, sent) = e.watch_agents();
+        e.publish_agents(&HashMap::from([(1, "a".to_string())]));
+        assert!(sent.is_empty(), "the list as the reply saw it");
+        assert!(
+            rx.has_changed().unwrap(),
+            "a change before the stream starts still wakes it"
+        );
+        assert_eq!(*rx.borrow_and_update(), ["a"]);
     }
 }

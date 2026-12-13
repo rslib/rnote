@@ -1,7 +1,7 @@
 //! One open vault as the views see it: the file list, the open notes, the pane
 //! layout and the calls to the engine. Views read it and call its methods.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use rnote_client::proto::{ChangeRecord, ErrorKind, Event, Op};
 use rnote_core::Resolution;
 
 use crate::engine::{
-    Deleted, Engine, EngineError, HistoryRow, NoteText as Read, Opened, Renamed, Watch, Written,
+    Engine, EngineError, HistoryRow, NoteText as Read, Opened, Renamed, Watch, Written,
 };
 use crate::note_view::{self, Backlink};
 use crate::paths::{NoteList, Paths};
@@ -33,10 +33,6 @@ const CATCH_UP_RETRY: Duration = Duration::from_secs(1);
 
 /// The start of the notice while `history` fails; the engine's error follows.
 const NO_HISTORY: &str = "Cannot read the change history, so outside changes may not show: ";
-
-/// How many moves and deletes from the stream a later reply of the app's own
-/// change is checked against.
-const STREAMED_KEEP: usize = 256;
 
 /// One row of a `backlinks` reply; the app needs the linking note and where the link is.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -128,60 +124,6 @@ pub enum PathChange {
     Deleted(String),
 }
 
-/// A change record or a group of them, as a reply or the stream names it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Mark {
-    Record(i64),
-    Group(i64),
-}
-
-/// The app's own moves and deletes take effect once: from the reply or from the
-/// stream, whichever comes first.
-#[derive(Debug, Default)]
-struct Applied {
-    /// Applied from a reply; the stream skips them.
-    local: HashSet<Mark>,
-    /// Applied from the stream, newest last; a later reply skips them.
-    streamed: VecDeque<Mark>,
-}
-
-impl Applied {
-    /// A reply of the app's own change, as its records or group. True when the reply
-    /// takes effect now, false when the stream applied it first.
-    fn reply(&mut self, marks: &[Mark]) -> bool {
-        let mut fresh = true;
-        for m in marks {
-            if let Some(i) = self.streamed.iter().position(|s| s == m) {
-                self.streamed.remove(i);
-                fresh = false;
-            } else {
-                self.local.insert(*m);
-            }
-        }
-        fresh
-    }
-
-    /// A record from the stream or a replay. True when it takes effect now, false
-    /// when a reply applied it.
-    fn record(&mut self, r: &ChangeRecord) -> bool {
-        // A group (a rename) may hold many records, so its mark stays.
-        let group = r.group.map(Mark::Group);
-        if self.local.remove(&Mark::Record(r.id)) || group.is_some_and(|g| self.local.contains(&g))
-        {
-            return false;
-        }
-        for m in std::iter::once(Mark::Record(r.id)).chain(group) {
-            if !self.streamed.contains(&m) {
-                self.streamed.push_back(m);
-            }
-        }
-        while self.streamed.len() > STREAMED_KEEP {
-            self.streamed.pop_front();
-        }
-        true
-    }
-}
-
 /// The connected agents, sorted: read each time the stream registers, then kept by
 /// its events. A read that an event overtook is older, so it is dropped.
 #[derive(Debug, Default)]
@@ -254,14 +196,31 @@ impl Reads {
     }
 }
 
+/// True when the text of a read reply is not the bytes on disk. Without the
+/// engine's word, a text that does not hash to `hash` is lossy.
+fn is_lossy(n: &Read) -> bool {
+    n.lossy
+        .unwrap_or_else(|| rnote_core::hash(n.text.as_bytes()).hex() != n.hash.as_bytes())
+}
+
 /// The note a read reply shows, and the text and hash it gives open editors. A
 /// lossy text is not the bytes on disk, so no editor takes it.
 fn read_body(n: Read) -> (NoteBody, Option<(String, String)>) {
-    if n.lossy {
+    if is_lossy(&n) {
         return (NoteBody::Lossy(n.text.into()), None);
     }
     let body = NoteBody::Text(n.text.clone().into(), n.hash.clone().into());
     (body, Some((n.text, n.hash)))
+}
+
+/// How a save ends after the engine refused it and the note was read: a lossy
+/// text never merges.
+fn after_refusal(n: Read) -> Save {
+    if is_lossy(&n) {
+        Save::Lossy(n.text)
+    } else {
+        Save::Conflict(n.text, n.hash)
+    }
 }
 
 /// Why a delete failed, for the error line.
@@ -272,13 +231,6 @@ fn delete_error(path: &str, e: &EngineError) -> String {
         }
         _ => format!("Cannot delete {path}: {e}"),
     }
-}
-
-/// The ids in a `rollback` reply; empty when it holds none.
-fn rollback_ids(v: &serde_json::Value) -> Vec<i64> {
-    v.as_array()
-        .map(|a| a.iter().filter_map(serde_json::Value::as_i64).collect())
-        .unwrap_or_default()
 }
 
 /// The engine, shared by every vault.
@@ -306,14 +258,14 @@ pub enum Save {
     Conflict(String, String),
     /// No note is at the path any more.
     Gone,
+    /// The note on disk is not valid UTF-8: its text as read, with U+FFFD.
+    Lossy(String),
     Failed,
 }
 
 /// What `rename` did, kept for Cmd+Z in the tree.
 struct RenameUndo {
     group: i64,
-    from: String,
-    to: String,
 }
 
 pub struct Vault {
@@ -366,7 +318,6 @@ pub struct Vault {
     pub recent: Vec<recent::Entry>,
     backlinks: HashMap<String, Backs>,
     agents: Agents,
-    applied: Applied,
     reads: Reads,
 }
 
@@ -405,7 +356,6 @@ impl Vault {
             recent: Vec::new(),
             backlinks: HashMap::new(),
             agents: Agents::default(),
-            applied: Applied::default(),
             reads: Reads::default(),
         };
         let path = v.path.clone();
@@ -688,20 +638,18 @@ impl Vault {
             return;
         }
         self.note_change(&record, cx);
-        // A move or delete the app made took effect when its reply came.
-        let fresh = self.applied.record(&record);
+        // Moves and deletes, the app's own included, take effect only here, in record
+        // order: a reply could land after a later record and undo it.
         match record.kind.as_str() {
             "create" => self.refresh_tree(cx),
             "delete" => {
-                if fresh {
-                    self.forget(&record.path, cx);
-                }
+                self.forget(&record.path, cx);
                 self.refresh_tree(cx);
             }
             "move" => {
                 match &record.path2 {
-                    Some(to) if fresh => self.moved(&record.path, to, !replay, cx),
-                    _ => self.refresh_tree(cx),
+                    Some(to) => self.moved(&record.path, to, !replay, cx),
+                    None => self.refresh_tree(cx),
                 }
                 cx.notify();
             }
@@ -920,13 +868,16 @@ impl Vault {
                     None => Save::Failed,
                 },
                 Err(e) if e.kind == Some(ErrorKind::NotFound) => Save::Gone,
-                Err(e) if e.kind == Some(ErrorKind::Conflict) => {
+                // `bad` is also how the engine refuses a write over bytes that are
+                // not UTF-8; the read tells that apart.
+                Err(e) if matches!(e.kind, Some(ErrorKind::Conflict | ErrorKind::Bad)) => {
+                    let conflict = e.kind == Some(ErrorKind::Conflict);
                     match engine
                         .call::<Read>(name.as_deref(), Op::Read { path })
                         .await
                     {
-                        Ok(n) => Save::Conflict(n.text, n.hash),
-                        Err(_) => Save::Failed,
+                        Ok(n) if conflict || is_lossy(&n) => after_refusal(n),
+                        _ => Save::Failed,
                     }
                 }
                 Err(_) => Save::Failed,
@@ -974,24 +925,17 @@ impl Vault {
             to: to.to_string(),
             reason: None,
         });
-        let (from, to) = (from.to_string(), to.to_string());
+        let from = from.to_string();
         cx.spawn(async move |this, cx| {
             let r = rename.await;
             this.update(cx, |v, cx| match r {
                 Ok(done) => {
-                    if v.applied.reply(&[Mark::Group(done.group)]) {
-                        v.moved(&from, &to, true, cx);
-                    }
                     let n = done.updated.len();
                     v.set_notice(
                         format!("{n} {} updated", if n == 1 { "link" } else { "links" }),
                         cx,
                     );
-                    v.undo = Some(RenameUndo {
-                        group: done.group,
-                        from,
-                        to,
-                    });
+                    v.undo = Some(RenameUndo { group: done.group });
                 }
                 Err(e) => v.fail(format!("Cannot rename {from}: {e}"), cx),
             })
@@ -1030,6 +974,17 @@ impl Vault {
         cx.notify();
     }
 
+    /// A save found `path` not valid UTF-8: it shows read-only from now on.
+    pub fn show_lossy(&mut self, path: &str, text: String, cx: &mut Context<Self>) {
+        if let Some(slot) = self.notes.get_mut(path) {
+            *slot = NoteBody::Lossy(text.into());
+        }
+        self.set_notice(
+            format!("{path} is not valid UTF-8. Your edit is kept until you quit."),
+            cx,
+        );
+    }
+
     /// The hash of `path` as the app shows it: the loaded text's, else a fresh read's.
     /// `None` when it cannot be read.
     pub fn hash_of(&self, path: &str) -> impl Future<Output = Option<String>> + use<> {
@@ -1058,7 +1013,7 @@ impl Vault {
             self.fail(format!("Cannot read {path}, so it was not deleted."), cx);
             return;
         };
-        let delete = self.call::<Deleted>(Op::Delete {
+        let delete = self.call::<serde_json::Value>(Op::Delete {
             path: path.to_string(),
             base: Some(base),
             reason: None,
@@ -1066,14 +1021,10 @@ impl Vault {
         let path = path.to_string();
         cx.spawn(async move |this, cx| {
             let r = delete.await;
-            this.update(cx, |v, cx| match r {
-                Ok(d) => {
-                    if v.applied.reply(&[Mark::Record(d.record)]) {
-                        v.forget(&path, cx);
-                    }
-                    v.refresh_tree(cx);
+            this.update(cx, |v, cx| {
+                if let Err(e) = r {
+                    v.fail(delete_error(&path, &e), cx);
                 }
-                Err(e) => v.fail(delete_error(&path, &e), cx),
             })
             .ok();
         })
@@ -1111,26 +1062,22 @@ impl Vault {
         let engine = self.engine.clone();
         let name = self.name.clone();
         cx.spawn(async move |this, cx| {
-            let r: Result<Vec<i64>, String> = async {
+            let r: Result<(), String> = async {
                 let rows = history.await.map_err(|e| e.to_string())?;
                 let id = rows
                     .iter()
                     .find(|r| r.group == Some(u.group))
                     .map(|r| r.id)
                     .ok_or("the rename is no longer in the history")?;
-                let done = engine
+                engine
                     .call::<serde_json::Value>(name.as_deref(), Op::Rollback { change: id })
                     .await
                     .map_err(|e| e.to_string())?;
-                Ok(rollback_ids(&done))
+                Ok(())
             }
             .await;
             this.update(cx, |v, cx| match r {
-                Ok(ids) => {
-                    let marks: Vec<Mark> = ids.into_iter().map(Mark::Record).collect();
-                    if v.applied.reply(&marks) {
-                        v.moved(&u.to, &u.from, true, cx);
-                    }
+                Ok(()) => {
                     v.set_notice("Rename undone".to_string(), cx);
                 }
                 Err(e) => v.fail(format!("Cannot undo the rename: {e}"), cx),
@@ -1604,55 +1551,6 @@ mod tests {
         assert_eq!(next_page(&[rec(None), rec(None)], 2), None, "no cursor");
     }
 
-    fn own(id: i64, group: Option<i64>, kind: &str) -> ChangeRecord {
-        ChangeRecord {
-            id,
-            group,
-            writer: "app".into(),
-            ..change(id, kind, "Untitled.md", None)
-        }
-    }
-
-    #[test]
-    fn an_own_delete_takes_effect_once_whichever_comes_first() {
-        let mut a = Applied::default();
-        assert!(a.reply(&[Mark::Record(7)]), "the reply comes first");
-        assert!(!a.record(&own(7, None, "delete")), "the stream skips it");
-        assert!(
-            a.record(&own(7, None, "delete")),
-            "a record is skipped only once"
-        );
-        let mut a = Applied::default();
-        assert!(a.record(&own(8, None, "delete")), "the stream comes first");
-        assert!(!a.reply(&[Mark::Record(8)]), "the late reply skips it");
-        assert!(a.record(&own(9, None, "delete")), "another record plays");
-    }
-
-    #[test]
-    fn an_own_rename_skips_every_record_of_its_group() {
-        let mut a = Applied::default();
-        assert!(a.reply(&[Mark::Group(3)]));
-        assert!(!a.record(&own(10, Some(3), "move")));
-        assert!(!a.record(&own(11, Some(3), "write")));
-        assert!(a.record(&own(12, Some(4), "move")));
-        assert!(!a.reply(&[Mark::Group(4)]), "the stream moved it first");
-        assert!(
-            !a.reply(&[Mark::Record(20), Mark::Record(12)]),
-            "a rollback the stream played in part"
-        );
-        assert!(!a.record(&own(20, None, "move")), "its other records skip");
-    }
-
-    #[test]
-    fn the_stream_keeps_a_bounded_list() {
-        let mut a = Applied::default();
-        for id in 0..(STREAMED_KEEP as i64 + 10) {
-            a.record(&own(id, None, "write"));
-        }
-        assert_eq!(a.streamed.len(), STREAMED_KEEP);
-        assert!(a.reply(&[Mark::Record(0)]), "too old to know");
-    }
-
     #[test]
     fn a_read_of_a_moved_or_older_path_is_dropped() {
         let mut r = Reads::default();
@@ -1675,10 +1573,10 @@ mod tests {
 
     #[test]
     fn a_lossy_read_shows_read_only_and_never_reaches_an_editor() {
-        let read = |lossy| Read {
+        let read = |lossy: bool| Read {
             text: "a\u{fffd}b".into(),
             hash: "h1".into(),
-            lossy,
+            lossy: Some(lossy),
         };
         let (body, to_editors) = read_body(read(true));
         assert_eq!(body, NoteBody::Lossy("a\u{fffd}b".into()));
@@ -1686,6 +1584,40 @@ mod tests {
         let (body, to_editors) = read_body(read(false));
         assert_eq!(body, NoteBody::Text("a\u{fffd}b".into(), "h1".into()));
         assert_eq!(to_editors, Some(("a\u{fffd}b".into(), "h1".into())));
+    }
+
+    #[test]
+    fn a_reply_with_no_lossy_field_is_checked_against_its_hash() {
+        let hex =
+            |t: &str| String::from_utf8(rnote_core::hash(t.as_bytes()).hex().to_vec()).unwrap();
+        let read = |text: &str, hash: String| Read {
+            text: text.into(),
+            hash,
+            lossy: None,
+        };
+        let (body, _) = read_body(read("ab", hex("ab")));
+        assert_eq!(body, NoteBody::Text("ab".into(), hex("ab").into()));
+        let (body, to_editors) = read_body(read("a\u{fffd}", hex("a\u{ff}")));
+        assert_eq!(
+            body,
+            NoteBody::Lossy("a\u{fffd}".into()),
+            "the text is not the bytes"
+        );
+        assert_eq!(to_editors, None);
+    }
+
+    #[test]
+    fn a_lossy_read_after_a_refused_save_stops_the_save() {
+        let read = |lossy: bool| Read {
+            text: "t".into(),
+            hash: "h".into(),
+            lossy: Some(lossy),
+        };
+        assert_eq!(
+            after_refusal(read(false)),
+            Save::Conflict("t".into(), "h".into())
+        );
+        assert_eq!(after_refusal(read(true)), Save::Lossy("t".into()));
     }
 
     #[test]
@@ -1699,12 +1631,6 @@ mod tests {
             "A.md changed since you asked to delete it, so it was not deleted."
         );
         assert_eq!(delete_error("A.md", &e(None)), "Cannot delete A.md: x");
-    }
-
-    #[test]
-    fn rollback_ids_come_from_the_reply() {
-        assert_eq!(rollback_ids(&serde_json::json!([4, 5])), [4, 5]);
-        assert!(rollback_ids(&serde_json::json!({"ok": true})).is_empty());
     }
 
     #[test]

@@ -254,19 +254,23 @@ impl Sidebar {
         if row.kind != RowKind::Note {
             return;
         }
-        // The note the user is asked about: a note put at its path meanwhile stays.
+        // The note the user is asked about: its hash is known before the prompt
+        // shows, so a note put at its path meanwhile stays.
         let base = self.vault.read(cx).hash_of(&row.path);
-        let answer = window.prompt(
-            PromptLevel::Warning,
-            &format!("Delete {}?", row.name),
-            Some("History keeps a copy, so you can bring it back."),
-            &["Delete", "Cancel"],
-            cx,
-        );
-        cx.spawn(async move |this, cx| {
-            // The read started with the prompt; it is awaited only after the answer.
+        cx.spawn_in(window, async move |this, cx| {
+            let base = base.await;
+            let Ok(answer) = this.update_in(cx, |_, window, cx| {
+                window.prompt(
+                    PromptLevel::Warning,
+                    &format!("Delete {}?", row.name),
+                    Some("History keeps a copy, so you can bring it back."),
+                    &["Delete", "Cancel"],
+                    cx,
+                )
+            }) else {
+                return;
+            };
             if answer.await == Ok(0) {
-                let base = base.await;
                 this.update(cx, |this, cx| {
                     this.vault
                         .update(cx, |v, cx| v.delete_note(&row.path, base, cx));

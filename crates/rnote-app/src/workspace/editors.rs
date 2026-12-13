@@ -116,23 +116,29 @@ impl<V: Clone> Editors<V> {
             .filter_map(|k| Some((k.clone(), (k.0, renamed(&k.1, from, to)?))))
             .collect();
         keys.sort();
-        let mut moving: Vec<(EdKey, Ed<V>)> = Vec::with_capacity(keys.len());
+        let mut moving = Vec::with_capacity(keys.len());
         for (k, nk) in keys {
             if let Some(ed) = self.open.remove(&k) {
-                for set in [&mut self.late, &mut self.stuck] {
-                    if set.remove(&k) {
-                        set.insert(nk.clone());
-                    }
-                }
-                if let Some(i) = self.shown.remove(&k) {
-                    self.shown.insert(nk.clone(), i);
-                }
-                moving.push((nk, ed));
+                let marks = (
+                    self.late.remove(&k),
+                    self.stuck.remove(&k),
+                    self.shown.remove(&k),
+                );
+                moving.push((nk, ed, marks));
             }
         }
-        for (nk, mut ed) in moving {
+        for (nk, mut ed, (late, stuck, shown)) in moving {
             // A note already open at the new path was replaced: keep its draft apart.
             self.retire(&nk, true);
+            if late {
+                self.late.insert(nk.clone());
+            }
+            if stuck {
+                self.stuck.insert(nk.clone());
+            }
+            if let Some(i) = shown {
+                self.shown.insert(nk.clone(), i);
+            }
             ed.key = nk.clone();
             self.open.insert(nk, ed);
         }
@@ -204,6 +210,21 @@ mod tests {
         assert_eq!(at(&e, 0, "B.md"), Some(1));
         assert_eq!(at(&e, 1, "B.md"), Some(3), "another pane keeps its editor");
         assert_eq!(orphans(&e), [(2, "B.md".to_string())]);
+    }
+
+    #[test]
+    fn a_moved_editor_keeps_its_marks_over_a_replaced_one() {
+        let mut e = eds(&[(0, "A.md", 1), (0, "B.md", 2)]);
+        e.late.insert(key(0, "A.md"));
+        e.stuck.insert(key(0, "A.md"));
+        e.shown.insert(key(0, "A.md"), 2);
+        e.shown.insert(key(0, "B.md"), 5);
+        e.follow(vec![PathChange::Moved("A.md".into(), "B.md".into())]);
+        assert_eq!(at(&e, 0, "B.md"), Some(1));
+        assert!(e.late.contains(&key(0, "B.md")));
+        assert!(e.stuck.contains(&key(0, "B.md")));
+        assert_eq!(e.shown.get(&key(0, "B.md")), Some(&2));
+        assert!(!e.late.contains(&key(0, "A.md")) && !e.shown.contains_key(&key(0, "A.md")));
     }
 
     #[test]

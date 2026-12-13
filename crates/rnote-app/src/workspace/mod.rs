@@ -69,6 +69,7 @@ pub struct Workspace {
 impl Workspace {
     pub fn new(vault: Entity<Vault>, cx: &mut Context<Self>) -> Workspace {
         let sub = cx.observe(&vault, |this, _, cx| {
+            this.follow_moves(cx);
             this.follow_disk(cx);
             cx.notify();
         });
@@ -104,7 +105,11 @@ impl Workspace {
             ed.key = key.clone();
             if ed.gone.take().is_some() {
                 let (text, hash) = (text.to_string(), hash.to_string());
-                ed.view.update(cx, |e, cx| e.disk_changed(text, hash, cx));
+                // With the disk at its base no merge saves, so the draft goes now.
+                ed.view.update(cx, |e, cx| {
+                    e.disk_changed(text, hash, cx);
+                    e.flush(cx);
+                });
             }
             self.eds.open.insert(key.clone(), ed);
         }
@@ -119,6 +124,8 @@ impl Workspace {
         let view = cx
             .new(|cx| EditorView::new(text, hash.to_string(), style.clone(), px(wrap), window, cx));
         let events = cx.subscribe(&view, |this, view, ev, cx| {
+            // Where the editor is decides where a save goes, so moves come first.
+            this.follow_moves(cx);
             if let Some(key) = this.key_of(&view) {
                 this.on_editor_event(&key, view, ev, cx);
             }
@@ -180,10 +187,6 @@ impl Workspace {
     /// Gives each editor of a note that another writer changed the text on disk now.
     fn follow_disk(&mut self, cx: &mut Context<Self>) {
         let changed = self.vault.update(cx, |v, _| std::mem::take(&mut v.disk));
-        if changed.is_empty() {
-            return;
-        }
-        self.follow_moves(cx);
         for (path, text, hash) in changed {
             let views: Vec<Entity<EditorView>> = self
                 .eds
@@ -228,6 +231,7 @@ impl Workspace {
                     v.open_link(target, *split, cx);
                 });
             }
+            EditorEvent::RereadWanted if self.ed_of(&view).is_some_and(|ed| ed.orphan) => {}
             EditorEvent::RereadWanted => {
                 let path = key.1.clone();
                 self.vault.update(cx, |v, cx| v.read_note(&path, true, cx));
@@ -243,18 +247,26 @@ impl Workspace {
     }
 
     fn on_saved(&mut self, view: Entity<EditorView>, path: &str, r: Save, cx: &mut Context<Self>) {
-        // A rename that has not drawn yet must move the editor before `Gone` is read.
+        // A rename that has not drawn yet must move the editor before the reply is read.
         self.follow_moves(cx);
-        match r {
-            Save::Saved(hash) => view.update(cx, |e, cx| e.saved(hash, cx)),
-            Save::Conflict(text, hash) => view.update(cx, |e, cx| e.conflict(text, hash, cx)),
-            Save::Failed => view.update(cx, |e, cx| e.save_failed(cx)),
-            // A rename since the save went out: the retry goes to the new path.
-            Save::Gone if self.key_of(&view).is_some_and(|k| k.1 != path) => {
-                view.update(cx, |e, cx| e.save_failed(cx))
+        let (orphan, now) = match self.ed_of(&view) {
+            Some(ed) => (ed.orphan, ed.key.1.clone()),
+            None => (false, path.to_string()),
+        };
+        match route(r, orphan, now != path) {
+            Route::Saved(hash) => view.update(cx, |e, cx| e.saved(hash, cx)),
+            Route::Merge(text, hash) => view.update(cx, |e, cx| e.conflict(text, hash, cx)),
+            Route::Retry => view.update(cx, |e, cx| e.save_failed(cx)),
+            Route::Reread => {
+                view.update(cx, |e, cx| e.save_failed(cx));
+                self.vault.update(cx, |v, cx| v.read_note(&now, true, cx));
             }
-            // No note there and no move known yet: keep the edit; a move sends it on.
-            Save::Gone => {
+            Route::Stop => view.update(cx, |e, cx| e.save_gone(cx)),
+            Route::Lossy(text) => {
+                view.update(cx, |e, cx| e.save_gone(cx));
+                self.vault.update(cx, |v, cx| v.show_lossy(path, text, cx));
+            }
+            Route::Gone => {
                 view.update(cx, |e, cx| e.save_gone(cx));
                 if let Some(ed) = self
                     .eds
@@ -413,6 +425,7 @@ impl Workspace {
 
     /// Sends every unsaved edit now, open tabs and closed ones.
     pub fn flush_all(&mut self, cx: &mut Context<Self>) {
+        self.follow_moves(cx);
         for ed in self.eds.open.values().chain(&self.eds.retiring) {
             ed.view.update(cx, |e, cx| e.flush(cx));
         }
@@ -740,8 +753,7 @@ impl Workspace {
             cx.update(|window, cx| bench_key(&next, "cmd-k", window, cx))
                 .ok();
             wait(FOCUS_SETTLE_MS).await;
-            let name = path.strip_suffix(".md").unwrap_or(&path);
-            let name = name.rsplit('/').next().unwrap_or(name).to_string();
+            let name = sidebar::tree::title(&path).to_string();
             for c in name.chars() {
                 press(&c.to_string(), cx);
                 wait(STEP_MS / 4).await;
@@ -849,8 +861,7 @@ impl Workspace {
             .iter()
             .enumerate()
             .map(|(i, path)| {
-                let name = path.rsplit('/').next().unwrap_or(path);
-                let name = name.strip_suffix(".md").unwrap_or(name).to_string();
+                let name = sidebar::tree::title(path).to_string();
                 let active = i == v.active;
                 let late = self.eds.late.contains(&(id, path.clone()));
                 let line = if v.focused || in_header {
@@ -943,11 +954,14 @@ impl Workspace {
             }
             _ => note_view::empty(p),
         };
+        let editable = matches!(v.body, Some(NoteBody::Text(..)));
         let stuck = v.tabs.get(v.active).map(|t| (id, t.clone())).filter(|k| {
-            self.eds
-                .open
-                .get(k)
-                .is_some_and(|ed| ed.view.read(cx).needs_attention())
+            editable
+                && self
+                    .eds
+                    .open
+                    .get(k)
+                    .is_some_and(|ed| ed.view.read(cx).needs_attention())
         });
         let tabs = if strip {
             self.tabs(v, p, false, cx)
@@ -1169,6 +1183,38 @@ fn press(key: &str, cx: &mut AsyncWindowContext) {
     .ok();
 }
 
+/// What a save reply does to its editor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Route {
+    Saved(String),
+    /// Merge with the note on disk at the path the save went to.
+    Merge(String, String),
+    Retry,
+    /// The editor moved since the save went out: the conflict read is of the old
+    /// path, so retry and read the note where the editor is now.
+    Reread,
+    /// Keep the draft and stop saving it.
+    Stop,
+    /// The note is not valid UTF-8: stop saving and show it read-only.
+    Lossy(String),
+    /// No note at the path and no move known: keep the draft until a move.
+    Gone,
+}
+
+/// Routes save reply `r` of an editor; `orphan` when its note was deleted or
+/// replaced, `moved` when it no longer holds the path the save went to.
+fn route(r: Save, orphan: bool, moved: bool) -> Route {
+    match r {
+        Save::Saved(hash) => Route::Saved(hash),
+        _ if orphan => Route::Stop,
+        Save::Lossy(text) => Route::Lossy(text),
+        Save::Conflict(..) if moved => Route::Reread,
+        Save::Conflict(text, hash) => Route::Merge(text, hash),
+        Save::Gone if !moved => Route::Gone,
+        Save::Gone | Save::Failed => Route::Retry,
+    }
+}
+
 /// A button of the conflict banner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Way {
@@ -1219,7 +1265,7 @@ fn jump_is_stale(at: &str, shown: Option<&String>, body: Option<&NoteBody>) -> b
 /// target of `[[text]]`, such as one with `#` or `|`, is skipped. `None` when no
 /// text finds it.
 fn link_target(path: &str, resolve: impl Fn(&str) -> Option<String>) -> Option<String> {
-    let bare = path.strip_suffix(".md").unwrap_or(path);
+    let bare = rnote_core::strip_md(path);
     let name = bare.rsplit('/').next().unwrap_or(bare);
     let round_trips = |t: &str| {
         let note = rnote_core::parse(&format!("[[{t}]]"));
@@ -1233,7 +1279,9 @@ fn link_target(path: &str, resolve: impl Fn(&str) -> Option<String>) -> Option<S
 
 #[cfg(test)]
 mod tests {
-    use super::{NoteBody, Way, clamp_shown, jump_is_stale, link_target, ways_out};
+    use super::{
+        NoteBody, Route, Save, Way, clamp_shown, jump_is_stale, link_target, route, ways_out,
+    };
 
     #[test]
     fn a_jump_holds_only_while_its_note_is_the_one_shown() {
@@ -1287,6 +1335,15 @@ mod tests {
     }
 
     #[test]
+    fn a_link_drops_md_in_any_case() {
+        let resolve = |_: &str| Some("Docs/README.MD".to_string());
+        assert_eq!(
+            link_target("Docs/README.MD", resolve).as_deref(),
+            Some("README")
+        );
+    }
+
+    #[test]
     fn a_link_text_must_parse_back_to_itself() {
         // `[[A#B]]` is heading B of A.md, not the note A#B.md.
         let resolve = |t: &str| Some(format!("{t}.md"));
@@ -1302,6 +1359,34 @@ mod tests {
         assert_eq!(
             ways_out(2),
             [Way::Previous, Way::Next, Way::Mine, Way::Theirs, Way::Both]
+        );
+    }
+
+    #[test]
+    fn a_save_reply_never_merges_into_a_moved_or_orphan_draft() {
+        let conflict = || Save::Conflict("t".into(), "h".into());
+        assert_eq!(
+            route(conflict(), false, false),
+            Route::Merge("t".into(), "h".into())
+        );
+        assert_eq!(
+            route(conflict(), false, true),
+            Route::Reread,
+            "the editor moved on"
+        );
+        assert_eq!(route(Save::Gone, false, true), Route::Retry);
+        assert_eq!(route(Save::Gone, false, false), Route::Gone);
+        assert_eq!(route(Save::Failed, false, false), Route::Retry);
+        for r in [conflict(), Save::Failed, Save::Gone] {
+            assert_eq!(route(r, true, false), Route::Stop, "an orphan stops");
+        }
+        assert_eq!(
+            route(Save::Lossy("x".into()), false, false),
+            Route::Lossy("x".into())
+        );
+        assert_eq!(
+            route(Save::Saved("h2".into()), true, true),
+            Route::Saved("h2".into())
         );
     }
 }
