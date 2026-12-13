@@ -232,3 +232,151 @@ fn large_note_has_links_but_no_full_text() {
     );
     assert!(f.search("needle").is_empty());
 }
+
+fn paths(v: Vec<LinkRow>) -> Vec<String> {
+    v.into_iter().map(|l| l.src).collect()
+}
+
+#[test]
+fn link_edge_moves_to_exact_case_match_and_back() {
+    let f = vault();
+    f.write("Inbox/x.md", "see [[checkpoint]]\n");
+    let resolved = |f: &Fixture| f.index.outlinks("Inbox/x.md").unwrap()[0].resolved.clone();
+    assert_eq!(resolved(&f).as_deref(), Some("Projects/Checkpoint.md"));
+    f.write("Other/checkpoint.md", "lower\n");
+    assert_eq!(resolved(&f).as_deref(), Some("Other/checkpoint.md"));
+    assert_eq!(
+        paths(f.index.backlinks("Other/checkpoint.md").unwrap()),
+        ["Inbox/x.md"]
+    );
+    assert_eq!(f.back("Projects/Checkpoint.md"), ["Daily/2026-12-12.md"]);
+    assert_eq!(
+        f.index.nearby("Inbox/x.md", 1).unwrap(),
+        ["Other/checkpoint.md"]
+    );
+    f.index.remove(&["Other/checkpoint.md".into()]).unwrap();
+    assert_eq!(resolved(&f).as_deref(), Some("Projects/Checkpoint.md"));
+    assert_eq!(
+        f.back("Projects/Checkpoint.md"),
+        ["Daily/2026-12-12.md", "Inbox/x.md"]
+    );
+    assert_eq!(
+        f.index.nearby("Inbox/x.md", 1).unwrap(),
+        ["Projects/Checkpoint.md"]
+    );
+}
+
+#[test]
+fn anchor_link_resolves_to_its_own_note() {
+    let f = vault();
+    f.write("a.md", "# Head\nsee [[#Head]] and [[a#Head]]\n");
+    let out = f.index.outlinks("a.md").unwrap();
+    assert_eq!(out[0].resolved.as_deref(), Some("a.md"));
+    assert_eq!(out[0].target_start, out[0].target_end);
+    assert!(f.back("a.md").is_empty());
+    assert!(f.index.nearby("a.md", 2).unwrap().is_empty());
+}
+
+#[test]
+fn search_negatives_lines_and_unicode_paths() {
+    let f = vault();
+    f.write("École/Note.md", "the red fox ran\nred and a fox\n");
+    let mut all = f.search("-aggregation");
+    all.sort();
+    assert_eq!(
+        all,
+        ["Papers/fig4.png", "Projects/Checkpoint.md", "École/Note.md"]
+    );
+    assert_eq!(f.search("path:école"), ["École/Note.md"]);
+    assert_eq!(f.search("file:NOTE.md"), ["École/Note.md"]);
+    assert_eq!(f.search("line:\"red fox\""), ["École/Note.md"]);
+    assert!(f.search("line:\"fox red\"").is_empty());
+    assert_eq!(f.search("red -line:(red fox)"), Vec::<String>::new());
+    assert_eq!(f.search("fox -line:(fox stall)"), ["École/Note.md"]);
+    assert!(f.search("line:(red talog)").is_empty());
+}
+
+#[test]
+fn line_filter_is_not_cut_by_a_candidate_cap() {
+    let f = vault();
+    let ups = (0..400)
+        .map(|i| {
+            let p = format!("bulk/{i:03}.md");
+            f.put(&p, "common word\nand target elsewhere\n");
+            f.update(&p)
+        })
+        .collect();
+    f.index.apply(ups).unwrap();
+    f.write("zz.md", "common target together\n");
+    assert_eq!(
+        f.index
+            .search(&f.root(), "line:(common target)", 5)
+            .unwrap()
+            .into_iter()
+            .map(|h| h.path)
+            .collect::<Vec<_>>(),
+        ["zz.md"]
+    );
+}
+
+#[test]
+fn snippet_cut_keeps_char_boundary() {
+    let f = vault();
+    f.write("u.md", &format!("x\nneedle {}\n", "é".repeat(200)));
+    let hit = &f.index.search(&f.root(), "needle", 5).unwrap()[0];
+    assert_eq!(hit.line, Some(2));
+    assert!(hit.snippet.as_ref().unwrap().len() <= 160);
+}
+
+#[test]
+fn snippet_read_does_not_follow_a_symlink() {
+    let f = vault();
+    let out = tempfile::tempdir().unwrap();
+    fs::write(out.path().join("s.md"), "secret needle\n").unwrap();
+    f.write("n.md", "needle here\n");
+    fs::remove_file(f.root().join("n.md")).unwrap();
+    std::os::unix::fs::symlink(out.path().join("s.md"), f.root().join("n.md")).unwrap();
+    let hit = &f.index.search(&f.root(), "needle", 5).unwrap()[0];
+    assert_eq!(hit.path, "n.md");
+    assert_eq!(hit.snippet, None);
+}
+
+#[test]
+fn invalid_utf8_keeps_byte_offsets() {
+    let f = vault();
+    let bytes = b"\xff\xfe\xfd x [[Checkpoint]] \xc3 [[Mohan 2021]]\n";
+    let p = f.root().join("bad.md");
+    fs::write(&p, bytes).unwrap();
+    f.index.apply(vec![f.update("bad.md")]).unwrap();
+    let out = f.index.outlinks("bad.md").unwrap();
+    assert_eq!(
+        &bytes[out[0].target_start..out[0].target_end],
+        b"Checkpoint"
+    );
+    assert_eq!(&bytes[out[1].start..out[1].end], b"[[Mohan 2021]]");
+}
+
+#[test]
+fn readers_stay_capped_and_recover_from_a_failed_open() {
+    use std::os::unix::fs::PermissionsExt;
+    let f = vault();
+    std::thread::scope(|s| {
+        for _ in 0..16 {
+            s.spawn(|| {
+                for _ in 0..20 {
+                    f.index.files().unwrap();
+                }
+            });
+        }
+    });
+    assert!(f.index.readers.lock().unwrap().open <= READERS);
+
+    let g = Fixture::new(&[("a.md", "a\n")]);
+    let data = g.dir.path().join("data");
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o000)).unwrap();
+    let failed = g.index.files();
+    fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(failed.is_err());
+    assert_eq!(g.index.readers.lock().unwrap().open, 0);
+    assert_eq!(g.index.files().unwrap().len(), 1);
+}

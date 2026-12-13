@@ -1,5 +1,6 @@
 //! The rnote engine: one process that owns the vaults, their index and their history.
 
+pub mod fsutil;
 pub mod index;
 pub mod vault;
 

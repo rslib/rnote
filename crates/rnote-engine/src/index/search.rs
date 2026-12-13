@@ -1,13 +1,20 @@
 //! Obsidian search syntax over the index: words, quoted phrases, `-` to exclude,
 //! and the `tag:`, `path:`, `file:` and `line:` operators.
+//!
+//! A word or phrase matches where a word starts, with case ignored, so `cat`
+//! finds `Catalog` but not `concat`. FTS5 prefix queries give that rule for the
+//! whole note, and the line check below uses the same rule, so every line match
+//! is also an FTS candidate.
 
+use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use rusqlite::Connection;
 use rusqlite::types::Value;
 
 use crate::Result;
-use crate::vault::{LARGE_FILE, join};
+use crate::fsutil::open_in_vault;
+use crate::vault::LARGE_FILE;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Query {
@@ -16,8 +23,18 @@ pub struct Query {
     pub tags: Vec<(String, bool)>,
     pub paths: Vec<(String, bool)>,
     pub files: Vec<(String, bool)>,
-    /// Groups of words that must share one line.
-    pub lines: Vec<Vec<String>>,
+    /// Groups of words and phrases that must share one line, or with `true` must not.
+    pub lines: Vec<(Vec<String>, bool)>,
+}
+
+impl Query {
+    fn is_empty(&self) -> bool {
+        self.terms.is_empty()
+            && self.tags.is_empty()
+            && self.paths.is_empty()
+            && self.files.is_empty()
+            && self.lines.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -28,13 +45,23 @@ pub struct Hit {
     pub snippet: Option<String>,
 }
 
-/// Splits a query into tokens; quotes and parentheses keep spaces inside one token.
+/// Splits a query into tokens. Quotes and parentheses keep spaces inside one
+/// token, and `\` keeps the next char literal; both stay in the token for `unquote`.
 fn tokens(q: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut cur = String::new();
-    let (mut quote, mut depth) = (false, 0usize);
+    let (mut quote, mut depth, mut escaped) = (false, 0usize, false);
     for c in q.chars() {
+        if escaped {
+            escaped = false;
+            cur.push(c);
+            continue;
+        }
         match c {
+            '\\' => {
+                escaped = true;
+                cur.push(c);
+            }
             '"' => {
                 quote = !quote;
                 cur.push(c);
@@ -61,13 +88,30 @@ fn tokens(q: &str) -> Vec<String> {
     out
 }
 
+/// Drops unescaped quotes and resolves `\` escapes.
 fn unquote(s: &str) -> String {
-    let s = s.trim();
-    let s = s
-        .strip_prefix('(')
-        .and_then(|s| s.strip_suffix(')'))
-        .unwrap_or(s);
-    s.trim_matches('"').to_string()
+    let mut out = String::new();
+    let mut chars = s.trim().chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            '"' => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn line_group(v: &str) -> Vec<String> {
+    let v = v.trim();
+    match v.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
+        Some(inner) => tokens(inner)
+            .iter()
+            .map(|w| unquote(w))
+            .filter(|w| !w.is_empty())
+            .collect(),
+        None => vec![unquote(v)],
+    }
 }
 
 pub fn parse_query(q: &str) -> Query {
@@ -81,11 +125,14 @@ pub fn parse_query(q: &str) -> Query {
             Some(("tag", v)) => out
                 .tags
                 .push((unquote(v).trim_start_matches('#').to_lowercase(), neg)),
-            Some(("path", v)) => out.paths.push((unquote(v), neg)),
-            Some(("file", v)) => out.files.push((unquote(v), neg)),
-            Some(("line", v)) => out
-                .lines
-                .push(tokens(&unquote(v)).iter().map(|w| unquote(w)).collect()),
+            Some(("path", v)) => out.paths.push((unquote(v).to_lowercase(), neg)),
+            Some(("file", v)) => out.files.push((unquote(v).to_lowercase(), neg)),
+            Some(("line", v)) => {
+                let g = line_group(v);
+                if !g.is_empty() {
+                    out.lines.push((g, neg));
+                }
+            }
             _ => {
                 let v = unquote(&t);
                 if !v.is_empty() {
@@ -97,14 +144,9 @@ pub fn parse_query(q: &str) -> Query {
     out
 }
 
-/// An FTS5 string for one word or phrase; a single word also matches as a prefix.
+/// An FTS5 phrase for one word or phrase that matches where a word starts.
 fn fts_term(t: &str) -> String {
-    let q = format!("\"{}\"", t.replace('"', "\"\""));
-    if t.contains(char::is_whitespace) {
-        q
-    } else {
-        q + "*"
-    }
+    format!("\"{}\"*", t.replace('"', "\"\""))
 }
 
 fn like_escape(s: &str) -> String {
@@ -114,22 +156,35 @@ fn like_escape(s: &str) -> String {
 }
 
 pub(crate) fn run(c: &Connection, root: &Path, q: &Query, limit: usize) -> Result<Vec<Hit>> {
-    let positive: Vec<&str> = q
+    if q.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let words: Vec<String> = q
         .terms
         .iter()
         .filter(|(_, n)| !n)
-        .map(|(t, _)| t.as_str())
-        .chain(q.lines.iter().flatten().map(String::as_str))
+        .map(|(t, _)| t.to_lowercase())
         .collect();
-    let has_filter = !q.tags.is_empty() || !q.paths.is_empty() || !q.files.is_empty();
-    if positive.is_empty() && !has_filter {
-        return Ok(Vec::new());
-    }
+    let groups: Vec<(Vec<String>, bool)> = q
+        .lines
+        .iter()
+        .map(|(g, n)| (g.iter().map(|w| w.to_lowercase()).collect(), *n))
+        .collect();
+    let fts_words: Vec<&str> = words
+        .iter()
+        .map(String::as_str)
+        .chain(
+            groups
+                .iter()
+                .filter(|(_, n)| !n)
+                .flat_map(|(g, _)| g.iter().map(String::as_str)),
+        )
+        .collect();
 
     let mut sql = String::from("SELECT f.path FROM files f");
     let mut args: Vec<Value> = Vec::new();
-    if !positive.is_empty() {
-        let m = positive
+    if !fts_words.is_empty() {
+        let m = fts_words
             .iter()
             .map(|t| fts_term(t))
             .collect::<Vec<_>>()
@@ -146,10 +201,12 @@ pub(crate) fn run(c: &Connection, root: &Path, q: &Query, limit: usize) -> Resul
         args.push(Value::Text(tag.clone()));
         args.push(Value::Text(format!("{}/%", like_escape(tag))));
     }
-    for (p, neg) in &q.paths {
-        let not = if *neg { "NOT " } else { "" };
-        sql += &format!(" AND f.path {not}LIKE ? ESCAPE '\\'");
-        args.push(Value::Text(format!("%{}%", like_escape(p))));
+    for (col, list) in [("f.path_fold", &q.paths), ("f.name_fold", &q.files)] {
+        for (v, neg) in list {
+            let cmp = if *neg { "=" } else { ">" };
+            sql += &format!(" AND instr({col}, ?) {cmp} 0");
+            args.push(Value::Text(v.clone()));
+        }
     }
     let negative: Vec<String> = q
         .terms
@@ -161,86 +218,102 @@ pub(crate) fn run(c: &Connection, root: &Path, q: &Query, limit: usize) -> Resul
         sql += " AND f.id NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?)";
         args.push(Value::Text(negative.join(" OR ")));
     }
-    sql += if positive.is_empty() {
+    sql += if fts_words.is_empty() {
         " ORDER BY f.path"
     } else {
         " ORDER BY m.rank"
     };
-    let post_filter = !q.files.is_empty() || !q.lines.is_empty();
-    sql += " LIMIT ?";
-    args.push(Value::Integer(if post_filter {
-        limit.saturating_mul(8).max(200)
-    } else {
-        limit
-    } as i64));
+    if groups.is_empty() {
+        sql += " LIMIT ?";
+        args.push(Value::Integer(limit as i64));
+    }
 
     let mut st = c.prepare(&sql)?;
-    let paths: Vec<String> = st
-        .query_map(rusqlite::params_from_iter(args), |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
-
+    let mut rows = st.query(rusqlite::params_from_iter(args))?;
     let mut hits = Vec::new();
-    for path in paths {
-        if hits.len() >= limit {
-            break;
-        }
-        let name = path.rsplit('/').next().unwrap_or(&path).to_lowercase();
-        if !q
-            .files
-            .iter()
-            .all(|(f, neg)| name.contains(&f.to_lowercase()) != *neg)
-        {
+    while hits.len() < limit
+        && let Some(r) = rows.next()?
+    {
+        let path: String = r.get(0)?;
+        if words.is_empty() && groups.is_empty() {
+            hits.push(Hit {
+                path,
+                line: None,
+                snippet: None,
+            });
             continue;
         }
-        let text = read_small(root, &path);
-        if !q.lines.is_empty() {
-            let Some(text) = &text else { continue };
-            let ok = q.lines.iter().all(|group| {
-                text.lines().any(|l| {
-                    let l = l.to_lowercase();
-                    group.iter().all(|w| l.contains(&w.to_lowercase()))
-                })
+        if let Some((line, snippet)) = check_lines(root, &path, &words, &groups) {
+            hits.push(Hit {
+                path,
+                line,
+                snippet,
             });
-            if !ok {
-                continue;
-            }
         }
-        let (line, snippet) = text
-            .as_deref()
-            .and_then(|t| first_match(t, &positive))
-            .unzip();
-        hits.push(Hit {
-            path,
-            line,
-            snippet,
-        });
     }
     Ok(hits)
 }
 
-fn read_small(root: &Path, path: &str) -> Option<String> {
-    let full = join(root, path)?;
-    let meta = std::fs::metadata(&full).ok()?;
-    if meta.len() > LARGE_FILE {
-        return None;
-    }
-    std::fs::read_to_string(full).ok()
+/// True when `needle` occurs in `hay` where a word starts. Both are lowercase.
+fn word_start_match(hay: &str, needle: &str) -> bool {
+    hay.match_indices(needle).any(|(i, _)| {
+        hay[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric())
+    })
 }
 
-/// The first line holding any of `words`, cut to about 160 bytes on a char boundary.
-fn first_match(text: &str, words: &[&str]) -> Option<(usize, String)> {
-    let lower: Vec<String> = words.iter().map(|w| w.to_lowercase()).collect();
-    text.lines().enumerate().find_map(|(i, l)| {
-        let ll = l.to_lowercase();
-        lower.iter().any(|w| ll.contains(w.as_str())).then(|| {
-            let t = l.trim();
-            let mut end = t.len().min(160);
-            while !t.is_char_boundary(end) {
-                end -= 1;
+/// Reads `path` line by line and checks the line groups. `None` when the note
+/// fails a group; else the first line holding a word, with a snippet.
+fn check_lines(
+    root: &Path,
+    path: &str,
+    words: &[String],
+    groups: &[(Vec<String>, bool)],
+) -> Option<(Option<usize>, Option<String>)> {
+    let file = open_in_vault(root, path).ok();
+    let file = file.filter(|f| f.metadata().is_ok_and(|m| m.len() <= LARGE_FILE));
+    let Some(file) = file else {
+        // A large or unreadable note still matched in FTS; it has no line to show.
+        return groups.is_empty().then_some((None, None));
+    };
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut need: Vec<bool> = groups.iter().map(|(_, neg)| !neg).collect();
+    let mut first = None;
+    let mut n = 0;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        n += 1;
+        let line = String::from_utf8_lossy(&buf);
+        let lower = line.to_lowercase();
+        for (i, (g, neg)) in groups.iter().enumerate() {
+            if g.iter().all(|w| word_start_match(&lower, w)) {
+                if *neg {
+                    return None;
+                }
+                need[i] = false;
             }
-            (i + 1, t[..end].to_string())
-        })
-    })
+        }
+        if first.is_none() && words.iter().any(|w| word_start_match(&lower, w)) {
+            let t = line.trim();
+            first = Some((n, t[..t.floor_char_boundary(160)].to_string()));
+        }
+        let negs = groups.iter().any(|(_, neg)| *neg);
+        if !negs && !need.contains(&true) && (first.is_some() || words.is_empty()) {
+            break;
+        }
+    }
+    if need.contains(&true) {
+        return None;
+    }
+    let (line, snippet) = first.unzip();
+    Some((line, snippet))
 }
 
 #[cfg(test)]
@@ -250,7 +323,7 @@ mod tests {
     #[test]
     fn parses_operators_phrases_and_exclusions() {
         let q = parse_query(
-            r#"aggregation "burst buffer" -draft tag:#hpc -path:Daily file:mohan line:(open stall)"#,
+            r#"aggregation "burst buffer" -draft tag:#hpc -path:Daily file:Mohan line:(open stall) -line:"red fox""#,
         );
         assert_eq!(
             q.terms,
@@ -261,22 +334,42 @@ mod tests {
             ]
         );
         assert_eq!(q.tags, [("hpc".to_string(), false)]);
-        assert_eq!(q.paths, [("Daily".to_string(), true)]);
+        assert_eq!(q.paths, [("daily".to_string(), true)]);
         assert_eq!(q.files, [("mohan".to_string(), false)]);
-        assert_eq!(q.lines, [vec!["open".to_string(), "stall".into()]]);
+        assert_eq!(
+            q.lines,
+            [
+                (vec!["open".to_string(), "stall".into()], false),
+                (vec!["red fox".to_string()], true)
+            ]
+        );
+    }
+
+    #[test]
+    fn escaped_quote_stays_in_the_phrase() {
+        let q = parse_query(r#""say \"hi\" now" next"#);
+        assert_eq!(
+            q.terms,
+            [
+                ("say \"hi\" now".to_string(), false),
+                ("next".into(), false)
+            ]
+        );
     }
 
     #[test]
     fn fts_terms_are_quoted() {
         assert_eq!(fts_term("io"), "\"io\"*");
-        assert_eq!(fts_term("a \"b\""), "\"a \"\"b\"\"\"");
+        assert_eq!(fts_term("a \"b\""), "\"a \"\"b\"\"\"*");
     }
 
     #[test]
-    fn snippet_cut_keeps_char_boundary() {
-        let line = "é".repeat(200);
-        let (n, s) = first_match(&format!("x\n{line}"), &["é"]).unwrap();
-        assert_eq!(n, 2);
-        assert!(s.len() <= 160);
+    fn word_start_rule() {
+        assert!(word_start_match("the catalog", "cat"));
+        assert!(word_start_match("(cat)", "cat"));
+        assert!(!word_start_match("concat", "cat"));
+        assert!(word_start_match("concat cat", "cat"));
+        assert!(word_start_match("é cat", "cat"));
+        assert!(!word_start_match("écat", "cat"));
     }
 }

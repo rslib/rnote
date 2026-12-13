@@ -1,17 +1,16 @@
-//! The index: files, links, tags, headings, block IDs and full text in SQLite,
-//! and the resolved link graph in memory.
+//! The index: files, links, tags, headings, block IDs and full text in SQLite.
+//! The link graph is the `links` table with its indexes, so it costs no memory.
 
-mod graph;
 mod search;
 
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::{Condvar, Mutex, RwLock};
+use std::sync::{Condvar, Mutex};
 
 use rnote_core::{Hash, Note, Resolution, Subpath};
 use rusqlite::{Connection, OptionalExtension, params};
 
-pub use graph::Graph;
 pub use search::{Hit, parse_query};
 
 use crate::Result;
@@ -20,11 +19,21 @@ use crate::vault::{FileMeta, LARGE_FILE, is_note};
 /// Reader connections for queries, so a long index pass never blocks a reply.
 const READERS: usize = 3;
 
+/// Bump on any schema change; an index with another version is dropped and built again.
+const SCHEMA_VERSION: i64 = 2;
+
+const DROP: &str = "
+DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS links; DROP TABLE IF EXISTS tags;
+DROP TABLE IF EXISTS headings; DROP TABLE IF EXISTS block_ids; DROP TABLE IF EXISTS fts;
+";
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS files(
     id INTEGER PRIMARY KEY,
     path TEXT NOT NULL UNIQUE,
     name_key TEXT NOT NULL,
+    path_fold TEXT NOT NULL,
+    name_fold TEXT NOT NULL,
     size INTEGER NOT NULL,
     mtime_ns INTEGER NOT NULL,
     hash BLOB NOT NULL
@@ -106,11 +115,17 @@ impl Update {
         }
     }
 
+    /// Parses a note. Text that is not valid UTF-8 is read with U+FFFD in place
+    /// of bad bytes, and its ranges are mapped back to offsets in `bytes`.
     pub fn prepare(path: &str, meta: FileMeta, bytes: &[u8]) -> Update {
         let note = is_note(path).then(|| {
             let text = String::from_utf8_lossy(bytes);
+            let mut note = rnote_core::parse(&text);
+            if let std::borrow::Cow::Owned(_) = text {
+                remap(&mut note, &LossyMap::new(bytes));
+            }
             Parsed {
-                note: rnote_core::parse(&text),
+                note,
                 body: (meta.size <= LARGE_FILE).then(|| text.into_owned()),
             }
         });
@@ -120,6 +135,49 @@ impl Update {
             hash: rnote_core::hash(bytes),
             note,
         }
+    }
+}
+
+/// Offset pairs (in lossy text, in source bytes) after each replaced byte run.
+struct LossyMap(Vec<(usize, usize)>);
+
+impl LossyMap {
+    fn new(bytes: &[u8]) -> Self {
+        let mut v = vec![(0, 0)];
+        let (mut lossy, mut orig) = (0, 0);
+        for chunk in bytes.utf8_chunks() {
+            lossy += chunk.valid().len();
+            orig += chunk.valid().len();
+            if !chunk.invalid().is_empty() {
+                lossy += char::REPLACEMENT_CHARACTER.len_utf8();
+                orig += chunk.invalid().len();
+                v.push((lossy, orig));
+            }
+        }
+        LossyMap(v)
+    }
+
+    fn map(&self, at: usize) -> usize {
+        let i = self.0.partition_point(|&(l, _)| l <= at) - 1;
+        let (l, o) = self.0[i];
+        o + (at - l)
+    }
+
+    fn range(&self, r: &mut Range<usize>) {
+        *r = self.map(r.start)..self.map(r.end);
+    }
+}
+
+fn remap(n: &mut Note, m: &LossyMap) {
+    for l in &mut n.links {
+        m.range(&mut l.range);
+        m.range(&mut l.target_range);
+    }
+    for h in &mut n.headings {
+        m.range(&mut h.range);
+    }
+    for b in &mut n.blocks {
+        m.range(&mut b.range);
     }
 }
 
@@ -141,17 +199,31 @@ pub struct LinkRow {
 
 pub struct Index {
     writer: Mutex<Connection>,
-    readers: Mutex<Vec<Connection>>,
+    readers: Mutex<Pool>,
     reader_free: Condvar,
-    graph: RwLock<Graph>,
     db: PathBuf,
 }
 
-fn hash_of(blob: Vec<u8>) -> Hash {
-    let mut h = [0u8; 32];
-    let n = blob.len().min(32);
-    h[..n].copy_from_slice(&blob[..n]);
-    Hash(h)
+#[derive(Default)]
+struct Pool {
+    idle: Vec<Connection>,
+    /// Connections that exist or are being opened, idle or not.
+    open: usize,
+}
+
+/// A reader on loan; it goes back to the pool on drop, panics included.
+struct Lease<'a> {
+    index: &'a Index,
+    conn: Option<Connection>,
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        if let Some(c) = self.conn.take() {
+            self.index.readers.lock().unwrap().idle.push(c);
+            self.index.reader_free.notify_one();
+        }
+    }
 }
 
 fn row_of(r: &rusqlite::Row) -> rusqlite::Result<FileRow> {
@@ -160,7 +232,7 @@ fn row_of(r: &rusqlite::Row) -> rusqlite::Result<FileRow> {
         path: r.get(1)?,
         size: r.get::<_, i64>(2)? as u64,
         mtime_ns: r.get(3)?,
-        hash: hash_of(r.get(4)?),
+        hash: Hash(r.get(4)?),
     })
 }
 
@@ -204,65 +276,59 @@ impl Index {
         }
         let writer = Connection::open(db)?;
         configure(&writer)?;
-        writer.execute_batch(SCHEMA)?;
-        let mut graph = Graph::default();
-        {
-            let mut st =
-                writer.prepare("SELECT src, dst FROM links WHERE dst IS NOT NULL ORDER BY src")?;
-            let mut rows = st.query([])?;
-            let mut cur: Option<(u32, Vec<u32>)> = None;
-            while let Some(r) = rows.next()? {
-                let (src, dst): (u32, u32) = (r.get(0)?, r.get(1)?);
-                match &mut cur {
-                    Some((s, v)) if *s == src => v.push(dst),
-                    _ => {
-                        if let Some((s, v)) = cur.take() {
-                            graph.set_out(s, v);
-                        }
-                        cur = Some((src, vec![dst]));
-                    }
-                }
-            }
-            if let Some((s, v)) = cur {
-                graph.set_out(s, v);
-            }
+        let version: i64 = writer.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if version != SCHEMA_VERSION {
+            writer.execute_batch(DROP)?;
+            writer.execute_batch(SCHEMA)?;
+            writer.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         Ok(Index {
             writer: Mutex::new(writer),
-            readers: Mutex::new(Vec::new()),
+            readers: Mutex::new(Pool::default()),
             reader_free: Condvar::new(),
-            graph: RwLock::new(graph),
             db: db.to_path_buf(),
         })
     }
 
-    /// Runs `f` on a reader connection, waiting for a free one when all are busy.
+    fn lease(&self) -> Result<Lease<'_>> {
+        let mut pool = self.readers.lock().unwrap();
+        loop {
+            if let Some(c) = pool.idle.pop() {
+                return Ok(Lease {
+                    index: self,
+                    conn: Some(c),
+                });
+            }
+            if pool.open < READERS {
+                pool.open += 1;
+                drop(pool);
+                let made = Connection::open(&self.db).and_then(|c| configure(&c).map(|_| c));
+                return match made {
+                    Ok(c) => Ok(Lease {
+                        index: self,
+                        conn: Some(c),
+                    }),
+                    Err(e) => {
+                        self.readers.lock().unwrap().open -= 1;
+                        self.reader_free.notify_one();
+                        Err(e.into())
+                    }
+                };
+            }
+            pool = self.reader_free.wait(pool).unwrap();
+        }
+    }
+
+    /// Runs `f` on a reader connection inside one read transaction, so every
+    /// statement in `f` sees the same snapshot. Waits when all readers are busy.
     fn read<T>(&self, f: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
-        let conn = {
-            let mut pool = self.readers.lock().unwrap();
-            loop {
-                if let Some(c) = pool.pop() {
-                    break Some(c);
-                }
-                if pool.capacity() < READERS {
-                    pool.reserve_exact(1);
-                    break None;
-                }
-                pool = self.reader_free.wait(pool).unwrap();
-            }
-        };
-        let conn = match conn {
-            Some(c) => c,
-            None => {
-                let c = Connection::open(&self.db)?;
-                configure(&c)?;
-                c
-            }
-        };
-        let out = f(&conn);
-        self.readers.lock().unwrap().push(conn);
-        self.reader_free.notify_one();
-        out
+        let lease = self.lease()?;
+        let tx = lease
+            .conn
+            .as_ref()
+            .expect("a lease holds a connection")
+            .unchecked_transaction()?;
+        f(&tx)
     }
 
     pub fn files(&self) -> Result<HashMap<String, FileRow>> {
@@ -297,20 +363,26 @@ impl Index {
         let mut w = self.writer.lock().unwrap();
         let tx = w.transaction()?;
         let mut new_names = BTreeSet::new();
-        let mut touched = HashSet::new();
         for u in &updates {
             let key = rnote_core::note_key(&u.path);
             let name = rnote_core::name_key(&key).to_string();
+            let path_fold = u.path.to_lowercase();
+            let name_fold = path_fold
+                .rsplit('/')
+                .next()
+                .unwrap_or(&path_fold)
+                .to_string();
             let existed: Option<u32> = tx
                 .query_row("SELECT id FROM files WHERE path = ?1", [&u.path], |r| {
                     r.get(0)
                 })
                 .optional()?;
             let id: u32 = tx.query_row(
-                "INSERT INTO files(path, name_key, size, mtime_ns, hash) VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO files(path, name_key, path_fold, name_fold, size, mtime_ns, hash)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(path) DO UPDATE SET size = excluded.size, mtime_ns = excluded.mtime_ns, hash = excluded.hash
                  RETURNING id",
-                params![u.path, name, u.meta.size as i64, u.meta.mtime_ns, &u.hash.0[..]],
+                params![u.path, name, path_fold, name_fold, u.meta.size as i64, u.meta.mtime_ns, &u.hash.0[..]],
                 |r| r.get(0),
             )?;
             if existed.is_none() {
@@ -318,16 +390,10 @@ impl Index {
             }
             if let Some(p) = &u.note {
                 write_note(&tx, id, &u.path, p)?;
-                touched.insert(id);
             }
         }
-        touched.extend(reresolve(&tx, &new_names)?);
-        let outs = out_edges(&tx, &touched)?;
+        reresolve(&tx, &new_names)?;
         tx.commit()?;
-        let mut g = self.graph.write().unwrap();
-        for (src, dsts) in outs {
-            g.set_out(src, dsts);
-        }
         Ok(())
     }
 
@@ -336,7 +402,6 @@ impl Index {
         let mut w = self.writer.lock().unwrap();
         let tx = w.transaction()?;
         let mut names = BTreeSet::new();
-        let mut gone = Vec::new();
         for p in paths {
             let Some(id): Option<u32> = tx
                 .query_row("SELECT id FROM files WHERE path = ?1", [p], |r| r.get(0))
@@ -347,18 +412,9 @@ impl Index {
             clear_note(&tx, id)?;
             tx.execute("DELETE FROM files WHERE id = ?1", [id])?;
             names.insert(rnote_core::name_key(&rnote_core::note_key(p)).to_string());
-            gone.push(id);
         }
-        let touched = reresolve(&tx, &names)?;
-        let outs = out_edges(&tx, &touched)?;
+        reresolve(&tx, &names)?;
         tx.commit()?;
-        let mut g = self.graph.write().unwrap();
-        for id in gone {
-            g.set_out(id, Vec::new());
-        }
-        for (src, dsts) in outs {
-            g.set_out(src, dsts);
-        }
         Ok(())
     }
 
@@ -366,7 +422,7 @@ impl Index {
         self.read(|c| Ok(resolve_in(c, target)?.map_or(Resolution::Missing, |(_, r)| r)))
     }
 
-    fn id_of(&self, c: &Connection, path: &str) -> Result<u32> {
+    fn id_of(c: &Connection, path: &str) -> Result<u32> {
         c.query_row("SELECT id FROM files WHERE path = ?1", [path], |r| r.get(0))
             .optional()?
             .ok_or_else(|| crate::Error::NotFound(path.to_string()))
@@ -375,15 +431,15 @@ impl Index {
     /// Links in other notes that resolve to `path`.
     pub fn backlinks(&self, path: &str) -> Result<Vec<LinkRow>> {
         self.read(|c| {
-            let id = self.id_of(c, path)?;
-            links_where(c, "l.dst = ?1", id)
+            let id = Self::id_of(c, path)?;
+            links_where(c, "l.dst = ?1 AND l.src != ?1", id)
         })
     }
 
     /// Links that `path` holds, resolved or not.
     pub fn outlinks(&self, path: &str) -> Result<Vec<LinkRow>> {
         self.read(|c| {
-            let id = self.id_of(c, path)?;
+            let id = Self::id_of(c, path)?;
             links_where(c, "l.src = ?1", id)
         })
     }
@@ -391,8 +447,31 @@ impl Index {
     /// Files within `depth` link steps of `path`, either way.
     pub fn nearby(&self, path: &str, depth: usize) -> Result<Vec<String>> {
         self.read(|c| {
-            let id = self.id_of(c, path)?;
-            let ids = self.graph.read().unwrap().nearby(id, depth);
+            let id = Self::id_of(c, path)?;
+            let mut out_st =
+                c.prepare_cached("SELECT dst FROM links WHERE src = ?1 AND dst IS NOT NULL")?;
+            let mut back_st = c.prepare_cached("SELECT src FROM links WHERE dst = ?1")?;
+            let mut seen = HashSet::from([id]);
+            let mut ids = Vec::new();
+            let mut ring = vec![id];
+            for _ in 0..depth {
+                let mut next = Vec::new();
+                for &n in &ring {
+                    for st in [&mut out_st, &mut back_st] {
+                        for m in st.query_map([n], |r| r.get::<_, u32>(0))? {
+                            let m = m?;
+                            if seen.insert(m) {
+                                ids.push(m);
+                                next.push(m);
+                            }
+                        }
+                    }
+                }
+                if next.is_empty() {
+                    break;
+                }
+                ring = next;
+            }
             let mut st = c.prepare_cached("SELECT path FROM files WHERE id = ?1")?;
             let mut out = Vec::with_capacity(ids.len());
             for i in ids {
@@ -450,7 +529,7 @@ fn write_note(tx: &Connection, id: u32, path: &str, p: &Parsed) -> rusqlite::Res
     let n = &p.note;
     for (ord, l) in n.links.iter().enumerate() {
         let dst = if l.target.is_empty() {
-            None
+            Some(id)
         } else {
             resolve_in(tx, &l.target)?.map(|(d, _)| d)
         };
@@ -506,9 +585,8 @@ fn write_note(tx: &Connection, id: u32, path: &str, p: &Parsed) -> rusqlite::Res
     Ok(())
 }
 
-/// Resolves again every link whose target name is in `names`; returns the notes whose edges changed.
-fn reresolve(tx: &Connection, names: &BTreeSet<String>) -> rusqlite::Result<HashSet<u32>> {
-    let mut changed = HashSet::new();
+/// Resolves again every link whose target name is in `names`.
+fn reresolve(tx: &Connection, names: &BTreeSet<String>) -> rusqlite::Result<()> {
     let mut st =
         tx.prepare_cached("SELECT src, ord, target, dst FROM links WHERE target_name = ?1")?;
     let mut up = tx.prepare_cached("UPDATE links SET dst = ?3 WHERE src = ?1 AND ord = ?2")?;
@@ -520,23 +598,10 @@ fn reresolve(tx: &Connection, names: &BTreeSet<String>) -> rusqlite::Result<Hash
             let new = resolve_in(tx, &target)?.map(|(d, _)| d);
             if new != old {
                 up.execute(params![src, ord, new])?;
-                changed.insert(src);
             }
         }
     }
-    Ok(changed)
-}
-
-fn out_edges(tx: &Connection, srcs: &HashSet<u32>) -> rusqlite::Result<Vec<(u32, Vec<u32>)>> {
-    let mut st = tx.prepare_cached("SELECT dst FROM links WHERE src = ?1 AND dst IS NOT NULL")?;
-    srcs.iter()
-        .map(|&s| {
-            let d = st
-                .query_map([s], |r| r.get(0))?
-                .collect::<rusqlite::Result<_>>()?;
-            Ok((s, d))
-        })
-        .collect()
+    Ok(())
 }
 
 fn links_where(c: &Connection, cond: &str, id: u32) -> Result<Vec<LinkRow>> {
