@@ -269,6 +269,8 @@ pub struct LaidLine {
     /// The byte where each row starts; the first is 0.
     pub starts: Vec<usize>,
     pub row_h: Pixels,
+    /// The caret height: from the text size, not the row, so a blank line and a typed one match.
+    pub caret_h: Pixels,
 }
 
 impl LaidLine {
@@ -285,7 +287,8 @@ impl LaidLine {
             return LaidLine {
                 wrapped: WrappedLine::default(),
                 starts: vec![0],
-                row_h: style.paragraph_gap,
+                row_h: style.body_line_height(),
+                caret_h: style.caret_height(style.body_size),
             };
         }
         let (size, row_h, runs) = runs(text, &m, marked, style);
@@ -312,6 +315,7 @@ impl LaidLine {
             wrapped,
             starts,
             row_h,
+            caret_h: style.caret_height(size),
         }
     }
 

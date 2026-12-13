@@ -654,9 +654,10 @@ impl EditorView {
         let at = byte.saturating_sub(l.start).min(l.laid.len());
         let p = l.laid.position_at(at, upstream);
         let o = self.frame.bounds.origin;
+        let h = l.laid.caret_h.min(l.laid.row_h);
         Some(Bounds::new(
-            point(o.x + p.x, o.y + l.y + p.y),
-            size(self.style.caret_width, l.laid.row_h),
+            point(o.x + p.x, o.y + l.y + p.y + (l.laid.row_h - h) / 2.0),
+            size(self.style.caret_width, h),
         ))
     }
 

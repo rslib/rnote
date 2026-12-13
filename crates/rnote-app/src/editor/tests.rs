@@ -803,7 +803,8 @@ fn a_click_past_a_wrapped_row_puts_the_caret_at_its_end() {
     let b = cx
         .update(|_, cx| view.read(cx).head_bounds())
         .expect("caret in view");
-    assert_eq!(b.origin.y, o.y, "the caret stays on the first row");
+    let pad = (laid.row_h - laid.caret_h) / 2.0;
+    assert_eq!(b.origin.y, o.y + pad, "the caret stays on the first row");
     assert!(b.origin.x > o.x + px(100.0), "the caret is at the row end");
     cx.simulate_keystrokes("left right");
     let b = cx
@@ -811,9 +812,31 @@ fn a_click_past_a_wrapped_row_puts_the_caret_at_its_end() {
         .expect("caret");
     assert_eq!(
         b.origin.y,
-        o.y + laid.row_h,
+        o.y + laid.row_h + pad,
         "a key move goes to the next row"
     );
+}
+
+#[test]
+fn typing_on_a_blank_line_keeps_the_caret_and_row_size() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "One\n\nTwo");
+    let blank = cx.update(|_, cx| view.read(cx).caret_bounds(4).expect("caret"));
+    let row = cx.update(|_, cx| view.read(cx).frame.lines[1].laid.row_h);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_selections(Selections::new(vec![Selection::cursor(4)]), cx)
+        })
+    });
+    cx.simulate_input("x");
+    let typed = cx.update(|_, cx| view.read(cx).caret_bounds(5).expect("caret"));
+    let row2 = cx.update(|_, cx| view.read(cx).frame.lines[1].laid.row_h);
+    assert_eq!(
+        blank.size.height, typed.size.height,
+        "the caret keeps its size"
+    );
+    assert_eq!(blank.origin.y, typed.origin.y, "the caret stays on its row");
+    assert_eq!(row, row2, "the line below does not move");
 }
 
 fn mark(view: &Entity<EditorView>, s: &str, cx: &mut VisualTestContext) {

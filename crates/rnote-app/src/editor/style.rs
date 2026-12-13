@@ -11,8 +11,6 @@ pub struct EditorStyle {
     pub body_size: Pixels,
     /// Line height as a factor of the body size.
     pub line_height: f32,
-    /// The height of an empty line, so source text keeps the paragraph rhythm.
-    pub paragraph_gap: Pixels,
     /// H1, H2 and H3.
     pub heading_sizes: [Pixels; 3],
     /// Line height factors of H1, H2 and H3.
@@ -64,7 +62,6 @@ impl EditorStyle {
             ui_family: crate::fonts::UI.into(),
             body_size: px(15.5),
             line_height: 1.6,
-            paragraph_gap: px(14.0),
             heading_sizes: [px(30.0), px(20.0), px(17.0)],
             heading_line_heights: [1.15, 1.3, 1.3],
             body_weight: FontWeight::NORMAL,
@@ -82,5 +79,10 @@ impl EditorStyle {
     /// The body row height.
     pub fn body_line_height(&self) -> Pixels {
         self.body_size * self.line_height
+    }
+
+    /// The caret height for text of `size`, about from the cap top to the descender.
+    pub fn caret_height(&self, size: Pixels) -> Pixels {
+        size * 1.25
     }
 }

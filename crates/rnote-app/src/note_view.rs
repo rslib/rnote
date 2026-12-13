@@ -41,7 +41,6 @@ pub fn editor_style(look: &Look) -> EditorStyle {
         ui_family: UI.into(),
         body_size: px(BODY_PX),
         line_height: BODY_LINE,
-        paragraph_gap: px(PARA_GAP),
         heading_sizes,
         heading_line_heights,
         ink: fill(p.ink),
