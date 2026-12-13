@@ -23,7 +23,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::prelude::*;
-use gpui_kit::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
+use gpui_kit::{Bounds, TitlebarOptions, WindowBounds, WindowKind, WindowOptions, point, px, size};
 
 use crate::actions::{OpenThemeFile, Quit};
 use crate::engine::Engine;
@@ -144,6 +144,13 @@ fn main() -> ExitCode {
                 window_min_size: Some(size(px(640.0), px(400.0))),
                 // A smoke run must not take the keyboard from whatever the user types in.
                 focus: !args.smoke,
+                // gpui stops drawing a covered window, and an unfocused one sits under
+                // the user's windows; a pop-up floats above them without the keyboard.
+                kind: if args.smoke {
+                    WindowKind::PopUp
+                } else {
+                    WindowKind::Normal
+                },
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
