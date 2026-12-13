@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use rnote_engine::client::{CallError, Client};
-use rnote_engine::proto::{ErrorKind, Op};
+use rnote_engine::client::{CallError, Client, Subscription};
+use rnote_engine::proto::{ChangeRecord, ErrorKind, Event, Op};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -179,6 +179,7 @@ async fn serves_a_vault_over_the_socket() {
         Op::History {
             path: Some("b.md".into()),
             limit: 10,
+            after: None,
         },
     )
     .await;
@@ -293,6 +294,7 @@ async fn the_first_outside_edit_rolls_back() {
         let op = Op::History {
             path: Some("b.md".into()),
             limit: 5,
+            after: None,
         };
         let h = call(&mut c, vault, None, op).await;
         h[0]["id"].as_i64()
@@ -454,6 +456,7 @@ async fn an_offline_edit_right_after_the_first_open_rolls_back() {
         let op = Op::History {
             path: Some("b.md".into()),
             limit: 5,
+            after: None,
         };
         call(&mut c, vault, None, op).await[0]["id"].as_i64()
     })
@@ -463,4 +466,108 @@ async fn an_offline_edit_right_after_the_first_open_rolls_back() {
         std::fs::read_to_string(d.vault.path().join("b.md")).unwrap(),
         "# B\n\nplain text\n"
     );
+}
+
+/// The next change event, or a failure after `secs` seconds.
+async fn next_change(s: &mut Subscription, secs: u64) -> ChangeRecord {
+    let ev = tokio::time::timeout(Duration::from_secs(secs), s.next())
+        .await
+        .expect("no event in time")
+        .unwrap()
+        .expect("the stream ended");
+    match ev {
+        Event::Change { record } => *record,
+        Event::Lagged => panic!("the stream lagged"),
+    }
+}
+
+#[tokio::test]
+async fn a_subscriber_gets_one_event_per_write() {
+    let d = Dirs::new();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    until("the hash pass", async || {
+        let s = call(&mut c, None, None, Op::Status).await;
+        (s["vaults"][0]["hashed"] == true).then_some(())
+    })
+    .await;
+    let sub = Client::connect_to(&e.sock).await.unwrap();
+    let mut sub = sub.subscribe(&name, None).await.unwrap();
+
+    let op = Op::Create {
+        path: "c.md".into(),
+        text: "c\n".into(),
+        reason: Some("test".into()),
+    };
+    call(&mut c, vault, Some("bot"), op).await;
+    let r = next_change(&mut sub, 5).await;
+    assert_eq!(r.path, "c.md");
+    assert_eq!(r.writer, "agent:bot");
+
+    // The engine's own write must not come back as an outside change, so the
+    // next event is the outside write.
+    std::fs::write(d.vault.path().join("b.md"), "outside\n").unwrap();
+    let r = next_change(&mut sub, 5).await;
+    assert_eq!(r.path, "b.md");
+    assert_eq!(r.writer, "outside");
+}
+
+#[tokio::test]
+async fn history_after_returns_only_newer_changes() {
+    let d = Dirs::new();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    let op = Op::Create {
+        path: "c.md".into(),
+        text: "one\n".into(),
+        reason: None,
+    };
+    let mut hash = call(&mut c, vault, None, op).await["hash"].clone();
+    for text in ["two\n", "three\n"] {
+        let op = Op::Write {
+            path: "c.md".into(),
+            base: hash.as_str().unwrap().to_string(),
+            text: text.into(),
+            reason: None,
+        };
+        hash = call(&mut c, vault, None, op).await["hash"].clone();
+    }
+    let history = |after| Op::History {
+        path: Some("c.md".into()),
+        limit: 10,
+        after,
+    };
+    let ids = |v: Value| -> Vec<i64> {
+        v.as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["seq"].as_i64().unwrap())
+            .collect()
+    };
+    let mut all = ids(call(&mut c, vault, None, history(None)).await);
+    assert_eq!(all.len(), 3);
+    all.sort();
+    let newer = ids(call(&mut c, vault, None, history(Some(all[0]))).await);
+    assert_eq!(newer, all[1..], "oldest first, after the cursor only");
+}
+
+#[tokio::test]
+async fn agents_lists_a_hello_connection_until_it_closes() {
+    let d = Dirs::new();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let mut bot = Client::connect_to(&e.sock).await.unwrap();
+    call(&mut bot, None, Some("bot"), Op::Hello).await;
+    let list = call(&mut c, None, None, Op::Agents).await;
+    assert_eq!(list, serde_json::json!(["bot"]));
+    drop(bot);
+    until("the agent to leave", async || {
+        let list = call(&mut c, None, None, Op::Agents).await;
+        (list == serde_json::json!([])).then_some(())
+    })
+    .await;
 }

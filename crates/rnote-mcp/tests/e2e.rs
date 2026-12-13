@@ -1,5 +1,5 @@
 //! Runs `rnote-mcp` over stdio on a temp vault, as an agent would, and checks
-//! the tool results and the files on disk. The first tool call starts the engine.
+//! the tool results and the files on disk. MCP initialize starts the engine.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -394,4 +394,40 @@ async fn a_relative_vault_and_a_moved_vault_keep_working() {
 
     a.mcp.cancel().await.unwrap();
     shutdown(&run, e2).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_app_lists_an_agent_before_its_first_tool_call() {
+    let engine = engine_exe();
+    let data = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let _stop = StopEngine(run.path().to_path_buf());
+    let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
+        c.args(["--agent", "idle", "--vault"])
+            .arg(&root)
+            .env("RNOTE_ENGINE", &engine)
+            .env("RNOTE_DATA_DIR", data.path())
+            .env("RNOTE_RUNTIME_DIR", run.path());
+    });
+    let mcp = ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap();
+
+    let sock = run.path().join("engine.sock");
+    let agents = async || -> Option<Value> {
+        let mut c = Client::connect_to(&sock).await.ok()?;
+        c.call_as(None, None, &Op::Agents).await.ok()
+    };
+    let end = Instant::now() + Duration::from_secs(10);
+    while agents().await != Some(json!(["idle"])) {
+        assert!(Instant::now() < end, "the agent was never listed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    mcp.cancel().await.unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while agents().await != Some(json!([])) {
+        assert!(Instant::now() < end, "the agent stayed listed");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }

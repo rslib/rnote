@@ -638,16 +638,46 @@ impl Vault {
             let Some(last) = page.last() else { break };
             before = Some(last.id);
             for r in page {
-                let ok = who.allowed(&self.rules, &r.path, Action::Read)?
-                    && r.path2
-                        .as_deref()
-                        .map_or(Ok(true), |p| who.allowed(&self.rules, p, Action::Read))?;
-                if ok && out.len() < limit {
+                if self.visible(&r, who)? && out.len() < limit {
                     out.push(r);
                 }
             }
         }
         Ok(out)
+    }
+
+    /// Final records after record `after`, oldest first, that `who` may read.
+    pub fn history_after(
+        &self,
+        rel: Option<&str>,
+        after: i64,
+        limit: usize,
+        who: &Who,
+    ) -> Result<Vec<Record>> {
+        if let Some(p) = rel {
+            who.check(&self.rules, p, Action::Read)?;
+        }
+        let mut out = Vec::new();
+        let mut from = after;
+        while out.len() < limit {
+            let page = self.history.list_after(rel, from, HISTORY_PAGE)?;
+            let Some(last) = page.last() else { break };
+            from = last.seq.unwrap_or(from);
+            for r in page {
+                if self.visible(&r, who)? && out.len() < limit {
+                    out.push(r);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// True when `who` may read each path that record `r` names.
+    pub fn visible(&self, r: &Record, who: &Who) -> Result<bool> {
+        Ok(who.allowed(&self.rules, &r.path, Action::Read)?
+            && r.path2
+                .as_deref()
+                .map_or(Ok(true), |p| who.allowed(&self.rules, p, Action::Read))?)
     }
 
     /// Undoes record `id` through the normal steps, so it never overwrites a newer text.

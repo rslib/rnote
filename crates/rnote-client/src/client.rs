@@ -11,7 +11,7 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use crate::paths::{ensure_runtime_dir, socket_path};
-use crate::proto::{ErrorBody, Op, Response};
+use crate::proto::{ErrorBody, Event, Op, Response};
 
 /// Buffer capacity kept between calls, so one large note does not pin its memory.
 const KEEP_BUF: usize = 64 * 1024;
@@ -166,6 +166,21 @@ impl Client {
         }
     }
 
+    /// Turns this connection into a stream of the vault's change events.
+    pub async fn subscribe(
+        mut self,
+        vault: &str,
+        agent: Option<&str>,
+    ) -> Result<Subscription, CallError> {
+        self.call(Some(vault), agent, &Op::Subscribe).await?;
+        self.reply.clear();
+        Ok(Subscription {
+            r: self.r,
+            _w: self.w,
+            line: self.reply.into_bytes(),
+        })
+    }
+
     /// Like `call`, but parses the result into `T`.
     pub async fn call_as<T: DeserializeOwned>(
         &mut self,
@@ -175,5 +190,33 @@ impl Client {
     ) -> Result<T, CallError> {
         let raw = self.call(vault, agent, op).await?;
         Ok(serde_json::from_str(raw).map_err(io::Error::other)?)
+    }
+}
+
+/// The change events of one vault, on a connection of their own.
+pub struct Subscription {
+    r: BufReader<OwnedReadHalf>,
+    /// Held so the engine does not see the client leave.
+    _w: OwnedWriteHalf,
+    line: Vec<u8>,
+}
+
+impl Subscription {
+    /// The next event, or `None` when the engine ends the stream (the vault
+    /// closed or the engine stopped).
+    /// Safe to cancel, such as in `select!`: the bytes of a cut line stay for
+    /// the next call.
+    pub async fn next(&mut self) -> io::Result<Option<Event>> {
+        while self.line.last() != Some(&b'\n') {
+            if self.r.read_until(b'\n', &mut self.line).await? == 0 {
+                return Ok(None);
+            }
+        }
+        let ev = serde_json::from_slice(&self.line).map_err(io::Error::other);
+        self.line.clear();
+        if self.line.capacity() > KEEP_BUF {
+            self.line.shrink_to(KEEP_BUF);
+        }
+        ev.map(Some)
     }
 }

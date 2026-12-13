@@ -7,7 +7,7 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use notify::Watcher;
@@ -51,6 +51,8 @@ struct Slot {
     gate: Arc<tokio::sync::RwLock<()>>,
     /// Set by `close`; new work is refused and the hash pass stops early.
     stop: Arc<AtomicBool>,
+    /// Turns true at `close`, which ends each `subscribe` stream of the vault.
+    closed: watch::Sender<bool>,
 }
 
 impl Slot {
@@ -69,6 +71,7 @@ impl Slot {
     /// work in flight, so no second writer can overlap this one.
     async fn close(&self) {
         self.stop.store(true, Ordering::Release);
+        self.closed.send_replace(true);
         self.watcher.lock().unwrap().take();
         drop(self.gate.write().await);
     }
@@ -84,6 +87,9 @@ pub struct Engine {
     shutdown: Notify,
     /// Set at shutdown; requests are refused from then on.
     stopping: AtomicBool,
+    /// The agent of each open connection that named one, by connection number.
+    agents: Mutex<HashMap<u64, String>>,
+    next_conn: AtomicU64,
     /// Wakes the trimmer after work, so freed heap goes back once the engine is quiet.
     worked: Notify,
 }
@@ -110,6 +116,8 @@ impl Engine {
             hash_pool: Arc::new(hash_pool),
             shutdown: Notify::new(),
             stopping: AtomicBool::new(false),
+            agents: Mutex::new(HashMap::new()),
+            next_conn: AtomicU64::new(0),
             worked: Notify::new(),
         }))
     }
@@ -165,6 +173,7 @@ impl Engine {
             watcher: Mutex::new(Some(w)),
             gate: Arc::new(tokio::sync::RwLock::new(())),
             stop: Arc::new(AtomicBool::new(false)),
+            closed: watch::Sender::new(false),
         });
         self.vaults
             .lock()
@@ -313,6 +322,12 @@ impl Engine {
                 put(out, json!({ "pid": std::process::id(), "vaults": list }))
             }
             Op::Shutdown => put(out, json!({})),
+            Op::Agents => {
+                let mut list: Vec<String> = self.agents.lock().unwrap().values().cloned().collect();
+                list.sort();
+                list.dedup();
+                put(out, list)
+            }
             op => {
                 let s = self.slot(req.vault.as_deref()).await?;
                 let agent = req.agent;
@@ -514,11 +529,23 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
                 Seq(tags.iter().map(|(tag, count)| Tag { tag, count: *count })),
             )
         }
-        Op::History { path, limit } => put(out, v.history(path.as_deref(), limit, &w)?),
+        Op::History {
+            path,
+            limit,
+            after: None,
+        } => put(out, v.history(path.as_deref(), limit, &w)?),
+        Op::History {
+            path,
+            limit,
+            after: Some(after),
+        } => put(out, v.history_after(path.as_deref(), after, limit, &w)?),
         Op::Rollback { change } => put(out, v.rollback(change, &w)?),
-        Op::OpenVault { .. } | Op::Status | Op::Shutdown => {
-            Err(Error::Bad("not a vault request".into()))
-        }
+        Op::OpenVault { .. }
+        | Op::Status
+        | Op::Shutdown
+        | Op::Subscribe
+        | Op::Hello
+        | Op::Agents => Err(Error::Bad("not a vault request".into())),
     }
 }
 
@@ -559,8 +586,112 @@ const MAX_LINE: u64 = 64 << 20;
 /// Buffer capacity a connection keeps between requests; one large request does not pin its memory.
 const KEEP_BUF: usize = 1 << 20;
 
+/// Drops the agent of a connection from `agents` when the connection ends.
+struct ConnAgent<'a> {
+    engine: &'a Engine,
+    conn: u64,
+}
+
+impl ConnAgent<'_> {
+    fn set(&self, agent: &str) {
+        let mut a = self.engine.agents.lock().unwrap();
+        if a.get(&self.conn).map(String::as_str) != Some(agent) {
+            a.insert(self.conn, agent.to_string());
+        }
+    }
+}
+
+impl Drop for ConnAgent<'_> {
+    fn drop(&mut self) {
+        self.engine.agents.lock().unwrap().remove(&self.conn);
+    }
+}
+
+/// A `subscribe` stream, made before its reply is sent so it misses no record.
+struct Stream {
+    slot: Arc<Slot>,
+    agent: Option<String>,
+    rx: tokio::sync::broadcast::Receiver<i64>,
+    closed: watch::Receiver<bool>,
+}
+
+impl Stream {
+    fn new(slot: Arc<Slot>, agent: Option<String>) -> Stream {
+        Stream {
+            rx: slot.vault.history.events(),
+            closed: slot.closed.subscribe(),
+            slot,
+            agent,
+        }
+    }
+}
+
+/// Sends one `Event` line for each final change record that the stream's agent
+/// may read, until the client leaves or the vault closes.
+async fn stream_events(
+    st: Stream,
+    reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+    w: &mut tokio::net::unix::OwnedWriteHalf,
+) {
+    use tokio::sync::broadcast::error::RecvError;
+    let Stream {
+        slot: s,
+        agent,
+        mut rx,
+        mut closed,
+    } = st;
+    let who = who(&agent, None);
+    let mut line = Vec::new();
+    let mut sink = [0u8; 64];
+    while !*closed.borrow_and_update() {
+        line.clear();
+        tokio::select! {
+            r = rx.recv() => match r {
+                Ok(id) => {
+                    let (v, who) = (s.vault.clone(), who.clone());
+                    let rec = tokio::task::spawn_blocking(move || -> Result<_> {
+                        let Some(r) = v.history.get(id)? else { return Ok(None) };
+                        Ok(v.visible(&r, &who)?.then_some(r))
+                    })
+                    .await;
+                    let Ok(Ok(Some(r))) = rec else { continue };
+                    line.extend_from_slice(b"{\"event\":\"change\",\"record\":");
+                    if serde_json::to_writer(&mut line, &r).is_err() {
+                        continue;
+                    }
+                    line.extend_from_slice(b"}\n");
+                }
+                Err(RecvError::Lagged(_)) => line.extend_from_slice(b"{\"event\":\"lagged\"}\n"),
+                Err(RecvError::Closed) => break,
+            },
+            r = closed.changed() => {
+                if r.is_err() || *closed.borrow() {
+                    break;
+                }
+                continue;
+            }
+            // The client sends nothing on a stream; a read returns only when it leaves.
+            n = reader.read(&mut sink) => {
+                if matches!(n, Ok(0) | Err(_)) {
+                    break;
+                }
+                continue;
+            }
+        }
+        // A client that stops reading must not hold a closed vault open.
+        tokio::select! {
+            r = w.write_all(&line) => if r.is_err() { break },
+            _ = closed.wait_for(|c| *c) => break,
+        }
+    }
+}
+
 async fn serve(engine: Arc<Engine>, stream: UnixStream) {
     use std::io::Write as _;
+    let conn = ConnAgent {
+        engine: &engine,
+        conn: engine.next_conn.fetch_add(1, Ordering::Relaxed),
+    };
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
     // One request line and one reply buffer per connection, reused for every request.
@@ -585,13 +716,31 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
             Ok(_) => {}
         }
         let mut stop = false;
+        let mut stream = None;
         let req = serde_json::from_str::<Request>(&line);
         let id = req.as_ref().map_or(0, |r| r.id);
         let _ = write!(reply, "{{\"id\":{id},\"ok\":");
         let outcome = match req {
             Ok(req) => {
                 stop = matches!(req.op, Op::Shutdown);
-                engine.handle(req, &mut reply).await
+                if let Some(a) = &req.agent {
+                    conn.set(a);
+                }
+                match req.op {
+                    // The agent is set above, from the request.
+                    Op::Hello => match req.agent {
+                        Some(_) => put(&mut reply, json!({})),
+                        None => Err(Error::Bad("hello needs an agent".into())),
+                    },
+                    Op::Subscribe => match engine.slot(req.vault.as_deref()).await {
+                        Ok(s) => {
+                            stream = Some(Stream::new(s, req.agent));
+                            put(&mut reply, json!({}))
+                        }
+                        Err(e) => Err(e),
+                    },
+                    _ => engine.handle(req, &mut reply).await,
+                }
             }
             Err(e) => Err(Error::Bad(format!("bad request: {e}"))),
         };
@@ -607,6 +756,10 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
         engine.worked.notify_one();
         if stop {
             engine.shutdown.notify_one();
+        }
+        if let Some(st) = stream {
+            stream_events(st, &mut reader, &mut w).await;
+            break;
         }
     }
     // The buffers go now, also when the client left before its reply.

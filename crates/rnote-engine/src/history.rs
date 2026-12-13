@@ -115,6 +115,8 @@ pub struct Record {
     pub reason: Option<String>,
     pub time_ms: i64,
     pub state: State,
+    /// Set each time the record turns final; `history` with `after` reads by it.
+    pub seq: Option<i64>,
 }
 
 /// The fields of a record that the caller chooses.
@@ -166,7 +168,8 @@ fn hash_col(v: Option<Vec<u8>>) -> Option<Hash> {
         .map(Hash)
 }
 
-const COLS: &str = "id, grp, kind, path, path2, tmp, parent, new, writer, reason, time_ms, state";
+const COLS: &str =
+    "id, grp, kind, path, path2, tmp, parent, new, writer, reason, time_ms, state, seq";
 
 fn record(r: &rusqlite::Row) -> rusqlite::Result<Record> {
     Ok(Record {
@@ -182,11 +185,36 @@ fn record(r: &rusqlite::Row) -> rusqlite::Result<Record> {
         reason: r.get(9)?,
         time_ms: r.get(10)?,
         state: enum_from(r.get(11)?)?,
+        seq: r.get(12)?,
     })
 }
 
+/// The next value of a counter that never goes back, also when the row that held
+/// the top value is deleted. `meta.<key>` keeps the high mark.
+fn next(c: &Connection, key: &str, col: &str) -> rusqlite::Result<i64> {
+    let n: i64 = c.query_row(
+        &format!(
+            "SELECT max(coalesce((SELECT value FROM meta WHERE key = ?1), 0),
+                        coalesce((SELECT max({col}) FROM changes), 0)) + 1"
+        ),
+        [key],
+        |r| r.get(0),
+    )?;
+    c.execute(
+        "INSERT INTO meta(key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![key, n],
+    )?;
+    Ok(n)
+}
+
+/// Change records a slow subscriber may fall behind by before it is told to read the history.
+const EVENTS: usize = 1024;
+
 pub struct History {
     conn: Mutex<Connection>,
+    /// The ID of each record when it becomes final, for `subscribe`.
+    events: tokio::sync::broadcast::Sender<i64>,
 }
 
 impl History {
@@ -196,9 +224,29 @@ impl History {
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA cache_size=-1024; PRAGMA mmap_size=0;",
         )?;
         c.execute_batch(SCHEMA)?;
+        let has_seq: bool = c.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('changes') WHERE name = 'seq'",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_seq {
+            c.execute_batch(
+                "BEGIN;
+                 ALTER TABLE changes ADD COLUMN seq INTEGER;
+                 UPDATE changes SET seq = id WHERE state != 'pending';
+                 COMMIT;",
+            )?;
+        }
+        c.execute_batch("CREATE INDEX IF NOT EXISTS changes_seq ON changes(seq);")?;
         Ok(History {
             conn: Mutex::new(c),
+            events: tokio::sync::broadcast::channel(EVENTS).0,
         })
+    }
+
+    /// The IDs of records from now on, each sent once when it is final (not pending).
+    pub fn events(&self) -> tokio::sync::broadcast::Receiver<i64> {
+        self.events.subscribe()
     }
 
     fn with<T>(&self, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> Result<T> {
@@ -219,14 +267,23 @@ impl History {
 
     /// Writes a finished record, for changes the engine only saw, such as outside writes.
     pub fn record_done(&self, r: &NewRecord) -> Result<i64> {
-        self.insert(r, State::Done)
+        let id = self.insert(r, State::Done)?;
+        let _ = self.events.send(id);
+        Ok(id)
     }
 
+    /// IDs only grow, so a client never sees one ID name two records.
     fn insert(&self, r: &NewRecord, state: State) -> Result<i64> {
         self.with(|c| {
-            c.execute(
-                "INSERT INTO changes(grp, kind, path, path2, parent, new, writer, reason, time_ms, state)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            let tx = c.unchecked_transaction()?;
+            let id = next(&tx, "last_id", "id")?;
+            let seq = match state {
+                State::Pending => None,
+                _ => Some(next(&tx, "last_seq", "seq")?),
+            };
+            tx.execute(
+                "INSERT INTO changes(id, grp, kind, path, path2, parent, new, writer, reason, time_ms, state, seq)
+                 VALUES (?11, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?12)",
                 params![
                     r.group,
                     enum_text(r.kind),
@@ -237,21 +294,35 @@ impl History {
                     r.writer.label(),
                     r.reason,
                     now_ms(),
-                    enum_text(state)
+                    enum_text(state),
+                    id,
+                    seq
                 ],
             )?;
-            Ok(c.last_insert_rowid())
+            tx.commit()?;
+            Ok(id)
         })
     }
 
+    /// A final state also takes a new `seq`, so a client that replays with
+    /// `after` sees a record that turned final after its cursor.
     pub fn set_state(&self, id: i64, s: State) -> Result<()> {
         self.with(|c| {
-            c.execute(
-                "UPDATE changes SET state = ?2 WHERE id = ?1",
-                params![id, enum_text(s)],
-            )
-            .map(drop)
-        })
+            let tx = c.unchecked_transaction()?;
+            let seq = match s {
+                State::Pending => None,
+                _ => Some(next(&tx, "last_seq", "seq")?),
+            };
+            tx.execute(
+                "UPDATE changes SET state = ?2, seq = ?3 WHERE id = ?1",
+                params![id, enum_text(s), seq],
+            )?;
+            tx.commit()
+        })?;
+        if s != State::Pending {
+            let _ = self.events.send(id);
+        }
+        Ok(())
     }
 
     pub fn set_tmp(&self, id: i64, tmp: &str) -> Result<()> {
@@ -304,6 +375,17 @@ impl History {
     /// Records newest first, for one path (as source or move target) or for the whole vault.
     pub fn list(&self, path: Option<&str>, limit: usize) -> Result<Vec<Record>> {
         self.list_before(path, None, limit)
+    }
+
+    /// Final records after record `after`, oldest first.
+    pub fn list_after(&self, path: Option<&str>, after: i64, limit: usize) -> Result<Vec<Record>> {
+        self.query(
+            &format!(
+                "SELECT {COLS} FROM changes WHERE seq > ?1
+                 AND (?2 IS NULL OR path = ?2 OR path2 = ?2) ORDER BY seq LIMIT ?3"
+            ),
+            params![after, path, limit as i64],
+        )
     }
 
     /// Like `list`, starting below record `before` when given.
@@ -465,6 +547,57 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_record_that_turns_final_late_is_replayed() {
+        let d = tempfile::tempdir().unwrap();
+        let h = History::open(&d.path().join("h.db")).unwrap();
+        let w = Writer::Outside;
+        let rec = NewRecord {
+            group: None,
+            kind: Kind::Write,
+            path: "a.md",
+            path2: None,
+            parent: None,
+            new: None,
+            writer: &w,
+            reason: None,
+        };
+        let slow = h.begin(&rec).unwrap();
+        let fast = h.record_done(&rec).unwrap();
+        let seen = h.list_after(None, 0, 10).unwrap();
+        assert_eq!(seen.iter().map(|r| r.id).collect::<Vec<_>>(), [fast]);
+        let cursor = seen[0].seq.unwrap();
+        h.set_state(slow, State::Done).unwrap();
+        let later = h.list_after(None, cursor, 10).unwrap();
+        assert_eq!(later.iter().map(|r| r.id).collect::<Vec<_>>(), [slow]);
+    }
+
+    #[test]
+    fn an_id_is_never_used_twice() {
+        let d = tempfile::tempdir().unwrap();
+        let h = History::open(&d.path().join("h.db")).unwrap();
+        let w = Writer::Outside;
+        let rec = NewRecord {
+            group: None,
+            kind: Kind::Write,
+            path: "a.md",
+            path2: None,
+            parent: None,
+            new: None,
+            writer: &w,
+            reason: None,
+        };
+        let a = h.record_done(&rec).unwrap();
+        let b = h.begin(&rec).unwrap();
+        h.drop_record(b).unwrap();
+        let c = h.record_done(&rec).unwrap();
+        h.delete_records(&[a, c]).unwrap();
+        drop(h);
+        let h = History::open(&d.path().join("h.db")).unwrap();
+        let e = h.record_done(&rec).unwrap();
+        assert!(a < b && b < c && c < e, "{a} {b} {c} {e}");
+    }
 
     #[test]
     fn records_and_journal_round_trip() {

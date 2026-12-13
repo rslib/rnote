@@ -7,9 +7,14 @@ use std::sync::Arc;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig};
+use rmcp::model::{
+    CallToolResult, ContentBlock, InitializeRequestParams, InitializeResult, ServerCapabilities,
+    ServerConfig,
+};
 use rmcp::service::RequestContext;
-use rmcp::{RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
+use rmcp::{
+    ErrorData, RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router,
+};
 use rnote_client::proto::Op;
 use rnote_client::{CallError, Client};
 use serde::Deserialize;
@@ -39,7 +44,7 @@ fn parse_args() -> Result<Args, String> {
     Ok(a)
 }
 
-/// The engine connection, opened at the first tool call so the call starts the engine.
+/// The engine connection, opened at MCP initialize so the app lists the agent at once.
 #[derive(Default)]
 struct Conn {
     client: Option<Client>,
@@ -66,11 +71,20 @@ fn tool_error(text: String) -> CallToolResult {
 }
 
 impl Server {
-    /// Connects when needed, then registers `--vault` once per connection. A failed
-    /// open only blocks calls that name no vault.
-    async fn ready<'a>(&self, conn: &'a mut Conn) -> Result<&'a mut Client, CallError> {
+    /// Connects when needed and names the agent on each new connection, then
+    /// registers `--vault` once per connection. A failed open only blocks calls
+    /// that name no vault.
+    async fn ready<'a>(
+        &self,
+        conn: &'a mut Conn,
+        agent: Option<&str>,
+    ) -> Result<&'a mut Client, CallError> {
         if conn.client.is_none() {
-            conn.client = Some(Client::connect_or_spawn().await?);
+            let mut c = Client::connect_or_spawn().await?;
+            if agent.is_some() {
+                c.call(None, agent, &Op::Hello).await?;
+            }
+            conn.client = Some(c);
             conn.opened = false;
         }
         let client = conn.client.as_mut().expect("connected above");
@@ -104,7 +118,7 @@ impl Server {
         let conn = &mut *conn;
         let mut resent = false;
         loop {
-            if let Err(e) = self.ready(conn).await {
+            if let Err(e) = self.ready(conn, agent).await {
                 conn.client = None;
                 return tool_error(format!("engine: {e}"));
             }
@@ -403,6 +417,7 @@ impl Server {
         let op = Op::History {
             path: a.path,
             limit: a.limit.unwrap_or(50),
+            after: None,
         };
         self.run(a.vault, op, &ctx).await
     }
@@ -424,6 +439,27 @@ impl ServerHandler for Server {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
             "Notes in Markdown vaults. Read a note first: edit, write and delete need the hash that read returns.",
         )
+    }
+
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, ErrorData> {
+        context.peer.set_peer_info(request.clone());
+        let agent = match &self.agent {
+            Some(a) => a.to_string(),
+            None => request.client_info.name.clone(),
+        };
+        // Connect in the background, so a slow engine start does not hold the handshake.
+        let me = self.clone();
+        tokio::spawn(async move {
+            let mut conn = me.conn.lock().await;
+            if me.ready(&mut conn, Some(&agent)).await.is_err() {
+                conn.client = None;
+            }
+        });
+        self.negotiate_initialize(&request)
     }
 }
 

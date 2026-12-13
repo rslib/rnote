@@ -87,10 +87,56 @@ pub enum Op {
         path: Option<String>,
         #[serde(default = "default_limit")]
         limit: usize,
+        /// Records whose `seq` is above this one, by `seq`, in place of the newest first.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<i64>,
     },
     Rollback {
         change: i64,
     },
+    /// Turns the connection into a stream of `Event` lines for the vault. The
+    /// reply comes first; after it the connection takes no more requests.
+    Subscribe,
+    /// Names the request's `agent` as the agent of this connection, so `agents`
+    /// lists it while the connection stays open.
+    Hello,
+    /// The agents with an open connection, sorted.
+    Agents,
+}
+
+/// One line of a `subscribe` stream.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum Event {
+    /// A change record became final.
+    Change { record: Box<ChangeRecord> },
+    /// The subscriber fell behind and lost events; read `history` with `after`.
+    Lagged,
+}
+
+/// A change record as the engine sends it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChangeRecord {
+    pub id: i64,
+    pub group: Option<i64>,
+    /// `write`, `create`, `delete` or `move`.
+    pub kind: String,
+    pub path: String,
+    /// The new path of a move.
+    pub path2: Option<String>,
+    /// The hash before the change, as hex.
+    pub parent: Option<String>,
+    /// The hash after the change, as hex.
+    pub new: Option<String>,
+    /// `app`, `outside` or `agent:<id>`.
+    pub writer: String,
+    pub reason: Option<String>,
+    pub time_ms: i64,
+    /// `done`, `kept` or `aborted`.
+    pub state: String,
+    /// The replay cursor: give the last one seen to `history` as `after`.
+    #[serde(default)]
+    pub seq: Option<i64>,
 }
 
 fn default_limit() -> usize {
