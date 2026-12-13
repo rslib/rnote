@@ -72,7 +72,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
 ";
 
 fn configure(c: &Connection) -> rusqlite::Result<()> {
-    // Four connections at 2 MB each keep the total page cache at the 8 MB cap; no mmap.
+    // Four connections at 2 MB each keep this vault's page cache at the 8 MB cap; no mmap.
     c.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-2048;
          PRAGMA mmap_size=0; PRAGMA temp_store=MEMORY;",
