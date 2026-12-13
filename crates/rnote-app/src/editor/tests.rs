@@ -933,7 +933,23 @@ fn a_repeated_char_typed_before_a_conflict_shifts_it(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("left backspace");
     assert_eq!(ranges(&view, cx), vec![1..11], "a delete after it");
     cx.simulate_keystrokes("cmd-z");
-    assert_eq!(ranges(&view, cx), vec![1..11], "undo maps by the diff");
+    assert_eq!(ranges(&view, cx), vec![1..11], "undo maps by its edits");
+}
+
+#[gpui_kit::test]
+fn undo_of_a_repeated_char_before_a_conflict_keeps_it(cx: &mut TestAppContext) {
+    let (view, cx) = conflicted(cx);
+    cx.simulate_keystrokes("cmd-up");
+    cx.simulate_input("o");
+    assert_eq!(ranges(&view, cx), vec![1..11]);
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(
+        ranges(&view, cx),
+        vec![0..10],
+        "a text diff puts the undo inside it"
+    );
+    cx.simulate_keystrokes("cmd-shift-z");
+    assert_eq!(ranges(&view, cx), vec![1..11], "redo moves it back");
 }
 
 #[gpui_kit::test]

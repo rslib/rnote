@@ -251,6 +251,16 @@ impl Editor {
         }
     }
 
+    /// The step the last `undo` took back, until another edit.
+    pub fn last_undone(&self) -> Option<&Transaction> {
+        self.redo.last()
+    }
+
+    /// The step the last `redo` applied again; also the newest undo step.
+    pub fn last_redone(&self) -> Option<&Transaction> {
+        self.undo.last()
+    }
+
     pub fn undo(&mut self) -> bool {
         self.commit();
         let Some(tx) = self.undo.pop() else {

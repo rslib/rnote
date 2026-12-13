@@ -674,11 +674,6 @@ impl EditorView {
             });
     }
 
-    /// True while some range must follow the edits.
-    fn tracks_ranges(&self) -> bool {
-        self.marked.is_some() || !self.conflicts.is_empty()
-    }
-
     /// The replaces that an edit of each selection by `new_len` bytes makes: the
     /// selection, or for a cursor the span that `by` crosses. In the text before the
     /// edit, sorted and merged as `Editor` merges them.
@@ -711,26 +706,47 @@ impl EditorView {
         out
     }
 
-    /// Runs `f`, an edit of the editor, and gives the replaces it made, or `None`
-    /// when it changed nothing. `plan` is what `planned_edits` gave before `f`;
-    /// without one (undo, redo) the replaces come from a diff of the text.
+    /// Runs `f`, an edit of the editor, and gives `plan`, the replaces it made (from
+    /// `planned_edits` before `f`), or `None` when it changed nothing.
     fn edit_with(
         &mut self,
-        plan: Option<Vec<Replace>>,
+        plan: Vec<Replace>,
         f: impl FnOnce(&mut Editor) -> bool,
     ) -> Option<Vec<Replace>> {
-        let old = (plan.is_none() && self.tracks_ranges()).then(|| self.editor.text());
-        if !f(&mut self.editor) {
+        f(&mut self.editor).then_some(plan)
+    }
+
+    /// Undo or redo. Its edits apply one after another, so the marks move through each
+    /// in turn here, and the caller gets no replaces to map again.
+    fn history_edit(&mut self, redo: bool) -> Option<Vec<Replace>> {
+        let done = if redo {
+            self.editor.redo()
+        } else {
+            self.editor.undo()
+        };
+        if !done {
             return None;
         }
-        Some(match (plan, old) {
-            (Some(plan), _) => plan,
-            (None, Some(old)) => {
-                let new = self.editor.text();
-                vec![changed_range(&old, &new)]
-            }
-            (None, None) => Vec::new(),
-        })
+        let steps: Vec<Replace> = if redo {
+            self.editor.last_redone().map_or(Vec::new(), |tx| {
+                tx.edits
+                    .iter()
+                    .map(|e| (e.at..e.at + e.removed.len(), e.inserted.len()))
+                    .collect()
+            })
+        } else {
+            self.editor.last_undone().map_or(Vec::new(), |tx| {
+                tx.edits
+                    .iter()
+                    .rev()
+                    .map(|e| (e.at..e.at + e.inserted.len(), e.removed.len()))
+                    .collect()
+            })
+        };
+        for step in &steps {
+            self.map_marks(std::slice::from_ref(step));
+        }
+        Some(Vec::new())
     }
 
     fn reset_blink(&mut self, cx: &mut Context<Self>) {
@@ -879,11 +895,11 @@ impl EditorView {
         }
         let delete = |this: &mut Self, m: Motion, f: fn(&mut Editor, Instant) -> bool| {
             let plan = this.planned_edits(Some(m), 0);
-            this.edit_with(Some(plan), |ed| f(ed, now))
+            this.edit_with(plan, |ed| f(ed, now))
         };
         let insert = |this: &mut Self, text: &str| {
             let plan = this.planned_edits(None, text.len());
-            this.edit_with(Some(plan), |ed| ed.insert(text, now))
+            this.edit_with(plan, |ed| ed.insert(text, now))
         };
         let edits = match e.keystroke.key.as_str() {
             "backspace" if cmd => {
@@ -911,7 +927,7 @@ impl EditorView {
             "x" if cmd && !shift => {
                 let plan = self.planned_edits(None, 0);
                 let mut text = String::new();
-                let edits = self.edit_with(Some(plan), |ed| {
+                let edits = self.edit_with(plan, |ed| {
                     text = ed.cut(now);
                     !text.is_empty()
                 });
@@ -925,8 +941,8 @@ impl EditorView {
                 Some(t) => insert(self, &t),
                 None => return true,
             },
-            "z" if cmd && shift => self.edit_with(None, Editor::redo),
-            "z" if cmd => self.edit_with(None, Editor::undo),
+            "z" if cmd && shift => self.history_edit(true),
+            "z" if cmd => self.history_edit(false),
             _ => return false,
         };
         match edits {
@@ -1233,7 +1249,7 @@ impl EntityInputHandler for EditorView {
         self.marked = None;
         let now = self.now(cx);
         let plan = self.planned_edits(None, text.len());
-        match self.edit_with(Some(plan), |ed| ed.insert(text, now)) {
+        match self.edit_with(plan, |ed| ed.insert(text, now)) {
             Some(edits) => self.after_edit(&edits, cx),
             None => self.after_move(cx),
         }
@@ -1269,7 +1285,7 @@ impl EntityInputHandler for EditorView {
         let now = self.now(cx);
         self.marked = None;
         let plan = self.planned_edits(None, new_text.len());
-        let edits = self.edit_with(Some(plan), |ed| ed.insert(new_text, now));
+        let edits = self.edit_with(plan, |ed| ed.insert(new_text, now));
         if let Some(edits) = &edits {
             self.after_edit(edits, cx);
         }
