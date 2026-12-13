@@ -263,7 +263,9 @@ impl Server {
         self.run(a.vault, Op::Read { path: a.path }, &ctx).await
     }
 
-    #[tool(description = "Full text search. Returns note paths with the first matching line.")]
+    #[tool(
+        description = "Full text search. Returns note paths with the first matching line, best match first. A query that matches more than 5000 notes is not ranked: add words or filters to rank it."
+    )]
     async fn search(
         &self,
         Parameters(a): Parameters<SearchArgs>,

@@ -50,7 +50,7 @@ fn main() {
         .build()
         .unwrap();
     stage("hash pass", paths.len(), || {
-        v.pass_hash(&paths, &pool, &Default::default()).unwrap();
+        v.pass_hash(&pool, &Default::default()).unwrap();
     });
     stage("search word", 100, || {
         for _ in 0..100 {

@@ -345,6 +345,34 @@ impl Index {
         })
     }
 
+    /// Up to `n` indexed files whose paths sort after `after`, in byte order.
+    pub fn files_after(&self, after: &str, n: usize) -> Result<Vec<FileRow>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT id, path, size, mtime_ns, hash FROM files WHERE path > ?1 ORDER BY path LIMIT ?2",
+            )?;
+            let rows = st.query_map(rusqlite::params![after, n as i64], row_of)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Calls `f` with each indexed file in byte order of its path.
+    pub fn each_file_by_path(&self, mut f: impl FnMut(FileRow)) -> Result<()> {
+        self.read(|c| {
+            let mut st =
+                c.prepare("SELECT id, path, size, mtime_ns, hash FROM files ORDER BY path")?;
+            let mut rows = st.query([])?;
+            while let Some(r) = rows.next()? {
+                f(row_of(r)?);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn is_empty(&self) -> Result<bool> {
+        self.read(|c| Ok(c.query_row("SELECT NOT EXISTS (SELECT 1 FROM files)", [], |r| r.get(0))?))
+    }
+
     pub fn file(&self, path: &str) -> Result<Option<FileRow>> {
         self.read(|c| {
             Ok(c.query_row(
@@ -395,6 +423,14 @@ impl Index {
         }
         reresolve(&tx, &new_names)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    /// Merges the full-text index into one segment. A bulk index leaves many,
+    /// and each query then reads and holds a doclist from every one.
+    pub fn optimize(&self) -> Result<()> {
+        let w = self.writer.lock().unwrap();
+        w.execute("INSERT INTO fts(fts) VALUES('optimize')", [])?;
         Ok(())
     }
 

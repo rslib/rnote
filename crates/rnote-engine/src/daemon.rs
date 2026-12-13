@@ -84,6 +84,8 @@ pub struct Engine {
     shutdown: Notify,
     /// Set at shutdown; requests are refused from then on.
     stopping: AtomicBool,
+    /// Wakes the trimmer after work, so freed heap goes back once the engine is quiet.
+    worked: Notify,
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
@@ -108,6 +110,7 @@ impl Engine {
             hash_pool: Arc::new(hash_pool),
             shutdown: Notify::new(),
             stopping: AtomicBool::new(false),
+            worked: Notify::new(),
         }))
     }
 
@@ -186,7 +189,7 @@ impl Engine {
     ) -> Result<()> {
         let v = s.vault.clone();
         let guard = s.enter(&self.stopping).await?;
-        let same = blocking(move || {
+        blocking(move || {
             let _guard = guard;
             v.recover()?;
             v.pass_quick()
@@ -200,7 +203,7 @@ impl Engine {
         let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
-            let r = v.pass_hash(&same, &pool, &stop);
+            let r = v.pass_hash(&pool, &stop);
             let _ = done_tx.send(r);
         });
         let mut hashing = true;
@@ -212,6 +215,7 @@ impl Engine {
                         eprintln!("rnote-engine: hash pass: {e}");
                     }
                     s.hashed.store(true, Ordering::Release);
+                    self.worked.notify_one();
                 }
                 msg = rx.recv() => {
                     let Some(msg) = msg else { break };
@@ -230,8 +234,8 @@ impl Engine {
                         let _guard = guard;
                         if rescan {
                             // Lost events may hide an edit that kept size and mtime.
-                            let same = v.pass_quick()?;
-                            v.pass_hash(&same, &pool, &stop).map(drop)
+                            v.pass_quick()?;
+                            v.pass_hash(&pool, &stop).map(drop)
                         } else {
                             observe_paths(&v, &all)
                         }
@@ -240,6 +244,7 @@ impl Engine {
                     if let Err(e) = r {
                         eprintln!("rnote-engine: watch: {e}");
                     }
+                    self.worked.notify_one();
                 }
             }
         }
@@ -599,9 +604,30 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
         if w.write_all(&reply).await.is_err() {
             break;
         }
+        engine.worked.notify_one();
         if stop {
             engine.shutdown.notify_one();
         }
+    }
+}
+
+/// How long the engine must be quiet before it returns freed heap pages.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const QUIET: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Returns freed heap pages to the OS after each burst of work. glibc keeps
+/// them otherwise, which holds RSS at the peak of the last scan or search.
+/// It sleeps on `worked`, so an idle engine never wakes for it. macOS needs no
+/// trimmer: the engine starts with its large cache off (see the binary).
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+async fn trimmer(engine: Arc<Engine>) {
+    loop {
+        engine.worked.notified().await;
+        while tokio::time::timeout(QUIET, engine.worked.notified())
+            .await
+            .is_ok()
+        {}
+        let _ = tokio::task::spawn_blocking(|| unsafe { libc::malloc_trim(0) }).await;
     }
 }
 
@@ -626,6 +652,8 @@ pub async fn run() -> io::Result<()> {
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
 
     let engine = Engine::new(registry::data_dir())?;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    tokio::spawn(trimmer(engine.clone()));
     engine.open_registered().await;
     let me = unsafe { libc::geteuid() };
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;

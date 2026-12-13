@@ -144,6 +144,9 @@ pub fn parse_query(q: &str) -> Query {
     out
 }
 
+/// The most matches a query ranks by relevance; a query with more comes back in path order.
+const RANK_MAX: i64 = 5000;
+
 /// An FTS5 phrase for one word or phrase that matches where a word starts.
 fn fts_term(t: &str) -> String {
     format!("\"{}\"*", t.replace('"', "\"\""))
@@ -190,16 +193,33 @@ pub(crate) fn run(
 
     let mut sql = String::from("SELECT f.path FROM files f");
     let mut args: Vec<Value> = Vec::new();
+    let mut order = " ORDER BY f.path";
     if !fts_words.is_empty() {
         let m = fts_words
             .iter()
             .map(|t| fts_term(t))
             .collect::<Vec<_>>()
             .join(" AND ");
-        sql += " JOIN (SELECT rowid AS rid, rank FROM fts WHERE fts MATCH ?) m ON m.rid = f.id";
+        // Ranking scores and holds every match, so a broad query takes the
+        // matches in index order, which streams and stops at the limit.
+        let n: i64 = c.query_row(
+            "SELECT count(*) FROM (SELECT 1 FROM fts WHERE fts MATCH ?1 LIMIT ?2)",
+            rusqlite::params![m, RANK_MAX + 1],
+            |r| r.get(0),
+        )?;
+        if n <= RANK_MAX {
+            sql += " JOIN (SELECT rowid AS rid, rank FROM fts WHERE fts MATCH ?) m ON m.rid = f.id WHERE 1";
+            order = " ORDER BY m.rank";
+        } else {
+            sql = String::from(
+                "SELECT f.path FROM fts CROSS JOIN files f ON f.id = fts.rowid WHERE fts MATCH ?",
+            );
+            order = " ORDER BY fts.rowid";
+        }
         args.push(Value::Text(m));
+    } else {
+        sql += " WHERE 1";
     }
-    sql += " WHERE 1";
     for (tag, neg) in &q.tags {
         let not = if *neg { "NOT " } else { "" };
         sql += &format!(
@@ -225,11 +245,7 @@ pub(crate) fn run(
         sql += " AND f.id NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?)";
         args.push(Value::Text(negative.join(" OR ")));
     }
-    sql += if fts_words.is_empty() {
-        " ORDER BY f.path"
-    } else {
-        " ORDER BY m.rank"
-    };
+    sql += order;
     if groups.is_empty() && keep.is_none() {
         sql += " LIMIT ?";
         args.push(Value::Integer(limit as i64));
@@ -516,7 +532,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod sigma_tests {
+mod vault_tests {
     #[test]
     fn a_sigma_prefix_matches_through_search() {
         let d = tempfile::tempdir().unwrap();
@@ -528,5 +544,31 @@ mod sigma_tests {
         for q in ["ΟΣ", "line:(ΟΣ)", "οσμη", "ΟΣΜΗ"] {
             assert_eq!(v.index.search(&root, q, 5).unwrap().len(), 1, "{q}");
         }
+    }
+
+    #[test]
+    fn a_broad_query_streams_matches_with_its_filters() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap().join("v");
+        std::fs::create_dir(&root).unwrap();
+        let n = super::RANK_MAX as usize + 10;
+        for i in 0..n {
+            let extra = if i % 2 == 0 { " odd" } else { "" };
+            std::fs::write(root.join(format!("n{i}.md")), format!("common{extra}\n")).unwrap();
+        }
+        let v = crate::Vault::open(&root, &d.path().join("data")).unwrap();
+        v.pass_quick().unwrap();
+        let hits = v.index.search(&root, "common", 20).unwrap();
+        assert_eq!(hits.len(), 20);
+        assert!(hits.iter().all(|h| h.line == Some(1)));
+        let hits = v.index.search(&root, "common -odd", 50).unwrap();
+        assert_eq!(hits.len(), 50);
+        for h in &hits {
+            let i: usize = h.path[1..h.path.len() - 3].parse().unwrap();
+            assert_eq!(i % 2, 1, "{}", h.path);
+        }
+        let hits = v.index.search(&root, "common path:n4999", 20).unwrap();
+        let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(paths, ["n4999.md"]);
     }
 }

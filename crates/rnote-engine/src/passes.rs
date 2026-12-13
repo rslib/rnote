@@ -2,7 +2,6 @@
 //! text files the quick pass did not touch. Both send each change through
 //! `Vault::observe`, the same path the file watch uses.
 
-use std::collections::HashSet;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -10,7 +9,7 @@ use rayon::prelude::*;
 
 use crate::Result;
 use crate::fsutil::open_in_vault;
-use crate::index::Update;
+use crate::index::{FileRow, Update};
 use crate::vault::{self, Entry, FileMeta, LARGE_FILE};
 use crate::write::Vault;
 
@@ -20,88 +19,86 @@ const HASH_BUF: usize = 64 * 1024;
 /// Files parsed per index transaction on a first open.
 const COLD_CHUNK: usize = 2048;
 
+/// Index rows the hash pass reads and hashes at a time.
+const HASH_CHUNK: usize = 2048;
+
 impl Vault {
     /// Walks the vault and takes in each file whose size or mtime changed, and
-    /// each indexed file that is gone. Returns the text files left for the hash pass.
+    /// each indexed file that is gone. After it, each row matches its file by
+    /// size and mtime, and the hash pass checks the content.
     ///
     /// A vault with an empty index is indexed in bulk with no change records:
     /// its history starts at its first open. All its texts go to the hash pass,
-    /// which saves their first copies.
-    pub fn pass_quick(&self) -> Result<Vec<String>> {
-        let rows = self.index.files()?;
+    /// which saves the first copies that the bulk index could not.
+    pub fn pass_quick(&self) -> Result<()> {
         let entries = vault::walk(&self.root);
-        if rows.is_empty() {
+        if self.index.is_empty()? {
             self.index_cold(&entries)?;
-            return Ok(entries
-                .into_iter()
-                .filter(|e| vault::is_text(&e.path))
-                .map(|e| e.path)
-                .collect());
         }
-        let mut seen = HashSet::with_capacity(entries.len());
+        // Both sides are in byte order of the path, so one merge finds every
+        // change with no map of the whole vault in memory.
+        let mut entries = entries.into_iter().peekable();
         let mut changed = Vec::new();
-        let mut same = Vec::new();
-        for e in entries {
-            match rows.get(&e.path) {
-                Some(r) if r.size == e.meta.size && r.mtime_ns == e.meta.mtime_ns => {
-                    if vault::is_text(&e.path) {
-                        same.push(e.path.clone());
-                    }
-                }
-                _ => changed.push(e.path.clone()),
+        self.index.each_file_by_path(|row: FileRow| {
+            while let Some(e) = entries.next_if(|e| e.path < row.path) {
+                changed.push(e.path);
             }
-            seen.insert(e.path);
-        }
-        changed.extend(rows.into_keys().filter(|p| !seen.contains(p)));
+            match entries.next_if(|e| e.path == row.path) {
+                Some(e) if e.meta.size == row.size && e.meta.mtime_ns == row.mtime_ns => {}
+                Some(e) => changed.push(e.path),
+                None => changed.push(row.path),
+            }
+        })?;
+        changed.extend(entries.map(|e| e.path));
         for p in changed {
             self.observe(&p)?;
         }
-        Ok(same)
+        Ok(())
     }
 
-    /// Hashes `paths` and takes in each one whose hash differs from the index.
-    /// A text that matches but has no copy in the store gets one, so the first
-    /// outside edit of a note can be rolled back.
-    /// Runs on `pool`, which the daemon keeps small so requests stay fast.
-    /// It skips the files left once `stop` is set.
-    pub fn pass_hash(
-        &self,
-        paths: &[String],
-        pool: &rayon::ThreadPool,
-        stop: &AtomicBool,
-    ) -> Result<usize> {
-        let rows = self.index.files()?;
-        let changed: Vec<&String> = pool.install(|| {
-            paths
-                .par_iter()
-                .map_init(
-                    || vec![0u8; HASH_BUF],
-                    |buf, p| {
-                        if stop.load(Ordering::Relaxed) {
-                            return None;
-                        }
-                        let Some(row) = rows.get(p) else {
-                            return Some(p);
-                        };
-                        let h = open_in_vault(&self.root, p)
-                            .and_then(|f| rnote_core::hash_reader(f, buf));
-                        if h.as_ref().ok() != Some(&row.hash) {
-                            return Some(p);
-                        }
-                        if row.size <= LARGE_FILE && !self.store.has(&row.hash) {
-                            self.save_first_copy(p, &row.hash);
-                        }
-                        None
-                    },
-                )
-                .flatten()
-                .collect()
-        });
-        pool.broadcast(|_| crate::store::Store::drop_lazy_packer());
-        for p in &changed {
-            self.observe(p)?;
+    /// Hashes each indexed text file and takes in each one whose hash differs
+    /// from the index. A text that matches but has no copy in the store gets one,
+    /// so the first outside edit of a note can be rolled back.
+    /// It reads the index a chunk at a time, so its memory does not grow with
+    /// the vault. Runs on `pool`, which the daemon keeps small so requests stay
+    /// fast. It stops at the next file once `stop` is set.
+    pub fn pass_hash(&self, pool: &rayon::ThreadPool, stop: &AtomicBool) -> Result<usize> {
+        let mut after = String::new();
+        let mut taken = 0;
+        while !stop.load(Ordering::Relaxed) {
+            let rows = self.index.files_after(&after, HASH_CHUNK)?;
+            let Some(last) = rows.last() else { break };
+            after.clone_from(&last.path);
+            let changed: Vec<&str> = pool.install(|| {
+                rows.par_iter()
+                    .filter(|r| vault::is_text(&r.path))
+                    .map_init(
+                        || vec![0u8; HASH_BUF],
+                        |buf, r| {
+                            if stop.load(Ordering::Relaxed) {
+                                return None;
+                            }
+                            let h = open_in_vault(&self.root, &r.path)
+                                .and_then(|f| rnote_core::hash_reader(f, buf));
+                            if h.as_ref().ok() != Some(&r.hash) {
+                                return Some(r.path.as_str());
+                            }
+                            if r.size <= LARGE_FILE && !self.store.has(&r.hash) {
+                                self.save_first_copy(&r.path, &r.hash);
+                            }
+                            None
+                        },
+                    )
+                    .flatten()
+                    .collect()
+            });
+            for p in &changed {
+                self.observe(p)?;
+            }
+            taken += changed.len();
         }
-        Ok(changed.len())
+        pool.broadcast(|_| crate::store::Store::drop_lazy_packer());
+        Ok(taken)
     }
 
     /// Saves the text of `p` when it still has hash `h`. A failure only costs the
@@ -151,6 +148,7 @@ impl Vault {
             self.index.apply(ups)?;
         }
         rayon::broadcast(|_| crate::store::Store::drop_lazy_packer());
+        self.index.optimize()?;
         self.history
             .add_store_bytes(stored.load(Ordering::Relaxed) as i64)?;
         Ok(())
@@ -180,12 +178,9 @@ mod tests {
             .build()
             .unwrap();
         let v = Vault::open(&root, &d.path().join("data")).unwrap();
-        let all = v.pass_quick().unwrap();
-        assert_eq!(all.len(), 3);
-        assert_eq!(
-            v.pass_hash(&all, &pool, &AtomicBool::new(false)).unwrap(),
-            0
-        );
+        v.pass_quick().unwrap();
+        assert_eq!(v.index.files().unwrap().len(), 3);
+        assert_eq!(v.pass_hash(&pool, &AtomicBool::new(false)).unwrap(), 0);
         let a = v.index.files().unwrap()["a.md"].hash;
         assert_eq!(v.store.get(&a).unwrap(), b"aaaa [[b]]\n");
         assert_eq!(v.index.backlinks("b.md").unwrap().len(), 1);
@@ -205,17 +200,10 @@ mod tests {
         fs::write(root.join("d.md"), "new\n").unwrap();
 
         let v = Vault::open(&root, &d.path().join("data")).unwrap();
-        let same = v.pass_quick().unwrap();
-        assert_eq!(same, ["b.md"]);
+        v.pass_quick().unwrap();
         assert_eq!(v.history.list(None, 10).unwrap().len(), 3);
-        assert_eq!(
-            v.pass_hash(&same, &pool, &AtomicBool::new(false)).unwrap(),
-            1
-        );
-        assert_eq!(
-            v.pass_hash(&same, &pool, &AtomicBool::new(false)).unwrap(),
-            0
-        );
+        assert_eq!(v.pass_hash(&pool, &AtomicBool::new(false)).unwrap(), 1);
+        assert_eq!(v.pass_hash(&pool, &AtomicBool::new(false)).unwrap(), 0);
         let recs = v.history.list(None, 10).unwrap();
         assert_eq!(recs.len(), 4);
         assert!(recs.iter().all(|r| r.writer == "outside"));
