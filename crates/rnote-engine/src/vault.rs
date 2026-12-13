@@ -48,12 +48,13 @@ pub fn is_ignored(rel: &str) -> bool {
 }
 
 pub fn is_note(rel: &str) -> bool {
-    rel.ends_with(".md")
+    rnote_core::strip_md(rel).len() < rel.len()
 }
 
 /// Files that get snapshots, when under `LARGE_FILE`.
 pub fn is_text(rel: &str) -> bool {
-    is_note(rel) || rel.ends_with(".txt") || rel.ends_with(".canvas")
+    let ext = rel.rsplit_once('.').map_or("", |(_, e)| e);
+    is_note(rel) || ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("canvas")
 }
 
 /// Joins a vault path to the vault root, refusing absolute paths and `..`.

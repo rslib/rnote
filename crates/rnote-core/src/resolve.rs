@@ -12,8 +12,15 @@ pub enum Resolution {
 
 /// The lookup key of a vault path: case-folded, without a `.md` extension.
 pub fn note_key(path: &str) -> String {
-    let p = path.strip_suffix(".md").unwrap_or(path);
-    p.to_lowercase()
+    strip_md(path).to_lowercase()
+}
+
+/// `path` without a `.md` extension in any case.
+pub fn strip_md(path: &str) -> &str {
+    match path.len().checked_sub(3) {
+        Some(n) if path.is_char_boundary(n) && path[n..].eq_ignore_ascii_case(".md") => &path[..n],
+        _ => path,
+    }
 }
 
 /// The lookup key of a link target, such as `Folder/Note` or `paper.pdf`.
@@ -36,9 +43,9 @@ pub fn link_matches(key: &str, path: &str) -> bool {
 /// Link resolution ignores case: the exact-case match goes first, else the first by sorted path.
 pub fn pick(target: &str, found: &[&str]) -> Resolution {
     let want = target.trim().trim_start_matches('/');
-    let want = want.strip_suffix(".md").unwrap_or(want);
+    let want = strip_md(want);
     let exact = found.iter().find(|p| {
-        let p = p.strip_suffix(".md").unwrap_or(p);
+        let p = strip_md(p);
         p == want || (p.ends_with(want) && p.as_bytes()[p.len() - want.len() - 1] == b'/')
     });
     match (found.len(), exact.or(found.first())) {
@@ -85,6 +92,9 @@ mod tests {
         assert_eq!(resolve("checkpoint"), found(ckpt));
         assert_eq!(resolve("DFTracer/Checkpoint"), found(ckpt));
         assert_eq!(resolve("Checkpoint.md"), found(ckpt));
+        assert_eq!(resolve("Checkpoint.MD"), found(ckpt));
+        assert_eq!(strip_md("Note.Md"), "Note");
+        assert_eq!(strip_md("é"), "é");
         assert_eq!(resolve("Tracer/Checkpoint"), Resolution::Missing);
         assert_eq!(resolve("mohan2021.pdf"), found("Papers/mohan2021.pdf"));
         assert_eq!(resolve("design.excalidraw"), found("design.excalidraw.md"));
