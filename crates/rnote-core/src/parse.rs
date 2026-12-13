@@ -114,24 +114,44 @@ pub fn parse(text: &str) -> Note {
         }
     }
 
+    let mut skip = Vec::new();
+    let mut prev_space = true;
     for node in root.descendants() {
         let ast = node.data.borrow();
         match &ast.value {
-            NodeValue::Heading(h) => note.headings.push(Heading {
-                level: h.level,
-                text: inline_text(node),
-                range: lines.range(ast.sourcepos, text),
-            }),
+            NodeValue::Heading(h) => {
+                prev_space = true;
+                note.headings.push(Heading {
+                    level: h.level,
+                    text: inline_text(node),
+                    range: lines.range(ast.sourcepos, text),
+                });
+            }
             NodeValue::BlockId(id) => {
                 let at = lines.offset(ast.sourcepos.start, text);
                 if let Some(i) = block_for_id(&note.blocks, at) {
                     note.block_ids.push((id.name.clone(), i));
                 }
             }
-            NodeValue::Text(t) if !inside_link_or_code(node) => inline_tags(t, &mut note.tags),
+            NodeValue::FrontMatter(fm) => skip.push(0..fm.len().min(text.len())),
+            NodeValue::CodeBlock(_)
+            | NodeValue::HtmlBlock(_)
+            | NodeValue::MathBlock(_)
+            | NodeValue::Math(_)
+            | NodeValue::Code(_) => {
+                prev_space = false;
+                skip.push(lines.range(ast.sourcepos, text));
+            }
+            NodeValue::Text(t) if inside_link(node) => {
+                prev_space = t.ends_with(char::is_whitespace);
+            }
+            NodeValue::Text(t) => inline_tags(t, &mut prev_space, &mut note.tags),
+            NodeValue::SoftBreak | NodeValue::LineBreak => prev_space = true,
+            v if v.block() => prev_space = true,
             _ => {}
         }
     }
+    skip.sort_by_key(|r| r.start);
 
     for i in 1..note.blocks.len() {
         let b = &note.blocks[i];
@@ -142,7 +162,7 @@ pub fn parse(text: &str) -> Note {
         }
     }
 
-    note.links = scan::wiki_links(text)
+    note.links = scan::wiki_links(text, &skip)
         .into_iter()
         .map(|l| Link {
             target: text[l.target_range.clone()].to_string(),
@@ -198,7 +218,7 @@ fn inline_text<'a>(node: &'a AstNode<'a>) -> String {
     s
 }
 
-fn inside_link_or_code<'a>(node: &'a AstNode<'a>) -> bool {
+fn inside_link<'a>(node: &'a AstNode<'a>) -> bool {
     node.ancestors().skip(1).any(|a| {
         matches!(
             a.data.borrow().value,
@@ -207,12 +227,11 @@ fn inside_link_or_code<'a>(node: &'a AstNode<'a>) -> bool {
     })
 }
 
-/// Obsidian tags: `#` at the start or after whitespace, then letters, digits, `_`, `-` or `/`, not only digits.
-fn inline_tags(t: &str, out: &mut Vec<String>) {
-    let mut prev_space = true;
+/// Obsidian tags: `#` at the start of a block or after whitespace, then letters, digits, `_`, `-` or `/`, not only digits.
+fn inline_tags(t: &str, prev_space: &mut bool, out: &mut Vec<String>) {
     let mut chars = t.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
-        if c == '#' && prev_space {
+        if c == '#' && *prev_space {
             let start = i + 1;
             let mut end = start;
             while let Some(&(j, n)) = chars.peek() {
@@ -227,10 +246,10 @@ fn inline_tags(t: &str, out: &mut Vec<String>) {
             if !tag.is_empty() && !tag.chars().all(|c| c.is_ascii_digit()) {
                 push_unique(out, tag);
             }
-            prev_space = false;
+            *prev_space = false;
             continue;
         }
-        prev_space = c.is_whitespace();
+        *prev_space = c.is_whitespace();
     }
 }
 
@@ -366,6 +385,25 @@ mod tests {
         let (id, i) = &n.block_ids[0];
         assert_eq!(id, "tbl");
         assert_eq!(n.blocks[*i].kind, BlockKind::Table);
+    }
+
+    fn link_targets(text: &str) -> Vec<String> {
+        parse(text).links.into_iter().map(|l| l.target).collect()
+    }
+
+    #[test]
+    fn no_links_in_front_matter_code_html_or_math() {
+        assert_eq!(link_targets("---\naliases: [[foo]]\n---\n[[real]]\n"), ["real"]);
+        assert_eq!(link_targets("> ```\n> [[q]]\n> ```\n\n[[real]]\n"), ["real"]);
+        assert_eq!(link_targets("- item\n\n      [[ind]]\n\n[[real]]\n"), ["real"]);
+        assert_eq!(link_targets("text\n\n    [[code]]\n\nafter [[real]]\n"), ["real"]);
+        assert_eq!(link_targets("<pre>\n[[h]]\n</pre>\n\nmath $[[m]]$ and [[real]]\n"), ["real"]);
+        assert_eq!(link_targets("`start\n[[inspan]]\nend` [[real]]\n"), ["real"]);
+    }
+
+    #[test]
+    fn tag_needs_whitespace_before_it() {
+        assert_eq!(parse("[[a]]#t1 **b**#t2 `c`#t3 x #ok\n").tags, ["ok"]);
     }
 
     #[test]
