@@ -1064,6 +1064,12 @@ fn a_dirty_editor_merges_the_disk_text_and_saves_once(cx: &mut TestAppContext) {
     cx.simulate_input("!");
     cx.update(|_, cx| view.update(cx, |v, cx| v.saved("h7".into(), cx)));
     assert_eq!(text(&view, cx), "one mine!\n\nTWO\n");
+    assert!(
+        log.borrow().contains(&EditorEvent::RereadWanted),
+        "the held read is read again after the save"
+    );
+    disk(&view, "one theirs\n\nTWO\n", "h6", cx);
+    assert_eq!(text(&view, cx), "one mine!\n\nTWO\n");
     assert!(cx.update(|_, cx| view.read(cx).needs_attention()));
     assert_eq!(cx.update(|_, cx| view.read(cx).conflicts().len()), 1);
 }
@@ -1220,11 +1226,14 @@ fn a_read_of_the_base_held_during_a_save_is_older_than_the_save(cx: &mut TestApp
 #[gpui_kit::test]
 fn a_save_on_the_way_replays_a_newer_read_after_the_reply(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "a\n");
+    let log = events(&view, cx);
     cx.simulate_input("x");
     tick(cx, 1_000);
     disk(&view, "xa\n", "h1", cx);
     disk(&view, "xa\nb\n", "h2", cx);
     cx.update(|_, cx| view.update(cx, |v, cx| v.saved("h1".into(), cx)));
+    assert!(log.borrow().contains(&EditorEvent::RereadWanted));
+    disk(&view, "xa\nb\n", "h2", cx);
     assert_eq!(
         text(&view, cx),
         "xa\nb\n",
@@ -1421,4 +1430,56 @@ fn the_find_start_follows_an_outside_edit(cx: &mut TestAppContext) {
     draw(cx);
     assert_eq!(sel(&view, cx), 13..15);
     assert_eq!(find_label(&view, cx).as_deref(), Some("2 of 2"));
+}
+
+#[gpui_kit::test]
+fn a_read_held_during_a_save_is_read_again_after_it(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "a\n");
+    let log = events(&view, cx);
+    cx.simulate_input("x");
+    tick(cx, 1_000);
+    disk(&view, "old\n", "hold", cx);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.saved("h1".into(), cx)));
+    assert_eq!(
+        text(&view, cx),
+        "xa\n",
+        "a held read may be older than the save: it does not land"
+    );
+    assert!(
+        log.borrow()
+            .iter()
+            .any(|e| matches!(e, EditorEvent::RereadWanted))
+    );
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(text(&view, cx), "a\n", "undo still holds the own edit");
+}
+
+#[gpui_kit::test]
+fn a_save_that_finds_no_note_waits_without_retries(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "one\n\ntwo\n");
+    let log = events(&view, cx);
+    cx.simulate_input("x");
+    tick(cx, 1_000);
+    assert_eq!(saves(&log).len(), 1);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.save_gone(cx)));
+    assert!(
+        cx.update(|_, cx| view.read(cx).is_dirty()),
+        "the edit stays"
+    );
+    assert!(cx.update(|_, cx| view.read(cx).is_save_late(cx)));
+    tick(cx, 20_000);
+    assert_eq!(saves(&log).len(), 1, "no retry timer");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.flush(cx)));
+    assert_eq!(
+        saves(&log).len(),
+        2,
+        "nothing is on the way, so the next save goes"
+    );
+    cx.update(|_, cx| view.update(cx, |v, cx| v.save_gone(cx)));
+    disk(&view, "one\n\nTWO\n", "h2", cx);
+    assert_eq!(
+        text(&view, cx),
+        "xone\n\nTWO\n",
+        "a disk change merges at once, not held for a save"
+    );
 }

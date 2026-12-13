@@ -16,13 +16,17 @@ use crate::style::{
 use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::NoteBody;
 
+/// What a note with bytes that are not valid UTF-8 shows above its text.
+pub const LOSSY: &str = "This note is not valid UTF-8, so rnote opens it read-only.";
+
 /// Room right of the text column, so the caret at a line end is not cut off.
 const EDITOR_SLACK: f32 = 24.0;
 
 /// The editor's type and colors from the theme, with the mockup's sizes.
 pub fn editor_style(look: &Look) -> EditorStyle {
     let p = look.palette;
-    let base = if look.dark_window {
+    let dark = look.config.is_dark(look.dark_window);
+    let base = if dark {
         EditorStyle::default_dark()
     } else {
         EditorStyle::default_light()
@@ -43,7 +47,7 @@ pub fn editor_style(look: &Look) -> EditorStyle {
         ink: fill(p.ink),
         muted: fill(p.muted),
         rule: fill(p.rule),
-        selection: tint(p.rule, if look.dark_window { 0.28 } else { 0.18 }),
+        selection: tint(p.rule, if dark { 0.28 } else { 0.18 }),
         link_line: fill(p.link_line),
         ..base
     }
@@ -208,6 +212,27 @@ pub fn render(
             .text_color(fill(p.muted))
             .child("This note is gone.")
             .into_any_element(),
+        (NoteBody::Lossy(text), _) => v_flex()
+            .id("lossy")
+            .size_full()
+            .overflow_y_scroll()
+            .gap(px(PARA_GAP))
+            .font_family(UI)
+            .child(
+                div()
+                    .text_size(px(13.0))
+                    .text_color(fill(p.muted))
+                    .child(LOSSY),
+            )
+            .child(
+                div()
+                    .text_size(px(BODY_PX))
+                    .line_height(px(BODY_PX * BODY_LINE))
+                    .text_color(fill(p.ink))
+                    .whitespace_normal()
+                    .child(text.clone()),
+            )
+            .into_any_element(),
         (_, Some(e)) => e,
         (_, None) => div().into_any_element(),
     };
@@ -308,5 +333,20 @@ mod tests {
     fn the_crumb_joins_folders() {
         assert_eq!(crumb("Projects/DFTracer/a.md"), "Projects / DFTracer");
         assert_eq!(crumb("a.md"), "");
+    }
+
+    #[test]
+    fn a_dark_theme_on_a_light_window_styles_the_editor_dark() {
+        let config = crate::theme::ThemeConfig {
+            mode: crate::theme::Mode::Dark,
+            ..Default::default()
+        };
+        let look = Look {
+            config,
+            dark_window: false,
+            palette: config.palette(false),
+        };
+        let style = editor_style(&look);
+        assert_eq!(style.selection, tint(look.palette.rule, 0.28));
     }
 }

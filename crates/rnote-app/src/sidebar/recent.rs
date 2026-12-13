@@ -1,7 +1,5 @@
 //! The Recent view as data: change records as rows, newest first, grouped by day.
 
-use std::sync::OnceLock;
-
 use rnote_client::proto::ChangeRecord;
 
 use super::tree;
@@ -184,7 +182,8 @@ fn civil(days: i64) -> (i64, i64, i64) {
 }
 
 /// Seconds east of UTC from a `date +%z` line such as `+0530`.
-pub fn parse_offset(s: &str) -> Option<i64> {
+#[cfg(test)]
+fn parse_offset(s: &str) -> Option<i64> {
     let s = s.trim();
     let (sign, digits) = match s.as_bytes().first()? {
         b'+' => (1, &s[1..]),
@@ -199,19 +198,14 @@ pub fn parse_offset(s: &str) -> Option<i64> {
     Some(sign * (h * 3600 + m * 60))
 }
 
-/// The local offset from UTC in seconds, read once. The standard library has no
-/// time zones and the app has no date crate, so it asks `date`; UTC when that fails.
-pub fn local_offset() -> i64 {
-    static OFFSET: OnceLock<i64> = OnceLock::new();
-    *OFFSET.get_or_init(|| {
-        std::process::Command::new("date")
-            .arg("+%z")
-            .output()
-            .ok()
-            .and_then(|o| String::from_utf8(o.stdout).ok())
-            .and_then(|s| parse_offset(&s))
-            .unwrap_or(0)
-    })
+/// The local offset from UTC in seconds at `at_ms`, from the C library's time zone
+/// rules, so it follows daylight saving time; UTC when they cannot say.
+pub fn local_offset(at_ms: i64) -> i64 {
+    let t = at_ms.div_euclid(1000) as libc::time_t;
+    // SAFETY: `localtime_r` writes only `tm`, which is a plain C struct, and reads `t`.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+    if ok { tm.tm_gmtoff } else { 0 }
 }
 
 /// Now, in ms since 1970.
@@ -355,6 +349,16 @@ mod tests {
         assert_eq!(day_label(today - 1, today), "Yesterday");
         assert_eq!(day_label(today - 4, today), "Dec 9");
         assert_eq!(day_label(today - 365, today), "Dec 13, 2025");
+    }
+
+    #[test]
+    fn the_offset_is_the_one_date_gives_now() {
+        let out = std::process::Command::new("date")
+            .arg("+%z")
+            .output()
+            .unwrap();
+        let want = parse_offset(&String::from_utf8(out.stdout).unwrap()).unwrap();
+        assert_eq!(local_offset(now_ms()), want);
     }
 
     #[test]

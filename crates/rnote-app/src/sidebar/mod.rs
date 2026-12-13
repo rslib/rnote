@@ -254,6 +254,8 @@ impl Sidebar {
         if row.kind != RowKind::Note {
             return;
         }
+        // The note the user is asked about: a note put at its path meanwhile stays.
+        let base = self.vault.read(cx).hash_of(&row.path);
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("Delete {}?", row.name),
@@ -262,9 +264,12 @@ impl Sidebar {
             cx,
         );
         cx.spawn(async move |this, cx| {
+            // The read started with the prompt; it is awaited only after the answer.
             if answer.await == Ok(0) {
+                let base = base.await;
                 this.update(cx, |this, cx| {
-                    this.vault.update(cx, |v, cx| v.delete_note(&row.path, cx));
+                    this.vault
+                        .update(cx, |v, cx| v.delete_note(&row.path, base, cx));
                 })
                 .ok();
             }
@@ -414,8 +419,9 @@ fn agent_dot(p: Palette) -> impl IntoElement {
 impl Sidebar {
     /// Recent: changes newest first under day headings, with the "Agents only" toggle.
     fn recent(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let offset = recent::local_offset();
-        let today = recent::day_of(recent::now_ms(), offset);
+        let now = recent::now_ms();
+        let offset = recent::local_offset(now);
+        let today = recent::day_of(now, offset);
         let vault = self.vault.read(cx);
         let rows = vault.recent.clone();
         let items = recent::items(&rows, today, offset, self.agents_only);
@@ -615,7 +621,7 @@ impl Render for Sidebar {
                 v.fresh,
                 v.state.layout.current().map(str::to_string),
                 self.rows.len(),
-                v.agents.clone(),
+                v.agents().to_vec(),
             )
         };
         if fresh {

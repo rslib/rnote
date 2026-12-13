@@ -208,16 +208,15 @@ impl Finder {
         let started = Instant::now();
         self.selected = 0;
         self.search_task = None;
+        self.hits.clear();
         let names: Vec<&str> = self.commands.iter().map(|c| c.name.as_ref()).collect();
         if let Some(rest) = query.strip_prefix('>') {
             self.notes.clear();
             self.note_total = 0;
-            self.hits.clear();
             self.cmds = self.ranker.names(&names, rest);
         } else {
             (self.notes, self.note_total) = self.ranker.notes(&self.paths, &query, NOTE_LIMIT);
             if query.trim().is_empty() {
-                self.hits.clear();
                 self.cmds.clear();
             } else {
                 self.cmds = self.ranker.names(&names, &query);

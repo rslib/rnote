@@ -3,7 +3,7 @@
 //! from JSON with no allocation per path.
 
 use std::fmt;
-use std::ops::Index;
+use std::ops::{Index, Range};
 
 use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize, Serializer};
@@ -64,37 +64,76 @@ impl Paths {
         self.text.truncate(end);
     }
 
-    /// The list with `edit` applied, then sorted, as `Vec<String>::sort` orders it.
-    fn rebuilt<'a>(&'a self, edit: impl FnOnce(&mut Vec<&'a str>)) -> Paths {
-        let mut v: Vec<&str> = self.iter().collect();
-        edit(&mut v);
-        v.sort_unstable();
-        v.into_iter().collect()
+    fn start(&self, i: usize) -> usize {
+        match i {
+            0 => 0,
+            _ => self.ends[i - 1] as usize,
+        }
     }
 
-    /// Adds `path` and sorts the list.
-    pub fn insert_sorted(&mut self, path: &str) {
-        *self = self.rebuilt(|v| v.push(path));
+    /// The first index of `within` where `pred` turns false; `pred` must hold for a
+    /// leading run of `within` and not after it.
+    fn partition_point(&self, within: Range<usize>, pred: impl Fn(&str) -> bool) -> usize {
+        let (mut lo, mut hi) = (within.start, within.end);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if pred(&self[mid]) {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
     }
 
-    /// Renames the first `from` to `to` and sorts the list; false when `from` is not in it.
-    pub fn rename(&mut self, from: &str, to: &str) -> bool {
-        let Some(i) = self.iter().position(|p| p == from) else {
-            return false;
-        };
-        *self = self.rebuilt(|v| v[i] = to);
-        true
+    /// The paths of `within` that start with `prefix`. The list must be sorted by
+    /// bytes, as the engine lists it, so they are one range.
+    pub fn prefix_range(&self, within: Range<usize>, prefix: &str) -> Range<usize> {
+        let lo = self.partition_point(within.clone(), |p| p < prefix);
+        let hi = self.partition_point(lo..within.end, |p| p.starts_with(prefix));
+        lo..hi
     }
 
-    /// Removes the first `path`; false when it is not in the list.
-    pub fn remove(&mut self, path: &str) -> bool {
-        let Some(i) = self.iter().position(|p| p == path) else {
-            return false;
-        };
-        let mut v: Vec<&str> = self.iter().collect();
-        v.remove(i);
-        *self = v.into_iter().collect();
-        true
+    /// Where `path` is in a list sorted by bytes.
+    fn find(&self, path: &str) -> Option<usize> {
+        let i = self.partition_point(0..self.len(), |p| p < path);
+        (self.get(i) == Some(path)).then_some(i)
+    }
+
+    /// A copy with `path` at its place in byte order. One copy of the text, no sort.
+    pub fn with_inserted(&self, path: &str) -> Paths {
+        let i = self.partition_point(0..self.len(), |p| p < path);
+        let at = self.start(i);
+        let mut text = String::with_capacity(self.text.len() + path.len());
+        text.push_str(&self.text[..at]);
+        text.push_str(path);
+        text.push_str(&self.text[at..]);
+        let add = u32::try_from(path.len()).expect("paths over 4 GB");
+        let mut ends = Vec::with_capacity(self.ends.len() + 1);
+        ends.extend_from_slice(&self.ends[..i]);
+        ends.push(u32::try_from(at + path.len()).expect("paths over 4 GB"));
+        ends.extend(self.ends[i..].iter().map(|e| e + add));
+        Paths { text, ends }
+    }
+
+    /// A copy without `path`, or `None` when the list does not hold it.
+    pub fn with_removed(&self, path: &str) -> Option<Paths> {
+        let i = self.find(path)?;
+        let (at, end) = (self.start(i), self.ends[i] as usize);
+        let mut text = String::with_capacity(self.text.len() - path.len());
+        text.push_str(&self.text[..at]);
+        text.push_str(&self.text[end..]);
+        let cut = u32::try_from(path.len()).expect("paths over 4 GB");
+        let mut ends = Vec::with_capacity(self.ends.len() - 1);
+        ends.extend_from_slice(&self.ends[..i]);
+        ends.extend(self.ends[i + 1..].iter().map(|e| e - cut));
+        Some(Paths { text, ends })
+    }
+
+    /// A copy with `from` renamed to `to` at its place, or `None` when the list does
+    /// not hold `from`.
+    pub fn with_renamed(&self, from: &str, to: &str) -> Option<Paths> {
+        Some(self.with_removed(from)?.with_inserted(to))
     }
 }
 
@@ -273,19 +312,35 @@ mod tests {
     }
 
     #[test]
-    fn edits_sort_as_a_string_list_does() {
-        let mut ps = p(&["b.md", "a.md", "Z.md"]);
-        ps.insert_sorted("c.md");
+    fn edits_keep_a_list_sorted_as_a_string_list_is() {
+        let ps = p(&["Z.md", "a.md", "b.md"]);
+        let ps = ps.with_inserted("c.md");
         assert_eq!(ps, p(&["Z.md", "a.md", "b.md", "c.md"]));
-        assert!(ps.rename("a.md", "x/y.md"));
-        assert_eq!(ps, p(&["Z.md", "b.md", "c.md", "x/y.md"]));
-        assert!(!ps.rename("nope.md", "q.md"));
-        assert!(ps.remove("b.md"));
-        assert_eq!(ps, p(&["Z.md", "c.md", "x/y.md"]));
-        assert!(!ps.remove("b.md"));
-        let mut one = p(&["a.md"]);
-        assert!(one.remove("a.md"));
+        let ps = ps.with_inserted("B.md");
+        assert_eq!(ps, p(&["B.md", "Z.md", "a.md", "b.md", "c.md"]));
+        let ps = ps.with_renamed("a.md", "x/y.md").unwrap();
+        assert_eq!(ps, p(&["B.md", "Z.md", "b.md", "c.md", "x/y.md"]));
+        assert!(ps.with_renamed("nope.md", "q.md").is_none());
+        let ps = ps.with_removed("b.md").unwrap();
+        assert_eq!(ps, p(&["B.md", "Z.md", "c.md", "x/y.md"]));
+        assert!(ps.with_removed("b.md").is_none());
+        let one = p(&["a.md"]).with_removed("a.md").unwrap();
         assert!(one.is_empty());
+        assert_eq!(Paths::default().with_inserted("a.md"), p(&["a.md"]));
+        assert_eq!(
+            p(&["a.md", "\u{e9}.md"]).with_inserted("z.md"),
+            p(&["a.md", "z.md", "\u{e9}.md"]),
+            "byte order"
+        );
+    }
+
+    #[test]
+    fn a_prefix_is_one_range_of_a_sorted_list() {
+        let ps = p(&["a.md", "d.md", "d/a.md", "d/e/b.md", "d0/x.md", "z.md"]);
+        assert_eq!(ps.prefix_range(0..ps.len(), "d/"), 2..4);
+        assert_eq!(ps.prefix_range(3..ps.len(), "d/"), 3..4);
+        assert_eq!(ps.prefix_range(0..ps.len(), "q/"), 5..5);
+        assert_eq!(ps.prefix_range(0..ps.len(), ""), 0..6);
     }
 
     #[test]
@@ -304,5 +359,12 @@ mod tests {
         let got: NoteList = serde_json::from_str(json).unwrap();
         assert_eq!(got.0, p(&["a.md", "Dir/b.md"]));
         assert!(serde_json::from_str::<NoteList>(r#"[{"size":1}]"#).is_err());
+        let json = r#"[{"path":"README.MD"},{"path":".md"},{"path":"d/.md"}]"#;
+        let got: NoteList = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            got.0,
+            p(&["README.MD"]),
+            "the engine's rule: any case, a name"
+        );
     }
 }

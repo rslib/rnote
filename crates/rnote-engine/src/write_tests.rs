@@ -478,7 +478,7 @@ fn crash_in_a_rename_finishes_once_at_start() {
         .unwrap();
     t.v.do_move("old.md", "new.md", None, Some(g), &who)
         .unwrap();
-    t.v.do_write("a.md", t.h("a.md"), after_a, Some(g), &who)
+    t.v.do_write("a.md", t.h("a.md"), after_a, false, Some(g), &who)
         .unwrap();
     // An outside edit puts a.md back to its before text; the replay must not write it again.
     t.put("a.md", "[[old]]\n");
@@ -827,4 +827,68 @@ fn a_delete_behind_a_stale_index_keeps_the_text_history_knows() {
     assert!(t.v.index.file("a.md").unwrap().is_none());
     t.v.rollback(id, &Who::app()).unwrap();
     assert_eq!(t.text("a.md"), "two\n", "undo brings back the newest text");
+}
+
+/// Records an outside change of `rel` whose publish failed, after the disk and
+/// index already match it.
+fn unpublished(t: &T, kind: Kind, rel: &str, parent: Option<Hash>, new: Option<Hash>) -> i64 {
+    let id =
+        t.v.history
+            .record_quiet(&NewRecord {
+                group: None,
+                kind,
+                path: rel,
+                path2: None,
+                parent,
+                new,
+                writer: &Writer::Outside,
+                reason: None,
+            })
+            .unwrap();
+    match fs::read(t.path(rel)) {
+        Ok(b) => stale_index(t, rel, &b, &fs::metadata(t.path(rel)).unwrap()),
+        Err(_) => t.v.index.remove(&[rel.to_string()]).unwrap(),
+    }
+    id
+}
+
+#[test]
+fn rollback_sees_a_later_change_whose_publish_failed() {
+    let t = T::new(&[]);
+    allow_all(&t);
+    let c = t.v.create("A.md", b"same\n", &agent()).unwrap();
+    let h = hash(b"same\n");
+    fs::remove_file(t.path("A.md")).unwrap();
+    unpublished(&t, Kind::Delete, "A.md", Some(h), None);
+    t.put("A.md", "same\n");
+    unpublished(&t, Kind::Create, "A.md", None, Some(h));
+    assert!(matches!(
+        t.v.rollback(c.record, &agent()),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(t.text("A.md"), "same\n", "the newer note stays");
+}
+
+#[test]
+fn rollback_of_a_change_whose_publish_failed_is_not_blocked_by_older_ones() {
+    let t = T::new(&[("a.md", "one\n")]);
+    let two = unpublished_write(&t, "a.md", "two\n");
+    t.v.rollback(two, &Who::app()).unwrap();
+    assert_eq!(t.text("a.md"), "one\n");
+}
+
+#[test]
+fn a_write_over_bytes_that_are_not_utf8_needs_lossy() {
+    let t = T::new(&[]);
+    fs::write(t.path("a.md"), b"one \xff\n").unwrap();
+    t.v.observe("a.md").unwrap();
+    let base = t.h("a.md");
+    assert!(matches!(
+        t.v.write("a.md", base, b"one ?\n", &Who::app()),
+        Err(Error::Bad(_))
+    ));
+    assert_eq!(fs::read(t.path("a.md")).unwrap(), b"one \xff\n");
+    t.v.write_lossy("a.md", base, b"one ?\n", &Who::app())
+        .unwrap();
+    assert_eq!(t.text("a.md"), "one ?\n");
 }

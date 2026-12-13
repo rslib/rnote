@@ -201,7 +201,14 @@ impl Vault {
                 stale,
             };
             for (path, before, after) in &updates {
-                match self.do_write(path, rnote_core::hash(before), after, Some(group), who) {
+                match self.do_write(
+                    path,
+                    rnote_core::hash(before),
+                    after,
+                    false,
+                    Some(group),
+                    who,
+                ) {
                     Ok(_) => r.updated.push(path.clone()),
                     Err(Error::Conflict(_) | Error::NotFound(_)) => r.stale.push(path.clone()),
                     Err(e) => return Err(e),
@@ -248,7 +255,7 @@ impl Vault {
                     rep.missing.push(n.path.clone());
                     continue;
                 };
-                match self.do_write(&n.path, n.before, &after, Some(j.group), &who) {
+                match self.do_write(&n.path, n.before, &after, false, Some(j.group), &who) {
                     Ok(_) => rep.relinked.push(n.path.clone()),
                     Err(Error::Conflict(_) | Error::NotFound(_)) => {}
                     Err(e) => return Err(e),

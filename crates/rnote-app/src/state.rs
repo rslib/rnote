@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -112,10 +112,47 @@ impl AppState {
     }
 }
 
+/// Writes the newest tree cache off the UI thread, one write at a time: a save asked
+/// for while one runs replaces the one that waits.
+#[derive(Clone, Default)]
+pub struct TreeWriter(Arc<Mutex<Queued>>);
+
+#[derive(Default)]
+struct Queued {
+    next: Option<TreeCache>,
+    running: bool,
+}
+
+impl TreeWriter {
+    /// Queues `cache`. True when no writer runs, so the caller starts `run`.
+    fn queue(&self, cache: TreeCache) -> bool {
+        let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        q.next = Some(cache);
+        !std::mem::replace(&mut q.running, true)
+    }
+
+    /// Writes what is queued until nothing is.
+    fn run(&self, path: &Path) {
+        loop {
+            let next = {
+                let mut q = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                let next = q.next.take();
+                q.running = next.is_some();
+                next
+            };
+            let Some(cache) = next else { return };
+            if let Err(e) = cache.save(path) {
+                eprintln!("rnote: cannot save the tree cache: {e}");
+            }
+        }
+    }
+}
+
 /// The loaded files, kept as a global so any view can save a change.
 pub struct Saved {
     pub app: AppState,
     pub tree: TreeCache,
+    tree_writer: TreeWriter,
 }
 
 impl gpui_kit::Global for Saved {}
@@ -125,6 +162,7 @@ impl Saved {
         Saved {
             app: AppState::load(&AppState::path()),
             tree: TreeCache::load(&TreeCache::path()),
+            tree_writer: TreeWriter::default(),
         }
     }
 
@@ -134,9 +172,15 @@ impl Saved {
         }
     }
 
-    pub fn save_tree(&self) {
-        if let Err(e) = self.tree.save(&TreeCache::path()) {
-            eprintln!("rnote: cannot save the tree cache: {e}");
+    /// Saves the tree cache on the background executor. The cache is only a cache,
+    /// so a write still waiting at quit is dropped.
+    pub fn save_tree(cx: &mut gpui_kit::App) {
+        let saved = cx.global::<Saved>();
+        let writer = saved.tree_writer.clone();
+        if writer.queue(saved.tree.clone()) {
+            cx.background_executor()
+                .spawn(async move { writer.run(&TreeCache::path()) })
+                .detach();
         }
     }
 }
@@ -268,5 +312,22 @@ mod tests {
             .insert("/v".into(), Arc::new(["a.md", "d/b.md"].iter().collect()));
         c.save(&f).unwrap();
         assert_eq!(TreeCache::load(&f), c);
+    }
+
+    #[test]
+    fn the_tree_writer_writes_the_newest_cache_once_per_round() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("c.json");
+        let cache = |p: &str| {
+            let mut c = TreeCache::default();
+            c.trees.insert("/v".into(), Arc::new([p].iter().collect()));
+            c
+        };
+        let w = TreeWriter::default();
+        assert!(w.queue(cache("a.md")), "no writer runs: start one");
+        assert!(!w.queue(cache("b.md")), "one waits: it takes the newest");
+        w.run(&f);
+        assert_eq!(TreeCache::load(&f), cache("b.md"));
+        assert!(w.queue(cache("c.md")), "the writer stopped");
     }
 }

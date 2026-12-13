@@ -470,14 +470,17 @@ async fn an_offline_edit_right_after_the_first_open_rolls_back() {
 
 /// The next change event, or a failure after `secs` seconds.
 async fn next_change(s: &mut Subscription, secs: u64) -> ChangeRecord {
-    let ev = tokio::time::timeout(Duration::from_secs(secs), s.next())
-        .await
-        .expect("no event in time")
-        .unwrap()
-        .expect("the stream ended");
-    match ev {
-        Event::Change { record } => *record,
-        Event::Lagged => panic!("the stream lagged"),
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(secs), s.next())
+            .await
+            .expect("no event in time")
+            .unwrap()
+            .expect("the stream ended");
+        match ev {
+            Event::Change { record } => return *record,
+            Event::Lagged => panic!("the stream lagged"),
+            Event::Agents { .. } => {}
+        }
     }
 }
 
@@ -533,6 +536,7 @@ async fn history_after_returns_only_newer_changes() {
             base: hash.as_str().unwrap().to_string(),
             text: text.into(),
             reason: None,
+            lossy: false,
         };
         hash = call(&mut c, vault, None, op).await["hash"].clone();
     }
@@ -570,4 +574,81 @@ async fn agents_lists_a_hello_connection_until_it_closes() {
         (list == serde_json::json!([])).then_some(())
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_read_of_bytes_that_are_not_utf8_says_lossy() {
+    let d = Dirs::new();
+    std::fs::write(d.vault.path().join("bad.md"), b"x \xff\n").unwrap();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    let read = |p: &str| Op::Read { path: p.into() };
+    let bad = call(&mut c, vault, None, read("bad.md")).await;
+    assert_eq!(bad["lossy"], true);
+    let good = call(&mut c, vault, None, read("b.md")).await;
+    assert_eq!(good["lossy"], false);
+    let op = |lossy| Op::Write {
+        path: "bad.md".into(),
+        base: bad["hash"].as_str().unwrap().to_string(),
+        text: bad["text"].as_str().unwrap().to_string(),
+        reason: None,
+        lossy,
+    };
+    let err = c.call(vault, None, &op(false)).await.unwrap_err();
+    assert!(
+        matches!(&err, CallError::Engine(b) if b.kind == ErrorKind::Bad),
+        "{err}"
+    );
+    assert_eq!(
+        std::fs::read(d.vault.path().join("bad.md")).unwrap(),
+        b"x \xff\n"
+    );
+    call(&mut c, vault, None, op(true)).await;
+    assert_eq!(
+        std::fs::read_to_string(d.vault.path().join("bad.md")).unwrap(),
+        "x \u{fffd}\n"
+    );
+}
+
+/// The next agents event, skipping change events.
+async fn next_agents(s: &mut Subscription) -> Vec<String> {
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), s.next())
+            .await
+            .expect("no agents event in time")
+            .unwrap()
+            .expect("the stream ended");
+        if let Event::Agents { agents } = ev {
+            return agents;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_subscriber_hears_when_the_agents_change_once_per_burst() {
+    let d = Dirs::new();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let sub = Client::connect_to(&e.sock).await.unwrap();
+    let mut sub = sub.subscribe(&name, None).await.unwrap();
+    let mut bots = Vec::new();
+    for n in ["b", "a", "a"] {
+        let mut bot = Client::connect_to(&e.sock).await.unwrap();
+        call(&mut bot, None, Some(n), Op::Hello).await;
+        bots.push(bot);
+    }
+    assert_eq!(
+        next_agents(&mut sub).await,
+        ["a", "b"],
+        "one event for the burst"
+    );
+    bots.truncate(1);
+    assert_eq!(next_agents(&mut sub).await, ["b"]);
+    drop(bots);
+    assert!(next_agents(&mut sub).await.is_empty());
+    let list = call(&mut c, None, None, Op::Agents).await;
+    assert_eq!(list, serde_json::json!([]));
 }

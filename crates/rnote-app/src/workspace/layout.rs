@@ -361,10 +361,22 @@ impl Layout {
 
     /// A rename moved `from` to `to`; tabs follow it. A folder moves its notes.
     pub fn rename_path(&mut self, from: &str, to: &str) {
-        for t in self.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()) {
-            if let Some(n) = renamed(t, from, to) {
-                *t = n;
+        for p in &mut self.panes {
+            let mut active = p.tabs.get(p.active).cloned();
+            if let Some(n) = active.as_deref().and_then(|a| renamed(a, from, to)) {
+                active = Some(n);
             }
+            let mut tabs: Vec<String> = Vec::with_capacity(p.tabs.len());
+            for t in p.tabs.drain(..) {
+                let t = renamed(&t, from, to).unwrap_or(t);
+                if !tabs.contains(&t) {
+                    tabs.push(t);
+                }
+            }
+            p.tabs = tabs;
+            p.active = active
+                .and_then(|a| p.tabs.iter().position(|t| *t == a))
+                .unwrap_or(0);
         }
     }
 
@@ -544,5 +556,22 @@ mod tests {
         let mut bad = l;
         bad.panes.pop();
         assert!(!bad.is_valid());
+    }
+
+    #[test]
+    fn a_move_onto_an_open_tab_leaves_one_tab() {
+        let mut l = Layout::default();
+        l.open("a.md");
+        l.open("b.md");
+        l.open("c.md");
+        l.focus_tab(l.focused, 0);
+        l.rename_path("a.md", "b.md");
+        assert_eq!(l.focused_pane().tabs, ["b.md", "c.md"]);
+        assert_eq!(l.current(), Some("b.md"));
+        l.focus_tab(l.focused, 1);
+        l.rename_path("b.md", "c.md");
+        assert_eq!(l.focused_pane().tabs, ["c.md"]);
+        assert_eq!(l.current(), Some("c.md"));
+        assert!(l.is_valid());
     }
 }

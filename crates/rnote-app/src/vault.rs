@@ -1,7 +1,7 @@
 //! One open vault as the views see it: the file list, the open notes, the pane
 //! layout and the calls to the engine. Views read it and call its methods.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,7 +10,7 @@ use rnote_client::proto::{ChangeRecord, ErrorKind, Event, Op};
 use rnote_core::Resolution;
 
 use crate::engine::{
-    Engine, EngineError, HistoryRow, NoteText as Read, Opened, Renamed, Watch, Written,
+    Deleted, Engine, EngineError, HistoryRow, NoteText as Read, Opened, Renamed, Watch, Written,
 };
 use crate::note_view::{self, Backlink};
 use crate::paths::{NoteList, Paths};
@@ -34,9 +34,9 @@ const CATCH_UP_RETRY: Duration = Duration::from_secs(1);
 /// The start of the notice while `history` fails; the engine's error follows.
 const NO_HISTORY: &str = "Cannot read the change history, so outside changes may not show: ";
 
-/// How often the sidebar foot asks for the connected agents: the engine sends no
-/// event when an agent connects or leaves.
-const AGENTS_EVERY: Duration = Duration::from_secs(5);
+/// How many moves and deletes from the stream a later reply of the app's own
+/// change is checked against.
+const STREAMED_KEEP: usize = 256;
 
 /// One row of a `backlinks` reply; the app needs the linking note and where the link is.
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -121,6 +121,166 @@ impl Baseline {
     }
 }
 
+/// A move or delete for the open editors to follow, in record order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PathChange {
+    Moved(String, String),
+    Deleted(String),
+}
+
+/// A change record or a group of them, as a reply or the stream names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Mark {
+    Record(i64),
+    Group(i64),
+}
+
+/// The app's own moves and deletes take effect once: from the reply or from the
+/// stream, whichever comes first.
+#[derive(Debug, Default)]
+struct Applied {
+    /// Applied from a reply; the stream skips them.
+    local: HashSet<Mark>,
+    /// Applied from the stream, newest last; a later reply skips them.
+    streamed: VecDeque<Mark>,
+}
+
+impl Applied {
+    /// A reply of the app's own change, as its records or group. True when the reply
+    /// takes effect now, false when the stream applied it first.
+    fn reply(&mut self, marks: &[Mark]) -> bool {
+        let mut fresh = true;
+        for m in marks {
+            if let Some(i) = self.streamed.iter().position(|s| s == m) {
+                self.streamed.remove(i);
+                fresh = false;
+            } else {
+                self.local.insert(*m);
+            }
+        }
+        fresh
+    }
+
+    /// A record from the stream or a replay. True when it takes effect now, false
+    /// when a reply applied it.
+    fn record(&mut self, r: &ChangeRecord) -> bool {
+        // A group (a rename) may hold many records, so its mark stays.
+        let group = r.group.map(Mark::Group);
+        if self.local.remove(&Mark::Record(r.id)) || group.is_some_and(|g| self.local.contains(&g))
+        {
+            return false;
+        }
+        for m in std::iter::once(Mark::Record(r.id)).chain(group) {
+            if !self.streamed.contains(&m) {
+                self.streamed.push_back(m);
+            }
+        }
+        while self.streamed.len() > STREAMED_KEEP {
+            self.streamed.pop_front();
+        }
+        true
+    }
+}
+
+/// The connected agents, sorted: read each time the stream registers, then kept by
+/// its events. A read that an event overtook is older, so it is dropped.
+#[derive(Debug, Default)]
+struct Agents {
+    list: Vec<String>,
+    read: u64,
+    live: bool,
+}
+
+impl Agents {
+    /// The stream registered: gives the id of the read to start.
+    fn registered(&mut self) -> u64 {
+        self.read += 1;
+        self.live = false;
+        self.read
+    }
+
+    /// The reply of read `id`. True when the list changed.
+    fn reply(&mut self, id: u64, list: Vec<String>) -> bool {
+        id == self.read && !self.live && self.set(list)
+    }
+
+    /// An `agents` event. True when the list changed.
+    fn event(&mut self, list: Vec<String>) -> bool {
+        self.live = true;
+        self.set(list)
+    }
+
+    fn set(&mut self, list: Vec<String>) -> bool {
+        let changed = list != self.list;
+        self.list = list;
+        changed
+    }
+}
+
+/// The reads on the way, newest per path: an older reply, or one for a path that
+/// moved or was deleted meanwhile, is dropped.
+#[derive(Debug, Default)]
+struct Reads {
+    last: u64,
+    /// Per path: the newest read and whether any read on the way was for the editors.
+    open: HashMap<String, (u64, bool)>,
+}
+
+impl Reads {
+    fn start(&mut self, path: &str, to_editors: bool) -> u64 {
+        self.last += 1;
+        let r = self.open.entry(path.to_string()).or_insert((0, false));
+        r.0 = self.last;
+        r.1 |= to_editors;
+        self.last
+    }
+
+    /// Ends read `id` of `path`: whether its text goes to the editors, or `None`
+    /// when the reply is stale.
+    fn finish(&mut self, path: &str, id: u64) -> Option<bool> {
+        match self.open.get(path) {
+            Some(&(newest, to_editors)) if newest == id => {
+                self.open.remove(path);
+                Some(to_editors)
+            }
+            _ => None,
+        }
+    }
+
+    /// Drops the reads of `path` and of the notes under it.
+    fn forget(&mut self, path: &str) {
+        let dir = format!("{path}/");
+        self.open.retain(|p, _| p != path && !p.starts_with(&dir));
+    }
+}
+
+/// The note a read reply shows, and the text and hash it gives open editors. A
+/// lossy text is not the bytes on disk, so no editor takes it.
+fn read_body(n: Read) -> (NoteBody, Option<(String, String)>) {
+    if n.lossy {
+        return (NoteBody::Lossy(n.text.into()), None);
+    }
+    let body = NoteBody::Text(n.text.clone().into(), n.hash.clone().into());
+    (body, Some((n.text, n.hash)))
+}
+
+/// Why a delete failed, for the error line.
+fn delete_error(path: &str, e: &EngineError) -> String {
+    match e.kind {
+        Some(ErrorKind::Conflict) => {
+            format!("{path} changed since you asked to delete it, so it was not deleted.")
+        }
+        _ => format!("Cannot delete {path}: {e}"),
+    }
+}
+
+/// The ids in a `rollback` reply; empty when it holds none.
+fn rollback_ids(v: &serde_json::Value) -> Vec<i64> {
+    v.as_array()
+        .map(|a| a.iter().filter_map(serde_json::Value::as_i64).collect())
+        .unwrap_or_default()
+}
+
 /// The engine, shared by every vault.
 pub struct EngineHandle(pub Arc<Engine>);
 
@@ -132,6 +292,8 @@ pub enum NoteBody {
     Loading,
     /// The text and its hash on disk.
     Text(SharedString, SharedString),
+    /// The note holds bytes that are not valid UTF-8: shown read-only, never saved.
+    Lossy(SharedString),
     Gone,
 }
 
@@ -173,8 +335,9 @@ pub struct Vault {
     pub error: Option<String>,
     /// The engine did not answer within a second.
     pub slow_start: bool,
-    /// Renames since the workspace last looked, so open editors follow their note.
-    pub moves: Vec<(String, String)>,
+    /// Moves and deletes since the workspace last looked, so open editors follow
+    /// their note.
+    pub path_changes: Vec<PathChange>,
     /// Notes another writer changed since the workspace last looked: path, text and
     /// hash, so open editors take the change.
     pub disk: Vec<(String, String, String)>,
@@ -201,11 +364,10 @@ pub struct Vault {
     _slow_task: Option<Task<()>>,
     /// Changes by you, other apps and agents, newest first, for the Recent view.
     pub recent: Vec<recent::Entry>,
-    /// The agents connected to the engine, sorted.
-    pub agents: Vec<String>,
     backlinks: HashMap<String, Backs>,
-    agents_loading: bool,
-    _agents_task: Option<Task<()>>,
+    agents: Agents,
+    applied: Applied,
+    reads: Reads,
 }
 
 impl Vault {
@@ -226,7 +388,7 @@ impl Vault {
             notice: None,
             error: None,
             slow_start: false,
-            moves: Vec::new(),
+            path_changes: Vec::new(),
             disk: Vec::new(),
             writers: HashMap::new(),
             focus_note: true,
@@ -241,10 +403,10 @@ impl Vault {
             notice_task: None,
             _slow_task: None,
             recent: Vec::new(),
-            agents: Vec::new(),
             backlinks: HashMap::new(),
-            agents_loading: false,
-            _agents_task: None,
+            agents: Agents::default(),
+            applied: Applied::default(),
+            reads: Reads::default(),
         };
         let path = v.path.clone();
         cx.global_mut::<Saved>().app.touch_recent(&path);
@@ -298,7 +460,6 @@ impl Vault {
                     smoke::mark(cx, "engine");
                     v.watch_events(cx);
                     v.load_recent(cx);
-                    v.watch_agents(cx);
                     cx.notify();
                 }
                 Err(e) => v.fail(format!("Cannot open the vault: {e}"), cx),
@@ -350,8 +511,8 @@ impl Vault {
         cx.notify();
     }
 
-    /// Points the tree cache at `files`, so the two share one list, and saves it
-    /// when its paths changed.
+    /// Points the tree cache at `files`, so the two share one list, and saves it off
+    /// the UI thread when its paths changed.
     fn cache_tree(&self, cx: &mut App) {
         let saved = cx.global_mut::<Saved>();
         let (same, equal) = match saved.tree.trees.get(&self.path) {
@@ -365,7 +526,7 @@ impl Vault {
                 .insert(self.path.clone(), self.files.clone());
         }
         if !equal {
-            saved.save_tree();
+            Saved::save_tree(cx);
         }
     }
 
@@ -486,18 +647,31 @@ impl Vault {
     }
 
     fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
+        // The stream sends `Lagged` each time it registers, the first time included.
+        match ev {
+            Event::Agents { agents } => {
+                if self.agents.event(agents) {
+                    cx.notify();
+                }
+                return;
+            }
+            Event::Lagged => self.load_agents(cx),
+            Event::Change { .. } => {}
+        }
         // A catch-up plays history first; live records wait so the cursor never passes
         // a record it has not played.
         if let Some((held, lagged)) = &mut self.catching {
             match ev {
                 Event::Lagged => *lagged = true,
                 Event::Change { record } => held.push(*record),
+                Event::Agents { .. } => {}
             }
             return;
         }
         match ev {
             Event::Lagged => self.catch_up(cx),
             Event::Change { record } => self.on_change(*record, false, cx),
+            Event::Agents { .. } => {}
         }
     }
 
@@ -514,25 +688,21 @@ impl Vault {
             return;
         }
         self.note_change(&record, cx);
+        // A move or delete the app made took effect when its reply came.
+        let fresh = self.applied.record(&record);
         match record.kind.as_str() {
             "create" => self.refresh_tree(cx),
             "delete" => {
-                self.forget(&record.path, cx);
+                if fresh {
+                    self.forget(&record.path, cx);
+                }
                 self.refresh_tree(cx);
             }
             "move" => {
-                if let Some(to) = &record.path2 {
-                    self.state.layout.rename_path(&record.path, to);
-                    self.moves.push((record.path.clone(), to.clone()));
-                    if let Some(b) = self.notes.remove(&record.path) {
-                        self.notes.insert(to.clone(), b);
-                    }
-                    if let Some(w) = self.writers.remove(&record.path) {
-                        self.writers.insert(to.clone(), w);
-                    }
-                    self.persist(cx);
+                match &record.path2 {
+                    Some(to) if fresh => self.moved(&record.path, to, !replay, cx),
+                    _ => self.refresh_tree(cx),
                 }
-                self.refresh_tree(cx);
                 cx.notify();
             }
             "write" if self.notes.contains_key(&record.path) => {
@@ -659,16 +829,21 @@ impl Vault {
         let read = self.call::<Read>(Op::Read {
             path: path.to_string(),
         });
+        let id = self.reads.start(path, to_editors);
         let path = path.to_string();
         cx.spawn(async move |this, cx| {
             let r = read.await;
             this.update(cx, |v, cx| {
+                let Some(to_editors) = v.reads.finish(&path, id) else {
+                    return;
+                };
                 let body = match r {
                     Ok(n) => {
-                        if to_editors {
-                            v.disk.push((path.clone(), n.text.clone(), n.hash.clone()));
+                        let (body, text) = read_body(n);
+                        if to_editors && let Some((text, hash)) = text {
+                            v.disk.push((path.clone(), text, hash));
                         }
-                        NoteBody::Text(n.text.into(), n.hash.into())
+                        body
                     }
                     Err(_) => NoteBody::Gone,
                 };
@@ -733,6 +908,7 @@ impl Vault {
             base,
             text,
             reason: None,
+            lossy: false,
         });
         let engine = self.engine.clone();
         let name = self.name.clone();
@@ -772,7 +948,7 @@ impl Vault {
             this.update(cx, |v, cx| match r {
                 Ok(w) => {
                     if !v.files.contains(&path) {
-                        Arc::make_mut(&mut v.files).insert_sorted(&path);
+                        v.files = Arc::new(v.files.with_inserted(&path));
                         v.tree_rev += 1;
                     }
                     let hash = w.hash.unwrap_or_default();
@@ -803,7 +979,9 @@ impl Vault {
             let r = rename.await;
             this.update(cx, |v, cx| match r {
                 Ok(done) => {
-                    v.moved(&from, &to, cx);
+                    if v.applied.reply(&[Mark::Group(done.group)]) {
+                        v.moved(&from, &to, true, cx);
+                    }
                     let n = done.updated.len();
                     v.set_notice(
                         format!("{n} {} updated", if n == 1 { "link" } else { "links" }),
@@ -822,10 +1000,13 @@ impl Vault {
         .detach();
     }
 
-    /// Follows a move in the open tabs, the loaded notes and the tree.
-    fn moved(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+    /// Follows a move in the open tabs, the loaded notes and the tree. A read of the
+    /// old path is dropped; with `read` an open note is read at the new path.
+    fn moved(&mut self, from: &str, to: &str, read: bool, cx: &mut Context<Self>) {
         self.state.layout.rename_path(from, to);
-        self.moves.push((from.to_string(), to.to_string()));
+        self.path_changes
+            .push(PathChange::Moved(from.to_string(), to.to_string()));
+        self.reads.forget(from);
         self.state.last_note = self
             .state
             .last_note
@@ -837,30 +1018,62 @@ impl Vault {
         if let Some(w) = self.writers.remove(from) {
             self.writers.insert(to.to_string(), w);
         }
-        if self.files.contains(from) && Arc::make_mut(&mut self.files).rename(from, to) {
+        if let Some(files) = self.files.with_renamed(from, to) {
+            self.files = Arc::new(files);
             self.tree_rev += 1;
+        }
+        if read && self.notes.contains_key(to) {
+            self.read_note(to, true, cx);
         }
         self.persist(cx);
         self.refresh_tree(cx);
         cx.notify();
     }
 
-    pub fn delete_note(&mut self, path: &str, cx: &mut Context<Self>) {
+    /// The hash of `path` as the app shows it: the loaded text's, else a fresh read's.
+    /// `None` when it cannot be read.
+    pub fn hash_of(&self, path: &str) -> impl Future<Output = Option<String>> + use<> {
+        let known = match self.notes.get(path) {
+            Some(NoteBody::Text(_, h)) => Some(h.to_string()),
+            _ => None,
+        };
+        let read = known.is_none().then(|| {
+            self.call::<Read>(Op::Read {
+                path: path.to_string(),
+            })
+        });
+        async move {
+            match known {
+                Some(h) => Some(h),
+                None => read?.await.ok().map(|n| n.hash),
+            }
+        }
+    }
+
+    /// Deletes `path` if its hash is still `base`, the one the user saw when asked.
+    /// Without a hash nothing is deleted.
+    pub fn delete_note(&mut self, path: &str, base: Option<String>, cx: &mut Context<Self>) {
         self.error = None;
-        let delete = self.call::<serde_json::Value>(Op::Delete {
+        let Some(base) = base else {
+            self.fail(format!("Cannot read {path}, so it was not deleted."), cx);
+            return;
+        };
+        let delete = self.call::<Deleted>(Op::Delete {
             path: path.to_string(),
-            base: None,
+            base: Some(base),
             reason: None,
         });
         let path = path.to_string();
         cx.spawn(async move |this, cx| {
             let r = delete.await;
             this.update(cx, |v, cx| match r {
-                Ok(_) => {
-                    v.forget(&path, cx);
+                Ok(d) => {
+                    if v.applied.reply(&[Mark::Record(d.record)]) {
+                        v.forget(&path, cx);
+                    }
                     v.refresh_tree(cx);
                 }
-                Err(e) => v.fail(format!("Cannot delete {path}: {e}"), cx),
+                Err(e) => v.fail(delete_error(&path, &e), cx),
             })
             .ok();
         })
@@ -871,9 +1084,13 @@ impl Vault {
     /// go with their tabs; one with unsaved edits keeps them.
     fn forget(&mut self, path: &str, cx: &mut Context<Self>) {
         self.state.layout.remove_path(path);
+        self.path_changes
+            .push(PathChange::Deleted(path.to_string()));
+        self.reads.forget(path);
         self.notes.remove(path);
         self.writers.remove(path);
-        if self.files.contains(path) && Arc::make_mut(&mut self.files).remove(path) {
+        if let Some(files) = self.files.with_removed(path) {
+            self.files = Arc::new(files);
             self.tree_rev += 1;
         }
         if self.state.last_note.as_deref() == Some(path) {
@@ -894,23 +1111,26 @@ impl Vault {
         let engine = self.engine.clone();
         let name = self.name.clone();
         cx.spawn(async move |this, cx| {
-            let r: Result<(), String> = async {
+            let r: Result<Vec<i64>, String> = async {
                 let rows = history.await.map_err(|e| e.to_string())?;
                 let id = rows
                     .iter()
                     .find(|r| r.group == Some(u.group))
                     .map(|r| r.id)
                     .ok_or("the rename is no longer in the history")?;
-                engine
+                let done = engine
                     .call::<serde_json::Value>(name.as_deref(), Op::Rollback { change: id })
                     .await
                     .map_err(|e| e.to_string())?;
-                Ok(())
+                Ok(rollback_ids(&done))
             }
             .await;
             this.update(cx, |v, cx| match r {
-                Ok(()) => {
-                    v.moved(&u.to, &u.from, cx);
+                Ok(ids) => {
+                    let marks: Vec<Mark> = ids.into_iter().map(Mark::Record).collect();
+                    if v.applied.reply(&marks) {
+                        v.moved(&u.to, &u.from, true, cx);
+                    }
                     v.set_notice("Rename undone".to_string(), cx);
                 }
                 Err(e) => v.fail(format!("Cannot undo the rename: {e}"), cx),
@@ -1027,33 +1247,15 @@ impl Vault {
         .detach();
     }
 
-    /// Reads the connected agents now and then every `AGENTS_EVERY` while the vault is open.
-    fn watch_agents(&mut self, cx: &mut Context<Self>) {
-        self.load_agents(cx);
-        self._agents_task = Some(cx.spawn(async move |this, cx| {
-            loop {
-                cx.background_executor().timer(AGENTS_EVERY).await;
-                if this.update(cx, |v, cx| v.load_agents(cx)).is_err() {
-                    break;
-                }
-            }
-        }));
-    }
-
+    /// Reads the connected agents after the stream registered: its events carry
+    /// each change after that.
     fn load_agents(&mut self, cx: &mut Context<Self>) {
-        if self.agents_loading || self.name.is_none() {
-            return;
-        }
-        self.agents_loading = true;
+        let id = self.agents.registered();
         let list = self.engine.call::<Vec<String>>(None, Op::Agents);
         cx.spawn(async move |this, cx| {
-            let r = list.await;
+            let Ok(list) = list.await else { return };
             this.update(cx, |v, cx| {
-                v.agents_loading = false;
-                if let Ok(list) = r
-                    && list != v.agents
-                {
-                    v.agents = list;
+                if v.agents.reply(id, list) {
                     cx.notify();
                 }
             })
@@ -1062,8 +1264,12 @@ impl Vault {
         .detach();
     }
 
-    /// Adds a change to Recent, marks the backlinks it can change as stale and asks
-    /// for the agents again, since an agent that writes may have just connected.
+    /// The agents connected to the engine, sorted.
+    pub fn agents(&self) -> &[String] {
+        &self.agents.list
+    }
+
+    /// Adds a change to Recent and marks the backlinks it can change as stale.
     fn note_change(&mut self, record: &ChangeRecord, cx: &mut Context<Self>) {
         recent::merge(&mut self.recent, recent::entry(record), recent::CAP);
         let own = (record.kind == "write").then_some(record.path.as_str());
@@ -1072,9 +1278,6 @@ impl Vault {
             if Some(path.as_str()) != own {
                 b.fresh = false;
             }
-        }
-        if record.writer.starts_with("agent:") {
-            self.load_agents(cx);
         }
         cx.notify();
     }
@@ -1399,5 +1602,129 @@ mod tests {
         assert_eq!(next_page(&[rec(Some(5))], 2), None);
         assert_eq!(next_page(&[], 2), None);
         assert_eq!(next_page(&[rec(None), rec(None)], 2), None, "no cursor");
+    }
+
+    fn own(id: i64, group: Option<i64>, kind: &str) -> ChangeRecord {
+        ChangeRecord {
+            id,
+            group,
+            writer: "app".into(),
+            ..change(id, kind, "Untitled.md", None)
+        }
+    }
+
+    #[test]
+    fn an_own_delete_takes_effect_once_whichever_comes_first() {
+        let mut a = Applied::default();
+        assert!(a.reply(&[Mark::Record(7)]), "the reply comes first");
+        assert!(!a.record(&own(7, None, "delete")), "the stream skips it");
+        assert!(
+            a.record(&own(7, None, "delete")),
+            "a record is skipped only once"
+        );
+        let mut a = Applied::default();
+        assert!(a.record(&own(8, None, "delete")), "the stream comes first");
+        assert!(!a.reply(&[Mark::Record(8)]), "the late reply skips it");
+        assert!(a.record(&own(9, None, "delete")), "another record plays");
+    }
+
+    #[test]
+    fn an_own_rename_skips_every_record_of_its_group() {
+        let mut a = Applied::default();
+        assert!(a.reply(&[Mark::Group(3)]));
+        assert!(!a.record(&own(10, Some(3), "move")));
+        assert!(!a.record(&own(11, Some(3), "write")));
+        assert!(a.record(&own(12, Some(4), "move")));
+        assert!(!a.reply(&[Mark::Group(4)]), "the stream moved it first");
+        assert!(
+            !a.reply(&[Mark::Record(20), Mark::Record(12)]),
+            "a rollback the stream played in part"
+        );
+        assert!(!a.record(&own(20, None, "move")), "its other records skip");
+    }
+
+    #[test]
+    fn the_stream_keeps_a_bounded_list() {
+        let mut a = Applied::default();
+        for id in 0..(STREAMED_KEEP as i64 + 10) {
+            a.record(&own(id, None, "write"));
+        }
+        assert_eq!(a.streamed.len(), STREAMED_KEEP);
+        assert!(a.reply(&[Mark::Record(0)]), "too old to know");
+    }
+
+    #[test]
+    fn a_read_of_a_moved_or_older_path_is_dropped() {
+        let mut r = Reads::default();
+        let a = r.start("A.md", false);
+        r.forget("A.md");
+        assert_eq!(r.finish("A.md", a), None, "the note moved away");
+        let old = r.start("B.md", true);
+        let new = r.start("B.md", false);
+        assert_eq!(r.finish("B.md", old), None, "a newer read is on the way");
+        assert_eq!(
+            r.finish("B.md", new),
+            Some(true),
+            "the newest read takes over the editors' wish"
+        );
+        assert_eq!(r.finish("B.md", new), None);
+        let c = r.start("dir/C.md", false);
+        r.forget("dir");
+        assert_eq!(r.finish("dir/C.md", c), None, "its folder moved");
+    }
+
+    #[test]
+    fn a_lossy_read_shows_read_only_and_never_reaches_an_editor() {
+        let read = |lossy| Read {
+            text: "a\u{fffd}b".into(),
+            hash: "h1".into(),
+            lossy,
+        };
+        let (body, to_editors) = read_body(read(true));
+        assert_eq!(body, NoteBody::Lossy("a\u{fffd}b".into()));
+        assert_eq!(to_editors, None);
+        let (body, to_editors) = read_body(read(false));
+        assert_eq!(body, NoteBody::Text("a\u{fffd}b".into(), "h1".into()));
+        assert_eq!(to_editors, Some(("a\u{fffd}b".into(), "h1".into())));
+    }
+
+    #[test]
+    fn a_delete_refused_for_a_changed_note_says_why() {
+        let e = |kind| EngineError {
+            kind,
+            message: "x".into(),
+        };
+        assert_eq!(
+            delete_error("A.md", &e(Some(ErrorKind::Conflict))),
+            "A.md changed since you asked to delete it, so it was not deleted."
+        );
+        assert_eq!(delete_error("A.md", &e(None)), "Cannot delete A.md: x");
+    }
+
+    #[test]
+    fn rollback_ids_come_from_the_reply() {
+        assert_eq!(rollback_ids(&serde_json::json!([4, 5])), [4, 5]);
+        assert!(rollback_ids(&serde_json::json!({"ok": true})).is_empty());
+    }
+
+    #[test]
+    fn a_read_of_the_agents_that_an_event_overtook_is_dropped() {
+        let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut a = Agents::default();
+        let first = a.registered();
+        assert!(
+            a.event(l(&["agent:b"])),
+            "an event came before the read's reply"
+        );
+        assert!(!a.reply(first, l(&["agent:a"])), "the reply is older");
+        assert_eq!(a.list, l(&["agent:b"]));
+        let again = a.registered();
+        assert!(!a.reply(first, l(&[])), "a read of an earlier stream");
+        assert!(
+            a.reply(again, l(&[])),
+            "the stream came back: its read counts"
+        );
+        assert!(a.list.is_empty());
+        assert!(!a.event(l(&[])), "no change");
     }
 }

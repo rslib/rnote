@@ -48,6 +48,10 @@ pub enum Op {
         text: String,
         #[serde(default)]
         reason: Option<String>,
+        /// Allows replacing stored bytes that are not valid UTF-8, such as after a
+        /// read whose reply said `lossy`; without it such a write is refused.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        lossy: bool,
     },
     Edit {
         path: String,
@@ -100,7 +104,8 @@ pub enum Op {
     /// Names the request's `agent` as the agent of this connection, so `agents`
     /// lists it while the connection stays open.
     Hello,
-    /// The agents with an open connection, sorted.
+    /// The agents with an open connection, sorted. A `subscribe` stream then
+    /// sends `Event::Agents` on each change of this list.
     Agents,
 }
 
@@ -112,6 +117,9 @@ pub enum Event {
     Change { record: Box<ChangeRecord> },
     /// The subscriber fell behind and lost events; read `history` with `after`.
     Lagged,
+    /// The list that `agents` returns changed. Sent once per burst of changes,
+    /// with the list as it is after the burst.
+    Agents { agents: Vec<String> },
 }
 
 /// A change record as the engine sends it.

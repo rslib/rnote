@@ -197,6 +197,9 @@ struct WriteArgs {
     base: String,
     text: String,
     reason: Option<String>,
+    /// Set to replace a note whose `read` said `lossy` (its bytes are not valid UTF-8).
+    #[serde(default)]
+    lossy: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -317,6 +320,7 @@ impl Server {
             base: a.base,
             text: a.text,
             reason: a.reason,
+            lossy: a.lossy,
         };
         self.run(a.vault, op, &ctx).await
     }

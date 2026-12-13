@@ -9,23 +9,68 @@ pub mod proto;
 pub use client::{CallError, Client};
 
 /// Starts this process again once with macOS malloc's large cache off, before any
-/// thread exists; returns only when it is already off or the restart failed.
+/// thread exists; returns when it is already off, the restart failed or the
+/// program runs from an app bundle.
 /// The cache keeps freed large blocks dirty and idle never shrinks it, which held
 /// a 100k-note vault at several MB over its live heap. libmalloc reads
-/// `MallocLargeCache` only at process start. The pid stays the same, and a child
-/// process inherits the setting.
+/// `MallocLargeCache` only at process start. The pid and argv[0] stay the same,
+/// and a child process inherits the setting. `RNOTE_REEXEC=1` marks the restarted
+/// process, so it never restarts twice. A packaged app does not restart: its
+/// Info.plist sets `MallocLargeCache` through `LSEnvironment` instead.
 #[cfg(target_os = "macos")]
 pub fn no_large_cache(name: &str) {
     use std::os::unix::process::CommandExt;
-    if std::env::var_os("MallocLargeCache").is_some() {
+    if std::env::var_os("RNOTE_REEXEC").is_some() || std::env::var_os("MallocLargeCache").is_some()
+    {
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let err = std::process::Command::new(exe)
-        .args(std::env::args_os().skip(1))
+    if in_app_bundle(&exe) {
+        return;
+    }
+    let mut args = std::env::args_os();
+    let mut cmd = std::process::Command::new(exe);
+    if let Some(arg0) = args.next() {
+        cmd.arg0(arg0);
+    }
+    let err = cmd
+        .args(args)
         .env("MallocLargeCache", "0")
+        .env("RNOTE_REEXEC", "1")
         .exec();
     eprintln!("{name}: start without the malloc large cache: {err}");
+}
+
+/// True when `exe` lies in the `Contents/MacOS` folder of a `.app` bundle.
+#[cfg(any(target_os = "macos", test))]
+fn in_app_bundle(exe: &std::path::Path) -> bool {
+    let mut up = exe.ancestors().skip(1).map(std::path::Path::file_name);
+    match (up.next(), up.next(), up.next()) {
+        (Some(Some(m)), Some(Some(c)), Some(Some(app))) => {
+            m == "MacOS"
+                && c == "Contents"
+                && std::path::Path::new(app)
+                    .extension()
+                    .is_some_and(|e| e == "app")
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::in_app_bundle;
+    use std::path::Path;
+
+    #[test]
+    fn an_exe_in_an_app_bundle_is_seen() {
+        assert!(in_app_bundle(Path::new(
+            "/Applications/rnote.app/Contents/MacOS/rnote"
+        )));
+        assert!(!in_app_bundle(Path::new("/usr/local/bin/rnote")));
+        assert!(!in_app_bundle(Path::new("/x/rnote/Contents/MacOS/rnote")));
+        assert!(!in_app_bundle(Path::new("/x/rnote.app/MacOS/rnote")));
+    }
 }

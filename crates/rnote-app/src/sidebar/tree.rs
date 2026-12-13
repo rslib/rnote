@@ -26,13 +26,16 @@ pub struct Row {
     pub kind: RowKind,
 }
 
-/// Whether a path names a note.
+/// Whether a path names a note: a file name ending in `.md` in any case, as the
+/// engine reads it, with a name before it.
 pub fn is_note(path: &str) -> bool {
-    path.len() > 3 && path.ends_with(".md")
+    let name = file_name(path);
+    let stem = rnote_core::strip_md(name);
+    stem.len() < name.len() && !stem.is_empty()
 }
 
 fn stem(name: &str) -> &str {
-    name.strip_suffix(".md").unwrap_or(name)
+    rnote_core::strip_md(name)
 }
 
 fn parent(path: &str) -> &str {
@@ -51,35 +54,47 @@ pub fn title(path: &str) -> &str {
 /// A folder or a note directly under one folder.
 struct Entry<'a> {
     path: &'a str,
-    folder: bool,
+    /// The notes under a folder; none for a note.
+    count: Option<usize>,
 }
 
-/// The paths directly under `dir`, folders first, then names ignoring case.
+/// The paths directly under `dir`, folders first, then names ignoring case. The
+/// list is sorted by bytes, so `dir` and each folder in it are one range of it.
 fn children<'a>(paths: &'a Paths, dir: &str) -> Vec<Entry<'a>> {
-    let skip = if dir.is_empty() { 0 } else { dir.len() + 1 };
+    let (range, skip) = if dir.is_empty() {
+        (0..paths.len(), 0)
+    } else {
+        (
+            paths.prefix_range(0..paths.len(), &format!("{dir}/")),
+            dir.len() + 1,
+        )
+    };
     let mut out: Vec<Entry<'a>> = Vec::new();
-    for p in paths.iter() {
-        let inside =
-            dir.is_empty() || (p.starts_with(dir) && p.as_bytes().get(dir.len()) == Some(&b'/'));
-        if !inside {
-            continue;
-        }
+    let mut i = range.start;
+    while i < range.end {
+        let p = &paths[i];
         match p[skip..].split_once('/') {
             Some((folder, _)) => {
                 let path = &p[..skip + folder.len()];
-                if !out.iter().any(|e| e.folder && e.path == path) {
-                    out.push(Entry { path, folder: true });
-                }
+                let under = paths.prefix_range(i..range.end, &format!("{path}/"));
+                out.push(Entry {
+                    path,
+                    count: Some(under.len()),
+                });
+                i = under.end.max(i + 1);
             }
-            None => out.push(Entry {
-                path: p,
-                folder: false,
-            }),
+            None => {
+                out.push(Entry {
+                    path: p,
+                    count: None,
+                });
+                i += 1;
+            }
         }
     }
     out.sort_by_cached_key(|e| {
         (
-            !e.folder,
+            e.count.is_none(),
             stem(file_name(e.path)).to_lowercase(),
             e.path.to_string(),
         )
@@ -90,10 +105,8 @@ fn children<'a>(paths: &'a Paths, dir: &str) -> Vec<Entry<'a>> {
 fn walk(paths: &Paths, open: &BTreeSet<String>, dir: &str, depth: usize, out: &mut Vec<Row>) {
     for e in children(paths, dir) {
         let name = file_name(e.path);
-        if e.folder {
+        if let Some(count) = e.count {
             let is_open = open.contains(e.path);
-            let under = format!("{}/", e.path);
-            let count = paths.iter().filter(|p| p.starts_with(&under)).count();
             out.push(Row {
                 path: e.path.to_string(),
                 name: name.to_string(),
@@ -160,7 +173,7 @@ pub fn first_note(paths: &Paths) -> Option<&str> {
     let mut dir = "";
     loop {
         let e = children(paths, dir).into_iter().next()?;
-        if !e.folder {
+        if e.count.is_none() {
             return Some(e.path);
         }
         dir = e.path;
@@ -171,7 +184,10 @@ pub fn first_note(paths: &Paths) -> Option<&str> {
 mod tests {
     use super::*;
 
+    /// A list in the engine's order: sorted by bytes.
     fn p(v: &[&str]) -> Paths {
+        let mut v = v.to_vec();
+        v.sort_unstable();
         v.iter().collect()
     }
 
@@ -267,5 +283,54 @@ mod tests {
         assert_eq!(first_note(&p(&["b.md", "z/a.md", "a.md"])), Some("z/a.md"));
         assert_eq!(first_note(&p(&["b.md", "A.md"])), Some("A.md"));
         assert_eq!(first_note(&p(&[])), None);
+    }
+
+    #[test]
+    fn a_note_has_md_in_any_case_after_a_name() {
+        assert!(is_note("a.md") && is_note("d/README.MD") && is_note("x.Md"));
+        assert!(!is_note(".md") && !is_note("d/.MD") && !is_note("a.mdx") && !is_note("md"));
+        assert_eq!(title("d/README.MD"), "README");
+        assert_eq!(renamed_path("README.MD", "b").as_deref(), Some("b.md"));
+    }
+
+    #[test]
+    fn folders_count_their_notes_at_any_depth_among_lookalike_names() {
+        let files = p(&[
+            "d.md",
+            "d/a.md",
+            "d/e/b.md",
+            "d0/c.md",
+            "d/e.md",
+            "e/f/g/h.md",
+        ]);
+        let open: BTreeSet<String> = ["d".to_string(), "e".to_string()].into();
+        let r = rows(&files, &open);
+        assert_eq!(names(&r), ["d", " e", " a", " e", "d0", "e", " f", "d"]);
+        let counts: Vec<usize> = r
+            .iter()
+            .filter_map(|r| match r.kind {
+                RowKind::Folder { count, .. } => Some(count),
+                RowKind::Note => None,
+            })
+            .collect();
+        assert_eq!(counts, [3, 1, 1, 1, 1]);
+    }
+
+    #[test]
+    fn a_wide_vault_lists_fast() {
+        let mut v: Vec<String> = (0..100_000)
+            .map(|i| format!("f{}/n{i}.md", i % 2_000))
+            .collect();
+        v.sort_unstable();
+        let files: Paths = v.iter().collect();
+        let open: BTreeSet<String> = (0..2_000).map(|i| format!("f{i}")).collect();
+        let t = std::time::Instant::now();
+        let r = rows(&files, &open);
+        assert_eq!(r.len(), 102_000);
+        assert!(
+            t.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            t.elapsed()
+        );
     }
 }

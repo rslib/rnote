@@ -1,9 +1,10 @@
 //! The panes: nested splits, a tab row on each and a note in each.
 //! A lone pane puts its tabs in the title bar instead.
 
+mod editors;
 pub mod layout;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
@@ -28,7 +29,8 @@ use crate::style::{
 };
 use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::{NoteBody, Save, Vault};
-use layout::{Axis, Node, PaneId, Rect, renamed};
+use editors::{Ed, EdKey, Editors};
+use layout::{Axis, Node, PaneId, Rect};
 use rnote_editor::Pick;
 
 /// What one pane needs to draw, copied out of the vault.
@@ -55,31 +57,9 @@ pub struct Draft {
     pub name: String,
 }
 
-/// An editor is per pane and note, so a note in two panes has two carets and two scroll spots.
-type EdKey = (PaneId, String);
-
-struct Ed {
-    /// Where the editor is now; a rename moves it.
-    key: EdKey,
-    /// The path where its last save found no note. It keeps its edit until a move
-    /// tells where the note went, or the user drops it at quit.
-    gone: Option<String>,
-    view: Entity<EditorView>,
-    _subs: [Subscription; 2],
-}
-
 pub struct Workspace {
     vault: Entity<Vault>,
-    /// The editor of each open tab that has been shown.
-    editors: HashMap<EdKey, Ed>,
-    /// Editors of closed tabs that still have edits to save.
-    retiring: Vec<Ed>,
-    /// Tabs whose save is late or failed; they show a dot.
-    late: HashSet<EdKey>,
-    /// Tabs whose edits wait on a conflict; they show the banner.
-    stuck: HashSet<EdKey>,
-    /// The conflict that each banner shows, by its index in `conflicts()`.
-    shown: HashMap<EdKey, usize>,
+    eds: Editors<Entity<EditorView>>,
     /// A note and 0-based line to put the caret on when its editor next shows focused.
     jump: Option<(String, usize)>,
     smoke_edit: bool,
@@ -94,11 +74,7 @@ impl Workspace {
         });
         Workspace {
             vault,
-            editors: HashMap::new(),
-            retiring: Vec::new(),
-            late: HashSet::new(),
-            stuck: HashSet::new(),
-            shown: HashMap::new(),
+            eds: Editors::default(),
             jump: None,
             smoke_edit: false,
             _sub: sub,
@@ -116,17 +92,23 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Entity<EditorView> {
         // A closed tab's draft of this note comes back, from whichever pane it was in,
-        // in place of an editor here with no edits of its own.
+        // in place of an editor here with no edits of its own. One whose save found
+        // no note meets the note now at this path through the normal merge.
         let clean_here = self
-            .editors
+            .eds
+            .open
             .get(key)
             .is_none_or(|ed| !ed.view.read(cx).is_dirty());
-        if clean_here && let Some(i) = self.retiring.iter().position(|ed| ed.key.1 == key.1) {
-            let mut ed = self.retiring.remove(i);
+        if clean_here && let Some(i) = self.eds.revivable(&key.1) {
+            let mut ed = self.eds.retiring.remove(i);
             ed.key = key.clone();
-            self.editors.insert(key.clone(), ed);
+            if ed.gone.take().is_some() {
+                let (text, hash) = (text.to_string(), hash.to_string());
+                ed.view.update(cx, |e, cx| e.disk_changed(text, hash, cx));
+            }
+            self.eds.open.insert(key.clone(), ed);
         }
-        if let Some(ed) = self.editors.get(key) {
+        if let Some(ed) = self.eds.open.get(key) {
             let view = ed.view.clone();
             view.update(cx, |e, cx| {
                 e.set_style(style.clone(), cx);
@@ -148,83 +130,50 @@ impl Workspace {
             let e = view.read(cx);
             let (late, stuck) = (e.is_save_late(cx), e.needs_attention());
             let a = if late {
-                this.late.insert(key.clone())
+                this.eds.late.insert(key.clone())
             } else {
-                this.late.remove(&key)
+                this.eds.late.remove(&key)
             };
             let b = if stuck {
-                this.stuck.insert(key)
+                this.eds.stuck.insert(key)
             } else {
-                this.stuck.remove(&key)
+                this.eds.stuck.remove(&key)
             };
             if a || b {
                 cx.notify();
             }
         });
-        self.editors.insert(
+        self.eds.open.insert(
             key.clone(),
-            Ed {
-                key: key.clone(),
-                gone: None,
-                view: view.clone(),
-                _subs: [events, late],
-            },
+            Ed::new(key.clone(), view.clone(), vec![events, late]),
         );
         view
     }
 
     /// Where `view` is now, open or closing.
     fn key_of(&self, view: &Entity<EditorView>) -> Option<EdKey> {
-        self.editors
-            .values()
-            .chain(&self.retiring)
-            .find(|ed| ed.view == *view)
-            .map(|ed| ed.key.clone())
+        self.ed_of(view).map(|ed| ed.key.clone())
     }
 
-    /// Moves the editors of renamed notes to their new paths, closing ones included.
+    fn ed_of(&self, view: &Entity<EditorView>) -> Option<&Ed<Entity<EditorView>>> {
+        self.eds
+            .open
+            .values()
+            .chain(&self.eds.retiring)
+            .find(|ed| ed.view == *view)
+    }
+
+    /// Plays the vault's moves and deletes on the editors, closing ones included.
     fn follow_moves(&mut self, cx: &mut Context<Self>) {
-        let moves = self.vault.update(cx, |v, _| std::mem::take(&mut v.moves));
-        for (from, to) in moves {
-            let keys: Vec<EdKey> = self.editors.keys().cloned().collect();
-            for k in keys {
-                let Some(path) = renamed(&k.1, &from, &to) else {
-                    continue;
-                };
-                let nk = (k.0, path);
-                if let Some(mut ed) = self.editors.remove(&k) {
-                    ed.key = nk.clone();
-                    self.editors.insert(nk.clone(), ed);
-                }
-                if self.late.remove(&k) {
-                    self.late.insert(nk.clone());
-                }
-                if self.stuck.remove(&k) {
-                    self.stuck.insert(nk.clone());
-                }
-                if let Some(i) = self.shown.remove(&k) {
-                    self.shown.insert(nk.clone(), i);
-                }
-            }
-            for ed in &mut self.retiring {
-                if let Some(path) = renamed(&ed.key.1, &from, &to) {
-                    ed.key.1 = path;
-                }
-            }
+        let changes = self
+            .vault
+            .update(cx, |v, _| std::mem::take(&mut v.path_changes));
+        if changes.is_empty() {
+            return;
         }
         // A save that found no note goes again once a move says where the note went.
-        let found: Vec<Entity<EditorView>> = self
-            .editors
-            .values_mut()
-            .chain(&mut self.retiring)
-            .filter(|ed| ed.gone.as_ref().is_some_and(|g| *g != ed.key.1))
-            .map(|ed| {
-                ed.gone = None;
-                ed.view.clone()
-            })
-            .collect();
-        for view in found {
-            view.update(cx, |e, cx| e.save_failed(cx));
+        for view in self.eds.follow(changes) {
+            view.update(cx, |e, cx| e.flush(cx));
         }
     }
 
@@ -237,10 +186,11 @@ impl Workspace {
         self.follow_moves(cx);
         for (path, text, hash) in changed {
             let views: Vec<Entity<EditorView>> = self
-                .editors
+                .eds
+                .open
                 .values()
-                .chain(&self.retiring)
-                .filter(|ed| ed.key.1 == path)
+                .chain(&self.eds.retiring)
+                .filter(|ed| !ed.orphan && ed.key.1 == path)
                 .map(|ed| ed.view.clone())
                 .collect();
             for view in views {
@@ -257,6 +207,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match ev {
+            // A draft of a deleted note has nowhere to go.
+            EditorEvent::SaveRequested { .. } if self.ed_of(&view).is_some_and(|ed| ed.orphan) => {
+                view.update(cx, |e, cx| e.save_gone(cx));
+            }
             EditorEvent::SaveRequested { text, base } => {
                 let path = key.1.clone();
                 let save = self.vault.read(cx).save(&path, text.clone(), base.clone());
@@ -301,10 +255,12 @@ impl Workspace {
             }
             // No note there and no move known yet: keep the edit; a move sends it on.
             Save::Gone => {
+                view.update(cx, |e, cx| e.save_gone(cx));
                 if let Some(ed) = self
-                    .editors
+                    .eds
+                    .open
                     .values_mut()
-                    .chain(&mut self.retiring)
+                    .chain(&mut self.eds.retiring)
                     .find(|ed| ed.view == view)
                 {
                     ed.gone = Some(path.to_string());
@@ -325,12 +281,12 @@ impl Workspace {
     /// Makes conflict `index` of `key`'s editor the one its banner shows, kept in
     /// range, and scrolls the editor to it.
     fn show_conflict(&mut self, key: &EdKey, index: usize, cx: &mut Context<Self>) {
-        let Some(ed) = self.editors.get(key) else {
+        let Some(ed) = self.eds.open.get(key) else {
             return;
         };
         let n = ed.view.read(cx).conflicts().len();
         let i = clamp_shown(Some(index), n);
-        self.shown.insert(key.clone(), i);
+        self.eds.shown.insert(key.clone(), i);
         ed.view.update(cx, |e, cx| {
             if let Some(c) = e.conflicts().get(i) {
                 let line = e.editor().buffer().byte_to_line(c.range_in_merged.start);
@@ -343,16 +299,17 @@ impl Workspace {
     /// The conflict that `key`'s banner shows, in range of the conflicts left.
     fn shown_ix(&self, key: &EdKey, cx: &App) -> usize {
         let n = self
-            .editors
+            .eds
+            .open
             .get(key)
             .map_or(0, |ed| ed.view.read(cx).conflicts().len());
-        clamp_shown(self.shown.get(key).copied(), n)
+        clamp_shown(self.eds.shown.get(key).copied(), n)
     }
 
     /// Settles the conflict that `key`'s banner shows with `pick`; after the last one
     /// autosave starts again.
     fn settle(&mut self, key: &EdKey, pick: Pick, cx: &mut Context<Self>) {
-        let Some(ed) = self.editors.get(key) else {
+        let Some(ed) = self.eds.open.get(key) else {
             return;
         };
         let i = self.shown_ix(key, cx);
@@ -360,11 +317,28 @@ impl Workspace {
         self.show_conflict(key, i, cx);
     }
 
+    fn take_way(&mut self, key: &EdKey, way: Way, cx: &mut Context<Self>) {
+        let i = self.shown_ix(key, cx);
+        match way {
+            Way::Previous => self.show_conflict(key, i.saturating_sub(1), cx),
+            Way::Next => self.show_conflict(key, i + 1, cx),
+            Way::Mine => self.settle(key, Pick::Mine, cx),
+            Way::Theirs => self.settle(key, Pick::Theirs, cx),
+            Way::Both => self.settle(key, Pick::Both, cx),
+            Way::Resume => {
+                if let Some(ed) = self.eds.open.get(key) {
+                    ed.view.update(cx, |e, cx| e.conflicts_resolved(cx));
+                }
+            }
+        }
+    }
+
     /// The lines above a note whose edits wait on a conflict: who changed it, the
     /// conflict shown with its two versions and the ways out.
     fn banner(&self, key: &EdKey, p: Palette, text_x: f32, cx: &mut Context<Self>) -> AnyElement {
         let conflicts = self
-            .editors
+            .eds
+            .open
             .get(key)
             .map(|ed| ed.view.read(cx).conflicts().to_vec())
             .unwrap_or_default();
@@ -376,20 +350,21 @@ impl Workspace {
             1 => format!("{who} changed 1 paragraph you also changed."),
             n => format!("{who} changed {n} paragraphs you also changed."),
         };
-        let button = |label: &'static str,
-                      cx: &mut Context<Self>,
-                      f: fn(&mut Self, &EdKey, &mut Context<Self>)| {
-            let key = key.clone();
-            div()
-                .id(label)
-                .flex_none()
-                .text_color(fill(p.ink))
-                .font_weight(MEDIUM)
-                .cursor_pointer()
-                .hover(|d| d.underline())
-                .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| f(this, &key, cx)))
-        };
+        let buttons: Vec<_> = ways_out(n)
+            .into_iter()
+            .map(|way| {
+                let key = key.clone();
+                div()
+                    .id(way.label())
+                    .flex_none()
+                    .text_color(fill(p.ink))
+                    .font_weight(MEDIUM)
+                    .cursor_pointer()
+                    .hover(|d| d.underline())
+                    .child(way.label())
+                    .on_click(cx.listener(move |this, _, _, cx| this.take_way(&key, way, cx)))
+            })
+            .collect();
         let row = || {
             h_flex()
                 .w_full()
@@ -411,25 +386,7 @@ impl Workspace {
             .when(n > 0, |d| {
                 d.child(div().flex_none().child(format!("{} of {n}", i + 1)))
             })
-            .when(n > 1, |d| {
-                d.child(button("Previous", cx, |this, key, cx| {
-                    let i = this.shown_ix(key, cx);
-                    this.show_conflict(key, i.saturating_sub(1), cx);
-                }))
-                .child(button("Next", cx, |this, key, cx| {
-                    let i = this.shown_ix(key, cx);
-                    this.show_conflict(key, i + 1, cx);
-                }))
-            })
-            .child(button("Keep yours", cx, |this, key, cx| {
-                this.settle(key, Pick::Mine, cx)
-            }))
-            .child(button("Keep theirs", cx, |this, key, cx| {
-                this.settle(key, Pick::Theirs, cx)
-            }))
-            .child(button("Keep both", cx, |this, key, cx| {
-                this.settle(key, Pick::Both, cx)
-            }));
+            .children(buttons);
         let versions = conflicts.get(i).map(|c| {
             let side = |label: &str, text: &str| {
                 div()
@@ -456,33 +413,35 @@ impl Workspace {
 
     /// Sends every unsaved edit now, open tabs and closed ones.
     pub fn flush_all(&mut self, cx: &mut Context<Self>) {
-        for ed in self.editors.values().chain(&self.retiring) {
+        for ed in self.eds.open.values().chain(&self.eds.retiring) {
             ed.view.update(cx, |e, cx| e.flush(cx));
         }
     }
 
     /// True while some edit is not on disk.
     pub fn has_drafts(&self, cx: &App) -> bool {
-        self.editors
+        self.eds
+            .open
             .values()
-            .chain(&self.retiring)
+            .chain(&self.eds.retiring)
             .any(|ed| ed.view.read(cx).is_dirty())
     }
 
     /// True while some edit can still reach the disk without the user.
     pub fn saving(&self, cx: &App) -> bool {
-        self.editors.values().chain(&self.retiring).any(|ed| {
+        self.eds.open.values().chain(&self.eds.retiring).any(|ed| {
             let e = ed.view.read(cx);
-            e.is_dirty() && !e.needs_attention() && ed.gone.is_none()
+            e.is_dirty() && !e.needs_attention() && ed.gone.is_none() && !ed.orphan
         })
     }
 
     /// Every editor's unsaved edits.
     pub fn drafts(&self, cx: &App) -> Vec<Draft> {
         let vault = self.vault.read(cx).title();
-        self.editors
+        self.eds
+            .open
             .values()
-            .chain(&self.retiring)
+            .chain(&self.eds.retiring)
             .filter(|ed| ed.view.read(cx).is_dirty())
             .map(|ed| {
                 let mut h = DefaultHasher::new();
@@ -509,7 +468,7 @@ impl Workspace {
             return;
         };
         let key = (v.state.layout.focused_pane().id, here.to_string());
-        let Some(view) = self.editors.get(&key).map(|ed| ed.view.clone()) else {
+        let Some(view) = self.eds.open.get(&key).map(|ed| ed.view.clone()) else {
             return;
         };
         let Some(target) = link_target(path, |t| v.resolve_link(t)) else {
@@ -752,7 +711,7 @@ impl Workspace {
                         let pane = l.panes.iter().find(|p| p.id == l.focused);
                         let open = pane.and_then(|p| p.tabs.get(p.active)) == Some(&to)
                             && pane.is_some_and(|p| p.tabs.len() > 1);
-                        open && ws.editors.contains_key(&(l.focused, to.clone()))
+                        open && ws.eds.open.contains_key(&(l.focused, to.clone()))
                     })
                     .unwrap_or(false);
                 if shown {
@@ -765,7 +724,8 @@ impl Workspace {
             let next = this
                 .update(cx, |ws, cx| {
                     let l = &ws.vault.read(cx).state.layout;
-                    ws.editors
+                    ws.eds
+                        .open
                         .get(&(l.focused, to.clone()))
                         .map(|ed| ed.view.clone())
                 })
@@ -863,21 +823,17 @@ impl Workspace {
     /// Drops the editors of closed tabs; one with unsaved edits saves first.
     fn sweep(&mut self, open: &HashSet<EdKey>, cx: &mut Context<Self>) {
         let gone: Vec<EdKey> = self
-            .editors
+            .eds
+            .open
             .keys()
             .filter(|k| !open.contains(*k))
             .cloned()
             .collect();
         for k in gone {
-            self.late.remove(&k);
-            self.stuck.remove(&k);
-            self.shown.remove(&k);
-            if let Some(ed) = self.editors.remove(&k) {
-                self.retiring.push(ed);
-            }
+            self.eds.retire(&k, false);
         }
         // A draft that waits on a conflict stays until its tab opens again.
-        self.retiring.retain(|ed| ed.view.read(cx).is_dirty());
+        self.eds.retiring.retain(|ed| ed.view.read(cx).is_dirty());
     }
 
     /// The tabs of pane `v`, as plain text; the open one has the underline.
@@ -896,7 +852,7 @@ impl Workspace {
                 let name = path.rsplit('/').next().unwrap_or(path);
                 let name = name.strip_suffix(".md").unwrap_or(name).to_string();
                 let active = i == v.active;
-                let late = self.late.contains(&(id, path.clone()));
+                let late = self.eds.late.contains(&(id, path.clone()));
                 let line = if v.focused || in_header {
                     fill(p.ink)
                 } else {
@@ -988,7 +944,8 @@ impl Workspace {
             _ => note_view::empty(p),
         };
         let stuck = v.tabs.get(v.active).map(|t| (id, t.clone())).filter(|k| {
-            self.editors
+            self.eds
+                .open
                 .get(k)
                 .is_some_and(|ed| ed.view.read(cx).needs_attention())
         });
@@ -1212,6 +1169,40 @@ fn press(key: &str, cx: &mut AsyncWindowContext) {
     .ok();
 }
 
+/// A button of the conflict banner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Way {
+    Previous,
+    Next,
+    Mine,
+    Theirs,
+    Both,
+    /// No conflict is left, as after an edit over the last one: autosave starts again.
+    Resume,
+}
+
+impl Way {
+    fn label(self) -> &'static str {
+        match self {
+            Way::Previous => "Previous",
+            Way::Next => "Next",
+            Way::Mine => "Keep yours",
+            Way::Theirs => "Keep theirs",
+            Way::Both => "Keep both",
+            Way::Resume => "Resume autosave",
+        }
+    }
+}
+
+/// The banner's buttons with `n` conflicts left.
+fn ways_out(n: usize) -> Vec<Way> {
+    match n {
+        0 => vec![Way::Resume],
+        1 => vec![Way::Mine, Way::Theirs, Way::Both],
+        _ => vec![Way::Previous, Way::Next, Way::Mine, Way::Theirs, Way::Both],
+    }
+}
+
 /// The conflict a banner shows: the one picked, kept in range of the `n` left.
 fn clamp_shown(picked: Option<usize>, n: usize) -> usize {
     picked.unwrap_or(0).min(n.saturating_sub(1))
@@ -1242,7 +1233,7 @@ fn link_target(path: &str, resolve: impl Fn(&str) -> Option<String>) -> Option<S
 
 #[cfg(test)]
 mod tests {
-    use super::{NoteBody, clamp_shown, jump_is_stale, link_target};
+    use super::{NoteBody, Way, clamp_shown, jump_is_stale, link_target, ways_out};
 
     #[test]
     fn a_jump_holds_only_while_its_note_is_the_one_shown() {
@@ -1302,5 +1293,15 @@ mod tests {
         assert_eq!(link_target("A#B.md", resolve), None);
         assert_eq!(link_target("A|B.md", resolve), None);
         assert_eq!(link_target("A.md", resolve).as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn a_pause_with_no_conflict_left_offers_only_to_resume() {
+        assert_eq!(ways_out(0), [Way::Resume]);
+        assert_eq!(ways_out(1), [Way::Mine, Way::Theirs, Way::Both]);
+        assert_eq!(
+            ways_out(2),
+            [Way::Previous, Way::Next, Way::Mine, Way::Theirs, Way::Both]
+        );
     }
 }

@@ -6552,6 +6552,7 @@ dependencies = [
  "dhat",
  "gpui-fast-apple",
  "gpui-kit",
+ "libc",
  "notify",
  "nucleo",
  "rnote-client",

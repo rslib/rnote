@@ -301,3 +301,28 @@ fn losing_the_keyboard_emits_focus_lost(cx: &mut TestAppContext) {
     draw(cx);
     assert_eq!(last(&log), Some(FinderEvent::FocusLost));
 }
+
+#[gpui_kit::test]
+fn a_new_query_drops_the_hits_of_the_old_one(cx: &mut TestAppContext) {
+    let fake = Rc::new(Fake::default());
+    let (view, cx) = open(cx, &fake);
+    let log = events(&view, cx);
+    cx.simulate_input("zz");
+    wait(cx, SEARCH_PAUSE);
+    fake.answer(0, json!([{ "path": "old.md", "line": 1, "snippet": "zz" }]));
+    draw(cx);
+    assert_eq!(rows(&view, cx), vec![Row::Text(0)]);
+    cx.simulate_input("q");
+    draw(cx);
+    assert!(
+        rows(&view, cx).is_empty(),
+        "the old query's hit is not a hit of the new one"
+    );
+    cx.simulate_keystrokes("enter");
+    assert!(
+        !log.borrow()
+            .iter()
+            .any(|e| matches!(e, FinderEvent::Open { .. })),
+        "Return opens no hit of the old query"
+    );
+}

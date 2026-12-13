@@ -426,9 +426,9 @@ impl EditorView {
     /// Another writer changed the note on disk to `text` with `hash`. With no edits
     /// the editor takes the text and saves nothing; with edits it merges as `conflict`
     /// does. Neither is an undo step. While a save is on the way only the latest read
-    /// waits for that save's answer; it plays then unless its hash is the new base.
-    /// After `saved`, a read whose hash is the base the save was sent over asks for a
-    /// fresh read (`RereadWanted`) in its place.
+    /// waits for that save's answer. After `saved`, a held read whose hash is not the
+    /// new base asks for a fresh read (`RereadWanted`) in its place, since it may be
+    /// older than the save; after a failed save it plays.
     /// A change seen while a conflict pauses autosave is left to the save after
     /// `settle`, which meets it on disk.
     pub fn disk_changed(&mut self, text: String, hash: String, cx: &mut Context<Self>) {
@@ -461,20 +461,20 @@ impl EditorView {
         };
         self.sent_at = None;
         self.late_task = None;
-        let sent_over = std::mem::replace(&mut self.base, new_hash);
+        self.base = new_hash;
         self.base_text = text;
         self.failed = false;
         self.retried = false;
         self.fails = 0;
         self.retry_task = None;
-        // A read of `sent_over` came before the write, or another writer put that text
-        // back after it; only a fresh read tells which.
-        if let Some((text, hash)) = self.held_disk.take() {
-            if hash == sent_over {
-                cx.emit(EditorEvent::RereadWanted);
-            } else {
-                self.disk_changed(text, hash, cx);
-            }
+        // A read held during the save may predate it, so only a fresh read tells
+        // whether the disk changed after the save.
+        if self
+            .held_disk
+            .take()
+            .is_some_and(|(_, hash)| hash != self.base)
+        {
+            cx.emit(EditorEvent::RereadWanted);
         }
         if self.dirty && std::mem::take(&mut self.save_again) {
             self.request_save(cx);
@@ -504,6 +504,22 @@ impl EditorView {
         if let Some((text, hash)) = self.held_disk.take() {
             self.disk_changed(text, hash, cx);
         }
+        cx.notify();
+    }
+
+    /// The save found no note at its path. The edit stays dirty and failed with no
+    /// retry timer; the next `flush` or edit sends it again.
+    pub fn save_gone(&mut self, cx: &mut Context<Self>) {
+        if self.in_flight.take().is_none() {
+            return;
+        }
+        self.sent_at = None;
+        self.late_task = None;
+        self.dirty = true;
+        self.failed = true;
+        self.save_again = false;
+        self.retry_task = None;
+        self.held_disk = None;
         cx.notify();
     }
 

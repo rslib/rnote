@@ -295,11 +295,13 @@ impl Vault {
     }
 
     /// Replaces the text of `rel`, which must still hash to `expect`.
+    /// With `utf8`, refuses when the current bytes are not valid UTF-8.
     pub(crate) fn do_write(
         &self,
         rel: &str,
         expect: Hash,
         new: &[u8],
+        utf8: bool,
         group: Option<i64>,
         who: &Who,
     ) -> Result<i64> {
@@ -309,6 +311,11 @@ impl Vault {
             .ok_or_else(|| Error::NotFound(rel.to_string()))?;
         if cur.hash != expect {
             return Err(conflict(rel, "the note changed since it was read"));
+        }
+        if utf8 && std::str::from_utf8(&cur.bytes).is_err() {
+            return Err(Error::Bad(format!(
+                "{rel} is not valid UTF-8 and its read text was lossy; write with lossy to replace it"
+            )));
         }
         self.snap(&cur.bytes)?;
         let new_hash = self.snap(new)?;
@@ -547,12 +554,29 @@ impl Vault {
     }
 
     /// Replaces the whole text; a conflict when the note no longer hashes to `base`.
+    /// Refuses a note whose bytes are not valid UTF-8, since its read text was lossy.
     pub fn write(&self, rel: &str, base: Hash, text: &[u8], who: &Who) -> Result<Change> {
+        self.write_text(rel, base, text, false, who)
+    }
+
+    /// Like `write`, but also replaces bytes that are not valid UTF-8.
+    pub fn write_lossy(&self, rel: &str, base: Hash, text: &[u8], who: &Who) -> Result<Change> {
+        self.write_text(rel, base, text, true, who)
+    }
+
+    fn write_text(
+        &self,
+        rel: &str,
+        base: Hash,
+        text: &[u8],
+        lossy: bool,
+        who: &Who,
+    ) -> Result<Change> {
         who.check(&self.rules, rel, Action::Edit)?;
         text_only(rel)?;
         let id = {
             let _w = self.lock();
-            self.do_write(rel, base, text, None, who)?
+            self.do_write(rel, base, text, !lossy, None, who)?
         };
         self.after_write();
         Ok(Change {
@@ -595,7 +619,7 @@ impl Vault {
             text.push_str(&cur_text[..at]);
             text.push_str(new);
             text.push_str(&cur_text[at + old.len()..]);
-            let id = self.do_write(rel, cur.hash, text.as_bytes(), None, who)?;
+            let id = self.do_write(rel, cur.hash, text.as_bytes(), false, None, who)?;
             (id, rnote_core::hash(text.as_bytes()))
         };
         self.after_write();
@@ -698,6 +722,8 @@ impl Vault {
     pub fn rollback(&self, id: i64, who: &Who) -> Result<Vec<i64>> {
         let out = {
             let _w = self.lock();
+            // Gives each final record a seq first, so `check_later` sees them all.
+            self.history.publish()?;
             let rec = self
                 .history
                 .get(id)?
@@ -822,7 +848,7 @@ impl Vault {
         };
         let new = r.new.unwrap_or(Hash([0; 32]));
         match r.kind {
-            Kind::Write => self.do_write(&r.path, new, &text(r.parent)?, group, who),
+            Kind::Write => self.do_write(&r.path, new, &text(r.parent)?, false, group, who),
             Kind::Create => self.do_delete(&r.path, Some(new), group, who),
             Kind::Delete => self.do_create(&r.path, &text(r.parent)?, group, who),
             Kind::Move => {

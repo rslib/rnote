@@ -17,8 +17,8 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, OwnedRwLockReadGuard, mpsc, watch};
 
-use crate::history::Writer;
-use crate::proto::{ErrorBody, Op, Request};
+use crate::history::{Record, Writer};
+use crate::proto::{ErrorBody, Event, Op, Request};
 use crate::registry::{self, Entry, Registry};
 use crate::write::{Vault, Who};
 use crate::{Error, Result, vault};
@@ -89,6 +89,8 @@ pub struct Engine {
     stopping: AtomicBool,
     /// The agent of each open connection that named one, by connection number.
     agents: Mutex<HashMap<u64, String>>,
+    /// The sorted, deduplicated names of `agents`, watched by each `subscribe` stream.
+    agent_list: watch::Sender<Vec<String>>,
     next_conn: AtomicU64,
     /// Wakes the trimmer after work, so freed heap goes back once the engine is quiet.
     worked: Notify,
@@ -117,6 +119,7 @@ impl Engine {
             shutdown: Notify::new(),
             stopping: AtomicBool::new(false),
             agents: Mutex::new(HashMap::new()),
+            agent_list: watch::Sender::new(Vec::new()),
             next_conn: AtomicU64::new(0),
             worked: Notify::new(),
         }))
@@ -322,12 +325,7 @@ impl Engine {
                 put(out, json!({ "pid": std::process::id(), "vaults": list }))
             }
             Op::Shutdown => put(out, json!({})),
-            Op::Agents => {
-                let mut list: Vec<String> = self.agents.lock().unwrap().values().cloned().collect();
-                list.sort();
-                list.dedup();
-                put(out, list)
-            }
+            Op::Agents => put(out, &*self.agent_list.borrow()),
             op => {
                 let s = self.slot(req.vault.as_deref()).await?;
                 let agent = req.agent;
@@ -409,13 +407,18 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
                 path: &'a str,
                 hash: Hash,
                 text: std::borrow::Cow<'a, str>,
+                /// True when bytes that are not valid UTF-8 became U+FFFD, so `text`
+                /// does not hash to `hash`.
+                lossy: bool,
             }
+            let text = String::from_utf8_lossy(&bytes);
             put(
                 out,
                 Text {
                     path: &path,
                     hash,
-                    text: String::from_utf8_lossy(&bytes),
+                    lossy: matches!(text, std::borrow::Cow::Owned(_)),
+                    text,
                 },
             )
         }
@@ -438,15 +441,24 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             base,
             text,
             reason,
-        } => put(
-            out,
-            v.write(
-                &path,
-                parse_hash(&base)?,
-                text.as_bytes(),
-                &who(&agent, reason),
-            )?,
-        ),
+            lossy,
+        } => {
+            let write = if lossy {
+                Vault::write_lossy
+            } else {
+                Vault::write
+            };
+            put(
+                out,
+                write(
+                    v,
+                    &path,
+                    parse_hash(&base)?,
+                    text.as_bytes(),
+                    &who(&agent, reason),
+                )?,
+            )
+        }
         Op::Edit {
             path,
             base,
@@ -597,15 +609,37 @@ impl ConnAgent<'_> {
         let mut a = self.engine.agents.lock().unwrap();
         if a.get(&self.conn).map(String::as_str) != Some(agent) {
             a.insert(self.conn, agent.to_string());
+            self.engine.publish_agents(&a);
         }
     }
 }
 
 impl Drop for ConnAgent<'_> {
     fn drop(&mut self) {
-        self.engine.agents.lock().unwrap().remove(&self.conn);
+        let mut a = self.engine.agents.lock().unwrap();
+        if a.remove(&self.conn).is_some() {
+            self.engine.publish_agents(&a);
+        }
     }
 }
+
+impl Engine {
+    /// Called with `agents` locked, so two updates cannot publish out of order.
+    fn publish_agents(&self, a: &HashMap<u64, String>) {
+        let mut list: Vec<String> = a.values().cloned().collect();
+        list.sort();
+        list.dedup();
+        self.agent_list.send_if_modified(|l| {
+            let changed = *l != list;
+            *l = list;
+            changed
+        });
+    }
+}
+
+/// How long a `subscribe` stream waits after the agents change before it sends
+/// the list, so a burst of connects and leaves sends one event.
+const AGENTS_QUIET: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// A `subscribe` stream, made before its reply is sent so it misses no record.
 struct Stream {
@@ -613,17 +647,39 @@ struct Stream {
     agent: Option<String>,
     rx: tokio::sync::broadcast::Receiver<i64>,
     closed: watch::Receiver<bool>,
+    agents: watch::Receiver<Vec<String>>,
 }
 
 impl Stream {
-    fn new(slot: Arc<Slot>, agent: Option<String>) -> Stream {
+    fn new(slot: Arc<Slot>, agent: Option<String>, engine: &Engine) -> Stream {
         Stream {
             rx: slot.vault.history.events(),
             closed: slot.closed.subscribe(),
+            agents: engine.agent_list.subscribe(),
             slot,
             agent,
         }
     }
+}
+
+/// Puts the event line for a record read into `line`, or nothing when the
+/// record is gone or hidden. A failed read sends `lagged`, so the subscriber
+/// reads `history` and its cursor never passes the record.
+fn change_line(
+    rec: std::result::Result<Result<Option<Record>>, tokio::task::JoinError>,
+    line: &mut Vec<u8>,
+) {
+    if let Ok(Ok(Some(r))) = rec {
+        line.extend_from_slice(b"{\"event\":\"change\",\"record\":");
+        if serde_json::to_writer(&mut *line, &r).is_ok() {
+            line.extend_from_slice(b"}\n");
+            return;
+        }
+    } else if let Ok(Ok(None)) = rec {
+        return;
+    }
+    line.clear();
+    line.extend_from_slice(b"{\"event\":\"lagged\"}\n");
 }
 
 /// Sends one `Event` line for each final change record that the stream's agent
@@ -639,8 +695,10 @@ async fn stream_events(
         agent,
         mut rx,
         mut closed,
+        mut agents,
     } = st;
     let who = who(&agent, None);
+    let mut sent = agents.borrow_and_update().clone();
     let mut line = Vec::new();
     let mut sink = [0u8; 64];
     while !*closed.borrow_and_update() {
@@ -654,12 +712,10 @@ async fn stream_events(
                         Ok(v.visible(&r, &who)?.then_some(r))
                     })
                     .await;
-                    let Ok(Ok(Some(r))) = rec else { continue };
-                    line.extend_from_slice(b"{\"event\":\"change\",\"record\":");
-                    if serde_json::to_writer(&mut line, &r).is_err() {
+                    change_line(rec, &mut line);
+                    if line.is_empty() {
                         continue;
                     }
-                    line.extend_from_slice(b"}\n");
                 }
                 Err(RecvError::Lagged(_)) => line.extend_from_slice(b"{\"event\":\"lagged\"}\n"),
                 Err(RecvError::Closed) => break,
@@ -669,6 +725,25 @@ async fn stream_events(
                     break;
                 }
                 continue;
+            }
+            r = agents.changed() => {
+                if r.is_err() {
+                    break;
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(AGENTS_QUIET) => {}
+                    _ = closed.wait_for(|c| *c) => break,
+                }
+                let list = agents.borrow_and_update().clone();
+                if list == sent {
+                    continue;
+                }
+                let ev = Event::Agents { agents: list.clone() };
+                if serde_json::to_writer(&mut line, &ev).is_err() {
+                    continue;
+                }
+                line.push(b'\n');
+                sent = list;
             }
             // The client sends nothing on a stream; a read returns only when it leaves.
             n = reader.read(&mut sink) => {
@@ -716,6 +791,8 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
             Ok(_) => {}
         }
         let mut stop = false;
+        // A reply that frees no heap does not wake the trimmer.
+        let mut quiet = false;
         let mut stream = None;
         let req = serde_json::from_str::<Request>(&line);
         let id = req.as_ref().map_or(0, |r| r.id);
@@ -723,6 +800,7 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
         let outcome = match req {
             Ok(req) => {
                 stop = matches!(req.op, Op::Shutdown);
+                quiet = matches!(req.op, Op::Agents);
                 if let Some(a) = &req.agent {
                     conn.set(a);
                 }
@@ -734,7 +812,7 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
                     },
                     Op::Subscribe => match engine.slot(req.vault.as_deref()).await {
                         Ok(s) => {
-                            stream = Some(Stream::new(s, req.agent));
+                            stream = Some(Stream::new(s, req.agent, &engine));
                             put(&mut reply, json!({}))
                         }
                         Err(e) => Err(e),
@@ -753,7 +831,9 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
         if w.write_all(&reply).await.is_err() {
             break;
         }
-        engine.worked.notify_one();
+        if !quiet {
+            engine.worked.notify_one();
+        }
         if stop {
             engine.shutdown.notify_one();
         }
@@ -837,4 +917,19 @@ pub async fn run() -> io::Result<()> {
     let _ = fs::remove_file(&sock);
     drop(lock);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_record_read_sends_lagged() {
+        let mut line = Vec::new();
+        change_line(Ok(Err(Error::Bad("db".into()))), &mut line);
+        assert_eq!(line, b"{\"event\":\"lagged\"}\n");
+        line.clear();
+        change_line(Ok(Ok(None)), &mut line);
+        assert!(line.is_empty(), "a hidden or gone record sends nothing");
+    }
 }
