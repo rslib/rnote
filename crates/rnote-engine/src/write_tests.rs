@@ -147,8 +147,10 @@ fn edit_rebases_on_a_stale_hash() {
     t.v.observe("a.md").unwrap();
     t.v.edit("a.md", base, "beta", "BETA", &agent()).unwrap();
     assert_eq!(t.text("a.md"), "# A\nalpha line changed\n\nBETA line\n");
-    let e = t.v.edit("a.md", base, "alpha line", "x", &agent());
+    let e = t.v.edit("a.md", base, "line changed", "x", &agent());
     assert!(matches!(e, Err(Error::Conflict(_))), "{e:?}");
+    t.v.edit("a.md", base, "alpha", "ALPHA", &agent()).unwrap();
+    assert_eq!(t.text("a.md"), "# A\nALPHA line changed\n\nBETA line\n");
     let unknown = hash(b"never read");
     assert!(matches!(
         t.v.edit("a.md", unknown, "BETA", "b", &agent()),
@@ -241,7 +243,10 @@ fn rename_updates_links_and_rolls_back_as_one() {
             "a.md",
             "see [[Ckpt]] and [[Projects/Ckpt|alias]] and [[other]]\n",
         ),
-        ("b.md", "embed ![[Ckpt.md]] in a table | [[Ckpt\\|x]] |\n"),
+        (
+            "b.md",
+            "embed ![[Ckpt.md]]\n\n| a | b |\n|---|---|\n| [[Ckpt\\|x]] | y |\n",
+        ),
         ("c.md", "no link here\n"),
     ]);
     allow_all(&t);
@@ -265,7 +270,7 @@ fn rename_updates_links_and_rolls_back_as_one() {
     );
     assert_eq!(
         t.text("b.md"),
-        "embed ![[Checkpoint.md]] in a table | [[Checkpoint\\|x]] |\n"
+        "embed ![[Checkpoint.md]]\n\n| a | b |\n|---|---|\n| [[Checkpoint\\|x]] | y |\n"
     );
     let back: Vec<String> =
         t.v.index
@@ -475,10 +480,13 @@ fn crash_in_a_rename_finishes_once_at_start() {
         .unwrap();
     t.v.do_write("a.md", t.h("a.md"), after_a, Some(g), &who)
         .unwrap();
+    // An outside edit puts a.md back to its before text; the replay must not write it again.
+    t.put("a.md", "[[old]]\n");
 
     let t = t.reopen();
     let rep = t.v.recover().unwrap();
     assert_eq!(rep.relinked, ["b.md"]);
+    assert_eq!(t.text("a.md"), "[[old]]\n");
     assert_eq!(t.text("b.md"), "[[new]] too\n");
     let n = t.v.history.group(g).unwrap().len();
     assert_eq!(n, 3);
@@ -526,4 +534,117 @@ fn prune_drops_old_records_over_the_cap_and_keeps_used_texts() {
             assert!(t.v.store.has(h), "record {} lost a text", r.id);
         }
     }
+    assert!(t.v.store.has(&t.h("a.md")), "the current text must stay");
+}
+
+#[test]
+fn rename_to_a_root_name_shared_with_a_subfolder_note() {
+    let t = T::new(&[
+        ("x.md", "x\n"),
+        ("A/New.md", "other\n"),
+        ("a.md", "[[x]]\n"),
+    ]);
+    allow_all(&t);
+    t.v.rename("x.md", "New.md", &agent()).unwrap();
+    let out = t.v.index.outlinks("a.md").unwrap();
+    assert_eq!(out[0].resolved.as_deref(), Some("New.md"));
+}
+
+#[test]
+fn rename_refuses_names_links_cannot_carry() {
+    let t = T::new(&[("x.md", "x\n")]);
+    allow_all(&t);
+    for bad in ["a#b.md", "a|b.md", "a[b.md", "a^b.md"] {
+        assert!(matches!(
+            t.v.rename("x.md", bad, &agent()),
+            Err(Error::Bad(_))
+        ));
+    }
+}
+
+#[test]
+fn agent_rename_leaves_notes_it_may_not_edit() {
+    let t = T::new(&[
+        ("x.md", "x\n"),
+        ("Locked/a.md", "[[x]]\n"),
+        ("b.md", "[[x]]\n"),
+    ]);
+    t.put(
+        ".rnote/rules.toml",
+        "[default]\nrename = \"allow\"\n[folders.Locked]\nedit = \"deny\"\n",
+    );
+    let r = t.v.rename("x.md", "y.md", &agent()).unwrap();
+    assert_eq!(r.updated, ["b.md"]);
+    assert_eq!(r.stale, ["Locked/a.md"]);
+    assert_eq!(t.text("Locked/a.md"), "[[x]]\n");
+}
+
+#[test]
+fn rename_sees_a_link_the_watch_has_not_reported() {
+    let t = T::new(&[("x.md", "x\n")]);
+    allow_all(&t);
+    t.put("late.md", "[[x]]\n");
+    t.v.rename("x.md", "y.md", &agent()).unwrap();
+    assert_eq!(t.text("late.md"), "[[y]]\n");
+}
+
+#[test]
+fn group_rollback_checks_every_record_first() {
+    let t = T::new(&[("x.md", "x\n"), ("a.md", "[[x]]\n"), ("b.md", "[[x]] b\n")]);
+    allow_all(&t);
+    let r = t.v.rename("x.md", "y.md", &agent()).unwrap();
+    t.put("b.md", "someone else\n");
+    let first = t.v.history.group(r.group).unwrap()[0].id;
+    assert!(matches!(
+        t.v.rollback(first, &agent()),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(t.text("a.md"), "[[y]]\n");
+    assert!(t.path("y.md").exists());
+}
+
+#[test]
+fn history_hides_records_an_agent_may_not_read() {
+    let t = T::new(&[("Secret/s.md", "s\n"), ("a.md", "a\n")]);
+    t.put(".rnote/rules.toml", "[folders.Secret]\nread = \"deny\"\n");
+    t.v.write("a.md", t.h("a.md"), b"a2\n", &Who::app())
+        .unwrap();
+    let seen: Vec<String> =
+        t.v.history(None, 10, &agent())
+            .unwrap()
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
+    assert!(seen.iter().all(|p| !p.starts_with("Secret")), "{seen:?}");
+    assert!(!seen.is_empty());
+    assert_eq!(
+        t.v.history(None, 10, &Who::app()).unwrap().len(),
+        seen.len() + 1
+    );
+}
+
+#[test]
+fn writes_refuse_symlinked_folders_and_odd_spellings() {
+    let t = T::new(&[("Projects/a.md", "a\n")]);
+    let out = tempfile::tempdir().unwrap();
+    std::os::unix::fs::symlink(out.path(), t.path("out")).unwrap();
+    assert!(matches!(
+        t.v.create("out/x.md", b"x", &agent()),
+        Err(Error::Denied(_))
+    ));
+    allow_all(&t);
+    assert!(matches!(
+        t.v.rename("Projects/a.md", "out/a.md", &agent()),
+        Err(Error::Denied(_))
+    ));
+    assert!(fs::read_dir(out.path()).unwrap().next().is_none());
+    assert!(matches!(
+        t.v.create(".RNOTE/x.md", b"x", &agent()),
+        Err(Error::Denied(_))
+    ));
+    assert!(matches!(
+        t.v.create("projects/b.md", b"x", &agent()),
+        Err(Error::Bad(_))
+    ));
+    t.v.create("Projects/b.md", b"x", &agent()).unwrap();
 }

@@ -89,6 +89,14 @@ impl Writer {
             Writer::Outside => "outside".into(),
         }
     }
+
+    pub fn from_label(s: &str) -> Writer {
+        match s {
+            "app" => Writer::App,
+            "outside" => Writer::Outside,
+            s => Writer::Agent(s.strip_prefix("agent:").unwrap_or(s).to_string()),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -295,13 +303,33 @@ impl History {
 
     /// Records newest first, for one path (as source or move target) or for the whole vault.
     pub fn list(&self, path: Option<&str>, limit: usize) -> Result<Vec<Record>> {
-        match path {
-            Some(p) => self.query(
-                &format!("SELECT {COLS} FROM changes WHERE path = ?1 OR path2 = ?1 ORDER BY id DESC LIMIT ?2"),
-                params![p, limit as i64],
+        self.list_before(path, None, limit)
+    }
+
+    /// Like `list`, starting below record `before` when given.
+    pub fn list_before(
+        &self,
+        path: Option<&str>,
+        before: Option<i64>,
+        limit: usize,
+    ) -> Result<Vec<Record>> {
+        let before = before.unwrap_or(i64::MAX);
+        self.query(
+            &format!(
+                "SELECT {COLS} FROM changes WHERE id < ?1 AND (?2 IS NULL OR path = ?2 OR path2 = ?2)
+                 ORDER BY id DESC LIMIT ?3"
             ),
-            None => self.query(&format!("SELECT {COLS} FROM changes ORDER BY id DESC LIMIT ?1"), [limit as i64]),
-        }
+            params![before, path, limit as i64],
+        )
+    }
+
+    /// Every before and after hash in a running rename journal.
+    pub fn journal_hashes(&self) -> Result<std::collections::HashSet<Hash>> {
+        Ok(self
+            .journal_running()?
+            .into_iter()
+            .flat_map(|j| j.notes.into_iter().flat_map(|n| [n.before, n.after]))
+            .collect())
     }
 
     pub fn journal_begin(&self, j: &Journal) -> Result<()> {

@@ -20,7 +20,7 @@ use crate::vault::{FileMeta, LARGE_FILE, is_note};
 const READERS: usize = 3;
 
 /// Bump on any schema change; an index with another version is dropped and built again.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 const DROP: &str = "
 DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS links; DROP TABLE IF EXISTS tags;
@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS files(
     hash BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS files_name ON files(name_key);
+CREATE INDEX IF NOT EXISTS files_hash ON files(hash);
 CREATE TABLE IF NOT EXISTS links(
     src INTEGER NOT NULL,
     ord INTEGER NOT NULL,
@@ -448,6 +449,17 @@ impl Index {
             )?;
             let rows = st.query_map([id], |r| r.get(0))?;
             Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// True when some file's current text has hash `h`.
+    pub fn has_hash(&self, h: &Hash) -> Result<bool> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM files WHERE hash = ?1)",
+                [&h.0[..]],
+                |r| r.get(0),
+            )?)
         })
     }
 

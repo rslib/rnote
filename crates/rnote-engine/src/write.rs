@@ -2,6 +2,7 @@
 //! design sets: snapshot, pending change record, temp file, hash check, rename,
 //! done. One lock per vault keeps the writes in one order.
 
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write as _};
 use std::ops::Range;
@@ -14,7 +15,7 @@ use rnote_core::Hash;
 use crate::fsutil::{self, open_in_vault, sync_dir};
 use crate::history::{History, Kind, NewRecord, Record, State, Writer};
 use crate::index::{Index, Update};
-use crate::rules::{Action, Rules};
+use crate::rules::{Action, Rule, Rules};
 use crate::store::Store;
 use crate::vault::{self, FileMeta, LARGE_FILE, MOVE_PREFIX, TMP_PREFIX};
 use crate::{Error, Result};
@@ -25,6 +26,8 @@ pub const KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
 pub const STORE_CAP: u64 = 1 << 30;
 /// A stored text that no record uses (a `read` snapshot kept for an edit rebase) goes after this age.
 const LOOSE_TEXT_MS: u128 = 24 * 3600 * 1000;
+/// Records read per page when history is filtered by folder rules.
+const HISTORY_PAGE: usize = 200;
 
 /// Who asks for a change, and the optional one-line reason it gives.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,13 +58,19 @@ impl Who {
             _ => Ok(()),
         }
     }
+
+    pub(crate) fn allowed(&self, rules: &Rules, path: &str, action: Action) -> Result<bool> {
+        Ok(match self.writer {
+            Writer::Agent(_) => rules.rule(path, action)? == Rule::Allow,
+            _ => true,
+        })
+    }
 }
 
 /// A file as read from disk, from one open.
 pub(crate) struct Disk {
     pub bytes: Vec<u8>,
     pub hash: Hash,
-    pub nlink: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -89,6 +98,16 @@ fn parent(p: &Path) -> &Path {
     p.parent().unwrap_or(Path::new("."))
 }
 
+fn name_of(rel: &str) -> &str {
+    rel.rsplit('/').next().unwrap_or(rel)
+}
+
+fn read_all(mut f: &fs::File) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 impl Vault {
     /// Opens a vault at `root` with its index, history and store under `data`.
     pub fn open(root: &Path, data: &Path) -> Result<Vault> {
@@ -109,40 +128,55 @@ impl Vault {
         self.writer.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The full path of a vault file that changes may touch. No folder on the way
+    /// may be a symlink, so a create or move cannot land outside the vault.
     pub(crate) fn full(&self, rel: &str) -> Result<PathBuf> {
-        let p =
-            vault::join(&self.root, rel).ok_or_else(|| Error::Bad(format!("bad path: {rel}")))?;
+        let p = self.full_any(rel)?;
         if vault::is_ignored(rel) {
             return Err(Error::Denied(format!("{rel} is not a vault file")));
+        }
+        let mut dir = self.root.clone();
+        let folders: Vec<&str> = rel.split('/').collect();
+        for f in &folders[..folders.len() - 1] {
+            dir.push(f);
+            match fs::symlink_metadata(&dir) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(Error::Denied(format!("{rel} goes through a symlink")));
+                }
+                Ok(m) if !m.is_dir() => return Err(Error::Bad(format!("{rel}: {f} is a file"))),
+                Ok(_) => {}
+                Err(_) => break,
+            }
         }
         Ok(p)
     }
 
-    pub(crate) fn read_disk(&self, rel: &str) -> Result<Option<Disk>> {
-        match open_in_vault(&self.root, rel) {
-            Ok(mut f) => {
-                let nlink = f.metadata()?.nlink();
-                let mut bytes = Vec::new();
-                f.read_to_end(&mut bytes)?;
-                Ok(Some(Disk {
-                    hash: rnote_core::hash(&bytes),
-                    bytes,
-                    nlink,
-                }))
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(e.into()),
-        }
+    /// A vault path, ignored names allowed, for the temp names recovery looks at.
+    pub(crate) fn full_any(&self, rel: &str) -> Result<PathBuf> {
+        vault::join(&self.root, rel).ok_or_else(|| Error::Bad(format!("bad path: {rel}")))
     }
 
-    /// Like `read_disk`, but only for the exact name: on a case-insensitive disk
-    /// `note.md` also opens `Note.md`, and a write through it would rename the file.
+    /// Reads `rel` when an entry with exactly that name exists: on a
+    /// case-insensitive disk `note.md` also opens `Note.md`, and a write through
+    /// it would rename the file.
     pub(crate) fn read_exact(&self, rel: &str) -> Result<Option<Disk>> {
-        let d = self.read_disk(rel)?;
-        if d.is_some() && self.index.file(rel)?.is_none() && !self.exists_exact(rel)? {
+        let f = match open_in_vault(&self.root, rel) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if !fsutil::has_name(&f, name_of(rel).as_ref()) && !self.exists_exact(rel)? {
             return Ok(None);
         }
-        Ok(d)
+        let bytes = read_all(&f)?;
+        Ok(Some(Disk {
+            hash: rnote_core::hash(&bytes),
+            bytes,
+        }))
+    }
+
+    fn hash_exact(&self, rel: &str) -> Result<Option<Hash>> {
+        Ok(self.read_exact(rel)?.map(|d| d.hash))
     }
 
     /// True when the folder holds an entry named exactly like the last segment of `rel`.
@@ -156,9 +190,51 @@ impl Vault {
         }
     }
 
-    /// A vault path, ignored names allowed, for the temp names recovery looks at.
-    pub(crate) fn full_any(&self, rel: &str) -> Result<PathBuf> {
-        vault::join(&self.root, rel).ok_or_else(|| Error::Bad(format!("bad path: {rel}")))
+    /// Another entry in the folder of `rel` with the same name when case is
+    /// ignored, other than `except` (the source of a case-only move).
+    fn clash(&self, rel: &str, except: Option<&str>) -> Result<Option<String>> {
+        let full = self.full_any(rel)?;
+        let want = name_of(rel).to_lowercase();
+        let skip = except.map(name_of);
+        let rd = match fs::read_dir(parent(&full)) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(rd.flatten().find_map(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            (n.to_lowercase() == want && Some(n.as_str()) != skip).then_some(n)
+        }))
+    }
+
+    /// Refuses a new path whose folders exist on disk under another spelling,
+    /// so the index never holds two spellings of one folder.
+    fn check_folder_case(&self, rel: &str) -> Result<()> {
+        let parts: Vec<&str> = rel.split('/').collect();
+        let mut dir = self.root.clone();
+        for part in &parts[..parts.len() - 1] {
+            let Ok(rd) = fs::read_dir(&dir) else {
+                return Ok(());
+            };
+            let names: Vec<String> = rd
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            if names.iter().any(|n| n == part) {
+                dir.push(part);
+                continue;
+            }
+            if let Some(n) = names
+                .iter()
+                .find(|n| n.to_lowercase() == part.to_lowercase())
+            {
+                return Err(Error::Bad(format!(
+                    "{rel}: the folder {part} is spelled {n} on disk"
+                )));
+            }
+            return Ok(());
+        }
+        Ok(())
     }
 
     /// Saves a text in the store when it is small enough and returns its hash.
@@ -166,31 +242,29 @@ impl Vault {
         if bytes.len() as u64 > LARGE_FILE {
             return Ok(rnote_core::hash(bytes));
         }
+        self.keep(bytes)
+    }
+
+    /// Saves a text in the store whatever its size, for data a replay needs.
+    pub(crate) fn keep(&self, bytes: &[u8]) -> Result<Hash> {
         let (h, n) = self.store.put(bytes)?;
         self.history.add_store_bytes(n as i64)?;
         Ok(h)
     }
 
-    /// Brings the index entry of `rel` in line with the disk.
+    /// Brings the index entry of `rel` in line with the disk, by its exact name.
     pub(crate) fn reindex(&self, rel: &str) -> Result<()> {
-        match open_in_vault(&self.root, rel) {
-            Ok(mut f) => {
-                let meta = FileMeta::of(&f.metadata()?);
-                let up = if vault::is_text(rel) {
-                    let mut bytes = Vec::new();
-                    f.read_to_end(&mut bytes)?;
-                    Update::prepare(rel, meta, &bytes)
-                } else {
-                    Update::attachment(rel, meta)
-                };
-                self.index.apply(vec![up])
-            }
-            Err(_) => self.index.remove(&[rel.to_string()]),
-        }
-    }
-
-    fn begin(&self, r: NewRecord) -> Result<i64> {
-        self.history.begin(&r)
+        let f = match open_in_vault(&self.root, rel) {
+            Ok(f) if fsutil::has_name(&f, name_of(rel).as_ref()) || self.exists_exact(rel)? => f,
+            _ => return self.index.remove(&[rel.to_string()]),
+        };
+        let meta = FileMeta::of(&f.metadata()?);
+        let up = if vault::is_text(rel) {
+            Update::prepare(rel, meta, &read_all(&f)?)
+        } else {
+            Update::attachment(rel, meta)
+        };
+        self.index.apply(vec![up])
     }
 
     /// Creates the folders above `full` and makes each new entry durable.
@@ -227,7 +301,7 @@ impl Vault {
         }
         self.snap(&cur.bytes)?;
         let new_hash = self.snap(new)?;
-        let id = self.begin(NewRecord {
+        let id = self.history.begin(&NewRecord {
             group,
             kind: Kind::Write,
             path: rel,
@@ -241,22 +315,33 @@ impl Vault {
         fsutil::write_new(&tmp, new)?;
         fsutil::copy_attrs(&full, &tmp)?;
         fs::File::open(&tmp)?.sync_all()?;
-        let now = self.read_disk(rel)?;
-        let Some(now) = now.filter(|d| d.hash == cur.hash) else {
+        // Step 4 reads through one handle; an in-place write then goes through
+        // a handle checked to be the same file.
+        let same = open_in_vault(&self.root, rel)
+            .ok()
+            .and_then(|f| read_all(&f).ok().map(|b| (f, b)))
+            .filter(|(_, b)| rnote_core::hash(b) == cur.hash);
+        let Some((f, _)) = same else {
             fs::remove_file(&tmp)?;
             self.history.drop_record(id)?;
             return Err(conflict(rel, "the note changed during the write"));
         };
-        if now.nlink > 1 {
+        let seen = f.metadata()?;
+        if seen.nlink() > 1 {
             fs::remove_file(&tmp)?;
-            let mut f = fs::OpenOptions::new()
+            let mut w = fs::OpenOptions::new()
                 .write(true)
-                .truncate(true)
                 .custom_flags(libc::O_NOFOLLOW)
                 .open(&full)?;
-            f.write_all(new)?;
-            f.sync_all()?;
-            if self.read_disk(rel)?.map(|d| d.hash) != Some(new_hash) {
+            let m = w.metadata()?;
+            if (m.dev(), m.ino()) != (seen.dev(), seen.ino()) {
+                self.history.drop_record(id)?;
+                return Err(conflict(rel, "the note was replaced during the write"));
+            }
+            w.set_len(0)?;
+            w.write_all(new)?;
+            w.sync_all()?;
+            if self.hash_exact(rel)? != Some(new_hash) {
                 self.history.set_state(id, State::Kept)?;
                 self.reindex(rel)?;
                 return Err(conflict(
@@ -280,14 +365,12 @@ impl Vault {
         who: &Who,
     ) -> Result<i64> {
         let full = self.full(rel)?;
-        if let Some(other) = self.index.same_fold(rel)?.first() {
+        self.check_folder_case(rel)?;
+        if let Some(other) = self.clash(rel, None)? {
             return Err(conflict(rel, &format!("{other} already exists")));
         }
-        if self.read_disk(rel)?.is_some() {
-            return Err(conflict(rel, "a file with this name exists"));
-        }
         let h = self.snap(bytes)?;
-        let id = self.begin(NewRecord {
+        let id = self.history.begin(&NewRecord {
             group,
             kind: Kind::Create,
             path: rel,
@@ -329,7 +412,7 @@ impl Vault {
             return Err(conflict(rel, "the note changed since it was read"));
         }
         self.snap(&cur.bytes)?;
-        let id = self.begin(NewRecord {
+        let id = self.history.begin(&NewRecord {
             group,
             kind: Kind::Delete,
             path: rel,
@@ -339,7 +422,7 @@ impl Vault {
             writer: &who.writer,
             reason: who.reason.as_deref(),
         })?;
-        if self.read_disk(rel)?.map(|d| d.hash) != Some(cur.hash) {
+        if self.hash_exact(rel)? != Some(cur.hash) {
             self.history.drop_record(id)?;
             return Err(conflict(rel, "the note changed during the delete"));
         }
@@ -367,14 +450,16 @@ impl Vault {
             return Err(conflict(from, "the file changed since it was read"));
         }
         let case_only = from != to && from.to_lowercase() == to.to_lowercase();
-        if !case_only && let Some(other) = self.index.same_fold(to)?.into_iter().find(|p| p != from)
-        {
+        if !case_only {
+            self.check_folder_case(to)?;
+        }
+        if let Some(other) = self.clash(to, case_only.then_some(from))? {
             return Err(conflict(to, &format!("{other} already exists")));
         }
         if vault::is_text(from) {
             self.snap(&cur.bytes)?;
         }
-        let id = self.begin(NewRecord {
+        let id = self.history.begin(&NewRecord {
             group,
             kind: Kind::Move,
             path: from,
@@ -384,32 +469,43 @@ impl Vault {
             writer: &who.writer,
             reason: who.reason.as_deref(),
         })?;
-        let moved = if case_only {
+        let tmp = if case_only {
             let tmp_rel = match from.rsplit_once('/') {
                 Some((dir, _)) => format!("{dir}/{MOVE_PREFIX}{id}"),
                 None => format!("{MOVE_PREFIX}{id}"),
             };
-            let tmp = self.full_any(&tmp_rel)?;
             self.history.set_tmp(id, &tmp_rel)?;
-            fsutil::rename_synced(&src, &tmp, true).and_then(|()| {
-                fsutil::rename_synced(&tmp, &dst, true).inspect_err(|_| {
-                    // Put the file back under its old name; recovery handles a failure here too.
-                    let _ = fsutil::rename_synced(&tmp, &src, true);
-                })
-            })
+            Some(self.full_any(&tmp_rel)?)
         } else {
             self.make_dirs(&dst)?;
-            fsutil::rename_synced(&src, &dst, true)
+            None
         };
-        match moved {
-            Ok(()) => {}
-            Err(e) => {
+        // Check again just before the first rename, so a newer text is never moved.
+        if self.hash_exact(from)? != Some(cur.hash) {
+            self.history.drop_record(id)?;
+            return Err(conflict(from, "the file changed during the move"));
+        }
+        let moved = match &tmp {
+            Some(tmp) => fsutil::rename_synced(&src, tmp, true).and_then(|()| {
+                fsutil::rename_synced(tmp, &dst, true).inspect_err(|_| {
+                    // Put the file back under its old name; recovery settles a failure here too.
+                    let _ = fsutil::rename_synced(tmp, &src, true);
+                })
+            }),
+            None => fsutil::rename_synced(&src, &dst, true),
+        };
+        if let Err(e) = moved {
+            // The record goes only when the file is back under its old name. Else
+            // it stays pending and recovery settles it at the next start.
+            let home = self.hash_exact(from).ok().flatten() == Some(cur.hash)
+                && tmp.as_ref().is_none_or(|t| !t.exists());
+            if home {
                 self.history.drop_record(id)?;
-                return Err(match e.kind() {
-                    io::ErrorKind::AlreadyExists => conflict(to, "a file with this name exists"),
-                    _ => e.into(),
-                });
+                if e.kind() == io::ErrorKind::AlreadyExists {
+                    return Err(conflict(to, "a file with this name exists"));
+                }
             }
+            return Err(e.into());
         }
         self.history.set_state(id, State::Done)?;
         self.index.remove(&[from.to_string()])?;
@@ -447,7 +543,7 @@ impl Vault {
     }
 
     /// Replaces `old`, which must occur once, with `new`. With a stale `base` it
-    /// still applies when `old` occurs once now and lies outside every range
+    /// still applies when `old` occurs once now and lies outside every byte range
     /// that changed since `base`.
     pub fn edit(&self, rel: &str, base: Hash, old: &str, new: &str, who: &Who) -> Result<Change> {
         who.check(&self.rules, rel, Action::Edit)?;
@@ -518,12 +614,29 @@ impl Vault {
         })
     }
 
-    /// Change records, newest first, for one path or the whole vault.
+    /// Change records, newest first, for one path or the whole vault. An agent
+    /// sees only records whose every path its read rule allows.
     pub fn history(&self, rel: Option<&str>, limit: usize, who: &Who) -> Result<Vec<Record>> {
         if let Some(p) = rel {
             who.check(&self.rules, p, Action::Read)?;
         }
-        self.history.list(rel, limit)
+        let mut out = Vec::new();
+        let mut before = None;
+        while out.len() < limit {
+            let page = self.history.list_before(rel, before, HISTORY_PAGE)?;
+            let Some(last) = page.last() else { break };
+            before = Some(last.id);
+            for r in page {
+                let ok = who.allowed(&self.rules, &r.path, Action::Read)?
+                    && r.path2
+                        .as_deref()
+                        .map_or(Ok(true), |p| who.allowed(&self.rules, p, Action::Read))?;
+                if ok && out.len() < limit {
+                    out.push(r);
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Undoes record `id` through the normal steps, so it never overwrites a newer text.
@@ -546,14 +659,19 @@ impl Vault {
                 )));
             }
             for r in &recs {
-                let (path, action) = match r.kind {
-                    Kind::Write => (&r.path, Action::Edit),
-                    Kind::Create => (&r.path, Action::Delete),
-                    Kind::Delete => (&r.path, Action::Create),
-                    Kind::Move => (&r.path, Action::Rename),
-                };
-                who.check(&self.rules, path, action)?;
+                match r.kind {
+                    Kind::Write => who.check(&self.rules, &r.path, Action::Edit)?,
+                    Kind::Create => who.check(&self.rules, &r.path, Action::Delete)?,
+                    Kind::Delete => who.check(&self.rules, &r.path, Action::Create)?,
+                    Kind::Move => {
+                        who.check(&self.rules, &r.path, Action::Rename)?;
+                        if let Some(p) = &r.path2 {
+                            who.check(&self.rules, p, Action::Rename)?;
+                        }
+                    }
+                }
             }
+            self.check_undo(&recs)?;
             let group = if recs.len() > 1 {
                 Some(self.history.new_group()?)
             } else {
@@ -571,6 +689,51 @@ impl Vault {
         };
         self.after_write();
         Ok(out)
+    }
+
+    /// Plays the undo of `recs` (newest first) against the disk without changing
+    /// it, so a conflict anywhere stops the rollback before its first step.
+    fn check_undo(&self, recs: &[Record]) -> Result<()> {
+        let mut state: HashMap<String, Option<Hash>> = HashMap::new();
+        let at = |s: &mut HashMap<String, Option<Hash>>, p: &str| -> Result<Option<Hash>> {
+            if let Some(h) = s.get(p) {
+                return Ok(*h);
+            }
+            let h = self.hash_exact(p)?;
+            s.insert(p.to_string(), h);
+            Ok(h)
+        };
+        for r in recs.iter().rev() {
+            let stale = || conflict(&r.path, &format!("changed since change {}", r.id));
+            match r.kind {
+                Kind::Write | Kind::Create => {
+                    if at(&mut state, &r.path)? != r.new {
+                        return Err(stale());
+                    }
+                    let back = if r.kind == Kind::Write {
+                        r.parent
+                    } else {
+                        None
+                    };
+                    state.insert(r.path.clone(), back);
+                }
+                Kind::Delete => {
+                    if at(&mut state, &r.path)?.is_some() {
+                        return Err(stale());
+                    }
+                    state.insert(r.path.clone(), r.parent);
+                }
+                Kind::Move => {
+                    let to = r.path2.clone().unwrap_or_default();
+                    if at(&mut state, &to)? != r.new || at(&mut state, &r.path)?.is_some() {
+                        return Err(stale());
+                    }
+                    state.insert(to, None);
+                    state.insert(r.path.clone(), r.new);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn undo(&self, r: &Record, group: Option<i64>, who: &Who) -> Result<i64> {
@@ -603,18 +766,19 @@ impl Vault {
     /// Returns the outside record it wrote, if any. The engine's own writes are
     /// already in the index with the same hash, so they add no record.
     pub fn observe(&self, rel: &str) -> Result<Option<i64>> {
+        let _w = self.lock();
+        self.observe_locked(rel)
+    }
+
+    pub(crate) fn observe_locked(&self, rel: &str) -> Result<Option<i64>> {
         if vault::is_ignored(rel) || vault::join(&self.root, rel).is_none() {
             return Ok(None);
         }
-        let _w = self.lock();
         let row = self.index.file(rel)?;
-        let outside = Who {
-            writer: Writer::Outside,
-            reason: None,
-        };
+        let outside = Writer::Outside;
         let file = match open_in_vault(&self.root, rel) {
-            Ok(f) => f,
-            Err(_) => {
+            Ok(f) if fsutil::has_name(&f, name_of(rel).as_ref()) || self.exists_exact(rel)? => f,
+            _ => {
                 let Some(row) = row else { return Ok(None) };
                 self.index.remove(&[rel.to_string()])?;
                 if !vault::is_text(rel) {
@@ -627,7 +791,7 @@ impl Vault {
                     path2: None,
                     parent: Some(row.hash),
                     new: None,
-                    writer: &outside.writer,
+                    writer: &outside,
                     reason: None,
                 })?;
                 return Ok(Some(id));
@@ -640,8 +804,7 @@ impl Vault {
             }
             return Ok(None);
         }
-        let mut bytes = Vec::new();
-        (&file).read_to_end(&mut bytes)?;
+        let bytes = read_all(&file)?;
         let hash = rnote_core::hash(&bytes);
         let changed = row.as_ref().is_none_or(|r| r.hash != hash);
         let mut id = None;
@@ -658,7 +821,7 @@ impl Vault {
                 path2: None,
                 parent: row.as_ref().map(|r| r.hash),
                 new: Some(hash),
-                writer: &outside.writer,
+                writer: &outside,
                 reason: None,
             })?);
         }
@@ -673,6 +836,12 @@ impl Vault {
         let _ = self.prune();
     }
 
+    /// True when the prune must keep `h`: a record uses it, it is the current
+    /// text of a file, or a running rename needs it for its replay.
+    fn needed(&self, h: &Hash, journal: &std::collections::HashSet<Hash>) -> Result<bool> {
+        Ok(journal.contains(h) || self.history.uses(h)? || self.index.has_hash(h)?)
+    }
+
     /// Removes old history while the store is over its cap, as the design says:
     /// whole records, whole rename groups, never a text a kept record uses.
     pub fn prune(&self) -> Result<u64> {
@@ -680,6 +849,7 @@ impl Vault {
             return Ok(0);
         }
         let _w = self.lock();
+        let journal = self.history.journal_hashes()?;
         let now = std::time::SystemTime::now();
         let mut total = 0u64;
         let mut freed = 0u64;
@@ -688,7 +858,7 @@ impl Vault {
                 continue;
             };
             let age = now.duration_since(mtime).map_or(0, |d| d.as_millis());
-            if age > LOOSE_TEXT_MS && !self.history.uses(&h)? {
+            if age > LOOSE_TEXT_MS && !self.needed(&h, &journal)? {
                 freed += self.store.remove(&h)?;
             } else {
                 total += size;
@@ -710,7 +880,7 @@ impl Vault {
                 hashes.sort_by_key(|h| h.0);
                 hashes.dedup();
                 for h in hashes {
-                    if !self.history.uses(&h)? {
+                    if !self.needed(&h, &journal)? {
                         let n = self.store.remove(&h)?;
                         total -= n.min(total);
                         freed += n;
@@ -747,25 +917,44 @@ fn locate(text: &str, old: &str) -> std::result::Result<usize, String> {
 }
 
 /// Where `old` lies in `cur` for an edit made against `base`: it must occur
-/// once in `cur` and touch no line that changed between `base` and `cur`.
+/// once in `cur` and touch no byte that changed between `base` and `cur`.
+/// A line diff finds the changed hunks, and a byte diff inside each hunk
+/// narrows them, so an edit elsewhere on the same line does not block it.
 pub(crate) fn rebase(base: &str, cur: &str, old: &str) -> std::result::Result<usize, String> {
     let at = locate(cur, old)?;
     let hit = at..at + old.len();
-    let starts: Vec<usize> = std::iter::once(0)
-        .chain(cur.match_indices('\n').map(|(i, _)| i + 1))
-        .collect();
-    let line = |i: usize| starts.get(i).copied().unwrap_or(cur.len()).min(cur.len());
+    let starts = |t: &str| -> Vec<usize> {
+        std::iter::once(0)
+            .chain(t.match_indices('\n').map(|(i, _)| i + 1))
+            .chain(std::iter::once(t.len()))
+            .collect()
+    };
+    let (bs, cs) = (starts(base), starts(cur));
+    let line = |s: &[usize], i: usize| s.get(i).copied().unwrap_or(*s.last().unwrap_or(&0));
     let diff = similar::TextDiff::from_lines(base, cur);
     for op in diff.ops() {
-        let (tag, _, new) = op.as_tag_tuple();
-        let changed: Range<usize> = line(new.start)..line(new.end);
-        let overlaps = match tag {
-            similar::DiffTag::Equal => false,
-            similar::DiffTag::Delete => hit.start < changed.start && changed.start < hit.end,
-            _ => changed.start < hit.end && hit.start < changed.end,
-        };
-        if overlaps {
-            return Err("the old text is in a part that changed since it was read".into());
+        let (tag, o, n) = op.as_tag_tuple();
+        if tag == similar::DiffTag::Equal {
+            continue;
+        }
+        let ob = line(&bs, o.start)..line(&bs, o.end);
+        let nb = line(&cs, n.start)..line(&cs, n.end);
+        let bytes = similar::capture_diff_slices(
+            similar::Algorithm::Myers,
+            &base.as_bytes()[ob],
+            &cur.as_bytes()[nb.clone()],
+        );
+        for b in bytes {
+            let (t, _, r) = b.as_tag_tuple();
+            let changed: Range<usize> = nb.start + r.start..nb.start + r.end;
+            let overlaps = match t {
+                similar::DiffTag::Equal => false,
+                similar::DiffTag::Delete => hit.start < changed.start && changed.start < hit.end,
+                _ => changed.start < hit.end && hit.start < changed.end,
+            };
+            if overlaps {
+                return Err("the old text is in a part that changed since it was read".into());
+            }
         }
     }
     Ok(at)

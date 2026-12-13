@@ -44,9 +44,11 @@ pub fn link_matches(key: &str, path: &str) -> bool {
 pub fn pick(target: &str, found: &[&str]) -> Resolution {
     let want = target.trim().trim_start_matches('/');
     let want = strip_md(want);
-    let exact = found.iter().find(|p| {
-        let p = strip_md(p);
-        p == want || (p.ends_with(want) && p.as_bytes()[p.len() - want.len() - 1] == b'/')
+    let exact = found.iter().find(|p| strip_md(p) == want).or_else(|| {
+        found.iter().find(|p| {
+            let p = strip_md(p);
+            p.ends_with(want) && p.as_bytes()[p.len() - want.len() - 1] == b'/'
+        })
     });
     match (found.len(), exact.or(found.first())) {
         (_, None) => Resolution::Missing,
@@ -109,6 +111,17 @@ mod tests {
         assert_eq!(resolve("note"), amb("b/note.md"));
         assert_eq!(resolve("Note"), amb("a/Note.md"));
         assert_eq!(resolve("NOTE"), amb("a/Note.md"));
+    }
+
+    #[test]
+    fn full_path_beats_a_suffix_match() {
+        assert_eq!(
+            pick("New", &["A/New.md", "New.md"]),
+            Resolution::Ambiguous {
+                path: "New.md".into(),
+                matches: 2
+            }
+        );
     }
 
     #[test]

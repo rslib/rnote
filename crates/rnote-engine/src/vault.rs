@@ -38,12 +38,15 @@ pub struct Entry {
 }
 
 /// True for paths the index, the watch and the history never look at.
+/// Case is ignored, so `.RNOTE/` on a case-insensitive disk is still `.rnote/`.
 pub fn is_ignored(rel: &str) -> bool {
     rel.split('/').any(|part| {
-        matches!(part, ".rnote" | ".obsidian" | ".git" | ".trash")
-            || part.starts_with(TMP_PREFIX)
-            || part.starts_with(MOVE_PREFIX)
-            || part == ".DS_Store"
+        let p = part.to_ascii_lowercase();
+        matches!(
+            p.as_str(),
+            ".rnote" | ".obsidian" | ".git" | ".trash" | ".ds_store"
+        ) || p.starts_with(TMP_PREFIX)
+            || p.starts_with(MOVE_PREFIX)
     })
 }
 

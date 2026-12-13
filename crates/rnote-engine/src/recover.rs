@@ -23,6 +23,8 @@ pub struct Recovered {
     pub aborted: Vec<i64>,
     /// Notes whose link update a running rename finished.
     pub relinked: Vec<String>,
+    /// Notes of a running rename whose new text was not in the store.
+    pub rename_missing: Vec<String>,
     pub temp_removed: usize,
 }
 
@@ -45,7 +47,7 @@ impl Vault {
     fn at(&self, rel: &str) -> At {
         match self.exists_exact(rel) {
             Ok(false) => At::Gone,
-            Ok(true) => match self.read_disk(rel) {
+            Ok(true) => match self.read_exact(rel) {
                 Ok(Some(d)) => At::Text(d.hash),
                 _ => At::Unknown,
             },
@@ -84,6 +86,23 @@ impl Vault {
         })
     }
 
+    /// Syncs what a landed change touched, since the crash may have come
+    /// before its own fsync of the file or the folder.
+    fn make_durable(&self, r: &Record) -> Result<()> {
+        for p in std::iter::once(&r.path).chain(r.path2.iter()) {
+            let full = self.full_any(p)?;
+            if let Ok(f) = std::fs::File::open(&full) {
+                f.sync_all()?;
+            }
+            if let Some(dir) = full.parent()
+                && dir.is_dir()
+            {
+                fsutil::sync_dir(dir)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Runs once at start, before the file watch is handled and before the start passes.
     pub fn recover(&self) -> Result<Recovered> {
         let _w = self.lock();
@@ -94,6 +113,7 @@ impl Vault {
             touched.extend(r.path2.clone());
             match self.settle(&r)? {
                 Outcome::Done => {
+                    self.make_durable(&r)?;
                     self.history.set_state(r.id, State::Done)?;
                     rep.done.push(r.id);
                 }
@@ -102,6 +122,10 @@ impl Vault {
                     rep.dropped.push(r.id);
                 }
                 Outcome::Keep => {
+                    // Save the third text, so the owner can restore any side.
+                    if let Ok(Some(d)) = self.read_exact(&r.path) {
+                        self.snap(&d.bytes)?;
+                    }
                     self.history.set_state(r.id, State::Kept)?;
                     rep.kept.push(r.id);
                 }
@@ -111,7 +135,9 @@ impl Vault {
                 }
             }
         }
-        rep.relinked = self.recover_renames()?;
+        let replay = self.recover_renames()?;
+        rep.relinked = replay.relinked;
+        rep.rename_missing = replay.missing;
         for t in vault::temp_files(&self.root) {
             std::fs::remove_file(&t)?;
             if let Some(dir) = t.parent() {

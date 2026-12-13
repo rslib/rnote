@@ -124,6 +124,27 @@ pub fn open_in_vault(root: &Path, rel: &str) -> io::Result<File> {
     Ok(file)
 }
 
+/// True when the kernel names the open file `name`. On a case-insensitive disk an
+/// open of `note.md` finds `Note.md`. `false` can also mean a hard link under
+/// another name, so callers fall back to the folder listing.
+pub fn has_name(f: &File, name: &std::ffi::OsStr) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        let rc = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+        if rc == -1 {
+            return false;
+        }
+        let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+        Path::new(std::ffi::OsStr::from_bytes(&buf[..end])).file_name() == Some(name)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (f, name);
+        true
+    }
+}
+
 /// The bytes of a file and its hard link count, from one open file.
 pub fn read_with_links(path: &Path) -> io::Result<(Vec<u8>, u64)> {
     let f = File::open(path)?;
