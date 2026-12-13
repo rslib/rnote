@@ -45,20 +45,26 @@ impl Entry {
     pub fn is_app(&self) -> bool {
         self.writer == "app"
     }
+}
 
-    /// The label of the row's Undo, or none. An agent's change has one; a group
-    /// (a rename and its link rewrites) has one only on its move, since a rollback
-    /// of any of its records undoes the whole group.
-    pub fn undo(&self) -> Option<&'static str> {
-        if !self.is_agent() {
-            return None;
-        }
-        match (self.kind.as_str(), self.group) {
-            ("move", _) => Some("Undo rename"),
-            (_, Some(_)) => None,
-            _ => Some("Undo"),
-        }
-    }
+/// The label of each row's Undo, or none. An agent's change has one. A group (a
+/// rename and its link rewrites) has one, since a rollback of any of its records
+/// undoes the whole group: on its move row, else on its newest row in `rows`, as
+/// the move may have dropped out of the list.
+pub fn undos(rows: &[Entry]) -> Vec<Option<&'static str>> {
+    let carrier = |g: i64| {
+        rows.iter()
+            .find(|r| r.group == Some(g) && r.kind == "move")
+            .or_else(|| rows.iter().find(|r| r.group == Some(g)))
+            .map(|r| r.id)
+    };
+    rows.iter()
+        .map(|r| match r.group {
+            _ if !r.is_agent() => None,
+            None => Some("Undo"),
+            Some(g) => (carrier(g) == Some(r.id)).then_some("Undo rename"),
+        })
+        .collect()
 }
 
 /// What a row of the Recent list is.
@@ -268,17 +274,28 @@ mod tests {
 
     #[test]
     fn a_group_has_one_undo_on_its_move_row() {
-        let mut mv = rec(11, "move", "agent:codex", 5);
-        mv.group = Some(3);
-        let mut rewrite = rec(12, "write", "agent:codex", 5);
-        rewrite.group = Some(3);
-        assert_eq!(entry(&mv).unwrap().undo(), Some("Undo rename"));
-        assert_eq!(entry(&rewrite).unwrap().undo(), None);
+        let grouped = |id, kind| {
+            let mut r = rec(id, kind, "agent:codex", id);
+            r.group = Some(3);
+            entry(&r).unwrap()
+        };
+        let mut rows = vec![
+            grouped(13, "write"),
+            grouped(12, "write"),
+            entry(&rec(14, "write", "agent:codex", 5)).unwrap(),
+            entry(&rec(15, "write", "app", 5)).unwrap(),
+            grouped(11, "move"),
+        ];
         assert_eq!(
-            entry(&rec(13, "write", "agent:codex", 5)).unwrap().undo(),
-            Some("Undo")
+            undos(&rows),
+            [None, None, Some("Undo"), None, Some("Undo rename")]
         );
-        assert_eq!(entry(&rec(14, "write", "app", 5)).unwrap().undo(), None);
+        rows.pop();
+        assert_eq!(
+            undos(&rows),
+            [Some("Undo rename"), None, Some("Undo"), None],
+            "the move fell out of the list: its newest row takes the Undo"
+        );
     }
 
     #[test]

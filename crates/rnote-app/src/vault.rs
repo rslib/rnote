@@ -326,28 +326,34 @@ impl Vault {
         .detach();
     }
 
-    /// Takes the newest record as the baseline, then subscribes. The stream sends
+    /// Takes the highest `seq` as the baseline, then subscribes. The stream sends
     /// `Lagged` once the engine has registered it, so the first catch-up replays
     /// from the baseline what came before the stream, ahead of any live record.
+    /// A failed read is tried again: a baseline of 0 would replay old moves.
     fn watch_events(&mut self, cx: &mut Context<Self>) {
         let Some(name) = self.name.clone() else {
             return;
         };
-        let newest = self.engine.call::<Vec<ChangeRecord>>(
-            Some(&name),
-            Op::History {
-                path: None,
-                limit: 1,
-                after: None,
-            },
-        );
+        let engine = self.engine.clone();
         cx.spawn(async move |this, cx| {
-            let at = newest
-                .await
-                .ok()
-                .map(|rows| rows.first().and_then(|r| r.seq).unwrap_or(0));
+            let at = loop {
+                let newest = engine
+                    .call::<Vec<ChangeRecord>>(
+                        Some(&name),
+                        Op::History {
+                            path: None,
+                            limit: 1,
+                            after: None,
+                        },
+                    )
+                    .await;
+                match newest {
+                    Ok(rows) => break baseline(&rows),
+                    Err(_) => cx.background_executor().timer(CATCH_UP_RETRY).await,
+                }
+            };
             let Ok(mut rx) = this.update(cx, |v, _| {
-                v.start_seq = at;
+                v.start_seq = Some(at);
                 let (watch, rx) = v.engine.subscribe(&name);
                 v.watch = Some(watch);
                 rx
@@ -380,13 +386,16 @@ impl Vault {
     }
 
     /// Follows one change record. A `replay` from `catch_up` reads no note: the
-    /// catch-up reads every open note once after the last record.
+    /// catch-up reads the notes once after the last record, at their final paths.
     fn on_change(&mut self, record: ChangeRecord, replay: bool, cx: &mut Context<Self>) {
         if !is_new(self.seq, &record) {
             return;
         }
         if record.seq.is_some() {
             self.seq = record.seq;
+        }
+        if !has_effect(&record) {
+            return;
         }
         self.note_change(&record, cx);
         match record.kind.as_str() {
@@ -425,11 +434,11 @@ impl Vault {
         }
     }
 
-    /// The stream lagged or just started: plays the records it missed, in order, as
-    /// live ones, so tabs and drafts follow each move. After a lag it reads every open
-    /// note again; the first catch-up reads only the notes its records wrote. Without a
-    /// cursor it only reads them again. When `history` fails the cursor and the held
-    /// records stay and it tries again.
+    /// The stream lagged or just started: plays the records it missed, in order, so
+    /// tabs and drafts follow each move, then reads notes again at their final paths:
+    /// after a lag every open note, on the first catch-up the open notes its records
+    /// wrote or moved. Without a cursor it only reads them again. When `history`
+    /// fails the cursor and the held records stay and it tries again.
     fn catch_up(&mut self, cx: &mut Context<Self>) {
         let Some(from) = self.seq.or(self.start_seq) else {
             self.synced = true;
@@ -474,8 +483,18 @@ impl Vault {
             this.update(cx, |v, cx| {
                 let (held, lagged) = v.catching.take().unwrap_or_default();
                 let first = !v.synced;
-                for r in to_play(rows, held, lagged, from) {
-                    v.on_change(r, !first, cx);
+                let play = to_play(rows, held, lagged, from);
+                let open: Vec<String> = v.notes.keys().cloned().collect();
+                let touched = rereads(&play, &open);
+                for r in play {
+                    v.on_change(r, true, cx);
+                }
+                if first {
+                    for p in touched {
+                        if v.notes.contains_key(&p) {
+                            v.read_note(&p, true, cx);
+                        }
+                    }
                 }
                 if lagged {
                     v.catch_up(cx);
@@ -1043,6 +1062,45 @@ impl Vault {
     }
 }
 
+/// The replay cursor to start from: the highest `seq` in a newest-first `history`
+/// reply. `history` puts records with no `seq` last, so 0 means no final record.
+fn baseline(rows: &[ChangeRecord]) -> i64 {
+    rows.first().and_then(|r| r.seq).unwrap_or(0)
+}
+
+/// False for a record recovery aborted: the change never happened, so only the
+/// cursor moves past it.
+fn has_effect(r: &ChangeRecord) -> bool {
+    r.state != "aborted"
+}
+
+/// The notes of `open` to read again after a replay of `records`, at their final
+/// paths: each one a record wrote or moved. A moved note may still wait for its
+/// first read, which went to the old path.
+fn rereads(records: &[ChangeRecord], open: &[String]) -> Vec<String> {
+    let mut open: Vec<String> = open.to_vec();
+    let mut out: Vec<String> = Vec::new();
+    for r in records.iter().filter(|r| has_effect(r)) {
+        match (r.kind.as_str(), &r.path2) {
+            ("write", _) if open.contains(&r.path) && !out.contains(&r.path) => {
+                out.push(r.path.clone());
+            }
+            ("delete", _) => {
+                open.retain(|p| *p != r.path);
+                out.retain(|p| *p != r.path);
+            }
+            ("move", Some(to)) if open.contains(&r.path) => {
+                open.retain(|p| p != &r.path && p != to);
+                open.push(to.clone());
+                out.retain(|p| p != &r.path && p != to);
+                out.push(to.clone());
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// False for a record at or before the cursor `seen`: the stream or a replay played it.
 fn is_new(seen: Option<i64>, r: &ChangeRecord) -> bool {
     match (seen, r.seq) {
@@ -1125,6 +1183,55 @@ mod tests {
         assert_eq!(seqs(&play), [Some(99), Some(100), Some(100), Some(102)]);
         let play = to_play(Vec::new(), vec![rec(Some(91)), rec(Some(95))], true, 90);
         assert!(play.is_empty(), "history ended at the cursor");
+    }
+
+    fn change(seq: i64, kind: &str, path: &str, path2: Option<&str>) -> ChangeRecord {
+        ChangeRecord {
+            kind: kind.into(),
+            path: path.into(),
+            path2: path2.map(str::to_string),
+            ..rec(Some(seq))
+        }
+    }
+
+    #[test]
+    fn the_baseline_is_the_newest_seq_and_zero_only_for_no_record() {
+        assert_eq!(baseline(&[rec(Some(7)), rec(Some(3))]), 7);
+        assert_eq!(baseline(&[]), 0);
+        assert_eq!(
+            baseline(&[rec(None)]),
+            0,
+            "only pending records: none final"
+        );
+    }
+
+    #[test]
+    fn an_aborted_record_has_no_effect() {
+        let mut r = change(4, "move", "A.md", Some("B.md"));
+        assert!(has_effect(&r));
+        r.state = "aborted".into();
+        assert!(!has_effect(&r));
+    }
+
+    #[test]
+    fn a_catch_up_rereads_written_and_moved_notes_at_their_final_path() {
+        let open = ["A.md".to_string(), "C.md".to_string(), "D.md".to_string()];
+        let rows = [
+            change(1, "write", "A.md", None),
+            change(2, "move", "A.md", Some("B.md")),
+            change(3, "write", "Z.md", None),
+            change(4, "write", "D.md", None),
+            change(5, "delete", "D.md", None),
+        ];
+        assert_eq!(rereads(&rows, &open), ["B.md"]);
+        let mut aborted = change(6, "move", "C.md", Some("E.md"));
+        aborted.state = "aborted".into();
+        assert!(rereads(&[aborted], &open).is_empty());
+        assert_eq!(
+            rereads(&[change(7, "move", "C.md", Some("E.md"))], &open),
+            ["E.md"],
+            "a moved note may still wait for its first read"
+        );
     }
 
     #[test]

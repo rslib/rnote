@@ -419,6 +419,7 @@ impl Sidebar {
         let vault = self.vault.read(cx);
         let rows = vault.recent.clone();
         let items = recent::items(&rows, today, offset, self.agents_only);
+        let undos = recent::undos(&rows);
         let on = self.agents_only;
         let empty = items.is_empty();
         let toggle = h_flex()
@@ -448,7 +449,7 @@ impl Sidebar {
                 .text_color(fill(p.muted))
                 .child(label)
                 .into_any_element(),
-            Item::Row(i) => self.recent_row(&rows[i], offset, p, cx),
+            Item::Row(i) => self.recent_row(&rows[i], undos[i], offset, p, cx),
         });
         v_flex()
             .flex_1()
@@ -479,6 +480,7 @@ impl Sidebar {
     fn recent_row(
         &self,
         e: &recent::Entry,
+        undo: Option<&'static str>,
         offset: i64,
         p: Palette,
         cx: &mut Context<Self>,
@@ -486,7 +488,6 @@ impl Sidebar {
         let path = e.path.clone();
         let id = e.id;
         let agent = e.is_agent();
-        let undo = e.undo();
         v_flex()
             .id(("recent-row", id as usize))
             .px(px(SIDEBAR_PAD_X))
