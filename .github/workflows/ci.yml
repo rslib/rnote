@@ -13,6 +13,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  # The system libraries that gpui links on Linux: keyboard maps, Wayland, X11, fonts and Vulkan.
+  LINUX_PACKAGES: >-
+    pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev
+    libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan1
 
 jobs:
   check:
@@ -21,9 +25,11 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 40
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $LINUX_PACKAGES
       - run: rustup toolchain install stable --profile minimal -c clippy,rustfmt
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --all --check
@@ -31,15 +37,28 @@ jobs:
       - run: cargo test --workspace
 
   bench:
-    # The memory and idle CPU checks on a small vault; the full run uses --notes 100000.
+    # The engine's memory and idle CPU checks on a small vault.
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends $LINUX_PACKAGES
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo run --release -p rnote-bench -- --notes 5000
+
+  app-bench:
+    # The app's start, memory and key timing on the full 100,000-note vault.
+    # macOS only: the runner has a window server, and the targets are set for macOS first.
+    runs-on: macos-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@v2
-      - run: cargo run --release -p rnote-bench -- --notes 5000
+      - run: cargo run --release -p rnote-bench -- --notes 100000 --app

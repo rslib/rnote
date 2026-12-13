@@ -1,0 +1,113 @@
+---
+page-type: reference
+---
+
+# Keys in the app
+
+Every key and click that the rnote app binds, as of piece 2.
+The keys are the macOS ones.
+The code that binds them is `crates/rnote-app/src/actions.rs`, the editor's `on_key` and `handle_key` in `crates/rnote-app/src/editor/mod.rs` and `crates/rnote-app/src/finder/mod.rs`.
+
+## Anywhere in the window
+
+| Key | Action |
+|---|---|
+| Cmd+K | Open the finder for notes, text in notes and commands |
+| Cmd+N | Make a new note, `Untitled.md` |
+| Cmd+O | Open a vault folder |
+| Cmd+W | Close the tab |
+| Cmd+\ | Split the pane to the right |
+| Cmd+Shift+\ | Split the pane down |
+| Cmd+Option+Left | Move the focus to the pane on the left |
+| Cmd+Option+Right | Move the focus to the pane on the right |
+| Cmd+Option+Up | Move the focus to the pane above |
+| Cmd+Option+Down | Move the focus to the pane below |
+| Cmd+1 to Cmd+8 | Show tab 1 to 8 of the pane |
+| Cmd+9 | Show the last tab of the pane |
+| Cmd+, | Open the theme file |
+| Cmd+Q | Quit after the open edits save |
+
+Cmd+Q waits up to 5 seconds for the edits to save.
+When an edit waits on a conflict or does not save, the app stops the quit once and names the notes.
+A second Cmd+Q quits without them.
+
+## In a note
+
+| Key | Action |
+|---|---|
+| Left, Right | Move one character |
+| Option+Left, Option+Right | Move one word |
+| Cmd+Left, Home | Move to the start of the line |
+| Cmd+Right, End | Move to the end of the line |
+| Up, Down | Move one line |
+| Cmd+Up, Cmd+Down | Move to the start or end of the note |
+| Shift with a move key | Extend the selection |
+| Backspace, Delete | Delete one character back or forward |
+| Option+Backspace, Option+Delete | Delete one word back or forward |
+| Cmd+Backspace | Delete to the start of the line |
+| Return | Start a new line |
+| Tab | Insert four spaces |
+| Cmd+A | Select the whole note |
+| Cmd+C, Cmd+X, Cmd+V | Copy, cut and paste |
+| Cmd+Z | Undo |
+| Cmd+Shift+Z | Redo |
+| Cmd+F | Open find in the note |
+| Cmd+G | Go to the next match |
+| Cmd+Shift+G | Go to the previous match |
+| Escape | Close find |
+
+Find ignores case unless the query has a capital letter.
+
+## Mouse in a note
+
+| Click | Action |
+|---|---|
+| Click | Put the caret there |
+| Shift+click | Extend the selection to there |
+| Double click | Select the word |
+| Triple click | Select the line |
+| Cmd+click on a wiki link | Open the linked note in a tab of this pane |
+| Cmd+Option+click on a wiki link | Open the linked note in a split to the right |
+
+A plain click on a link moves the caret, so you can edit the link text.
+
+## In the finder
+
+| Key | Action |
+|---|---|
+| Up, Down | Select the row above or below |
+| Return | Open the note or run the command |
+| Cmd+Return | Open the note in a split to the right |
+| Cmd+L | Insert a link to the selected note at the caret |
+| Escape | Close the finder |
+
+A query that starts with `>` lists only the commands.
+Cmd+L inserts `[[name]]` when the name finds only that note, else `[[folder/name]]`.
+
+## In the Files tree
+
+| Key or click | Action |
+|---|---|
+| Up, Down | Select the row above or below |
+| Left | Close the folder, or select the folder above |
+| Right | Open the folder, or open the note |
+| Space | Open the note, or open or close the folder |
+| Return | Rename the note |
+| Escape | Stop the rename |
+| Cmd+Backspace | Delete the note, after a question |
+| Cmd+Z | Undo the last rename |
+| Click | Open the note, or open or close the folder |
+| Option+click on a folder | Open or close the folder and all folders in it |
+| Right-click | Show the menu of the row |
+
+## In the Recent list
+
+| Click | Action |
+|---|---|
+| Click on a row | Open the note in a tab |
+| Cmd+click on a row | Open the note in a split to the right |
+
+## What's next
+
+- [Connect an AI agent to a vault](mcp.md)
+- [The design](design/2026-12-12-rnote.md)

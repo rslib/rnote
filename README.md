@@ -3,26 +3,47 @@
 A notes app for vaults of plain Markdown files, where people and AI agents edit the same notes at once.
 
 **Status: experimental.**
-This first piece has the engine and the MCP server, so agents can work in a vault today.
-The desktop app does not exist yet; use any Markdown editor, such as Obsidian, next to it.
+The engine, the MCP server and a first desktop app work today.
+The app edits notes in source mode, and live preview is still to come.
 
 ## Install
 
 rnote builds from source on macOS and Linux with stable Rust (tested with 1.100).
+
+On Linux, first install the system libraries that the app's UI toolkit links.
+On Debian or Ubuntu:
+
+```bash
+sudo apt-get install pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan1
+```
+
+Then build the app, the engine and the MCP server:
 
 ```bash
 git clone https://github.com/rayandrew/rnote
 cd rnote
 cargo install --locked --path crates/rnote-engine
 cargo install --locked --path crates/rnote-mcp
+cargo install --locked --path crates/rnote-app
 ```
 
-Both binaries go to `~/.cargo/bin`.
-`rnote-mcp` starts `rnote-engine` from the same folder when no engine runs.
+The binaries `rnote`, `rnote-engine` and `rnote-mcp` go to `~/.cargo/bin`.
+`rnote` and `rnote-mcp` start `rnote-engine` from the same folder when no engine runs.
 
 ## Quickstart
 
-Add the MCP server to an agent and point it at a vault.
+Open a folder of Markdown notes as a vault:
+
+```bash
+~/.cargo/bin/rnote ~/Notes
+```
+
+The window shows the folder on the left and the notes you open in the middle.
+Press Cmd+K to find a note by name or by text.
+The app saves each edit after a short pause.
+Next time, `rnote` with no folder opens the last vault.
+
+To let an agent work in the same vault, add the MCP server to the agent.
 With Claude Code:
 
 ```bash
@@ -35,6 +56,7 @@ Each change goes to the vault's history, so you can roll it back.
 ## Learn more
 
 - [Connect an AI agent to a vault](docs/mcp.md): the tools, folder rules and history.
+- [Keys in the app](docs/keys.md): every key and click the app knows.
 - [The design](docs/design/2026-12-12-rnote.md): how the engine, index and history work.
 - [The glossary](GLOSSARY.md): the words the project uses.
 
