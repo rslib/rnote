@@ -1123,3 +1123,25 @@ fn settle_takes_one_conflict_at_a_time(cx: &mut TestAppContext) {
         vec![("one theirs\n\ntwo mine\n\ntwo theirs\n".into(), "h9".into())]
     );
 }
+
+#[gpui_kit::test]
+fn a_finder_link_types_over_the_selection_as_one_undo_step(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "# A\n\nSee here.\n");
+    view.update(cx, |e, cx| {
+        e.go_to_line(2, cx);
+        e.insert("[[B]] ", cx);
+    });
+    assert_eq!(text(&view, cx), "# A\n\n[[B]] See here.\n");
+    assert_eq!(head(&view, cx), 11);
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(text(&view, cx), "# A\n\nSee here.\n");
+}
+
+#[gpui_kit::test]
+fn going_to_a_line_past_the_end_puts_the_caret_at_the_end(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "one\ntwo");
+    view.update(cx, |e, cx| e.go_to_line(1, cx));
+    assert_eq!(head(&view, cx), 4);
+    view.update(cx, |e, cx| e.go_to_line(9, cx));
+    assert_eq!(head(&view, cx), 7);
+}

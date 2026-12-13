@@ -235,6 +235,19 @@ impl EditorView {
         cx.notify();
     }
 
+    /// Puts the caret at the start of `line` (0-based) and scrolls it into view.
+    pub fn go_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        let at = self.editor.buffer().line_to_byte(line);
+        self.editor
+            .set_selections(Selections::new(vec![Selection::new(at, at)]));
+        self.after_move(cx);
+    }
+
+    /// Types `text` over the selection, as a paste does.
+    pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.insert_over(None, text, cx);
+    }
+
     /// The first line in view.
     #[cfg(test)]
     pub fn top_line(&self) -> usize {
@@ -1259,6 +1272,25 @@ fn map_range(r: &Range<usize>, edit: &Range<usize>, new_len: usize) -> Option<Ra
     }
 }
 
+impl EditorView {
+    /// Inserts `text` over `range` (bytes), else over the marked IME text, else over
+    /// the selection, and ends any composition.
+    fn insert_over(&mut self, range: Option<Range<usize>>, text: &str, cx: &mut Context<Self>) {
+        if let Some(r) = range.or(self.marked.take()) {
+            self.editor
+                .set_selections(Selections::new(vec![Selection::new(r.start, r.end)]));
+        }
+        self.marked = None;
+        let now = self.now(cx);
+        let plan = self.planned_edits(None, text.len());
+        match self.edit_with(plan, |ed| ed.insert(text, now)) {
+            Some(edits) => self.after_edit(&edits, cx),
+            None => self.after_move(cx),
+        }
+        self.composition_ended(cx);
+    }
+}
+
 impl EntityInputHandler for EditorView {
     fn text_for_range(
         &mut self,
@@ -1302,21 +1334,8 @@ impl EntityInputHandler for EditorView {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let target = range
-            .map(|r| self.range_from_utf16(&r))
-            .or(self.marked.take());
-        if let Some(r) = target {
-            self.editor
-                .set_selections(Selections::new(vec![Selection::new(r.start, r.end)]));
-        }
-        self.marked = None;
-        let now = self.now(cx);
-        let plan = self.planned_edits(None, text.len());
-        match self.edit_with(plan, |ed| ed.insert(text, now)) {
-            Some(edits) => self.after_edit(&edits, cx),
-            None => self.after_move(cx),
-        }
-        self.composition_ended(cx);
+        let target = range.map(|r| self.range_from_utf16(&r));
+        self.insert_over(target, text, cx);
     }
 
     fn replace_and_mark_text_in_range(

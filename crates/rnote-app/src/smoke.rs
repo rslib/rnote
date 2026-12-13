@@ -5,8 +5,10 @@
 //! it (`outside`), types again and writes the file from outside before autosave, with
 //! a change in the same paragraph and in another one, and waits for the banner with
 //! one conflict (`conflict`). It keeps both versions and waits for the file to hold
-//! them (`kept`). Last it Cmd+clicks the note's first wiki link (`link`), types into
-//! the new note and quits at once; the quit must save that last edit first.
+//! them (`kept`). It Cmd+clicks the note's first wiki link (`link`), then opens the
+//! finder with Cmd+K, types the first note's name and inserts a link to it with Cmd+L
+//! (`finder`). Last it types into the new note and quits at once; the quit must save
+//! that last edit first.
 
 use std::collections::BTreeSet;
 use std::process::exit;

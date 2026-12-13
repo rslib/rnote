@@ -10,8 +10,9 @@ use std::time::Duration;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, EntityId, Focusable, Modifiers, MouseButton, MouseDownEvent,
-    MouseUpEvent, PlatformInput, Subscription, Window, WindowControlArea, div, px,
+    AnyElement, App, AsyncWindowContext, Context, Entity, EntityId, Focusable, Keystroke,
+    Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, Subscription, Window,
+    WindowControlArea, div, px,
 };
 
 use crate::editor::bench::bench_key;
@@ -78,6 +79,8 @@ pub struct Workspace {
     stuck: HashSet<EdKey>,
     /// The conflict that each banner shows, by its index in `conflicts()`.
     shown: HashMap<EdKey, usize>,
+    /// A note and 0-based line to put the caret on when its editor next shows focused.
+    jump: Option<(String, usize)>,
     smoke_edit: bool,
     _sub: Subscription,
 }
@@ -95,6 +98,7 @@ impl Workspace {
             late: HashSet::new(),
             stuck: HashSet::new(),
             shown: HashMap::new(),
+            jump: None,
             smoke_edit: false,
             _sub: sub,
         }
@@ -482,6 +486,28 @@ impl Workspace {
             .collect()
     }
 
+    /// Puts the caret on `line` (0-based) of `path` once it shows in the focused pane.
+    pub fn jump_to(&mut self, path: String, line: usize, cx: &mut Context<Self>) {
+        self.jump = Some((path, line));
+        cx.notify();
+    }
+
+    /// Types a link to `path` at the caret of the focused note, then gives that note
+    /// the keyboard. Does nothing when no editor is focused.
+    pub fn insert_link(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let v = self.vault.read(cx);
+        let Some(here) = v.state.layout.current() else {
+            return;
+        };
+        let key = (v.state.layout.focused_pane().id, here.to_string());
+        let Some(view) = self.editors.get(&key).map(|ed| ed.view.clone()) else {
+            return;
+        };
+        let link = format!("[[{}]]", link_target(path, |t| v.resolve_link(t)));
+        view.update(cx, |e, cx| e.insert(&link, cx));
+        window.focus(&view.focus_handle(cx), cx);
+    }
+
     pub fn vault(&self) -> &Entity<Vault> {
         &self.vault
     }
@@ -698,6 +724,35 @@ impl Workspace {
                     .ok();
                 return;
             };
+            // Cmd+K, the first note's name, Cmd+L: a link to it lands at the caret.
+            cx.update(|window, cx| bench_key(&next, "cmd-k", window, cx))
+                .ok();
+            wait(FOCUS_SETTLE_MS).await;
+            let name = path.strip_suffix(".md").unwrap_or(&path);
+            let name = name.rsplit('/').next().unwrap_or(name).to_string();
+            for c in name.chars() {
+                press(&c.to_string(), cx);
+                wait(STEP_MS / 4).await;
+            }
+            wait(STEP_MS).await;
+            press("cmd-l", cx);
+            let want = format!("[[{name}]]");
+            let mut linked = false;
+            for _ in 0..40 {
+                linked = cx
+                    .update(|_, cx| next.read(cx).text().contains(&want))
+                    .unwrap_or(false);
+                if linked {
+                    break;
+                }
+                wait(STEP_MS).await;
+            }
+            if !linked {
+                cx.update(|_, cx| smoke::fail(cx, &format!("Cmd+L did not insert {want}")))
+                    .ok();
+                return;
+            }
+            cx.update(|_, cx| smoke::mark(cx, "finder")).ok();
             cx.update(|window, cx| {
                 bench_key(&next, "q", window, cx);
                 crate::shell::quit(cx);
@@ -803,6 +858,11 @@ impl Workspace {
                         if v.focused && self.vault.read(cx).focus_note {
                             window.focus(&ed.focus_handle(cx), cx);
                             self.vault.update(cx, |v, _| v.focus_note = false);
+                        }
+                        if v.focused
+                            && let Some((_, line)) = self.jump.take_if(|(at, _)| at == path)
+                        {
+                            ed.update(cx, |e, cx| e.go_to_line(line, cx));
                         }
                         if v.focused {
                             self.after_note_drawn(ed.clone(), path.clone(), window, cx);
@@ -1027,5 +1087,40 @@ impl Render for Workspace {
             .bg(fill(p.paper))
             .child(header)
             .child(div().flex_1().min_h_0().child(body))
+    }
+}
+
+/// Sends `key` to whatever has the keyboard, for the smoke run.
+fn press(key: &str, cx: &mut AsyncWindowContext) {
+    cx.update(|window, cx| {
+        if let Ok(k) = Keystroke::parse_with_os(key, cx.platform_info().os) {
+            window.dispatch_keystroke(k, cx);
+        }
+    })
+    .ok();
+}
+
+/// The shortest link text that finds `path`: its name, else its path without `.md`.
+fn link_target(path: &str, resolve: impl Fn(&str) -> Option<String>) -> String {
+    let bare = path.strip_suffix(".md").unwrap_or(path);
+    let name = bare.rsplit('/').next().unwrap_or(bare);
+    if resolve(name).as_deref() == Some(path) {
+        name.to_string()
+    } else {
+        bare.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::link_target;
+
+    #[test]
+    fn a_link_uses_the_name_unless_the_name_finds_another_note() {
+        let only = |_: &str| Some("Projects/Target.md".to_string());
+        assert_eq!(link_target("Projects/Target.md", only), "Target");
+        let other = |_: &str| Some("Target.md".to_string());
+        assert_eq!(link_target("Projects/Target.md", other), "Projects/Target");
+        assert_eq!(link_target("Start.md", |_| None), "Start");
     }
 }

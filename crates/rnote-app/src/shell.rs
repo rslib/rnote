@@ -348,9 +348,13 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match ev {
-            FinderEvent::Open { path, split, .. } => {
+            FinderEvent::Open { path, line, split } => {
                 self.close_finder(window, cx);
                 let (path, split) = (path.clone(), *split);
+                if let (Some(line), Some(o)) = (line, &self.open) {
+                    let (p, l) = (path.clone(), line.saturating_sub(1));
+                    o.workspace.update(cx, |w, cx| w.jump_to(p, l, cx));
+                }
                 self.with_vault(cx, |v, cx| {
                     if split {
                         v.split(Axis::Row, cx);
@@ -358,7 +362,13 @@ impl Shell {
                     v.open_note(&path, cx);
                 });
             }
-            FinderEvent::InsertLink { .. } => self.close_finder(window, cx),
+            FinderEvent::InsertLink { path } => {
+                self.close_finder(window, cx);
+                if let Some(o) = &self.open {
+                    o.workspace
+                        .update(cx, |w, cx| w.insert_link(path, window, cx));
+                }
+            }
             FinderEvent::Run(ix) => {
                 let action = finder.read(cx).command(*ix).map(|c| c.action.boxed_clone());
                 self.close_finder(window, cx);
