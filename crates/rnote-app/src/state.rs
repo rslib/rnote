@@ -1,0 +1,270 @@
+//! The app's own state in the data folder: recent vaults, fold state, tabs and
+//! splits, the last note, and a cache of the last Files tree per vault.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::workspace::layout::Layout;
+
+/// How many recent vaults the File menu lists.
+pub const MAX_RECENT: usize = 10;
+
+/// The data folder: `RNOTE_DATA_DIR`, else the platform's app data folder.
+/// The same rule as the engine's, so the two share one folder.
+pub fn data_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("RNOTE_DATA_DIR") {
+        return PathBuf::from(d);
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/rnote")
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/share"))
+            .join("rnote")
+    }
+}
+
+/// What the app remembers about one vault.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VaultState {
+    /// Folders that are unfolded; the rest are folded.
+    pub open_folders: BTreeSet<String>,
+    pub layout: Layout,
+    pub last_note: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppState {
+    /// Vault folders, newest first.
+    pub recent: Vec<String>,
+    /// Per vault, keyed by its folder.
+    pub vaults: BTreeMap<String, VaultState>,
+}
+
+/// The last Files tree of each vault, as note paths, keyed by the vault folder.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TreeCache {
+    pub trees: BTreeMap<String, Vec<String>>,
+}
+
+fn read_json<T: DeserializeOwned + Default>(path: &Path) -> T {
+    std::fs::read(path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// Writes beside the file, then renames over it, so a crash leaves the old file or the new one.
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(&tmp, serde_json::to_vec(value).map_err(io::Error::other)?)?;
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+impl AppState {
+    pub fn path() -> PathBuf {
+        data_dir().join("app-state.json")
+    }
+
+    /// Reads the file. A missing or broken file, or a layout that is not
+    /// consistent, gives the defaults.
+    pub fn load(path: &Path) -> AppState {
+        let mut s: AppState = read_json(path);
+        for v in s.vaults.values_mut() {
+            if !v.layout.is_valid() {
+                v.layout = Layout::default();
+            }
+        }
+        s
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        write_json_atomic(path, self)
+    }
+
+    /// Moves `vault` to the front of the recent list, at most `MAX_RECENT` long.
+    pub fn touch_recent(&mut self, vault: &str) {
+        self.recent.retain(|r| r != vault);
+        self.recent.insert(0, vault.to_string());
+        self.recent.truncate(MAX_RECENT);
+    }
+
+    pub fn vault_mut(&mut self, vault: &str) -> &mut VaultState {
+        self.vaults.entry(vault.to_string()).or_default()
+    }
+}
+
+/// The loaded files, kept as a global so any view can save a change.
+pub struct Saved {
+    pub app: AppState,
+    pub tree: TreeCache,
+}
+
+impl gpui_kit::Global for Saved {}
+
+impl Saved {
+    pub fn load() -> Saved {
+        Saved {
+            app: AppState::load(&AppState::path()),
+            tree: TreeCache::load(&TreeCache::path()),
+        }
+    }
+
+    pub fn save_app(&self) {
+        if let Err(e) = self.app.save(&AppState::path()) {
+            eprintln!("rnote: cannot save the app state: {e}");
+        }
+    }
+
+    pub fn save_tree(&self) {
+        if let Err(e) = self.tree.save(&TreeCache::path()) {
+            eprintln!("rnote: cannot save the tree cache: {e}");
+        }
+    }
+}
+
+impl TreeCache {
+    pub fn path() -> PathBuf {
+        data_dir().join("app-tree-cache.json")
+    }
+
+    pub fn load(path: &Path) -> TreeCache {
+        read_json(path)
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        write_json_atomic(path, self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::workspace::layout::Axis;
+
+    #[test]
+    fn round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("s.json");
+        let mut s = AppState::default();
+        s.touch_recent("/v/one");
+        let v = s.vault_mut("/v/one");
+        v.open_folders.insert("Daily".into());
+        v.last_note = Some("Daily/a.md".into());
+        v.layout.open("a.md");
+        v.layout.split(Axis::Row);
+        s.save(&f).unwrap();
+        assert_eq!(AppState::load(&f), s);
+    }
+
+    #[test]
+    fn missing_or_broken_file_gives_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("s.json");
+        assert_eq!(AppState::load(&f), AppState::default());
+        std::fs::write(&f, "{ not json").unwrap();
+        assert_eq!(AppState::load(&f), AppState::default());
+        std::fs::write(&f, r#"{"recent": 7}"#).unwrap();
+        assert_eq!(AppState::load(&f), AppState::default());
+        std::fs::write(&f, [0xff, 0xfe, 0x00]).unwrap();
+        assert_eq!(AppState::load(&f), AppState::default());
+        assert_eq!(TreeCache::load(&f), TreeCache::default());
+    }
+
+    #[test]
+    fn unknown_or_missing_fields_are_fine() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("s.json");
+        std::fs::write(&f, r#"{"recent":["/a"],"future":1}"#).unwrap();
+        assert_eq!(AppState::load(&f).recent, ["/a"]);
+    }
+
+    #[test]
+    fn a_broken_layout_resets_only_that_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("s.json");
+        let mut s = AppState::default();
+        s.vault_mut("/good").last_note = Some("g.md".into());
+        s.vault_mut("/bad").last_note = Some("b.md".into());
+        s.vault_mut("/bad").layout.focused = 42;
+        s.save(&f).unwrap();
+        let got = AppState::load(&f);
+        assert_eq!(got.vaults["/bad"].layout, Layout::default());
+        assert_eq!(got.vaults["/bad"].last_note.as_deref(), Some("b.md"));
+        assert_eq!(got.vaults["/good"].last_note.as_deref(), Some("g.md"));
+    }
+
+    #[test]
+    fn recent_is_newest_first_without_repeats_and_capped() {
+        let mut s = AppState::default();
+        for i in 0..12 {
+            s.touch_recent(&format!("/v/{i}"));
+        }
+        assert_eq!(s.recent.len(), MAX_RECENT);
+        assert_eq!(s.recent[0], "/v/11");
+        assert_eq!(s.recent[MAX_RECENT - 1], "/v/2");
+        s.touch_recent("/v/5");
+        assert_eq!(s.recent[0], "/v/5");
+        assert_eq!(s.recent.iter().filter(|r| *r == "/v/5").count(), 1);
+        assert_eq!(s.recent.len(), MAX_RECENT);
+    }
+
+    #[test]
+    fn save_is_atomic_and_leaves_no_temp_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("s.json");
+        let mut s = AppState::default();
+        s.touch_recent("/a");
+        s.save(&f).unwrap();
+        s.touch_recent("/b");
+        s.save(&f).unwrap();
+        let names: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["s.json"]);
+        assert_eq!(AppState::load(&f).recent, ["/b", "/a"]);
+    }
+
+    #[test]
+    fn a_stale_temp_file_does_not_hurt() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("s.json");
+        let mut s = AppState::default();
+        s.touch_recent("/a");
+        s.save(&f).unwrap();
+        // A crash between the write and the rename leaves a half file beside the real one.
+        std::fs::write(dir.path().join("s.json.tmp"), "{ half").unwrap();
+        assert_eq!(AppState::load(&f).recent, ["/a"]);
+        s.touch_recent("/b");
+        s.save(&f).unwrap();
+        assert_eq!(AppState::load(&f).recent, ["/b", "/a"]);
+    }
+
+    #[test]
+    fn tree_cache_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("c.json");
+        let mut c = TreeCache::default();
+        c.trees
+            .insert("/v".into(), vec!["a.md".into(), "d/b.md".into()]);
+        c.save(&f).unwrap();
+        assert_eq!(TreeCache::load(&f), c);
+    }
+}

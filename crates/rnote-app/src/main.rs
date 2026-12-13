@@ -1,0 +1,141 @@
+//! rnote: the desktop app. A client of the engine, with `agent = None`.
+
+// GPUI's derive macros name their crate `gpui`; here it is the kit.
+extern crate gpui_kit as gpui;
+
+mod actions;
+mod engine;
+mod fonts;
+mod note_view;
+mod shell;
+mod sidebar;
+mod smoke;
+mod state;
+mod theme;
+mod vault;
+mod workspace;
+
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Instant;
+
+use gpui_kit::prelude::*;
+use gpui_kit::{Bounds, TitlebarOptions, WindowBounds, WindowOptions, point, px, size};
+
+use crate::actions::{OpenThemeFile, Quit};
+use crate::engine::Engine;
+use crate::shell::Shell;
+use crate::state::Saved;
+use crate::vault::EngineHandle;
+
+const USAGE: &str = "usage: rnote [--smoke] [<vault folder>]";
+
+struct Args {
+    smoke: bool,
+    vault: Option<String>,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut out = Args {
+        smoke: false,
+        vault: None,
+    };
+    for a in std::env::args().skip(1) {
+        match a.as_str() {
+            "--smoke" => out.smoke = true,
+            "-h" | "--help" => return Err(USAGE.to_string()),
+            _ if a.starts_with('-') => return Err(format!("unknown flag {a}\n{USAGE}")),
+            _ if out.vault.is_none() => out.vault = Some(a),
+            _ => return Err(USAGE.to_string()),
+        }
+    }
+    if out.smoke && out.vault.is_none() {
+        return Err(format!("--smoke needs a vault folder\n{USAGE}"));
+    }
+    Ok(out)
+}
+
+/// The folder to open at start: the one asked for, else the newest recent one that still exists.
+fn start_vault(asked: Option<String>, saved: &Saved) -> Option<String> {
+    let abs = |p: &str| {
+        std::fs::canonicalize(p)
+            .map(|c| c.to_string_lossy().into_owned())
+            .ok()
+    };
+    match asked {
+        Some(p) => Some(abs(&p).unwrap_or(p)),
+        None => saved.app.recent.iter().find_map(|p| abs(p)),
+    }
+}
+
+fn main() -> ExitCode {
+    let start = Instant::now();
+    let args = match parse_args() {
+        Ok(a) => a,
+        Err(m) => {
+            eprintln!("{m}");
+            return ExitCode::from(2);
+        }
+    };
+    if args.smoke
+        && (std::env::var_os("RNOTE_DATA_DIR").is_none()
+            || std::env::var_os("RNOTE_RUNTIME_DIR").is_none())
+    {
+        eprintln!(
+            "--smoke needs RNOTE_DATA_DIR and RNOTE_RUNTIME_DIR, so it never touches your data"
+        );
+        return ExitCode::from(2);
+    }
+    let engine = match Engine::new() {
+        Ok(e) => Arc::new(e),
+        Err(e) => {
+            eprintln!("rnote: cannot start the runtime: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            fonts::register(cx);
+            let saved = Saved::load();
+            let vault = start_vault(args.vault.clone(), &saved);
+            actions::set_menus(&saved.app, cx);
+            cx.set_global(saved);
+            cx.set_global(EngineHandle(engine.clone()));
+            theme::install(cx);
+            theme::watch(cx);
+            actions::bind_keys(cx);
+            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.on_action(|_: &OpenThemeFile, cx| theme::open_in_editor(cx));
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+            if args.smoke {
+                smoke::arm(start, engine.clone(), cx);
+            }
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                    None,
+                    size(px(1280.0), px(820.0)),
+                    cx,
+                ))),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("rnote".into()),
+                    appears_transparent: true,
+                    traffic_light_position: Some(point(px(14.0), px(13.0))),
+                }),
+                window_min_size: Some(size(px(640.0), px(400.0))),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, move |window, cx| {
+                cx.new(|cx| Shell::new(vault, window, cx))
+            })
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
+    ExitCode::SUCCESS
+}

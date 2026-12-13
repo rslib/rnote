@@ -1,0 +1,533 @@
+//! The pane tree: nested splits, tabs per pane and which pane has the focus.
+//! Plain data, so it is saved in the state file and tested without a window.
+
+use serde::{Deserialize, Serialize};
+
+pub type PaneId = u32;
+
+/// Which way a split lays its two sides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Axis {
+    /// Side by side.
+    Row,
+    /// Stacked.
+    Column,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dir {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum Node {
+    Pane(PaneId),
+    Split {
+        axis: Axis,
+        first: Box<Node>,
+        second: Box<Node>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Pane {
+    pub id: PaneId,
+    /// Vault-relative note paths.
+    pub tabs: Vec<String>,
+    pub active: usize,
+}
+
+/// A pane's place in the window, as fractions of its width and height.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Layout {
+    pub root: Node,
+    pub panes: Vec<Pane>,
+    pub focused: PaneId,
+    next: PaneId,
+}
+
+impl Default for Layout {
+    fn default() -> Self {
+        Layout {
+            root: Node::Pane(0),
+            panes: vec![Pane {
+                id: 0,
+                tabs: Vec::new(),
+                active: 0,
+            }],
+            focused: 0,
+            next: 1,
+        }
+    }
+}
+
+fn leaves(n: &Node, out: &mut Vec<PaneId>) {
+    match n {
+        Node::Pane(id) => out.push(*id),
+        Node::Split { first, second, .. } => {
+            leaves(first, out);
+            leaves(second, out);
+        }
+    }
+}
+
+fn place(n: &Node, r: Rect, out: &mut Vec<(PaneId, Rect)>) {
+    match n {
+        Node::Pane(id) => out.push((*id, r)),
+        Node::Split {
+            axis,
+            first,
+            second,
+        } => {
+            let (a, b) = match axis {
+                Axis::Row => (
+                    Rect { w: r.w / 2.0, ..r },
+                    Rect {
+                        x: r.x + r.w / 2.0,
+                        w: r.w / 2.0,
+                        ..r
+                    },
+                ),
+                Axis::Column => (
+                    Rect { h: r.h / 2.0, ..r },
+                    Rect {
+                        y: r.y + r.h / 2.0,
+                        h: r.h / 2.0,
+                        ..r
+                    },
+                ),
+            };
+            place(first, a, out);
+            place(second, b, out);
+        }
+    }
+}
+
+fn split_at(n: &mut Node, at: PaneId, axis: Axis, new: PaneId) {
+    match n {
+        Node::Pane(id) if *id == at => {
+            *n = Node::Split {
+                axis,
+                first: Box::new(Node::Pane(at)),
+                second: Box::new(Node::Pane(new)),
+            };
+        }
+        Node::Pane(_) => {}
+        Node::Split { first, second, .. } => {
+            split_at(first, at, axis, new);
+            split_at(second, at, axis, new);
+        }
+    }
+}
+
+/// The tree without pane `id`; its sibling takes the split's place.
+fn without(n: Node, id: PaneId) -> Option<Node> {
+    match n {
+        Node::Pane(p) if p == id => None,
+        Node::Pane(_) => Some(n),
+        Node::Split {
+            axis,
+            first,
+            second,
+        } => match (without(*first, id), without(*second, id)) {
+            (Some(a), Some(b)) => Some(Node::Split {
+                axis,
+                first: Box::new(a),
+                second: Box::new(b),
+            }),
+            (a, b) => a.or(b),
+        },
+    }
+}
+
+fn overlap(a0: f32, a1: f32, b0: f32, b1: f32) -> f32 {
+    (a1.min(b1) - a0.max(b0)).max(0.0)
+}
+
+impl Layout {
+    pub fn pane(&self, id: PaneId) -> Option<&Pane> {
+        self.panes.iter().find(|p| p.id == id)
+    }
+
+    fn pane_mut(&mut self, id: PaneId) -> Option<&mut Pane> {
+        self.panes.iter_mut().find(|p| p.id == id)
+    }
+
+    pub fn focused_pane(&self) -> &Pane {
+        // Kept valid by `is_valid` on load and by every method.
+        self.pane(self.focused).unwrap_or(&self.panes[0])
+    }
+
+    /// The path of the focused pane's open tab.
+    pub fn current(&self) -> Option<&str> {
+        let p = self.focused_pane();
+        p.tabs.get(p.active).map(String::as_str)
+    }
+
+    /// Whether a layout read from disk can be used: every pane in the tree has
+    /// its record once, the focus is on a pane and each active tab exists.
+    pub fn is_valid(&self) -> bool {
+        let mut ids = Vec::new();
+        leaves(&self.root, &mut ids);
+        let mut have: Vec<PaneId> = self.panes.iter().map(|p| p.id).collect();
+        ids.sort_unstable();
+        have.sort_unstable();
+        !ids.is_empty()
+            && ids == have
+            && ids.windows(2).all(|w| w[0] != w[1])
+            && ids.contains(&self.focused)
+            && self.next > *ids.last().unwrap_or(&0)
+            && self
+                .panes
+                .iter()
+                .all(|p| p.tabs.is_empty() && p.active == 0 || p.active < p.tabs.len())
+    }
+
+    pub fn rects(&self) -> Vec<(PaneId, Rect)> {
+        let mut out = Vec::new();
+        place(
+            &self.root,
+            Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 1.0,
+                h: 1.0,
+            },
+            &mut out,
+        );
+        out
+    }
+
+    /// Every path that a tab holds, once.
+    pub fn paths(&self) -> Vec<&str> {
+        let mut v: Vec<&str> = self
+            .panes
+            .iter()
+            .flat_map(|p| p.tabs.iter().map(String::as_str))
+            .collect();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    /// Opens `path` in the focused pane: switches to its tab or adds one.
+    pub fn open(&mut self, path: &str) {
+        let f = self.focused;
+        let Some(p) = self.pane_mut(f) else { return };
+        match p.tabs.iter().position(|t| t == path) {
+            Some(i) => p.active = i,
+            None => {
+                p.tabs.push(path.to_string());
+                p.active = p.tabs.len() - 1;
+            }
+        }
+    }
+
+    /// Cmd+1 to Cmd+8 pick that tab; 9 picks the last.
+    pub fn select_tab(&mut self, n: usize) {
+        let f = self.focused;
+        let Some(p) = self.pane_mut(f) else { return };
+        if p.tabs.is_empty() {
+            return;
+        }
+        p.active = if n >= 9 {
+            p.tabs.len() - 1
+        } else {
+            (n.max(1) - 1).min(p.tabs.len() - 1)
+        };
+    }
+
+    pub fn focus(&mut self, id: PaneId) {
+        if self.pane(id).is_some() {
+            self.focused = id;
+        }
+    }
+
+    pub fn focus_tab(&mut self, pane: PaneId, tab: usize) {
+        if let Some(p) = self.pane_mut(pane)
+            && tab < p.tabs.len()
+        {
+            p.active = tab;
+            self.focused = pane;
+        }
+    }
+
+    /// Splits the focused pane. The new pane shows the same note and takes the focus.
+    pub fn split(&mut self, axis: Axis) {
+        let at = self.focused;
+        let new = self.next;
+        self.next += 1;
+        let tabs: Vec<String> = self.current().map(|s| s.to_string()).into_iter().collect();
+        split_at(&mut self.root, at, axis, new);
+        self.panes.push(Pane {
+            id: new,
+            tabs,
+            active: 0,
+        });
+        self.focused = new;
+    }
+
+    /// Closes the open tab of the focused pane. A pane with no tab left closes,
+    /// except the last pane. Returns whether a pane closed.
+    pub fn close_tab(&mut self) -> bool {
+        let f = self.focused;
+        let Some(p) = self.pane_mut(f) else {
+            return false;
+        };
+        if p.tabs.is_empty() {
+            return self.close_pane(f);
+        }
+        p.tabs.remove(p.active);
+        p.active = p.active.min(p.tabs.len().saturating_sub(1));
+        if p.tabs.is_empty() {
+            return self.close_pane(f);
+        }
+        false
+    }
+
+    fn close_pane(&mut self, id: PaneId) -> bool {
+        if self.panes.len() < 2 {
+            return false;
+        }
+        let was = self.rects().into_iter().find(|(p, _)| *p == id);
+        let Some(root) = without(self.root.clone(), id) else {
+            return false;
+        };
+        self.root = root;
+        self.panes.retain(|p| p.id != id);
+        if self.focused == id {
+            let was = was.map(|(_, r)| r);
+            let best = self.rects().into_iter().max_by(|(_, a), (_, b)| {
+                let area = |r: &Rect| {
+                    was.map_or(0.0, |w| {
+                        overlap(r.x, r.x + r.w, w.x, w.x + w.w)
+                            * overlap(r.y, r.y + r.h, w.y, w.y + w.h)
+                    })
+                };
+                area(a).total_cmp(&area(b))
+            });
+            self.focused = best.map_or(self.panes[0].id, |(p, _)| p);
+        }
+        true
+    }
+
+    /// Moves the focus to the neighbor pane in `dir`, if there is one.
+    pub fn move_focus(&mut self, dir: Dir) {
+        const EPS: f32 = 1e-4;
+        let rects = self.rects();
+        let Some((_, me)) = rects.iter().find(|(id, _)| *id == self.focused).copied() else {
+            return;
+        };
+        let best = rects
+            .iter()
+            .filter(|(id, _)| *id != self.focused)
+            .filter_map(|(id, r)| {
+                let (gap, across) = match dir {
+                    Dir::Left => (
+                        me.x - (r.x + r.w),
+                        overlap(me.y, me.y + me.h, r.y, r.y + r.h),
+                    ),
+                    Dir::Right => (
+                        r.x - (me.x + me.w),
+                        overlap(me.y, me.y + me.h, r.y, r.y + r.h),
+                    ),
+                    Dir::Up => (
+                        me.y - (r.y + r.h),
+                        overlap(me.x, me.x + me.w, r.x, r.x + r.w),
+                    ),
+                    Dir::Down => (
+                        r.y - (me.y + me.h),
+                        overlap(me.x, me.x + me.w, r.x, r.x + r.w),
+                    ),
+                };
+                (gap > -EPS && across > EPS).then_some((*id, gap, across))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1).then(b.2.total_cmp(&a.2)));
+        if let Some((id, ..)) = best {
+            self.focused = id;
+        }
+    }
+
+    /// A rename moved `from` to `to`; tabs follow it. A folder moves its notes.
+    pub fn rename_path(&mut self, from: &str, to: &str) {
+        let dir = format!("{from}/");
+        for t in self.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()) {
+            if t == from {
+                *t = to.to_string();
+            } else if let Some(rest) = t.strip_prefix(&dir) {
+                *t = format!("{to}/{rest}");
+            }
+        }
+    }
+
+    /// A delete removed `path` (or a folder); its tabs close, and so do panes left empty.
+    pub fn remove_path(&mut self, path: &str) {
+        let dir = format!("{path}/");
+        let gone = |t: &String| t == path || t.starts_with(&dir);
+        for p in &mut self.panes {
+            let open = p.tabs.get(p.active).cloned();
+            p.tabs.retain(|t| !gone(t));
+            p.active = match open {
+                Some(o) if !gone(&o) => p.tabs.iter().position(|t| *t == o).unwrap_or(0),
+                _ => p.active.min(p.tabs.len().saturating_sub(1)),
+            };
+        }
+        let empty: Vec<PaneId> = self
+            .panes
+            .iter()
+            .filter(|p| p.tabs.is_empty())
+            .map(|p| p.id)
+            .collect();
+        for id in empty {
+            self.close_pane(id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn two_notes() -> Layout {
+        let mut l = Layout::default();
+        l.open("a.md");
+        l.open("b.md");
+        l
+    }
+
+    #[test]
+    fn open_adds_a_tab_or_switches() {
+        let mut l = two_notes();
+        assert_eq!(l.current(), Some("b.md"));
+        l.open("a.md");
+        assert_eq!(l.current(), Some("a.md"));
+        assert_eq!(l.focused_pane().tabs, ["a.md", "b.md"]);
+    }
+
+    #[test]
+    fn number_keys_pick_tabs_and_nine_is_last() {
+        let mut l = Layout::default();
+        for n in ["a", "b", "c", "d"] {
+            l.open(&format!("{n}.md"));
+        }
+        l.select_tab(2);
+        assert_eq!(l.current(), Some("b.md"));
+        l.select_tab(9);
+        assert_eq!(l.current(), Some("d.md"));
+        l.select_tab(7);
+        assert_eq!(l.current(), Some("d.md"));
+        l.select_tab(1);
+        assert_eq!(l.current(), Some("a.md"));
+    }
+
+    #[test]
+    fn closing_the_last_tab_closes_the_pane() {
+        let mut l = two_notes();
+        l.split(Axis::Row);
+        assert_eq!(l.panes.len(), 2);
+        assert!(l.close_tab(), "the split pane had one tab");
+        assert_eq!(l.panes.len(), 1);
+        assert_eq!(l.root, Node::Pane(0));
+        assert_eq!(l.focused, 0);
+        assert!(l.is_valid());
+        assert!(!l.close_tab(), "pane 0 still has a second tab");
+        assert_eq!(l.current(), Some("a.md"));
+    }
+
+    #[test]
+    fn the_last_pane_stays_open_and_empty() {
+        let mut l = Layout::default();
+        l.open("a.md");
+        assert!(!l.close_tab());
+        assert_eq!(l.panes.len(), 1);
+        assert_eq!(l.current(), None);
+        assert!(!l.close_tab());
+        assert!(l.is_valid());
+    }
+
+    #[test]
+    fn splits_nest_and_rects_halve() {
+        let mut l = two_notes();
+        l.split(Axis::Row);
+        l.split(Axis::Column);
+        let r = l.rects();
+        assert_eq!(r.len(), 3);
+        let by = |id| r.iter().find(|(p, _)| *p == id).unwrap().1;
+        assert_eq!(by(0).w, 0.5);
+        assert_eq!((by(1).h, by(2).h), (0.5, 0.5));
+        assert_eq!(by(2).y, 0.5);
+        assert_eq!(l.focused, 2);
+    }
+
+    #[test]
+    fn focus_moves_by_geometry() {
+        let mut l = two_notes();
+        l.split(Axis::Row); // 0 | 1
+        l.split(Axis::Column); // 0 | (1 over 2)
+        l.move_focus(Dir::Up);
+        assert_eq!(l.focused, 1);
+        l.move_focus(Dir::Down);
+        assert_eq!(l.focused, 2);
+        l.move_focus(Dir::Left);
+        assert_eq!(l.focused, 0);
+        l.move_focus(Dir::Left);
+        assert_eq!(l.focused, 0, "no pane further left");
+        l.move_focus(Dir::Right);
+        assert!([1, 2].contains(&l.focused));
+    }
+
+    #[test]
+    fn closing_a_pane_focuses_its_neighbor() {
+        let mut l = two_notes();
+        l.split(Axis::Row);
+        l.split(Axis::Column);
+        assert!(l.close_tab());
+        assert_eq!(l.focused, 1);
+        assert_eq!(l.panes.len(), 2);
+    }
+
+    #[test]
+    fn rename_and_delete_follow_the_tabs() {
+        let mut l = Layout::default();
+        l.open("dir/a.md");
+        l.open("b.md");
+        l.rename_path("dir", "other");
+        assert_eq!(l.focused_pane().tabs, ["other/a.md", "b.md"]);
+        l.rename_path("b.md", "c.md");
+        assert_eq!(l.current(), Some("c.md"));
+        l.remove_path("c.md");
+        assert_eq!(l.current(), Some("other/a.md"));
+        l.remove_path("other");
+        assert_eq!(l.current(), None);
+        assert!(l.is_valid());
+    }
+
+    #[test]
+    fn json_round_trip_and_broken_layouts() {
+        let mut l = two_notes();
+        l.split(Axis::Column);
+        let back: Layout = serde_json::from_str(&serde_json::to_string(&l).unwrap()).unwrap();
+        assert_eq!(back, l);
+        assert!(back.is_valid());
+        let mut bad = l.clone();
+        bad.focused = 99;
+        assert!(!bad.is_valid());
+        let mut bad = l.clone();
+        bad.panes[0].active = 5;
+        assert!(!bad.is_valid());
+        let mut bad = l;
+        bad.panes.pop();
+        assert!(!bad.is_valid());
+    }
+}
