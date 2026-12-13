@@ -1,0 +1,89 @@
+# rnote
+
+rnote is a native desktop notes app for vaults of plain Markdown files.
+People and AI agents read and write the same notes at the same time.
+
+## Notes and links
+
+**Vault**:
+One folder of notes that rnote opens as a unit, as in Obsidian.
+A user can have many vaults and switch between them.
+_Avoid_: Notebook, workspace, notes folder
+
+**Note**:
+One Markdown file in a vault.
+_Avoid_: Page, document
+
+**Wiki link**:
+A link to another note in double brackets, such as `[[note]]`, `[[note|alias]]` or `[[note#heading]]`.
+_Avoid_: Internal link
+
+**Block link**:
+A wiki link to one block of a note by its block ID, such as `[[note#^id]]`.
+
+**Embed**:
+A wiki link with a leading `!`, such as `![[note]]`, that shows the target inside the note.
+_Avoid_: Transclusion
+
+**Backlink**:
+A wiki link seen from the note it points to.
+
+**Callout**:
+A block quote with a type marker, such as `> [!note]`, that shows as a styled box.
+_Avoid_: Admonition
+
+## Editing
+
+**Live preview**:
+The editor mode that shows rendered Markdown and shows the raw syntax only where the caret is.
+
+**Source mode**:
+The editor mode that shows the raw Markdown text.
+
+## Files
+
+**PDF highlight**:
+A marked range of text on a PDF page, with an optional comment.
+
+**Highlight note**:
+The Markdown note next to a PDF that holds all of its PDF highlights and their comments.
+The PDF itself never changes.
+_Avoid_: Annotation file, sidecar
+
+**Drawing**:
+A hand-placed sketch of shapes, arrows, text and freehand lines, saved as an `.excalidraw.md` file in a vault.
+_Avoid_: Canvas, whiteboard, sketch
+
+**Typst block**:
+A code block marked `typst` in a note that rnote renders as a typeset layout.
+
+## Engine
+
+**Engine**:
+The one background process that owns the vaults, the index and the note history.
+The app and the MCP server are clients of the engine.
+_Avoid_: Daemon, server, backend
+
+**Snapshot**:
+A saved copy of one note at one moment, kept in the note history.
+_Avoid_: Backup, version
+
+**Change record**:
+One entry in the note history for one write, create, delete or move of one file, with the text before and after.
+The records of one rename share a group and roll back together.
+_Avoid_: Commit, revision, event
+
+**Folder rule**:
+A setting that allows, asks for or denies one action by MCP clients in one folder of a vault.
+It guards against accidents and is not a security boundary.
+_Avoid_: Permission, ACL
+
+**Conflict**:
+A write that the engine refuses because the note on disk changed since the writer read it.
+_Avoid_: Collision, clash
+
+## Clients
+
+**Agent**:
+An AI program that works on notes through the MCP server.
+_Avoid_: Bot, assistant
