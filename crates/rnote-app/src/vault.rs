@@ -27,6 +27,9 @@ const NOTICE_FOR: Duration = Duration::from_secs(5);
 /// The most change records one `history` call reads when the stream lagged.
 const LAG_PAGE: usize = 200;
 
+/// How long a catch-up waits before it reads `history` again after a failed read.
+const CATCH_UP_RETRY: Duration = Duration::from_secs(1);
+
 /// How often the sidebar foot asks for the connected agents: the engine sends no
 /// event when an agent connects or leaves.
 const AGENTS_EVERY: Duration = Duration::from_secs(5);
@@ -118,6 +121,8 @@ pub struct Vault {
     /// While a catch-up reads `history`: the live records that came meanwhile, and
     /// whether the stream lagged again.
     catching: Option<(Vec<ChangeRecord>, bool)>,
+    /// The first catch-up, from `start_seq` once the stream is registered, is done.
+    synced: bool,
     refreshing: bool,
     undo: Option<RenameUndo>,
     notice_task: Option<Task<()>>,
@@ -158,6 +163,7 @@ impl Vault {
             seq: None,
             start_seq: None,
             catching: None,
+            synced: false,
             refreshing: false,
             undo: None,
             notice_task: None,
@@ -320,13 +326,13 @@ impl Vault {
         .detach();
     }
 
+    /// Takes the newest record as the baseline, then subscribes. The stream sends
+    /// `Lagged` once the engine has registered it, so the first catch-up replays
+    /// from the baseline what came before the stream, ahead of any live record.
     fn watch_events(&mut self, cx: &mut Context<Self>) {
         let Some(name) = self.name.clone() else {
             return;
         };
-        let (watch, mut rx) = self.engine.subscribe(&name);
-        self.watch = Some(watch);
-        // Read before the stream can lag, so the cursor is at or before its first record.
         let newest = self.engine.call::<Vec<ChangeRecord>>(
             Some(&name),
             Op::History {
@@ -336,10 +342,18 @@ impl Vault {
             },
         );
         cx.spawn(async move |this, cx| {
-            if let Ok(rows) = newest.await {
-                let at = rows.first().and_then(|r| r.seq).unwrap_or(0);
-                this.update(cx, |v, _| v.start_seq = Some(at)).ok();
-            }
+            let at = newest
+                .await
+                .ok()
+                .map(|rows| rows.first().and_then(|r| r.seq).unwrap_or(0));
+            let Ok(mut rx) = this.update(cx, |v, _| {
+                v.start_seq = at;
+                let (watch, rx) = v.engine.subscribe(&name);
+                v.watch = Some(watch);
+                rx
+            }) else {
+                return;
+            };
             while let Some(ev) = rx.recv().await {
                 if this.update(cx, |v, cx| v.on_event(ev, cx)).is_err() {
                     break;
@@ -411,15 +425,19 @@ impl Vault {
         }
     }
 
-    /// The stream lagged: plays the records it missed, in order, as live ones, so
-    /// tabs and drafts follow each move, then reads every open note again. Without a
-    /// cursor, or when `history` fails, it only reads them again.
+    /// The stream lagged or just started: plays the records it missed, in order, as
+    /// live ones, so tabs and drafts follow each move. After a lag it reads every open
+    /// note again; the first catch-up reads only the notes its records wrote. Without a
+    /// cursor it only reads them again. When `history` fails the cursor and the held
+    /// records stay and it tries again.
     fn catch_up(&mut self, cx: &mut Context<Self>) {
         let Some(from) = self.seq.or(self.start_seq) else {
+            self.synced = true;
             self.reread_open(cx);
             return;
         };
-        self.catching = Some((Vec::new(), false));
+        // A retry keeps what the failed read held, and whether the stream lagged.
+        self.catching.get_or_insert_default();
         let engine = self.engine.clone();
         let name = self.name.clone();
         cx.spawn(async move |this, cx| {
@@ -448,20 +466,24 @@ impl Vault {
                     }
                 }
             }
+            if !ok {
+                cx.background_executor().timer(CATCH_UP_RETRY).await;
+                this.update(cx, |v, cx| v.catch_up(cx)).ok();
+                return;
+            }
             this.update(cx, |v, cx| {
                 let (held, lagged) = v.catching.take().unwrap_or_default();
-                if ok {
-                    for r in rows {
-                        v.on_change(r, true, cx);
-                    }
+                let first = !v.synced;
+                for r in to_play(rows, held, lagged, from) {
+                    v.on_change(r, !first, cx);
                 }
-                for r in held {
-                    v.on_change(r, true, cx);
-                }
-                if lagged && ok {
+                if lagged {
                     v.catch_up(cx);
                 } else {
-                    v.reread_open(cx);
+                    v.synced = true;
+                    if !first {
+                        v.reread_open(cx);
+                    }
                 }
             })
             .ok();
@@ -1029,6 +1051,24 @@ fn is_new(seen: Option<i64>, r: &ChangeRecord) -> bool {
     }
 }
 
+/// The records a catch-up plays, in order: what `history` returned after `from`,
+/// then the live records held meanwhile. After another lag a held record past the
+/// end of `history` waits for the next read, since the stream may have missed one
+/// before it.
+fn to_play(
+    mut rows: Vec<ChangeRecord>,
+    held: Vec<ChangeRecord>,
+    lagged: bool,
+    from: i64,
+) -> Vec<ChangeRecord> {
+    let top = rows.iter().filter_map(|r| r.seq).max().unwrap_or(from);
+    rows.extend(
+        held.into_iter()
+            .filter(|r| !lagged || r.seq.is_none_or(|s| s <= top)),
+    );
+    rows
+}
+
 /// The cursor for the next `history` page after `page`, or `None` when it was the last.
 fn next_page(page: &[ChangeRecord], limit: usize) -> Option<i64> {
     if page.len() < limit {
@@ -1065,6 +1105,26 @@ mod tests {
         assert!(!is_new(Some(3), &rec(Some(3))));
         assert!(!is_new(Some(3), &rec(Some(2))));
         assert!(is_new(Some(3), &rec(None)), "no cursor: play it");
+    }
+
+    fn seqs(rs: &[ChangeRecord]) -> Vec<Option<i64>> {
+        rs.iter().map(|r| r.seq).collect()
+    }
+
+    #[test]
+    fn a_second_lag_keeps_held_records_past_history_for_the_next_read() {
+        let rows = vec![rec(Some(99)), rec(Some(100))];
+        let held = vec![rec(Some(100)), rec(Some(102))];
+        let play = to_play(rows.clone(), held.clone(), true, 90);
+        assert_eq!(
+            seqs(&play),
+            [Some(99), Some(100), Some(100)],
+            "102 waits: the stream may have missed 101"
+        );
+        let play = to_play(rows, held, false, 90);
+        assert_eq!(seqs(&play), [Some(99), Some(100), Some(100), Some(102)]);
+        let play = to_play(Vec::new(), vec![rec(Some(91)), rec(Some(95))], true, 90);
+        assert!(play.is_empty(), "history ended at the cursor");
     }
 
     #[test]

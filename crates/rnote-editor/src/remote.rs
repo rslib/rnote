@@ -91,9 +91,14 @@ fn commute(at: usize, here: usize, there: usize, remote: &mut [Replace]) -> Opti
 }
 
 /// Moves `touched`, ranges that another writer changed with no byte moving, across an
-/// edit as `commute` does, or gives `false` when one of them touches the edit.
+/// edit as `commute` does, or gives `false` when one of them touches the edit. An
+/// empty range marks a deletion both sides made: it touches an edit that would put
+/// text back at that point.
 fn commute_touched(at: usize, here: usize, there: usize, touched: &mut [Range<usize>]) -> bool {
     for t in touched.iter_mut() {
+        if t.start == t.end && there > 0 && (at..=at + here).contains(&t.start) {
+            return false;
+        }
         if t.end <= at {
             continue;
         }
@@ -107,7 +112,8 @@ fn commute_touched(at: usize, here: usize, there: usize, touched: &mut [Range<us
 }
 
 /// The ranges of `mine` that the change from `base` to `theirs` touched, each widened
-/// to cover any edit of `mine` it meets, so a change both sides made counts too.
+/// to cover any edit of `mine` it meets, so a change both sides made counts too. A
+/// deletion both sides made stays as an empty range at its point.
 pub(crate) fn touched(base: &str, mine: &str, theirs: &str) -> Vec<Range<usize>> {
     let ours = hunks(base, mine);
     let map = |p: usize, end: bool| {
@@ -126,11 +132,13 @@ pub(crate) fn touched(base: &str, mine: &str, theirs: &str) -> Vec<Range<usize>>
     let mut out: Vec<Range<usize>> = Vec::new();
     for (o, _) in hunks(base, theirs) {
         let t = map(o.start, false)..map(o.end, true);
-        if t.is_empty() {
+        if t.is_empty() && o.is_empty() {
             continue;
         }
         match out.last_mut() {
-            Some(last) if t.start <= last.end => last.end = last.end.max(t.end),
+            Some(last) if !t.is_empty() && last.start < last.end && t.start <= last.end => {
+                last.end = last.end.max(t.end)
+            }
             _ => out.push(t),
         }
     }

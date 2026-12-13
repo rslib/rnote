@@ -439,3 +439,31 @@ fn a_merge_keeps_undo_of_an_edit_the_other_side_did_not_touch() {
     assert!(e.undo());
     assert_eq!(e.text(), "one\n\nTWO\n");
 }
+
+#[test]
+fn undo_cannot_bring_back_text_both_sides_deleted() {
+    let t0 = Instant::now();
+    let mut e = editor("ABC\n", 2);
+    assert!(e.backspace(t0));
+    assert_eq!(e.text(), "AC\n");
+    let edits = e.apply_merge("AC\n", "ABC\n", "AC\n");
+    assert!(edits.is_empty(), "the merge moved no byte");
+    assert!(
+        !e.undo(),
+        "the other writer deleted B too, so undo must not bring it back"
+    );
+    assert_eq!(e.text(), "AC\n");
+}
+
+#[test]
+fn a_merge_keeps_undo_of_a_delete_next_to_an_insert() {
+    let t0 = Instant::now();
+    let mut e = editor("ABC\n", 2);
+    e.backspace(t0);
+    e.apply_merge("AXC\n", "ABC\n", "ABXC\n");
+    assert!(
+        e.undo(),
+        "an insert by the other writer is no shared delete"
+    );
+    assert_eq!(e.text(), "AXBC\n");
+}

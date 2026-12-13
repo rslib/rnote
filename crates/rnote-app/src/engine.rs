@@ -145,21 +145,20 @@ impl Engine {
         }
     }
 
-    /// Streams the change events of `vault`. When the stream drops, it connects
-    /// again and sends `Event::Lagged`, so the receiver reads what it missed.
+    /// Streams the change events of `vault`. Each time the engine has registered the
+    /// stream, the first one included, it sends `Event::Lagged` before any record, so
+    /// the receiver reads what came before the stream.
     pub fn subscribe(&self, vault: &str) -> (Watch, mpsc::UnboundedReceiver<Event>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let vault = vault.to_string();
         let task = self.rt.spawn(async move {
-            let mut first = true;
             while !tx.is_closed() {
                 if let Ok(c) = Client::connect_or_spawn().await
                     && let Ok(mut sub) = c.subscribe(&vault, None).await
                 {
-                    if !first && tx.send(Event::Lagged).is_err() {
+                    if tx.send(Event::Lagged).is_err() {
                         return;
                     }
-                    first = false;
                     while let Ok(Some(ev)) = sub.next().await {
                         if tx.send(ev).is_err() {
                             return;

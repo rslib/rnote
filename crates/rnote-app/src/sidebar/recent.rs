@@ -27,6 +27,10 @@ pub struct Entry {
     pub writer: String,
     pub reason: Option<String>,
     pub time_ms: i64,
+    /// `write`, `create`, `delete` or `move`.
+    pub kind: String,
+    /// The group of a rename: a rollback of any of its records undoes them all.
+    pub group: Option<i64>,
 }
 
 impl Entry {
@@ -40,6 +44,20 @@ impl Entry {
 
     pub fn is_app(&self) -> bool {
         self.writer == "app"
+    }
+
+    /// The label of the row's Undo, or none. An agent's change has one; a group
+    /// (a rename and its link rewrites) has one only on its move, since a rollback
+    /// of any of its records undoes the whole group.
+    pub fn undo(&self) -> Option<&'static str> {
+        if !self.is_agent() {
+            return None;
+        }
+        match (self.kind.as_str(), self.group) {
+            ("move", _) => Some("Undo rename"),
+            (_, Some(_)) => None,
+            _ => Some("Undo"),
+        }
     }
 }
 
@@ -77,6 +95,8 @@ pub fn entry(r: &ChangeRecord) -> Option<Entry> {
         writer: r.writer.clone(),
         reason: r.reason.clone().filter(|s| !s.trim().is_empty()),
         time_ms: r.time_ms,
+        kind: r.kind.clone(),
+        group: r.group,
     })
 }
 
@@ -244,6 +264,21 @@ mod tests {
         let mut blank = rec(10, "write", "app", 5);
         blank.reason = Some("  ".into());
         assert_eq!(entry(&blank).unwrap().reason, None);
+    }
+
+    #[test]
+    fn a_group_has_one_undo_on_its_move_row() {
+        let mut mv = rec(11, "move", "agent:codex", 5);
+        mv.group = Some(3);
+        let mut rewrite = rec(12, "write", "agent:codex", 5);
+        rewrite.group = Some(3);
+        assert_eq!(entry(&mv).unwrap().undo(), Some("Undo rename"));
+        assert_eq!(entry(&rewrite).unwrap().undo(), None);
+        assert_eq!(
+            entry(&rec(13, "write", "agent:codex", 5)).unwrap().undo(),
+            Some("Undo")
+        );
+        assert_eq!(entry(&rec(14, "write", "app", 5)).unwrap().undo(), None);
     }
 
     #[test]

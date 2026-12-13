@@ -1178,13 +1178,19 @@ fn jump_is_stale(at: &str, shown: Option<&String>, body: Option<&NoteBody>) -> b
 }
 
 /// The shortest link text that `resolve` turns back into `path`: its name, its path
-/// without `.md`, or its whole path. `None` when no text finds it.
+/// without `.md`, or its whole path. A text that does not parse back as the whole
+/// target of `[[text]]`, such as one with `#` or `|`, is skipped. `None` when no
+/// text finds it.
 fn link_target(path: &str, resolve: impl Fn(&str) -> Option<String>) -> Option<String> {
     let bare = path.strip_suffix(".md").unwrap_or(path);
     let name = bare.rsplit('/').next().unwrap_or(bare);
+    let round_trips = |t: &str| {
+        let note = rnote_core::parse(&format!("[[{t}]]"));
+        matches!(note.links.as_slice(), [l] if l.target == t && l.subpath.is_none() && l.alias.is_none())
+    };
     [name, bare, path]
         .into_iter()
-        .find(|t| resolve(t).as_deref() == Some(path))
+        .find(|t| round_trips(t) && resolve(t).as_deref() == Some(path))
         .map(str::to_string)
 }
 
@@ -1241,5 +1247,14 @@ mod tests {
             Some("Report.md.md")
         );
         assert_eq!(link_target("Report.md", resolve).as_deref(), Some("Report"));
+    }
+
+    #[test]
+    fn a_link_text_must_parse_back_to_itself() {
+        // `[[A#B]]` is heading B of A.md, not the note A#B.md.
+        let resolve = |t: &str| Some(format!("{t}.md"));
+        assert_eq!(link_target("A#B.md", resolve), None);
+        assert_eq!(link_target("A|B.md", resolve), None);
+        assert_eq!(link_target("A.md", resolve).as_deref(), Some("A"));
     }
 }

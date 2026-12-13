@@ -448,7 +448,7 @@ impl Sidebar {
                 .text_color(fill(p.muted))
                 .child(label)
                 .into_any_element(),
-            Item::Row(i) => self.recent_row(&rows[i], i, offset, p, cx),
+            Item::Row(i) => self.recent_row(&rows[i], offset, p, cx),
         });
         v_flex()
             .flex_1()
@@ -474,10 +474,11 @@ impl Sidebar {
     }
 
     /// One change: the title and time, who made it (Undo on an agent's), and the reason.
+    /// Both element ids carry the change id, not the row's place: a row that comes in
+    /// between press and release must not take the click.
     fn recent_row(
         &self,
         e: &recent::Entry,
-        i: usize,
         offset: i64,
         p: Palette,
         cx: &mut Context<Self>,
@@ -485,8 +486,9 @@ impl Sidebar {
         let path = e.path.clone();
         let id = e.id;
         let agent = e.is_agent();
+        let undo = e.undo();
         v_flex()
-            .id(("recent-row", i))
+            .id(("recent-row", id as usize))
             .px(px(SIDEBAR_PAD_X))
             .py(px(RECENT_PAD_Y))
             .gap(px(2.0))
@@ -513,14 +515,14 @@ impl Sidebar {
                     .text_color(fill(p.muted))
                     .when(agent, |d| d.child(agent_dot(p)))
                     .child(div().flex_1().min_w_0().truncate().child(e.who()))
-                    .when(agent, |d| {
+                    .when_some(undo, |d, label| {
                         d.child(
                             div()
-                                .id(("undo", i))
+                                .id(("undo", id as usize))
                                 .flex_none()
                                 .underline()
                                 .cursor_pointer()
-                                .child("Undo")
+                                .child(label)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.vault.update(cx, |v, cx| v.undo_change(id, cx));
