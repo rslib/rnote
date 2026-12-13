@@ -19,7 +19,9 @@ use gpui_kit::{
     TextAlign, UTF16Selection, Window, canvas, div, fill, point, px, size,
 };
 use rnote_editor::motion::{self, Motion};
-use rnote_editor::{Conflict, Editor, Merged, Pick, Selection, Selections, merge3, resolve};
+use rnote_editor::{
+    Conflict, Editor, Merged, Pick, Replace, Selection, Selections, changed_range, merge3, resolve,
+};
 
 use layout::{LaidLine, LineCache};
 pub use style::EditorStyle;
@@ -37,9 +39,6 @@ const BLINK: Duration = Duration::from_millis(500);
 const BLINK_FOR: Duration = Duration::from_secs(5);
 /// What Tab inserts; spaces shape the same in every font.
 const TAB: &str = "    ";
-
-/// A replace of a byte range by a number of bytes.
-type Replace = (Range<usize>, usize);
 
 /// What the editor asks of its caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,7 +109,7 @@ pub struct EditorView {
     save_held: bool,
     /// A conflict reply that came during composition: their text and hash.
     held_conflict: Option<(String, String)>,
-    /// A change on disk seen while a save was on the way: its text and hash.
+    /// The latest read of the note on disk while a save was on the way: its text and hash.
     held_disk: Option<(String, String)>,
     failed: bool,
     retried: bool,
@@ -297,18 +296,18 @@ impl EditorView {
     }
 
     /// Another writer changed the note on disk to `text` with `hash`. With no edits
-    /// the editor takes the text as one undo step and saves nothing; with edits it
-    /// merges as `conflict` does. A change seen while a save is on the way waits for
-    /// that save's answer; one seen while a conflict pauses autosave is left to the
-    /// save after `settle`, which meets it on disk.
+    /// the editor takes the text and saves nothing; with edits it merges as `conflict`
+    /// does. Neither is an undo step. While a save is on the way only the latest read
+    /// waits for that save's answer; it plays then unless its hash is the new base,
+    /// or, after `saved`, the base the save was sent over.
+    /// A change seen while a conflict pauses autosave is left to the save after
+    /// `settle`, which meets it on disk.
     pub fn disk_changed(&mut self, text: String, hash: String, cx: &mut Context<Self>) {
-        if hash == self.base {
+        if self.in_flight.is_some() {
+            self.held_disk = Some((text, hash));
             return;
         }
-        if let Some(sent) = &self.in_flight {
-            if *sent != text {
-                self.held_disk = Some((text, hash));
-            }
+        if hash == self.base {
             return;
         }
         if self.paused {
@@ -318,11 +317,8 @@ impl EditorView {
             self.conflict(text, hash, cx);
             return;
         }
-        self.editor.commit();
-        if let Some(edit) = self.replace_text(&text, cx) {
-            self.map_marks(&[edit]);
-        }
-        self.editor.commit();
+        let edits = self.editor.apply_remote(&text);
+        self.map_marks(&edits);
         self.frame.stale = true;
         self.base = hash;
         self.base_text = text;
@@ -336,13 +332,16 @@ impl EditorView {
         };
         self.sent_at = None;
         self.late_task = None;
-        self.base = new_hash;
+        let sent_over = std::mem::replace(&mut self.base, new_hash);
         self.base_text = text;
         self.failed = false;
         self.retried = false;
         self.fails = 0;
         self.retry_task = None;
-        if let Some((text, hash)) = self.held_disk.take() {
+        // The write landed on `sent_over`, so a read of it came before the write.
+        if let Some((text, hash)) = self.held_disk.take()
+            && hash != sent_over
+        {
             self.disk_changed(text, hash, cx);
         }
         if self.dirty && std::mem::take(&mut self.save_again) {
@@ -393,9 +392,8 @@ impl EditorView {
         }
         let mine = self.editor.text();
         let merged = merge3(&self.base_text, &mine, &theirs_text);
-        if let Some(edit) = self.replace_text(&merged.text, cx) {
-            self.map_marks(&[edit]);
-        }
+        let edits = self.editor.apply_remote(&merged.text);
+        self.map_marks(&edits);
         self.frame.stale = true;
         self.base = theirs_hash;
         let same = merged.text == theirs_text;
@@ -1221,31 +1219,6 @@ impl EditorView {
     fn range_to_utf16(&self, r: &Range<usize>) -> Range<usize> {
         self.byte_to_utf16(r.start)..self.byte_to_utf16(r.end)
     }
-}
-
-/// The byte range of `old` that `new` replaces, and the length of its replacement:
-/// all but the longest common prefix and suffix, cut at char boundaries.
-fn changed_range(old: &str, new: &str) -> (Range<usize>, usize) {
-    let mut p = old
-        .bytes()
-        .zip(new.bytes())
-        .take_while(|(a, b)| a == b)
-        .count();
-    while !old.is_char_boundary(p) || !new.is_char_boundary(p) {
-        p -= 1;
-    }
-    let max_s = old.len().min(new.len()) - p;
-    let mut s = old
-        .bytes()
-        .rev()
-        .zip(new.bytes().rev())
-        .take(max_s)
-        .take_while(|(a, b)| a == b)
-        .count();
-    while !old.is_char_boundary(old.len() - s) || !new.is_char_boundary(new.len() - s) {
-        s -= 1;
-    }
-    (p..old.len() - s, new.len() - s - p)
 }
 
 /// `r` after `edits`, sorted replaces in the text before them, or `None` when one

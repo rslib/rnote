@@ -335,3 +335,83 @@ fn move_by_and_extend_by_change_the_selection() {
     let s = e.selections().iter().next().copied().unwrap();
     assert_eq!((s.anchor, s.head), (3, 7));
 }
+
+#[test]
+fn a_remote_change_is_not_an_undo_step() {
+    let t0 = Instant::now();
+    let mut e = editor("one\n\ntwo\n", 3);
+    e.insert(" mine", t0);
+    let edits = e.apply_remote("one mine\n\nTWO\n");
+    assert_eq!(edits, vec![(10..13, 3)]);
+    assert_eq!(e.text(), "one mine\n\nTWO\n");
+    assert!(e.undo(), "the local edit is still there to undo");
+    assert_eq!(e.text(), "one\n\nTWO\n", "undo keeps the remote change");
+    assert!(!e.undo(), "the remote change is no step");
+    assert!(e.redo());
+    assert_eq!(e.text(), "one mine\n\nTWO\n");
+}
+
+#[test]
+fn a_remote_change_closes_the_open_step() {
+    let t0 = Instant::now();
+    let mut e = editor("ab\ncd\n", 2);
+    e.insert("1", t0);
+    e.apply_remote("ab1\ncd\nef\n");
+    e.insert("2", ms(t0, 10));
+    assert!(e.undo());
+    assert_eq!(
+        e.text(),
+        "ab1\ncd\nef\n",
+        "the edit after it is its own step"
+    );
+    assert!(e.undo());
+    assert_eq!(e.text(), "ab\ncd\nef\n");
+}
+
+#[test]
+fn a_remote_change_before_an_edit_shifts_its_undo() {
+    let t0 = Instant::now();
+    let mut e = editor("aa\nbb\n", 5);
+    e.insert("X", t0);
+    e.commit();
+    e.apply_remote("zzz\naa\nbbX\n");
+    assert_eq!(heads(&e), [10], "the cursor moves with the text");
+    assert!(e.undo());
+    assert_eq!(e.text(), "zzz\naa\nbb\n");
+    assert_eq!(heads(&e), [9], "the selection before the edit moves too");
+}
+
+#[test]
+fn a_remote_change_over_an_edit_drops_it_and_older_steps() {
+    let t0 = Instant::now();
+    let mut e = editor("aa\nbb\n", 0);
+    e.insert("1", t0);
+    e.commit();
+    e.set_selections(Selections::new(vec![Selection::cursor(5)]));
+    e.insert("2", ms(t0, 10));
+    e.commit();
+    e.set_selections(Selections::new(vec![Selection::cursor(8)]));
+    e.insert("3", ms(t0, 20));
+    e.commit();
+    assert_eq!(e.text(), "1aa\nb2b\n3");
+    e.apply_remote("1aa\nBB\n3");
+    assert!(e.undo(), "the step after the remote change stays");
+    assert_eq!(e.text(), "1aa\nBB\n");
+    assert!(!e.undo(), "the step under it and the older ones go");
+    assert_eq!(e.text(), "1aa\nBB\n");
+}
+
+#[test]
+fn a_remote_change_rebases_redo() {
+    let t0 = Instant::now();
+    let mut e = editor("aa\nbb\n", 4);
+    e.insert("X", t0);
+    assert!(e.undo());
+    e.apply_remote("zz\naa\nbb\n");
+    assert!(e.redo());
+    assert_eq!(e.text(), "zz\naa\nbXb\n");
+    assert!(e.undo());
+    e.apply_remote("zz\naa\nBB\n");
+    assert!(!e.redo(), "a remote change where the redo goes drops it");
+    assert_eq!(e.text(), "zz\naa\nBB\n");
+}

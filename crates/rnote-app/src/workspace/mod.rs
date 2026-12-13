@@ -324,7 +324,7 @@ impl Workspace {
             return;
         };
         let n = ed.view.read(cx).conflicts().len();
-        let i = index.min(n.saturating_sub(1));
+        let i = clamp_shown(Some(index), n);
         self.shown.insert(key.clone(), i);
         ed.view.update(cx, |e, cx| {
             if let Some(c) = e.conflicts().get(i) {
@@ -335,13 +335,22 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The conflict that `key`'s banner shows, in range of the conflicts left.
+    fn shown_ix(&self, key: &EdKey, cx: &App) -> usize {
+        let n = self
+            .editors
+            .get(key)
+            .map_or(0, |ed| ed.view.read(cx).conflicts().len());
+        clamp_shown(self.shown.get(key).copied(), n)
+    }
+
     /// Settles the conflict that `key`'s banner shows with `pick`; after the last one
     /// autosave starts again.
     fn settle(&mut self, key: &EdKey, pick: Pick, cx: &mut Context<Self>) {
         let Some(ed) = self.editors.get(key) else {
             return;
         };
-        let i = self.shown.get(key).copied().unwrap_or(0);
+        let i = self.shown_ix(key, cx);
         ed.view.update(cx, |e, cx| e.settle(i, pick, cx));
         self.show_conflict(key, i, cx);
     }
@@ -355,12 +364,7 @@ impl Workspace {
             .map(|ed| ed.view.read(cx).conflicts().to_vec())
             .unwrap_or_default();
         let n = conflicts.len();
-        let i = self
-            .shown
-            .get(key)
-            .copied()
-            .unwrap_or(0)
-            .min(n.saturating_sub(1));
+        let i = self.shown_ix(key, cx);
         let who = writer_name(self.vault.read(cx).writers.get(&key.1).map(String::as_str));
         let what = match n {
             0 => format!("{who} changed this note too."),
@@ -404,11 +408,11 @@ impl Workspace {
             })
             .when(n > 1, |d| {
                 d.child(button("Previous", cx, |this, key, cx| {
-                    let i = this.shown.get(key).copied().unwrap_or(0);
+                    let i = this.shown_ix(key, cx);
                     this.show_conflict(key, i.saturating_sub(1), cx);
                 }))
                 .child(button("Next", cx, |this, key, cx| {
-                    let i = this.shown.get(key).copied().unwrap_or(0);
+                    let i = this.shown_ix(key, cx);
                     this.show_conflict(key, i + 1, cx);
                 }))
             })
@@ -1100,6 +1104,11 @@ fn press(key: &str, cx: &mut AsyncWindowContext) {
     .ok();
 }
 
+/// The conflict a banner shows: the one picked, kept in range of the `n` left.
+fn clamp_shown(picked: Option<usize>, n: usize) -> usize {
+    picked.unwrap_or(0).min(n.saturating_sub(1))
+}
+
 /// The shortest link text that finds `path`: its name, else its path without `.md`.
 fn link_target(path: &str, resolve: impl Fn(&str) -> Option<String>) -> String {
     let bare = path.strip_suffix(".md").unwrap_or(path);
@@ -1113,7 +1122,15 @@ fn link_target(path: &str, resolve: impl Fn(&str) -> Option<String>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::link_target;
+    use super::{clamp_shown, link_target};
+
+    #[test]
+    fn the_shown_conflict_stays_in_range() {
+        assert_eq!(clamp_shown(None, 3), 0);
+        assert_eq!(clamp_shown(Some(1), 3), 1);
+        assert_eq!(clamp_shown(Some(1), 1), 0, "one left after a settle");
+        assert_eq!(clamp_shown(Some(4), 0), 0);
+    }
 
     #[test]
     fn a_link_uses_the_name_unless_the_name_finds_another_note() {

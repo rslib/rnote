@@ -286,3 +286,16 @@ fn list_child_counts_group_labels() {
     assert_eq!([0, 1, 2, 3].map(|i| list_child([2, 1, 1], i)), [1, 2, 4, 6]);
     assert_eq!([0, 1].map(|i| list_child([0, 0, 2], i)), [1, 2]);
 }
+
+#[gpui_kit::test]
+fn losing_the_keyboard_emits_focus_lost(cx: &mut TestAppContext) {
+    let fake = Rc::new(Fake::default());
+    let (view, cx) = open(cx, &fake);
+    let log = events(&view, cx);
+    let other = cx.update(|_, cx| cx.focus_handle());
+    cx.update(|window, _| window.activate_window());
+    draw(cx);
+    cx.update(|window, cx| window.focus(&other, cx));
+    draw(cx);
+    assert_eq!(last(&log), Some(FinderEvent::FocusLost));
+}

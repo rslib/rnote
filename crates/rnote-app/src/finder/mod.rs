@@ -89,6 +89,9 @@ pub enum FinderEvent {
     /// Run the command at this index of the list given to `Finder::new`.
     Run(usize),
     Dismiss,
+    /// The keyboard went elsewhere, as when a shortcut closed the tab under the finder.
+    /// The finder closes and leaves the focus where it went.
+    FocusLost,
 }
 
 /// One row of a `search` reply.
@@ -132,6 +135,7 @@ pub struct Finder {
     preview_task: Option<Task<()>>,
     scroll: ScrollHandle,
     _input_sub: Subscription,
+    _focus_sub: Subscription,
 }
 
 impl EventEmitter<FinderEvent> for Finder {}
@@ -159,6 +163,10 @@ impl Finder {
                 this.set_query(q, cx);
             }
         });
+        let focus = input.focus_handle(cx);
+        let focus_sub = cx.on_focus_out(&focus, window, |_, _, _, cx| {
+            cx.emit(FinderEvent::FocusLost);
+        });
         let mut f = Finder {
             input,
             paths,
@@ -177,6 +185,7 @@ impl Finder {
             preview_task: None,
             scroll: ScrollHandle::new(),
             _input_sub: sub,
+            _focus_sub: focus_sub,
         };
         f.set_query(String::new(), cx);
         f

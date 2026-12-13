@@ -2,6 +2,7 @@ use std::ops::Range;
 use std::time::{Duration, Instant};
 
 use crate::motion::{self, Motion};
+use crate::remote::{self, Replace};
 use crate::{Buffer, Selection, Selections};
 
 /// Edits within this long of each other join one undo step.
@@ -249,6 +250,27 @@ impl Editor {
         if let Some((tx, _)) = self.open.take() {
             self.undo.push(tx);
         }
+    }
+
+    /// Takes `new` as another writer's change of the text: it is no undo step. It ends
+    /// the open step, moves the selections and rebases the undo and redo steps over the
+    /// change; a step the change touches goes, with every older one on its stack. Gives
+    /// the replaces it made, sorted, in the text before them.
+    pub fn apply_remote(&mut self, new: &str) -> Vec<Replace> {
+        self.commit();
+        let old = self.buffer.text();
+        let hunks = remote::hunks(&old, new);
+        for (o, n) in hunks.iter().rev() {
+            if self.buffer.edit(o.clone(), &new[n.clone()]).is_err() {
+                self.buffer = Buffer::new(new);
+                break;
+            }
+        }
+        let replaces: Vec<Replace> = hunks.into_iter().map(|(o, n)| (o, n.len())).collect();
+        remote::map_selections(&mut self.selections, &replaces);
+        remote::rebase_stack(&mut self.undo, &replaces, false);
+        remote::rebase_stack(&mut self.redo, &replaces, true);
+        replaces
     }
 
     /// The step the last `undo` took back, until another edit.

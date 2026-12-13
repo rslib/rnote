@@ -377,10 +377,16 @@ impl Shell {
                 }
             }
             FinderEvent::Dismiss => self.close_finder(window, cx),
+            FinderEvent::FocusLost => {
+                if self.finder.take().is_some() {
+                    cx.notify();
+                }
+            }
         }
     }
 
     fn on_open_vault(&mut self, _: &OpenVault, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_finder(window, cx);
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -400,6 +406,7 @@ impl Shell {
     }
 
     fn on_open_recent(&mut self, a: &OpenRecent, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_finder(window, cx);
         if let Some(p) = cx.global::<Saved>().app.recent.get(a.0).cloned() {
             self.open_vault(p, window, cx);
         }
@@ -442,31 +449,40 @@ impl Render for Shell {
             .text_size(px(UI_PX))
             .on_action(cx.listener(Self::on_open_vault))
             .on_action(cx.listener(Self::on_open_recent))
-            .on_action(cx.listener(|this, _: &NewNote, _, cx| {
+            .on_action(cx.listener(|this, _: &NewNote, window, cx| {
+                this.close_finder(window, cx);
                 this.with_vault(cx, |v, cx| v.new_note(cx));
             }))
-            .on_action(cx.listener(|this, _: &CloseTab, _, cx| {
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
+                this.close_finder(window, cx);
                 this.with_vault(cx, |v, cx| v.close_tab(cx));
             }))
-            .on_action(cx.listener(|this, _: &SplitRight, _, cx| {
+            .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
+                this.close_finder(window, cx);
                 this.with_vault(cx, |v, cx| v.split(Axis::Row, cx));
             }))
-            .on_action(cx.listener(|this, _: &SplitDown, _, cx| {
+            .on_action(cx.listener(|this, _: &SplitDown, window, cx| {
+                this.close_finder(window, cx);
                 this.with_vault(cx, |v, cx| v.split(Axis::Column, cx));
             }))
-            .on_action(cx.listener(|this, _: &FocusLeft, _, cx| {
+            .on_action(cx.listener(|this, _: &FocusLeft, window, cx| {
+                this.close_finder(window, cx);
                 this.with_vault(cx, |v, cx| v.move_focus(Dir::Left, cx));
             }))
-            .on_action(cx.listener(|this, _: &FocusRight, _, cx| {
+            .on_action(cx.listener(|this, _: &FocusRight, window, cx| {
+                this.close_finder(window, cx);
                 this.with_vault(cx, |v, cx| v.move_focus(Dir::Right, cx));
             }))
-            .on_action(cx.listener(|this, _: &FocusUp, _, cx| {
+            .on_action(cx.listener(|this, _: &FocusUp, window, cx| {
+                this.close_finder(window, cx);
                 this.with_vault(cx, |v, cx| v.move_focus(Dir::Up, cx));
             }))
-            .on_action(cx.listener(|this, _: &FocusDown, _, cx| {
+            .on_action(cx.listener(|this, _: &FocusDown, window, cx| {
+                this.close_finder(window, cx);
                 this.with_vault(cx, |v, cx| v.move_focus(Dir::Down, cx));
             }))
-            .on_action(cx.listener(|this, a: &SelectTab, _, cx| {
+            .on_action(cx.listener(|this, a: &SelectTab, window, cx| {
+                this.close_finder(window, cx);
                 this.with_vault(cx, |v, cx| v.select_tab(a.0, cx));
             }))
             .on_action(cx.listener(|this, _: &OpenFinder, window, cx| {

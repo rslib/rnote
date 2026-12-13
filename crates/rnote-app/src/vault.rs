@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{App, Context, Global, SharedString, Task};
-use rnote_client::proto::{ErrorKind, Event, Op};
+use rnote_client::proto::{ChangeRecord, ErrorKind, Event, Op};
 use rnote_core::Resolution;
 
 use crate::engine::{
@@ -22,6 +22,9 @@ const SLOW_START: Duration = Duration::from_secs(1);
 
 /// How long a notice stays.
 const NOTICE_FOR: Duration = Duration::from_secs(5);
+
+/// The most change records one `history` call reads when the stream lagged.
+const LAG_PAGE: usize = 200;
 
 /// The engine, shared by every vault.
 pub struct EngineHandle(pub Arc<Engine>);
@@ -87,6 +90,8 @@ pub struct Vault {
     pub focus_note: bool,
     engine: Arc<Engine>,
     watch: Option<Watch>,
+    /// The replay cursor of the last change record seen.
+    seq: Option<i64>,
     refreshing: bool,
     undo: Option<RenameUndo>,
     notice_task: Option<Task<()>>,
@@ -117,6 +122,7 @@ impl Vault {
             focus_note: true,
             engine,
             watch: None,
+            seq: None,
             refreshing: false,
             undo: None,
             notice_task: None,
@@ -290,44 +296,110 @@ impl Vault {
 
     fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
         match ev {
-            Event::Lagged => {
+            Event::Lagged => self.catch_up(cx),
+            Event::Change { record } => self.on_change(*record, false, cx),
+        }
+    }
+
+    /// Follows one change record. A `replay` from `catch_up` reads no note: the
+    /// catch-up reads every open note once after the last record.
+    fn on_change(&mut self, record: ChangeRecord, replay: bool, cx: &mut Context<Self>) {
+        if !is_new(self.seq, &record) {
+            return;
+        }
+        if record.seq.is_some() {
+            self.seq = record.seq;
+        }
+        match record.kind.as_str() {
+            "create" => self.refresh_tree(cx),
+            "delete" => {
+                self.forget(&record.path, cx);
                 self.refresh_tree(cx);
-                let open: Vec<String> = self.notes.keys().cloned().collect();
-                for p in open {
-                    self.read_note(&p, true, cx);
+            }
+            "move" => {
+                if let Some(to) = &record.path2 {
+                    self.state.layout.rename_path(&record.path, to);
+                    self.moves.push((record.path.clone(), to.clone()));
+                    if let Some(b) = self.notes.remove(&record.path) {
+                        self.notes.insert(to.clone(), b);
+                    }
+                    if let Some(w) = self.writers.remove(&record.path) {
+                        self.writers.insert(to.clone(), w);
+                    }
+                    self.persist(cx);
+                }
+                self.refresh_tree(cx);
+                cx.notify();
+            }
+            "write" if self.notes.contains_key(&record.path) => {
+                if record.writer != "app" {
+                    self.writers
+                        .insert(record.path.clone(), record.writer.clone());
+                }
+                // App writes go to the editors too: a rename rewrites links in other
+                // notes, and another pane may hold the note. An editor skips its own save.
+                if !replay {
+                    self.read_note(&record.path, true, cx);
                 }
             }
-            Event::Change { record } => match record.kind.as_str() {
-                "create" => self.refresh_tree(cx),
-                "delete" => {
-                    self.forget(&record.path, cx);
-                    self.refresh_tree(cx);
-                }
-                "move" => {
-                    if let Some(to) = &record.path2 {
-                        self.state.layout.rename_path(&record.path, to);
-                        self.moves.push((record.path.clone(), to.clone()));
-                        if let Some(b) = self.notes.remove(&record.path) {
-                            self.notes.insert(to.clone(), b);
-                        }
-                        if let Some(w) = self.writers.remove(&record.path) {
-                            self.writers.insert(to.clone(), w);
-                        }
-                        self.persist(cx);
+            _ => {}
+        }
+    }
+
+    /// The stream lagged: plays the records it missed, in order, as live ones, so
+    /// tabs and drafts follow each move, then reads every open note again. Without a
+    /// cursor, or when `history` fails, it only reads them again.
+    fn catch_up(&mut self, cx: &mut Context<Self>) {
+        let Some(from) = self.seq else {
+            self.reread_open(cx);
+            return;
+        };
+        let engine = self.engine.clone();
+        let name = self.name.clone();
+        cx.spawn(async move |this, cx| {
+            let mut rows = Vec::new();
+            let mut after = Some(from);
+            let mut ok = true;
+            while let Some(a) = after {
+                let page = engine
+                    .call::<Vec<ChangeRecord>>(
+                        name.as_deref(),
+                        Op::History {
+                            path: None,
+                            limit: LAG_PAGE,
+                            after: Some(a),
+                        },
+                    )
+                    .await;
+                match page {
+                    Ok(page) => {
+                        after = next_page(&page, LAG_PAGE);
+                        rows.extend(page);
                     }
-                    self.refresh_tree(cx);
-                    cx.notify();
-                }
-                "write" if self.notes.contains_key(&record.path) => {
-                    let outside = record.writer != "app";
-                    if outside {
-                        self.writers
-                            .insert(record.path.clone(), record.writer.clone());
+                    Err(_) => {
+                        ok = false;
+                        break;
                     }
-                    self.read_note(&record.path, outside, cx);
                 }
-                _ => {}
-            },
+            }
+            this.update(cx, |v, cx| {
+                if ok {
+                    for r in rows {
+                        v.on_change(r, true, cx);
+                    }
+                }
+                v.reread_open(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn reread_open(&mut self, cx: &mut Context<Self>) {
+        self.refresh_tree(cx);
+        let open: Vec<String> = self.notes.keys().cloned().collect();
+        for p in open {
+            self.read_note(&p, true, cx);
         }
     }
 
@@ -707,5 +779,60 @@ impl Vault {
         }
         self.persist(cx);
         cx.notify();
+    }
+}
+
+/// False for a record at or before the cursor `seen`: the stream or a replay played it.
+fn is_new(seen: Option<i64>, r: &ChangeRecord) -> bool {
+    match (seen, r.seq) {
+        (Some(s), Some(n)) => n > s,
+        _ => true,
+    }
+}
+
+/// The cursor for the next `history` page after `page`, or `None` when it was the last.
+fn next_page(page: &[ChangeRecord], limit: usize) -> Option<i64> {
+    if page.len() < limit {
+        return None;
+    }
+    page.last().and_then(|r| r.seq)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rec(seq: Option<i64>) -> ChangeRecord {
+        ChangeRecord {
+            id: 1,
+            group: None,
+            kind: "move".into(),
+            path: "A.md".into(),
+            path2: Some("B.md".into()),
+            parent: None,
+            new: None,
+            writer: "agent:x".into(),
+            reason: None,
+            time_ms: 0,
+            state: "done".into(),
+            seq,
+        }
+    }
+
+    #[test]
+    fn a_record_at_or_before_the_cursor_is_not_played_again() {
+        assert!(is_new(None, &rec(Some(3))));
+        assert!(is_new(Some(3), &rec(Some(4))));
+        assert!(!is_new(Some(3), &rec(Some(3))));
+        assert!(!is_new(Some(3), &rec(Some(2))));
+        assert!(is_new(Some(3), &rec(None)), "no cursor: play it");
+    }
+
+    #[test]
+    fn history_pages_until_a_short_page() {
+        assert_eq!(next_page(&[rec(Some(5)), rec(Some(6))], 2), Some(6));
+        assert_eq!(next_page(&[rec(Some(5))], 2), None);
+        assert_eq!(next_page(&[], 2), None);
+        assert_eq!(next_page(&[rec(None), rec(None)], 2), None, "no cursor");
     }
 }

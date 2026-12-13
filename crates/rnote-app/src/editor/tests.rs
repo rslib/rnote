@@ -1027,8 +1027,14 @@ fn a_clean_editor_takes_the_disk_text_without_a_save(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("cmd-z");
     assert_eq!(
         text(&view, cx),
-        "xone\n\ntwo\n",
-        "the reload is one undo step"
+        "one\n\nTWO\n",
+        "undo takes back the own edit and keeps the reload"
+    );
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(
+        text(&view, cx),
+        "one\n\nTWO\n",
+        "the reload is no undo step"
     );
     cx.simulate_keystrokes("cmd-shift-z");
     cx.simulate_input("y");
@@ -1144,4 +1150,74 @@ fn going_to_a_line_past_the_end_puts_the_caret_at_the_end(cx: &mut TestAppContex
     assert_eq!(head(&view, cx), 4);
     view.update(cx, |e, cx| e.go_to_line(9, cx));
     assert_eq!(head(&view, cx), 7);
+}
+
+#[gpui_kit::test]
+fn undo_after_a_merge_keeps_the_outside_edit(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "one\n\ntwo\n");
+    let log = events(&view, cx);
+    cx.simulate_keystrokes("cmd-up cmd-right");
+    cx.simulate_input(" mine");
+    disk(&view, "one\n\nTWO\n", "h5", cx);
+    assert_eq!(text(&view, cx), "one mine\n\nTWO\n");
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(text(&view, cx), "one\n\nTWO\n", "only the own edit goes");
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(text(&view, cx), "one\n\nTWO\n", "the merge is no undo step");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.saved("h6".into(), cx)));
+    tick(cx, 1_000);
+    assert_eq!(
+        saves(&log).last(),
+        Some(&("one\n\nTWO\n".into(), "h6".into())),
+        "the save keeps the outside edit"
+    );
+}
+
+#[gpui_kit::test]
+fn a_save_on_the_way_keeps_only_the_latest_disk_read(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "a\n");
+    let log = events(&view, cx);
+    cx.simulate_input("x");
+    tick(cx, 1_000);
+    assert_eq!(saves(&log), vec![("xa\n".into(), "h0".into())]);
+    disk(&view, "b\n", "hb", cx);
+    disk(&view, "a\n", "h0", cx);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.save_failed(cx)));
+    assert_eq!(
+        text(&view, cx),
+        "xa\n",
+        "the disk is back at the base: no merge"
+    );
+    assert!(!cx.update(|_, cx| view.read(cx).needs_attention()));
+}
+
+#[gpui_kit::test]
+fn a_read_of_the_base_held_during_a_save_is_older_than_the_save(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "a\n");
+    cx.simulate_input("x");
+    tick(cx, 1_000);
+    disk(&view, "b\n", "hb", cx);
+    disk(&view, "a\n", "h0", cx);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.saved("h1".into(), cx)));
+    assert_eq!(
+        text(&view, cx),
+        "xa\n",
+        "the save landed over the base it read"
+    );
+    assert!(!cx.update(|_, cx| view.read(cx).is_dirty()));
+}
+
+#[gpui_kit::test]
+fn a_save_on_the_way_replays_a_newer_read_after_the_reply(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "a\n");
+    cx.simulate_input("x");
+    tick(cx, 1_000);
+    disk(&view, "xa\n", "h1", cx);
+    disk(&view, "xa\nb\n", "h2", cx);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.saved("h1".into(), cx)));
+    assert_eq!(
+        text(&view, cx),
+        "xa\nb\n",
+        "a read newer than the save lands"
+    );
 }
