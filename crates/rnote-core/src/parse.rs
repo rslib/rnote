@@ -1,0 +1,376 @@
+use std::ops::Range;
+
+use comrak::nodes::{AstNode, NodeValue, Sourcepos};
+use comrak::{Arena, Options, parse_document};
+use saphyr::{LoadableYamlNode, Yaml};
+
+use crate::scan;
+
+/// What a note holds, from one parse of its text.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Note {
+    /// Tags from the text and the front matter, without `#`, each once, in first-seen order.
+    pub tags: Vec<String>,
+    pub aliases: Vec<String>,
+    pub links: Vec<Link>,
+    pub headings: Vec<Heading>,
+    /// Block IDs (`^id`) and the index in `blocks` of the block each one names.
+    pub block_ids: Vec<(String, usize)>,
+    pub blocks: Vec<Block>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    /// The note part as written, such as `Folder/Note` or `paper.pdf`; empty for `[[#heading]]`.
+    pub target: String,
+    pub subpath: Option<Subpath>,
+    pub alias: Option<String>,
+    pub embed: bool,
+    /// The whole link in the source, brackets and `!` included.
+    pub range: Range<usize>,
+    /// The bytes of `target` in the source, which a rename rewrites.
+    pub target_range: Range<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Subpath {
+    Heading(String),
+    Block(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Heading {
+    pub level: u8,
+    pub text: String,
+    pub range: Range<usize>,
+}
+
+/// One Markdown block, the unit for edits and block links.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Block {
+    pub kind: BlockKind,
+    pub range: Range<usize>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKind {
+    Paragraph,
+    Heading,
+    ListItem,
+    Table,
+    Code,
+    Quote,
+    Callout,
+    Html,
+    Math,
+    Rule,
+    Footnote,
+    Other,
+}
+
+fn options() -> Options<'static> {
+    let mut o = Options::default();
+    let e = &mut o.extension;
+    e.front_matter_delimiter = Some("---".into());
+    e.table = true;
+    e.tasklist = true;
+    e.strikethrough = true;
+    e.footnotes = true;
+    e.highlight = true;
+    e.ofm_callouts = true;
+    e.ofm_comments = true;
+    e.ofm_block_ids = true;
+    e.wikilinks_title_after_pipe = true;
+    e.math_dollars = true;
+    o
+}
+
+pub fn parse(text: &str) -> Note {
+    let arena = Arena::new();
+    let root = parse_document(&arena, text, &options());
+    let lines = LineStarts::new(text);
+    let mut note = Note::default();
+
+    for child in root.children() {
+        let ast = child.data.borrow();
+        match &ast.value {
+            NodeValue::FrontMatter(fm) => front_matter(fm, &mut note),
+            NodeValue::List(_) => {
+                for item in child.children() {
+                    let range = lines.range(item.data.borrow().sourcepos, text);
+                    note.blocks.push(Block {
+                        kind: BlockKind::ListItem,
+                        range,
+                    });
+                }
+            }
+            value => {
+                let kind = block_kind(value);
+                note.blocks.push(Block {
+                    kind,
+                    range: lines.range(ast.sourcepos, text),
+                });
+            }
+        }
+    }
+
+    for node in root.descendants() {
+        let ast = node.data.borrow();
+        match &ast.value {
+            NodeValue::Heading(h) => note.headings.push(Heading {
+                level: h.level,
+                text: inline_text(node),
+                range: lines.range(ast.sourcepos, text),
+            }),
+            NodeValue::BlockId(id) => {
+                let at = lines.offset(ast.sourcepos.start, text);
+                if let Some(i) = block_for_id(&note.blocks, at) {
+                    note.block_ids.push((id.name.clone(), i));
+                }
+            }
+            NodeValue::Text(t) if !inside_link_or_code(node) => inline_tags(t, &mut note.tags),
+            _ => {}
+        }
+    }
+
+    for i in 1..note.blocks.len() {
+        let b = &note.blocks[i];
+        if b.kind == BlockKind::Paragraph
+            && let Some(id) = lone_block_id(&text[b.range.clone()])
+        {
+            note.block_ids.push((id.to_string(), i - 1));
+        }
+    }
+
+    note.links = scan::wiki_links(text)
+        .into_iter()
+        .map(|l| Link {
+            target: text[l.target_range.clone()].to_string(),
+            subpath: l.subpath.map(|s| match s.strip_prefix('^') {
+                Some(id) => Subpath::Block(id.to_string()),
+                None => Subpath::Heading(s),
+            }),
+            alias: l.alias,
+            embed: l.embed,
+            range: l.range,
+            target_range: l.target_range,
+        })
+        .collect();
+    note
+}
+
+fn block_kind(v: &NodeValue) -> BlockKind {
+    match v {
+        NodeValue::Paragraph => BlockKind::Paragraph,
+        NodeValue::Heading(_) => BlockKind::Heading,
+        NodeValue::Table(_) => BlockKind::Table,
+        NodeValue::CodeBlock(_) => BlockKind::Code,
+        NodeValue::BlockQuote | NodeValue::MultilineBlockQuote(_) => BlockKind::Quote,
+        NodeValue::Callout(_) | NodeValue::Alert(_) => BlockKind::Callout,
+        NodeValue::HtmlBlock(_) => BlockKind::Html,
+        NodeValue::MathBlock(_) => BlockKind::Math,
+        NodeValue::ThematicBreak(_) => BlockKind::Rule,
+        NodeValue::FootnoteDefinition(_) => BlockKind::Footnote,
+        _ => BlockKind::Other,
+    }
+}
+
+fn block_for_id(blocks: &[Block], at: usize) -> Option<usize> {
+    blocks.iter().position(|b| b.range.contains(&at))
+}
+
+/// A paragraph that is only `^id` names the block before it, as Obsidian does after tables and lists.
+fn lone_block_id(para: &str) -> Option<&str> {
+    let id = para.trim().strip_prefix('^')?;
+    (!id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then_some(id)
+}
+
+fn inline_text<'a>(node: &'a AstNode<'a>) -> String {
+    let mut s = String::new();
+    for d in node.descendants() {
+        match &d.data.borrow().value {
+            NodeValue::Text(t) => s.push_str(t),
+            NodeValue::Code(c) => s.push_str(&c.literal),
+            NodeValue::WikiLink(w) if d.children().next().is_none() => s.push_str(&w.url),
+            _ => {}
+        }
+    }
+    s
+}
+
+fn inside_link_or_code<'a>(node: &'a AstNode<'a>) -> bool {
+    node.ancestors().skip(1).any(|a| {
+        matches!(
+            a.data.borrow().value,
+            NodeValue::Link(_) | NodeValue::Image(_) | NodeValue::WikiLink(_)
+        )
+    })
+}
+
+/// Obsidian tags: `#` at the start or after whitespace, then letters, digits, `_`, `-` or `/`, not only digits.
+fn inline_tags(t: &str, out: &mut Vec<String>) {
+    let mut prev_space = true;
+    let mut chars = t.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == '#' && prev_space {
+            let start = i + 1;
+            let mut end = start;
+            while let Some(&(j, n)) = chars.peek() {
+                if n.is_alphanumeric() || matches!(n, '_' | '-' | '/') {
+                    end = j + n.len_utf8();
+                    chars.next();
+                } else {
+                    break;
+                }
+            }
+            let tag = &t[start..end];
+            if !tag.is_empty() && !tag.chars().all(|c| c.is_ascii_digit()) {
+                push_unique(out, tag);
+            }
+            prev_space = false;
+            continue;
+        }
+        prev_space = c.is_whitespace();
+    }
+}
+
+fn push_unique(out: &mut Vec<String>, s: &str) {
+    let s = s.trim().trim_start_matches('#');
+    if !s.is_empty() && !out.iter().any(|t| t == s) {
+        out.push(s.to_string());
+    }
+}
+
+fn front_matter(raw: &str, note: &mut Note) {
+    let body = raw.trim().trim_start_matches("---").trim_end_matches("---");
+    let Ok(docs) = Yaml::load_from_str(body) else {
+        return;
+    };
+    let Some(doc) = docs.first() else { return };
+    for (keys, out) in [
+        (["tags", "tag"], &mut note.tags),
+        (["aliases", "alias"], &mut note.aliases),
+    ] {
+        for key in keys {
+            if let Some(v) = doc.as_mapping_get(key) {
+                yaml_strings(v, out);
+            }
+        }
+    }
+}
+
+fn yaml_strings(v: &Yaml, out: &mut Vec<String>) {
+    if let Some(seq) = v.as_vec() {
+        for item in seq {
+            yaml_strings(item, out);
+        }
+    } else if let Some(s) = v.as_str() {
+        for part in s.split(',') {
+            push_unique(out, part);
+        }
+    } else if let Some(i) = v.as_integer() {
+        push_unique(out, &i.to_string());
+    }
+}
+
+/// Byte offsets of line starts, to turn comrak's 1-based line and byte column into offsets.
+struct LineStarts(Vec<usize>);
+
+impl LineStarts {
+    fn new(text: &str) -> Self {
+        let mut v = vec![0];
+        v.extend(text.match_indices('\n').map(|(i, _)| i + 1));
+        LineStarts(v)
+    }
+
+    fn offset(&self, lc: comrak::nodes::LineColumn, text: &str) -> usize {
+        let line = self
+            .0
+            .get(lc.line.saturating_sub(1))
+            .copied()
+            .unwrap_or(text.len());
+        (line + lc.column.saturating_sub(1)).min(text.len())
+    }
+
+    fn range(&self, sp: Sourcepos, text: &str) -> Range<usize> {
+        let start = self.offset(sp.start, text);
+        let end = (self.offset(sp.end, text) + 1).min(text.len()).max(start);
+        start..end
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const NOTE: &str = "---\ntags: [project, hpc]\naliases:\n  - Ckpt\n---\n# Checkpoint I/O\n\nTraces show #io/metadata and not #123 or a#b.\n\n## Cost model\n\n- one [[Mohan 2021#Figure 4|figure 4]]\n- two ![[plot.png]]\n\nA claim. ^claim1\n\n> [!question] Why\n> Ask about [[Weekly sync]].\n\n```\n#notatag [[notalink]]\n```\n";
+
+    #[test]
+    fn reads_tags_aliases_and_headings() {
+        let n = parse(NOTE);
+        assert_eq!(n.tags, ["project", "hpc", "io/metadata"]);
+        assert_eq!(n.aliases, ["Ckpt"]);
+        let h: Vec<_> = n
+            .headings
+            .iter()
+            .map(|h| (h.level, h.text.as_str()))
+            .collect();
+        assert_eq!(h, [(1, "Checkpoint I/O"), (2, "Cost model")]);
+        assert_eq!(&NOTE[n.headings[1].range.clone()], "## Cost model");
+    }
+
+    #[test]
+    fn reads_links_and_embeds() {
+        let n = parse(NOTE);
+        let l: Vec<_> = n
+            .links
+            .iter()
+            .map(|l| (l.target.as_str(), l.embed))
+            .collect();
+        assert_eq!(
+            l,
+            [
+                ("Mohan 2021", false),
+                ("plot.png", true),
+                ("Weekly sync", false)
+            ]
+        );
+        assert_eq!(
+            n.links[0].subpath,
+            Some(Subpath::Heading("Figure 4".into()))
+        );
+        assert_eq!(n.links[0].alias.as_deref(), Some("figure 4"));
+    }
+
+    #[test]
+    fn reads_blocks_and_block_ids() {
+        let n = parse(NOTE);
+        let kinds: Vec<_> = n.blocks.iter().map(|b| b.kind).collect();
+        use BlockKind::*;
+        assert_eq!(
+            kinds,
+            [
+                Heading, Paragraph, Heading, ListItem, ListItem, Paragraph, Callout, Code
+            ]
+        );
+        let (id, i) = &n.block_ids[0];
+        assert_eq!(id, "claim1");
+        assert!(NOTE[n.blocks[*i].range.clone()].starts_with("A claim."));
+        assert!(NOTE[n.blocks[3].range.clone()].starts_with("- one"));
+    }
+
+    #[test]
+    fn block_id_alone_names_the_block_before() {
+        let text = "| a | b |\n|---|---|\n| 1 | 2 |\n\n^tbl\n";
+        let n = parse(text);
+        let (id, i) = &n.block_ids[0];
+        assert_eq!(id, "tbl");
+        assert_eq!(n.blocks[*i].kind, BlockKind::Table);
+    }
+
+    #[test]
+    fn front_matter_tags_as_comma_string() {
+        let n = parse("---\ntags: a, b\n---\nbody #c\n");
+        assert_eq!(n.tags, ["a", "b", "c"]);
+    }
+}
