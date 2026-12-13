@@ -63,6 +63,8 @@ pub struct Workspace {
     /// A note and 0-based line to put the caret on when its editor next shows focused.
     jump: Option<(String, usize)>,
     smoke_edit: bool,
+    /// Editors whose save waits for an own rename or delete to land.
+    held: Vec<Entity<EditorView>>,
     _sub: Subscription,
 }
 
@@ -71,6 +73,7 @@ impl Workspace {
         let sub = cx.observe(&vault, |this, _, cx| {
             this.follow_moves(cx);
             this.follow_disk(cx);
+            this.release_held(cx);
             cx.notify();
         });
         Workspace {
@@ -78,6 +81,7 @@ impl Workspace {
             eds: Editors::default(),
             jump: None,
             smoke_edit: false,
+            held: Vec::new(),
             _sub: sub,
         }
     }
@@ -131,7 +135,8 @@ impl Workspace {
             }
         });
         let late = cx.observe(&view, |this, view, cx| {
-            let Some(key) = this.key_of(&view) else {
+            // A closing editor marks no tab: its key may be a tab of another editor.
+            let Some(key) = this.eds.open_key(&view) else {
                 return;
             };
             let e = view.read(cx);
@@ -184,6 +189,21 @@ impl Workspace {
         }
     }
 
+    /// Sends each held save whose path no longer waits, at the editor's path now.
+    fn release_held(&mut self, cx: &mut Context<Self>) {
+        let held = std::mem::take(&mut self.held);
+        for view in held {
+            let Some(key) = self.key_of(&view) else {
+                continue;
+            };
+            if self.vault.read(cx).holds_saves(&key.1) {
+                self.held.push(view);
+            } else {
+                view.update(cx, |e, cx| e.flush(cx));
+            }
+        }
+    }
+
     /// Gives each editor of a note that another writer changed the text on disk now.
     fn follow_disk(&mut self, cx: &mut Context<Self>) {
         let changed = self.vault.update(cx, |v, _| std::mem::take(&mut v.disk));
@@ -213,6 +233,13 @@ impl Workspace {
             // A draft of a deleted note has nowhere to go.
             EditorEvent::SaveRequested { .. } if self.ed_of(&view).is_some_and(|ed| ed.orphan) => {
                 view.update(cx, |e, cx| e.save_gone(cx));
+            }
+            // An own rename or delete of this path has not landed: the save waits.
+            EditorEvent::SaveRequested { .. } if self.vault.read(cx).holds_saves(&key.1) => {
+                view.update(cx, |e, cx| e.hold_save(cx));
+                if !self.held.contains(&view) {
+                    self.held.push(view);
+                }
             }
             EditorEvent::SaveRequested { text, base } => {
                 let path = key.1.clone();
@@ -444,7 +471,11 @@ impl Workspace {
     pub fn saving(&self, cx: &App) -> bool {
         self.eds.open.values().chain(&self.eds.retiring).any(|ed| {
             let e = ed.view.read(cx);
-            e.is_dirty() && !e.needs_attention() && ed.gone.is_none() && !ed.orphan
+            e.is_dirty()
+                && !e.needs_attention()
+                && !e.is_stopped()
+                && ed.gone.is_none()
+                && !ed.orphan
         })
     }
 
@@ -480,6 +511,9 @@ impl Workspace {
         let Some(here) = v.state.layout.current() else {
             return;
         };
+        if !matches!(v.notes.get(here), Some(NoteBody::Text(..))) {
+            return;
+        }
         let key = (v.state.layout.focused_pane().id, here.to_string());
         let Some(view) = self.eds.open.get(&key).map(|ed| ed.view.clone()) else {
             return;
@@ -1207,8 +1241,8 @@ fn route(r: Save, orphan: bool, moved: bool) -> Route {
     match r {
         Save::Saved(hash) => Route::Saved(hash),
         _ if orphan => Route::Stop,
+        Save::Conflict(..) | Save::Lossy(_) if moved => Route::Reread,
         Save::Lossy(text) => Route::Lossy(text),
-        Save::Conflict(..) if moved => Route::Reread,
         Save::Conflict(text, hash) => Route::Merge(text, hash),
         Save::Gone if !moved => Route::Gone,
         Save::Gone | Save::Failed => Route::Retry,
@@ -1383,6 +1417,11 @@ mod tests {
         assert_eq!(
             route(Save::Lossy("x".into()), false, false),
             Route::Lossy("x".into())
+        );
+        assert_eq!(
+            route(Save::Lossy("x".into()), false, true),
+            Route::Reread,
+            "the lossy read is of the old path"
         );
         assert_eq!(
             route(Save::Saved("h2".into()), true, true),

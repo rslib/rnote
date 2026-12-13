@@ -17,7 +17,7 @@ use crate::paths::{NoteList, Paths};
 use crate::sidebar::{recent, tree};
 use crate::smoke;
 use crate::state::{Saved, VaultState};
-use crate::workspace::layout::{Axis, Dir, PaneId};
+use crate::workspace::layout::{Axis, Dir, PaneId, renamed};
 
 /// How long the "Starting" mark waits for the engine before it shows.
 const SLOW_START: Duration = Duration::from_secs(1);
@@ -122,6 +122,65 @@ impl Baseline {
 pub enum PathChange {
     Moved(String, String),
     Deleted(String),
+}
+
+/// True when the app may rename or delete: the stream is live and the replay
+/// cursor known, so the record of its own change will come in order.
+fn in_sync(synced: bool, start: Baseline) -> bool {
+    synced && start.seq().is_some()
+}
+
+/// What shows while renames and deletes wait for the stream.
+const NOT_IN_SYNC: &str = "Wait until rnote is in sync with the vault.";
+
+/// Paths of the app's own renames and deletes whose stream record has not come:
+/// a save there waits, since the note may already be gone or moved.
+#[derive(Debug, Default)]
+struct Holds(Vec<String>);
+
+impl Holds {
+    fn hold(&mut self, path: &str) {
+        self.0.push(path.to_string());
+    }
+
+    /// The change was refused, so no record comes.
+    fn release(&mut self, path: &str) {
+        if let Some(i) = self.0.iter().position(|p| p == path) {
+            self.0.remove(i);
+        }
+    }
+
+    /// A record from the stream or a replay: a move or delete of a held path ends
+    /// one hold of it.
+    fn record(&mut self, r: &ChangeRecord) {
+        if has_effect(r) && matches!(r.kind.as_str(), "move" | "delete") {
+            self.release(&r.path);
+        }
+    }
+
+    fn holds(&self, path: &str) -> bool {
+        self.0.iter().any(|p| p == path)
+    }
+}
+
+/// Where `path` is after `changes`, in order; `None` once it is deleted.
+pub fn followed(path: &str, changes: &[PathChange]) -> Option<String> {
+    let mut at = path.to_string();
+    for c in changes {
+        match c {
+            PathChange::Moved(from, to) => {
+                if let Some(n) = renamed(&at, from, to) {
+                    at = n;
+                }
+            }
+            PathChange::Deleted(p) => {
+                if at == *p || at.starts_with(&format!("{p}/")) {
+                    return None;
+                }
+            }
+        }
+    }
+    Some(at)
 }
 
 /// The connected agents, sorted: read each time the stream registers, then kept by
@@ -266,6 +325,8 @@ pub enum Save {
 /// What `rename` did, kept for Cmd+Z in the tree.
 struct RenameUndo {
     group: i64,
+    /// The note's path after the rename, where the undo moves it from.
+    to: String,
 }
 
 pub struct Vault {
@@ -290,6 +351,8 @@ pub struct Vault {
     /// Moves and deletes since the workspace last looked, so open editors follow
     /// their note.
     pub path_changes: Vec<PathChange>,
+    /// The same changes for the sidebar, so its selection follows them.
+    pub sidebar_changes: Vec<PathChange>,
     /// Notes another writer changed since the workspace last looked: path, text and
     /// hash, so open editors take the change.
     pub disk: Vec<(String, String, String)>,
@@ -312,6 +375,7 @@ pub struct Vault {
     synced: bool,
     refresh: Refresh,
     undo: Option<RenameUndo>,
+    holds: Holds,
     notice_task: Option<Task<()>>,
     _slow_task: Option<Task<()>>,
     /// Changes by you, other apps and agents, newest first, for the Recent view.
@@ -340,6 +404,7 @@ impl Vault {
             error: None,
             slow_start: false,
             path_changes: Vec::new(),
+            sidebar_changes: Vec::new(),
             disk: Vec::new(),
             writers: HashMap::new(),
             focus_note: true,
@@ -351,6 +416,7 @@ impl Vault {
             synced: false,
             refresh: Refresh::default(),
             undo: None,
+            holds: Holds::default(),
             notice_task: None,
             _slow_task: None,
             recent: Vec::new(),
@@ -638,6 +704,7 @@ impl Vault {
             return;
         }
         self.note_change(&record, cx);
+        self.holds.record(&record);
         // Moves and deletes, the app's own included, take effect only here, in record
         // order: a reply could land after a later record and undo it.
         match record.kind.as_str() {
@@ -915,17 +982,45 @@ impl Vault {
         .detach();
     }
 
+    /// True when the app may rename or delete now; else shows why not.
+    fn may_change_paths(&mut self, cx: &mut Context<Self>) -> bool {
+        let ok = in_sync(self.synced, self.start);
+        if !ok {
+            self.set_notice(NOT_IN_SYNC.to_string(), cx);
+        }
+        ok
+    }
+
+    /// True while an own rename or delete of `path` waits for its stream record:
+    /// a save there must wait too.
+    pub fn holds_saves(&self, path: &str) -> bool {
+        self.holds.holds(path)
+    }
+
+    /// True when a delete of `path` may start now; else shows why not.
+    pub fn may_delete(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
+        if !self.may_change_paths(cx) {
+            return false;
+        }
+        if self.holds.holds(path) {
+            self.set_notice(NOT_IN_SYNC.to_string(), cx);
+            return false;
+        }
+        true
+    }
+
     pub fn rename_note(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
-        if from == to {
+        if from == to || !self.may_change_paths(cx) {
             return;
         }
         self.error = None;
+        self.holds.hold(from);
         let rename = self.call::<Renamed>(Op::Rename {
             from: from.to_string(),
             to: to.to_string(),
             reason: None,
         });
-        let from = from.to_string();
+        let (from, to) = (from.to_string(), to.to_string());
         cx.spawn(async move |this, cx| {
             let r = rename.await;
             this.update(cx, |v, cx| match r {
@@ -935,9 +1030,15 @@ impl Vault {
                         format!("{n} {} updated", if n == 1 { "link" } else { "links" }),
                         cx,
                     );
-                    v.undo = Some(RenameUndo { group: done.group });
+                    v.undo = Some(RenameUndo {
+                        group: done.group,
+                        to,
+                    });
                 }
-                Err(e) => v.fail(format!("Cannot rename {from}: {e}"), cx),
+                Err(e) => {
+                    v.holds.release(&from);
+                    v.fail(format!("Cannot rename {from}: {e}"), cx)
+                }
             })
             .ok();
         })
@@ -948,8 +1049,9 @@ impl Vault {
     /// old path is dropped; with `read` an open note is read at the new path.
     fn moved(&mut self, from: &str, to: &str, read: bool, cx: &mut Context<Self>) {
         self.state.layout.rename_path(from, to);
-        self.path_changes
-            .push(PathChange::Moved(from.to_string(), to.to_string()));
+        let change = PathChange::Moved(from.to_string(), to.to_string());
+        self.sidebar_changes.push(change.clone());
+        self.path_changes.push(change);
         self.reads.forget(from);
         self.state.last_note = self
             .state
@@ -1013,6 +1115,10 @@ impl Vault {
             self.fail(format!("Cannot read {path}, so it was not deleted."), cx);
             return;
         };
+        if !self.may_delete(path, cx) {
+            return;
+        }
+        self.holds.hold(path);
         let delete = self.call::<serde_json::Value>(Op::Delete {
             path: path.to_string(),
             base: Some(base),
@@ -1023,6 +1129,7 @@ impl Vault {
             let r = delete.await;
             this.update(cx, |v, cx| {
                 if let Err(e) = r {
+                    v.holds.release(&path);
                     v.fail(delete_error(&path, &e), cx);
                 }
             })
@@ -1035,8 +1142,9 @@ impl Vault {
     /// go with their tabs; one with unsaved edits keeps them.
     fn forget(&mut self, path: &str, cx: &mut Context<Self>) {
         self.state.layout.remove_path(path);
-        self.path_changes
-            .push(PathChange::Deleted(path.to_string()));
+        let change = PathChange::Deleted(path.to_string());
+        self.sidebar_changes.push(change.clone());
+        self.path_changes.push(change);
         self.reads.forget(path);
         self.notes.remove(path);
         self.writers.remove(path);
@@ -1053,7 +1161,11 @@ impl Vault {
 
     /// Cmd+Z in the tree: rolls back the last rename, with its link updates.
     pub fn undo_rename(&mut self, cx: &mut Context<Self>) {
+        if self.undo.is_none() || !self.may_change_paths(cx) {
+            return;
+        }
         let Some(u) = self.undo.take() else { return };
+        self.holds.hold(&u.to);
         let history = self.call::<Vec<HistoryRow>>(Op::History {
             path: None,
             limit: 100,
@@ -1080,7 +1192,10 @@ impl Vault {
                 Ok(()) => {
                     v.set_notice("Rename undone".to_string(), cx);
                 }
-                Err(e) => v.fail(format!("Cannot undo the rename: {e}"), cx),
+                Err(e) => {
+                    v.holds.release(&u.to);
+                    v.fail(format!("Cannot undo the rename: {e}"), cx)
+                }
             })
             .ok();
         })
@@ -1305,11 +1420,33 @@ impl Vault {
     /// Undo on an agent row of Recent: rolls back that change. The engine's error,
     /// such as a later edit on top or a folder rule that asks first, shows as the notice.
     pub fn undo_change(&mut self, id: i64, cx: &mut Context<Self>) {
+        if !self.may_change_paths(cx) {
+            return;
+        }
+        // Undoing a move moves the note back and undoing a create deletes it.
+        let group = self
+            .recent
+            .iter()
+            .find(|e| e.id == id)
+            .and_then(|e| e.group);
+        let held: Vec<String> = self
+            .recent
+            .iter()
+            .filter(|e| e.id == id || (group.is_some() && e.group == group))
+            .filter(|e| matches!(e.kind.as_str(), "move" | "create"))
+            .map(|e| e.path.clone())
+            .collect();
+        for p in &held {
+            self.holds.hold(p);
+        }
         let rollback = self.call::<serde_json::Value>(Op::Rollback { change: id });
         cx.spawn(async move |this, cx| {
             let r = rollback.await;
             this.update(cx, |v, cx| {
                 if let Err(e) = r {
+                    for p in &held {
+                        v.holds.release(p);
+                    }
                     v.set_notice(format!("Cannot undo: {e}"), cx);
                 }
             })
@@ -1549,6 +1686,55 @@ mod tests {
         assert_eq!(next_page(&[rec(Some(5))], 2), None);
         assert_eq!(next_page(&[], 2), None);
         assert_eq!(next_page(&[rec(None), rec(None)], 2), None, "no cursor");
+    }
+
+    #[test]
+    fn paths_change_only_with_a_live_stream_and_a_known_cursor() {
+        assert!(
+            !in_sync(false, Baseline::Known(5)),
+            "the stream is not live yet"
+        );
+        assert!(!in_sync(true, Baseline::Waiting));
+        assert!(
+            !in_sync(true, Baseline::Degraded),
+            "no cursor: an old engine"
+        );
+        assert!(in_sync(true, Baseline::Known(0)));
+    }
+
+    #[test]
+    fn saves_at_a_renamed_path_wait_for_its_stream_record() {
+        let mut h = Holds::default();
+        h.hold("A.md");
+        assert!(h.holds("A.md") && !h.holds("B.md"));
+        h.record(&change(1, "write", "A.md", None));
+        assert!(h.holds("A.md"), "a write does not end it");
+        h.record(&change(2, "move", "A.md", Some("B.md")));
+        assert!(!h.holds("A.md"), "the move landed");
+        h.hold("C.md");
+        h.hold("C.md");
+        h.record(&change(3, "delete", "C.md", None));
+        assert!(h.holds("C.md"), "one record ends one hold");
+        h.release("C.md");
+        assert!(!h.holds("C.md"), "a refused change ends its hold");
+        h.release("C.md");
+        let mut aborted = change(4, "move", "D.md", Some("E.md"));
+        aborted.state = "aborted".into();
+        h.hold("D.md");
+        h.record(&aborted);
+        assert!(h.holds("D.md"), "an aborted record changed nothing");
+    }
+
+    #[test]
+    fn a_selection_follows_moves_and_drops_on_a_delete() {
+        let moved = [PathChange::Moved("d".into(), "e".into())];
+        assert_eq!(followed("d/a.md", &moved).as_deref(), Some("e/a.md"));
+        assert_eq!(followed("x.md", &moved).as_deref(), Some("x.md"));
+        let gone = [
+            PathChange::Moved("A.md".into(), "B.md".into()),
+            PathChange::Deleted("B.md".into()),
+        ];
+        assert_eq!(followed("A.md", &gone), None);
     }
 
     #[test]

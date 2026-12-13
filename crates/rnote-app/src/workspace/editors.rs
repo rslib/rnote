@@ -151,6 +151,17 @@ impl<V: Clone> Editors<V> {
         }
     }
 
+    /// The tab of `view`, when it is the editor of an open tab.
+    pub fn open_key(&self, view: &V) -> Option<EdKey>
+    where
+        V: PartialEq,
+    {
+        self.open
+            .values()
+            .find(|ed| ed.view == *view)
+            .map(|ed| ed.key.clone())
+    }
+
     /// The retiring editor of `path` that can open again for its note, if any.
     pub fn revivable(&self, path: &str) -> Option<usize> {
         self.retiring
@@ -225,6 +236,14 @@ mod tests {
         assert!(e.stuck.contains(&key(0, "B.md")));
         assert_eq!(e.shown.get(&key(0, "B.md")), Some(&2));
         assert!(!e.late.contains(&key(0, "A.md")) && !e.shown.contains_key(&key(0, "A.md")));
+    }
+
+    #[test]
+    fn a_closing_editor_has_no_tab_key() {
+        let mut e = eds(&[(0, "A.md", 1), (0, "B.md", 2)]);
+        e.retire(&key(0, "B.md"), false);
+        assert_eq!(e.open_key(&1), Some(key(0, "A.md")));
+        assert_eq!(e.open_key(&2), None, "a retiring editor marks no tab");
     }
 
     #[test]

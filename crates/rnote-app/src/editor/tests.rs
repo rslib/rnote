@@ -1483,3 +1483,36 @@ fn a_save_that_finds_no_note_waits_without_retries(cx: &mut TestAppContext) {
         "a disk change merges at once, not held for a save"
     );
 }
+
+#[gpui_kit::test]
+fn a_held_save_goes_again_on_flush_and_is_not_a_failure(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "a\n");
+    let log = events(&view, cx);
+    cx.simulate_input("x");
+    tick(cx, 1_000);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.hold_save(cx)));
+    assert!(cx.update(|_, cx| view.read(cx).is_dirty()));
+    assert!(
+        !cx.update(|_, cx| view.read(cx).is_save_late(cx)),
+        "no failure dot"
+    );
+    assert!(
+        !cx.update(|_, cx| view.read(cx).is_stopped()),
+        "it still saves"
+    );
+    tick(cx, 20_000);
+    assert_eq!(saves(&log).len(), 1, "no retry while held");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.flush(cx)));
+    assert_eq!(saves(&log).len(), 2);
+}
+
+#[gpui_kit::test]
+fn a_stopped_editor_starts_again_when_it_sends(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "a\n");
+    cx.simulate_input("x");
+    tick(cx, 1_000);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.save_gone(cx)));
+    assert!(cx.update(|_, cx| view.read(cx).is_stopped()));
+    cx.update(|_, cx| view.update(cx, |v, cx| v.flush(cx)));
+    assert!(!cx.update(|_, cx| view.read(cx).is_stopped()));
+}

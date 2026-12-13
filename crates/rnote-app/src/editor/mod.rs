@@ -122,6 +122,8 @@ pub struct EditorView {
     /// The latest read of the note on disk while a save was on the way: its text and hash.
     held_disk: Option<(String, String)>,
     failed: bool,
+    /// `save_gone` stopped autosave: no save goes until the next send.
+    stopped: bool,
     retried: bool,
     paused: bool,
     conflicts: Vec<Conflict>,
@@ -195,6 +197,7 @@ impl EditorView {
             held_conflict: None,
             held_disk: None,
             failed: false,
+            stopped: false,
             retried: false,
             paused: false,
             conflicts: Vec::new(),
@@ -520,7 +523,30 @@ impl EditorView {
         self.save_again = false;
         self.retry_task = None;
         self.held_disk = None;
+        self.stopped = true;
         cx.notify();
+    }
+
+    /// The save was not sent, since its path waits for a rename or delete to land.
+    /// The edit stays dirty, with no retry timer and no failure; `flush` sends it.
+    pub fn hold_save(&mut self, cx: &mut Context<Self>) {
+        if self.in_flight.take().is_none() {
+            return;
+        }
+        self.sent_at = None;
+        self.late_task = None;
+        self.dirty = true;
+        self.save_again = false;
+        if let Some((text, hash)) = self.held_disk.take() {
+            self.disk_changed(text, hash, cx);
+        }
+        cx.notify();
+    }
+
+    /// True after `save_gone` until a save is sent again: no save can reach the disk
+    /// without the user.
+    pub fn is_stopped(&self) -> bool {
+        self.stopped
     }
 
     /// The save met a newer note on disk: merge with it and save once more.
@@ -1040,6 +1066,7 @@ impl EditorView {
             return;
         }
         let text = self.editor.text();
+        self.stopped = false;
         self.in_flight = Some(text.clone());
         self.dirty = false;
         self.retry_task = None;

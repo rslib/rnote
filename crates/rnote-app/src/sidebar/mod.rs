@@ -26,7 +26,7 @@ use crate::style::{
     VAULT_PX, home_short, tree_guide_x, tree_slot_x, tree_text_x,
 };
 use crate::theme::{Look, Palette, fill, tint};
-use crate::vault::Vault;
+use crate::vault::{Vault, followed};
 use recent::Item;
 use tree::{Row, RowKind};
 
@@ -65,7 +65,13 @@ impl Focusable for Sidebar {
 
 impl Sidebar {
     pub fn new(vault: Entity<Vault>, cx: &mut Context<Self>) -> Sidebar {
-        let sub = cx.observe(&vault, |_, _, cx| cx.notify());
+        let sub = cx.observe(&vault, |this: &mut Sidebar, vault, cx| {
+            let changes = vault.update(cx, |v, _| std::mem::take(&mut v.sidebar_changes));
+            if let Some(sel) = this.selected.take() {
+                this.selected = followed(&sel, &changes);
+            }
+            cx.notify();
+        });
         Sidebar {
             vault,
             focus: cx.focus_handle(),
@@ -235,8 +241,8 @@ impl Sidebar {
             return;
         };
         window.focus(&self.focus, cx);
+        // The selection follows the move when its record comes.
         if let Some(to) = typed.and_then(|t| tree::renamed_path(&r.path, &t)) {
-            self.selected = Some(to.clone());
             self.vault
                 .update(cx, |v, cx| v.rename_note(&r.path, &to, cx));
         }
@@ -254,11 +260,22 @@ impl Sidebar {
         if row.kind != RowKind::Note {
             return;
         }
+        if !self.vault.update(cx, |v, cx| v.may_delete(&row.path, cx)) {
+            return;
+        }
         // The note the user is asked about: its hash is known before the prompt
         // shows, so a note put at its path meanwhile stays.
         let base = self.vault.read(cx).hash_of(&row.path);
         cx.spawn_in(window, async move |this, cx| {
             let base = base.await;
+            if base.is_none() {
+                this.update(cx, |this, cx| {
+                    this.vault
+                        .update(cx, |v, cx| v.delete_note(&row.path, None, cx));
+                })
+                .ok();
+                return;
+            }
             let Ok(answer) = this.update_in(cx, |_, window, cx| {
                 window.prompt(
                     PromptLevel::Warning,

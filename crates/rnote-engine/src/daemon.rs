@@ -624,12 +624,12 @@ impl Drop for ConnAgent<'_> {
 }
 
 impl Engine {
-    /// A watch of the agent list and the list it has seen, taken together so a
-    /// change after this call wakes the watch.
-    fn watch_agents(&self) -> (watch::Receiver<Vec<String>>, Vec<String>) {
+    /// A watch of the agent list that has seen the list as it is now, so only a
+    /// change after this call wakes it.
+    fn watch_agents(&self) -> watch::Receiver<Vec<String>> {
         let mut rx = self.agent_list.subscribe();
-        let seen = rx.borrow_and_update().clone();
-        (rx, seen)
+        rx.mark_unchanged();
+        rx
     }
 
     /// Called with `agents` locked, so two updates cannot publish out of order.
@@ -649,6 +649,12 @@ impl Engine {
 /// the list, so a burst of connects and leaves sends one event.
 const AGENTS_QUIET: std::time::Duration = std::time::Duration::from_millis(100);
 
+/// Whether a stream sends `list`. The first list after a change always goes: the
+/// reply's list may be older than the stream's view, so the two cannot be compared.
+fn agents_due(sent: &Option<Vec<String>>, list: &[String]) -> bool {
+    sent.as_deref() != Some(list)
+}
+
 /// A `subscribe` stream, made before its reply is sent so it misses no record.
 struct Stream {
     slot: Arc<Slot>,
@@ -656,18 +662,17 @@ struct Stream {
     rx: tokio::sync::broadcast::Receiver<i64>,
     closed: watch::Receiver<bool>,
     agents: watch::Receiver<Vec<String>>,
-    /// The agents as they were when the stream was made: a later change is sent.
-    sent: Vec<String>,
+    /// The last list this stream sent, `None` before the first.
+    sent: Option<Vec<String>>,
 }
 
 impl Stream {
     fn new(slot: Arc<Slot>, agent: Option<String>, engine: &Engine) -> Stream {
-        let (agents, sent) = engine.watch_agents();
         Stream {
             rx: slot.vault.history.events(),
             closed: slot.closed.subscribe(),
-            agents,
-            sent,
+            agents: engine.watch_agents(),
+            sent: None,
             slot,
             agent,
         }
@@ -747,7 +752,7 @@ async fn stream_events(
                     _ = closed.wait_for(|c| *c) => break,
                 }
                 let list = agents.borrow_and_update().clone();
-                if list == sent {
+                if !agents_due(&sent, &list) {
                     continue;
                 }
                 let ev = Event::Agents { agents: list.clone() };
@@ -755,7 +760,7 @@ async fn stream_events(
                     continue;
                 }
                 line.push(b'\n');
-                sent = list;
+                sent = Some(list);
             }
             // The client sends nothing on a stream; a read returns only when it leaves.
             n = reader.read(&mut sink) => {
@@ -946,12 +951,21 @@ mod tests {
     }
 
     #[test]
+    fn the_first_agents_change_is_sent_even_when_the_list_looks_the_same() {
+        let a = vec!["a".to_string()];
+        assert!(agents_due(&None, &a), "the reply's list may be older");
+        assert!(agents_due(&None, &[]));
+        assert!(!agents_due(&Some(a.clone()), &a));
+        assert!(agents_due(&Some(a), &[]));
+    }
+
+    #[test]
     fn a_stream_sends_an_agents_change_made_after_its_reply() {
         let dir = tempfile::tempdir().unwrap();
         let e = Engine::new(dir.path().to_path_buf()).unwrap();
-        let (mut rx, sent) = e.watch_agents();
+        let mut rx = e.watch_agents();
+        assert!(!rx.has_changed().unwrap(), "an idle stream does not wake");
         e.publish_agents(&HashMap::from([(1, "a".to_string())]));
-        assert!(sent.is_empty(), "the list as the reply saw it");
         assert!(
             rx.has_changed().unwrap(),
             "a change before the stream starts still wakes it"
