@@ -675,6 +675,51 @@ fn rollback_refuses_when_a_later_change_touched_the_path() {
     assert!(t.path("y.md").exists());
 }
 
+/// Puts the index row of `rel` back to `bytes`, as if the index update after a change failed.
+fn stale_index(t: &T, rel: &str, bytes: &[u8], meta: &fs::Metadata) {
+    let meta = crate::vault::FileMeta::of(meta);
+    t.v.index
+        .apply(vec![crate::index::Update::prepare(rel, meta, bytes)])
+        .unwrap();
+}
+
+#[test]
+fn a_change_whose_index_update_failed_is_not_recorded_again() {
+    let t = T::new(&[("a.md", "one\n"), ("c.md", "c\n")]);
+    let meta = fs::metadata(t.path("a.md")).unwrap();
+    t.v.write("a.md", t.h("a.md"), b"two\n", &Who::app())
+        .unwrap();
+    stale_index(&t, "a.md", b"one\n", &meta);
+    let n = t.records().len();
+    assert_eq!(t.v.observe("a.md").unwrap(), None);
+    assert_eq!(t.records().len(), n, "the write is in history once");
+    assert_eq!(
+        t.v.index.file("a.md").unwrap().unwrap().hash,
+        hash(b"two\n")
+    );
+
+    stale_index(&t, "a.md", b"one\n", &meta);
+    t.put("a.md", "outside\n");
+    let id = t.v.observe("a.md").unwrap().unwrap();
+    let r = t.v.history.get(id).unwrap().unwrap();
+    assert_eq!(r.parent, Some(hash(b"two\n")), "the text history knows");
+
+    let cmeta = fs::metadata(t.path("c.md")).unwrap();
+    {
+        let _w = t.v.lock();
+        t.v.do_move("c.md", "d.md", None, None, &Who::app())
+            .unwrap();
+    }
+    t.v.index.remove(&["d.md".to_string()]).unwrap();
+    stale_index(&t, "c.md", b"c\n", &cmeta);
+    let n = t.records().len();
+    assert_eq!(t.v.observe("c.md").unwrap(), None);
+    assert_eq!(t.v.observe("d.md").unwrap(), None);
+    assert_eq!(t.records().len(), n, "the move is in history once");
+    assert!(t.v.index.file("c.md").unwrap().is_none());
+    assert!(t.v.index.file("d.md").unwrap().is_some());
+}
+
 #[test]
 fn a_subscriber_sees_the_new_backlink_once_it_gets_the_event() {
     let t = T::new(&[("target.md", "t\n")]);

@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS changes(
     state TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS changes_path ON changes(path);
+CREATE INDEX IF NOT EXISTS changes_path2 ON changes(path2);
 CREATE INDEX IF NOT EXISTS changes_state ON changes(state);
 CREATE INDEX IF NOT EXISTS changes_grp ON changes(grp);
 CREATE INDEX IF NOT EXISTS changes_parent ON changes(parent);
@@ -115,7 +116,8 @@ pub struct Record {
     pub reason: Option<String>,
     pub time_ms: i64,
     pub state: State,
-    /// Set each time the record turns final; `history` with `after` reads by it.
+    /// Set when the record is published, after the index matches; `history` with
+    /// `after` reads by it. A record without one is pending or not yet published.
     pub seq: Option<i64>,
 }
 
@@ -238,6 +240,21 @@ impl History {
             )?;
         }
         c.execute_batch("CREATE INDEX IF NOT EXISTS changes_seq ON changes(seq);")?;
+        // A crash between a final state and its publish leaves no seq: the change
+        // landed, and the start passes reindex its files.
+        let tx = c.unchecked_transaction()?;
+        let unseen: Vec<i64> = tx
+            .prepare("SELECT id FROM changes WHERE state != 'pending' AND seq IS NULL ORDER BY id")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        for id in unseen {
+            let seq = next(&tx, "last_seq", "seq")?;
+            tx.execute(
+                "UPDATE changes SET seq = ?2 WHERE id = ?1",
+                params![id, seq],
+            )?;
+        }
+        tx.commit()?;
         Ok(History {
             conn: Mutex::new(c),
             events: tokio::sync::broadcast::channel(EVENTS).0,
@@ -268,7 +285,7 @@ impl History {
     /// Writes a finished record, for changes the engine only saw, such as outside writes.
     pub fn record_done(&self, r: &NewRecord) -> Result<i64> {
         let id = self.record_quiet(r)?;
-        self.publish(id);
+        self.publish(id)?;
         Ok(id)
     }
 
@@ -277,9 +294,21 @@ impl History {
         self.insert(r, State::Done)
     }
 
-    /// Tells subscribers that record `id` is final.
-    pub fn publish(&self, id: i64) {
-        let _ = self.events.send(id);
+    /// Gives final record `id` its `seq` and tells subscribers, so a reader of
+    /// `history` sees the record only once the caller has updated the index.
+    pub fn publish(&self, id: i64) -> Result<()> {
+        self.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let seq = next(&tx, "last_seq", "seq")?;
+            tx.execute(
+                "UPDATE changes SET seq = ?2 WHERE id = ?1 AND state != 'pending'",
+                params![id, seq],
+            )?;
+            tx.commit()?;
+            // Still under the lock, so events go out in seq order.
+            let _ = self.events.send(id);
+            Ok(())
+        })
     }
 
     /// IDs only grow, so a client never sees one ID name two records.
@@ -287,13 +316,9 @@ impl History {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
             let id = next(&tx, "last_id", "id")?;
-            let seq = match state {
-                State::Pending => None,
-                _ => Some(next(&tx, "last_seq", "seq")?),
-            };
             tx.execute(
-                "INSERT INTO changes(id, grp, kind, path, path2, parent, new, writer, reason, time_ms, state, seq)
-                 VALUES (?11, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?12)",
+                "INSERT INTO changes(id, grp, kind, path, path2, parent, new, writer, reason, time_ms, state)
+                 VALUES (?11, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     r.group,
                     enum_text(r.kind),
@@ -305,8 +330,7 @@ impl History {
                     r.reason,
                     now_ms(),
                     enum_text(state),
-                    id,
-                    seq
+                    id
                 ],
             )?;
             tx.commit()?;
@@ -319,24 +343,20 @@ impl History {
     pub fn set_state(&self, id: i64, s: State) -> Result<()> {
         self.set_state_quiet(id, s)?;
         if s != State::Pending {
-            self.publish(id);
+            self.publish(id)?;
         }
         Ok(())
     }
 
-    /// Like `set_state`, but the caller calls `publish` once the index matches.
+    /// Like `set_state`, but the record stays out of `history` until the caller
+    /// calls `publish` once the index matches.
     pub fn set_state_quiet(&self, id: i64, s: State) -> Result<()> {
         self.with(|c| {
-            let tx = c.unchecked_transaction()?;
-            let seq = match s {
-                State::Pending => None,
-                _ => Some(next(&tx, "last_seq", "seq")?),
-            };
-            tx.execute(
-                "UPDATE changes SET state = ?2, seq = ?3 WHERE id = ?1",
-                params![id, enum_text(s), seq],
-            )?;
-            tx.commit()
+            c.execute(
+                "UPDATE changes SET state = ?2, seq = NULL WHERE id = ?1",
+                params![id, enum_text(s)],
+            )
+            .map(drop)
         })
     }
 
@@ -411,9 +431,25 @@ impl History {
         Ok(None)
     }
 
-    /// Records newest first, for one path (as source or move target) or for the whole vault.
+    /// Records newest first by `seq`, for one path (as source or move target) or for
+    /// the whole vault. Records without a `seq` (pending or not yet published) come
+    /// last, so the first record holds the highest `seq` there is.
     pub fn list(&self, path: Option<&str>, limit: usize) -> Result<Vec<Record>> {
         self.list_before(path, None, limit)
+    }
+
+    /// The newest published, not aborted record that names `path`, as source or target.
+    pub fn last_at(&self, path: &str) -> Result<Option<Record>> {
+        Ok(self
+            .query(
+                &format!(
+                    "SELECT {COLS} FROM changes WHERE seq IS NOT NULL AND state != 'aborted'
+                     AND (path = ?1 OR path2 = ?1) ORDER BY seq DESC LIMIT 1"
+                ),
+                [path],
+            )?
+            .into_iter()
+            .next())
     }
 
     /// Final records after record `after`, oldest first.
@@ -427,20 +463,26 @@ impl History {
         )
     }
 
-    /// Like `list`, starting below record `before` when given.
+    /// Like `list`, starting after `before`, the last record of the page before.
     pub fn list_before(
         &self,
         path: Option<&str>,
-        before: Option<i64>,
+        before: Option<&Record>,
         limit: usize,
     ) -> Result<Vec<Record>> {
-        let before = before.unwrap_or(i64::MAX);
+        let (seq, id) = match before {
+            None => (Some(i64::MAX), i64::MAX),
+            Some(r) => (r.seq, r.id),
+        };
         self.query(
             &format!(
-                "SELECT {COLS} FROM changes WHERE id < ?1 AND (?2 IS NULL OR path = ?2 OR path2 = ?2)
-                 ORDER BY id DESC LIMIT ?3"
+                "SELECT {COLS} FROM changes
+                 WHERE (CASE WHEN ?1 IS NULL THEN seq IS NULL AND id < ?2
+                        ELSE seq < ?1 OR seq IS NULL END)
+                 AND (?3 IS NULL OR path = ?3 OR path2 = ?3)
+                 ORDER BY seq IS NULL, seq DESC, id DESC LIMIT ?4"
             ),
-            params![before, path, limit as i64],
+            params![seq, id, path, limit as i64],
         )
     }
 
@@ -610,6 +652,82 @@ mod tests {
         h.set_state(slow, State::Done).unwrap();
         let later = h.list_after(None, cursor, 10).unwrap();
         assert_eq!(later.iter().map(|r| r.id).collect::<Vec<_>>(), [slow]);
+    }
+
+    fn write_rec(w: &Writer) -> NewRecord<'_> {
+        NewRecord {
+            group: None,
+            kind: Kind::Write,
+            path: "a.md",
+            path2: None,
+            parent: None,
+            new: None,
+            writer: w,
+            reason: None,
+        }
+    }
+
+    #[test]
+    fn the_newest_record_is_the_one_with_the_highest_seq() {
+        let d = tempfile::tempdir().unwrap();
+        let h = History::open(&d.path().join("h.db")).unwrap();
+        let w = Writer::Outside;
+        let slow = h.begin(&write_rec(&w)).unwrap();
+        let fast = h.record_done(&write_rec(&w)).unwrap();
+        h.set_state(slow, State::Done).unwrap();
+        let open = h.begin(&write_rec(&w)).unwrap();
+        let ids: Vec<i64> = h.list(None, 10).unwrap().iter().map(|r| r.id).collect();
+        assert_eq!(ids, [slow, fast, open], "by seq, a pending record last");
+        let top = h.list(None, 1).unwrap();
+        assert_eq!(top[0].seq, h.get(slow).unwrap().unwrap().seq);
+        let two: Vec<i64> = h
+            .list_before(None, Some(&top[0]), 5)
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(two, [fast, open], "a page goes on after its last row");
+    }
+
+    #[test]
+    fn a_final_record_is_hidden_until_it_is_published() {
+        let d = tempfile::tempdir().unwrap();
+        let h = History::open(&d.path().join("h.db")).unwrap();
+        let w = Writer::Outside;
+        let quiet = h.record_quiet(&write_rec(&w)).unwrap();
+        let slow = h.begin(&write_rec(&w)).unwrap();
+        h.set_state_quiet(slow, State::Done).unwrap();
+        assert!(h.list_after(None, 0, 10).unwrap().is_empty());
+        assert_eq!(h.list(None, 10).unwrap()[0].seq, None);
+        h.publish(slow).unwrap();
+        h.publish(quiet).unwrap();
+        let seen: Vec<i64> = h
+            .list_after(None, 0, 10)
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(seen, [slow, quiet], "in the order they were published");
+    }
+
+    #[test]
+    fn a_record_left_unpublished_by_a_crash_turns_visible_at_open() {
+        let d = tempfile::tempdir().unwrap();
+        let h = History::open(&d.path().join("h.db")).unwrap();
+        let w = Writer::Outside;
+        let done = h.record_done(&write_rec(&w)).unwrap();
+        let quiet = h.record_quiet(&write_rec(&w)).unwrap();
+        let open = h.begin(&write_rec(&w)).unwrap();
+        drop(h);
+        let h = History::open(&d.path().join("h.db")).unwrap();
+        let seen: Vec<i64> = h
+            .list_after(None, 0, 10)
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(seen, [done, quiet]);
+        assert_eq!(h.get(open).unwrap().unwrap().seq, None);
     }
 
     #[test]

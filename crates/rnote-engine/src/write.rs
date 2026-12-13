@@ -521,12 +521,14 @@ impl Vault {
         Ok(id)
     }
 
-    /// Marks record `id` final, runs `index`, then tells subscribers, so one that
-    /// reads the index when it gets the event sees this change.
+    /// Marks record `id` final, runs `index`, then publishes it, so a subscriber or
+    /// a `history` reader that reads the index sees this change. A failed index
+    /// update still publishes: the change landed, and `observe` later fixes the
+    /// index without a second record.
     fn finish(&self, id: i64, s: State, index: impl FnOnce() -> Result<()>) -> Result<()> {
         self.history.set_state_quiet(id, s)?;
         let r = index();
-        self.history.publish(id);
+        self.history.publish(id)?;
         r
     }
 
@@ -640,9 +642,11 @@ impl Vault {
         let mut out = Vec::new();
         let mut before = None;
         while out.len() < limit {
-            let page = self.history.list_before(rel, before, HISTORY_PAGE)?;
+            let page = self
+                .history
+                .list_before(rel, before.as_ref(), HISTORY_PAGE)?;
             let Some(last) = page.last() else { break };
-            before = Some(last.id);
+            before = Some(last.clone());
             for r in page {
                 if self.visible(&r, who)? && out.len() < limit {
                     out.push(r);
@@ -847,7 +851,7 @@ impl Vault {
             _ => {
                 let Some(row) = row else { return Ok(None) };
                 self.index.remove(&[rel.to_string()])?;
-                if !vault::is_text(rel) {
+                if !vault::is_text(rel) || self.recorded(rel)? == Some(None) {
                     return Ok(None);
                 }
                 // The old text may be a first copy saved with no fsync.
@@ -876,21 +880,26 @@ impl Vault {
         let hash = rnote_core::hash(&bytes);
         let changed = row.as_ref().is_none_or(|r| r.hash != hash);
         let mut id = None;
-        if changed {
+        // The index may lag a change history already holds, when its update failed.
+        let before = match changed.then(|| self.recorded(rel)).transpose()? {
+            Some(Some(known)) => known,
+            _ => row.as_ref().map(|r| r.hash),
+        };
+        if changed && before != Some(hash) {
             self.snap(&bytes)?;
-            if let Some(r) = &row {
-                self.store.make_durable(&r.hash)?;
+            if let Some(h) = &before {
+                self.store.make_durable(h)?;
             }
             id = Some(self.history.record_quiet(&NewRecord {
                 group: None,
-                kind: if row.is_some() {
+                kind: if before.is_some() {
                     Kind::Write
                 } else {
                     Kind::Create
                 },
                 path: rel,
                 path2: None,
-                parent: row.as_ref().map(|r| r.hash),
+                parent: before,
                 new: Some(hash),
                 writer: &outside,
                 reason: None,
@@ -903,9 +912,24 @@ impl Vault {
                 Ok(())
             };
         if let Some(id) = id {
-            self.history.publish(id);
+            self.history.publish(id)?;
         }
         indexed.map(|()| id)
+    }
+
+    /// What history says is at `rel` after its newest change: `Some(None)` when the
+    /// file is gone, `None` when history does not know, such as for a kept change.
+    fn recorded(&self, rel: &str) -> Result<Option<Option<Hash>>> {
+        let Some(r) = self.history.last_at(rel)? else {
+            return Ok(None);
+        };
+        Ok(match (r.state, r.kind) {
+            (State::Done, Kind::Write | Kind::Create) => Some(r.new),
+            (State::Done, Kind::Delete) => Some(None),
+            (State::Done, Kind::Move) if r.path2.as_deref() == Some(rel) => Some(r.new),
+            (State::Done, Kind::Move) => Some(None),
+            _ => None,
+        })
     }
 
     fn after_write(&self) {
