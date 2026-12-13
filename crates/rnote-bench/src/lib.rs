@@ -77,3 +77,37 @@ pub fn gen_vault(root: &Path, n: usize) -> io::Result<()> {
     }
     Ok(())
 }
+
+/// The text that the app bench's agent replaces, once in the long note.
+pub const AGENT_OLD: &str = "Agent target line.";
+/// What the agent writes in its place; the app waits for it.
+pub const AGENT_NEW: &str = "Agent edited line.";
+
+/// A note of exactly `lines` lines, in paragraphs of four lines, with `AGENT_OLD` once
+/// near the top, so an edit there and one in the middle are in different blocks.
+pub fn long_note(lines: usize) -> String {
+    let mut text = format!("# Long note\n\n{AGENT_OLD}\n\n");
+    for i in 4..lines {
+        if i % 5 == 4 {
+            text.push('\n');
+        } else {
+            text.push_str(&format!(
+                "Line {i} of a long note, with **marks** and a [[n{i}]].\n"
+            ));
+        }
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_long_note_has_its_lines_and_one_target() {
+        let t = long_note(10_000);
+        assert_eq!(t.lines().count(), 10_000);
+        assert_eq!(t.matches(AGENT_OLD).count(), 1);
+        assert!(t.contains("\n\nLine 5 "));
+    }
+}

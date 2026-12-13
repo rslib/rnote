@@ -4,6 +4,7 @@
 extern crate gpui_kit as gpui;
 
 mod actions;
+mod bench;
 mod editor;
 mod engine;
 mod finder;
@@ -18,6 +19,7 @@ mod theme;
 mod vault;
 mod workspace;
 
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
@@ -31,27 +33,48 @@ use crate::shell::Shell;
 use crate::state::Saved;
 use crate::vault::EngineHandle;
 
-const USAGE: &str = "usage: rnote [--smoke | --smoke-edit] [<vault folder>]";
+const USAGE: &str =
+    "usage: rnote [--smoke | --smoke-edit | --bench --report <file>] [<vault folder>]";
 
 struct Args {
     smoke: bool,
     /// The smoke run also types into the note and follows a link.
     smoke_edit: bool,
+    /// `--bench`: where the run writes its report.
+    bench: Option<PathBuf>,
     vault: Option<String>,
+}
+
+impl Args {
+    /// A smoke or bench run: a private engine, and a window that never takes the keyboard.
+    fn scripted(&self) -> bool {
+        self.smoke || self.bench.is_some()
+    }
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut out = Args {
         smoke: false,
         smoke_edit: false,
+        bench: None,
         vault: None,
     };
-    for a in std::env::args().skip(1) {
+    let mut bench = false;
+    let mut it = std::env::args().skip(1);
+    while let Some(a) = it.next() {
         match a.as_str() {
             "--smoke" => out.smoke = true,
             "--smoke-edit" => {
                 out.smoke = true;
                 out.smoke_edit = true;
+            }
+            "--bench" => bench = true,
+            "--report" => {
+                out.bench = Some(
+                    it.next()
+                        .ok_or(format!("--report needs a file\n{USAGE}"))?
+                        .into(),
+                )
             }
             "-h" | "--help" => return Err(USAGE.to_string()),
             _ if a.starts_with('-') => return Err(format!("unknown flag {a}\n{USAGE}")),
@@ -59,8 +82,11 @@ fn parse_args() -> Result<Args, String> {
             _ => return Err(USAGE.to_string()),
         }
     }
-    if out.smoke && out.vault.is_none() {
-        return Err(format!("--smoke needs a vault folder\n{USAGE}"));
+    if bench != out.bench.is_some() || (bench && out.smoke) {
+        return Err(format!("--bench needs --report and no --smoke\n{USAGE}"));
+    }
+    if out.scripted() && out.vault.is_none() {
+        return Err(format!("--smoke and --bench need a vault folder\n{USAGE}"));
     }
     Ok(out)
 }
@@ -87,12 +113,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    if args.smoke
+    if args.scripted()
         && (std::env::var_os("RNOTE_DATA_DIR").is_none()
             || std::env::var_os("RNOTE_RUNTIME_DIR").is_none())
     {
         eprintln!(
-            "--smoke needs RNOTE_DATA_DIR and RNOTE_RUNTIME_DIR, so it never touches your data"
+            "--smoke and --bench need RNOTE_DATA_DIR and RNOTE_RUNTIME_DIR, so they never touch your data"
         );
         return ExitCode::from(2);
     }
@@ -127,6 +153,9 @@ fn main() -> ExitCode {
             if args.smoke {
                 smoke::arm(start, engine.clone(), args.smoke_edit, cx);
             }
+            if let Some(report) = args.bench.clone() {
+                bench::arm(start, engine.clone(), report, cx);
+            }
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
@@ -142,11 +171,11 @@ fn main() -> ExitCode {
                     )),
                 }),
                 window_min_size: Some(size(px(640.0), px(400.0))),
-                // A smoke run must not take the keyboard from whatever the user types in.
-                focus: !args.smoke,
+                // A smoke or bench run must not take the keyboard from whatever the user types in.
+                focus: !args.scripted(),
                 // gpui stops drawing a covered window, and an unfocused one sits under
                 // the user's windows; a pop-up floats above them without the keyboard.
-                kind: if args.smoke {
+                kind: if args.scripted() {
                     WindowKind::PopUp
                 } else {
                     WindowKind::Normal
@@ -157,7 +186,7 @@ fn main() -> ExitCode {
                 cx.new(|cx| Shell::new(vault, window, cx))
             })
             .detach_and_log_err(cx);
-            if !args.smoke {
+            if !args.scripted() {
                 cx.activate(true);
             }
         });

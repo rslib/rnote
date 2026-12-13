@@ -1,7 +1,12 @@
 //! The piece 1 benchmark: builds a vault, runs the real engine and `rnote-mcp`
 //! binaries on it, prints each number against its limit and exits 1 on a miss.
 //!
-//! `cargo run --release -p rnote-bench -- --notes 100000 [--idle-secs 10] [--clients 32]`
+//! With `--app` it also runs the app in its bench mode on macOS: start time, memory,
+//! idle CPU, key to drawn frame and an agent edit of the open note.
+//!
+//! `cargo run --release -p rnote-bench -- --notes 100000 [--idle-secs 10] [--clients 32] [--app]`
+
+mod app;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -14,7 +19,12 @@ use rnote_engine::client::Client;
 use rnote_engine::proto::Op;
 use serde_json::{Value, json};
 
-const USAGE: &str = "usage: rnote-bench [--notes N] [--idle-secs S] [--clients C] [--dir PATH]";
+const USAGE: &str =
+    "usage: rnote-bench [--notes N] [--idle-secs S] [--clients C] [--dir PATH] [--app]";
+
+/// The note the app bench opens and types into, at the vault root.
+const LONG_NOTE: &str = "long.md";
+const LONG_LINES: usize = 10_000;
 
 struct Args {
     notes: usize,
@@ -23,6 +33,7 @@ struct Args {
     /// Keeps the vault and the engine data here between runs, so a second run
     /// skips the generator and the first open. A temp folder when not given.
     dir: Option<PathBuf>,
+    app: bool,
 }
 
 fn args() -> Result<Args, String> {
@@ -31,6 +42,7 @@ fn args() -> Result<Args, String> {
         idle: 10,
         clients: 32,
         dir: None,
+        app: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -44,6 +56,7 @@ fn args() -> Result<Args, String> {
             "--idle-secs" => a.idle = num()?,
             "--clients" => a.clients = num()? as usize,
             "--dir" => a.dir = Some(it.next().ok_or(USAGE)?.into()),
+            "--app" => a.app = true,
             _ => return Err(USAGE.into()),
         }
     }
@@ -58,8 +71,9 @@ struct Check {
     unit: &'static str,
 }
 
-/// Builds the engine and `rnote-mcp` with this program's profile, next to it.
-fn build_bins() -> (PathBuf, PathBuf) {
+/// Builds the engine, `rnote-mcp` and with `app` the app, with this program's
+/// profile, next to it.
+fn build_bins(app: bool) -> (PathBuf, PathBuf) {
     let dir = std::env::current_exe()
         .unwrap()
         .parent()
@@ -68,6 +82,9 @@ fn build_bins() -> (PathBuf, PathBuf) {
     let mut c = Command::new(option_env!("CARGO").unwrap_or("cargo"));
     c.args(["build", "-q", "-p", "rnote-engine", "--bin", "rnote-engine"]);
     c.args(["-p", "rnote-mcp", "--bin", "rnote-mcp"]);
+    if app {
+        c.args(["-p", "rnote-app", "--bin", "rnote"]);
+    }
     if dir.ends_with("release") {
         c.arg("--release");
     }
@@ -209,11 +226,13 @@ fn pct(sorted: &[f64], p: f64) -> f64 {
     sorted[((sorted.len() - 1) as f64 * p).round() as usize]
 }
 
-/// One agent: starts `rnote-mcp`, makes a few calls and reports its RSS after them.
-async fn agent(env: &Env, i: usize, note: &str) -> Result<u64, String> {
+type Mcp = rmcp::service::RunningService<rmcp::RoleClient, ClientConfig>;
+
+/// Starts `rnote-mcp` as an MCP client would, over stdio, and gives its pid.
+async fn start_mcp(env: &Env, agent: &str) -> Result<(Mcp, u32), String> {
     let cmd = tokio::process::Command::new(&env.mcp).configure(|c| {
         c.arg("--agent")
-            .arg(format!("bench-{i}"))
+            .arg(agent)
             .arg("--vault")
             .arg(&env.vault)
             .env("RNOTE_DATA_DIR", &env.data)
@@ -224,6 +243,33 @@ async fn agent(env: &Env, i: usize, note: &str) -> Result<u64, String> {
     let pid = t.id().ok_or("no pid")?;
     let info = ClientConfig::new(Default::default(), Implementation::new("bench", "1"));
     let mcp = info.serve(t).await.map_err(|e| e.to_string())?;
+    Ok((mcp, pid))
+}
+
+/// Calls `tool` and parses the JSON text of its result.
+async fn call(mcp: &Mcp, tool: &'static str, args: Value) -> Result<Value, String> {
+    let Value::Object(args) = args else {
+        return Err(format!("{tool}: the arguments are not an object"));
+    };
+    let r = mcp
+        .call_tool(CallToolRequestParams::new(tool).with_arguments(args))
+        .await
+        .map_err(|e| e.to_string())?;
+    if r.is_error == Some(true) {
+        return Err(format!("{tool}: {:?}", r.content));
+    }
+    let text = r
+        .content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.as_str())
+        .unwrap_or("null");
+    serde_json::from_str(text).map_err(|e| format!("{tool}: {e}: {text}"))
+}
+
+/// One agent: starts `rnote-mcp`, makes a few calls and reports its RSS after them.
+async fn agent(env: &Env, i: usize, note: &str) -> Result<u64, String> {
+    let (mcp, pid) = start_mcp(env, &format!("bench-{i}")).await?;
     for (tool, args) in [
         (
             "search",
@@ -232,16 +278,7 @@ async fn agent(env: &Env, i: usize, note: &str) -> Result<u64, String> {
         ("read", json!({ "path": note })),
         ("backlinks", json!({ "path": note })),
     ] {
-        let Value::Object(args) = args else {
-            unreachable!()
-        };
-        let r = mcp
-            .call_tool(CallToolRequestParams::new(tool).with_arguments(args))
-            .await
-            .map_err(|e| e.to_string())?;
-        if r.is_error == Some(true) {
-            return Err(format!("{tool}: {:?}", r.content));
-        }
+        call(&mcp, tool, args).await?;
     }
     let mem = rss(pid);
     mcp.cancel().await.map_err(|e| e.to_string())?;
@@ -383,7 +420,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let (engine, mcp) = build_bins();
+    let (engine, mcp) = build_bins(a.app);
     let tmp = tempfile::tempdir().unwrap();
     let root = match &a.dir {
         Some(d) => {
@@ -405,6 +442,10 @@ fn main() {
         std::fs::create_dir(&env.vault).unwrap();
         rnote_bench::gen_vault(&env.vault, a.notes).unwrap();
     }
+    let long = env.vault.join(LONG_NOTE);
+    if a.app && !long.exists() {
+        std::fs::write(&long, rnote_bench::long_note(LONG_LINES)).unwrap();
+    }
     println!(
         "vault: {} notes, generated in {:.1} s",
         a.notes,
@@ -415,7 +456,11 @@ fn main() {
         .enable_all()
         .build()
         .unwrap();
-    let checks = rt.block_on(run(&a, std::sync::Arc::new(env)));
+    let env = std::sync::Arc::new(env);
+    let mut checks = rt.block_on(run(&a, env.clone()));
+    if a.app {
+        checks.extend(app::run(&a, &env, &rt));
+    }
 
     let mut missed = 0;
     println!("\n{:<28} {:>10} {:>10}  result", "check", "value", "limit");
