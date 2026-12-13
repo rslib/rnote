@@ -30,6 +30,9 @@ const LAG_PAGE: usize = 200;
 /// How long a catch-up waits before it reads `history` again after a failed read.
 const CATCH_UP_RETRY: Duration = Duration::from_secs(1);
 
+/// The start of the notice while `history` fails; the engine's error follows.
+const NO_HISTORY: &str = "Cannot read the change history, so outside changes may not show: ";
+
 /// How often the sidebar foot asks for the connected agents: the engine sends no
 /// event when an agent connects or leaves.
 const AGENTS_EVERY: Duration = Duration::from_secs(5);
@@ -47,6 +50,74 @@ struct Backs {
     rows: Vec<Backlink>,
     fresh: bool,
     loading: bool,
+}
+
+/// The tree's `List` calls: at most one runs, and a refresh asked for while it runs
+/// makes one more run after it, since its reply may predate the change.
+#[derive(Debug, Default)]
+struct Refresh {
+    running: bool,
+    again: bool,
+}
+
+impl Refresh {
+    /// True when a `List` may start now.
+    fn begin(&mut self) -> bool {
+        if self.running {
+            self.again = true;
+            return false;
+        }
+        self.running = true;
+        true
+    }
+
+    /// Ends the `List` in flight. True when its reply is stale and another must run.
+    fn end(&mut self) -> bool {
+        self.running = false;
+        std::mem::take(&mut self.again)
+    }
+}
+
+/// The replay baseline: the newest `seq` before the stream started.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum Baseline {
+    /// Not read yet. No note or tree is read before it, so a change the baseline
+    /// covers is in every read.
+    #[default]
+    Waiting,
+    /// `history` failed. Notes and the tree load anyway, and load again once the
+    /// baseline is known, since a move meanwhile is never replayed.
+    Degraded,
+    Known(i64),
+}
+
+impl Baseline {
+    fn seq(self) -> Option<i64> {
+        match self {
+            Baseline::Known(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn lets_read(self) -> bool {
+        self != Baseline::Waiting
+    }
+
+    /// After a failed `history` read. True the first time, when the reads start.
+    fn failed(&mut self) -> bool {
+        let first = *self == Baseline::Waiting;
+        if first {
+            *self = Baseline::Degraded;
+        }
+        first
+    }
+
+    /// Sets the baseline. True when notes or the tree were read before it.
+    fn known(&mut self, at: i64) -> bool {
+        let degraded = *self == Baseline::Degraded;
+        *self = Baseline::Known(at);
+        degraded
+    }
 }
 
 /// The engine, shared by every vault.
@@ -116,14 +187,14 @@ pub struct Vault {
     /// The replay cursor of the last change record seen.
     seq: Option<i64>,
     /// The newest record before the stream started: where a catch-up starts when the
-    /// stream lags before its first record. No note or tree is read before it is known.
-    start_seq: Option<i64>,
+    /// stream lags before its first record.
+    start: Baseline,
     /// While a catch-up reads `history`: the live records that came meanwhile, and
     /// whether the stream lagged again.
     catching: Option<(Vec<ChangeRecord>, bool)>,
-    /// The first catch-up, from `start_seq` once the stream is registered, is done.
+    /// The first catch-up, from `start` once the stream is registered, is done.
     synced: bool,
-    refreshing: bool,
+    refresh: Refresh,
     undo: Option<RenameUndo>,
     notice_task: Option<Task<()>>,
     _slow_task: Option<Task<()>>,
@@ -161,10 +232,10 @@ impl Vault {
             engine,
             watch: None,
             seq: None,
-            start_seq: None,
+            start: Baseline::Waiting,
             catching: None,
             synced: false,
-            refreshing: false,
+            refresh: Refresh::default(),
             undo: None,
             notice_task: None,
             _slow_task: None,
@@ -302,23 +373,26 @@ impl Vault {
     /// Lists the vault. Before the replay baseline is known it waits: a move between
     /// the list and the baseline would never be replayed.
     pub fn refresh_tree(&mut self, cx: &mut Context<Self>) {
-        if self.refreshing || self.name.is_none() || self.start_seq.is_none() {
+        if self.name.is_none() || !self.start.lets_read() || !self.refresh.begin() {
             return;
         }
-        self.refreshing = true;
         let list = self.call::<Vec<ListRow>>(Op::List {
             folder: String::new(),
         });
         cx.spawn(async move |this, cx| {
             let r = list.await;
             this.update(cx, |v, cx| {
-                v.refreshing = false;
+                let stale = v.refresh.end();
                 match r {
+                    Ok(_) if stale => {}
                     Ok(rows) => {
                         let files = tree::note_paths(rows.into_iter().map(|r| r.path));
                         v.set_files(files, cx);
                     }
                     Err(e) => v.fail(format!("Cannot list the vault: {e}"), cx),
+                }
+                if stale {
+                    v.refresh_tree(cx);
                 }
             })
             .ok();
@@ -331,7 +405,8 @@ impl Vault {
     /// it, so the first catch-up replays from the baseline what came before the
     /// stream, ahead of any live record. No note is read before the baseline, so a
     /// change the baseline covers is in every read. A failed read is tried again: a
-    /// baseline of 0 would replay old moves.
+    /// baseline of 0 would replay old moves. Meanwhile the error shows and notes and
+    /// the tree load anyway; once the baseline is known they load again.
     fn watch_events(&mut self, cx: &mut Context<Self>) {
         let Some(name) = self.name.clone() else {
             return;
@@ -351,15 +426,40 @@ impl Vault {
                     .await;
                 match newest {
                     Ok(rows) => break baseline(&rows),
-                    Err(_) => cx.background_executor().timer(CATCH_UP_RETRY).await,
+                    Err(e) => {
+                        let shown = this.update(cx, |v, cx| {
+                            if v.start.failed() {
+                                v.notice = Some(format!("{NO_HISTORY}{e}"));
+                                v.notice_task = None;
+                                v.load_open_notes(cx);
+                                v.refresh_tree(cx);
+                                cx.notify();
+                            }
+                        });
+                        if shown.is_err() {
+                            return;
+                        }
+                        cx.background_executor().timer(CATCH_UP_RETRY).await;
+                    }
                 }
             };
             let Ok(mut rx) = this.update(cx, |v, cx| {
-                v.start_seq = Some(at);
+                let degraded = v.start.known(at);
                 let (watch, rx) = v.engine.subscribe(&name);
                 v.watch = Some(watch);
-                v.load_open_notes(cx);
-                v.refresh_tree(cx);
+                if degraded {
+                    if v.notice
+                        .as_deref()
+                        .is_some_and(|n| n.starts_with(NO_HISTORY))
+                    {
+                        v.notice = None;
+                    }
+                    v.reread_open(cx);
+                } else {
+                    v.load_open_notes(cx);
+                    v.refresh_tree(cx);
+                }
+                cx.notify();
                 rx
             }) else {
                 return;
@@ -444,7 +544,7 @@ impl Vault {
     /// wrote or moved. Without a cursor it only reads them again. When `history`
     /// fails the cursor and the held records stay and it tries again.
     fn catch_up(&mut self, cx: &mut Context<Self>) {
-        let Some(from) = self.seq.or(self.start_seq) else {
+        let Some(from) = self.seq.or(self.start.seq()) else {
             self.synced = true;
             self.reread_open(cx);
             return;
@@ -541,7 +641,7 @@ impl Vault {
             .entry(path.to_string())
             .or_insert(NoteBody::Loading);
         // `watch_events` reads every waiting note once the baseline is known.
-        if self.name.is_none() || self.start_seq.is_none() {
+        if self.name.is_none() || !self.start.lets_read() {
             return;
         }
         let read = self.call::<Read>(Op::Read {
@@ -1255,6 +1355,35 @@ mod tests {
         assert_eq!(rereads(&play, &open), ["B.md", "A.md"]);
         let play = to_play(vec![change(5, "write", "A.md", None)], Vec::new(), false, 5);
         assert!(play.is_empty(), "at the cursor: played before");
+    }
+
+    #[test]
+    fn a_refresh_asked_for_during_a_list_runs_once_after_it() {
+        let mut r = Refresh::default();
+        assert!(r.begin(), "the first list runs");
+        assert!(!r.begin(), "a move during the list waits");
+        assert!(!r.begin(), "two moves still make one more list");
+        assert!(r.end(), "the reply is stale: list again");
+        assert!(r.begin());
+        assert!(!r.end(), "nothing came meanwhile");
+        assert!(r.begin(), "the next refresh runs at once");
+    }
+
+    #[test]
+    fn a_failed_history_read_lets_notes_load_and_reload_once_it_works() {
+        let mut b = Baseline::default();
+        assert!(!b.lets_read(), "no read before the baseline");
+        assert_eq!(b.seq(), None);
+        assert!(b.failed(), "the first failure starts the reads");
+        assert!(b.lets_read());
+        assert!(!b.failed(), "a retry that fails again changes nothing");
+        assert_eq!(b.seq(), None);
+        assert!(b.known(7), "reads ran before the baseline: run them again");
+        assert_eq!(b.seq(), Some(7));
+        assert!(!b.failed(), "a known baseline stays");
+        let mut b = Baseline::default();
+        assert!(!b.known(0), "no read ran before it");
+        assert_eq!(b.seq(), Some(0));
     }
 
     #[test]
