@@ -25,8 +25,6 @@ CREATE TABLE IF NOT EXISTS changes(
     time_ms INTEGER NOT NULL,
     state TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS changes_path ON changes(path);
-CREATE INDEX IF NOT EXISTS changes_path2 ON changes(path2);
 CREATE INDEX IF NOT EXISTS changes_state ON changes(state);
 CREATE INDEX IF NOT EXISTS changes_grp ON changes(grp);
 CREATE INDEX IF NOT EXISTS changes_parent ON changes(parent);
@@ -165,6 +163,20 @@ pub fn now_ms() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+/// One indexed lookup for `last_at`: the newest record with `col` = ?1 among
+/// published records by `seq`, or among unpublished final ones by ID.
+fn last_at_sql(col: &str, published: bool) -> String {
+    let (seq, order) = if published {
+        ("seq IS NOT NULL", "seq")
+    } else {
+        ("seq IS NULL AND state != 'pending'", "id")
+    };
+    format!(
+        "SELECT {COLS} FROM changes WHERE {col} = ?1 AND {seq} AND state != 'aborted'
+         ORDER BY {order} DESC LIMIT 1"
+    )
+}
+
 fn hash_col(v: Option<Vec<u8>>) -> Option<Hash> {
     v.and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
         .map(Hash)
@@ -294,7 +306,15 @@ impl History {
                  COMMIT;",
             )?;
         }
-        c.execute_batch("CREATE INDEX IF NOT EXISTS changes_seq ON changes(seq);")?;
+        // `last_at` reads the newest record of a path through these two, and they
+        // serve every lookup by path, so the older one-column indexes go.
+        c.execute_batch(
+            "CREATE INDEX IF NOT EXISTS changes_seq ON changes(seq);
+             CREATE INDEX IF NOT EXISTS changes_path_seq ON changes(path, seq);
+             CREATE INDEX IF NOT EXISTS changes_path2_seq ON changes(path2, seq);
+             DROP INDEX IF EXISTS changes_path;
+             DROP INDEX IF EXISTS changes_path2;",
+        )?;
         // A crash between a final state and its publish leaves no seq: the change
         // landed, and the start passes reindex its files.
         let tx = c.unchecked_transaction()?;
@@ -506,18 +526,26 @@ impl History {
         self.list_before(path, None, limit)
     }
 
-    /// The newest published, not aborted record that names `path`, as source or target.
+    /// The newest final, not aborted record that names `path`, as source or target.
+    /// A record whose publish failed counts, and is newer than every published
+    /// one, since `publish` gives it the next `seq`.
     pub fn last_at(&self, path: &str) -> Result<Option<Record>> {
-        Ok(self
-            .query(
-                &format!(
-                    "SELECT {COLS} FROM changes WHERE seq IS NOT NULL AND state != 'aborted'
-                     AND (path = ?1 OR path2 = ?1) ORDER BY seq DESC LIMIT 1"
-                ),
-                [path],
-            )?
-            .into_iter()
-            .next())
+        for published in [false, true] {
+            let mut last: Option<Record> = None;
+            for col in ["path", "path2"] {
+                let hit = self.query(&last_at_sql(col, published), [path])?;
+                if let Some(r) = hit.into_iter().next() {
+                    let key = |r: &Record| if published { r.seq } else { Some(r.id) };
+                    if last.as_ref().is_none_or(|l| key(&r) > key(l)) {
+                        last = Some(r);
+                    }
+                }
+            }
+            if last.is_some() {
+                return Ok(last);
+            }
+        }
+        Ok(None)
     }
 
     /// Final records after record `after`, oldest first.
@@ -835,6 +863,54 @@ mod tests {
             .collect();
         assert_eq!(seen, [done, quiet]);
         assert_eq!(h.get(open).unwrap().unwrap().seq, None);
+    }
+
+    #[test]
+    fn the_last_record_at_a_path_counts_one_whose_publish_failed() {
+        let d = tempfile::tempdir().unwrap();
+        let h = History::open(&d.path().join("h.db")).unwrap();
+        let w = Writer::Outside;
+        let moved = NewRecord {
+            kind: Kind::Move,
+            path: "b.md",
+            path2: Some("a.md"),
+            ..write_rec(&w)
+        };
+        let done = h.record_done(&moved).unwrap();
+        assert_eq!(h.last_at("a.md").unwrap().unwrap().id, done, "as a target");
+        let quiet = h.record_quiet(&write_rec(&w)).unwrap();
+        let open = h.begin(&write_rec(&w)).unwrap();
+        let gone = h.begin(&write_rec(&w)).unwrap();
+        h.set_state(gone, State::Aborted).unwrap();
+        assert_eq!(h.last_at("a.md").unwrap().unwrap().id, quiet);
+        h.set_state_quiet(open, State::Done).unwrap();
+        assert_eq!(h.last_at("a.md").unwrap().unwrap().id, open);
+        h.publish().unwrap();
+        assert_eq!(h.last_at("a.md").unwrap().unwrap().id, open);
+        assert!(h.last_at("c.md").unwrap().is_none());
+    }
+
+    #[test]
+    fn the_last_record_at_a_path_is_read_through_an_index() {
+        let d = tempfile::tempdir().unwrap();
+        let h = History::open(&d.path().join("h.db")).unwrap();
+        for col in ["path", "path2"] {
+            for published in [false, true] {
+                let sql = last_at_sql(col, published);
+                let plan: Vec<String> = h
+                    .with(|c| {
+                        c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
+                            .query_map(["a.md"], |r| r.get::<_, String>(3))?
+                            .collect()
+                    })
+                    .unwrap();
+                let want = format!("USING INDEX changes_{col}_seq ({col}=? AND seq");
+                assert!(
+                    plan.len() == 1 && plan[0].starts_with("SEARCH") && plan[0].contains(&want),
+                    "{col} published={published}: {plan:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -756,6 +756,63 @@ fn a_stale_index_hides_no_outside_edit_back_to_its_text() {
     assert_eq!(t.v.observe("a.md").unwrap(), None, "recorded once");
 }
 
+/// Records an outside write of `rel` to `text` whose publish failed after the
+/// index update, and returns its ID.
+fn unpublished_write(t: &T, rel: &str, text: &str) -> i64 {
+    let before = t.h(rel);
+    t.put(rel, text);
+    let id =
+        t.v.history
+            .record_quiet(&NewRecord {
+                group: None,
+                kind: Kind::Write,
+                path: rel,
+                path2: None,
+                parent: Some(before),
+                new: Some(t.h(rel)),
+                writer: &Writer::Outside,
+                reason: None,
+            })
+            .unwrap();
+    stale_index(t, rel, text.as_bytes(), &fs::metadata(t.path(rel)).unwrap());
+    id
+}
+
+#[test]
+fn an_edit_back_after_a_failed_publish_is_recorded_and_both_go_out() {
+    let t = T::new(&[("a.md", "one\n")]);
+    let two = unpublished_write(&t, "a.md", "two\n");
+    t.put("a.md", "one\n");
+    let back =
+        t.v.observe("a.md")
+            .unwrap()
+            .expect("a record of the edit back");
+    let r = t.v.history.get(back).unwrap().unwrap();
+    assert_eq!(
+        (r.parent, r.new),
+        (Some(hash(b"two\n")), Some(hash(b"one\n")))
+    );
+    let seen: Vec<i64> =
+        t.v.history
+            .list_after(None, 0, 100)
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+    assert!(seen.ends_with(&[two, back]), "{seen:?}");
+}
+
+#[test]
+fn an_observe_with_no_new_record_retries_a_failed_publish() {
+    let t = T::new(&[("a.md", "one\n")]);
+    let two = unpublished_write(&t, "a.md", "two\n");
+    assert_eq!(t.v.observe("a.md").unwrap(), None);
+    assert!(
+        t.v.history.get(two).unwrap().unwrap().seq.is_some(),
+        "the record is published"
+    );
+}
+
 #[test]
 fn a_delete_behind_a_stale_index_keeps_the_text_history_knows() {
     let t = T::new(&[("a.md", "one\n")]);

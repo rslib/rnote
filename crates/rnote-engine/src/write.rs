@@ -922,9 +922,8 @@ impl Vault {
         } else {
             Ok(())
         };
-        if id.is_some() {
-            self.history.publish()?;
-        }
+        // Also with no new record: an earlier publish may have failed.
+        self.history.publish()?;
         indexed.map(|()| id)
     }
 
