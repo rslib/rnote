@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, AsyncApp, Context, Entity, FocusHandle, Focusable, Global, PathPromptOptions,
+    App, AsyncApp, Context, Entity, EntityId, FocusHandle, Focusable, Global, PathPromptOptions,
     SharedString, Subscription, WeakEntity, Window, WindowControlArea, div, px,
 };
 
@@ -21,8 +21,8 @@ use crate::state::Saved;
 use crate::style::{HEADER_H, UI_PX};
 use crate::theme::{self, Look, fill};
 use crate::vault::Vault;
-use crate::workspace::Workspace;
 use crate::workspace::layout::{Axis, Dir};
+use crate::workspace::{Draft, Workspace};
 
 struct Open {
     vault: Entity<Vault>,
@@ -35,8 +35,8 @@ pub struct Shell {
     open: Option<Open>,
     /// Workspaces of vaults this window left, until their last edits are saved.
     closing: Vec<Entity<Workspace>>,
-    /// The notes a close warned about; a close that finds only these goes ahead.
-    close_armed: Option<Vec<String>>,
+    /// The drafts the last close warned about, and a close is on its way.
+    close: Attempt,
     focus: FocusHandle,
     marked: bool,
     _appearance: Subscription,
@@ -52,30 +52,45 @@ struct Shells(Vec<WeakEntity<Shell>>);
 
 impl Global for Shells {}
 
-/// The notes a quit warned about; a quit that finds only these goes ahead.
-struct QuitArmed(Vec<String>);
+/// A quit or a window close: the drafts its last warning named, and whether one is
+/// waiting for saves now. A press while one waits does nothing, so a press is always
+/// judged by the warning the user saw before it.
+#[derive(Default)]
+struct Attempt {
+    warned: Option<Vec<DraftId>>,
+    busy: bool,
+}
 
-impl Global for QuitArmed {}
+type DraftId = (EntityId, u64);
 
-/// True when the notes left unsaved are all ones the user was warned about.
-fn warned_of(unsaved: &[String], warned: Option<&Vec<String>>) -> bool {
-    warned.is_some_and(|w| unsaved.iter().all(|n| w.contains(n)))
+#[derive(Default)]
+struct QuitAttempt(Attempt);
+
+impl Global for QuitAttempt {}
+
+/// True when every draft left is one the warning named, with the same text.
+fn warned_of(left: &[Draft], warned: Option<&Vec<DraftId>>) -> bool {
+    warned.is_some_and(|w| left.iter().all(|d| w.contains(&d.id)))
 }
 
 /// Cmd+Q: saves every unsaved edit first, then quits. Edits that cannot save (a conflict,
 /// no engine) stop the quit with a notice that names their notes; a second Cmd+Q saves
 /// what it can and quits when only those notes are left.
 pub fn quit(cx: &mut App) {
+    let attempt = &mut cx.default_global::<QuitAttempt>().0;
+    if attempt.busy {
+        return;
+    }
+    attempt.busy = true;
+    let warned = attempt.warned.clone();
     let shells: Vec<WeakEntity<Shell>> = cx.default_global::<Shells>().0.clone();
     for s in &shells {
         s.update(cx, |s, cx| s.flush(cx)).ok();
     }
     cx.spawn(async move |cx| {
         let saved = settle(&shells, cx).await;
-        let unsaved = cx.update(|cx| unsaved_in(&shells, cx));
-        let warned =
-            cx.update(|cx| warned_of(&unsaved, cx.try_global::<QuitArmed>().map(|a| &a.0)));
-        if saved || warned {
+        let left = cx.update(|cx| drafts_in(&shells, cx));
+        if saved || warned_of(&left, warned.as_ref()) {
             cx.update(|cx| {
                 if smoke::armed(cx) {
                     smoke::mark(cx, "quit");
@@ -86,7 +101,9 @@ pub fn quit(cx: &mut App) {
             return;
         }
         cx.update(|cx| {
-            cx.set_global(QuitArmed(unsaved));
+            let attempt = &mut cx.default_global::<QuitAttempt>().0;
+            attempt.warned = Some(left.iter().map(|d| d.id).collect());
+            attempt.busy = false;
             for s in &shells {
                 s.update(cx, |s, cx| {
                     s.warn_unsaved("Press Cmd+Q again to quit without them.", cx)
@@ -98,16 +115,13 @@ pub fn quit(cx: &mut App) {
     .detach();
 }
 
-/// The notes with unsaved edits in `shells`, sorted.
-fn unsaved_in(shells: &[WeakEntity<Shell>], cx: &App) -> Vec<String> {
-    let mut names: Vec<String> = shells
+/// The drafts of `shells`.
+fn drafts_in(shells: &[WeakEntity<Shell>], cx: &App) -> Vec<Draft> {
+    shells
         .iter()
         .filter_map(|s| s.upgrade())
-        .flat_map(|s| s.read(cx).unsaved(cx))
-        .collect();
-    names.sort();
-    names.dedup();
-    names
+        .flat_map(|s| s.read(cx).drafts(cx))
+        .collect()
 }
 
 /// Waits until no shell has an edit on its way to disk, up to `SAVE_WAIT`. True when
@@ -153,20 +167,27 @@ impl Shell {
             if !shell.read(cx).has_drafts(cx) {
                 return true;
             }
-            shell.update(cx, |s, cx| s.flush(cx));
+            if shell.read(cx).close.busy {
+                return false;
+            }
+            let warned = shell.update(cx, |s, cx| {
+                s.close.busy = true;
+                s.flush(cx);
+                s.close.warned.clone()
+            });
             let win = window.window_handle();
             let me = me.clone();
             cx.spawn(async move |cx| {
                 let saved = settle(std::slice::from_ref(&me), cx).await;
-                let unsaved = cx.update(|cx| unsaved_in(std::slice::from_ref(&me), cx));
-                let warned = me
-                    .read_with(cx, |s, _| warned_of(&unsaved, s.close_armed.as_ref()))
-                    .unwrap_or(true);
-                if saved || warned {
+                let left = cx.update(|cx| drafts_in(std::slice::from_ref(&me), cx));
+                if saved || warned_of(&left, warned.as_ref()) {
                     win.update(cx, |_, window, _| window.remove_window()).ok();
                 } else {
                     me.update(cx, |s, cx| {
-                        s.close_armed = Some(unsaved);
+                        s.close = Attempt {
+                            warned: Some(left.iter().map(|d| d.id).collect()),
+                            busy: false,
+                        };
                         s.warn_unsaved("Close the window again to close without them.", cx);
                     })
                     .ok();
@@ -178,7 +199,7 @@ impl Shell {
         let mut shell = Shell {
             open: None,
             closing: Vec::new(),
-            close_armed: None,
+            close: Attempt::default(),
             focus: cx.focus_handle(),
             marked: false,
             _appearance: appearance,
@@ -213,15 +234,15 @@ impl Shell {
         self.workspaces().any(|w| w.read(cx).saving(cx))
     }
 
-    fn unsaved(&self, cx: &App) -> Vec<String> {
+    fn drafts(&self, cx: &App) -> Vec<Draft> {
         self.workspaces()
-            .flat_map(|w| w.read(cx).unsaved(cx))
+            .flat_map(|w| w.read(cx).drafts(cx))
             .collect()
     }
 
     /// Names the notes with unsaved edits in the vault's notice line.
     fn warn_unsaved(&mut self, then: &str, cx: &mut Context<Self>) {
-        let mut names = self.unsaved(cx);
+        let mut names: Vec<String> = self.drafts(cx).into_iter().map(|d| d.name).collect();
         if names.is_empty() {
             return;
         }
@@ -377,15 +398,26 @@ impl Render for Shell {
 mod tests {
     use super::*;
 
+    fn draft(id: u64, rev: u64) -> Draft {
+        Draft {
+            id: (EntityId::from(id), rev),
+            name: format!("{id}.md"),
+        }
+    }
+
     #[test]
-    fn a_second_quit_goes_ahead_only_for_the_notes_it_warned_about() {
-        let w = vec!["a.md".to_string(), "b.md".to_string()];
-        assert!(!warned_of(&["a.md".into()], None), "no warning yet");
-        assert!(warned_of(&["a.md".into()], Some(&w)));
+    fn a_second_quit_goes_ahead_only_for_the_drafts_it_warned_about() {
+        let w = vec![draft(1, 10).id, draft(2, 20).id];
+        assert!(!warned_of(&[draft(1, 10)], None), "no warning yet");
+        assert!(warned_of(&[draft(1, 10)], Some(&w)));
         assert!(warned_of(&[], Some(&w)));
         assert!(
-            !warned_of(&["c.md".into()], Some(&w)),
-            "a new draft needs a new warning"
+            !warned_of(&[draft(3, 30)], Some(&w)),
+            "another editor's draft"
+        );
+        assert!(
+            !warned_of(&[draft(1, 11)], Some(&w)),
+            "the same editor typed since"
         );
     }
 }

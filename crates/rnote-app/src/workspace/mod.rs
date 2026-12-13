@@ -4,12 +4,13 @@
 pub mod layout;
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, Focusable, Modifiers, MouseButton, MouseDownEvent,
+    AnyElement, App, Context, Entity, EntityId, Focusable, Modifiers, MouseButton, MouseDownEvent,
     MouseUpEvent, PlatformInput, Subscription, Window, WindowControlArea, div, px,
 };
 
@@ -43,12 +44,24 @@ const STEP_MS: u64 = 60;
 /// How long the smoke run lets frames draw after it focuses the editor.
 const FOCUS_SETTLE_MS: u64 = 250;
 
+/// One editor's unsaved edits, as a quit or a close names them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Draft {
+    /// The editor and a hash of its text: a later edit is a new draft.
+    pub id: (EntityId, u64),
+    /// The note and its vault, for the warning.
+    pub name: String,
+}
+
 /// An editor is per pane and note, so a note in two panes has two carets and two scroll spots.
 type EdKey = (PaneId, String);
 
 struct Ed {
     /// Where the editor is now; a rename moves it.
     key: EdKey,
+    /// The path where its last save found no note. It keeps its edit until a move
+    /// tells where the note went, or the user drops it at quit.
+    gone: Option<String>,
     view: Entity<EditorView>,
     _subs: [Subscription; 2],
 }
@@ -91,20 +104,19 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<EditorView> {
-        if let Some(ed) = self.editors.get(key) {
-            let view = ed.view.clone();
-            view.update(cx, |e, cx| {
-                e.set_style(style.clone(), cx);
-                e.set_wrap_width(px(wrap), cx);
-            });
-            return view;
-        }
-        // A closed tab's draft of this note comes back, from whichever pane it was in.
-        if let Some(i) = self.retiring.iter().position(|ed| ed.key.1 == key.1) {
+        // A closed tab's draft of this note comes back, from whichever pane it was in,
+        // in place of an editor here with no edits of its own.
+        let clean_here = self
+            .editors
+            .get(key)
+            .is_none_or(|ed| !ed.view.read(cx).is_dirty());
+        if clean_here && let Some(i) = self.retiring.iter().position(|ed| ed.key.1 == key.1) {
             let mut ed = self.retiring.remove(i);
             ed.key = key.clone();
-            let view = ed.view.clone();
             self.editors.insert(key.clone(), ed);
+        }
+        if let Some(ed) = self.editors.get(key) {
+            let view = ed.view.clone();
             view.update(cx, |e, cx| {
                 e.set_style(style.clone(), cx);
                 e.set_wrap_width(px(wrap), cx);
@@ -142,6 +154,7 @@ impl Workspace {
             key.clone(),
             Ed {
                 key: key.clone(),
+                gone: None,
                 view: view.clone(),
                 _subs: [events, late],
             },
@@ -184,6 +197,20 @@ impl Workspace {
                     ed.key.1 = path;
                 }
             }
+        }
+        // A save that found no note goes again once a move says where the note went.
+        let found: Vec<Entity<EditorView>> = self
+            .editors
+            .values_mut()
+            .chain(&mut self.retiring)
+            .filter(|ed| ed.gone.as_ref().is_some_and(|g| *g != ed.key.1))
+            .map(|ed| {
+                ed.gone = None;
+                ed.view.clone()
+            })
+            .collect();
+        for view in found {
+            view.update(cx, |e, cx| e.save_failed(cx));
         }
     }
 
@@ -232,13 +259,22 @@ impl Workspace {
             Save::Gone if self.key_of(&view).is_some_and(|k| k.1 != path) => {
                 view.update(cx, |e, cx| e.save_failed(cx))
             }
+            // No note there and no move known yet: keep the edit; a move sends it on.
             Save::Gone => {
-                self.editors.retain(|_, ed| ed.view != view);
-                self.retiring.retain(|ed| ed.view != view);
+                if let Some(ed) = self
+                    .editors
+                    .values_mut()
+                    .chain(&mut self.retiring)
+                    .find(|ed| ed.view == view)
+                {
+                    ed.gone = Some(path.to_string());
+                }
                 let path = path.to_string();
                 self.vault.update(cx, |v, cx| {
                     v.set_notice(
-                        format!("{path} was deleted, so its last edit was not saved."),
+                        format!(
+                            "{path} moved or was deleted. Its last edit is kept until you quit."
+                        ),
                         cx,
                     )
                 });
@@ -330,22 +366,30 @@ impl Workspace {
     pub fn saving(&self, cx: &App) -> bool {
         self.editors.values().chain(&self.retiring).any(|ed| {
             let e = ed.view.read(cx);
-            e.is_dirty() && !e.needs_attention()
+            e.is_dirty() && !e.needs_attention() && ed.gone.is_none()
         })
     }
 
-    pub fn vault(&self) -> &Entity<Vault> {
-        &self.vault
-    }
-
-    /// The notes with edits that are not on disk.
-    pub fn unsaved(&self, cx: &App) -> Vec<String> {
+    /// Every editor's unsaved edits.
+    pub fn drafts(&self, cx: &App) -> Vec<Draft> {
+        let vault = self.vault.read(cx).title();
         self.editors
             .values()
             .chain(&self.retiring)
             .filter(|ed| ed.view.read(cx).is_dirty())
-            .map(|ed| ed.key.1.clone())
+            .map(|ed| {
+                let mut h = DefaultHasher::new();
+                ed.view.read(cx).text().hash(&mut h);
+                Draft {
+                    id: (ed.view.entity_id(), h.finish()),
+                    name: format!("{} ({vault})", ed.key.1),
+                }
+            })
             .collect()
+    }
+
+    pub fn vault(&self) -> &Entity<Vault> {
+        &self.vault
     }
 
     /// Marks the smoke run's `note` step and starts its edit steps once.
