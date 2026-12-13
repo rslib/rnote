@@ -738,3 +738,36 @@ fn a_subscriber_sees_the_new_backlink_once_it_gets_the_event() {
         assert_eq!(seen, i + 1, "round {i}");
     }
 }
+
+#[test]
+fn a_stale_index_hides_no_outside_edit_back_to_its_text() {
+    let t = T::new(&[("a.md", "one\n")]);
+    let meta = fs::metadata(t.path("a.md")).unwrap();
+    t.v.write("a.md", t.h("a.md"), b"two\n", &Who::app())
+        .unwrap();
+    stale_index(&t, "a.md", b"one\n", &meta);
+    t.put("a.md", "one\n");
+    let id = t.v.observe("a.md").unwrap().expect("an outside record");
+    let r = t.v.history.get(id).unwrap().unwrap();
+    assert_eq!(
+        (r.kind, r.parent, r.new),
+        (Kind::Write, Some(hash(b"two\n")), Some(hash(b"one\n")))
+    );
+    assert_eq!(t.v.observe("a.md").unwrap(), None, "recorded once");
+}
+
+#[test]
+fn a_delete_behind_a_stale_index_keeps_the_text_history_knows() {
+    let t = T::new(&[("a.md", "one\n")]);
+    let meta = fs::metadata(t.path("a.md")).unwrap();
+    t.v.write("a.md", t.h("a.md"), b"two\n", &Who::app())
+        .unwrap();
+    stale_index(&t, "a.md", b"one\n", &meta);
+    fs::remove_file(t.path("a.md")).unwrap();
+    let id = t.v.observe("a.md").unwrap().expect("a delete record");
+    let r = t.v.history.get(id).unwrap().unwrap();
+    assert_eq!((r.kind, r.parent), (Kind::Delete, Some(hash(b"two\n"))));
+    assert!(t.v.index.file("a.md").unwrap().is_none());
+    t.v.rollback(id, &Who::app()).unwrap();
+    assert_eq!(t.text("a.md"), "two\n", "undo brings back the newest text");
+}

@@ -210,6 +210,61 @@ fn next(c: &Connection, key: &str, col: &str) -> rusqlite::Result<i64> {
     Ok(n)
 }
 
+fn list_after(
+    c: &Connection,
+    path: Option<&str>,
+    after: i64,
+    limit: usize,
+) -> rusqlite::Result<Vec<Record>> {
+    c.prepare(&format!(
+        "SELECT {COLS} FROM changes WHERE seq > ?1
+         AND (?2 IS NULL OR path = ?2 OR path2 = ?2) ORDER BY seq LIMIT ?3"
+    ))?
+    .query_map(params![after, path, limit as i64], record)?
+    .collect()
+}
+
+fn list_before(
+    c: &Connection,
+    path: Option<&str>,
+    before: Option<&Record>,
+    limit: usize,
+) -> rusqlite::Result<Vec<Record>> {
+    let (seq, id) = match before {
+        None => (Some(i64::MAX), i64::MAX),
+        Some(r) => (r.seq, r.id),
+    };
+    c.prepare(&format!(
+        "SELECT {COLS} FROM changes
+         WHERE (CASE WHEN ?1 IS NULL THEN seq IS NULL AND id < ?2
+                ELSE seq < ?1 OR seq IS NULL END)
+         AND (?3 IS NULL OR path = ?3 OR path2 = ?3)
+         ORDER BY seq IS NULL, seq DESC, id DESC LIMIT ?4"
+    ))?
+    .query_map(params![seq, id, path, limit as i64], record)?
+    .collect()
+}
+
+/// One read snapshot of the records, from `History::snapshot`.
+pub struct Snapshot<'a>(&'a Connection);
+
+impl Snapshot<'_> {
+    /// `History::list_after` in this snapshot.
+    pub fn list_after(&self, path: Option<&str>, after: i64, limit: usize) -> Result<Vec<Record>> {
+        Ok(list_after(self.0, path, after, limit)?)
+    }
+
+    /// `History::list_before` in this snapshot.
+    pub fn list_before(
+        &self,
+        path: Option<&str>,
+        before: Option<&Record>,
+        limit: usize,
+    ) -> Result<Vec<Record>> {
+        Ok(list_before(self.0, path, before, limit)?)
+    }
+}
+
 /// Change records a slow subscriber may fall behind by before it is told to read the history.
 const EVENTS: usize = 1024;
 
@@ -285,7 +340,7 @@ impl History {
     /// Writes a finished record, for changes the engine only saw, such as outside writes.
     pub fn record_done(&self, r: &NewRecord) -> Result<i64> {
         let id = self.record_quiet(r)?;
-        self.publish(id)?;
+        self.publish()?;
         Ok(id)
     }
 
@@ -294,19 +349,32 @@ impl History {
         self.insert(r, State::Done)
     }
 
-    /// Gives final record `id` its `seq` and tells subscribers, so a reader of
-    /// `history` sees the record only once the caller has updated the index.
-    pub fn publish(&self, id: i64) -> Result<()> {
+    /// Gives each final record without a `seq` its `seq`, in record order, and
+    /// tells subscribers, so a reader of `history` sees a record only once the
+    /// caller has updated the index. A record whose publish failed goes out with
+    /// the next one, so `seq` never puts a later change first. Callers hold the
+    /// vault's writer lock, so no other final record waits for its index.
+    pub fn publish(&self) -> Result<()> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
-            let seq = next(&tx, "last_seq", "seq")?;
-            tx.execute(
-                "UPDATE changes SET seq = ?2 WHERE id = ?1 AND state != 'pending'",
-                params![id, seq],
-            )?;
+            let ids: Vec<i64> = tx
+                .prepare(
+                    "SELECT id FROM changes WHERE state != 'pending' AND seq IS NULL ORDER BY id",
+                )?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for id in &ids {
+                let seq = next(&tx, "last_seq", "seq")?;
+                tx.execute(
+                    "UPDATE changes SET seq = ?2 WHERE id = ?1",
+                    params![id, seq],
+                )?;
+            }
             tx.commit()?;
             // Still under the lock, so events go out in seq order.
-            let _ = self.events.send(id);
+            for id in ids {
+                let _ = self.events.send(id);
+            }
             Ok(())
         })
     }
@@ -343,7 +411,7 @@ impl History {
     pub fn set_state(&self, id: i64, s: State) -> Result<()> {
         self.set_state_quiet(id, s)?;
         if s != State::Pending {
-            self.publish(id)?;
+            self.publish()?;
         }
         Ok(())
     }
@@ -454,13 +522,7 @@ impl History {
 
     /// Final records after record `after`, oldest first.
     pub fn list_after(&self, path: Option<&str>, after: i64, limit: usize) -> Result<Vec<Record>> {
-        self.query(
-            &format!(
-                "SELECT {COLS} FROM changes WHERE seq > ?1
-                 AND (?2 IS NULL OR path = ?2 OR path2 = ?2) ORDER BY seq LIMIT ?3"
-            ),
-            params![after, path, limit as i64],
-        )
+        self.with(|c| list_after(c, path, after, limit))
     }
 
     /// Like `list`, starting after `before`, the last record of the page before.
@@ -470,20 +532,17 @@ impl History {
         before: Option<&Record>,
         limit: usize,
     ) -> Result<Vec<Record>> {
-        let (seq, id) = match before {
-            None => (Some(i64::MAX), i64::MAX),
-            Some(r) => (r.seq, r.id),
-        };
-        self.query(
-            &format!(
-                "SELECT {COLS} FROM changes
-                 WHERE (CASE WHEN ?1 IS NULL THEN seq IS NULL AND id < ?2
-                        ELSE seq < ?1 OR seq IS NULL END)
-                 AND (?3 IS NULL OR path = ?3 OR path2 = ?3)
-                 ORDER BY seq IS NULL, seq DESC, id DESC LIMIT ?4"
-            ),
-            params![seq, id, path, limit as i64],
-        )
+        self.with(|c| list_before(c, path, before, limit))
+    }
+
+    /// Runs `f` on one read snapshot of the records, so the pages of one request
+    /// neither skip nor repeat a record that is published meanwhile.
+    pub fn snapshot<T>(&self, f: impl FnOnce(&Snapshot) -> Result<T>) -> Result<T> {
+        let c = self.conn.lock().unwrap();
+        let tx = c.unchecked_transaction()?;
+        let out = f(&Snapshot(&tx))?;
+        tx.commit()?;
+        Ok(out)
     }
 
     /// Every before and after hash in a running rename journal.
@@ -699,15 +758,63 @@ mod tests {
         h.set_state_quiet(slow, State::Done).unwrap();
         assert!(h.list_after(None, 0, 10).unwrap().is_empty());
         assert_eq!(h.list(None, 10).unwrap()[0].seq, None);
-        h.publish(slow).unwrap();
-        h.publish(quiet).unwrap();
+        h.publish().unwrap();
         let seen: Vec<i64> = h
             .list_after(None, 0, 10)
             .unwrap()
             .iter()
             .map(|r| r.id)
             .collect();
-        assert_eq!(seen, [slow, quiet], "in the order they were published");
+        assert_eq!(seen, [quiet, slow], "in record order");
+    }
+
+    #[test]
+    fn a_record_whose_publish_failed_goes_out_before_any_later_record() {
+        let d = tempfile::tempdir().unwrap();
+        let h = History::open(&d.path().join("h.db")).unwrap();
+        let w = Writer::Outside;
+        let mut rx = h.events();
+        // The publish after this record failed, as if the database refused it.
+        let first = h.record_quiet(&write_rec(&w)).unwrap();
+        let later = h.record_done(&write_rec(&w)).unwrap();
+        let seen: Vec<i64> = h
+            .list_after(None, 0, 10)
+            .unwrap()
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(seen, [first, later]);
+        assert_eq!(
+            (rx.try_recv().unwrap(), rx.try_recv().unwrap()),
+            (first, later)
+        );
+        h.publish().unwrap();
+        let seq = |id| h.get(id).unwrap().unwrap().seq.unwrap();
+        assert!(seq(first) < seq(later), "a second publish changes nothing");
+    }
+
+    #[test]
+    fn the_pages_of_one_snapshot_miss_no_record_published_between_them() {
+        let d = tempfile::tempdir().unwrap();
+        let h = History::open(&d.path().join("h.db")).unwrap();
+        let w = Writer::Outside;
+        let quiet = h.record_quiet(&write_rec(&w)).unwrap();
+        let old = h.record_done(&write_rec(&w)).unwrap();
+        let pages = std::thread::scope(|s| {
+            h.snapshot(|snap| {
+                let first = snap.list_before(None, None, 1)?;
+                // A write that lands between the pages waits for the snapshot.
+                let late = s.spawn(|| h.record_done(&write_rec(&w)).unwrap());
+                std::thread::sleep(std::time::Duration::from_millis(50));
+                assert!(!late.is_finished());
+                let second = snap.list_before(None, first.last(), 10)?;
+                Ok([first, second].concat())
+            })
+            .unwrap()
+        });
+        let ids: Vec<i64> = pages.iter().map(|r| r.id).collect();
+        assert_eq!(ids, [old, quiet], "as the database stood at the first page");
+        assert_eq!(h.list(None, 10).unwrap().len(), 3);
     }
 
     #[test]

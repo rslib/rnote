@@ -528,7 +528,7 @@ impl Vault {
     fn finish(&self, id: i64, s: State, index: impl FnOnce() -> Result<()>) -> Result<()> {
         self.history.set_state_quiet(id, s)?;
         let r = index();
-        self.history.publish(id)?;
+        self.history.publish()?;
         r
     }
 
@@ -634,26 +634,27 @@ impl Vault {
     }
 
     /// Change records, newest first, for one path or the whole vault. An agent
-    /// sees only records whose every path its read rule allows.
+    /// sees only records whose every path its read rule allows. All pages come
+    /// from one snapshot, so a record published meanwhile cannot split them.
     pub fn history(&self, rel: Option<&str>, limit: usize, who: &Who) -> Result<Vec<Record>> {
         if let Some(p) = rel {
             who.check(&self.rules, p, Action::Read)?;
         }
-        let mut out = Vec::new();
-        let mut before = None;
-        while out.len() < limit {
-            let page = self
-                .history
-                .list_before(rel, before.as_ref(), HISTORY_PAGE)?;
-            let Some(last) = page.last() else { break };
-            before = Some(last.clone());
-            for r in page {
-                if self.visible(&r, who)? && out.len() < limit {
-                    out.push(r);
+        self.history.snapshot(|snap| {
+            let mut out = Vec::new();
+            let mut before = None;
+            while out.len() < limit {
+                let page = snap.list_before(rel, before.as_ref(), HISTORY_PAGE)?;
+                let Some(last) = page.last() else { break };
+                before = Some(last.clone());
+                for r in page {
+                    if self.visible(&r, who)? && out.len() < limit {
+                        out.push(r);
+                    }
                 }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// Final records after record `after`, oldest first, that `who` may read.
@@ -667,19 +668,21 @@ impl Vault {
         if let Some(p) = rel {
             who.check(&self.rules, p, Action::Read)?;
         }
-        let mut out = Vec::new();
-        let mut from = after;
-        while out.len() < limit {
-            let page = self.history.list_after(rel, from, HISTORY_PAGE)?;
-            let Some(last) = page.last() else { break };
-            from = last.seq.unwrap_or(from);
-            for r in page {
-                if self.visible(&r, who)? && out.len() < limit {
-                    out.push(r);
+        self.history.snapshot(|snap| {
+            let mut out = Vec::new();
+            let mut from = after;
+            while out.len() < limit {
+                let page = snap.list_after(rel, from, HISTORY_PAGE)?;
+                let Some(last) = page.last() else { break };
+                from = last.seq.unwrap_or(from);
+                for r in page {
+                    if self.visible(&r, who)? && out.len() < limit {
+                        out.push(r);
+                    }
                 }
             }
-        }
-        Ok(out)
+            Ok(out)
+        })
     }
 
     /// True when `who` may read each path that record `r` names.
@@ -834,43 +837,54 @@ impl Vault {
 
     /// Takes in a change the engine did not make, from the file watch or a start pass.
     /// Returns the outside record it wrote, if any. The engine's own writes are
-    /// already in the index with the same hash, so they add no record.
+    /// already in history with the same hash, so they add no record.
     pub fn observe(&self, rel: &str) -> Result<Option<i64>> {
         let _w = self.lock();
         self.observe_locked(rel)
     }
 
+    /// The index may lag a change that history holds, when its update failed, so
+    /// the text last known on disk comes from history first and the index second.
     pub(crate) fn observe_locked(&self, rel: &str) -> Result<Option<i64>> {
         if vault::is_ignored(rel) || vault::join(&self.root, rel).is_none() {
             return Ok(None);
         }
         let row = self.index.file(rel)?;
         let outside = Writer::Outside;
+        let text = vault::is_text(rel);
+        let indexed = row.as_ref().map(|r| r.hash);
+        let known = || -> Result<Option<Hash>> { Ok(self.recorded(rel)?.unwrap_or(indexed)) };
         let file = match open_in_vault(&self.root, rel) {
             Ok(f) if fsutil::has_name(&f, name_of(rel).as_ref()) || self.exists_exact(rel)? => f,
             _ => {
-                let Some(row) = row else { return Ok(None) };
-                self.index.remove(&[rel.to_string()])?;
-                if !vault::is_text(rel) || self.recorded(rel)? == Some(None) {
+                let before = if text { known()? } else { None };
+                let Some(before) = before else {
+                    if row.is_some() {
+                        self.index.remove(&[rel.to_string()])?;
+                    }
                     return Ok(None);
-                }
+                };
                 // The old text may be a first copy saved with no fsync.
-                self.store.make_durable(&row.hash)?;
-                let id = self.history.record_done(&NewRecord {
+                self.store.make_durable(&before)?;
+                // The row goes only once the delete is durable in history, so a
+                // failed record leaves the next `observe` something to compare.
+                let id = self.history.record_quiet(&NewRecord {
                     group: None,
                     kind: Kind::Delete,
                     path: rel,
                     path2: None,
-                    parent: Some(row.hash),
+                    parent: Some(before),
                     new: None,
                     writer: &outside,
                     reason: None,
                 })?;
-                return Ok(Some(id));
+                let removed = self.index.remove(&[rel.to_string()]);
+                self.history.publish()?;
+                return removed.map(|()| Some(id));
             }
         };
         let meta = FileMeta::of(&file.metadata()?);
-        if !vault::is_text(rel) {
+        if !text {
             if row.is_none_or(|r| r.size != meta.size || r.mtime_ns != meta.mtime_ns) {
                 self.index.apply(vec![Update::attachment(rel, meta)])?;
             }
@@ -878,14 +892,9 @@ impl Vault {
         }
         let bytes = read_all(&file)?;
         let hash = rnote_core::hash(&bytes);
-        let changed = row.as_ref().is_none_or(|r| r.hash != hash);
+        let before = known()?;
         let mut id = None;
-        // The index may lag a change history already holds, when its update failed.
-        let before = match changed.then(|| self.recorded(rel)).transpose()? {
-            Some(Some(known)) => known,
-            _ => row.as_ref().map(|r| r.hash),
-        };
-        if changed && before != Some(hash) {
+        if before != Some(hash) {
             self.snap(&bytes)?;
             if let Some(h) = &before {
                 self.store.make_durable(h)?;
@@ -905,14 +914,16 @@ impl Vault {
                 reason: None,
             })?);
         }
-        let indexed =
-            if changed || row.is_some_and(|r| r.size != meta.size || r.mtime_ns != meta.mtime_ns) {
-                self.index.apply(vec![Update::prepare(rel, meta, &bytes)])
-            } else {
-                Ok(())
-            };
-        if let Some(id) = id {
-            self.history.publish(id)?;
+        let stale = row
+            .as_ref()
+            .is_none_or(|r| r.hash != hash || r.size != meta.size || r.mtime_ns != meta.mtime_ns);
+        let indexed = if stale {
+            self.index.apply(vec![Update::prepare(rel, meta, &bytes)])
+        } else {
+            Ok(())
+        };
+        if id.is_some() {
+            self.history.publish()?;
         }
         indexed.map(|()| id)
     }
