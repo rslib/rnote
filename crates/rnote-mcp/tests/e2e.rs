@@ -13,7 +13,13 @@ use rnote_client::proto::Op;
 use serde_json::{Value, json};
 
 /// Builds `rnote-engine` next to `rnote-mcp`, where `rnote-mcp` looks for it.
+/// Once per run: a second build would relink it under a running test.
 fn engine_exe() -> PathBuf {
+    static EXE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    EXE.get_or_init(build_engine).clone()
+}
+
+fn build_engine() -> PathBuf {
     let mcp = Path::new(env!("CARGO_BIN_EXE_rnote-mcp"));
     let dir = mcp.parent().unwrap();
     let mut build = std::process::Command::new(env!("CARGO"));
@@ -26,6 +32,19 @@ fn engine_exe() -> PathBuf {
         "building rnote-engine failed"
     );
     dir.join("rnote-engine")
+}
+
+/// Asks the engine in `run` to stop when a test ends, also when it fails, so no
+/// engine outlives its test.
+struct StopEngine(PathBuf);
+
+impl Drop for StopEngine {
+    fn drop(&mut self) {
+        use std::io::Write;
+        if let Ok(mut s) = std::os::unix::net::UnixStream::connect(self.0.join("engine.sock")) {
+            let _ = s.write_all(b"{\"id\":1,\"op\":\"shutdown\"}\n");
+        }
+    }
 }
 
 struct Agent<S: rmcp::Service<RoleClient> = ()> {
@@ -91,6 +110,7 @@ async fn an_agent_works_a_vault_over_mcp() {
     std::fs::write(root.join("a.md"), "# A\n\nSee [[b]] and #topic.\n").unwrap();
     std::fs::write(root.join("b.md"), "# B\n\nplain text\n").unwrap();
     let sock = run.path().join("engine.sock");
+    let _stop = StopEngine(run.path().to_path_buf());
 
     let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
         c.args(["--agent", "e2e", "--vault"])
@@ -275,6 +295,7 @@ async fn the_client_name_is_the_agent_id_by_default() {
     let run = tempfile::tempdir().unwrap();
     let vault = tempfile::tempdir().unwrap();
     let root = vault.path().canonicalize().unwrap();
+    let _stop = StopEngine(run.path().to_path_buf());
     let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
         c.arg("--vault")
             .arg(&root)
@@ -303,4 +324,74 @@ async fn the_client_name_is_the_agent_id_by_default() {
         .await
         .unwrap();
     c.call(None, None, &Op::Shutdown).await.unwrap();
+}
+
+async fn engine_at(engine: &Path, cwd: &Path, data: &Path, run: &Path) -> std::process::Child {
+    let child = std::process::Command::new(engine)
+        .current_dir(cwd)
+        .env("RNOTE_DATA_DIR", data)
+        .env("RNOTE_RUNTIME_DIR", run)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while Client::connect_to(&run.join("engine.sock")).await.is_err() {
+        assert!(Instant::now() < end, "the engine never listened");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    child
+}
+
+async fn shutdown(run: &Path, mut child: std::process::Child) {
+    let mut c = Client::connect_to(&run.join("engine.sock")).await.unwrap();
+    c.call(None, None, &Op::Shutdown).await.unwrap();
+    child.wait().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relative_vault_and_a_moved_vault_keep_working() {
+    let engine = engine_exe();
+    let tmp = tempfile::tempdir().unwrap();
+    let t = tmp.path().canonicalize().unwrap();
+    let (data, run) = (t.join("data"), t.join("run"));
+    let _stop = StopEngine(run.clone());
+    // Two folders hold a "notes" vault; the agent means the one in its own folder.
+    for (dir, note) in [("agent", "mine.md"), ("engine", "other.md")] {
+        std::fs::create_dir_all(t.join(dir).join("notes")).unwrap();
+        std::fs::write(t.join(dir).join("notes").join(note), "x\n").unwrap();
+    }
+    let e1 = engine_at(&engine, &t.join("engine"), &data, &run).await;
+
+    let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
+        c.args(["--agent", "e2e", "--vault", "notes"])
+            .current_dir(t.join("agent"))
+            .env("RNOTE_ENGINE", &engine)
+            .env("RNOTE_DATA_DIR", &data)
+            .env("RNOTE_RUNTIME_DIR", &run);
+    });
+    let a = Agent {
+        mcp: ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap(),
+    };
+    let list = a.ok("list", json!({})).await;
+    assert_eq!(paths(&list, "path"), ["mine.md"]);
+
+    // The engine stops, the vault moves and the app opens it at its new place.
+    shutdown(&run, e1).await;
+    std::fs::rename(t.join("agent/notes"), t.join("agent/moved")).unwrap();
+    let e2 = engine_at(&engine, &t.join("engine"), &data, &run).await;
+    let mut c = Client::connect_to(&run.join("engine.sock")).await.unwrap();
+    let op = Op::OpenVault {
+        path: t.join("agent/moved").to_str().unwrap().to_string(),
+    };
+    let opened: Value = c.call_as(None, None, &op).await.unwrap();
+    assert_eq!(opened["name"], "notes");
+
+    // The agent's first call reconnects; --vault is gone, but the vault is not.
+    let list = a.ok("list", json!({})).await;
+    assert_eq!(paths(&list, "path"), ["mine.md"]);
+    let list = a.ok("list", json!({ "vault": "notes" })).await;
+    assert_eq!(paths(&list, "path"), ["mine.md"]);
+
+    a.mcp.cancel().await.unwrap();
+    shutdown(&run, e2).await;
 }

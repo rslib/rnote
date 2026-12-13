@@ -170,12 +170,12 @@ pub(crate) fn run(
         .terms
         .iter()
         .filter(|(_, n)| !n)
-        .map(|(t, _)| t.to_lowercase())
+        .map(|(t, _)| fold(t))
         .collect();
     let groups: Vec<(Vec<String>, bool)> = q
         .lines
         .iter()
-        .map(|(g, n)| (g.iter().map(|w| w.to_lowercase()).collect(), *n))
+        .map(|(g, n)| (g.iter().map(|w| fold(w)).collect(), *n))
         .collect();
     let fts_words: Vec<&str> = words
         .iter()
@@ -263,6 +263,17 @@ pub(crate) fn run(
         }
     }
     Ok(hits)
+}
+
+/// Lowercase for matching. Final sigma becomes sigma, since a query word may end
+/// where the note's word goes on ("ΟΣ" lowercases to "ος", "ΟΣΜΗ" to "οσμη").
+fn fold(s: &str) -> String {
+    let l = s.to_lowercase();
+    if l.contains('ς') {
+        l.replace('ς', "σ")
+    } else {
+        l
+    }
 }
 
 /// True when `needle` occurs in `hay` where a word starts. Both are lowercase.
@@ -377,8 +388,7 @@ fn check_lines(
         let line = if raw.is_ascii() {
             Line::Ascii(raw)
         } else {
-            // Whole-string lowercase, as the query uses: a char at a time misses final sigma.
-            *lower = String::from_utf8_lossy(raw).to_lowercase();
+            *lower = fold(&String::from_utf8_lossy(raw));
             Line::Folded(lower)
         };
         for (i, (g, neg)) in groups.iter().enumerate() {
@@ -489,7 +499,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let root = d.path().canonicalize().unwrap();
         std::fs::write(root.join("g.md"), "Η ΟΔΟΣ εδώ\n").unwrap();
-        let groups = [(vec!["ΟΔΟΣ".to_lowercase()], false)];
+        let groups = [(vec![fold("ΟΔΟΣ")], false)];
         let hit = check_lines(&root, "g.md", &[], &groups, &mut Scratch::default());
         assert!(hit.is_some());
     }
@@ -502,5 +512,21 @@ mod tests {
         assert!(word_start_match("concat cat", "cat"));
         assert!(word_start_match("é cat", "cat"));
         assert!(!word_start_match("écat", "cat"));
+    }
+}
+
+#[cfg(test)]
+mod sigma_tests {
+    #[test]
+    fn a_sigma_prefix_matches_through_search() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap().join("v");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("g.md"), "ΟΣΜΗ εδώ\n").unwrap();
+        let v = crate::Vault::open(&root, &d.path().join("data")).unwrap();
+        v.pass_quick().unwrap();
+        for q in ["ΟΣ", "line:(ΟΣ)", "οσμη", "ΟΣΜΗ"] {
+            assert_eq!(v.index.search(&root, q, 5).unwrap().len(), 1, "{q}");
+        }
     }
 }

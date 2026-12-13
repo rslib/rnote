@@ -491,13 +491,25 @@ impl Index {
 
     /// Files within `depth` link steps of `path`, either way.
     pub fn nearby(&self, path: &str, depth: usize) -> Result<Vec<String>> {
+        self.nearby_where(path, depth, None)
+    }
+
+    /// `nearby` that steps only onto files `keep` accepts, so a hidden note is
+    /// neither returned nor walked through.
+    pub fn nearby_where(
+        &self,
+        path: &str,
+        depth: usize,
+        keep: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<Vec<String>> {
         self.read(|c| {
             let id = Self::id_of(c, path)?;
             let mut out_st =
                 c.prepare_cached("SELECT dst FROM links WHERE src = ?1 AND dst IS NOT NULL")?;
             let mut back_st = c.prepare_cached("SELECT src FROM links WHERE dst = ?1")?;
+            let mut path_st = c.prepare_cached("SELECT path FROM files WHERE id = ?1")?;
             let mut seen = HashSet::from([id]);
-            let mut ids = Vec::new();
+            let mut out = Vec::new();
             let mut ring = vec![id];
             for _ in 0..depth {
                 let mut next = Vec::new();
@@ -505,8 +517,17 @@ impl Index {
                     for st in [&mut out_st, &mut back_st] {
                         for m in st.query_map([n], |r| r.get::<_, u32>(0))? {
                             let m = m?;
-                            if seen.insert(m) {
-                                ids.push(m);
+                            if !seen.insert(m) {
+                                continue;
+                            }
+                            let Some(p) = path_st
+                                .query_row([m], |r| r.get::<_, String>(0))
+                                .optional()?
+                            else {
+                                continue;
+                            };
+                            if keep.is_none_or(|k| k(&p)) {
+                                out.push(p);
                                 next.push(m);
                             }
                         }
@@ -516,13 +537,6 @@ impl Index {
                     break;
                 }
                 ring = next;
-            }
-            let mut st = c.prepare_cached("SELECT path FROM files WHERE id = ?1")?;
-            let mut out = Vec::with_capacity(ids.len());
-            for i in ids {
-                if let Some(p) = st.query_row([i], |r| r.get(0)).optional()? {
-                    out.push(p);
-                }
             }
             Ok(out)
         })

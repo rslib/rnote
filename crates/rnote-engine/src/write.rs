@@ -795,6 +795,8 @@ impl Vault {
                 if !vault::is_text(rel) {
                     return Ok(None);
                 }
+                // The old text may be a first copy saved with no fsync.
+                self.store.make_durable(&row.hash)?;
                 let id = self.history.record_done(&NewRecord {
                     group: None,
                     kind: Kind::Delete,
@@ -821,6 +823,9 @@ impl Vault {
         let mut id = None;
         if changed {
             self.snap(&bytes)?;
+            if let Some(r) = &row {
+                self.store.make_durable(&r.hash)?;
+            }
             id = Some(self.history.record_done(&NewRecord {
                 group: None,
                 kind: if row.is_some() {

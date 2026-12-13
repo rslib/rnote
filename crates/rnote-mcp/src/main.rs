@@ -40,10 +40,16 @@ fn parse_args() -> Result<Args, String> {
 }
 
 /// The engine connection, opened at the first tool call so the call starts the engine.
+#[derive(Default)]
 struct Conn {
-    client: Client,
-    /// The vault name that `--vault` registered; the default for tools that name none.
+    client: Option<Client>,
+    /// True once this connection sent `open_vault` for `--vault`.
+    opened: bool,
+    /// The vault name that `--vault` registered; the default for tools that name
+    /// none. It outlives a reconnect, since the engine keeps a moved vault's name.
     vault: Option<String>,
+    /// Why the last `open_vault` failed, for calls that need the default vault.
+    open_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -52,7 +58,7 @@ struct Server {
     agent: Option<Arc<str>>,
     vault_path: Option<Arc<str>>,
     // One request at a time per process: the engine runs one writer per vault anyway.
-    conn: Arc<Mutex<Option<Conn>>>,
+    conn: Arc<Mutex<Conn>>,
 }
 
 fn tool_error(text: String) -> CallToolResult {
@@ -60,19 +66,29 @@ fn tool_error(text: String) -> CallToolResult {
 }
 
 impl Server {
-    async fn connect(&self) -> Result<Conn, CallError> {
-        let mut client = Client::connect_or_spawn().await?;
-        let vault = match &self.vault_path {
-            Some(path) => {
-                let op = Op::OpenVault {
-                    path: path.to_string(),
-                };
-                let v: serde_json::Value = client.call_as(None, None, &op).await?;
-                v["name"].as_str().map(str::to_string)
+    /// Connects when needed, then registers `--vault` once per connection. A failed
+    /// open only blocks calls that name no vault.
+    async fn ready<'a>(&self, conn: &'a mut Conn) -> Result<&'a mut Client, CallError> {
+        if conn.client.is_none() {
+            conn.client = Some(Client::connect_or_spawn().await?);
+            conn.opened = false;
+        }
+        let client = conn.client.as_mut().expect("connected above");
+        if let (Some(path), false) = (&self.vault_path, conn.opened) {
+            conn.opened = true;
+            let op = Op::OpenVault {
+                path: path.to_string(),
+            };
+            match client.call_as::<serde_json::Value>(None, None, &op).await {
+                Ok(v) => {
+                    conn.vault = v["name"].as_str().map(str::to_string);
+                    conn.open_error = None;
+                }
+                Err(CallError::Engine(e)) => conn.open_error = Some(e.message),
+                Err(e) => return Err(e),
             }
-            None => None,
-        };
-        Ok(Conn { client, vault })
+        }
+        Ok(client)
     }
 
     /// Sends one request and returns the engine's JSON result as the tool's text.
@@ -84,32 +100,43 @@ impl Server {
     ) -> CallToolResult {
         let client_name = ctx.peer.peer_info().map(|i| i.client_info.name.clone());
         let agent = self.agent.as_deref().or(client_name.as_deref());
-        let mut guard = self.conn.lock().await;
-        if guard.is_none() {
-            match self.connect().await {
-                Ok(c) => *guard = Some(c),
-                Err(e) => return tool_error(format!("engine: {e}")),
+        let mut conn = self.conn.lock().await;
+        let conn = &mut *conn;
+        let mut resent = false;
+        loop {
+            if let Err(e) = self.ready(conn).await {
+                conn.client = None;
+                return tool_error(format!("engine: {e}"));
             }
-        }
-        let conn = guard.as_mut().expect("connected above");
-        let Some(vault) = vault.or_else(|| conn.vault.clone()) else {
-            return tool_error("bad: name a vault, or start rnote-mcp with --vault".into());
-        };
-        match conn.client.call(Some(&vault), agent, &op).await {
-            Ok(json) => CallToolResult::success(vec![ContentBlock::text(json)]),
-            Err(CallError::Engine(e)) => {
-                let kind = serde_json::to_value(e.kind).unwrap_or_default();
-                tool_error(format!(
-                    "{}: {}",
-                    kind.as_str().unwrap_or("error"),
-                    e.message
-                ))
-            }
-            Err(CallError::Io(e)) => {
-                // The engine went away; the next call connects again and starts it.
-                *guard = None;
-                tool_error(format!("engine: {e}"))
-            }
+            let Some(vault) = vault.clone().or_else(|| conn.vault.clone()) else {
+                return tool_error(match &conn.open_error {
+                    Some(e) => format!("bad: --vault did not open: {e}"),
+                    None => "bad: name a vault, or start rnote-mcp with --vault".into(),
+                });
+            };
+            let client = conn.client.as_mut().expect("ready connected");
+            return match client.call(Some(&vault), agent, &op).await {
+                Ok(json) => CallToolResult::success(vec![ContentBlock::text(json)]),
+                Err(CallError::Engine(e)) => {
+                    let kind = serde_json::to_value(e.kind).unwrap_or_default();
+                    tool_error(format!(
+                        "{}: {}",
+                        kind.as_str().unwrap_or("error"),
+                        e.message
+                    ))
+                }
+                Err(CallError::Unsent(_)) if !resent => {
+                    // The engine restarted since the last call: connect again and resend once.
+                    resent = true;
+                    conn.client = None;
+                    continue;
+                }
+                Err(CallError::Io(e) | CallError::Unsent(e)) => {
+                    // The engine went away; the next call connects again and starts it.
+                    conn.client = None;
+                    tool_error(format!("engine: {e}"))
+                }
+            };
         }
     }
 }
@@ -406,11 +433,22 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // The engine has another working folder, so a relative path must be made whole here.
+    let args = match args.vault.as_deref().map(std::fs::canonicalize).transpose() {
+        Ok(v) => Args {
+            vault: v.map(|p| p.to_string_lossy().into_owned()),
+            ..args
+        },
+        Err(e) => {
+            eprintln!("rnote-mcp: --vault: {e}");
+            std::process::exit(2);
+        }
+    };
     let server = Server {
         tool_router: Server::tool_router(),
         agent: args.agent.map(Into::into),
         vault_path: args.vault.map(Into::into),
-        conn: Arc::new(Mutex::new(None)),
+        conn: Arc::new(Mutex::new(Conn::default())),
     };
     // One thread keeps each rnote-mcp process small; the engine does the work.
     let rt = tokio::runtime::Builder::new_current_thread()

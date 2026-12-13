@@ -13,6 +13,15 @@ use crate::fsutil::{rename_noreplace, rename_synced, sync_dir, write_new};
 /// zstd level for snapshots: fast, and notes compress well at it.
 const LEVEL: i32 = 3;
 
+fn parent_of(p: &Path) -> &Path {
+    p.parent().unwrap_or(Path::new("."))
+}
+
+thread_local! {
+    /// The compressor of `put_lazy` on each thread, so first copies pack in parallel.
+    static LAZY: std::cell::RefCell<Option<Packer>> = const { std::cell::RefCell::new(None) };
+}
+
 /// One compressor and one output buffer, reused by every `put`, so a snapshot
 /// costs no zstd context and no buffer growth after the first.
 struct Packer {
@@ -58,22 +67,77 @@ impl Store {
         self.put_with(bytes, true)
     }
 
-    /// Like `put` with no fsync, for the first copies of a vault's notes. A copy a
-    /// crash tears fails its hash check in `get`, which removes it for a later `put`.
+    /// Like `put` with no fsync, for the first copies of a vault's notes; safe to
+    /// call from many threads at once. A record that needs such a copy makes it
+    /// durable first (`put` of the same text, or `make_durable`), and a copy a crash
+    /// tore fails its hash check and is written again.
     pub fn put_lazy(&self, bytes: &[u8]) -> io::Result<(Hash, u64)> {
         self.put_with(bytes, false)
+    }
+
+    /// Frees this thread's `put_lazy` compressor. Run it on each pool thread after
+    /// a pass, so idle threads hold no zstd context.
+    pub fn drop_lazy_packer() {
+        LAZY.with(|c| c.borrow_mut().take());
+    }
+
+    /// Checks and syncs the copy of `h` when there is one. Returns false when it is
+    /// missing or was damaged (and is now removed).
+    pub fn make_durable(&self, h: &Hash) -> io::Result<bool> {
+        let path = self.path(h);
+        match self.read_checked(&path, h) {
+            Ok(_) => {
+                fs::File::open(&path)?.sync_all()?;
+                sync_dir(parent_of(&path))?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                let _ = fs::remove_file(&path);
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn put_with(&self, bytes: &[u8], sync: bool) -> io::Result<(Hash, u64)> {
         let h = rnote_core::hash(bytes);
         let path = self.path(&h);
-        if path.exists() {
+        if path.exists() && (!sync || self.make_durable(&h)?) {
             return Ok((h, 0));
         }
         let dir = path.parent().unwrap();
         fs::create_dir_all(dir)?;
-        let mut packer = self.packer.lock().unwrap_or_else(|e| e.into_inner());
-        let Packer { zstd, out } = &mut *packer;
+        if sync {
+            let mut packer = self.packer.lock().unwrap_or_else(|e| e.into_inner());
+            let Packer { zstd, out } = &mut *packer;
+            self.write_packed(&h, &path, bytes, zstd, out, true)
+        } else {
+            LAZY.with(|cell| {
+                let mut slot = cell.borrow_mut();
+                if slot.is_none() {
+                    *slot = Some(Packer {
+                        zstd: zstd::bulk::Compressor::new(LEVEL)?,
+                        out: Vec::new(),
+                    });
+                }
+                let Packer { zstd, out } = slot.as_mut().expect("set above");
+                self.write_packed(&h, &path, bytes, zstd, out, false)
+            })
+        }
+    }
+
+    fn write_packed(
+        &self,
+        h: &Hash,
+        path: &Path,
+        bytes: &[u8],
+        zstd: &mut zstd::bulk::Compressor<'static>,
+        out: &mut Vec<u8>,
+        sync: bool,
+    ) -> io::Result<(Hash, u64)> {
+        let h = *h;
+        let dir = parent_of(path);
         out.clear();
         out.reserve(zstd::zstd_safe::compress_bound(bytes.len()));
         zstd.compress_to_buffer(bytes, out)?;
@@ -86,14 +150,14 @@ impl Store {
         ));
         let _ = fs::remove_file(&tmp);
         let renamed = if sync {
-            write_new(&tmp, packed).and_then(|()| rename_synced(&tmp, &path, true))
+            write_new(&tmp, packed).and_then(|()| rename_synced(&tmp, path, true))
         } else {
             fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&tmp)
                 .and_then(|mut f| std::io::Write::write_all(&mut f, packed))
-                .and_then(|()| rename_noreplace(&tmp, &path))
+                .and_then(|()| rename_noreplace(&tmp, path))
         };
         match renamed {
             Ok(()) => {}

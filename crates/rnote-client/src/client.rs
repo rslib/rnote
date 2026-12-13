@@ -10,14 +10,22 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
-use crate::paths::{ensure_runtime_dir, runtime_dir, socket_path};
+use crate::paths::{ensure_runtime_dir, socket_path};
 use crate::proto::{ErrorBody, Op, Response};
+
+/// Buffer capacity kept between calls, so one large note does not pin its memory.
+const KEEP_BUF: usize = 64 * 1024;
 
 /// How long a starter waits for a new engine's socket before one last try.
 const SPAWN_WAIT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, thiserror::Error)]
 pub enum CallError {
+    /// The request did not reach the engine, so sending it again on a new
+    /// connection cannot apply it twice.
+    #[error("engine connection: {0}")]
+    Unsent(io::Error),
+    /// The connection failed after the request went out; it may have been applied.
     #[error("engine connection: {0}")]
     Io(#[from] io::Error),
     #[error("{}", .0.message)]
@@ -74,13 +82,20 @@ fn spawn_engine() -> io::Result<()> {
 }
 
 impl Client {
+    /// Connects to the engine of this user, after checking its runtime folder.
     pub async fn connect() -> io::Result<Client> {
-        Self::connect_to(&socket_path(&runtime_dir())).await
+        Self::connect_to(&socket_path(&ensure_runtime_dir()?)).await
     }
 
-    /// Connects to the engine socket at `sock`.
+    /// Connects to the engine socket at `sock`. The engine must run as this user.
     pub async fn connect_to(sock: &std::path::Path) -> io::Result<Client> {
         let s = UnixStream::connect(sock).await?;
+        if s.peer_cred()?.uid() != unsafe { libc::geteuid() } {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the engine socket belongs to another user",
+            ));
+        }
         let (r, w) = s.into_split();
         Ok(Client {
             r: BufReader::new(r),
@@ -119,6 +134,9 @@ impl Client {
         let id = self.next;
         self.next += 1;
         self.req.clear();
+        self.req.shrink_to(KEEP_BUF);
+        self.reply.clear();
+        self.reply.shrink_to(KEEP_BUF);
         let req = Req {
             id,
             vault,
@@ -127,8 +145,10 @@ impl Client {
         };
         serde_json::to_writer(&mut self.req, &req).map_err(io::Error::other)?;
         self.req.push(b'\n');
-        self.w.write_all(&self.req).await?;
-        self.reply.clear();
+        self.w
+            .write_all(&self.req)
+            .await
+            .map_err(CallError::Unsent)?;
         if self.r.read_line(&mut self.reply).await? == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,

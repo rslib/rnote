@@ -310,11 +310,16 @@ async fn read_rules_hide_notes_from_every_query() {
     let d = Dirs::new();
     let root = d.vault.path();
     std::fs::create_dir(root.join("Secret")).unwrap();
-    std::fs::write(root.join("Secret/s.md"), "hidden [[b]] #topic #private\n").unwrap();
+    std::fs::write(
+        root.join("Secret/s.md"),
+        "hidden [[b]] [[far]] #topic #private\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("far.md"), "only the secret note links here\n").unwrap();
     std::fs::create_dir(root.join(".rnote")).unwrap();
     std::fs::write(
         root.join(".rnote/rules.toml"),
-        "[folders.secret]\nread = \"deny\"\n",
+        "[default]\nrename = \"allow\"\n[folders.secret]\nread = \"deny\"\n",
     )
     .unwrap();
     let e = d.start();
@@ -332,7 +337,7 @@ async fn read_rules_hide_notes_from_every_query() {
         },
     )
     .await;
-    assert_eq!(paths(&list, "path"), ["a.md", "b.md"]);
+    assert_eq!(paths(&list, "path"), ["a.md", "b.md", "far.md"]);
     let q = Op::Search {
         query: "hidden".into(),
         limit: 1,
@@ -360,13 +365,24 @@ async fn read_rules_hide_notes_from_every_query() {
         agent,
         Op::Nearby {
             path: "b.md".into(),
-            depth: 1,
+            depth: 2,
         },
     )
     .await;
+    // far.md is two steps away, but only through the hidden note.
     assert_eq!(near, serde_json::json!(["a.md"]));
     let tags = call(&mut c, vault, agent, Op::Tags).await;
     assert_eq!(tags, serde_json::json!([{ "tag": "topic", "count": 1 }]));
+
+    let op = Op::Rename {
+        from: "b.md".into(),
+        to: "b2.md".into(),
+        reason: None,
+    };
+    let r = call(&mut c, vault, agent, op).await;
+    assert_eq!(r["updated"], serde_json::json!(["a.md"]));
+    let secret = std::fs::read_to_string(root.join("Secret/s.md")).unwrap();
+    assert!(secret.contains("[[b2]]"), "{secret}");
 
     // The app is not bound by folder rules.
     let tags = call(&mut c, vault, None, Op::Tags).await;
@@ -417,4 +433,34 @@ async fn two_opens_at_once_start_the_vault_once() {
     assert_eq!(x.unwrap()["name"], y.unwrap()["name"]);
     let status = call(&mut a, None, None, Op::Status).await;
     assert_eq!(status["vaults"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn an_offline_edit_right_after_the_first_open_rolls_back() {
+    let d = Dirs::new();
+    let mut e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    // Stop at once, before the hash pass can save anything.
+    call(&mut c, None, None, Op::Shutdown).await;
+    assert!(wait_exit(&mut e.child).success());
+    drop(e);
+
+    std::fs::write(d.vault.path().join("b.md"), "offline\n").unwrap();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let vault = Some(name.as_str());
+    let id = until("the offline record", async || {
+        let op = Op::History {
+            path: Some("b.md".into()),
+            limit: 5,
+        };
+        call(&mut c, vault, None, op).await[0]["id"].as_i64()
+    })
+    .await;
+    call(&mut c, vault, None, Op::Rollback { change: id }).await;
+    assert_eq!(
+        std::fs::read_to_string(d.vault.path().join("b.md")).unwrap(),
+        "# B\n\nplain text\n"
+    );
 }

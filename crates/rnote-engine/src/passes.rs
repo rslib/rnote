@@ -97,6 +97,7 @@ impl Vault {
                 .flatten()
                 .collect()
         });
+        pool.broadcast(|_| crate::store::Store::drop_lazy_packer());
         for p in &changed {
             self.observe(p)?;
         }
@@ -122,6 +123,7 @@ impl Vault {
     }
 
     fn index_cold(&self, entries: &[Entry]) -> Result<()> {
+        let stored = std::sync::atomic::AtomicU64::new(0);
         for chunk in entries.chunks(COLD_CHUNK) {
             let ups: Vec<Update> = chunk
                 .par_iter()
@@ -133,11 +135,24 @@ impl Vault {
                     }
                     let mut bytes = Vec::new();
                     f.read_to_end(&mut bytes).ok()?;
+                    // The first copy comes from the bytes the index sees, so an
+                    // outside edit made before the hash pass ends still rolls back.
+                    if meta.size <= LARGE_FILE {
+                        match self.store.put_lazy(&bytes) {
+                            Ok((_, n)) => {
+                                stored.fetch_add(n, Ordering::Relaxed);
+                            }
+                            Err(err) => eprintln!("rnote-engine: first copy of {}: {err}", e.path),
+                        }
+                    }
                     Some(Update::prepare(&e.path, meta, &bytes))
                 })
                 .collect();
             self.index.apply(ups)?;
         }
+        rayon::broadcast(|_| crate::store::Store::drop_lazy_packer());
+        self.history
+            .add_store_bytes(stored.load(Ordering::Relaxed) as i64)?;
         Ok(())
     }
 }

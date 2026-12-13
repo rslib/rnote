@@ -15,7 +15,7 @@ use rnote_core::Hash;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::sync::{Notify, mpsc, watch};
+use tokio::sync::{Notify, OwnedRwLockReadGuard, mpsc, watch};
 
 use crate::history::Writer;
 use crate::proto::{ErrorBody, Op, Request};
@@ -46,6 +46,32 @@ struct Slot {
     /// True once the hash pass ends; until then the engine is not idle.
     hashed: AtomicBool,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
+    /// Each piece of work on the vault holds a read guard; `close` takes the write
+    /// guard, so it returns only when the work in flight has ended.
+    gate: Arc<tokio::sync::RwLock<()>>,
+    /// Set by `close`; new work is refused and the hash pass stops early.
+    stop: Arc<AtomicBool>,
+}
+
+impl Slot {
+    /// Admits one piece of work, or refuses it once the vault or the engine closes.
+    async fn enter(&self, engine_stopping: &AtomicBool) -> Result<OwnedRwLockReadGuard<()>> {
+        let g = self.gate.clone().read_owned().await;
+        if self.stop.load(Ordering::Acquire) || engine_stopping.load(Ordering::Acquire) {
+            return Err(Error::Io(io::Error::other(
+                "the vault is closing; try again",
+            )));
+        }
+        Ok(g)
+    }
+
+    /// Refuses new work, stops the watch and the hash pass, and waits for the
+    /// work in flight, so no second writer can overlap this one.
+    async fn close(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.watcher.lock().unwrap().take();
+        drop(self.gate.write().await);
+    }
 }
 
 pub struct Engine {
@@ -56,11 +82,8 @@ pub struct Engine {
     starting: tokio::sync::Mutex<()>,
     hash_pool: Arc<rayon::ThreadPool>,
     shutdown: Notify,
-    /// Every piece of vault work holds a read guard; shutdown takes the write
-    /// guard, so it waits for them before it lets the lock go.
-    busy: Arc<tokio::sync::RwLock<()>>,
-    /// Set at shutdown; the hash pass stops early when it sees it.
-    stopping: Arc<AtomicBool>,
+    /// Set at shutdown; requests are refused from then on.
+    stopping: AtomicBool,
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
@@ -84,8 +107,7 @@ impl Engine {
             starting: tokio::sync::Mutex::new(()),
             hash_pool: Arc::new(hash_pool),
             shutdown: Notify::new(),
-            busy: Arc::new(tokio::sync::RwLock::new(())),
-            stopping: Arc::new(AtomicBool::new(false)),
+            stopping: AtomicBool::new(false),
         }))
     }
 
@@ -95,9 +117,10 @@ impl Engine {
             let r = self.registry.lock().unwrap();
             r.vaults().map(|(n, e)| (n.clone(), e.clone())).collect()
         };
+        let _one = self.starting.lock().await;
         for (name, entry) in entries {
             if entry.path.is_dir()
-                && let Err(e) = self.start(name.clone(), entry).await
+                && let Err(e) = self.start_locked(name.clone(), entry).await
             {
                 eprintln!("rnote-engine: vault {name}: {e}");
             }
@@ -106,13 +129,15 @@ impl Engine {
 
     /// Opens a vault and runs its start in the background: watch (held), recovery,
     /// quick pass, then the held events, then the hash pass.
-    async fn start(self: &Arc<Self>, name: String, entry: Entry) -> Result<Arc<Slot>> {
-        let _one = self.starting.lock().await;
-        if let Some(s) = self.vaults.lock().unwrap().get(&name)
-            && s.vault.root == entry.path
-            && !matches!(*s.state.borrow(), State::Failed(_))
-        {
-            return Ok(s.clone());
+    /// The caller holds `starting`.
+    async fn start_locked(self: &Arc<Self>, name: String, entry: Entry) -> Result<Arc<Slot>> {
+        let old = self.vaults.lock().unwrap().get(&name).cloned();
+        if let Some(old) = old {
+            if old.vault.root == entry.path && !matches!(*old.state.borrow(), State::Failed(_)) {
+                return Ok(old);
+            }
+            // A moved or failed vault: its work ends before the new slot opens.
+            old.close().await;
         }
         let data = self.data.join(&entry.id);
         let root = entry.path.clone();
@@ -135,16 +160,13 @@ impl Engine {
             state: watch::Sender::new(State::Starting),
             hashed: AtomicBool::new(false),
             watcher: Mutex::new(Some(w)),
+            gate: Arc::new(tokio::sync::RwLock::new(())),
+            stop: Arc::new(AtomicBool::new(false)),
         });
-        let old = self
-            .vaults
+        self.vaults
             .lock()
             .unwrap()
             .insert(name.clone(), slot.clone());
-        if let Some(old) = old {
-            // A moved vault: its old watch stops, which ends its event loop.
-            old.watcher.lock().unwrap().take();
-        }
         let me = self.clone();
         let s = slot.clone();
         tokio::spawn(async move {
@@ -163,7 +185,7 @@ impl Engine {
         mut rx: mpsc::UnboundedReceiver<Watched>,
     ) -> Result<()> {
         let v = s.vault.clone();
-        let guard = self.busy.clone().read_owned().await;
+        let guard = s.enter(&self.stopping).await?;
         let same = blocking(move || {
             let _guard = guard;
             v.recover()?;
@@ -173,8 +195,8 @@ impl Engine {
         s.state.send_replace(State::Ready);
         let v = s.vault.clone();
         let pool = self.hash_pool.clone();
-        let stop = self.stopping.clone();
-        let guard = self.busy.clone().read_owned().await;
+        let stop = s.stop.clone();
+        let guard = s.enter(&self.stopping).await?;
         let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn_blocking(move || {
             let _guard = guard;
@@ -202,11 +224,14 @@ impl Engine {
                         }
                     }
                     let v = s.vault.clone();
-                    let guard = self.busy.clone().read_owned().await;
+                    let Ok(guard) = s.enter(&self.stopping).await else { break };
+                    let (pool, stop) = (self.hash_pool.clone(), s.stop.clone());
                     let r = blocking(move || {
                         let _guard = guard;
                         if rescan {
-                            v.pass_quick().map(drop)
+                            // Lost events may hide an edit that kept size and mtime.
+                            let same = v.pass_quick()?;
+                            v.pass_hash(&same, &pool, &stop).map(drop)
                         } else {
                             observe_paths(&v, &all)
                         }
@@ -246,13 +271,21 @@ impl Engine {
 
     /// Runs one request and writes its result as JSON into `out`.
     pub async fn handle(self: &Arc<Self>, req: Request, out: &mut Vec<u8>) -> Result<()> {
+        if self.stopping.load(Ordering::Acquire) && !matches!(req.op, Op::Status | Op::Shutdown) {
+            return Err(Error::Io(io::Error::other("the engine is stopping")));
+        }
         match req.op {
             Op::OpenVault { path } => {
+                let one = self.starting.lock().await;
+                if self.stopping.load(Ordering::Acquire) {
+                    return Err(Error::Io(io::Error::other("the engine is stopping")));
+                }
                 let (name, entry) = {
                     let mut r = self.registry.lock().unwrap();
                     r.open(Path::new(&path))?
                 };
-                self.start(name.clone(), entry.clone()).await?;
+                self.start_locked(name.clone(), entry.clone()).await?;
+                drop(one);
                 self.slot(Some(&name)).await?;
                 put(
                     out,
@@ -278,7 +311,7 @@ impl Engine {
             op => {
                 let s = self.slot(req.vault.as_deref()).await?;
                 let agent = req.agent;
-                let guard = self.busy.clone().read_owned().await;
+                let guard = s.enter(&self.stopping).await?;
                 let mut buf = std::mem::take(out);
                 let (buf, r) = tokio::task::spawn_blocking(move || {
                     let _guard = guard;
@@ -404,7 +437,15 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             out,
             v.edit(&path, parse_hash(&base)?, &old, &new, &who(&agent, reason))?,
         ),
-        Op::Rename { from, to, reason } => put(out, v.rename(&from, &to, &who(&agent, reason))?),
+        Op::Rename { from, to, reason } => {
+            let mut r = v.rename(&from, &to, &who(&agent, reason))?;
+            if let Some(f) = &filter {
+                // Links in hidden notes are still updated; the agent only does not see where.
+                r.updated.retain(|p| f.rule(p, Action::Read) == Rule::Allow);
+                r.stale.retain(|p| f.rule(p, Action::Read) == Rule::Allow);
+            }
+            put(out, r)
+        }
         Op::Delete { path, base, reason } => {
             let base = base.as_deref().map(parse_hash).transpose()?;
             put(out, v.delete(&path, base, &who(&agent, reason))?)
@@ -435,11 +476,11 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
         }
         Op::Nearby { path, depth } => {
             w.check(&v.rules, &path, Action::Read)?;
-            let mut paths = v.index.nearby(&path, depth.min(5))?;
-            if let Some(f) = &filter {
-                paths.retain(|p| f.rule(p, Action::Read) == Rule::Allow);
-            }
-            put(out, paths)
+            let keep = filter
+                .as_ref()
+                .map(|f| move |p: &str| f.rule(p, Action::Read) == Rule::Allow);
+            let keep = keep.as_ref().map(|k| k as &dyn Fn(&str) -> bool);
+            put(out, v.index.nearby_where(&path, depth.min(5), keep)?)
         }
         Op::Tags => {
             #[derive(serde::Serialize)]
@@ -602,12 +643,14 @@ pub async fn run() -> io::Result<()> {
             _ = tokio::signal::ctrl_c() => break,
         }
     }
+    // No vault opens from here on, and every admitted piece of work ends before
+    // the socket and the lock go.
+    let _one = engine.starting.lock().await;
     engine.stopping.store(true, Ordering::Release);
-    for s in engine.vaults.lock().unwrap().values() {
-        s.watcher.lock().unwrap().take();
+    let slots: Vec<Arc<Slot>> = engine.vaults.lock().unwrap().values().cloned().collect();
+    for s in slots {
+        s.close().await;
     }
-    // New requests now wait behind this guard until the process ends.
-    let _all = engine.busy.write().await;
     let _ = fs::remove_file(&sock);
     drop(lock);
     Ok(())
