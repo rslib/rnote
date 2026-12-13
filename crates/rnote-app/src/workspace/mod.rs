@@ -27,7 +27,7 @@ use crate::style::{
 use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::{NoteBody, Save, Vault};
 use layout::{Axis, Node, PaneId, Rect, renamed};
-use rnote_editor::{Merged, Pick, resolve};
+use rnote_editor::Pick;
 
 /// What one pane needs to draw, copied out of the vault.
 struct PaneView {
@@ -76,19 +76,25 @@ pub struct Workspace {
     late: HashSet<EdKey>,
     /// Tabs whose edits wait on a conflict; they show the banner.
     stuck: HashSet<EdKey>,
+    /// The conflict that each banner shows, by its index in `conflicts()`.
+    shown: HashMap<EdKey, usize>,
     smoke_edit: bool,
     _sub: Subscription,
 }
 
 impl Workspace {
     pub fn new(vault: Entity<Vault>, cx: &mut Context<Self>) -> Workspace {
-        let sub = cx.observe(&vault, |_, _, cx| cx.notify());
+        let sub = cx.observe(&vault, |this, _, cx| {
+            this.follow_disk(cx);
+            cx.notify();
+        });
         Workspace {
             vault,
             editors: HashMap::new(),
             retiring: Vec::new(),
             late: HashSet::new(),
             stuck: HashSet::new(),
+            shown: HashMap::new(),
             smoke_edit: false,
             _sub: sub,
         }
@@ -191,6 +197,9 @@ impl Workspace {
                 if self.stuck.remove(&k) {
                     self.stuck.insert(nk.clone());
                 }
+                if let Some(i) = self.shown.remove(&k) {
+                    self.shown.insert(nk.clone(), i);
+                }
             }
             for ed in &mut self.retiring {
                 if let Some(path) = renamed(&ed.key.1, &from, &to) {
@@ -211,6 +220,27 @@ impl Workspace {
             .collect();
         for view in found {
             view.update(cx, |e, cx| e.save_failed(cx));
+        }
+    }
+
+    /// Gives each editor of a note that another writer changed the text on disk now.
+    fn follow_disk(&mut self, cx: &mut Context<Self>) {
+        let changed = self.vault.update(cx, |v, _| std::mem::take(&mut v.disk));
+        if changed.is_empty() {
+            return;
+        }
+        self.follow_moves(cx);
+        for (path, text, hash) in changed {
+            let views: Vec<Entity<EditorView>> = self
+                .editors
+                .values()
+                .chain(&self.retiring)
+                .filter(|ed| ed.key.1 == path)
+                .map(|ed| ed.view.clone())
+                .collect();
+            for view in views {
+                view.update(cx, |e, cx| e.disk_changed(text.clone(), hash.clone(), cx));
+            }
         }
     }
 
@@ -240,6 +270,7 @@ impl Workspace {
                 });
             }
             EditorEvent::ConflictShown => {
+                self.show_conflict(key, 0, cx);
                 let name = key.1.clone();
                 self.vault.update(cx, |v, cx| {
                     v.set_notice(format!("{name} changed on disk too. Autosave waits."), cx);
@@ -282,36 +313,59 @@ impl Workspace {
         }
     }
 
-    /// Settles every conflict of `key`'s editor with `pick`, and autosave starts again.
+    /// Makes conflict `index` of `key`'s editor the one its banner shows, kept in
+    /// range, and scrolls the editor to it.
+    fn show_conflict(&mut self, key: &EdKey, index: usize, cx: &mut Context<Self>) {
+        let Some(ed) = self.editors.get(key) else {
+            return;
+        };
+        let n = ed.view.read(cx).conflicts().len();
+        let i = index.min(n.saturating_sub(1));
+        self.shown.insert(key.clone(), i);
+        ed.view.update(cx, |e, cx| {
+            if let Some(c) = e.conflicts().get(i) {
+                let line = e.editor().buffer().byte_to_line(c.range_in_merged.start);
+                e.scroll_to_line(line, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// Settles the conflict that `key`'s banner shows with `pick`; after the last one
+    /// autosave starts again.
     fn settle(&mut self, key: &EdKey, pick: Pick, cx: &mut Context<Self>) {
         let Some(ed) = self.editors.get(key) else {
             return;
         };
-        ed.view.update(cx, |e, cx| {
-            let mut m = Merged {
-                text: e.text(),
-                conflicts: e.conflicts().to_vec(),
-            };
-            while let Some(next) = resolve(&m, 0, pick) {
-                m = next;
-            }
-            e.set_text(&m.text, cx);
-            e.conflicts_resolved(cx);
-        });
+        let i = self.shown.get(key).copied().unwrap_or(0);
+        ed.view.update(cx, |e, cx| e.settle(i, pick, cx));
+        self.show_conflict(key, i, cx);
     }
 
-    /// The line above a note whose edits wait on a conflict, with the three ways out.
+    /// The lines above a note whose edits wait on a conflict: who changed it, the
+    /// conflict shown with its two versions and the ways out.
     fn banner(&self, key: &EdKey, p: Palette, text_x: f32, cx: &mut Context<Self>) -> AnyElement {
-        let n = self
+        let conflicts = self
             .editors
             .get(key)
-            .map_or(0, |ed| ed.view.read(cx).conflicts().len());
+            .map(|ed| ed.view.read(cx).conflicts().to_vec())
+            .unwrap_or_default();
+        let n = conflicts.len();
+        let i = self
+            .shown
+            .get(key)
+            .copied()
+            .unwrap_or(0)
+            .min(n.saturating_sub(1));
+        let who = writer_name(self.vault.read(cx).writers.get(&key.1).map(String::as_str));
         let what = match n {
-            0 => "This note changed on disk too.".to_string(),
-            1 => "1 paragraph changed here and on disk.".to_string(),
-            n => format!("{n} paragraphs changed here and on disk."),
+            0 => format!("{who} changed this note too."),
+            1 => format!("{who} changed 1 paragraph you also changed."),
+            n => format!("{who} changed {n} paragraphs you also changed."),
         };
-        let choice = |label: &'static str, pick: Pick, cx: &mut Context<Self>| {
+        let button = |label: &'static str,
+                      cx: &mut Context<Self>,
+                      f: fn(&mut Self, &EdKey, &mut Context<Self>)| {
             let key = key.clone();
             div()
                 .id(label)
@@ -321,29 +375,69 @@ impl Workspace {
                 .cursor_pointer()
                 .hover(|d| d.underline())
                 .child(label)
-                .on_click(cx.listener(move |this, _, _, cx| this.settle(&key, pick, cx)))
+                .on_click(cx.listener(move |this, _, _, cx| f(this, &key, cx)))
         };
-        h_flex()
-            .w_full()
-            .flex_none()
-            .h(px(BANNER_H))
-            .pl(px(text_x))
-            .pr(px(PANE_TAB_PAD))
-            .gap(px(BANNER_GAP))
-            .items_center()
-            .bg(fill(p.desk))
-            .border_b_1()
-            .border_color(fill(p.hairline))
-            .text_color(fill(p.muted))
+        let row = || {
+            h_flex()
+                .w_full()
+                .flex_none()
+                .h(px(BANNER_H))
+                .pl(px(text_x))
+                .pr(px(PANE_TAB_PAD))
+                .gap(px(BANNER_GAP))
+                .items_center()
+        };
+        let top = row()
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .truncate()
                     .child(format!("{what} Autosave waits.")),
             )
-            .child(choice("Keep yours", Pick::Mine, cx))
-            .child(choice("Keep theirs", Pick::Theirs, cx))
-            .child(choice("Keep both", Pick::Both, cx))
+            .when(n > 0, |d| {
+                d.child(div().flex_none().child(format!("{} of {n}", i + 1)))
+            })
+            .when(n > 1, |d| {
+                d.child(button("Previous", cx, |this, key, cx| {
+                    let i = this.shown.get(key).copied().unwrap_or(0);
+                    this.show_conflict(key, i.saturating_sub(1), cx);
+                }))
+                .child(button("Next", cx, |this, key, cx| {
+                    let i = this.shown.get(key).copied().unwrap_or(0);
+                    this.show_conflict(key, i + 1, cx);
+                }))
+            })
+            .child(button("Keep yours", cx, |this, key, cx| {
+                this.settle(key, Pick::Mine, cx)
+            }))
+            .child(button("Keep theirs", cx, |this, key, cx| {
+                this.settle(key, Pick::Theirs, cx)
+            }))
+            .child(button("Keep both", cx, |this, key, cx| {
+                this.settle(key, Pick::Both, cx)
+            }));
+        let versions = conflicts.get(i).map(|c| {
+            let side = |label: &str, text: &str| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("{label}: {}", one_line(text)))
+            };
+            row()
+                .child(side("Yours", &c.mine))
+                .child(side("Theirs", &c.theirs))
+        });
+        v_flex()
+            .w_full()
+            .flex_none()
+            .bg(fill(p.desk))
+            .border_b_1()
+            .border_color(fill(p.hairline))
+            .text_color(fill(p.muted))
+            .child(top)
+            .children(versions)
             .into_any_element()
     }
 
@@ -410,8 +504,11 @@ impl Workspace {
         }
     }
 
-    /// Types into the note, waits for the file to change, then Cmd+clicks its first link
-    /// to another note and waits for that note to show in a new tab.
+    /// Types into the note and waits for the file to change. Then writes the file from
+    /// outside and waits for the editor to show it, writes it again over a local edit
+    /// and waits for the conflict, keeps both and waits for the file to hold them.
+    /// Last it Cmd+clicks the note's first link to another note, waits for that note to
+    /// show in a new tab, types into it and quits.
     fn smoke_edit_steps(
         &mut self,
         ed: Entity<EditorView>,
@@ -420,6 +517,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         const TYPED: &str = "smoke";
+        const MINE: &str = "smokex";
+        const OUTSIDE: &str = "Added from outside.";
+        const OUTSIDE_AGAIN: &str = "Added from outside, twice.";
+        const THEIRS: &str = " here";
         let file = std::path::Path::new(&self.vault.read(cx).path).join(&path);
         cx.spawn_in(window, async move |this, cx| {
             let exec = cx.background_executor().clone();
@@ -453,10 +554,71 @@ impl Workspace {
             }
             cx.update(|_, cx| smoke::mark(cx, "typed")).ok();
 
+            while ed.read_with(cx, |e, _| e.is_dirty()) {
+                wait(STEP_MS).await;
+            }
+            let disk = std::fs::read_to_string(&file).unwrap_or_default();
+            let outside = format!("{}\n\n{OUTSIDE}\n", disk.trim_end());
+            if std::fs::write(&file, &outside).is_err() {
+                cx.update(|_, cx| smoke::fail(cx, "cannot write the note"))
+                    .ok();
+                return;
+            }
+            while ed.read_with(cx, |e, _| e.text()) != outside {
+                wait(STEP_MS).await;
+            }
+            cx.update(|_, cx| smoke::mark(cx, "outside")).ok();
+
+            cx.update(|window, cx| bench_key(&ed, "x", window, cx)).ok();
+            let mine = ed.read_with(cx, |e, _| e.text());
+            // Their edit of the first paragraph and of the one added from outside.
+            let first = outside.lines().next().unwrap_or_default().to_string();
+            let their_first = format!("{first}{THEIRS}");
+            let theirs =
+                outside
+                    .replacen(&first, &their_first, 1)
+                    .replacen(OUTSIDE, OUTSIDE_AGAIN, 1);
+            if !mine.starts_with(MINE) {
+                cx.update(|_, cx| smoke::fail(cx, "the key did not reach the note"))
+                    .ok();
+                return;
+            }
+            if std::fs::write(&file, &theirs).is_err() {
+                cx.update(|_, cx| smoke::fail(cx, "cannot write the note"))
+                    .ok();
+                return;
+            }
+            while !ed.read_with(cx, |e, _| e.needs_attention()) {
+                wait(STEP_MS).await;
+            }
+            let (n, merged) = ed.read_with(cx, |e, _| (e.conflicts().len(), e.text()));
+            if n != 1 || !merged.contains(OUTSIDE_AGAIN) || !merged.starts_with(MINE) {
+                cx.update(|_, cx| {
+                    smoke::fail(cx, &format!("a wrong merge, {n} conflicts: {merged:?}"))
+                })
+                .ok();
+                return;
+            }
+            cx.update(|_, cx| smoke::mark(cx, "conflict")).ok();
+
+            this.update(cx, |ws, cx| {
+                if let Some(key) = ws.key_of(&ed) {
+                    ws.settle(&key, Pick::Both, cx);
+                }
+            })
+            .ok();
+            while !std::fs::read_to_string(&file)
+                .is_ok_and(|t| t.starts_with(MINE) && t.contains(&their_first))
+            {
+                wait(STEP_MS).await;
+            }
+            cx.update(|_, cx| smoke::mark(cx, "kept")).ok();
+
+            let now = ed.read_with(cx, |e, _| e.text());
             let link = this
                 .update(cx, |ws, cx| {
                     let v = ws.vault.read(cx);
-                    rnote_core::parse(&typed).links.into_iter().find_map(|l| {
+                    rnote_core::parse(&now).links.into_iter().find_map(|l| {
                         let to = v.resolve_link(&l.target).filter(|to| *to != path)?;
                         (!l.embed).then_some((l.target_range.start, to))
                     })
@@ -556,6 +718,7 @@ impl Workspace {
         for k in gone {
             self.late.remove(&k);
             self.stuck.remove(&k);
+            self.shown.remove(&k);
             if let Some(ed) = self.editors.remove(&k) {
                 self.retiring.push(ed);
             }
@@ -791,6 +954,23 @@ impl Workspace {
             }
         }
     }
+}
+
+/// How the banner names the writer of a change: an agent by its id, any other
+/// writer as another app.
+fn writer_name(writer: Option<&str>) -> String {
+    match writer.and_then(|w| w.strip_prefix("agent:")) {
+        Some(id) if !id.is_empty() => id.to_string(),
+        _ => "Another app".to_string(),
+    }
+}
+
+/// The first line of `text` with text on it, or a mark for an empty side.
+fn one_line(text: &str) -> &str {
+    text.lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("(nothing)")
 }
 
 impl Render for Workspace {

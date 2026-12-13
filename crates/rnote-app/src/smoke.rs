@@ -1,8 +1,12 @@
 //! `--smoke <vault>`: prints the time of each start step and exits, so a script
 //! can check that the app starts, reads a vault and draws a note.
-//! `--smoke-edit <vault>` then types into the note, waits for the file on disk to
-//! change, Cmd+clicks the note's first wiki link, types into the new note and quits at
-//! once; the quit must save that last edit first.
+//! `--smoke-edit <vault>` then types into the note and waits for the file on disk to
+//! change (`typed`). It writes the file from outside and waits for the editor to show
+//! it (`outside`), types again and writes the file from outside before autosave, with
+//! a change in the same paragraph and in another one, and waits for the banner with
+//! one conflict (`conflict`). It keeps both versions and waits for the file to hold
+//! them (`kept`). Last it Cmd+clicks the note's first wiki link (`link`), types into
+//! the new note and quits at once; the quit must save that last edit first.
 
 use std::collections::BTreeSet;
 use std::process::exit;

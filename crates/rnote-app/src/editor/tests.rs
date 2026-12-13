@@ -996,3 +996,130 @@ fn flush_does_nothing_while_a_conflict_pauses_autosave(cx: &mut TestAppContext) 
     assert!(!cx.update(|_, cx| view.read(cx).needs_attention()));
     assert_eq!(saves(&log).len(), 1);
 }
+
+fn disk(view: &Entity<EditorView>, text: &str, hash: &str, cx: &mut VisualTestContext) {
+    let (text, hash) = (text.to_string(), hash.to_string());
+    cx.update(|_, cx| view.update(cx, |v, cx| v.disk_changed(text, hash, cx)));
+}
+
+#[gpui_kit::test]
+fn a_disk_change_with_the_base_hash_is_skipped(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "one\n\ntwo\n");
+    let log = events(&view, cx);
+    disk(&view, "other\n", "h0", cx);
+    tick(cx, 3_000);
+    assert_eq!(text(&view, cx), "one\n\ntwo\n");
+    assert!(log.borrow().is_empty());
+}
+
+#[gpui_kit::test]
+fn a_clean_editor_takes_the_disk_text_without_a_save(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "one\n\ntwo\n");
+    let log = events(&view, cx);
+    cx.simulate_input("x");
+    tick(cx, 1_000);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.saved("h1".into(), cx)));
+    disk(&view, "xone\n\nTWO\n", "h2", cx);
+    tick(cx, 3_000);
+    assert_eq!(text(&view, cx), "xone\n\nTWO\n");
+    assert_eq!(saves(&log).len(), 1, "a reload does not save");
+    assert!(!cx.update(|_, cx| view.read(cx).is_dirty()));
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(
+        text(&view, cx),
+        "xone\n\ntwo\n",
+        "the reload is one undo step"
+    );
+    cx.simulate_keystrokes("cmd-shift-z");
+    cx.simulate_input("y");
+    tick(cx, 1_000);
+    assert_eq!(
+        saves(&log)[1].1,
+        "h2",
+        "the next save builds on the disk text"
+    );
+}
+
+#[gpui_kit::test]
+fn a_dirty_editor_merges_the_disk_text_and_saves_once(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "one\n\ntwo\n");
+    let log = events(&view, cx);
+    cx.simulate_keystrokes("cmd-up cmd-right");
+    cx.simulate_input(" mine");
+    disk(&view, "one\n\nTWO\n", "h5", cx);
+    assert_eq!(text(&view, cx), "one mine\n\nTWO\n");
+    tick(cx, 1_000);
+    assert_eq!(saves(&log), vec![("one mine\n\nTWO\n".into(), "h5".into())]);
+    disk(&view, "one theirs\n\nTWO\n", "h6", cx);
+    assert_eq!(saves(&log).len(), 1, "a save on the way: the change waits");
+    assert_eq!(text(&view, cx), "one mine\n\nTWO\n");
+    cx.simulate_input("!");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.saved("h7".into(), cx)));
+    assert_eq!(text(&view, cx), "one mine!\n\nTWO\n");
+    assert!(cx.update(|_, cx| view.read(cx).needs_attention()));
+    assert_eq!(cx.update(|_, cx| view.read(cx).conflicts().len()), 1);
+}
+
+#[gpui_kit::test]
+fn the_own_save_coming_back_is_skipped(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "one\n");
+    let log = events(&view, cx);
+    cx.simulate_input("x");
+    tick(cx, 1_000);
+    disk(&view, "xone\n", "h1", cx);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.saved("h1".into(), cx)));
+    tick(cx, 3_000);
+    assert_eq!(text(&view, cx), "xone\n");
+    assert_eq!(saves(&log).len(), 1);
+    assert!(!log.borrow().contains(&EditorEvent::ConflictShown));
+}
+
+#[gpui_kit::test]
+fn a_disk_change_during_composition_waits_for_the_commit(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "one\n\ntwo\n");
+    let log = events(&view, cx);
+    cx.simulate_keystrokes("cmd-down");
+    mark(&view, "n", cx);
+    disk(&view, "ONE\n\ntwo\n", "h9", cx);
+    assert_eq!(text(&view, cx), "one\n\ntwo\nn", "the merge waits");
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.replace_text_in_range(None, "\u{f1}", window, cx)
+        })
+    });
+    assert_eq!(text(&view, cx), "ONE\n\ntwo\n\u{f1}");
+    tick(cx, 1_000);
+    let s = saves(&log);
+    assert_eq!(s.last(), Some(&("ONE\n\ntwo\n\u{f1}".into(), "h9".into())));
+}
+
+#[gpui_kit::test]
+fn settle_takes_one_conflict_at_a_time(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "one\n\ntwo\n");
+    let log = events(&view, cx);
+    cx.simulate_keystrokes("cmd-up cmd-right");
+    cx.simulate_input(" mine");
+    cx.simulate_keystrokes("cmd-down");
+    cx.simulate_keystrokes("up");
+    cx.simulate_keystrokes("cmd-right");
+    cx.simulate_input(" mine");
+    assert_eq!(text(&view, cx), "one mine\n\ntwo mine\n");
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.conflict("one theirs\n\ntwo theirs\n".into(), "h9".into(), cx)
+        })
+    });
+    assert_eq!(ranges(&view, cx).len(), 2);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.settle(0, Pick::Theirs, cx)));
+    assert_eq!(text(&view, cx), "one theirs\n\ntwo mine\n");
+    assert_eq!(ranges(&view, cx), vec![12..21]);
+    assert!(cx.update(|_, cx| view.read(cx).needs_attention()));
+    tick(cx, 3_000);
+    assert!(saves(&log).is_empty(), "autosave waits for the last one");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.settle(0, Pick::Both, cx)));
+    assert!(!cx.update(|_, cx| view.read(cx).needs_attention()));
+    assert_eq!(
+        saves(&log),
+        vec![("one theirs\n\ntwo mine\n\ntwo theirs\n".into(), "h9".into())]
+    );
+}

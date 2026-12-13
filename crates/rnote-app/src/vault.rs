@@ -77,6 +77,11 @@ pub struct Vault {
     pub slow_start: bool,
     /// Renames since the workspace last looked, so open editors follow their note.
     pub moves: Vec<(String, String)>,
+    /// Notes another writer changed since the workspace last looked: path, text and
+    /// hash, so open editors take the change.
+    pub disk: Vec<(String, String, String)>,
+    /// The last writer other than the app of each note, as the change stream names it.
+    pub writers: HashMap<String, String>,
     /// The focused pane's editor takes the keyboard when it shows: set by an action on
     /// the panes, cleared when the tree takes the keyboard.
     pub focus_note: bool,
@@ -107,6 +112,8 @@ impl Vault {
             error: None,
             slow_start: false,
             moves: Vec::new(),
+            disk: Vec::new(),
+            writers: HashMap::new(),
             focus_note: true,
             engine,
             watch: None,
@@ -287,11 +294,15 @@ impl Vault {
                 self.refresh_tree(cx);
                 let open: Vec<String> = self.notes.keys().cloned().collect();
                 for p in open {
-                    self.load_note(&p, cx);
+                    self.read_note(&p, true, cx);
                 }
             }
             Event::Change { record } => match record.kind.as_str() {
-                "create" | "delete" => self.refresh_tree(cx),
+                "create" => self.refresh_tree(cx),
+                "delete" => {
+                    self.forget(&record.path, cx);
+                    self.refresh_tree(cx);
+                }
                 "move" => {
                     if let Some(to) = &record.path2 {
                         self.state.layout.rename_path(&record.path, to);
@@ -299,13 +310,21 @@ impl Vault {
                         if let Some(b) = self.notes.remove(&record.path) {
                             self.notes.insert(to.clone(), b);
                         }
+                        if let Some(w) = self.writers.remove(&record.path) {
+                            self.writers.insert(to.clone(), w);
+                        }
                         self.persist(cx);
                     }
                     self.refresh_tree(cx);
                     cx.notify();
                 }
                 "write" if self.notes.contains_key(&record.path) => {
-                    self.load_note(&record.path, cx);
+                    let outside = record.writer != "app";
+                    if outside {
+                        self.writers
+                            .insert(record.path.clone(), record.writer.clone());
+                    }
+                    self.read_note(&record.path, outside, cx);
                 }
                 _ => {}
             },
@@ -327,6 +346,11 @@ impl Vault {
 
     /// Reads a note from the engine. The text on screen stays until the reply comes.
     pub fn load_note(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.read_note(path, false, cx);
+    }
+
+    /// `load_note`; with `to_editors` the text also goes to `disk` for open editors.
+    fn read_note(&mut self, path: &str, to_editors: bool, cx: &mut Context<Self>) {
         self.notes
             .entry(path.to_string())
             .or_insert(NoteBody::Loading);
@@ -341,7 +365,12 @@ impl Vault {
             let r = read.await;
             this.update(cx, |v, cx| {
                 let body = match r {
-                    Ok(n) => NoteBody::Text(n.text.into(), n.hash.into()),
+                    Ok(n) => {
+                        if to_editors {
+                            v.disk.push((path.clone(), n.text.clone(), n.hash.clone()));
+                        }
+                        NoteBody::Text(n.text.into(), n.hash.into())
+                    }
                     Err(_) => NoteBody::Gone,
                 };
                 if let Some(slot) = v.notes.get_mut(&path) {
@@ -508,6 +537,9 @@ impl Vault {
         if let Some(b) = self.notes.remove(from) {
             self.notes.insert(to.to_string(), b);
         }
+        if let Some(w) = self.writers.remove(from) {
+            self.writers.insert(to.to_string(), w);
+        }
         if let Some(f) = self.files.iter_mut().find(|f| *f == from) {
             *f = to.to_string();
             self.files.sort();
@@ -530,22 +562,31 @@ impl Vault {
             let r = delete.await;
             this.update(cx, |v, cx| match r {
                 Ok(_) => {
-                    v.state.layout.remove_path(&path);
-                    v.notes.remove(&path);
-                    v.files.retain(|f| *f != path);
-                    v.tree_rev += 1;
-                    if v.state.last_note.as_deref() == Some(&path) {
-                        v.state.last_note = None;
-                    }
-                    v.persist(cx);
+                    v.forget(&path, cx);
                     v.refresh_tree(cx);
-                    cx.notify();
                 }
                 Err(e) => v.fail(format!("Cannot delete {path}: {e}"), cx),
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Drops a deleted note from the tabs, the loaded notes and the tree. Its editors
+    /// go with their tabs; one with unsaved edits keeps them.
+    fn forget(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.state.layout.remove_path(path);
+        self.notes.remove(path);
+        self.writers.remove(path);
+        if let Some(i) = self.files.iter().position(|f| f == path) {
+            self.files.remove(i);
+            self.tree_rev += 1;
+        }
+        if self.state.last_note.as_deref() == Some(path) {
+            self.state.last_note = None;
+        }
+        self.persist(cx);
+        cx.notify();
     }
 
     /// Cmd+Z in the tree: rolls back the last rename, with its link updates.

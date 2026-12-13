@@ -19,7 +19,7 @@ use gpui_kit::{
     TextAlign, UTF16Selection, Window, canvas, div, fill, point, px, size,
 };
 use rnote_editor::motion::{self, Motion};
-use rnote_editor::{Conflict, Editor, Selection, Selections, merge3};
+use rnote_editor::{Conflict, Editor, Merged, Pick, Selection, Selections, merge3, resolve};
 
 use layout::{LaidLine, LineCache};
 pub use style::EditorStyle;
@@ -110,6 +110,8 @@ pub struct EditorView {
     save_held: bool,
     /// A conflict reply that came during composition: their text and hash.
     held_conflict: Option<(String, String)>,
+    /// A change on disk seen while a save was on the way: its text and hash.
+    held_disk: Option<(String, String)>,
     failed: bool,
     retried: bool,
     paused: bool,
@@ -175,6 +177,7 @@ impl EditorView {
             retry_task: None,
             save_held: false,
             held_conflict: None,
+            held_disk: None,
             failed: false,
             retried: false,
             paused: false,
@@ -261,6 +264,58 @@ impl EditorView {
         self.request_save(cx);
     }
 
+    /// Settles conflict `index` with `pick`. After the last one, or with none left,
+    /// autosave starts again.
+    pub fn settle(&mut self, index: usize, pick: Pick, cx: &mut Context<Self>) {
+        let merged = Merged {
+            text: self.editor.text(),
+            conflicts: std::mem::take(&mut self.conflicts),
+        };
+        match resolve(&merged, index, pick) {
+            Some(next) => {
+                self.set_text(&next.text, cx);
+                self.conflicts = next.conflicts;
+            }
+            None => self.conflicts = merged.conflicts,
+        }
+        if self.conflicts.is_empty() {
+            self.conflicts_resolved(cx);
+        }
+    }
+
+    /// Another writer changed the note on disk to `text` with `hash`. With no edits
+    /// the editor takes the text as one undo step and saves nothing; with edits it
+    /// merges as `conflict` does. A change seen while a save is on the way waits for
+    /// that save's answer; one seen while a conflict pauses autosave is left to the
+    /// save after `settle`, which meets it on disk.
+    pub fn disk_changed(&mut self, text: String, hash: String, cx: &mut Context<Self>) {
+        if hash == self.base {
+            return;
+        }
+        if let Some(sent) = &self.in_flight {
+            if *sent != text {
+                self.held_disk = Some((text, hash));
+            }
+            return;
+        }
+        if self.paused {
+            return;
+        }
+        if self.dirty {
+            self.conflict(text, hash, cx);
+            return;
+        }
+        self.editor.commit();
+        if let Some(edit) = self.replace_text(&text, cx) {
+            self.map_marks(&[edit]);
+        }
+        self.editor.commit();
+        self.frame.stale = true;
+        self.base = hash;
+        self.base_text = text;
+        cx.notify();
+    }
+
     /// The save landed as `new_hash`.
     pub fn saved(&mut self, new_hash: String, cx: &mut Context<Self>) {
         let Some(text) = self.in_flight.take() else {
@@ -274,6 +329,9 @@ impl EditorView {
         self.retried = false;
         self.fails = 0;
         self.retry_task = None;
+        if let Some((text, hash)) = self.held_disk.take() {
+            self.disk_changed(text, hash, cx);
+        }
         if self.dirty && std::mem::take(&mut self.save_again) {
             self.request_save(cx);
         }
@@ -299,6 +357,9 @@ impl EditorView {
             cx.background_executor().timer(wait).await;
             let _ = this.update(cx, |this, cx| this.request_save(cx));
         }));
+        if let Some((text, hash)) = self.held_disk.take() {
+            self.disk_changed(text, hash, cx);
+        }
         cx.notify();
     }
 
@@ -311,6 +372,8 @@ impl EditorView {
         self.sent_at = None;
         self.late_task = None;
         self.save_again = false;
+        // The read that came with this conflict is as new as any change held before it.
+        self.held_disk = None;
         if self.marked.is_some() {
             self.held_conflict = Some((theirs_text, theirs_hash));
             return;
