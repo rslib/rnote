@@ -1,9 +1,14 @@
 //! The rnote engine: one process that owns the vaults, their index and their history.
 
+pub mod client;
+pub mod daemon;
 pub mod fsutil;
 pub mod history;
 pub mod index;
+pub mod passes;
+pub mod proto;
 pub mod recover;
+pub mod registry;
 pub mod rename;
 pub mod rules;
 pub mod store;
