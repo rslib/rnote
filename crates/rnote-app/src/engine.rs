@@ -38,12 +38,6 @@ impl From<CallError> for EngineError {
     }
 }
 
-/// One row of a `list` reply; the app needs only the path.
-#[derive(Debug, Clone, Deserialize)]
-pub struct ListRow {
-    pub path: String,
-}
-
 #[derive(Debug, Clone, Deserialize)]
 pub struct Opened {
     pub name: String,

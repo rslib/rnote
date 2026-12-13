@@ -10,9 +10,10 @@ use rnote_client::proto::{ChangeRecord, ErrorKind, Event, Op};
 use rnote_core::Resolution;
 
 use crate::engine::{
-    Engine, EngineError, HistoryRow, ListRow, NoteText as Read, Opened, Renamed, Watch, Written,
+    Engine, EngineError, HistoryRow, NoteText as Read, Opened, Renamed, Watch, Written,
 };
 use crate::note_view::{self, Backlink};
+use crate::paths::{NoteList, Paths};
 use crate::sidebar::{recent, tree};
 use crate::smoke;
 use crate::state::{Saved, VaultState};
@@ -158,8 +159,8 @@ pub struct Vault {
     pub path: String,
     /// The engine's name for the vault, once it has opened it.
     pub name: Option<String>,
-    /// The note paths, sorted by the engine.
-    pub files: Vec<String>,
+    /// The note paths, sorted by the engine; shared with the tree cache and the finder.
+    pub files: Arc<Paths>,
     /// The tree came from the engine, not from the cache.
     pub fresh: bool,
     /// Counts changes of `files` and of the folded folders, so the tree knows when to rebuild.
@@ -333,25 +334,39 @@ impl Vault {
         saved.save_app();
     }
 
-    fn set_files(&mut self, files: Vec<String>, cx: &mut Context<Self>) {
+    fn set_files(&mut self, files: Paths, cx: &mut Context<Self>) {
         let first = !self.fresh;
         self.fresh = true;
-        if self.files != files {
-            self.files = files;
+        if *self.files != files {
+            self.files = Arc::new(files);
             self.tree_rev += 1;
-            let saved = cx.global_mut::<Saved>();
-            saved
-                .tree
-                .trees
-                .insert(self.path.clone(), self.files.clone());
-            saved.save_tree();
         } else if first {
             self.tree_rev += 1;
         }
+        self.cache_tree(cx);
         if first {
             self.pick_first_note(cx);
         }
         cx.notify();
+    }
+
+    /// Points the tree cache at `files`, so the two share one list, and saves it
+    /// when its paths changed.
+    fn cache_tree(&self, cx: &mut App) {
+        let saved = cx.global_mut::<Saved>();
+        let (same, equal) = match saved.tree.trees.get(&self.path) {
+            Some(t) => (Arc::ptr_eq(t, &self.files), **t == *self.files),
+            None => (false, false),
+        };
+        if !same {
+            saved
+                .tree
+                .trees
+                .insert(self.path.clone(), self.files.clone());
+        }
+        if !equal {
+            saved.save_tree();
+        }
     }
 
     /// With no tab restored, opens the last note, else the first note of the tree.
@@ -376,7 +391,7 @@ impl Vault {
         if self.name.is_none() || !self.start.lets_read() || !self.refresh.begin() {
             return;
         }
-        let list = self.call::<Vec<ListRow>>(Op::List {
+        let list = self.call::<NoteList>(Op::List {
             folder: String::new(),
         });
         cx.spawn(async move |this, cx| {
@@ -385,10 +400,7 @@ impl Vault {
                 let stale = v.refresh.end();
                 match r {
                     Ok(_) if stale => {}
-                    Ok(rows) => {
-                        let files = tree::note_paths(rows.into_iter().map(|r| r.path));
-                        v.set_files(files, cx);
-                    }
+                    Ok(NoteList(files)) => v.set_files(files, cx),
                     Err(e) => v.fail(format!("Cannot list the vault: {e}"), cx),
                 }
                 if stale {
@@ -688,7 +700,6 @@ impl Vault {
         let found: Vec<&str> = self
             .files
             .iter()
-            .map(String::as_str)
             .filter(|p| rnote_core::link_matches(&key, p))
             .collect();
         match rnote_core::pick(target, &found) {
@@ -761,8 +772,7 @@ impl Vault {
             this.update(cx, |v, cx| match r {
                 Ok(w) => {
                     if !v.files.contains(&path) {
-                        v.files.push(path.clone());
-                        v.files.sort();
+                        Arc::make_mut(&mut v.files).insert_sorted(&path);
                         v.tree_rev += 1;
                     }
                     let hash = w.hash.unwrap_or_default();
@@ -827,9 +837,7 @@ impl Vault {
         if let Some(w) = self.writers.remove(from) {
             self.writers.insert(to.to_string(), w);
         }
-        if let Some(f) = self.files.iter_mut().find(|f| *f == from) {
-            *f = to.to_string();
-            self.files.sort();
+        if self.files.contains(from) && Arc::make_mut(&mut self.files).rename(from, to) {
             self.tree_rev += 1;
         }
         self.persist(cx);
@@ -865,8 +873,7 @@ impl Vault {
         self.state.layout.remove_path(path);
         self.notes.remove(path);
         self.writers.remove(path);
-        if let Some(i) = self.files.iter().position(|f| f == path) {
-            self.files.remove(i);
+        if self.files.contains(path) && Arc::make_mut(&mut self.files).remove(path) {
             self.tree_rev += 1;
         }
         if self.state.last_note.as_deref() == Some(path) {
@@ -919,8 +926,8 @@ impl Vault {
         let inside = format!("{path}/");
         let mut nested: Vec<String> = Vec::new();
         if all {
-            for f in &self.files {
-                let mut dir = f.as_str();
+            for f in self.files.iter() {
+                let mut dir = f;
                 while let Some((d, _)) = dir.rsplit_once('/') {
                     if d.starts_with(&inside) && !nested.iter().any(|n| n == d) {
                         nested.push(d.to_string());

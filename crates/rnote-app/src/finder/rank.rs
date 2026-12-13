@@ -6,6 +6,8 @@ use std::ops::Range;
 use nucleo::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo::{Config, Matcher, Utf32Str};
 
+use crate::paths::Paths;
+
 /// The name of a note: its file name without the extension.
 pub fn stem(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -45,7 +47,7 @@ impl Ranker {
     /// An exact name comes first, then name matches, then matches only in the folder.
     /// A tie goes to the shorter name, then the shorter path, then the given order.
     /// An empty query keeps the given order.
-    pub fn notes(&mut self, paths: &[String], query: &str, limit: usize) -> (Vec<usize>, usize) {
+    pub fn notes(&mut self, paths: &Paths, query: &str, limit: usize) -> (Vec<usize>, usize) {
         let query = query.trim();
         if query.is_empty() {
             return ((0..paths.len().min(limit)).collect(), paths.len());
@@ -132,13 +134,13 @@ mod tests {
 
     use super::*;
 
-    fn paths(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
+    fn paths(v: &[&str]) -> Paths {
+        v.iter().collect()
     }
 
-    fn ranked(v: &[String], q: &str) -> Vec<String> {
+    fn ranked(v: &Paths, q: &str) -> Vec<String> {
         let (ix, _) = Ranker::new().notes(v, q, 50);
-        ix.into_iter().map(|i| v[i].clone()).collect()
+        ix.into_iter().map(|i| v[i].to_string()).collect()
     }
 
     #[test]
@@ -174,7 +176,7 @@ mod tests {
     #[test]
     fn empty_query_keeps_the_given_order() {
         let v = paths(&["c.md", "a.md", "b.md"]);
-        assert_eq!(ranked(&v, "  "), v);
+        assert_eq!(ranked(&v, "  "), ["c.md", "a.md", "b.md"]);
         let (ix, total) = Ranker::new().notes(&v, "", 2);
         assert_eq!((ix, total), (vec![0, 1], 3));
     }
@@ -222,7 +224,7 @@ mod tests {
     /// 50,000 names must rank in well under a frame; the bar holds in release.
     #[test]
     fn fifty_thousand_names_are_fast() {
-        let v: Vec<String> = (0..50_000)
+        let v: Paths = (0..50_000)
             .map(|i| format!("area {}/topic {}/note {i} about things.md", i % 37, i % 211))
             .collect();
         let mut r = Ranker::new();

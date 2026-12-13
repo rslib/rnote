@@ -2,6 +2,8 @@
 
 use std::collections::BTreeSet;
 
+use crate::paths::Paths;
+
 /// What a row is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RowKind {
@@ -22,11 +24,6 @@ pub struct Row {
     pub name: String,
     pub depth: usize,
     pub kind: RowKind,
-}
-
-/// The notes of a `list` reply, in vault order. Other files stay out of the tree.
-pub fn note_paths(rows: impl IntoIterator<Item = String>) -> Vec<String> {
-    rows.into_iter().filter(|p| is_note(p)).collect()
 }
 
 /// Whether a path names a note.
@@ -58,10 +55,10 @@ struct Entry<'a> {
 }
 
 /// The paths directly under `dir`, folders first, then names ignoring case.
-fn children<'a>(paths: &'a [String], dir: &str) -> Vec<Entry<'a>> {
+fn children<'a>(paths: &'a Paths, dir: &str) -> Vec<Entry<'a>> {
     let skip = if dir.is_empty() { 0 } else { dir.len() + 1 };
     let mut out: Vec<Entry<'a>> = Vec::new();
-    for p in paths {
+    for p in paths.iter() {
         let inside =
             dir.is_empty() || (p.starts_with(dir) && p.as_bytes().get(dir.len()) == Some(&b'/'));
         if !inside {
@@ -90,7 +87,7 @@ fn children<'a>(paths: &'a [String], dir: &str) -> Vec<Entry<'a>> {
     out
 }
 
-fn walk(paths: &[String], open: &BTreeSet<String>, dir: &str, depth: usize, out: &mut Vec<Row>) {
+fn walk(paths: &Paths, open: &BTreeSet<String>, dir: &str, depth: usize, out: &mut Vec<Row>) {
     for e in children(paths, dir) {
         let name = file_name(e.path);
         if e.folder {
@@ -121,14 +118,14 @@ fn walk(paths: &[String], open: &BTreeSet<String>, dir: &str, depth: usize, out:
 }
 
 /// The visible rows: folders first, then names ignoring case; a closed folder hides its content.
-pub fn rows(paths: &[String], open: &BTreeSet<String>) -> Vec<Row> {
+pub fn rows(paths: &Paths, open: &BTreeSet<String>) -> Vec<Row> {
     let mut out = Vec::new();
     walk(paths, open, "", 0, &mut out);
     out
 }
 
 /// The first free `Untitled.md`, `Untitled 2.md`, ... in the vault root.
-pub fn untitled(paths: &[String]) -> String {
+pub fn untitled(paths: &Paths) -> String {
     let taken = |name: &str| {
         paths
             .iter()
@@ -159,7 +156,7 @@ pub fn renamed_path(from: &str, name: &str) -> Option<String> {
 }
 
 /// The first note in tree order, for a vault that has no last note.
-pub fn first_note(paths: &[String]) -> Option<&str> {
+pub fn first_note(paths: &Paths) -> Option<&str> {
     let mut dir = "";
     loop {
         let e = children(paths, dir).into_iter().next()?;
@@ -174,22 +171,14 @@ pub fn first_note(paths: &[String]) -> Option<&str> {
 mod tests {
     use super::*;
 
-    fn p(v: &[&str]) -> Vec<String> {
-        v.iter().map(|s| s.to_string()).collect()
+    fn p(v: &[&str]) -> Paths {
+        v.iter().collect()
     }
 
     fn names(rows: &[Row]) -> Vec<String> {
         rows.iter()
             .map(|r| format!("{}{}", " ".repeat(r.depth), r.name))
             .collect()
-    }
-
-    #[test]
-    fn list_reply_keeps_only_notes() {
-        let json = r#"[{"path":"a.md","size":3,"mtime_ns":1},{"path":"img/x.png","size":9,"mtime_ns":2},{"path":"Dir/b.md","size":1,"mtime_ns":3}]"#;
-        let rows: Vec<crate::engine::ListRow> = serde_json::from_str(json).unwrap();
-        let got = note_paths(rows.into_iter().map(|r| r.path));
-        assert_eq!(got, p(&["a.md", "Dir/b.md"]));
     }
 
     #[test]
@@ -277,6 +266,6 @@ mod tests {
     fn first_note_follows_tree_order() {
         assert_eq!(first_note(&p(&["b.md", "z/a.md", "a.md"])), Some("z/a.md"));
         assert_eq!(first_note(&p(&["b.md", "A.md"])), Some("A.md"));
-        assert_eq!(first_note(&[]), None);
+        assert_eq!(first_note(&p(&[])), None);
     }
 }

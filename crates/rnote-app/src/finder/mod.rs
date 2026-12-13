@@ -8,6 +8,7 @@ mod tests;
 use std::future::Future;
 use std::pin::Pin;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, MoveDown, MoveUp};
@@ -23,6 +24,7 @@ use serde::Deserialize;
 
 use crate::engine::{EngineError, NoteText};
 use crate::fonts::UI;
+use crate::paths::Paths;
 use crate::theme::{Look, Palette, fill, tint};
 use rank::{Ranker, folder, match_ranges, stem, words};
 
@@ -118,7 +120,7 @@ struct Preview {
 
 pub struct Finder {
     input: Entity<InputState>,
-    paths: Vec<String>,
+    paths: Arc<Paths>,
     commands: Vec<Command>,
     call: EngineCall,
     ranker: Ranker,
@@ -150,7 +152,7 @@ impl Focusable for Finder {
 impl Finder {
     /// `paths` are the vault's notes in the order an empty query lists them.
     pub fn new(
-        paths: Vec<String>,
+        paths: Arc<Paths>,
         commands: Vec<Command>,
         call: EngineCall,
         window: &mut Window,
@@ -287,7 +289,7 @@ impl Finder {
     /// The selected note and line, for a note or text row.
     fn target(&self) -> Option<(String, Option<usize>)> {
         match self.rows().get(self.selected)? {
-            Row::Note(i) => Some((self.paths[*i].clone(), None)),
+            Row::Note(i) => Some((self.paths[*i].to_string(), None)),
             Row::Text(i) => Some((self.hits[*i].path.clone(), self.hits[*i].line)),
             Row::Command(_) => None,
         }

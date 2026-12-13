@@ -4,10 +4,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
+use crate::paths::Paths;
 use crate::workspace::layout::Layout;
 
 /// How many recent vaults the File menu lists.
@@ -53,7 +55,7 @@ pub struct AppState {
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TreeCache {
-    pub trees: BTreeMap<String, Vec<String>>,
+    pub trees: BTreeMap<String, Arc<Paths>>,
 }
 
 fn read_json<T: DeserializeOwned + Default>(path: &Path) -> T {
@@ -263,7 +265,7 @@ mod tests {
         let f = dir.path().join("c.json");
         let mut c = TreeCache::default();
         c.trees
-            .insert("/v".into(), vec!["a.md".into(), "d/b.md".into()]);
+            .insert("/v".into(), Arc::new(["a.md", "d/b.md"].iter().collect()));
         c.save(&f).unwrap();
         assert_eq!(TreeCache::load(&f), c);
     }

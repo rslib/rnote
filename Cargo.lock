@@ -6549,6 +6549,7 @@ name = "rnote-app"
 version = "0.1.0"
 dependencies = [
  "caseless",
+ "dhat",
  "gpui-fast-apple",
  "gpui-kit",
  "notify",

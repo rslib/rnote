@@ -10,6 +10,7 @@ mod engine;
 mod finder;
 mod fonts;
 mod note_view;
+mod paths;
 mod shell;
 mod sidebar;
 mod smoke;
@@ -32,6 +33,21 @@ use crate::engine::Engine;
 use crate::shell::Shell;
 use crate::state::Saved;
 use crate::vault::EngineHandle;
+
+/// `--features dhat`: the heap profile of a bench run, written when the app is idle
+/// to `RNOTE_DHAT` (default `dhat-heap.json`), so its t-end is the idle heap.
+#[cfg(feature = "dhat")]
+#[global_allocator]
+static ALLOC: dhat::Alloc = dhat::Alloc;
+
+#[cfg(feature = "dhat")]
+static HEAP: std::sync::Mutex<Option<dhat::Profiler>> = std::sync::Mutex::new(None);
+
+/// Writes the heap profile, once; a no-op without the `dhat` feature.
+pub fn write_heap_profile() {
+    #[cfg(feature = "dhat")]
+    drop(HEAP.lock().map(|mut h| h.take()));
+}
 
 const USAGE: &str =
     "usage: rnote [--smoke | --smoke-edit | --bench --report <file>] [<vault folder>]";
@@ -105,7 +121,19 @@ fn start_vault(asked: Option<String>, saved: &Saved) -> Option<String> {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "macos")]
+    rnote_client::no_large_cache("rnote");
     let start = Instant::now();
+    #[cfg(feature = "dhat")]
+    if let Ok(mut h) = HEAP.lock() {
+        let file = std::env::var("RNOTE_DHAT").unwrap_or_else(|_| "dhat-heap.json".into());
+        *h = Some(
+            dhat::Profiler::builder()
+                .file_name(file)
+                .trim_backtraces(Some(40))
+                .build(),
+        );
+    }
     let args = match parse_args() {
         Ok(a) => a,
         Err(m) => {

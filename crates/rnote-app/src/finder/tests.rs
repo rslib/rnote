@@ -56,14 +56,16 @@ impl Fake {
     }
 }
 
-fn paths() -> Vec<String> {
-    [
-        "Daily/Weekly sync.md",
-        "Projects/DFTracer/Checkpoint.md",
-        "z/plan.md",
-    ]
-    .map(String::from)
-    .to_vec()
+fn paths() -> Arc<Paths> {
+    Arc::new(
+        [
+            "Daily/Weekly sync.md",
+            "Projects/DFTracer/Checkpoint.md",
+            "z/plan.md",
+        ]
+        .iter()
+        .collect(),
+    )
 }
 
 fn commands() -> Vec<Command> {

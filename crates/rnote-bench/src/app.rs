@@ -162,9 +162,10 @@ mod mac {
         std::thread::sleep(Duration::from_secs(a.idle));
         let cpu1 = cpu_ns(pid);
         let mem = rusage(pid);
+        let footprint = mem.ri_phys_footprint as f64 / 1e6;
         println!(
-            "app idle footprint: {:.1} MB",
-            mem.ri_phys_footprint as f64 / 1e6
+            "app idle footprint: {footprint:.1} MB, RSS {:.1} MB",
+            rss(pid) as f64 / 1e6
         );
         checks.push(check(
             "app idle CPU time",
@@ -172,7 +173,7 @@ mod mac {
             10.0,
             "ms",
         ));
-        checks.push(check("app idle RSS", rss(pid) as f64 / 1e6, 55.0, "MB"));
+        checks.push(check("app idle footprint", footprint, 55.0, "MB"));
 
         let agent = rt.block_on(start_mcp(env, "bench-app"))?.0;
         let read = rt.block_on(call(&agent, "read", json!({ "path": LONG_NOTE })))?;

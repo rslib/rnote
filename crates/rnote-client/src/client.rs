@@ -189,7 +189,11 @@ impl Client {
         op: &Op,
     ) -> Result<T, CallError> {
         let raw = self.call(vault, agent, op).await?;
-        Ok(serde_json::from_str(raw).map_err(io::Error::other)?)
+        let v = serde_json::from_str(raw).map_err(io::Error::other);
+        // A large reply, such as the list of a 100k-note vault, would stay held until the next call.
+        self.reply.clear();
+        self.reply.shrink_to(KEEP_BUF);
+        Ok(v?)
     }
 }
 

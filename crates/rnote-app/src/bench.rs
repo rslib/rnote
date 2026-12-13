@@ -183,6 +183,7 @@ async fn run(
 
     wait_for(cx, |cx| !ed.read(cx).is_dirty()).await;
     exec.timer(BLINK_STOP).await;
+    crate::write_heap_profile();
     println!("idle");
 
     let (tx, rx) = tokio::sync::oneshot::channel();
