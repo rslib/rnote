@@ -267,9 +267,19 @@ impl History {
 
     /// Writes a finished record, for changes the engine only saw, such as outside writes.
     pub fn record_done(&self, r: &NewRecord) -> Result<i64> {
-        let id = self.insert(r, State::Done)?;
-        let _ = self.events.send(id);
+        let id = self.record_quiet(r)?;
+        self.publish(id);
         Ok(id)
+    }
+
+    /// Like `record_done`, but the caller calls `publish` once the index matches.
+    pub fn record_quiet(&self, r: &NewRecord) -> Result<i64> {
+        self.insert(r, State::Done)
+    }
+
+    /// Tells subscribers that record `id` is final.
+    pub fn publish(&self, id: i64) {
+        let _ = self.events.send(id);
     }
 
     /// IDs only grow, so a client never sees one ID name two records.
@@ -307,6 +317,15 @@ impl History {
     /// A final state also takes a new `seq`, so a client that replays with
     /// `after` sees a record that turned final after its cursor.
     pub fn set_state(&self, id: i64, s: State) -> Result<()> {
+        self.set_state_quiet(id, s)?;
+        if s != State::Pending {
+            self.publish(id);
+        }
+        Ok(())
+    }
+
+    /// Like `set_state`, but the caller calls `publish` once the index matches.
+    pub fn set_state_quiet(&self, id: i64, s: State) -> Result<()> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
             let seq = match s {
@@ -318,11 +337,7 @@ impl History {
                 params![id, enum_text(s), seq],
             )?;
             tx.commit()
-        })?;
-        if s != State::Pending {
-            let _ = self.events.send(id);
-        }
-        Ok(())
+        })
     }
 
     pub fn set_tmp(&self, id: i64, tmp: &str) -> Result<()> {
@@ -370,6 +385,30 @@ impl History {
             &format!("SELECT {COLS} FROM changes WHERE grp = ?1 ORDER BY id"),
             [g],
         )
+    }
+
+    /// The first final, not aborted record after `seq` that names one of `paths`,
+    /// outside group `except`.
+    pub fn touched_after(
+        &self,
+        paths: &[&str],
+        seq: i64,
+        except: Option<i64>,
+    ) -> Result<Option<Record>> {
+        for p in paths {
+            let hit = self.query(
+                &format!(
+                    "SELECT {COLS} FROM changes WHERE seq > ?1 AND state != 'aborted'
+                     AND (path = ?2 OR path2 = ?2) AND (?3 IS NULL OR grp IS NOT ?3)
+                     ORDER BY seq LIMIT 1"
+                ),
+                params![seq, p, except],
+            )?;
+            if let Some(r) = hit.into_iter().next() {
+                return Ok(Some(r));
+            }
+        }
+        Ok(None)
     }
 
     /// Records newest first, for one path (as source or move target) or for the whole vault.

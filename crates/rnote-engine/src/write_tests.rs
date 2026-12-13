@@ -648,3 +648,48 @@ fn writes_refuse_symlinked_folders_and_odd_spellings() {
     ));
     t.v.create("Projects/b.md", b"x", &agent()).unwrap();
 }
+
+#[test]
+fn rollback_refuses_when_a_later_change_touched_the_path() {
+    let t = T::new(&[]);
+    allow_all(&t);
+    let c = t.v.create("A.md", b"same\n", &agent()).unwrap();
+    t.v.delete("A.md", None, &Who::app()).unwrap();
+    t.v.create("A.md", b"same\n", &Who::app()).unwrap();
+    assert!(matches!(
+        t.v.rollback(c.record, &agent()),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(t.text("A.md"), "same\n");
+
+    let t = T::new(&[("x.md", "x\n"), ("a.md", "[[x]]\n")]);
+    allow_all(&t);
+    let r = t.v.rename("x.md", "y.md", &agent()).unwrap();
+    t.v.rename("y.md", "z.md", &Who::app()).unwrap();
+    t.v.rename("z.md", "y.md", &Who::app()).unwrap();
+    let first = t.v.history.group(r.group).unwrap()[0].id;
+    assert!(matches!(
+        t.v.rollback(first, &agent()),
+        Err(Error::Conflict(_))
+    ));
+    assert!(t.path("y.md").exists());
+}
+
+#[test]
+fn a_subscriber_sees_the_new_backlink_once_it_gets_the_event() {
+    let t = T::new(&[("target.md", "t\n")]);
+    for i in 0..40 {
+        let mut rx = t.v.history.events();
+        let seen = std::thread::scope(|s| {
+            let v = &t.v;
+            let h = s.spawn(move || {
+                rx.blocking_recv().unwrap();
+                v.index.backlinks("target.md").unwrap().len()
+            });
+            t.v.create(&format!("n{i}.md"), b"[[target]]\n", &Who::app())
+                .unwrap();
+            h.join().unwrap()
+        });
+        assert_eq!(seen, i + 1, "round {i}");
+    }
+}

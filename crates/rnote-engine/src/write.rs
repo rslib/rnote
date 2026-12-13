@@ -353,8 +353,7 @@ impl Vault {
             w.write_all(new)?;
             w.sync_all()?;
             if self.hash_exact(rel)? != Some(new_hash) {
-                self.history.set_state(id, State::Kept)?;
-                self.reindex(rel)?;
+                self.finish(id, State::Kept, || self.reindex(rel))?;
                 return Err(conflict(
                     rel,
                     "changed while written in place; both texts are in history",
@@ -363,8 +362,7 @@ impl Vault {
         } else {
             fsutil::rename_synced(&tmp, &full, false)?;
         }
-        self.history.set_state(id, State::Done)?;
-        self.reindex(rel)?;
+        self.finish(id, State::Done, || self.reindex(rel))?;
         Ok(id)
     }
 
@@ -403,8 +401,7 @@ impl Vault {
             }
             Err(e) => return Err(e.into()),
         }
-        self.history.set_state(id, State::Done)?;
-        self.reindex(rel)?;
+        self.finish(id, State::Done, || self.reindex(rel))?;
         Ok(id)
     }
 
@@ -439,8 +436,7 @@ impl Vault {
         }
         fs::remove_file(&full)?;
         sync_dir(parent(&full))?;
-        self.history.set_state(id, State::Done)?;
-        self.index.remove(&[rel.to_string()])?;
+        self.finish(id, State::Done, || self.index.remove(&[rel.to_string()]))?;
         Ok(id)
     }
 
@@ -518,10 +514,20 @@ impl Vault {
             }
             return Err(e.into());
         }
-        self.history.set_state(id, State::Done)?;
-        self.index.remove(&[from.to_string()])?;
-        self.reindex(to)?;
+        self.finish(id, State::Done, || {
+            self.index.remove(&[from.to_string()])?;
+            self.reindex(to)
+        })?;
         Ok(id)
+    }
+
+    /// Marks record `id` final, runs `index`, then tells subscribers, so one that
+    /// reads the index when it gets the event sees this change.
+    fn finish(&self, id: i64, s: State, index: impl FnOnce() -> Result<()>) -> Result<()> {
+        self.history.set_state_quiet(id, s)?;
+        let r = index();
+        self.history.publish(id);
+        r
     }
 
     /// Reads a file. A small text also goes in the store, so a later edit with
@@ -689,7 +695,8 @@ impl Vault {
                 .history
                 .get(id)?
                 .ok_or_else(|| Error::NotFound(format!("change {id}")))?;
-            let recs = match rec.group {
+            let group = rec.group;
+            let recs = match group {
                 Some(g) => self.history.group(g)?,
                 None => vec![rec],
             };
@@ -712,6 +719,7 @@ impl Vault {
                     }
                 }
             }
+            self.check_later(id, &recs, group)?;
             self.check_undo(&recs)?;
             let group = if recs.len() > 1 {
                 Some(self.history.new_group()?)
@@ -730,6 +738,23 @@ impl Vault {
         };
         self.after_write();
         Ok(out)
+    }
+
+    /// Refuses the rollback when a later record names a path of `recs`: the same
+    /// bytes may now belong to a newer note, such as one deleted and made again.
+    fn check_later(&self, id: i64, recs: &[Record], group: Option<i64>) -> Result<()> {
+        let last = recs.iter().filter_map(|r| r.seq).max().unwrap_or(0);
+        let paths: Vec<&str> = recs
+            .iter()
+            .flat_map(|r| std::iter::once(r.path.as_str()).chain(r.path2.as_deref()))
+            .collect();
+        match self.history.touched_after(&paths, last, group)? {
+            Some(r) => Err(conflict(
+                &r.path,
+                &format!("change {} came after change {id}", r.id),
+            )),
+            None => Ok(()),
+        }
     }
 
     /// Plays the undo of `recs` (newest first) against the disk without changing
@@ -856,7 +881,7 @@ impl Vault {
             if let Some(r) = &row {
                 self.store.make_durable(&r.hash)?;
             }
-            id = Some(self.history.record_done(&NewRecord {
+            id = Some(self.history.record_quiet(&NewRecord {
                 group: None,
                 kind: if row.is_some() {
                     Kind::Write
@@ -871,10 +896,16 @@ impl Vault {
                 reason: None,
             })?);
         }
-        if changed || row.is_some_and(|r| r.size != meta.size || r.mtime_ns != meta.mtime_ns) {
-            self.index.apply(vec![Update::prepare(rel, meta, &bytes)])?;
+        let indexed =
+            if changed || row.is_some_and(|r| r.size != meta.size || r.mtime_ns != meta.mtime_ns) {
+                self.index.apply(vec![Update::prepare(rel, meta, &bytes)])
+            } else {
+                Ok(())
+            };
+        if let Some(id) = id {
+            self.history.publish(id);
         }
-        Ok(id)
+        indexed.map(|()| id)
     }
 
     fn after_write(&self) {
