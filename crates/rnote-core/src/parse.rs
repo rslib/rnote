@@ -393,12 +393,30 @@ mod tests {
 
     #[test]
     fn no_links_in_front_matter_code_html_or_math() {
-        assert_eq!(link_targets("---\naliases: [[foo]]\n---\n[[real]]\n"), ["real"]);
-        assert_eq!(link_targets("> ```\n> [[q]]\n> ```\n\n[[real]]\n"), ["real"]);
-        assert_eq!(link_targets("- item\n\n      [[ind]]\n\n[[real]]\n"), ["real"]);
-        assert_eq!(link_targets("text\n\n    [[code]]\n\nafter [[real]]\n"), ["real"]);
-        assert_eq!(link_targets("<pre>\n[[h]]\n</pre>\n\nmath $[[m]]$ and [[real]]\n"), ["real"]);
-        assert_eq!(link_targets("`start\n[[inspan]]\nend` [[real]]\n"), ["real"]);
+        assert_eq!(
+            link_targets("---\naliases: [[foo]]\n---\n[[real]]\n"),
+            ["real"]
+        );
+        assert_eq!(
+            link_targets("> ```\n> [[q]]\n> ```\n\n[[real]]\n"),
+            ["real"]
+        );
+        assert_eq!(
+            link_targets("- item\n\n      [[ind]]\n\n[[real]]\n"),
+            ["real"]
+        );
+        assert_eq!(
+            link_targets("text\n\n    [[code]]\n\nafter [[real]]\n"),
+            ["real"]
+        );
+        assert_eq!(
+            link_targets("<pre>\n[[h]]\n</pre>\n\nmath $[[m]]$ and [[real]]\n"),
+            ["real"]
+        );
+        assert_eq!(
+            link_targets("`start\n[[inspan]]\nend` [[real]]\n"),
+            ["real"]
+        );
     }
 
     #[test]

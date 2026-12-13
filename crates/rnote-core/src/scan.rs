@@ -184,7 +184,7 @@ mod tests {
     fn skips_given_ranges() {
         let text = "[[a]] [[b]] [[c]]";
         assert_eq!(
-            wiki_links(text, &[6..11])
+            wiki_links(text, std::slice::from_ref(&(6..11)))
                 .iter()
                 .map(|l| &text[l.target_range.clone()])
                 .collect::<Vec<_>>(),
