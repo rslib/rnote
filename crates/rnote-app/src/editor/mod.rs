@@ -439,6 +439,7 @@ impl EditorView {
             self.held_disk = Some((text, hash));
             return;
         }
+        self.stopped = false;
         if hash == self.base {
             return;
         }
@@ -511,7 +512,7 @@ impl EditorView {
     }
 
     /// The save found no note at its path. The edit stays dirty and failed with no
-    /// retry timer; the next `flush` or edit sends it again.
+    /// retry timer, and no save goes until `resume` or valid text from `disk_changed`.
     pub fn save_gone(&mut self, cx: &mut Context<Self>) {
         if self.in_flight.take().is_none() {
             return;
@@ -543,10 +544,16 @@ impl EditorView {
         cx.notify();
     }
 
-    /// True after `save_gone` until a save is sent again: no save can reach the disk
-    /// without the user.
+    /// True after `save_gone` until `resume` or `disk_changed`: no save can reach
+    /// the disk without the user.
     pub fn is_stopped(&self) -> bool {
         self.stopped
+    }
+
+    /// The note has a place to save to again, such as after a move: sends the edit.
+    pub fn resume(&mut self, cx: &mut Context<Self>) {
+        self.stopped = false;
+        self.request_save(cx);
     }
 
     /// The save met a newer note on disk: merge with it and save once more.
@@ -1054,7 +1061,7 @@ impl EditorView {
     /// Sends a save of the text. While the text holds IME marked text, or a conflict
     /// waits for the composition, the save waits for the composition to end.
     fn request_save(&mut self, cx: &mut Context<Self>) {
-        if self.paused || !self.dirty {
+        if self.paused || self.stopped || !self.dirty {
             return;
         }
         if self.marked.is_some() || self.held_conflict.is_some() {
@@ -1066,7 +1073,6 @@ impl EditorView {
             return;
         }
         let text = self.editor.text();
-        self.stopped = false;
         self.in_flight = Some(text.clone());
         self.dirty = false;
         self.retry_task = None;

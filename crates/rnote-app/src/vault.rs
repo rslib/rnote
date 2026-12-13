@@ -10,7 +10,7 @@ use rnote_client::proto::{ChangeRecord, ErrorKind, Event, Op};
 use rnote_core::Resolution;
 
 use crate::engine::{
-    Engine, EngineError, HistoryRow, NoteText as Read, Opened, Renamed, Watch, Written,
+    Engine, EngineError, Feed, HistoryRow, NoteText as Read, Opened, Renamed, Watch, Written,
 };
 use crate::note_view::{self, Backlink};
 use crate::paths::{NoteList, Paths};
@@ -124,10 +124,19 @@ pub enum PathChange {
     Deleted(String),
 }
 
-/// True when the app may rename or delete: the stream is live and the replay
-/// cursor known, so the record of its own change will come in order.
-fn in_sync(synced: bool, start: Baseline) -> bool {
-    synced && start.seq().is_some()
+/// True when the app may rename or delete: the stream is live, no catch-up runs and
+/// the replay cursor is known, so the record of its own change will come in order.
+fn in_sync(live: bool, synced: bool, catching: bool, start: Baseline) -> bool {
+    live && synced && !catching && start.seq().is_some()
+}
+
+/// Whether the stream is live after `feed`.
+fn live_after(live: bool, feed: &Feed) -> bool {
+    match feed {
+        Feed::Connected => true,
+        Feed::Dropped => false,
+        Feed::Event(_) => live,
+    }
 }
 
 /// What shows while renames and deletes wait for the stream.
@@ -373,6 +382,8 @@ pub struct Vault {
     catching: Option<(Vec<ChangeRecord>, bool)>,
     /// The first catch-up, from `start` once the stream is registered, is done.
     synced: bool,
+    /// The stream is registered and has not dropped since.
+    live: bool,
     refresh: Refresh,
     undo: Option<RenameUndo>,
     holds: Holds,
@@ -414,6 +425,7 @@ impl Vault {
             start: Baseline::Waiting,
             catching: None,
             synced: false,
+            live: false,
             refresh: Refresh::default(),
             undo: None,
             holds: Holds::default(),
@@ -653,13 +665,20 @@ impl Vault {
             }) else {
                 return;
             };
-            while let Some(ev) = rx.recv().await {
-                if this.update(cx, |v, cx| v.on_event(ev, cx)).is_err() {
+            while let Some(feed) = rx.recv().await {
+                if this.update(cx, |v, cx| v.on_feed(feed, cx)).is_err() {
                     break;
                 }
             }
         })
         .detach();
+    }
+
+    fn on_feed(&mut self, feed: Feed, cx: &mut Context<Self>) {
+        self.live = live_after(self.live, &feed);
+        if let Feed::Event(ev) = feed {
+            self.on_event(ev, cx);
+        }
     }
 
     fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
@@ -984,7 +1003,7 @@ impl Vault {
 
     /// True when the app may rename or delete now; else shows why not.
     fn may_change_paths(&mut self, cx: &mut Context<Self>) -> bool {
-        let ok = in_sync(self.synced, self.start);
+        let ok = in_sync(self.live, self.synced, self.catching.is_some(), self.start);
         if !ok {
             self.set_notice(NOT_IN_SYNC.to_string(), cx);
         }
@@ -1691,15 +1710,47 @@ mod tests {
     #[test]
     fn paths_change_only_with_a_live_stream_and_a_known_cursor() {
         assert!(
-            !in_sync(false, Baseline::Known(5)),
-            "the stream is not live yet"
+            !in_sync(true, false, false, Baseline::Known(5)),
+            "the first catch-up is not done"
         );
-        assert!(!in_sync(true, Baseline::Waiting));
+        assert!(!in_sync(true, true, false, Baseline::Waiting));
         assert!(
-            !in_sync(true, Baseline::Degraded),
+            !in_sync(true, true, false, Baseline::Degraded),
             "no cursor: an old engine"
         );
-        assert!(in_sync(true, Baseline::Known(0)));
+        assert!(in_sync(true, true, false, Baseline::Known(0)));
+    }
+
+    #[test]
+    fn a_dropped_or_lagging_stream_is_not_in_sync() {
+        let mut live = false;
+        live = live_after(live, &Feed::Connected);
+        assert!(in_sync(live, true, false, Baseline::Known(5)));
+        assert!(
+            !in_sync(live, true, true, Baseline::Known(5)),
+            "a lag catch-up runs"
+        );
+        live = live_after(live, &Feed::Event(Event::Lagged));
+        assert!(live, "a lag keeps the stream");
+        live = live_after(live, &Feed::Dropped);
+        assert!(!in_sync(live, true, false, Baseline::Known(5)), "dropped");
+        live = live_after(live, &Feed::Event(Event::Agents { agents: vec![] }));
+        assert!(!live, "only a new connection makes it live");
+        assert!(live_after(live, &Feed::Connected));
+    }
+
+    #[test]
+    fn a_hold_taken_before_a_drop_ends_on_the_replay_after_it() {
+        let mut h = Holds::default();
+        h.hold("A.md");
+        // The stream dropped before the move record came; the catch-up after the
+        // reconnect replays it from the cursor.
+        let mut moved = rec(Some(6));
+        moved.writer = "app".into();
+        for r in to_play(vec![moved], Vec::new(), false, 5) {
+            h.record(&r);
+        }
+        assert!(!h.holds("A.md"));
     }
 
     #[test]

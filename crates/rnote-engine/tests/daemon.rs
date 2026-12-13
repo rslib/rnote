@@ -651,4 +651,14 @@ async fn a_subscriber_hears_when_the_agents_change_once_per_burst() {
     assert!(next_agents(&mut sub).await.is_empty());
     let list = call(&mut c, None, None, Op::Agents).await;
     assert_eq!(list, serde_json::json!([]));
+    // An agent that comes and goes inside one burst still sends the list, so a
+    // client that read the agents meanwhile learns that it left.
+    let mut bot = Client::connect_to(&e.sock).await.unwrap();
+    call(&mut bot, None, Some("c"), Op::Hello).await;
+    drop(bot);
+    let mut got = next_agents(&mut sub).await;
+    if got == ["c"] {
+        got = next_agents(&mut sub).await;
+    }
+    assert!(got.is_empty(), "{got:?}");
 }

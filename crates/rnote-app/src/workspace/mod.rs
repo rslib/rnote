@@ -112,7 +112,7 @@ impl Workspace {
                 // With the disk at its base no merge saves, so the draft goes now.
                 ed.view.update(cx, |e, cx| {
                     e.disk_changed(text, hash, cx);
-                    e.flush(cx);
+                    e.resume(cx);
                 });
             }
             self.eds.open.insert(key.clone(), ed);
@@ -185,7 +185,7 @@ impl Workspace {
         }
         // A save that found no note goes again once a move says where the note went.
         for view in self.eds.follow(changes) {
-            view.update(cx, |e, cx| e.flush(cx));
+            view.update(cx, |e, cx| e.resume(cx));
         }
     }
 

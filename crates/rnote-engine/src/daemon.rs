@@ -649,12 +649,6 @@ impl Engine {
 /// the list, so a burst of connects and leaves sends one event.
 const AGENTS_QUIET: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// Whether a stream sends `list`. The first list after a change always goes: the
-/// reply's list may be older than the stream's view, so the two cannot be compared.
-fn agents_due(sent: &Option<Vec<String>>, list: &[String]) -> bool {
-    sent.as_deref() != Some(list)
-}
-
 /// A `subscribe` stream, made before its reply is sent so it misses no record.
 struct Stream {
     slot: Arc<Slot>,
@@ -662,8 +656,6 @@ struct Stream {
     rx: tokio::sync::broadcast::Receiver<i64>,
     closed: watch::Receiver<bool>,
     agents: watch::Receiver<Vec<String>>,
-    /// The last list this stream sent, `None` before the first.
-    sent: Option<Vec<String>>,
 }
 
 impl Stream {
@@ -672,7 +664,6 @@ impl Stream {
             rx: slot.vault.history.events(),
             closed: slot.closed.subscribe(),
             agents: engine.watch_agents(),
-            sent: None,
             slot,
             agent,
         }
@@ -713,7 +704,6 @@ async fn stream_events(
         mut rx,
         mut closed,
         mut agents,
-        mut sent,
     } = st;
     let who = who(&agent, None);
     let mut line = Vec::new();
@@ -751,16 +741,14 @@ async fn stream_events(
                     _ = tokio::time::sleep(AGENTS_QUIET) => {}
                     _ = closed.wait_for(|c| *c) => break,
                 }
+                // Each burst sends the list, even one equal to the last sent: a client
+                // may have read the list in between.
                 let list = agents.borrow_and_update().clone();
-                if !agents_due(&sent, &list) {
-                    continue;
-                }
-                let ev = Event::Agents { agents: list.clone() };
+                let ev = Event::Agents { agents: list };
                 if serde_json::to_writer(&mut line, &ev).is_err() {
                     continue;
                 }
                 line.push(b'\n');
-                sent = Some(list);
             }
             // The client sends nothing on a stream; a read returns only when it leaves.
             n = reader.read(&mut sink) => {
@@ -948,15 +936,6 @@ mod tests {
         line.clear();
         change_line(Ok(Ok(None)), &mut line);
         assert!(line.is_empty(), "a hidden or gone record sends nothing");
-    }
-
-    #[test]
-    fn the_first_agents_change_is_sent_even_when_the_list_looks_the_same() {
-        let a = vec!["a".to_string()];
-        assert!(agents_due(&None, &a), "the reply's list may be older");
-        assert!(agents_due(&None, &[]));
-        assert!(!agents_due(&Some(a.clone()), &a));
-        assert!(agents_due(&Some(a), &[]));
     }
 
     #[test]

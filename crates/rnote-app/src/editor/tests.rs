@@ -1469,7 +1469,7 @@ fn a_save_that_finds_no_note_waits_without_retries(cx: &mut TestAppContext) {
     assert!(cx.update(|_, cx| view.read(cx).is_save_late(cx)));
     tick(cx, 20_000);
     assert_eq!(saves(&log).len(), 1, "no retry timer");
-    cx.update(|_, cx| view.update(cx, |v, cx| v.flush(cx)));
+    cx.update(|_, cx| view.update(cx, |v, cx| v.resume(cx)));
     assert_eq!(
         saves(&log).len(),
         2,
@@ -1507,12 +1507,37 @@ fn a_held_save_goes_again_on_flush_and_is_not_a_failure(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
-fn a_stopped_editor_starts_again_when_it_sends(cx: &mut TestAppContext) {
+fn a_stopped_editor_waits_through_flush_and_edits(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "a\n");
+    let log = events(&view, cx);
     cx.simulate_input("x");
     tick(cx, 1_000);
     cx.update(|_, cx| view.update(cx, |v, cx| v.save_gone(cx)));
     assert!(cx.update(|_, cx| view.read(cx).is_stopped()));
     cx.update(|_, cx| view.update(cx, |v, cx| v.flush(cx)));
+    cx.simulate_input("y");
+    tick(cx, 1_000);
+    assert_eq!(saves(&log).len(), 1, "quit and edits send nothing");
+    assert!(cx.update(|_, cx| view.read(cx).is_stopped()));
+    cx.update(|_, cx| view.update(cx, |v, cx| v.resume(cx)));
     assert!(!cx.update(|_, cx| view.read(cx).is_stopped()));
+    assert_eq!(saves(&log).len(), 2, "a followed move sends it");
+}
+
+#[gpui_kit::test]
+fn a_stopped_editor_starts_again_when_valid_text_comes(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "one\n\ntwo\n");
+    let log = events(&view, cx);
+    cx.simulate_input("x");
+    tick(cx, 1_000);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.save_gone(cx)));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.disk_changed("one\n\nTWO\n".into(), "h9".into(), cx)
+        })
+    });
+    assert!(!cx.update(|_, cx| view.read(cx).is_stopped()));
+    tick(cx, 2_000);
+    assert_eq!(text(&view, cx), "xone\n\nTWO\n");
+    assert_eq!(saves(&log).len(), 2, "the merge saves");
 }

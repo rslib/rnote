@@ -90,6 +90,16 @@ impl Drop for Watch {
     }
 }
 
+/// What a change stream from `Engine::subscribe` delivers.
+#[derive(Debug)]
+pub enum Feed {
+    /// The engine registered the stream.
+    Connected,
+    Event(Event),
+    /// The stream ended; no record comes until the next `Connected`.
+    Dropped,
+}
+
 impl Engine {
     pub fn new() -> std::io::Result<Engine> {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -144,9 +154,10 @@ impl Engine {
     }
 
     /// Streams the change events of `vault`. Each time the engine has registered the
-    /// stream, the first one included, it sends `Event::Lagged` before any record, so
-    /// the receiver reads what came before the stream.
-    pub fn subscribe(&self, vault: &str) -> (Watch, mpsc::UnboundedReceiver<Event>) {
+    /// stream, the first one included, it sends `Feed::Connected` and then
+    /// `Event::Lagged` before any record, so the receiver reads what came before the
+    /// stream. `Feed::Dropped` follows when the stream ends; it then subscribes again.
+    pub fn subscribe(&self, vault: &str) -> (Watch, mpsc::UnboundedReceiver<Feed>) {
         let (tx, rx) = mpsc::unbounded_channel();
         let vault = vault.to_string();
         let task = self.rt.spawn(async move {
@@ -154,13 +165,18 @@ impl Engine {
                 if let Ok(c) = Client::connect_or_spawn().await
                     && let Ok(mut sub) = c.subscribe(&vault, None).await
                 {
-                    if tx.send(Event::Lagged).is_err() {
+                    if tx.send(Feed::Connected).is_err()
+                        || tx.send(Feed::Event(Event::Lagged)).is_err()
+                    {
                         return;
                     }
                     while let Ok(Some(ev)) = sub.next().await {
-                        if tx.send(ev).is_err() {
+                        if tx.send(Feed::Event(ev)).is_err() {
                             return;
                         }
+                    }
+                    if tx.send(Feed::Dropped).is_err() {
+                        return;
                     }
                 }
                 tokio::time::sleep(RESUBSCRIBE_AFTER).await;
