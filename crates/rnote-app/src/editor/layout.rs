@@ -336,8 +336,17 @@ impl LaidLine {
     }
 
     /// The top left of the caret before byte `i`, from the top left of the line.
+    #[cfg(test)]
     pub fn position(&self, i: usize) -> Point<Pixels> {
-        let row = self.row_of(i);
+        self.position_at(i, false)
+    }
+
+    /// As `position`, but with `upstream` a byte at a wrap is at the end of the row above.
+    pub fn position_at(&self, i: usize, upstream: bool) -> Point<Pixels> {
+        let mut row = self.row_of(i);
+        if upstream && row > 0 && self.starts[row] == i {
+            row -= 1;
+        }
         point(self.x_in_row(i, row), self.row_h * row as f32)
     }
 
@@ -348,8 +357,9 @@ impl LaidLine {
     }
 
     /// The byte at a point from the top left of the line: the nearest char boundary,
-    /// or with `floor` the start of the char under the point.
-    pub fn index_at(&self, p: Point<Pixels>, floor: bool) -> usize {
+    /// or with `floor` the start of the char under the point. True when the byte is the
+    /// end of a row that wraps, so the caret there draws at the end of that row.
+    pub fn hit(&self, p: Point<Pixels>, floor: bool) -> (usize, bool) {
         let rows = self.rows();
         let row = if p.y <= px(0.0) {
             0
@@ -372,16 +382,23 @@ impl LaidLine {
             stops.push((self.len(), ul.width));
         }
         if floor {
-            return stops
+            let at = stops
                 .iter()
                 .rev()
                 .find(|(_, gx)| *gx <= x)
                 .map_or(start, |s| s.0);
+            return (at, false);
         }
-        stops
+        // The end of a row that wraps is a stop too; with `floor` it is not, as the
+        // char there starts the next row.
+        if !last && end > start {
+            stops.push((end, ul.x_for_index(end)));
+        }
+        let at = stops
             .iter()
             .min_by(|a, b| f32::from((a.1 - x).abs()).total_cmp(&f32::from((b.1 - x).abs())))
-            .map_or(start, |s| s.0)
+            .map_or(start, |s| s.0);
+        (at, !last && at == end)
     }
 }
 

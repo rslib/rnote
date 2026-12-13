@@ -578,3 +578,238 @@ fn a_selection_over_a_wrapped_line_covers_each_row() {
         assert!(r.size.width > px(10.0), "{r:?}");
     }
 }
+
+fn notifies(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Rc<RefCell<usize>> {
+    let n = Rc::new(RefCell::new(0));
+    let sink = n.clone();
+    cx.update(|_, cx| {
+        cx.observe(view, move |_, _| *sink.borrow_mut() += 1)
+            .detach();
+    });
+    n
+}
+
+fn tick(cx: &mut VisualTestContext, ms: u64) {
+    cx.executor().advance_clock(Duration::from_millis(ms));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_failed_save_retries_the_queued_edit_with_backoff(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    let log = events(&view, cx);
+    cx.simulate_input("A");
+    tick(cx, 1_000);
+    assert_eq!(saves(&log), vec![("A".into(), "h0".into())]);
+    cx.simulate_input("B");
+    tick(cx, 1_000);
+    assert_eq!(saves(&log).len(), 1, "a save is on the way");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.save_failed(cx)));
+    tick(cx, 1_000);
+    assert_eq!(saves(&log).len(), 2, "the retry comes after 1 s");
+    assert_eq!(saves(&log)[1].0, "AB");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.save_failed(cx)));
+    tick(cx, 1_500);
+    assert_eq!(saves(&log).len(), 2, "the second retry waits 2 s");
+    tick(cx, 600);
+    assert_eq!(saves(&log).len(), 3);
+    for _ in 0..4 {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.save_failed(cx)));
+        tick(cx, 8_000);
+    }
+    assert_eq!(saves(&log).len(), 7, "the backoff stops at 8 s");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.saved("h1".into(), cx)));
+    assert!(!cx.update(|_, cx| view.read(cx).is_dirty()));
+    assert!(!cx.update(|_, cx| view.read(cx).is_save_late(cx)));
+    tick(cx, 20_000);
+    assert_eq!(saves(&log).len(), 7, "no retry after a save lands");
+}
+
+#[gpui_kit::test]
+fn conflict_ranges_follow_edits(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "one\n\ntwo\n");
+    let log = events(&view, cx);
+    cx.simulate_keystrokes("cmd-up cmd-right");
+    cx.simulate_input(" mine");
+    tick(cx, 1_000);
+    assert_eq!(saves(&log).len(), 1);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.conflict("one theirs\n\ntwo\n".into(), "h9".into(), cx)
+        })
+    });
+    let range = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            view.read(cx)
+                .conflicts()
+                .iter()
+                .map(|c| c.range_in_merged.clone())
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(range(cx), vec![0..10]);
+    cx.simulate_keystrokes("cmd-down");
+    cx.simulate_input("zz");
+    assert_eq!(range(cx), vec![0..10], "an edit after the conflict");
+    cx.simulate_keystrokes("cmd-up");
+    cx.simulate_input("X:");
+    assert_eq!(range(cx), vec![2..12], "an edit before the conflict");
+    assert_eq!(&text(&view, cx)[2..12], "one mine\n\n");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.set_text("X:one mine\n\ntwo\n", cx)));
+    assert_eq!(range(cx), vec![2..12], "set_text of an unrelated part");
+    cx.simulate_keystrokes("right right right right");
+    cx.simulate_input("q");
+    assert_eq!(
+        range(cx),
+        Vec::<std::ops::Range<usize>>::new(),
+        "an edit inside drops it"
+    );
+}
+
+#[gpui_kit::test]
+fn autosave_never_writes_marked_text(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    let log = events(&view, cx);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.replace_and_mark_text_in_range(None, "n", None, window, cx)
+        })
+    });
+    tick(cx, 3_000);
+    assert!(saves(&log).is_empty(), "{:?}", saves(&log));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.replace_text_in_range(None, "\u{f1}", window, cx)
+        })
+    });
+    tick(cx, 1_000);
+    assert_eq!(saves(&log), vec![("\u{f1}".into(), "h0".into())]);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.saved("h1".into(), cx)));
+
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.replace_and_mark_text_in_range(None, "x", None, window, cx)
+        })
+    });
+    tick(cx, 1_500);
+    assert_eq!(saves(&log).len(), 1);
+    cx.update(|window, cx| view.update(cx, |v, cx| v.unmark_text(window, cx)));
+    assert_eq!(saves(&log).len(), 2, "unmark saves the held edit");
+    assert_eq!(saves(&log)[1].0, "\u{f1}x");
+}
+
+#[gpui_kit::test]
+fn a_conflict_during_composition_waits_for_the_commit(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "one\n\ntwo\n");
+    let log = events(&view, cx);
+    cx.simulate_keystrokes("cmd-down");
+    cx.simulate_input("x");
+    tick(cx, 1_000);
+    assert_eq!(saves(&log).len(), 1);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.replace_and_mark_text_in_range(None, "n", None, window, cx)
+        })
+    });
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.conflict("ONE\n\ntwo\n".into(), "h9".into(), cx)
+        })
+    });
+    assert_eq!(text(&view, cx), "one\n\ntwo\nxn", "the merge waits");
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.replace_text_in_range(None, "\u{f1}", window, cx)
+        })
+    });
+    assert_eq!(text(&view, cx), "ONE\n\ntwo\nx\u{f1}");
+    tick(cx, 1_000);
+    let s = saves(&log);
+    assert_eq!(s.last(), Some(&("ONE\n\ntwo\nx\u{f1}".into(), "h9".into())));
+}
+
+#[gpui_kit::test]
+fn a_hit_from_an_old_frame_never_splits_a_char(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "ab");
+    let p = spot(&view, 1, cx);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.set_text("\u{e9}", cx)));
+    let at = cx.update(|_, cx| view.read(cx).hit(p, false));
+    assert!("\u{e9}".is_char_boundary(at), "hit {at}");
+    let word = cx.update(|_, cx| view.read(cx).word_at(1));
+    assert_eq!(word, 0..2);
+    let word = cx.update(|_, cx| view.read(cx).word_at(99));
+    assert_eq!(word, 0..2, "a byte past the end snaps to it");
+    let link = cx.update(|_, cx| view.read(cx).link_at(1));
+    assert_eq!(link, None);
+    press(cx, p, Modifiers::default(), 2);
+    press(cx, p, Modifiers::default(), 3);
+}
+
+#[gpui_kit::test]
+fn a_stalled_save_turns_late_while_typing_and_notifies(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    let log = events(&view, cx);
+    cx.simulate_input("a");
+    tick(cx, 1_000);
+    assert_eq!(saves(&log).len(), 1);
+    let late = |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).is_save_late(cx));
+    for _ in 0..5 {
+        cx.simulate_input("b");
+        tick(cx, 500);
+    }
+    assert!(late(cx), "the save in flight is 2.5 s old");
+}
+
+#[gpui_kit::test]
+fn a_save_that_turns_late_notifies(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    let log = events(&view, cx);
+    cx.simulate_input("a");
+    tick(cx, 1_000);
+    assert_eq!(saves(&log).len(), 1);
+    cx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            v.blink_task = None;
+            v.blink_epoch += 1;
+        })
+    });
+    let n = notifies(&view, cx);
+    tick(cx, 1_900);
+    assert_eq!(*n.borrow(), 0);
+    tick(cx, 200);
+    assert!(cx.update(|_, cx| view.read(cx).is_save_late(cx)));
+    assert!(*n.borrow() > 0, "turning late redraws the tab");
+}
+
+#[test]
+fn a_click_past_a_wrapped_row_puts_the_caret_at_its_end() {
+    let mut cx = text_cx();
+    let line =
+        "Large training jobs stall while every rank writes its shard to the parallel store. "
+            .repeat(4);
+    let (view, cx) = open(&mut cx, line.trim_end());
+    let (laid, o) = cx.update(|_, cx| {
+        let v = view.read(cx);
+        (v.frame.lines[0].laid.clone(), v.frame.bounds.origin)
+    });
+    assert!(laid.rows() > 1, "the test line must wrap");
+    let end = laid.starts[1];
+    let x = o.x + laid.x_in_row(end, 0) + px(4.0);
+    let y = o.y + laid.row_h / 2.0;
+    press(cx, point(x, y), Modifiers::default(), 1);
+    assert_eq!(head(&view, cx), end);
+    let b = cx
+        .update(|_, cx| view.read(cx).head_bounds())
+        .expect("caret in view");
+    assert_eq!(b.origin.y, o.y, "the caret stays on the first row");
+    assert!(b.origin.x > o.x + px(100.0), "the caret is at the row end");
+    cx.simulate_keystrokes("left right");
+    let b = cx
+        .update(|_, cx| view.read(cx).head_bounds())
+        .expect("caret");
+    assert_eq!(
+        b.origin.y,
+        o.y + laid.row_h,
+        "a key move goes to the next row"
+    );
+}

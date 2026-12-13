@@ -1,9 +1,6 @@
 //! The source-mode editor: a gpui view over `rnote_editor::Editor`.
 //! Markdown marks stay visible but muted; headings are set by size and weight.
 
-// The panes use the editor once the shell wires it in; until then the bin has no caller.
-#![allow(dead_code)]
-
 pub mod bench;
 mod layout;
 mod style;
@@ -28,8 +25,12 @@ pub use style::EditorStyle;
 
 /// Edits this long apart end a save pause.
 pub const SAVE_PAUSE: Duration = Duration::from_secs(1);
-/// A save that has not landed this long after it was due marks the tab.
+/// A save on the way this long without an answer marks the tab.
 pub const SAVE_LATE: Duration = Duration::from_secs(2);
+/// The wait before the first retry of a failed save; each failure in a row doubles it.
+const RETRY_FIRST: Duration = Duration::from_secs(1);
+/// The longest wait between retries.
+const RETRY_MAX: Duration = Duration::from_secs(8);
 const BLINK: Duration = Duration::from_millis(500);
 /// The caret stops blinking (stays on) this long after the last input.
 const BLINK_FOR: Duration = Duration::from_secs(5);
@@ -59,6 +60,8 @@ struct FrameLine {
 struct Frame {
     bounds: Bounds<Pixels>,
     lines: Vec<FrameLine>,
+    /// The text changed after this frame was laid out.
+    stale: bool,
 }
 
 /// The source editor of one note.
@@ -75,6 +78,8 @@ pub struct EditorView {
     offset: Pixels,
     autoscroll: bool,
     marked: Option<Range<usize>>,
+    /// The caret at a wrap draws at the end of the row above, not the start of the next.
+    upstream: bool,
     dragging: bool,
     caret_on: bool,
     blink_epoch: u64,
@@ -89,11 +94,24 @@ pub struct EditorView {
     save_again: bool,
     edit_epoch: u64,
     save_task: Option<Task<()>>,
-    due_at: Option<Instant>,
+    /// When the save on the way was sent.
+    sent_at: Option<Instant>,
+    /// Counts the saves sent, so a timer knows its save.
+    save_seq: u64,
+    late_task: Option<Task<()>>,
+    /// Failed saves in a row.
+    fails: u32,
+    retry_task: Option<Task<()>>,
+    /// A save waits for the IME composition to end.
+    save_held: bool,
+    /// A conflict reply that came during composition: their text and hash.
+    held_conflict: Option<(String, String)>,
     failed: bool,
     retried: bool,
     paused: bool,
     conflicts: Vec<Conflict>,
+    /// The text that the conflict ranges point into.
+    conflict_text: String,
     _subs: Vec<Subscription>,
 }
 
@@ -136,6 +154,7 @@ impl EditorView {
             offset: px(0.0),
             autoscroll: false,
             marked: None,
+            upstream: false,
             dragging: false,
             caret_on: true,
             blink_epoch: 0,
@@ -147,11 +166,18 @@ impl EditorView {
             save_again: false,
             edit_epoch: 0,
             save_task: None,
-            due_at: None,
+            sent_at: None,
+            save_seq: 0,
+            late_task: None,
+            fails: 0,
+            retry_task: None,
+            save_held: false,
+            held_conflict: None,
             failed: false,
             retried: false,
             paused: false,
             conflicts: Vec::new(),
+            conflict_text: String::new(),
             _subs: subs,
         }
     }
@@ -167,13 +193,16 @@ impl EditorView {
     }
 
     /// The selections, sorted by start.
+    #[cfg(test)]
     pub fn selections(&self) -> &Selections {
         self.editor.selections()
     }
 
     /// Replaces the selections and scrolls the caret into view.
+    #[cfg(test)]
     pub fn set_selections(&mut self, s: Selections, cx: &mut Context<Self>) {
         self.editor.set_selections(s);
+        self.upstream = false;
         self.autoscroll = true;
         cx.notify();
     }
@@ -203,25 +232,31 @@ impl EditorView {
     }
 
     /// The first line in view.
+    #[cfg(test)]
     pub fn top_line(&self) -> usize {
         self.top_line
     }
 
     /// Replaces the text and keeps the selections where the change lets them stay.
     /// The change is one undo step.
+    #[cfg(test)]
     pub fn set_text(&mut self, new: &str, cx: &mut Context<Self>) {
         self.replace_text(new, cx);
         self.after_edit(cx);
     }
 
-    /// The conflicts of the last merge that the caller has not settled.
+    /// The conflicts of the last merge that the caller has not settled, in the current
+    /// text. An edit that touches a conflict drops it.
+    #[cfg(test)]
     pub fn conflicts(&self) -> &[Conflict] {
         &self.conflicts
     }
 
     /// The caller settled the conflicts (with `set_text`); autosave starts again.
+    #[cfg(test)]
     pub fn conflicts_resolved(&mut self, cx: &mut Context<Self>) {
         self.conflicts.clear();
+        self.conflict_text.clear();
         self.paused = false;
         self.retried = false;
         self.dirty = true;
@@ -233,45 +268,70 @@ impl EditorView {
         let Some(text) = self.in_flight.take() else {
             return;
         };
+        self.sent_at = None;
+        self.late_task = None;
         self.base = new_hash;
         self.base_text = text;
         self.failed = false;
         self.retried = false;
-        if !self.dirty {
-            self.due_at = None;
-        } else if std::mem::take(&mut self.save_again) {
+        self.fails = 0;
+        self.retry_task = None;
+        if self.dirty && std::mem::take(&mut self.save_again) {
             self.request_save(cx);
         }
         cx.notify();
     }
 
-    /// The save failed for a reason other than a conflict; the next edit saves again.
+    /// The save failed for a reason other than a conflict. The latest text saves again
+    /// after 1 s, then 2 s, 4 s and 8 s after each failure in a row; an edit saves sooner.
     pub fn save_failed(&mut self, cx: &mut Context<Self>) {
-        if self.in_flight.take().is_some() {
-            self.dirty = true;
-            self.failed = true;
-            cx.notify();
+        if self.in_flight.take().is_none() {
+            return;
         }
+        self.sent_at = None;
+        self.late_task = None;
+        self.dirty = true;
+        self.failed = true;
+        self.save_again = false;
+        let wait = RETRY_FIRST
+            .saturating_mul(1 << self.fails.min(3))
+            .min(RETRY_MAX);
+        self.fails = self.fails.saturating_add(1);
+        self.retry_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = this.update(cx, |this, cx| this.request_save(cx));
+        }));
+        cx.notify();
     }
 
     /// The save met a newer note on disk: merge with it and save once more.
+    /// During an IME composition the merge waits until the composition ends.
     pub fn conflict(&mut self, theirs_text: String, theirs_hash: String, cx: &mut Context<Self>) {
-        self.in_flight = None;
+        if self.in_flight.take().is_some() {
+            self.dirty = true;
+        }
+        self.sent_at = None;
+        self.late_task = None;
         self.save_again = false;
+        if self.marked.is_some() {
+            self.held_conflict = Some((theirs_text, theirs_hash));
+            return;
+        }
         let mine = self.editor.text();
         let merged = merge3(&self.base_text, &mine, &theirs_text);
         self.replace_text(&merged.text, cx);
+        self.frame.stale = true;
         self.base = theirs_hash;
         let same = merged.text == theirs_text;
         self.base_text = theirs_text;
-        self.marked = None;
         self.autoscroll = true;
         cx.notify();
         if merged.conflicts.is_empty() && same {
             self.dirty = false;
-            self.due_at = None;
             self.failed = false;
             self.retried = false;
+            self.fails = 0;
+            self.retry_task = None;
             return;
         }
         self.dirty = true;
@@ -281,19 +341,20 @@ impl EditorView {
             return;
         }
         self.conflicts = merged.conflicts;
+        self.conflict_text = merged.text;
         self.paused = true;
         self.failed = true;
         cx.emit(EditorEvent::ConflictShown);
     }
 
-    /// True when a save is more than `SAVE_LATE` past due, or failed.
+    /// True when the save on the way was sent `SAVE_LATE` ago or more, or a save failed.
+    /// The view notifies at the moment a save turns late.
     pub fn is_save_late(&self, cx: &App) -> bool {
         if self.failed {
             return true;
         }
-        let pending = self.dirty || self.in_flight.is_some();
         let now = cx.background_executor().now();
-        pending && self.due_at.is_some_and(|d| now > d + SAVE_LATE)
+        self.in_flight.is_some() && self.sent_at.is_some_and(|t| now >= t + SAVE_LATE)
     }
 
     /// True while some edits are not on disk.
@@ -307,16 +368,28 @@ impl EditorView {
     }
 
     /// Lines shaped since the editor opened.
+    #[cfg(test)]
     pub fn shaped_lines(&self) -> usize {
         self.cache.misses
     }
 
     /// Where the caret before `byte` is drawn, in window coordinates, if it is in view.
     pub fn caret_bounds(&self, byte: usize) -> Option<Bounds<Pixels>> {
+        self.caret_rect(byte, false)
+    }
+
+    /// The caret of the last selection, at the end of the row above when it was put at a wrap.
+    #[cfg(test)]
+    fn head_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.caret_rect(self.head(), self.upstream)
+    }
+
+    fn caret_rect(&self, byte: usize, upstream: bool) -> Option<Bounds<Pixels>> {
         let buf = self.editor.buffer();
         let ix = buf.byte_to_line(byte);
         let l = self.frame.lines.iter().find(|l| l.ix == ix)?;
-        let p = l.laid.position(byte.saturating_sub(l.start));
+        let at = byte.saturating_sub(l.start).min(l.laid.len());
+        let p = l.laid.position_at(at, upstream);
         let o = self.frame.bounds.origin;
         Some(Bounds::new(
             point(o.x + p.x, o.y + l.y + p.y),
@@ -325,6 +398,7 @@ impl EditorView {
     }
 
     /// The rows of each line in view, by line index.
+    #[cfg(test)]
     pub fn rows_in_view(&self) -> Vec<(usize, usize)> {
         self.frame
             .lines
@@ -334,17 +408,20 @@ impl EditorView {
     }
 
     /// The font size of a line in view.
+    #[cfg(test)]
     pub fn font_size_of_line(&self, ix: usize) -> Option<Pixels> {
         let l = self.frame.lines.iter().find(|l| l.ix == ix)?;
         Some(l.laid.wrapped.font_size())
     }
 
     /// False in the off half of a blink.
+    #[cfg(test)]
     pub fn caret_visible(&self) -> bool {
         self.caret_on
     }
 
     /// True while the caret blinks.
+    #[cfg(test)]
     pub fn is_blinking(&self) -> bool {
         self.blink_task.is_some()
     }
@@ -428,7 +505,11 @@ impl EditorView {
             y += h;
             ix += 1;
         }
-        self.frame = Frame { bounds, lines };
+        self.frame = Frame {
+            bounds,
+            lines,
+            stale: false,
+        };
     }
 
     fn head(&self) -> usize {
@@ -445,7 +526,7 @@ impl EditorView {
         let c = buf.byte_to_line(head);
         let c_start = buf.line_to_byte(c);
         let laid = self.laid(c, window);
-        let caret_top = laid.position(head - c_start).y;
+        let caret_top = laid.position_at(head - c_start, self.upstream).y;
         let caret_bottom = caret_top + laid.row_h;
         if c < self.top_line || (c == self.top_line && caret_top < self.offset) {
             self.top_line = c;
@@ -474,24 +555,55 @@ impl EditorView {
 
     /// The byte under a window point, from the last frame.
     fn hit(&self, p: Point<Pixels>, floor: bool) -> usize {
+        self.hit_at(p, floor).0
+    }
+
+    /// The byte under a window point, and true when it is the end of a row that wraps.
+    /// The byte is a char boundary of the current text, also when the text changed
+    /// after the last frame.
+    fn hit_at(&self, p: Point<Pixels>, floor: bool) -> (usize, bool) {
         let o = self.frame.bounds.origin;
         let local = point(p.x - o.x, p.y - o.y);
         let lines = &self.frame.lines;
         let Some(first) = lines.first() else {
-            return 0;
+            return (0, false);
         };
+        let stale = self.frame.stale;
+        let line_start = |l: &FrameLine| {
+            if stale {
+                self.editor.buffer().line_to_byte(l.ix)
+            } else {
+                l.start
+            }
+        };
+        if local.y < first.y {
+            return (self.snap(line_start(first)), false);
+        }
         let line = lines
             .iter()
             .find(|l| local.y < l.y + l.laid.height())
             .unwrap_or_else(|| lines.last().unwrap_or(first));
-        if local.y < first.y {
-            return first.start;
+        let (at, up) = line.laid.hit(point(local.x, local.y - line.y), floor);
+        let len = if stale {
+            self.line_text(line.ix).len()
+        } else {
+            line.laid.len()
+        };
+        (self.snap(line_start(line) + at.min(len)), up && !stale)
+    }
+
+    /// `byte` clamped to the text and moved back onto a char boundary.
+    fn snap(&self, byte: usize) -> usize {
+        let buf = self.editor.buffer();
+        let mut b = byte.min(buf.len());
+        while !buf.is_char_boundary(b) {
+            b -= 1;
         }
-        let at = line.laid.index_at(point(local.x, local.y - line.y), floor);
-        line.start + at.min(line.laid.len())
+        b
     }
 
     fn link_at(&self, byte: usize) -> Option<String> {
+        let byte = self.snap(byte);
         let buf = self.editor.buffer();
         let ix = buf.byte_to_line(byte);
         let start = buf.line_to_byte(ix);
@@ -504,7 +616,12 @@ impl EditorView {
     }
 
     fn after_edit(&mut self, cx: &mut Context<Self>) {
+        self.frame.stale = true;
+        self.upstream = false;
+        self.map_conflicts();
         self.dirty = true;
+        self.fails = 0;
+        self.retry_task = None;
         self.autoscroll = true;
         self.reset_blink(cx);
         self.schedule_save(cx);
@@ -513,9 +630,49 @@ impl EditorView {
 
     fn after_move(&mut self, cx: &mut Context<Self>) {
         self.marked = None;
+        self.upstream = false;
         self.autoscroll = true;
         self.reset_blink(cx);
         cx.notify();
+        self.composition_ended(cx);
+    }
+
+    /// Runs what waited for the IME composition: a conflict merge, else a held save.
+    /// It does nothing while a mark is left.
+    fn composition_ended(&mut self, cx: &mut Context<Self>) {
+        if self.marked.is_some() {
+            return;
+        }
+        if let Some((text, hash)) = self.held_conflict.take() {
+            self.save_held = false;
+            self.conflict(text, hash, cx);
+        } else if std::mem::take(&mut self.save_held) {
+            self.request_save(cx);
+        }
+    }
+
+    /// Moves each conflict range through the edits since the ranges were made.
+    /// The edits show as one replace, from the first to the last changed byte;
+    /// a conflict that it touches is dropped.
+    fn map_conflicts(&mut self) {
+        if self.conflicts.is_empty() {
+            return;
+        }
+        let now = self.editor.text();
+        let (edit, new_len) = changed_range(&self.conflict_text, &now);
+        self.conflicts
+            .retain_mut(|c| match map_range(&c.range_in_merged, &edit, new_len) {
+                Some(r) => {
+                    c.range_in_merged = r;
+                    true
+                }
+                None => false,
+            });
+        self.conflict_text = if self.conflicts.is_empty() {
+            String::new()
+        } else {
+            now
+        };
     }
 
     fn reset_blink(&mut self, cx: &mut Context<Self>) {
@@ -551,7 +708,6 @@ impl EditorView {
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
         self.edit_epoch += 1;
         let epoch = self.edit_epoch;
-        self.due_at = Some(self.now(cx) + SAVE_PAUSE);
         if self.paused {
             return;
         }
@@ -565,8 +721,14 @@ impl EditorView {
         }));
     }
 
+    /// Sends a save of the text. While the text holds IME marked text, or a conflict
+    /// waits for the composition, the save waits for the composition to end.
     fn request_save(&mut self, cx: &mut Context<Self>) {
         if self.paused || !self.dirty {
+            return;
+        }
+        if self.marked.is_some() || self.held_conflict.is_some() {
+            self.save_held = true;
             return;
         }
         if self.in_flight.is_some() {
@@ -576,9 +738,18 @@ impl EditorView {
         let text = self.editor.text();
         self.in_flight = Some(text.clone());
         self.dirty = false;
-        if self.due_at.is_none() {
-            self.due_at = Some(self.now(cx));
-        }
+        self.retry_task = None;
+        self.sent_at = Some(self.now(cx));
+        self.save_seq += 1;
+        let seq = self.save_seq;
+        self.late_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SAVE_LATE).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.save_seq == seq && this.in_flight.is_some() {
+                    cx.notify();
+                }
+            });
+        }));
         cx.emit(EditorEvent::SaveRequested {
             text,
             base: self.base.clone(),
@@ -589,29 +760,13 @@ impl EditorView {
     /// selections through that edit.
     fn replace_text(&mut self, new: &str, cx: &mut Context<Self>) {
         let old = self.editor.text();
-        let mut p = old
-            .bytes()
-            .zip(new.bytes())
-            .take_while(|(a, b)| a == b)
-            .count();
-        while !old.is_char_boundary(p) || !new.is_char_boundary(p) {
-            p -= 1;
-        }
-        let max_s = old.len().min(new.len()) - p;
-        let mut s = old
-            .bytes()
-            .rev()
-            .zip(new.bytes().rev())
-            .take(max_s)
-            .take_while(|(a, b)| a == b)
-            .count();
-        while !old.is_char_boundary(old.len() - s) || !new.is_char_boundary(new.len() - s) {
-            s -= 1;
-        }
-        let range = p..old.len() - s;
-        let inserted = &new[p..new.len() - s];
+        let (range, new_len) = changed_range(&old, new);
+        let inserted = &new[range.start..range.start + new_len];
         if range.is_empty() && inserted.is_empty() {
             return;
+        }
+        if let Some(m) = self.marked.take() {
+            self.marked = map_range(&m, &range, new_len);
         }
         let mut sels = self.editor.selections().clone();
         sels.map_edit(range.clone(), inserted.len());
@@ -708,6 +863,7 @@ impl EditorView {
         self.marked = None;
         if changed {
             self.after_edit(cx);
+            self.composition_ended(cx);
         } else {
             self.after_move(cx);
         }
@@ -726,7 +882,7 @@ impl EditorView {
                 return;
             }
         }
-        let at = self.hit(e.position, false);
+        let (at, up) = self.hit_at(e.position, false);
         let sel = match e.click_count {
             0 | 1 if e.modifiers.shift => {
                 let anchor = self
@@ -751,13 +907,14 @@ impl EditorView {
         self.editor.set_selections(Selections::new(vec![sel]));
         self.dragging = true;
         self.after_move(cx);
+        self.upstream = up && e.click_count <= 1;
     }
 
     fn on_mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !self.dragging || e.pressed_button != Some(MouseButton::Left) {
             return;
         }
-        let at = self.hit(e.position, false);
+        let (at, up) = self.hit_at(e.position, false);
         let anchor = self
             .editor
             .selections()
@@ -767,6 +924,7 @@ impl EditorView {
         self.editor
             .set_selections(Selections::new(vec![Selection::new(anchor, at)]));
         self.after_move(cx);
+        self.upstream = up;
     }
 
     fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, _: &mut Context<Self>) {
@@ -781,11 +939,15 @@ impl EditorView {
 
     /// The word around `at`, or the char at it when it is not in a word.
     fn word_at(&self, at: usize) -> Range<usize> {
+        let at = self.snap(at);
         let buf = self.editor.buffer();
         let ix = buf.byte_to_line(at);
         let start = buf.line_to_byte(ix);
         let text = self.line_text(ix);
-        let o = (at - start).min(text.len());
+        let mut o = (at - start).min(text.len());
+        while !text.is_char_boundary(o) {
+            o -= 1;
+        }
         let word = |c: char| c.is_alphanumeric() || c == '_';
         let mut a = o;
         for (i, c) in text[..o].char_indices().rev() {
@@ -866,7 +1028,7 @@ impl EditorView {
             }
             if focused && self.caret_on {
                 for s in self.editor.selections().iter() {
-                    if let Some(b) = self.caret_bounds(s.head) {
+                    if let Some(b) = self.caret_rect(s.head, self.upstream) {
                         window.paint_quad(fill(b, style.rule));
                     }
                 }
@@ -897,6 +1059,44 @@ impl EditorView {
 
     fn range_to_utf16(&self, r: &Range<usize>) -> Range<usize> {
         self.byte_to_utf16(r.start)..self.byte_to_utf16(r.end)
+    }
+}
+
+/// The byte range of `old` that `new` replaces, and the length of its replacement:
+/// all but the longest common prefix and suffix, cut at char boundaries.
+fn changed_range(old: &str, new: &str) -> (Range<usize>, usize) {
+    let mut p = old
+        .bytes()
+        .zip(new.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !old.is_char_boundary(p) || !new.is_char_boundary(p) {
+        p -= 1;
+    }
+    let max_s = old.len().min(new.len()) - p;
+    let mut s = old
+        .bytes()
+        .rev()
+        .zip(new.bytes().rev())
+        .take(max_s)
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !old.is_char_boundary(old.len() - s) || !new.is_char_boundary(new.len() - s) {
+        s -= 1;
+    }
+    (p..old.len() - s, new.len() - s - p)
+}
+
+/// `r` after `edit` was replaced by `new_len` bytes, or `None` when the edit touches it.
+/// An insert at either end stays out of `r`.
+fn map_range(r: &Range<usize>, edit: &Range<usize>, new_len: usize) -> Option<Range<usize>> {
+    if edit.start >= r.end {
+        Some(r.clone())
+    } else if edit.end <= r.start {
+        let shift = |o: usize| o - edit.len() + new_len;
+        Some(shift(r.start)..shift(r.end))
+    } else {
+        None
     }
 }
 
@@ -933,6 +1133,7 @@ impl EntityInputHandler for EditorView {
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         self.marked = None;
         cx.notify();
+        self.composition_ended(cx);
     }
 
     fn replace_text_in_range(
@@ -953,6 +1154,7 @@ impl EntityInputHandler for EditorView {
         let now = self.now(cx);
         if self.editor.insert(text, now) {
             self.after_edit(cx);
+            self.composition_ended(cx);
         } else {
             self.after_move(cx);
         }
@@ -978,6 +1180,12 @@ impl EntityInputHandler for EditorView {
             });
         self.editor
             .set_selections(Selections::new(vec![Selection::new(r.start, r.end)]));
+        let r = self
+            .editor
+            .selections()
+            .iter()
+            .next_back()
+            .map_or(0..0, |s| s.range());
         let now = self.now(cx);
         let changed = self.editor.insert(new_text, now);
         let mark = r.start..r.start + new_text.len();
@@ -1004,6 +1212,7 @@ impl EntityInputHandler for EditorView {
             self.autoscroll = true;
             cx.notify();
         }
+        self.composition_ended(cx);
     }
 
     fn bounds_for_range(
