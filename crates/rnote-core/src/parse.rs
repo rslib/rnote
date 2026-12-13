@@ -292,13 +292,19 @@ fn yaml_strings(v: &Yaml, out: &mut Vec<String>) {
     }
 }
 
-/// Byte offsets of line starts, to turn comrak's 1-based line and byte column into offsets.
+/// Byte offsets of line starts, to turn comrak's 1-based line and byte column into
+/// offsets. Like comrak, a line ends at `\n`, `\r\n` or a lone `\r`.
 struct LineStarts(Vec<usize>);
 
 impl LineStarts {
     fn new(text: &str) -> Self {
+        let b = text.as_bytes();
         let mut v = vec![0];
-        v.extend(text.match_indices('\n').map(|(i, _)| i + 1));
+        for (i, &c) in b.iter().enumerate() {
+            if c == b'\n' || (c == b'\r' && b.get(i + 1) != Some(&b'\n')) {
+                v.push(i + 1);
+            }
+        }
         LineStarts(v)
     }
 
@@ -308,12 +314,20 @@ impl LineStarts {
             .get(lc.line.saturating_sub(1))
             .copied()
             .unwrap_or(text.len());
-        (line + lc.column.saturating_sub(1)).min(text.len())
+        let mut at = (line + lc.column.saturating_sub(1)).min(text.len());
+        // Callers slice `text` with it, so a bad column must not land inside a char.
+        while !text.is_char_boundary(at) {
+            at -= 1;
+        }
+        at
     }
 
     fn range(&self, sp: Sourcepos, text: &str) -> Range<usize> {
         let start = self.offset(sp.start, text);
-        let end = (self.offset(sp.end, text) + 1).min(text.len()).max(start);
+        let mut end = (self.offset(sp.end, text) + 1).min(text.len()).max(start);
+        while !text.is_char_boundary(end) {
+            end += 1;
+        }
         start..end
     }
 }
@@ -323,6 +337,23 @@ mod tests {
     use super::*;
 
     const NOTE: &str = "---\ntags: [project, hpc]\naliases:\n  - Ckpt\n---\n# Checkpoint I/O\n\nTraces show #io/metadata and not #123 or a#b.\n\n## Cost model\n\n- one [[Mohan 2021#Figure 4|figure 4]]\n- two ![[plot.png]]\n\nA claim. ^claim1\n\n> [!question] Why\n> Ask about [[Weekly sync]].\n\n```\n#notatag [[notalink]]\n```\n";
+
+    #[test]
+    fn a_lone_carriage_return_ends_a_line() {
+        for text in ["\r\u{e9}\n\n ^\n\u{1f642}", "a\rb\r\r# H\r\u{1f642} x\r"] {
+            let n = parse(text);
+            for b in &n.blocks {
+                assert!(text.is_char_boundary(b.range.start) && text.is_char_boundary(b.range.end));
+            }
+        }
+        let n = parse("a\r\r# Head\r");
+        let heading = n
+            .blocks
+            .iter()
+            .find(|b| b.kind == BlockKind::Heading)
+            .unwrap();
+        assert_eq!(&"a\r\r# Head\r"[heading.range.clone()], "# Head");
+    }
 
     #[test]
     fn reads_tags_aliases_and_headings() {
