@@ -22,7 +22,7 @@ use rnote_client::proto::Op;
 use serde::Deserialize;
 
 use crate::engine::{EngineError, NoteText};
-use crate::fonts::{LITERATA, LITERATA_DISPLAY, UI};
+use crate::fonts::UI;
 use crate::theme::{Look, Palette, fill, tint};
 use rank::{Ranker, folder, match_ranges, stem, words};
 
@@ -530,7 +530,7 @@ impl Finder {
         )
         .child(
             div()
-                .font_family(LITERATA_DISPLAY)
+                .font_family(UI)
                 .text_size(px(PREVIEW_TITLE_PX))
                 .text_color(fill(p.ink))
                 .mb(px(10.0))
@@ -538,7 +538,7 @@ impl Finder {
         )
         .children(body.map(|paras| {
             div()
-                .font_family(LITERATA)
+                .font_family(UI)
                 .text_size(px(PREVIEW_PX))
                 .line_height(gpui_kit::relative(1.6))
                 .text_color(fill(p.ink))

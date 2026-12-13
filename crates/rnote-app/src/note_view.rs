@@ -7,7 +7,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, ClickEvent, div, px};
 
 use crate::editor::EditorStyle;
-use crate::fonts::{LITERATA, LITERATA_DISPLAY, UI};
+use crate::fonts::UI;
 use crate::style::{
     BACK_GAP, BACK_LINE, BACK_MAX_H, BACK_PAD_Y, BACK_PX, BACK_TITLE_W, BACK_TOP, BODY_LINE,
     BODY_PX, CRUMB_GAP, CRUMB_PX, MARGIN_COL, MARGIN_LABEL_PX, MARGIN_LABEL_RIGHT, MEDIUM,
@@ -32,8 +32,8 @@ pub fn editor_style(look: &Look) -> EditorStyle {
     let mut heading_line_heights = base.heading_line_heights;
     heading_line_heights[0] = TITLE_LINE;
     EditorStyle {
-        text_family: LITERATA.into(),
-        display_family: LITERATA_DISPLAY.into(),
+        text_family: UI.into(),
+        display_family: UI.into(),
         ui_family: UI.into(),
         body_size: px(BODY_PX),
         line_height: BODY_LINE,
@@ -107,7 +107,7 @@ pub fn sources(rows: impl IntoIterator<Item = (String, usize)>) -> Vec<(String, 
 pub type OpenNote = Rc<dyn Fn(&str, bool, &mut App)>;
 
 /// The notes that link here, under a hairline: the title, then the linking line in
-/// Literata italic. A click opens the note, Cmd+click in a split. None: nothing.
+/// italic. A click opens the note, Cmd+click in a split. None: nothing.
 fn backlinks(back: &[Backlink], page: Page, p: Palette, open: OpenNote) -> Option<AnyElement> {
     if back.is_empty() {
         return None;
@@ -138,7 +138,7 @@ fn backlinks(back: &[Backlink], page: Page, p: Palette, open: OpenNote) -> Optio
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .font_family(LITERATA)
+                    .font_family(UI)
                     .italic()
                     .text_color(fill(p.muted))
                     .child(b.line.clone()),
@@ -237,14 +237,14 @@ pub fn render(
         .into_any_element()
 }
 
-/// A centered pair of lines: a Literata line and a muted UI hint.
+/// A centered pair of lines: a large line and a muted hint.
 fn notice(p: Palette, line: &'static str, hint: &'static str) -> AnyElement {
     v_flex()
         .size_full()
         .items_center()
         .justify_center()
         .gap(px(6.0))
-        .child(div().font_family(LITERATA).text_size(px(20.0)).child(line))
+        .child(div().font_family(UI).text_size(px(20.0)).child(line))
         .child(
             div()
                 .font_family(UI)

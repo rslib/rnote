@@ -41,7 +41,7 @@ fn draw(cx: &mut VisualTestContext) {
     cx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
-/// A context with the real text system and Literata on macOS, so wrap and hit tests
+/// A context with the real text system and the system font on macOS, so wrap and hit tests
 /// measure real glyphs. Elsewhere the test text system gives fixed advances.
 fn text_cx() -> TestAppContext {
     #[cfg(target_os = "macos")]
@@ -178,11 +178,13 @@ fn headings_use_the_heading_size() {
         cx.update(|_, cx| view.read(cx).font_size_of_line(ix))
             .expect("line in view")
     };
-    assert_eq!(size(0, cx), px(40.0));
-    assert_eq!(size(1, cx), px(17.5));
-    assert_eq!(size(2, cx), px(24.0));
-    assert_eq!(size(3, cx), px(19.5));
-    assert_eq!(size(4, cx), px(17.5));
+    let s = EditorStyle::default_light();
+    assert_eq!(size(0, cx), s.heading_sizes[0]);
+    assert_eq!(size(1, cx), s.body_size);
+    assert_eq!(size(2, cx), s.heading_sizes[1]);
+    assert_eq!(size(3, cx), s.heading_sizes[2]);
+    assert_eq!(size(4, cx), s.body_size, "H4 and below use the body size");
+    assert!(s.heading_sizes[0] > s.heading_sizes[1] && s.heading_sizes[2] > s.body_size);
 }
 
 #[test]

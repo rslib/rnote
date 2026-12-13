@@ -17,7 +17,7 @@ use crate::actions::{
     OpenVault, TREE, TreeDelete, TreeDown, TreeLeft, TreeRename, TreeRight, TreeToggle, TreeUndo,
     TreeUp,
 };
-use crate::fonts::{LITERATA, UI};
+use crate::fonts::UI;
 use crate::smoke;
 use crate::style::{
     AGENT_DOT, HEADER_H, MEDIUM, PATH_PX, RECENT_DAY_PX, RECENT_GAP, RECENT_PAD_Y, ROW_H,
@@ -535,7 +535,7 @@ impl Sidebar {
                 d.child(
                     div()
                         .truncate()
-                        .font_family(LITERATA)
+                        .font_family(UI)
                         .italic()
                         .text_color(fill(p.muted))
                         .child(reason),
@@ -687,7 +687,7 @@ impl Render for Sidebar {
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .font_family(LITERATA)
+                                    .font_family(UI)
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_size(px(VAULT_PX))
                                     .child(title),

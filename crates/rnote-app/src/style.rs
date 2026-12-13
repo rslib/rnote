@@ -103,11 +103,11 @@ pub const PAGE_TOP: f32 = 52.0;
 
 pub const CRUMB_PX: f32 = 12.0;
 pub const CRUMB_GAP: f32 = 8.0;
-pub const TITLE_PX: f32 = 40.0;
-pub const TITLE_LINE: f32 = 1.1;
-pub const BODY_PX: f32 = 17.5;
-pub const BODY_LINE: f32 = 1.62;
-pub const PARA_GAP: f32 = 18.0;
+pub const TITLE_PX: f32 = 30.0;
+pub const TITLE_LINE: f32 = 1.15;
+pub const BODY_PX: f32 = 15.5;
+pub const BODY_LINE: f32 = 1.6;
+pub const PARA_GAP: f32 = 14.0;
 
 /// Backlinks under the note (`Write.dc.html`): index rows between hairlines.
 pub const BACK_PX: f32 = 13.5;

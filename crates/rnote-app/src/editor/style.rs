@@ -59,14 +59,14 @@ impl EditorStyle {
 
     fn base() -> Self {
         EditorStyle {
-            text_family: "Literata".into(),
-            display_family: "Literata".into(),
-            ui_family: ".SystemUIFont".into(),
-            body_size: px(17.5),
-            line_height: 1.62,
-            paragraph_gap: px(17.5),
-            heading_sizes: [px(40.0), px(24.0), px(19.5)],
-            heading_line_heights: [1.1, 1.3, 1.3],
+            text_family: crate::fonts::UI.into(),
+            display_family: crate::fonts::UI.into(),
+            ui_family: crate::fonts::UI.into(),
+            body_size: px(15.5),
+            line_height: 1.6,
+            paragraph_gap: px(14.0),
+            heading_sizes: [px(30.0), px(20.0), px(17.0)],
+            heading_line_heights: [1.15, 1.3, 1.3],
             body_weight: FontWeight::NORMAL,
             heading_weight: FontWeight::SEMIBOLD,
             strong_weight: FontWeight::BOLD,
