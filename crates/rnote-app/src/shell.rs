@@ -58,18 +58,16 @@ struct QuitArmed;
 impl Global for QuitArmed {}
 
 /// Cmd+Q: saves every unsaved edit first, then quits. Edits that cannot save (a conflict,
-/// no engine) stop the quit once, with a notice; a second Cmd+Q quits without them.
+/// no engine) stop the quit once, with a notice; a second Cmd+Q saves what it can and
+/// quits without the rest.
 pub fn quit(cx: &mut App) {
-    if cx.has_global::<QuitArmed>() {
-        cx.quit();
-        return;
-    }
+    let armed = cx.has_global::<QuitArmed>();
     let shells: Vec<WeakEntity<Shell>> = cx.default_global::<Shells>().0.clone();
     for s in &shells {
         s.update(cx, |s, cx| s.flush(cx)).ok();
     }
     cx.spawn(async move |cx| {
-        if settle(&shells, cx).await {
+        if settle(&shells, cx).await || armed {
             cx.update(|cx| {
                 if smoke::armed(cx) {
                     smoke::mark(cx, "quit");
@@ -132,14 +130,15 @@ impl Shell {
             let Some(shell) = me.upgrade() else {
                 return true;
             };
-            if shell.read(cx).close_armed || !shell.read(cx).has_drafts(cx) {
+            if !shell.read(cx).has_drafts(cx) {
                 return true;
             }
+            let armed = shell.read(cx).close_armed;
             shell.update(cx, |s, cx| s.flush(cx));
             let win = window.window_handle();
             let me = me.clone();
             cx.spawn(async move |cx| {
-                if settle(std::slice::from_ref(&me), cx).await {
+                if settle(std::slice::from_ref(&me), cx).await || armed {
                     win.update(cx, |_, window, _| window.remove_window()).ok();
                 } else {
                     me.update(cx, |s, cx| {
