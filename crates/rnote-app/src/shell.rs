@@ -35,8 +35,8 @@ pub struct Shell {
     open: Option<Open>,
     /// Workspaces of vaults this window left, until their last edits are saved.
     closing: Vec<Entity<Workspace>>,
-    /// A close found edits it could not save; the next close goes ahead without them.
-    close_armed: bool,
+    /// The notes a close warned about; a close that finds only these goes ahead.
+    close_armed: Option<Vec<String>>,
     focus: FocusHandle,
     marked: bool,
     _appearance: Subscription,
@@ -52,22 +52,30 @@ struct Shells(Vec<WeakEntity<Shell>>);
 
 impl Global for Shells {}
 
-/// Set when a quit found edits it could not save; the next quit goes ahead without them.
-struct QuitArmed;
+/// The notes a quit warned about; a quit that finds only these goes ahead.
+struct QuitArmed(Vec<String>);
 
 impl Global for QuitArmed {}
 
+/// True when the notes left unsaved are all ones the user was warned about.
+fn warned_of(unsaved: &[String], warned: Option<&Vec<String>>) -> bool {
+    warned.is_some_and(|w| unsaved.iter().all(|n| w.contains(n)))
+}
+
 /// Cmd+Q: saves every unsaved edit first, then quits. Edits that cannot save (a conflict,
-/// no engine) stop the quit once, with a notice; a second Cmd+Q saves what it can and
-/// quits without the rest.
+/// no engine) stop the quit with a notice that names their notes; a second Cmd+Q saves
+/// what it can and quits when only those notes are left.
 pub fn quit(cx: &mut App) {
-    let armed = cx.has_global::<QuitArmed>();
     let shells: Vec<WeakEntity<Shell>> = cx.default_global::<Shells>().0.clone();
     for s in &shells {
         s.update(cx, |s, cx| s.flush(cx)).ok();
     }
     cx.spawn(async move |cx| {
-        if settle(&shells, cx).await || armed {
+        let saved = settle(&shells, cx).await;
+        let unsaved = cx.update(|cx| unsaved_in(&shells, cx));
+        let warned =
+            cx.update(|cx| warned_of(&unsaved, cx.try_global::<QuitArmed>().map(|a| &a.0)));
+        if saved || warned {
             cx.update(|cx| {
                 if smoke::armed(cx) {
                     smoke::mark(cx, "quit");
@@ -78,7 +86,7 @@ pub fn quit(cx: &mut App) {
             return;
         }
         cx.update(|cx| {
-            cx.set_global(QuitArmed);
+            cx.set_global(QuitArmed(unsaved));
             for s in &shells {
                 s.update(cx, |s, cx| {
                     s.warn_unsaved("Press Cmd+Q again to quit without them.", cx)
@@ -88,6 +96,18 @@ pub fn quit(cx: &mut App) {
         });
     })
     .detach();
+}
+
+/// The notes with unsaved edits in `shells`, sorted.
+fn unsaved_in(shells: &[WeakEntity<Shell>], cx: &App) -> Vec<String> {
+    let mut names: Vec<String> = shells
+        .iter()
+        .filter_map(|s| s.upgrade())
+        .flat_map(|s| s.read(cx).unsaved(cx))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// Waits until no shell has an edit on its way to disk, up to `SAVE_WAIT`. True when
@@ -133,16 +153,20 @@ impl Shell {
             if !shell.read(cx).has_drafts(cx) {
                 return true;
             }
-            let armed = shell.read(cx).close_armed;
             shell.update(cx, |s, cx| s.flush(cx));
             let win = window.window_handle();
             let me = me.clone();
             cx.spawn(async move |cx| {
-                if settle(std::slice::from_ref(&me), cx).await || armed {
+                let saved = settle(std::slice::from_ref(&me), cx).await;
+                let unsaved = cx.update(|cx| unsaved_in(std::slice::from_ref(&me), cx));
+                let warned = me
+                    .read_with(cx, |s, _| warned_of(&unsaved, s.close_armed.as_ref()))
+                    .unwrap_or(true);
+                if saved || warned {
                     win.update(cx, |_, window, _| window.remove_window()).ok();
                 } else {
                     me.update(cx, |s, cx| {
-                        s.close_armed = true;
+                        s.close_armed = Some(unsaved);
                         s.warn_unsaved("Close the window again to close without them.", cx);
                     })
                     .ok();
@@ -154,7 +178,7 @@ impl Shell {
         let mut shell = Shell {
             open: None,
             closing: Vec::new(),
-            close_armed: false,
+            close_armed: None,
             focus: cx.focus_handle(),
             marked: false,
             _appearance: appearance,
@@ -189,12 +213,15 @@ impl Shell {
         self.workspaces().any(|w| w.read(cx).saving(cx))
     }
 
+    fn unsaved(&self, cx: &App) -> Vec<String> {
+        self.workspaces()
+            .flat_map(|w| w.read(cx).unsaved(cx))
+            .collect()
+    }
+
     /// Names the notes with unsaved edits in the vault's notice line.
     fn warn_unsaved(&mut self, then: &str, cx: &mut Context<Self>) {
-        let mut names: Vec<String> = self
-            .workspaces()
-            .flat_map(|w| w.read(cx).unsaved(cx))
-            .collect();
+        let mut names = self.unsaved(cx);
         if names.is_empty() {
             return;
         }
@@ -212,9 +239,22 @@ impl Shell {
                 self.closing.push(old.workspace);
             }
         }
-        let vault = cx.new(|cx| Vault::new(path, cx));
+        let left = self
+            .closing
+            .iter()
+            .position(|w| w.read(cx).vault().read(cx).path == path);
+        let (vault, workspace) = match left {
+            Some(i) => {
+                let w = self.closing.remove(i);
+                (w.read(cx).vault().clone(), w)
+            }
+            None => {
+                let vault = cx.new(|cx| Vault::new(path, cx));
+                let workspace = cx.new(|cx| Workspace::new(vault.clone(), cx));
+                (vault, workspace)
+            }
+        };
         let sidebar = cx.new(|cx| Sidebar::new(vault.clone(), cx));
-        let workspace = cx.new(|cx| Workspace::new(vault.clone(), cx));
         let sub = cx.observe_in(&vault, window, |_, v, window, cx| {
             let title: SharedString = v.read(cx).title().into();
             window.set_window_title(&title);
@@ -330,5 +370,22 @@ impl Render for Shell {
                     .child(crate::note_view::welcome(p)),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_second_quit_goes_ahead_only_for_the_notes_it_warned_about() {
+        let w = vec!["a.md".to_string(), "b.md".to_string()];
+        assert!(!warned_of(&["a.md".into()], None), "no warning yet");
+        assert!(warned_of(&["a.md".into()], Some(&w)));
+        assert!(warned_of(&[], Some(&w)));
+        assert!(
+            !warned_of(&["c.md".into()], Some(&w)),
+            "a new draft needs a new warning"
+        );
     }
 }

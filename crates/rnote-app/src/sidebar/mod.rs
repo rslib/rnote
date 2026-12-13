@@ -377,6 +377,7 @@ impl Sidebar {
             )
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 window.focus(&this.focus, cx);
+                this.vault.update(cx, |v, _| v.focus_note = false);
                 this.activate(ix, ev.modifiers().alt, cx);
             }))
             .context_menu(move |menu, _, _| {

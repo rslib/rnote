@@ -141,13 +141,17 @@ fn main() -> ExitCode {
                     )),
                 }),
                 window_min_size: Some(size(px(640.0), px(400.0))),
+                // A smoke run must not take the keyboard from whatever the user types in.
+                focus: !args.smoke,
                 ..Default::default()
             };
             gpui_kit::open_window(options, cx, move |window, cx| {
                 cx.new(|cx| Shell::new(vault, window, cx))
             })
             .detach_and_log_err(cx);
-            cx.activate(true);
+            if !args.smoke {
+                cx.activate(true);
+            }
         });
     ExitCode::SUCCESS
 }

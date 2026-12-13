@@ -40,6 +40,8 @@ struct PaneView {
 
 /// The pause between the smoke run's edit steps.
 const STEP_MS: u64 = 60;
+/// How long the smoke run lets frames draw after it focuses the editor.
+const FOCUS_SETTLE_MS: u64 = 250;
 
 /// An editor is per pane and note, so a note in two panes has two carets and two scroll spots.
 type EdKey = (PaneId, String);
@@ -97,8 +99,10 @@ impl Workspace {
             });
             return view;
         }
-        if let Some(i) = self.retiring.iter().position(|ed| ed.key == *key) {
-            let ed = self.retiring.remove(i);
+        // A closed tab's draft of this note comes back, from whichever pane it was in.
+        if let Some(i) = self.retiring.iter().position(|ed| ed.key.1 == key.1) {
+            let mut ed = self.retiring.remove(i);
+            ed.key = key.clone();
             let view = ed.view.clone();
             self.editors.insert(key.clone(), ed);
             view.update(cx, |e, cx| {
@@ -218,6 +222,8 @@ impl Workspace {
     }
 
     fn on_saved(&mut self, view: Entity<EditorView>, path: &str, r: Save, cx: &mut Context<Self>) {
+        // A rename that has not drawn yet must move the editor before `Gone` is read.
+        self.follow_moves(cx);
         match r {
             Save::Saved(hash) => view.update(cx, |e, cx| e.saved(hash, cx)),
             Save::Conflict(text, hash) => view.update(cx, |e, cx| e.conflict(text, hash, cx)),
@@ -328,6 +334,10 @@ impl Workspace {
         })
     }
 
+    pub fn vault(&self) -> &Entity<Vault> {
+        &self.vault
+    }
+
     /// The notes with edits that are not on disk.
     pub fn unsaved(&self, cx: &App) -> Vec<String> {
         self.editors
@@ -370,7 +380,11 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let exec = cx.background_executor().clone();
             let wait = |ms| exec.timer(Duration::from_millis(ms));
-            wait(STEP_MS).await;
+            // Text input needs a frame drawn with the editor focused, so focus it first
+            // and let a few frames draw before the first key.
+            cx.update(|window, cx| window.focus(&ed.focus_handle(cx), cx))
+                .ok();
+            wait(FOCUS_SETTLE_MS).await;
             for key in ["s", "m", "o", "k", "e"] {
                 let ed = ed.clone();
                 cx.update(|window, cx| bench_key(&ed, key, window, cx)).ok();
@@ -378,8 +392,16 @@ impl Workspace {
             }
             let typed = ed.read_with(cx, |e, _| e.text());
             if !typed.starts_with(TYPED) {
-                cx.update(|_, cx| smoke::fail(cx, "the typed keys did not reach the note"))
-                    .ok();
+                cx.update(|_, cx| {
+                    smoke::fail(
+                        cx,
+                        &format!(
+                            "the typed keys did not reach the note: {:?}",
+                            typed.get(..12)
+                        ),
+                    )
+                })
+                .ok();
                 return;
             }
             while !std::fs::read_to_string(&file).is_ok_and(|t| t.starts_with(TYPED)) {
@@ -586,11 +608,11 @@ impl Workspace {
             }
             _ => note_view::empty(p),
         };
-        let stuck = v
-            .tabs
-            .get(v.active)
-            .map(|t| (id, t.clone()))
-            .filter(|k| self.stuck.contains(k));
+        let stuck = v.tabs.get(v.active).map(|t| (id, t.clone())).filter(|k| {
+            self.editors
+                .get(k)
+                .is_some_and(|ed| ed.view.read(cx).needs_attention())
+        });
         let tabs = if strip {
             self.tabs(v, p, false, cx)
         } else {
@@ -609,10 +631,11 @@ impl Workspace {
             .when(strip, |d| {
                 d.child(
                     h_flex()
+                        .id(("strip", id as usize))
                         .h(px(PANE_STRIP_H + 1.0))
                         .w_full()
                         .min_w_0()
-                        .overflow_hidden()
+                        .overflow_x_scroll()
                         .flex_none()
                         .px(px(PANE_TAB_PAD))
                         .gap(px(PANE_TAB_GAP))
@@ -657,9 +680,10 @@ impl Workspace {
             .window_control_area(WindowControlArea::Drag)
             .child(
                 h_flex()
+                    .id("header-tabs")
                     .flex_1()
                     .min_w_0()
-                    .overflow_hidden()
+                    .overflow_x_scroll()
                     .items_stretch()
                     .gap(px(HEADER_TAB_GAP))
                     .children(tabs),
