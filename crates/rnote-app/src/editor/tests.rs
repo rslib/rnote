@@ -1401,3 +1401,24 @@ fn the_matches_follow_local_outside_and_undo_edits(cx: &mut TestAppContext) {
     assert_eq!(matches(&view, cx), [2..4, 7..9, 10..12], "after an undo");
     assert_eq!(find_label(&view, cx).as_deref(), Some("1 of 3"));
 }
+
+#[gpui_kit::test]
+fn the_find_start_follows_an_outside_edit(cx: &mut TestAppContext) {
+    let (view, cx) = open_findable(cx, "ab x ab");
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_selections(Selections::new(vec![Selection::cursor(5)]), cx);
+        })
+    });
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input("ab");
+    draw(cx);
+    assert_eq!(find_label(&view, cx).as_deref(), Some("2 of 2"));
+    disk(&view, "zzzzzzz ab x ab", "h1", cx);
+    // A new query starts again from where the field opened, now 7 bytes on.
+    cx.simulate_keystrokes("backspace");
+    cx.simulate_input("b");
+    draw(cx);
+    assert_eq!(sel(&view, cx), 13..15);
+    assert_eq!(find_label(&view, cx).as_deref(), Some("2 of 2"));
+}

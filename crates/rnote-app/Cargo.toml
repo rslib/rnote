@@ -11,6 +11,7 @@ name = "rnote"
 path = "src/main.rs"
 
 [dependencies]
+caseless = "0.2"
 gpui-kit = { version = "0.13", default-features = false, features = ["gpui-fast", "component", "assets"] }
 notify = "9"
 nucleo = "0.5.0"

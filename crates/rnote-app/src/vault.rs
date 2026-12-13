@@ -116,7 +116,7 @@ pub struct Vault {
     /// The replay cursor of the last change record seen.
     seq: Option<i64>,
     /// The newest record before the stream started: where a catch-up starts when the
-    /// stream lags before its first record.
+    /// stream lags before its first record. No note or tree is read before it is known.
     start_seq: Option<i64>,
     /// While a catch-up reads `history`: the live records that came meanwhile, and
     /// whether the stream lagged again.
@@ -225,8 +225,6 @@ impl Vault {
                     v.slow_start = false;
                     smoke::mark(cx, "engine");
                     v.watch_events(cx);
-                    v.load_open_notes(cx);
-                    v.refresh_tree(cx);
                     v.load_recent(cx);
                     v.watch_agents(cx);
                     cx.notify();
@@ -301,8 +299,10 @@ impl Vault {
         }
     }
 
+    /// Lists the vault. Before the replay baseline is known it waits: a move between
+    /// the list and the baseline would never be replayed.
     pub fn refresh_tree(&mut self, cx: &mut Context<Self>) {
-        if self.refreshing || self.name.is_none() {
+        if self.refreshing || self.name.is_none() || self.start_seq.is_none() {
             return;
         }
         self.refreshing = true;
@@ -326,10 +326,12 @@ impl Vault {
         .detach();
     }
 
-    /// Takes the highest `seq` as the baseline, then subscribes. The stream sends
-    /// `Lagged` once the engine has registered it, so the first catch-up replays
-    /// from the baseline what came before the stream, ahead of any live record.
-    /// A failed read is tried again: a baseline of 0 would replay old moves.
+    /// Takes the highest `seq` as the baseline, then subscribes, then reads the open
+    /// notes and the tree. The stream sends `Lagged` once the engine has registered
+    /// it, so the first catch-up replays from the baseline what came before the
+    /// stream, ahead of any live record. No note is read before the baseline, so a
+    /// change the baseline covers is in every read. A failed read is tried again: a
+    /// baseline of 0 would replay old moves.
     fn watch_events(&mut self, cx: &mut Context<Self>) {
         let Some(name) = self.name.clone() else {
             return;
@@ -352,10 +354,12 @@ impl Vault {
                     Err(_) => cx.background_executor().timer(CATCH_UP_RETRY).await,
                 }
             };
-            let Ok(mut rx) = this.update(cx, |v, _| {
+            let Ok(mut rx) = this.update(cx, |v, cx| {
                 v.start_seq = Some(at);
                 let (watch, rx) = v.engine.subscribe(&name);
                 v.watch = Some(watch);
+                v.load_open_notes(cx);
+                v.refresh_tree(cx);
                 rx
             }) else {
                 return;
@@ -518,14 +522,9 @@ impl Vault {
         }
     }
 
+    /// Reads each note a view waits for, once the baseline is known.
     fn load_open_notes(&mut self, cx: &mut Context<Self>) {
-        let paths: Vec<String> = self
-            .state
-            .layout
-            .paths()
-            .iter()
-            .map(|p| p.to_string())
-            .collect();
+        let paths: Vec<String> = self.notes.keys().cloned().collect();
         for p in paths {
             self.load_note(&p, cx);
         }
@@ -541,7 +540,8 @@ impl Vault {
         self.notes
             .entry(path.to_string())
             .or_insert(NoteBody::Loading);
-        if self.name.is_none() {
+        // `watch_events` reads every waiting note once the baseline is known.
+        if self.name.is_none() || self.start_seq.is_none() {
             return;
         }
         let read = self.call::<Read>(Op::Read {
@@ -1110,21 +1110,30 @@ fn is_new(seen: Option<i64>, r: &ChangeRecord) -> bool {
 }
 
 /// The records a catch-up plays, in order: what `history` returned after `from`,
-/// then the live records held meanwhile. After another lag a held record past the
-/// end of `history` waits for the next read, since the stream may have missed one
-/// before it.
+/// then the live records held meanwhile, each once. After another lag a held record
+/// past the end of `history` waits for the next read, since the stream may have
+/// missed one before it. The replay and `rereads` both take this one list.
 fn to_play(
-    mut rows: Vec<ChangeRecord>,
+    rows: Vec<ChangeRecord>,
     held: Vec<ChangeRecord>,
     lagged: bool,
     from: i64,
 ) -> Vec<ChangeRecord> {
     let top = rows.iter().filter_map(|r| r.seq).max().unwrap_or(from);
-    rows.extend(
-        held.into_iter()
-            .filter(|r| !lagged || r.seq.is_none_or(|s| s <= top)),
-    );
-    rows
+    let mut cursor = from;
+    rows.into_iter()
+        .chain(
+            held.into_iter()
+                .filter(|r| !lagged || r.seq.is_none_or(|s| s <= top)),
+        )
+        .filter(|r| {
+            let new = is_new(Some(cursor), r);
+            if new && let Some(s) = r.seq {
+                cursor = s;
+            }
+            new
+        })
+        .collect()
 }
 
 /// The cursor for the next `history` page after `page`, or `None` when it was the last.
@@ -1176,11 +1185,11 @@ mod tests {
         let play = to_play(rows.clone(), held.clone(), true, 90);
         assert_eq!(
             seqs(&play),
-            [Some(99), Some(100), Some(100)],
+            [Some(99), Some(100)],
             "102 waits: the stream may have missed 101"
         );
         let play = to_play(rows, held, false, 90);
-        assert_eq!(seqs(&play), [Some(99), Some(100), Some(100), Some(102)]);
+        assert_eq!(seqs(&play), [Some(99), Some(100), Some(102)]);
         let play = to_play(Vec::new(), vec![rec(Some(91)), rec(Some(95))], true, 90);
         assert!(play.is_empty(), "history ended at the cursor");
     }
@@ -1232,6 +1241,20 @@ mod tests {
             ["E.md"],
             "a moved note may still wait for its first read"
         );
+    }
+
+    #[test]
+    fn a_record_from_both_history_and_the_stream_is_played_and_reread_once() {
+        let open = ["A.md".to_string(), "C.md".to_string()];
+        let moves = vec![
+            change(5, "move", "A.md", Some("B.md")),
+            change(6, "move", "C.md", Some("A.md")),
+        ];
+        let play = to_play(moves.clone(), moves, false, 4);
+        assert_eq!(seqs(&play), [Some(5), Some(6)]);
+        assert_eq!(rereads(&play, &open), ["B.md", "A.md"]);
+        let play = to_play(vec![change(5, "write", "A.md", None)], Vec::new(), false, 5);
+        assert!(play.is_empty(), "at the cursor: played before");
     }
 
     #[test]

@@ -866,12 +866,18 @@ impl EditorView {
         }
     }
 
-    /// Moves the marked text and each conflict range through `edits`. An edit that
-    /// touches the marked text ends the composition; one that touches a conflict drops it.
+    /// Moves the marked text, each conflict range and the find start through `edits`.
+    /// An edit that touches the marked text ends the composition; one that touches a
+    /// conflict drops it. The find start moves as a caret does.
     fn map_marks(&mut self, edits: &[Replace]) {
         if let Some(m) = self.marked.take() {
             self.marked = map_through(&m, edits);
         }
+        let mut origin = Selections::new(vec![Selection::cursor(self.find_origin)]);
+        for (r, len) in edits.iter().rev() {
+            origin.map_edit(r.clone(), *len);
+        }
+        self.find_origin = origin.iter().next().map_or(0, |s| s.head);
         self.conflicts
             .retain_mut(|c| match map_through(&c.range_in_merged, edits) {
                 Some(r) => {

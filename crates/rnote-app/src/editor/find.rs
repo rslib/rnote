@@ -2,8 +2,11 @@
 
 use std::ops::Range;
 
+use caseless::Caseless;
+
 /// Every match of `query` in `text`, in order and not overlapping, as byte ranges on
-/// char boundaries. Case is ignored unless `query` holds a capital letter.
+/// char boundaries. Case is ignored by Unicode case folding unless `query` holds a
+/// capital letter.
 pub fn find_all(text: &str, query: &str) -> Vec<Range<usize>> {
     if query.is_empty() {
         return Vec::new();
@@ -28,12 +31,16 @@ pub fn find_all(text: &str, query: &str) -> Vec<Range<usize>> {
         }
         return out;
     }
-    let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-    // Each lowercase char of the text, with the byte range of the char it came from:
-    // one char can lower to more than one, and a match must take all of them.
+    let needle: Vec<char> = query.chars().default_case_fold().collect();
+    // Each case-folded char of the text, with the byte range of the char it came from:
+    // one char can fold to more than one, and a match must take all of them.
     let folded: Vec<(char, Range<usize>)> = text
         .char_indices()
-        .flat_map(|(i, c)| c.to_lowercase().map(move |l| (l, i..i + c.len_utf8())))
+        .flat_map(|(i, c)| {
+            std::iter::once(c)
+                .default_case_fold()
+                .map(move |l| (l, i..i + c.len_utf8()))
+        })
         .collect();
     let mut out = Vec::new();
     let mut k = 0;
@@ -159,6 +166,20 @@ mod tests {
         for r in find_all(text, "x") {
             assert!(text.is_char_boundary(r.start) && text.is_char_boundary(r.end));
         }
+    }
+
+    #[test]
+    fn a_lowercase_query_matches_by_unicode_case_folding() {
+        let text =
+            "\u{3a3}\u{3bf}\u{3c6}\u{3b9}\u{3b1} \u{3bb}\u{3cc}\u{3b3}\u{3bf}\u{3c2} \u{3c3}x";
+        // A final sigma, a capital sigma and a small sigma fold to one letter.
+        assert_eq!(found(text, "\u{3c2}"), ["\u{3a3}", "\u{3c2}", "\u{3c3}"]);
+        assert_eq!(found(text, "\u{3c3}x"), ["\u{3c3}x"]);
+        assert_eq!(
+            found("Stra\u{df}e STRASSE", "strasse"),
+            ["Stra\u{df}e", "STRASSE"]
+        );
+        assert_eq!(found("\u{17f}a", "sa"), ["\u{17f}a"], "a long s is an s");
     }
 
     #[test]
