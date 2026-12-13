@@ -8,4 +8,4 @@ mod scan;
 
 pub use hash::{Hash, hash};
 pub use parse::{Block, BlockKind, Heading, Link, Note, Subpath, parse};
-pub use resolve::{Resolution, Resolver, link_key, note_key};
+pub use resolve::{Resolution, link_key, link_matches, name_key, note_key, pick};
