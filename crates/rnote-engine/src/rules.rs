@@ -14,7 +14,7 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
 use crate::{Error, Result};
@@ -81,63 +81,46 @@ fn builtin(a: Action) -> Rule {
 /// The rules of one vault, read again when the file's mtime changes.
 pub struct Rules {
     path: PathBuf,
-    cache: Mutex<(Option<SystemTime>, File)>,
+    cache: Mutex<(Option<SystemTime>, Arc<File>)>,
 }
+
+/// The rules as read at one moment, for checking many paths with one file check.
+pub struct View(Arc<File>);
 
 impl Rules {
     pub fn new(root: &Path) -> Rules {
         Rules {
             path: root.join(".rnote/rules.toml"),
-            cache: Mutex::new((None, File::default())),
+            cache: Mutex::new((None, Arc::new(File::default()))),
         }
     }
 
-    fn load(&self) -> Result<File> {
+    /// The current rules, read again when the file's mtime changed.
+    pub fn view(&self) -> Result<View> {
         let mut c = self.cache.lock().unwrap();
         let mtime = std::fs::metadata(&self.path)
             .and_then(|m| m.modified())
             .ok();
         if mtime != c.0 || mtime.is_none() {
-            let parsed = match std::fs::read_to_string(&self.path) {
+            let mut parsed: File = match std::fs::read_to_string(&self.path) {
                 Ok(s) => toml::from_str(&s)
                     .map_err(|e| Error::Bad(format!(".rnote/rules.toml: {}", e.message())))?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => File::default(),
                 Err(e) => return Err(e.into()),
             };
-            *c = (mtime, parsed);
+            parsed.folders = std::mem::take(&mut parsed.folders)
+                .into_iter()
+                .map(|(k, v)| (k.trim_matches('/').to_lowercase(), v))
+                .collect();
+            *c = (mtime, Arc::new(parsed));
         }
-        Ok(c.1.clone())
+        Ok(View(c.1.clone()))
     }
 
     /// The rule for `action` on `path`. Folder names match with case ignored, so
     /// another spelling of a folder on a case-insensitive disk gets the same rule.
     pub fn rule(&self, path: &str, action: Action) -> Result<Rule> {
-        let path = path.to_lowercase();
-        let path = path.as_str();
-        let write = !matches!(action, Action::Read | Action::Search);
-        if write && (path == ".rnote" || path.starts_with(".rnote/")) {
-            return Ok(Rule::Deny);
-        }
-        let f = self.load()?;
-        let mut best: Option<(usize, Rule)> = None;
-        for (folder, set) in &f.folders {
-            let folder = folder.trim_matches('/').to_lowercase();
-            let folder = folder.as_str();
-            let inside = folder.is_empty()
-                || path == folder
-                || path
-                    .strip_prefix(folder)
-                    .is_some_and(|r| r.starts_with('/'));
-            if let (true, Some(r)) = (inside, set.get(action))
-                && best.is_none_or(|(n, _)| folder.len() > n)
-            {
-                best = Some((folder.len(), r));
-            }
-        }
-        Ok(best
-            .map(|(_, r)| r)
-            .or(f.default.get(action))
-            .unwrap_or_else(|| builtin(action)))
+        Ok(self.view()?.rule(path, action))
     }
 
     /// Fails with the error a client gets when the rule is not "allow".
@@ -148,6 +131,44 @@ impl Rules {
             Rule::Ask => Err(Error::NeedsApproval(what())),
             Rule::Deny => Err(Error::Denied(what())),
         }
+    }
+}
+
+impl View {
+    /// The rule for `action` on `path`; see `Rules::rule`.
+    pub fn rule(&self, path: &str, action: Action) -> Rule {
+        let path = path.to_lowercase();
+        let path = path.as_str();
+        let write = !matches!(action, Action::Read | Action::Search);
+        if write && (path == ".rnote" || path.starts_with(".rnote/")) {
+            return Rule::Deny;
+        }
+        let mut best: Option<(usize, Rule)> = None;
+        for (folder, set) in &self.0.folders {
+            let inside = folder.is_empty()
+                || path == folder
+                || path
+                    .strip_prefix(folder.as_str())
+                    .is_some_and(|r| r.starts_with('/'));
+            if let (true, Some(r)) = (inside, set.get(action))
+                && best.is_none_or(|(n, _)| folder.len() > n)
+            {
+                best = Some((folder.len(), r));
+            }
+        }
+        best.map(|(_, r)| r)
+            .or(self.0.default.get(action))
+            .unwrap_or_else(|| builtin(action))
+    }
+
+    /// True when every note may be read and searched, so results need no filter.
+    pub fn reads_open(&self) -> bool {
+        let open = |s: &Set| {
+            [s.read, s.search]
+                .iter()
+                .all(|r| r.is_none_or(|r| r == Rule::Allow))
+        };
+        open(&self.0.default) && self.0.folders.values().all(open)
     }
 }
 

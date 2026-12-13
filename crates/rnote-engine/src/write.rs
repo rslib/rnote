@@ -59,6 +59,15 @@ impl Who {
         }
     }
 
+    /// The rules that filter what this writer sees, or `None` when it sees every note.
+    pub fn read_filter(&self, rules: &Rules) -> Result<Option<crate::rules::View>> {
+        if !matches!(self.writer, Writer::Agent(_)) {
+            return Ok(None);
+        }
+        let v = rules.view()?;
+        Ok((!v.reads_open()).then_some(v))
+    }
+
     pub(crate) fn allowed(&self, rules: &Rules, path: &str, action: Action) -> Result<bool> {
         Ok(match self.writer {
             Writer::Agent(_) => rules.rule(path, action)? == Rule::Allow,

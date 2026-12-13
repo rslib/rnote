@@ -4,13 +4,14 @@
 
 use std::collections::HashSet;
 use std::io::Read;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::prelude::*;
 
 use crate::Result;
 use crate::fsutil::open_in_vault;
 use crate::index::Update;
-use crate::vault::{self, Entry, FileMeta};
+use crate::vault::{self, Entry, FileMeta, LARGE_FILE};
 use crate::write::Vault;
 
 /// The read buffer of each hash pass worker, reused for every file it hashes.
@@ -24,13 +25,18 @@ impl Vault {
     /// each indexed file that is gone. Returns the text files left for the hash pass.
     ///
     /// A vault with an empty index is indexed in bulk with no change records:
-    /// its history starts at its first open, and each text is hashed here.
+    /// its history starts at its first open. All its texts go to the hash pass,
+    /// which saves their first copies.
     pub fn pass_quick(&self) -> Result<Vec<String>> {
         let rows = self.index.files()?;
         let entries = vault::walk(&self.root);
         if rows.is_empty() {
             self.index_cold(&entries)?;
-            return Ok(Vec::new());
+            return Ok(entries
+                .into_iter()
+                .filter(|e| vault::is_text(&e.path))
+                .map(|e| e.path)
+                .collect());
         }
         let mut seen = HashSet::with_capacity(entries.len());
         let mut changed = Vec::new();
@@ -54,8 +60,16 @@ impl Vault {
     }
 
     /// Hashes `paths` and takes in each one whose hash differs from the index.
+    /// A text that matches but has no copy in the store gets one, so the first
+    /// outside edit of a note can be rolled back.
     /// Runs on `pool`, which the daemon keeps small so requests stay fast.
-    pub fn pass_hash(&self, paths: &[String], pool: &rayon::ThreadPool) -> Result<usize> {
+    /// It skips the files left once `stop` is set.
+    pub fn pass_hash(
+        &self,
+        paths: &[String],
+        pool: &rayon::ThreadPool,
+        stop: &AtomicBool,
+    ) -> Result<usize> {
         let rows = self.index.files()?;
         let changed: Vec<&String> = pool.install(|| {
             paths
@@ -63,12 +77,21 @@ impl Vault {
                 .map_init(
                     || vec![0u8; HASH_BUF],
                     |buf, p| {
+                        if stop.load(Ordering::Relaxed) {
+                            return None;
+                        }
                         let Some(row) = rows.get(p) else {
                             return Some(p);
                         };
                         let h = open_in_vault(&self.root, p)
                             .and_then(|f| rnote_core::hash_reader(f, buf));
-                        (h.ok() != Some(row.hash)).then_some(p)
+                        if h.as_ref().ok() != Some(&row.hash) {
+                            return Some(p);
+                        }
+                        if row.size <= LARGE_FILE && !self.store.has(&row.hash) {
+                            self.save_first_copy(p, &row.hash);
+                        }
+                        None
                     },
                 )
                 .flatten()
@@ -78,6 +101,24 @@ impl Vault {
             self.observe(p)?;
         }
         Ok(changed.len())
+    }
+
+    /// Saves the text of `p` when it still has hash `h`. A failure only costs the
+    /// rollback of this note's first outside edit, so it is logged and not raised.
+    fn save_first_copy(&self, p: &str, h: &rnote_core::Hash) {
+        let mut bytes = Vec::new();
+        let read = open_in_vault(&self.root, p).and_then(|mut f| f.read_to_end(&mut bytes));
+        if read.is_err() || rnote_core::hash(&bytes) != *h {
+            return;
+        }
+        match self.store.put_lazy(&bytes) {
+            Ok((_, n)) => {
+                if let Err(e) = self.history.add_store_bytes(n as i64) {
+                    eprintln!("rnote-engine: store size: {e}");
+                }
+            }
+            Err(e) => eprintln!("rnote-engine: first copy of {p}: {e}"),
+        }
     }
 
     fn index_cold(&self, entries: &[Entry]) -> Result<()> {
@@ -124,7 +165,14 @@ mod tests {
             .build()
             .unwrap();
         let v = Vault::open(&root, &d.path().join("data")).unwrap();
-        assert!(v.pass_quick().unwrap().is_empty());
+        let all = v.pass_quick().unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(
+            v.pass_hash(&all, &pool, &AtomicBool::new(false)).unwrap(),
+            0
+        );
+        let a = v.index.files().unwrap()["a.md"].hash;
+        assert_eq!(v.store.get(&a).unwrap(), b"aaaa [[b]]\n");
         assert_eq!(v.index.backlinks("b.md").unwrap().len(), 1);
         assert!(v.history.list(None, 10).unwrap().is_empty());
         drop(v);
@@ -145,8 +193,14 @@ mod tests {
         let same = v.pass_quick().unwrap();
         assert_eq!(same, ["b.md"]);
         assert_eq!(v.history.list(None, 10).unwrap().len(), 3);
-        assert_eq!(v.pass_hash(&same, &pool).unwrap(), 1);
-        assert_eq!(v.pass_hash(&same, &pool).unwrap(), 0);
+        assert_eq!(
+            v.pass_hash(&same, &pool, &AtomicBool::new(false)).unwrap(),
+            1
+        );
+        assert_eq!(
+            v.pass_hash(&same, &pool, &AtomicBool::new(false)).unwrap(),
+            0
+        );
         let recs = v.history.list(None, 10).unwrap();
         assert_eq!(recs.len(), 4);
         assert!(recs.iter().all(|r| r.writer == "outside"));

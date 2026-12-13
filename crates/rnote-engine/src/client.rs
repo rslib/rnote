@@ -59,8 +59,7 @@ fn engine_exe() -> PathBuf {
 
 fn spawn_engine() -> io::Result<()> {
     use std::os::unix::process::CommandExt;
-    let rt = runtime_dir();
-    std::fs::create_dir_all(&rt)?;
+    let rt = crate::registry::ensure_runtime_dir()?;
     let log = std::fs::File::options()
         .create(true)
         .append(true)

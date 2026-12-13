@@ -40,6 +40,29 @@ pub fn runtime_dir() -> PathBuf {
     }
 }
 
+/// Creates the runtime folder if needed and checks that it is a real folder (not
+/// a link) owned by this user, then sets mode 0700. Another user may create
+/// `/tmp/rnote-<uid>` first, so the folder is never trusted as found.
+pub fn ensure_runtime_dir() -> io::Result<PathBuf> {
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+    let rt = runtime_dir();
+    match fs::DirBuilder::new().mode(0o700).create(&rt) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    let m = fs::symlink_metadata(&rt)?;
+    if !m.is_dir() || m.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is not a folder owned by this user", rt.display()),
+        ));
+    }
+    if m.mode() & 0o777 != 0o700 {
+        fs::set_permissions(&rt, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(rt)
+}
+
 pub fn socket_path(runtime: &Path) -> PathBuf {
     runtime.join("engine.sock")
 }
@@ -84,16 +107,34 @@ fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
     crate::fsutil::rename_synced(&tmp, path, false)
 }
 
+/// A vault ID names the vault's data folder, so it must be 32 lowercase hex digits.
+fn valid_id(id: &str) -> bool {
+    id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 fn vault_id(root: &Path) -> io::Result<Option<String>> {
-    match fs::read_to_string(root.join(".rnote/vault.toml")) {
-        Ok(s) => Ok(Some(toml::from_str::<VaultFile>(&s).map_err(bad)?.id)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
+    let mut s = String::new();
+    match crate::fsutil::open_in_vault(root, ".rnote/vault.toml") {
+        Ok(mut f) => f.read_to_string(&mut s)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let id = toml::from_str::<VaultFile>(&s).map_err(bad)?.id;
+    if !valid_id(&id) {
+        return Err(bad(format!("{}: bad vault id", root.display())));
     }
+    Ok(Some(id))
 }
 
 fn set_vault_id(root: &Path, id: &str) -> io::Result<()> {
-    fs::create_dir_all(root.join(".rnote"))?;
+    let dir = root.join(".rnote");
+    match fs::create_dir(&dir) {
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+        _ => {}
+    }
+    if !fs::symlink_metadata(&dir)?.is_dir() {
+        return Err(bad(format!("{} is not a folder", dir.display())));
+    }
     let text = toml::to_string(&VaultFile { id: id.to_string() }).map_err(bad)?;
     write_atomic(&root.join(".rnote/vault.toml"), &text)
 }
@@ -103,7 +144,17 @@ impl Registry {
         fs::create_dir_all(data)?;
         let file = data.join("vaults.toml");
         let map = match fs::read_to_string(&file) {
-            Ok(s) => toml::from_str::<MapFile>(&s).map_err(bad)?.vaults,
+            Ok(s) => {
+                let mut v = toml::from_str::<MapFile>(&s).map_err(bad)?.vaults;
+                v.retain(|name, e| {
+                    let ok = valid_id(&e.id);
+                    if !ok {
+                        eprintln!("rnote-engine: vaults.toml: {name} has a bad id, skipped");
+                    }
+                    ok
+                });
+                v
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => return Err(e),
         };
@@ -189,6 +240,7 @@ mod tests {
         let mut r = Registry::load(&data).unwrap();
         let (name, e) = r.open(&a).unwrap();
         assert_eq!(name, "Notes");
+        assert!(valid_id(&e.id));
         assert_eq!(r.open(&a).unwrap(), (name.clone(), e.clone()));
 
         let copy = d.path().join("Copy");
@@ -206,5 +258,33 @@ mod tests {
 
         let r2 = Registry::load(&data).unwrap();
         assert_eq!(r2.vaults().count(), 2);
+    }
+
+    #[test]
+    fn a_bad_id_or_a_linked_rnote_folder_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let mut r = Registry::load(&d.path().join("data")).unwrap();
+        let v = d.path().join("V");
+        fs::create_dir_all(v.join(".rnote")).unwrap();
+        fs::write(v.join(".rnote/vault.toml"), "id = \"../../etc\"\n").unwrap();
+        assert!(r.open(&v).is_err());
+
+        let w = d.path().join("W");
+        fs::create_dir(&w).unwrap();
+        std::os::unix::fs::symlink(d.path(), w.join(".rnote")).unwrap();
+        assert!(r.open(&w).is_err());
+
+        fs::write(
+            d.path().join("data/vaults.toml"),
+            "[vaults.x]\nid = \"..\"\npath = \"/tmp\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            Registry::load(&d.path().join("data"))
+                .unwrap()
+                .vaults()
+                .count(),
+            0
+        );
     }
 }

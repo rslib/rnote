@@ -551,8 +551,30 @@ impl Index {
     }
 
     pub fn search(&self, root: &Path, query: &str, limit: usize) -> Result<Vec<Hit>> {
+        self.search_where(root, query, limit, None)
+    }
+
+    /// `search` with only the paths `keep` accepts counted toward `limit`.
+    pub fn search_where(
+        &self,
+        root: &Path,
+        query: &str,
+        limit: usize,
+        keep: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<Vec<Hit>> {
         let q = parse_query(query);
-        self.read(|c| search::run(c, root, &q, limit))
+        self.read(|c| search::run(c, root, &q, limit, keep))
+    }
+
+    /// Each tag with each path that holds it, for counts under folder rules.
+    pub fn tag_paths(&self) -> Result<Vec<(String, String)>> {
+        self.read(|c| {
+            let mut st = c.prepare(
+                "SELECT t.tag, f.path FROM tags t JOIN files f ON f.id = t.file ORDER BY t.tag",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
     }
 }
 

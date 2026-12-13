@@ -155,7 +155,14 @@ fn like_escape(s: &str) -> String {
         .replace('_', "\\_")
 }
 
-pub(crate) fn run(c: &Connection, root: &Path, q: &Query, limit: usize) -> Result<Vec<Hit>> {
+/// Runs `q`. `keep`, when given, drops paths before the limit counts them.
+pub(crate) fn run(
+    c: &Connection,
+    root: &Path,
+    q: &Query,
+    limit: usize,
+    keep: Option<&dyn Fn(&str) -> bool>,
+) -> Result<Vec<Hit>> {
     if q.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
@@ -223,7 +230,7 @@ pub(crate) fn run(c: &Connection, root: &Path, q: &Query, limit: usize) -> Resul
     } else {
         " ORDER BY m.rank"
     };
-    if groups.is_empty() {
+    if groups.is_empty() && keep.is_none() {
         sql += " LIMIT ?";
         args.push(Value::Integer(limit as i64));
     }
@@ -236,6 +243,9 @@ pub(crate) fn run(c: &Connection, root: &Path, q: &Query, limit: usize) -> Resul
         && let Some(r) = rows.next()?
     {
         let path = r.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
+        if keep.is_some_and(|k| !k(path)) {
+            continue;
+        }
         if words.is_empty() && groups.is_empty() {
             hits.push(Hit {
                 path: path.to_string(),
@@ -367,10 +377,8 @@ fn check_lines(
         let line = if raw.is_ascii() {
             Line::Ascii(raw)
         } else {
-            lower.clear();
-            for c in String::from_utf8_lossy(raw).chars() {
-                lower.extend(c.to_lowercase());
-            }
+            // Whole-string lowercase, as the query uses: a char at a time misses final sigma.
+            *lower = String::from_utf8_lossy(raw).to_lowercase();
             Line::Folded(lower)
         };
         for (i, (g, neg)) in groups.iter().enumerate() {
@@ -474,6 +482,16 @@ mod tests {
         })
         .unwrap();
         assert_eq!(got, [(1, 1), (2, long.len()), (3, 4)]);
+    }
+
+    #[test]
+    fn a_greek_final_sigma_matches() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().canonicalize().unwrap();
+        std::fs::write(root.join("g.md"), "Η ΟΔΟΣ εδώ\n").unwrap();
+        let groups = [(vec!["ΟΔΟΣ".to_lowercase()], false)];
+        let hit = check_lines(&root, "g.md", &[], &groups, &mut Scratch::default());
+        assert!(hit.is_some());
     }
 
     #[test]

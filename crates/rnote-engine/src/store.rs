@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rnote_core::Hash;
 
-use crate::fsutil::{rename_synced, sync_dir, write_new};
+use crate::fsutil::{rename_noreplace, rename_synced, sync_dir, write_new};
 
 /// zstd level for snapshots: fast, and notes compress well at it.
 const LEVEL: i32 = 3;
@@ -55,6 +55,16 @@ impl Store {
 
     /// Saves `bytes` durably and returns its hash and the stored size, 0 when it was there already.
     pub fn put(&self, bytes: &[u8]) -> io::Result<(Hash, u64)> {
+        self.put_with(bytes, true)
+    }
+
+    /// Like `put` with no fsync, for the first copies of a vault's notes. A copy a
+    /// crash tears fails its hash check in `get`, which removes it for a later `put`.
+    pub fn put_lazy(&self, bytes: &[u8]) -> io::Result<(Hash, u64)> {
+        self.put_with(bytes, false)
+    }
+
+    fn put_with(&self, bytes: &[u8], sync: bool) -> io::Result<(Hash, u64)> {
         let h = rnote_core::hash(bytes);
         let path = self.path(&h);
         if path.exists() {
@@ -75,22 +85,48 @@ impl Store {
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_file(&tmp);
-        write_new(&tmp, packed)?;
-        match rename_synced(&tmp, &path, true) {
+        let renamed = if sync {
+            write_new(&tmp, packed).and_then(|()| rename_synced(&tmp, &path, true))
+        } else {
+            fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .and_then(|mut f| std::io::Write::write_all(&mut f, packed))
+                .and_then(|()| rename_noreplace(&tmp, &path))
+        };
+        match renamed {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                 fs::remove_file(&tmp)?;
                 return Ok((h, 0));
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
         }
-        sync_dir(&self.dir)?;
+        if sync {
+            sync_dir(&self.dir)?;
+        }
         Ok((h, packed.len() as u64))
     }
 
-    /// The text with hash `h`, checked against `h`.
+    /// The text with hash `h`, checked against `h`. A damaged copy is removed, so
+    /// the next `put` of the same text writes it again.
     pub fn get(&self, h: &Hash) -> io::Result<Vec<u8>> {
-        let packed = fs::read(self.path(h))?;
+        let path = self.path(h);
+        let r = self.read_checked(&path, h);
+        if r.as_ref()
+            .is_err_and(|e| e.kind() == io::ErrorKind::InvalidData)
+        {
+            let _ = fs::remove_file(&path);
+        }
+        r
+    }
+
+    fn read_checked(&self, path: &Path, h: &Hash) -> io::Result<Vec<u8>> {
+        let packed = fs::read(path)?;
         let size = zstd::zstd_safe::get_frame_content_size(&packed)
             .ok()
             .flatten()
@@ -104,7 +140,8 @@ impl Store {
         self.unpacker
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .decompress_to_buffer(&packed, &mut bytes)?;
+            .decompress_to_buffer(&packed, &mut bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if rnote_core::hash(&bytes) != *h {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

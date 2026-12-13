@@ -61,8 +61,9 @@ impl Dirs {
         let child = self.command().spawn().unwrap();
         let sock = self.run.path().join("engine.sock");
         let until = Instant::now() + WAIT;
-        while !sock.exists() {
-            assert!(Instant::now() < until, "the engine socket never appeared");
+        // The socket file exists a moment before the engine listens on it.
+        while std::os::unix::net::UnixStream::connect(&sock).is_err() {
+            assert!(Instant::now() < until, "the engine never listened");
             std::thread::sleep(Duration::from_millis(10));
         }
         Engine { child, sock }
@@ -260,4 +261,160 @@ async fn one_engine_runs_and_a_restart_reopens_its_vaults() {
     )
     .await;
     assert!(read["text"].as_str().unwrap().contains("[[b]]"));
+}
+
+/// Waits until `f` gives `Some`, polling the engine.
+async fn until<T>(what: &str, mut f: impl AsyncFnMut() -> Option<T>) -> T {
+    let end = Instant::now() + WAIT;
+    loop {
+        if let Some(v) = f().await {
+            return v;
+        }
+        assert!(Instant::now() < end, "{what} never happened");
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+#[tokio::test]
+async fn the_first_outside_edit_rolls_back() {
+    let d = Dirs::new();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    until("the hash pass", async || {
+        let s = call(&mut c, None, None, Op::Status).await;
+        (s["vaults"][0]["hashed"] == true).then_some(())
+    })
+    .await;
+
+    std::fs::write(d.vault.path().join("b.md"), "outside\n").unwrap();
+    let id = until("the outside record", async || {
+        let op = Op::History {
+            path: Some("b.md".into()),
+            limit: 5,
+        };
+        let h = call(&mut c, vault, None, op).await;
+        h[0]["id"].as_i64()
+    })
+    .await;
+    call(&mut c, vault, None, Op::Rollback { change: id }).await;
+    assert_eq!(
+        std::fs::read_to_string(d.vault.path().join("b.md")).unwrap(),
+        "# B\n\nplain text\n"
+    );
+}
+
+#[tokio::test]
+async fn read_rules_hide_notes_from_every_query() {
+    let d = Dirs::new();
+    let root = d.vault.path();
+    std::fs::create_dir(root.join("Secret")).unwrap();
+    std::fs::write(root.join("Secret/s.md"), "hidden [[b]] #topic #private\n").unwrap();
+    std::fs::create_dir(root.join(".rnote")).unwrap();
+    std::fs::write(
+        root.join(".rnote/rules.toml"),
+        "[folders.secret]\nread = \"deny\"\n",
+    )
+    .unwrap();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    let agent = Some("codex");
+
+    let list = call(
+        &mut c,
+        vault,
+        agent,
+        Op::List {
+            folder: String::new(),
+        },
+    )
+    .await;
+    assert_eq!(paths(&list, "path"), ["a.md", "b.md"]);
+    let q = Op::Search {
+        query: "hidden".into(),
+        limit: 1,
+    };
+    assert!(
+        call(&mut c, vault, agent, q)
+            .await
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let back = call(
+        &mut c,
+        vault,
+        agent,
+        Op::Backlinks {
+            path: "b.md".into(),
+        },
+    )
+    .await;
+    assert_eq!(paths(&back, "src"), ["a.md"]);
+    let near = call(
+        &mut c,
+        vault,
+        agent,
+        Op::Nearby {
+            path: "b.md".into(),
+            depth: 1,
+        },
+    )
+    .await;
+    assert_eq!(near, serde_json::json!(["a.md"]));
+    let tags = call(&mut c, vault, agent, Op::Tags).await;
+    assert_eq!(tags, serde_json::json!([{ "tag": "topic", "count": 1 }]));
+
+    // The app is not bound by folder rules.
+    let tags = call(&mut c, vault, None, Op::Tags).await;
+    assert_eq!(tags.as_array().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn a_folder_replaced_by_a_file_leaves_no_rows() {
+    let d = Dirs::new();
+    let root = d.vault.path();
+    std::fs::create_dir(root.join("f")).unwrap();
+    std::fs::write(root.join("f/x.md"), "x\n").unwrap();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+
+    std::fs::remove_dir_all(root.join("f")).unwrap();
+    std::fs::write(root.join("f"), "now a file\n").unwrap();
+    until("the folder rows to go", async || {
+        let list = call(
+            &mut c,
+            vault,
+            None,
+            Op::List {
+                folder: String::new(),
+            },
+        )
+        .await;
+        (!paths(&list, "path").contains(&"f/x.md".to_string())).then_some(())
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn two_opens_at_once_start_the_vault_once() {
+    let d = Dirs::new();
+    let e = d.start();
+    let mut a = Client::connect_to(&e.sock).await.unwrap();
+    let mut b = Client::connect_to(&e.sock).await.unwrap();
+    let op = Op::OpenVault {
+        path: d.vault_path(),
+    };
+    let (x, y) = tokio::join!(
+        a.call_as::<Value>(None, None, &op),
+        b.call_as::<Value>(None, None, &op)
+    );
+    assert_eq!(x.unwrap()["name"], y.unwrap()["name"]);
+    let status = call(&mut a, None, None, Op::Status).await;
+    assert_eq!(status["vaults"].as_array().unwrap().len(), 1);
 }

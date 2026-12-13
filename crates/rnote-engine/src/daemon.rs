@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use notify::Watcher;
 use rnote_core::Hash;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, mpsc, watch};
 
@@ -26,10 +26,23 @@ use crate::{Error, Result, vault};
 /// Threads for the hash pass, kept low so the pass never slows a reply.
 const HASH_THREADS: usize = 2;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum State {
+    Starting,
+    Ready,
+    Failed(String),
+}
+
+/// A batch of file events, or `Rescan` when the watcher lost events.
+enum Watched {
+    Paths(Vec<PathBuf>),
+    Rescan,
+}
+
 struct Slot {
     vault: Arc<Vault>,
-    /// True once the quick pass ends; requests wait for it.
-    ready: watch::Sender<bool>,
+    /// Requests wait while this is `Starting`, which ends with the quick pass.
+    state: watch::Sender<State>,
     /// True once the hash pass ends; until then the engine is not idle.
     hashed: AtomicBool,
     watcher: Mutex<Option<notify::RecommendedWatcher>>,
@@ -39,8 +52,15 @@ pub struct Engine {
     data: PathBuf,
     registry: Mutex<Registry>,
     vaults: Mutex<HashMap<String, Arc<Slot>>>,
+    /// Held across a vault's open, so two opens of one vault start it once.
+    starting: tokio::sync::Mutex<()>,
     hash_pool: Arc<rayon::ThreadPool>,
     shutdown: Notify,
+    /// Every piece of vault work holds a read guard; shutdown takes the write
+    /// guard, so it waits for them before it lets the lock go.
+    busy: Arc<tokio::sync::RwLock<()>>,
+    /// Set at shutdown; the hash pass stops early when it sees it.
+    stopping: Arc<AtomicBool>,
 }
 
 async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T> + Send + 'static) -> Result<T> {
@@ -61,8 +81,11 @@ impl Engine {
             data,
             registry: Mutex::new(registry),
             vaults: Mutex::new(HashMap::new()),
+            starting: tokio::sync::Mutex::new(()),
             hash_pool: Arc::new(hash_pool),
             shutdown: Notify::new(),
+            busy: Arc::new(tokio::sync::RwLock::new(())),
+            stopping: Arc::new(AtomicBool::new(false)),
         }))
     }
 
@@ -84,40 +107,51 @@ impl Engine {
     /// Opens a vault and runs its start in the background: watch (held), recovery,
     /// quick pass, then the held events, then the hash pass.
     async fn start(self: &Arc<Self>, name: String, entry: Entry) -> Result<Arc<Slot>> {
+        let _one = self.starting.lock().await;
         if let Some(s) = self.vaults.lock().unwrap().get(&name)
             && s.vault.root == entry.path
+            && !matches!(*s.state.borrow(), State::Failed(_))
         {
             return Ok(s.clone());
         }
         let data = self.data.join(&entry.id);
         let root = entry.path.clone();
         let v = Arc::new(blocking(move || Vault::open(&root, &data)).await?);
-        let (tx, rx) = mpsc::unbounded_channel::<Vec<PathBuf>>();
+        let (tx, rx) = mpsc::unbounded_channel::<Watched>();
         let mut w = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
-            if let Ok(ev) = ev
-                && !ev.kind.is_access()
-            {
-                let _ = tx.send(ev.paths);
-            }
+            let msg = match ev {
+                Ok(ev) if ev.need_rescan() => Watched::Rescan,
+                Ok(ev) if ev.kind.is_access() => return,
+                Ok(ev) => Watched::Paths(ev.paths),
+                Err(_) => Watched::Rescan,
+            };
+            let _ = tx.send(msg);
         })
         .map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
         w.watch(&v.root, notify::RecursiveMode::Recursive)
             .map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
         let slot = Arc::new(Slot {
             vault: v,
-            ready: watch::Sender::new(false),
+            state: watch::Sender::new(State::Starting),
             hashed: AtomicBool::new(false),
             watcher: Mutex::new(Some(w)),
         });
-        self.vaults
+        let old = self
+            .vaults
             .lock()
             .unwrap()
             .insert(name.clone(), slot.clone());
+        if let Some(old) = old {
+            // A moved vault: its old watch stops, which ends its event loop.
+            old.watcher.lock().unwrap().take();
+        }
         let me = self.clone();
         let s = slot.clone();
         tokio::spawn(async move {
             if let Err(e) = me.run_start(&s, rx).await {
                 eprintln!("rnote-engine: vault {name}: {e}");
+                s.watcher.lock().unwrap().take();
+                s.state.send_replace(State::Failed(e.to_string()));
             }
         });
         Ok(slot)
@@ -126,20 +160,25 @@ impl Engine {
     async fn run_start(
         &self,
         s: &Arc<Slot>,
-        mut rx: mpsc::UnboundedReceiver<Vec<PathBuf>>,
+        mut rx: mpsc::UnboundedReceiver<Watched>,
     ) -> Result<()> {
         let v = s.vault.clone();
+        let guard = self.busy.clone().read_owned().await;
         let same = blocking(move || {
+            let _guard = guard;
             v.recover()?;
             v.pass_quick()
         })
         .await?;
-        s.ready.send_replace(true);
+        s.state.send_replace(State::Ready);
         let v = s.vault.clone();
         let pool = self.hash_pool.clone();
+        let stop = self.stopping.clone();
+        let guard = self.busy.clone().read_owned().await;
         let (done_tx, mut done_rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn_blocking(move || {
-            let r = v.pass_hash(&same, &pool);
+            let _guard = guard;
+            let r = v.pass_hash(&same, &pool, &stop);
             let _ = done_tx.send(r);
         });
         let mut hashing = true;
@@ -152,14 +191,28 @@ impl Engine {
                     }
                     s.hashed.store(true, Ordering::Release);
                 }
-                paths = rx.recv() => {
-                    let Some(paths) = paths else { break };
-                    let mut all: BTreeSet<PathBuf> = paths.into_iter().collect();
-                    while let Ok(more) = rx.try_recv() {
-                        all.extend(more);
+                msg = rx.recv() => {
+                    let Some(msg) = msg else { break };
+                    let mut rescan = false;
+                    let mut all = BTreeSet::new();
+                    for m in std::iter::once(msg).chain(std::iter::from_fn(|| rx.try_recv().ok())) {
+                        match m {
+                            Watched::Paths(p) => all.extend(p),
+                            Watched::Rescan => rescan = true,
+                        }
                     }
                     let v = s.vault.clone();
-                    if let Err(e) = blocking(move || observe_paths(&v, &all)).await {
+                    let guard = self.busy.clone().read_owned().await;
+                    let r = blocking(move || {
+                        let _guard = guard;
+                        if rescan {
+                            v.pass_quick().map(drop)
+                        } else {
+                            observe_paths(&v, &all)
+                        }
+                    })
+                    .await;
+                    if let Err(e) = r {
                         eprintln!("rnote-engine: watch: {e}");
                     }
                 }
@@ -177,9 +230,18 @@ impl Engine {
             .get(name)
             .cloned()
             .ok_or_else(|| Error::NotFound(format!("vault {name}")))?;
-        let mut rx = s.ready.subscribe();
-        let _ = rx.wait_for(|r| *r).await;
-        Ok(s)
+        let mut rx = s.state.subscribe();
+        let state = rx
+            .wait_for(|st| *st != State::Starting)
+            .await
+            .map(|st| st.clone())
+            .unwrap_or(State::Failed("the vault stopped".into()));
+        match state {
+            State::Failed(e) => Err(Error::Io(io::Error::other(format!(
+                "vault {name} failed to start: {e}"
+            )))),
+            _ => Ok(s),
+        }
     }
 
     /// Runs one request and writes its result as JSON into `out`.
@@ -205,7 +267,7 @@ impl Engine {
                         json!({
                             "name": n,
                             "path": s.vault.root,
-                            "ready": *s.ready.borrow(),
+                            "ready": *s.state.borrow() == State::Ready,
                             "hashed": s.hashed.load(Ordering::Acquire),
                         })
                     })
@@ -216,8 +278,10 @@ impl Engine {
             op => {
                 let s = self.slot(req.vault.as_deref()).await?;
                 let agent = req.agent;
+                let guard = self.busy.clone().read_owned().await;
                 let mut buf = std::mem::take(out);
                 let (buf, r) = tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
                     let r = run_op(&s.vault, agent, op, &mut buf);
                     (buf, r)
                 })
@@ -260,12 +324,16 @@ fn put<T: serde::Serialize>(out: &mut Vec<u8>, v: T) -> Result<()> {
 }
 
 fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result<()> {
-    use crate::rules::Action;
+    use crate::rules::{Action, Rule};
     let w = who(&agent, None);
+    let filter = w.read_filter(&v.rules)?;
     match op {
         Op::List { folder } => {
             w.check(&v.rules, folder.trim_matches('/'), Action::Read)?;
-            let rows = v.index.list(&folder)?;
+            let mut rows = v.index.list(&folder)?;
+            if let Some(f) = &filter {
+                rows.retain(|r| f.rule(&r.path, Action::Read) == Rule::Allow);
+            }
             #[derive(serde::Serialize)]
             struct Row<'a> {
                 path: &'a str,
@@ -300,7 +368,14 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
         }
         Op::Search { query, limit } => {
             w.check(&v.rules, "", Action::Search)?;
-            put(out, v.index.search(&v.root, &query, limit)?)
+            let keep = filter.as_ref().map(|f| {
+                move |p: &str| {
+                    f.rule(p, Action::Search) == Rule::Allow
+                        && f.rule(p, Action::Read) == Rule::Allow
+                }
+            });
+            let keep = keep.as_ref().map(|k| k as &dyn Fn(&str) -> bool);
+            put(out, v.index.search_where(&v.root, &query, limit, keep)?)
         }
         Op::Create { path, text, reason } => {
             put(out, v.create(&path, text.as_bytes(), &who(&agent, reason))?)
@@ -336,15 +411,35 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
         }
         Op::Backlinks { path } => {
             w.check(&v.rules, &path, Action::Read)?;
-            put(out, v.index.backlinks(&path)?)
+            let mut rows = v.index.backlinks(&path)?;
+            if let Some(f) = &filter {
+                rows.retain(|r| f.rule(&r.src, Action::Read) == Rule::Allow);
+            }
+            put(out, rows)
         }
         Op::Outlinks { path } => {
             w.check(&v.rules, &path, Action::Read)?;
-            put(out, v.index.outlinks(&path)?)
+            let mut rows = v.index.outlinks(&path)?;
+            if let Some(f) = &filter {
+                // The link text is in the readable note; only where it leads is hidden.
+                for r in &mut rows {
+                    if r.resolved
+                        .as_ref()
+                        .is_some_and(|p| f.rule(p, Action::Read) != Rule::Allow)
+                    {
+                        r.resolved = None;
+                    }
+                }
+            }
+            put(out, rows)
         }
         Op::Nearby { path, depth } => {
             w.check(&v.rules, &path, Action::Read)?;
-            put(out, v.index.nearby(&path, depth.min(5))?)
+            let mut paths = v.index.nearby(&path, depth.min(5))?;
+            if let Some(f) = &filter {
+                paths.retain(|p| f.rule(p, Action::Read) == Rule::Allow);
+            }
+            put(out, paths)
         }
         Op::Tags => {
             #[derive(serde::Serialize)]
@@ -352,7 +447,22 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
                 tag: &'a str,
                 count: u32,
             }
-            let tags = v.index.tags()?;
+            let tags = match &filter {
+                None => v.index.tags()?,
+                Some(f) => {
+                    let mut tags: Vec<(String, u32)> = Vec::new();
+                    for (tag, p) in v.index.tag_paths()? {
+                        if f.rule(&p, Action::Read) != Rule::Allow {
+                            continue;
+                        }
+                        match tags.last_mut() {
+                            Some((t, n)) if *t == tag => *n += 1,
+                            _ => tags.push((tag, 1)),
+                        }
+                    }
+                    tags
+                }
+            };
             put(
                 out,
                 Seq(tags.iter().map(|(tag, count)| Tag { tag, count: *count })),
@@ -366,9 +476,11 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
     }
 }
 
-/// Takes in file events. A folder event covers every file under it, and a path
-/// that is gone also covers the indexed files that were under it.
+/// Takes in file events. A folder event covers every file under it, and any
+/// event also covers the indexed files under that path, so a folder that is gone
+/// or became a file leaves no rows behind.
 fn observe_paths(v: &Vault, paths: &BTreeSet<PathBuf>) -> Result<()> {
+    let mut todo = BTreeSet::new();
     for abs in paths {
         let Ok(rel) = abs.strip_prefix(&v.root) else {
             continue;
@@ -379,57 +491,68 @@ fn observe_paths(v: &Vault, paths: &BTreeSet<PathBuf>) -> Result<()> {
         if vault::is_ignored(rel) {
             continue;
         }
-        let meta = fs::symlink_metadata(abs);
-        if meta.as_ref().is_ok_and(|m| m.is_dir()) {
-            for e in vault::walk(abs) {
-                v.observe(&format!("{rel}/{}", e.path))?;
-            }
+        if fs::symlink_metadata(abs).is_ok_and(|m| m.is_dir()) {
+            todo.extend(
+                vault::walk(abs)
+                    .into_iter()
+                    .map(|e| format!("{rel}/{}", e.path)),
+            );
         } else {
-            v.observe(rel)?;
+            todo.insert(rel.to_string());
         }
-        if meta.is_err() {
-            for row in v.index.list(rel)? {
-                v.observe(&row.path)?;
-            }
-        }
+        todo.extend(v.index.list(rel)?.into_iter().map(|r| r.path));
+    }
+    for rel in &todo {
+        v.observe(rel)?;
     }
     Ok(())
 }
+
+/// The longest request line; a whole-note write must fit.
+const MAX_LINE: u64 = 64 << 20;
+/// Buffer capacity a connection keeps between requests; one large request does not pin its memory.
+const KEEP_BUF: usize = 1 << 20;
 
 async fn serve(engine: Arc<Engine>, stream: UnixStream) {
     use std::io::Write as _;
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
-    // One request line, one result and one reply buffer per connection, reused for every request.
+    // One request line and one reply buffer per connection, reused for every request.
+    // The result is serialized straight after the reply header, so it is never copied.
     let mut line = String::new();
-    let mut result = Vec::new();
     let mut reply = Vec::new();
     loop {
         line.clear();
-        match reader.read_line(&mut line).await {
+        reply.clear();
+        if line.capacity() > KEEP_BUF {
+            line.shrink_to(KEEP_BUF);
+        }
+        if reply.capacity() > KEEP_BUF {
+            reply.shrink_to(KEEP_BUF);
+        }
+        match (&mut reader).take(MAX_LINE).read_line(&mut line).await {
             Ok(0) | Err(_) => break,
+            Ok(_) if !line.ends_with('\n') && line.len() as u64 == MAX_LINE => {
+                let _ = w.write_all(b"{\"id\":0,\"error\":{\"kind\":\"bad\",\"message\":\"request too long\"}}\n").await;
+                break;
+            }
             Ok(_) => {}
         }
-        reply.clear();
-        result.clear();
         let mut stop = false;
-        let (id, outcome) = match serde_json::from_str::<Request>(&line) {
+        let req = serde_json::from_str::<Request>(&line);
+        let id = req.as_ref().map_or(0, |r| r.id);
+        let _ = write!(reply, "{{\"id\":{id},\"ok\":");
+        let outcome = match req {
             Ok(req) => {
                 stop = matches!(req.op, Op::Shutdown);
-                (req.id, engine.handle(req, &mut result).await)
+                engine.handle(req, &mut reply).await
             }
-            Err(e) => (0, Err(Error::Bad(format!("bad request: {e}")))),
+            Err(e) => Err(Error::Bad(format!("bad request: {e}"))),
         };
-        let _ = write!(reply, "{{\"id\":{id},");
-        match outcome {
-            Ok(()) => {
-                reply.extend_from_slice(b"\"ok\":");
-                reply.extend_from_slice(&result);
-            }
-            Err(e) => {
-                reply.extend_from_slice(b"\"error\":");
-                let _ = serde_json::to_writer(&mut reply, &ErrorBody::from(&e));
-            }
+        if let Err(e) = outcome {
+            reply.clear();
+            let _ = write!(reply, "{{\"id\":{id},\"error\":");
+            let _ = serde_json::to_writer(&mut reply, &ErrorBody::from(&e));
         }
         reply.extend_from_slice(b"}\n");
         if w.write_all(&reply).await.is_err() {
@@ -443,9 +566,7 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
 
 /// Runs the engine until a `shutdown` request or SIGTERM.
 pub async fn run() -> io::Result<()> {
-    let rt = registry::runtime_dir();
-    fs::create_dir_all(&rt)?;
-    fs::set_permissions(&rt, fs::Permissions::from_mode(0o700))?;
+    let rt = registry::ensure_runtime_dir()?;
     let lock = fs::File::options()
         .create(true)
         .truncate(false)
@@ -481,9 +602,12 @@ pub async fn run() -> io::Result<()> {
             _ = tokio::signal::ctrl_c() => break,
         }
     }
+    engine.stopping.store(true, Ordering::Release);
     for s in engine.vaults.lock().unwrap().values() {
         s.watcher.lock().unwrap().take();
     }
+    // New requests now wait behind this guard until the process ends.
+    let _all = engine.busy.write().await;
     let _ = fs::remove_file(&sock);
     drop(lock);
     Ok(())
