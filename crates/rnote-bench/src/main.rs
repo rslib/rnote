@@ -1,0 +1,436 @@
+//! The piece 1 benchmark: builds a vault, runs the real engine and `rnote-mcp`
+//! binaries on it, prints each number against its limit and exits 1 on a miss.
+//!
+//! `cargo run --release -p rnote-bench -- --notes 100000 [--idle-secs 10] [--clients 32]`
+
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use rmcp::ServiceExt;
+use rmcp::model::{CallToolRequestParams, ClientConfig, Implementation};
+use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
+use rnote_engine::client::Client;
+use rnote_engine::proto::Op;
+use serde_json::{Value, json};
+
+const USAGE: &str = "usage: rnote-bench [--notes N] [--idle-secs S] [--clients C] [--dir PATH]";
+
+struct Args {
+    notes: usize,
+    idle: u64,
+    clients: usize,
+    /// Keeps the vault and the engine data here between runs, so a second run
+    /// skips the generator and the first open. A temp folder when not given.
+    dir: Option<PathBuf>,
+}
+
+fn args() -> Result<Args, String> {
+    let mut a = Args {
+        notes: 100_000,
+        idle: 10,
+        clients: 32,
+        dir: None,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(k) = it.next() {
+        let mut num = || -> Result<u64, String> {
+            it.next()
+                .and_then(|v| v.parse().ok())
+                .ok_or(format!("{k} needs a number\n{USAGE}"))
+        };
+        match k.as_str() {
+            "--notes" => a.notes = num()? as usize,
+            "--idle-secs" => a.idle = num()?,
+            "--clients" => a.clients = num()? as usize,
+            "--dir" => a.dir = Some(it.next().ok_or(USAGE)?.into()),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    Ok(a)
+}
+
+/// One measured number and its limit; a value at or over the limit is a miss.
+struct Check {
+    name: &'static str,
+    value: f64,
+    limit: f64,
+    unit: &'static str,
+}
+
+/// Builds the engine and `rnote-mcp` with this program's profile, next to it.
+fn build_bins() -> (PathBuf, PathBuf) {
+    let dir = std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let mut c = Command::new(option_env!("CARGO").unwrap_or("cargo"));
+    c.args(["build", "-q", "-p", "rnote-engine", "--bin", "rnote-engine"]);
+    c.args(["-p", "rnote-mcp", "--bin", "rnote-mcp"]);
+    if dir.ends_with("release") {
+        c.arg("--release");
+    }
+    assert!(
+        c.status().unwrap().success(),
+        "building the binaries failed"
+    );
+    (dir.join("rnote-engine"), dir.join("rnote-mcp"))
+}
+
+/// CPU time (user plus system) of process `pid`, in ns.
+#[cfg(target_os = "macos")]
+#[allow(deprecated)] // libc points to the mach2 crate; one call does not need it.
+fn cpu_ns(pid: u32) -> u64 {
+    let r = rusage(pid);
+    let mut tb = libc::mach_timebase_info { numer: 0, denom: 0 };
+    unsafe { libc::mach_timebase_info(&mut tb) };
+    // The times are in mach ticks on Apple silicon.
+    (r.ri_user_time + r.ri_system_time) * tb.numer as u64 / tb.denom as u64
+}
+
+#[cfg(target_os = "macos")]
+fn rusage(pid: u32) -> libc::rusage_info_v2 {
+    let mut r: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            pid as i32,
+            libc::RUSAGE_INFO_V2,
+            (&mut r as *mut libc::rusage_info_v2).cast(),
+        )
+    };
+    assert_eq!(rc, 0, "proc_pid_rusage {pid}");
+    r
+}
+
+/// Resident memory of process `pid`, in bytes.
+#[cfg(target_os = "macos")]
+fn rss(pid: u32) -> u64 {
+    rusage(pid).ri_resident_size
+}
+
+#[cfg(target_os = "linux")]
+fn cpu_ns(pid: u32) -> u64 {
+    // schedstat counts ns on CPU per thread; /proc/<pid>/stat has only 10 ms ticks.
+    let mut ns = 0;
+    for t in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
+        let s = std::fs::read_to_string(t.unwrap().path().join("schedstat")).unwrap_or_default();
+        ns += s
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0);
+    }
+    ns
+}
+
+#[cfg(target_os = "linux")]
+fn rss(pid: u32) -> u64 {
+    let s = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
+    let kb: u64 = s
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .and_then(|v| v.split_whitespace().next()?.parse().ok())
+        .unwrap();
+    kb * 1024
+}
+
+struct Engine {
+    child: Child,
+    sock: PathBuf,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Env {
+    engine: PathBuf,
+    mcp: PathBuf,
+    data: PathBuf,
+    run: PathBuf,
+    vault: PathBuf,
+}
+
+impl Env {
+    fn spawn_engine(&self) -> Engine {
+        let child = Command::new(&self.engine)
+            .env("RNOTE_DATA_DIR", &self.data)
+            .env("RNOTE_RUNTIME_DIR", &self.run)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        Engine {
+            child,
+            sock: self.run.join("engine.sock"),
+        }
+    }
+}
+
+async fn connect(sock: &Path) -> Client {
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Ok(c) = Client::connect_to(sock).await {
+            return c;
+        }
+        assert!(Instant::now() < end, "the engine never listened");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+async fn open(c: &mut Client, vault: &Path) -> String {
+    let op = Op::OpenVault {
+        path: vault.to_str().unwrap().to_string(),
+    };
+    let v: Value = c.call_as(None, None, &op).await.unwrap();
+    v["name"].as_str().unwrap().to_string()
+}
+
+async fn wait_hashed(c: &mut Client) {
+    loop {
+        let s: Value = c.call_as(None, None, &Op::Status).await.unwrap();
+        if s["vaults"][0]["hashed"] == true {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn stop(mut e: Engine, c: &mut Client) {
+    c.call(None, None, &Op::Shutdown).await.unwrap();
+    let _ = e.child.wait();
+}
+
+fn pct(sorted: &[f64], p: f64) -> f64 {
+    sorted[((sorted.len() - 1) as f64 * p).round() as usize]
+}
+
+/// One agent: starts `rnote-mcp`, makes a few calls and reports its RSS after them.
+async fn agent(env: &Env, i: usize, note: &str) -> Result<u64, String> {
+    let cmd = tokio::process::Command::new(&env.mcp).configure(|c| {
+        c.arg("--agent")
+            .arg(format!("bench-{i}"))
+            .arg("--vault")
+            .arg(&env.vault)
+            .env("RNOTE_DATA_DIR", &env.data)
+            .env("RNOTE_RUNTIME_DIR", &env.run)
+            .stderr(Stdio::null());
+    });
+    let t = TokioChildProcess::new(cmd).map_err(|e| e.to_string())?;
+    let pid = t.id().ok_or("no pid")?;
+    let info = ClientConfig::new(Default::default(), Implementation::new("bench", "1"));
+    let mcp = info.serve(t).await.map_err(|e| e.to_string())?;
+    for (tool, args) in [
+        (
+            "search",
+            json!({ "query": "checkpoint stall", "limit": 10 }),
+        ),
+        ("read", json!({ "path": note })),
+        ("backlinks", json!({ "path": note })),
+    ] {
+        let Value::Object(args) = args else {
+            unreachable!()
+        };
+        let r = mcp
+            .call_tool(CallToolRequestParams::new(tool).with_arguments(args))
+            .await
+            .map_err(|e| e.to_string())?;
+        if r.is_error == Some(true) {
+            return Err(format!("{tool}: {:?}", r.content));
+        }
+    }
+    let mem = rss(pid);
+    mcp.cancel().await.map_err(|e| e.to_string())?;
+    Ok(mem)
+}
+
+async fn run(a: &Args, env: std::sync::Arc<Env>) -> Vec<Check> {
+    let mut checks = Vec::new();
+
+    let t = Instant::now();
+    let e = env.spawn_engine();
+    let mut c = connect(&e.sock).await;
+    open(&mut c, &env.vault).await;
+    wait_hashed(&mut c).await;
+    println!(
+        "first open, index and hash pass: {:.1} s",
+        t.elapsed().as_secs_f64()
+    );
+    stop(e, &mut c).await;
+
+    // Start with a saved index: spawn to the first answered vault request.
+    let t = Instant::now();
+    let e = env.spawn_engine();
+    let mut c = connect(&e.sock).await;
+    let name = open(&mut c, &env.vault).await;
+    checks.push(Check {
+        name: "start with a saved index",
+        value: t.elapsed().as_secs_f64() * 1000.0,
+        limit: 1000.0,
+        unit: "ms",
+    });
+
+    let queries = [
+        "checkpoint",
+        "burst buffer",
+        "\"stall bandwidth\"",
+        "kernel -lock",
+        "tag:#topic/7",
+        "path:f042 metadata",
+        "line:(open close)",
+        "note 4242",
+    ];
+    let mut times = Vec::new();
+    let mut each = vec![Vec::new(); queries.len()];
+    for _ in 0..25 {
+        for (i, q) in queries.iter().enumerate() {
+            let op = Op::Search {
+                query: (*q).into(),
+                limit: 20,
+            };
+            let t = Instant::now();
+            c.call(Some(&name), None, &op).await.unwrap();
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            times.push(ms);
+            each[i].push(ms);
+        }
+    }
+    for (q, t) in queries.iter().zip(&mut each) {
+        t.sort_by(f64::total_cmp);
+        println!("  search {q:<22} p50 {:>7.2} ms", pct(t, 0.5));
+    }
+    times.sort_by(f64::total_cmp);
+    println!(
+        "search p50: {:.2} ms over {} queries",
+        pct(&times, 0.5),
+        times.len()
+    );
+    checks.push(Check {
+        name: "search p95",
+        value: pct(&times, 0.95),
+        limit: 50.0,
+        unit: "ms",
+    });
+
+    wait_hashed(&mut c).await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let pid = e.child.id();
+    let cpu0 = cpu_ns(pid);
+    tokio::time::sleep(Duration::from_secs(a.idle)).await;
+    let cpu1 = cpu_ns(pid);
+    checks.push(Check {
+        name: "engine idle CPU time",
+        value: (cpu1 - cpu0) as f64 / 1e6,
+        limit: 10.0,
+        unit: "ms",
+    });
+    checks.push(Check {
+        name: "engine idle RSS",
+        value: rss(pid) as f64 / 1e6,
+        limit: 35.0,
+        unit: "MB",
+    });
+
+    let note = "f007/n7.md";
+    let mut set = tokio::task::JoinSet::new();
+    for i in 0..a.clients {
+        let env = env.clone();
+        set.spawn(async move { agent(&env, i, note).await });
+    }
+    let mut peak_engine = rss(pid);
+    let mut mcp_rss = Vec::new();
+    let mut failed = 0;
+    while let Some(r) = set.join_next().await {
+        peak_engine = peak_engine.max(rss(pid));
+        match r.unwrap() {
+            Ok(m) => mcp_rss.push(m),
+            Err(e) => {
+                failed += 1;
+                eprintln!("agent failed: {e}");
+            }
+        }
+    }
+    checks.push(Check {
+        name: "MCP clients that failed",
+        value: failed as f64,
+        limit: 1.0,
+        unit: "",
+    });
+    checks.push(Check {
+        name: "largest rnote-mcp RSS",
+        value: mcp_rss.iter().copied().max().unwrap_or(0) as f64 / 1e6,
+        limit: 5.0,
+        unit: "MB",
+    });
+    println!(
+        "engine RSS during {} clients: {:.1} MB",
+        a.clients,
+        peak_engine as f64 / 1e6
+    );
+    stop(e, &mut c).await;
+    checks
+}
+
+fn main() {
+    let a = match args() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    };
+    let (engine, mcp) = build_bins();
+    let tmp = tempfile::tempdir().unwrap();
+    let root = match &a.dir {
+        Some(d) => {
+            std::fs::create_dir_all(d).unwrap();
+            d.canonicalize().unwrap()
+        }
+        None => tmp.path().canonicalize().unwrap(),
+    };
+    let env = Env {
+        engine,
+        mcp,
+        data: root.join("data"),
+        // Socket paths are short (104 bytes on macOS), so the runtime folder is a fresh temp one.
+        run: tmp.path().canonicalize().unwrap().join("run"),
+        vault: root.join("vault"),
+    };
+    let t = Instant::now();
+    if !env.vault.exists() {
+        std::fs::create_dir(&env.vault).unwrap();
+        rnote_bench::gen_vault(&env.vault, a.notes).unwrap();
+    }
+    println!(
+        "vault: {} notes, generated in {:.1} s",
+        a.notes,
+        t.elapsed().as_secs_f64()
+    );
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let checks = rt.block_on(run(&a, std::sync::Arc::new(env)));
+
+    let mut missed = 0;
+    println!("\n{:<28} {:>10} {:>10}  result", "check", "value", "limit");
+    for c in &checks {
+        let ok = c.value < c.limit;
+        missed += usize::from(!ok);
+        println!(
+            "{:<28} {:>8.2}{:<2} {:>8.0}{:<2}  {}",
+            c.name,
+            c.value,
+            c.unit,
+            c.limit,
+            c.unit,
+            if ok { "ok" } else { "MISS" }
+        );
+    }
+    std::process::exit(i32::from(missed > 0));
+}
