@@ -12,7 +12,8 @@ use rnote_core::Resolution;
 use crate::engine::{
     Engine, EngineError, HistoryRow, ListRow, NoteText as Read, Opened, Renamed, Watch, Written,
 };
-use crate::sidebar::tree;
+use crate::note_view::{self, Backlink};
+use crate::sidebar::{recent, tree};
 use crate::smoke;
 use crate::state::{Saved, VaultState};
 use crate::workspace::layout::{Axis, Dir, PaneId};
@@ -25,6 +26,25 @@ const NOTICE_FOR: Duration = Duration::from_secs(5);
 
 /// The most change records one `history` call reads when the stream lagged.
 const LAG_PAGE: usize = 200;
+
+/// How often the sidebar foot asks for the connected agents: the engine sends no
+/// event when an agent connects or leaves.
+const AGENTS_EVERY: Duration = Duration::from_secs(5);
+
+/// One row of a `backlinks` reply; the app needs the linking note and where the link is.
+#[derive(Debug, Clone, serde::Deserialize)]
+struct BackRow {
+    src: String,
+    start: usize,
+}
+
+/// The backlinks of one note as last read. A change to another note makes them stale.
+#[derive(Debug, Default)]
+struct Backs {
+    rows: Vec<Backlink>,
+    fresh: bool,
+    loading: bool,
+}
 
 /// The engine, shared by every vault.
 pub struct EngineHandle(pub Arc<Engine>);
@@ -96,6 +116,13 @@ pub struct Vault {
     undo: Option<RenameUndo>,
     notice_task: Option<Task<()>>,
     _slow_task: Option<Task<()>>,
+    /// Changes by you, other apps and agents, newest first, for the Recent view.
+    pub recent: Vec<recent::Entry>,
+    /// The agents connected to the engine, sorted.
+    pub agents: Vec<String>,
+    backlinks: HashMap<String, Backs>,
+    agents_loading: bool,
+    _agents_task: Option<Task<()>>,
 }
 
 impl Vault {
@@ -127,6 +154,11 @@ impl Vault {
             undo: None,
             notice_task: None,
             _slow_task: None,
+            recent: Vec::new(),
+            agents: Vec::new(),
+            backlinks: HashMap::new(),
+            agents_loading: false,
+            _agents_task: None,
         };
         let path = v.path.clone();
         cx.global_mut::<Saved>().app.touch_recent(&path);
@@ -181,6 +213,8 @@ impl Vault {
                     v.watch_events(cx);
                     v.load_open_notes(cx);
                     v.refresh_tree(cx);
+                    v.load_recent(cx);
+                    v.watch_agents(cx);
                     cx.notify();
                 }
                 Err(e) => v.fail(format!("Cannot open the vault: {e}"), cx),
@@ -310,6 +344,7 @@ impl Vault {
         if record.seq.is_some() {
             self.seq = record.seq;
         }
+        self.note_change(&record, cx);
         match record.kind.as_str() {
             "create" => self.refresh_tree(cx),
             "delete" => {
@@ -779,6 +814,171 @@ impl Vault {
         }
         self.persist(cx);
         cx.notify();
+    }
+}
+
+impl Vault {
+    /// Reads the newest changes for the Recent view; live ones join from the stream.
+    fn load_recent(&mut self, cx: &mut Context<Self>) {
+        let history = self.call::<Vec<ChangeRecord>>(Op::History {
+            path: None,
+            limit: recent::CAP,
+            after: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(rows) = history.await else { return };
+            this.update(cx, |v, cx| {
+                recent::merge(
+                    &mut v.recent,
+                    rows.iter().filter_map(recent::entry),
+                    recent::CAP,
+                );
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Reads the connected agents now and then every `AGENTS_EVERY` while the vault is open.
+    fn watch_agents(&mut self, cx: &mut Context<Self>) {
+        self.load_agents(cx);
+        self._agents_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(AGENTS_EVERY).await;
+                if this.update(cx, |v, cx| v.load_agents(cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn load_agents(&mut self, cx: &mut Context<Self>) {
+        if self.agents_loading || self.name.is_none() {
+            return;
+        }
+        self.agents_loading = true;
+        let list = self.engine.call::<Vec<String>>(None, Op::Agents);
+        cx.spawn(async move |this, cx| {
+            let r = list.await;
+            this.update(cx, |v, cx| {
+                v.agents_loading = false;
+                if let Ok(list) = r
+                    && list != v.agents
+                {
+                    v.agents = list;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Adds a change to Recent, marks the backlinks it can change as stale and asks
+    /// for the agents again, since an agent that writes may have just connected.
+    fn note_change(&mut self, record: &ChangeRecord, cx: &mut Context<Self>) {
+        recent::merge(&mut self.recent, recent::entry(record), recent::CAP);
+        let own = (record.kind == "write").then_some(record.path.as_str());
+        for (path, b) in self.backlinks.iter_mut() {
+            // A note's own text holds no link to it, so its own writes keep its backlinks.
+            if Some(path.as_str()) != own {
+                b.fresh = false;
+            }
+        }
+        if record.writer.starts_with("agent:") {
+            self.load_agents(cx);
+        }
+        cx.notify();
+    }
+
+    /// The notes that link to `path`, as last read; reads them again when they are
+    /// stale. The reply notifies the vault.
+    pub fn backlinks(&mut self, path: &str, cx: &mut Context<Self>) -> Vec<Backlink> {
+        let b = self.backlinks.entry(path.to_string()).or_default();
+        let rows = b.rows.clone();
+        if b.fresh || b.loading || self.name.is_none() {
+            return rows;
+        }
+        b.loading = true;
+        b.fresh = true;
+        let back = self.call::<Vec<BackRow>>(Op::Backlinks {
+            path: path.to_string(),
+        });
+        let engine = self.engine.clone();
+        let name = self.name.clone();
+        let path = path.to_string();
+        cx.spawn(async move |this, cx| {
+            let found = match back.await {
+                Ok(rows) => {
+                    let srcs = note_view::sources(rows.into_iter().map(|r| (r.src, r.start)));
+                    let reads: Vec<_> = srcs
+                        .iter()
+                        .map(|(src, _)| {
+                            engine.call::<Read>(name.as_deref(), Op::Read { path: src.clone() })
+                        })
+                        .collect();
+                    let mut out = Vec::new();
+                    for ((src, at), read) in srcs.into_iter().zip(reads) {
+                        let line = match read.await {
+                            Ok(n) => {
+                                note_view::cut(note_view::line_at(&n.text, at), note_view::LINE_MAX)
+                            }
+                            Err(_) => String::new(),
+                        };
+                        out.push(Backlink {
+                            title: tree::title(&src).to_string(),
+                            path: src,
+                            line,
+                        });
+                    }
+                    Some(out)
+                }
+                Err(_) => None,
+            };
+            this.update(cx, |v, cx| {
+                if let Some(b) = v.backlinks.get_mut(&path) {
+                    b.loading = false;
+                    match found {
+                        Some(rows) => b.rows = rows,
+                        None => b.fresh = false,
+                    }
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+        rows
+    }
+
+    /// The backlinks of `path` as last read, without reading them again.
+    pub fn loaded_backlinks(&self, path: &str) -> &[Backlink] {
+        self.backlinks.get(path).map_or(&[], |b| &b.rows)
+    }
+
+    /// A click on a row of Recent or the backlinks: opens the note, in a new pane with `split`.
+    pub fn open_from_list(&mut self, path: &str, split: bool, cx: &mut Context<Self>) {
+        if split {
+            self.split(Axis::Row, cx);
+        }
+        self.open_note(path, cx);
+    }
+
+    /// Undo on an agent row of Recent: rolls back that change. The engine's error,
+    /// such as a later edit on top or a folder rule that asks first, shows as the notice.
+    pub fn undo_change(&mut self, id: i64, cx: &mut Context<Self>) {
+        let rollback = self.call::<serde_json::Value>(Op::Rollback { change: id });
+        cx.spawn(async move |this, cx| {
+            let r = rollback.await;
+            this.update(cx, |v, cx| {
+                if let Err(e) = r {
+                    v.set_notice(format!("Cannot undo: {e}"), cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 }
 

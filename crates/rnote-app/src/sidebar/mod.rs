@@ -1,5 +1,6 @@
 //! The left sidebar: vault name, path, the Files and Recent tabs and the tree.
 
+pub mod recent;
 pub mod tree;
 
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
@@ -16,16 +17,17 @@ use crate::actions::{
     OpenVault, TREE, TreeDelete, TreeDown, TreeLeft, TreeRename, TreeRight, TreeToggle, TreeUndo,
     TreeUp,
 };
-use crate::fonts::LITERATA;
+use crate::fonts::{LITERATA, UI};
 use crate::smoke;
 use crate::style::{
-    HEADER_H, MEDIUM, PATH_PX, ROW_H, ROW_PAD_RIGHT, SIDEBAR_PAD_BOTTOM, SIDEBAR_PAD_TOP,
-    SIDEBAR_PAD_X, SIDEBAR_TAB_GAP, SIDEBAR_TAB_UNDER, SIDEBAR_W, TICK_W, TRIANGLE_PX,
-    TRIANGLE_SLOT, UNDERLINE, VAULT_CHEVRON, VAULT_PX, home_short, tree_guide_x, tree_slot_x,
-    tree_text_x,
+    AGENT_DOT, HEADER_H, MEDIUM, PATH_PX, RECENT_DAY_PX, RECENT_GAP, RECENT_PAD_Y, ROW_H,
+    ROW_PAD_RIGHT, SIDEBAR_PAD_BOTTOM, SIDEBAR_PAD_TOP, SIDEBAR_PAD_X, SIDEBAR_TAB_GAP,
+    SIDEBAR_TAB_UNDER, SIDEBAR_W, TICK_W, TRIANGLE_PX, TRIANGLE_SLOT, UNDERLINE, VAULT_CHEVRON,
+    VAULT_PX, home_short, tree_guide_x, tree_slot_x, tree_text_x,
 };
 use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::Vault;
+use recent::Item;
 use tree::{Row, RowKind};
 
 /// Which list the sidebar shows.
@@ -50,6 +52,8 @@ pub struct Sidebar {
     renaming: Option<Renaming>,
     scroll: UniformListScrollHandle,
     view: View,
+    /// Recent hides your own edits.
+    agents_only: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -71,6 +75,7 @@ impl Sidebar {
             renaming: None,
             scroll: UniformListScrollHandle::new(),
             view: View::Files,
+            agents_only: false,
             _subs: vec![sub],
         }
     }
@@ -397,6 +402,178 @@ impl Sidebar {
     }
 }
 
+/// A small round dot in an agent's ink.
+fn agent_dot(p: Palette) -> impl IntoElement {
+    div()
+        .flex_none()
+        .size(px(AGENT_DOT))
+        .rounded_full()
+        .bg(fill(p.agent))
+}
+
+impl Sidebar {
+    /// Recent: changes newest first under day headings, with the "Agents only" toggle.
+    fn recent(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let offset = recent::local_offset();
+        let today = recent::day_of(recent::now_ms(), offset);
+        let vault = self.vault.read(cx);
+        let rows = vault.recent.clone();
+        let items = recent::items(&rows, today, offset, self.agents_only);
+        let on = self.agents_only;
+        let empty = items.is_empty();
+        let toggle = h_flex()
+            .flex_none()
+            .px(px(SIDEBAR_PAD_X))
+            .pb(px(8.0))
+            .justify_end()
+            .text_size(px(RECENT_DAY_PX))
+            .child(
+                div()
+                    .id("agents-only")
+                    .cursor_pointer()
+                    .when(on, |d| d.font_weight(MEDIUM).text_color(fill(p.ink)))
+                    .when(!on, |d| d.text_color(fill(p.muted)))
+                    .child("Agents only")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.agents_only = !this.agents_only;
+                        cx.notify();
+                    })),
+            );
+        let list = items.into_iter().map(|item| match item {
+            Item::Day(label) => div()
+                .px(px(SIDEBAR_PAD_X))
+                .pt(px(10.0))
+                .pb(px(6.0))
+                .text_size(px(RECENT_DAY_PX))
+                .text_color(fill(p.muted))
+                .child(label)
+                .into_any_element(),
+            Item::Row(i) => self.recent_row(&rows[i], i, offset, p, cx),
+        });
+        v_flex()
+            .flex_1()
+            .min_h_0()
+            .child(toggle)
+            .child(
+                v_flex()
+                    .id("recent")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(list)
+                    .when(empty, |d| {
+                        d.child(
+                            div()
+                                .px(px(SIDEBAR_PAD_X))
+                                .text_color(fill(p.muted))
+                                .child("Nothing yet"),
+                        )
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// One change: the title and time, who made it (Undo on an agent's), and the reason.
+    fn recent_row(
+        &self,
+        e: &recent::Entry,
+        i: usize,
+        offset: i64,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let path = e.path.clone();
+        let id = e.id;
+        let agent = e.is_agent();
+        v_flex()
+            .id(("recent-row", i))
+            .px(px(SIDEBAR_PAD_X))
+            .py(px(RECENT_PAD_Y))
+            .gap(px(2.0))
+            .border_t_1()
+            .border_color(fill(p.hair_side))
+            .cursor_pointer()
+            .hover(|d| d.bg(tint(p.ink, 0.04)))
+            .child(
+                h_flex()
+                    .gap(px(RECENT_GAP))
+                    .child(div().flex_1().min_w_0().truncate().child(e.title.clone()))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_color(fill(p.muted))
+                            .child(recent::clock(e.time_ms, offset)),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .gap(px(6.0))
+                    .items_center()
+                    .text_size(px(PATH_PX))
+                    .text_color(fill(p.muted))
+                    .when(agent, |d| d.child(agent_dot(p)))
+                    .child(div().flex_1().min_w_0().truncate().child(e.who()))
+                    .when(agent, |d| {
+                        d.child(
+                            div()
+                                .id(("undo", i))
+                                .flex_none()
+                                .underline()
+                                .cursor_pointer()
+                                .child("Undo")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.vault.update(cx, |v, cx| v.undo_change(id, cx));
+                                })),
+                        )
+                    }),
+            )
+            .when_some(e.reason.clone(), |d, reason| {
+                d.child(
+                    div()
+                        .truncate()
+                        .font_family(LITERATA)
+                        .italic()
+                        .text_color(fill(p.muted))
+                        .child(reason),
+                )
+            })
+            .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                this.vault.update(cx, |v, cx| {
+                    v.open_from_list(&path, ev.modifiers().platform, cx)
+                });
+            }))
+            .into_any_element()
+    }
+}
+
+/// The foot: the connected agents, each after a dot in agent ink.
+fn agents_foot(agents: &[String], p: Palette) -> Option<AnyElement> {
+    if agents.is_empty() {
+        return None;
+    }
+    Some(
+        v_flex()
+            .flex_none()
+            .px(px(SIDEBAR_PAD_X))
+            .pt(px(12.0))
+            .gap(px(4.0))
+            .border_t_1()
+            .border_color(fill(p.hairline))
+            .font_family(UI)
+            .text_size(px(12.0))
+            .text_color(fill(p.muted))
+            .children(agents.iter().map(|a| {
+                h_flex()
+                    .gap(px(8.0))
+                    .items_center()
+                    .child(agent_dot(p))
+                    .child(div().min_w_0().truncate().child(a.clone()))
+            }))
+            .into_any_element(),
+    )
+}
+
 fn tab(
     label: &'static str,
     view: View,
@@ -424,7 +601,7 @@ impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_rows(cx);
         let p = cx.global::<Look>().palette;
-        let (title, path, notice, error, slow, fresh, open_path, count) = {
+        let (title, path, notice, error, slow, fresh, open_path, count, agents) = {
             let v = self.vault.read(cx);
             (
                 v.title(),
@@ -435,6 +612,7 @@ impl Render for Sidebar {
                 v.fresh,
                 v.state.layout.current().map(str::to_string),
                 self.rows.len(),
+                v.agents.clone(),
             )
         };
         if fresh {
@@ -456,14 +634,7 @@ impl Render for Sidebar {
             .flex_1()
             .min_h_0()
             .into_any_element(),
-            View::Recent => div()
-                .flex_1()
-                .min_h_0()
-                .px(px(SIDEBAR_PAD_X))
-                .py(px(5.0))
-                .text_color(fill(p.muted))
-                .child("Nothing yet")
-                .into_any_element(),
+            View::Recent => self.recent(p, cx),
         };
         v_flex()
             .key_context(TREE)
@@ -551,7 +722,7 @@ impl Render for Sidebar {
                             )),
                     )
                     .child(list)
-                    // The foot holds the connected agents (another task); now only errors and notices.
+                    .children(agents_foot(&agents, p))
                     .child(
                         div()
                             .flex_none()

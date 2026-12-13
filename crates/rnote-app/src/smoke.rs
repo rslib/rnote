@@ -2,7 +2,9 @@
 //! can check that the app starts, reads a vault and draws a note.
 //! `--smoke-edit <vault>` then types into the note and waits for the file on disk to
 //! change (`typed`). It writes the file from outside and waits for the editor to show
-//! it (`outside`), types again and writes the file from outside before autosave, with
+//! it (`outside`). It waits for Recent to hold a row for that outside change (`recent`)
+//! and for the backlinks under the note to list the note that links to it
+//! (`backlinks`). It types again and writes the file from outside before autosave, with
 //! a change in the same paragraph and in another one, and waits for the banner with
 //! one conflict (`conflict`). It keeps both versions and waits for the file to hold
 //! them (`kept`). It Cmd+clicks the note's first wiki link (`link`), then opens the
@@ -26,6 +28,21 @@ const LIMIT: Duration = Duration::from_secs(10);
 /// The step that ends a successful run, without and with the edit steps.
 const LAST: &str = "note";
 const LAST_EDIT: &str = "quit";
+
+/// The steps an edit run must mark before `quit`; a run without one of them fails.
+const EDIT_STEPS: &[&str] = &[
+    "engine",
+    "tree",
+    "note",
+    "typed",
+    "outside",
+    "recent",
+    "backlinks",
+    "conflict",
+    "kept",
+    "link",
+    "finder",
+];
 
 struct Smoke {
     start: Instant,
@@ -87,6 +104,12 @@ pub fn mark(cx: &mut App, step: &'static str) {
     }
     println!("{step} {:.1}", s.start.elapsed().as_secs_f64() * 1000.0);
     if step == s.last() {
+        let missing = missing(s.edit, &s.done);
+        if !missing.is_empty() {
+            fail(cx, &format!("`{step}` before the steps {missing:?}"));
+            return;
+        }
+        let s = cx.global_mut::<Smoke>();
         // The engine of a smoke run is private (its runtime folder is a temp one).
         let stop = s.engine.call::<serde_json::Value>(None, Op::Shutdown);
         cx.spawn(async move |cx| {
@@ -95,6 +118,12 @@ pub fn mark(cx: &mut App, step: &'static str) {
         })
         .detach();
     }
+}
+
+/// The steps a run needs that it has not marked.
+fn missing(edit: bool, done: &BTreeSet<&'static str>) -> Vec<&'static str> {
+    let need: &[&'static str] = if edit { EDIT_STEPS } else { &[] };
+    need.iter().copied().filter(|s| !done.contains(s)).collect()
 }
 
 /// Ends a smoke run with a message; does nothing in a normal run. The run's
@@ -115,4 +144,19 @@ pub fn fail(cx: &mut App, msg: &str) {
         exit(1);
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_edit_run_needs_every_step() {
+        let mut done: BTreeSet<&'static str> = EDIT_STEPS.iter().copied().collect();
+        assert!(missing(true, &done).is_empty());
+        done.remove("recent");
+        done.remove("backlinks");
+        assert_eq!(missing(true, &done), ["recent", "backlinks"]);
+        assert!(missing(false, &BTreeSet::new()).is_empty());
+    }
 }

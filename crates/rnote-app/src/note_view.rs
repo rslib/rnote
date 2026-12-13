@@ -1,13 +1,17 @@
 //! The page of a pane: the folder path and the note's editor in the text column.
 
-use gpui_kit::component::v_flex;
+use std::rc::Rc;
+
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, div, px};
+use gpui_kit::{AnyElement, App, ClickEvent, div, px};
 
 use crate::editor::EditorStyle;
 use crate::fonts::{LITERATA, LITERATA_DISPLAY, UI};
 use crate::style::{
-    BODY_LINE, BODY_PX, CRUMB_GAP, CRUMB_PX, PAGE_TOP, PARA_GAP, Page, TITLE_LINE, TITLE_PX,
+    BACK_GAP, BACK_LINE, BACK_MAX_H, BACK_PAD_Y, BACK_PX, BACK_TITLE_W, BACK_TOP, BODY_LINE,
+    BODY_PX, CRUMB_GAP, CRUMB_PX, MARGIN_COL, MARGIN_LABEL_PX, MARGIN_LABEL_RIGHT, MEDIUM,
+    PAGE_TOP, PARA_GAP, Page, TITLE_LINE, TITLE_PX,
 };
 use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::NoteBody;
@@ -53,13 +57,148 @@ fn crumb(path: &str) -> String {
     }
 }
 
-/// The page of one pane: the folder path, then the note in the editor, in the text column.
+/// The most characters of a linking line that a backlink row keeps; the row cuts
+/// the rest to its width.
+pub const LINE_MAX: usize = 240;
+
+/// One note that links to the open note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Backlink {
+    pub path: String,
+    pub title: String,
+    /// The line that holds the link.
+    pub line: String,
+}
+
+/// The trimmed line of `text` that holds byte `at`.
+pub fn line_at(text: &str, at: usize) -> &str {
+    let mut at = at.min(text.len());
+    while !text.is_char_boundary(at) {
+        at -= 1;
+    }
+    let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[at..].find('\n').map_or(text.len(), |i| at + i);
+    text[start..end].trim()
+}
+
+/// `s` with at most `max` characters, the last one an ellipsis when it was longer.
+pub fn cut(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('\u{2026}');
+    out
+}
+
+/// The notes of a `backlinks` reply as (path, byte of the link), each note once
+/// at its first link, in reply order.
+pub fn sources(rows: impl IntoIterator<Item = (String, usize)>) -> Vec<(String, usize)> {
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for (p, at) in rows {
+        if !out.iter().any(|(q, _)| *q == p) {
+            out.push((p, at));
+        }
+    }
+    out
+}
+
+/// Opens a note from a list: the path, and true to open it in a split.
+pub type OpenNote = Rc<dyn Fn(&str, bool, &mut App)>;
+
+/// The notes that link here, under a hairline: the title, then the linking line in
+/// Literata italic. A click opens the note, Cmd+click in a split. None: nothing.
+fn backlinks(back: &[Backlink], page: Page, p: Palette, open: OpenNote) -> Option<AnyElement> {
+    if back.is_empty() {
+        return None;
+    }
+    let label = format!("Linked from {}", back.len());
+    let title_w = BACK_TITLE_W.min(page.text_w * 0.4);
+    let rows = back.iter().enumerate().map(|(i, b)| {
+        let open = open.clone();
+        let path = b.path.clone();
+        h_flex()
+            .id(("backlink", i))
+            .items_baseline()
+            .gap(px(BACK_GAP))
+            .py(px(BACK_PAD_Y))
+            .border_b_1()
+            .border_color(fill(p.hairline))
+            .cursor_pointer()
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(title_w))
+                    .truncate()
+                    .font_weight(MEDIUM)
+                    .child(b.title.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(LITERATA)
+                    .italic()
+                    .text_color(fill(p.muted))
+                    .child(b.line.clone()),
+            )
+            .on_click(move |ev: &ClickEvent, _, cx| open(&path, ev.modifiers().platform, cx))
+    });
+    let label = div()
+        .font_family(UI)
+        .text_size(px(MARGIN_LABEL_PX))
+        .text_color(fill(p.muted))
+        .child(label);
+    Some(
+        div()
+            .flex_none()
+            .relative()
+            .mt(px(BACK_TOP))
+            .ml(px(page.text_x))
+            .w(px(page.text_w))
+            .font_family(UI)
+            .text_size(px(BACK_PX))
+            .line_height(px(BACK_PX * BACK_LINE))
+            .text_color(fill(p.ink))
+            .map(|d| {
+                if page.margin {
+                    // The label sits in the margin column, right-aligned, as in the mockup.
+                    d.child(
+                        label
+                            .absolute()
+                            .top(px(2.0))
+                            .left(px(-MARGIN_COL))
+                            .w(px(MARGIN_COL - MARGIN_LABEL_RIGHT))
+                            .text_right(),
+                    )
+                } else {
+                    d.child(label.pb(px(6.0)))
+                }
+            })
+            .child(
+                v_flex()
+                    .id("backlinks")
+                    .max_h(px(BACK_MAX_H))
+                    .overflow_y_scroll()
+                    .border_t_1()
+                    .border_color(fill(p.hairline))
+                    .children(rows),
+            )
+            .into_any_element(),
+    )
+}
+
+/// The page of one pane: the folder path, then the note in the editor in the text
+/// column, then the notes that link to it.
 pub fn render(
     path: &str,
     body: &NoteBody,
     p: Palette,
     pane_width: f32,
     editor: Option<AnyElement>,
+    back: &[Backlink],
+    open: OpenNote,
 ) -> AnyElement {
     let page = Page::new(pane_width);
     let content = match (body, editor) {
@@ -94,6 +233,7 @@ pub fn render(
                 .w(px(page.text_w + EDITOR_SLACK))
                 .child(content),
         )
+        .children(backlinks(back, page, p, open))
         .into_any_element()
 }
 
@@ -128,6 +268,41 @@ pub fn empty(p: Palette) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_linking_line_is_the_line_around_the_link() {
+        let text = "# Start\n\n  See [[Target]] for more.  \nlast";
+        let at = text.find("[[").unwrap();
+        assert_eq!(line_at(text, at), "See [[Target]] for more.");
+        assert_eq!(line_at(text, 0), "# Start");
+        assert_eq!(line_at(text, text.len()), "last");
+        assert_eq!(line_at(text, text.len() + 9), "last", "past the end");
+        assert_eq!(line_at("a\u{e9}b", 2), "a\u{e9}b", "inside a char");
+    }
+
+    #[test]
+    fn a_long_line_is_cut_with_an_ellipsis() {
+        assert_eq!(cut("short", 10), "short");
+        assert_eq!(cut("abcdef", 4), "abc\u{2026}");
+        assert_eq!(cut("\u{e9}\u{e9}\u{e9}", 3), "\u{e9}\u{e9}\u{e9}");
+        assert_eq!(cut("\u{e9}\u{e9}\u{e9}\u{e9}", 3), "\u{e9}\u{e9}\u{2026}");
+    }
+
+    #[test]
+    fn backlinks_list_each_note_once() {
+        let rows = vec![
+            ("Projects/Target.md".to_string(), 3),
+            ("A.md".to_string(), 1),
+            ("Projects/Target.md".to_string(), 9),
+        ];
+        assert_eq!(
+            sources(rows),
+            [
+                ("Projects/Target.md".to_string(), 3),
+                ("A.md".to_string(), 1)
+            ]
+        );
+    }
 
     #[test]
     fn the_crumb_joins_folders() {

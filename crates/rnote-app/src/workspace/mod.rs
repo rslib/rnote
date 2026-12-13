@@ -18,6 +18,7 @@ use gpui_kit::{
 use crate::editor::bench::bench_key;
 use crate::editor::{EditorEvent, EditorStyle, EditorView};
 use crate::note_view;
+use crate::sidebar;
 use crate::smoke;
 use crate::style::Page;
 use crate::style::{
@@ -603,6 +604,44 @@ impl Workspace {
             }
             cx.update(|_, cx| smoke::mark(cx, "outside")).ok();
 
+            // Recent shows the outside change; the backlinks list the note linking here.
+            loop {
+                let seen = this
+                    .update(cx, |ws, cx| {
+                        let v = ws.vault.read(cx);
+                        v.recent
+                            .iter()
+                            .any(|e| e.path == path && e.writer == "outside")
+                    })
+                    .unwrap_or(false);
+                if seen {
+                    break;
+                }
+                wait(STEP_MS).await;
+            }
+            cx.update(|_, cx| smoke::mark(cx, "recent")).ok();
+            loop {
+                let listed = this
+                    .update(cx, |ws, cx| {
+                        let v = ws.vault.read(cx);
+                        let back = v.loaded_backlinks(&path);
+                        v.files.iter().any(|f| {
+                            *f != path
+                                && back.iter().any(|b| b.path == *f)
+                                && std::fs::read_to_string(std::path::Path::new(&v.path).join(f))
+                                    .is_ok_and(|t| {
+                                        t.contains(&format!("[[{}]]", sidebar::tree::title(&path)))
+                                    })
+                        })
+                    })
+                    .unwrap_or(false);
+                if listed {
+                    break;
+                }
+                wait(STEP_MS).await;
+            }
+            cx.update(|_, cx| smoke::mark(cx, "backlinks")).ok();
+
             cx.update(|window, cx| bench_key(&ed, "x", window, cx)).ok();
             let mine = ed.read_with(cx, |e, _| e.text());
             // Their edit of the first paragraph and of the one added from outside.
@@ -879,7 +918,15 @@ impl Workspace {
                     }
                     _ => None,
                 };
-                note_view::render(path, b, p, v.width, editor)
+                let back = match b {
+                    NoteBody::Text(..) => self.vault.update(cx, |v, cx| v.backlinks(path, cx)),
+                    _ => Vec::new(),
+                };
+                let vault = self.vault.clone();
+                let open: note_view::OpenNote = std::rc::Rc::new(move |path, split, cx| {
+                    vault.update(cx, |v, cx| v.open_from_list(path, split, cx));
+                });
+                note_view::render(path, b, p, v.width, editor, &back, open)
             }
             _ => note_view::empty(p),
         };

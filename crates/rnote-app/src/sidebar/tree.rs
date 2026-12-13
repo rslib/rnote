@@ -46,6 +46,11 @@ fn file_name(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, n)| n)
 }
 
+/// What a list shows for a note: its file name without `.md`.
+pub fn title(path: &str) -> &str {
+    stem(file_name(path))
+}
+
 /// A folder or a note directly under one folder.
 struct Entry<'a> {
     path: &'a str,

@@ -109,6 +109,27 @@ pub const BODY_PX: f32 = 17.5;
 pub const BODY_LINE: f32 = 1.62;
 pub const PARA_GAP: f32 = 18.0;
 
+/// Backlinks under the note (`Write.dc.html`): index rows between hairlines.
+pub const BACK_PX: f32 = 13.5;
+pub const BACK_LINE: f32 = 1.4;
+pub const BACK_PAD_Y: f32 = 10.0;
+pub const BACK_GAP: f32 = 16.0;
+pub const BACK_TITLE_W: f32 = 190.0;
+/// Space between the note's text and the backlinks.
+pub const BACK_TOP: f32 = 28.0;
+/// The backlinks scroll past this height, so the note keeps most of the pane.
+pub const BACK_MAX_H: f32 = 5.0 * (BACK_PX * BACK_LINE + 2.0 * BACK_PAD_Y + 1.0);
+/// The "Linked from" label in the margin column, and its space to the text.
+pub const MARGIN_LABEL_PX: f32 = 12.0;
+pub const MARGIN_LABEL_RIGHT: f32 = 42.0;
+
+/// The Recent view in the sidebar (`Together.dc.html`).
+pub const RECENT_DAY_PX: f32 = 11.5;
+pub const RECENT_PAD_Y: f32 = 9.0;
+pub const RECENT_GAP: f32 = 10.0;
+/// The agent ink dot before an agent's name in Recent and in the sidebar foot.
+pub const AGENT_DOT: f32 = 7.0;
+
 /// Where the parts of the page go in a pane, in px from the pane's left edge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Page {
