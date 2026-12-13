@@ -112,6 +112,12 @@ pub struct Vault {
     watch: Option<Watch>,
     /// The replay cursor of the last change record seen.
     seq: Option<i64>,
+    /// The newest record before the stream started: where a catch-up starts when the
+    /// stream lags before its first record.
+    start_seq: Option<i64>,
+    /// While a catch-up reads `history`: the live records that came meanwhile, and
+    /// whether the stream lagged again.
+    catching: Option<(Vec<ChangeRecord>, bool)>,
     refreshing: bool,
     undo: Option<RenameUndo>,
     notice_task: Option<Task<()>>,
@@ -150,6 +156,8 @@ impl Vault {
             engine,
             watch: None,
             seq: None,
+            start_seq: None,
+            catching: None,
             refreshing: false,
             undo: None,
             notice_task: None,
@@ -318,7 +326,20 @@ impl Vault {
         };
         let (watch, mut rx) = self.engine.subscribe(&name);
         self.watch = Some(watch);
+        // Read before the stream can lag, so the cursor is at or before its first record.
+        let newest = self.engine.call::<Vec<ChangeRecord>>(
+            Some(&name),
+            Op::History {
+                path: None,
+                limit: 1,
+                after: None,
+            },
+        );
         cx.spawn(async move |this, cx| {
+            if let Ok(rows) = newest.await {
+                let at = rows.first().and_then(|r| r.seq).unwrap_or(0);
+                this.update(cx, |v, _| v.start_seq = Some(at)).ok();
+            }
             while let Some(ev) = rx.recv().await {
                 if this.update(cx, |v, cx| v.on_event(ev, cx)).is_err() {
                     break;
@@ -329,6 +350,15 @@ impl Vault {
     }
 
     fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
+        // A catch-up plays history first; live records wait so the cursor never passes
+        // a record it has not played.
+        if let Some((held, lagged)) = &mut self.catching {
+            match ev {
+                Event::Lagged => *lagged = true,
+                Event::Change { record } => held.push(*record),
+            }
+            return;
+        }
         match ev {
             Event::Lagged => self.catch_up(cx),
             Event::Change { record } => self.on_change(*record, false, cx),
@@ -385,10 +415,11 @@ impl Vault {
     /// tabs and drafts follow each move, then reads every open note again. Without a
     /// cursor, or when `history` fails, it only reads them again.
     fn catch_up(&mut self, cx: &mut Context<Self>) {
-        let Some(from) = self.seq else {
+        let Some(from) = self.seq.or(self.start_seq) else {
             self.reread_open(cx);
             return;
         };
+        self.catching = Some((Vec::new(), false));
         let engine = self.engine.clone();
         let name = self.name.clone();
         cx.spawn(async move |this, cx| {
@@ -418,12 +449,20 @@ impl Vault {
                 }
             }
             this.update(cx, |v, cx| {
+                let (held, lagged) = v.catching.take().unwrap_or_default();
                 if ok {
                     for r in rows {
                         v.on_change(r, true, cx);
                     }
                 }
-                v.reread_open(cx);
+                for r in held {
+                    v.on_change(r, true, cx);
+                }
+                if lagged && ok {
+                    v.catch_up(cx);
+                } else {
+                    v.reread_open(cx);
+                }
             })
             .ok();
         })

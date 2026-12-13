@@ -512,7 +512,12 @@ impl Workspace {
         let Some(view) = self.editors.get(&key).map(|ed| ed.view.clone()) else {
             return;
         };
-        let link = format!("[[{}]]", link_target(path, |t| v.resolve_link(t)));
+        let Some(target) = link_target(path, |t| v.resolve_link(t)) else {
+            let msg = format!("No link text finds {path}, so no link was added.");
+            self.vault.update(cx, |v, cx| v.set_notice(msg, cx));
+            return;
+        };
+        let link = format!("[[{target}]]");
         view.update(cx, |e, cx| e.insert(&link, cx));
         window.focus(&view.focus_handle(cx), cx);
     }
@@ -895,6 +900,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = v.id;
+        if v.focused
+            && let Some((at, _)) = &self.jump
+            && jump_is_stale(at, v.tabs.get(v.active), v.body.as_ref())
+        {
+            self.jump = None;
+        }
         let body = match (&v.body, v.tabs.get(v.active)) {
             (Some(b), Some(path)) => {
                 let editor = match b {
@@ -1160,20 +1171,36 @@ fn clamp_shown(picked: Option<usize>, n: usize) -> usize {
     picked.unwrap_or(0).min(n.saturating_sub(1))
 }
 
-/// The shortest link text that finds `path`: its name, else its path without `.md`.
-fn link_target(path: &str, resolve: impl Fn(&str) -> Option<String>) -> String {
+/// True when a pending jump to `at` no longer fits the focused pane: another note
+/// shows there, or `at` could not be read.
+fn jump_is_stale(at: &str, shown: Option<&String>, body: Option<&NoteBody>) -> bool {
+    shown.map(String::as_str) != Some(at) || matches!(body, Some(NoteBody::Gone))
+}
+
+/// The shortest link text that `resolve` turns back into `path`: its name, its path
+/// without `.md`, or its whole path. `None` when no text finds it.
+fn link_target(path: &str, resolve: impl Fn(&str) -> Option<String>) -> Option<String> {
     let bare = path.strip_suffix(".md").unwrap_or(path);
     let name = bare.rsplit('/').next().unwrap_or(bare);
-    if resolve(name).as_deref() == Some(path) {
-        name.to_string()
-    } else {
-        bare.to_string()
-    }
+    [name, bare, path]
+        .into_iter()
+        .find(|t| resolve(t).as_deref() == Some(path))
+        .map(str::to_string)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{clamp_shown, link_target};
+    use super::{NoteBody, clamp_shown, jump_is_stale, link_target};
+
+    #[test]
+    fn a_jump_holds_only_while_its_note_is_the_one_shown() {
+        let a = "A.md".to_string();
+        assert!(!jump_is_stale("A.md", Some(&a), Some(&NoteBody::Loading)));
+        assert!(!jump_is_stale("A.md", Some(&a), None));
+        assert!(jump_is_stale("B.md", Some(&a), Some(&NoteBody::Loading)));
+        assert!(jump_is_stale("A.md", Some(&a), Some(&NoteBody::Gone)));
+        assert!(jump_is_stale("A.md", None, None));
+    }
 
     #[test]
     fn the_shown_conflict_stays_in_range() {
@@ -1186,9 +1213,33 @@ mod tests {
     #[test]
     fn a_link_uses_the_name_unless_the_name_finds_another_note() {
         let only = |_: &str| Some("Projects/Target.md".to_string());
-        assert_eq!(link_target("Projects/Target.md", only), "Target");
-        let other = |_: &str| Some("Target.md".to_string());
-        assert_eq!(link_target("Projects/Target.md", other), "Projects/Target");
-        assert_eq!(link_target("Start.md", |_| None), "Start");
+        assert_eq!(link_target("Projects/Target.md", only).unwrap(), "Target");
+        let other = |t: &str| {
+            Some(match t {
+                "Target" => "Target.md".to_string(),
+                _ => "Projects/Target.md".to_string(),
+            })
+        };
+        assert_eq!(
+            link_target("Projects/Target.md", other).unwrap(),
+            "Projects/Target"
+        );
+        assert_eq!(link_target("Start.md", |_| None), None);
+    }
+
+    #[test]
+    fn a_link_never_names_another_note_with_a_similar_name() {
+        // `Report` and `Report.md` both find Report.md; only the full path finds the other.
+        let resolve = |t: &str| {
+            Some(match t {
+                "Report.md.md" => "Report.md.md".to_string(),
+                _ => "Report.md".to_string(),
+            })
+        };
+        assert_eq!(
+            link_target("Report.md.md", resolve).as_deref(),
+            Some("Report.md.md")
+        );
+        assert_eq!(link_target("Report.md", resolve).as_deref(), Some("Report"));
     }
 }
