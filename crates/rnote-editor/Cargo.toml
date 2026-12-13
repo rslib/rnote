@@ -1,0 +1,11 @@
+[package]
+name = "rnote-editor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+rnote-core = { version = "0.1.0", path = "../rnote-core" }
+ropey = { version = "1.6", default-features = false, features = ["simd"] }
+similar = "3.3.0"

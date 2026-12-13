@@ -1,0 +1,281 @@
+use std::ops::Range;
+use std::time::{Duration, Instant};
+
+use crate::motion::{self, Motion};
+use crate::{Buffer, Selection, Selections};
+
+/// Edits within this long of each other join one undo step.
+pub const GROUP_PAUSE: Duration = Duration::from_secs(1);
+
+/// One replace of `removed` by `inserted` at byte `at`, in the text as it stood when applied.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Edit {
+    pub at: usize,
+    pub removed: String,
+    pub inserted: String,
+}
+
+/// An undo step: its edits in the order applied and the selections around them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Transaction {
+    pub edits: Vec<Edit>,
+    pub before: Selections,
+    pub after: Selections,
+}
+
+/// A buffer with its selections and an undo history.
+#[derive(Debug, Clone)]
+pub struct Editor {
+    buffer: Buffer,
+    selections: Selections,
+    undo: Vec<Transaction>,
+    redo: Vec<Transaction>,
+    open: Option<(Transaction, Instant)>,
+}
+
+impl Editor {
+    pub fn new(text: &str) -> Self {
+        Editor {
+            buffer: Buffer::new(text),
+            selections: Selections::new(Vec::new()),
+            undo: Vec::new(),
+            redo: Vec::new(),
+            open: None,
+        }
+    }
+
+    pub fn buffer(&self) -> &Buffer {
+        &self.buffer
+    }
+
+    pub fn text(&self) -> String {
+        self.buffer.text()
+    }
+
+    pub fn selections(&self) -> &Selections {
+        &self.selections
+    }
+
+    /// Replaces the selections, clamped to the text and moved onto char boundaries.
+    /// This ends the open undo step.
+    pub fn set_selections(&mut self, selections: Selections) {
+        self.commit();
+        let fix = |o: usize| {
+            let mut o = o.min(self.buffer.len());
+            while !self.buffer.is_char_boundary(o) {
+                o -= 1;
+            }
+            o
+        };
+        let list = selections
+            .iter()
+            .map(|s| Selection::new(fix(s.anchor), fix(s.head)))
+            .collect();
+        self.selections = Selections::new(list);
+    }
+
+    pub fn move_by(&mut self, m: Motion) {
+        self.step(m, false);
+    }
+
+    pub fn extend_by(&mut self, m: Motion) {
+        self.step(m, true);
+    }
+
+    fn step(&mut self, m: Motion, extend: bool) {
+        self.commit();
+        let list = self
+            .selections
+            .iter()
+            .map(|s| motion::apply(&self.buffer, *s, m, extend))
+            .collect();
+        self.selections = Selections::new(list);
+    }
+
+    pub fn select_all(&mut self) {
+        self.commit();
+        self.selections = Selections::new(vec![Selection::new(0, self.buffer.len())]);
+    }
+
+    /// The selected text, one piece per non-empty selection, joined by `\n`.
+    pub fn copy(&self) -> String {
+        let pieces: Vec<String> = self
+            .selections
+            .iter()
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| self.buffer.slice(s.range()))
+            .collect();
+        pieces.join("\n")
+    }
+
+    /// Returns what `copy` returns and deletes it.
+    pub fn cut(&mut self, now: Instant) -> String {
+        let text = self.copy();
+        let edits = self
+            .selections
+            .iter()
+            .map(|s| (s.range(), String::new()))
+            .collect();
+        self.change(edits, now);
+        text
+    }
+
+    /// Replaces each selection with `text`. Gives false when nothing changed.
+    pub fn insert(&mut self, text: &str, now: Instant) -> bool {
+        let edits = self
+            .selections
+            .iter()
+            .map(|s| (s.range(), text.to_string()))
+            .collect();
+        self.change(edits, now)
+    }
+
+    pub fn newline(&mut self, now: Instant) -> bool {
+        self.insert("\n", now)
+    }
+
+    pub fn backspace(&mut self, now: Instant) -> bool {
+        self.delete_by(Motion::CharLeft, now)
+    }
+
+    pub fn delete_forward(&mut self, now: Instant) -> bool {
+        self.delete_by(Motion::CharRight, now)
+    }
+
+    pub fn backspace_word(&mut self, now: Instant) -> bool {
+        self.delete_by(Motion::WordLeft, now)
+    }
+
+    pub fn delete_word_forward(&mut self, now: Instant) -> bool {
+        self.delete_by(Motion::WordRight, now)
+    }
+
+    /// Deletes each selection, or the text a cursor would cross by `m`.
+    fn delete_by(&mut self, m: Motion, now: Instant) -> bool {
+        let edits = self
+            .selections
+            .iter()
+            .map(|s| {
+                let range = if s.is_empty() {
+                    let to = motion::apply(&self.buffer, *s, m, false).head;
+                    to.min(s.head)..to.max(s.head)
+                } else {
+                    s.range()
+                };
+                (range, String::new())
+            })
+            .collect();
+        self.change(edits, now)
+    }
+
+    /// Applies one replace per selection. Overlapping ranges merge first.
+    /// The cursors end after the new text. Gives false when no text changed.
+    fn change(&mut self, mut edits: Vec<(Range<usize>, String)>, now: Instant) -> bool {
+        edits.sort_by_key(|(r, _)| (r.start, r.end));
+        let mut merged: Vec<(Range<usize>, String)> = Vec::with_capacity(edits.len());
+        for (r, t) in edits {
+            match merged.last_mut() {
+                Some((prev, text)) if r.start < prev.end => {
+                    prev.end = prev.end.max(r.end);
+                    text.push_str(&t);
+                }
+                _ => merged.push((r, t)),
+            }
+        }
+        if merged.iter().all(|(r, t)| r.is_empty() && t.is_empty()) {
+            return false;
+        }
+
+        let before = self.selections.clone();
+        let mut cursors = Vec::with_capacity(merged.len());
+        let mut shift = 0isize;
+        for (r, t) in &merged {
+            let at = (r.start as isize + shift) as usize + t.len();
+            cursors.push(Selection::cursor(at));
+            shift += t.len() as isize - r.len() as isize;
+        }
+
+        let mut done = Vec::new();
+        for (r, t) in merged.into_iter().rev() {
+            if r.is_empty() && t.is_empty() {
+                continue;
+            }
+            let Some(removed) = self.buffer.slice(r.clone()) else {
+                continue;
+            };
+            if self.buffer.edit(r.clone(), &t).is_ok() {
+                done.push(Edit {
+                    at: r.start,
+                    removed,
+                    inserted: t,
+                });
+            }
+        }
+        if done.is_empty() {
+            return false;
+        }
+        self.selections = Selections::new(cursors);
+        self.record(done, before, now);
+        true
+    }
+
+    fn record(&mut self, edits: Vec<Edit>, before: Selections, now: Instant) {
+        self.redo.clear();
+        let stale = matches!(&self.open, Some((_, last))
+            if now.saturating_duration_since(*last) >= GROUP_PAUSE);
+        if stale {
+            self.commit();
+        }
+        let after = self.selections.clone();
+        match &mut self.open {
+            Some((tx, last)) => {
+                tx.edits.extend(edits);
+                tx.after = after;
+                *last = now;
+            }
+            None => {
+                let tx = Transaction {
+                    edits,
+                    before,
+                    after,
+                };
+                self.open = Some((tx, now));
+            }
+        }
+    }
+
+    /// Ends the open undo step, so the next edit starts a new one.
+    pub fn commit(&mut self) {
+        if let Some((tx, _)) = self.open.take() {
+            self.undo.push(tx);
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        self.commit();
+        let Some(tx) = self.undo.pop() else {
+            return false;
+        };
+        for e in tx.edits.iter().rev() {
+            let end = e.at + e.inserted.len();
+            let _ = self.buffer.edit(e.at..end, &e.removed);
+        }
+        self.selections = tx.before.clone();
+        self.redo.push(tx);
+        true
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.commit();
+        let Some(tx) = self.redo.pop() else {
+            return false;
+        };
+        for e in &tx.edits {
+            let end = e.at + e.removed.len();
+            let _ = self.buffer.edit(e.at..end, &e.inserted);
+        }
+        self.selections = tx.after.clone();
+        self.undo.push(tx);
+        true
+    }
+}

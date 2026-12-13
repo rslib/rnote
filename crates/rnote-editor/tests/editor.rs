@@ -1,0 +1,337 @@
+use std::time::{Duration, Instant};
+
+use rnote_editor::motion::Motion;
+use rnote_editor::{Editor, Selection, Selections};
+
+fn ms(t0: Instant, n: u64) -> Instant {
+    t0 + Duration::from_millis(n)
+}
+
+fn editor(text: &str, at: usize) -> Editor {
+    let mut e = Editor::new(text);
+    e.set_selections(Selections::new(vec![Selection::cursor(at)]));
+    e
+}
+
+fn heads(e: &Editor) -> Vec<usize> {
+    e.selections().iter().map(|s| s.head).collect()
+}
+
+#[test]
+fn insert_types_at_the_cursor() {
+    let t0 = Instant::now();
+    let mut e = editor("ad", 1);
+    assert!(e.insert("bc", t0));
+    assert_eq!(e.text(), "abcd");
+    assert_eq!(heads(&e), [3]);
+}
+
+#[test]
+fn insert_replaces_the_selection() {
+    let t0 = Instant::now();
+    let mut e = Editor::new("hello world");
+    e.set_selections(Selections::new(vec![Selection::new(0, 5)]));
+    e.insert("bye", t0);
+    assert_eq!(e.text(), "bye world");
+    assert_eq!(heads(&e), [3]);
+}
+
+#[test]
+fn insert_at_every_cursor() {
+    let t0 = Instant::now();
+    let mut e = Editor::new("ab\ncd");
+    e.set_selections(Selections::new(vec![
+        Selection::cursor(2),
+        Selection::cursor(5),
+    ]));
+    e.insert("!", t0);
+    assert_eq!(e.text(), "ab!\ncd!");
+    assert_eq!(heads(&e), [3, 7]);
+    assert!(e.undo());
+    assert_eq!(e.text(), "ab\ncd");
+    assert_eq!(heads(&e), [2, 5]);
+    assert!(e.redo());
+    assert_eq!(e.text(), "ab!\ncd!");
+    assert_eq!(heads(&e), [3, 7]);
+}
+
+#[test]
+fn newline_splits_the_line() {
+    let t0 = Instant::now();
+    let mut e = editor("ab", 1);
+    e.newline(t0);
+    assert_eq!(e.text(), "a\nb");
+    assert_eq!(heads(&e), [2]);
+}
+
+#[test]
+fn backspace_removes_one_char() {
+    let t0 = Instant::now();
+    let mut e = editor("na\u{ed}ve", 4);
+    assert!(e.backspace(t0));
+    assert_eq!(e.text(), "nave");
+    assert_eq!(heads(&e), [2]);
+}
+
+#[test]
+fn backspace_removes_the_selection() {
+    let t0 = Instant::now();
+    let mut e = Editor::new("abcdef");
+    e.set_selections(Selections::new(vec![Selection::new(4, 1)]));
+    e.backspace(t0);
+    assert_eq!(e.text(), "aef");
+    assert_eq!(heads(&e), [1]);
+}
+
+#[test]
+fn backspace_at_the_start_does_nothing_and_leaves_no_history() {
+    let t0 = Instant::now();
+    let mut e = editor("abc", 0);
+    assert!(!e.backspace(t0));
+    assert_eq!(e.text(), "abc");
+    assert!(!e.undo());
+}
+
+#[test]
+fn delete_forward_removes_one_char() {
+    let t0 = Instant::now();
+    let mut e = editor("\u{65e5}\u{672c}", 0);
+    assert!(e.delete_forward(t0));
+    assert_eq!(e.text(), "\u{672c}");
+    assert!(!editor("ab", 2).delete_forward(t0));
+}
+
+#[test]
+fn word_deletes() {
+    let t0 = Instant::now();
+    let mut e = editor("foo bar", 7);
+    e.backspace_word(t0);
+    assert_eq!(e.text(), "foo ");
+    let mut e = editor("foo bar", 0);
+    e.delete_word_forward(t0);
+    assert_eq!(e.text(), " bar");
+    assert!(!editor("foo", 0).backspace_word(t0));
+    assert!(!editor("foo", 3).delete_word_forward(t0));
+}
+
+#[test]
+fn deletes_that_overlap_merge_into_one() {
+    let t0 = Instant::now();
+    let mut e = Editor::new("abc def");
+    e.set_selections(Selections::new(vec![
+        Selection::cursor(5),
+        Selection::cursor(7),
+    ]));
+    e.backspace_word(t0);
+    assert_eq!(e.text(), "abc ");
+    assert_eq!(heads(&e), [4]);
+    e.undo();
+    assert_eq!(e.text(), "abc def");
+}
+
+#[test]
+fn adjacent_cursors_delete_both_chars() {
+    let t0 = Instant::now();
+    let mut e = Editor::new("abc");
+    e.set_selections(Selections::new(vec![
+        Selection::cursor(1),
+        Selection::cursor(2),
+    ]));
+    e.backspace(t0);
+    assert_eq!(e.text(), "c");
+    assert_eq!(heads(&e), [0]);
+    e.undo();
+    assert_eq!(e.text(), "abc");
+    assert_eq!(heads(&e), [1, 2]);
+}
+
+#[test]
+fn select_all_copy_and_cut() {
+    let t0 = Instant::now();
+    let mut e = Editor::new("hello world");
+    e.select_all();
+    assert_eq!(e.copy(), "hello world");
+    e.set_selections(Selections::new(vec![Selection::new(0, 5)]));
+    assert_eq!(e.cut(t0), "hello");
+    assert_eq!(e.text(), " world");
+    assert!(e.undo());
+    assert_eq!(e.text(), "hello world");
+}
+
+#[test]
+fn copy_joins_the_selected_ranges_and_skips_cursors() {
+    let mut e = Editor::new("abc def ghi");
+    e.set_selections(Selections::new(vec![
+        Selection::new(0, 3),
+        Selection::cursor(5),
+        Selection::new(8, 11),
+    ]));
+    assert_eq!(e.copy(), "abc\nghi");
+    e.set_selections(Selections::new(vec![Selection::cursor(2)]));
+    assert_eq!(e.copy(), "");
+}
+
+#[test]
+fn set_selections_clamps_and_snaps_to_chars() {
+    let mut e = Editor::new("a\u{3a3}b");
+    e.set_selections(Selections::new(vec![Selection::new(2, 99)]));
+    let s = e.selections().iter().next().copied().unwrap();
+    assert_eq!((s.anchor, s.head), (1, 4));
+}
+
+#[test]
+fn typing_inside_a_second_is_one_undo_step() {
+    let t0 = Instant::now();
+    let mut e = Editor::new("");
+    e.insert("a", t0);
+    e.insert("b", ms(t0, 400));
+    e.insert("c", ms(t0, 800));
+    assert_eq!(e.text(), "abc");
+    assert!(e.undo());
+    assert_eq!(e.text(), "");
+    assert!(!e.undo());
+    assert!(e.redo());
+    assert_eq!(e.text(), "abc");
+}
+
+#[test]
+fn the_pause_is_measured_from_the_last_edit() {
+    let t0 = Instant::now();
+    let mut e = Editor::new("");
+    e.insert("a", t0);
+    e.insert("b", ms(t0, 900));
+    e.insert("c", ms(t0, 1800));
+    assert_eq!(e.text(), "abc");
+    e.undo();
+    assert_eq!(e.text(), "");
+}
+
+#[test]
+fn a_pause_of_a_second_starts_a_new_step() {
+    let t0 = Instant::now();
+    let mut e = Editor::new("");
+    e.insert("a", t0);
+    e.insert("b", ms(t0, 1000));
+    e.insert("c", ms(t0, 1100));
+    assert_eq!(e.text(), "abc");
+    e.undo();
+    assert_eq!(e.text(), "a");
+    e.undo();
+    assert_eq!(e.text(), "");
+}
+
+#[test]
+fn a_selection_move_ends_the_step() {
+    let t0 = Instant::now();
+    let mut e = Editor::new("");
+    e.insert("a", t0);
+    e.move_by(Motion::CharLeft);
+    e.insert("b", ms(t0, 10));
+    assert_eq!(e.text(), "ba");
+    e.undo();
+    assert_eq!(e.text(), "a");
+    assert_eq!(heads(&e), [0]);
+    e.undo();
+    assert_eq!(e.text(), "");
+    assert_eq!(heads(&e), [0]);
+}
+
+#[test]
+fn extending_or_select_all_also_ends_the_step() {
+    let t0 = Instant::now();
+    let mut e = Editor::new("");
+    e.insert("a", t0);
+    e.extend_by(Motion::CharLeft);
+    e.insert("b", ms(t0, 10));
+    assert_eq!(e.text(), "b");
+    e.undo();
+    assert_eq!(e.text(), "a");
+
+    let mut e = Editor::new("");
+    e.insert("a", t0);
+    e.select_all();
+    e.insert("b", ms(t0, 10));
+    e.undo();
+    assert_eq!(e.text(), "a");
+}
+
+#[test]
+fn commit_ends_the_step() {
+    let t0 = Instant::now();
+    let mut e = Editor::new("");
+    e.insert("a", t0);
+    e.commit();
+    e.insert("b", ms(t0, 10));
+    e.undo();
+    assert_eq!(e.text(), "a");
+}
+
+#[test]
+fn undo_restores_the_selections_from_before_the_edit() {
+    let t0 = Instant::now();
+    let mut e = Editor::new("hello");
+    e.set_selections(Selections::new(vec![Selection::new(1, 4)]));
+    e.insert("X", t0);
+    assert_eq!(e.text(), "hXo");
+    e.undo();
+    assert_eq!(e.text(), "hello");
+    let s = e.selections().iter().next().copied().unwrap();
+    assert_eq!((s.anchor, s.head), (1, 4));
+    e.redo();
+    assert_eq!(heads(&e), [2]);
+}
+
+#[test]
+fn a_new_edit_clears_redo() {
+    let t0 = Instant::now();
+    let mut e = Editor::new("");
+    e.insert("a", t0);
+    e.undo();
+    e.insert("b", ms(t0, 10));
+    assert!(!e.redo());
+    assert_eq!(e.text(), "b");
+}
+
+#[test]
+fn a_selection_move_keeps_redo() {
+    let t0 = Instant::now();
+    let mut e = Editor::new("");
+    e.insert("a", t0);
+    e.undo();
+    e.move_by(Motion::DocEnd);
+    assert!(e.redo());
+    assert_eq!(e.text(), "a");
+}
+
+#[test]
+fn undo_and_redo_on_a_fresh_editor_do_nothing() {
+    let mut e = Editor::new("abc");
+    assert!(!e.undo());
+    assert!(!e.redo());
+    assert_eq!(e.text(), "abc");
+}
+
+#[test]
+fn undo_closes_the_open_step_first() {
+    let t0 = Instant::now();
+    let mut e = Editor::new("");
+    e.insert("a", t0);
+    e.commit();
+    e.insert("b", ms(t0, 10));
+    assert!(e.undo());
+    assert!(e.undo());
+    assert_eq!(e.text(), "");
+    assert!(e.redo());
+    assert!(e.redo());
+    assert_eq!(e.text(), "ab");
+}
+
+#[test]
+fn move_by_and_extend_by_change_the_selection() {
+    let mut e = Editor::new("abc def");
+    e.move_by(Motion::WordRight);
+    assert_eq!(heads(&e), [3]);
+    e.extend_by(Motion::WordRight);
+    let s = e.selections().iter().next().copied().unwrap();
+    assert_eq!((s.anchor, s.head), (3, 7));
+}
