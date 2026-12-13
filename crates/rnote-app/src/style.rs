@@ -27,6 +27,9 @@ pub const PANE_TAB_PAD: f32 = 22.0;
 pub const TAB_LINE_UNFOCUSED: f32 = 0.24;
 /// The focus dot at the end of a pane's tab row.
 pub const FOCUS_DOT: f32 = 6.0;
+/// A tab shrinks to fit the row, with its name cut off, but not below the min.
+pub const TAB_MIN_W: f32 = 48.0;
+pub const TAB_MAX_W: f32 = 240.0;
 /// The dot after a tab whose save is late or failed, and its gap from the name.
 pub const LATE_DOT: f32 = 5.0;
 pub const LATE_DOT_GAP: f32 = 6.0;

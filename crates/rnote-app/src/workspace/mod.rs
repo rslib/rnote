@@ -21,7 +21,7 @@ use crate::style::Page;
 use crate::style::{
     FOCUS_DOT, HEADER_H, HEADER_TAB_GAP, HEADER_TAB_PAD, KEY_HINT_PX, LATE_DOT, LATE_DOT_GAP,
     MEDIUM, PANE_STRIP_H, PANE_TAB_GAP, PANE_TAB_H, PANE_TAB_PAD, SIDEBAR_W, TAB_LINE_UNFOCUSED,
-    UNDERLINE,
+    TAB_MAX_W, TAB_MIN_W, UNDERLINE,
 };
 use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::{NoteBody, Save, Vault};
@@ -370,7 +370,9 @@ impl Workspace {
                 div()
                     .id(("tab", id as usize * 1000 + i))
                     .flex()
-                    .flex_none()
+                    .flex_shrink(1.0)
+                    .min_w(px(TAB_MIN_W))
+                    .max_w(px(TAB_MAX_W))
                     .items_center()
                     .when(in_header, |d| d.h_full())
                     .when(!in_header, |d| d.h(px(PANE_TAB_H)))
@@ -380,10 +382,11 @@ impl Workspace {
                             .border_b(px(UNDERLINE))
                             .border_color(line)
                     })
-                    .child(name)
+                    .child(div().min_w_0().truncate().child(name))
                     .when(late, |d| {
                         d.child(
                             div()
+                                .flex_none()
                                 .ml(px(LATE_DOT_GAP))
                                 .size(px(LATE_DOT))
                                 .rounded_full()
@@ -450,6 +453,8 @@ impl Workspace {
                     h_flex()
                         .h(px(PANE_STRIP_H + 1.0))
                         .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .flex_none()
                         .px(px(PANE_TAB_PAD))
                         .gap(px(PANE_TAB_GAP))
