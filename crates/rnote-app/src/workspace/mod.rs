@@ -9,8 +9,8 @@ use std::time::Duration;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Entity, Focusable, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
-    PlatformInput, Subscription, Window, WindowControlArea, div, px,
+    AnyElement, App, Context, Entity, Focusable, Modifiers, MouseButton, MouseDownEvent,
+    MouseUpEvent, PlatformInput, Subscription, Window, WindowControlArea, div, px,
 };
 
 use crate::editor::bench::bench_key;
@@ -19,13 +19,14 @@ use crate::note_view;
 use crate::smoke;
 use crate::style::Page;
 use crate::style::{
-    FOCUS_DOT, HEADER_H, HEADER_TAB_GAP, HEADER_TAB_PAD, KEY_HINT_PX, LATE_DOT, LATE_DOT_GAP,
-    MEDIUM, PANE_STRIP_H, PANE_TAB_GAP, PANE_TAB_H, PANE_TAB_PAD, SIDEBAR_W, TAB_LINE_UNFOCUSED,
-    TAB_MAX_W, TAB_MIN_W, UNDERLINE,
+    BANNER_GAP, BANNER_H, FOCUS_DOT, HEADER_H, HEADER_TAB_GAP, HEADER_TAB_PAD, KEY_HINT_PX,
+    LATE_DOT, LATE_DOT_GAP, MEDIUM, PANE_STRIP_H, PANE_TAB_GAP, PANE_TAB_H, PANE_TAB_PAD,
+    SIDEBAR_W, TAB_LINE_UNFOCUSED, TAB_MAX_W, TAB_MIN_W, UNDERLINE,
 };
 use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::{NoteBody, Save, Vault};
 use layout::{Axis, Node, PaneId, Rect, renamed};
+use rnote_editor::{Merged, Pick, resolve};
 
 /// What one pane needs to draw, copied out of the vault.
 struct PaneView {
@@ -58,8 +59,8 @@ pub struct Workspace {
     retiring: Vec<Ed>,
     /// Tabs whose save is late or failed; they show a dot.
     late: HashSet<EdKey>,
-    /// The editor that last got the keyboard.
-    focused: Option<EdKey>,
+    /// Tabs whose edits wait on a conflict; they show the banner.
+    stuck: HashSet<EdKey>,
     smoke_edit: bool,
     _sub: Subscription,
 }
@@ -72,7 +73,7 @@ impl Workspace {
             editors: HashMap::new(),
             retiring: Vec::new(),
             late: HashSet::new(),
-            focused: None,
+            stuck: HashSet::new(),
             smoke_edit: false,
             _sub: sub,
         }
@@ -96,6 +97,16 @@ impl Workspace {
             });
             return view;
         }
+        if let Some(i) = self.retiring.iter().position(|ed| ed.key == *key) {
+            let ed = self.retiring.remove(i);
+            let view = ed.view.clone();
+            self.editors.insert(key.clone(), ed);
+            view.update(cx, |e, cx| {
+                e.set_style(style.clone(), cx);
+                e.set_wrap_width(px(wrap), cx);
+            });
+            return view;
+        }
         let view = cx
             .new(|cx| EditorView::new(text, hash.to_string(), style.clone(), px(wrap), window, cx));
         let events = cx.subscribe(&view, |this, view, ev, cx| {
@@ -107,12 +118,19 @@ impl Workspace {
             let Some(key) = this.key_of(&view) else {
                 return;
             };
-            let changed = if view.read(cx).is_save_late(cx) {
-                this.late.insert(key)
+            let e = view.read(cx);
+            let (late, stuck) = (e.is_save_late(cx), e.needs_attention());
+            let a = if late {
+                this.late.insert(key.clone())
             } else {
                 this.late.remove(&key)
             };
-            if changed {
+            let b = if stuck {
+                this.stuck.insert(key)
+            } else {
+                this.stuck.remove(&key)
+            };
+            if a || b {
                 cx.notify();
             }
         });
@@ -153,8 +171,8 @@ impl Workspace {
                 if self.late.remove(&k) {
                     self.late.insert(nk.clone());
                 }
-                if self.focused.as_ref() == Some(&k) {
-                    self.focused = Some(nk);
+                if self.stuck.remove(&k) {
+                    self.stuck.insert(nk.clone());
                 }
             }
             for ed in &mut self.retiring {
@@ -174,16 +192,12 @@ impl Workspace {
     ) {
         match ev {
             EditorEvent::SaveRequested { text, base } => {
-                let save = self.vault.read(cx).save(&key.1, text.clone(), base.clone());
-                let view = view.downgrade();
-                cx.spawn(async move |_, cx| {
+                let path = key.1.clone();
+                let save = self.vault.read(cx).save(&path, text.clone(), base.clone());
+                cx.spawn(async move |this, cx| {
                     let r = save.await;
-                    view.update(cx, |e, cx| match r {
-                        Save::Saved(hash) => e.saved(hash, cx),
-                        Save::Conflict(text, hash) => e.conflict(text, hash, cx),
-                        Save::Failed => e.save_failed(cx),
-                    })
-                    .ok();
+                    this.update(cx, |ws, cx| ws.on_saved(view, &path, r, cx))
+                        .ok();
                 })
                 .detach();
             }
@@ -201,6 +215,127 @@ impl Workspace {
                 });
             }
         }
+    }
+
+    fn on_saved(&mut self, view: Entity<EditorView>, path: &str, r: Save, cx: &mut Context<Self>) {
+        match r {
+            Save::Saved(hash) => view.update(cx, |e, cx| e.saved(hash, cx)),
+            Save::Conflict(text, hash) => view.update(cx, |e, cx| e.conflict(text, hash, cx)),
+            Save::Failed => view.update(cx, |e, cx| e.save_failed(cx)),
+            // A rename since the save went out: the retry goes to the new path.
+            Save::Gone if self.key_of(&view).is_some_and(|k| k.1 != path) => {
+                view.update(cx, |e, cx| e.save_failed(cx))
+            }
+            Save::Gone => {
+                self.editors.retain(|_, ed| ed.view != view);
+                self.retiring.retain(|ed| ed.view != view);
+                let path = path.to_string();
+                self.vault.update(cx, |v, cx| {
+                    v.set_notice(
+                        format!("{path} was deleted, so its last edit was not saved."),
+                        cx,
+                    )
+                });
+            }
+        }
+    }
+
+    /// Settles every conflict of `key`'s editor with `pick`, and autosave starts again.
+    fn settle(&mut self, key: &EdKey, pick: Pick, cx: &mut Context<Self>) {
+        let Some(ed) = self.editors.get(key) else {
+            return;
+        };
+        ed.view.update(cx, |e, cx| {
+            let mut m = Merged {
+                text: e.text(),
+                conflicts: e.conflicts().to_vec(),
+            };
+            while let Some(next) = resolve(&m, 0, pick) {
+                m = next;
+            }
+            e.set_text(&m.text, cx);
+            e.conflicts_resolved(cx);
+        });
+    }
+
+    /// The line above a note whose edits wait on a conflict, with the three ways out.
+    fn banner(&self, key: &EdKey, p: Palette, text_x: f32, cx: &mut Context<Self>) -> AnyElement {
+        let n = self
+            .editors
+            .get(key)
+            .map_or(0, |ed| ed.view.read(cx).conflicts().len());
+        let what = match n {
+            0 => "This note changed on disk too.".to_string(),
+            1 => "1 paragraph changed here and on disk.".to_string(),
+            n => format!("{n} paragraphs changed here and on disk."),
+        };
+        let choice = |label: &'static str, pick: Pick, cx: &mut Context<Self>| {
+            let key = key.clone();
+            div()
+                .id(label)
+                .flex_none()
+                .text_color(fill(p.ink))
+                .font_weight(MEDIUM)
+                .cursor_pointer()
+                .hover(|d| d.underline())
+                .child(label)
+                .on_click(cx.listener(move |this, _, _, cx| this.settle(&key, pick, cx)))
+        };
+        h_flex()
+            .w_full()
+            .flex_none()
+            .h(px(BANNER_H))
+            .pl(px(text_x))
+            .pr(px(PANE_TAB_PAD))
+            .gap(px(BANNER_GAP))
+            .items_center()
+            .bg(fill(p.desk))
+            .border_b_1()
+            .border_color(fill(p.hairline))
+            .text_color(fill(p.muted))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("{what} Autosave waits.")),
+            )
+            .child(choice("Keep yours", Pick::Mine, cx))
+            .child(choice("Keep theirs", Pick::Theirs, cx))
+            .child(choice("Keep both", Pick::Both, cx))
+            .into_any_element()
+    }
+
+    /// Sends every unsaved edit now, open tabs and closed ones.
+    pub fn flush_all(&mut self, cx: &mut Context<Self>) {
+        for ed in self.editors.values().chain(&self.retiring) {
+            ed.view.update(cx, |e, cx| e.flush(cx));
+        }
+    }
+
+    /// True while some edit is not on disk.
+    pub fn has_drafts(&self, cx: &App) -> bool {
+        self.editors
+            .values()
+            .chain(&self.retiring)
+            .any(|ed| ed.view.read(cx).is_dirty())
+    }
+
+    /// True while some edit can still reach the disk without the user.
+    pub fn saving(&self, cx: &App) -> bool {
+        self.editors.values().chain(&self.retiring).any(|ed| {
+            let e = ed.view.read(cx);
+            e.is_dirty() && !e.needs_attention()
+        })
+    }
+
+    /// The notes with edits that are not on disk.
+    pub fn unsaved(&self, cx: &App) -> Vec<String> {
+        self.editors
+            .values()
+            .chain(&self.retiring)
+            .filter(|ed| ed.view.read(cx).is_dirty())
+            .map(|ed| ed.key.1.clone())
+            .collect()
     }
 
     /// Marks the smoke run's `note` step and starts its edit steps once.
@@ -319,8 +454,27 @@ impl Workspace {
                 }
                 wait(STEP_MS).await;
             }
-            cx.update(|window, _| window.on_next_frame(|_, cx| smoke::mark(cx, "link")))
-                .ok();
+            cx.update(|_, cx| smoke::mark(cx, "link")).ok();
+            wait(STEP_MS).await;
+            let next = this
+                .update(cx, |ws, cx| {
+                    let l = &ws.vault.read(cx).state.layout;
+                    ws.editors
+                        .get(&(l.focused, to.clone()))
+                        .map(|ed| ed.view.clone())
+                })
+                .ok()
+                .flatten();
+            let Some(next) = next else {
+                cx.update(|_, cx| smoke::fail(cx, "the linked note has no editor"))
+                    .ok();
+                return;
+            };
+            cx.update(|window, cx| {
+                bench_key(&next, "q", window, cx);
+                crate::shell::quit(cx);
+            })
+            .ok();
         })
         .detach();
     }
@@ -335,14 +489,13 @@ impl Workspace {
             .collect();
         for k in gone {
             self.late.remove(&k);
+            self.stuck.remove(&k);
             if let Some(ed) = self.editors.remove(&k) {
                 self.retiring.push(ed);
             }
         }
-        self.retiring.retain(|ed| {
-            let e = ed.view.read(cx);
-            e.is_dirty() && !e.is_autosave_paused()
-        });
+        // A draft that waits on a conflict stays until its tab opens again.
+        self.retiring.retain(|ed| ed.view.read(cx).is_dirty());
     }
 
     /// The tabs of pane `v`, as plain text; the open one has the underline.
@@ -418,9 +571,9 @@ impl Workspace {
                         let key = (id, path.clone());
                         let wrap = Page::new(v.width).text_w;
                         let ed = self.editor(&key, (text, hash), style, wrap, window, cx);
-                        if v.focused && self.focused.as_ref() != Some(&key) {
+                        if v.focused && self.vault.read(cx).focus_note {
                             window.focus(&ed.focus_handle(cx), cx);
-                            self.focused = Some(key);
+                            self.vault.update(cx, |v, _| v.focus_note = false);
                         }
                         if v.focused {
                             self.after_note_drawn(ed.clone(), path.clone(), window, cx);
@@ -433,6 +586,11 @@ impl Workspace {
             }
             _ => note_view::empty(p),
         };
+        let stuck = v
+            .tabs
+            .get(v.active)
+            .map(|t| (id, t.clone()))
+            .filter(|k| self.stuck.contains(k));
         let tabs = if strip {
             self.tabs(v, p, false, cx)
         } else {
@@ -473,6 +631,9 @@ impl Workspace {
                             )
                         }),
                 )
+            })
+            .when_some(stuck, |d, key| {
+                d.child(self.banner(&key, p, Page::new(v.width).text_x, cx))
             })
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()

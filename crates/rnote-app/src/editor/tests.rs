@@ -458,7 +458,7 @@ fn a_second_conflict_in_a_row_stops_autosave(cx: &mut TestAppContext) {
         })
     });
     assert!(log.borrow().contains(&EditorEvent::ConflictShown));
-    assert!(cx.update(|_, cx| view.read(cx).is_autosave_paused()));
+    assert!(cx.update(|_, cx| view.read(cx).needs_attention()));
 }
 
 fn p95(mut v: Vec<Duration>) -> Duration {
@@ -812,4 +812,171 @@ fn a_click_past_a_wrapped_row_puts_the_caret_at_its_end() {
         o.y + laid.row_h,
         "a key move goes to the next row"
     );
+}
+
+fn mark(view: &Entity<EditorView>, s: &str, cx: &mut VisualTestContext) {
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.replace_and_mark_text_in_range(None, s, None, window, cx)
+        })
+    });
+}
+
+fn marked_range(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Option<Range<usize>> {
+    cx.update(|window, cx| view.update(cx, |v, cx| v.marked_text_range(window, cx)))
+}
+
+#[gpui_kit::test]
+fn a_move_during_composition_keeps_the_mark_and_the_held_save(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "ab");
+    let log = events(&view, cx);
+    cx.simulate_keystrokes("cmd-right");
+    mark(&view, "n", cx);
+    tick(cx, 1_500);
+    assert!(saves(&log).is_empty());
+    cx.simulate_keystrokes("left");
+    let p = spot(&view, 0, cx);
+    press(cx, p, Modifiers::default(), 1);
+    tick(cx, 3_000);
+    assert!(saves(&log).is_empty(), "{:?}", saves(&log));
+    assert_eq!(marked_range(&view, cx), Some(2..3));
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.replace_text_in_range(None, "\u{f1}", window, cx)
+        })
+    });
+    assert_eq!(text(&view, cx), "ab\u{f1}");
+    assert_eq!(marked_range(&view, cx), None);
+    tick(cx, 1_000);
+    assert_eq!(saves(&log), vec![("ab\u{f1}".into(), "h0".into())]);
+}
+
+#[gpui_kit::test]
+fn a_move_during_composition_keeps_the_held_merge(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "one\n\ntwo\n");
+    let log = events(&view, cx);
+    cx.simulate_keystrokes("cmd-down");
+    cx.simulate_input("x");
+    tick(cx, 1_000);
+    assert_eq!(saves(&log).len(), 1);
+    mark(&view, "n", cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.conflict("ONE\n\ntwo\n".into(), "h9".into(), cx)
+        })
+    });
+    cx.simulate_keystrokes("cmd-up");
+    tick(cx, 1_000);
+    assert_eq!(text(&view, cx), "one\n\ntwo\nxn", "the merge still waits");
+    assert_eq!(saves(&log).len(), 1);
+    cx.update(|window, cx| view.update(cx, |v, cx| v.unmark_text(window, cx)));
+    assert_eq!(text(&view, cx), "ONE\n\ntwo\nxn");
+    assert_eq!(
+        saves(&log).last(),
+        Some(&("ONE\n\ntwo\nxn".into(), "h9".into()))
+    );
+}
+
+#[gpui_kit::test]
+fn a_key_edit_away_from_the_mark_keeps_the_composition(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "ab");
+    let log = events(&view, cx);
+    cx.simulate_keystrokes("cmd-right");
+    mark(&view, "n", cx);
+    cx.simulate_keystrokes("cmd-left enter");
+    assert_eq!(text(&view, cx), "\nabn");
+    assert_eq!(
+        marked_range(&view, cx),
+        Some(3..4),
+        "the mark moves with the edit"
+    );
+    tick(cx, 3_000);
+    assert!(saves(&log).is_empty(), "{:?}", saves(&log));
+}
+
+/// A conflict over `one mine\n\n` at 0..10 of `one mine\n\ntwo\n`.
+fn conflicted(cx: &mut TestAppContext) -> (Entity<EditorView>, &mut VisualTestContext) {
+    let (view, cx) = open(cx, "one\n\ntwo\n");
+    let log = events(&view, cx);
+    cx.simulate_keystrokes("cmd-up cmd-right");
+    cx.simulate_input(" mine");
+    tick(cx, 1_000);
+    assert_eq!(saves(&log).len(), 1);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.conflict("one theirs\n\ntwo\n".into(), "h9".into(), cx)
+        })
+    });
+    (view, cx)
+}
+
+fn ranges(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<Range<usize>> {
+    cx.update(|_, cx| {
+        view.read(cx)
+            .conflicts()
+            .iter()
+            .map(|c| c.range_in_merged.clone())
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+fn a_repeated_char_typed_before_a_conflict_shifts_it(cx: &mut TestAppContext) {
+    let (view, cx) = conflicted(cx);
+    assert_eq!(ranges(&view, cx), vec![0..10]);
+    cx.simulate_keystrokes("cmd-up");
+    cx.simulate_input("o");
+    assert_eq!(ranges(&view, cx), vec![1..11]);
+    assert_eq!(&text(&view, cx)[1..11], "one mine\n\n");
+    cx.simulate_keystrokes("cmd-down");
+    cx.simulate_input("\n");
+    cx.simulate_keystrokes("left backspace");
+    assert_eq!(ranges(&view, cx), vec![1..11], "a delete after it");
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(ranges(&view, cx), vec![1..11], "undo maps by the diff");
+}
+
+#[gpui_kit::test]
+fn flush_saves_now_and_waits_where_it_must(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    let log = events(&view, cx);
+    let flush =
+        |cx: &mut VisualTestContext| cx.update(|_, cx| view.update(cx, |v, cx| v.flush(cx)));
+    flush(cx);
+    assert!(saves(&log).is_empty(), "nothing to save");
+    cx.simulate_input("a");
+    flush(cx);
+    assert_eq!(saves(&log), vec![("a".into(), "h0".into())], "no pause");
+    cx.simulate_input("b");
+    flush(cx);
+    assert_eq!(saves(&log).len(), 1, "a save is on the way");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.saved("h1".into(), cx)));
+    assert_eq!(
+        saves(&log)[1],
+        ("ab".into(), "h1".into()),
+        "right after saved"
+    );
+    cx.update(|_, cx| view.update(cx, |v, cx| v.saved("h2".into(), cx)));
+
+    mark(&view, "n", cx);
+    flush(cx);
+    assert_eq!(saves(&log).len(), 2, "held by the composition");
+    cx.update(|window, cx| view.update(cx, |v, cx| v.unmark_text(window, cx)));
+    assert_eq!(saves(&log)[2], ("abn".into(), "h2".into()));
+    cx.update(|_, cx| view.update(cx, |v, cx| v.saved("h3".into(), cx)));
+    assert!(!cx.update(|_, cx| view.read(cx).needs_attention()));
+}
+
+#[gpui_kit::test]
+fn flush_does_nothing_while_a_conflict_pauses_autosave(cx: &mut TestAppContext) {
+    let (view, cx) = conflicted(cx);
+    let log = events(&view, cx);
+    assert!(cx.update(|_, cx| view.read(cx).needs_attention()));
+    cx.simulate_input("!");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.flush(cx)));
+    tick(cx, 3_000);
+    assert!(saves(&log).is_empty());
+    cx.update(|_, cx| view.update(cx, |v, cx| v.conflicts_resolved(cx)));
+    assert!(!cx.update(|_, cx| view.read(cx).needs_attention()));
+    assert_eq!(saves(&log).len(), 1);
 }

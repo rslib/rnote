@@ -115,7 +115,7 @@ fn main() -> ExitCode {
             theme::install(cx);
             theme::watch(cx);
             actions::bind_keys(cx);
-            cx.on_action(|_: &Quit, cx| cx.quit());
+            cx.on_action(|_: &Quit, cx| shell::quit(cx));
             cx.on_action(|_: &OpenThemeFile, cx| theme::open_in_editor(cx));
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {

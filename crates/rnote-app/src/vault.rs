@@ -44,6 +44,8 @@ pub enum Save {
     Saved(String),
     /// The note changed on disk: its text and hash now.
     Conflict(String, String),
+    /// No note is at the path any more.
+    Gone,
     Failed,
 }
 
@@ -75,6 +77,9 @@ pub struct Vault {
     pub slow_start: bool,
     /// Renames since the workspace last looked, so open editors follow their note.
     pub moves: Vec<(String, String)>,
+    /// The focused pane's editor takes the keyboard when it shows: set by an action on
+    /// the panes, cleared when the tree takes the keyboard.
+    pub focus_note: bool,
     engine: Arc<Engine>,
     watch: Option<Watch>,
     refreshing: bool,
@@ -102,6 +107,7 @@ impl Vault {
             error: None,
             slow_start: false,
             moves: Vec::new(),
+            focus_note: true,
             engine,
             watch: None,
             refreshing: false,
@@ -349,6 +355,7 @@ impl Vault {
     }
 
     pub fn open_note(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.focus_note = true;
         self.state.layout.open(path);
         self.state.last_note = Some(path.to_string());
         self.load_note(path, cx);
@@ -409,6 +416,7 @@ impl Vault {
                     Some(h) => Save::Saved(h),
                     None => Save::Failed,
                 },
+                Err(e) if e.kind == Some(ErrorKind::NotFound) => Save::Gone,
                 Err(e) if e.kind == Some(ErrorKind::Conflict) => {
                     match engine
                         .call::<Read>(name.as_deref(), Op::Read { path })
@@ -614,28 +622,33 @@ impl Vault {
     }
 
     pub fn split(&mut self, axis: Axis, cx: &mut Context<Self>) {
+        self.focus_note = true;
         self.state.layout.split(axis);
         self.persist(cx);
         cx.notify();
     }
 
     pub fn close_tab(&mut self, cx: &mut Context<Self>) {
+        self.focus_note = true;
         self.state.layout.close_tab();
         self.persist(cx);
         cx.notify();
     }
 
     pub fn select_tab(&mut self, n: usize, cx: &mut Context<Self>) {
+        self.focus_note = true;
         self.state.layout.select_tab(n);
         self.remember_current(cx);
     }
 
     pub fn move_focus(&mut self, dir: Dir, cx: &mut Context<Self>) {
+        self.focus_note = true;
         self.state.layout.move_focus(dir);
         self.remember_current(cx);
     }
 
     pub fn focus_tab(&mut self, pane: PaneId, tab: usize, cx: &mut Context<Self>) {
+        self.focus_note = true;
         self.state.layout.focus_tab(pane, tab);
         self.remember_current(cx);
     }

@@ -1,11 +1,13 @@
 //! The window's root view: the sidebar and the panes of one vault, and the
 //! window-wide actions.
 
+use std::time::{Duration, Instant};
+
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Context, Entity, FocusHandle, Focusable, PathPromptOptions, SharedString, Subscription, Window,
-    WindowControlArea, div, px,
+    App, AsyncApp, Context, Entity, FocusHandle, Focusable, Global, PathPromptOptions,
+    SharedString, Subscription, WeakEntity, Window, WindowControlArea, div, px,
 };
 
 use crate::actions::{
@@ -31,9 +33,85 @@ struct Open {
 
 pub struct Shell {
     open: Option<Open>,
+    /// Workspaces of vaults this window left, until their last edits are saved.
+    closing: Vec<Entity<Workspace>>,
+    /// A close found edits it could not save; the next close goes ahead without them.
+    close_armed: bool,
     focus: FocusHandle,
     marked: bool,
     _appearance: Subscription,
+}
+
+/// How long a quit or a window close waits for unsaved edits to reach the disk.
+const SAVE_WAIT: Duration = Duration::from_secs(5);
+const SAVE_POLL: Duration = Duration::from_millis(50);
+
+/// Every window's shell, so a quit can save all of them.
+#[derive(Default)]
+struct Shells(Vec<WeakEntity<Shell>>);
+
+impl Global for Shells {}
+
+/// Set when a quit found edits it could not save; the next quit goes ahead without them.
+struct QuitArmed;
+
+impl Global for QuitArmed {}
+
+/// Cmd+Q: saves every unsaved edit first, then quits. Edits that cannot save (a conflict,
+/// no engine) stop the quit once, with a notice; a second Cmd+Q quits without them.
+pub fn quit(cx: &mut App) {
+    if cx.has_global::<QuitArmed>() {
+        cx.quit();
+        return;
+    }
+    let shells: Vec<WeakEntity<Shell>> = cx.default_global::<Shells>().0.clone();
+    for s in &shells {
+        s.update(cx, |s, cx| s.flush(cx)).ok();
+    }
+    cx.spawn(async move |cx| {
+        if settle(&shells, cx).await {
+            cx.update(|cx| {
+                if smoke::armed(cx) {
+                    smoke::mark(cx, "quit");
+                } else {
+                    cx.quit();
+                }
+            });
+            return;
+        }
+        cx.update(|cx| {
+            cx.set_global(QuitArmed);
+            for s in &shells {
+                s.update(cx, |s, cx| {
+                    s.warn_unsaved("Press Cmd+Q again to quit without them.", cx)
+                })
+                .ok();
+            }
+        });
+    })
+    .detach();
+}
+
+/// Waits until no shell has an edit on its way to disk, up to `SAVE_WAIT`. True when
+/// every edit is saved; false when some wait on a conflict or did not save in time.
+async fn settle(shells: &[WeakEntity<Shell>], cx: &mut AsyncApp) -> bool {
+    let start = Instant::now();
+    loop {
+        let (drafts, saving) = cx.update(|cx| {
+            let live: Vec<Entity<Shell>> = shells.iter().filter_map(|s| s.upgrade()).collect();
+            (
+                live.iter().any(|s| s.read(cx).has_drafts(cx)),
+                live.iter().any(|s| s.read(cx).saving(cx)),
+            )
+        });
+        if !drafts {
+            return true;
+        }
+        if !saving || start.elapsed() >= SAVE_WAIT {
+            return false;
+        }
+        cx.background_executor().timer(SAVE_POLL).await;
+    }
 }
 
 impl Focusable for Shell {
@@ -48,8 +126,36 @@ impl Shell {
             theme::window_appearance_changed(window.appearance(), cx);
         });
         theme::window_appearance_changed(window.appearance(), cx);
+        let me = cx.entity().downgrade();
+        cx.default_global::<Shells>().0.push(me.clone());
+        window.on_window_should_close(cx, move |window, cx| {
+            let Some(shell) = me.upgrade() else {
+                return true;
+            };
+            if shell.read(cx).close_armed || !shell.read(cx).has_drafts(cx) {
+                return true;
+            }
+            shell.update(cx, |s, cx| s.flush(cx));
+            let win = window.window_handle();
+            let me = me.clone();
+            cx.spawn(async move |cx| {
+                if settle(std::slice::from_ref(&me), cx).await {
+                    win.update(cx, |_, window, _| window.remove_window()).ok();
+                } else {
+                    me.update(cx, |s, cx| {
+                        s.close_armed = true;
+                        s.warn_unsaved("Close the window again to close without them.", cx);
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+            false
+        });
         let mut shell = Shell {
             open: None,
+            closing: Vec::new(),
+            close_armed: false,
             focus: cx.focus_handle(),
             marked: false,
             _appearance: appearance,
@@ -63,8 +169,50 @@ impl Shell {
         shell
     }
 
+    /// The workspaces with edits of this window: the open one and the ones it left.
+    fn workspaces(&self) -> impl Iterator<Item = &Entity<Workspace>> {
+        self.open.iter().map(|o| &o.workspace).chain(&self.closing)
+    }
+
+    fn flush(&mut self, cx: &mut Context<Self>) {
+        let all: Vec<Entity<Workspace>> = self.workspaces().cloned().collect();
+        for w in all {
+            w.update(cx, |w, cx| w.flush_all(cx));
+        }
+    }
+
+    fn has_drafts(&self, cx: &App) -> bool {
+        self.workspaces().any(|w| w.read(cx).has_drafts(cx))
+    }
+
+    /// True while some edit can still reach the disk without the user.
+    fn saving(&self, cx: &App) -> bool {
+        self.workspaces().any(|w| w.read(cx).saving(cx))
+    }
+
+    /// Names the notes with unsaved edits in the vault's notice line.
+    fn warn_unsaved(&mut self, then: &str, cx: &mut Context<Self>) {
+        let mut names: Vec<String> = self
+            .workspaces()
+            .flat_map(|w| w.read(cx).unsaved(cx))
+            .collect();
+        if names.is_empty() {
+            return;
+        }
+        names.sort();
+        names.dedup();
+        let msg = format!("Edits in {} are not saved. {then}", names.join(", "));
+        self.with_vault(cx, |v, cx| v.set_notice(msg, cx));
+    }
+
     /// Shows the vault at `path` in this window.
     pub fn open_vault(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(old) = self.open.take() {
+            old.workspace.update(cx, |w, cx| w.flush_all(cx));
+            if old.workspace.read(cx).has_drafts(cx) {
+                self.closing.push(old.workspace);
+            }
+        }
         let vault = cx.new(|cx| Vault::new(path, cx));
         let sidebar = cx.new(|cx| Sidebar::new(vault.clone(), cx));
         let workspace = cx.new(|cx| Workspace::new(vault.clone(), cx));
@@ -122,6 +270,7 @@ impl Shell {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.closing.retain(|w| w.read(cx).has_drafts(cx));
         let p = cx.global::<Look>().palette;
         if !self.marked {
             self.marked = true;

@@ -1,7 +1,8 @@
 //! `--smoke <vault>`: prints the time of each start step and exits, so a script
 //! can check that the app starts, reads a vault and draws a note.
 //! `--smoke-edit <vault>` then types into the note, waits for the file on disk to
-//! change and Cmd+clicks the note's first wiki link.
+//! change, Cmd+clicks the note's first wiki link, types into the new note and quits at
+//! once; the quit must save that last edit first.
 
 use std::collections::BTreeSet;
 use std::process::exit;
@@ -18,7 +19,7 @@ const LIMIT: Duration = Duration::from_secs(10);
 
 /// The step that ends a successful run, without and with the edit steps.
 const LAST: &str = "note";
-const LAST_EDIT: &str = "link";
+const LAST_EDIT: &str = "quit";
 
 struct Smoke {
     start: Instant,

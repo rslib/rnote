@@ -27,6 +27,9 @@ pub const PANE_TAB_PAD: f32 = 22.0;
 pub const TAB_LINE_UNFOCUSED: f32 = 0.24;
 /// The focus dot at the end of a pane's tab row.
 pub const FOCUS_DOT: f32 = 6.0;
+/// The conflict line above a note.
+pub const BANNER_H: f32 = 34.0;
+pub const BANNER_GAP: f32 = 18.0;
 /// A tab shrinks to fit the row, with its name cut off, but not below the min.
 pub const TAB_MIN_W: f32 = 48.0;
 pub const TAB_MAX_W: f32 = 240.0;

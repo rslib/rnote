@@ -18,7 +18,8 @@ use gpui_kit::{
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Subscription, Task,
     TextAlign, UTF16Selection, Window, canvas, div, fill, point, px, size,
 };
-use rnote_editor::{Conflict, Editor, Selection, Selections, merge3, motion::Motion};
+use rnote_editor::motion::{self, Motion};
+use rnote_editor::{Conflict, Editor, Selection, Selections, merge3};
 
 use layout::{LaidLine, LineCache};
 pub use style::EditorStyle;
@@ -36,6 +37,9 @@ const BLINK: Duration = Duration::from_millis(500);
 const BLINK_FOR: Duration = Duration::from_secs(5);
 /// What Tab inserts; spaces shape the same in every font.
 const TAB: &str = "    ";
+
+/// A replace of a byte range by a number of bytes.
+type Replace = (Range<usize>, usize);
 
 /// What the editor asks of its caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,8 +114,6 @@ pub struct EditorView {
     retried: bool,
     paused: bool,
     conflicts: Vec<Conflict>,
-    /// The text that the conflict ranges point into.
-    conflict_text: String,
     _subs: Vec<Subscription>,
 }
 
@@ -177,7 +179,6 @@ impl EditorView {
             retried: false,
             paused: false,
             conflicts: Vec::new(),
-            conflict_text: String::new(),
             _subs: subs,
         }
     }
@@ -239,24 +240,21 @@ impl EditorView {
 
     /// Replaces the text and keeps the selections where the change lets them stay.
     /// The change is one undo step.
-    #[cfg(test)]
     pub fn set_text(&mut self, new: &str, cx: &mut Context<Self>) {
-        self.replace_text(new, cx);
-        self.after_edit(cx);
+        if let Some(edit) = self.replace_text(new, cx) {
+            self.after_edit(&[edit], cx);
+        }
     }
 
     /// The conflicts of the last merge that the caller has not settled, in the current
     /// text. An edit that touches a conflict drops it.
-    #[cfg(test)]
     pub fn conflicts(&self) -> &[Conflict] {
         &self.conflicts
     }
 
     /// The caller settled the conflicts (with `set_text`); autosave starts again.
-    #[cfg(test)]
     pub fn conflicts_resolved(&mut self, cx: &mut Context<Self>) {
         self.conflicts.clear();
-        self.conflict_text.clear();
         self.paused = false;
         self.retried = false;
         self.dirty = true;
@@ -319,7 +317,9 @@ impl EditorView {
         }
         let mine = self.editor.text();
         let merged = merge3(&self.base_text, &mine, &theirs_text);
-        self.replace_text(&merged.text, cx);
+        if let Some(edit) = self.replace_text(&merged.text, cx) {
+            self.map_marks(&[edit]);
+        }
         self.frame.stale = true;
         self.base = theirs_hash;
         let same = merged.text == theirs_text;
@@ -341,7 +341,6 @@ impl EditorView {
             return;
         }
         self.conflicts = merged.conflicts;
-        self.conflict_text = merged.text;
         self.paused = true;
         self.failed = true;
         cx.emit(EditorEvent::ConflictShown);
@@ -362,8 +361,15 @@ impl EditorView {
         self.dirty || self.in_flight.is_some()
     }
 
-    /// True from `ConflictShown` until `conflicts_resolved`.
-    pub fn is_autosave_paused(&self) -> bool {
+    /// Saves the unsaved edits now, without the pause. While a save is on the way the
+    /// next one goes right after `saved`; during an IME composition it goes when the
+    /// composition ends; while a conflict pauses autosave it does nothing.
+    pub fn flush(&mut self, cx: &mut Context<Self>) {
+        self.request_save(cx);
+    }
+
+    /// True while a conflict pauses autosave: from `ConflictShown` until `conflicts_resolved`.
+    pub fn needs_attention(&self) -> bool {
         self.paused
     }
 
@@ -615,10 +621,11 @@ impl EditorView {
             .map(|l| l.target)
     }
 
-    fn after_edit(&mut self, cx: &mut Context<Self>) {
+    /// `edits` are the replaces that the edit made, as `edit_with` gives them.
+    fn after_edit(&mut self, edits: &[Replace], cx: &mut Context<Self>) {
         self.frame.stale = true;
         self.upstream = false;
-        self.map_conflicts();
+        self.map_marks(edits);
         self.dirty = true;
         self.fails = 0;
         self.retry_task = None;
@@ -628,13 +635,13 @@ impl EditorView {
         cx.notify();
     }
 
+    /// A move leaves an IME composition open: only the input handler ends it, with a
+    /// commit, an unmark or an edit over the marked text.
     fn after_move(&mut self, cx: &mut Context<Self>) {
-        self.marked = None;
         self.upstream = false;
         self.autoscroll = true;
         self.reset_blink(cx);
         cx.notify();
-        self.composition_ended(cx);
     }
 
     /// Runs what waited for the IME composition: a conflict merge, else a held save.
@@ -651,28 +658,79 @@ impl EditorView {
         }
     }
 
-    /// Moves each conflict range through the edits since the ranges were made.
-    /// The edits show as one replace, from the first to the last changed byte;
-    /// a conflict that it touches is dropped.
-    fn map_conflicts(&mut self) {
-        if self.conflicts.is_empty() {
-            return;
+    /// Moves the marked text and each conflict range through `edits`. An edit that
+    /// touches the marked text ends the composition; one that touches a conflict drops it.
+    fn map_marks(&mut self, edits: &[Replace]) {
+        if let Some(m) = self.marked.take() {
+            self.marked = map_through(&m, edits);
         }
-        let now = self.editor.text();
-        let (edit, new_len) = changed_range(&self.conflict_text, &now);
         self.conflicts
-            .retain_mut(|c| match map_range(&c.range_in_merged, &edit, new_len) {
+            .retain_mut(|c| match map_through(&c.range_in_merged, edits) {
                 Some(r) => {
                     c.range_in_merged = r;
                     true
                 }
                 None => false,
             });
-        self.conflict_text = if self.conflicts.is_empty() {
-            String::new()
-        } else {
-            now
-        };
+    }
+
+    /// True while some range must follow the edits.
+    fn tracks_ranges(&self) -> bool {
+        self.marked.is_some() || !self.conflicts.is_empty()
+    }
+
+    /// The replaces that an edit of each selection by `new_len` bytes makes: the
+    /// selection, or for a cursor the span that `by` crosses. In the text before the
+    /// edit, sorted and merged as `Editor` merges them.
+    fn planned_edits(&self, by: Option<Motion>, new_len: usize) -> Vec<Replace> {
+        let buf = self.editor.buffer();
+        let mut ranges: Vec<Range<usize>> = self
+            .editor
+            .selections()
+            .iter()
+            .map(|s| match by {
+                Some(m) if s.is_empty() => {
+                    let to = motion::apply(buf, *s, m, false).head;
+                    to.min(s.head)..to.max(s.head)
+                }
+                _ => s.range(),
+            })
+            .collect();
+        ranges.sort_by_key(|r| (r.start, r.end));
+        let mut out: Vec<Replace> = Vec::with_capacity(ranges.len());
+        for r in ranges {
+            match out.last_mut() {
+                Some((prev, len)) if r.start < prev.end => {
+                    prev.end = prev.end.max(r.end);
+                    *len += new_len;
+                }
+                _ => out.push((r, new_len)),
+            }
+        }
+        out.retain(|(r, len)| !r.is_empty() || *len > 0);
+        out
+    }
+
+    /// Runs `f`, an edit of the editor, and gives the replaces it made, or `None`
+    /// when it changed nothing. `plan` is what `planned_edits` gave before `f`;
+    /// without one (undo, redo) the replaces come from a diff of the text.
+    fn edit_with(
+        &mut self,
+        plan: Option<Vec<Replace>>,
+        f: impl FnOnce(&mut Editor) -> bool,
+    ) -> Option<Vec<Replace>> {
+        let old = (plan.is_none() && self.tracks_ranges()).then(|| self.editor.text());
+        if !f(&mut self.editor) {
+            return None;
+        }
+        Some(match (plan, old) {
+            (Some(plan), _) => plan,
+            (None, Some(old)) => {
+                let new = self.editor.text();
+                vec![changed_range(&old, &new)]
+            }
+            (None, None) => Vec::new(),
+        })
     }
 
     fn reset_blink(&mut self, cx: &mut Context<Self>) {
@@ -756,17 +814,14 @@ impl EditorView {
         });
     }
 
-    /// Replaces the text with `new` as one edit of the part that differs, and maps the
-    /// selections through that edit.
-    fn replace_text(&mut self, new: &str, cx: &mut Context<Self>) {
+    /// Replaces the text with `new` as one edit of the part that differs, maps the
+    /// selections through that edit and gives it, or `None` when the text is `new`.
+    fn replace_text(&mut self, new: &str, cx: &mut Context<Self>) -> Option<Replace> {
         let old = self.editor.text();
         let (range, new_len) = changed_range(&old, new);
         let inserted = &new[range.start..range.start + new_len];
         if range.is_empty() && inserted.is_empty() {
-            return;
-        }
-        if let Some(m) = self.marked.take() {
-            self.marked = map_range(&m, &range, new_len);
+            return None;
         }
         let mut sels = self.editor.selections().clone();
         sels.map_edit(range.clone(), inserted.len());
@@ -782,6 +837,7 @@ impl EditorView {
             self.editor.insert(inserted, now);
         }
         self.editor.set_selections(sels);
+        Some((range, new_len))
     }
 
     fn on_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -821,17 +877,25 @@ impl EditorView {
             self.after_move(cx);
             return true;
         }
-        let changed = match e.keystroke.key.as_str() {
+        let delete = |this: &mut Self, m: Motion, f: fn(&mut Editor, Instant) -> bool| {
+            let plan = this.planned_edits(Some(m), 0);
+            this.edit_with(Some(plan), |ed| f(ed, now))
+        };
+        let insert = |this: &mut Self, text: &str| {
+            let plan = this.planned_edits(None, text.len());
+            this.edit_with(Some(plan), |ed| ed.insert(text, now))
+        };
+        let edits = match e.keystroke.key.as_str() {
             "backspace" if cmd => {
                 self.editor.extend_by(Motion::LineStart);
-                self.editor.backspace(now)
+                delete(self, Motion::CharLeft, Editor::backspace)
             }
-            "backspace" if alt => self.editor.backspace_word(now),
-            "backspace" => self.editor.backspace(now),
-            "delete" if alt => self.editor.delete_word_forward(now),
-            "delete" => self.editor.delete_forward(now),
-            "enter" if !cmd => self.editor.newline(now),
-            "tab" if !cmd && !alt => self.editor.insert(TAB, now),
+            "backspace" if alt => delete(self, Motion::WordLeft, Editor::backspace_word),
+            "backspace" => delete(self, Motion::CharLeft, Editor::backspace),
+            "delete" if alt => delete(self, Motion::WordRight, Editor::delete_word_forward),
+            "delete" => delete(self, Motion::CharRight, Editor::delete_forward),
+            "enter" if !cmd => insert(self, "\n"),
+            "tab" if !cmd && !alt => insert(self, TAB),
             "a" if cmd && !shift => {
                 self.editor.select_all();
                 self.after_move(cx);
@@ -845,27 +909,32 @@ impl EditorView {
                 return true;
             }
             "x" if cmd && !shift => {
-                let text = self.editor.cut(now);
+                let plan = self.planned_edits(None, 0);
+                let mut text = String::new();
+                let edits = self.edit_with(Some(plan), |ed| {
+                    text = ed.cut(now);
+                    !text.is_empty()
+                });
                 if text.is_empty() {
                     return true;
                 }
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                true
+                edits
             }
             "v" if cmd && !shift => match cx.read_from_clipboard().and_then(|c| c.text()) {
-                Some(t) => self.editor.insert(&t, now),
+                Some(t) => insert(self, &t),
                 None => return true,
             },
-            "z" if cmd && shift => self.editor.redo(),
-            "z" if cmd => self.editor.undo(),
+            "z" if cmd && shift => self.edit_with(None, Editor::redo),
+            "z" if cmd => self.edit_with(None, Editor::undo),
             _ => return false,
         };
-        self.marked = None;
-        if changed {
-            self.after_edit(cx);
-            self.composition_ended(cx);
-        } else {
-            self.after_move(cx);
+        match edits {
+            Some(edits) => {
+                self.after_edit(&edits, cx);
+                self.composition_ended(cx);
+            }
+            None => self.after_move(cx),
         }
         true
     }
@@ -1087,6 +1156,17 @@ fn changed_range(old: &str, new: &str) -> (Range<usize>, usize) {
     (p..old.len() - s, new.len() - s - p)
 }
 
+/// `r` after `edits`, sorted replaces in the text before them, or `None` when one
+/// touches it.
+fn map_through(r: &Range<usize>, edits: &[Replace]) -> Option<Range<usize>> {
+    edits
+        .iter()
+        .rev()
+        .try_fold(r.clone(), |r, (edit, new_len)| {
+            map_range(&r, edit, *new_len)
+        })
+}
+
 /// `r` after `edit` was replaced by `new_len` bytes, or `None` when the edit touches it.
 /// An insert at either end stays out of `r`.
 fn map_range(r: &Range<usize>, edit: &Range<usize>, new_len: usize) -> Option<Range<usize>> {
@@ -1152,12 +1232,12 @@ impl EntityInputHandler for EditorView {
         }
         self.marked = None;
         let now = self.now(cx);
-        if self.editor.insert(text, now) {
-            self.after_edit(cx);
-            self.composition_ended(cx);
-        } else {
-            self.after_move(cx);
+        let plan = self.planned_edits(None, text.len());
+        match self.edit_with(Some(plan), |ed| ed.insert(text, now)) {
+            Some(edits) => self.after_edit(&edits, cx),
+            None => self.after_move(cx),
         }
+        self.composition_ended(cx);
     }
 
     fn replace_and_mark_text_in_range(
@@ -1187,7 +1267,12 @@ impl EntityInputHandler for EditorView {
             .next_back()
             .map_or(0..0, |s| s.range());
         let now = self.now(cx);
-        let changed = self.editor.insert(new_text, now);
+        self.marked = None;
+        let plan = self.planned_edits(None, new_text.len());
+        let edits = self.edit_with(Some(plan), |ed| ed.insert(new_text, now));
+        if let Some(edits) = &edits {
+            self.after_edit(edits, cx);
+        }
         let mark = r.start..r.start + new_text.len();
         if let Some(sel) = new_selected {
             let local = |u: usize| {
@@ -1206,9 +1291,7 @@ impl EntityInputHandler for EditorView {
                 .set_selections(Selections::new(vec![Selection::new(a, b)]));
         }
         self.marked = (!new_text.is_empty()).then_some(mark);
-        if changed {
-            self.after_edit(cx);
-        } else {
+        if edits.is_none() {
             self.autoscroll = true;
             cx.notify();
         }

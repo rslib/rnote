@@ -210,6 +210,7 @@ impl Sidebar {
             i.focus(window, cx);
             i.select_all(window, cx);
         });
+        self.vault.update(cx, |v, _| v.focus_note = false);
         self.renaming = Some(Renaming {
             path: row.path,
             input,
@@ -370,6 +371,7 @@ impl Sidebar {
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| {
                     window.focus(&this.focus, cx);
+                    this.vault.update(cx, |v, _| v.focus_note = false);
                     this.select(ix, cx);
                 }),
             )
