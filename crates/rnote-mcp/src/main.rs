@@ -264,7 +264,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Full text search. Returns note paths with the first matching line, best match first. A query that matches more than 5000 notes is not ranked: add words or filters to rank it."
+        description = "Full text search. Returns note paths with the first matching line, best match first. When the words match more than 5000 notes, results are not ranked: add words to rank them."
     )]
     async fn search(
         &self,

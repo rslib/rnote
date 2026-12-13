@@ -63,6 +63,13 @@ impl Vault {
     /// the vault. Runs on `pool`, which the daemon keeps small so requests stay
     /// fast. It stops at the next file once `stop` is set.
     pub fn pass_hash(&self, pool: &rayon::ThreadPool, stop: &AtomicBool) -> Result<usize> {
+        let r = self.hash_chunks(pool, stop);
+        // Each worker's compressor goes on every exit, errors included.
+        pool.broadcast(|_| crate::store::Store::drop_lazy_packer());
+        r
+    }
+
+    fn hash_chunks(&self, pool: &rayon::ThreadPool, stop: &AtomicBool) -> Result<usize> {
         let mut after = String::new();
         let mut taken = 0;
         while !stop.load(Ordering::Relaxed) {
@@ -97,7 +104,6 @@ impl Vault {
             }
             taken += changed.len();
         }
-        pool.broadcast(|_| crate::store::Store::drop_lazy_packer());
         Ok(taken)
     }
 
@@ -148,9 +154,12 @@ impl Vault {
             self.index.apply(ups)?;
         }
         rayon::broadcast(|_| crate::store::Store::drop_lazy_packer());
-        self.index.optimize()?;
         self.history
             .add_store_bytes(stored.load(Ordering::Relaxed) as i64)?;
+        // Only speed and memory depend on it, so a failure does not fail the open.
+        if let Err(e) = self.index.optimize() {
+            eprintln!("rnote-engine: optimize the search index: {e}");
+        }
         Ok(())
     }
 }

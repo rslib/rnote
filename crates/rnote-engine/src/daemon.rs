@@ -609,6 +609,8 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
             engine.shutdown.notify_one();
         }
     }
+    // The buffers go now, also when the client left before its reply.
+    engine.worked.notify_one();
 }
 
 /// How long the engine must be quiet before it returns freed heap pages.

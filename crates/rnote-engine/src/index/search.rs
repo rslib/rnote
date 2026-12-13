@@ -191,48 +191,22 @@ pub(crate) fn run(
         )
         .collect();
 
-    let mut sql = String::from("SELECT f.path FROM files f");
-    let mut args: Vec<Value> = Vec::new();
-    let mut order = " ORDER BY f.path";
-    if !fts_words.is_empty() {
-        let m = fts_words
-            .iter()
-            .map(|t| fts_term(t))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        // Ranking scores and holds every match, so a broad query takes the
-        // matches in index order, which streams and stops at the limit.
-        let n: i64 = c.query_row(
-            "SELECT count(*) FROM (SELECT 1 FROM fts WHERE fts MATCH ?1 LIMIT ?2)",
-            rusqlite::params![m, RANK_MAX + 1],
-            |r| r.get(0),
-        )?;
-        if n <= RANK_MAX {
-            sql += " JOIN (SELECT rowid AS rid, rank FROM fts WHERE fts MATCH ?) m ON m.rid = f.id WHERE 1";
-            order = " ORDER BY m.rank";
-        } else {
-            sql = String::from(
-                "SELECT f.path FROM fts CROSS JOIN files f ON f.id = fts.rowid WHERE fts MATCH ?",
-            );
-            order = " ORDER BY fts.rowid";
-        }
-        args.push(Value::Text(m));
-    } else {
-        sql += " WHERE 1";
-    }
+    // The filters on `f`, the same in each form of the query below.
+    let mut filters = String::new();
+    let mut fargs: Vec<Value> = Vec::new();
     for (tag, neg) in &q.tags {
         let not = if *neg { "NOT " } else { "" };
-        sql += &format!(
+        filters += &format!(
             " AND f.id {not}IN (SELECT file FROM tags WHERE tag = ? OR tag LIKE ? ESCAPE '\\')"
         );
-        args.push(Value::Text(tag.clone()));
-        args.push(Value::Text(format!("{}/%", like_escape(tag))));
+        fargs.push(Value::Text(tag.clone()));
+        fargs.push(Value::Text(format!("{}/%", like_escape(tag))));
     }
     for (col, list) in [("f.path_fold", &q.paths), ("f.name_fold", &q.files)] {
         for (v, neg) in list {
             let cmp = if *neg { "=" } else { ">" };
-            sql += &format!(" AND instr({col}, ?) {cmp} 0");
-            args.push(Value::Text(v.clone()));
+            filters += &format!(" AND instr({col}, ?) {cmp} 0");
+            fargs.push(Value::Text(v.clone()));
         }
     }
     let negative: Vec<String> = q
@@ -242,10 +216,41 @@ pub(crate) fn run(
         .map(|(t, _)| fts_term(t))
         .collect();
     if !negative.is_empty() {
-        sql += " AND f.id NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?)";
-        args.push(Value::Text(negative.join(" OR ")));
+        filters += " AND f.id NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?)";
+        fargs.push(Value::Text(negative.join(" OR ")));
     }
-    sql += order;
+
+    let mut args: Vec<Value> = Vec::new();
+    let mut sql;
+    if fts_words.is_empty() {
+        sql = format!("SELECT f.path FROM files f WHERE 1{filters} ORDER BY f.path");
+    } else {
+        let m = fts_words
+            .iter()
+            .map(|t| fts_term(t))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        // Ranking scores every word match before the filters run, so when the
+        // words match too many notes the query takes them in index order,
+        // which streams and stops at the limit. Only the words decide: a count
+        // after the filters scans every word match, 170 ms at 100k notes.
+        let n: i64 = c.query_row(
+            "SELECT count(*) FROM (SELECT 1 FROM fts WHERE fts MATCH ?1 LIMIT ?2)",
+            rusqlite::params![m, RANK_MAX + 1],
+            |r| r.get(0),
+        )?;
+        sql = if n <= RANK_MAX {
+            format!(
+                "SELECT f.path FROM files f JOIN (SELECT rowid AS rid, rank FROM fts WHERE fts MATCH ?) m ON m.rid = f.id WHERE 1{filters} ORDER BY m.rank"
+            )
+        } else {
+            format!(
+                "SELECT f.path FROM fts CROSS JOIN files f ON f.id = fts.rowid WHERE fts MATCH ?{filters} ORDER BY fts.rowid"
+            )
+        };
+        args.push(Value::Text(m));
+    }
+    args.extend(fargs);
     if groups.is_empty() && keep.is_none() {
         sql += " LIMIT ?";
         args.push(Value::Integer(limit as i64));
@@ -556,6 +561,12 @@ mod vault_tests {
             let extra = if i % 2 == 0 { " odd" } else { "" };
             std::fs::write(root.join(format!("n{i}.md")), format!("common{extra}\n")).unwrap();
         }
+        std::fs::write(
+            root.join("n5.md"),
+            "common #rare and five filler words here\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("n7.md"), "common common common #rare\n").unwrap();
         let v = crate::Vault::open(&root, &d.path().join("data")).unwrap();
         v.pass_quick().unwrap();
         let hits = v.index.search(&root, "common", 20).unwrap();
@@ -567,6 +578,10 @@ mod vault_tests {
             let i: usize = h.path[1..h.path.len() - 3].parse().unwrap();
             assert_eq!(i % 2, 1, "{}", h.path);
         }
+        let hits = v.index.search(&root, "common tag:#rare", 10).unwrap();
+        let mut paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        paths.sort();
+        assert_eq!(paths, ["n5.md", "n7.md"]);
         let hits = v.index.search(&root, "common path:n4999", 20).unwrap();
         let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
         assert_eq!(paths, ["n4999.md"]);
