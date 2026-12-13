@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 gpui-kit = { version = "0.13", default-features = false, features = ["gpui-fast", "component", "assets"] }
 notify = "9"
+nucleo = "0.5.0"
 rnote-client = { version = "0.1.0", path = "../rnote-client" }
 rnote-core = { version = "0.1.0", path = "../rnote-core" }
 rnote-editor = { version = "0.1.0", path = "../rnote-editor" }
