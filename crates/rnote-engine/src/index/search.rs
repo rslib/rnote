@@ -6,7 +6,7 @@
 //! whole note, and the line check below uses the same rule, so every line match
 //! is also an FTS candidate.
 
-use std::io::{BufRead, BufReader};
+use std::io::Read;
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -230,22 +230,23 @@ pub(crate) fn run(c: &Connection, root: &Path, q: &Query, limit: usize) -> Resul
 
     let mut st = c.prepare(&sql)?;
     let mut rows = st.query(rusqlite::params_from_iter(args))?;
-    let mut hits = Vec::new();
+    let mut hits = Vec::with_capacity(limit.min(64));
+    let mut scratch = Scratch::default();
     while hits.len() < limit
         && let Some(r) = rows.next()?
     {
-        let path: String = r.get(0)?;
+        let path = r.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
         if words.is_empty() && groups.is_empty() {
             hits.push(Hit {
-                path,
+                path: path.to_string(),
                 line: None,
                 snippet: None,
             });
             continue;
         }
-        if let Some((line, snippet)) = check_lines(root, &path, &words, &groups) {
+        if let Some((line, snippet)) = check_lines(root, path, &words, &groups, &mut scratch) {
             hits.push(Hit {
-                path,
+                path: path.to_string(),
                 line,
                 snippet,
             });
@@ -264,6 +265,83 @@ fn word_start_match(hay: &str, needle: &str) -> bool {
     })
 }
 
+/// Buffers one search reuses for every file it reads, so a query costs a fixed
+/// number of allocations however many lines it scans.
+#[derive(Default)]
+struct Scratch {
+    chunk: Vec<u8>,
+    lower: String,
+    need: Vec<bool>,
+}
+
+/// The read size of the line scanner; a longer line grows the buffer to fit it.
+const CHUNK: usize = 64 * 1024;
+
+/// A line as the matcher sees it: ASCII bytes compared without case, or other
+/// text folded to lowercase in the reused buffer.
+enum Line<'a> {
+    Ascii(&'a [u8]),
+    Folded(&'a str),
+}
+
+impl Line<'_> {
+    fn has(&self, word: &str) -> bool {
+        match self {
+            Line::Ascii(b) => word.is_ascii() && ascii_word_start(b, word.as_bytes()),
+            Line::Folded(s) => word_start_match(s, word),
+        }
+    }
+}
+
+/// `word_start_match` for an ASCII line and a lowercase ASCII needle, with no copy.
+fn ascii_word_start(hay: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || needle.len() > hay.len() {
+        return needle.is_empty();
+    }
+    (0..=hay.len() - needle.len()).any(|i| {
+        (i == 0 || !hay[i - 1].is_ascii_alphanumeric())
+            && hay[i..i + needle.len()].eq_ignore_ascii_case(needle)
+    })
+}
+
+/// Calls `f` with each line of `file` (no `\n`) and its 1-based number until `f`
+/// returns false. Lines come from one reused buffer.
+fn each_line(
+    mut file: std::fs::File,
+    chunk: &mut Vec<u8>,
+    mut f: impl FnMut(usize, &[u8]) -> bool,
+) -> std::io::Result<()> {
+    chunk.clear();
+    chunk.resize(CHUNK, 0);
+    let (mut start, mut end, mut n) = (0, 0, 0);
+    loop {
+        if let Some(i) = chunk[start..end].iter().position(|&b| b == b'\n') {
+            n += 1;
+            if !f(n, &chunk[start..start + i]) {
+                return Ok(());
+            }
+            start += i + 1;
+            continue;
+        }
+        if start > 0 {
+            chunk.copy_within(start..end, 0);
+            end -= start;
+            start = 0;
+        }
+        if end == chunk.len() {
+            chunk.resize(chunk.len() * 2, 0);
+        }
+        let got = file.read(&mut chunk[end..])?;
+        if got == 0 {
+            if end > 0 {
+                f(n + 1, &chunk[..end]);
+            }
+            return Ok(());
+        }
+        end += got;
+    }
+}
+
 /// Reads `path` line by line and checks the line groups. `None` when the note
 /// fails a group; else the first line holding a word, with a snippet.
 fn check_lines(
@@ -271,6 +349,7 @@ fn check_lines(
     path: &str,
     words: &[String],
     groups: &[(Vec<String>, bool)],
+    s: &mut Scratch,
 ) -> Option<(Option<usize>, Option<String>)> {
     let file = open_in_vault(root, path).ok();
     let file = file.filter(|f| f.metadata().is_ok_and(|m| m.len() <= LARGE_FILE));
@@ -278,38 +357,39 @@ fn check_lines(
         // A large or unreadable note still matched in FTS; it has no line to show.
         return groups.is_empty().then_some((None, None));
     };
-    let mut reader = BufReader::new(file);
-    let mut buf = Vec::new();
-    let mut need: Vec<bool> = groups.iter().map(|(_, neg)| !neg).collect();
+    let Scratch { chunk, lower, need } = s;
+    need.clear();
+    need.extend(groups.iter().map(|(_, neg)| !neg));
+    let negs = groups.iter().any(|(_, neg)| *neg);
     let mut first = None;
-    let mut n = 0;
-    loop {
-        buf.clear();
-        match reader.read_until(b'\n', &mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        n += 1;
-        let line = String::from_utf8_lossy(&buf);
-        let lower = line.to_lowercase();
+    let mut failed = false;
+    let read = each_line(file, chunk, |n, raw| {
+        let line = if raw.is_ascii() {
+            Line::Ascii(raw)
+        } else {
+            lower.clear();
+            for c in String::from_utf8_lossy(raw).chars() {
+                lower.extend(c.to_lowercase());
+            }
+            Line::Folded(lower)
+        };
         for (i, (g, neg)) in groups.iter().enumerate() {
-            if g.iter().all(|w| word_start_match(&lower, w)) {
+            if g.iter().all(|w| line.has(w)) {
                 if *neg {
-                    return None;
+                    failed = true;
+                    return false;
                 }
                 need[i] = false;
             }
         }
-        if first.is_none() && words.iter().any(|w| word_start_match(&lower, w)) {
-            let t = line.trim();
+        if first.is_none() && words.iter().any(|w| line.has(w)) {
+            let text = String::from_utf8_lossy(raw);
+            let t = text.trim();
             first = Some((n, t[..t.floor_char_boundary(160)].to_string()));
         }
-        let negs = groups.iter().any(|(_, neg)| *neg);
-        if !negs && !need.contains(&true) && (first.is_some() || words.is_empty()) {
-            break;
-        }
-    }
-    if need.contains(&true) {
+        negs || need.contains(&true) || (first.is_none() && !words.is_empty())
+    });
+    if read.is_err() || failed || need.contains(&true) {
         return None;
     }
     let (line, snippet) = first.unzip();
@@ -361,6 +441,39 @@ mod tests {
     fn fts_terms_are_quoted() {
         assert_eq!(fts_term("io"), "\"io\"*");
         assert_eq!(fts_term("a \"b\""), "\"a \"\"b\"\"\"*");
+    }
+
+    #[test]
+    fn ascii_rule_matches_the_folded_rule() {
+        for (hay, w) in [
+            ("The Catalog", "cat"),
+            ("concat", "cat"),
+            ("(cat)", "cat"),
+            ("x", "xy"),
+            ("a cat", "a c"),
+        ] {
+            assert_eq!(
+                ascii_word_start(hay.as_bytes(), w.as_bytes()),
+                word_start_match(&hay.to_lowercase(), w),
+                "{hay} {w}"
+            );
+        }
+    }
+
+    #[test]
+    fn lines_cross_chunk_edges() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("f");
+        let long = "y".repeat(CHUNK * 2 + 7);
+        std::fs::write(&p, format!("a\n{long}\nlast")).unwrap();
+        let mut got = Vec::new();
+        let mut chunk = Vec::new();
+        each_line(std::fs::File::open(&p).unwrap(), &mut chunk, |n, l| {
+            got.push((n, l.len()));
+            true
+        })
+        .unwrap();
+        assert_eq!(got, [(1, 1), (2, long.len()), (3, 4)]);
     }
 
     #[test]

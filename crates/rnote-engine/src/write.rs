@@ -102,8 +102,10 @@ fn name_of(rel: &str) -> &str {
     rel.rsplit('/').next().unwrap_or(rel)
 }
 
+/// Reads a whole file in one allocation, sized from its length.
 fn read_all(mut f: &fs::File) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
+    let len = f.metadata().map_or(0, |m| m.len() as usize);
+    let mut bytes = Vec::with_capacity(len + 1);
     f.read_to_end(&mut bytes)?;
     Ok(bytes)
 }

@@ -3,14 +3,27 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rnote_core::Hash;
 
 use crate::fsutil::{rename_synced, sync_dir, write_new};
 
+/// zstd level for snapshots: fast, and notes compress well at it.
+const LEVEL: i32 = 3;
+
+/// One compressor and one output buffer, reused by every `put`, so a snapshot
+/// costs no zstd context and no buffer growth after the first.
+struct Packer {
+    zstd: zstd::bulk::Compressor<'static>,
+    out: Vec<u8>,
+}
+
 pub struct Store {
     dir: PathBuf,
+    packer: Mutex<Packer>,
+    unpacker: Mutex<zstd::bulk::Decompressor<'static>>,
 }
 
 impl Store {
@@ -18,12 +31,22 @@ impl Store {
         fs::create_dir_all(dir)?;
         Ok(Store {
             dir: dir.to_path_buf(),
+            packer: Mutex::new(Packer {
+                zstd: zstd::bulk::Compressor::new(LEVEL)?,
+                out: Vec::new(),
+            }),
+            unpacker: Mutex::new(zstd::bulk::Decompressor::new()?),
         })
     }
 
     fn path(&self, h: &Hash) -> PathBuf {
-        let hex = h.to_string();
-        self.dir.join(&hex[..2]).join(&hex[2..])
+        let hex = h.hex();
+        let hex = std::str::from_utf8(&hex).expect("hex is ASCII");
+        let mut p = PathBuf::with_capacity(self.dir.as_os_str().len() + 66);
+        p.push(&self.dir);
+        p.push(&hex[..2]);
+        p.push(&hex[2..]);
+        p
     }
 
     pub fn has(&self, h: &Hash) -> bool {
@@ -39,7 +62,12 @@ impl Store {
         }
         let dir = path.parent().unwrap();
         fs::create_dir_all(dir)?;
-        let packed = zstd::encode_all(bytes, 3)?;
+        let mut packer = self.packer.lock().unwrap_or_else(|e| e.into_inner());
+        let Packer { zstd, out } = &mut *packer;
+        out.clear();
+        out.reserve(zstd::zstd_safe::compress_bound(bytes.len()));
+        zstd.compress_to_buffer(bytes, out)?;
+        let packed = &out[..];
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let tmp = dir.join(format!(
             ".tmp-{}-{}",
@@ -47,7 +75,7 @@ impl Store {
             SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_file(&tmp);
-        write_new(&tmp, &packed)?;
+        write_new(&tmp, packed)?;
         match rename_synced(&tmp, &path, true) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
@@ -62,7 +90,21 @@ impl Store {
 
     /// The text with hash `h`, checked against `h`.
     pub fn get(&self, h: &Hash) -> io::Result<Vec<u8>> {
-        let bytes = zstd::decode_all(fs::File::open(self.path(h))?)?;
+        let packed = fs::read(self.path(h))?;
+        let size = zstd::zstd_safe::get_frame_content_size(&packed)
+            .ok()
+            .flatten()
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("store text {h} has no size"),
+                )
+            })?;
+        let mut bytes = Vec::with_capacity(size as usize);
+        self.unpacker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .decompress_to_buffer(&packed, &mut bytes)?;
         if rnote_core::hash(&bytes) != *h {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,

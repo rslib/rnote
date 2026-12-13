@@ -77,11 +77,16 @@ pub fn rename_synced(from: &Path, to: &Path, noreplace: bool) -> io::Result<()> 
 }
 
 fn openat(dir: &OwnedFd, name: &[u8], flags: libc::c_int) -> io::Result<OwnedFd> {
-    let c = CString::new(name)?;
+    // A name segment fits NAME_MAX (255), so it goes in a stack buffer, not a CString.
+    let mut buf = [0u8; 256];
+    if name.len() >= buf.len() || name.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad file name"));
+    }
+    buf[..name.len()].copy_from_slice(name);
     let fd = unsafe {
         libc::openat(
             dir.as_raw_fd(),
-            c.as_ptr(),
+            buf.as_ptr().cast(),
             flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
         )
     };
@@ -94,34 +99,34 @@ fn openat(dir: &OwnedFd, name: &[u8], flags: libc::c_int) -> io::Result<OwnedFd>
 /// Opens the regular file `rel` inside `root` for reading without following a
 /// symlink at any step, so a link swapped in after the walk cannot lead outside the vault.
 pub fn open_in_vault(root: &Path, rel: &str) -> io::Result<File> {
-    let parts: Vec<&str> = rel.split('/').collect();
-    if rel.is_empty()
-        || parts
-            .iter()
-            .any(|p| p.is_empty() || *p == "." || *p == "..")
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "bad vault path",
-        ));
+    let bad = || io::Error::new(io::ErrorKind::InvalidInput, "bad vault path");
+    if rel.is_empty() {
+        return Err(bad());
     }
     let mut dir = OwnedFd::from(File::open(root)?);
-    let (name, folders) = parts.split_last().expect("rel is not empty");
-    for f in folders {
-        dir = openat(&dir, f.as_bytes(), libc::O_RDONLY | libc::O_DIRECTORY)?;
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(bad());
+        }
+        if parts.peek().is_some() {
+            dir = openat(&dir, part.as_bytes(), libc::O_RDONLY | libc::O_DIRECTORY)?;
+            continue;
+        }
+        let file = File::from(openat(
+            &dir,
+            part.as_bytes(),
+            libc::O_RDONLY | libc::O_NONBLOCK,
+        )?);
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        return Ok(file);
     }
-    let file = File::from(openat(
-        &dir,
-        name.as_bytes(),
-        libc::O_RDONLY | libc::O_NONBLOCK,
-    )?);
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "not a regular file",
-        ));
-    }
-    Ok(file)
+    Err(bad())
 }
 
 /// True when the kernel names the open file `name`. On a case-insensitive disk an
@@ -130,7 +135,7 @@ pub fn open_in_vault(root: &Path, rel: &str) -> io::Result<File> {
 pub fn has_name(f: &File, name: &std::ffi::OsStr) -> bool {
     #[cfg(target_os = "macos")]
     {
-        let mut buf = vec![0u8; libc::PATH_MAX as usize];
+        let mut buf = [0u8; libc::PATH_MAX as usize];
         let rc = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
         if rc == -1 {
             return false;
