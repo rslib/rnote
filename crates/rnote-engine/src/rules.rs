@@ -109,8 +109,11 @@ impl Rules {
         Ok(c.1.clone())
     }
 
-    /// The rule for `action` on `path`.
+    /// The rule for `action` on `path`. Folder names match with case ignored, so
+    /// another spelling of a folder on a case-insensitive disk gets the same rule.
     pub fn rule(&self, path: &str, action: Action) -> Result<Rule> {
+        let path = path.to_lowercase();
+        let path = path.as_str();
         let write = !matches!(action, Action::Read | Action::Search);
         if write && (path == ".rnote" || path.starts_with(".rnote/")) {
             return Ok(Rule::Deny);
@@ -118,7 +121,8 @@ impl Rules {
         let f = self.load()?;
         let mut best: Option<(usize, Rule)> = None;
         for (folder, set) in &f.folders {
-            let folder = folder.trim_matches('/');
+            let folder = folder.trim_matches('/').to_lowercase();
+            let folder = folder.as_str();
             let inside = folder.is_empty()
                 || path == folder
                 || path
@@ -171,6 +175,8 @@ mod tests {
         assert_eq!(r.rule("P/D/a.md", Action::Edit).unwrap(), Rule::Ask);
         assert_eq!(r.rule("PX/a.md", Action::Edit).unwrap(), Rule::Allow);
         assert_eq!(r.rule("P/D/a.md", Action::Rename).unwrap(), Rule::Ask);
+        assert_eq!(r.rule("p/d/a.md", Action::Edit).unwrap(), Rule::Ask);
+        assert_eq!(r.rule(".RNOTE/x", Action::Create).unwrap(), Rule::Deny);
         assert_eq!(r.rule(".rnote/x", Action::Create).unwrap(), Rule::Deny);
         assert!(matches!(
             r.check("P/a.md", Action::Edit),
