@@ -1,0 +1,306 @@
+//! Runs `rnote-mcp` over stdio on a temp vault, as an agent would, and checks
+//! the tool results and the files on disk. The first tool call starts the engine.
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use rmcp::ServiceExt;
+use rmcp::model::{CallToolRequestParams, CallToolResult};
+use rmcp::service::{RoleClient, RunningService};
+use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
+use rnote_engine::client::Client;
+use rnote_engine::proto::Op;
+use serde_json::{Value, json};
+
+/// Builds `rnote-engine` next to `rnote-mcp`, where `rnote-mcp` looks for it.
+fn engine_exe() -> PathBuf {
+    let mcp = Path::new(env!("CARGO_BIN_EXE_rnote-mcp"));
+    let dir = mcp.parent().unwrap();
+    let mut build = std::process::Command::new(env!("CARGO"));
+    build.args(["build", "-q", "-p", "rnote-engine", "--bin", "rnote-engine"]);
+    if dir.ends_with("release") {
+        build.arg("--release");
+    }
+    assert!(
+        build.status().unwrap().success(),
+        "building rnote-engine failed"
+    );
+    dir.join("rnote-engine")
+}
+
+struct Agent<S: rmcp::Service<RoleClient> = ()> {
+    mcp: RunningService<RoleClient, S>,
+}
+
+impl<S: rmcp::Service<RoleClient>> Agent<S> {
+    async fn call(&self, tool: &'static str, args: Value) -> CallToolResult {
+        let Value::Object(args) = args else {
+            panic!("tool arguments must be an object")
+        };
+        let p = CallToolRequestParams::new(tool).with_arguments(args);
+        self.mcp.call_tool(p).await.unwrap()
+    }
+
+    /// The tool's JSON result; fails the test on a tool error.
+    async fn ok(&self, tool: &'static str, args: Value) -> Value {
+        let r = self.call(tool, args).await;
+        let text = text_of(&r);
+        assert_ne!(r.is_error, Some(true), "{tool}: {text}");
+        serde_json::from_str(&text).unwrap()
+    }
+
+    /// The error text of a tool call that must fail.
+    async fn err(&self, tool: &'static str, args: Value) -> String {
+        let r = self.call(tool, args).await;
+        assert_eq!(
+            r.is_error,
+            Some(true),
+            "{tool} should fail: {}",
+            text_of(&r)
+        );
+        text_of(&r)
+    }
+}
+
+fn text_of(r: &CallToolResult) -> String {
+    r.content[0].as_text().unwrap().text.clone()
+}
+
+fn paths(v: &Value, key: &str) -> Vec<String> {
+    let mut p: Vec<String> = v
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r[key].as_str().unwrap().to_string())
+        .collect();
+    p.sort();
+    p
+}
+
+fn disk(root: &Path, p: &str) -> String {
+    std::fs::read_to_string(root.join(p)).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_works_a_vault_over_mcp() {
+    let engine = engine_exe();
+    let data = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    std::fs::write(root.join("a.md"), "# A\n\nSee [[b]] and #topic.\n").unwrap();
+    std::fs::write(root.join("b.md"), "# B\n\nplain text\n").unwrap();
+    let sock = run.path().join("engine.sock");
+
+    let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
+        c.args(["--agent", "e2e", "--vault"])
+            .arg(&root)
+            .env("RNOTE_ENGINE", &engine)
+            .env("RNOTE_DATA_DIR", data.path())
+            .env("RNOTE_RUNTIME_DIR", run.path());
+    });
+    let mcp = ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap();
+    let a = Agent { mcp };
+
+    let tools: Vec<String> = a
+        .mcp
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    for t in [
+        "list",
+        "read",
+        "search",
+        "create",
+        "write",
+        "edit",
+        "rename",
+        "delete",
+        "backlinks",
+        "outlinks",
+        "nearby",
+        "tags",
+        "history",
+        "rollback",
+    ] {
+        assert!(tools.iter().any(|n| n == t), "missing tool {t}");
+    }
+    assert!(!sock.exists(), "the engine ran before the first call");
+
+    let list = a.ok("list", json!({})).await;
+    assert!(sock.exists(), "the first call did not start the engine");
+    assert_eq!(paths(&list, "path"), ["a.md", "b.md"]);
+
+    a.ok(
+        "create",
+        json!({ "path": "c.md", "text": "gamma [[b]] #new\n", "reason": "test" }),
+    )
+    .await;
+    let read = a.ok("read", json!({ "path": "b.md" })).await;
+    assert_eq!(read["text"], "# B\n\nplain text\n");
+    let h0 = read["hash"].as_str().unwrap().to_string();
+
+    // A stale hash still works for text that did not change, and fails for text that did.
+    a.ok(
+        "edit",
+        json!({ "path": "b.md", "base": h0, "old": "plain", "new": "edited" }),
+    )
+    .await;
+    a.ok(
+        "edit",
+        json!({ "path": "b.md", "base": h0, "old": "# B", "new": "# Bee" }),
+    )
+    .await;
+    assert_eq!(disk(&root, "b.md"), "# Bee\n\nedited text\n");
+    let e = a
+        .err(
+            "edit",
+            json!({ "path": "b.md", "base": h0, "old": "plain", "new": "x" }),
+        )
+        .await;
+    assert!(e.starts_with("conflict"), "{e}");
+    let e = a
+        .err(
+            "write",
+            json!({ "path": "b.md", "base": h0, "text": "whole\n" }),
+        )
+        .await;
+    assert!(e.starts_with("conflict"), "{e}");
+    let e = a
+        .err("create", json!({ "path": ".rnote/x.md", "text": "x" }))
+        .await;
+    assert!(e.starts_with("denied"), "{e}");
+
+    let hits = a.ok("search", json!({ "query": "gamma" })).await;
+    assert_eq!(paths(&hits, "path"), ["c.md"]);
+    let back = a.ok("backlinks", json!({ "path": "b.md" })).await;
+    assert_eq!(paths(&back, "src"), ["a.md", "c.md"]);
+    let near = a.ok("nearby", json!({ "path": "b.md" })).await;
+    let mut near: Vec<&str> = near
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    near.sort();
+    assert_eq!(near, ["a.md", "c.md"]);
+    let tags = a.ok("tags", json!({})).await;
+    assert_eq!(paths(&tags, "tag"), ["new", "topic"]);
+
+    // Rename and delete need approval until a folder rule allows them.
+    let e = a
+        .err("rename", json!({ "from": "b.md", "to": "d.md" }))
+        .await;
+    assert!(e.starts_with("needs_approval"), "{e}");
+    let e = a.err("delete", json!({ "path": "c.md" })).await;
+    assert!(e.starts_with("needs_approval"), "{e}");
+    std::fs::write(
+        root.join(".rnote/rules.toml"),
+        "[default]\nrename = \"allow\"\ndelete = \"allow\"\n",
+    )
+    .unwrap();
+
+    let r = a
+        .ok(
+            "rename",
+            json!({ "from": "b.md", "to": "d.md", "reason": "test" }),
+        )
+        .await;
+    let mut updated: Vec<&str> = r["updated"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p.as_str().unwrap())
+        .collect();
+    updated.sort();
+    assert_eq!(updated, ["a.md", "c.md"]);
+    assert!(disk(&root, "a.md").contains("[[d]]"));
+    assert!(disk(&root, "c.md").contains("[[d]]"));
+
+    // One rollback undoes the whole rename group, links included.
+    let hist = a
+        .ok("history", json!({ "path": "d.md", "limit": 10 }))
+        .await;
+    let mv = hist
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| !r["group"].is_null())
+        .expect("a rename record");
+    a.ok("rollback", json!({ "change": mv["id"] })).await;
+    assert_eq!(disk(&root, "b.md"), "# Bee\n\nedited text\n");
+    assert!(!root.join("d.md").exists());
+    assert!(disk(&root, "a.md").contains("[[b]]"));
+    assert!(disk(&root, "c.md").contains("[[b]]"));
+
+    // A rename that changes only case works.
+    a.ok("rename", json!({ "from": "b.md", "to": "B.md" }))
+        .await;
+    let names: Vec<String> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(names.contains(&"B.md".to_string()), "{names:?}");
+
+    let c = a.ok("read", json!({ "path": "c.md" })).await;
+    a.ok("delete", json!({ "path": "c.md", "base": c["hash"] }))
+        .await;
+    assert!(!root.join("c.md").exists());
+    let hist = a.ok("history", json!({ "limit": 50 })).await;
+    let writers: Vec<&Value> = hist
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| &r["writer"])
+        .collect();
+    assert!(writers.iter().all(|w| *w == "agent:e2e"), "{writers:?}");
+
+    a.mcp.cancel().await.unwrap();
+    let mut c = Client::connect_to(&sock).await.unwrap();
+    c.call(None, None, &Op::Shutdown).await.unwrap();
+    let end = Instant::now() + Duration::from_secs(5);
+    while sock.exists() {
+        assert!(Instant::now() < end, "the engine did not stop");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_client_name_is_the_agent_id_by_default() {
+    let engine = engine_exe();
+    let data = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
+        c.arg("--vault")
+            .arg(&root)
+            .env_remove("RNOTE_AGENT")
+            .env("RNOTE_ENGINE", &engine)
+            .env("RNOTE_DATA_DIR", data.path())
+            .env("RNOTE_RUNTIME_DIR", run.path());
+    });
+    let info = rmcp::model::ClientConfig::new(
+        Default::default(),
+        rmcp::model::Implementation::new("probe-client", "1"),
+    );
+    let a = Agent {
+        mcp: info
+            .serve(TokioChildProcess::new(cmd).unwrap())
+            .await
+            .unwrap(),
+    };
+    a.ok("create", json!({ "path": "n.md", "text": "n\n" }))
+        .await;
+    let hist = a.ok("history", json!({ "limit": 5 })).await;
+    assert_eq!(hist[0]["writer"], "agent:probe-client");
+
+    a.mcp.cancel().await.unwrap();
+    let mut c = Client::connect_to(&run.path().join("engine.sock"))
+        .await
+        .unwrap();
+    c.call(None, None, &Op::Shutdown).await.unwrap();
+}
