@@ -27,6 +27,9 @@ pub const PANE_TAB_PAD: f32 = 22.0;
 pub const TAB_LINE_UNFOCUSED: f32 = 0.24;
 /// The focus dot at the end of a pane's tab row.
 pub const FOCUS_DOT: f32 = 6.0;
+/// The dot after a tab whose save is late or failed, and its gap from the name.
+pub const LATE_DOT: f32 = 5.0;
+pub const LATE_DOT_GAP: f32 = 6.0;
 /// The "Cmd+K" hint after "Search".
 pub const KEY_HINT_PX: f32 = 11.5;
 /// Where macOS puts the first window button, so its center is at (24, 22) as in the mockup.
@@ -91,17 +94,11 @@ pub const MARK_TO_TEXT: f32 = 24.0;
 /// The gutter left of the change bars, and the space right of the text, in a narrow pane.
 pub const NARROW_GUTTER: f32 = 36.0;
 pub const PAGE_TOP: f32 = 52.0;
-pub const PAGE_BOTTOM: f32 = 96.0;
 
 pub const CRUMB_PX: f32 = 12.0;
 pub const CRUMB_GAP: f32 = 8.0;
 pub const TITLE_PX: f32 = 40.0;
 pub const TITLE_LINE: f32 = 1.1;
-pub const TAGS_PX: f32 = 12.5;
-pub const TAGS_TOP: f32 = 12.0;
-pub const TAGS_GAP: f32 = 14.0;
-/// Space under the title block.
-pub const HEAD_BOTTOM: f32 = 30.0;
 pub const BODY_PX: f32 = 17.5;
 pub const BODY_LINE: f32 = 1.62;
 pub const PARA_GAP: f32 = 18.0;

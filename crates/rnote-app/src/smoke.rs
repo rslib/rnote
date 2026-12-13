@@ -1,5 +1,7 @@
 //! `--smoke <vault>`: prints the time of each start step and exits, so a script
 //! can check that the app starts, reads a vault and draws a note.
+//! `--smoke-edit <vault>` then types into the note, waits for the file on disk to
+//! change and Cmd+clicks the note's first wiki link.
 
 use std::collections::BTreeSet;
 use std::process::exit;
@@ -14,31 +16,53 @@ use crate::engine::Engine;
 /// The longest a step may take before the run fails.
 const LIMIT: Duration = Duration::from_secs(10);
 
-/// The step that ends a successful run.
+/// The step that ends a successful run, without and with the edit steps.
 const LAST: &str = "note";
+const LAST_EDIT: &str = "link";
 
 struct Smoke {
     start: Instant,
     engine: Arc<Engine>,
+    edit: bool,
     done: BTreeSet<&'static str>,
+}
+
+impl Smoke {
+    fn last(&self) -> &'static str {
+        if self.edit { LAST_EDIT } else { LAST }
+    }
+}
+
+/// True in a smoke run.
+pub fn armed(cx: &App) -> bool {
+    cx.has_global::<Smoke>()
+}
+
+/// True in a smoke run with the edit steps.
+pub fn wants_edit(cx: &App) -> bool {
+    cx.try_global::<Smoke>().is_some_and(|s| s.edit)
 }
 
 impl Global for Smoke {}
 
 /// Starts the clock and the 10 s limit.
-pub fn arm(start: Instant, engine: Arc<Engine>, cx: &mut App) {
+pub fn arm(start: Instant, engine: Arc<Engine>, edit: bool, cx: &mut App) {
     cx.set_global(Smoke {
         start,
         engine,
+        edit,
         done: BTreeSet::new(),
     });
     cx.spawn(async move |cx| {
         cx.background_executor().timer(LIMIT).await;
         cx.update(|cx| {
-            let done = cx.try_global::<Smoke>().map(|s| s.done.clone());
+            let Some((last, done)) = cx.try_global::<Smoke>().map(|s| (s.last(), s.done.clone()))
+            else {
+                return;
+            };
             fail(
                 cx,
-                &format!("no `{LAST}` step after 10 s; steps done: {done:?}"),
+                &format!("no `{last}` step after 10 s; steps done: {done:?}"),
             );
         });
     })
@@ -55,7 +79,7 @@ pub fn mark(cx: &mut App, step: &'static str) {
         return;
     }
     println!("{step} {:.1}", s.start.elapsed().as_secs_f64() * 1000.0);
-    if step == LAST {
+    if step == s.last() {
         // The engine of a smoke run is private (its runtime folder is a temp one).
         let stop = s.engine.call::<serde_json::Value>(None, Op::Shutdown);
         cx.spawn(async move |cx| {

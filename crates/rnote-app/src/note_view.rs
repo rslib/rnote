@@ -1,21 +1,48 @@
-//! A note as read-only text in the note column, until the editor replaces it.
+//! The page of a pane: the folder path and the note's editor in the text column.
 
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::v_flex;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, FontWeight, div, px};
-use rnote_core::BlockKind;
+use gpui_kit::{AnyElement, div, px};
 
+use crate::editor::EditorStyle;
 use crate::fonts::{LITERATA, LITERATA_DISPLAY, UI};
 use crate::style::{
-    BODY_LINE, BODY_PX, CRUMB_GAP, CRUMB_PX, HEAD_BOTTOM, PAGE_BOTTOM, PAGE_TOP, PARA_GAP, Page,
-    TAGS_GAP, TAGS_PX, TAGS_TOP, TITLE_LINE, TITLE_PX,
+    BODY_LINE, BODY_PX, CRUMB_GAP, CRUMB_PX, PAGE_TOP, PARA_GAP, Page, TITLE_LINE, TITLE_PX,
 };
-use crate::theme::{Palette, fill};
+use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::NoteBody;
 
-fn stem(path: &str) -> &str {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name.strip_suffix(".md").unwrap_or(name)
+/// Room right of the text column, so the caret at a line end is not cut off.
+const EDITOR_SLACK: f32 = 24.0;
+
+/// The editor's type and colors from the theme, with the mockup's sizes.
+pub fn editor_style(look: &Look) -> EditorStyle {
+    let p = look.palette;
+    let base = if look.dark_window {
+        EditorStyle::default_dark()
+    } else {
+        EditorStyle::default_light()
+    };
+    let mut heading_sizes = base.heading_sizes;
+    heading_sizes[0] = px(TITLE_PX);
+    let mut heading_line_heights = base.heading_line_heights;
+    heading_line_heights[0] = TITLE_LINE;
+    EditorStyle {
+        text_family: LITERATA.into(),
+        display_family: LITERATA_DISPLAY.into(),
+        ui_family: UI.into(),
+        body_size: px(BODY_PX),
+        line_height: BODY_LINE,
+        paragraph_gap: px(PARA_GAP),
+        heading_sizes,
+        heading_line_heights,
+        ink: fill(p.ink),
+        muted: fill(p.muted),
+        rule: fill(p.rule),
+        selection: tint(p.rule, if look.dark_window { 0.28 } else { 0.18 }),
+        link_line: fill(p.link_line),
+        ..base
+    }
 }
 
 /// The folder path above the title: `Projects / DFTracer`.
@@ -26,121 +53,48 @@ fn crumb(path: &str) -> String {
     }
 }
 
-/// What the page shows above and in the body.
-#[derive(Debug, PartialEq, Eq)]
-struct Head<'a> {
-    title: String,
-    tags: Vec<String>,
-    /// The text after the front matter and after the H1 that became the title.
-    body: &'a str,
-}
-
-/// The title is the first block when it is an H1, else the file name.
-fn head<'a>(path: &str, text: &'a str) -> Head<'a> {
-    let note = rnote_core::parse(text);
-    let first = note.blocks.first();
-    let h1 = first
-        .filter(|b| b.kind == BlockKind::Heading)
-        .and_then(|b| note.headings.iter().find(|h| h.range == b.range))
-        .filter(|h| h.level == 1);
-    let (title, from) = match (h1, first) {
-        (Some(h), _) => (h.text.clone(), h.range.end),
-        (None, Some(b)) => (stem(path).to_string(), b.range.start),
-        (None, None) => (stem(path).to_string(), 0),
-    };
-    Head {
-        title,
-        tags: note.tags.iter().map(|t| format!("#{t}")).collect(),
-        body: text.get(from..).unwrap_or(text),
-    }
-}
-
-/// The page of one pane: the margin column and the note text.
-pub fn render(id: usize, path: &str, body: &NoteBody, p: Palette, pane_width: f32) -> AnyElement {
+/// The page of one pane: the folder path, then the note in the editor, in the text column.
+pub fn render(
+    path: &str,
+    body: &NoteBody,
+    p: Palette,
+    pane_width: f32,
+    editor: Option<AnyElement>,
+) -> AnyElement {
     let page = Page::new(pane_width);
-    let (title, tags, content) = match body {
-        NoteBody::Loading => (stem(path).to_string(), Vec::new(), div().into_any_element()),
-        NoteBody::Gone => (
-            stem(path).to_string(),
-            Vec::new(),
-            div()
-                .font_family(UI)
-                .text_size(px(13.0))
-                .text_color(fill(p.muted))
-                .child("This note is gone.")
-                .into_any_element(),
-        ),
-        NoteBody::Text(text) => {
-            let h = head(path, text);
-            (h.title, h.tags, paragraphs(h.body).into_any_element())
-        }
+    let content = match (body, editor) {
+        (NoteBody::Gone, _) => div()
+            .font_family(UI)
+            .text_size(px(13.0))
+            .text_color(fill(p.muted))
+            .child("This note is gone.")
+            .into_any_element(),
+        (_, Some(e)) => e,
+        (_, None) => div().into_any_element(),
     };
-    let ui_line = |size: f32| px(size * BODY_LINE);
-    div()
-        .relative()
+    v_flex()
         .size_full()
+        .pt(px(PAGE_TOP))
         .child(
             div()
-                .id(("note", id))
-                .size_full()
-                .overflow_y_scroll()
+                .flex_none()
                 .pl(px(page.text_x))
-                .pt(px(PAGE_TOP))
-                .pb(px(PAGE_BOTTOM))
-                .child(
-                    v_flex()
-                        .w(px(page.text_w))
-                        .child(
-                            v_flex()
-                                .pb(px(HEAD_BOTTOM))
-                                .child(
-                                    div()
-                                        .font_family(UI)
-                                        .text_size(px(CRUMB_PX))
-                                        .line_height(ui_line(CRUMB_PX))
-                                        .mb(px(CRUMB_GAP))
-                                        .text_color(fill(p.muted))
-                                        .child(crumb(path)),
-                                )
-                                .child(
-                                    div()
-                                        .font_family(LITERATA_DISPLAY)
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_size(px(TITLE_PX))
-                                        .line_height(px(TITLE_PX * TITLE_LINE))
-                                        .child(title),
-                                )
-                                .child(
-                                    h_flex()
-                                        .mt(px(TAGS_TOP))
-                                        .h(ui_line(TAGS_PX))
-                                        .gap(px(TAGS_GAP))
-                                        .font_family(UI)
-                                        .text_size(px(TAGS_PX))
-                                        .text_color(fill(p.muted))
-                                        .children(tags),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .font_family(LITERATA)
-                                .text_size(px(BODY_PX))
-                                .line_height(px(BODY_PX * BODY_LINE))
-                                .text_color(fill(p.ink))
-                                .child(content),
-                        ),
-                ),
+                .mb(px(CRUMB_GAP))
+                .font_family(UI)
+                .text_size(px(CRUMB_PX))
+                .line_height(px(CRUMB_PX * BODY_LINE))
+                .text_color(fill(p.muted))
+                .child(crumb(path)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .ml(px(page.text_x))
+                .w(px(page.text_w + EDITOR_SLACK))
+                .child(content),
         )
         .into_any_element()
-}
-
-fn paragraphs(text: &str) -> impl IntoElement {
-    v_flex().gap(px(PARA_GAP)).children(
-        text.split("\n\n")
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| div().child(s.trim().to_string()))
-            .collect::<Vec<_>>(),
-    )
 }
 
 /// A centered pair of lines: a Literata line and a muted UI hint.
@@ -174,33 +128,6 @@ pub fn empty(p: Palette) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn the_first_h1_becomes_the_title_and_leaves_the_body() {
-        let t = "---\ntags: [hpc]\n---\n# Checkpoint I/O at scale\n\nLarge #io jobs.\n";
-        let h = head("Projects/DFTracer/Checkpoint.md", t);
-        assert_eq!(h.title, "Checkpoint I/O at scale");
-        assert_eq!(h.tags, ["#hpc", "#io"]);
-        assert_eq!(h.body.trim(), "Large #io jobs.");
-    }
-
-    #[test]
-    fn without_a_leading_h1_the_title_is_the_file_name() {
-        let h = head("d/Note.md", "Text first.\n\n# Later\n");
-        assert_eq!(h.title, "Note");
-        assert_eq!(h.body, "Text first.\n\n# Later\n");
-        let h = head("d/Note.md", "## Two\n\nx\n");
-        assert_eq!(h.title, "Note");
-        assert!(h.body.starts_with("## Two"));
-        let h = head("Empty.md", "");
-        assert_eq!((h.title.as_str(), h.body), ("Empty", ""));
-    }
-
-    #[test]
-    fn front_matter_stays_out_of_the_body() {
-        let h = head("a.md", "---\ntags: x\n---\nBody.\n");
-        assert_eq!(h.body, "Body.\n");
-    }
 
     #[test]
     fn the_crumb_joins_folders() {

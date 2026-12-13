@@ -52,6 +52,14 @@ pub struct Opened {
 #[derive(Debug, Clone, Deserialize)]
 pub struct NoteText {
     pub text: String,
+    /// The hash of the text on disk, as hex: the base of the next write.
+    pub hash: String,
+}
+
+/// The reply of a write: the hash of the new text.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Written {
+    pub hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

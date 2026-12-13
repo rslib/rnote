@@ -3,21 +3,29 @@
 
 pub mod layout;
 
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, Entity, MouseButton, Subscription, Window, WindowControlArea, div, px,
+    AnyElement, Context, Entity, Focusable, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
+    PlatformInput, Subscription, Window, WindowControlArea, div, px,
 };
 
+use crate::editor::bench::bench_key;
+use crate::editor::{EditorEvent, EditorStyle, EditorView};
 use crate::note_view;
 use crate::smoke;
+use crate::style::Page;
 use crate::style::{
-    FOCUS_DOT, HEADER_H, HEADER_TAB_GAP, HEADER_TAB_PAD, KEY_HINT_PX, MEDIUM, PANE_STRIP_H,
-    PANE_TAB_GAP, PANE_TAB_H, PANE_TAB_PAD, SIDEBAR_W, TAB_LINE_UNFOCUSED, UNDERLINE,
+    FOCUS_DOT, HEADER_H, HEADER_TAB_GAP, HEADER_TAB_PAD, KEY_HINT_PX, LATE_DOT, LATE_DOT_GAP,
+    MEDIUM, PANE_STRIP_H, PANE_TAB_GAP, PANE_TAB_H, PANE_TAB_PAD, SIDEBAR_W, TAB_LINE_UNFOCUSED,
+    UNDERLINE,
 };
 use crate::theme::{Look, Palette, fill, tint};
-use crate::vault::{NoteBody, Vault};
-use layout::{Axis, Node, PaneId, Rect};
+use crate::vault::{NoteBody, Save, Vault};
+use layout::{Axis, Node, PaneId, Rect, renamed};
 
 /// What one pane needs to draw, copied out of the vault.
 struct PaneView {
@@ -29,15 +37,312 @@ struct PaneView {
     width: f32,
 }
 
+/// The pause between the smoke run's edit steps.
+const STEP_MS: u64 = 60;
+
+/// An editor is per pane and note, so a note in two panes has two carets and two scroll spots.
+type EdKey = (PaneId, String);
+
+struct Ed {
+    /// Where the editor is now; a rename moves it.
+    key: EdKey,
+    view: Entity<EditorView>,
+    _subs: [Subscription; 2],
+}
+
 pub struct Workspace {
     vault: Entity<Vault>,
+    /// The editor of each open tab that has been shown.
+    editors: HashMap<EdKey, Ed>,
+    /// Editors of closed tabs that still have edits to save.
+    retiring: Vec<Ed>,
+    /// Tabs whose save is late or failed; they show a dot.
+    late: HashSet<EdKey>,
+    /// The editor that last got the keyboard.
+    focused: Option<EdKey>,
+    smoke_edit: bool,
     _sub: Subscription,
 }
 
 impl Workspace {
     pub fn new(vault: Entity<Vault>, cx: &mut Context<Self>) -> Workspace {
         let sub = cx.observe(&vault, |_, _, cx| cx.notify());
-        Workspace { vault, _sub: sub }
+        Workspace {
+            vault,
+            editors: HashMap::new(),
+            retiring: Vec::new(),
+            late: HashSet::new(),
+            focused: None,
+            smoke_edit: false,
+            _sub: sub,
+        }
+    }
+
+    /// The editor of `key`, made from the loaded note the first time it shows.
+    fn editor(
+        &mut self,
+        key: &EdKey,
+        (text, hash): (&str, &str),
+        style: &EditorStyle,
+        wrap: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<EditorView> {
+        if let Some(ed) = self.editors.get(key) {
+            let view = ed.view.clone();
+            view.update(cx, |e, cx| {
+                e.set_style(style.clone(), cx);
+                e.set_wrap_width(px(wrap), cx);
+            });
+            return view;
+        }
+        let view = cx
+            .new(|cx| EditorView::new(text, hash.to_string(), style.clone(), px(wrap), window, cx));
+        let events = cx.subscribe(&view, |this, view, ev, cx| {
+            if let Some(key) = this.key_of(&view) {
+                this.on_editor_event(&key, view, ev, cx);
+            }
+        });
+        let late = cx.observe(&view, |this, view, cx| {
+            let Some(key) = this.key_of(&view) else {
+                return;
+            };
+            let changed = if view.read(cx).is_save_late(cx) {
+                this.late.insert(key)
+            } else {
+                this.late.remove(&key)
+            };
+            if changed {
+                cx.notify();
+            }
+        });
+        self.editors.insert(
+            key.clone(),
+            Ed {
+                key: key.clone(),
+                view: view.clone(),
+                _subs: [events, late],
+            },
+        );
+        view
+    }
+
+    /// Where `view` is now, open or closing.
+    fn key_of(&self, view: &Entity<EditorView>) -> Option<EdKey> {
+        self.editors
+            .values()
+            .chain(&self.retiring)
+            .find(|ed| ed.view == *view)
+            .map(|ed| ed.key.clone())
+    }
+
+    /// Moves the editors of renamed notes to their new paths, closing ones included.
+    fn follow_moves(&mut self, cx: &mut Context<Self>) {
+        let moves = self.vault.update(cx, |v, _| std::mem::take(&mut v.moves));
+        for (from, to) in moves {
+            let keys: Vec<EdKey> = self.editors.keys().cloned().collect();
+            for k in keys {
+                let Some(path) = renamed(&k.1, &from, &to) else {
+                    continue;
+                };
+                let nk = (k.0, path);
+                if let Some(mut ed) = self.editors.remove(&k) {
+                    ed.key = nk.clone();
+                    self.editors.insert(nk.clone(), ed);
+                }
+                if self.late.remove(&k) {
+                    self.late.insert(nk.clone());
+                }
+                if self.focused.as_ref() == Some(&k) {
+                    self.focused = Some(nk);
+                }
+            }
+            for ed in &mut self.retiring {
+                if let Some(path) = renamed(&ed.key.1, &from, &to) {
+                    ed.key.1 = path;
+                }
+            }
+        }
+    }
+
+    fn on_editor_event(
+        &mut self,
+        key: &EdKey,
+        view: Entity<EditorView>,
+        ev: &EditorEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            EditorEvent::SaveRequested { text, base } => {
+                let save = self.vault.read(cx).save(&key.1, text.clone(), base.clone());
+                let view = view.downgrade();
+                cx.spawn(async move |_, cx| {
+                    let r = save.await;
+                    view.update(cx, |e, cx| match r {
+                        Save::Saved(hash) => e.saved(hash, cx),
+                        Save::Conflict(text, hash) => e.conflict(text, hash, cx),
+                        Save::Failed => e.save_failed(cx),
+                    })
+                    .ok();
+                })
+                .detach();
+            }
+            EditorEvent::OpenLink { target, split } => {
+                let pane = key.0;
+                self.vault.update(cx, |v, cx| {
+                    v.focus_pane(pane, cx);
+                    v.open_link(target, *split, cx);
+                });
+            }
+            EditorEvent::ConflictShown => {
+                let name = key.1.clone();
+                self.vault.update(cx, |v, cx| {
+                    v.set_notice(format!("{name} changed on disk too. Autosave waits."), cx);
+                });
+            }
+        }
+    }
+
+    /// Marks the smoke run's `note` step and starts its edit steps once.
+    fn after_note_drawn(
+        &mut self,
+        ed: Entity<EditorView>,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !smoke::armed(cx) {
+            return;
+        }
+        window.on_next_frame(|_, cx| smoke::mark(cx, "note"));
+        if smoke::wants_edit(cx) && !self.smoke_edit {
+            self.smoke_edit = true;
+            self.smoke_edit_steps(ed, path, window, cx);
+        }
+    }
+
+    /// Types into the note, waits for the file to change, then Cmd+clicks its first link
+    /// to another note and waits for that note to show in a new tab.
+    fn smoke_edit_steps(
+        &mut self,
+        ed: Entity<EditorView>,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        const TYPED: &str = "smoke";
+        let file = std::path::Path::new(&self.vault.read(cx).path).join(&path);
+        cx.spawn_in(window, async move |this, cx| {
+            let exec = cx.background_executor().clone();
+            let wait = |ms| exec.timer(Duration::from_millis(ms));
+            wait(STEP_MS).await;
+            for key in ["s", "m", "o", "k", "e"] {
+                let ed = ed.clone();
+                cx.update(|window, cx| bench_key(&ed, key, window, cx)).ok();
+                wait(STEP_MS).await;
+            }
+            let typed = ed.read_with(cx, |e, _| e.text());
+            if !typed.starts_with(TYPED) {
+                cx.update(|_, cx| smoke::fail(cx, "the typed keys did not reach the note"))
+                    .ok();
+                return;
+            }
+            while !std::fs::read_to_string(&file).is_ok_and(|t| t.starts_with(TYPED)) {
+                wait(STEP_MS).await;
+            }
+            cx.update(|_, cx| smoke::mark(cx, "typed")).ok();
+
+            let link = this
+                .update(cx, |ws, cx| {
+                    let v = ws.vault.read(cx);
+                    rnote_core::parse(&typed).links.into_iter().find_map(|l| {
+                        let to = v.resolve_link(&l.target).filter(|to| *to != path)?;
+                        (!l.embed).then_some((l.target_range.start, to))
+                    })
+                })
+                .ok()
+                .flatten();
+            let Some((at, to)) = link else {
+                cx.update(|_, cx| smoke::fail(cx, "the note has no link to another note"))
+                    .ok();
+                return;
+            };
+            ed.update(cx, |e, cx| {
+                let line = e.editor().buffer().byte_to_line(at);
+                e.scroll_to_line(line, cx);
+            });
+            wait(STEP_MS).await;
+            let Some(caret) = ed.read_with(cx, |e, _| e.caret_bounds(at + 1)) else {
+                cx.update(|_, cx| smoke::fail(cx, "the link is not on screen"))
+                    .ok();
+                return;
+            };
+            let position = caret.center();
+            let modifiers = Modifiers {
+                platform: true,
+                ..Modifiers::default()
+            };
+            cx.update(|window, cx| {
+                window.dispatch_event(
+                    PlatformInput::MouseDown(MouseDownEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers,
+                        click_count: 1,
+                        first_mouse: false,
+                    }),
+                    cx,
+                );
+                window.dispatch_event(
+                    PlatformInput::MouseUp(MouseUpEvent {
+                        button: MouseButton::Left,
+                        position,
+                        modifiers,
+                        click_count: 1,
+                    }),
+                    cx,
+                );
+            })
+            .ok();
+            loop {
+                let shown = this
+                    .update(cx, |ws, cx| {
+                        let l = &ws.vault.read(cx).state.layout;
+                        let pane = l.panes.iter().find(|p| p.id == l.focused);
+                        let open = pane.and_then(|p| p.tabs.get(p.active)) == Some(&to)
+                            && pane.is_some_and(|p| p.tabs.len() > 1);
+                        open && ws.editors.contains_key(&(l.focused, to.clone()))
+                    })
+                    .unwrap_or(false);
+                if shown {
+                    break;
+                }
+                wait(STEP_MS).await;
+            }
+            cx.update(|window, _| window.on_next_frame(|_, cx| smoke::mark(cx, "link")))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Drops the editors of closed tabs; one with unsaved edits saves first.
+    fn sweep(&mut self, open: &HashSet<EdKey>, cx: &mut Context<Self>) {
+        let gone: Vec<EdKey> = self
+            .editors
+            .keys()
+            .filter(|k| !open.contains(*k))
+            .cloned()
+            .collect();
+        for k in gone {
+            self.late.remove(&k);
+            if let Some(ed) = self.editors.remove(&k) {
+                self.retiring.push(ed);
+            }
+        }
+        self.retiring.retain(|ed| {
+            let e = ed.view.read(cx);
+            e.is_dirty() && !e.is_autosave_paused()
+        });
     }
 
     /// The tabs of pane `v`, as plain text; the open one has the underline.
@@ -56,6 +361,7 @@ impl Workspace {
                 let name = path.rsplit('/').next().unwrap_or(path);
                 let name = name.strip_suffix(".md").unwrap_or(name).to_string();
                 let active = i == v.active;
+                let late = self.late.contains(&(id, path.clone()));
                 let line = if v.focused || in_header {
                     fill(p.ink)
                 } else {
@@ -75,6 +381,15 @@ impl Workspace {
                             .border_color(line)
                     })
                     .child(name)
+                    .when(late, |d| {
+                        d.child(
+                            div()
+                                .ml(px(LATE_DOT_GAP))
+                                .size(px(LATE_DOT))
+                                .rounded_full()
+                                .bg(fill(p.muted)),
+                        )
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.vault.update(cx, |v, cx| v.focus_tab(id, i, cx));
                     }))
@@ -84,20 +399,34 @@ impl Workspace {
     }
 
     fn pane(
-        &self,
+        &mut self,
         v: &PaneView,
         p: Palette,
+        style: &EditorStyle,
         strip: bool,
-        window: &Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = v.id;
         let body = match (&v.body, v.tabs.get(v.active)) {
             (Some(b), Some(path)) => {
-                if v.focused && matches!(b, NoteBody::Text(_)) {
-                    window.on_next_frame(|_, cx| smoke::mark(cx, "note"));
-                }
-                note_view::render(id as usize, path, b, p, v.width)
+                let editor = match b {
+                    NoteBody::Text(text, hash) => {
+                        let key = (id, path.clone());
+                        let wrap = Page::new(v.width).text_w;
+                        let ed = self.editor(&key, (text, hash), style, wrap, window, cx);
+                        if v.focused && self.focused.as_ref() != Some(&key) {
+                            window.focus(&ed.focus_handle(cx), cx);
+                            self.focused = Some(key);
+                        }
+                        if v.focused {
+                            self.after_note_drawn(ed.clone(), path.clone(), window, cx);
+                        }
+                        Some(ed.into_any_element())
+                    }
+                    _ => None,
+                };
+                note_view::render(path, b, p, v.width, editor)
             }
             _ => note_view::empty(p),
         };
@@ -183,16 +512,17 @@ impl Workspace {
     }
 
     fn node(
-        &self,
+        &mut self,
         n: &Node,
         panes: &[PaneView],
         p: Palette,
-        window: &Window,
+        style: &EditorStyle,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         match n {
             Node::Pane(id) => match panes.iter().find(|v| v.id == *id) {
-                Some(v) => self.pane(v, p, true, window, cx),
+                Some(v) => self.pane(v, p, style, true, window, cx),
                 None => div().into_any_element(),
             },
             Node::Split {
@@ -200,8 +530,8 @@ impl Workspace {
                 first,
                 second,
             } => {
-                let a = self.node(first, panes, p, window, cx);
-                let b = self.node(second, panes, p, window, cx);
+                let a = self.node(first, panes, p, style, window, cx);
+                let b = self.node(second, panes, p, style, window, cx);
                 let side = |e: AnyElement| {
                     div()
                         .flex_1()
@@ -232,6 +562,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.global::<Look>().palette;
+        let style = note_view::editor_style(cx.global::<Look>());
         let avail = (window.viewport_size().width.as_f32() - SIDEBAR_W).max(0.0);
         let (root, panes) = {
             let v = self.vault.read(cx);
@@ -260,14 +591,20 @@ impl Render for Workspace {
                 .collect();
             (l.root.clone(), panes)
         };
+        let open: HashSet<EdKey> = panes
+            .iter()
+            .flat_map(|v| v.tabs.iter().map(move |t| (v.id, t.clone())))
+            .collect();
+        self.follow_moves(cx);
+        self.sweep(&open, cx);
         let lone = match &root {
             Node::Pane(id) => panes.iter().find(|v| v.id == *id),
             Node::Split { .. } => None,
         };
         let header = self.header(lone, p, cx);
         let body = match lone {
-            Some(v) => self.pane(v, p, false, window, cx),
-            None => self.node(&root, &panes, p, window, cx),
+            Some(v) => self.pane(v, p, &style, false, window, cx),
+            None => self.node(&root, &panes, p, &style, window, cx),
         };
         v_flex()
             .flex_1()

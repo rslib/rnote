@@ -361,12 +361,9 @@ impl Layout {
 
     /// A rename moved `from` to `to`; tabs follow it. A folder moves its notes.
     pub fn rename_path(&mut self, from: &str, to: &str) {
-        let dir = format!("{from}/");
         for t in self.panes.iter_mut().flat_map(|p| p.tabs.iter_mut()) {
-            if t == from {
-                *t = to.to_string();
-            } else if let Some(rest) = t.strip_prefix(&dir) {
-                *t = format!("{to}/{rest}");
+            if let Some(n) = renamed(t, from, to) {
+                *t = n;
             }
         }
     }
@@ -393,6 +390,15 @@ impl Layout {
             self.close_pane(id);
         }
     }
+}
+
+/// Where `path` is after a rename of `from` (a note or a folder) to `to`; none if it did not move.
+pub fn renamed(path: &str, from: &str, to: &str) -> Option<String> {
+    if path == from {
+        return Some(to.to_string());
+    }
+    let rest = path.strip_prefix(from)?.strip_prefix('/')?;
+    Some(format!("{to}/{rest}"))
 }
 
 #[cfg(test)]
@@ -495,6 +501,15 @@ mod tests {
         assert!(l.close_tab());
         assert_eq!(l.focused, 1);
         assert_eq!(l.panes.len(), 2);
+    }
+
+    #[test]
+    fn a_rename_moves_the_note_and_the_notes_in_a_folder_only() {
+        assert_eq!(renamed("a.md", "a.md", "b.md").as_deref(), Some("b.md"));
+        assert_eq!(renamed("d/x.md", "d", "e").as_deref(), Some("e/x.md"));
+        assert_eq!(renamed("dx/x.md", "d", "e"), None);
+        assert_eq!(renamed("d.md", "d", "e"), None);
+        assert_eq!(renamed("x.md", "a.md", "b.md"), None);
     }
 
     #[test]

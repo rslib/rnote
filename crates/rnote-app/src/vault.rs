@@ -6,10 +6,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{App, Context, Global, SharedString, Task};
-use rnote_client::proto::{Event, Op};
+use rnote_client::proto::{ErrorKind, Event, Op};
+use rnote_core::Resolution;
 
 use crate::engine::{
-    Engine, EngineError, HistoryRow, ListRow, NoteText as Read, Opened, Renamed, Watch,
+    Engine, EngineError, HistoryRow, ListRow, NoteText as Read, Opened, Renamed, Watch, Written,
 };
 use crate::sidebar::tree;
 use crate::smoke;
@@ -31,8 +32,19 @@ impl Global for EngineHandle {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoteBody {
     Loading,
-    Text(SharedString),
+    /// The text and its hash on disk.
+    Text(SharedString, SharedString),
     Gone,
+}
+
+/// How a save ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Save {
+    /// The new hash.
+    Saved(String),
+    /// The note changed on disk: its text and hash now.
+    Conflict(String, String),
+    Failed,
 }
 
 /// What `rename` did, kept for Cmd+Z in the tree.
@@ -61,6 +73,8 @@ pub struct Vault {
     pub error: Option<String>,
     /// The engine did not answer within a second.
     pub slow_start: bool,
+    /// Renames since the workspace last looked, so open editors follow their note.
+    pub moves: Vec<(String, String)>,
     engine: Arc<Engine>,
     watch: Option<Watch>,
     refreshing: bool,
@@ -87,6 +101,7 @@ impl Vault {
             notice: None,
             error: None,
             slow_start: false,
+            moves: Vec::new(),
             engine,
             watch: None,
             refreshing: false,
@@ -162,7 +177,7 @@ impl Vault {
         cx.notify();
     }
 
-    fn set_notice(&mut self, msg: String, cx: &mut Context<Self>) {
+    pub fn set_notice(&mut self, msg: String, cx: &mut Context<Self>) {
         self.notice = Some(msg);
         self.notice_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(NOTICE_FOR).await;
@@ -274,6 +289,7 @@ impl Vault {
                 "move" => {
                     if let Some(to) = &record.path2 {
                         self.state.layout.rename_path(&record.path, to);
+                        self.moves.push((record.path.clone(), to.clone()));
                         if let Some(b) = self.notes.remove(&record.path) {
                             self.notes.insert(to.clone(), b);
                         }
@@ -319,7 +335,7 @@ impl Vault {
             let r = read.await;
             this.update(cx, |v, cx| {
                 let body = match r {
-                    Ok(n) => NoteBody::Text(n.text.into()),
+                    Ok(n) => NoteBody::Text(n.text.into(), n.hash.into()),
                     Err(_) => NoteBody::Gone,
                 };
                 if let Some(slot) = v.notes.get_mut(&path) {
@@ -340,11 +356,78 @@ impl Vault {
         cx.notify();
     }
 
+    /// The note a wiki link `target` goes to, as the engine resolves it.
+    pub fn resolve_link(&self, target: &str) -> Option<String> {
+        let key = rnote_core::link_key(target);
+        if key.is_empty() {
+            return None;
+        }
+        let found: Vec<&str> = self
+            .files
+            .iter()
+            .map(String::as_str)
+            .filter(|p| rnote_core::link_matches(&key, p))
+            .collect();
+        match rnote_core::pick(target, &found) {
+            Resolution::Found(p) | Resolution::Ambiguous { path: p, .. } => Some(p),
+            Resolution::Missing => None,
+        }
+    }
+
+    /// Cmd+click on a link: opens its note in a new tab, or in a new pane with `split`.
+    pub fn open_link(&mut self, target: &str, split: bool, cx: &mut Context<Self>) {
+        let Some(path) = self.resolve_link(target) else {
+            self.set_notice(format!("No note named {target}."), cx);
+            return;
+        };
+        if split {
+            self.split(Axis::Row, cx);
+        }
+        self.open_note(&path, cx);
+    }
+
+    /// Writes `text` over `path` if its hash is still `base`. On a conflict it reads
+    /// the note, so the editor can merge with what is on disk.
+    pub fn save(
+        &self,
+        path: &str,
+        text: String,
+        base: String,
+    ) -> impl Future<Output = Save> + use<> {
+        let write = self.call::<Written>(Op::Write {
+            path: path.to_string(),
+            base,
+            text,
+            reason: None,
+        });
+        let engine = self.engine.clone();
+        let name = self.name.clone();
+        let path = path.to_string();
+        async move {
+            match write.await {
+                Ok(w) => match w.hash {
+                    Some(h) => Save::Saved(h),
+                    None => Save::Failed,
+                },
+                Err(e) if e.kind == Some(ErrorKind::Conflict) => {
+                    match engine
+                        .call::<Read>(name.as_deref(), Op::Read { path })
+                        .await
+                    {
+                        Ok(n) => Save::Conflict(n.text, n.hash),
+                        Err(_) => Save::Failed,
+                    }
+                }
+                Err(_) => Save::Failed,
+            }
+        }
+    }
+
     /// Cmd+N: makes the first free `Untitled.md` in the vault root and opens it.
     pub fn new_note(&mut self, cx: &mut Context<Self>) {
         self.error = None;
         let path = tree::untitled(&self.files);
-        let create = self.call::<serde_json::Value>(Op::Create {
+        let create = self.call::<Written>(Op::Create {
             path: path.clone(),
             text: String::new(),
             reason: None,
@@ -352,14 +435,15 @@ impl Vault {
         cx.spawn(async move |this, cx| {
             let r = create.await;
             this.update(cx, |v, cx| match r {
-                Ok(_) => {
+                Ok(w) => {
                     if !v.files.contains(&path) {
                         v.files.push(path.clone());
                         v.files.sort();
                         v.tree_rev += 1;
                     }
+                    let hash = w.hash.unwrap_or_default();
                     v.notes
-                        .insert(path.clone(), NoteBody::Text(String::new().into()));
+                        .insert(path.clone(), NoteBody::Text("".into(), hash.into()));
                     v.open_note(&path, cx);
                     v.refresh_tree(cx);
                 }
@@ -407,6 +491,7 @@ impl Vault {
     /// Follows a move in the open tabs, the loaded notes and the tree.
     fn moved(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
         self.state.layout.rename_path(from, to);
+        self.moves.push((from.to_string(), to.to_string()));
         self.state.last_note = self
             .state
             .last_note

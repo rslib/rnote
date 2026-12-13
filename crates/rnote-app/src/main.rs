@@ -30,21 +30,28 @@ use crate::shell::Shell;
 use crate::state::Saved;
 use crate::vault::EngineHandle;
 
-const USAGE: &str = "usage: rnote [--smoke] [<vault folder>]";
+const USAGE: &str = "usage: rnote [--smoke | --smoke-edit] [<vault folder>]";
 
 struct Args {
     smoke: bool,
+    /// The smoke run also types into the note and follows a link.
+    smoke_edit: bool,
     vault: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut out = Args {
         smoke: false,
+        smoke_edit: false,
         vault: None,
     };
     for a in std::env::args().skip(1) {
         match a.as_str() {
             "--smoke" => out.smoke = true,
+            "--smoke-edit" => {
+                out.smoke = true;
+                out.smoke_edit = true;
+            }
             "-h" | "--help" => return Err(USAGE.to_string()),
             _ if a.starts_with('-') => return Err(format!("unknown flag {a}\n{USAGE}")),
             _ if out.vault.is_none() => out.vault = Some(a),
@@ -117,7 +124,7 @@ fn main() -> ExitCode {
             })
             .detach();
             if args.smoke {
-                smoke::arm(start, engine.clone(), cx);
+                smoke::arm(start, engine.clone(), args.smoke_edit, cx);
             }
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
