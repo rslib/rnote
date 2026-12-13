@@ -1,4 +1,4 @@
-//! The left sidebar: vault name, path and the Files tree.
+//! The left sidebar: vault name, path, the Files and Recent tabs and the tree.
 
 pub mod tree;
 
@@ -13,22 +13,27 @@ use gpui_kit::{
 };
 
 use crate::actions::{
-    TREE, TreeDelete, TreeDown, TreeLeft, TreeRename, TreeRight, TreeToggle, TreeUndo, TreeUp,
+    OpenVault, TREE, TreeDelete, TreeDown, TreeLeft, TreeRename, TreeRight, TreeToggle, TreeUndo,
+    TreeUp,
 };
 use crate::fonts::LITERATA;
 use crate::smoke;
+use crate::style::{
+    HEADER_H, MEDIUM, PATH_PX, ROW_H, ROW_PAD_RIGHT, SIDEBAR_PAD_BOTTOM, SIDEBAR_PAD_TOP,
+    SIDEBAR_PAD_X, SIDEBAR_TAB_GAP, SIDEBAR_TAB_UNDER, SIDEBAR_W, TICK_W, TRIANGLE_PX,
+    TRIANGLE_SLOT, UNDERLINE, VAULT_CHEVRON, VAULT_PX, home_short, tree_guide_x, tree_slot_x,
+    tree_text_x,
+};
 use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::Vault;
 use tree::{Row, RowKind};
 
-/// The sidebar is this wide.
-pub const WIDTH: f32 = 260.0;
-
-/// The height of the strip that holds the window buttons.
-pub const TOP: f32 = 38.0;
-
-const ROW_H: f32 = 26.0;
-const INDENT: f32 = 14.0;
+/// Which list the sidebar shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum View {
+    Files,
+    Recent,
+}
 
 struct Renaming {
     path: String,
@@ -44,6 +49,7 @@ pub struct Sidebar {
     selected: Option<String>,
     renaming: Option<Renaming>,
     scroll: UniformListScrollHandle,
+    view: View,
     _subs: Vec<Subscription>,
 }
 
@@ -64,6 +70,7 @@ impl Sidebar {
             selected: None,
             renaming: None,
             scroll: UniformListScrollHandle::new(),
+            view: View::Files,
             _subs: vec![sub],
         }
     }
@@ -264,66 +271,84 @@ impl Sidebar {
         ix: usize,
         p: Palette,
         open_path: Option<&str>,
+        focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let row = self.rows[ix].clone();
-        let selected = self.selected.as_deref() == Some(row.path.as_str());
-        let pad = 22.0 + row.depth as f32 * INDENT;
+        let selected = focused && self.selected.as_deref() == Some(row.path.as_str());
+        let folder = matches!(row.kind, RowKind::Folder { .. });
+        let text_x = tree_text_x(row.depth, folder);
+        let guides = (1..=row.depth).map(|level| {
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left(px(tree_guide_x(level)))
+                .w(px(1.0))
+                .bg(fill(p.hairline))
+        });
         if let Some(r) = self.renaming.as_ref().filter(|r| r.path == row.path) {
             return h_flex()
                 .id(("rename", ix))
+                .relative()
                 .h(px(ROW_H))
-                .pl(px(pad - 6.0))
+                .pl(px(text_x - 6.0))
                 .pr(px(10.0))
                 .text_color(fill(p.ink))
                 .on_action(cx.listener(Self::on_escape))
+                .children(guides)
                 .child(
                     Input::new(&r.input)
                         .appearance(false)
                         .bordered(false)
                         .focus_bordered(false)
-                        .w(px(WIDTH - pad - 4.0))
+                        .w(px(SIDEBAR_W - text_x - 4.0))
                         .h(px(ROW_H)),
                 )
                 .into_any_element();
         }
         let is_open = open_path == Some(row.path.as_str());
-        let folder = matches!(row.kind, RowKind::Folder { .. });
         let menu_path = row.path.clone();
         let menu_open = matches!(row.kind, RowKind::Folder { open: true, .. });
         let focus = self.focus.clone();
         h_flex()
             .id(("row", ix))
             .relative()
+            .w_full()
             .h(px(ROW_H))
-            .pl(px(pad))
-            .pr(px(12.0))
+            .pl(px(if folder {
+                tree_slot_x(row.depth)
+            } else {
+                text_x
+            }))
+            .pr(px(ROW_PAD_RIGHT))
             .gap(px(6.0))
             .items_center()
-            .text_size(px(13.5))
             .text_color(fill(p.ink))
-            .when(selected, |d| d.bg(tint(p.ink, 0.07)))
-            .hover(|d| d.bg(tint(p.ink, 0.05)))
+            .when(selected, |d| d.bg(tint(p.ink, 0.06)))
+            .hover(|d| d.bg(tint(p.ink, 0.04)))
+            .children(guides)
             .when(is_open, |d| {
-                d.child(
+                d.font_weight(MEDIUM).child(
                     div()
                         .absolute()
-                        .left(px(8.0))
-                        .top(px((ROW_H - 14.0) / 2.0))
-                        .w(px(2.0))
-                        .h(px(14.0))
+                        .left(px(tree_guide_x(row.depth) - 0.5))
+                        .top(px(5.0))
+                        .bottom(px(5.0))
+                        .w(px(TICK_W))
                         .bg(fill(p.rule)),
                 )
             })
             .when(folder, |d| {
                 d.child(
-                    Icon::new(if menu_open {
-                        IconName::ChevronDown
-                    } else {
-                        IconName::ChevronRight
-                    })
-                    .size(px(12.0))
-                    .text_color(fill(p.muted)),
+                    div()
+                        .w(px(TRIANGLE_SLOT))
+                        .flex_none()
+                        .flex()
+                        .justify_center()
+                        .text_size(px(TRIANGLE_PX))
+                        .text_color(fill(p.muted))
+                        .child(if menu_open { "\u{25BC}" } else { "\u{25B6}" }),
                 )
             })
             .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
@@ -335,7 +360,7 @@ impl Sidebar {
                 |d, count| {
                     d.child(
                         div()
-                            .text_size(px(12.0))
+                            .flex_none()
                             .text_color(fill(p.muted))
                             .child(count.to_string()),
                     )
@@ -369,22 +394,38 @@ impl Sidebar {
     }
 }
 
-fn home_short(path: &str) -> String {
-    match std::env::var("HOME") {
-        Ok(h) if !h.is_empty() && path.starts_with(&h) => format!("~{}", &path[h.len()..]),
-        _ => path.to_string(),
-    }
+fn tab(
+    label: &'static str,
+    view: View,
+    on: bool,
+    p: Palette,
+    cx: &mut Context<Sidebar>,
+) -> impl IntoElement {
+    div()
+        .id(label)
+        .pb(px(SIDEBAR_TAB_UNDER))
+        .when(on, |d| {
+            d.font_weight(MEDIUM)
+                .border_b(px(UNDERLINE))
+                .border_color(fill(p.ink))
+        })
+        .when(!on, |d| d.text_color(fill(p.muted)))
+        .child(label)
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.view = view;
+            cx.notify();
+        }))
 }
 
 impl Render for Sidebar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_rows(cx);
         let p = cx.global::<Look>().palette;
         let (title, path, notice, error, slow, fresh, open_path, count) = {
             let v = self.vault.read(cx);
             (
                 v.title(),
-                home_short(&v.path),
+                home_short(&v.path, std::env::var("HOME").ok().as_deref()),
                 v.notice.clone(),
                 v.error.clone(),
                 v.slow_start,
@@ -394,9 +435,33 @@ impl Render for Sidebar {
             )
         };
         if fresh {
-            _window.on_next_frame(|_, cx| smoke::mark(cx, "tree"));
+            window.on_next_frame(|_, cx| smoke::mark(cx, "tree"));
         }
+        let focused = self.focus.contains_focused(window, cx);
         let this = cx.entity();
+        let list = match self.view {
+            View::Files => uniform_list("files", count, move |range, window, cx| {
+                this.update(cx, |s, cx| {
+                    let open = open_path.clone();
+                    let _ = window;
+                    range
+                        .map(|ix| s.render_row(ix, p, open.as_deref(), focused, cx))
+                        .collect::<Vec<_>>()
+                })
+            })
+            .track_scroll(&self.scroll)
+            .flex_1()
+            .min_h_0()
+            .into_any_element(),
+            View::Recent => div()
+                .flex_1()
+                .min_h_0()
+                .px(px(SIDEBAR_PAD_X))
+                .py(px(5.0))
+                .text_color(fill(p.muted))
+                .child("Nothing yet")
+                .into_any_element(),
+        };
         v_flex()
             .key_context(TREE)
             .track_focus(&self.focus)
@@ -408,77 +473,94 @@ impl Render for Sidebar {
             .on_action(cx.listener(Self::on_rename))
             .on_action(cx.listener(Self::on_delete))
             .on_action(cx.listener(Self::on_undo))
-            .w(px(WIDTH))
+            .w(px(SIDEBAR_W))
             .flex_none()
             .h_full()
             .bg(fill(p.paper))
             .border_r_1()
-            .border_color(fill(p.hairline))
+            .border_color(fill(p.hair_side))
             .text_color(fill(p.ink))
+            .line_height(gpui_kit::relative(crate::style::UI_LINE))
             .child(
                 div()
-                    .h(px(TOP))
+                    .h(px(HEADER_H + 1.0))
                     .w_full()
                     .flex_none()
+                    .border_b_1()
+                    .border_color(fill(p.hairline))
                     .window_control_area(WindowControlArea::Drag),
             )
             .child(
                 v_flex()
-                    .px(px(18.0))
-                    .pb(px(10.0))
-                    .gap(px(2.0))
+                    .flex_1()
+                    .min_h_0()
+                    .pt(px(SIDEBAR_PAD_TOP))
+                    .pb(px(SIDEBAR_PAD_BOTTOM))
                     .child(
-                        div()
-                            .font_family(LITERATA)
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_size(px(17.0))
-                            .truncate()
-                            .child(title),
+                        h_flex()
+                            .id("vault")
+                            .items_baseline()
+                            .gap(px(8.0))
+                            .px(px(SIDEBAR_PAD_X))
+                            .pb(px(4.0))
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(OpenVault), cx);
+                            })
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(LITERATA)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_size(px(VAULT_PX))
+                                    .child(title),
+                            )
+                            .child(
+                                Icon::new(IconName::ChevronDown)
+                                    .size(px(VAULT_CHEVRON))
+                                    .text_color(fill(p.muted)),
+                            ),
                     )
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .px(px(SIDEBAR_PAD_X))
+                            .pb(px(18.0))
+                            .text_size(px(PATH_PX))
                             .text_color(fill(p.muted))
                             .truncate()
                             .child(if slow { "Starting".to_string() } else { path }),
+                    )
+                    .child(
+                        h_flex()
+                            .gap(px(SIDEBAR_TAB_GAP))
+                            .px(px(SIDEBAR_PAD_X))
+                            .pb(px(12.0))
+                            .mb(px(8.0))
+                            .border_b_1()
+                            .border_color(fill(p.hairline))
+                            .child(tab("Files", View::Files, self.view == View::Files, p, cx))
+                            .child(tab(
+                                "Recent",
+                                View::Recent,
+                                self.view == View::Recent,
+                                p,
+                                cx,
+                            )),
+                    )
+                    .child(list)
+                    // The foot holds the connected agents (another task); now only errors and notices.
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(SIDEBAR_PAD_X))
+                            .text_size(px(12.0))
+                            .when(error.is_some() || notice.is_some(), |d| d.pt(px(14.0)))
+                            .child(match (error, notice) {
+                                (Some(e), _) => div().text_color(fill(p.rule)).child(e),
+                                (None, Some(n)) => div().text_color(fill(p.muted)).child(n),
+                                (None, None) => div(),
+                            }),
                     ),
-            )
-            .child(
-                h_flex().px(px(18.0)).pb(px(6.0)).child(
-                    div()
-                        .text_size(px(12.5))
-                        .pb(px(2.0))
-                        .border_b(px(1.5))
-                        .border_color(fill(p.ink))
-                        .child("Files"),
-                ),
-            )
-            .child(
-                uniform_list("files", count, move |range, _window, cx| {
-                    this.update(cx, |s, cx| {
-                        let open = open_path.clone();
-                        range
-                            .map(|ix| s.render_row(ix, p, open.as_deref(), cx))
-                            .collect::<Vec<_>>()
-                    })
-                })
-                .track_scroll(&self.scroll)
-                .flex_1()
-                .min_h_0(),
-            )
-            .child(
-                div()
-                    .px(px(18.0))
-                    .py(px(8.0))
-                    .min_h(px(30.0))
-                    .text_size(px(12.0))
-                    .border_t_1()
-                    .border_color(fill(p.hairline))
-                    .child(match (error, notice) {
-                        (Some(e), _) => div().text_color(fill(p.rule)).child(e),
-                        (None, Some(n)) => div().text_color(fill(p.muted)).child(n),
-                        (None, None) => div(),
-                    }),
             )
     }
 }

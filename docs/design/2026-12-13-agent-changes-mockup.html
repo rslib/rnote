@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>rnote: showing agent changes, three ways</title>
+<link href="https://fonts.googleapis.com/css2?family=Literata:ital,opsz,wght@0,7..72,400;0,7..72,500;0,7..72,600;1,7..72,400&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+<style>
+:root{
+  --paper:#FFFFFF; --ink:#1A1C1F; --muted:#6E7279; --hair:#E7E7E4; --hairSide:#EDEDEA;
+  --rule:#D64545; --link:rgba(26,28,31,.35); --agent:#6943C9; --agentInk:#5634A8;
+  --agentWash:rgba(105,67,201,.09); --agentWashFaint:rgba(105,67,201,.035);
+  --callout:#2F5BB7; --del:#B4442F; --desk:#F3F3F1;
+  --ui:-apple-system,'SF Pro Text',Inter,system-ui,sans-serif; --serif:'Literata',Georgia,serif;
+}
+body{margin:0;background:var(--desk);font-family:var(--ui);color:var(--ink)}
+.board{padding:40px 40px 56px}
+.board h2{margin:0 0 6px;font-size:22px;font-weight:600}
+.board p.why{margin:0 0 18px;font-size:14px;color:var(--muted);max-width:900px;line-height:1.5}
+.win{width:1440px;height:820px;background:var(--paper);border-radius:10px;box-shadow:0 0 0 1px #DADAD6,0 8px 30px rgba(0,0,0,.08);overflow:hidden;display:flex;flex-direction:column;font-size:13px;position:relative}
+header{height:44px;flex:none;display:flex;border-bottom:1px solid var(--hair)}
+.lights{width:260px;flex:none;display:flex;align-items:center;gap:8px;padding:0 18px;box-sizing:border-box;border-right:1px solid var(--hairSide)}
+.lights span{width:12px;height:12px;border-radius:50%}
+.tabs{flex:1;display:flex;align-items:stretch;gap:26px;padding:0 28px}
+.tabs a{display:flex;align-items:center;color:var(--muted)}
+.tabs a.on{color:var(--ink);font-weight:500;box-shadow:inset 0 -1.5px 0 var(--ink)}
+.tabs .right{margin-left:auto;display:flex;align-items:center;gap:22px;color:var(--muted)}
+.pill{display:flex;align-items:center;gap:8px;height:26px;padding:0 12px 0 5px;border-radius:13px;background:var(--agentWash);color:var(--agentInk);font-weight:500}
+.pill .btn{margin-left:4px;padding-left:10px;border-left:1px solid rgba(105,67,201,.25)}
+.badge{width:16px;height:16px;border-radius:50%;background:var(--agent);color:#fff;font-size:9.5px;font-weight:700;display:inline-flex;align-items:center;justify-content:center;flex:none}
+.body{flex:1;display:flex;min-height:0}
+nav{width:260px;flex:none;box-sizing:border-box;padding:20px 0;border-right:1px solid var(--hairSide);line-height:1.25}
+nav .vault{padding:0 22px 4px;font-family:var(--serif);font-size:19px;font-weight:600;letter-spacing:-.01em}
+nav .path{padding:0 22px 18px;font-size:11.5px;color:var(--muted)}
+nav .stabs{display:flex;gap:18px;padding:0 22px 12px;margin-bottom:8px;border-bottom:1px solid var(--hair)}
+nav .stabs span{padding-bottom:6px}
+nav .stabs .on{font-weight:500;box-shadow:inset 0 -1.5px 0 var(--ink)}
+nav .row{display:flex;align-items:center;gap:6px;padding:5px 22px 5px 12px}
+nav .row .t{width:10px;color:var(--muted);font-size:9px;text-align:center}
+nav .row .n{margin-left:auto;color:var(--muted)}
+nav .kid{margin-left:31px;border-left:1px solid var(--hair)}
+nav .kid .row{padding-left:14px}
+nav .kid .row.open{font-weight:500;position:relative}
+nav .kid .row.open::before{content:"";position:absolute;left:-1.5px;top:5px;bottom:5px;width:2px;background:var(--ink)}
+nav .dot{width:6px;height:6px;border-radius:50%;background:var(--agent);margin-left:auto}
+main{flex:1;min-width:0;overflow:hidden;display:flex;justify-content:center;position:relative}
+.page{width:100%;max-width:860px;display:grid;grid-template-columns:150px minmax(0,640px);align-content:start;padding-top:46px;font-family:var(--serif);font-size:17.5px;line-height:1.62;position:relative}
+.m{text-align:right;padding:4px 42px 0 0;font-family:var(--ui);font-size:12px;line-height:1.45;color:var(--muted)}
+.crumb{font-family:var(--ui);font-size:12px;color:var(--muted);margin-bottom:8px}
+h1{margin:0;font-size:40px;line-height:1.1;font-weight:600;letter-spacing:-.022em}
+.tags{margin:12px 0 26px;font-family:var(--ui);font-size:12.5px;color:var(--muted);display:flex;gap:14px}
+.page p{margin:0 0 18px}
+.page a{text-decoration:underline;text-decoration-color:var(--link);text-decoration-thickness:1px;text-underline-offset:4px}
+.q{font-style:italic;color:#2A2D33}
+.ql{font-family:var(--serif);font-style:italic;font-size:14px;color:var(--callout)}
+h3{margin:4px 0 6px;font-size:24px;line-height:1.3;font-weight:600;letter-spacing:-.012em}
+.caret{display:inline-block;width:2px;height:22px;background:var(--rule);vertical-align:-5px;margin-left:1px}
+/* Option A: bars only beside changed blocks */
+.bar{position:relative}
+.bar::before{content:"";position:absolute;left:-26px;top:5px;bottom:5px;width:3px;border-radius:2px;background:var(--agent)}
+.bar .badge{position:absolute;left:-33px;top:2px;box-shadow:0 0 0 3px var(--paper)}
+/* Option B: wash that fades once seen */
+.wash{background:var(--agentWash);border-radius:5px;margin-left:-10px !important;margin-right:-10px !important;padding:2px 10px}
+.wash.fading{background:var(--agentWashFaint)}
+.note{position:absolute;font-family:var(--ui);font-size:12px;color:var(--agentInk);background:#fff;border:1px dashed rgba(105,67,201,.45);border-radius:6px;padding:6px 9px;line-height:1.4;max-width:210px}
+/* Option C: review mode */
+.review main .page{opacity:1}
+.dim{opacity:.38}
+.rv{position:absolute;left:0;right:0;top:0;height:46px;display:flex;align-items:center;gap:14px;padding:0 22px;border-bottom:1px solid var(--hair);background:#FBFAFE;font-size:13px;z-index:2}
+.rv .who{display:flex;align-items:center;gap:8px;color:var(--agentInk);font-weight:500}
+.rv .reason{color:var(--muted);font-style:italic;font-family:var(--serif);font-size:14px}
+.rv .sp{margin-left:auto}
+.rv button{font:inherit;border:1px solid var(--hair);background:#fff;border-radius:6px;height:28px;padding:0 12px;color:var(--ink)}
+.rv button.main{background:var(--ink);border-color:var(--ink);color:#fff}
+.rv .nav{color:var(--muted);display:flex;gap:6px;align-items:center}
+.rv .nav b{font-weight:500;color:var(--ink)}
+.diff{background:var(--agentWashFaint);border-radius:6px;margin-left:-14px !important;margin-right:-14px !important;padding:8px 14px;box-shadow:inset 3px 0 0 var(--agent)}
+del{color:var(--del);text-decoration-color:rgba(180,68,47,.6);text-decoration-thickness:1.5px}
+ins{text-decoration:none;color:var(--agentInk);background:rgba(105,67,201,.12);border-radius:3px;padding:0 2px}
+.keys{position:absolute;right:28px;bottom:22px;font-size:12px;color:var(--muted);display:flex;gap:16px}
+.keys kbd{font-family:var(--ui);border:1px solid var(--hair);border-bottom-width:2px;border-radius:4px;padding:0 5px;margin-right:4px;color:var(--ink)}
+</style>
+</head>
+<body>
+
+<template id="side">
+  <div class="lights"><span style="background:#FF5F57"></span><span style="background:#FEBC2E"></span><span style="background:#28C840"></span></div>
+</template>
+
+<!-- A -->
+<div class="board">
+  <h2>A. Bars only where an agent changed something</h2>
+  <p class="why">No line down the page. A changed block gets a short bar in the agent's color with its badge. The margin says who and when. The bar fades after you read the block. Simple, but the marks sit on the page until then.</p>
+  <div class="win">
+    <header><div class="lights"><span style="background:#FF5F57"></span><span style="background:#FEBC2E"></span><span style="background:#28C840"></span></div>
+      <div class="tabs"><a class="on">Checkpoint I/O at scale</a><a>Weekly sync 2026-12-15</a><a>mohan2021-checkpoint.pdf</a><div class="right"><span>Search ⌘K</span></div></div></header>
+    <div class="body">
+      <nav data-nav></nav>
+      <main><div class="page">
+        <div class="m">Fri 4 Dec<br>2026</div>
+        <div><div class="crumb">Projects / DFTracer</div><h1>Checkpoint I/O at scale</h1><div class="tags"><span>#hpc</span><span>#io</span><span>draft</span></div></div>
+        <div></div><p>Large training jobs stall while every rank writes its shard. The <a>DFTracer</a> traces from the 512-node runs show that the stall is metadata, not bandwidth.</p>
+        <div class="m" style="color:var(--agentInk)">claude-code<br><span style="color:var(--muted)">2 h ago</span></div>
+        <p class="bar"><span class="badge">C</span>Two levels of aggregation cut opens by 31x in <a>Mohan, figure 4</a>. One aggregator per node is enough below 1,024 nodes; above that, the second level pays for its latency.</p>
+        <div class="m"><span class="ql">Question</span></div><p class="q">Does an async flush help when the burst buffer is already full? Bring it to <a>Weekly sync 2026-12-15</a>.</p>
+        <div></div><h3>Cost model</h3>
+        <div class="m" style="color:var(--agentInk)">claude-code<br><span style="color:var(--muted)">2 h ago</span></div>
+        <p class="bar"><span class="badge">C</span>With N = 512 and a metadata cost near 4 ms, the second term alone costs about 2 s per step.</p>
+        <div></div><p>The fix is fewer opens<span class="caret"></span></p>
+      </div></main>
+    </div>
+  </div>
+</div>
+
+<!-- B -->
+<div class="board">
+  <h2>B. A pill in the top bar and a highlight that fades (recommended)</h2>
+  <p class="why">Nothing on the page while you write. The pill says who changed what. Each changed paragraph gets a faint wash in the agent's color, which fades about 2 s after you scroll to it. Click the pill (or press ⌘⇧R) to review.</p>
+  <div class="win">
+    <header><div class="lights"><span style="background:#FF5F57"></span><span style="background:#FEBC2E"></span><span style="background:#28C840"></span></div>
+      <div class="tabs"><a class="on">Checkpoint I/O at scale</a><a>Weekly sync 2026-12-15</a><a>mohan2021-checkpoint.pdf</a><div class="right"><span class="pill"><span class="badge">C</span>claude-code changed 2 paragraphs<span class="btn">Review</span></span><span>Search ⌘K</span></div></div></header>
+    <div class="body">
+      <nav data-nav data-dot></nav>
+      <main><div class="page">
+        <div class="m">Fri 4 Dec<br>2026</div>
+        <div><div class="crumb">Projects / DFTracer</div><h1>Checkpoint I/O at scale</h1><div class="tags"><span>#hpc</span><span>#io</span><span>draft</span></div></div>
+        <div></div><p>Large training jobs stall while every rank writes its shard. The <a>DFTracer</a> traces from the 512-node runs show that the stall is metadata, not bandwidth.</p>
+        <div></div><p class="wash">Two levels of aggregation cut opens by 31x in <a>Mohan, figure 4</a>. One aggregator per node is enough below 1,024 nodes; above that, the second level pays for its latency.</p>
+        <div class="m"><span class="ql">Question</span></div><p class="q">Does an async flush help when the burst buffer is already full? Bring it to <a>Weekly sync 2026-12-15</a>.</p>
+        <div></div><h3>Cost model</h3>
+        <div></div><p class="wash fading">With N = 512 and a metadata cost near 4 ms, the second term alone costs about 2 s per step.</p>
+        <div></div><p>The fix is fewer opens<span class="caret"></span></p>
+      </div>
+      <div class="note" style="left:1000px;top:250px">New. Hover shows who, when and why.</div>
+      <div class="note" style="left:1000px;top:520px">Seen: the wash is fading out.</div>
+      </main>
+    </div>
+  </div>
+</div>
+
+<!-- C -->
+<div class="board">
+  <h2>B, review mode: open from the pill</h2>
+  <p class="why">One change at a time, before and after, with the agent's reason. Keep or Undo, then the next one. The rest of the page dims. Esc closes it and the page is clean again.</p>
+  <div class="win">
+    <header><div class="lights"><span style="background:#FF5F57"></span><span style="background:#FEBC2E"></span><span style="background:#28C840"></span></div>
+      <div class="tabs"><a class="on">Checkpoint I/O at scale</a><a>Weekly sync 2026-12-15</a><a>mohan2021-checkpoint.pdf</a><div class="right"><span>Search ⌘K</span></div></div></header>
+    <div class="body">
+      <nav data-nav></nav>
+      <main>
+        <div class="rv">
+          <span class="who"><span class="badge">C</span>claude-code</span><span style="color:var(--muted)">2 h ago</span>
+          <span class="reason">"fix the open counts from the new 1,024-node run"</span>
+          <span class="sp nav">‹ <b>1</b> of 2 ›</span>
+          <button>Undo</button><button class="main">Keep</button>
+        </div>
+        <div class="page" style="padding-top:92px">
+        <div class="m dim">Fri 4 Dec<br>2026</div>
+        <div class="dim"><div class="crumb">Projects / DFTracer</div><h1>Checkpoint I/O at scale</h1><div class="tags"><span>#hpc</span><span>#io</span><span>draft</span></div></div>
+        <div class="dim"></div><p class="dim">Large training jobs stall while every rank writes its shard. The <a>DFTracer</a> traces from the 512-node runs show that the stall is metadata, not bandwidth.</p>
+        <div></div><p class="diff">Two levels of aggregation cut opens by <del>12x</del> <ins>31x</ins> in <a>Mohan, figure 4</a>. One aggregator per node is enough below <del>512</del> <ins>1,024</ins> nodes<ins>; above that, the second level pays for its latency</ins>.</p>
+        <div class="m dim"><span class="ql">Question</span></div><p class="q dim">Does an async flush help when the burst buffer is already full? Bring it to <a>Weekly sync 2026-12-15</a>.</p>
+        <div class="dim"></div><h3 class="dim">Cost model</h3>
+        <div class="dim"></div><p class="dim">With N = 512 and a metadata cost near 4 ms, the second term alone costs about 2 s per step.</p>
+      </div>
+      <div class="keys"><span><kbd>↵</kbd>Keep</span><span><kbd>⌫</kbd>Undo</span><span><kbd>↓</kbd>Next</span><span><kbd>esc</kbd>Close</span></div>
+      </main>
+    </div>
+  </div>
+</div>
+
+<script>
+const tree = (dot) => `
+  <div class="vault">Research</div><div class="path">~/notes/research</div>
+  <div class="stabs"><span class="on">Files</span><span style="color:var(--muted)">Recent</span></div>
+  <div class="row"><span class="t">▶</span>Daily<span class="n">214</span></div>
+  <div class="row"><span class="t">▼</span>Projects<span class="n">88</span></div>
+  <div class="kid">
+    <div class="row open">Checkpoint I/O at scale${dot ? '<span class="dot"></span>' : ''}</div>
+    <div class="row">Trace format v3</div><div class="row">Related work</div><div class="row">Aggregation tree depth</div>
+  </div>
+  <div class="row"><span class="t">▶</span>Papers<span class="n">41</span></div>
+  <div class="row"><span class="t">▶</span>Reading<span class="n">41</span></div>
+  <div class="row" style="padding-left:28px">inbox</div>`;
+document.querySelectorAll('[data-nav]').forEach(n => n.innerHTML = tree(n.hasAttribute('data-dot')));
+</script>
+</body>
+</html>

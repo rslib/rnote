@@ -1,4 +1,5 @@
 //! The panes: nested splits, a tab row on each and a note in each.
+//! A lone pane puts its tabs in the title bar instead.
 
 pub mod layout;
 
@@ -9,9 +10,12 @@ use gpui_kit::{
 };
 
 use crate::note_view;
-use crate::sidebar::{TOP, WIDTH};
 use crate::smoke;
-use crate::theme::{Look, Palette, fill};
+use crate::style::{
+    FOCUS_DOT, HEADER_H, HEADER_TAB_GAP, HEADER_TAB_PAD, KEY_HINT_PX, MEDIUM, PANE_STRIP_H,
+    PANE_TAB_GAP, PANE_TAB_H, PANE_TAB_PAD, SIDEBAR_W, TAB_LINE_UNFOCUSED, UNDERLINE,
+};
+use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::{NoteBody, Vault};
 use layout::{Axis, Node, PaneId, Rect};
 
@@ -36,54 +40,71 @@ impl Workspace {
         Workspace { vault, _sub: sub }
     }
 
+    /// The tabs of pane `v`, as plain text; the open one has the underline.
+    fn tabs(
+        &self,
+        v: &PaneView,
+        p: Palette,
+        in_header: bool,
+        cx: &mut Context<Self>,
+    ) -> Vec<AnyElement> {
+        let id = v.id;
+        v.tabs
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                let name = name.strip_suffix(".md").unwrap_or(name).to_string();
+                let active = i == v.active;
+                let line = if v.focused || in_header {
+                    fill(p.ink)
+                } else {
+                    tint(p.ink, TAB_LINE_UNFOCUSED)
+                };
+                div()
+                    .id(("tab", id as usize * 1000 + i))
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .when(in_header, |d| d.h_full())
+                    .when(!in_header, |d| d.h(px(PANE_TAB_H)))
+                    .text_color(if active { fill(p.ink) } else { fill(p.muted) })
+                    .when(active, |d| {
+                        d.font_weight(MEDIUM)
+                            .border_b(px(UNDERLINE))
+                            .border_color(line)
+                    })
+                    .child(name)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.vault.update(cx, |v, cx| v.focus_tab(id, i, cx));
+                    }))
+                    .into_any_element()
+            })
+            .collect()
+    }
+
     fn pane(
         &self,
         v: &PaneView,
         p: Palette,
+        strip: bool,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = v.id;
-        let tabs = v.tabs.iter().enumerate().map(|(i, path)| {
-            let name = path.rsplit('/').next().unwrap_or(path);
-            let name = name.strip_suffix(".md").unwrap_or(name).to_string();
-            let active = i == v.active;
-            div()
-                .id(("tab", id as usize * 1000 + i))
-                .h(px(TOP))
-                .flex()
-                .items_center()
-                .text_size(px(13.0))
-                .text_color(if active { fill(p.ink) } else { fill(p.muted) })
-                .when(active, |d| d.border_b(px(1.5)).border_color(fill(p.ink)))
-                .child(name)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.vault.update(cx, |v, cx| v.focus_tab(id, i, cx));
-                }))
-        });
-        let strip = h_flex()
-            .h(px(TOP))
-            .w_full()
-            .flex_none()
-            .px(px(18.0))
-            .gap(px(18.0))
-            .items_center()
-            .border_b_1()
-            .border_color(fill(p.hairline))
-            .window_control_area(WindowControlArea::Drag)
-            .children(tabs.collect::<Vec<_>>())
-            .child(div().flex_1())
-            .when(v.focused, |d| {
-                d.child(div().size(px(6.0)).rounded_full().bg(fill(p.rule)))
-            });
         let body = match (&v.body, v.tabs.get(v.active)) {
             (Some(b), Some(path)) => {
                 if v.focused && matches!(b, NoteBody::Text(_)) {
                     window.on_next_frame(|_, cx| smoke::mark(cx, "note"));
                 }
-                note_view::render(id as usize, path, b, p, v.width, v.focused)
+                note_view::render(id as usize, path, b, p, v.width)
             }
             _ => note_view::empty(p),
+        };
+        let tabs = if strip {
+            self.tabs(v, p, false, cx)
+        } else {
+            Vec::new()
         };
         v_flex()
             .size_full()
@@ -95,8 +116,69 @@ impl Workspace {
                     this.vault.update(cx, |v, cx| v.focus_pane(id, cx));
                 }),
             )
-            .child(strip)
+            .when(strip, |d| {
+                d.child(
+                    h_flex()
+                        .h(px(PANE_STRIP_H + 1.0))
+                        .w_full()
+                        .flex_none()
+                        .px(px(PANE_TAB_PAD))
+                        .gap(px(PANE_TAB_GAP))
+                        .items_center()
+                        .border_b_1()
+                        .border_color(fill(p.hair_side))
+                        .children(tabs)
+                        .child(div().flex_1())
+                        .when(v.focused, |d| {
+                            d.child(
+                                div()
+                                    .flex_none()
+                                    .size(px(FOCUS_DOT))
+                                    .rounded_full()
+                                    .bg(fill(p.rule)),
+                            )
+                        }),
+                )
+            })
             .child(div().flex_1().min_h_0().child(body))
+            .into_any_element()
+    }
+
+    /// The title bar right of the sidebar: the tabs of a lone pane, then Search.
+    fn header(&self, lone: Option<&PaneView>, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let tabs = match lone {
+            Some(v) => self.tabs(v, p, true, cx),
+            None => Vec::new(),
+        };
+        h_flex()
+            .h(px(HEADER_H + 1.0))
+            .w_full()
+            .flex_none()
+            .items_stretch()
+            .px(px(HEADER_TAB_PAD))
+            .gap(px(HEADER_TAB_GAP))
+            .border_b_1()
+            .border_color(fill(p.hairline))
+            .window_control_area(WindowControlArea::Drag)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .items_stretch()
+                    .gap(px(HEADER_TAB_GAP))
+                    .children(tabs),
+            )
+            .child(
+                h_flex()
+                    .id("search")
+                    .flex_none()
+                    .items_center()
+                    .gap(px(6.0))
+                    .text_color(fill(p.muted))
+                    .child("Search")
+                    .child(div().text_size(px(KEY_HINT_PX)).child("\u{2318}K")),
+            )
             .into_any_element()
     }
 
@@ -110,7 +192,7 @@ impl Workspace {
     ) -> AnyElement {
         match n {
             Node::Pane(id) => match panes.iter().find(|v| v.id == *id) {
-                Some(v) => self.pane(v, p, window, cx),
+                Some(v) => self.pane(v, p, true, window, cx),
                 None => div().into_any_element(),
             },
             Node::Split {
@@ -150,7 +232,7 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.global::<Look>().palette;
-        let avail = (window.viewport_size().width.as_f32() - WIDTH).max(0.0);
+        let avail = (window.viewport_size().width.as_f32() - SIDEBAR_W).max(0.0);
         let (root, panes) = {
             let v = self.vault.read(cx);
             let l = &v.state.layout;
@@ -178,11 +260,21 @@ impl Render for Workspace {
                 .collect();
             (l.root.clone(), panes)
         };
-        div()
+        let lone = match &root {
+            Node::Pane(id) => panes.iter().find(|v| v.id == *id),
+            Node::Split { .. } => None,
+        };
+        let header = self.header(lone, p, cx);
+        let body = match lone {
+            Some(v) => self.pane(v, p, false, window, cx),
+            None => self.node(&root, &panes, p, window, cx),
+        };
+        v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
             .bg(fill(p.paper))
-            .child(self.node(&root, &panes, p, window, cx))
+            .child(header)
+            .child(div().flex_1().min_h_0().child(body))
     }
 }

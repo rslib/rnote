@@ -12,9 +12,11 @@ use crate::actions::{
     self, CloseTab, FocusDown, FocusLeft, FocusRight, FocusUp, NewNote, OpenRecent, OpenVault,
     SelectTab, SplitDown, SplitRight,
 };
-use crate::sidebar::{Sidebar, TOP};
+use crate::fonts::{UI, tabular};
+use crate::sidebar::Sidebar;
 use crate::smoke;
 use crate::state::Saved;
+use crate::style::{HEADER_H, UI_PX};
 use crate::theme::{self, Look, fill};
 use crate::vault::Vault;
 use crate::workspace::Workspace;
@@ -131,6 +133,9 @@ impl Render for Shell {
             .size_full()
             .bg(fill(p.paper))
             .text_color(fill(p.ink))
+            .font_family(UI)
+            .font_features(tabular())
+            .text_size(px(UI_PX))
             .on_action(cx.listener(Self::on_open_vault))
             .on_action(cx.listener(Self::on_open_recent))
             .on_action(cx.listener(|this, _: &NewNote, _, cx| {
@@ -167,8 +172,11 @@ impl Render for Shell {
                     .size_full()
                     .child(
                         div()
-                            .h(px(TOP))
+                            .h(px(HEADER_H + 1.0))
                             .w_full()
+                            .flex_none()
+                            .border_b_1()
+                            .border_color(fill(p.hairline))
                             .window_control_area(WindowControlArea::Drag),
                     )
                     .child(crate::note_view::welcome(p)),

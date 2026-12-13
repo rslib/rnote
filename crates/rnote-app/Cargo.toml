@@ -14,6 +14,8 @@ path = "src/main.rs"
 gpui-kit = { version = "0.13", default-features = false, features = ["gpui-fast", "component", "assets"] }
 notify = "9"
 rnote-client = { version = "0.1.0", path = "../rnote-client" }
+rnote-core = { version = "0.1.0", path = "../rnote-core" }
+rnote-editor = { version = "0.1.0", path = "../rnote-editor" }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"
@@ -21,4 +23,8 @@ tokio = { version = "1.54.2", features = ["rt-multi-thread", "sync", "time", "ma
 toml = "1.2.3"
 
 [dev-dependencies]
+gpui-kit = { version = "0.13", default-features = false, features = ["gpui-fast", "test-support"] }
 tempfile = "3.27.0"
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+gpui-fast-apple = "0.1.22"

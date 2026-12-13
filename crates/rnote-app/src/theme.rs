@@ -71,10 +71,13 @@ macro_rules! palette {
 palette! {
     paper: "The page, the sidebar and the title bar.",
     ink: "Text, links and the main button.",
-    muted: "Secondary text, folder paths and Markdown marks.",
-    hairline: "Lines between the sidebar, the panes and the title bar.",
+    muted: "Secondary text, folder paths, counts and Markdown marks.",
+    hairline: "Lines under the title bar, the tab rows and between panes.",
+    hair_side: "The line right of the sidebar and of the window buttons, and under a pane's tabs.",
     desk: "Behind popups only.",
     rule: "The margin line, the caret and the mark.",
+    link_line: "The underline of a link, as ink at 35% (45% dark) over paper.",
+    agent: "The ink of the first agent: its badge and its change bars.",
     callout: "Callout labels.",
     highlighter: "Search matches and PDF highlights.",
 }
@@ -83,10 +86,13 @@ impl Palette {
     pub const LIGHT: Palette = Palette {
         paper: Color(0xFFFFFF),
         ink: Color(0x1A1C1F),
-        muted: Color(0x6B6E73),
+        muted: Color(0x6E7279),
         hairline: Color(0xE7E7E4),
+        hair_side: Color(0xEDEDEA),
         desk: Color(0xF3F3F1),
         rule: Color(0xD64545),
+        link_line: Color(0xAFB0B1),
+        agent: Color(0x6943C9),
         callout: Color(0x2F5BB7),
         highlighter: Color(0xFBEFB0),
     };
@@ -94,11 +100,14 @@ impl Palette {
     pub const DARK: Palette = Palette {
         paper: Color(0x1C1D1F),
         ink: Color(0xE8E6E3),
-        muted: Color(0x9A9893),
-        hairline: Color(0x2F3033),
+        muted: Color(0x8E9196),
+        hairline: Color(0x2E3033),
+        hair_side: Color(0x2A2C2F),
         desk: Color(0x252629),
-        rule: Color(0xFF7A7A),
-        callout: Color(0x7FA0E8),
+        rule: Color(0xF0716B),
+        link_line: Color(0x787777),
+        agent: Color(0xA98BF0),
+        callout: Color(0x8FB0F0),
         highlighter: Color(0x5C521F),
     };
 }
@@ -277,6 +286,8 @@ fn sync_components(cx: &mut App) {
         t.background = fill(p.paper);
         t.foreground = fill(p.ink);
         t.border = fill(p.hairline);
+        t.font_family = crate::fonts::UI.into();
+        t.font_size = gpui_kit::px(crate::style::UI_PX);
         t.input = fill(p.hairline);
         t.popover = fill(p.desk);
         t.popover_foreground = fill(p.ink);
@@ -394,7 +405,7 @@ mod tests {
     #[test]
     fn built_in_colors_match_the_ui_doc() {
         assert_eq!(Palette::LIGHT.rule, Color(0xD64545));
-        assert_eq!(Palette::DARK.rule, Color(0xFF7A7A));
+        assert_eq!(Palette::DARK.rule, Color(0xF0716B));
         assert_eq!(Palette::LIGHT.ink, Color(0x1A1C1F));
         assert_eq!(Palette::DARK.ink, Color(0xE8E6E3));
         assert_eq!(Palette::LIGHT.paper, Color(0xFFFFFF));
@@ -403,6 +414,34 @@ mod tests {
         assert_eq!(Palette::LIGHT.desk, Color(0xF3F3F1));
         assert_eq!(Palette::LIGHT.highlighter, Color(0xFBEFB0));
         assert_eq!(Palette::LIGHT.callout, Color(0x2F5BB7));
+    }
+
+    /// `rgba(26,28,31,.35)` and `rgba(232,230,227,.45)` from the mockup, laid over paper.
+    #[test]
+    fn link_line_is_ink_over_paper() {
+        let over = |ink: u32, paper: u32, a: f32| {
+            let ch = |s: u32| {
+                let (i, p) = (((ink >> s) & 0xFF) as f32, ((paper >> s) & 0xFF) as f32);
+                ((p + (i - p) * a).round() as u32) << s
+            };
+            Color(ch(16) | ch(8) | ch(0))
+        };
+        let (l, d) = (Palette::LIGHT, Palette::DARK);
+        assert_eq!(l.link_line, over(l.ink.0, l.paper.0, 0.35));
+        assert_eq!(d.link_line, over(d.ink.0, d.paper.0, 0.45));
+    }
+
+    #[test]
+    fn mockup_tokens() {
+        let (l, d) = (Palette::LIGHT, Palette::DARK);
+        assert_eq!((l.muted, d.muted), (Color(0x6E7279), Color(0x8E9196)));
+        assert_eq!((l.hairline, d.hairline), (Color(0xE7E7E4), Color(0x2E3033)));
+        assert_eq!(
+            (l.hair_side, d.hair_side),
+            (Color(0xEDEDEA), Color(0x2A2C2F))
+        );
+        assert_eq!((l.agent, d.agent), (Color(0x6943C9), Color(0xA98BF0)));
+        assert_eq!((l.callout, d.callout), (Color(0x2F5BB7), Color(0x8FB0F0)));
     }
 
     #[test]
