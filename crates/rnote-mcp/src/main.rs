@@ -10,8 +10,8 @@ use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{CallToolResult, ContentBlock, ServerCapabilities, ServerConfig};
 use rmcp::service::RequestContext;
 use rmcp::{RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router};
-use rnote_engine::client::{CallError, Client};
-use rnote_engine::proto::Op;
+use rnote_client::proto::Op;
+use rnote_client::{CallError, Client};
 use serde::Deserialize;
 use tokio::sync::Mutex;
 

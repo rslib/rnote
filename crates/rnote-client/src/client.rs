@@ -10,8 +10,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
+use crate::paths::{ensure_runtime_dir, runtime_dir, socket_path};
 use crate::proto::{ErrorBody, Op, Response};
-use crate::registry::{runtime_dir, socket_path};
 
 /// How long a starter waits for a new engine's socket before one last try.
 const SPAWN_WAIT: Duration = Duration::from_secs(5);
@@ -59,7 +59,7 @@ fn engine_exe() -> PathBuf {
 
 fn spawn_engine() -> io::Result<()> {
     use std::os::unix::process::CommandExt;
-    let rt = crate::registry::ensure_runtime_dir()?;
+    let rt = ensure_runtime_dir()?;
     let log = std::fs::File::options()
         .create(true)
         .append(true)

@@ -1,12 +1,10 @@
 //! The rnote engine: one process that owns the vaults, their index and their history.
 
-pub mod client;
 pub mod daemon;
 pub mod fsutil;
 pub mod history;
 pub mod index;
 pub mod passes;
-pub mod proto;
 pub mod recover;
 pub mod registry;
 pub mod rename;
@@ -42,3 +40,22 @@ pub enum Error {
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+pub use rnote_client::{client, proto};
+
+impl From<&Error> for proto::ErrorBody {
+    fn from(e: &Error) -> Self {
+        let kind = match e {
+            Error::NotFound(_) => proto::ErrorKind::NotFound,
+            Error::Conflict(_) => proto::ErrorKind::Conflict,
+            Error::NeedsApproval(_) => proto::ErrorKind::NeedsApproval,
+            Error::Denied(_) => proto::ErrorKind::Denied,
+            Error::Bad(_) => proto::ErrorKind::Bad,
+            Error::Io(_) | Error::Sql(_) => proto::ErrorKind::Io,
+        };
+        proto::ErrorBody {
+            kind,
+            message: e.to_string(),
+        }
+    }
+}

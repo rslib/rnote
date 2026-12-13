@@ -1411,11 +1411,24 @@ name = "rnote-bench"
 version = "0.1.0"
 dependencies = [
  "dhat",
+ "libc",
  "rayon",
+ "rmcp",
  "rnote-core",
  "rnote-engine",
  "serde_json",
  "tempfile",
+ "tokio",
+]
+
+[[package]]
+name = "rnote-client"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "serde",
+ "serde_json",
+ "thiserror",
  "tokio",
 ]
 
@@ -1436,6 +1449,7 @@ dependencies = [
  "libc",
  "notify",
  "rayon",
+ "rnote-client",
  "rnote-core",
  "rusqlite",
  "serde",
@@ -1454,7 +1468,7 @@ name = "rnote-mcp"
 version = "0.1.0"
 dependencies = [
  "rmcp",
- "rnote-engine",
+ "rnote-client",
  "schemars",
  "serde",
  "serde_json",

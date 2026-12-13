@@ -8,8 +8,8 @@ use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, CallToolResult};
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
-use rnote_engine::client::Client;
-use rnote_engine::proto::Op;
+use rnote_client::Client;
+use rnote_client::proto::Op;
 use serde_json::{Value, json};
 
 /// Builds `rnote-engine` next to `rnote-mcp`, where `rnote-mcp` looks for it.

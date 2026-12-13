@@ -1,0 +1,13 @@
+[package]
+name = "rnote-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+libc = "0.2.191"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = { version = "1.0.157", features = ["raw_value"] }
+thiserror = "2.0.21"
+tokio = { version = "1.54.2", features = ["net", "io-util", "time"] }

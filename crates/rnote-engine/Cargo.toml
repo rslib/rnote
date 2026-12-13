@@ -9,6 +9,7 @@ repository.workspace = true
 libc = "0.2"
 notify = "9.0.0"
 rayon = "1.12.0"
+rnote-client = { version = "0.1.0", path = "../rnote-client" }
 rnote-core = { version = "0.1.0", path = "../rnote-core" }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }

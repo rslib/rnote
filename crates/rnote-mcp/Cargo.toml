@@ -6,8 +6,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-rmcp = { version = "3.13.0", features = ["server", "transport-io", "macros"] }
-rnote-engine = { version = "0.1.0", path = "../rnote-engine" }
+rmcp = { version = "3.13.0", default-features = false, features = ["server", "transport-io", "macros"] }
+rnote-client = { version = "0.1.0", path = "../rnote-client" }
 schemars = "1.2.3"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

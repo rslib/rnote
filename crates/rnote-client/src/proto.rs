@@ -3,8 +3,6 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::Error;
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub id: u64,
@@ -118,23 +116,6 @@ pub enum ErrorKind {
 pub struct ErrorBody {
     pub kind: ErrorKind,
     pub message: String,
-}
-
-impl From<&Error> for ErrorBody {
-    fn from(e: &Error) -> Self {
-        let kind = match e {
-            Error::NotFound(_) => ErrorKind::NotFound,
-            Error::Conflict(_) => ErrorKind::Conflict,
-            Error::NeedsApproval(_) => ErrorKind::NeedsApproval,
-            Error::Denied(_) => ErrorKind::Denied,
-            Error::Bad(_) => ErrorKind::Bad,
-            Error::Io(_) | Error::Sql(_) => ErrorKind::Io,
-        };
-        ErrorBody {
-            kind,
-            message: e.to_string(),
-        }
-    }
 }
 
 /// One reply line. `ok` borrows the raw JSON text of the result from the line.
