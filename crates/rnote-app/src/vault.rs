@@ -422,7 +422,7 @@ impl Vault {
     }
 
     /// `load_note`; with `to_editors` the text also goes to `disk` for open editors.
-    fn read_note(&mut self, path: &str, to_editors: bool, cx: &mut Context<Self>) {
+    pub fn read_note(&mut self, path: &str, to_editors: bool, cx: &mut Context<Self>) {
         self.notes
             .entry(path.to_string())
             .or_insert(NoteBody::Loading);

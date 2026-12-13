@@ -273,6 +273,10 @@ impl Workspace {
                     v.open_link(target, *split, cx);
                 });
             }
+            EditorEvent::RereadWanted => {
+                let path = key.1.clone();
+                self.vault.update(cx, |v, cx| v.read_note(&path, true, cx));
+            }
             EditorEvent::ConflictShown => {
                 self.show_conflict(key, 0, cx);
                 let name = key.1.clone();

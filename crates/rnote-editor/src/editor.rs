@@ -257,6 +257,18 @@ impl Editor {
     /// change; a step the change touches goes, with every older one on its stack. Gives
     /// the replaces it made, sorted, in the text before them.
     pub fn apply_remote(&mut self, new: &str) -> Vec<Replace> {
+        self.apply_remote_touching(new, &[])
+    }
+
+    /// `apply_remote` for the result of a merge of this text (mine) with `theirs` over
+    /// `base`: a step that touches what `theirs` changed goes too, even where the
+    /// merged text kept the bytes because both sides made the same change.
+    pub fn apply_merge(&mut self, merged: &str, base: &str, theirs: &str) -> Vec<Replace> {
+        let touched = remote::touched(base, &self.buffer.text(), theirs);
+        self.apply_remote_touching(merged, &touched)
+    }
+
+    fn apply_remote_touching(&mut self, new: &str, touched: &[Range<usize>]) -> Vec<Replace> {
         self.commit();
         let old = self.buffer.text();
         let hunks = remote::hunks(&old, new);
@@ -268,8 +280,8 @@ impl Editor {
         }
         let replaces: Vec<Replace> = hunks.into_iter().map(|(o, n)| (o, n.len())).collect();
         remote::map_selections(&mut self.selections, &replaces);
-        remote::rebase_stack(&mut self.undo, &replaces, false);
-        remote::rebase_stack(&mut self.redo, &replaces, true);
+        remote::rebase_stack(&mut self.undo, &replaces, touched, false);
+        remote::rebase_stack(&mut self.redo, &replaces, touched, true);
         replaces
     }
 

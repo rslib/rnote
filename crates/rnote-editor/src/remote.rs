@@ -90,21 +90,77 @@ fn commute(at: usize, here: usize, there: usize, remote: &mut [Replace]) -> Opti
     Some(start as usize)
 }
 
+/// Moves `touched`, ranges that another writer changed with no byte moving, across an
+/// edit as `commute` does, or gives `false` when one of them touches the edit.
+fn commute_touched(at: usize, here: usize, there: usize, touched: &mut [Range<usize>]) -> bool {
+    for t in touched.iter_mut() {
+        if t.end <= at {
+            continue;
+        }
+        if t.start >= at + here {
+            *t = t.start + there - here..t.end + there - here;
+        } else {
+            return false;
+        }
+    }
+    true
+}
+
+/// The ranges of `mine` that the change from `base` to `theirs` touched, each widened
+/// to cover any edit of `mine` it meets, so a change both sides made counts too.
+pub(crate) fn touched(base: &str, mine: &str, theirs: &str) -> Vec<Range<usize>> {
+    let ours = hunks(base, mine);
+    let map = |p: usize, end: bool| {
+        let mut delta = 0isize;
+        for (o, n) in &ours {
+            if o.end < p || (o.end == p && !end && !o.is_empty()) {
+                delta += n.len() as isize - o.len() as isize;
+            } else if o.start <= p {
+                return if end { n.end } else { n.start };
+            } else {
+                break;
+            }
+        }
+        (p as isize + delta) as usize
+    };
+    let mut out: Vec<Range<usize>> = Vec::new();
+    for (o, _) in hunks(base, theirs) {
+        let t = map(o.start, false)..map(o.end, true);
+        if t.is_empty() {
+            continue;
+        }
+        match out.last_mut() {
+            Some(last) if t.start <= last.end => last.end = last.end.max(t.end),
+            _ => out.push(t),
+        }
+    }
+    out
+}
+
 /// Rebases `tx` over `remote`, which applies to the text after `tx` for an undo step
-/// and before it for a redo step. On success `remote` moves to the other side of `tx`.
-fn rebase(tx: &mut Transaction, remote: &mut [Replace], redo: bool) -> bool {
+/// and before it for a redo step, and over `touched` in the same text. On success both
+/// move to the other side of `tx`.
+fn rebase(
+    tx: &mut Transaction,
+    remote: &mut [Replace],
+    touched: &mut [Range<usize>],
+    redo: bool,
+) -> bool {
     let (near, far) = if redo {
         (&mut tx.before, &mut tx.after)
     } else {
         (&mut tx.after, &mut tx.before)
     };
     map_selections(near, remote);
-    let step = |e: &mut Edit, remote: &mut [Replace]| {
+    let mut step = |e: &mut Edit, remote: &mut [Replace]| {
         let (here, there) = if redo {
             (e.removed.len(), e.inserted.len())
         } else {
             (e.inserted.len(), e.removed.len())
         };
+        if !commute_touched(e.at, here, there, touched) {
+            return None;
+        }
         commute(e.at, here, there, remote).map(|at| e.at = at)
     };
     let done = if redo {
@@ -121,10 +177,15 @@ fn rebase(tx: &mut Transaction, remote: &mut [Replace], redo: bool) -> bool {
 
 /// Rebases a stack, top last, over `remote` in the text at its top. A step that a
 /// replace touches goes, with every step under it.
-pub(crate) fn rebase_stack(stack: &mut Vec<Transaction>, remote: &[Replace], redo: bool) {
-    let mut remote = remote.to_vec();
+pub(crate) fn rebase_stack(
+    stack: &mut Vec<Transaction>,
+    remote: &[Replace],
+    touched: &[Range<usize>],
+    redo: bool,
+) {
+    let (mut remote, mut touched) = (remote.to_vec(), touched.to_vec());
     let mut keep = stack.len();
-    while keep > 0 && rebase(&mut stack[keep - 1], &mut remote, redo) {
+    while keep > 0 && rebase(&mut stack[keep - 1], &mut remote, &mut touched, redo) {
         keep -= 1;
     }
     stack.drain(..keep);

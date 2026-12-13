@@ -415,3 +415,27 @@ fn a_remote_change_rebases_redo() {
     assert!(!e.redo(), "a remote change where the redo goes drops it");
     assert_eq!(e.text(), "zz\naa\nBB\n");
 }
+
+#[test]
+fn undo_cannot_take_back_a_change_both_sides_made() {
+    let t0 = Instant::now();
+    let mut e = editor("one\n", 3);
+    e.insert("!", t0);
+    let edits = e.apply_merge("one!\n", "one\n", "one!\n");
+    assert!(edits.is_empty(), "the merge moved no byte");
+    assert!(
+        !e.undo(),
+        "the other writer made the same edit, so undo must not drop it"
+    );
+    assert_eq!(e.text(), "one!\n");
+}
+
+#[test]
+fn a_merge_keeps_undo_of_an_edit_the_other_side_did_not_touch() {
+    let t0 = Instant::now();
+    let mut e = editor("one\n\ntwo\n", 3);
+    e.insert("!", t0);
+    e.apply_merge("one!\n\nTWO\n", "one\n\ntwo\n", "one\n\nTWO\n");
+    assert!(e.undo());
+    assert_eq!(e.text(), "one\n\nTWO\n");
+}

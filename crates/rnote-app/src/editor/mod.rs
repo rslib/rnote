@@ -49,6 +49,9 @@ pub enum EditorEvent {
     SaveRequested { text: String, base: String },
     /// A merge left conflicts, or a retry conflicted again; autosave waits for `conflicts_resolved`.
     ConflictShown,
+    /// The editor cannot tell whether a read came before or after its save landed: read
+    /// the note again and give it to `disk_changed`.
+    RereadWanted,
 }
 
 struct FrameLine {
@@ -298,8 +301,9 @@ impl EditorView {
     /// Another writer changed the note on disk to `text` with `hash`. With no edits
     /// the editor takes the text and saves nothing; with edits it merges as `conflict`
     /// does. Neither is an undo step. While a save is on the way only the latest read
-    /// waits for that save's answer; it plays then unless its hash is the new base,
-    /// or, after `saved`, the base the save was sent over.
+    /// waits for that save's answer; it plays then unless its hash is the new base.
+    /// After `saved`, a read whose hash is the base the save was sent over asks for a
+    /// fresh read (`RereadWanted`) in its place.
     /// A change seen while a conflict pauses autosave is left to the save after
     /// `settle`, which meets it on disk.
     pub fn disk_changed(&mut self, text: String, hash: String, cx: &mut Context<Self>) {
@@ -338,11 +342,14 @@ impl EditorView {
         self.retried = false;
         self.fails = 0;
         self.retry_task = None;
-        // The write landed on `sent_over`, so a read of it came before the write.
-        if let Some((text, hash)) = self.held_disk.take()
-            && hash != sent_over
-        {
-            self.disk_changed(text, hash, cx);
+        // A read of `sent_over` came before the write, or another writer put that text
+        // back after it; only a fresh read tells which.
+        if let Some((text, hash)) = self.held_disk.take() {
+            if hash == sent_over {
+                cx.emit(EditorEvent::RereadWanted);
+            } else {
+                self.disk_changed(text, hash, cx);
+            }
         }
         if self.dirty && std::mem::take(&mut self.save_again) {
             self.request_save(cx);
@@ -392,7 +399,9 @@ impl EditorView {
         }
         let mine = self.editor.text();
         let merged = merge3(&self.base_text, &mine, &theirs_text);
-        let edits = self.editor.apply_remote(&merged.text);
+        let edits = self
+            .editor
+            .apply_merge(&merged.text, &self.base_text, &theirs_text);
         self.map_marks(&edits);
         self.frame.stale = true;
         self.base = theirs_hash;

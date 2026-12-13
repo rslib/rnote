@@ -1194,6 +1194,7 @@ fn a_save_on_the_way_keeps_only_the_latest_disk_read(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_read_of_the_base_held_during_a_save_is_older_than_the_save(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "a\n");
+    let log = events(&view, cx);
     cx.simulate_input("x");
     tick(cx, 1_000);
     disk(&view, "b\n", "hb", cx);
@@ -1205,6 +1206,13 @@ fn a_read_of_the_base_held_during_a_save_is_older_than_the_save(cx: &mut TestApp
         "the save landed over the base it read"
     );
     assert!(!cx.update(|_, cx| view.read(cx).is_dirty()));
+    // Another writer may have put `a` back after the save: only a fresh read can say.
+    assert!(
+        log.borrow()
+            .iter()
+            .any(|e| matches!(e, EditorEvent::RereadWanted)),
+        "a read of the old base asks for a fresh read"
+    );
 }
 
 #[gpui_kit::test]
