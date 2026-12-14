@@ -23,6 +23,8 @@ const B: &str = "# B\n\nbeta\n";
 
 /// The app's globals with a private data folder, and a bare vault with two loaded
 /// notes that every shell on `VAULT` shows.
+/// Keep the vault alive until a window shows it: the registry holds it weakly, and a
+/// dropped one makes the next shell start a vault that calls the engine.
 pub(crate) fn setup(cx: &mut TestAppContext) -> Entity<Vault> {
     setup_in(cx).0
 }
@@ -130,7 +132,7 @@ fn other(
 
 #[gpui_kit::test]
 fn each_window_has_its_own_layout_and_only_the_main_one_is_saved(cx: &mut TestAppContext) {
-    setup(cx);
+    let _vault = setup(cx);
     let (wa, a) = window(cx);
     let (wb, b) = window(cx);
     a.update(cx, |w, cx| w.open_note("A.md", cx));
@@ -316,7 +318,7 @@ fn the_last_tab_moves_and_leaves_the_start_page(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_second_move_of_the_same_tab_opens_no_second_window(cx: &mut TestAppContext) {
-    setup(cx);
+    let _vault = setup(cx);
     let (wa, a) = window(cx);
     a.update(cx, |w, cx| {
         w.open_note("A.md", cx);
@@ -422,7 +424,7 @@ fn an_edit_typed_while_the_window_opens_saves_before_the_tab_leaves(cx: &mut Tes
 
 #[gpui_kit::test]
 fn a_layout_change_that_saves_nothing_new_writes_no_file(cx: &mut TestAppContext) {
-    let (_, data) = setup_in(cx);
+    let (_vault, data) = setup_in(cx);
     let (wa, a) = window(cx);
     let (wb, b) = window(cx);
     a.update(cx, |w, cx| w.open_note("A.md", cx));
@@ -434,4 +436,17 @@ fn a_layout_change_that_saves_nothing_new_writes_no_file(cx: &mut TestAppContext
     assert!(!file.exists(), "the main window's state did not change");
     a.update(cx, |w, cx| w.open_note("B.md", cx));
     assert!(file.exists());
+}
+
+#[gpui_kit::test]
+fn opening_a_vault_saves_the_recent_list_even_when_its_state_is_unchanged(cx: &mut TestAppContext) {
+    let (_vault, data) = setup_in(cx);
+    cx.update(|cx| {
+        let other = cx.new(|cx| Vault::bare("/other".into(), cx));
+        drop(other);
+        let again = cx.new(|cx| Vault::bare(VAULT.into(), cx));
+        drop(again);
+    });
+    let saved = AppState::load(&AppState::path_in(&data));
+    assert_eq!(saved.recent.first().map(String::as_str), Some(VAULT));
 }

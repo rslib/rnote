@@ -489,8 +489,10 @@ impl Vault {
             reads: Reads::default(),
         };
         let path = v.path.clone();
-        cx.global_mut::<Saved>().app.touch_recent(&path);
-        v.persist(cx);
+        let saved = cx.global_mut::<Saved>();
+        saved.app.touch_recent(&path);
+        *saved.app.vault_mut(&path) = v.state.clone();
+        saved.save_app();
         for p in v.state.layout.paths() {
             v.notes.insert(p.to_string(), NoteBody::Loading);
         }
