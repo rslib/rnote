@@ -66,9 +66,15 @@ fn moved(from: &str, to: &str) -> ChangeRecord {
 fn a_reveal_opens_the_folders_above_selects_the_row_and_shows_files(cx: &mut TestAppContext) {
     let (vault, ws, sidebar, cx) = setup(cx);
     sidebar.update(cx, |s, _| s.view = View::Recent);
+    let rev = vault.read_with(cx, |v, _| v.tree_rev);
     cx.update(|window, cx| {
         sidebar.update(cx, |s, cx| s.reveal("Projects/DFTracer", window, cx));
     });
+    assert_eq!(
+        vault.read_with(cx, |v, _| v.tree_rev),
+        rev + 1,
+        "both folders open in one change"
+    );
     cx.run_until_parked();
     cx.update(|window, cx| window.draw(cx).clear(cx));
     let open = vault.read_with(cx, |v, _| v.state.open_folders.clone());

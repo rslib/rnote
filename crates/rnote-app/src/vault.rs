@@ -574,7 +574,10 @@ impl Vault {
 
     /// The main window: the only one whose layout is saved.
     pub fn main_window(&self) -> Option<EntityId> {
-        self.windows.first().map(|w| w.entity_id())
+        self.windows
+            .iter()
+            .find(|w| w.upgrade().is_some())
+            .map(|w| w.entity_id())
     }
 
     /// `window` shows the vault from now on.
@@ -587,8 +590,14 @@ impl Vault {
     /// Window `id` no longer shows the vault. Gives the new main window when the
     /// main window left and another stays.
     pub fn leave(&mut self, id: EntityId) -> Option<WeakEntity<Workspace>> {
-        let main = self.main_window() == Some(id);
-        self.windows.retain(|w| w.entity_id() != id);
+        // A window leaves while it is released, so its own entry no longer upgrades.
+        let main = self
+            .windows
+            .iter()
+            .find(|w| w.entity_id() == id || w.upgrade().is_some())
+            .is_some_and(|w| w.entity_id() == id);
+        self.windows
+            .retain(|w| w.entity_id() != id && w.upgrade().is_some());
         main.then(|| self.windows.first().cloned()).flatten()
     }
 
@@ -600,10 +609,13 @@ impl Vault {
         self.persist(cx);
     }
 
+    /// Saves the vault's state when it changed since the last save.
     fn persist(&self, cx: &mut App) {
-        let state = self.state.clone();
         let saved = cx.global_mut::<Saved>();
-        *saved.app.vault_mut(&self.path) = state;
+        if saved.app.vaults.get(&self.path) == Some(&self.state) {
+            return;
+        }
+        *saved.app.vault_mut(&self.path) = self.state.clone();
         saved.save_app();
     }
 
@@ -1370,6 +1382,23 @@ impl Vault {
         cx.notify();
     }
 
+    /// Unfolds every folder of `paths` in one change.
+    pub fn open_folders<'a>(
+        &mut self,
+        paths: impl IntoIterator<Item = &'a str>,
+        cx: &mut Context<Self>,
+    ) {
+        let before = self.state.open_folders.len();
+        self.state
+            .open_folders
+            .extend(paths.into_iter().map(str::to_string));
+        if self.state.open_folders.len() != before {
+            self.tree_rev += 1;
+            self.persist(cx);
+            cx.notify();
+        }
+    }
+
     pub fn set_folder_open(&mut self, path: &str, open: bool, cx: &mut Context<Self>) {
         if self.state.open_folders.contains(path) != open {
             self.toggle_folder(path, false, cx);
@@ -1980,6 +2009,27 @@ mod tests {
         for w in [&a, &b] {
             assert_eq!(cx.read(|cx| editor_text(w, &c, cx)).as_deref(), Some(text));
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_dead_first_window_does_not_stop_the_next_one_from_being_main(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::workspace::windows::{setup, window};
+        let vault = setup(cx);
+        let (_, a) = window(cx);
+        let dead = cx.update(|cx| {
+            let other = cx.new(|cx| Vault::bare("/other".into(), cx));
+            cx.new(|cx| Workspace::new(other, cx)).downgrade()
+        });
+        cx.run_until_parked();
+        assert!(dead.upgrade().is_none());
+        vault.update(cx, |v, _| v.windows.insert(0, dead));
+        assert_eq!(
+            vault.read_with(cx, |v, _| v.main_window()),
+            Some(a.entity_id())
+        );
+        assert!(cx.read(|cx| a.read(cx).is_main(cx)));
     }
 
     #[test]

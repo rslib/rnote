@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use gpui_kit::{App, Entity, Global};
 use rnote_client::proto::Op;
 
+use crate::sidebar::tree;
 use crate::vault::{EngineHandle, NoteBody, Vault};
 use crate::workspace::Workspace;
 use crate::workspace::layout::{Axis, Dir};
@@ -156,10 +157,8 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
                     w.close_tab(cx);
                 }
                 for (i, note) in shown.iter().enumerate() {
-                    let mut dir = note.as_str();
-                    while let Some((parent, _)) = dir.rsplit_once('/') {
-                        vault.update(cx, |v, cx| v.set_folder_open(parent, true, cx));
-                        dir = parent;
+                    if let Some((dir, _)) = note.rsplit_once('/') {
+                        vault.update(cx, |v, cx| v.open_folders(tree::folders_to(dir), cx));
                     }
                     if i > 0 {
                         w.split(Axis::Row, cx);

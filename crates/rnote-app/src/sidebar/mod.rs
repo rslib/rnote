@@ -124,11 +124,8 @@ impl Sidebar {
     /// row, scrolls to it and gives the tree the keyboard.
     pub fn reveal(&mut self, folder: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.view = View::Files;
-        self.vault.update(cx, |v, cx| {
-            for dir in tree::folders_to(folder) {
-                v.set_folder_open(dir, true, cx);
-            }
-        });
+        self.vault
+            .update(cx, |v, cx| v.open_folders(tree::folders_to(folder), cx));
         self.workspace.update(cx, |w, _| w.focus_note = false);
         self.sync_rows(cx);
         if let Some(ix) = self.index_of(folder) {

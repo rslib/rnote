@@ -1,16 +1,21 @@
 //! Many windows on one vault: a layout per window, the main window and Move tab to
 //! new window. The vault has no name, so no test reaches the engine.
 
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::{AnyWindowHandle, App, AppContext, Entity, TestAppContext, WindowHandle};
+use gpui_kit::{
+    AnyWindowHandle, App, AppContext, Entity, Subscription, TestAppContext, WindowHandle,
+};
 
 use super::*;
 use crate::engine::Engine;
 use crate::shell::{MOVE_UNSAVED, Shell, move_tab_to_window};
-use crate::state::Saved;
+use crate::state::{AppState, Saved};
 use crate::theme::{Look, Palette, ThemeConfig};
-use crate::vault::{self, EngineHandle, NoteBody, Vault, text_hash};
+use crate::vault::{self, EngineHandle, NoteBody, Vault, VaultEvent, text_hash};
 
 pub(crate) const VAULT: &str = "/vault";
 const A: &str = "# A\n\nalpha\n";
@@ -19,15 +24,20 @@ const B: &str = "# B\n\nbeta\n";
 /// The app's globals with a private data folder, and a bare vault with two loaded
 /// notes that every shell on `VAULT` shows.
 pub(crate) fn setup(cx: &mut TestAppContext) -> Entity<Vault> {
+    setup_in(cx).0
+}
+
+/// `setup`, and the data folder.
+fn setup_in(cx: &mut TestAppContext) -> (Entity<Vault>, PathBuf) {
     let data = tempfile::tempdir().unwrap().keep();
-    cx.update(|cx| {
+    let v = cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_global(Look {
             config: ThemeConfig::default(),
             dark_window: false,
             palette: Palette::LIGHT,
         });
-        cx.set_global(Saved::load_from(data));
+        cx.set_global(Saved::load_from(data.clone()));
         cx.set_global(EngineHandle(Arc::new(Engine::new().unwrap())));
         let v = cx.new(|cx| {
             let mut v = Vault::bare(VAULT.into(), cx);
@@ -40,7 +50,8 @@ pub(crate) fn setup(cx: &mut TestAppContext) -> Entity<Vault> {
         });
         vault::share(&v, cx);
         v
-    })
+    });
+    (v, data)
 }
 
 /// A new window with a shell on `VAULT`, and its panes.
@@ -63,6 +74,31 @@ pub(crate) fn draw(w: impl Into<AnyWindowHandle>, cx: &mut TestAppContext) {
 /// The text of the editor of tab `key` in `ws`.
 pub(crate) fn editor_text(ws: &Entity<Workspace>, key: &EdKey, cx: &App) -> Option<String> {
     Some(ws.read(cx).eds.open.get(key)?.view.read(cx).text())
+}
+
+/// Answers each save of `ed` as the engine would, and keeps the texts it saved.
+fn answer_saves(
+    ed: &Entity<EditorView>,
+    cx: &mut TestAppContext,
+) -> (Rc<RefCell<Vec<String>>>, Subscription) {
+    let saved = Rc::new(RefCell::new(Vec::new()));
+    let log = saved.clone();
+    let sub = cx.update(|cx| {
+        cx.subscribe(ed, move |ed, ev: &EditorEvent, cx| {
+            if let EditorEvent::SaveRequested { text, .. } = ev {
+                log.borrow_mut().push(text.clone());
+                let hash = text_hash(text);
+                ed.update(cx, |e, cx| e.saved(hash, cx));
+            }
+        })
+    });
+    (saved, sub)
+}
+
+/// The window other than `not`.
+fn other_window(not: AnyWindowHandle, cx: &mut TestAppContext) -> AnyWindowHandle {
+    cx.read(|cx| cx.windows().into_iter().find(|w| *w != not))
+        .expect("a second window")
 }
 
 fn key(pane: PaneId, path: &str) -> EdKey {
@@ -276,4 +312,126 @@ fn the_last_tab_moves_and_leaves_the_start_page(cx: &mut TestAppContext) {
         a.read_with(cx, |w, _| w.move_target(None)).is_none(),
         "nothing left to move"
     );
+}
+
+#[gpui_kit::test]
+fn a_second_move_of_the_same_tab_opens_no_second_window(cx: &mut TestAppContext) {
+    setup(cx);
+    let (wa, a) = window(cx);
+    a.update(cx, |w, cx| {
+        w.open_note("A.md", cx);
+        w.open_note("B.md", cx);
+    });
+    draw(wa, cx);
+    cx.update_window(wa.into(), |_, window, cx| {
+        move_tab_to_window(a.clone(), None, window, cx);
+        move_tab_to_window(a.clone(), Some(key(0, "B.md")), window, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(window_count(cx), 2);
+    assert_eq!(
+        a.read_with(cx, |w, _| w.layout.focused_pane().tabs.clone()),
+        ["A.md"]
+    );
+    cx.update_window(wa.into(), |_, window, cx| {
+        move_tab_to_window(a.clone(), None, window, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(window_count(cx), 3, "a move that ended frees its tab");
+}
+
+#[gpui_kit::test]
+fn a_tab_closed_while_its_edits_save_opens_no_window(cx: &mut TestAppContext) {
+    let vault = setup(cx);
+    let (wa, a) = window(cx);
+    a.update(cx, |w, cx| {
+        w.open_note("A.md", cx);
+        w.open_note("B.md", cx);
+    });
+    draw(wa, cx);
+    let ed = a.read_with(cx, |w, _| w.eds.open[&key(0, "B.md")].view.clone());
+    ed.update(cx, |e, cx| e.insert("x", cx));
+    cx.update_window(wa.into(), |_, window, cx| {
+        move_tab_to_window(a.clone(), None, window, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(
+        ed.read_with(cx, |e, _| e.is_dirty()),
+        "the save failed and waits for a retry"
+    );
+    a.update(cx, |w, cx| w.close_tab(cx));
+    draw(wa, cx);
+    cx.executor().advance_clock(Duration::from_millis(60));
+    cx.run_until_parked();
+    assert_eq!(window_count(cx), 1);
+    assert_eq!(vault.read_with(cx, |v, _| v.notice.clone()), None);
+}
+
+#[gpui_kit::test]
+fn an_edit_typed_while_the_window_opens_saves_before_the_tab_leaves(cx: &mut TestAppContext) {
+    let vault = setup(cx);
+    let (wa, a) = window(cx);
+    a.update(cx, |w, cx| {
+        w.open_note("A.md", cx);
+        w.open_note("B.md", cx);
+    });
+    draw(wa, cx);
+    let ed = a.read_with(cx, |w, _| w.eds.open[&key(0, "B.md")].view.clone());
+    let (saved, _answers) = answer_saves(&ed, cx);
+    ed.update(cx, |e, cx| e.insert("x", cx));
+    let first = ed.read_with(cx, |e, _| e.text());
+    let late = ed.clone();
+    let _typing = cx.update(|cx| {
+        cx.observe_new::<Shell>(move |_, _, cx| late.update(cx, |e, cx| e.insert("y", cx)))
+    });
+    cx.update_window(wa.into(), |_, window, cx| {
+        move_tab_to_window(a.clone(), None, window, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let last = ed.read_with(cx, |e, _| e.text());
+    assert_ne!(first, last, "the edit came while the window opened");
+    assert_eq!(*saved.borrow(), [first.clone(), last.clone()]);
+    assert_eq!(window_count(cx), 2);
+    assert_eq!(
+        a.read_with(cx, |w, _| w.layout.focused_pane().tabs.clone()),
+        ["A.md"]
+    );
+    let wb = other_window(wa.into(), cx);
+    draw(wb, cx);
+    let b = other(&vault, &a, cx);
+    let k = key(0, "B.md");
+    assert_eq!(cx.read(|cx| editor_text(&b, &k, cx)), Some(first));
+    vault.update(cx, |_, cx| {
+        cx.emit(VaultEvent::Disk {
+            path: "B.md".into(),
+            text: last.clone(),
+            hash: text_hash(&last),
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        cx.read(|cx| editor_text(&b, &k, cx)),
+        Some(last),
+        "the new window takes the newer text from the disk"
+    );
+}
+
+#[gpui_kit::test]
+fn a_layout_change_that_saves_nothing_new_writes_no_file(cx: &mut TestAppContext) {
+    let (_, data) = setup_in(cx);
+    let (wa, a) = window(cx);
+    let (wb, b) = window(cx);
+    a.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(wa, cx);
+    draw(wb, cx);
+    let file = AppState::path_in(&data);
+    std::fs::remove_file(&file).unwrap();
+    assert!(b.update(cx, |w, cx| w.split(Axis::Column, cx)));
+    assert!(!file.exists(), "the main window's state did not change");
+    a.update(cx, |w, cx| w.open_note("B.md", cx));
+    assert!(file.exists());
 }

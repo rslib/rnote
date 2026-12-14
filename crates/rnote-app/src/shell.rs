@@ -117,53 +117,107 @@ pub fn open_shell(
 /// Moves tab `tab` of `source`, or with none its focused pane's open tab, to a new
 /// window on the same vault. The tab's edits save first; when they cannot, nothing
 /// moves and the vault says so. The new window opens before the tab leaves, so the
-/// app always has a window.
+/// app always has a window. A tab moves once at a time; a tab that closes or takes
+/// another path on the way stays where it is, with no notice.
 pub fn move_tab_to_window(
     source: Entity<Workspace>,
     tab: Option<EdKey>,
     window: &Window,
     cx: &mut App,
 ) {
-    let Some(key) = source.read(cx).move_target(tab) else {
+    let Some(key) = source.update(cx, |w, _| w.begin_move(tab)) else {
         return;
     };
     source.update(cx, |w, cx| w.flush_tab(&key, cx));
-    let at = window.bounds();
-    let bounds = Bounds::new(
-        at.origin + point(px(MOVED_OFFSET), px(MOVED_OFFSET)),
-        at.size,
-    );
+    let bounds = moved_bounds(window.bounds(), window.display(cx).map(|d| d.bounds()));
     let weak = source.downgrade();
     cx.spawn(async move |cx| {
-        let saved = settle(cx, |cx| {
-            weak.upgrade()
-                .map_or((false, false), |w| w.read(cx).tab_state(&key, cx))
-        })
-        .await;
-        let Some(source) = weak.upgrade() else {
-            return;
-        };
-        let vault = cx.update(|cx| source.read(cx).vault().clone());
-        if !saved {
-            cx.update(|cx| vault.update(cx, |v, cx| v.set_notice(MOVE_UNSAVED.into(), cx)));
-            return;
-        }
-        let opening = cx.update(|cx| {
-            if let Some(text) = source.read(cx).saved_text(&key, cx) {
-                vault.update(cx, |v, _| v.took_save(&key.1, text));
-            }
-            let folder = vault.read(cx).path.clone();
-            open_shell(bounds, Some(folder), Some(key.1.clone()), cx)
-        });
-        match opening.await {
-            Ok(_) => cx.update(|cx| source.update(cx, |w, cx| w.moved_out(&key, cx))),
-            Err(e) => cx.update(|cx| {
-                let msg = format!("Cannot open a new window: {e}");
-                vault.update(cx, |v, cx| v.set_notice(msg, cx));
-            }),
+        move_tab(cx, &weak, &key, bounds).await;
+        if let Some(source) = weak.upgrade() {
+            cx.update(|cx| source.update(cx, |w, _| w.end_move(&key)));
         }
     })
     .detach();
+}
+
+/// The steps of `move_tab_to_window` after the first flush.
+async fn move_tab(
+    cx: &mut AsyncApp,
+    source: &WeakEntity<Workspace>,
+    key: &EdKey,
+    bounds: Bounds<Pixels>,
+) {
+    let Some(saved) = settle_tab(cx, source, key).await else {
+        return;
+    };
+    let Some(vault) = cx.update(|cx| Some(source.upgrade()?.read(cx).vault().clone())) else {
+        return;
+    };
+    let unsaved = |cx: &mut AsyncApp| {
+        cx.update(|cx| vault.update(cx, |v, cx| v.set_notice(MOVE_UNSAVED.into(), cx)))
+    };
+    if !saved {
+        unsaved(cx);
+        return;
+    }
+    let opening = cx.update(|cx| {
+        if let Some(text) = source
+            .upgrade()
+            .and_then(|w| w.read(cx).saved_text(key, cx))
+        {
+            vault.update(cx, |v, _| v.took_save(&key.1, text));
+        }
+        let folder = vault.read(cx).path.clone();
+        open_shell(bounds, Some(folder), Some(key.1.clone()), cx)
+    });
+    if let Err(e) = opening.await {
+        cx.update(|cx| {
+            let msg = format!("Cannot open a new window: {e}");
+            vault.update(cx, |v, cx| v.set_notice(msg, cx));
+        });
+        return;
+    }
+    // Edits typed while the window opened save before the tab leaves; the new
+    // window's editor takes them from the disk.
+    if cx
+        .update(|cx| source.update(cx, |w, cx| w.flush_tab(key, cx)))
+        .is_err()
+    {
+        return;
+    }
+    match settle_tab(cx, source, key).await {
+        Some(true) => {
+            cx.update(|cx| source.update(cx, |w, cx| w.moved_out(key, cx)))
+                .ok();
+        }
+        Some(false) => unsaved(cx),
+        None => {}
+    }
+}
+
+/// Waits for tab `key` of `source` to save, as `settle` does. None when the window
+/// or the tab is gone.
+async fn settle_tab(
+    cx: &mut AsyncApp,
+    source: &WeakEntity<Workspace>,
+    key: &EdKey,
+) -> Option<bool> {
+    let state = |cx: &App| source.upgrade()?.read(cx).tab_state(key, cx);
+    let saved = settle(cx, |cx| state(cx).unwrap_or_default()).await;
+    cx.update(|cx| state(cx)).map(|_| saved)
+}
+
+/// Where a moved tab's window opens: `MOVED_OFFSET` down and right of the window
+/// `at`, or on top of it when the offset leaves `display`.
+fn moved_bounds(at: Bounds<Pixels>, display: Option<Bounds<Pixels>>) -> Bounds<Pixels> {
+    let moved = Bounds::new(
+        at.origin + point(px(MOVED_OFFSET), px(MOVED_OFFSET)),
+        at.size,
+    );
+    let fits = display.is_none_or(|d| {
+        d.contains(&moved.origin) && moved.right() <= d.right() && moved.bottom() <= d.bottom()
+    });
+    if fits { moved } else { at }
 }
 
 /// Every window's shell, so a quit can save all of them.
@@ -776,6 +830,27 @@ mod tests {
             id: (EntityId::from(id), rev),
             name: format!("{id}.md"),
         }
+    }
+
+    #[test]
+    fn a_moved_window_opens_offset_only_while_it_stays_on_the_display() {
+        let b =
+            |x: f32, y: f32, w: f32, h: f32| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+        let display = b(0.0, 0.0, 1000.0, 800.0);
+        let at = b(100.0, 100.0, 600.0, 400.0);
+        let off = b(132.0, 132.0, 600.0, 400.0);
+        assert_eq!(moved_bounds(at, Some(display)), off);
+        assert_eq!(moved_bounds(at, None), off);
+        let right = b(390.0, 100.0, 600.0, 400.0);
+        assert_eq!(moved_bounds(right, Some(display)), right);
+        let low = b(100.0, 390.0, 600.0, 400.0);
+        assert_eq!(moved_bounds(low, Some(display)), low);
+        let edge = b(368.0, 368.0, 600.0, 400.0);
+        assert_eq!(
+            moved_bounds(edge, Some(display)),
+            b(400.0, 400.0, 600.0, 400.0),
+            "it may touch the display's edge"
+        );
     }
 
     #[test]

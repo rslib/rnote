@@ -151,6 +151,8 @@ pub struct Workspace {
     smoke_edit: bool,
     /// Editors whose save waits for an own rename or delete to land.
     held: Vec<Entity<EditorView>>,
+    /// Tabs on their way to a new window.
+    moving: HashSet<EdKey>,
     _subs: Vec<Subscription>,
 }
 
@@ -187,6 +189,7 @@ impl Workspace {
             jump: None,
             smoke_edit: false,
             held: Vec::new(),
+            moving: HashSet::new(),
             _subs: vec![sub, events],
         }
     }
@@ -398,6 +401,18 @@ impl Workspace {
         self.layout_changed(cx);
     }
 
+    /// Starts a move of `tab`, or with none of the focused pane's open tab, and gives
+    /// its key. None when that tab is not open or already moving.
+    pub fn begin_move(&mut self, tab: Option<EdKey>) -> Option<EdKey> {
+        let key = self.move_target(tab)?;
+        self.moving.insert(key.clone()).then_some(key)
+    }
+
+    /// The move of `key` ended, done or not.
+    pub fn end_move(&mut self, key: &EdKey) {
+        self.moving.remove(key);
+    }
+
     /// The tab that Move tab to new window takes: `tab` while it is still open, else
     /// with none the focused pane's open tab.
     pub fn move_target(&self, tab: Option<EdKey>) -> Option<EdKey> {
@@ -422,11 +437,12 @@ impl Workspace {
     }
 
     /// Whether tab `key` has edits not on disk, and whether they can still reach it
-    /// without the user.
-    pub fn tab_state(&self, key: &EdKey, cx: &App) -> (bool, bool) {
-        self.eds.open.get(key).map_or((false, false), |ed| {
+    /// without the user. None when the tab closed or took another path.
+    pub fn tab_state(&self, key: &EdKey, cx: &App) -> Option<(bool, bool)> {
+        self.move_target(Some(key.clone()))?;
+        Some(self.eds.open.get(key).map_or((false, false), |ed| {
             (ed.view.read(cx).is_dirty(), saves_alone(ed, cx))
-        })
+        }))
     }
 
     /// The text of tab `key`'s editor when it has no unsaved edit.
