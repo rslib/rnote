@@ -1246,7 +1246,7 @@ impl EditorView {
     }
 
     /// Whether the task whose bracket byte is `at` is checked, or None when `at` is not
-    /// the bracket byte of a line that shows a task box.
+    /// the bracket byte of a task line outside a fence or front matter.
     fn task_checked(&self, at: usize) -> Option<bool> {
         let buf = self.editor.buffer();
         let ix = buf.byte_to_line(at);

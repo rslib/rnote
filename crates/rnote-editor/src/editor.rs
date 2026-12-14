@@ -123,7 +123,8 @@ impl Editor {
 
     /// Replaces `range` with `text` as an undo step of its own and keeps the selections,
     /// mapped through the edit, so undo and redo leave them where they were. Gives false
-    /// when nothing changed, such as for a range out of the text.
+    /// when nothing changed, such as for a range out of the text, and then the open
+    /// undo step stays open.
     pub fn replace(&mut self, range: Range<usize>, text: &str, now: Instant) -> bool {
         let Some(removed) = self.buffer.slice(range.clone()) else {
             return false;
