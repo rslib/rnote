@@ -5,8 +5,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::{
-    Font, FontStyle, Pixels, Point, SharedString, TextRun, UnderlineStyle, Window, WrappedLine,
-    font, point, px,
+    Bounds, Font, FontStyle, Pixels, Point, SharedString, TextRun, UnderlineStyle, Window,
+    WrappedLine, font, point, px, size,
 };
 use rnote_core::Link;
 use rnote_editor::Buffer;
@@ -105,13 +105,29 @@ pub const QUOTE_INDENT: Pixels = px(12.0);
 enum Lead {
     /// `- `, `* ` or `+ `: drawn as a bullet.
     Bullet,
-    /// `- [ ] ` or `- [x] `: kept as typed, as the UI fonts have no ballot box.
+    /// `- [ ] ` or `- [x] `: drawn as a box.
     Task,
     /// `>` and a space after it, if any: hidden, with a bar left of the text.
     Quote,
 }
 
+impl Lead {
+    /// The text that stands for the mark when the line hides its marks.
+    fn sign(self) -> Option<&'static str> {
+        match self {
+            Lead::Bullet => Some(BULLET),
+            Lead::Task => Some(TASK_SLOT),
+            Lead::Quote => None,
+        }
+    }
+}
+
 const BULLET: &str = "\u{2022} ";
+/// An em space, the slot the task box is drawn in: a box of the cap height (about 0.7 em)
+/// leaves about one space after it.
+const TASK_SLOT: &str = "\u{2003}";
+/// The task box side as a part of the text size: about the cap height.
+const TASK_BOX: f32 = 0.7;
 
 fn lead(text: &str) -> Option<(Range<usize>, Lead)> {
     let b = text.as_bytes();
@@ -138,11 +154,12 @@ pub struct Shown {
     /// For each source byte and the end, its display byte.
     to_disp: Vec<u32>,
     /// For each display byte and the end, its source byte. Where marks hide, that is the
-    /// byte after them; in a bullet, the byte after its mark.
+    /// byte after them; in a sign, the byte after its mark.
     to_src: Vec<u32>,
 }
 
-fn shown(text: &str, attr: &[Attr], bullet: Option<Range<usize>>) -> Shown {
+/// The text shown when the marks hide; `sign` replaces the mark over its range.
+fn shown(text: &str, attr: &[Attr], sign: Option<(Range<usize>, &str)>) -> Shown {
     let mut out = Shown {
         text: String::with_capacity(text.len()),
         attr: Vec::with_capacity(text.len()),
@@ -152,15 +169,15 @@ fn shown(text: &str, attr: &[Attr], bullet: Option<Range<usize>>) -> Shown {
     let mut chars = text.char_indices().peekable();
     while let Some(&(i, c)) = chars.peek() {
         let d = out.text.len() as u32;
-        if let Some(r) = bullet.as_ref().filter(|r| r.start == i) {
-            out.text.push_str(BULLET);
+        if let Some((r, s)) = sign.as_ref().filter(|(r, _)| r.start == i) {
+            out.text.push_str(s);
             let a = Attr {
                 muted: true,
                 ..Attr::default()
             };
-            out.attr.extend(std::iter::repeat_n(a, BULLET.len()));
+            out.attr.extend(std::iter::repeat_n(a, s.len()));
             out.to_src
-                .extend(std::iter::repeat_n(r.end as u32, BULLET.len()));
+                .extend(std::iter::repeat_n(r.end as u32, s.len()));
             out.to_disp[r.clone()].fill(d);
             while chars.next_if(|&(j, _)| j < r.end).is_some() {}
             continue;
@@ -189,6 +206,8 @@ pub struct Styled {
     pub shown: Option<Shown>,
     /// The line hides a `> ` and draws a bar.
     pub quote: bool,
+    /// The task mark that the line draws as a box, and whether it is checked.
+    pub task: Option<(Range<usize>, bool)>,
 }
 
 /// How a line treats its Markdown marks.
@@ -410,13 +429,13 @@ pub fn runs(
     if rule {
         set(&mut attr, 0..text.len(), &|a| a.muted = true);
     }
-    let lead = if reveal || rule || m.kind != LineKind::Body {
-        None
-    } else {
-        lead(text)
-    };
+    // On the caret line a task mark shows muted; a bullet or quote mark shows as typed.
+    let lead = (!rule && show != Show::Verbatim && m.kind == LineKind::Body)
+        .then(|| lead(text))
+        .flatten()
+        .filter(|(_, k)| !reveal || *k == Lead::Task);
     if let Some((r, k)) = &lead {
-        let quote = *k == Lead::Quote;
+        let quote = !reveal && *k == Lead::Quote;
         set(&mut attr, r.clone(), &|a| {
             a.muted = true;
             a.shut = true;
@@ -426,23 +445,36 @@ pub fn runs(
     if show != Show::Verbatim && !rule {
         inline_marks(text, &mut attr);
     }
+    let task = lead
+        .as_ref()
+        .filter(|(_, k)| !reveal && *k == Lead::Task)
+        .map(|(r, _)| {
+            (
+                r.clone(),
+                matches!(text.as_bytes()[r.start + 3], b'x' | b'X'),
+            )
+        });
+    if let Some((r, true)) = &task {
+        set(&mut attr, r.end..text.len(), &|a| a.muted = true);
+    }
     if let Some(r) = marked {
         set(&mut attr, r, &|a| a.marked = true);
     }
 
-    let bullet = lead
+    let sign = lead
         .as_ref()
-        .filter(|(_, k)| *k == Lead::Bullet)
-        .map(|(r, _)| r.clone());
-    let shown = (!reveal && (bullet.is_some() || attr.iter().any(|a| a.hide)))
-        .then(|| shown(text, &attr, bullet));
+        .filter(|_| !reveal)
+        .and_then(|(r, k)| k.sign().map(|s| (r.clone(), s)));
+    let shown = (!reveal && (sign.is_some() || attr.iter().any(|a| a.hide)))
+        .then(|| shown(text, &attr, sign));
     let runs = runs_of(shown.as_ref().map_or(&attr, |s| &s.attr), &base, style);
     Styled {
         size,
         row_h,
         runs,
         shown,
-        quote: matches!(lead, Some((_, Lead::Quote))),
+        quote: !reveal && matches!(lead, Some((_, Lead::Quote))),
+        task,
     }
 }
 
@@ -589,6 +621,15 @@ fn pair(text: &str, attr: &mut [Attr], mark: &str, inner: fn(&mut Attr)) {
     }
 }
 
+/// A task mark that a line draws as a box.
+pub struct TaskBox {
+    /// From the top left of the line.
+    pub bounds: Bounds<Pixels>,
+    pub checked: bool,
+    /// The source byte between the brackets.
+    pub at: usize,
+}
+
 /// One line, shaped and wrapped. Every offset in and out is a source byte of the line,
 /// also when the line hides its marks.
 pub struct LaidLine {
@@ -602,6 +643,8 @@ pub struct LaidLine {
     pub caret_h: Pixels,
     /// A quote line that hides its `> `: a bar at the left, the text indented.
     pub quote: bool,
+    /// A task mark drawn as a box.
+    pub task: Option<TaskBox>,
     len: usize,
     /// The byte of `wrapped` where each row starts.
     shown_starts: Vec<usize>,
@@ -631,6 +674,7 @@ impl LaidLine {
                 pad_top: px(0.0),
                 caret_h: style.caret_height(style.body_size),
                 quote: false,
+                task: None,
                 len: 0,
                 shown_starts: vec![0],
                 to_disp: Vec::new(),
@@ -675,12 +719,26 @@ impl LaidLine {
             pad_top,
             caret_h: style.caret_height(st.size),
             quote: st.quote,
+            task: None,
             len: text.len(),
             shown_starts,
             to_disp,
             to_src,
         };
         l.starts = l.shown_starts.iter().map(|&d| l.source(d)).collect();
+        l.task = st.task.map(|(r, checked)| {
+            let ul = &l.wrapped.unwrapped_layout;
+            let side = (st.size * TASK_BOX).round();
+            let baseline = pad_top + (st.row_h - ul.ascent - ul.descent) / 2.0 + ul.ascent;
+            TaskBox {
+                bounds: Bounds::new(
+                    point(l.x_in_row(r.start, 0), baseline - side),
+                    size(side, side),
+                ),
+                checked,
+                at: r.start + 3,
+            }
+        });
         l
     }
 

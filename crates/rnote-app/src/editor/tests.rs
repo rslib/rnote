@@ -1768,10 +1768,10 @@ fn a_list_line_shows_a_bullet_and_a_click_on_it_lands_after_the_mark() {
     assert_eq!(shown(&view, 2, cx), "  \u{2022} deep");
     assert_eq!(
         shown(&view, 3, cx),
-        "- [ ] task",
-        "the UI font has no ballot box"
+        "\u{2003}task",
+        "a drawn box takes the mark"
     );
-    assert_eq!(shown(&view, 4, cx), "- [x] done");
+    assert_eq!(shown(&view, 4, cx), "\u{2003}done");
     let laid = laid_of(&view, 1, cx);
     let y = laid.pad_top + laid.row_h / 2.0;
     assert_eq!(laid.hit(point(px(1.0), y), false).0, 2);
@@ -2181,4 +2181,143 @@ fn a_quote_needs_no_space_and_a_tab_leads_a_fence() {
     assert!(laid_of(&view, 1, cx).quote);
     let v = |t: &str| super::layout::verbatim_lines(&rnote_editor::Buffer::new(t));
     assert_eq!(v("\t```\n**b**\n \t```"), vec![0..3]);
+}
+
+/// The middle of the task box of line `ix`, in window coordinates.
+fn box_spot(view: &Entity<EditorView>, ix: usize, cx: &mut VisualTestContext) -> Point<Pixels> {
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        let l = v
+            .frame
+            .lines
+            .iter()
+            .find(|l| l.ix == ix)
+            .expect("line in view");
+        let b = l.laid.task.as_ref().expect("a task box").bounds;
+        let o = v.frame.bounds.origin;
+        point(o.x + b.center().x, o.y + l.y + b.center().y)
+    })
+}
+
+fn checked(view: &Entity<EditorView>, ix: usize, cx: &mut VisualTestContext) -> Option<bool> {
+    laid_of(view, ix, cx).task.as_ref().map(|t| t.checked)
+}
+
+#[test]
+fn a_hidden_task_line_draws_a_box_for_its_mark() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "x\n- [ ] buy\n+ [x] done\n  * [X] deep");
+    assert_eq!(shown(&view, 1, cx), "\u{2003}buy");
+    assert_eq!(shown(&view, 2, cx), "\u{2003}done");
+    assert_eq!(shown(&view, 3, cx), "  \u{2003}deep");
+    assert_eq!(checked(&view, 1, cx), Some(false));
+    assert_eq!(checked(&view, 2, cx), Some(true));
+    assert_eq!(checked(&view, 3, cx), Some(true));
+    let laid = laid_of(&view, 1, cx);
+    let b = laid.task.as_ref().expect("a task box").bounds;
+    assert_eq!(b.origin.x, px(0.0));
+    let text_x = laid.position(6).x;
+    assert!(
+        b.size.width > px(8.0) && b.origin.x + b.size.width < text_x,
+        "{b:?} {text_x:?}"
+    );
+    let y = laid.pad_top + laid.row_h / 2.0;
+    assert_eq!(laid.hit(point(b.center().x, y), false).0, 6);
+    let s = EditorStyle::default_light();
+    let done = styled_as("- [x] done", None, layout::Show::Preview);
+    assert!(done.iter().all(|x| x.0 == s.muted), "checked text is muted");
+    let open_task = styled_as("- [ ] buy", None, layout::Show::Preview);
+    assert_eq!(open_task.last().map(|x| x.0), Some(s.ink));
+}
+
+#[test]
+fn a_click_on_a_task_box_toggles_it_without_moving_the_caret() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "x\n- [ ] buy");
+    let log = events(&view, cx);
+    let at = box_spot(&view, 1, cx);
+    press(cx, at, Modifiers::none(), 1);
+    draw(cx);
+    assert_eq!(text(&view, cx), "x\n- [x] buy");
+    assert_eq!(head(&view, cx), 0);
+    assert_eq!(sel(&view, cx), 0..0);
+    assert_eq!(checked(&view, 1, cx), Some(true), "the line stays hidden");
+    let at = box_spot(&view, 1, cx);
+    press(cx, at, Modifiers::none(), 1);
+    draw(cx);
+    assert_eq!(text(&view, cx), "x\n- [ ] buy");
+    cx.simulate_keystrokes("cmd-z");
+    draw(cx);
+    assert_eq!(text(&view, cx), "x\n- [x] buy");
+    tick(cx, 1_000);
+    assert_eq!(
+        saves(&log).last().map(|s| s.0.as_str()),
+        Some("x\n- [x] buy")
+    );
+}
+
+#[test]
+fn a_click_on_the_task_text_does_not_toggle() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "x\n- [ ] buy milk");
+    let at = spot(&view, 2 + "- [ ] buy".len(), cx);
+    press(cx, at, Modifiers::none(), 1);
+    draw(cx);
+    assert_eq!(text(&view, cx), "x\n- [ ] buy milk");
+    assert_eq!(head(&view, cx), 2 + "- [ ] buy".len());
+    assert_eq!(shown(&view, 1, cx), "- [ ] buy milk");
+}
+
+#[test]
+fn the_caret_line_shows_the_raw_task_marks_muted() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "- [ ] a\nx");
+    assert_eq!(shown(&view, 0, cx), "- [ ] a");
+    assert_eq!(checked(&view, 0, cx), None);
+    let s = EditorStyle::default_light();
+    let b = styled_as("- [ ] a", None, layout::Show::Marks);
+    assert!(b[..6].iter().all(|x| x.0 == s.muted));
+    assert_eq!(b[6].0, s.ink);
+}
+
+#[test]
+fn a_task_line_in_a_fence_stays_as_typed() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "x\n```\n- [ ] a\n```");
+    assert_eq!(shown(&view, 2, cx), "- [ ] a");
+    assert_eq!(checked(&view, 2, cx), None);
+}
+
+#[test]
+fn a_click_on_a_task_box_in_an_unfocused_editor_toggles_it() {
+    let mut cx = text_cx();
+    let (two, cx) = cx.add_window_view(|window, cx| {
+        let mut make = |cx: &mut Context<Two>| {
+            cx.new(|cx| {
+                EditorView::new(
+                    "x\n- [ ] a",
+                    "h0".into(),
+                    EditorStyle::default_light(),
+                    px(WIDTH),
+                    window,
+                    cx,
+                )
+            })
+        };
+        let a = make(cx);
+        let b = make(cx);
+        Two { a, b }
+    });
+    let (a, b) = cx.update(|_, cx| (two.read(cx).a.clone(), two.read(cx).b.clone()));
+    cx.update(|window, cx| {
+        let f = a.read(cx).focus.clone();
+        window.focus(&f, cx);
+    });
+    draw(cx);
+    let at = box_spot(&b, 1, cx);
+    press(cx, at, Modifiers::none(), 1);
+    draw(cx);
+    assert_eq!(text(&b, cx), "x\n- [x] a");
+    assert_eq!(text(&a, cx), "x\n- [ ] a");
+    assert_eq!(head(&b, cx), 0);
 }

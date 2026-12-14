@@ -16,11 +16,11 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, AvailableSpace, Bounds, ClipboardItem, ContentMask, Context, CursorStyle,
-    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
-    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
-    ScrollEvent, Subscription, Task, TextAlign, UTF16Selection, Window, canvas, div, fill, point,
-    px, size,
+    AnyElement, App, AvailableSpace, BorderStyle, Bounds, ClipboardItem, ContentMask, Context,
+    CursorStyle, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
+    Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathBuilder, Pixels, Point, ScrollEvent, Subscription, Task, TextAlign, UTF16Selection, Window,
+    canvas, div, fill, point, px, quad, size, transparent_black,
 };
 use rnote_editor::motion::{self, Motion};
 use rnote_editor::{
@@ -32,7 +32,7 @@ use crate::style::{
 };
 use crate::theme::{self, Look, Palette};
 use find::Find;
-use layout::{LaidLine, LineCache, Show};
+use layout::{LaidLine, LineCache, Show, TaskBox};
 pub use style::EditorStyle;
 
 /// Edits this long apart end a save pause.
@@ -48,6 +48,10 @@ const BLINK: Duration = Duration::from_millis(500);
 const BLINK_FOR: Duration = Duration::from_secs(5);
 /// What Tab inserts; spaces shape the same in every font.
 const TAB: &str = "    ";
+/// The border of a task box and the stroke of its check.
+const TASK_BORDER: Pixels = px(1.5);
+/// The corner radius of a task box as a part of its side.
+const TASK_CORNER: f32 = 0.2;
 
 /// What the editor asks of its caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1207,6 +1211,17 @@ impl EditorView {
         if range.is_empty() && inserted.is_empty() {
             return None;
         }
+        Some(self.replace_range(range, inserted, cx))
+    }
+
+    /// Replaces the bytes `range` with `inserted` as one undo step, maps the selections
+    /// through that edit and gives it.
+    fn replace_range(
+        &mut self,
+        range: Range<usize>,
+        inserted: &str,
+        cx: &mut Context<Self>,
+    ) -> Replace {
         let mut sels = self.editor.selections().clone();
         sels.map_edit(range.clone(), inserted.len());
         self.editor
@@ -1221,7 +1236,30 @@ impl EditorView {
             self.editor.insert(inserted, now);
         }
         self.editor.set_selections(sels);
-        Some((range, new_len))
+        (range, inserted.len())
+    }
+
+    /// The source byte between the brackets of the task box under a window point, from
+    /// the last frame; none while that frame is older than the text.
+    fn task_at(&self, p: Point<Pixels>) -> Option<usize> {
+        if self.frame.stale {
+            return None;
+        }
+        let o = self.frame.bounds.origin;
+        self.frame.lines.iter().find_map(|l| {
+            let t = l.laid.task.as_ref()?;
+            let b = Bounds::new(point(o.x, o.y + l.y) + t.bounds.origin, t.bounds.size);
+            b.contains(&p).then_some(l.start + t.at)
+        })
+    }
+
+    /// Checks or unchecks the task whose bracket byte is `at`, as one edit that undo,
+    /// autosave and the save hash see. The caret and the view stay where they are.
+    fn toggle_task(&mut self, at: usize, cx: &mut Context<Self>) {
+        let open = self.editor.buffer().slice(at..at + 1).as_deref() == Some(" ");
+        let edit = self.replace_range(at..at + 1, if open { "x" } else { " " }, cx);
+        self.after_edit(&[edit], cx);
+        self.autoscroll = false;
     }
 
     fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1345,6 +1383,15 @@ impl EditorView {
 
     fn on_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        if !e.modifiers.shift
+            && let Some(at) = self.task_at(e.position)
+        {
+            // The second press of a double click toggles nothing more.
+            if e.click_count <= 1 {
+                self.toggle_task(at, cx);
+            }
+            return;
+        }
         if e.modifiers.platform {
             let at = self.hit(e.position, true);
             if let Some(target) = self.link_at(at) {
@@ -1492,6 +1539,7 @@ impl EditorView {
         let style = self.style.clone();
         let rects = self.selection_rects();
         let found = self.match_rects(cx);
+        let paper = theme::fill(Self::palette(cx).paper);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             for (r, c) in found {
                 window.paint_quad(fill(r, c));
@@ -1505,6 +1553,9 @@ impl EditorView {
                     let h = l.laid.row_h * l.laid.rows() as f32;
                     let bar = Bounds::new(point(o.x, top), size(layout::QUOTE_BAR, h));
                     window.paint_quad(fill(bar, style.muted));
+                }
+                if let Some(t) = &l.laid.task {
+                    paint_task(t, point(o.x, o.y + l.y), style.muted, paper, window);
                 }
                 // A glyph that fails to raster leaves a gap; the rest still paints.
                 let _ = l.laid.wrapped.paint(
@@ -1549,6 +1600,35 @@ impl EditorView {
 
     fn range_to_utf16(&self, r: &Range<usize>) -> Range<usize> {
         self.byte_to_utf16(r.start)..self.byte_to_utf16(r.end)
+    }
+}
+
+/// Draws a task box whose line starts at `line`: a muted outline, or when checked a muted
+/// square with a check in the page color.
+fn paint_task(t: &TaskBox, line: Point<Pixels>, muted: Hsla, paper: Hsla, window: &mut Window) {
+    let b = Bounds::new(line + t.bounds.origin, t.bounds.size);
+    let s = b.size.width;
+    let corner = s * TASK_CORNER;
+    if !t.checked {
+        window.paint_quad(quad(
+            b,
+            corner,
+            transparent_black(),
+            TASK_BORDER,
+            muted,
+            BorderStyle::Solid,
+        ));
+        return;
+    }
+    window.paint_quad(fill(b, muted).corner_radii(corner));
+    let at = |x: f32, y: f32| point(b.origin.x + s * x, b.origin.y + s * y);
+    let mut check = PathBuilder::stroke(TASK_BORDER);
+    check.move_to(at(0.24, 0.52));
+    check.line_to(at(0.42, 0.70));
+    check.line_to(at(0.76, 0.32));
+    // A path fails to build only for bad geometry; the filled box still shows the state.
+    if let Ok(path) = check.build() {
+        window.paint_path(path, paper);
     }
 }
 
