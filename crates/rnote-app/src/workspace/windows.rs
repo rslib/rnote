@@ -439,14 +439,20 @@ fn a_layout_change_that_saves_nothing_new_writes_no_file(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
-fn opening_a_vault_saves_the_recent_list_even_when_its_state_is_unchanged(cx: &mut TestAppContext) {
+fn opening_a_vault_another_window_shows_moves_it_to_the_top_of_recent(cx: &mut TestAppContext) {
     let (_vault, data) = setup_in(cx);
-    cx.update(|cx| {
-        let other = cx.new(|cx| Vault::bare("/other".into(), cx));
-        drop(other);
-        let again = cx.new(|cx| Vault::bare(VAULT.into(), cx));
-        drop(again);
+    let (wa, _) = window(cx);
+    draw(wa, cx);
+    let other = cx.update(|cx| {
+        let v = cx.new(|cx| Vault::bare("/other".into(), cx));
+        vault::share(&v, cx);
+        v
     });
-    let saved = AppState::load(&AppState::path_in(&data));
-    assert_eq!(saved.recent.first().map(String::as_str), Some(VAULT));
+    let wo = cx.add_window(|window, cx| Shell::new(Some("/other".into()), window, cx));
+    let recent = || AppState::load(&AppState::path_in(&data)).recent;
+    assert_eq!(recent().first().map(String::as_str), Some("/other"));
+    let (wb, _) = window(cx);
+    draw(wb, cx);
+    assert_eq!(recent().first().map(String::as_str), Some(VAULT));
+    drop((other, wo));
 }

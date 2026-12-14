@@ -472,6 +472,7 @@ impl Shell {
         };
         workspace.update(cx, |w, cx| w.set_sidebar_hidden(hidden, cx));
         let vault = workspace.read(cx).vault().clone();
+        vault.update(cx, |v, cx| v.touch_recent(cx));
         let sidebar = cx.new(|cx| Sidebar::new(vault.clone(), workspace.clone(), cx));
         let title = cx.observe_in(&vault, window, |_, v, window, cx| {
             window.set_window_title(&v.read(cx).title());

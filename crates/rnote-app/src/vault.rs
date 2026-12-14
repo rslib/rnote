@@ -488,9 +488,6 @@ impl Vault {
             agents: Agents::default(),
             reads: Reads::default(),
         };
-        let path = v.path.clone();
-        cx.global_mut::<Saved>().app.touch_recent(&path);
-        v.write_state(cx);
         for p in v.state.layout.paths() {
             v.notes.insert(p.to_string(), NoteBody::Loading);
         }
@@ -610,6 +607,12 @@ impl Vault {
     }
 
     /// Saves the vault's state when it changed since the last save.
+    /// A window opened the vault: it goes to the top of the recent vaults, saved.
+    pub fn touch_recent(&self, cx: &mut App) {
+        cx.global_mut::<Saved>().app.touch_recent(&self.path);
+        self.write_state(cx);
+    }
+
     fn persist(&self, cx: &mut App) {
         if cx.global::<Saved>().app.vaults.get(&self.path) != Some(&self.state) {
             self.write_state(cx);
