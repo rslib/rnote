@@ -489,10 +489,8 @@ impl Vault {
             reads: Reads::default(),
         };
         let path = v.path.clone();
-        let saved = cx.global_mut::<Saved>();
-        saved.app.touch_recent(&path);
-        *saved.app.vault_mut(&path) = v.state.clone();
-        saved.save_app();
+        cx.global_mut::<Saved>().app.touch_recent(&path);
+        v.write_state(cx);
         for p in v.state.layout.paths() {
             v.notes.insert(p.to_string(), NoteBody::Loading);
         }
@@ -613,10 +611,14 @@ impl Vault {
 
     /// Saves the vault's state when it changed since the last save.
     fn persist(&self, cx: &mut App) {
-        let saved = cx.global_mut::<Saved>();
-        if saved.app.vaults.get(&self.path) == Some(&self.state) {
-            return;
+        if cx.global::<Saved>().app.vaults.get(&self.path) != Some(&self.state) {
+            self.write_state(cx);
         }
+    }
+
+    /// Writes the app state with this vault's state in it, changed or not.
+    fn write_state(&self, cx: &mut App) {
+        let saved = cx.global_mut::<Saved>();
         *saved.app.vault_mut(&self.path) = self.state.clone();
         saved.save_app();
     }
