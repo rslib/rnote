@@ -6,7 +6,7 @@ use std::rc::Rc;
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, BoxShadow, ClickEvent, FontWeight, Window, div, point, px};
+use gpui_kit::{AnyElement, App, ClickEvent, FontWeight, Window, div, px};
 
 use crate::editor::{Decor, EditorStyle};
 use crate::fonts::UI;
@@ -14,7 +14,7 @@ use crate::sidebar::recent;
 use crate::style::{
     AGENT_DOT, BACK_BOTTOM, BACK_GAP, BACK_MAX, BACK_ROW_H, BACK_TITLE_W, BACK_TOP, BODY_LINE,
     CRUMB_GAP, HEADING_BODY, HEADING_LINE, HEADING_SPACE, HEADINGS, MEDIUM, PAGE_TOP, PARA_GAP,
-    Page, SHEET_GAP, SHEET_RADIUS, SMALL_PX, START_TOP, TITLE_GAP, TITLE_LINE, TITLE_PX, UI_PX,
+    Page, SMALL_PX, START_TOP, TITLE_GAP, TITLE_LINE, TITLE_PX, UI_PX,
 };
 use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::NoteBody;
@@ -192,14 +192,13 @@ pub fn foot(back: &[Backlink], p: Palette, open: OpenNote) -> Option<Decor> {
             .w_full()
             .pb(px(BACK_BOTTOM))
             .child(div().h(px(BACK_TOP)))
-            .child(backlinks(&back, p, &open, true))
+            .child(backlinks(&back, p, &open))
             .into_any_element()
     }))
 }
 
-/// The backlinks list under a hairline: each note's title, and with `lines` the line
-/// that links here.
-pub fn backlinks(back: &[Backlink], p: Palette, open: &OpenNote, lines: bool) -> AnyElement {
+/// The backlinks list under a hairline: each note's title and the line that links here.
+fn backlinks(back: &[Backlink], p: Palette, open: &OpenNote) -> AnyElement {
     let rows = back.iter().take(BACK_MAX).enumerate().map(|(i, b)| {
         let open = open.clone();
         let path = b.path.clone();
@@ -213,22 +212,20 @@ pub fn backlinks(back: &[Backlink], p: Palette, open: &OpenNote, lines: bool) ->
                 div()
                     .flex_none()
                     .min_w_0()
-                    .when(lines, |d| d.max_w(px(BACK_TITLE_W)))
+                    .max_w(px(BACK_TITLE_W))
                     .truncate()
                     .font_weight(MEDIUM)
                     .text_color(fill(p.ink))
                     .child(b.title.clone()),
             )
-            .when(lines, |d| {
-                d.child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(fill(p.muted))
-                        .child(b.line.clone()),
-                )
-            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(fill(p.muted))
+                    .child(b.line.clone()),
+            )
             .on_click(move |ev: &ClickEvent, _, cx| open(&path, ev.modifiers().platform, cx))
     });
     let more = back.len().saturating_sub(BACK_MAX);
@@ -263,8 +260,7 @@ pub fn backlinks(back: &[Backlink], p: Palette, open: &OpenNote, lines: bool) ->
 }
 
 /// The page of one pane: the note in the editor in the text column. The editor
-/// scrolls the head and the foot with the text. On the desk look the column sits
-/// in a sheet.
+/// scrolls the head and the foot with the text.
 pub fn render(body: &NoteBody, p: Palette, page: Page, editor: Option<AnyElement>) -> AnyElement {
     let content = match (body, editor) {
         (NoteBody::Gone, _) => div()
@@ -301,37 +297,14 @@ pub fn render(body: &NoteBody, p: Palette, page: Page, editor: Option<AnyElement
     let column = div()
         .absolute()
         .top_0()
-        .bottom(px(if page.sheet.is_some() { SHEET_GAP } else { 0.0 }))
+        .bottom_0()
         .left(px(page.text_x))
         .w(px(page.text_w + EDITOR_SLACK))
         .child(content);
     div()
         .size_full()
         .relative()
-        .when_some(page.sheet, |d, (x, w)| d.child(sheet(x, w, p)))
         .child(column)
-        .into_any_element()
-}
-
-/// The desk look's sheet: the page color with a soft edge and shadow.
-fn sheet(x: f32, w: f32, p: Palette) -> AnyElement {
-    div()
-        .absolute()
-        .left(px(x))
-        .w(px(w))
-        .top_0()
-        .bottom(px(SHEET_GAP))
-        .bg(fill(p.paper))
-        .rounded(px(SHEET_RADIUS))
-        .border_1()
-        .border_color(tint(p.ink, 0.08))
-        .shadow(vec![BoxShadow {
-            color: tint(crate::theme::Color(0x000000), 0.06),
-            offset: point(px(0.0), px(2.0)),
-            blur_radius: px(12.0),
-            spread_radius: px(0.0),
-            inset: false,
-        }])
         .into_any_element()
 }
 
@@ -494,7 +467,6 @@ pub fn start(
     div()
         .size_full()
         .relative()
-        .when_some(page.sheet, |d, (x, w)| d.child(sheet(x, w, p)))
         .child(column)
         .into_any_element()
 }

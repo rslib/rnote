@@ -26,7 +26,7 @@ use crate::style::{
     SMALL_PX, TOGGLE_HIT, TOGGLE_ICON, TRIANGLE_PX, TRIANGLE_SLOT, UNDERLINE, home_short, toggle_x,
     tree_guide_x, tree_slot_x, tree_text_x,
 };
-use crate::theme::{Look, LookSpec, Palette, fill, tint};
+use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::{Vault, followed};
 use recent::Item;
 use tree::{Row, RowKind};
@@ -585,7 +585,7 @@ impl Sidebar {
 
 /// The foot: a letter badge for each connected agent, with its name on hover, or
 /// "Engine stopped" while the stream is down; the settings button on the right.
-fn foot(agents: &[String], down: bool, spec: &LookSpec, p: Palette) -> AnyElement {
+fn foot(agents: &[String], down: bool, p: Palette) -> AnyElement {
     let left = if down {
         div()
             .min_w_0()
@@ -612,9 +612,6 @@ fn foot(agents: &[String], down: bool, spec: &LookSpec, p: Palette) -> AnyElemen
         .pr(px(SIDEBAR_PAD_X - (TOGGLE_HIT - TOGGLE_ICON) / 2.0))
         .font_family(UI)
         .text_size(px(SMALL_PX))
-        .when(spec.lines, |d| {
-            d.border_t_1().border_color(fill(p.hairline))
-        })
         .child(left)
         .child(crate::workspace::chrome_button(
             "settings",
@@ -671,17 +668,6 @@ fn tab(
         }))
 }
 
-/// The sidebar's ground: a shade of its own (quiet), the page's with a hairline (crisp)
-/// or the desk (desk).
-fn ground(d: gpui_kit::Div, spec: &LookSpec, p: Palette) -> gpui_kit::Div {
-    let d = d.bg(fill(p.side));
-    if spec.lines {
-        d.border_r_1().border_color(fill(p.hairline))
-    } else {
-        d
-    }
-}
-
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_rows(cx);
@@ -722,7 +708,8 @@ impl Render for Sidebar {
             View::Recent => self.recent(p, cx),
         };
         let tip = if slow { "Starting".to_string() } else { path };
-        ground(v_flex(), spec, p)
+        v_flex()
+            .bg(fill(p.side))
             .key_context(TREE)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::on_up))
@@ -804,6 +791,6 @@ impl Render for Sidebar {
                     )
                     .child(list),
             )
-            .child(foot(&agents, down, spec, p))
+            .child(foot(&agents, down, p))
     }
 }

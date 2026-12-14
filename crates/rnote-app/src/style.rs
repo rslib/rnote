@@ -110,14 +110,6 @@ pub const COLUMN_BODY: f32 = 17.0;
 /// The least space left and right of the column, alone and in a split.
 pub const SIDE_MIN: f32 = 32.0;
 pub const SIDE_MIN_SPLIT: f32 = 24.0;
-/// The desk look: the sheet's padding around the column, and its least space from the pane edge.
-pub const SHEET_PAD: f32 = 56.0;
-pub const SHEET_PAD_MIN: f32 = 24.0;
-pub const SHEET_GAP: f32 = 16.0;
-pub const SHEET_RADIUS: f32 = 10.0;
-/// The desk look's outline rail, on windows at least `RAIL_MIN` wide.
-pub const RAIL_W: f32 = 240.0;
-pub const RAIL_MIN: f32 = 1360.0;
 pub const PAGE_TOP: f32 = 48.0;
 /// The start page's column starts this far down.
 pub const START_TOP: f32 = 64.0;
@@ -175,8 +167,6 @@ pub struct Page {
     pub text_x: f32,
     /// The text column's width.
     pub text_w: f32,
-    /// The desk look's sheet around the column: its left edge and width.
-    pub sheet: Option<(f32, f32)>,
 }
 
 impl Page {
@@ -190,26 +180,6 @@ impl Page {
         Page {
             text_x: ((pane_w - text_w) / 2.0).max(0.0),
             text_w,
-            sheet: None,
-        }
-    }
-
-    /// As `new`, inside a sheet: the column with `SHEET_PAD` around it (less in a
-    /// narrow pane, down to `SHEET_PAD_MIN`), `SHEET_GAP` from the pane edges.
-    pub fn on_sheet(pane_w: f32, body_px: f32, split: bool) -> Page {
-        let col = COLUMN * body_px / COLUMN_BODY;
-        let room = (pane_w - 2.0 * SHEET_GAP).max(0.0);
-        let pad = ((room - col) / 2.0).clamp(
-            if split { SIDE_MIN_SPLIT } else { SHEET_PAD_MIN },
-            SHEET_PAD,
-        );
-        let text_w = col.min(room - 2.0 * pad).max(0.0);
-        let sheet_w = (text_w + 2.0 * pad).min(room);
-        let sheet_x = ((pane_w - sheet_w) / 2.0).max(0.0);
-        Page {
-            text_x: sheet_x + (sheet_w - text_w) / 2.0,
-            text_w,
-            sheet: Some((sheet_x, sheet_w)),
         }
     }
 }
@@ -249,20 +219,6 @@ mod tests {
         assert!((p.text_x * 2.0 + p.text_w - 1020.0).abs() < 1e-3);
         assert_eq!(Page::new(2000.0, 17.0, false).text_w, 660.0);
         assert_eq!(Page::new(40.0, 17.0, false).text_w, 0.0);
-    }
-
-    #[test]
-    fn the_sheet_holds_the_column_with_its_padding() {
-        let p = Page::on_sheet(1030.0, 17.0, false);
-        assert_eq!(p.text_w, 660.0);
-        assert_eq!(p.sheet, Some((129.0, 772.0)));
-        assert_eq!(p.text_x, 129.0 + 56.0);
-        // 800 px: the padding shrinks before the column does.
-        let p = Page::on_sheet(800.0, 17.0, false);
-        let (x, w) = p.sheet.unwrap();
-        assert_eq!((x, w), (16.0, 768.0));
-        assert_eq!(p.text_w, 660.0);
-        assert_eq!(p.text_x, 16.0 + 54.0);
     }
 
     #[test]

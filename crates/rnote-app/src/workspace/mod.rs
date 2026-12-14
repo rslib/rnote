@@ -24,9 +24,8 @@ use crate::sidebar;
 use crate::smoke;
 use crate::style::{
     BANNER_GAP, BANNER_H, BUTTON_GAP, FOCUS_DOT, HEADER_H, HINT, LATE_DOT, LATE_DOT_GAP, MEDIUM,
-    PAGE_TOP, Page, RADIUS, RAIL_MIN, RAIL_W, SEARCH_FILL, SEARCH_H, SIDEBAR_W, SMALL_PX, TAB_GAP,
-    TAB_LINE_UNFOCUSED, TAB_MAX_W, TAB_MIN_W, TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, UI_PX, UNDERLINE,
-    sidebar_docked, toggle_x,
+    Page, RADIUS, SEARCH_FILL, SEARCH_H, SIDEBAR_W, SMALL_PX, TAB_GAP, TAB_LINE_UNFOCUSED,
+    TAB_MAX_W, TAB_MIN_W, TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, UNDERLINE, sidebar_docked, toggle_x,
 };
 use crate::theme::{Look, LookSpec, Palette, fill, tint};
 use crate::vault::{NoteBody, Save, Vault};
@@ -58,20 +57,7 @@ struct Frame {
     /// window buttons and shows the sidebar button.
     lights: bool,
     split: bool,
-    /// The chrome fades while the user types.
-    faded: bool,
-    /// The desk rail is on, so the backlinks show there and not under the note.
-    rail: bool,
 }
-
-/// The chrome fades to this strength while the user types.
-pub const FADED: f32 = 0.35;
-
-/// The chrome fade, set by the shell while the user types.
-#[derive(Default)]
-pub struct Fade(pub bool);
-
-impl gpui_kit::Global for Fade {}
 
 /// The user hid the sidebar on a window wide enough to keep it beside the page.
 #[derive(Default)]
@@ -1073,11 +1059,7 @@ impl Workspace {
             .items_stretch()
             .px(px(TAB_PAD))
             .gap(px(TAB_GAP))
-            .when(f.spec.lines, |d| {
-                d.border_b_1().border_color(fill(p.hairline))
-            })
             .when(top, |d| d.window_control_area(WindowControlArea::Drag))
-            .when(f.faded, |d| d.opacity(FADED))
             .when(lights, |d| {
                 d.pl(px(toggle_x())).child(
                     h_flex()
@@ -1139,11 +1121,7 @@ impl Workspace {
         {
             self.jump = None;
         }
-        let page = if f.spec.sheet {
-            Page::on_sheet(v.width, f.spec.body_px, f.split)
-        } else {
-            Page::new(v.width, f.spec.body_px, f.split)
-        };
+        let page = Page::new(v.width, f.spec.body_px, f.split);
         let body = match (&v.body, v.tabs.get(v.active)) {
             (Some(b), Some(path)) => {
                 let editor = match b {
@@ -1156,11 +1134,7 @@ impl Workspace {
                             ..f.style.clone()
                         };
                         let ed = self.editor(&key, (text, hash), &style, page.text_w, window, cx);
-                        let back = if f.rail {
-                            Vec::new()
-                        } else {
-                            self.vault.update(cx, |v, cx| v.backlinks(path, cx))
-                        };
+                        let back = self.vault.update(cx, |v, cx| v.backlinks(path, cx));
                         let head = note_view::head(path, (!first_is_title).then_some(title), p);
                         let foot = note_view::foot(&back, p, self.open_note());
                         ed.update(cx, |e, _| e.set_decor(Some(head), foot));
@@ -1207,11 +1181,7 @@ impl Workspace {
         v_flex()
             .size_full()
             .overflow_hidden()
-            .bg(if f.spec.sheet {
-                fill(p.back)
-            } else {
-                fill(p.paper)
-            })
+            .bg(fill(p.paper))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
@@ -1249,70 +1219,6 @@ impl Workspace {
             StartAction::Open(path) => vault.update(cx, |v, cx| v.open_note(path, cx)),
         });
         note_view::start(page, p, &agents, &recent, on)
-    }
-
-    /// The desk look's right rail: the focused note's headings and the notes that link to it.
-    fn rail(&mut self, f: &Frame, cx: &mut Context<Self>) -> AnyElement {
-        let p = f.p;
-        let (path, text) = {
-            let v = self.vault.read(cx);
-            let path = v.state.layout.current().map(str::to_string);
-            let text = path.as_ref().and_then(|t| match v.notes.get(t) {
-                Some(NoteBody::Text(text, _)) => Some(text.to_string()),
-                _ => None,
-            });
-            (path, text)
-        };
-        let back = match (&path, &text) {
-            (Some(path), Some(_)) => self.vault.update(cx, |v, cx| v.backlinks(path, cx)),
-            _ => Vec::new(),
-        };
-        let heads = text.as_deref().map(outline).unwrap_or_default();
-        let label = |t: &'static str| div().pb(px(8.0)).text_color(fill(p.muted)).child(t);
-        let rows = heads
-            .into_iter()
-            .enumerate()
-            .map(|(i, (line, level, title))| {
-                let path = path.clone().unwrap_or_default();
-                div()
-                    .id(("outline", i))
-                    .h(px(28.0))
-                    .flex()
-                    .items_center()
-                    .pl(px(12.0 * f32::from(level.saturating_sub(1))))
-                    .text_color(if level == 1 {
-                        fill(p.ink)
-                    } else {
-                        fill(p.muted)
-                    })
-                    .cursor_pointer()
-                    .hover(|d| d.text_color(fill(p.ink)))
-                    .child(div().min_w_0().truncate().child(title))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.jump_to(path.clone(), line, cx);
-                        this.vault.update(cx, |v, _| v.focus_note = true);
-                    }))
-            });
-        v_flex()
-            .w(px(RAIL_W))
-            .flex_none()
-            .h_full()
-            .pt(px(PAGE_TOP))
-            .pr(px(24.0))
-            .pl(px(8.0))
-            .font_family(crate::fonts::UI)
-            .text_size(px(UI_PX))
-            .when(f.faded, |d| d.opacity(FADED))
-            .when(text.is_some(), |d| d.child(label("Outline")).children(rows))
-            .when(!back.is_empty(), |d| {
-                d.child(div().h(px(32.0))).child(note_view::backlinks(
-                    &back,
-                    p,
-                    &self.open_note(),
-                    false,
-                ))
-            })
-            .into_any_element()
     }
 
     fn node(
@@ -1385,13 +1291,9 @@ impl Render for Workspace {
         let look = cx.global::<Look>();
         let (p, spec) = (look.palette, look.spec());
         let style = note_view::editor_style(look);
-        let faded = cx.try_global::<Fade>().is_some_and(|f| f.0);
         let window_w = window.viewport_size().width.as_f32();
         let docked = sidebar_beside(window_w, cx);
-        let rail = spec.sheet && window_w >= RAIL_MIN;
-        let avail =
-            (window_w - if docked { SIDEBAR_W } else { 0.0 } - if rail { RAIL_W } else { 0.0 })
-                .max(0.0);
+        let avail = (window_w - if docked { SIDEBAR_W } else { 0.0 }).max(0.0);
         let area = PaneArea {
             w: avail,
             h: window.viewport_size().height.as_f32(),
@@ -1450,19 +1352,11 @@ impl Render for Workspace {
             style,
             lights: !docked,
             split: lone.is_none(),
-            faded,
-            rail,
         };
         let header = lone.map(|v| self.strip(Some(v), &f, cx));
         let body = match lone {
             Some(v) => self.pane(v, &f, window, cx),
             None => self.node(&root, &panes, &f, window, cx),
-        };
-        let rail = rail.then(|| self.rail(&f, cx));
-        let page_bg = if spec.sheet {
-            fill(p.back)
-        } else {
-            fill(p.paper)
         };
         let main = v_flex()
             .flex_1()
@@ -1474,22 +1368,8 @@ impl Render for Workspace {
             .flex_1()
             .min_w_0()
             .h_full()
-            .bg(page_bg)
+            .bg(fill(p.paper))
             .child(main)
-            .children(rail.map(|r| {
-                // The rail's top strip moves the window.
-                v_flex()
-                    .h_full()
-                    .flex_none()
-                    .child(
-                        div()
-                            .w(px(RAIL_W))
-                            .h(px(HEADER_H))
-                            .flex_none()
-                            .window_control_area(WindowControlArea::Drag),
-                    )
-                    .child(div().flex_1().min_h_0().child(r))
-            }))
     }
 }
 
@@ -1522,27 +1402,6 @@ pub fn search_field(p: Palette) -> AnyElement {
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenFinder), cx)),
         )
         .into_any_element()
-}
-
-/// The headings of a note for the outline: the 0-based line, the level (1 to 3) and the text.
-fn outline(text: &str) -> Vec<(usize, u8, String)> {
-    let mut fenced = false;
-    text.lines()
-        .enumerate()
-        .filter_map(|(i, l)| {
-            if l.trim_start().starts_with("```") {
-                fenced = !fenced;
-                return None;
-            }
-            if fenced {
-                return None;
-            }
-            let hashes = l.len() - l.trim_start_matches('#').len();
-            let rest = &l[hashes..];
-            ((1..=3).contains(&hashes) && rest.starts_with(' '))
-                .then(|| (i, hashes as u8, rest.trim().to_string()))
-        })
-        .collect()
 }
 
 /// Sends `key` to whatever has the keyboard, for the smoke run.
@@ -1652,23 +1511,8 @@ fn link_target(path: &str, resolve: impl Fn(&str) -> Option<String>) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::{
-        NoteBody, Route, Save, Way, clamp_shown, jump_is_stale, link_target, outline, route,
-        ways_out,
+        NoteBody, Route, Save, Way, clamp_shown, jump_is_stale, link_target, route, ways_out,
     };
-
-    #[test]
-    fn the_outline_lists_h1_to_h3_outside_code() {
-        let text =
-            "# Title\n\nText\n## Part\n```\n# not a heading\n```\n### Sub\n#### Deep\n#nospace\n";
-        assert_eq!(
-            outline(text),
-            [
-                (0, 1, "Title".to_string()),
-                (3, 2, "Part".to_string()),
-                (7, 3, "Sub".to_string())
-            ]
-        );
-    }
 
     #[test]
     fn a_jump_holds_only_while_its_note_is_the_one_shown() {

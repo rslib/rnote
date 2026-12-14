@@ -24,7 +24,7 @@ use crate::theme::{self, Color, Look, fill, tint};
 use crate::vault::EngineHandle;
 use crate::vault::Vault;
 use crate::workspace::layout::{Axis, Dir};
-use crate::workspace::{Draft, FADED, Fade, Workspace};
+use crate::workspace::{Draft, Workspace};
 use crate::workspace::{SidebarHidden, sidebar_beside};
 
 struct Open {
@@ -48,14 +48,8 @@ pub struct Shell {
     overlay: bool,
     /// The note open when the overlay opened: picking another one closes it.
     overlay_note: Option<String>,
-    /// Counts keystrokes, so the fade timer of an older one does nothing.
-    typed: u64,
     _appearance: Subscription,
-    _keys: Subscription,
 }
-
-/// The chrome comes back this long after the last keystroke.
-const FADE_IDLE: Duration = Duration::from_millis(1500);
 
 /// How long a quit or a window close waits for unsaved edits to reach the disk.
 const SAVE_WAIT: Duration = Duration::from_secs(5);
@@ -211,7 +205,6 @@ impl Shell {
             .detach();
             false
         });
-        let keys = cx.observe_keystrokes(|this, ev, _, cx| this.on_typed(ev, cx));
         let mut shell = Shell {
             open: None,
             finder: None,
@@ -221,9 +214,7 @@ impl Shell {
             marked: false,
             overlay: false,
             overlay_note: None,
-            typed: 0,
             _appearance: appearance,
-            _keys: keys,
         };
         if let Some(path) = vault {
             shell.open_vault(path, window, cx);
@@ -317,28 +308,6 @@ impl Shell {
             _sub: sub,
         });
         cx.notify();
-    }
-
-    /// A keystroke while the look fades the chrome: fade it now, bring it back after
-    /// `FADE_IDLE`. Shortcuts with Cmd or Ctrl are not typing.
-    fn on_typed(&mut self, ev: &gpui_kit::KeystrokeEvent, cx: &mut Context<Self>) {
-        let m = &ev.keystroke.modifiers;
-        if !cx.global::<Look>().spec().fade || m.platform || m.control {
-            return;
-        }
-        self.typed += 1;
-        let at = self.typed;
-        set_fade(true, cx);
-        cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(FADE_IDLE).await;
-            this.update(cx, |this, cx| {
-                if this.typed == at {
-                    set_fade(false, cx);
-                }
-            })
-            .ok();
-        })
-        .detach();
     }
 
     /// Cmd+Shift+S or the sidebar button: hides or shows the sidebar beside the page on a
@@ -491,21 +460,11 @@ fn commands() -> Vec<Command> {
     ]
 }
 
-/// Fades the chrome or brings it back, and redraws when that changes.
-fn set_fade(on: bool, cx: &mut App) {
-    let fade = cx.default_global::<Fade>();
-    if fade.0 != on {
-        fade.0 = on;
-        cx.refresh_windows();
-    }
-}
-
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.closing.retain(|w| w.read(cx).has_drafts(cx));
         let look = cx.global::<Look>();
-        let (p, spec) = (look.palette, look.spec());
-        let faded = cx.try_global::<Fade>().is_some_and(|f| f.0);
+        let p = look.palette;
         let docked = sidebar_beside(window.viewport_size().width.as_f32(), cx);
         if docked {
             self.overlay = false;
@@ -518,11 +477,7 @@ impl Render for Shell {
             .key_context("Shell")
             .track_focus(&self.focus)
             .size_full()
-            .bg(if spec.sheet {
-                fill(p.back)
-            } else {
-                fill(p.paper)
-            })
+            .bg(fill(p.paper))
             .text_color(fill(p.ink))
             .font_family(UI)
             .font_features(tabular())
@@ -582,17 +537,10 @@ impl Render for Shell {
                     cx.notify();
                 }
             }))
-            .on_mouse_move(|_, _, cx| set_fade(false, cx))
             .relative();
         let root = match &self.open {
             Some(o) if docked => root
-                .child(
-                    div()
-                        .h_full()
-                        .flex_none()
-                        .when(faded, |d| d.opacity(FADED))
-                        .child(o.sidebar.clone()),
-                )
+                .child(div().h_full().flex_none().child(o.sidebar.clone()))
                 .child(o.workspace.clone()),
             Some(o) => root.child(o.workspace.clone()).when(self.overlay, |d| {
                 d.child(
