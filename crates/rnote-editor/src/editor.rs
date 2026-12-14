@@ -125,11 +125,14 @@ impl Editor {
     /// mapped through the edit, so undo and redo leave them where they were. Gives false
     /// when nothing changed, such as for a range out of the text.
     pub fn replace(&mut self, range: Range<usize>, text: &str, now: Instant) -> bool {
-        self.commit();
         let Some(removed) = self.buffer.slice(range.clone()) else {
             return false;
         };
-        if removed == text || self.buffer.edit(range.clone(), text).is_err() {
+        if removed == text {
+            return false;
+        }
+        self.commit();
+        if self.buffer.edit(range.clone(), text).is_err() {
             return false;
         }
         let before = self.selections.clone();

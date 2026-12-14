@@ -1238,29 +1238,24 @@ impl EditorView {
         })
     }
 
-    /// The source byte between the brackets of the task box under a window point. On a
-    /// frame older than the text, the line's start comes from the text, as in `hit_at`,
-    /// and the byte must still sit in a task's brackets.
+    /// The source byte between the brackets of the task box under a window point, as the
+    /// frame drew it. On a frame older than the text, that byte can belong to other text.
     fn task_at(&self, p: Point<Pixels>) -> Option<usize> {
         let (_, l, t) = self.task_rects().find(|(b, ..)| b.contains(&p))?;
-        let start = if self.frame.stale {
-            self.editor.buffer().line_to_byte(l.ix)
-        } else {
-            l.start
-        };
-        let at = start + t.at;
-        self.task_checked(at).map(|_| at)
+        Some(l.start + t.at)
     }
 
     /// Whether the task whose bracket byte is `at` is checked, or None when `at` is not
-    /// between the brackets of `[ ]`, `[x]` or `[X]`.
+    /// the bracket byte of a line that shows a task box.
     fn task_checked(&self, at: usize) -> Option<bool> {
-        let around = self.editor.buffer().slice(at.checked_sub(1)?..at + 2)?;
-        match around.as_str() {
-            "[ ]" => Some(false),
-            "[x]" | "[X]" => Some(true),
-            _ => None,
+        let buf = self.editor.buffer();
+        let ix = buf.byte_to_line(at);
+        let mark = at.checked_sub(buf.line_to_byte(ix))?;
+        let line = self.line_text(ix);
+        if self.is_verbatim(ix) || layout::task_mark(&line) != Some(mark) {
+            return None;
         }
+        Some(matches!(line.as_bytes()[mark], b'x' | b'X'))
     }
 
     /// Checks or unchecks the task whose bracket byte is `at`, as one edit that undo,
@@ -1406,8 +1401,9 @@ impl EditorView {
         if !e.modifiers.shift
             && let Some(at) = self.task_at(e.position)
         {
-            // The second press of a double click toggles nothing more.
-            if e.click_count <= 1 {
+            // A box on a frame older than the text can sit on other text, and the second
+            // press of a double click toggles nothing more.
+            if !self.frame.stale && e.click_count <= 1 {
                 self.toggle_task(at, cx);
             }
             return;

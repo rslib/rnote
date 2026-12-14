@@ -503,3 +503,17 @@ fn replace_maps_a_selection_after_the_range() {
         "a range past the end changes nothing"
     );
 }
+
+#[test]
+fn a_refused_or_empty_replace_keeps_the_typing_step_open() {
+    let t0 = Instant::now();
+    let mut e = editor("", 0);
+    e.insert("a", t0);
+    e.insert("b", ms(t0, 10));
+    assert!(!e.replace(0..1, "a", ms(t0, 20)), "no change");
+    assert!(!e.replace(5..6, "x", ms(t0, 30)), "out of the text");
+    e.insert("c", ms(t0, 40));
+    assert_eq!(e.text(), "abc");
+    assert!(e.undo());
+    assert_eq!(e.text(), "", "the typing is one step");
+}

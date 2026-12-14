@@ -149,6 +149,11 @@ fn lead(text: &str) -> Option<(Range<usize>, Lead)> {
     Some((at..at + 2, Lead::Bullet))
 }
 
+/// The byte between the brackets of a task line's box, when the line leads with one.
+pub fn task_mark(text: &str) -> Option<usize> {
+    lead(text).and_then(|(r, k)| (k == Lead::Task).then_some(r.start + 3))
+}
+
 /// What a line shows when its marks hide, and the byte maps both ways.
 pub struct Shown {
     text: String,

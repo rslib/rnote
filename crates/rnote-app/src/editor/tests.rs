@@ -2352,7 +2352,7 @@ fn a_double_click_on_a_task_box_toggles_once_and_selects_nothing() {
 }
 
 #[test]
-fn a_click_on_a_task_box_right_after_an_outside_change_toggles_it() {
+fn a_press_on_a_task_box_right_after_an_outside_change_does_nothing() {
     let mut cx = text_cx();
     let (view, cx) = open(&mut cx, "x\n- [ ] buy");
     let at = box_spot(&view, 1, cx);
@@ -2366,8 +2366,49 @@ fn a_click_on_a_task_box_right_after_an_outside_change_toggles_it() {
     });
     assert!(stale, "the press comes before a frame");
     draw(cx);
-    assert_eq!(text(&view, cx), "xyz\n- [x] buy");
+    assert_eq!(text(&view, cx), "xyz\n- [ ] buy");
     assert_eq!((head(&view, cx), sel(&view, cx)), (0, 0..0));
+}
+
+#[test]
+fn a_press_on_a_stale_box_after_a_line_above_is_added_does_nothing_until_the_next_frame() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "a\n- [ ] one\n- [ ] two");
+    let at = box_spot(&view, 2, cx);
+    let caret = cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.disk_changed("new\na\n- [ ] one\n- [ ] two".into(), "h1".into(), cx);
+            assert!(v.frame.stale, "the press comes before a frame");
+            let caret = (v.head(), v.selection_range());
+            v.on_mouse_down(&down(at, 1), window, cx);
+            assert_eq!((v.head(), v.selection_range()), caret);
+            caret
+        })
+    });
+    draw(cx);
+    assert_eq!(text(&view, cx), "new\na\n- [ ] one\n- [ ] two");
+    assert_eq!(box_spot(&view, 2, cx), at, "line 2 holds the box");
+    press(cx, at, Modifiers::none(), 1);
+    draw(cx);
+    assert_eq!(text(&view, cx), "new\na\n- [x] one\n- [ ] two");
+    assert_eq!(cx.update(|_, cx| view.read(cx).head()), caret.0);
+}
+
+#[test]
+fn a_press_on_a_box_in_the_same_batch_as_enter_does_nothing() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "- [ ] a\n- [ ] b");
+    let at = box_spot(&view, 1, cx);
+    cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.insert("\n", cx);
+            assert!(v.frame.stale, "the press comes before a frame");
+            v.on_mouse_down(&down(at, 1), window, cx);
+        })
+    });
+    draw(cx);
+    assert_eq!(text(&view, cx), "\n- [ ] a\n- [ ] b");
+    assert_eq!((head(&view, cx), sel(&view, cx)), (1, 1..1));
 }
 
 #[test]
@@ -2402,6 +2443,17 @@ fn a_toggle_of_a_byte_that_is_no_task_changes_nothing() {
         cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_task(at, cx)));
     }
     assert_eq!(text(&view, cx), "x\n- [ ] a\nabcdef");
+}
+
+#[test]
+fn a_toggle_of_brackets_in_prose_or_a_fence_changes_nothing() {
+    let mut cx = text_cx();
+    let note = "x\nab[ ]cd\n```\n- [ ] a\n```";
+    let (view, cx) = open(&mut cx, note);
+    for at in [2 + "ab[".len(), "x\nab[ ]cd\n```\n- [".len()] {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_task(at, cx)));
+    }
+    assert_eq!(text(&view, cx), note);
 }
 
 #[test]
