@@ -4,7 +4,7 @@ A notes app for vaults of plain Markdown files, where people and AI agents edit 
 
 **Status: experimental.**
 The engine, the MCP server and a first desktop app work today.
-The app edits notes in source mode, and live preview is still to come.
+The app edits notes with live preview, so Markdown marks hide on every line except the one you edit.
 
 ## Install
 
