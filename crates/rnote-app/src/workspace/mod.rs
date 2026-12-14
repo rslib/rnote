@@ -23,11 +23,11 @@ use crate::note_view::{self, StartAction};
 use crate::sidebar;
 use crate::smoke;
 use crate::style::{
-    BANNER_GAP, BANNER_H, BUTTON_GAP, FOCUS_DOT, HEADER_H, HINT, LATE_DOT, LATE_DOT_GAP, MEDIUM,
-    Page, RADIUS, SEARCH_FILL, SEARCH_H, SIDEBAR_W, SMALL_PX, TAB_GAP, TAB_LINE_UNFOCUSED,
+    BANNER_GAP, BANNER_H, BODY_PX, BUTTON_GAP, FOCUS_DOT, HEADER_H, HINT, LATE_DOT, LATE_DOT_GAP,
+    MEDIUM, Page, RADIUS, SEARCH_FILL, SEARCH_H, SIDEBAR_W, SMALL_PX, TAB_GAP, TAB_LINE_UNFOCUSED,
     TAB_MAX_W, TAB_MIN_W, TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, UNDERLINE, sidebar_docked, toggle_x,
 };
-use crate::theme::{Look, LookSpec, Palette, fill, tint};
+use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::{NoteBody, Save, Vault};
 use editors::{Ed, EdKey, Editors};
 use layout::{Axis, Node, PaneId, Rect};
@@ -51,7 +51,6 @@ struct PaneView {
 /// What the strips and pages of one frame share.
 struct Frame {
     p: Palette,
-    spec: &'static LookSpec,
     style: EditorStyle,
     /// The sidebar is hidden: the strip at the window's left edge leaves room for the
     /// window buttons and shows the sidebar button.
@@ -1121,7 +1120,7 @@ impl Workspace {
         {
             self.jump = None;
         }
-        let page = Page::new(v.width, f.spec.body_px, f.split);
+        let page = Page::new(v.width, BODY_PX, f.split);
         let body = match (&v.body, v.tabs.get(v.active)) {
             (Some(b), Some(path)) => {
                 let editor = match b {
@@ -1289,7 +1288,7 @@ fn one_line(text: &str) -> &str {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let look = cx.global::<Look>();
-        let (p, spec) = (look.palette, look.spec());
+        let p = look.palette;
         let style = note_view::editor_style(look);
         let window_w = window.viewport_size().width.as_f32();
         let docked = sidebar_beside(window_w, cx);
@@ -1348,7 +1347,6 @@ impl Render for Workspace {
         };
         let f = Frame {
             p,
-            spec,
             style,
             lights: !docked,
             split: lone.is_none(),

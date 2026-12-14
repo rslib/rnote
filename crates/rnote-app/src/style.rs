@@ -1,5 +1,4 @@
-//! Sizes and spacing of the shell that all looks share. The numbers that differ
-//! between looks, and the colors, live in `theme.rs` (`LookSpec`).
+//! Sizes and spacing of the shell. The colors live in `theme.rs`.
 
 use gpui_kit::FontWeight;
 
@@ -120,7 +119,7 @@ pub const TITLE_PX: f32 = 32.0;
 pub const TITLE_LINE: f32 = 1.2;
 pub const TITLE_GAP: f32 = 24.0;
 pub const BODY_LINE: f32 = 1.6;
-/// H1, H2 and H3 over a 16 px body; they scale with the look's body size.
+/// H1, H2 and H3 over a 16 px body; they scale with `BODY_PX`.
 pub const HEADINGS: [f32; 3] = [28.0, 22.0, 18.0];
 pub const HEADING_BODY: f32 = 16.0;
 pub const HEADING_LINE: f32 = 1.3;
@@ -131,6 +130,10 @@ pub const PARA_GAP: f32 = 16.0;
 /// Backlinks after the note: a 48 px gap, a hairline, then one row per note.
 pub const BACK_TOP: f32 = 48.0;
 pub const BACK_ROW_H: f32 = 28.0;
+/// The body text; headings and the column scale with it.
+pub const BODY_PX: f32 = 17.0;
+/// A sidebar row.
+pub const ROW_H: f32 = 28.0;
 pub const BACK_GAP: f32 = 16.0;
 pub const BACK_TITLE_W: f32 = 180.0;
 /// Past this many rows the list shows a count of the rest.

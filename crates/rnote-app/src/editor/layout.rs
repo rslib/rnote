@@ -76,9 +76,10 @@ struct Attr {
     marked: bool,
 }
 
-/// True when `text` is an H1 whose text is the note's title.
-fn is_title(text: &str, m: &LineMarks, style: &EditorStyle) -> bool {
-    m.kind == LineKind::Heading(1)
+/// True when `text` is the note's first line and an H1 whose text is the note's title.
+fn is_title(text: &str, first: bool, m: &LineMarks, style: &EditorStyle) -> bool {
+    first
+        && m.kind == LineKind::Heading(1)
         && style
             .title
             .as_ref()
@@ -86,9 +87,9 @@ fn is_title(text: &str, m: &LineMarks, style: &EditorStyle) -> bool {
 }
 
 /// The space above a line: a heading's, none for the title or another line.
-pub fn space_above(text: &str, m: &LineMarks, style: &EditorStyle) -> Pixels {
+pub fn space_above(text: &str, first: bool, m: &LineMarks, style: &EditorStyle) -> Pixels {
     match m.kind {
-        LineKind::Heading(l @ 1..=3) if !is_title(text, m, style) => {
+        LineKind::Heading(l @ 1..=3) if !is_title(text, first, m, style) => {
             style.heading_space[usize::from(l - 1)]
         }
         _ => px(0.0),
@@ -98,12 +99,13 @@ pub fn space_above(text: &str, m: &LineMarks, style: &EditorStyle) -> Pixels {
 /// The size, row height and text runs for one line.
 pub fn runs(
     text: &str,
+    first: bool,
     m: &LineMarks,
     marked: Option<Range<usize>>,
     style: &EditorStyle,
 ) -> (Pixels, Pixels, Vec<TextRun>) {
     let (size, row_h, mut base) = match m.kind {
-        LineKind::Heading(1) if is_title(text, m, style) => {
+        LineKind::Heading(1) if is_title(text, first, m, style) => {
             let mut f = font(style.display_family.clone());
             f.weight = style.heading_weight;
             let size = style.title_size;
@@ -301,9 +303,11 @@ pub struct LaidLine {
 }
 
 impl LaidLine {
-    /// Styles and wraps `text` at `width`. An empty line is not shaped.
+    /// Styles and wraps `text` at `width`; `first` when it is the note's first line.
+    /// An empty line is not shaped.
     pub fn shape(
         text: &str,
+        first: bool,
         marked: Option<Range<usize>>,
         width: Pixels,
         style: &EditorStyle,
@@ -319,8 +323,8 @@ impl LaidLine {
                 caret_h: style.caret_height(style.body_size),
             };
         }
-        let (size, row_h, runs) = runs(text, &m, marked, style);
-        let pad_top = space_above(text, &m, style);
+        let (size, row_h, runs) = runs(text, first, &m, marked, style);
+        let pad_top = space_above(text, first, &m, style);
         let shared = SharedString::from(text.to_string());
         // shape_text fails only on a text system error; an empty line keeps the
         // editor usable and the next frame shapes again.
@@ -440,7 +444,8 @@ impl LaidLine {
     }
 }
 
-type Key = (String, Option<Range<usize>>);
+/// The text, the marked range and whether it is the note's first line.
+type Key = (String, Option<Range<usize>>, bool);
 
 /// Shaped lines by their text. An entry lives while a frame uses it, plus one frame.
 #[derive(Default)]
@@ -468,9 +473,10 @@ impl LineCache {
         &mut self,
         text: String,
         marked: Option<Range<usize>>,
+        first: bool,
         shape: impl FnOnce(&str, Option<Range<usize>>) -> LaidLine,
     ) -> Rc<LaidLine> {
-        let key = (text, marked);
+        let key = (text, marked, first);
         if let Some(l) = self.now.get(&key) {
             return l.clone();
         }

@@ -13,11 +13,13 @@ The code that binds them is `crates/rnote-app/src/actions.rs`, the editor's `on_
 | Key | Action |
 |---|---|
 | Cmd+K | Open the finder for notes, text in notes and commands |
+| Cmd+Shift+S | Hide or show the sidebar |
 | Cmd+N | Make a new note, `Untitled.md` |
 | Cmd+O | Open a vault folder |
 | Cmd+W | Close the tab |
 | Cmd+\ | Split the pane to the right |
 | Cmd+Shift+\ | Split the pane down |
+| Escape | Close the sidebar when it shows over the note |
 | Cmd+Option+Left | Move the focus to the pane on the left |
 | Cmd+Option+Right | Move the focus to the pane on the right |
 | Cmd+Option+Up | Move the focus to the pane above |
@@ -30,6 +32,11 @@ The code that binds them is `crates/rnote-app/src/actions.rs`, the editor's `on_
 Cmd+Q waits up to 5 seconds for the edits to save.
 When an edit waits on a conflict or does not save, the app stops the quit once and names the notes.
 A second Cmd+Q quits without them.
+
+Each pane stays at least 480 px wide and 280 px high.
+A split to the right that leaves less room splits down, and a split with no room in either way shows "No room for another split".
+A split shows the same note in both panes.
+The copy in the new pane is a preview tab with an italic title, and the next note you open in that pane takes its place.
 
 ## In a note
 
@@ -83,6 +90,15 @@ A plain click on a link moves the caret, so you can edit the link text.
 
 A query that starts with `>` lists only the commands.
 Cmd+L inserts `[[name]]` when the name finds only that note, else `[[folder/name]]`.
+
+## Tabs
+
+| Click | Action |
+|---|---|
+| Click on a tab | Show the note |
+| Double click on a preview tab | Keep the tab |
+
+An edit in a preview tab also keeps it.
 
 ## In the Files tree
 

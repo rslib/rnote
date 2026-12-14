@@ -21,7 +21,7 @@ use crate::actions::{
 use crate::fonts::UI;
 use crate::smoke;
 use crate::style::{
-    AGENT_DOT, BADGE, BADGE_GAP, FOOT_H, HEADER_H, MEDIUM, RADIUS, RECENT_GAP, RECENT_PAD_Y,
+    AGENT_DOT, BADGE, BADGE_GAP, FOOT_H, HEADER_H, MEDIUM, RADIUS, RECENT_GAP, RECENT_PAD_Y, ROW_H,
     ROW_INSET, ROW_PAD_RIGHT, SIDEBAR_PAD_X, SIDEBAR_TAB_GAP, SIDEBAR_TAB_UNDER, SIDEBAR_W,
     SMALL_PX, TOGGLE_HIT, TOGGLE_ICON, TRIANGLE_PX, TRIANGLE_SLOT, UNDERLINE, home_short, toggle_x,
     tree_guide_x, tree_slot_x, tree_text_x,
@@ -623,11 +623,15 @@ fn foot(agents: &[String], down: bool, p: Palette) -> AnyElement {
 }
 
 /// An agent's first letter in agent ink on a faint disc.
-fn badge(i: usize, name: &str, p: Palette) -> AnyElement {
-    let letter = name
-        .chars()
+/// The letter that stands for an agent: its first letter or number, in capitals.
+pub fn initial(name: &str) -> String {
+    name.chars()
         .find(|c| c.is_alphanumeric())
-        .map_or_else(|| "?".to_string(), |c| c.to_uppercase().collect());
+        .map_or_else(|| "?".to_string(), |c| c.to_uppercase().collect())
+}
+
+fn badge(i: usize, name: &str, p: Palette) -> AnyElement {
+    let letter = initial(name);
     let tip = name.to_string();
     div()
         .id(("agent", i))
@@ -672,8 +676,8 @@ impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_rows(cx);
         let look = cx.global::<Look>();
-        let (p, spec) = (look.palette, look.spec());
-        let row_h = spec.row_h;
+        let p = look.palette;
+        let row_h = ROW_H;
         let (title, path, slow, fresh, open_path, count, agents, down) = {
             let v = self.vault.read(cx);
             (

@@ -1289,6 +1289,7 @@ impl Vault {
     pub fn split(&mut self, axis: Axis, cx: &mut Context<Self>) -> bool {
         let done = match cx.try_global::<PaneArea>() {
             Some(&PaneArea { w, h }) => self.state.layout.split_in(axis, w, h).is_some(),
+            // No frame has drawn yet, so the pane size is not known.
             None => {
                 self.state.layout.split(axis);
                 true

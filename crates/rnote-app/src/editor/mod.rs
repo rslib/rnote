@@ -753,8 +753,8 @@ impl EditorView {
             (a < b).then(|| a - start..b - start)
         });
         let (width, style) = (self.laid_width, &self.style);
-        self.cache.get(text, marked, |t, m| {
-            LaidLine::shape(t, m, width, style, window)
+        self.cache.get(text, marked, ix == 0, |t, m| {
+            LaidLine::shape(t, ix == 0, m, width, style, window)
         })
     }
 

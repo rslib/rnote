@@ -134,7 +134,7 @@ fn link_at(text: &str, open: usize, end: usize, embed: bool) -> Option<RawWikiLi
 }
 
 /// Splits at the first `|`, also the `\|` that Obsidian writes inside tables.
-fn split_alias(inner: &str) -> Option<(&str, &str)> {
+pub fn split_alias(inner: &str) -> Option<(&str, &str)> {
     let p = inner.find('|')?;
     let target = inner[..p].strip_suffix('\\').unwrap_or(&inner[..p]);
     Some((target, &inner[p + 1..]))

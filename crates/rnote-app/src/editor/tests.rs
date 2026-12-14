@@ -139,7 +139,7 @@ fn a_long_line_wraps_to_the_width() {
     let rows = cx.update(|_, cx| view.read(cx).rows_in_view());
     let wide = cx.update(|window, cx| {
         let style = view.read(cx).style.clone();
-        LaidLine::shape(&line, None, px(100_000.0), &style, window)
+        LaidLine::shape(&line, false, None, px(100_000.0), &style, window)
     });
     let want = greedy_rows(&wide, &line, px(WIDTH));
     assert!(want > 1, "the test line must wrap");
@@ -515,7 +515,7 @@ fn styled(
 ) -> Vec<(gpui_kit::Hsla, Option<gpui_kit::Hsla>, gpui_kit::Font)> {
     let style = EditorStyle::default_light();
     let m = super::layout::marks(text);
-    let (_, _, runs) = super::layout::runs(text, &m, marked, &style);
+    let (_, _, runs) = super::layout::runs(text, false, &m, marked, &style);
     runs.iter()
         .flat_map(|r| {
             std::iter::repeat_n(
@@ -1647,7 +1647,7 @@ fn the_foot_follows_the_last_line(cx: &mut TestAppContext) {
 #[test]
 fn a_heading_has_space_above_and_the_title_has_none() {
     let mut cx = text_cx();
-    let (view, cx) = open(&mut cx, "# Plan\n\n## Part\n\n# Other\n");
+    let (view, cx) = open(&mut cx, "# Plan\n\n## Part\n\n# Other\n\n# Plan\n");
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             let mut style = EditorStyle::default_light();
@@ -1669,8 +1669,14 @@ fn a_heading_has_space_above_and_the_title_has_none() {
     assert_eq!(pads[0], (0, px(0.0)), "the title line");
     assert_eq!(pads[2], (2, px(12.0)));
     assert_eq!(pads[4], (4, px(16.0)), "an H1 that is not the title");
+    assert_eq!(pads[6], (6, px(16.0)), "a later H1 with the title's text");
     assert_eq!(
         cx.update(|_, cx| view.read(cx).font_size_of_line(0)),
         Some(px(32.0))
+    );
+    assert_ne!(
+        cx.update(|_, cx| view.read(cx).font_size_of_line(6)),
+        Some(px(32.0)),
+        "only the first line takes the title size"
     );
 }

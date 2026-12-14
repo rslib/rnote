@@ -13,8 +13,8 @@ use crate::fonts::UI;
 use crate::sidebar::recent;
 use crate::style::{
     AGENT_DOT, BACK_BOTTOM, BACK_GAP, BACK_MAX, BACK_ROW_H, BACK_TITLE_W, BACK_TOP, BODY_LINE,
-    CRUMB_GAP, HEADING_BODY, HEADING_LINE, HEADING_SPACE, HEADINGS, MEDIUM, PAGE_TOP, PARA_GAP,
-    Page, SMALL_PX, START_TOP, TITLE_GAP, TITLE_LINE, TITLE_PX, UI_PX,
+    BODY_PX, CRUMB_GAP, HEADING_BODY, HEADING_LINE, HEADING_SPACE, HEADINGS, MEDIUM, PAGE_TOP,
+    PARA_GAP, Page, SMALL_PX, START_TOP, TITLE_GAP, TITLE_LINE, TITLE_PX, UI_PX,
 };
 use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::NoteBody;
@@ -25,11 +25,11 @@ pub const LOSSY: &str = "This note is not valid UTF-8, so rnote opens it read-on
 /// Room right of the text column, so the caret at a line end is not cut off.
 const EDITOR_SLACK: f32 = 24.0;
 
-/// The editor's type and colors from the theme and the look's body size.
+/// The editor's type and colors from the theme.
 pub fn editor_style(look: &Look) -> EditorStyle {
     let p = look.palette;
     let dark = look.is_dark();
-    let body = look.spec().body_px;
+    let body = BODY_PX;
     let base = if dark {
         EditorStyle::default_dark()
     } else {
@@ -113,9 +113,10 @@ pub fn plain(line: &str) -> String {
         let Some(close) = rest[open..].find("]]").map(|i| open + i) else {
             break;
         };
-        out.push_str(rest[..open].trim_end_matches('!'));
+        let before = &rest[..open];
+        out.push_str(before.strip_suffix('!').unwrap_or(before));
         let inner = &rest[open + 2..close];
-        out.push_str(inner.rsplit('|').next().unwrap_or(inner));
+        out.push_str(rnote_core::split_alias(inner).map_or(inner, |(_, alias)| alias));
         rest = &rest[close + 2..];
     }
     out.push_str(rest);
@@ -401,12 +402,7 @@ pub fn start(
                         .items_center()
                         .text_color(fill(p.agent))
                         .child(div().size(px(AGENT_DOT)).rounded_full().bg(fill(p.agent)))
-                        .child(
-                            who.chars()
-                                .next()
-                                .map(|c| c.to_uppercase().to_string())
-                                .unwrap_or_default(),
-                        ),
+                        .child(crate::sidebar::initial(&who)),
                 )
             })
             .child(
@@ -435,9 +431,9 @@ pub fn start(
             .on_click(move |_, window, cx| on(&a, window, cx))
     };
     let column = v_flex()
-        .absolute()
-        .top(px(START_TOP))
-        .left(px(page.text_x))
+        .pt(px(START_TOP))
+        .pb(px(START_TOP))
+        .ml(px(page.text_x))
         .w(px(page.text_w))
         .font_family(UI)
         .text_size(px(UI_PX))
@@ -465,8 +461,9 @@ pub fn start(
             )
         });
     div()
+        .id("start")
         .size_full()
-        .relative()
+        .overflow_y_scroll()
         .child(column)
         .into_any_element()
 }
@@ -522,6 +519,16 @@ mod tests {
         );
         assert_eq!(plain("- [x] Ask [[Mohan 2021|Mohan]]"), "Ask Mohan");
         assert_eq!(plain("> See ![[Plot]] and [[A]]"), "See Plot and A");
+        assert_eq!(
+            plain("Look!![[Plot]]"),
+            "Look!Plot",
+            "only the embed mark goes"
+        );
+        assert_eq!(
+            plain("[[a|b|c]]"),
+            "b|c",
+            "the alias starts at the first bar"
+        );
         assert_eq!(
             plain("## Notes on [[A"),
             "Notes on [[A",

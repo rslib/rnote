@@ -39,22 +39,6 @@ pub enum Mode {
     Dark,
 }
 
-/// The sizes of the UI that the column and the sidebar scale from.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LookSpec {
-    /// The body text, in px; headings and the column scale with it.
-    pub body_px: f32,
-    /// A sidebar row, in px.
-    pub row_h: f32,
-}
-
-impl LookSpec {
-    pub const QUIET: LookSpec = LookSpec {
-        body_px: 17.0,
-        row_h: 28.0,
-    };
-}
-
 /// The one ink of each mode: text and lines are this ink at a strength over the ground.
 const LIGHT_INK: u32 = 0x0A0B0D;
 const DARK_INK: u32 = 0xFFFFFF;
@@ -110,9 +94,9 @@ palette! {
     ink: "Text, links and the main button.",
     muted: "Secondary text, folder paths, counts and Markdown marks.",
     hairline: "Lines under the title bar, the tab rows and between panes.",
-    hair_side: "The line right of the sidebar and of the window buttons, and under a pane's tabs.",
-    desk: "Behind popups only.",
-    rule: "The margin line, the caret and the mark.",
+    hair_side: "The line between Recent rows.",
+    desk: "Behind popups and banners.",
+    rule: "The caret, the mark and errors.",
     link_line: "The underline of a link, as ink at 35% (45% dark) over paper.",
     agent: "The ink of the first agent: its badge and its change bars.",
     callout: "Callout labels.",
@@ -228,10 +212,6 @@ pub struct Look {
 impl Global for Look {}
 
 impl Look {
-    pub fn spec(&self) -> &'static LookSpec {
-        &LookSpec::QUIET
-    }
-
     pub fn is_dark(&self) -> bool {
         self.config.is_dark(self.dark_window)
     }
