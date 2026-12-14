@@ -28,6 +28,7 @@ gpui_kit::actions!(
         TreeUndo,
         OpenFinder,
         ToggleSidebar,
+        MoveTabToWindow,
     ]
 );
 

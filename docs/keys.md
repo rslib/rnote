@@ -98,8 +98,15 @@ Cmd+L inserts `[[name]]` when the name finds only that note, else `[[folder/name
 | Click on a tab | Show the note |
 | Double click on a preview tab | Keep the tab |
 | Click on a folder of the path above the title | Show the folder in the Files tree |
+| Right-click on a tab, Move tab to new window | Move that tab to a new window |
 
 An edit in a preview tab also keeps it.
+
+"Move tab to new window" is also a command in Cmd+K, for the open tab of the pane with the focus.
+The tab's edits save first, and the new window shows only that note.
+When an edit cannot save, the tab stays and the app shows "Move the tab after its edits are saved."
+Each window on a vault has its own panes and tabs.
+The next start opens only the first window of the vault, with its tabs.
 
 ## In the Files tree
 

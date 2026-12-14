@@ -17,8 +17,8 @@ use gpui_kit::{App, Entity, Global};
 use rnote_client::proto::Op;
 
 use crate::vault::{EngineHandle, NoteBody, Vault};
+use crate::workspace::Workspace;
 use crate::workspace::layout::{Axis, Dir};
-use crate::workspace::{PaneArea, Workspace};
 
 /// The longest a shot window stays open.
 const LIMIT: Duration = Duration::from_secs(15);
@@ -136,7 +136,8 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
         let exec = cx.background_executor().clone();
         let wait = || exec.timer(POLL);
         // The split rule needs the pane area, which the first frame sets.
-        while cx.update(|cx| vault.read(cx).files.is_empty() || !cx.has_global::<PaneArea>()) {
+        while cx.update(|cx| vault.read(cx).files.is_empty() || workspace.read(cx).area().is_none())
+        {
             wait().await;
         }
         let shown: Vec<String> = match layout {
@@ -146,28 +147,28 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
             Layout::Start => Vec::new(),
         };
         cx.update(|cx| {
-            vault.update(cx, |v, cx| {
+            workspace.update(cx, |w, cx| {
                 // The vault opens its first note on a first start; a shot shows only its own.
                 for _ in 0..64 {
-                    if v.state.layout.current().is_none() {
+                    if w.current().is_none() {
                         break;
                     }
-                    v.close_tab(cx);
+                    w.close_tab(cx);
                 }
                 for (i, note) in shown.iter().enumerate() {
                     let mut dir = note.as_str();
                     while let Some((parent, _)) = dir.rsplit_once('/') {
-                        v.set_folder_open(parent, true, cx);
+                        vault.update(cx, |v, cx| v.set_folder_open(parent, true, cx));
                         dir = parent;
                     }
                     if i > 0 {
-                        v.split(Axis::Row, cx);
+                        w.split(Axis::Row, cx);
                     }
-                    v.open_note(note, cx);
+                    w.open_note(note, cx);
                 }
                 // A split keeps the focus in the left pane, as a user who reads there.
                 if layout == Layout::Split {
-                    v.move_focus(Dir::Left, cx);
+                    w.move_focus(Dir::Left, cx);
                 }
             });
         });

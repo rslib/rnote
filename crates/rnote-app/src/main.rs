@@ -27,11 +27,10 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::prelude::*;
-use gpui_kit::{Bounds, TitlebarOptions, WindowBounds, WindowKind, WindowOptions, point, px, size};
+use gpui_kit::{Bounds, px, size};
 
 use crate::actions::{OpenThemeFile, Quit};
 use crate::engine::Engine;
-use crate::shell::Shell;
 use crate::state::Saved;
 use crate::vault::EngineHandle;
 
@@ -206,39 +205,11 @@ fn main() -> ExitCode {
                 }
                 None => (1280.0, 820.0),
             };
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                    None,
-                    size(px(w), px(h)),
-                    cx,
-                ))),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("rnote".into()),
-                    appears_transparent: true,
-                    traffic_light_position: Some(point(
-                        px(style::TRAFFIC_LIGHTS.0),
-                        px(style::TRAFFIC_LIGHTS.1),
-                    )),
-                }),
-                window_min_size: Some(size(px(640.0), px(400.0))),
-                // A scripted run must not take the keyboard from whatever the user types in.
-                focus: !args.scripted(),
-                // gpui stops drawing a covered window, and an unfocused one sits under
-                // the user's windows; a pop-up floats above them without the keyboard.
-                kind: if args.scripted() {
-                    WindowKind::PopUp
-                } else {
-                    WindowKind::Normal
-                },
-                ..Default::default()
-            };
-            gpui_kit::open_window(options, cx, move |window, cx| {
-                cx.new(|cx| Shell::new(vault, window, cx))
-            })
-            .detach_and_log_err(cx);
-            if !args.scripted() {
-                cx.activate(true);
+            if args.scripted() {
+                cx.set_global(shell::Scripted);
             }
+            let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
+            shell::open_shell(bounds, vault, None, cx).detach_and_log_err(cx);
         });
     ExitCode::SUCCESS
 }

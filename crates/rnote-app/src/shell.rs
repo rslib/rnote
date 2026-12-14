@@ -6,33 +6,32 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, AsyncApp, Context, Entity, EntityId, FocusHandle, Focusable, Global, PathPromptOptions,
-    SharedString, Subscription, WeakEntity, Window, WindowControlArea, div, px,
+    AnyWindowHandle, App, AsyncApp, Bounds, Context, Entity, EntityId, FocusHandle, Focusable,
+    Global, PathPromptOptions, Pixels, Subscription, Task, TitlebarOptions, WeakEntity, Window,
+    WindowBounds, WindowControlArea, WindowKind, WindowOptions, div, point, px, size,
 };
 
 use crate::actions::{
-    self, CloseTab, FocusDown, FocusLeft, FocusRight, FocusUp, NewNote, OpenFinder, OpenRecent,
-    OpenThemeFile, OpenVault, SelectTab, SplitDown, SplitRight, ToggleSidebar,
+    self, CloseTab, FocusDown, FocusLeft, FocusRight, FocusUp, MoveTabToWindow, NewNote,
+    OpenFinder, OpenRecent, OpenThemeFile, OpenVault, SelectTab, SplitDown, SplitRight,
+    ToggleSidebar,
 };
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::{UI, tabular};
 use crate::sidebar::Sidebar;
 use crate::smoke;
 use crate::state::Saved;
-use crate::style::{HEADER_H, SIDEBAR_W, UI_PX, sidebar_docked};
+use crate::style::{HEADER_H, SIDEBAR_W, TRAFFIC_LIGHTS, UI_PX, sidebar_docked};
 use crate::theme::{self, Color, Look, fill, tint};
-use crate::vault::EngineHandle;
-use crate::vault::Vault;
+use crate::vault::{self, EngineHandle, Vault};
 use crate::workspace::layout::{Axis, Dir};
-use crate::workspace::{Draft, Workspace, WorkspaceEvent};
-use crate::workspace::{SidebarHidden, sidebar_beside};
+use crate::workspace::{Draft, EdKey, Workspace, WorkspaceEvent, sidebar_beside};
 
 struct Open {
     vault: Entity<Vault>,
     sidebar: Entity<Sidebar>,
     workspace: Entity<Workspace>,
-    _sub: Subscription,
-    _reveal: Subscription,
+    _subs: Vec<Subscription>,
 }
 
 pub struct Shell {
@@ -52,9 +51,120 @@ pub struct Shell {
     _appearance: Subscription,
 }
 
-/// How long a quit or a window close waits for unsaved edits to reach the disk.
+/// How long a quit, a window close or a tab move waits for unsaved edits to reach the disk.
 const SAVE_WAIT: Duration = Duration::from_secs(5);
 const SAVE_POLL: Duration = Duration::from_millis(50);
+
+/// What a tab move shows when the tab's edits cannot save first.
+pub const MOVE_UNSAVED: &str = "Move the tab after its edits are saved.";
+
+/// How far right and down a moved tab's window opens from the window it left, in px.
+const MOVED_OFFSET: f32 = 32.0;
+
+/// Set in a scripted run (`--smoke`, `--bench`, `--shot`): no window takes the keyboard.
+pub struct Scripted;
+
+impl Global for Scripted {}
+
+/// The options of every window: `bounds`, the title bar under the window buttons,
+/// and the keyboard unless the run is scripted.
+fn window_options(bounds: Bounds<Pixels>, scripted: bool) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("rnote".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(TRAFFIC_LIGHTS.0), px(TRAFFIC_LIGHTS.1))),
+        }),
+        window_min_size: Some(size(px(640.0), px(400.0))),
+        // A scripted run must not take the keyboard from whatever the user types in.
+        focus: !scripted,
+        // gpui stops drawing a covered window, and an unfocused one sits under
+        // the user's windows; a pop-up floats above them without the keyboard.
+        kind: if scripted {
+            WindowKind::PopUp
+        } else {
+            WindowKind::Normal
+        },
+        ..Default::default()
+    }
+}
+
+/// Opens a window at `bounds` with a shell on the vault at `vault`, and `note` as its
+/// one tab. It takes the keyboard, except in a scripted run.
+pub fn open_shell(
+    bounds: Bounds<Pixels>,
+    vault: Option<String>,
+    note: Option<String>,
+    cx: &mut App,
+) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Shell>)>> {
+    let scripted = cx.has_global::<Scripted>();
+    let opening = gpui_kit::open_window(window_options(bounds, scripted), cx, move |window, cx| {
+        cx.new(|cx| {
+            let shell = Shell::new(vault, window, cx);
+            if let (Some(note), Some(o)) = (note, &shell.open) {
+                o.workspace.update(cx, |w, cx| w.open_note(&note, cx));
+            }
+            shell
+        })
+    });
+    if !scripted {
+        cx.activate(true);
+    }
+    opening
+}
+
+/// Moves tab `tab` of `source`, or with none its focused pane's open tab, to a new
+/// window on the same vault. The tab's edits save first; when they cannot, nothing
+/// moves and the vault says so. The new window opens before the tab leaves, so the
+/// app always has a window.
+pub fn move_tab_to_window(
+    source: Entity<Workspace>,
+    tab: Option<EdKey>,
+    window: &Window,
+    cx: &mut App,
+) {
+    let Some(key) = source.read(cx).move_target(tab) else {
+        return;
+    };
+    source.update(cx, |w, cx| w.flush_tab(&key, cx));
+    let at = window.bounds();
+    let bounds = Bounds::new(
+        at.origin + point(px(MOVED_OFFSET), px(MOVED_OFFSET)),
+        at.size,
+    );
+    let weak = source.downgrade();
+    cx.spawn(async move |cx| {
+        let saved = settle(cx, |cx| {
+            weak.upgrade()
+                .map_or((false, false), |w| w.read(cx).tab_state(&key, cx))
+        })
+        .await;
+        let Some(source) = weak.upgrade() else {
+            return;
+        };
+        let vault = cx.update(|cx| source.read(cx).vault().clone());
+        if !saved {
+            cx.update(|cx| vault.update(cx, |v, cx| v.set_notice(MOVE_UNSAVED.into(), cx)));
+            return;
+        }
+        let opening = cx.update(|cx| {
+            if let Some(text) = source.read(cx).saved_text(&key, cx) {
+                vault.update(cx, |v, _| v.took_save(&key.1, text));
+            }
+            let folder = vault.read(cx).path.clone();
+            open_shell(bounds, Some(folder), Some(key.1.clone()), cx)
+        });
+        match opening.await {
+            Ok(_) => cx.update(|cx| source.update(cx, |w, cx| w.moved_out(&key, cx))),
+            Err(e) => cx.update(|cx| {
+                let msg = format!("Cannot open a new window: {e}");
+                vault.update(cx, |v, cx| v.set_notice(msg, cx));
+            }),
+        }
+    })
+    .detach();
+}
 
 /// Every window's shell, so a quit can save all of them.
 #[derive(Default)]
@@ -98,7 +208,7 @@ pub fn quit(cx: &mut App) {
         s.update(cx, |s, cx| s.flush(cx)).ok();
     }
     cx.spawn(async move |cx| {
-        let saved = settle(&shells, cx).await;
+        let saved = settle(cx, |cx| edits_in(&shells, cx)).await;
         let left = cx.update(|cx| drafts_in(&shells, cx));
         if saved || warned_of(&left, warned.as_ref()) {
             cx.update(|cx| {
@@ -134,18 +244,23 @@ fn drafts_in(shells: &[WeakEntity<Shell>], cx: &App) -> Vec<Draft> {
         .collect()
 }
 
-/// Waits until no shell has an edit on its way to disk, up to `SAVE_WAIT`. True when
+/// Whether `shells` have edits not on disk, and whether some can still reach it
+/// without the user.
+fn edits_in(shells: &[WeakEntity<Shell>], cx: &App) -> (bool, bool) {
+    let live: Vec<Entity<Shell>> = shells.iter().filter_map(|s| s.upgrade()).collect();
+    (
+        live.iter().any(|s| s.read(cx).has_drafts(cx)),
+        live.iter().any(|s| s.read(cx).saving(cx)),
+    )
+}
+
+/// Waits until `edits` gives no edit off the disk, up to `SAVE_WAIT`. `edits` gives
+/// whether some edit is not on disk and whether some can still reach it. True when
 /// every edit is saved; false when some wait on a conflict or did not save in time.
-async fn settle(shells: &[WeakEntity<Shell>], cx: &mut AsyncApp) -> bool {
+async fn settle(cx: &mut AsyncApp, edits: impl Fn(&App) -> (bool, bool)) -> bool {
     let start = Instant::now();
     loop {
-        let (drafts, saving) = cx.update(|cx| {
-            let live: Vec<Entity<Shell>> = shells.iter().filter_map(|s| s.upgrade()).collect();
-            (
-                live.iter().any(|s| s.read(cx).has_drafts(cx)),
-                live.iter().any(|s| s.read(cx).saving(cx)),
-            )
-        });
+        let (drafts, saving) = cx.update(|cx| edits(cx));
         if !drafts {
             return true;
         }
@@ -169,7 +284,9 @@ impl Shell {
         });
         theme::window_appearance_changed(window.appearance(), cx);
         let me = cx.entity().downgrade();
-        cx.default_global::<Shells>().0.push(me.clone());
+        let shells = &mut cx.default_global::<Shells>().0;
+        shells.retain(|s| s.upgrade().is_some());
+        shells.push(me.clone());
         window.on_window_should_close(cx, move |window, cx| {
             let Some(shell) = me.upgrade() else {
                 return true;
@@ -188,7 +305,7 @@ impl Shell {
             let win = window.window_handle();
             let me = me.clone();
             cx.spawn(async move |cx| {
-                let saved = settle(std::slice::from_ref(&me), cx).await;
+                let saved = settle(cx, |cx| edits_in(std::slice::from_ref(&me), cx)).await;
                 let left = cx.update(|cx| drafts_in(std::slice::from_ref(&me), cx));
                 if saved || warned_of(&left, warned.as_ref()) {
                     win.update(cx, |_, window, _| window.remove_window()).ok();
@@ -224,6 +341,11 @@ impl Shell {
         }
         window.focus(&shell.focus, cx);
         shell
+    }
+
+    /// The panes of the vault this window shows.
+    pub fn workspace(&self) -> Option<&Entity<Workspace>> {
+        self.open.as_ref().map(|o| &o.workspace)
     }
 
     /// The workspaces with edits of this window: the open one and the ones it left.
@@ -265,10 +387,16 @@ impl Shell {
         self.with_vault(cx, |v, cx| v.set_notice(msg, cx));
     }
 
-    /// Shows the vault at `path` in this window.
+    /// Shows the vault at `path` in this window: the vault another window shows on
+    /// that folder, else a new one.
     pub fn open_vault(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        let mut hidden = false;
         if let Some(old) = self.open.take() {
-            old.workspace.update(cx, |w, cx| w.flush_all(cx));
+            hidden = old.workspace.read(cx).sidebar_hidden();
+            old.workspace.update(cx, |w, cx| {
+                w.flush_all(cx);
+                w.leave(cx);
+            });
             if old.workspace.read(cx).has_drafts(cx) {
                 self.closing.push(old.workspace);
             }
@@ -277,22 +405,25 @@ impl Shell {
             .closing
             .iter()
             .position(|w| w.read(cx).vault().read(cx).path == path);
-        let (vault, workspace) = match left {
+        let workspace = match left {
             Some(i) => {
                 let w = self.closing.remove(i);
-                (w.read(cx).vault().clone(), w)
+                w.update(cx, |w, cx| w.join(cx));
+                w
             }
             None => {
-                let vault = cx.new(|cx| Vault::new(path, cx));
-                let workspace = cx.new(|cx| Workspace::new(vault.clone(), cx));
-                (vault, workspace)
+                let vault = vault::open(path, cx);
+                cx.new(|cx| Workspace::new(vault, cx))
             }
         };
-        let sidebar = cx.new(|cx| Sidebar::new(vault.clone(), cx));
-        let sub = cx.observe_in(&vault, window, |this, v, window, cx| {
-            let title: SharedString = v.read(cx).title().into();
-            window.set_window_title(&title);
-            let now = v.read(cx).state.layout.current().map(str::to_string);
+        workspace.update(cx, |w, cx| w.set_sidebar_hidden(hidden, cx));
+        let vault = workspace.read(cx).vault().clone();
+        let sidebar = cx.new(|cx| Sidebar::new(vault.clone(), workspace.clone(), cx));
+        let title = cx.observe_in(&vault, window, |_, v, window, cx| {
+            window.set_window_title(&v.read(cx).title());
+        });
+        let note = cx.observe_in(&workspace, window, |this, w, _, cx| {
+            let now = w.read(cx).current().map(str::to_string);
             if this.overlay && now != this.overlay_note {
                 this.overlay = false;
                 cx.notify();
@@ -307,33 +438,39 @@ impl Shell {
             vault,
             sidebar,
             workspace,
-            _sub: sub,
-            _reveal: reveal,
+            _subs: vec![title, note, reveal],
         });
         cx.notify();
+    }
+
+    /// True when the user hid the sidebar of this window on a wide window.
+    fn sidebar_hidden(&self, cx: &App) -> bool {
+        self.open
+            .as_ref()
+            .is_some_and(|o| o.workspace.read(cx).sidebar_hidden())
     }
 
     /// Cmd+Shift+S or the sidebar button: hides or shows the sidebar beside the page on a
     /// wide window, opens or closes it over the page on a narrow one.
     fn toggle_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
         if sidebar_docked(window.viewport_size().width.as_f32()) {
-            let hidden = &mut cx.default_global::<SidebarHidden>().0;
-            *hidden = !*hidden;
-            cx.refresh_windows();
+            self.with_workspace(cx, |w, cx| w.set_sidebar_hidden(!w.sidebar_hidden(), cx));
+            cx.notify();
             return;
         }
         self.overlay = !self.overlay;
         self.overlay_note = self
             .open
             .as_ref()
-            .and_then(|o| o.vault.read(cx).state.layout.current().map(str::to_string));
+            .and_then(|o| o.workspace.read(cx).current().map(str::to_string));
         cx.notify();
     }
 
     /// Shows the sidebar if it is hidden: beside the page on a wide window, over it on a
     /// narrow one.
     fn show_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
-        if !sidebar_beside(window.viewport_size().width.as_f32(), cx) && !self.overlay {
+        let hidden = self.sidebar_hidden(cx);
+        if !sidebar_beside(window.viewport_size().width.as_f32(), hidden) && !self.overlay {
             self.toggle_sidebar(window, cx);
         }
     }
@@ -362,6 +499,24 @@ impl Shell {
         }
     }
 
+    fn with_workspace(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut Workspace, &mut Context<Workspace>),
+    ) {
+        if let Some(o) = &self.open {
+            o.workspace.update(cx, f);
+        }
+    }
+
+    /// Cmd+K's Move tab to new window: moves the focused pane's open tab.
+    fn on_move_tab(&mut self, _: &MoveTabToWindow, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_finder(window, cx);
+        if let Some(w) = self.workspace().cloned() {
+            move_tab_to_window(w, None, window, cx);
+        }
+    }
+
     /// Cmd+K: the finder over this window's vault.
     fn open_finder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(o) = &self.open else {
@@ -378,7 +533,7 @@ impl Shell {
         let call: crate::finder::EngineCall = std::rc::Rc::new(move |op| {
             Box::pin(engine.call::<serde_json::Value>(name.as_deref(), op))
         });
-        let commands = commands();
+        let commands = commands(o.workspace.read(cx).current().is_some());
         let finder = cx.new(|cx| Finder::new(paths, commands, call, window, cx));
         let sub = cx.subscribe_in(&finder, window, Self::on_finder_event);
         let before = window.focused(cx);
@@ -405,16 +560,15 @@ impl Shell {
         match ev {
             FinderEvent::Open { path, line, split } => {
                 self.close_finder(window, cx);
-                let (path, split) = (path.clone(), *split);
-                if let (Some(line), Some(o)) = (line, &self.open) {
-                    let (p, l) = (path.clone(), line.saturating_sub(1));
-                    o.workspace.update(cx, |w, cx| w.jump_to(p, l, cx));
-                }
-                self.with_vault(cx, |v, cx| {
-                    if split {
-                        v.split(Axis::Row, cx);
+                let (path, line, split) = (path.clone(), *line, *split);
+                self.with_workspace(cx, |w, cx| {
+                    if let Some(line) = line {
+                        w.jump_to(path.clone(), line.saturating_sub(1), cx);
                     }
-                    v.open_note(&path, cx);
+                    if split {
+                        w.split(Axis::Row, cx);
+                    }
+                    w.open_note(&path, cx);
                 });
             }
             FinderEvent::InsertLink { path } => {
@@ -468,21 +622,26 @@ impl Shell {
     }
 }
 
-/// The commands Cmd+K lists, with the keys `actions::bind_keys` gives them.
-fn commands() -> Vec<Command> {
+/// The commands Cmd+K lists, with the keys `actions::bind_keys` gives them. Move tab
+/// to new window shows only when the focused pane has a tab.
+fn commands(has_tab: bool) -> Vec<Command> {
     let c = |name: &'static str, key: &'static str, action: Box<dyn gpui_kit::Action>| Command {
         name: name.into(),
         key_hint: key.into(),
         action,
     };
-    vec![
+    let mut list = vec![
         c("New note", "Cmd+N", Box::new(NewNote)),
         c("Split right", "Cmd+\\", Box::new(SplitRight)),
         c("Split down", "Cmd+Shift+\\", Box::new(SplitDown)),
         c("Close tab", "Cmd+W", Box::new(CloseTab)),
-        c("Open vault", "Cmd+O", Box::new(OpenVault)),
-        c("Open theme file", "Cmd+,", Box::new(OpenThemeFile)),
-    ]
+    ];
+    if has_tab {
+        list.push(c("Move tab to new window", "", Box::new(MoveTabToWindow)));
+    }
+    list.push(c("Open vault", "Cmd+O", Box::new(OpenVault)));
+    list.push(c("Open theme file", "Cmd+,", Box::new(OpenThemeFile)));
+    list
 }
 
 impl Render for Shell {
@@ -490,7 +649,10 @@ impl Render for Shell {
         self.closing.retain(|w| w.read(cx).has_drafts(cx));
         let look = cx.global::<Look>();
         let p = look.palette;
-        let docked = sidebar_beside(window.viewport_size().width.as_f32(), cx);
+        let docked = sidebar_beside(
+            window.viewport_size().width.as_f32(),
+            self.sidebar_hidden(cx),
+        );
         if docked {
             self.overlay = false;
         }
@@ -511,44 +673,45 @@ impl Render for Shell {
             .on_action(cx.listener(Self::on_open_recent))
             .on_action(cx.listener(|this, _: &NewNote, window, cx| {
                 this.close_finder(window, cx);
-                this.with_vault(cx, |v, cx| v.new_note(cx));
+                this.with_workspace(cx, |w, cx| w.new_note(cx));
             }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 this.close_finder(window, cx);
-                this.with_vault(cx, |v, cx| v.close_tab(cx));
+                this.with_workspace(cx, |w, cx| w.close_tab(cx));
             }))
             .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
                 this.close_finder(window, cx);
-                this.with_vault(cx, |v, cx| {
-                    v.split(Axis::Row, cx);
+                this.with_workspace(cx, |w, cx| {
+                    w.split(Axis::Row, cx);
                 });
             }))
             .on_action(cx.listener(|this, _: &SplitDown, window, cx| {
                 this.close_finder(window, cx);
-                this.with_vault(cx, |v, cx| {
-                    v.split(Axis::Column, cx);
+                this.with_workspace(cx, |w, cx| {
+                    w.split(Axis::Column, cx);
                 });
             }))
             .on_action(cx.listener(|this, _: &FocusLeft, window, cx| {
                 this.close_finder(window, cx);
-                this.with_vault(cx, |v, cx| v.move_focus(Dir::Left, cx));
+                this.with_workspace(cx, |w, cx| w.move_focus(Dir::Left, cx));
             }))
             .on_action(cx.listener(|this, _: &FocusRight, window, cx| {
                 this.close_finder(window, cx);
-                this.with_vault(cx, |v, cx| v.move_focus(Dir::Right, cx));
+                this.with_workspace(cx, |w, cx| w.move_focus(Dir::Right, cx));
             }))
             .on_action(cx.listener(|this, _: &FocusUp, window, cx| {
                 this.close_finder(window, cx);
-                this.with_vault(cx, |v, cx| v.move_focus(Dir::Up, cx));
+                this.with_workspace(cx, |w, cx| w.move_focus(Dir::Up, cx));
             }))
             .on_action(cx.listener(|this, _: &FocusDown, window, cx| {
                 this.close_finder(window, cx);
-                this.with_vault(cx, |v, cx| v.move_focus(Dir::Down, cx));
+                this.with_workspace(cx, |w, cx| w.move_focus(Dir::Down, cx));
             }))
             .on_action(cx.listener(|this, a: &SelectTab, window, cx| {
                 this.close_finder(window, cx);
-                this.with_vault(cx, |v, cx| v.select_tab(a.0, cx));
+                this.with_workspace(cx, |w, cx| w.select_tab(a.0, cx));
             }))
+            .on_action(cx.listener(Self::on_move_tab))
             .on_action(cx.listener(|this, _: &OpenFinder, window, cx| {
                 this.open_finder(window, cx);
             }))
@@ -613,6 +776,18 @@ mod tests {
             id: (EntityId::from(id), rev),
             name: format!("{id}.md"),
         }
+    }
+
+    #[test]
+    fn cmd_k_lists_the_move_only_with_a_tab_to_move() {
+        let names = |has_tab| -> Vec<String> {
+            commands(has_tab)
+                .iter()
+                .map(|c| c.name.to_string())
+                .collect()
+        };
+        assert!(names(true).iter().any(|n| n == "Move tab to new window"));
+        assert!(!names(false).iter().any(|n| n == "Move tab to new window"));
     }
 
     #[test]

@@ -3,17 +3,20 @@
 
 mod editors;
 pub mod layout;
+#[cfg(test)]
+pub(crate) mod windows;
 
 use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AsyncWindowContext, ClickEvent, Context, Entity, EntityId, Focusable,
     Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, Subscription,
-    Window, WindowControlArea, div, px,
+    Task, WeakEntity, Window, WindowControlArea, div, px,
 };
 
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
@@ -28,9 +31,10 @@ use crate::style::{
     TAB_MAX_W, TAB_MIN_W, TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, UNDERLINE, sidebar_docked, toggle_x,
 };
 use crate::theme::{Look, Palette, fill, tint};
-use crate::vault::{NoteBody, Save, Vault};
-use editors::{Ed, EdKey, Editors};
-use layout::{Axis, Node, PaneId, Rect};
+use crate::vault::{NoteBody, PathChange, Save, Vault, VaultEvent};
+pub use editors::EdKey;
+use editors::{Ed, Editors};
+use layout::{Axis, Dir, Layout, Node, PaneId, Rect};
 use rnote_editor::Pick;
 
 /// What one pane needs to draw, copied out of the vault.
@@ -58,12 +62,6 @@ struct Frame {
     split: bool,
 }
 
-/// The user hid the sidebar on a window wide enough to keep it beside the page.
-#[derive(Default)]
-pub struct SidebarHidden(pub bool);
-
-impl gpui_kit::Global for SidebarHidden {}
-
 /// The window area the panes share, in px, for the split rule.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PaneArea {
@@ -71,12 +69,10 @@ pub struct PaneArea {
     pub h: f32,
 }
 
-impl gpui_kit::Global for PaneArea {}
-
 /// True when the sidebar sits beside the page: the window is wide enough and the
-/// user has not hidden it.
-pub fn sidebar_beside(window_w: f32, cx: &App) -> bool {
-    sidebar_docked(window_w) && !cx.try_global::<SidebarHidden>().is_some_and(|h| h.0)
+/// user has not hidden it there.
+pub fn sidebar_beside(window_w: f32, hidden: bool) -> bool {
+    sidebar_docked(window_w) && !hidden
 }
 
 /// The button that shows and hides the sidebar, after the window buttons.
@@ -136,35 +132,307 @@ pub enum WorkspaceEvent {
     RevealFolder(String),
 }
 
+/// One window's panes on a vault. Each window has its own layout; the vault's main
+/// window saves its layout for the next start.
 pub struct Workspace {
     vault: Entity<Vault>,
+    id: EntityId,
+    layout: Layout,
+    /// The focused pane's editor takes the keyboard when it shows: set by an action on
+    /// the panes, cleared when the tree takes the keyboard.
+    pub focus_note: bool,
+    /// The pane area of the last frame; none before the first.
+    area: Option<PaneArea>,
+    /// The user hid the sidebar on a window wide enough to keep it beside the page.
+    sidebar_hidden: bool,
     eds: Editors<Entity<EditorView>>,
     /// A note and 0-based line to put the caret on when its editor next shows focused.
     jump: Option<(String, usize)>,
     smoke_edit: bool,
     /// Editors whose save waits for an own rename or delete to land.
     held: Vec<Entity<EditorView>>,
-    _sub: Subscription,
+    _subs: Vec<Subscription>,
 }
 
 impl gpui_kit::EventEmitter<WorkspaceEvent> for Workspace {}
 
 impl Workspace {
+    /// A window on `vault`. The first window of a vault is its main window and starts
+    /// from the saved layout; another starts with one empty pane.
     pub fn new(vault: Entity<Vault>, cx: &mut Context<Self>) -> Workspace {
         let sub = cx.observe(&vault, |this, _, cx| {
-            this.follow_moves(cx);
-            this.follow_disk(cx);
             this.release_held(cx);
             cx.notify();
         });
+        let events = cx.subscribe(&vault, Self::on_vault_event);
+        cx.on_release(|this, cx| this.leave(cx)).detach();
+        let me = cx.entity().downgrade();
+        let layout = vault.update(cx, |v, _| {
+            let main = v.main_window().is_none();
+            v.join(me);
+            if main {
+                v.state.layout.clone()
+            } else {
+                Layout::default()
+            }
+        });
         Workspace {
             vault,
+            id: cx.entity_id(),
+            layout,
+            focus_note: true,
+            area: None,
+            sidebar_hidden: false,
             eds: Editors::default(),
             jump: None,
             smoke_edit: false,
             held: Vec::new(),
-            _sub: sub,
+            _subs: vec![sub, events],
         }
+    }
+
+    /// Shows the vault again after `leave`, as its newest window.
+    pub fn join(&mut self, cx: &mut Context<Self>) {
+        let me = cx.entity().downgrade();
+        self.vault.update(cx, |v, _| v.join(me));
+        self.layout_changed(cx);
+    }
+
+    /// No longer one of the vault's windows. When it was the main window, the oldest
+    /// window left becomes main and saves its layout.
+    pub fn leave(&mut self, cx: &mut App) {
+        let id = self.id;
+        let next = self.vault.update(cx, |v, _| v.leave(id));
+        if let Some(next) = next.and_then(|n| n.upgrade()) {
+            next.update(cx, |w, cx| w.layout_changed(cx));
+        }
+    }
+
+    /// True for the vault's main window, the one whose layout is saved.
+    pub fn is_main(&self, cx: &App) -> bool {
+        self.vault.read(cx).main_window() == Some(self.id)
+    }
+
+    /// The note of the focused pane's open tab.
+    pub fn current(&self) -> Option<&str> {
+        self.layout.current()
+    }
+
+    /// The pane area of the last frame, for the split rule; none before the first frame.
+    pub fn area(&self) -> Option<PaneArea> {
+        self.area
+    }
+
+    pub fn sidebar_hidden(&self) -> bool {
+        self.sidebar_hidden
+    }
+
+    pub fn set_sidebar_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
+        self.sidebar_hidden = hidden;
+        cx.notify();
+    }
+
+    /// Saves the vault's state after a change of this window's layout; the layout
+    /// itself only from the main window.
+    fn layout_changed(&mut self, cx: &mut Context<Self>) {
+        let layout = self.is_main(cx).then(|| self.layout.clone());
+        self.vault.update(cx, |v, cx| v.keep_state(layout, cx));
+        cx.notify();
+    }
+
+    fn on_vault_event(&mut self, _: Entity<Vault>, ev: &VaultEvent, cx: &mut Context<Self>) {
+        match ev {
+            VaultEvent::Path(change) => {
+                match change {
+                    PathChange::Moved(from, to) => self.layout.rename_path(from, to),
+                    PathChange::Deleted(path) => self.layout.remove_path(path),
+                }
+                // A save that found no note goes again once a move says where the note went.
+                for view in self.eds.follow(vec![change.clone()]) {
+                    view.update(cx, |e, cx| e.resume(cx));
+                }
+                if self.is_main(cx) {
+                    self.layout_changed(cx);
+                } else {
+                    cx.notify();
+                }
+            }
+            VaultEvent::Disk { path, text, hash } => self.follow_disk(path, text, hash, cx),
+            VaultEvent::FirstTree => {
+                if self.is_main(cx)
+                    && self.layout.paths().is_empty()
+                    && let Some(p) = self.vault.read(cx).first_note()
+                {
+                    self.open_note(&p, cx);
+                }
+            }
+        }
+    }
+
+    /// Opens `path` in the focused pane.
+    pub fn open_note(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.focus_note = true;
+        self.layout.open(path);
+        self.vault.update(cx, |v, cx| v.opened(path, cx));
+        self.layout_changed(cx);
+    }
+
+    /// Opens the note that `made` gives, once it is there.
+    fn open_made(&mut self, made: Task<Option<String>>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            if let Some(path) = made.await {
+                this.update(cx, |w, cx| w.open_note(&path, cx)).ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Cmd+N: makes a note and opens it.
+    pub fn new_note(&mut self, cx: &mut Context<Self>) {
+        let made = self.vault.update(cx, |v, cx| v.new_note(cx));
+        self.open_made(made, cx);
+    }
+
+    /// Today on the start page: opens today's note, made when it is not there.
+    pub fn open_today(&mut self, cx: &mut Context<Self>) {
+        let made = self.vault.update(cx, |v, cx| v.today(cx));
+        self.open_made(made, cx);
+    }
+
+    /// Cmd+click on a link: opens its note in a new tab, or in a new pane with `split`.
+    fn open_link(&mut self, target: &str, split: bool, cx: &mut Context<Self>) {
+        let Some(path) = self.vault.read(cx).resolve_link(target) else {
+            let msg = format!("No note named {target}.");
+            self.vault.update(cx, |v, cx| v.set_notice(msg, cx));
+            return;
+        };
+        self.open_from_list(&path, split, cx);
+    }
+
+    /// A click on a row of Recent or the backlinks: opens the note, in a new pane with `split`.
+    pub fn open_from_list(&mut self, path: &str, split: bool, cx: &mut Context<Self>) {
+        if split {
+            self.split(Axis::Row, cx);
+        }
+        self.open_note(path, cx);
+    }
+
+    /// Splits the focused pane: side by side or stacked, whichever keeps each pane
+    /// at least 480 by 280 px. With no room it shows a notice and returns false.
+    pub fn split(&mut self, axis: Axis, cx: &mut Context<Self>) -> bool {
+        let done = match self.area {
+            Some(PaneArea { w, h }) => self.layout.split_in(axis, w, h).is_some(),
+            // No frame has drawn yet, so the pane size is not known.
+            None => {
+                self.layout.split(axis);
+                true
+            }
+        };
+        if !done {
+            self.vault.update(cx, |v, cx| {
+                v.set_notice("No room for another split".into(), cx)
+            });
+            return false;
+        }
+        self.focus_note = true;
+        self.layout_changed(cx);
+        true
+    }
+
+    /// The tab `path` of pane `pane` is the preview a split started with.
+    fn is_preview(&self, pane: PaneId, path: &str) -> bool {
+        self.layout
+            .pane(pane)
+            .is_some_and(|p| p.preview.as_deref() == Some(path))
+    }
+
+    /// A double-click on a preview tab, or typing in it, makes it a normal tab.
+    fn keep_tab(&mut self, pane: PaneId, path: &str, cx: &mut Context<Self>) {
+        if self.layout.keep(pane, path) {
+            self.layout_changed(cx);
+        }
+    }
+
+    pub fn close_tab(&mut self, cx: &mut Context<Self>) {
+        self.focus_note = true;
+        self.layout.close_tab();
+        self.remember_current(cx);
+    }
+
+    /// Tab `key` went to another window: it leaves this one by the rules of `close_tab`.
+    pub fn moved_out(&mut self, key: &EdKey, cx: &mut Context<Self>) {
+        self.focus_note = true;
+        self.layout.close(key.0, &key.1);
+        self.remember_current(cx);
+    }
+
+    pub fn select_tab(&mut self, n: usize, cx: &mut Context<Self>) {
+        self.focus_note = true;
+        self.layout.select_tab(n);
+        self.remember_current(cx);
+    }
+
+    pub fn move_focus(&mut self, dir: Dir, cx: &mut Context<Self>) {
+        self.focus_note = true;
+        self.layout.move_focus(dir);
+        self.remember_current(cx);
+    }
+
+    fn focus_tab(&mut self, pane: PaneId, tab: usize, cx: &mut Context<Self>) {
+        self.focus_note = true;
+        self.layout.focus_tab(pane, tab);
+        self.remember_current(cx);
+    }
+
+    fn focus_pane(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        if self.layout.focused != pane {
+            self.layout.focus(pane);
+            self.remember_current(cx);
+        }
+    }
+
+    fn remember_current(&mut self, cx: &mut Context<Self>) {
+        if let Some(p) = self.layout.current().map(str::to_string) {
+            self.vault.update(cx, |v, _| v.state.last_note = Some(p));
+        }
+        self.layout_changed(cx);
+    }
+
+    /// The tab that Move tab to new window takes: `tab` while it is still open, else
+    /// with none the focused pane's open tab.
+    pub fn move_target(&self, tab: Option<EdKey>) -> Option<EdKey> {
+        match tab {
+            Some(k) => self
+                .layout
+                .pane(k.0)
+                .is_some_and(|p| p.tabs.contains(&k.1))
+                .then_some(k),
+            None => {
+                let p = self.layout.focused_pane();
+                p.tabs.get(p.active).map(|t| (p.id, t.clone()))
+            }
+        }
+    }
+
+    /// Sends the unsaved edits of tab `key` now.
+    pub fn flush_tab(&mut self, key: &EdKey, cx: &mut Context<Self>) {
+        if let Some(ed) = self.eds.open.get(key) {
+            ed.view.update(cx, |e, cx| e.flush(cx));
+        }
+    }
+
+    /// Whether tab `key` has edits not on disk, and whether they can still reach it
+    /// without the user.
+    pub fn tab_state(&self, key: &EdKey, cx: &App) -> (bool, bool) {
+        self.eds.open.get(key).map_or((false, false), |ed| {
+            (ed.view.read(cx).is_dirty(), saves_alone(ed, cx))
+        })
+    }
+
+    /// The text of tab `key`'s editor when it has no unsaved edit.
+    pub fn saved_text(&self, key: &EdKey, cx: &App) -> Option<String> {
+        let e = self.eds.open.get(key)?.view.read(cx);
+        (!e.is_dirty()).then(|| e.text())
     }
 
     /// The editor of `key`, made from the loaded note the first time it shows.
@@ -209,8 +477,6 @@ impl Workspace {
         let view = cx
             .new(|cx| EditorView::new(text, hash.to_string(), style.clone(), px(wrap), window, cx));
         let events = cx.subscribe(&view, |this, view, ev, cx| {
-            // Where the editor is decides where a save goes, so moves come first.
-            this.follow_moves(cx);
             if let Some(key) = this.key_of(&view) {
                 this.on_editor_event(&key, view, ev, cx);
             }
@@ -222,8 +488,8 @@ impl Workspace {
             };
             let e = view.read(cx);
             let (late, stuck) = (e.is_save_late(cx), e.needs_attention());
-            if e.is_dirty() && this.vault.read(cx).is_preview(key.0, &key.1) {
-                this.vault.update(cx, |v, cx| v.keep_tab(key.0, &key.1, cx));
+            if e.is_dirty() && this.is_preview(key.0, &key.1) {
+                this.keep_tab(key.0, &key.1, cx);
             }
             let a = if late {
                 this.eds.late.insert(key.clone())
@@ -259,20 +525,6 @@ impl Workspace {
             .find(|ed| ed.view == *view)
     }
 
-    /// Plays the vault's moves and deletes on the editors, closing ones included.
-    fn follow_moves(&mut self, cx: &mut Context<Self>) {
-        let changes = self
-            .vault
-            .update(cx, |v, _| std::mem::take(&mut v.path_changes));
-        if changes.is_empty() {
-            return;
-        }
-        // A save that found no note goes again once a move says where the note went.
-        for view in self.eds.follow(changes) {
-            view.update(cx, |e, cx| e.resume(cx));
-        }
-    }
-
     /// Sends each held save whose path no longer waits, at the editor's path now.
     fn release_held(&mut self, cx: &mut Context<Self>) {
         let held = std::mem::take(&mut self.held);
@@ -288,21 +540,18 @@ impl Workspace {
         }
     }
 
-    /// Gives each editor of a note that another writer changed the text on disk now.
-    fn follow_disk(&mut self, cx: &mut Context<Self>) {
-        let changed = self.vault.update(cx, |v, _| std::mem::take(&mut v.disk));
-        for (path, text, hash) in changed {
-            let views: Vec<Entity<EditorView>> = self
-                .eds
-                .open
-                .values()
-                .chain(&self.eds.retiring)
-                .filter(|ed| !ed.orphan && ed.key.1 == path)
-                .map(|ed| ed.view.clone())
-                .collect();
-            for view in views {
-                view.update(cx, |e, cx| e.disk_changed(text.clone(), hash.clone(), cx));
-            }
+    /// Gives each editor of `path`, which another writer changed, the text on disk now.
+    fn follow_disk(&mut self, path: &str, text: &str, hash: &str, cx: &mut Context<Self>) {
+        let views: Vec<Entity<EditorView>> = self
+            .eds
+            .open
+            .values()
+            .chain(&self.eds.retiring)
+            .filter(|ed| !ed.orphan && ed.key.1 == path)
+            .map(|ed| ed.view.clone())
+            .collect();
+        for view in views {
+            view.update(cx, |e, cx| e.disk_changed(text.into(), hash.into(), cx));
         }
     }
 
@@ -336,11 +585,8 @@ impl Workspace {
                 .detach();
             }
             EditorEvent::OpenLink { target, split } => {
-                let pane = key.0;
-                self.vault.update(cx, |v, cx| {
-                    v.focus_pane(pane, cx);
-                    v.open_link(target, *split, cx);
-                });
+                self.focus_pane(key.0, cx);
+                self.open_link(target, *split, cx);
             }
             EditorEvent::RereadWanted if self.ed_of(&view).is_some_and(|ed| ed.orphan) => {}
             EditorEvent::RereadWanted => {
@@ -358,8 +604,6 @@ impl Workspace {
     }
 
     fn on_saved(&mut self, view: Entity<EditorView>, path: &str, r: Save, cx: &mut Context<Self>) {
-        // A rename that has not drawn yet must move the editor before the reply is read.
-        self.follow_moves(cx);
         let (orphan, now) = match self.ed_of(&view) {
             Some(ed) => (ed.orphan, ed.key.1.clone()),
             None => (false, path.to_string()),
@@ -536,7 +780,6 @@ impl Workspace {
 
     /// Sends every unsaved edit now, open tabs and closed ones.
     pub fn flush_all(&mut self, cx: &mut Context<Self>) {
-        self.follow_moves(cx);
         for ed in self.eds.open.values().chain(&self.eds.retiring) {
             ed.view.update(cx, |e, cx| e.flush(cx));
         }
@@ -553,14 +796,11 @@ impl Workspace {
 
     /// True while some edit can still reach the disk without the user.
     pub fn saving(&self, cx: &App) -> bool {
-        self.eds.open.values().chain(&self.eds.retiring).any(|ed| {
-            let e = ed.view.read(cx);
-            e.is_dirty()
-                && !e.needs_attention()
-                && !e.is_stopped()
-                && ed.gone.is_none()
-                && !ed.orphan
-        })
+        self.eds
+            .open
+            .values()
+            .chain(&self.eds.retiring)
+            .any(|ed| saves_alone(ed, cx))
     }
 
     /// Every editor's unsaved edits.
@@ -585,11 +825,10 @@ impl Workspace {
     /// Scrolls the focused note so its last `keep` lines are at the top of the view,
     /// with the backlinks under them.
     pub fn scroll_near_end(&mut self, keep: usize, cx: &mut Context<Self>) {
-        let v = self.vault.read(cx);
-        let Some(path) = v.state.layout.current() else {
+        let Some(path) = self.layout.current() else {
             return;
         };
-        let key = (v.state.layout.focused_pane().id, path.to_string());
+        let key = (self.layout.focused, path.to_string());
         if let Some(ed) = self.eds.open.get(&key) {
             ed.view.update(cx, |e, cx| {
                 let count = e.editor().buffer().line_count();
@@ -608,13 +847,13 @@ impl Workspace {
     /// the keyboard. Does nothing when no editor is focused.
     pub fn insert_link(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
         let v = self.vault.read(cx);
-        let Some(here) = v.state.layout.current() else {
+        let Some(here) = self.layout.current() else {
             return;
         };
         if !matches!(v.notes.get(here), Some(NoteBody::Text(..))) {
             return;
         }
-        let key = (v.state.layout.focused_pane().id, here.to_string());
+        let key = (self.layout.focused, here.to_string());
         let Some(view) = self.eds.open.get(&key).map(|ed| ed.view.clone()) else {
             return;
         };
@@ -853,8 +1092,8 @@ impl Workspace {
             .ok();
             loop {
                 let shown = this
-                    .update(cx, |ws, cx| {
-                        let l = &ws.vault.read(cx).state.layout;
+                    .update(cx, |ws, _| {
+                        let l = &ws.layout;
                         let pane = l.panes.iter().find(|p| p.id == l.focused);
                         let open = pane.and_then(|p| p.tabs.get(p.active)) == Some(&to)
                             && pane.is_some_and(|p| p.tabs.len() > 1);
@@ -869,8 +1108,8 @@ impl Workspace {
             cx.update(|_, cx| smoke::mark(cx, "link")).ok();
             wait(STEP_MS).await;
             let next = this
-                .update(cx, |ws, cx| {
-                    let l = &ws.vault.read(cx).state.layout;
+                .update(cx, |ws, _| {
+                    let l = &ws.layout;
                     ws.eds
                         .open
                         .get(&(l.focused, to.clone()))
@@ -957,6 +1196,56 @@ impl Workspace {
                 return;
             }
             cx.update(|_, cx| smoke::mark(cx, "find")).ok();
+
+            // The first note's tab, not the open one, moves to a window of its own.
+            let pane = cx
+                .update(|window, cx| {
+                    let me = this.upgrade()?;
+                    let pane = me.read(cx).layout.focused;
+                    let tab = Some((pane, path.clone()));
+                    crate::shell::move_tab_to_window(me, tab, window, cx);
+                    Some(pane)
+                })
+                .ok()
+                .flatten();
+            let Some(pane) = pane else {
+                cx.update(|_, cx| smoke::fail(cx, "no window to move a tab from"))
+                    .ok();
+                return;
+            };
+            let mut alone = false;
+            for _ in 0..40 {
+                alone = cx
+                    .update(|_, cx| {
+                        let Some(me) = this.upgrade() else {
+                            return false;
+                        };
+                        let here = me.read(cx);
+                        let left = here
+                            .layout
+                            .pane(pane)
+                            .is_some_and(|p| !p.tabs.contains(&path));
+                        let there = here.vault.read(cx).windows().any(|w| {
+                            let l = &w.read(cx).layout;
+                            w != me
+                                && l.panes.len() == 1
+                                && l.panes[0].tabs == [path.clone()]
+                                && l.panes[0].preview.is_none()
+                        });
+                        left && there && cx.windows().len() == 2
+                    })
+                    .unwrap_or(false);
+                if alone {
+                    break;
+                }
+                wait(STEP_MS).await;
+            }
+            if !alone {
+                cx.update(|_, cx| smoke::fail(cx, "the moved tab is not alone in a new window"))
+                    .ok();
+                return;
+            }
+            cx.update(|_, cx| smoke::mark(cx, "moved")).ok();
             cx.update(|window, cx| {
                 bench_key(&next, "q", window, cx);
                 crate::shell::quit(cx);
@@ -991,6 +1280,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let id = v.id;
+        let me = cx.entity().downgrade();
         v.tabs
             .iter()
             .enumerate()
@@ -1037,13 +1327,12 @@ impl Workspace {
                         )
                     })
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                        this.vault.update(cx, |v, cx| {
-                            v.focus_tab(id, i, cx);
-                            if ev.click_count() == 2 {
-                                v.keep_tab(id, &keep, cx);
-                            }
-                        });
+                        this.focus_tab(id, i, cx);
+                        if ev.click_count() == 2 {
+                            this.keep_tab(id, &keep, cx);
+                        }
                     }))
+                    .context_menu(tab_menu(me.clone(), (id, path.clone())))
                     .into_any_element()
             })
             .collect()
@@ -1148,11 +1437,11 @@ impl Workspace {
                             p,
                             self.reveal_folder(cx),
                         );
-                        let foot = note_view::foot(&back, p, self.open_note());
+                        let foot = note_view::foot(&back, p, self.open_listed(cx));
                         ed.update(cx, |e, _| e.set_decor(Some(head), foot));
-                        if v.focused && self.vault.read(cx).focus_note {
+                        if v.focused && self.focus_note {
                             window.focus(&ed.focus_handle(cx), cx);
-                            self.vault.update(cx, |v, _| v.focus_note = false);
+                            self.focus_note = false;
                         }
                         if v.focused
                             && let Some((_, line)) = self.jump.take_if(|(at, _)| at == path)
@@ -1196,9 +1485,7 @@ impl Workspace {
             .bg(fill(p.paper))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(move |this, _, _, cx| {
-                    this.vault.update(cx, |v, cx| v.focus_pane(id, cx));
-                }),
+                cx.listener(move |this, _, _, cx| this.focus_pane(id, cx)),
             )
             .children(strip)
             .when_some(stuck, |d, key| {
@@ -1212,10 +1499,11 @@ impl Workspace {
     }
 
     /// Opens a note from a list of the page, in a split with Cmd.
-    fn open_note(&self) -> note_view::OpenNote {
-        let vault = self.vault.clone();
+    fn open_listed(&self, cx: &Context<Self>) -> note_view::OpenNote {
+        let me = cx.entity().downgrade();
         std::rc::Rc::new(move |path, split, cx| {
-            vault.update(cx, |v, cx| v.open_from_list(path, split, cx));
+            me.update(cx, |w, cx| w.open_from_list(path, split, cx))
+                .ok();
         })
     }
 
@@ -1231,15 +1519,19 @@ impl Workspace {
     }
 
     /// The page of a pane with no note.
-    fn start_page(&self, page: Page, p: Palette, cx: &App) -> AnyElement {
+    fn start_page(&self, page: Page, p: Palette, cx: &Context<Self>) -> AnyElement {
         let (agents, recent) =
             note_view::start_rows(&self.vault.read(cx).recent, sidebar::recent::now_ms());
-        let vault = self.vault.clone();
+        let me = cx.entity().downgrade();
         let on: note_view::OnStart = std::rc::Rc::new(move |a, window, cx| match a {
             StartAction::NewNote => window.dispatch_action(Box::new(NewNote), cx),
             StartAction::Find => window.dispatch_action(Box::new(OpenFinder), cx),
-            StartAction::Today => vault.update(cx, |v, cx| v.open_today(cx)),
-            StartAction::Open(path) => vault.update(cx, |v, cx| v.open_note(path, cx)),
+            StartAction::Today => {
+                me.update(cx, |w, cx| w.open_today(cx)).ok();
+            }
+            StartAction::Open(path) => {
+                me.update(cx, |w, cx| w.open_note(path, cx)).ok();
+            }
         });
         note_view::start(page, p, &agents, &recent, on)
     }
@@ -1292,6 +1584,29 @@ impl Workspace {
     }
 }
 
+/// True while `ed`'s edits can still reach the disk without the user.
+fn saves_alone(ed: &Ed<Entity<EditorView>>, cx: &App) -> bool {
+    let e = ed.view.read(cx);
+    e.is_dirty() && !e.needs_attention() && !e.is_stopped() && ed.gone.is_none() && !ed.orphan
+}
+
+/// The right-click menu of tab `key` in window `me`.
+fn tab_menu(
+    me: WeakEntity<Workspace>,
+    key: EdKey,
+) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+    move |menu, _, _| {
+        let (me, key) = (me.clone(), key.clone());
+        menu.item(
+            PopupMenuItem::new("Move tab to new window").on_click(move |_, window, cx| {
+                if let Some(me) = me.upgrade() {
+                    crate::shell::move_tab_to_window(me, Some(key.clone()), window, cx);
+                }
+            }),
+        )
+    }
+}
+
 /// How the banner names the writer of a change: an agent by its id, any other
 /// writer as another app.
 fn writer_name(writer: Option<&str>) -> String {
@@ -1315,18 +1630,15 @@ impl Render for Workspace {
         let p = look.palette;
         let style = note_view::editor_style(look);
         let window_w = window.viewport_size().width.as_f32();
-        let docked = sidebar_beside(window_w, cx);
+        let docked = sidebar_beside(window_w, self.sidebar_hidden);
         let avail = (window_w - if docked { SIDEBAR_W } else { 0.0 }).max(0.0);
-        let area = PaneArea {
+        self.area = Some(PaneArea {
             w: avail,
             h: window.viewport_size().height.as_f32(),
-        };
-        if cx.try_global::<PaneArea>() != Some(&area) {
-            cx.set_global(area);
-        }
+        });
         let (root, panes) = {
             let v = self.vault.read(cx);
-            let l = &v.state.layout;
+            let l = &self.layout;
             let rects: Vec<(PaneId, Rect)> = l.rects();
             let panes: Vec<PaneView> = l
                 .panes
@@ -1363,7 +1675,6 @@ impl Render for Workspace {
             .iter()
             .flat_map(|v| v.tabs.iter().map(move |t| (v.id, t.clone())))
             .collect();
-        self.follow_moves(cx);
         self.sweep(&open, cx);
         let lone = match &root {
             Node::Pane(id) => panes.iter().find(|v| v.id == *id),

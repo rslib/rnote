@@ -7,8 +7,16 @@ use crate::engine::Engine;
 use crate::state::Saved;
 use crate::theme::{Palette, ThemeConfig};
 use crate::vault::EngineHandle;
+use rnote_client::proto::ChangeRecord;
 
-fn setup(cx: &mut TestAppContext) -> (Entity<Vault>, Entity<Sidebar>, &mut VisualTestContext) {
+fn setup(
+    cx: &mut TestAppContext,
+) -> (
+    Entity<Vault>,
+    Entity<Workspace>,
+    Entity<Sidebar>,
+    &mut VisualTestContext,
+) {
     let data = tempfile::tempdir().unwrap().keep();
     cx.update(|cx| {
         gpui_kit::init(cx);
@@ -32,13 +40,31 @@ fn setup(cx: &mut TestAppContext) -> (Entity<Vault>, Entity<Sidebar>, &mut Visua
             v
         })
     });
-    let (sidebar, cx) = cx.add_window_view(|_, cx| Sidebar::new(vault.clone(), cx));
-    (vault, sidebar, cx)
+    let ws = cx.update(|cx| cx.new(|cx| Workspace::new(vault.clone(), cx)));
+    let (sidebar, cx) = cx.add_window_view(|_, cx| Sidebar::new(vault.clone(), ws.clone(), cx));
+    (vault, ws, sidebar, cx)
+}
+
+fn moved(from: &str, to: &str) -> ChangeRecord {
+    ChangeRecord {
+        id: 1,
+        group: None,
+        kind: "move".into(),
+        path: from.into(),
+        path2: Some(to.into()),
+        parent: None,
+        new: None,
+        writer: "agent:x".into(),
+        reason: None,
+        time_ms: 0,
+        state: "done".into(),
+        seq: Some(1),
+    }
 }
 
 #[gpui_kit::test]
 fn a_reveal_opens_the_folders_above_selects_the_row_and_shows_files(cx: &mut TestAppContext) {
-    let (vault, sidebar, cx) = setup(cx);
+    let (vault, ws, sidebar, cx) = setup(cx);
     sidebar.update(cx, |s, _| s.view = View::Recent);
     cx.update(|window, cx| {
         sidebar.update(cx, |s, cx| s.reveal("Projects/DFTracer", window, cx));
@@ -54,5 +80,24 @@ fn a_reveal_opens_the_folders_above_selects_the_row_and_shows_files(cx: &mut Tes
     );
     let focused = cx.update(|window, cx| sidebar.read(cx).focus.is_focused(window));
     assert!(focused, "the tree has the keyboard");
-    assert!(!vault.read_with(cx, |v, _| v.focus_note));
+    assert!(!ws.read_with(cx, |w, _| w.focus_note));
+}
+
+#[gpui_kit::test]
+fn the_selection_follows_a_rename_in_every_sidebar_of_the_vault(cx: &mut TestAppContext) {
+    let (vault, ws, first, cx) = setup(cx);
+    let second = cx.update(|_, cx| cx.new(|cx| Sidebar::new(vault.clone(), ws.clone(), cx)));
+    for s in [&first, &second] {
+        s.update(cx, |s, _| s.selected = Some("Projects/b.md".into()));
+    }
+    vault.update(cx, |v, cx| {
+        v.on_change(moved("Projects/b.md", "Projects/c.md"), false, cx)
+    });
+    cx.run_until_parked();
+    for s in [&first, &second] {
+        assert_eq!(
+            s.read_with(cx, |s, _| s.selected.clone()).as_deref(),
+            Some("Projects/c.md")
+        );
+    }
 }

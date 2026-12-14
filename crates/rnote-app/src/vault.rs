@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::{App, Context, Global, SharedString, Task};
+use gpui_kit::{
+    App, AppContext, Context, Entity, EntityId, EventEmitter, Global, SharedString, Task,
+    WeakEntity,
+};
 use rnote_client::proto::{ChangeRecord, ErrorKind, Event, Op};
 use rnote_core::Resolution;
 
@@ -17,8 +20,8 @@ use crate::paths::{NoteList, Paths};
 use crate::sidebar::{recent, tree};
 use crate::smoke;
 use crate::state::{Saved, VaultState};
-use crate::workspace::PaneArea;
-use crate::workspace::layout::{Axis, Dir, PaneId, renamed};
+use crate::workspace::Workspace;
+use crate::workspace::layout::{Layout, renamed};
 
 /// How long the "Starting" mark waits for the engine before it shows.
 const SLOW_START: Duration = Duration::from_secs(1);
@@ -123,6 +126,21 @@ impl Baseline {
 pub enum PathChange {
     Moved(String, String),
     Deleted(String),
+}
+
+/// What the vault tells every window that shows it, in record order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VaultEvent {
+    /// Tabs, editors and the tree's selection follow it.
+    Path(PathChange),
+    /// Another writer changed a note: its path, text and hash, for its open editors.
+    Disk {
+        path: String,
+        text: String,
+        hash: String,
+    },
+    /// The first tree came from the engine: a main window with no tab opens a note.
+    FirstTree,
 }
 
 /// True when the app may rename or delete: the stream is live, no catch-up runs and
@@ -307,6 +325,40 @@ pub struct EngineHandle(pub Arc<Engine>);
 
 impl Global for EngineHandle {}
 
+/// The open vaults by folder, so every window on a folder shows one `Vault`.
+#[derive(Default)]
+struct Vaults(HashMap<String, WeakEntity<Vault>>);
+
+impl Global for Vaults {}
+
+/// The vault at `path`: the one a window shows now, else a new one. A vault drops with
+/// its last window.
+pub fn open(path: String, cx: &mut App) -> Entity<Vault> {
+    let live = cx
+        .default_global::<Vaults>()
+        .0
+        .get(&path)
+        .and_then(WeakEntity::upgrade);
+    live.unwrap_or_else(|| {
+        let vault = cx.new(|cx| Vault::new(path, cx));
+        share(&vault, cx);
+        vault
+    })
+}
+
+/// Lets `open` give `vault` to the next window on its folder.
+pub fn share(vault: &Entity<Vault>, cx: &mut App) {
+    let path = vault.read(cx).path.clone();
+    let open = &mut cx.default_global::<Vaults>().0;
+    open.retain(|_, v| v.upgrade().is_some());
+    open.insert(path, vault.downgrade());
+}
+
+/// The hash the engine gives `text` on disk, as hex.
+pub fn text_hash(text: &str) -> String {
+    String::from_utf8_lossy(&rnote_core::hash(text.as_bytes()).hex()).into_owned()
+}
+
 /// The text of one note as far as it is known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoteBody {
@@ -350,6 +402,7 @@ pub struct Vault {
     pub fresh: bool,
     /// Counts changes of `files` and of the folded folders, so the tree knows when to rebuild.
     pub tree_rev: u64,
+    /// Fold state and the last note; `layout` is the main window's, as saved.
     pub state: VaultState,
     pub notes: HashMap<String, NoteBody>,
     /// A short line about what the last action did.
@@ -358,19 +411,10 @@ pub struct Vault {
     pub error: Option<String>,
     /// The engine did not answer within a second.
     pub slow_start: bool,
-    /// Moves and deletes since the workspace last looked, so open editors follow
-    /// their note.
-    pub path_changes: Vec<PathChange>,
-    /// The same changes for the sidebar, so its selection follows them.
-    pub sidebar_changes: Vec<PathChange>,
-    /// Notes another writer changed since the workspace last looked: path, text and
-    /// hash, so open editors take the change.
-    pub disk: Vec<(String, String, String)>,
     /// The last writer other than the app of each note, as the change stream names it.
     pub writers: HashMap<String, String>,
-    /// The focused pane's editor takes the keyboard when it shows: set by an action on
-    /// the panes, cleared when the tree takes the keyboard.
-    pub focus_note: bool,
+    /// The windows that show the vault, oldest first: the first is the main window.
+    windows: Vec<WeakEntity<Workspace>>,
     engine: Arc<Engine>,
     watch: Option<Watch>,
     /// The replay cursor of the last change record seen.
@@ -424,11 +468,8 @@ impl Vault {
             notice: None,
             error: None,
             slow_start: false,
-            path_changes: Vec::new(),
-            sidebar_changes: Vec::new(),
-            disk: Vec::new(),
             writers: HashMap::new(),
-            focus_note: true,
+            windows: Vec::new(),
             engine,
             watch: None,
             seq: None,
@@ -526,6 +567,39 @@ impl Vault {
         cx.notify();
     }
 
+    /// The windows that show the vault, the main window first.
+    pub fn windows(&self) -> impl Iterator<Item = Entity<Workspace>> + '_ {
+        self.windows.iter().filter_map(WeakEntity::upgrade)
+    }
+
+    /// The main window: the only one whose layout is saved.
+    pub fn main_window(&self) -> Option<EntityId> {
+        self.windows.first().map(|w| w.entity_id())
+    }
+
+    /// `window` shows the vault from now on.
+    pub fn join(&mut self, window: WeakEntity<Workspace>) {
+        if !self.windows.contains(&window) {
+            self.windows.push(window);
+        }
+    }
+
+    /// Window `id` no longer shows the vault. Gives the new main window when the
+    /// main window left and another stays.
+    pub fn leave(&mut self, id: EntityId) -> Option<WeakEntity<Workspace>> {
+        let main = self.main_window() == Some(id);
+        self.windows.retain(|w| w.entity_id() != id);
+        main.then(|| self.windows.first().cloned()).flatten()
+    }
+
+    /// Saves the vault's state, with `layout` as the main window's when it is given.
+    pub fn keep_state(&mut self, layout: Option<Layout>, cx: &mut App) {
+        if let Some(l) = layout {
+            self.state.layout = l;
+        }
+        self.persist(cx);
+    }
+
     fn persist(&self, cx: &mut App) {
         let state = self.state.clone();
         let saved = cx.global_mut::<Saved>();
@@ -544,7 +618,7 @@ impl Vault {
         }
         self.cache_tree(cx);
         if first {
-            self.pick_first_note(cx);
+            cx.emit(VaultEvent::FirstTree);
         }
         cx.notify();
     }
@@ -568,20 +642,14 @@ impl Vault {
         }
     }
 
-    /// With no tab restored, opens the last note, else the first note of the tree.
-    fn pick_first_note(&mut self, cx: &mut Context<Self>) {
-        if !self.state.layout.paths().is_empty() {
-            return;
-        }
+    /// The note a window with no tab opens: the last note, else the first of the tree.
+    pub fn first_note(&self) -> Option<String> {
         let last = self
             .state
             .last_note
             .clone()
             .filter(|p| self.files.contains(p));
-        let pick = last.or_else(|| tree::first_note(&self.files).map(str::to_string));
-        if let Some(p) = pick {
-            self.open_note(&p, cx);
-        }
+        last.or_else(|| tree::first_note(&self.files).map(str::to_string))
     }
 
     /// Lists the vault. Before the replay baseline is known it waits: a move between
@@ -727,7 +795,7 @@ impl Vault {
 
     /// Follows one change record. A `replay` from `catch_up` reads no note: the
     /// catch-up reads the notes once after the last record, at their final paths.
-    fn on_change(&mut self, record: ChangeRecord, replay: bool, cx: &mut Context<Self>) {
+    pub(crate) fn on_change(&mut self, record: ChangeRecord, replay: bool, cx: &mut Context<Self>) {
         if !is_new(self.seq, &record) {
             return;
         }
@@ -882,37 +950,55 @@ impl Vault {
         let path = path.to_string();
         cx.spawn(async move |this, cx| {
             let r = read.await;
-            this.update(cx, |v, cx| {
-                let Some(to_editors) = v.reads.finish(&path, id) else {
-                    return;
-                };
-                let body = match r {
-                    Ok(n) => {
-                        let (body, text) = read_body(n);
-                        if to_editors && let Some((text, hash)) = text {
-                            v.disk.push((path.clone(), text, hash));
-                        }
-                        body
-                    }
-                    Err(_) => NoteBody::Gone,
-                };
-                if let Some(slot) = v.notes.get_mut(&path) {
-                    *slot = body;
-                    cx.notify();
-                }
-            })
-            .ok();
+            this.update(cx, |v, cx| v.read_done(&path, id, r, cx)).ok();
         })
         .detach();
     }
 
-    pub fn open_note(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.focus_note = true;
-        self.state.layout.open(path);
+    /// The reply of read `id` of `path`; with `to_editors` its text goes to the
+    /// open editors of every window.
+    fn read_done(
+        &mut self,
+        path: &str,
+        id: u64,
+        r: Result<Read, EngineError>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(to_editors) = self.reads.finish(path, id) else {
+            return;
+        };
+        let body = match r {
+            Ok(n) => {
+                let (body, text) = read_body(n);
+                if to_editors && let Some((text, hash)) = text {
+                    cx.emit(VaultEvent::Disk {
+                        path: path.to_string(),
+                        text,
+                        hash,
+                    });
+                }
+                body
+            }
+            Err(_) => NoteBody::Gone,
+        };
+        if let Some(slot) = self.notes.get_mut(path) {
+            *slot = body;
+            cx.notify();
+        }
+    }
+
+    /// A window opened `path`: it is the last note, and it loads.
+    pub fn opened(&mut self, path: &str, cx: &mut Context<Self>) {
         self.state.last_note = Some(path.to_string());
         self.load_note(path, cx);
-        self.persist(cx);
-        cx.notify();
+    }
+
+    /// An editor saved `text` over `path` and has no edit since, so a new editor of
+    /// the note starts from it.
+    pub fn took_save(&mut self, path: &str, text: String) {
+        let hash = text_hash(&text);
+        self.notes
+            .insert(path.to_string(), NoteBody::Text(text.into(), hash.into()));
     }
 
     /// The note a wiki link `target` goes to, as the engine resolves it.
@@ -932,37 +1018,31 @@ impl Vault {
         }
     }
 
-    /// Cmd+click on a link: opens its note in a new tab, or in a new pane with `split`.
-    pub fn open_link(&mut self, target: &str, split: bool, cx: &mut Context<Self>) {
-        let Some(path) = self.resolve_link(target) else {
-            self.set_notice(format!("No note named {target}."), cx);
-            return;
-        };
-        if split {
-            self.split(Axis::Row, cx);
-        }
-        self.open_note(&path, cx);
-    }
-
     /// Writes `text` over `path` if its hash is still `base`. On a conflict it reads
-    /// the note, so the editor can merge with what is on disk.
+    /// the note, so the editor can merge with what is on disk. Before the engine has
+    /// opened the vault there is no vault to write to, so the save fails.
     pub fn save(
         &self,
         path: &str,
         text: String,
         base: String,
     ) -> impl Future<Output = Save> + use<> {
-        let write = self.call::<Written>(Op::Write {
-            path: path.to_string(),
-            base,
-            text,
-            reason: None,
-            lossy: false,
+        let write = self.name.is_some().then(|| {
+            self.call::<Written>(Op::Write {
+                path: path.to_string(),
+                base,
+                text,
+                reason: None,
+                lossy: false,
+            })
         });
         let engine = self.engine.clone();
         let name = self.name.clone();
         let path = path.to_string();
         async move {
+            let Some(write) = write else {
+                return Save::Failed;
+            };
             match write.await {
                 Ok(w) => match w.hash {
                     Some(h) => Save::Saved(h),
@@ -986,27 +1066,33 @@ impl Vault {
         }
     }
 
-    /// Cmd+N: makes the first free `Untitled.md` in the vault root and opens it.
-    pub fn new_note(&mut self, cx: &mut Context<Self>) {
+    /// Cmd+N: makes the first free `Untitled.md` in the vault root. Gives its path
+    /// once it is made.
+    pub fn new_note(&mut self, cx: &mut Context<Self>) -> Task<Option<String>> {
         let path = tree::untitled(&self.files);
-        self.create_and_open(path, String::new(), cx);
+        self.create(path, String::new(), cx)
     }
 
-    /// Today on the start page: opens `Daily/<date>.md`, made with the date as its
-    /// title when it is not there.
-    pub fn open_today(&mut self, cx: &mut Context<Self>) {
+    /// Today on the start page: `Daily/<date>.md`, made with the date as its title
+    /// when it is not there. Gives its path once it is there.
+    pub fn today(&mut self, cx: &mut Context<Self>) -> Task<Option<String>> {
         let now = recent::now_ms();
         let date = recent::iso_date(recent::day_of(now, recent::local_offset(now)));
         let path = format!("Daily/{date}.md");
         if self.files.contains(&path) {
-            self.open_note(&path, cx);
+            Task::ready(Some(path))
         } else {
-            self.create_and_open(path, format!("# {date}\n\n"), cx);
+            self.create(path, format!("# {date}\n\n"), cx)
         }
     }
 
-    /// Makes the note `path` with `text` and opens it.
-    fn create_and_open(&mut self, path: String, text: String, cx: &mut Context<Self>) {
+    /// Makes the note `path` with `text`. Gives `path` once it is made.
+    fn create(
+        &mut self,
+        path: String,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<String>> {
         self.error = None;
         let create = self.call::<Written>(Op::Create {
             path: path.clone(),
@@ -1024,14 +1110,17 @@ impl Vault {
                     let hash = w.hash.unwrap_or_default();
                     v.notes
                         .insert(path.clone(), NoteBody::Text(text.into(), hash.into()));
-                    v.open_note(&path, cx);
                     v.refresh_tree(cx);
+                    Some(path)
                 }
-                Err(e) => v.fail(format!("Cannot make {path}: {e}"), cx),
+                Err(e) => {
+                    v.fail(format!("Cannot make {path}: {e}"), cx);
+                    None
+                }
             })
-            .ok();
+            .ok()
+            .flatten()
         })
-        .detach();
     }
 
     /// True when the app may rename or delete now; else shows why not.
@@ -1097,13 +1186,13 @@ impl Vault {
         .detach();
     }
 
-    /// Follows a move in the open tabs, the loaded notes and the tree. A read of the
-    /// old path is dropped; with `read` an open note is read at the new path.
+    /// Follows a move in the loaded notes and the tree, and tells the windows. A read
+    /// of the old path is dropped; with `read` an open note is read at the new path.
     fn moved(&mut self, from: &str, to: &str, read: bool, cx: &mut Context<Self>) {
-        self.state.layout.rename_path(from, to);
-        let change = PathChange::Moved(from.to_string(), to.to_string());
-        self.sidebar_changes.push(change.clone());
-        self.path_changes.push(change);
+        cx.emit(VaultEvent::Path(PathChange::Moved(
+            from.to_string(),
+            to.to_string(),
+        )));
         self.reads.forget(from);
         self.state.last_note = self
             .state
@@ -1190,13 +1279,10 @@ impl Vault {
         .detach();
     }
 
-    /// Drops a deleted note from the tabs, the loaded notes and the tree. Its editors
-    /// go with their tabs; one with unsaved edits keeps them.
+    /// Drops a deleted note from the loaded notes and the tree, and tells the windows.
+    /// Its editors go with their tabs; one with unsaved edits keeps them.
     fn forget(&mut self, path: &str, cx: &mut Context<Self>) {
-        self.state.layout.remove_path(path);
-        let change = PathChange::Deleted(path.to_string());
-        self.sidebar_changes.push(change.clone());
-        self.path_changes.push(change);
+        cx.emit(VaultEvent::Path(PathChange::Deleted(path.to_string())));
         self.reads.forget(path);
         self.notes.remove(path);
         self.writers.remove(path);
@@ -1289,84 +1375,9 @@ impl Vault {
             self.toggle_folder(path, false, cx);
         }
     }
-
-    /// Splits the focused pane: side by side or stacked, whichever keeps each pane
-    /// at least 480 by 280 px. With no room it shows a notice and returns false.
-    pub fn split(&mut self, axis: Axis, cx: &mut Context<Self>) -> bool {
-        let done = match cx.try_global::<PaneArea>() {
-            Some(&PaneArea { w, h }) => self.state.layout.split_in(axis, w, h).is_some(),
-            // No frame has drawn yet, so the pane size is not known.
-            None => {
-                self.state.layout.split(axis);
-                true
-            }
-        };
-        if !done {
-            self.set_notice("No room for another split".into(), cx);
-            return false;
-        }
-        self.focus_note = true;
-        self.persist(cx);
-        cx.notify();
-        true
-    }
-
-    /// The tab `path` of pane `pane` is the preview a split started with.
-    pub fn is_preview(&self, pane: PaneId, path: &str) -> bool {
-        let l = &self.state.layout;
-        l.panes
-            .iter()
-            .any(|p| p.id == pane && p.preview.as_deref() == Some(path))
-    }
-
-    /// A double-click on a preview tab, or typing in it, makes it a normal tab.
-    pub fn keep_tab(&mut self, pane: PaneId, path: &str, cx: &mut Context<Self>) {
-        if self.state.layout.keep(pane, path) {
-            self.persist(cx);
-            cx.notify();
-        }
-    }
-
-    pub fn close_tab(&mut self, cx: &mut Context<Self>) {
-        self.focus_note = true;
-        self.state.layout.close_tab();
-        self.persist(cx);
-        cx.notify();
-    }
-
-    pub fn select_tab(&mut self, n: usize, cx: &mut Context<Self>) {
-        self.focus_note = true;
-        self.state.layout.select_tab(n);
-        self.remember_current(cx);
-    }
-
-    pub fn move_focus(&mut self, dir: Dir, cx: &mut Context<Self>) {
-        self.focus_note = true;
-        self.state.layout.move_focus(dir);
-        self.remember_current(cx);
-    }
-
-    pub fn focus_tab(&mut self, pane: PaneId, tab: usize, cx: &mut Context<Self>) {
-        self.focus_note = true;
-        self.state.layout.focus_tab(pane, tab);
-        self.remember_current(cx);
-    }
-
-    pub fn focus_pane(&mut self, pane: PaneId, cx: &mut Context<Self>) {
-        if self.state.layout.focused != pane {
-            self.state.layout.focus(pane);
-            self.remember_current(cx);
-        }
-    }
-
-    fn remember_current(&mut self, cx: &mut Context<Self>) {
-        if let Some(p) = self.state.layout.current() {
-            self.state.last_note = Some(p.to_string());
-        }
-        self.persist(cx);
-        cx.notify();
-    }
 }
+
+impl EventEmitter<VaultEvent> for Vault {}
 
 impl Vault {
     /// Reads the newest changes for the Recent view; live ones join from the stream.
@@ -1495,14 +1506,6 @@ impl Vault {
     /// The backlinks of `path` as last read, without reading them again.
     pub fn loaded_backlinks(&self, path: &str) -> &[Backlink] {
         self.backlinks.get(path).map_or(&[], |b| &b.rows)
-    }
-
-    /// A click on a row of Recent or the backlinks: opens the note, in a new pane with `split`.
-    pub fn open_from_list(&mut self, path: &str, split: bool, cx: &mut Context<Self>) {
-        if split {
-            self.split(Axis::Row, cx);
-        }
-        self.open_note(path, cx);
     }
 
     /// Undo on an agent row of Recent: rolls back that change. The engine's error,
@@ -1937,6 +1940,46 @@ mod tests {
             "A.md changed since you asked to delete it, so it was not deleted."
         );
         assert_eq!(delete_error("A.md", &e(None)), "Cannot delete A.md: x");
+    }
+
+    #[gpui_kit::test]
+    fn every_window_sees_a_rename_and_an_outside_edit(cx: &mut gpui_kit::TestAppContext) {
+        use crate::workspace::windows::{draw, editor_text, setup, window};
+        let vault = setup(cx);
+        let (wa, a) = window(cx);
+        let (wb, b) = window(cx);
+        for w in [&a, &b] {
+            w.update(cx, |w, cx| w.open_note("A.md", cx));
+        }
+        draw(wa, cx);
+        draw(wb, cx);
+        let c = (0, "C.md".to_string());
+        vault.update(cx, |v, cx| {
+            v.on_change(change(1, "move", "A.md", Some("C.md")), false, cx)
+        });
+        cx.run_until_parked();
+        for w in [&a, &b] {
+            let now = w.read_with(cx, |w, _| w.current().map(str::to_string));
+            assert_eq!(now.as_deref(), Some("C.md"), "the tab followed");
+            assert!(
+                cx.read(|cx| editor_text(w, &c, cx)).is_some(),
+                "the editor followed"
+            );
+        }
+        let text = "# A\n\nalpha, from outside\n";
+        vault.update(cx, |v, cx| {
+            let id = v.reads.start("C.md", true);
+            let read = Read {
+                text: text.into(),
+                hash: text_hash(text),
+                lossy: Some(false),
+            };
+            v.read_done("C.md", id, Ok(read), cx);
+        });
+        cx.run_until_parked();
+        for w in [&a, &b] {
+            assert_eq!(cx.read(|cx| editor_text(w, &c, cx)).as_deref(), Some(text));
+        }
     }
 
     #[test]

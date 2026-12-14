@@ -9,8 +9,9 @@
 //! one conflict (`conflict`). It keeps both versions and waits for the file to hold
 //! them (`kept`). It Cmd+clicks the note's first wiki link (`link`), then opens the
 //! finder with Cmd+K, types the first note's name and inserts a link to it with Cmd+L
-//! (`finder`). Last it types into the new note and quits at once; the quit must save
-//! that last edit first.
+//! (`finder`), and finds a word with Cmd+F (`find`). It moves the first note's tab to a
+//! new window and waits for that window to show it alone (`moved`). Last it types into
+//! the linked note and quits at once; the quit must save that last edit first.
 
 use std::collections::BTreeSet;
 use std::process::exit;
@@ -43,6 +44,7 @@ const EDIT_STEPS: &[&str] = &[
     "link",
     "finder",
     "find",
+    "moved",
 ];
 
 struct Smoke {

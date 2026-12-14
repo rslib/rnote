@@ -340,19 +340,32 @@ impl Layout {
     /// except the last pane. Returns whether a pane closed.
     pub fn close_tab(&mut self) -> bool {
         let f = self.focused;
-        let Some(p) = self.pane_mut(f) else {
+        let p = self.focused_pane();
+        match p.tabs.get(p.active).cloned() {
+            Some(path) => self.close(f, &path),
+            None => self.close_pane(f),
+        }
+    }
+
+    /// Closes tab `path` of pane `id` by the rules of `close_tab`, whether or not the
+    /// pane has the focus. Returns whether a pane closed.
+    pub fn close(&mut self, id: PaneId, path: &str) -> bool {
+        let Some(p) = self.pane_mut(id) else {
             return false;
         };
-        if p.tabs.is_empty() {
-            return self.close_pane(f);
-        }
-        let gone = p.tabs.remove(p.active);
-        if p.preview.as_ref() == Some(&gone) {
+        let Some(i) = p.tabs.iter().position(|t| t == path) else {
+            return false;
+        };
+        p.tabs.remove(i);
+        if p.preview.as_deref() == Some(path) {
             p.preview = None;
+        }
+        if i < p.active {
+            p.active -= 1;
         }
         p.active = p.active.min(p.tabs.len().saturating_sub(1));
         if p.tabs.is_empty() {
-            return self.close_pane(f);
+            return self.close_pane(id);
         }
         false
     }
@@ -621,6 +634,24 @@ mod tests {
         assert!(l.is_valid());
         assert!(!l.close_tab(), "pane 0 still has a second tab");
         assert_eq!(l.current(), Some("a.md"));
+    }
+
+    #[test]
+    fn a_tab_closes_in_a_pane_without_the_focus() {
+        let mut l = Layout::default();
+        l.open("a.md");
+        l.open("b.md");
+        l.open("c.md");
+        l.split(Axis::Row);
+        assert!(!l.close(0, "a.md"));
+        assert_eq!(l.pane(0).unwrap().tabs, ["b.md", "c.md"]);
+        assert_eq!(l.pane(0).unwrap().active, 1, "c stays the open tab");
+        assert_eq!(l.focused, 1, "the focus stays");
+        assert!(!l.close(0, "x.md"), "no such tab");
+        l.close(0, "c.md");
+        assert!(l.close(0, "b.md"), "the emptied pane closes");
+        assert_eq!(l.panes.len(), 1);
+        assert!(l.is_valid());
     }
 
     #[test]

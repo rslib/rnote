@@ -29,7 +29,8 @@ use crate::style::{
     tree_guide_x, tree_slot_x, tree_text_x,
 };
 use crate::theme::{Look, Palette, fill, tint};
-use crate::vault::{Vault, followed};
+use crate::vault::{Vault, VaultEvent, followed};
+use crate::workspace::Workspace;
 use recent::Item;
 use tree::{Row, RowKind};
 
@@ -48,6 +49,8 @@ struct Renaming {
 
 pub struct Sidebar {
     vault: Entity<Vault>,
+    /// The panes of the same window: notes open there, and the tree's open row.
+    workspace: Entity<Workspace>,
     focus: FocusHandle,
     rows: Vec<Row>,
     rev: Option<u64>,
@@ -67,16 +70,24 @@ impl Focusable for Sidebar {
 }
 
 impl Sidebar {
-    pub fn new(vault: Entity<Vault>, cx: &mut Context<Self>) -> Sidebar {
-        let sub = cx.observe(&vault, |this: &mut Sidebar, vault, cx| {
-            let changes = vault.update(cx, |v, _| std::mem::take(&mut v.sidebar_changes));
-            if let Some(sel) = this.selected.take() {
-                this.selected = followed(&sel, &changes);
+    pub fn new(
+        vault: Entity<Vault>,
+        workspace: Entity<Workspace>,
+        cx: &mut Context<Self>,
+    ) -> Sidebar {
+        let events = cx.subscribe(&vault, |this: &mut Sidebar, _, ev: &VaultEvent, cx| {
+            if let VaultEvent::Path(change) = ev
+                && let Some(sel) = this.selected.take()
+            {
+                this.selected = followed(&sel, std::slice::from_ref(change));
+                cx.notify();
             }
-            cx.notify();
         });
+        let vault_sub = cx.observe(&vault, |_, _, cx| cx.notify());
+        let panes = cx.observe(&workspace, |_, _, cx| cx.notify());
         Sidebar {
             vault,
+            workspace,
             focus: cx.focus_handle(),
             rows: Vec::new(),
             rev: None,
@@ -85,7 +96,7 @@ impl Sidebar {
             scroll: UniformListScrollHandle::new(),
             view: View::Files,
             agents_only: false,
-            _subs: vec![sub],
+            _subs: vec![events, vault_sub, panes],
         }
     }
 
@@ -117,8 +128,8 @@ impl Sidebar {
             for dir in tree::folders_to(folder) {
                 v.set_folder_open(dir, true, cx);
             }
-            v.focus_note = false;
         });
+        self.workspace.update(cx, |w, _| w.focus_note = false);
         self.sync_rows(cx);
         if let Some(ix) = self.index_of(folder) {
             self.select(ix, cx);
@@ -143,7 +154,8 @@ impl Sidebar {
                     .update(cx, |v, cx| v.toggle_folder(&row.path, alt, cx));
             }
             RowKind::Note => {
-                self.vault.update(cx, |v, cx| v.open_note(&row.path, cx));
+                self.workspace
+                    .update(cx, |w, cx| w.open_note(&row.path, cx));
             }
         }
     }
@@ -200,7 +212,8 @@ impl Sidebar {
                 }
             }
             RowKind::Note => {
-                self.vault.update(cx, |v, cx| v.open_note(&row.path, cx));
+                self.workspace
+                    .update(cx, |w, cx| w.open_note(&row.path, cx));
             }
         }
     }
@@ -242,7 +255,7 @@ impl Sidebar {
             i.focus(window, cx);
             i.select_all(window, cx);
         });
-        self.vault.update(cx, |v, _| v.focus_note = false);
+        self.workspace.update(cx, |w, _| w.focus_note = false);
         self.renaming = Some(Renaming {
             path: row.path,
             input,
@@ -424,13 +437,13 @@ impl Sidebar {
                 MouseButton::Right,
                 cx.listener(move |this, _, window, cx| {
                     window.focus(&this.focus, cx);
-                    this.vault.update(cx, |v, _| v.focus_note = false);
+                    this.workspace.update(cx, |w, _| w.focus_note = false);
                     this.select(ix, cx);
                 }),
             )
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 window.focus(&this.focus, cx);
-                this.vault.update(cx, |v, _| v.focus_note = false);
+                this.workspace.update(cx, |w, _| w.focus_note = false);
                 this.activate(ix, ev.modifiers().alt, cx);
             }))
             .context_menu(move |menu, _, _| {
@@ -595,8 +608,8 @@ impl Sidebar {
                 )
             })
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                this.vault.update(cx, |v, cx| {
-                    v.open_from_list(&path, ev.modifiers().platform, cx)
+                this.workspace.update(cx, |w, cx| {
+                    w.open_from_list(&path, ev.modifiers().platform, cx)
                 });
             }))
             .into_any_element()
@@ -705,7 +718,7 @@ impl Render for Sidebar {
                 home_short(&v.path, std::env::var("HOME").ok().as_deref()),
                 v.slow_start,
                 v.fresh,
-                v.state.layout.current().map(str::to_string),
+                self.workspace.read(cx).current().map(str::to_string),
                 self.rows.len(),
                 v.agents().to_vec(),
                 v.engine_down(),
