@@ -309,7 +309,7 @@ impl Shell {
         window.set_window_title(&vault.read(cx).title());
         let app = cx.global::<Saved>().app.clone();
         actions::set_menus(&app, cx);
-        crate::shot::start(vault.clone(), cx);
+        crate::shot::start(vault.clone(), workspace.clone(), cx);
         self.open = Some(Open {
             vault,
             sidebar,
@@ -539,11 +539,15 @@ impl Render for Shell {
             }))
             .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
                 this.close_finder(window, cx);
-                this.with_vault(cx, |v, cx| v.split(Axis::Row, cx));
+                this.with_vault(cx, |v, cx| {
+                    v.split(Axis::Row, cx);
+                });
             }))
             .on_action(cx.listener(|this, _: &SplitDown, window, cx| {
                 this.close_finder(window, cx);
-                this.with_vault(cx, |v, cx| v.split(Axis::Column, cx));
+                this.with_vault(cx, |v, cx| {
+                    v.split(Axis::Column, cx);
+                });
             }))
             .on_action(cx.listener(|this, _: &FocusLeft, window, cx| {
                 this.close_finder(window, cx);

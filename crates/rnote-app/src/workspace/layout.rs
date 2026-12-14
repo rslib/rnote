@@ -38,6 +38,28 @@ pub struct Pane {
     /// Vault-relative note paths.
     pub tabs: Vec<String>,
     pub active: usize,
+    /// The tab that the next note opened in this pane replaces: the copy a new split
+    /// starts with, until the user types in it or double-clicks its tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<String>,
+}
+
+/// The least size of a pane, in px: a narrower split stacks, a lower one is refused.
+pub const PANE_MIN_W: f32 = 480.0;
+pub const PANE_MIN_H: f32 = 280.0;
+
+/// The way to split a pane of `w` x `h` px when the user asks for `asked`: that way
+/// when both halves keep the least size, else the other way when that fits, else none.
+pub fn split_room(w: f32, h: f32, asked: Axis) -> Option<Axis> {
+    let fits = |a: Axis| match a {
+        Axis::Row => w / 2.0 >= PANE_MIN_W,
+        Axis::Column => h / 2.0 >= PANE_MIN_H,
+    };
+    let other = match asked {
+        Axis::Row => Axis::Column,
+        Axis::Column => Axis::Row,
+    };
+    [asked, other].into_iter().find(|&a| fits(a))
 }
 
 /// A pane's place in the window, as fractions of its width and height.
@@ -65,6 +87,7 @@ impl Default for Layout {
                 id: 0,
                 tabs: Vec::new(),
                 active: 0,
+                preview: None,
             }],
             focused: 0,
             next: 1,
@@ -221,17 +244,51 @@ impl Layout {
         v
     }
 
-    /// Opens `path` in the focused pane: switches to its tab or adds one.
+    /// Opens `path` in the focused pane: switches to its tab, else takes the place of
+    /// the pane's preview tab, else adds a tab.
     pub fn open(&mut self, path: &str) {
         let f = self.focused;
         let Some(p) = self.pane_mut(f) else { return };
-        match p.tabs.iter().position(|t| t == path) {
-            Some(i) => p.active = i,
+        if let Some(i) = p.tabs.iter().position(|t| t == path) {
+            p.active = i;
+            return;
+        }
+        let preview = p.preview.take();
+        match preview.and_then(|v| p.tabs.iter().position(|t| *t == v)) {
+            Some(i) => {
+                p.tabs[i] = path.to_string();
+                p.active = i;
+            }
             None => {
                 p.tabs.push(path.to_string());
                 p.active = p.tabs.len() - 1;
             }
         }
+    }
+
+    /// Makes the preview tab `path` of pane `id` a normal tab. Returns false when it was
+    /// not the preview.
+    pub fn keep(&mut self, id: PaneId, path: &str) -> bool {
+        match self.pane_mut(id) {
+            Some(p) if p.preview.as_deref() == Some(path) => {
+                p.preview = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Splits the focused pane in a window area of `w` x `h` px, on the axis that
+    /// `split_room` picks. Returns that axis, or none and changes nothing.
+    pub fn split_in(&mut self, asked: Axis, w: f32, h: f32) -> Option<Axis> {
+        let r = self
+            .rects()
+            .into_iter()
+            .find(|(id, _)| *id == self.focused)
+            .map(|(_, r)| r)?;
+        let axis = split_room(w * r.w, h * r.h, asked)?;
+        self.split(axis);
+        Some(axis)
     }
 
     /// Cmd+1 to Cmd+8 pick that tab; 9 picks the last.
@@ -268,12 +325,13 @@ impl Layout {
         let at = self.focused;
         let new = self.next;
         self.next += 1;
-        let tabs: Vec<String> = self.current().map(|s| s.to_string()).into_iter().collect();
+        let copy = self.current().map(|s| s.to_string());
         split_at(&mut self.root, at, axis, new);
         self.panes.push(Pane {
             id: new,
-            tabs,
+            tabs: copy.iter().cloned().collect(),
             active: 0,
+            preview: copy,
         });
         self.focused = new;
     }
@@ -288,7 +346,10 @@ impl Layout {
         if p.tabs.is_empty() {
             return self.close_pane(f);
         }
-        p.tabs.remove(p.active);
+        let gone = p.tabs.remove(p.active);
+        if p.preview.as_ref() == Some(&gone) {
+            p.preview = None;
+        }
         p.active = p.active.min(p.tabs.len().saturating_sub(1));
         if p.tabs.is_empty() {
             return self.close_pane(f);
@@ -377,6 +438,9 @@ impl Layout {
             p.active = active
                 .and_then(|a| p.tabs.iter().position(|t| *t == a))
                 .unwrap_or(0);
+            if let Some(n) = p.preview.as_deref().and_then(|v| renamed(v, from, to)) {
+                p.preview = Some(n);
+            }
         }
     }
 
@@ -387,6 +451,9 @@ impl Layout {
         for p in &mut self.panes {
             let open = p.tabs.get(p.active).cloned();
             p.tabs.retain(|t| !gone(t));
+            if p.preview.as_ref().is_some_and(gone) {
+                p.preview = None;
+            }
             p.active = match open {
                 Some(o) if !gone(&o) => p.tabs.iter().position(|t| *t == o).unwrap_or(0),
                 _ => p.active.min(p.tabs.len().saturating_sub(1)),
@@ -422,6 +489,99 @@ mod tests {
         l.open("a.md");
         l.open("b.md");
         l
+    }
+
+    #[test]
+    fn a_split_starts_with_a_preview_that_the_next_note_replaces() {
+        let mut l = Layout::default();
+        l.open("a.md");
+        l.split(Axis::Row);
+        assert_eq!(l.focused_pane().preview.as_deref(), Some("a.md"));
+        l.open("b.md");
+        assert_eq!(
+            l.focused_pane().tabs,
+            ["b.md"],
+            "b takes the preview's place"
+        );
+        assert_eq!(l.focused_pane().preview, None);
+        l.open("c.md");
+        assert_eq!(l.focused_pane().tabs, ["b.md", "c.md"], "b is a normal tab");
+        // A kept preview stays when the next note opens.
+        l.split(Axis::Row);
+        let id = l.focused;
+        assert!(l.keep(id, "c.md"));
+        l.open("d.md");
+        assert_eq!(l.focused_pane().tabs, ["c.md", "d.md"]);
+        // Opening a note that is already a tab only switches to it.
+        l.split(Axis::Row);
+        l.open("d.md");
+        assert_eq!(l.focused_pane().tabs, ["d.md"]);
+        assert_eq!(l.focused_pane().preview.as_deref(), Some("d.md"));
+        // The preview follows a rename and goes with a delete.
+        l.rename_path("d.md", "e.md");
+        assert_eq!(l.focused_pane().preview.as_deref(), Some("e.md"));
+        l.open("f.md");
+        assert_eq!(l.focused_pane().tabs, ["f.md"]);
+        let back = serde_json::from_str::<Layout>(&serde_json::to_string(&l).unwrap()).unwrap();
+        assert_eq!(back, l);
+    }
+
+    #[test]
+    fn an_old_state_file_has_no_preview() {
+        let json = r#"{"root":{"Pane":0},"panes":[{"id":0,"tabs":["a.md"],"active":0}],"focused":0,"next":1}"#;
+        let l: Layout = serde_json::from_str(json).unwrap();
+        assert!(l.is_valid());
+        assert_eq!(l.panes[0].preview, None);
+    }
+
+    /// The window area left for panes: the window less the sidebar when it is beside
+    /// the page (the 975 px rule), with the full height.
+    fn area(w: f32, h: f32) -> (f32, f32) {
+        let side = if crate::style::sidebar_docked(w) {
+            crate::style::SIDEBAR_W
+        } else {
+            0.0
+        };
+        (w - side, h)
+    }
+
+    /// What 1, 2 and 3 notes in splits become, each split asked side by side.
+    fn splits(w: f32, h: f32) -> Vec<Option<Axis>> {
+        let (w, h) = area(w, h);
+        let mut l = Layout::default();
+        l.open("a.md");
+        (0..2).map(|_| l.split_in(Axis::Row, w, h)).collect()
+    }
+
+    #[test]
+    fn a_split_keeps_each_pane_at_least_480_by_280() {
+        // 1280x820: 1030 px beside the sidebar, so two panes sit side by side; a third stacks.
+        assert_eq!(splits(1280.0, 820.0), [Some(Axis::Row), Some(Axis::Column)]);
+        // 800x820: the sidebar hides; 800 px still stacks, and a third has no room.
+        assert_eq!(splits(800.0, 820.0), [Some(Axis::Column), None]);
+        // 2560x1440: 2310 px beside the sidebar, so three notes sit side by side at 577 px.
+        assert_eq!(splits(2560.0, 1440.0), [Some(Axis::Row), Some(Axis::Row)]);
+        let (w, h) = area(2560.0, 1440.0);
+        let mut l = Layout::default();
+        l.open("a.md");
+        l.split_in(Axis::Row, w, h);
+        l.split_in(Axis::Row, w, h);
+        assert_eq!(l.panes.len(), 3);
+        assert_eq!(
+            l.split_in(Axis::Row, w, h),
+            Some(Axis::Column),
+            "a 577 px pane stacks"
+        );
+        // One pane is always fine; a refused split changes nothing.
+        let mut l = Layout::default();
+        let before = l.clone();
+        assert_eq!(l.split_in(Axis::Row, 600.0, 500.0), None);
+        assert_eq!(l, before);
+        // A stack asked for goes side by side when only that fits.
+        assert_eq!(split_room(1100.0, 500.0, Axis::Column), Some(Axis::Row));
+        assert_eq!(split_room(960.0, 560.0, Axis::Row), Some(Axis::Row));
+        assert_eq!(split_room(959.0, 560.0, Axis::Row), Some(Axis::Column));
+        assert_eq!(split_room(959.0, 559.0, Axis::Row), None);
     }
 
     #[test]

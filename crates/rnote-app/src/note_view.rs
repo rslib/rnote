@@ -96,6 +96,32 @@ pub fn line_at(text: &str, at: usize) -> &str {
     text[start..end].trim()
 }
 
+/// A source line as it reads: no list, task, quote or heading mark in front and each
+/// `[[target|alias]]` as its shown text.
+pub fn plain(line: &str) -> String {
+    let mut s = line.trim_start();
+    for mark in ["- [ ] ", "- [x] ", "- [X] ", "- ", "* ", "+ ", "> "] {
+        if let Some(rest) = s.strip_prefix(mark) {
+            s = rest;
+            break;
+        }
+    }
+    let s = s.trim_start_matches('#').trim_start();
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(open) = rest.find("[[") {
+        let Some(close) = rest[open..].find("]]").map(|i| open + i) else {
+            break;
+        };
+        out.push_str(rest[..open].trim_end_matches('!'));
+        let inner = &rest[open + 2..close];
+        out.push_str(inner.rsplit('|').next().unwrap_or(inner));
+        rest = &rest[close + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// `s` with at most `max` characters, the last one an ellipsis when it was longer.
 pub fn cut(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -514,6 +540,21 @@ mod tests {
         assert_eq!(line_at(text, text.len()), "last");
         assert_eq!(line_at(text, text.len() + 9), "last", "past the end");
         assert_eq!(line_at("a\u{e9}b", 2), "a\u{e9}b", "inside a char");
+    }
+
+    #[test]
+    fn a_backlink_line_reads_without_its_marks() {
+        assert_eq!(
+            plain("- Checkpoint study: see [[Checkpoint IO at scale]]."),
+            "Checkpoint study: see Checkpoint IO at scale."
+        );
+        assert_eq!(plain("- [x] Ask [[Mohan 2021|Mohan]]"), "Ask Mohan");
+        assert_eq!(plain("> See ![[Plot]] and [[A]]"), "See Plot and A");
+        assert_eq!(
+            plain("## Notes on [[A"),
+            "Notes on [[A",
+            "an open link stays"
+        );
     }
 
     #[test]

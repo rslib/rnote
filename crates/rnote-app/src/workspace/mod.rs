@@ -11,9 +11,9 @@ use std::time::Duration;
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, AsyncWindowContext, Context, Entity, EntityId, Focusable, Keystroke,
-    Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, Subscription, Window,
-    WindowControlArea, div, px,
+    AnyElement, App, AsyncWindowContext, ClickEvent, Context, Entity, EntityId, Focusable,
+    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, Subscription,
+    Window, WindowControlArea, div, px,
 };
 
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
@@ -23,8 +23,8 @@ use crate::note_view::{self, StartAction};
 use crate::sidebar;
 use crate::smoke;
 use crate::style::{
-    BANNER_GAP, BANNER_H, FOCUS_DOT, HEADER_H, HINT, LATE_DOT, LATE_DOT_GAP, MEDIUM, PAGE_TOP,
-    Page, RADIUS, RAIL_MIN, RAIL_W, SEARCH_FILL, SEARCH_H, SEARCH_W, SIDEBAR_W, SMALL_PX, TAB_GAP,
+    BANNER_GAP, BANNER_H, BUTTON_GAP, FOCUS_DOT, HEADER_H, HINT, LATE_DOT, LATE_DOT_GAP, MEDIUM,
+    PAGE_TOP, Page, RADIUS, RAIL_MIN, RAIL_W, SEARCH_FILL, SEARCH_H, SIDEBAR_W, SMALL_PX, TAB_GAP,
     TAB_LINE_UNFOCUSED, TAB_MAX_W, TAB_MIN_W, TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, UI_PX, UNDERLINE,
     sidebar_docked, toggle_x,
 };
@@ -42,10 +42,11 @@ struct PaneView {
     body: Option<NoteBody>,
     focused: bool,
     width: f32,
-    /// The pane touches the window top, and its left or right edge.
+    /// The pane touches the window top and its left edge.
     top: bool,
     left: bool,
-    right: bool,
+    /// The tab the split started with, until the user keeps it.
+    preview: Option<String>,
 }
 
 /// What the strips and pages of one frame share.
@@ -78,6 +79,15 @@ pub struct SidebarHidden(pub bool);
 
 impl gpui_kit::Global for SidebarHidden {}
 
+/// The window area the panes share, in px, for the split rule.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PaneArea {
+    pub w: f32,
+    pub h: f32,
+}
+
+impl gpui_kit::Global for PaneArea {}
+
 /// True when the sidebar sits beside the page: the window is wide enough and the
 /// user has not hidden it.
 pub fn sidebar_beside(window_w: f32, cx: &App) -> bool {
@@ -86,8 +96,27 @@ pub fn sidebar_beside(window_w: f32, cx: &App) -> bool {
 
 /// The button that shows and hides the sidebar, after the window buttons.
 pub fn sidebar_button(p: Palette) -> impl IntoElement {
+    chrome_button("sidebar-button", IconName::PanelLeft, p, |window, cx| {
+        window.dispatch_action(Box::new(ToggleSidebar), cx);
+    })
+}
+
+/// The Search button beside the sidebar button while the sidebar is hidden.
+fn search_button(p: Palette) -> impl IntoElement {
+    chrome_button("search-button", IconName::Search, p, |window, cx| {
+        window.dispatch_action(Box::new(OpenFinder), cx);
+    })
+}
+
+/// A 16 px icon in a 28 px hit area that fills on hover.
+pub fn chrome_button(
+    id: &'static str,
+    icon: IconName,
+    p: Palette,
+    click: impl Fn(&mut Window, &mut App) + 'static,
+) -> impl IntoElement {
     div()
-        .id("sidebar-button")
+        .id(id)
         .flex_none()
         .self_center()
         .size(px(TOGGLE_HIT))
@@ -98,10 +127,8 @@ pub fn sidebar_button(p: Palette) -> impl IntoElement {
         .cursor_pointer()
         .text_color(fill(p.muted))
         .hover(|d| d.text_color(fill(p.ink)).bg(tint(p.ink, SEARCH_FILL)))
-        .child(Icon::new(IconName::PanelLeft).size(px(TOGGLE_ICON)))
-        .on_click(|_, window, cx| {
-            window.dispatch_action(Box::new(ToggleSidebar), cx);
-        })
+        .child(Icon::new(icon).size(px(TOGGLE_ICON)))
+        .on_click(move |_, window, cx| click(window, cx))
 }
 
 /// The pause between the smoke run's edit steps.
@@ -202,6 +229,9 @@ impl Workspace {
             };
             let e = view.read(cx);
             let (late, stuck) = (e.is_save_late(cx), e.needs_attention());
+            if e.is_dirty() && this.vault.read(cx).is_preview(key.0, &key.1) {
+                this.vault.update(cx, |v, cx| v.keep_tab(key.0, &key.1, cx));
+            }
             let a = if late {
                 this.eds.late.insert(key.clone())
             } else {
@@ -557,6 +587,22 @@ impl Workspace {
                 }
             })
             .collect()
+    }
+
+    /// Scrolls the focused note so its last `keep` lines are at the top of the view,
+    /// with the backlinks under them.
+    pub fn scroll_near_end(&mut self, keep: usize, cx: &mut Context<Self>) {
+        let v = self.vault.read(cx);
+        let Some(path) = v.state.layout.current() else {
+            return;
+        };
+        let key = (v.state.layout.focused_pane().id, path.to_string());
+        if let Some(ed) = self.eds.open.get(&key) {
+            ed.view.update(cx, |e, cx| {
+                let count = e.editor().buffer().line_count();
+                e.scroll_to_line(count.saturating_sub(keep), cx);
+            });
+        }
     }
 
     /// Puts the caret on `line` (0-based) of `path` once it shows in the focused pane.
@@ -958,6 +1004,8 @@ impl Workspace {
             .map(|(i, path)| {
                 let name = sidebar::tree::title(path).to_string();
                 let active = i == v.active;
+                let preview = v.preview.as_deref() == Some(path.as_str());
+                let keep = path.clone();
                 let late = self.eds.late.contains(&(id, path.clone()));
                 let line = if v.focused || lone {
                     fill(p.ink)
@@ -978,7 +1026,13 @@ impl Workspace {
                             .border_b(px(UNDERLINE))
                             .border_color(line)
                     })
-                    .child(div().min_w_0().truncate().child(name))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .when(preview, |d| d.italic())
+                            .child(name),
+                    )
                     .when(late, |d| {
                         d.child(
                             div()
@@ -989,19 +1043,24 @@ impl Workspace {
                                 .bg(fill(p.muted)),
                         )
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.vault.update(cx, |v, cx| v.focus_tab(id, i, cx));
+                    .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                        this.vault.update(cx, |v, cx| {
+                            v.focus_tab(id, i, cx);
+                            if ev.click_count() == 2 {
+                                v.keep_tab(id, &keep, cx);
+                            }
+                        });
                     }))
                     .into_any_element()
             })
             .collect()
     }
 
-    /// The one strip of chrome above a page: the pane's tabs, then Search on the strip
-    /// at the window's top right. The strips along the window top move the window.
+    /// The one strip of chrome above a page: the pane's tabs and, in a split, the focus
+    /// dot. The strips along the window top move the window.
     fn strip(&self, v: Option<&PaneView>, f: &Frame, cx: &mut Context<Self>) -> AnyElement {
         let p = f.p;
-        let (top, left, right) = v.map_or((true, true, true), |v| (v.top, v.left, v.right));
+        let (top, left) = v.map_or((true, true), |v| (v.top, v.left));
         let lights = f.lights && top && left;
         let tabs = v.map(|v| self.tabs(v, p, !f.split, cx)).unwrap_or_default();
         let dot = f.split && v.is_some_and(|v| v.focused);
@@ -1019,7 +1078,15 @@ impl Workspace {
             })
             .when(top, |d| d.window_control_area(WindowControlArea::Drag))
             .when(f.faded, |d| d.opacity(FADED))
-            .when(lights, |d| d.pl(px(toggle_x())).child(sidebar_button(p)))
+            .when(lights, |d| {
+                d.pl(px(toggle_x())).child(
+                    h_flex()
+                        .flex_none()
+                        .gap(px(BUTTON_GAP))
+                        .child(sidebar_button(p))
+                        .child(search_button(p)),
+                )
+            })
             .child(
                 h_flex()
                     .id(("strip-tabs", key))
@@ -1039,7 +1106,6 @@ impl Workspace {
                         .child(div().size(px(FOCUS_DOT)).rounded_full().bg(fill(p.rule))),
                 )
             })
-            .when(top && right, |d| d.child(search_field(p)))
             .into_any_element()
     }
 
@@ -1326,6 +1392,13 @@ impl Render for Workspace {
         let avail =
             (window_w - if docked { SIDEBAR_W } else { 0.0 } - if rail { RAIL_W } else { 0.0 })
                 .max(0.0);
+        let area = PaneArea {
+            w: avail,
+            h: window.viewport_size().height.as_f32(),
+        };
+        if cx.try_global::<PaneArea>() != Some(&area) {
+            cx.set_global(area);
+        }
         let (root, panes) = {
             let v = self.vault.read(cx);
             let l = &v.state.layout;
@@ -1355,7 +1428,7 @@ impl Render for Workspace {
                         width: avail * r.w,
                         top: r.y <= 1e-4,
                         left: r.x <= 1e-4,
-                        right: r.x + r.w >= 1.0 - 1e-4 && !rail,
+                        preview: pane.preview.clone(),
                     }
                 })
                 .collect();
@@ -1404,21 +1477,16 @@ impl Render for Workspace {
             .bg(page_bg)
             .child(main)
             .children(rail.map(|r| {
-                // The rail's top strip moves the window and holds Search.
+                // The rail's top strip moves the window.
                 v_flex()
                     .h_full()
                     .flex_none()
                     .child(
-                        h_flex()
+                        div()
                             .w(px(RAIL_W))
                             .h(px(HEADER_H))
                             .flex_none()
-                            .justify_end()
-                            .items_center()
-                            .pr(px(TAB_PAD))
-                            .window_control_area(WindowControlArea::Drag)
-                            .when(f.faded, |d| d.opacity(FADED))
-                            .child(search_field(p)),
+                            .window_control_area(WindowControlArea::Drag),
                     )
                     .child(div().flex_1().min_h_0().child(r))
             }))
@@ -1426,15 +1494,16 @@ impl Render for Workspace {
 }
 
 /// The Search field: a faint box with the placeholder and the key hint. A click opens Cmd+K.
-fn search_field(p: Palette) -> AnyElement {
+pub fn search_field(p: Palette) -> AnyElement {
     div()
+        .w_full()
         .flex_none()
         .flex()
         .items_center()
         .child(
             h_flex()
                 .id("search")
-                .w(px(SEARCH_W))
+                .w_full()
                 .h(px(SEARCH_H))
                 .px(px(8.0))
                 .gap(px(8.0))

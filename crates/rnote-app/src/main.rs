@@ -50,7 +50,7 @@ pub fn write_heap_profile() {
     drop(HEAP.lock().map(|mut h| h.take()));
 }
 
-const USAGE: &str = "usage: rnote [--smoke | --smoke-edit | --bench --report <file> | --shot <one|split|start>] [<vault folder>]";
+const USAGE: &str = "usage: rnote [--smoke | --smoke-edit | --bench --report <file> | --shot <one|end|split|split3|start>] [<vault folder>]";
 
 struct Args {
     smoke: bool,

@@ -15,15 +15,16 @@ use gpui_kit::{
 };
 
 use crate::actions::{
-    OpenVault, TREE, TreeDelete, TreeDown, TreeLeft, TreeRename, TreeRight, TreeToggle, TreeUndo,
-    TreeUp,
+    OpenThemeFile, OpenVault, TREE, TreeDelete, TreeDown, TreeLeft, TreeRename, TreeRight,
+    TreeToggle, TreeUndo, TreeUp,
 };
 use crate::fonts::UI;
 use crate::smoke;
 use crate::style::{
-    AGENT_DOT, HEADER_H, MEDIUM, RADIUS, RECENT_GAP, RECENT_PAD_Y, ROW_INSET, ROW_PAD_RIGHT,
-    SIDEBAR_PAD_X, SIDEBAR_TAB_GAP, SIDEBAR_TAB_UNDER, SIDEBAR_W, SMALL_PX, TRIANGLE_PX,
-    TRIANGLE_SLOT, UNDERLINE, home_short, toggle_x, tree_guide_x, tree_slot_x, tree_text_x,
+    AGENT_DOT, BADGE, BADGE_GAP, FOOT_H, HEADER_H, MEDIUM, RADIUS, RECENT_GAP, RECENT_PAD_Y,
+    ROW_INSET, ROW_PAD_RIGHT, SIDEBAR_PAD_X, SIDEBAR_TAB_GAP, SIDEBAR_TAB_UNDER, SIDEBAR_W,
+    SMALL_PX, TOGGLE_HIT, TOGGLE_ICON, TRIANGLE_PX, TRIANGLE_SLOT, UNDERLINE, home_short, toggle_x,
+    tree_guide_x, tree_slot_x, tree_text_x,
 };
 use crate::theme::{Look, LookSpec, Palette, fill, tint};
 use crate::vault::{Vault, followed};
@@ -582,31 +583,69 @@ impl Sidebar {
     }
 }
 
-/// The foot: the connected agents, each after a dot in agent ink.
-fn agents_foot(agents: &[String], p: Palette) -> Option<AnyElement> {
-    if agents.is_empty() {
-        return None;
-    }
-    Some(
-        v_flex()
-            .flex_none()
-            .px(px(SIDEBAR_PAD_X))
-            .pt(px(12.0))
-            .gap(px(4.0))
-            .border_t_1()
-            .border_color(fill(p.hairline))
-            .font_family(UI)
-            .text_size(px(12.0))
+/// The foot: a letter badge for each connected agent, with its name on hover, or
+/// "Engine stopped" while the stream is down; the settings button on the right.
+fn foot(agents: &[String], down: bool, spec: &LookSpec, p: Palette) -> AnyElement {
+    let left = if down {
+        div()
+            .min_w_0()
+            .truncate()
             .text_color(fill(p.muted))
-            .children(agents.iter().map(|a| {
-                h_flex()
-                    .gap(px(8.0))
-                    .items_center()
-                    .child(agent_dot(p))
-                    .child(div().min_w_0().truncate().child(a.clone()))
-            }))
-            .into_any_element(),
-    )
+            .child("Engine stopped")
+            .into_any_element()
+    } else {
+        h_flex()
+            .min_w_0()
+            .overflow_hidden()
+            .gap(px(BADGE_GAP))
+            .children(agents.iter().enumerate().map(|(i, a)| badge(i, a, p)))
+            .into_any_element()
+    };
+    h_flex()
+        .h(px(FOOT_H))
+        .w_full()
+        .flex_none()
+        .items_center()
+        .justify_between()
+        .gap(px(8.0))
+        .pl(px(SIDEBAR_PAD_X))
+        .pr(px(SIDEBAR_PAD_X - (TOGGLE_HIT - TOGGLE_ICON) / 2.0))
+        .font_family(UI)
+        .text_size(px(SMALL_PX))
+        .when(spec.lines, |d| {
+            d.border_t_1().border_color(fill(p.hairline))
+        })
+        .child(left)
+        .child(crate::workspace::chrome_button(
+            "settings",
+            IconName::Settings,
+            p,
+            |window, cx| window.dispatch_action(Box::new(OpenThemeFile), cx),
+        ))
+        .into_any_element()
+}
+
+/// An agent's first letter in agent ink on a faint disc.
+fn badge(i: usize, name: &str, p: Palette) -> AnyElement {
+    let letter = name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .map_or_else(|| "?".to_string(), |c| c.to_uppercase().collect());
+    let tip = name.to_string();
+    div()
+        .id(("agent", i))
+        .flex_none()
+        .size(px(BADGE))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_full()
+        .bg(tint(p.agent, 0.14))
+        .text_color(fill(p.agent))
+        .font_weight(MEDIUM)
+        .child(letter)
+        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+        .into_any_element()
 }
 
 fn tab(
@@ -649,7 +688,7 @@ impl Render for Sidebar {
         let look = cx.global::<Look>();
         let (p, spec) = (look.palette, look.spec());
         let row_h = spec.row_h;
-        let (title, path, slow, fresh, open_path, count, agents) = {
+        let (title, path, slow, fresh, open_path, count, agents, down) = {
             let v = self.vault.read(cx);
             (
                 v.title(),
@@ -659,6 +698,7 @@ impl Render for Sidebar {
                 v.state.layout.current().map(str::to_string),
                 self.rows.len(),
                 v.agents().to_vec(),
+                v.engine_down(),
             )
         };
         if fresh {
@@ -712,7 +752,6 @@ impl Render for Sidebar {
                     .flex_1()
                     .min_h_0()
                     .pt(px(4.0))
-                    .pb(px(16.0))
                     .child(
                         h_flex()
                             .id("vault")
@@ -740,6 +779,14 @@ impl Render for Sidebar {
                             ),
                     )
                     .child(
+                        div()
+                            .flex_none()
+                            .px(px(SIDEBAR_PAD_X))
+                            .pt(px(4.0))
+                            .pb(px(8.0))
+                            .child(crate::workspace::search_field(p)),
+                    )
+                    .child(
                         h_flex()
                             .flex_none()
                             .gap(px(SIDEBAR_TAB_GAP))
@@ -755,8 +802,8 @@ impl Render for Sidebar {
                                 cx,
                             )),
                     )
-                    .child(list)
-                    .children(agents_foot(&agents, p)),
+                    .child(list),
             )
+            .child(foot(&agents, down, spec, p))
     }
 }

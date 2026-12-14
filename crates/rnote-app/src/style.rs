@@ -35,7 +35,6 @@ pub const TAB_MAX_W: f32 = 240.0;
 pub const LATE_DOT: f32 = 5.0;
 pub const LATE_DOT_GAP: f32 = 6.0;
 /// The Search field: a faint box with the placeholder and the key hint.
-pub const SEARCH_W: f32 = 200.0;
 pub const SEARCH_H: f32 = 28.0;
 pub const RADIUS: f32 = 6.0;
 pub const SEARCH_FILL: f32 = 0.05;
@@ -48,6 +47,8 @@ pub const LIGHTS_END: f32 = TRAFFIC_LIGHTS.0 + 2.0 * 23.0 + 14.0;
 pub const TOGGLE_GAP: f32 = 20.0;
 pub const TOGGLE_ICON: f32 = 16.0;
 pub const TOGGLE_HIT: f32 = 28.0;
+/// The gap between the sidebar button and the Search button beside it.
+pub const BUTTON_GAP: f32 = 4.0;
 
 /// The left edge of the sidebar button's hit area, from the window edge.
 pub fn toggle_x() -> f32 {
@@ -150,6 +151,10 @@ pub const RECENT_PAD_Y: f32 = 8.0;
 pub const RECENT_GAP: f32 = 8.0;
 /// The agent ink dot before an agent's name in Recent and in the sidebar foot.
 pub const AGENT_DOT: f32 = 6.0;
+/// The sidebar foot: one row of agent badges and the settings button.
+pub const FOOT_H: f32 = 36.0;
+pub const BADGE: f32 = 20.0;
+pub const BADGE_GAP: f32 = 4.0;
 
 /// The Cmd+F field at the top right of a note: its width, text and space.
 pub const FIND_W: f32 = 280.0;

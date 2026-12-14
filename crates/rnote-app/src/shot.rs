@@ -1,10 +1,12 @@
-//! `--shot <one|split|start> <vault>`: opens the vault in a window that never takes the
-//! keyboard and sets a layout for a screenshot. `one` opens the first note of
-//! `RNOTE_SHOT_NOTES` (a comma list of vault paths) with its folders open, `split` puts
-//! the second note in a pane to the right, `start` leaves one pane with no note.
+//! `--shot <one|end|split|split3|start> <vault>`: opens the vault in a window that never
+//! takes the keyboard and sets a layout for a screenshot. `one` opens the first note of
+//! `RNOTE_SHOT_NOTES` (a comma list of vault paths) with its folders open, `end` scrolls
+//! it to its last lines, `split` splits and opens the second note in the new pane,
+//! `split3` does that again for the third, `start` leaves one pane with no note.
 //! `RNOTE_SHOT_SIDEBAR=open` also opens the sidebar over the page, as on a narrow window.
 //! When the notes are drawn it prints `ready`, then it stays open until `LIMIT` passes or
-//! a SIGTERM comes. Either way it stops its private engine before it exits.
+//! a SIGTERM comes. Either way it stops its private engine before it exits, unless
+//! `RNOTE_SHOT_KEEP_ENGINE=1` keeps it for the next shot.
 
 use std::io::Write;
 use std::process::exit;
@@ -15,19 +17,24 @@ use gpui_kit::{App, Entity, Global};
 use rnote_client::proto::Op;
 
 use crate::vault::{EngineHandle, NoteBody, Vault};
-use crate::workspace::layout::Axis;
+use crate::workspace::layout::{Axis, Dir};
+use crate::workspace::{PaneArea, Workspace};
 
 /// The longest a shot window stays open.
 const LIMIT: Duration = Duration::from_secs(15);
 /// How long the notes and their backlinks get to draw before `ready`.
 const SETTLE: Duration = Duration::from_millis(1200);
+/// The lines that `end` leaves in view above the backlinks.
+const END_LINES: usize = 14;
 const POLL: Duration = Duration::from_millis(50);
 
 /// The layout of a shot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Layout {
     One,
+    End,
     Split,
+    Split3,
     Start,
 }
 
@@ -35,7 +42,9 @@ impl Layout {
     pub fn parse(s: &str) -> Option<Layout> {
         match s {
             "one" => Some(Layout::One),
+            "end" => Some(Layout::End),
             "split" => Some(Layout::Split),
+            "split3" => Some(Layout::Split3),
             "start" => Some(Layout::Start),
             _ => None,
         }
@@ -94,6 +103,9 @@ pub fn arm(layout: Layout, cx: &mut App) {
 
 /// Stops the shot's private engine and exits.
 fn stop(cx: &mut App) {
+    if std::env::var("RNOTE_SHOT_KEEP_ENGINE").is_ok_and(|v| v == "1") {
+        exit(0);
+    }
     let stop = cx
         .global::<EngineHandle>()
         .0
@@ -111,7 +123,7 @@ fn stop(cx: &mut App) {
 
 /// Sets the shot's layout once the vault's tree is in, then prints `ready` when its
 /// notes are drawn. Does nothing outside a shot run or after the first call.
-pub fn start(vault: Entity<Vault>, cx: &mut App) {
+pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
     let Some(shot) = cx.try_global::<Shot>() else {
         return;
     };
@@ -123,12 +135,14 @@ pub fn start(vault: Entity<Vault>, cx: &mut App) {
     cx.spawn(async move |cx| {
         let exec = cx.background_executor().clone();
         let wait = || exec.timer(POLL);
-        while cx.update(|cx| vault.read(cx).files.is_empty()) {
+        // The split rule needs the pane area, which the first frame sets.
+        while cx.update(|cx| vault.read(cx).files.is_empty() || !cx.has_global::<PaneArea>()) {
             wait().await;
         }
         let shown: Vec<String> = match layout {
-            Layout::One => notes.into_iter().take(1).collect(),
+            Layout::One | Layout::End => notes.into_iter().take(1).collect(),
             Layout::Split => notes.into_iter().take(2).collect(),
+            Layout::Split3 => notes.into_iter().take(3).collect(),
             Layout::Start => Vec::new(),
         };
         cx.update(|cx| {
@@ -152,8 +166,8 @@ pub fn start(vault: Entity<Vault>, cx: &mut App) {
                     v.open_note(note, cx);
                 }
                 // A split keeps the focus in the left pane, as a user who reads there.
-                if shown.len() > 1 {
-                    v.move_focus(crate::workspace::layout::Dir::Left, cx);
+                if layout == Layout::Split {
+                    v.move_focus(Dir::Left, cx);
                 }
             });
         });
@@ -164,6 +178,9 @@ pub fn start(vault: Entity<Vault>, cx: &mut App) {
                 .any(|n| !matches!(v.notes.get(n), Some(NoteBody::Text(..))))
         }) {
             wait().await;
+        }
+        if layout == Layout::End {
+            cx.update(|cx| workspace.update(cx, |w, cx| w.scroll_near_end(END_LINES, cx)));
         }
         if std::env::var("RNOTE_SHOT_SIDEBAR").is_ok_and(|v| v == "open") {
             cx.update(|cx| {
@@ -189,6 +206,8 @@ mod tests {
     #[test]
     fn layouts_and_sizes_parse() {
         assert_eq!(Layout::parse("one"), Some(Layout::One));
+        assert_eq!(Layout::parse("end"), Some(Layout::End));
+        assert_eq!(Layout::parse("split3"), Some(Layout::Split3));
         assert_eq!(Layout::parse("split"), Some(Layout::Split));
         assert_eq!(Layout::parse("start"), Some(Layout::Start));
         assert_eq!(Layout::parse("two"), None);

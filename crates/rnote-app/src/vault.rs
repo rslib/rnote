@@ -17,6 +17,7 @@ use crate::paths::{NoteList, Paths};
 use crate::sidebar::{recent, tree};
 use crate::smoke;
 use crate::state::{Saved, VaultState};
+use crate::workspace::PaneArea;
 use crate::workspace::layout::{Axis, Dir, PaneId, renamed};
 
 /// How long the "Starting" mark waits for the engine before it shows.
@@ -384,6 +385,8 @@ pub struct Vault {
     synced: bool,
     /// The stream is registered and has not dropped since.
     live: bool,
+    /// The stream was live once, so a drop means the engine stopped.
+    was_live: bool,
     refresh: Refresh,
     undo: Option<RenameUndo>,
     holds: Holds,
@@ -426,6 +429,7 @@ impl Vault {
             catching: None,
             synced: false,
             live: false,
+            was_live: false,
             refresh: Refresh::default(),
             undo: None,
             holds: Holds::default(),
@@ -675,7 +679,12 @@ impl Vault {
     }
 
     fn on_feed(&mut self, feed: Feed, cx: &mut Context<Self>) {
-        self.live = live_after(self.live, &feed);
+        let live = live_after(self.live, &feed);
+        if live != self.live {
+            self.live = live;
+            self.was_live |= live;
+            cx.notify();
+        }
         if let Feed::Event(ev) = feed {
             self.on_event(ev, cx);
         }
@@ -1275,11 +1284,40 @@ impl Vault {
         }
     }
 
-    pub fn split(&mut self, axis: Axis, cx: &mut Context<Self>) {
+    /// Splits the focused pane: side by side or stacked, whichever keeps each pane
+    /// at least 480 by 280 px. With no room it shows a notice and returns false.
+    pub fn split(&mut self, axis: Axis, cx: &mut Context<Self>) -> bool {
+        let done = match cx.try_global::<PaneArea>() {
+            Some(&PaneArea { w, h }) => self.state.layout.split_in(axis, w, h).is_some(),
+            None => {
+                self.state.layout.split(axis);
+                true
+            }
+        };
+        if !done {
+            self.set_notice("No room for another split".into(), cx);
+            return false;
+        }
         self.focus_note = true;
-        self.state.layout.split(axis);
         self.persist(cx);
         cx.notify();
+        true
+    }
+
+    /// The tab `path` of pane `pane` is the preview a split started with.
+    pub fn is_preview(&self, pane: PaneId, path: &str) -> bool {
+        let l = &self.state.layout;
+        l.panes
+            .iter()
+            .any(|p| p.id == pane && p.preview.as_deref() == Some(path))
+    }
+
+    /// A double-click on a preview tab, or typing in it, makes it a normal tab.
+    pub fn keep_tab(&mut self, pane: PaneId, path: &str, cx: &mut Context<Self>) {
+        if self.state.layout.keep(pane, path) {
+            self.persist(cx);
+            cx.notify();
+        }
     }
 
     pub fn close_tab(&mut self, cx: &mut Context<Self>) {
@@ -1368,6 +1406,11 @@ impl Vault {
         &self.agents.list
     }
 
+    /// The stream was live and has dropped: the engine stopped or restarts.
+    pub fn engine_down(&self) -> bool {
+        self.was_live && !self.live
+    }
+
     /// Adds a change to Recent and marks the backlinks it can change as stale.
     fn note_change(&mut self, record: &ChangeRecord, cx: &mut Context<Self>) {
         recent::merge(&mut self.recent, recent::entry(record), recent::CAP);
@@ -1410,9 +1453,10 @@ impl Vault {
                     let mut out = Vec::new();
                     for ((src, at), read) in srcs.into_iter().zip(reads) {
                         let line = match read.await {
-                            Ok(n) => {
-                                note_view::cut(note_view::line_at(&n.text, at), note_view::LINE_MAX)
-                            }
+                            Ok(n) => note_view::cut(
+                                &note_view::plain(note_view::line_at(&n.text, at)),
+                                note_view::LINE_MAX,
+                            ),
                             Err(_) => String::new(),
                         };
                         out.push(Backlink {
