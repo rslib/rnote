@@ -73,6 +73,8 @@ struct Attr {
     /// Code spans and links: emphasis does not reach in.
     shut: bool,
     marked: bool,
+    /// The text of a done task: muted in color only.
+    done: bool,
 }
 
 /// True when `text` is the note's first line and an H1 whose text is the note's title.
@@ -140,9 +142,9 @@ fn lead(text: &str) -> Option<(Range<usize>, Lead)> {
     if rest.len() < 2 || !matches!(rest[0], b'-' | b'*' | b'+') || rest[1] != b' ' {
         return None;
     }
-    let task: [&[u8]; 3] = [b"[ ] ", b"[x] ", b"[X] "];
-    if task.iter().any(|t| rest[2..].starts_with(t)) {
-        return Some((at..at + 6, Lead::Task));
+    let boxed = matches!(rest.get(2..5), Some(b"[ ]" | b"[x]" | b"[X]"));
+    if boxed && rest.get(5).is_none_or(|&c| c == b' ') {
+        return Some((at..at + rest.len().min(6), Lead::Task));
     }
     Some((at..at + 2, Lead::Bullet))
 }
@@ -455,7 +457,7 @@ pub fn runs(
             )
         });
     if let Some((r, true)) = &task {
-        set(&mut attr, r.end..text.len(), &|a| a.muted = true);
+        set(&mut attr, r.end..text.len(), &|a| a.done = true);
     }
     if let Some(r) = marked {
         set(&mut attr, r, &|a| a.marked = true);
@@ -520,7 +522,11 @@ fn run(len: usize, a: Attr, base: &Font, style: &EditorStyle) -> TextRun {
     TextRun {
         len,
         font: f,
-        color: if a.muted { style.muted } else { style.ink },
+        color: if a.muted || a.done {
+            style.muted
+        } else {
+            style.ink
+        },
         background_color: None,
         underline,
         strikethrough: None,

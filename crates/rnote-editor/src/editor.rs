@@ -121,6 +121,29 @@ impl Editor {
         text
     }
 
+    /// Replaces `range` with `text` as an undo step of its own and keeps the selections,
+    /// mapped through the edit, so undo and redo leave them where they were. Gives false
+    /// when nothing changed, such as for a range out of the text.
+    pub fn replace(&mut self, range: Range<usize>, text: &str, now: Instant) -> bool {
+        self.commit();
+        let Some(removed) = self.buffer.slice(range.clone()) else {
+            return false;
+        };
+        if removed == text || self.buffer.edit(range.clone(), text).is_err() {
+            return false;
+        }
+        let before = self.selections.clone();
+        self.selections.map_edit(range.clone(), text.len());
+        let edit = Edit {
+            at: range.start,
+            removed,
+            inserted: text.to_string(),
+        };
+        self.record(vec![edit], before, now);
+        self.commit();
+        true
+    }
+
     /// Replaces each selection with `text`. Gives false when nothing changed.
     pub fn insert(&mut self, text: &str, now: Instant) -> bool {
         let edits = self

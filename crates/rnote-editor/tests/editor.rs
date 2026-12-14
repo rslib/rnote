@@ -467,3 +467,39 @@ fn a_merge_keeps_undo_of_a_delete_next_to_an_insert() {
     );
     assert_eq!(e.text(), "AXBC\n");
 }
+
+#[test]
+fn replace_is_its_own_step_and_keeps_the_selections_through_undo_and_redo() {
+    let t0 = Instant::now();
+    let mut e = editor("ab [ ] cd", 1);
+    e.insert("y", t0);
+    assert!(e.replace(5..6, "x", ms(t0, 10)));
+    assert_eq!(e.text(), "ayb [x] cd");
+    assert_eq!(heads(&e), [2]);
+    assert!(e.undo());
+    assert_eq!(e.text(), "ayb [ ] cd");
+    assert_eq!(heads(&e), [2]);
+    assert!(e.redo());
+    assert_eq!(e.text(), "ayb [x] cd");
+    assert_eq!(heads(&e), [2]);
+    assert!(e.undo());
+    assert!(e.undo());
+    assert_eq!(
+        e.text(),
+        "ab [ ] cd",
+        "the typing before is a step of its own"
+    );
+}
+
+#[test]
+fn replace_maps_a_selection_after_the_range() {
+    let t0 = Instant::now();
+    let mut e = editor("[ ] abc", 6);
+    assert!(e.replace(1..2, "xy", t0));
+    assert_eq!(e.text(), "[xy] abc");
+    assert_eq!(heads(&e), [7]);
+    assert!(
+        !e.replace(20..21, "x", t0),
+        "a range past the end changes nothing"
+    );
+}

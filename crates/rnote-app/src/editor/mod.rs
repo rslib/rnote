@@ -18,9 +18,9 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AvailableSpace, BorderStyle, Bounds, ClipboardItem, ContentMask, Context,
     CursorStyle, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, ScrollEvent, Subscription, Task, TextAlign, UTF16Selection, Window,
-    canvas, div, fill, point, px, quad, size, transparent_black,
+    Focusable, Hitbox, HitboxBehavior, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollEvent, Subscription, Task,
+    TextAlign, UTF16Selection, Window, canvas, div, fill, point, px, quad, size, transparent_black,
 };
 use rnote_editor::motion::{self, Motion};
 use rnote_editor::{
@@ -1211,17 +1211,6 @@ impl EditorView {
         if range.is_empty() && inserted.is_empty() {
             return None;
         }
-        Some(self.replace_range(range, inserted, cx))
-    }
-
-    /// Replaces the bytes `range` with `inserted` as one undo step, maps the selections
-    /// through that edit and gives it.
-    fn replace_range(
-        &mut self,
-        range: Range<usize>,
-        inserted: &str,
-        cx: &mut Context<Self>,
-    ) -> Replace {
         let mut sels = self.editor.selections().clone();
         sels.map_edit(range.clone(), inserted.len());
         self.editor
@@ -1236,30 +1225,61 @@ impl EditorView {
             self.editor.insert(inserted, now);
         }
         self.editor.set_selections(sels);
-        (range, inserted.len())
+        Some((range, new_len))
     }
 
-    /// The source byte between the brackets of the task box under a window point, from
-    /// the last frame; none while that frame is older than the text.
-    fn task_at(&self, p: Point<Pixels>) -> Option<usize> {
-        if self.frame.stale {
-            return None;
-        }
+    /// The task boxes in view, in window coordinates, with the line each is on.
+    fn task_rects(&self) -> impl Iterator<Item = (Bounds<Pixels>, &FrameLine, &TaskBox)> {
         let o = self.frame.bounds.origin;
-        self.frame.lines.iter().find_map(|l| {
+        self.frame.lines.iter().filter_map(move |l| {
             let t = l.laid.task.as_ref()?;
             let b = Bounds::new(point(o.x, o.y + l.y) + t.bounds.origin, t.bounds.size);
-            b.contains(&p).then_some(l.start + t.at)
+            Some((b, l, t))
         })
     }
 
+    /// The source byte between the brackets of the task box under a window point. On a
+    /// frame older than the text, the line's start comes from the text, as in `hit_at`,
+    /// and the byte must still sit in a task's brackets.
+    fn task_at(&self, p: Point<Pixels>) -> Option<usize> {
+        let (_, l, t) = self.task_rects().find(|(b, ..)| b.contains(&p))?;
+        let start = if self.frame.stale {
+            self.editor.buffer().line_to_byte(l.ix)
+        } else {
+            l.start
+        };
+        let at = start + t.at;
+        self.task_checked(at).map(|_| at)
+    }
+
+    /// Whether the task whose bracket byte is `at` is checked, or None when `at` is not
+    /// between the brackets of `[ ]`, `[x]` or `[X]`.
+    fn task_checked(&self, at: usize) -> Option<bool> {
+        let around = self.editor.buffer().slice(at.checked_sub(1)?..at + 2)?;
+        match around.as_str() {
+            "[ ]" => Some(false),
+            "[x]" | "[X]" => Some(true),
+            _ => None,
+        }
+    }
+
     /// Checks or unchecks the task whose bracket byte is `at`, as one edit that undo,
-    /// autosave and the save hash see. The caret and the view stay where they are.
+    /// autosave and the save hash see. The caret, the selections and the view stay where
+    /// they are, also through undo and redo. A byte that is no task's changes nothing.
     fn toggle_task(&mut self, at: usize, cx: &mut Context<Self>) {
-        let open = self.editor.buffer().slice(at..at + 1).as_deref() == Some(" ");
-        let edit = self.replace_range(at..at + 1, if open { "x" } else { " " }, cx);
-        self.after_edit(&[edit], cx);
+        let Some(checked) = self.task_checked(at) else {
+            return;
+        };
+        let now = self.now(cx);
+        if !self
+            .editor
+            .replace(at..at + 1, if checked { " " } else { "x" }, now)
+        {
+            return;
+        }
+        self.after_edit(&[(at..at + 1, 1)], cx);
         self.autoscroll = false;
+        self.composition_ended(cx);
     }
 
     fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1841,10 +1861,11 @@ impl Render for EditorView {
                         let head_h = head
                             .as_mut()
                             .map_or(px(0.0), |h| h.layout_as_root(space, window, cx).height);
-                        let (head_y, foot_y) = view.update(cx, |this, _| {
+                        let (head_y, foot_y, boxes) = view.update(cx, |this, _| {
                             this.set_head_h(head_h);
                             this.layout(bounds, window);
-                            (this.frame.head_y, this.frame.foot_y)
+                            let boxes: Vec<_> = this.task_rects().map(|(b, ..)| b).collect();
+                            (this.frame.head_y, this.frame.foot_y, boxes)
                         });
                         let o = bounds.origin;
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -1857,10 +1878,17 @@ impl Render for EditorView {
                                 f.prepaint_at(point(o.x, o.y + y), window, cx);
                                 f
                             });
-                            (head, foot)
+                            let boxes: Vec<Hitbox> = boxes
+                                .into_iter()
+                                .map(|b| window.insert_hitbox(b, HitboxBehavior::Normal))
+                                .collect();
+                            (head, foot, boxes)
                         })
                     },
-                    move |bounds, (head, foot), window, cx| {
+                    move |bounds, (head, foot, boxes), window, cx| {
+                        for b in &boxes {
+                            window.set_cursor_style(CursorStyle::PointingHand, b);
+                        }
                         paint_view.update(cx, |this, cx| this.paint(bounds, window, cx));
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
                             for mut e in head.into_iter().chain(foot) {

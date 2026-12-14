@@ -2321,3 +2321,136 @@ fn a_click_on_a_task_box_in_an_unfocused_editor_toggles_it() {
     assert_eq!(text(&a, cx), "x\n- [ ] a");
     assert_eq!(head(&b, cx), 0);
 }
+
+fn down(at: Point<Pixels>, clicks: usize) -> MouseDownEvent {
+    MouseDownEvent {
+        position: at,
+        modifiers: Modifiers::none(),
+        button: MouseButton::Left,
+        click_count: clicks,
+        first_mouse: false,
+    }
+}
+
+#[test]
+fn a_double_click_on_a_task_box_toggles_once_and_selects_nothing() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "x\n- [ ] buy");
+    let at = box_spot(&view, 1, cx);
+    let stale = cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.on_mouse_down(&down(at, 1), window, cx);
+            let stale = v.frame.stale;
+            v.on_mouse_down(&down(at, 2), window, cx);
+            stale
+        })
+    });
+    assert!(stale, "the second press comes before a frame");
+    draw(cx);
+    assert_eq!(text(&view, cx), "x\n- [x] buy");
+    assert_eq!((head(&view, cx), sel(&view, cx)), (0, 0..0));
+}
+
+#[test]
+fn a_click_on_a_task_box_right_after_an_outside_change_toggles_it() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "x\n- [ ] buy");
+    let at = box_spot(&view, 1, cx);
+    let stale = cx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.disk_changed("xyz\n- [ ] buy".into(), "h1".into(), cx);
+            let stale = v.frame.stale;
+            v.on_mouse_down(&down(at, 1), window, cx);
+            stale
+        })
+    });
+    assert!(stale, "the press comes before a frame");
+    draw(cx);
+    assert_eq!(text(&view, cx), "xyz\n- [x] buy");
+    assert_eq!((head(&view, cx), sel(&view, cx)), (0, 0..0));
+}
+
+#[test]
+fn undo_and_redo_of_a_toggle_keep_the_caret() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "xy\n- [X] buy");
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_selections(Selections::new(vec![Selection::cursor(1)]), cx)
+        })
+    });
+    draw(cx);
+    let at = box_spot(&view, 1, cx);
+    press(cx, at, Modifiers::none(), 1);
+    draw(cx);
+    assert_eq!(text(&view, cx), "xy\n- [ ] buy", "[X] toggles back");
+    cx.simulate_keystrokes("cmd-z");
+    draw(cx);
+    assert_eq!(text(&view, cx), "xy\n- [X] buy");
+    assert_eq!((head(&view, cx), sel(&view, cx)), (1, 1..1));
+    cx.simulate_keystrokes("cmd-shift-z");
+    draw(cx);
+    assert_eq!(text(&view, cx), "xy\n- [ ] buy");
+    assert_eq!((head(&view, cx), sel(&view, cx)), (1, 1..1));
+}
+
+#[test]
+fn a_toggle_of_a_byte_that_is_no_task_changes_nothing() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "x\n- [ ] a\nabcdef");
+    for at in [0, 1, 4, 11] {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_task(at, cx)));
+    }
+    assert_eq!(text(&view, cx), "x\n- [ ] a\nabcdef");
+}
+
+#[test]
+fn a_task_with_no_text_after_it_is_a_task() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "x\n- [ ]\n* [x]\n- []");
+    assert_eq!(shown(&view, 1, cx), "\u{2003}");
+    assert_eq!(checked(&view, 1, cx), Some(false));
+    assert_eq!(checked(&view, 2, cx), Some(true));
+    assert_eq!(shown(&view, 3, cx), "\u{2022} []");
+}
+
+#[test]
+fn a_done_task_keeps_its_bold_and_italic() {
+    let s = EditorStyle::default_light();
+    let text = "- [x] **b** *i*";
+    let b = styled_as(text, None, layout::Show::Preview);
+    let bold = b.len() - "b i".len();
+    assert_eq!((b[bold].0, b[bold].2.weight), (s.muted, s.strong_weight));
+    let it = b.len() - 1;
+    assert_eq!(
+        (b[it].0, b[it].2.style),
+        (s.muted, gpui_kit::FontStyle::Italic)
+    );
+}
+
+#[test]
+fn a_box_on_a_wrapped_task_line_sits_on_the_first_row_and_toggles() {
+    let mut cx = text_cx();
+    let long = "a long task that runs on and on past the width of the page ".repeat(4);
+    let note = format!("x\n- [ ] {}", long.trim_end());
+    let (view, cx) = open(&mut cx, &note);
+    let laid = laid_of(&view, 1, cx);
+    assert!(laid.rows() > 1, "the task line must wrap");
+    let b = laid.task.as_ref().expect("a task box").bounds;
+    assert!(
+        b.origin.y + b.size.height <= laid.pad_top + laid.row_h,
+        "{b:?}"
+    );
+    assert_eq!(laid.hit(point(b.center().x, b.center().y), false).0, 6);
+    let at = box_spot(&view, 1, cx);
+    press(cx, at, Modifiers::none(), 1);
+    draw(cx);
+    assert!(text(&view, cx).starts_with("x\n- [x] a long"));
+}
+
+#[test]
+fn a_tab_before_dashes_makes_no_thematic_break() {
+    let s = EditorStyle::default_light();
+    let b = styled_as("\t---", None, layout::Show::Preview);
+    assert!(b.iter().all(|x| x.0 == s.ink));
+}
