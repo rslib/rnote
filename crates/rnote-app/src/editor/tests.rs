@@ -139,7 +139,15 @@ fn a_long_line_wraps_to_the_width() {
     let rows = cx.update(|_, cx| view.read(cx).rows_in_view());
     let wide = cx.update(|window, cx| {
         let style = view.read(cx).style.clone();
-        LaidLine::shape(&line, false, None, px(100_000.0), &style, window)
+        LaidLine::shape(
+            &line,
+            false,
+            None,
+            layout::Show::Marks,
+            px(100_000.0),
+            &style,
+            window,
+        )
     });
     let want = greedy_rows(&wide, &line, px(WIDTH));
     assert!(want > 1, "the test line must wrap");
@@ -515,7 +523,7 @@ fn styled(
 ) -> Vec<(gpui_kit::Hsla, Option<gpui_kit::Hsla>, gpui_kit::Font)> {
     let style = EditorStyle::default_light();
     let m = super::layout::marks(text);
-    let (_, _, runs) = super::layout::runs(text, false, &m, marked, &style);
+    let runs = super::layout::runs(text, false, &m, marked, layout::Show::Marks, &style).runs;
     runs.iter()
         .flat_map(|r| {
             std::iter::repeat_n(
@@ -1679,4 +1687,384 @@ fn a_heading_has_space_above_and_the_title_has_none() {
         Some(px(32.0)),
         "only the first line takes the title size"
     );
+}
+
+fn laid_of(view: &Entity<EditorView>, ix: usize, cx: &mut VisualTestContext) -> Rc<LaidLine> {
+    cx.update(|_, cx| {
+        view.read(cx)
+            .frame
+            .lines
+            .iter()
+            .find(|l| l.ix == ix)
+            .expect("line in view")
+            .laid
+            .clone()
+    })
+}
+
+fn shown(view: &Entity<EditorView>, ix: usize, cx: &mut VisualTestContext) -> String {
+    laid_of(view, ix, cx).wrapped.text.to_string()
+}
+
+#[test]
+fn a_heading_off_the_caret_line_hides_its_marks() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "x\n## Part two");
+    assert_eq!(shown(&view, 1, cx), "Part two");
+    let laid = laid_of(&view, 1, cx);
+    let ul = &laid.wrapped.unwrapped_layout;
+    assert_eq!(laid.len(), "## Part two".len());
+    assert_eq!(laid.position(0).x, px(0.0));
+    assert_eq!(laid.position(3).x, px(0.0));
+    assert_eq!(laid.position(5).x, ul.x_for_index(2));
+    assert_eq!(laid.position(11).x, ul.x_for_index(8));
+}
+
+#[test]
+fn a_click_on_hidden_strong_marks_lands_after_them() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "x\n**bold** rest");
+    assert_eq!(shown(&view, 1, cx), "bold rest");
+    let laid = laid_of(&view, 1, cx);
+    let y = laid.pad_top + laid.row_h / 2.0;
+    assert_eq!(laid.hit(point(px(0.5), y), false).0, 2);
+    assert_eq!(laid.hit(point(px(0.5), y), true).0, 2);
+    let after = laid.wrapped.unwrapped_layout.x_for_index(4);
+    assert_eq!(laid.hit(point(after + px(0.5), y), false).0, 8);
+}
+
+#[test]
+fn a_wiki_link_with_an_alias_shows_only_the_alias() {
+    let mut cx = text_cx();
+    let note = "x\nSee [[Target|Alias]] now\n![[Pic]] and `code` _em_ __strong__\nmy_var a_b_c";
+    let (view, cx) = open(&mut cx, note);
+    assert_eq!(shown(&view, 1, cx), "See Alias now");
+    assert_eq!(shown(&view, 2, cx), "Pic and code em strong");
+    assert_eq!(shown(&view, 3, cx), "my_var a_b_c");
+}
+
+#[test]
+fn the_caret_line_keeps_all_marks() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "## Part **b** [[T|A]]\n## Next");
+    assert_eq!(shown(&view, 0, cx), "## Part **b** [[T|A]]");
+    assert_eq!(shown(&view, 1, cx), "Next");
+}
+
+#[test]
+fn a_list_line_shows_a_bullet_and_a_click_on_it_lands_after_the_mark() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "x\n- item\n  * deep\n- [ ] task\n- [x] done");
+    assert_eq!(shown(&view, 1, cx), "\u{2022} item");
+    assert_eq!(shown(&view, 2, cx), "  \u{2022} deep");
+    assert_eq!(
+        shown(&view, 3, cx),
+        "- [ ] task",
+        "the UI font has no ballot box"
+    );
+    assert_eq!(shown(&view, 4, cx), "- [x] done");
+    let laid = laid_of(&view, 1, cx);
+    let y = laid.pad_top + laid.row_h / 2.0;
+    assert_eq!(laid.hit(point(px(1.0), y), false).0, 2);
+    assert_eq!(laid.hit(point(px(1.0), y), true).0, 2);
+
+    let line = cx.update(|_, cx| {
+        let v = view.read(cx);
+        let l = v.frame.lines.iter().find(|l| l.ix == 1).expect("line 1");
+        point(
+            v.frame.bounds.origin.x + px(1.0),
+            v.frame.bounds.origin.y + l.y + l.laid.row_h / 2.0,
+        )
+    });
+    press(cx, line, Modifiers::none(), 1);
+    draw(cx);
+    assert_eq!(head(&view, cx), 4);
+    assert_eq!(shown(&view, 1, cx), "- item");
+}
+
+#[test]
+fn a_quote_line_hides_its_mark_and_indents_the_text() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "x\n> said");
+    assert_eq!(shown(&view, 1, cx), "said");
+    let laid = laid_of(&view, 1, cx);
+    assert!(laid.quote);
+    assert_eq!(laid.position(2).x, layout::QUOTE_INDENT);
+    let y = laid.pad_top + laid.row_h / 2.0;
+    assert_eq!(laid.hit(point(layout::QUOTE_INDENT, y), false).0, 2);
+}
+
+#[test]
+fn moving_the_caret_reveals_its_line_and_hides_the_last_one() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "## A\n## B");
+    assert_eq!(
+        (shown(&view, 0, cx), shown(&view, 1, cx)),
+        ("## A".into(), "B".into())
+    );
+    cx.simulate_keystrokes("down");
+    draw(cx);
+    assert_eq!(
+        (shown(&view, 0, cx), shown(&view, 1, cx)),
+        ("A".into(), "## B".into())
+    );
+    cx.simulate_keystrokes("right shift-up");
+    draw(cx);
+    assert_eq!(
+        (shown(&view, 0, cx), shown(&view, 1, cx)),
+        ("## A".into(), "## B".into())
+    );
+}
+
+struct Two {
+    a: Entity<EditorView>,
+    b: Entity<EditorView>,
+}
+
+impl Render for Two {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .child(div().h(px(200.0)).child(self.a.clone()))
+            .child(div().h(px(200.0)).child(self.b.clone()))
+    }
+}
+
+#[test]
+fn only_the_focused_editor_reveals_its_caret_line() {
+    let mut cx = text_cx();
+    let (two, cx) = cx.add_window_view(|window, cx| {
+        let mut make = |cx: &mut Context<Two>| {
+            cx.new(|cx| {
+                EditorView::new(
+                    "## A\n## B",
+                    "h0".into(),
+                    EditorStyle::default_light(),
+                    px(WIDTH),
+                    window,
+                    cx,
+                )
+            })
+        };
+        let a = make(cx);
+        let b = make(cx);
+        Two { a, b }
+    });
+    let (a, b) = cx.update(|_, cx| (two.read(cx).a.clone(), two.read(cx).b.clone()));
+    let focus = |e: &Entity<EditorView>, cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            let f = e.read(cx).focus.clone();
+            window.focus(&f, cx);
+        });
+        draw(cx);
+    };
+    focus(&a, cx);
+    assert_eq!(
+        (shown(&a, 0, cx), shown(&b, 0, cx)),
+        ("## A".into(), "A".into())
+    );
+    focus(&b, cx);
+    assert_eq!(
+        (shown(&a, 0, cx), shown(&b, 0, cx)),
+        ("A".into(), "## A".into())
+    );
+}
+
+#[gpui_kit::test]
+fn the_caret_line_keeps_its_marks_while_the_find_field_has_the_keyboard(cx: &mut TestAppContext) {
+    let (view, cx) = open_findable(cx, "## Alpha\n## Beta");
+    cx.simulate_keystrokes("cmd-f");
+    draw(cx);
+    assert!(!editor_focused(&view, cx), "the field takes the keyboard");
+    assert_eq!(shown(&view, 0, cx), "## Alpha");
+    assert_eq!(shown(&view, 1, cx), "Beta");
+}
+
+#[test]
+fn lines_in_a_code_fence_draw_as_typed() {
+    let mut cx = text_cx();
+    let note = "x\n```md\n**x**\n- item\n> q\n```\n**y** after\n~~~~\n# no\n~~~\n~~~~\n- z";
+    let (view, cx) = open(&mut cx, note);
+    for (ix, line) in note.lines().enumerate().skip(1).take(5) {
+        assert_eq!(shown(&view, ix, cx), line, "line {ix}");
+        assert!(!laid_of(&view, ix, cx).quote);
+    }
+    assert_eq!(
+        shown(&view, 6, cx),
+        "y after",
+        "the line after a closed fence"
+    );
+    for ix in 7..11 {
+        assert_eq!(
+            shown(&view, ix, cx),
+            note.lines().nth(ix).unwrap(),
+            "line {ix}"
+        );
+    }
+    assert_eq!(shown(&view, 11, cx), "\u{2022} z");
+    let s = EditorStyle::default_light();
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).font_size_of_line(8)),
+        Some(s.body_size),
+        "a # line in a fence is no heading"
+    );
+}
+
+#[test]
+fn a_front_matter_draws_as_typed() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "---\ntags:\n- tag\n---\n- item\n---");
+    assert_eq!(shown(&view, 2, cx), "- tag");
+    assert_eq!(shown(&view, 3, cx), "---");
+    assert_eq!(shown(&view, 4, cx), "\u{2022} item");
+}
+
+#[test]
+fn an_edit_that_closes_a_fence_updates_the_lines_after_it() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "```\ncode\n**b**");
+    assert_eq!(
+        shown(&view, 2, cx),
+        "**b**",
+        "an open fence runs to the end"
+    );
+    cx.simulate_keystrokes("down right right right right enter");
+    cx.simulate_input("```");
+    draw(cx);
+    assert_eq!(text(&view, cx), "```\ncode\n```\n**b**");
+    assert_eq!(shown(&view, 3, cx), "b");
+}
+
+#[test]
+fn verbatim_lines_pair_fences_and_find_the_front_matter() {
+    let v = |t: &str| super::layout::verbatim_lines(&rnote_editor::Buffer::new(t));
+    assert_eq!(v("a\n```\nb\n```\nc"), vec![1..4]);
+    assert_eq!(
+        v("````\n```\n````"),
+        vec![0..3],
+        "a shorter fence does not close"
+    );
+    assert_eq!(
+        v("```\n~~~\n```"),
+        vec![0..3],
+        "a fence closes with its own char"
+    );
+    assert_eq!(
+        v("```\n``` x\n```"),
+        vec![0..3],
+        "a closer has no info string"
+    );
+    assert_eq!(
+        v("    ```\nx"),
+        Vec::<std::ops::Range<usize>>::new(),
+        "4 spaces is no fence"
+    );
+    assert_eq!(
+        v("x ```\n   ```\ny\n  ```"),
+        vec![1..4],
+        "up to 3 spaces lead a fence"
+    );
+    assert_eq!(v("```\nx"), vec![0..usize::MAX]);
+    assert_eq!(v("---\na: 1\n---\n```\n```"), vec![0..3, 3..5]);
+    assert_eq!(v("---\na: 1"), Vec::<std::ops::Range<usize>>::new());
+    assert_eq!(v("x\n---\na\n---"), Vec::<std::ops::Range<usize>>::new());
+}
+
+#[test]
+fn the_verbatim_scan_of_10k_lines_is_cheap() {
+    for (case, code) in [("few backticks", ""), ("`code` on every line", " `code`")] {
+        let note: String = (0..10_000)
+            .map(|i| match i % 50 {
+                0 | 10 => "```\n".to_string(),
+                _ => format!("Line {i} of a long note, with **marks**{code} and a [[Link {i}]].\n"),
+            })
+            .collect();
+        let buf = rnote_editor::Buffer::new(&note);
+        let mut times = Vec::new();
+        for _ in 0..50 {
+            let t = Instant::now();
+            let v = super::layout::verbatim_lines(&buf);
+            times.push(t.elapsed());
+            assert_eq!(v.len(), 200);
+        }
+        times.sort();
+        let median = times[times.len() / 2];
+        println!(
+            "verbatim scan over 10,000 lines, {case}: median {median:?}, p95 {:?}",
+            p95(times)
+        );
+    }
+}
+
+/// The verbatim lines by a plain walk over every line, to check the fast scan.
+fn verbatim_by_lines(t: &str) -> Vec<std::ops::Range<usize>> {
+    let lines: Vec<&str> = t.split('\n').collect();
+    let fence = |l: &str| {
+        let s = l.trim_start_matches(' ');
+        let c = s.chars().next().filter(|c| *c == '`' || *c == '~')?;
+        let n = s.len() - s.trim_start_matches(c).len();
+        (l.len() - s.len() <= 3 && n >= 3).then(|| (c, n, s[n..].trim().is_empty()))
+    };
+    let mut out = Vec::new();
+    let mut from = 0;
+    let rule = |i: usize| lines[i].trim_end() == "---";
+    if let Some(end) = (1..lines.len()).find(|&i| rule(0) && rule(i)) {
+        out.push(0..end + 1);
+        from = end + 1;
+    }
+    let mut open: Option<(usize, char, usize)> = None;
+    for (ix, l) in lines.iter().enumerate().skip(from) {
+        let Some((c, n, bare)) = fence(l) else {
+            continue;
+        };
+        match open {
+            None => open = Some((ix, c, n)),
+            Some((s, oc, on)) if c == oc && n >= on && bare => {
+                out.push(s..ix + 1);
+                open = None;
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some((s, ..)) = open {
+        out.push(s..usize::MAX);
+    }
+    out
+}
+
+#[test]
+fn the_verbatim_scan_matches_a_walk_over_every_line() {
+    let parts = [
+        "```",
+        "  ```",
+        "    ```",
+        "~~~",
+        "````",
+        "``` x",
+        "x ```",
+        "---",
+        "- a",
+        "`c` d",
+        "   ~~~",
+        "text that is a bit longer than the others, to move the chunk edges",
+    ];
+    let mut seed = 7u64;
+    for round in 0..40 {
+        let note: Vec<&str> = (0..2_000)
+            .map(|_| {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                parts[(seed >> 33) as usize % parts.len()]
+            })
+            .collect();
+        let mut note = note.join("\n");
+        if round % 2 == 0 {
+            note.insert_str(0, "---\n");
+        }
+        let fast = super::layout::verbatim_lines(&rnote_editor::Buffer::new(&note));
+        assert_eq!(fast, verbatim_by_lines(&note), "round {round}");
+    }
 }

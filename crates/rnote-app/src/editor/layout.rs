@@ -9,6 +9,7 @@ use gpui_kit::{
     font, point, px,
 };
 use rnote_core::Link;
+use rnote_editor::Buffer;
 
 use super::style::EditorStyle;
 
@@ -33,11 +34,7 @@ pub struct LineMarks {
 /// such as a fenced code block; source mode accepts that.
 pub fn marks(text: &str) -> LineMarks {
     if text.is_empty() {
-        return LineMarks {
-            kind: LineKind::Blank,
-            heading_marks: 0,
-            wiki_links: Vec::new(),
-        };
+        return plain(text);
     }
     let note = rnote_core::parse(text);
     let level = note.headings.first().map(|h| h.level);
@@ -68,6 +65,8 @@ pub fn marks(text: &str) -> LineMarks {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 struct Attr {
     muted: bool,
+    /// A mark that hides off the caret line.
+    hide: bool,
     strong: bool,
     em: bool,
     link: bool,
@@ -96,14 +95,244 @@ pub fn space_above(text: &str, first: bool, m: &LineMarks, style: &EditorStyle) 
     }
 }
 
-/// The size, row height and text runs for one line.
+/// The width of the bar left of a quote line that hides its `> `.
+pub const QUOTE_BAR: Pixels = px(2.0);
+/// The indent of the text of that line.
+pub const QUOTE_INDENT: Pixels = px(12.0);
+
+/// A mark at the start of a line, after the indent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lead {
+    /// `- `, `* ` or `+ `: drawn as a bullet.
+    Bullet,
+    /// `- [ ] ` or `- [x] `: kept as typed, as the UI fonts have no ballot box.
+    Task,
+    /// `> `: hidden, with a bar left of the text.
+    Quote,
+}
+
+const BULLET: &str = "\u{2022} ";
+
+fn lead(text: &str) -> Option<(Range<usize>, Lead)> {
+    let b = text.as_bytes();
+    let at = b.iter().take_while(|c| matches!(c, b' ' | b'\t')).count();
+    let rest = &b[at..];
+    if rest.starts_with(b"> ") {
+        return Some((at..at + 2, Lead::Quote));
+    }
+    if rest == b">" {
+        return Some((at..at + 1, Lead::Quote));
+    }
+    if rest.len() < 2 || !matches!(rest[0], b'-' | b'*' | b'+') || rest[1] != b' ' {
+        return None;
+    }
+    let task: [&[u8]; 3] = [b"[ ] ", b"[x] ", b"[X] "];
+    if task.iter().any(|t| rest[2..].starts_with(t)) {
+        return Some((at..at + 6, Lead::Task));
+    }
+    Some((at..at + 2, Lead::Bullet))
+}
+
+/// What a line shows when its marks hide, and the byte maps both ways.
+pub struct Shown {
+    text: String,
+    attr: Vec<Attr>,
+    /// For each source byte and the end, its display byte.
+    to_disp: Vec<u32>,
+    /// For each display byte and the end, its source byte. Where marks hide, that is the
+    /// byte after them; in a bullet, the byte after its mark.
+    to_src: Vec<u32>,
+}
+
+fn shown(text: &str, attr: &[Attr], bullet: Option<Range<usize>>) -> Shown {
+    let mut out = Shown {
+        text: String::with_capacity(text.len()),
+        attr: Vec::with_capacity(text.len()),
+        to_disp: vec![0; text.len() + 1],
+        to_src: Vec::with_capacity(text.len() + 1),
+    };
+    let mut chars = text.char_indices().peekable();
+    while let Some(&(i, c)) = chars.peek() {
+        let d = out.text.len() as u32;
+        if let Some(r) = bullet.as_ref().filter(|r| r.start == i) {
+            out.text.push_str(BULLET);
+            let a = Attr {
+                muted: true,
+                ..Attr::default()
+            };
+            out.attr.extend(std::iter::repeat_n(a, BULLET.len()));
+            out.to_src
+                .extend(std::iter::repeat_n(r.end as u32, BULLET.len()));
+            out.to_disp[r.clone()].fill(d);
+            while chars.next_if(|&(j, _)| j < r.end).is_some() {}
+            continue;
+        }
+        chars.next();
+        let n = c.len_utf8();
+        out.to_disp[i..i + n].fill(d);
+        if attr[i].hide {
+            continue;
+        }
+        out.text.push(c);
+        out.attr.extend_from_slice(&attr[i..i + n]);
+        out.to_src.extend((i..i + n).map(|j| j as u32));
+    }
+    out.to_disp[text.len()] = out.text.len() as u32;
+    out.to_src.push(text.len() as u32);
+    out
+}
+
+/// One line styled.
+pub struct Styled {
+    pub size: Pixels,
+    pub row_h: Pixels,
+    pub runs: Vec<TextRun>,
+    /// None when the line shows its source as typed.
+    pub shown: Option<Shown>,
+    /// The line hides a `> ` and draws a bar.
+    pub quote: bool,
+}
+
+/// How a line treats its Markdown marks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Show {
+    /// The marks hide, and a list or quote mark turns into a sign.
+    Preview,
+    /// The marks show, muted: the line holds the caret, a selection or IME text.
+    Marks,
+    /// The line is in a code fence or the front matter: no mark is styled.
+    Verbatim,
+}
+
+/// The marks of a line whose marks are not parsed.
+fn plain(text: &str) -> LineMarks {
+    LineMarks {
+        kind: if text.is_empty() {
+            LineKind::Blank
+        } else {
+            LineKind::Body
+        },
+        heading_marks: 0,
+        wiki_links: Vec::new(),
+    }
+}
+
+/// The line ranges of the code fences, with their fence lines, and of the front matter.
+/// A fence runs to the end when it does not close; a front matter that does not close
+/// is not one.
+pub fn verbatim_lines(buf: &Buffer) -> Vec<Range<usize>> {
+    let rope = buf.rope();
+    let chars = |ix: usize| rope.line(ix).chars().peekable();
+    let mut out = Vec::new();
+    if rule_of(&mut chars(0)) {
+        each_line_led_by(buf, '-', |ix| {
+            let end = ix > 0 && rule_of(&mut chars(ix));
+            if end {
+                out.push(0..ix + 1);
+            }
+            !end
+        });
+    }
+    let after = out.first().map_or(0, |r| r.end);
+    let mut lines = Vec::new();
+    for c in ['`', '~'] {
+        each_line_led_by(buf, c, |ix| {
+            if ix >= after {
+                lines.push(ix);
+            }
+            true
+        });
+    }
+    lines.sort_unstable();
+    let mut open: Option<(usize, char, usize)> = None;
+    for ix in lines {
+        let Some((c, n, bare)) = fence_of(chars(ix)) else {
+            continue;
+        };
+        match open {
+            None => open = Some((ix, c, n)),
+            Some((start, oc, on)) if c == oc && n >= on && bare => {
+                out.push(start..ix + 1);
+                open = None;
+            }
+            Some(_) => {}
+        }
+    }
+    if let Some((start, ..)) = open {
+        out.push(start..usize::MAX);
+    }
+    out
+}
+
+/// Calls `f` with each line whose first char after up to 3 spaces is `c`, in order, until
+/// `f` gives false. It finds `c` and the line ends with `str::find` per rope chunk and
+/// looks up a line only for a hit, so the cost is about two fast passes over the text.
+fn each_line_led_by(buf: &Buffer, c: char, mut f: impl FnMut(usize) -> bool) {
+    let rope = buf.rope();
+    let mut at = 0;
+    for chunk in rope.chunks() {
+        let b = chunk.as_bytes();
+        let mut from = 0;
+        while let Some(i) = chunk[from..].find(c) {
+            let p = from + i;
+            let mut k = p;
+            while k > 0 && p - k < 4 && b[k - 1] == b' ' {
+                k -= 1;
+            }
+            let led = p - k <= 3
+                && match k {
+                    0 => {
+                        let mut j = at;
+                        while j > 0 && at - j + p < 4 && rope.byte(j - 1) == b' ' {
+                            j -= 1;
+                        }
+                        at - j + p <= 3 && (j == 0 || rope.byte(j - 1) == b'\n')
+                    }
+                    _ => b[k - 1] == b'\n',
+                };
+            if led && !f(buf.byte_to_line(at + p)) {
+                return;
+            }
+            from = chunk[p..].find('\n').map_or(chunk.len(), |n| p + n + 1);
+        }
+        at += chunk.len();
+    }
+}
+
+/// True when the line is `---`, with only a line break or spaces after it.
+fn rule_of(chars: &mut std::iter::Peekable<impl Iterator<Item = char>>) -> bool {
+    let dashes = (0..3).all(|_| chars.next_if_eq(&'-').is_some());
+    dashes && chars.all(char::is_whitespace)
+}
+
+/// The fence char, its run length and whether only spaces follow, for a fence line:
+/// up to 3 spaces, then 3 or more backticks or tildes.
+fn fence_of(
+    mut chars: std::iter::Peekable<impl Iterator<Item = char>>,
+) -> Option<(char, usize, bool)> {
+    let mut lead = 0;
+    while chars.next_if_eq(&' ').is_some() {
+        lead += 1;
+    }
+    let c = *chars.peek().filter(|&&c| c == '`' || c == '~')?;
+    let mut n = 0;
+    while chars.next_if_eq(&c).is_some() {
+        n += 1;
+    }
+    (lead <= 3 && n >= 3).then(|| (c, n, chars.all(char::is_whitespace)))
+}
+
+/// Styles one line. In `Show::Preview` its marks hide and a list or quote mark turns
+/// into a sign; the runs then cover the text that `shown` gives.
 pub fn runs(
     text: &str,
     first: bool,
     m: &LineMarks,
     marked: Option<Range<usize>>,
+    show: Show,
     style: &EditorStyle,
-) -> (Pixels, Pixels, Vec<TextRun>) {
+) -> Styled {
+    let reveal = show != Show::Preview;
     let (size, row_h, mut base) = match m.kind {
         LineKind::Heading(1) if is_title(text, first, m, style) => {
             let mut f = font(style.display_family.clone());
@@ -144,15 +373,17 @@ pub fn runs(
             f(a);
         }
     };
-    set(&mut attr, 0..m.heading_marks, &|a| a.muted = true);
+    let hidden = |a: &mut Attr| {
+        a.muted = true;
+        a.hide = true;
+    };
+    set(&mut attr, 0..m.heading_marks, &hidden);
     for l in &m.wiki_links {
         let r = l.range.clone();
         let open = r.start + if l.embed { 3 } else { 2 };
         set(&mut attr, r.clone(), &|a| a.shut = true);
-        set(&mut attr, r.start..open, &|a| a.muted = true);
-        set(&mut attr, r.end.saturating_sub(2)..r.end, &|a| {
-            a.muted = true
-        });
+        set(&mut attr, r.start..open, &hidden);
+        set(&mut attr, r.end.saturating_sub(2)..r.end, &hidden);
         let inner = open..r.end.saturating_sub(2);
         set(&mut attr, inner.clone(), &|a| a.link = true);
         if let Some(bar) = text.get(inner.clone()).and_then(|s| s.find('|')) {
@@ -161,25 +392,59 @@ pub fn runs(
                 a.muted = true;
                 a.link = false;
             });
+            set(&mut attr, open..at + 1, &|a| a.hide = true);
         }
     }
-    inline_marks(bytes, &mut attr);
+    let lead = if reveal || m.kind != LineKind::Body {
+        None
+    } else {
+        lead(text)
+    };
+    if let Some((r, k)) = &lead {
+        let quote = *k == Lead::Quote;
+        set(&mut attr, r.clone(), &|a| {
+            a.muted = true;
+            a.shut = true;
+            a.hide = quote;
+        });
+    }
+    if show != Show::Verbatim {
+        inline_marks(bytes, &mut attr);
+    }
     if let Some(r) = marked {
         set(&mut attr, r, &|a| a.marked = true);
     }
 
+    let bullet = lead
+        .as_ref()
+        .filter(|(_, k)| *k == Lead::Bullet)
+        .map(|(r, _)| r.clone());
+    let shown = (!reveal && (bullet.is_some() || attr.iter().any(|a| a.hide)))
+        .then(|| shown(text, &attr, bullet));
+    let runs = runs_of(shown.as_ref().map_or(&attr, |s| &s.attr), &base, style);
+    Styled {
+        size,
+        row_h,
+        runs,
+        shown,
+        quote: matches!(lead, Some((_, Lead::Quote))),
+    }
+}
+
+fn runs_of(attr: &[Attr], base: &Font, style: &EditorStyle) -> Vec<TextRun> {
+    let look = |a: Attr| Attr { hide: false, ..a };
     let mut out: Vec<TextRun> = Vec::new();
     let mut i = 0;
     while i < attr.len() {
-        let a = attr[i];
+        let a = look(attr[i]);
         let mut j = i + 1;
-        while j < attr.len() && attr[j] == a {
+        while j < attr.len() && look(attr[j]) == a {
             j += 1;
         }
-        out.push(run(j - i, a, &base, style));
+        out.push(run(j - i, a, base, style));
         i = j;
     }
-    (size, row_h, out)
+    out
 }
 
 fn run(len: usize, a: Attr, base: &Font, style: &EditorStyle) -> TextRun {
@@ -215,9 +480,10 @@ fn run(len: usize, a: Attr, base: &Font, style: &EditorStyle) -> TextRun {
     }
 }
 
-/// Marks code spans, `**strong**` and `*em*`. The note parser gives no inline ranges,
-/// so this pairs the marks itself, with the flanking rule: an opener has no space
-/// after it and a closer has no space before it.
+/// Marks code spans, `**strong**`, `__strong__`, `*em*` and `_em_`. The note parser gives
+/// no inline ranges, so this pairs the marks itself, with the flanking rule: an opener has
+/// no space after it and a closer has no space before it. A `_` mark also has no letter or
+/// digit on its outer side, so `snake_case` stays as typed.
 fn inline_marks(b: &[u8], attr: &mut [Attr]) {
     let mut i = 0;
     while i < b.len() {
@@ -243,8 +509,10 @@ fn inline_marks(b: &[u8], attr: &mut [Attr]) {
         match close {
             Some(j) => {
                 for (x, a) in attr.iter_mut().enumerate().take(j + n).skip(i) {
+                    let mark = x < i + n || x >= j;
                     a.shut = true;
-                    a.muted |= x < i + n || x >= j;
+                    a.muted |= mark;
+                    a.hide |= mark;
                 }
                 i = j + n;
             }
@@ -252,7 +520,9 @@ fn inline_marks(b: &[u8], attr: &mut [Attr]) {
         }
     }
     pair(b, attr, b"**", |a| a.strong = true);
+    pair(b, attr, b"__", |a| a.strong = true);
     pair(b, attr, b"*", |a| a.em = true);
+    pair(b, attr, b"_", |a| a.em = true);
 }
 
 fn pair(b: &[u8], attr: &mut [Attr], mark: &[u8], inner: fn(&mut Attr)) {
@@ -261,27 +531,31 @@ fn pair(b: &[u8], attr: &mut [Attr], mark: &[u8], inner: fn(&mut Attr)) {
         b[at..].starts_with(mark) && attr[at..at + n].iter().all(|a| !a.shut && !a.muted)
     };
     let space = |at: usize| b.get(at).is_none_or(|c| c.is_ascii_whitespace());
+    let word = |at: Option<usize>| {
+        mark[0] == b'_'
+            && at
+                .and_then(|k| b.get(k))
+                .is_some_and(|c| c.is_ascii_alphanumeric())
+    };
     let mut i = 0;
     while i + n <= b.len() {
-        if !free(attr, i) || space(i + n) {
+        if !free(attr, i) || space(i + n) || word(i.checked_sub(1)) {
             i += 1;
             continue;
         }
         let mut j = i + n + 1;
         let mut close = None;
         while j + n <= b.len() {
-            if free(attr, j) && !space(j - 1) {
+            if free(attr, j) && !space(j - 1) && !word(Some(j + n)) {
                 close = Some(j);
                 break;
             }
             j += 1;
         }
         let Some(j) = close else { break };
-        for a in &mut attr[i..i + n] {
-            a.muted = true;
-        }
-        for a in &mut attr[j..j + n] {
-            a.muted = true;
+        for x in (i..i + n).chain(j..j + n) {
+            attr[x].muted = true;
+            attr[x].hide = true;
         }
         for a in &mut attr[i + n..j] {
             inner(a);
@@ -290,7 +564,8 @@ fn pair(b: &[u8], attr: &mut [Attr], mark: &[u8], inner: fn(&mut Attr)) {
     }
 }
 
-/// One line, shaped and wrapped.
+/// One line, shaped and wrapped. Every offset in and out is a source byte of the line,
+/// also when the line hides its marks.
 pub struct LaidLine {
     pub wrapped: WrappedLine,
     /// The byte where each row starts; the first is 0.
@@ -300,20 +575,32 @@ pub struct LaidLine {
     pub pad_top: Pixels,
     /// The caret height: from the text size, not the row, so a blank line and a typed one match.
     pub caret_h: Pixels,
+    /// A quote line that hides its `> `: a bar at the left, the text indented.
+    pub quote: bool,
+    len: usize,
+    /// The byte of `wrapped` where each row starts.
+    shown_starts: Vec<usize>,
+    /// Empty when the line shows its source as typed.
+    to_disp: Vec<u32>,
+    to_src: Vec<u32>,
 }
 
 impl LaidLine {
     /// Styles and wraps `text` at `width`; `first` when it is the note's first line.
-    /// An empty line is not shaped.
+    /// `show` says how the marks draw. An empty line is not shaped.
     pub fn shape(
         text: &str,
         first: bool,
         marked: Option<Range<usize>>,
+        show: Show,
         width: Pixels,
         style: &EditorStyle,
         window: &Window,
     ) -> LaidLine {
-        let m = marks(text);
+        let m = match show {
+            Show::Verbatim => plain(text),
+            Show::Preview | Show::Marks => marks(text),
+        };
         if m.kind == LineKind::Blank {
             return LaidLine {
                 wrapped: WrappedLine::default(),
@@ -321,36 +608,76 @@ impl LaidLine {
                 row_h: style.body_line_height(),
                 pad_top: px(0.0),
                 caret_h: style.caret_height(style.body_size),
+                quote: false,
+                len: 0,
+                shown_starts: vec![0],
+                to_disp: Vec::new(),
+                to_src: Vec::new(),
             };
         }
-        let (size, row_h, runs) = runs(text, first, &m, marked, style);
+        let st = runs(text, first, &m, marked, show, style);
         let pad_top = space_above(text, first, &m, style);
-        let shared = SharedString::from(text.to_string());
+        let indent = if st.quote { QUOTE_INDENT } else { px(0.0) };
+        let (shown, to_disp, to_src) = match st.shown {
+            Some(s) => (s.text, s.to_disp, s.to_src),
+            None => (text.to_string(), Vec::new(), Vec::new()),
+        };
         // shape_text fails only on a text system error; an empty line keeps the
         // editor usable and the next frame shapes again.
         let wrapped = window
             .text_system()
-            .shape_text(shared, size, &runs, Some(width), None)
+            .shape_text(
+                SharedString::from(shown),
+                st.size,
+                &st.runs,
+                Some((width - indent).max(px(1.0))),
+                None,
+            )
             .ok()
             .and_then(|v| v.into_iter().next())
             .unwrap_or_default();
-        let mut starts = vec![0];
+        let mut shown_starts = vec![0];
         for b in wrapped.wrap_boundaries() {
             if let Some(g) = wrapped
                 .runs()
                 .get(b.run_ix)
                 .and_then(|r| r.glyphs.get(b.glyph_ix))
             {
-                starts.push(g.index);
+                shown_starts.push(g.index);
             }
         }
-        LaidLine {
+        let mut l = LaidLine {
             wrapped,
-            starts,
-            row_h,
+            starts: Vec::new(),
+            row_h: st.row_h,
             pad_top,
-            caret_h: style.caret_height(size),
+            caret_h: style.caret_height(st.size),
+            quote: st.quote,
+            len: text.len(),
+            shown_starts,
+            to_disp,
+            to_src,
+        };
+        l.starts = l.shown_starts.iter().map(|&d| l.source(d)).collect();
+        l
+    }
+
+    /// The source byte of byte `d` of `wrapped`.
+    fn source(&self, d: usize) -> usize {
+        match self.to_src.len() {
+            0 => d,
+            n => self.to_src[d.min(n - 1)] as usize,
         }
+    }
+
+    /// The byte of `wrapped` that shows source byte `i`.
+    fn display(&self, i: usize) -> usize {
+        self.to_disp.get(i.min(self.len)).map_or(i, |&d| d as usize)
+    }
+
+    /// Where the text starts, right of a quote bar.
+    pub fn indent(&self) -> Pixels {
+        if self.quote { QUOTE_INDENT } else { px(0.0) }
     }
 
     /// The number of screen rows.
@@ -363,9 +690,9 @@ impl LaidLine {
         self.pad_top + self.row_h * self.rows() as f32
     }
 
-    /// The length of the text in bytes.
+    /// The length of the source text in bytes.
     pub fn len(&self) -> usize {
-        self.wrapped.len()
+        self.len
     }
 
     /// The row of byte `i`; a byte at a wrap goes to the start of the next row.
@@ -394,12 +721,13 @@ impl LaidLine {
     /// The x of byte `i` in row `row`, so the end of a row stays on that row.
     pub fn x_in_row(&self, i: usize, row: usize) -> Pixels {
         let ul = &self.wrapped.unwrapped_layout;
-        ul.x_for_index(i) - ul.x_for_index(self.starts[row])
+        self.indent() + ul.x_for_index(self.display(i)) - ul.x_for_index(self.shown_starts[row])
     }
 
     /// The byte at a point from the top left of the line: the nearest char boundary,
     /// or with `floor` the start of the char under the point. True when the byte is the
-    /// end of a row that wraps, so the caret there draws at the end of that row.
+    /// end of a row that wraps, so the caret there draws at the end of that row. A point
+    /// on hidden marks or a bullet gives the byte after them.
     pub fn hit(&self, p: Point<Pixels>, floor: bool) -> (usize, bool) {
         let rows = self.rows();
         let y = p.y - self.pad_top;
@@ -408,11 +736,12 @@ impl LaidLine {
         } else {
             ((y / self.row_h) as usize).min(rows - 1)
         };
-        let start = self.starts[row];
+        let start = self.shown_starts[row];
         let last = row + 1 == rows;
-        let end = self.starts.get(row + 1).copied().unwrap_or(self.len());
+        let len = self.wrapped.len();
+        let end = self.shown_starts.get(row + 1).copied().unwrap_or(len);
         let ul = &self.wrapped.unwrapped_layout;
-        let x = p.x + ul.x_for_index(start);
+        let x = p.x - self.indent() + ul.x_for_index(start);
         let mut stops: Vec<(usize, Pixels)> = ul
             .runs
             .iter()
@@ -421,7 +750,7 @@ impl LaidLine {
             .map(|g| (g.index, g.position.x))
             .collect();
         if last {
-            stops.push((self.len(), ul.width));
+            stops.push((len, ul.width));
         }
         if floor {
             let at = stops
@@ -429,7 +758,7 @@ impl LaidLine {
                 .rev()
                 .find(|(_, gx)| *gx <= x)
                 .map_or(start, |s| s.0);
-            return (at, false);
+            return (self.source(at), false);
         }
         // The end of a row that wraps is a stop too; with `floor` it is not, as the
         // char there starts the next row.
@@ -440,12 +769,13 @@ impl LaidLine {
             .iter()
             .min_by(|a, b| f32::from((a.1 - x).abs()).total_cmp(&f32::from((b.1 - x).abs())))
             .map_or(start, |s| s.0);
-        (at, !last && at == end)
+        (self.source(at), !last && at == end)
     }
 }
 
-/// The text, the marked range and whether it is the note's first line.
-type Key = (String, Option<Range<usize>>, bool);
+/// The text, the marked range, whether it is the note's first line and how its
+/// marks show.
+type Key = (String, Option<Range<usize>>, bool, Show);
 
 /// Shaped lines by their text. An entry lives while a frame uses it, plus one frame.
 #[derive(Default)]
@@ -474,9 +804,10 @@ impl LineCache {
         text: String,
         marked: Option<Range<usize>>,
         first: bool,
+        show: Show,
         shape: impl FnOnce(&str, Option<Range<usize>>) -> LaidLine,
     ) -> Rc<LaidLine> {
-        let key = (text, marked, first);
+        let key = (text, marked, first, show);
         if let Some(l) = self.now.get(&key) {
             return l.clone();
         }

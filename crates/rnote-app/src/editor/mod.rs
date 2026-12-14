@@ -31,7 +31,7 @@ use crate::style::{
 };
 use crate::theme::{self, Look, Palette};
 use find::Find;
-use layout::{LaidLine, LineCache};
+use layout::{LaidLine, LineCache, Show};
 pub use style::EditorStyle;
 
 /// Edits this long apart end a save pause.
@@ -143,9 +143,14 @@ pub struct EditorView {
     find: Find,
     /// The find field, made at the first Cmd+F.
     find_input: Option<Entity<InputState>>,
+    find_focus: Option<FocusHandle>,
     find_open: bool,
     /// The selection start when the field opened: typing finds from here.
     find_origin: usize,
+    /// The editor or its find field has the keyboard, as of the last layout.
+    active: bool,
+    /// The line ranges that draw as typed; None after the text changed.
+    verbatim: Option<Vec<Range<usize>>>,
     _subs: Vec<Subscription>,
 }
 
@@ -169,7 +174,10 @@ impl EditorView {
     ) -> Self {
         let focus = cx.focus_handle();
         let subs = vec![
-            cx.on_focus(&focus, window, |this, _, cx| this.reset_blink(cx)),
+            cx.on_focus(&focus, window, |this, _, cx| {
+                this.reset_blink(cx);
+                cx.notify();
+            }),
             cx.on_blur(&focus, window, |this, _, cx| {
                 this.blink_task = None;
                 this.caret_on = true;
@@ -218,7 +226,10 @@ impl EditorView {
             conflicts: Vec::new(),
             find: Find::default(),
             find_input: None,
+            find_focus: None,
             find_open: false,
+            active: false,
+            verbatim: None,
             find_origin: 0,
             _subs: subs,
         }
@@ -335,6 +346,7 @@ impl EditorView {
                     }
                 });
                 self._subs.push(sub);
+                self.find_focus = Some(input.focus_handle(cx));
                 self.find_input = Some(input.clone());
                 input
             }
@@ -397,6 +409,7 @@ impl EditorView {
     /// The text changed: the frame is old and the open field finds again.
     fn text_changed(&mut self) {
         self.frame.stale = true;
+        self.verbatim = None;
         if self.find_open {
             let from = self.selection_range().map_or(0, |r| r.start);
             self.find.refresh(&self.editor.text(), from);
@@ -752,13 +765,53 @@ impl EditorView {
             let (a, b) = (m.start.max(start), m.end.min(end));
             (a < b).then(|| a - start..b - start)
         });
+        let show = if self.is_verbatim(ix) {
+            Show::Verbatim
+        } else if self.reveals(start..end) {
+            Show::Marks
+        } else {
+            Show::Preview
+        };
         let (width, style) = (self.laid_width, &self.style);
-        self.cache.get(text, marked, ix == 0, |t, m| {
-            LaidLine::shape(t, ix == 0, m, width, style, window)
+        self.cache.get(text, marked, ix == 0, show, |t, m| {
+            LaidLine::shape(t, ix == 0, m, show, width, style, window)
         })
     }
 
+    /// True when line `ix` is in a code fence or the front matter.
+    fn is_verbatim(&self, ix: usize) -> bool {
+        let v = self.verbatim.as_deref().unwrap_or_default();
+        let i = v.partition_point(|r| r.end <= ix);
+        v.get(i).is_some_and(|r| r.start <= ix)
+    }
+
+    /// True when the line over `line` (without its break) shows its marks: it holds the
+    /// IME marked text, or a caret or a part of a selection while the editor or its find
+    /// field has the keyboard.
+    fn reveals(&self, line: Range<usize>) -> bool {
+        let sels = self.editor.selections().as_slice();
+        let from = sels.partition_point(|s| s.end() < line.start);
+        let selected = sels[from..]
+            .iter()
+            .take_while(|s| s.start() <= line.end)
+            .any(|s| s.end() > line.start || s.head == line.start);
+        (self.active && selected)
+            || self
+                .marked
+                .as_ref()
+                .is_some_and(|m| m.start <= line.end && m.end >= line.start)
+    }
+
     fn layout(&mut self, bounds: Bounds<Pixels>, window: &Window) {
+        self.active = self.focus.is_focused(window)
+            || (self.find_open
+                && self
+                    .find_focus
+                    .as_ref()
+                    .is_some_and(|f| f.is_focused(window)));
+        if self.verbatim.is_none() {
+            self.verbatim = Some(layout::verbatim_lines(self.editor.buffer()));
+        }
         let width = self.wrap_width.min(bounds.size.width).max(px(1.0));
         if width != self.laid_width {
             self.cache.clear();
@@ -1446,9 +1499,15 @@ impl EditorView {
                 window.paint_quad(fill(r, style.selection));
             }
             for l in &self.frame.lines {
+                let top = o.y + l.y + l.laid.pad_top;
+                if l.laid.quote {
+                    let h = l.laid.row_h * l.laid.rows() as f32;
+                    let bar = Bounds::new(point(o.x, top), size(layout::QUOTE_BAR, h));
+                    window.paint_quad(fill(bar, style.muted));
+                }
                 // A glyph that fails to raster leaves a gap; the rest still paints.
                 let _ = l.laid.wrapped.paint(
-                    point(o.x, o.y + l.y + l.laid.pad_top),
+                    point(o.x + l.laid.indent(), top),
                     l.laid.row_h,
                     TextAlign::Left,
                     None,
