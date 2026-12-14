@@ -1,5 +1,6 @@
 //! The source-mode editor: a gpui view over `rnote_editor::Editor`.
-//! Markdown marks stay visible but muted; headings are set by size and weight.
+//! Markdown marks hide off the caret line and show muted on it; headings are set by size
+//! and weight. Code fences and the front matter draw as typed.
 
 pub mod bench;
 mod find;

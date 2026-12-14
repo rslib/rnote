@@ -521,9 +521,18 @@ fn styled(
     text: &str,
     marked: Option<std::ops::Range<usize>>,
 ) -> Vec<(gpui_kit::Hsla, Option<gpui_kit::Hsla>, gpui_kit::Font)> {
+    styled_as(text, marked, layout::Show::Marks)
+}
+
+/// As `styled`, for a line drawn as `show` gives; with `Show::Preview`, of the text shown.
+fn styled_as(
+    text: &str,
+    marked: Option<std::ops::Range<usize>>,
+    show: layout::Show,
+) -> Vec<(gpui_kit::Hsla, Option<gpui_kit::Hsla>, gpui_kit::Font)> {
     let style = EditorStyle::default_light();
-    let m = super::layout::marks(text);
-    let runs = super::layout::runs(text, false, &m, marked, layout::Show::Marks, &style).runs;
+    let m = super::layout::line_marks(text, show);
+    let runs = super::layout::runs(text, false, &m, marked, show, &style).runs;
     runs.iter()
         .flat_map(|r| {
             std::iter::repeat_n(
@@ -2002,10 +2011,11 @@ fn the_verbatim_scan_of_10k_lines_is_cheap() {
 fn verbatim_by_lines(t: &str) -> Vec<std::ops::Range<usize>> {
     let lines: Vec<&str> = t.split('\n').collect();
     let fence = |l: &str| {
-        let s = l.trim_start_matches(' ');
+        let s = l.trim_start_matches([' ', '\t']);
         let c = s.chars().next().filter(|c| *c == '`' || *c == '~')?;
         let n = s.len() - s.trim_start_matches(c).len();
-        (l.len() - s.len() <= 3 && n >= 3).then(|| (c, n, s[n..].trim().is_empty()))
+        let tick = c == '`' && s[n..].contains('`');
+        (l.len() - s.len() <= 3 && n >= 3 && !tick).then(|| (c, n, s[n..].trim().is_empty()))
     };
     let mut out = Vec::new();
     let mut from = 0;
@@ -2048,6 +2058,9 @@ fn the_verbatim_scan_matches_a_walk_over_every_line() {
         "- a",
         "`c` d",
         "   ~~~",
+        "\t```",
+        " \t ~~~",
+        "```a`b",
         "text that is a bit longer than the others, to move the chunk edges",
     ];
     let mut seed = 7u64;
@@ -2067,4 +2080,105 @@ fn the_verbatim_scan_matches_a_walk_over_every_line() {
         let fast = super::layout::verbatim_lines(&rnote_editor::Buffer::new(&note));
         assert_eq!(fast, verbatim_by_lines(&note), "round {round}");
     }
+}
+
+#[test]
+fn a_verbatim_line_draws_its_list_and_quote_marks_in_ink() {
+    let s = EditorStyle::default_light();
+    for text in ["- item", "> q", "# h **b**"] {
+        let b = styled_as(text, None, layout::Show::Verbatim);
+        assert_eq!(b.len(), text.len(), "{text}");
+        assert!(b.iter().all(|x| x.0 == s.ink), "{text}");
+    }
+}
+
+#[test]
+fn emphasis_pairs_a_closer_with_the_nearest_opener_before_it() {
+    let mut cx = text_cx();
+    let lines = [
+        ("_my_file.txt and _x_", "_my_file.txt and x"),
+        ("_a _b_", "_a b"),
+        ("3*x + *y*", "3*x + y"),
+        ("café_juice _x_", "café_juice x"),
+        ("é_a_", "é_a_"),
+        ("a ** b", "a ** b"),
+    ];
+    let note = std::iter::once("x")
+        .chain(lines.iter().map(|l| l.0))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (view, cx) = open(&mut cx, &note);
+    for (ix, (typed, want)) in lines.iter().enumerate() {
+        assert_eq!(shown(&view, ix + 1, cx), *want, "{typed}");
+    }
+}
+
+#[test]
+fn a_one_line_code_span_of_three_backticks_is_no_fence() {
+    let v = |t: &str| super::layout::verbatim_lines(&rnote_editor::Buffer::new(t));
+    assert_eq!(v("```code```\n**b**"), Vec::<std::ops::Range<usize>>::new());
+    assert_eq!(
+        v("~~~ a`b\nx\n~~~"),
+        vec![0..3],
+        "a tilde fence may hold a backtick"
+    );
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "x\n```code```\n**b**");
+    assert_eq!(shown(&view, 1, cx), "code");
+    assert_eq!(shown(&view, 2, cx), "b");
+}
+
+#[test]
+fn a_thematic_break_draws_as_typed_and_muted() {
+    let s = EditorStyle::default_light();
+    let breaks = ["***", "___", "****", "* * *", "- - -", "  ---", "_ _ _"];
+    for text in breaks {
+        for show in [layout::Show::Preview, layout::Show::Marks] {
+            let b = styled_as(text, None, show);
+            assert_eq!(b.len(), text.len(), "{text}");
+            assert!(b.iter().all(|x| x.0 == s.muted), "{text} {show:?}");
+        }
+    }
+    let mut cx = text_cx();
+    let note = std::iter::once("x")
+        .chain(breaks)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (view, cx) = open(&mut cx, &note);
+    for (ix, text) in breaks.iter().enumerate() {
+        assert_eq!(shown(&view, ix + 1, cx), *text);
+    }
+}
+
+#[test]
+fn an_indented_heading_hides_its_indent_and_marks_and_can_be_the_title() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "  # Plan\n   ## Part\nx");
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let mut style = EditorStyle::default_light();
+            style.title = Some("Plan".into());
+            style.title_size = px(32.0);
+            v.set_style(style, cx);
+        })
+    });
+    draw(cx);
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).font_size_of_line(0)),
+        Some(px(32.0))
+    );
+    assert_eq!(shown(&view, 1, cx), "Part");
+    cx.simulate_keystrokes("cmd-down");
+    draw(cx);
+    assert_eq!(shown(&view, 0, cx), "Plan");
+}
+
+#[test]
+fn a_quote_needs_no_space_and_a_tab_leads_a_fence() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "x\n>said");
+    assert_eq!(shown(&view, 1, cx), "said");
+    assert!(laid_of(&view, 1, cx).quote);
+    let v = |t: &str| super::layout::verbatim_lines(&rnote_editor::Buffer::new(t));
+    assert_eq!(v("\t```\n**b**\n \t```"), vec![0..3]);
 }

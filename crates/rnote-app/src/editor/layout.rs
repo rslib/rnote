@@ -40,8 +40,8 @@ pub fn marks(text: &str) -> LineMarks {
     let level = note.headings.first().map(|h| h.level);
     let heading_marks = match level {
         Some(_) => {
-            let hashes = text.len() - text.trim_start_matches('#').len();
-            hashes + text[hashes..].len() - text[hashes..].trim_start_matches([' ', '\t']).len()
+            let skip = |at: usize, p: &[char]| text.len() - text[at..].trim_start_matches(p).len();
+            skip(skip(skip(0, &[' ', '\t']), &['#']), &[' ', '\t'])
         }
         None => 0,
     };
@@ -95,7 +95,7 @@ pub fn space_above(text: &str, first: bool, m: &LineMarks, style: &EditorStyle) 
     }
 }
 
-/// The width of the bar left of a quote line that hides its `> `.
+/// The width of the bar left of a quote line that hides its `>`.
 pub const QUOTE_BAR: Pixels = px(2.0);
 /// The indent of the text of that line.
 pub const QUOTE_INDENT: Pixels = px(12.0);
@@ -107,7 +107,7 @@ enum Lead {
     Bullet,
     /// `- [ ] ` or `- [x] `: kept as typed, as the UI fonts have no ballot box.
     Task,
-    /// `> `: hidden, with a bar left of the text.
+    /// `>` and a space after it, if any: hidden, with a bar left of the text.
     Quote,
 }
 
@@ -117,11 +117,9 @@ fn lead(text: &str) -> Option<(Range<usize>, Lead)> {
     let b = text.as_bytes();
     let at = b.iter().take_while(|c| matches!(c, b' ' | b'\t')).count();
     let rest = &b[at..];
-    if rest.starts_with(b"> ") {
-        return Some((at..at + 2, Lead::Quote));
-    }
-    if rest == b">" {
-        return Some((at..at + 1, Lead::Quote));
+    if rest.first() == Some(&b'>') {
+        let n = if rest.get(1) == Some(&b' ') { 2 } else { 1 };
+        return Some((at..at + n, Lead::Quote));
     }
     if rest.len() < 2 || !matches!(rest[0], b'-' | b'*' | b'+') || rest[1] != b' ' {
         return None;
@@ -204,6 +202,14 @@ pub enum Show {
     Verbatim,
 }
 
+/// The marks of a line drawn as `show` gives: a verbatim line is not parsed.
+pub fn line_marks(text: &str, show: Show) -> LineMarks {
+    match show {
+        Show::Verbatim => plain(text),
+        Show::Preview | Show::Marks => marks(text),
+    }
+}
+
 /// The marks of a line whose marks are not parsed.
 fn plain(text: &str) -> LineMarks {
     LineMarks {
@@ -264,8 +270,8 @@ pub fn verbatim_lines(buf: &Buffer) -> Vec<Range<usize>> {
     out
 }
 
-/// Calls `f` with each line whose first char after up to 3 spaces is `c`, in order, until
-/// `f` gives false. It finds `c` and the line ends with `str::find` per rope chunk and
+/// Calls `f` with each line whose first char after up to 3 spaces or tabs is `c`, in order,
+/// until `f` gives false. It finds `c` and the line ends with `str::find` per rope chunk and
 /// looks up a line only for a hit, so the cost is about two fast passes over the text.
 fn each_line_led_by(buf: &Buffer, c: char, mut f: impl FnMut(usize) -> bool) {
     let rope = buf.rope();
@@ -276,14 +282,14 @@ fn each_line_led_by(buf: &Buffer, c: char, mut f: impl FnMut(usize) -> bool) {
         while let Some(i) = chunk[from..].find(c) {
             let p = from + i;
             let mut k = p;
-            while k > 0 && p - k < 4 && b[k - 1] == b' ' {
+            while k > 0 && p - k < 4 && matches!(b[k - 1], b' ' | b'\t') {
                 k -= 1;
             }
             let led = p - k <= 3
                 && match k {
                     0 => {
                         let mut j = at;
-                        while j > 0 && at - j + p < 4 && rope.byte(j - 1) == b' ' {
+                        while j > 0 && at - j + p < 4 && matches!(rope.byte(j - 1), b' ' | b'\t') {
                             j -= 1;
                         }
                         at - j + p <= 3 && (j == 0 || rope.byte(j - 1) == b'\n')
@@ -306,12 +312,13 @@ fn rule_of(chars: &mut std::iter::Peekable<impl Iterator<Item = char>>) -> bool 
 }
 
 /// The fence char, its run length and whether only spaces follow, for a fence line:
-/// up to 3 spaces, then 3 or more backticks or tildes.
+/// up to 3 spaces or tabs, then 3 or more backticks or tildes. After backticks, the info
+/// string holds no backtick, so a one-line code span is no fence.
 fn fence_of(
     mut chars: std::iter::Peekable<impl Iterator<Item = char>>,
 ) -> Option<(char, usize, bool)> {
     let mut lead = 0;
-    while chars.next_if_eq(&' ').is_some() {
+    while chars.next_if(|&c| c == ' ' || c == '\t').is_some() {
         lead += 1;
     }
     let c = *chars.peek().filter(|&&c| c == '`' || c == '~')?;
@@ -319,7 +326,12 @@ fn fence_of(
     while chars.next_if_eq(&c).is_some() {
         n += 1;
     }
-    (lead <= 3 && n >= 3).then(|| (c, n, chars.all(char::is_whitespace)))
+    let (mut bare, mut tick) = (true, false);
+    for x in chars {
+        bare &= x.is_whitespace();
+        tick |= x == '`';
+    }
+    (lead <= 3 && n >= 3 && !(c == '`' && tick)).then_some((c, n, bare))
 }
 
 /// Styles one line. In `Show::Preview` its marks hide and a list or quote mark turns
@@ -365,8 +377,7 @@ pub fn runs(
     };
     base.style = FontStyle::Normal;
 
-    let bytes = text.as_bytes();
-    let mut attr = vec![Attr::default(); bytes.len()];
+    let mut attr = vec![Attr::default(); text.len()];
     let set = |attr: &mut [Attr], r: Range<usize>, f: &dyn Fn(&mut Attr)| {
         let n = attr.len();
         for a in &mut attr[r.start.min(n)..r.end.min(n)] {
@@ -395,7 +406,11 @@ pub fn runs(
             set(&mut attr, open..at + 1, &|a| a.hide = true);
         }
     }
-    let lead = if reveal || m.kind != LineKind::Body {
+    let rule = show != Show::Verbatim && m.kind == LineKind::Body && is_break(text);
+    if rule {
+        set(&mut attr, 0..text.len(), &|a| a.muted = true);
+    }
+    let lead = if reveal || rule || m.kind != LineKind::Body {
         None
     } else {
         lead(text)
@@ -408,8 +423,8 @@ pub fn runs(
             a.hide = quote;
         });
     }
-    if show != Show::Verbatim {
-        inline_marks(bytes, &mut attr);
+    if show != Show::Verbatim && !rule {
+        inline_marks(text, &mut attr);
     }
     if let Some(r) = marked {
         set(&mut attr, r, &|a| a.marked = true);
@@ -480,11 +495,23 @@ fn run(len: usize, a: Attr, base: &Font, style: &EditorStyle) -> TextRun {
     }
 }
 
+/// True when the line is only a thematic break: up to 3 spaces, then 3 or more of one of
+/// `*`, `-` and `_`, with spaces or tabs between.
+fn is_break(text: &str) -> bool {
+    let t = text.trim_start_matches(' ');
+    let Some(c) = t.chars().next().filter(|c| matches!(c, '*' | '-' | '_')) else {
+        return false;
+    };
+    let only = t.chars().all(|x| x == c || x == ' ' || x == '\t');
+    text.len() - t.len() <= 3 && only && t.matches(c).count() >= 3
+}
+
 /// Marks code spans, `**strong**`, `__strong__`, `*em*` and `_em_`. The note parser gives
 /// no inline ranges, so this pairs the marks itself, with the flanking rule: an opener has
 /// no space after it and a closer has no space before it. A `_` mark also has no letter or
 /// digit on its outer side, so `snake_case` stays as typed.
-fn inline_marks(b: &[u8], attr: &mut [Attr]) {
+fn inline_marks(text: &str, attr: &mut [Attr]) {
+    let b = text.as_bytes();
     let mut i = 0;
     while i < b.len() {
         if b[i] != b'`' || attr[i].shut {
@@ -519,48 +546,46 @@ fn inline_marks(b: &[u8], attr: &mut [Attr]) {
             None => i += n,
         }
     }
-    pair(b, attr, b"**", |a| a.strong = true);
-    pair(b, attr, b"__", |a| a.strong = true);
-    pair(b, attr, b"*", |a| a.em = true);
-    pair(b, attr, b"_", |a| a.em = true);
+    pair(text, attr, "**", |a| a.strong = true);
+    pair(text, attr, "__", |a| a.strong = true);
+    pair(text, attr, "*", |a| a.em = true);
+    pair(text, attr, "_", |a| a.em = true);
 }
 
-fn pair(b: &[u8], attr: &mut [Attr], mark: &[u8], inner: fn(&mut Attr)) {
+/// Pairs each closer of `mark` with the nearest open opener before it, left to right, as
+/// CommonMark does; an opener that never closes stays as typed.
+fn pair(text: &str, attr: &mut [Attr], mark: &str, inner: fn(&mut Attr)) {
+    let b = text.as_bytes();
     let n = mark.len();
     let free = |attr: &[Attr], at: usize| {
-        b[at..].starts_with(mark) && attr[at..at + n].iter().all(|a| !a.shut && !a.muted)
+        b[at..].starts_with(mark.as_bytes()) && attr[at..at + n].iter().all(|a| !a.shut && !a.muted)
     };
-    let space = |at: usize| b.get(at).is_none_or(|c| c.is_ascii_whitespace());
-    let word = |at: Option<usize>| {
-        mark[0] == b'_'
-            && at
-                .and_then(|k| b.get(k))
-                .is_some_and(|c| c.is_ascii_alphanumeric())
-    };
+    let blank = |c: Option<char>| c.is_none_or(char::is_whitespace);
+    let word = |c: Option<char>| mark.starts_with('_') && c.is_some_and(char::is_alphanumeric);
+    let mut open: Vec<usize> = Vec::new();
     let mut i = 0;
     while i + n <= b.len() {
-        if !free(attr, i) || space(i + n) || word(i.checked_sub(1)) {
+        if !free(attr, i) {
             i += 1;
             continue;
         }
-        let mut j = i + n + 1;
-        let mut close = None;
-        while j + n <= b.len() {
-            if free(attr, j) && !space(j - 1) && !word(Some(j + n)) {
-                close = Some(j);
-                break;
+        let (before, after) = (text[..i].chars().next_back(), text[i + n..].chars().next());
+        let closes = !blank(before) && !word(after);
+        match open.last() {
+            Some(&o) if closes && i > o + n => {
+                open.pop();
+                for x in (o..o + n).chain(i..i + n) {
+                    attr[x].muted = true;
+                    attr[x].hide = true;
+                }
+                for a in &mut attr[o + n..i] {
+                    inner(a);
+                }
             }
-            j += 1;
+            _ if !blank(after) && !word(before) => open.push(i),
+            _ => {}
         }
-        let Some(j) = close else { break };
-        for x in (i..i + n).chain(j..j + n) {
-            attr[x].muted = true;
-            attr[x].hide = true;
-        }
-        for a in &mut attr[i + n..j] {
-            inner(a);
-        }
-        i = j + n;
+        i += n;
     }
 }
 
@@ -568,7 +593,7 @@ fn pair(b: &[u8], attr: &mut [Attr], mark: &[u8], inner: fn(&mut Attr)) {
 /// also when the line hides its marks.
 pub struct LaidLine {
     pub wrapped: WrappedLine,
-    /// The byte where each row starts; the first is 0.
+    /// The source byte where each row starts; the first is 0.
     pub starts: Vec<usize>,
     pub row_h: Pixels,
     /// Empty space above the first row, such as above a heading.
@@ -597,10 +622,7 @@ impl LaidLine {
         style: &EditorStyle,
         window: &Window,
     ) -> LaidLine {
-        let m = match show {
-            Show::Verbatim => plain(text),
-            Show::Preview | Show::Marks => marks(text),
-        };
+        let m = line_marks(text, show);
         if m.kind == LineKind::Blank {
             return LaidLine {
                 wrapped: WrappedLine::default(),
