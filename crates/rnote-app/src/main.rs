@@ -12,6 +12,7 @@ mod fonts;
 mod note_view;
 mod paths;
 mod shell;
+mod shot;
 mod sidebar;
 mod smoke;
 mod state;
@@ -49,8 +50,7 @@ pub fn write_heap_profile() {
     drop(HEAP.lock().map(|mut h| h.take()));
 }
 
-const USAGE: &str =
-    "usage: rnote [--smoke | --smoke-edit | --bench --report <file>] [<vault folder>]";
+const USAGE: &str = "usage: rnote [--smoke | --smoke-edit | --bench --report <file> | --shot <one|split|start>] [<vault folder>]";
 
 struct Args {
     smoke: bool,
@@ -58,13 +58,15 @@ struct Args {
     smoke_edit: bool,
     /// `--bench`: where the run writes its report.
     bench: Option<PathBuf>,
+    /// `--shot`: the layout to set for a screenshot.
+    shot: Option<shot::Layout>,
     vault: Option<String>,
 }
 
 impl Args {
-    /// A smoke or bench run: a private engine, and a window that never takes the keyboard.
+    /// A smoke, bench or shot run: a private engine, and a window that never takes the keyboard.
     fn scripted(&self) -> bool {
-        self.smoke || self.bench.is_some()
+        self.smoke || self.bench.is_some() || self.shot.is_some()
     }
 }
 
@@ -73,6 +75,7 @@ fn parse_args() -> Result<Args, String> {
         smoke: false,
         smoke_edit: false,
         bench: None,
+        shot: None,
         vault: None,
     };
     let mut bench = false;
@@ -85,6 +88,12 @@ fn parse_args() -> Result<Args, String> {
                 out.smoke_edit = true;
             }
             "--bench" => bench = true,
+            "--shot" => {
+                let l = it.next().ok_or(format!("--shot needs a layout\n{USAGE}"))?;
+                out.shot = Some(
+                    shot::Layout::parse(&l).ok_or(format!("unknown shot layout {l}\n{USAGE}"))?,
+                );
+            }
             "--report" => {
                 out.bench = Some(
                     it.next()
@@ -101,8 +110,13 @@ fn parse_args() -> Result<Args, String> {
     if bench != out.bench.is_some() || (bench && out.smoke) {
         return Err(format!("--bench needs --report and no --smoke\n{USAGE}"));
     }
+    if out.shot.is_some() && (out.smoke || bench) {
+        return Err(format!("--shot goes alone\n{USAGE}"));
+    }
     if out.scripted() && out.vault.is_none() {
-        return Err(format!("--smoke and --bench need a vault folder\n{USAGE}"));
+        return Err(format!(
+            "--smoke, --bench and --shot need a vault folder\n{USAGE}"
+        ));
     }
     Ok(out)
 }
@@ -146,7 +160,7 @@ fn main() -> ExitCode {
             || std::env::var_os("RNOTE_RUNTIME_DIR").is_none())
     {
         eprintln!(
-            "--smoke and --bench need RNOTE_DATA_DIR and RNOTE_RUNTIME_DIR, so they never touch your data"
+            "--smoke, --bench and --shot need RNOTE_DATA_DIR and RNOTE_RUNTIME_DIR, so they never touch your data"
         );
         return ExitCode::from(2);
     }
@@ -184,10 +198,18 @@ fn main() -> ExitCode {
             if let Some(report) = args.bench.clone() {
                 bench::arm(start, engine.clone(), report, cx);
             }
+            let (w, h) = match args.shot {
+                Some(layout) => {
+                    shot::arm(layout, cx);
+                    shot::size_from(std::env::var("RNOTE_SHOT_SIZE").ok().as_deref())
+                        .unwrap_or((1280.0, 820.0))
+                }
+                None => (1280.0, 820.0),
+            };
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1280.0), px(820.0)),
+                    size(px(w), px(h)),
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
@@ -199,7 +221,7 @@ fn main() -> ExitCode {
                     )),
                 }),
                 window_min_size: Some(size(px(640.0), px(400.0))),
-                // A smoke or bench run must not take the keyboard from whatever the user types in.
+                // A scripted run must not take the keyboard from whatever the user types in.
                 focus: !args.scripted(),
                 // gpui stops drawing a covered window, and an unfocused one sits under
                 // the user's windows; a pop-up floats above them without the keyboard.

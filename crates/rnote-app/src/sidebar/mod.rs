@@ -1,10 +1,11 @@
-//! The left sidebar: vault name, path, the Files and Recent tabs and the tree.
+//! The left sidebar: the vault name, the Files and Recent tabs and the tree.
 
 pub mod recent;
 pub mod tree;
 
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::ContextMenuExt;
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -20,12 +21,11 @@ use crate::actions::{
 use crate::fonts::UI;
 use crate::smoke;
 use crate::style::{
-    AGENT_DOT, HEADER_H, MEDIUM, PATH_PX, RECENT_DAY_PX, RECENT_GAP, RECENT_PAD_Y, ROW_H,
-    ROW_PAD_RIGHT, SIDEBAR_PAD_BOTTOM, SIDEBAR_PAD_TOP, SIDEBAR_PAD_X, SIDEBAR_TAB_GAP,
-    SIDEBAR_TAB_UNDER, SIDEBAR_W, TICK_W, TRIANGLE_PX, TRIANGLE_SLOT, UNDERLINE, VAULT_CHEVRON,
-    VAULT_PX, home_short, tree_guide_x, tree_slot_x, tree_text_x,
+    AGENT_DOT, HEADER_H, MEDIUM, RADIUS, RECENT_GAP, RECENT_PAD_Y, ROW_INSET, ROW_PAD_RIGHT,
+    SIDEBAR_PAD_X, SIDEBAR_TAB_GAP, SIDEBAR_TAB_UNDER, SIDEBAR_W, SMALL_PX, TRIANGLE_PX,
+    TRIANGLE_SLOT, UNDERLINE, home_short, toggle_x, tree_guide_x, tree_slot_x, tree_text_x,
 };
-use crate::theme::{Look, Palette, fill, tint};
+use crate::theme::{Look, LookSpec, Palette, fill, tint};
 use crate::vault::{Vault, followed};
 use recent::Item;
 use tree::{Row, RowKind};
@@ -302,6 +302,7 @@ impl Sidebar {
         &mut self,
         ix: usize,
         p: Palette,
+        row_h: f32,
         open_path: Option<&str>,
         focused: bool,
         cx: &mut Context<Self>,
@@ -309,13 +310,14 @@ impl Sidebar {
         let row = self.rows[ix].clone();
         let selected = focused && self.selected.as_deref() == Some(row.path.as_str());
         let folder = matches!(row.kind, RowKind::Folder { .. });
-        let text_x = tree_text_x(row.depth, folder);
+        // The row starts `ROW_INSET` in from the sidebar edge, so its fill has room round it.
+        let text_x = tree_text_x(row.depth, folder) - ROW_INSET;
         let guides = (1..=row.depth).map(|level| {
             div()
                 .absolute()
                 .top_0()
                 .bottom_0()
-                .left(px(tree_guide_x(level)))
+                .left(px(tree_guide_x(level) - ROW_INSET))
                 .w(px(1.0))
                 .bg(fill(p.hairline))
         });
@@ -323,7 +325,8 @@ impl Sidebar {
             return h_flex()
                 .id(("rename", ix))
                 .relative()
-                .h(px(ROW_H))
+                .ml(px(ROW_INSET))
+                .h(px(row_h))
                 .pl(px(text_x - 6.0))
                 .pr(px(10.0))
                 .text_color(fill(p.ink))
@@ -334,8 +337,8 @@ impl Sidebar {
                         .appearance(false)
                         .bordered(false)
                         .focus_bordered(false)
-                        .w(px(SIDEBAR_W - text_x - 4.0))
-                        .h(px(ROW_H)),
+                        .w(px(SIDEBAR_W - 2.0 * ROW_INSET - text_x - 4.0))
+                        .h(px(row_h)),
                 )
                 .into_any_element();
         }
@@ -343,34 +346,25 @@ impl Sidebar {
         let menu_path = row.path.clone();
         let menu_open = matches!(row.kind, RowKind::Folder { open: true, .. });
         let focus = self.focus.clone();
-        h_flex()
+        let row_el = h_flex()
             .id(("row", ix))
             .relative()
             .w_full()
-            .h(px(ROW_H))
+            .h(px(row_h))
+            .rounded(px(RADIUS))
             .pl(px(if folder {
-                tree_slot_x(row.depth)
+                tree_slot_x(row.depth) - ROW_INSET
             } else {
                 text_x
             }))
-            .pr(px(ROW_PAD_RIGHT))
-            .gap(px(6.0))
+            .pr(px(ROW_PAD_RIGHT - ROW_INSET))
+            .gap(px(4.0))
             .items_center()
             .text_color(fill(p.ink))
-            .when(selected, |d| d.bg(tint(p.ink, 0.06)))
+            .when(is_open, |d| d.font_weight(MEDIUM).bg(tint(p.ink, 0.06)))
+            .when(selected, |d| d.bg(tint(p.ink, 0.10)))
             .hover(|d| d.bg(tint(p.ink, 0.04)))
             .children(guides)
-            .when(is_open, |d| {
-                d.font_weight(MEDIUM).child(
-                    div()
-                        .absolute()
-                        .left(px(tree_guide_x(row.depth) - 0.5))
-                        .top(px(5.0))
-                        .bottom(px(5.0))
-                        .w(px(TICK_W))
-                        .bg(fill(p.rule)),
-                )
-            })
             .when(folder, |d| {
                 d.child(
                     div()
@@ -378,9 +372,15 @@ impl Sidebar {
                         .flex_none()
                         .flex()
                         .justify_center()
-                        .text_size(px(TRIANGLE_PX))
-                        .text_color(fill(p.muted))
-                        .child(if menu_open { "\u{25BC}" } else { "\u{25B6}" }),
+                        .child(
+                            Icon::new(if menu_open {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .size(px(TRIANGLE_PX))
+                            .text_color(fill(p.muted)),
+                        ),
                 )
             })
             .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
@@ -393,6 +393,7 @@ impl Sidebar {
                     d.child(
                         div()
                             .flex_none()
+                            .text_size(px(SMALL_PX))
                             .text_color(fill(p.muted))
                             .child(count.to_string()),
                     )
@@ -423,7 +424,11 @@ impl Sidebar {
                     menu.menu("Rename", Box::new(TreeRename))
                         .menu("Delete", Box::new(TreeDelete))
                 }
-            })
+            });
+        div()
+            .w_full()
+            .px(px(ROW_INSET))
+            .child(row_el)
             .into_any_element()
     }
 }
@@ -454,7 +459,7 @@ impl Sidebar {
             .px(px(SIDEBAR_PAD_X))
             .pb(px(8.0))
             .justify_end()
-            .text_size(px(RECENT_DAY_PX))
+            .text_size(px(SMALL_PX))
             .child(
                 div()
                     .id("agents-only")
@@ -472,7 +477,7 @@ impl Sidebar {
                 .px(px(SIDEBAR_PAD_X))
                 .pt(px(10.0))
                 .pb(px(6.0))
-                .text_size(px(RECENT_DAY_PX))
+                .text_size(px(SMALL_PX))
                 .text_color(fill(p.muted))
                 .child(label)
                 .into_any_element(),
@@ -539,7 +544,7 @@ impl Sidebar {
                 h_flex()
                     .gap(px(6.0))
                     .items_center()
-                    .text_size(px(PATH_PX))
+                    .text_size(px(SMALL_PX))
                     .text_color(fill(p.muted))
                     .when(agent, |d| d.child(agent_dot(p)))
                     .child(div().flex_1().min_w_0().truncate().child(e.who()))
@@ -627,17 +632,28 @@ fn tab(
         }))
 }
 
+/// The sidebar's ground: a shade of its own (quiet), the page's with a hairline (crisp)
+/// or the desk (desk).
+fn ground(d: gpui_kit::Div, spec: &LookSpec, p: Palette) -> gpui_kit::Div {
+    let d = d.bg(fill(p.side));
+    if spec.lines {
+        d.border_r_1().border_color(fill(p.hairline))
+    } else {
+        d
+    }
+}
+
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_rows(cx);
-        let p = cx.global::<Look>().palette;
-        let (title, path, notice, error, slow, fresh, open_path, count, agents) = {
+        let look = cx.global::<Look>();
+        let (p, spec) = (look.palette, look.spec());
+        let row_h = spec.row_h;
+        let (title, path, slow, fresh, open_path, count, agents) = {
             let v = self.vault.read(cx);
             (
                 v.title(),
                 home_short(&v.path, std::env::var("HOME").ok().as_deref()),
-                v.notice.clone(),
-                v.error.clone(),
                 v.slow_start,
                 v.fresh,
                 v.state.layout.current().map(str::to_string),
@@ -651,12 +667,11 @@ impl Render for Sidebar {
         let focused = self.focus.contains_focused(window, cx);
         let this = cx.entity();
         let list = match self.view {
-            View::Files => uniform_list("files", count, move |range, window, cx| {
+            View::Files => uniform_list("files", count, move |range, _, cx| {
                 this.update(cx, |s, cx| {
                     let open = open_path.clone();
-                    let _ = window;
                     range
-                        .map(|ix| s.render_row(ix, p, open.as_deref(), focused, cx))
+                        .map(|ix| s.render_row(ix, p, row_h, open.as_deref(), focused, cx))
                         .collect::<Vec<_>>()
                 })
             })
@@ -666,7 +681,8 @@ impl Render for Sidebar {
             .into_any_element(),
             View::Recent => self.recent(p, cx),
         };
-        v_flex()
+        let tip = if slow { "Starting".to_string() } else { path };
+        ground(v_flex(), spec, p)
             .key_context(TREE)
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::on_up))
@@ -680,33 +696,33 @@ impl Render for Sidebar {
             .w(px(SIDEBAR_W))
             .flex_none()
             .h_full()
-            .bg(fill(p.paper))
-            .border_r_1()
-            .border_color(fill(p.hair_side))
             .text_color(fill(p.ink))
             .line_height(gpui_kit::relative(crate::style::UI_LINE))
             .child(
-                div()
-                    .h(px(HEADER_H + 1.0))
+                h_flex()
+                    .h(px(HEADER_H))
                     .w_full()
                     .flex_none()
-                    .border_b_1()
-                    .border_color(fill(p.hairline))
-                    .window_control_area(WindowControlArea::Drag),
+                    .pl(px(toggle_x()))
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(crate::workspace::sidebar_button(p)),
             )
             .child(
                 v_flex()
                     .flex_1()
                     .min_h_0()
-                    .pt(px(SIDEBAR_PAD_TOP))
-                    .pb(px(SIDEBAR_PAD_BOTTOM))
+                    .pt(px(4.0))
+                    .pb(px(16.0))
                     .child(
                         h_flex()
                             .id("vault")
-                            .items_baseline()
-                            .gap(px(8.0))
+                            .h(px(row_h))
+                            .flex_none()
+                            .items_center()
+                            .gap(px(4.0))
                             .px(px(SIDEBAR_PAD_X))
-                            .pb(px(4.0))
+                            .cursor_pointer()
+                            .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                             .on_click(|_, window, cx| {
                                 window.dispatch_action(Box::new(OpenVault), cx);
                             })
@@ -714,34 +730,22 @@ impl Render for Sidebar {
                                 div()
                                     .min_w_0()
                                     .truncate()
-                                    .font_family(UI)
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_size(px(VAULT_PX))
                                     .child(title),
                             )
                             .child(
                                 Icon::new(IconName::ChevronDown)
-                                    .size(px(VAULT_CHEVRON))
+                                    .size(px(TRIANGLE_PX))
                                     .text_color(fill(p.muted)),
                             ),
                     )
                     .child(
-                        div()
-                            .px(px(SIDEBAR_PAD_X))
-                            .pb(px(18.0))
-                            .text_size(px(PATH_PX))
-                            .text_color(fill(p.muted))
-                            .truncate()
-                            .child(if slow { "Starting".to_string() } else { path }),
-                    )
-                    .child(
                         h_flex()
+                            .flex_none()
                             .gap(px(SIDEBAR_TAB_GAP))
                             .px(px(SIDEBAR_PAD_X))
-                            .pb(px(12.0))
-                            .mb(px(8.0))
-                            .border_b_1()
-                            .border_color(fill(p.hairline))
+                            .pt(px(8.0))
+                            .pb(px(8.0))
                             .child(tab("Files", View::Files, self.view == View::Files, p, cx))
                             .child(tab(
                                 "Recent",
@@ -752,19 +756,7 @@ impl Render for Sidebar {
                             )),
                     )
                     .child(list)
-                    .children(agents_foot(&agents, p))
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(px(SIDEBAR_PAD_X))
-                            .text_size(px(12.0))
-                            .when(error.is_some() || notice.is_some(), |d| d.pt(px(14.0)))
-                            .child(match (error, notice) {
-                                (Some(e), _) => div().text_color(fill(p.rule)).child(e),
-                                (None, Some(n)) => div().text_color(fill(p.muted)).child(n),
-                                (None, None) => div(),
-                            }),
-                    ),
+                    .children(agents_foot(&agents, p)),
             )
     }
 }

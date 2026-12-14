@@ -973,11 +973,29 @@ impl Vault {
 
     /// Cmd+N: makes the first free `Untitled.md` in the vault root and opens it.
     pub fn new_note(&mut self, cx: &mut Context<Self>) {
-        self.error = None;
         let path = tree::untitled(&self.files);
+        self.create_and_open(path, String::new(), cx);
+    }
+
+    /// Today on the start page: opens `Daily/<date>.md`, made with the date as its
+    /// title when it is not there.
+    pub fn open_today(&mut self, cx: &mut Context<Self>) {
+        let now = recent::now_ms();
+        let date = recent::iso_date(recent::day_of(now, recent::local_offset(now)));
+        let path = format!("Daily/{date}.md");
+        if self.files.contains(&path) {
+            self.open_note(&path, cx);
+        } else {
+            self.create_and_open(path, format!("# {date}\n\n"), cx);
+        }
+    }
+
+    /// Makes the note `path` with `text` and opens it.
+    fn create_and_open(&mut self, path: String, text: String, cx: &mut Context<Self>) {
+        self.error = None;
         let create = self.call::<Written>(Op::Create {
             path: path.clone(),
-            text: String::new(),
+            text: text.clone(),
             reason: None,
         });
         cx.spawn(async move |this, cx| {
@@ -990,7 +1008,7 @@ impl Vault {
                     }
                     let hash = w.hash.unwrap_or_default();
                     v.notes
-                        .insert(path.clone(), NoteBody::Text("".into(), hash.into()));
+                        .insert(path.clone(), NoteBody::Text(text.into(), hash.into()));
                     v.open_note(&path, cx);
                     v.refresh_tree(cx);
                 }

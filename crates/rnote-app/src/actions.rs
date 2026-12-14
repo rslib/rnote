@@ -27,6 +27,7 @@ gpui_kit::actions!(
         TreeDelete,
         TreeUndo,
         OpenFinder,
+        ToggleSidebar,
     ]
 );
 
@@ -47,6 +48,7 @@ pub fn bind_keys(cx: &mut App) {
     let mut keys = vec![
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-k", OpenFinder, None),
+        KeyBinding::new("cmd-shift-s", ToggleSidebar, None),
         KeyBinding::new("cmd-,", OpenThemeFile, None),
         KeyBinding::new("cmd-n", NewNote, None),
         KeyBinding::new("cmd-o", OpenVault, None),
@@ -104,6 +106,7 @@ pub fn set_menus(state: &AppState, cx: &mut App) {
             MenuItem::action("Close Tab", CloseTab),
         ]),
         Menu::new("View").items([
+            MenuItem::action("Toggle Sidebar", ToggleSidebar),
             MenuItem::action("Split Right", SplitRight),
             MenuItem::action("Split Down", SplitDown),
         ]),

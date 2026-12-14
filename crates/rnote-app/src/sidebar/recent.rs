@@ -161,6 +161,53 @@ pub fn day_label(day: i64, today: i64) -> String {
     }
 }
 
+/// When a row of the start page changed: the time today, else the day.
+pub fn when(time_ms: i64, today: i64, offset_s: i64) -> String {
+    let day = day_of(time_ms, offset_s);
+    if day == today {
+        clock(time_ms, offset_s)
+    } else {
+        day_label(day, today)
+    }
+}
+
+/// The day as `2026-12-13`, for the name of a daily note.
+pub fn iso_date(day: i64) -> String {
+    let (y, m, d) = civil(day);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// The rows of the start page, as indexes into `rows` (newest first): the notes
+/// agents changed, at most `agents_max`, and the notes changed by anyone, at most
+/// `recent_max`. Each note once per list; a deleted note is left out.
+pub fn start_lists(
+    rows: &[Entry],
+    agents_max: usize,
+    recent_max: usize,
+) -> (Vec<usize>, Vec<usize>) {
+    let pick = |want: &dyn Fn(&Entry) -> bool, max: usize| {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut out = Vec::new();
+        for (i, r) in rows.iter().enumerate() {
+            if out.len() == max {
+                break;
+            }
+            if seen.contains(&r.path.as_str()) {
+                continue;
+            }
+            seen.push(&r.path);
+            if r.kind != "delete" && want(r) {
+                out.push(i);
+            }
+        }
+        out
+    };
+    (
+        pick(&|r| r.is_agent(), agents_max),
+        pick(&|_| true, recent_max),
+    )
+}
+
 /// The local time of day of `time_ms`: `14:05`.
 pub fn clock(time_ms: i64, offset_s: i64) -> String {
     let s = (time_ms.div_euclid(1000) + offset_s).rem_euclid(DAY_S);
@@ -402,5 +449,45 @@ mod tests {
                 Item::Row(2),
             ]
         );
+    }
+
+    #[test]
+    fn the_start_page_lists_each_note_once() {
+        let e = |id: i64, path: &str, writer: &str, kind: &str| Entry {
+            id,
+            path: path.to_string(),
+            title: tree::title(path).to_string(),
+            writer: writer.to_string(),
+            reason: None,
+            time_ms: 1000 - id,
+            kind: kind.to_string(),
+            group: None,
+        };
+        let rows = vec![
+            e(1, "a.md", "agent:x", "write"),
+            e(2, "b.md", "app", "write"),
+            e(3, "a.md", "agent:y", "write"),
+            e(4, "c.md", "agent:x", "delete"),
+            e(5, "d.md", "agent:x", "create"),
+            e(6, "e.md", "outside", "write"),
+        ];
+        let (agents, recent) = start_lists(&rows, 5, 3);
+        assert_eq!(agents, [0, 4]);
+        assert_eq!(recent, [0, 1, 4]);
+        let (agents, _) = start_lists(&rows, 1, 6);
+        assert_eq!(agents, [0]);
+        assert_eq!(start_lists(&[], 5, 6), (vec![], vec![]));
+    }
+
+    #[test]
+    fn a_day_prints_as_an_iso_date() {
+        assert_eq!(iso_date(0), "1970-01-01");
+        assert_eq!(iso_date(day_of(1_797_204_600_000, 0)), "2026-12-13");
+        let today = day_of(1_797_204_600_000, 0);
+        assert_eq!(
+            when(1_797_204_600_000, today, 0),
+            clock(1_797_204_600_000, 0)
+        );
+        assert_eq!(when(1_797_204_600_000 - 86_400_000, today, 0), "Yesterday");
     }
 }

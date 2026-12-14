@@ -1,17 +1,20 @@
-//! The page of a pane: the folder path and the note's editor in the text column.
+//! The page of a pane: the folder path, the title and the note's editor in the text
+//! column, the notes that link to it after the text, and the start page of a pane
+//! with no note.
 
 use std::rc::Rc;
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, ClickEvent, div, px};
+use gpui_kit::{AnyElement, App, BoxShadow, ClickEvent, FontWeight, Window, div, point, px};
 
-use crate::editor::EditorStyle;
+use crate::editor::{Decor, EditorStyle};
 use crate::fonts::UI;
+use crate::sidebar::recent;
 use crate::style::{
-    BACK_GAP, BACK_LINE, BACK_MAX_H, BACK_PAD_Y, BACK_PX, BACK_TITLE_W, BACK_TOP, BODY_LINE,
-    BODY_PX, CRUMB_GAP, CRUMB_PX, MARGIN_COL, MARGIN_LABEL_PX, MARGIN_LABEL_RIGHT, MEDIUM,
-    PAGE_TOP, PARA_GAP, Page, TITLE_LINE, TITLE_PX,
+    AGENT_DOT, BACK_BOTTOM, BACK_GAP, BACK_MAX, BACK_ROW_H, BACK_TITLE_W, BACK_TOP, BODY_LINE,
+    CRUMB_GAP, HEADING_BODY, HEADING_LINE, HEADING_SPACE, HEADINGS, MEDIUM, PAGE_TOP, PARA_GAP,
+    Page, SHEET_GAP, SHEET_RADIUS, SMALL_PX, START_TOP, TITLE_GAP, TITLE_LINE, TITLE_PX, UI_PX,
 };
 use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::NoteBody;
@@ -22,27 +25,29 @@ pub const LOSSY: &str = "This note is not valid UTF-8, so rnote opens it read-on
 /// Room right of the text column, so the caret at a line end is not cut off.
 const EDITOR_SLACK: f32 = 24.0;
 
-/// The editor's type and colors from the theme, with the mockup's sizes.
+/// The editor's type and colors from the theme and the look's body size.
 pub fn editor_style(look: &Look) -> EditorStyle {
     let p = look.palette;
-    let dark = look.config.is_dark(look.dark_window);
+    let dark = look.is_dark();
+    let body = look.spec().body_px;
     let base = if dark {
         EditorStyle::default_dark()
     } else {
         EditorStyle::default_light()
     };
-    let mut heading_sizes = base.heading_sizes;
-    heading_sizes[0] = px(TITLE_PX);
-    let mut heading_line_heights = base.heading_line_heights;
-    heading_line_heights[0] = TITLE_LINE;
+    let scale = body / HEADING_BODY;
     EditorStyle {
         text_family: UI.into(),
         display_family: UI.into(),
         ui_family: UI.into(),
-        body_size: px(BODY_PX),
+        body_size: px(body),
         line_height: BODY_LINE,
-        heading_sizes,
-        heading_line_heights,
+        heading_sizes: HEADINGS.map(|h| px((h * scale).round())),
+        heading_line_heights: [HEADING_LINE; 3],
+        heading_space: HEADING_SPACE.map(px),
+        title: None,
+        title_size: px(TITLE_PX),
+        title_line_height: TITLE_LINE,
         ink: fill(p.ink),
         muted: fill(p.muted),
         rule: fill(p.rule),
@@ -50,6 +55,13 @@ pub fn editor_style(look: &Look) -> EditorStyle {
         link_line: fill(p.link_line),
         ..base
     }
+}
+
+/// True when the note's first line is an H1 with the note's title, so the page
+/// shows that line as the title and no second one above it.
+pub fn starts_with_title(text: &str, title: &str) -> bool {
+    let first = text.lines().next().unwrap_or("");
+    first.strip_prefix("# ").is_some_and(|h| h.trim() == title)
 }
 
 /// The folder path above the title: `Projects / DFTracer`.
@@ -109,124 +121,149 @@ pub fn sources(rows: impl IntoIterator<Item = (String, usize)>) -> Vec<(String, 
 /// Opens a note from a list: the path, and true to open it in a split.
 pub type OpenNote = Rc<dyn Fn(&str, bool, &mut App)>;
 
-/// The notes that link here, under a hairline: the title, then the linking line in
-/// italic. A click opens the note, Cmd+click in a split. None: nothing.
-fn backlinks(back: &[Backlink], page: Page, p: Palette, open: OpenNote) -> Option<AnyElement> {
+/// The part above the note's first line: the folder path, then the title unless the
+/// note starts with it as an H1.
+pub fn head(path: &str, title: Option<String>, p: Palette) -> Decor {
+    let crumb = crumb(path);
+    Rc::new(move |_, _| {
+        v_flex()
+            .w_full()
+            .pt(px(PAGE_TOP))
+            .font_family(UI)
+            .child(
+                div()
+                    .h(px(UI_PX * BODY_LINE))
+                    .text_size(px(UI_PX))
+                    .text_color(fill(p.muted))
+                    .child(crumb.clone()),
+            )
+            .child(div().h(px(CRUMB_GAP)))
+            .when_some(title.clone(), |d, t| {
+                d.child(
+                    div()
+                        .text_size(px(TITLE_PX))
+                        .line_height(px(TITLE_PX * TITLE_LINE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(fill(p.ink))
+                        .child(t),
+                )
+                .child(div().h(px(TITLE_GAP)))
+            })
+            .into_any_element()
+    })
+}
+
+/// The notes that link here, after the note: a 48 px gap, a hairline, "Linked from",
+/// then one line each, the title and the linking line. Past `BACK_MAX` the rest is a
+/// count. A click opens the note, Cmd+click in a split. None when nothing links here.
+pub fn foot(back: &[Backlink], p: Palette, open: OpenNote) -> Option<Decor> {
     if back.is_empty() {
         return None;
     }
-    let label = format!("Linked from {}", back.len());
-    let title_w = BACK_TITLE_W.min(page.text_w * 0.4);
-    let rows = back.iter().enumerate().map(|(i, b)| {
+    let back: Rc<[Backlink]> = back.into();
+    Some(Rc::new(move |_, _| {
+        v_flex()
+            .w_full()
+            .pb(px(BACK_BOTTOM))
+            .child(div().h(px(BACK_TOP)))
+            .child(backlinks(&back, p, &open, true))
+            .into_any_element()
+    }))
+}
+
+/// The backlinks list under a hairline: each note's title, and with `lines` the line
+/// that links here.
+pub fn backlinks(back: &[Backlink], p: Palette, open: &OpenNote, lines: bool) -> AnyElement {
+    let rows = back.iter().take(BACK_MAX).enumerate().map(|(i, b)| {
         let open = open.clone();
         let path = b.path.clone();
         h_flex()
             .id(("backlink", i))
-            .items_baseline()
+            .h(px(BACK_ROW_H))
+            .items_center()
             .gap(px(BACK_GAP))
-            .py(px(BACK_PAD_Y))
-            .border_b_1()
-            .border_color(fill(p.hairline))
             .cursor_pointer()
             .child(
                 div()
                     .flex_none()
-                    .w(px(title_w))
+                    .min_w_0()
+                    .when(lines, |d| d.max_w(px(BACK_TITLE_W)))
                     .truncate()
                     .font_weight(MEDIUM)
+                    .text_color(fill(p.ink))
                     .child(b.title.clone()),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .font_family(UI)
-                    .italic()
-                    .text_color(fill(p.muted))
-                    .child(b.line.clone()),
-            )
+            .when(lines, |d| {
+                d.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(fill(p.muted))
+                        .child(b.line.clone()),
+                )
+            })
             .on_click(move |ev: &ClickEvent, _, cx| open(&path, ev.modifiers().platform, cx))
     });
-    let label = div()
+    let more = back.len().saturating_sub(BACK_MAX);
+    v_flex()
+        .id("backlinks")
+        .w_full()
+        .pt(px(16.0))
+        .border_t_1()
+        .border_color(fill(p.hairline))
         .font_family(UI)
-        .text_size(px(MARGIN_LABEL_PX))
-        .text_color(fill(p.muted))
-        .child(label);
-    Some(
-        div()
-            .flex_none()
-            .relative()
-            .mt(px(BACK_TOP))
-            .ml(px(page.text_x))
-            .w(px(page.text_w))
-            .font_family(UI)
-            .text_size(px(BACK_PX))
-            .line_height(px(BACK_PX * BACK_LINE))
-            .text_color(fill(p.ink))
-            .map(|d| {
-                if page.margin {
-                    // The label sits in the margin column, right-aligned, as in the mockup.
-                    d.child(
-                        label
-                            .absolute()
-                            .top(px(2.0))
-                            .left(px(-MARGIN_COL))
-                            .w(px(MARGIN_COL - MARGIN_LABEL_RIGHT))
-                            .text_right(),
-                    )
-                } else {
-                    d.child(label.pb(px(6.0)))
-                }
-            })
-            .child(
-                v_flex()
-                    .id("backlinks")
-                    .max_h(px(BACK_MAX_H))
-                    .overflow_y_scroll()
-                    .border_t_1()
-                    .border_color(fill(p.hairline))
-                    .children(rows),
+        .text_size(px(UI_PX))
+        .block_mouse_except_scroll()
+        .child(
+            div()
+                .pb(px(4.0))
+                .text_color(fill(p.muted))
+                .child("Linked from"),
+        )
+        .children(rows)
+        .when(more > 0, |d| {
+            d.child(
+                div()
+                    .h(px(BACK_ROW_H))
+                    .flex()
+                    .items_center()
+                    .text_size(px(SMALL_PX))
+                    .text_color(fill(p.muted))
+                    .child(format!("{more} more")),
             )
-            .into_any_element(),
-    )
+        })
+        .into_any_element()
 }
 
-/// The page of one pane: the folder path, then the note in the editor in the text
-/// column, then the notes that link to it.
-pub fn render(
-    path: &str,
-    body: &NoteBody,
-    p: Palette,
-    pane_width: f32,
-    editor: Option<AnyElement>,
-    back: &[Backlink],
-    open: OpenNote,
-) -> AnyElement {
-    let page = Page::new(pane_width);
+/// The page of one pane: the note in the editor in the text column. The editor
+/// scrolls the head and the foot with the text. On the desk look the column sits
+/// in a sheet.
+pub fn render(body: &NoteBody, p: Palette, page: Page, editor: Option<AnyElement>) -> AnyElement {
     let content = match (body, editor) {
         (NoteBody::Gone, _) => div()
+            .pt(px(PAGE_TOP))
             .font_family(UI)
-            .text_size(px(13.0))
+            .text_size(px(UI_PX))
             .text_color(fill(p.muted))
             .child("This note is gone.")
             .into_any_element(),
         (NoteBody::Lossy(text), _) => v_flex()
             .id("lossy")
             .size_full()
+            .pt(px(PAGE_TOP))
             .overflow_y_scroll()
             .gap(px(PARA_GAP))
             .font_family(UI)
             .child(
                 div()
-                    .text_size(px(13.0))
+                    .text_size(px(UI_PX))
                     .text_color(fill(p.muted))
                     .child(LOSSY),
             )
             .child(
                 div()
-                    .text_size(px(BODY_PX))
-                    .line_height(px(BODY_PX * BODY_LINE))
+                    .line_height(gpui_kit::relative(BODY_LINE))
                     .text_color(fill(p.ink))
                     .whitespace_normal()
                     .child(text.clone()),
@@ -235,29 +272,204 @@ pub fn render(
         (_, Some(e)) => e,
         (_, None) => div().into_any_element(),
     };
-    v_flex()
+    let column = div()
+        .absolute()
+        .top_0()
+        .bottom(px(if page.sheet.is_some() { SHEET_GAP } else { 0.0 }))
+        .left(px(page.text_x))
+        .w(px(page.text_w + EDITOR_SLACK))
+        .child(content);
+    div()
         .size_full()
-        .pt(px(PAGE_TOP))
+        .relative()
+        .when_some(page.sheet, |d, (x, w)| d.child(sheet(x, w, p)))
+        .child(column)
+        .into_any_element()
+}
+
+/// The desk look's sheet: the page color with a soft edge and shadow.
+fn sheet(x: f32, w: f32, p: Palette) -> AnyElement {
+    div()
+        .absolute()
+        .left(px(x))
+        .w(px(w))
+        .top_0()
+        .bottom(px(SHEET_GAP))
+        .bg(fill(p.paper))
+        .rounded(px(SHEET_RADIUS))
+        .border_1()
+        .border_color(tint(p.ink, 0.08))
+        .shadow(vec![BoxShadow {
+            color: tint(crate::theme::Color(0x000000), 0.06),
+            offset: point(px(0.0), px(2.0)),
+            blur_radius: px(12.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }])
+        .into_any_element()
+}
+
+/// What the start page can do.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StartAction {
+    NewNote,
+    Today,
+    Find,
+    Open(String),
+}
+
+/// The rows of the start page, copied out of the vault's Recent list.
+pub struct StartRow {
+    pub path: String,
+    pub title: String,
+    /// The agent that changed the note, for the "Changed by agents" rows.
+    pub agent: Option<String>,
+    pub reason: Option<String>,
+    pub when: String,
+}
+
+/// The start page rows from the vault's Recent list, newest first.
+pub fn start_rows(rows: &[recent::Entry], now_ms: i64) -> (Vec<StartRow>, Vec<StartRow>) {
+    let offset = recent::local_offset(now_ms);
+    let today = recent::day_of(now_ms, offset);
+    let (agents, all) = recent::start_lists(rows, START_AGENTS, START_RECENT);
+    let row = |i: usize, agent: bool| {
+        let e = &rows[i];
+        StartRow {
+            path: e.path.clone(),
+            title: e.title.clone(),
+            agent: agent.then(|| e.who()),
+            reason: e.reason.clone().filter(|_| agent),
+            when: recent::when(e.time_ms, today, offset),
+        }
+    };
+    (
+        agents.into_iter().map(|i| row(i, true)).collect(),
+        all.into_iter().map(|i| row(i, false)).collect(),
+    )
+}
+
+/// The most rows of each start page list.
+const START_AGENTS: usize = 5;
+const START_RECENT: usize = 6;
+const START_AGENT_ROW_H: f32 = 32.0;
+const START_ROW_H: f32 = 28.0;
+
+/// Runs a start page action.
+pub type OnStart = Rc<dyn Fn(&StartAction, &mut Window, &mut App)>;
+
+/// The page of a pane with no note: one row of actions, the notes agents changed
+/// (when any) and the notes changed last, in the text column 64 px from the top.
+pub fn start(
+    page: Page,
+    p: Palette,
+    agents: &[StartRow],
+    recent: &[StartRow],
+    on: OnStart,
+) -> AnyElement {
+    let action = |label: &'static str, a: StartAction| {
+        let on = on.clone();
+        div()
+            .id(label)
+            .text_color(fill(p.ink))
+            .cursor_pointer()
+            .hover(|d| d.underline())
+            .child(label)
+            .on_click(move |_, window, cx| on(&a, window, cx))
+    };
+    let label = |text: &'static str| {
+        div()
+            .pt(px(32.0))
+            .pb(px(8.0))
+            .text_color(fill(p.muted))
+            .child(text)
+    };
+    let row = |i: usize, r: &StartRow, h: f32| {
+        let on = on.clone();
+        let a = StartAction::Open(r.path.clone());
+        h_flex()
+            .id(("start-row", i))
+            .h(px(h))
+            .gap(px(12.0))
+            .items_center()
+            .cursor_pointer()
+            .hover(|d| d.bg(tint(p.ink, 0.04)))
+            .when_some(r.agent.clone(), |d, who| {
+                d.child(
+                    h_flex()
+                        .flex_none()
+                        .gap(px(4.0))
+                        .items_center()
+                        .text_color(fill(p.agent))
+                        .child(div().size(px(AGENT_DOT)).rounded_full().bg(fill(p.agent)))
+                        .child(
+                            who.chars()
+                                .next()
+                                .map(|c| c.to_uppercase().to_string())
+                                .unwrap_or_default(),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(px(page.text_w * 0.5))
+                    .truncate()
+                    .text_color(fill(p.ink))
+                    .child(r.title.clone()),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(fill(p.muted))
+                    .children(r.reason.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(SMALL_PX))
+                    .text_color(fill(p.muted))
+                    .child(r.when.clone()),
+            )
+            .on_click(move |_, window, cx| on(&a, window, cx))
+    };
+    let column = v_flex()
+        .absolute()
+        .top(px(START_TOP))
+        .left(px(page.text_x))
+        .w(px(page.text_w))
+        .font_family(UI)
+        .text_size(px(UI_PX))
         .child(
-            div()
-                .flex_none()
-                .pl(px(page.text_x))
-                .mb(px(CRUMB_GAP))
-                .font_family(UI)
-                .text_size(px(CRUMB_PX))
-                .line_height(px(CRUMB_PX * BODY_LINE))
-                .text_color(fill(p.muted))
-                .child(crumb(path)),
+            h_flex()
+                .gap(px(24.0))
+                .child(action("New note", StartAction::NewNote))
+                .child(action("Today", StartAction::Today))
+                .child(action("Find", StartAction::Find)),
         )
-        .child(
-            div()
-                .flex_1()
-                .min_h_0()
-                .ml(px(page.text_x))
-                .w(px(page.text_w + EDITOR_SLACK))
-                .child(content),
-        )
-        .children(backlinks(back, page, p, open))
+        .when(!agents.is_empty(), |d| {
+            d.child(label("Changed by agents")).children(
+                agents
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| row(i, r, START_AGENT_ROW_H)),
+            )
+        })
+        .when(!recent.is_empty(), |d| {
+            d.child(label("Recent")).children(
+                recent
+                    .iter()
+                    .enumerate()
+                    .map(|(i, r)| row(100 + i, r, START_ROW_H)),
+            )
+        });
+    div()
+        .size_full()
+        .relative()
+        .when_some(page.sheet, |d, (x, w)| d.child(sheet(x, w, p)))
+        .child(column)
         .into_any_element()
 }
 
@@ -268,11 +480,16 @@ fn notice(p: Palette, line: &'static str, hint: &'static str) -> AnyElement {
         .items_center()
         .justify_center()
         .gap(px(6.0))
-        .child(div().font_family(UI).text_size(px(20.0)).child(line))
         .child(
             div()
                 .font_family(UI)
-                .text_size(px(13.0))
+                .text_size(px(TITLE_PX * 0.75))
+                .child(line),
+        )
+        .child(
+            div()
+                .font_family(UI)
+                .text_size(px(UI_PX))
                 .text_color(fill(p.muted))
                 .child(hint),
         )
@@ -282,11 +499,6 @@ fn notice(p: Palette, line: &'static str, hint: &'static str) -> AnyElement {
 /// What a window with no vault shows.
 pub fn welcome(p: Palette) -> AnyElement {
     notice(p, "Open a folder to start.", "Cmd+O opens a vault.")
-}
-
-/// What an empty window shows.
-pub fn empty(p: Palette) -> AnyElement {
-    notice(p, "A clean page. Start writing.", "Cmd+N makes a new note.")
 }
 
 #[cfg(test)]
@@ -326,6 +538,16 @@ mod tests {
                 ("A.md".to_string(), 1)
             ]
         );
+    }
+
+    #[test]
+    fn a_first_h1_with_the_title_is_the_title() {
+        assert!(starts_with_title("# Plan\n\ntext", "Plan"));
+        assert!(starts_with_title("# Plan  \n", "Plan"));
+        assert!(!starts_with_title("# Plans\n", "Plan"));
+        assert!(!starts_with_title("## Plan\n", "Plan"));
+        assert!(!starts_with_title("text\n# Plan\n", "Plan"));
+        assert!(!starts_with_title("", "Plan"));
     }
 
     #[test]

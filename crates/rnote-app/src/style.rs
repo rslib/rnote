@@ -1,83 +1,95 @@
-//! Sizes and spacing of the shell, from the approved mockup (`Write.dc.html`, `Panes.dc.html`).
-//! Colors live in `theme.rs`; this file holds every other number of the look.
+//! Sizes and spacing of the shell that all looks share. The numbers that differ
+//! between looks, and the colors, live in `theme.rs` (`LookSpec`).
 
 use gpui_kit::FontWeight;
 
-/// UI text (tabs, tree, labels), in px.
+/// Chrome text (tabs, tree, labels), in px.
 pub const UI_PX: f32 = 13.0;
+/// Small chrome text: key hints, counts and times.
+pub const SMALL_PX: f32 = 11.0;
 /// The line height of the sidebar, as a factor of the font size.
 pub const UI_LINE: f32 = 1.25;
 /// Weight 500 of the UI font. font-kit reads SF Medium as 530, so a request for 500 gets Regular.
 pub const MEDIUM: FontWeight = FontWeight(530.0);
-/// A tab underline and the margin line, in px.
+/// A tab underline, in px.
 pub const UNDERLINE: f32 = 1.5;
+/// Hints (key hints, placeholders) as ink at this strength.
+pub const HINT: f32 = 0.3;
 
-/// The title bar across the window.
-pub const HEADER_H: f32 = 44.0;
-/// The tab row of each pane in a split.
-pub const PANE_STRIP_H: f32 = 36.0;
-/// A tab in a pane's row is this tall; the row centers it.
-pub const PANE_TAB_H: f32 = 33.0;
-/// The tabs in the title bar: space between them and at the row ends.
-pub const HEADER_TAB_GAP: f32 = 26.0;
-pub const HEADER_TAB_PAD: f32 = 28.0;
-pub const PANE_TAB_GAP: f32 = 18.0;
-pub const PANE_TAB_PAD: f32 = 22.0;
+/// The one strip of chrome above the page: the tabs of a pane, and Search.
+pub const HEADER_H: f32 = 40.0;
+/// The tabs in a strip: space between them and at the row ends.
+pub const TAB_GAP: f32 = 24.0;
+pub const TAB_PAD: f32 = 16.0;
 /// The underline of the open tab in a pane without the focus, as ink at this strength.
 pub const TAB_LINE_UNFOCUSED: f32 = 0.24;
 /// The focus dot at the end of a pane's tab row.
 pub const FOCUS_DOT: f32 = 6.0;
 /// The conflict line above a note.
-pub const BANNER_H: f32 = 34.0;
-pub const BANNER_GAP: f32 = 18.0;
+pub const BANNER_H: f32 = 32.0;
+pub const BANNER_GAP: f32 = 16.0;
 /// A tab shrinks to fit the row, with its name cut off, but not below the min.
 pub const TAB_MIN_W: f32 = 48.0;
 pub const TAB_MAX_W: f32 = 240.0;
 /// The dot after a tab whose save is late or failed, and its gap from the name.
 pub const LATE_DOT: f32 = 5.0;
 pub const LATE_DOT_GAP: f32 = 6.0;
-/// The "Cmd+K" hint after "Search".
-pub const KEY_HINT_PX: f32 = 11.5;
-/// Where macOS puts the first window button, so its center is at (24, 22) as in the mockup.
-pub const TRAFFIC_LIGHTS: (f32, f32) = (17.0, 15.0);
+/// The Search field: a faint box with the placeholder and the key hint.
+pub const SEARCH_W: f32 = 200.0;
+pub const SEARCH_H: f32 = 28.0;
+pub const RADIUS: f32 = 6.0;
+pub const SEARCH_FILL: f32 = 0.05;
+/// Where macOS puts the first window button, so its center is at (24, 20) in the strip.
+pub const TRAFFIC_LIGHTS: (f32, f32) = (17.0, 13.0);
+/// The window buttons: each is 14 px wide on a 23 px pitch, so the third ends here.
+pub const LIGHTS_END: f32 = TRAFFIC_LIGHTS.0 + 2.0 * 23.0 + 14.0;
+/// The sidebar button after the window buttons: its icon starts `TOGGLE_GAP` after the
+/// green button, as in Finder and Notes, inside a `TOGGLE_HIT` square hit area.
+pub const TOGGLE_GAP: f32 = 20.0;
+pub const TOGGLE_ICON: f32 = 16.0;
+pub const TOGGLE_HIT: f32 = 28.0;
+
+/// The left edge of the sidebar button's hit area, from the window edge.
+pub fn toggle_x() -> f32 {
+    LIGHTS_END + TOGGLE_GAP - (TOGGLE_HIT - TOGGLE_ICON) / 2.0
+}
 
 /// The sidebar.
-pub const SIDEBAR_W: f32 = 260.0;
-pub const SIDEBAR_PAD_TOP: f32 = 20.0;
-pub const SIDEBAR_PAD_BOTTOM: f32 = 16.0;
-/// Left and right space of the vault name, the path and the tabs.
-pub const SIDEBAR_PAD_X: f32 = 22.0;
-pub const VAULT_PX: f32 = 19.0;
-pub const VAULT_CHEVRON: f32 = 9.0;
-pub const PATH_PX: f32 = 11.5;
-pub const SIDEBAR_TAB_GAP: f32 = 18.0;
+pub const SIDEBAR_W: f32 = 250.0;
+/// Below this window width the sidebar hides and opens over the page.
+pub const SIDEBAR_DOCK_MIN: f32 = 975.0;
+pub const SIDEBAR_PAD_X: f32 = 16.0;
+/// The selection fill of a row sits this far in from the sidebar edges.
+pub const ROW_INSET: f32 = 8.0;
+pub const SIDEBAR_TAB_GAP: f32 = 16.0;
 /// Space between a sidebar tab's text and its underline.
-pub const SIDEBAR_TAB_UNDER: f32 = 6.0;
+pub const SIDEBAR_TAB_UNDER: f32 = 4.0;
+
+/// True when a window `window_w` px wide keeps the sidebar beside the page.
+pub fn sidebar_docked(window_w: f32) -> bool {
+    window_w >= SIDEBAR_DOCK_MIN
+}
 
 /// Tree rows.
-pub const ROW_PAD_Y: f32 = 5.0;
-pub const ROW_PAD_RIGHT: f32 = 22.0;
-pub const ROW_H: f32 = UI_PX * UI_LINE + 2.0 * ROW_PAD_Y;
-/// The slot of a fold triangle and the triangle in it.
-pub const TRIANGLE_SLOT: f32 = 10.0;
-pub const TRIANGLE_PX: f32 = 9.0;
-pub const TRIANGLE_GAP: f32 = 6.0;
-/// The fold triangle of a top-level folder starts here.
-const TREE_LEFT: f32 = 12.0;
-/// Each level moves the triangle and the guide line this far right.
-const TREE_STEP: f32 = 15.0;
+pub const ROW_PAD_RIGHT: f32 = 16.0;
+/// The slot of a fold chevron and the chevron in it.
+pub const TRIANGLE_SLOT: f32 = 12.0;
+pub const TRIANGLE_PX: f32 = 10.0;
+pub const TRIANGLE_GAP: f32 = 4.0;
+/// The fold chevron of a top-level folder starts here.
+const TREE_LEFT: f32 = 16.0;
+/// Each level moves the chevron and the guide line this far right.
+const TREE_STEP: f32 = 14.0;
 /// A note in a folder starts this far right of the folder's guide line.
-const NOTE_FROM_GUIDE: f32 = 15.0;
-/// The red tick of the open note.
-pub const TICK_W: f32 = 2.0;
+const NOTE_FROM_GUIDE: f32 = 24.0;
 
-/// The x of the fold triangle slot of a folder at `depth`.
+/// The x of the fold chevron slot of a folder at `depth`.
 pub fn tree_slot_x(depth: usize) -> f32 {
     TREE_LEFT + TREE_STEP * depth as f32
 }
 
 /// The x of the guide line drawn for level `level` (1 is the line under a top-level folder).
-/// The line drops from the center of its folder's triangle.
+/// The line drops from the center of its folder's chevron.
 pub fn tree_guide_x(level: usize) -> f32 {
     tree_slot_x(level.saturating_sub(1)) + TRIANGLE_SLOT / 2.0
 }
@@ -91,44 +103,53 @@ pub fn tree_text_x(depth: usize, folder: bool) -> f32 {
     }
 }
 
-/// The note page.
-pub const PAGE_MAX: f32 = 860.0;
-pub const MARGIN_COL: f32 = 150.0;
-pub const TEXT_COL: f32 = 640.0;
-/// An author's change bar sits this far left of the text.
-pub const MARK_TO_TEXT: f32 = 24.0;
-/// The gutter left of the change bars, and the space right of the text, in a narrow pane.
-pub const NARROW_GUTTER: f32 = 36.0;
-pub const PAGE_TOP: f32 = 52.0;
+/// The text column: 660 px at 17 px text, scaled with the body size.
+pub const COLUMN: f32 = 660.0;
+pub const COLUMN_BODY: f32 = 17.0;
+/// The least space left and right of the column, alone and in a split.
+pub const SIDE_MIN: f32 = 32.0;
+pub const SIDE_MIN_SPLIT: f32 = 24.0;
+/// The desk look: the sheet's padding around the column, and its least space from the pane edge.
+pub const SHEET_PAD: f32 = 56.0;
+pub const SHEET_PAD_MIN: f32 = 24.0;
+pub const SHEET_GAP: f32 = 16.0;
+pub const SHEET_RADIUS: f32 = 10.0;
+/// The desk look's outline rail, on windows at least `RAIL_MIN` wide.
+pub const RAIL_W: f32 = 240.0;
+pub const RAIL_MIN: f32 = 1360.0;
+pub const PAGE_TOP: f32 = 48.0;
+/// The start page's column starts this far down.
+pub const START_TOP: f32 = 64.0;
 
-pub const CRUMB_PX: f32 = 12.0;
 pub const CRUMB_GAP: f32 = 8.0;
-pub const TITLE_PX: f32 = 30.0;
-pub const TITLE_LINE: f32 = 1.15;
-pub const BODY_PX: f32 = 15.5;
+/// The note title on the page, and the space under it.
+pub const TITLE_PX: f32 = 32.0;
+pub const TITLE_LINE: f32 = 1.2;
+pub const TITLE_GAP: f32 = 24.0;
 pub const BODY_LINE: f32 = 1.6;
-pub const PARA_GAP: f32 = 14.0;
+/// H1, H2 and H3 over a 16 px body; they scale with the look's body size.
+pub const HEADINGS: [f32; 3] = [28.0, 22.0, 18.0];
+pub const HEADING_BODY: f32 = 16.0;
+pub const HEADING_LINE: f32 = 1.3;
+/// Space above H1, H2 and H3, over the blank line that is above them in the source.
+pub const HEADING_SPACE: [f32; 3] = [16.0, 12.0, 8.0];
+pub const PARA_GAP: f32 = 16.0;
 
-/// Backlinks under the note (`Write.dc.html`): index rows between hairlines.
-pub const BACK_PX: f32 = 13.5;
-pub const BACK_LINE: f32 = 1.4;
-pub const BACK_PAD_Y: f32 = 10.0;
+/// Backlinks after the note: a 48 px gap, a hairline, then one row per note.
+pub const BACK_TOP: f32 = 48.0;
+pub const BACK_ROW_H: f32 = 28.0;
 pub const BACK_GAP: f32 = 16.0;
-pub const BACK_TITLE_W: f32 = 190.0;
-/// Space between the note's text and the backlinks.
-pub const BACK_TOP: f32 = 28.0;
-/// The backlinks scroll past this height, so the note keeps most of the pane.
-pub const BACK_MAX_H: f32 = 5.0 * (BACK_PX * BACK_LINE + 2.0 * BACK_PAD_Y + 1.0);
-/// The "Linked from" label in the margin column, and its space to the text.
-pub const MARGIN_LABEL_PX: f32 = 12.0;
-pub const MARGIN_LABEL_RIGHT: f32 = 42.0;
+pub const BACK_TITLE_W: f32 = 180.0;
+/// Past this many rows the list shows a count of the rest.
+pub const BACK_MAX: usize = 5;
+/// Room under the backlinks, so the last row does not touch the pane edge.
+pub const BACK_BOTTOM: f32 = 48.0;
 
 /// The Recent view in the sidebar (`Together.dc.html`).
-pub const RECENT_DAY_PX: f32 = 11.5;
-pub const RECENT_PAD_Y: f32 = 9.0;
-pub const RECENT_GAP: f32 = 10.0;
+pub const RECENT_PAD_Y: f32 = 8.0;
+pub const RECENT_GAP: f32 = 8.0;
 /// The agent ink dot before an agent's name in Recent and in the sidebar foot.
-pub const AGENT_DOT: f32 = 7.0;
+pub const AGENT_DOT: f32 = 6.0;
 
 /// The Cmd+F field at the top right of a note: its width, text and space.
 pub const FIND_W: f32 = 280.0;
@@ -142,38 +163,48 @@ pub const FIND_INSET: f32 = 12.0;
 pub const FIND_MATCH: f32 = 0.45;
 pub const FIND_CURRENT: f32 = 1.0;
 
-/// Where the parts of the page go in a pane, in px from the pane's left edge.
+/// Where the text column goes in a pane, in px from the pane's left edge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Page {
-    /// Where an author's change bar goes, 24 px left of the text.
-    pub mark_x: f32,
     /// The text column's left edge.
     pub text_x: f32,
     /// The text column's width.
     pub text_w: f32,
-    /// The margin column is there (the pane is wide).
-    pub margin: bool,
+    /// The desk look's sheet around the column: its left edge and width.
+    pub sheet: Option<(f32, f32)>,
 }
 
 impl Page {
-    /// The page in a pane `pane_w` px wide: a centered 860 px column, else the narrow gutter.
-    pub fn new(pane_w: f32) -> Page {
-        if pane_w >= PAGE_MAX {
-            let left = (pane_w - PAGE_MAX) / 2.0;
-            Page {
-                mark_x: left + MARGIN_COL - MARK_TO_TEXT,
-                text_x: left + MARGIN_COL,
-                text_w: TEXT_COL,
-                margin: true,
-            }
-        } else {
-            let text_x = NARROW_GUTTER + MARK_TO_TEXT;
-            Page {
-                mark_x: NARROW_GUTTER,
-                text_x,
-                text_w: (pane_w - text_x - NARROW_GUTTER).clamp(0.0, TEXT_COL),
-                margin: false,
-            }
+    /// The column in a pane `pane_w` px wide, centered, at most `COLUMN` scaled to
+    /// `body_px`, with at least `SIDE_MIN` (`SIDE_MIN_SPLIT` in a split) on each side.
+    /// A wider pane only widens the sides.
+    pub fn new(pane_w: f32, body_px: f32, split: bool) -> Page {
+        let col = COLUMN * body_px / COLUMN_BODY;
+        let side = if split { SIDE_MIN_SPLIT } else { SIDE_MIN };
+        let text_w = col.min(pane_w - 2.0 * side).max(0.0);
+        Page {
+            text_x: ((pane_w - text_w) / 2.0).max(0.0),
+            text_w,
+            sheet: None,
+        }
+    }
+
+    /// As `new`, inside a sheet: the column with `SHEET_PAD` around it (less in a
+    /// narrow pane, down to `SHEET_PAD_MIN`), `SHEET_GAP` from the pane edges.
+    pub fn on_sheet(pane_w: f32, body_px: f32, split: bool) -> Page {
+        let col = COLUMN * body_px / COLUMN_BODY;
+        let room = (pane_w - 2.0 * SHEET_GAP).max(0.0);
+        let pad = ((room - col) / 2.0).clamp(
+            if split { SIDE_MIN_SPLIT } else { SHEET_PAD_MIN },
+            SHEET_PAD,
+        );
+        let text_w = col.min(room - 2.0 * pad).max(0.0);
+        let sheet_w = (text_w + 2.0 * pad).min(room);
+        let sheet_x = ((pane_w - sheet_w) / 2.0).max(0.0);
+        Page {
+            text_x: sheet_x + (sheet_w - text_w) / 2.0,
+            text_w,
+            sheet: Some((sheet_x, sheet_w)),
         }
     }
 }
@@ -198,43 +229,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_wide_pane_centers_the_860_column() {
-        // 1440 window minus the 260 sidebar, as in the mockup.
-        let p = Page::new(1180.0);
-        assert_eq!(p.text_x, 160.0 + 150.0);
-        assert_eq!(p.mark_x, 160.0 + 126.0);
-        assert_eq!(p.text_x - p.mark_x, MARK_TO_TEXT);
-        assert_eq!(p.text_w, 640.0);
-        assert!(p.margin);
-        let p = Page::new(860.0);
-        assert_eq!((p.mark_x, p.text_x), (126.0, 150.0));
+    fn the_column_is_centered_in_its_pane() {
+        let p = Page::new(1020.0, 17.0, false);
+        assert_eq!((p.text_x, p.text_w), (180.0, 660.0));
+        let p = Page::new(594.0, 17.0, false);
+        assert_eq!((p.text_x, p.text_w), (32.0, 530.0));
+        let p = Page::new(594.0, 17.0, true);
+        assert_eq!((p.text_x, p.text_w), (24.0, 546.0));
+        let p = Page::new(520.0, 17.0, true);
+        assert_eq!((p.text_x, p.text_w), (24.0, 472.0));
+        // 16 px text scales the column; a wider pane only widens the sides.
+        let p = Page::new(1020.0, 16.0, false);
+        assert!((p.text_w - 660.0 * 16.0 / 17.0).abs() < 1e-3);
+        assert!((p.text_x * 2.0 + p.text_w - 1020.0).abs() < 1e-3);
+        assert_eq!(Page::new(2000.0, 17.0, false).text_w, 660.0);
+        assert_eq!(Page::new(40.0, 17.0, false).text_w, 0.0);
     }
 
     #[test]
-    fn a_narrow_pane_drops_the_margin_column() {
-        let p = Page::new(859.0);
-        assert!(!p.margin);
-        assert_eq!((p.mark_x, p.text_x), (36.0, 60.0));
-        assert_eq!(p.text_w, 640.0);
-        let p = Page::new(540.0);
-        assert_eq!(p.text_w, 540.0 - 60.0 - 36.0);
-        assert_eq!(Page::new(50.0).text_w, 0.0);
+    fn the_sheet_holds_the_column_with_its_padding() {
+        let p = Page::on_sheet(1030.0, 17.0, false);
+        assert_eq!(p.text_w, 660.0);
+        assert_eq!(p.sheet, Some((129.0, 772.0)));
+        assert_eq!(p.text_x, 129.0 + 56.0);
+        // 800 px: the padding shrinks before the column does.
+        let p = Page::on_sheet(800.0, 17.0, false);
+        let (x, w) = p.sheet.unwrap();
+        assert_eq!((x, w), (16.0, 768.0));
+        assert_eq!(p.text_w, 660.0);
+        assert_eq!(p.text_x, 16.0 + 54.0);
     }
 
     #[test]
-    fn tree_columns_match_the_mockup() {
-        assert_eq!(ROW_H, 26.25);
-        // Daily and Projects: triangle at 12, name at 28; inbox at 28.
-        assert_eq!(tree_slot_x(0), 12.0);
-        assert_eq!(tree_text_x(0, true), 28.0);
-        assert_eq!(tree_text_x(0, false), 28.0);
-        // The guide under Projects at 17, DFTracer's triangle at 27 and name at 43.
-        assert_eq!(tree_guide_x(1), 17.0);
-        assert_eq!(tree_slot_x(1), 27.0);
-        assert_eq!(tree_text_x(1, true), 43.0);
-        // The guide under DFTracer at 32 and its notes at 47.
-        assert_eq!(tree_guide_x(2), 32.0);
-        assert_eq!(tree_text_x(2, false), 47.0);
+    fn the_sidebar_button_keeps_clear_of_the_window_buttons() {
+        assert_eq!(
+            LIGHTS_END, 77.0,
+            "measured in the 800 px shot: the green button ends at 77"
+        );
+        let icon_x = toggle_x() + (TOGGLE_HIT - TOGGLE_ICON) / 2.0;
+        assert!(icon_x - LIGHTS_END >= 16.0);
+        assert_eq!(icon_x, 97.0);
+        // Centered on the window buttons, whose center is half the strip down.
+        assert_eq!(TRAFFIC_LIGHTS.1 + 7.0, HEADER_H / 2.0);
+    }
+
+    #[test]
+    fn the_sidebar_docks_on_a_wide_window_only() {
+        assert!(sidebar_docked(1280.0));
+        assert!(sidebar_docked(975.0));
+        assert!(!sidebar_docked(974.0));
+        assert!(!sidebar_docked(800.0));
+    }
+
+    #[test]
+    fn tree_columns_step_by_14() {
+        assert_eq!(tree_slot_x(0), 16.0);
+        assert_eq!(tree_text_x(0, true), 32.0);
+        assert_eq!(tree_text_x(0, false), 32.0);
+        assert_eq!(tree_guide_x(1), 22.0);
+        assert_eq!(tree_slot_x(1), 30.0);
+        assert_eq!(tree_text_x(1, false), 46.0);
+        assert_eq!(tree_text_x(1, true), 46.0);
+        assert_eq!(tree_guide_x(2), 36.0);
+        assert_eq!(tree_text_x(2, false), 60.0);
     }
 
     #[test]

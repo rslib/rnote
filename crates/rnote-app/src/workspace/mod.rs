@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
-use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AsyncWindowContext, Context, Entity, EntityId, Focusable, Keystroke,
@@ -16,18 +16,19 @@ use gpui_kit::{
     WindowControlArea, div, px,
 };
 
+use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::editor::bench::bench_key;
 use crate::editor::{EditorEvent, EditorStyle, EditorView};
-use crate::note_view;
+use crate::note_view::{self, StartAction};
 use crate::sidebar;
 use crate::smoke;
-use crate::style::Page;
 use crate::style::{
-    BANNER_GAP, BANNER_H, FOCUS_DOT, HEADER_H, HEADER_TAB_GAP, HEADER_TAB_PAD, KEY_HINT_PX,
-    LATE_DOT, LATE_DOT_GAP, MEDIUM, PANE_STRIP_H, PANE_TAB_GAP, PANE_TAB_H, PANE_TAB_PAD,
-    SIDEBAR_W, TAB_LINE_UNFOCUSED, TAB_MAX_W, TAB_MIN_W, UNDERLINE,
+    BANNER_GAP, BANNER_H, FOCUS_DOT, HEADER_H, HINT, LATE_DOT, LATE_DOT_GAP, MEDIUM, PAGE_TOP,
+    Page, RADIUS, RAIL_MIN, RAIL_W, SEARCH_FILL, SEARCH_H, SEARCH_W, SIDEBAR_W, SMALL_PX, TAB_GAP,
+    TAB_LINE_UNFOCUSED, TAB_MAX_W, TAB_MIN_W, TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, UI_PX, UNDERLINE,
+    sidebar_docked, toggle_x,
 };
-use crate::theme::{Look, Palette, fill, tint};
+use crate::theme::{Look, LookSpec, Palette, fill, tint};
 use crate::vault::{NoteBody, Save, Vault};
 use editors::{Ed, EdKey, Editors};
 use layout::{Axis, Node, PaneId, Rect};
@@ -41,6 +42,66 @@ struct PaneView {
     body: Option<NoteBody>,
     focused: bool,
     width: f32,
+    /// The pane touches the window top, and its left or right edge.
+    top: bool,
+    left: bool,
+    right: bool,
+}
+
+/// What the strips and pages of one frame share.
+struct Frame {
+    p: Palette,
+    spec: &'static LookSpec,
+    style: EditorStyle,
+    /// The sidebar is hidden: the strip at the window's left edge leaves room for the
+    /// window buttons and shows the sidebar button.
+    lights: bool,
+    split: bool,
+    /// The chrome fades while the user types.
+    faded: bool,
+    /// The desk rail is on, so the backlinks show there and not under the note.
+    rail: bool,
+}
+
+/// The chrome fades to this strength while the user types.
+pub const FADED: f32 = 0.35;
+
+/// The chrome fade, set by the shell while the user types.
+#[derive(Default)]
+pub struct Fade(pub bool);
+
+impl gpui_kit::Global for Fade {}
+
+/// The user hid the sidebar on a window wide enough to keep it beside the page.
+#[derive(Default)]
+pub struct SidebarHidden(pub bool);
+
+impl gpui_kit::Global for SidebarHidden {}
+
+/// True when the sidebar sits beside the page: the window is wide enough and the
+/// user has not hidden it.
+pub fn sidebar_beside(window_w: f32, cx: &App) -> bool {
+    sidebar_docked(window_w) && !cx.try_global::<SidebarHidden>().is_some_and(|h| h.0)
+}
+
+/// The button that shows and hides the sidebar, after the window buttons.
+pub fn sidebar_button(p: Palette) -> impl IntoElement {
+    div()
+        .id("sidebar-button")
+        .flex_none()
+        .self_center()
+        .size(px(TOGGLE_HIT))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(RADIUS))
+        .cursor_pointer()
+        .text_color(fill(p.muted))
+        .hover(|d| d.text_color(fill(p.ink)).bg(tint(p.ink, SEARCH_FILL)))
+        .child(Icon::new(IconName::PanelLeft).size(px(TOGGLE_ICON)))
+        .on_click(|_, window, cx| {
+            window.dispatch_action(Box::new(ToggleSidebar), cx);
+        })
 }
 
 /// The pause between the smoke run's edit steps.
@@ -410,7 +471,7 @@ impl Workspace {
                 .flex_none()
                 .h(px(BANNER_H))
                 .pl(px(text_x))
-                .pr(px(PANE_TAB_PAD))
+                .pr(px(TAB_PAD))
                 .gap(px(BANNER_GAP))
                 .items_center()
         };
@@ -887,7 +948,7 @@ impl Workspace {
         &self,
         v: &PaneView,
         p: Palette,
-        in_header: bool,
+        lone: bool,
         cx: &mut Context<Self>,
     ) -> Vec<AnyElement> {
         let id = v.id;
@@ -898,7 +959,7 @@ impl Workspace {
                 let name = sidebar::tree::title(path).to_string();
                 let active = i == v.active;
                 let late = self.eds.late.contains(&(id, path.clone()));
-                let line = if v.focused || in_header {
+                let line = if v.focused || lone {
                     fill(p.ink)
                 } else {
                     tint(p.ink, TAB_LINE_UNFOCUSED)
@@ -909,9 +970,8 @@ impl Workspace {
                     .flex_shrink(1.0)
                     .min_w(px(TAB_MIN_W))
                     .max_w(px(TAB_MAX_W))
+                    .h_full()
                     .items_center()
-                    .when(in_header, |d| d.h_full())
-                    .when(!in_header, |d| d.h(px(PANE_TAB_H)))
                     .text_color(if active { fill(p.ink) } else { fill(p.muted) })
                     .when(active, |d| {
                         d.font_weight(MEDIUM)
@@ -937,29 +997,107 @@ impl Workspace {
             .collect()
     }
 
+    /// The one strip of chrome above a page: the pane's tabs, then Search on the strip
+    /// at the window's top right. The strips along the window top move the window.
+    fn strip(&self, v: Option<&PaneView>, f: &Frame, cx: &mut Context<Self>) -> AnyElement {
+        let p = f.p;
+        let (top, left, right) = v.map_or((true, true, true), |v| (v.top, v.left, v.right));
+        let lights = f.lights && top && left;
+        let tabs = v.map(|v| self.tabs(v, p, !f.split, cx)).unwrap_or_default();
+        let dot = f.split && v.is_some_and(|v| v.focused);
+        let key = v.map_or(0, |v| v.id as usize);
+        h_flex()
+            .id(("strip", key))
+            .h(px(HEADER_H))
+            .w_full()
+            .flex_none()
+            .items_stretch()
+            .px(px(TAB_PAD))
+            .gap(px(TAB_GAP))
+            .when(f.spec.lines, |d| {
+                d.border_b_1().border_color(fill(p.hairline))
+            })
+            .when(top, |d| d.window_control_area(WindowControlArea::Drag))
+            .when(f.faded, |d| d.opacity(FADED))
+            .when(lights, |d| d.pl(px(toggle_x())).child(sidebar_button(p)))
+            .child(
+                h_flex()
+                    .id(("strip-tabs", key))
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .items_stretch()
+                    .gap(px(TAB_GAP))
+                    .children(tabs),
+            )
+            .when(dot, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .child(div().size(px(FOCUS_DOT)).rounded_full().bg(fill(p.rule))),
+                )
+            })
+            .when(top && right, |d| d.child(search_field(p)))
+            .into_any_element()
+    }
+
+    /// A one-line message at the top of a page, such as a note that could not save.
+    fn notice_banner(&self, text: String, error: bool, p: Palette, text_x: f32) -> AnyElement {
+        h_flex()
+            .w_full()
+            .flex_none()
+            .h(px(BANNER_H))
+            .pl(px(text_x))
+            .pr(px(TAB_PAD))
+            .items_center()
+            .bg(fill(p.desk))
+            .text_color(if error { fill(p.rule) } else { fill(p.muted) })
+            .child(div().flex_1().min_w_0().truncate().child(text))
+            .into_any_element()
+    }
+
     fn pane(
         &mut self,
         v: &PaneView,
-        p: Palette,
-        style: &EditorStyle,
-        strip: bool,
+        f: &Frame,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let id = v.id;
+        let p = f.p;
         if v.focused
             && let Some((at, _)) = &self.jump
             && jump_is_stale(at, v.tabs.get(v.active), v.body.as_ref())
         {
             self.jump = None;
         }
+        let page = if f.spec.sheet {
+            Page::on_sheet(v.width, f.spec.body_px, f.split)
+        } else {
+            Page::new(v.width, f.spec.body_px, f.split)
+        };
         let body = match (&v.body, v.tabs.get(v.active)) {
             (Some(b), Some(path)) => {
                 let editor = match b {
                     NoteBody::Text(text, hash) => {
                         let key = (id, path.clone());
-                        let wrap = Page::new(v.width).text_w;
-                        let ed = self.editor(&key, (text, hash), style, wrap, window, cx);
+                        let title = sidebar::tree::title(path).to_string();
+                        let first_is_title = note_view::starts_with_title(text, &title);
+                        let style = EditorStyle {
+                            title: first_is_title.then(|| title.clone().into()),
+                            ..f.style.clone()
+                        };
+                        let ed = self.editor(&key, (text, hash), &style, page.text_w, window, cx);
+                        let back = if f.rail {
+                            Vec::new()
+                        } else {
+                            self.vault.update(cx, |v, cx| v.backlinks(path, cx))
+                        };
+                        let head = note_view::head(path, (!first_is_title).then_some(title), p);
+                        let foot = note_view::foot(&back, p, self.open_note());
+                        ed.update(cx, |e, _| e.set_decor(Some(head), foot));
                         if v.focused && self.vault.read(cx).focus_note {
                             window.focus(&ed.focus_handle(cx), cx);
                             self.vault.update(cx, |v, _| v.focus_note = false);
@@ -976,17 +1114,9 @@ impl Workspace {
                     }
                     _ => None,
                 };
-                let back = match b {
-                    NoteBody::Text(..) => self.vault.update(cx, |v, cx| v.backlinks(path, cx)),
-                    _ => Vec::new(),
-                };
-                let vault = self.vault.clone();
-                let open: note_view::OpenNote = std::rc::Rc::new(move |path, split, cx| {
-                    vault.update(cx, |v, cx| v.open_from_list(path, split, cx));
-                });
-                note_view::render(path, b, p, v.width, editor, &back, open)
+                note_view::render(b, p, page, editor)
             }
-            _ => note_view::empty(p),
+            _ => self.start_page(page, p, cx),
         };
         let editable = matches!(v.body, Some(NoteBody::Text(..)));
         let stuck = v.tabs.get(v.active).map(|t| (id, t.clone())).filter(|k| {
@@ -997,91 +1127,125 @@ impl Workspace {
                     .get(k)
                     .is_some_and(|ed| ed.view.read(cx).needs_attention())
         });
-        let tabs = if strip {
-            self.tabs(v, p, false, cx)
+        let notice = if v.focused {
+            let vault = self.vault.read(cx);
+            match (&vault.error, &vault.notice) {
+                (Some(e), _) => Some((e.clone(), true)),
+                (None, Some(n)) => Some((n.clone(), false)),
+                _ => None,
+            }
         } else {
-            Vec::new()
+            None
         };
+        let strip = f.split.then(|| self.strip(Some(v), f, cx));
         v_flex()
             .size_full()
             .overflow_hidden()
-            .bg(fill(p.paper))
+            .bg(if f.spec.sheet {
+                fill(p.back)
+            } else {
+                fill(p.paper)
+            })
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     this.vault.update(cx, |v, cx| v.focus_pane(id, cx));
                 }),
             )
-            .when(strip, |d| {
-                d.child(
-                    h_flex()
-                        .id(("strip", id as usize))
-                        .h(px(PANE_STRIP_H + 1.0))
-                        .w_full()
-                        .min_w_0()
-                        .overflow_x_scroll()
-                        .flex_none()
-                        .px(px(PANE_TAB_PAD))
-                        .gap(px(PANE_TAB_GAP))
-                        .items_center()
-                        .border_b_1()
-                        .border_color(fill(p.hair_side))
-                        .children(tabs)
-                        .child(div().flex_1())
-                        .when(v.focused, |d| {
-                            d.child(
-                                div()
-                                    .flex_none()
-                                    .size(px(FOCUS_DOT))
-                                    .rounded_full()
-                                    .bg(fill(p.rule)),
-                            )
-                        }),
-                )
-            })
+            .children(strip)
             .when_some(stuck, |d, key| {
-                d.child(self.banner(&key, p, Page::new(v.width).text_x, cx))
+                d.child(self.banner(&key, p, page.text_x, cx))
+            })
+            .when_some(notice, |d, (text, error)| {
+                d.child(self.notice_banner(text, error, p, page.text_x))
             })
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
     }
 
-    /// The title bar right of the sidebar: the tabs of a lone pane, then Search.
-    fn header(&self, lone: Option<&PaneView>, p: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let tabs = match lone {
-            Some(v) => self.tabs(v, p, true, cx),
-            None => Vec::new(),
+    /// Opens a note from a list of the page, in a split with Cmd.
+    fn open_note(&self) -> note_view::OpenNote {
+        let vault = self.vault.clone();
+        std::rc::Rc::new(move |path, split, cx| {
+            vault.update(cx, |v, cx| v.open_from_list(path, split, cx));
+        })
+    }
+
+    /// The page of a pane with no note.
+    fn start_page(&self, page: Page, p: Palette, cx: &App) -> AnyElement {
+        let (agents, recent) =
+            note_view::start_rows(&self.vault.read(cx).recent, sidebar::recent::now_ms());
+        let vault = self.vault.clone();
+        let on: note_view::OnStart = std::rc::Rc::new(move |a, window, cx| match a {
+            StartAction::NewNote => window.dispatch_action(Box::new(NewNote), cx),
+            StartAction::Find => window.dispatch_action(Box::new(OpenFinder), cx),
+            StartAction::Today => vault.update(cx, |v, cx| v.open_today(cx)),
+            StartAction::Open(path) => vault.update(cx, |v, cx| v.open_note(path, cx)),
+        });
+        note_view::start(page, p, &agents, &recent, on)
+    }
+
+    /// The desk look's right rail: the focused note's headings and the notes that link to it.
+    fn rail(&mut self, f: &Frame, cx: &mut Context<Self>) -> AnyElement {
+        let p = f.p;
+        let (path, text) = {
+            let v = self.vault.read(cx);
+            let path = v.state.layout.current().map(str::to_string);
+            let text = path.as_ref().and_then(|t| match v.notes.get(t) {
+                Some(NoteBody::Text(text, _)) => Some(text.to_string()),
+                _ => None,
+            });
+            (path, text)
         };
-        h_flex()
-            .h(px(HEADER_H + 1.0))
-            .w_full()
-            .flex_none()
-            .items_stretch()
-            .px(px(HEADER_TAB_PAD))
-            .gap(px(HEADER_TAB_GAP))
-            .border_b_1()
-            .border_color(fill(p.hairline))
-            .window_control_area(WindowControlArea::Drag)
-            .child(
-                h_flex()
-                    .id("header-tabs")
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_x_scroll()
-                    .items_stretch()
-                    .gap(px(HEADER_TAB_GAP))
-                    .children(tabs),
-            )
-            .child(
-                h_flex()
-                    .id("search")
-                    .flex_none()
+        let back = match (&path, &text) {
+            (Some(path), Some(_)) => self.vault.update(cx, |v, cx| v.backlinks(path, cx)),
+            _ => Vec::new(),
+        };
+        let heads = text.as_deref().map(outline).unwrap_or_default();
+        let label = |t: &'static str| div().pb(px(8.0)).text_color(fill(p.muted)).child(t);
+        let rows = heads
+            .into_iter()
+            .enumerate()
+            .map(|(i, (line, level, title))| {
+                let path = path.clone().unwrap_or_default();
+                div()
+                    .id(("outline", i))
+                    .h(px(28.0))
+                    .flex()
                     .items_center()
-                    .gap(px(6.0))
-                    .text_color(fill(p.muted))
-                    .child("Search")
-                    .child(div().text_size(px(KEY_HINT_PX)).child("\u{2318}K")),
-            )
+                    .pl(px(12.0 * f32::from(level.saturating_sub(1))))
+                    .text_color(if level == 1 {
+                        fill(p.ink)
+                    } else {
+                        fill(p.muted)
+                    })
+                    .cursor_pointer()
+                    .hover(|d| d.text_color(fill(p.ink)))
+                    .child(div().min_w_0().truncate().child(title))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.jump_to(path.clone(), line, cx);
+                        this.vault.update(cx, |v, _| v.focus_note = true);
+                    }))
+            });
+        v_flex()
+            .w(px(RAIL_W))
+            .flex_none()
+            .h_full()
+            .pt(px(PAGE_TOP))
+            .pr(px(24.0))
+            .pl(px(8.0))
+            .font_family(crate::fonts::UI)
+            .text_size(px(UI_PX))
+            .when(f.faded, |d| d.opacity(FADED))
+            .when(text.is_some(), |d| d.child(label("Outline")).children(rows))
+            .when(!back.is_empty(), |d| {
+                d.child(div().h(px(32.0))).child(note_view::backlinks(
+                    &back,
+                    p,
+                    &self.open_note(),
+                    false,
+                ))
+            })
             .into_any_element()
     }
 
@@ -1089,14 +1253,14 @@ impl Workspace {
         &mut self,
         n: &Node,
         panes: &[PaneView],
-        p: Palette,
-        style: &EditorStyle,
+        f: &Frame,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let p = f.p;
         match n {
             Node::Pane(id) => match panes.iter().find(|v| v.id == *id) {
-                Some(v) => self.pane(v, p, style, true, window, cx),
+                Some(v) => self.pane(v, f, window, cx),
                 None => div().into_any_element(),
             },
             Node::Split {
@@ -1104,8 +1268,8 @@ impl Workspace {
                 first,
                 second,
             } => {
-                let a = self.node(first, panes, p, style, window, cx);
-                let b = self.node(second, panes, p, style, window, cx);
+                let a = self.node(first, panes, f, window, cx);
+                let b = self.node(second, panes, f, window, cx);
                 let side = |e: AnyElement| {
                     div()
                         .flex_1()
@@ -1152,9 +1316,16 @@ fn one_line(text: &str) -> &str {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<Look>().palette;
-        let style = note_view::editor_style(cx.global::<Look>());
-        let avail = (window.viewport_size().width.as_f32() - SIDEBAR_W).max(0.0);
+        let look = cx.global::<Look>();
+        let (p, spec) = (look.palette, look.spec());
+        let style = note_view::editor_style(look);
+        let faded = cx.try_global::<Fade>().is_some_and(|f| f.0);
+        let window_w = window.viewport_size().width.as_f32();
+        let docked = sidebar_beside(window_w, cx);
+        let rail = spec.sheet && window_w >= RAIL_MIN;
+        let avail =
+            (window_w - if docked { SIDEBAR_W } else { 0.0 } - if rail { RAIL_W } else { 0.0 })
+                .max(0.0);
         let (root, panes) = {
             let v = self.vault.read(cx);
             let l = &v.state.layout;
@@ -1163,10 +1334,15 @@ impl Render for Workspace {
                 .panes
                 .iter()
                 .map(|pane| {
-                    let w = rects
-                        .iter()
-                        .find(|(id, _)| *id == pane.id)
-                        .map_or(1.0, |(_, r)| r.w);
+                    let r = rects.iter().find(|(id, _)| *id == pane.id).map_or(
+                        Rect {
+                            x: 0.0,
+                            y: 0.0,
+                            w: 1.0,
+                            h: 1.0,
+                        },
+                        |(_, r)| *r,
+                    );
                     PaneView {
                         id: pane.id,
                         tabs: pane.tabs.clone(),
@@ -1176,7 +1352,10 @@ impl Render for Workspace {
                             .get(pane.active)
                             .map(|t| v.notes.get(t).cloned().unwrap_or(NoteBody::Loading)),
                         focused: pane.id == l.focused,
-                        width: avail * w,
+                        width: avail * r.w,
+                        top: r.y <= 1e-4,
+                        left: r.x <= 1e-4,
+                        right: r.x + r.w >= 1.0 - 1e-4 && !rail,
                     }
                 })
                 .collect();
@@ -1192,19 +1371,109 @@ impl Render for Workspace {
             Node::Pane(id) => panes.iter().find(|v| v.id == *id),
             Node::Split { .. } => None,
         };
-        let header = self.header(lone, p, cx);
-        let body = match lone {
-            Some(v) => self.pane(v, p, &style, false, window, cx),
-            None => self.node(&root, &panes, p, &style, window, cx),
+        let f = Frame {
+            p,
+            spec,
+            style,
+            lights: !docked,
+            split: lone.is_none(),
+            faded,
+            rail,
         };
-        v_flex()
+        let header = lone.map(|v| self.strip(Some(v), &f, cx));
+        let body = match lone {
+            Some(v) => self.pane(v, &f, window, cx),
+            None => self.node(&root, &panes, &f, window, cx),
+        };
+        let rail = rail.then(|| self.rail(&f, cx));
+        let page_bg = if spec.sheet {
+            fill(p.back)
+        } else {
+            fill(p.paper)
+        };
+        let main = v_flex()
             .flex_1()
             .min_w_0()
             .h_full()
-            .bg(fill(p.paper))
-            .child(header)
-            .child(div().flex_1().min_h_0().child(body))
+            .children(header)
+            .child(div().flex_1().min_h_0().child(body));
+        h_flex()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .bg(page_bg)
+            .child(main)
+            .children(rail.map(|r| {
+                // The rail's top strip moves the window and holds Search.
+                v_flex()
+                    .h_full()
+                    .flex_none()
+                    .child(
+                        h_flex()
+                            .w(px(RAIL_W))
+                            .h(px(HEADER_H))
+                            .flex_none()
+                            .justify_end()
+                            .items_center()
+                            .pr(px(TAB_PAD))
+                            .window_control_area(WindowControlArea::Drag)
+                            .when(f.faded, |d| d.opacity(FADED))
+                            .child(search_field(p)),
+                    )
+                    .child(div().flex_1().min_h_0().child(r))
+            }))
     }
+}
+
+/// The Search field: a faint box with the placeholder and the key hint. A click opens Cmd+K.
+fn search_field(p: Palette) -> AnyElement {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .child(
+            h_flex()
+                .id("search")
+                .w(px(SEARCH_W))
+                .h(px(SEARCH_H))
+                .px(px(8.0))
+                .gap(px(8.0))
+                .items_center()
+                .rounded(px(RADIUS))
+                .bg(tint(p.ink, SEARCH_FILL))
+                .cursor_pointer()
+                .text_color(tint(p.ink, HINT * 1.6))
+                .child(div().flex_1().child("Search"))
+                .child(
+                    div()
+                        .text_size(px(SMALL_PX))
+                        .text_color(tint(p.ink, HINT))
+                        .child("\u{2318}K"),
+                )
+                .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenFinder), cx)),
+        )
+        .into_any_element()
+}
+
+/// The headings of a note for the outline: the 0-based line, the level (1 to 3) and the text.
+fn outline(text: &str) -> Vec<(usize, u8, String)> {
+    let mut fenced = false;
+    text.lines()
+        .enumerate()
+        .filter_map(|(i, l)| {
+            if l.trim_start().starts_with("```") {
+                fenced = !fenced;
+                return None;
+            }
+            if fenced {
+                return None;
+            }
+            let hashes = l.len() - l.trim_start_matches('#').len();
+            let rest = &l[hashes..];
+            ((1..=3).contains(&hashes) && rest.starts_with(' '))
+                .then(|| (i, hashes as u8, rest.trim().to_string()))
+        })
+        .collect()
 }
 
 /// Sends `key` to whatever has the keyboard, for the smoke run.
@@ -1314,8 +1583,23 @@ fn link_target(path: &str, resolve: impl Fn(&str) -> Option<String>) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::{
-        NoteBody, Route, Save, Way, clamp_shown, jump_is_stale, link_target, route, ways_out,
+        NoteBody, Route, Save, Way, clamp_shown, jump_is_stale, link_target, outline, route,
+        ways_out,
     };
+
+    #[test]
+    fn the_outline_lists_h1_to_h3_outside_code() {
+        let text =
+            "# Title\n\nText\n## Part\n```\n# not a heading\n```\n### Sub\n#### Deep\n#nospace\n";
+        assert_eq!(
+            outline(text),
+            [
+                (0, 1, "Title".to_string()),
+                (3, 2, "Part".to_string()),
+                (7, 3, "Sub".to_string())
+            ]
+        );
+    }
 
     #[test]
     fn a_jump_holds_only_while_its_note_is_the_one_shown() {

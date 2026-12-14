@@ -15,6 +15,12 @@ pub struct EditorStyle {
     pub heading_sizes: [Pixels; 3],
     /// Line height factors of H1, H2 and H3.
     pub heading_line_heights: [f32; 3],
+    /// Space above H1, H2 and H3.
+    pub heading_space: [Pixels; 3],
+    /// The note's title: an H1 with this text sets at `title_size`, with no space above.
+    pub title: Option<SharedString>,
+    pub title_size: Pixels,
+    pub title_line_height: f32,
     pub body_weight: FontWeight,
     pub heading_weight: FontWeight,
     /// The weight inside `**`.
@@ -64,6 +70,10 @@ impl EditorStyle {
             line_height: 1.6,
             heading_sizes: [px(30.0), px(20.0), px(17.0)],
             heading_line_heights: [1.15, 1.3, 1.3],
+            heading_space: [px(0.0); 3],
+            title: None,
+            title_size: px(30.0),
+            title_line_height: 1.15,
             body_weight: FontWeight::NORMAL,
             heading_weight: FontWeight::SEMIBOLD,
             strong_weight: FontWeight::BOLD,

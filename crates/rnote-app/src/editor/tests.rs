@@ -1564,3 +1564,113 @@ fn a_stopped_editor_starts_again_when_valid_text_comes(cx: &mut TestAppContext) 
     assert_eq!(text(&view, cx), "xone\n\nTWO\n");
     assert_eq!(saves(&log).len(), 2, "the merge saves");
 }
+
+#[gpui_kit::test]
+fn the_head_and_foot_scroll_with_the_text(cx: &mut TestAppContext) {
+    let note: String = (0..500).map(|i| format!("line {i}\n")).collect();
+    let (view, cx) = open(cx, &note);
+    let block = |h: f32| -> Decor {
+        Rc::new(move |_, _| gpui_kit::div().h(px(h)).w_full().into_any_element())
+    };
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_decor(Some(block(100.0)), Some(block(60.0)));
+            cx.notify();
+        })
+    });
+    draw(cx);
+    let frame = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let f = &view.read(cx).frame;
+            (f.head_y, f.lines[0].y, f.foot_y)
+        })
+    };
+    assert_eq!(
+        frame(cx),
+        (Some(px(0.0)), px(100.0), None),
+        "a new view opens at its head"
+    );
+    let at = spot(&view, 0, cx);
+    cx.simulate_event(ScrollEvent {
+        position: at,
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-40.0))),
+        ..Default::default()
+    });
+    draw(cx);
+    assert_eq!(
+        frame(cx).0,
+        Some(px(-40.0)),
+        "the head scrolls with the text"
+    );
+    cx.simulate_event(ScrollEvent {
+        position: at,
+        delta: ScrollDelta::Pixels(point(px(0.0), px(900.0))),
+        ..Default::default()
+    });
+    draw(cx);
+    assert_eq!(
+        frame(cx).0,
+        Some(px(0.0)),
+        "no scroll past the top of the head"
+    );
+    cx.simulate_keystrokes("cmd-down");
+    draw(cx);
+    assert_eq!(frame(cx).0, None);
+    cx.simulate_keystrokes("cmd-up");
+    draw(cx);
+    assert_eq!(
+        frame(cx).0,
+        Some(px(0.0)),
+        "the caret at the start shows the head"
+    );
+}
+
+#[gpui_kit::test]
+fn the_foot_follows_the_last_line(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "a\nb");
+    let block: Decor = Rc::new(|_, _| gpui_kit::div().h(px(60.0)).w_full().into_any_element());
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_decor(None, Some(block));
+            cx.notify();
+        })
+    });
+    draw(cx);
+    let (foot, last) = cx.update(|_, cx| {
+        let f = &view.read(cx).frame;
+        let l = f.lines.last().unwrap();
+        (f.foot_y, l.y + l.laid.height())
+    });
+    assert_eq!(foot, Some(last));
+}
+
+#[test]
+fn a_heading_has_space_above_and_the_title_has_none() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "# Plan\n\n## Part\n\n# Other\n");
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let mut style = EditorStyle::default_light();
+            style.heading_space = [px(16.0), px(12.0), px(8.0)];
+            style.title = Some("Plan".into());
+            style.title_size = px(32.0);
+            v.set_style(style, cx);
+        })
+    });
+    draw(cx);
+    let pads = cx.update(|_, cx| {
+        view.read(cx)
+            .frame
+            .lines
+            .iter()
+            .map(|l| (l.ix, l.laid.pad_top))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(pads[0], (0, px(0.0)), "the title line");
+    assert_eq!(pads[2], (2, px(12.0)));
+    assert_eq!(pads[4], (4, px(16.0)), "an H1 that is not the title");
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).font_size_of_line(0)),
+        Some(px(32.0))
+    );
+}

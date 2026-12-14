@@ -76,6 +76,25 @@ struct Attr {
     marked: bool,
 }
 
+/// True when `text` is an H1 whose text is the note's title.
+fn is_title(text: &str, m: &LineMarks, style: &EditorStyle) -> bool {
+    m.kind == LineKind::Heading(1)
+        && style
+            .title
+            .as_ref()
+            .is_some_and(|t| text[m.heading_marks.min(text.len())..].trim_end() == t.as_ref())
+}
+
+/// The space above a line: a heading's, none for the title or another line.
+pub fn space_above(text: &str, m: &LineMarks, style: &EditorStyle) -> Pixels {
+    match m.kind {
+        LineKind::Heading(l @ 1..=3) if !is_title(text, m, style) => {
+            style.heading_space[usize::from(l - 1)]
+        }
+        _ => px(0.0),
+    }
+}
+
 /// The size, row height and text runs for one line.
 pub fn runs(
     text: &str,
@@ -84,6 +103,12 @@ pub fn runs(
     style: &EditorStyle,
 ) -> (Pixels, Pixels, Vec<TextRun>) {
     let (size, row_h, mut base) = match m.kind {
+        LineKind::Heading(1) if is_title(text, m, style) => {
+            let mut f = font(style.display_family.clone());
+            f.weight = style.heading_weight;
+            let size = style.title_size;
+            (size, size * style.title_line_height, f)
+        }
         LineKind::Heading(l @ 1..=3) => {
             let i = usize::from(l - 1);
             let family = if l <= 2 {
@@ -269,6 +294,8 @@ pub struct LaidLine {
     /// The byte where each row starts; the first is 0.
     pub starts: Vec<usize>,
     pub row_h: Pixels,
+    /// Empty space above the first row, such as above a heading.
+    pub pad_top: Pixels,
     /// The caret height: from the text size, not the row, so a blank line and a typed one match.
     pub caret_h: Pixels,
 }
@@ -288,10 +315,12 @@ impl LaidLine {
                 wrapped: WrappedLine::default(),
                 starts: vec![0],
                 row_h: style.body_line_height(),
+                pad_top: px(0.0),
                 caret_h: style.caret_height(style.body_size),
             };
         }
         let (size, row_h, runs) = runs(text, &m, marked, style);
+        let pad_top = space_above(text, &m, style);
         let shared = SharedString::from(text.to_string());
         // shape_text fails only on a text system error; an empty line keeps the
         // editor usable and the next frame shapes again.
@@ -315,6 +344,7 @@ impl LaidLine {
             wrapped,
             starts,
             row_h,
+            pad_top,
             caret_h: style.caret_height(size),
         }
     }
@@ -324,9 +354,9 @@ impl LaidLine {
         self.starts.len()
     }
 
-    /// The height of all rows.
+    /// The height of all rows and the space above them.
     pub fn height(&self) -> Pixels {
-        self.row_h * self.rows() as f32
+        self.pad_top + self.row_h * self.rows() as f32
     }
 
     /// The length of the text in bytes.
@@ -351,7 +381,10 @@ impl LaidLine {
         if upstream && row > 0 && self.starts[row] == i {
             row -= 1;
         }
-        point(self.x_in_row(i, row), self.row_h * row as f32)
+        point(
+            self.x_in_row(i, row),
+            self.pad_top + self.row_h * row as f32,
+        )
     }
 
     /// The x of byte `i` in row `row`, so the end of a row stays on that row.
@@ -365,10 +398,11 @@ impl LaidLine {
     /// end of a row that wraps, so the caret there draws at the end of that row.
     pub fn hit(&self, p: Point<Pixels>, floor: bool) -> (usize, bool) {
         let rows = self.rows();
-        let row = if p.y <= px(0.0) {
+        let y = p.y - self.pad_top;
+        let row = if y <= px(0.0) {
             0
         } else {
-            ((p.y / self.row_h) as usize).min(rows - 1)
+            ((y / self.row_h) as usize).min(rows - 1)
         };
         let start = self.starts[row];
         let last = row + 1 == rows;

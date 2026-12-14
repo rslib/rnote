@@ -15,10 +15,11 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent, Subscription, Task,
-    TextAlign, UTF16Selection, Window, canvas, div, fill, point, px, size,
+    AnyElement, App, AvailableSpace, Bounds, ClipboardItem, ContentMask, Context, CursorStyle,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollEvent, Subscription, Task, TextAlign, UTF16Selection, Window, canvas, div, fill, point,
+    px, size,
 };
 use rnote_editor::motion::{self, Motion};
 use rnote_editor::{
@@ -69,10 +70,16 @@ struct FrameLine {
     laid: Rc<LaidLine>,
 }
 
+/// Builds a part of the page that scrolls with the text, such as the title or the backlinks.
+pub type Decor = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
+
 #[derive(Default)]
 struct Frame {
     bounds: Bounds<Pixels>,
     lines: Vec<FrameLine>,
+    /// Where the head and the foot go, from the top of the text area, when in view.
+    head_y: Option<Pixels>,
+    foot_y: Option<Pixels>,
     /// The text changed after this frame was laid out.
     stale: bool,
 }
@@ -87,9 +94,14 @@ pub struct EditorView {
     cache: LineCache,
     frame: Frame,
     top_line: usize,
-    /// How far the top line is scrolled out above the view.
+    /// How far the top line is scrolled out above the view; below zero on line 0
+    /// while the head is in view.
     offset: Pixels,
     autoscroll: bool,
+    /// The part above the first line and the part after the last one.
+    head: Option<Decor>,
+    foot: Option<Decor>,
+    head_h: Pixels,
     marked: Option<Range<usize>>,
     /// The caret at a wrap draws at the end of the row above, not the start of the next.
     upstream: bool,
@@ -175,6 +187,9 @@ impl EditorView {
             top_line: 0,
             offset: px(0.0),
             autoscroll: false,
+            head: None,
+            foot: None,
+            head_h: px(0.0),
             marked: None,
             upstream: false,
             dragging: false,
@@ -251,11 +266,31 @@ impl EditorView {
         }
     }
 
-    /// Scrolls so `line` is at the top.
+    /// Scrolls so `line` is at the top; line 0 shows the head too.
     pub fn scroll_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
         self.top_line = line.min(self.editor.buffer().line_count().saturating_sub(1));
-        self.offset = px(0.0);
+        self.offset = if self.top_line == 0 {
+            -self.head_h
+        } else {
+            px(0.0)
+        };
         cx.notify();
+    }
+
+    /// Sets the parts of the page that scroll with the text: `head` above the first
+    /// line, `foot` after the last. The next frame builds them; this does not redraw.
+    pub fn set_decor(&mut self, head: Option<Decor>, foot: Option<Decor>) {
+        self.head = head;
+        self.foot = foot;
+    }
+
+    /// A new head height; a view at the top of the old head stays at the top, so a new
+    /// view, whose head starts at 0 px, opens with its head in view.
+    fn set_head_h(&mut self, h: Pixels) {
+        if self.top_line == 0 && self.offset <= -self.head_h + px(0.5) {
+            self.offset = -h;
+        }
+        self.head_h = h;
     }
 
     /// Puts the caret at the start of `line` (0-based) and scrolls it into view.
@@ -745,7 +780,12 @@ impl EditorView {
                 self.offset -= h;
                 self.top_line += 1;
             } else {
-                self.offset = self.offset.min(h - px(1.0)).max(px(0.0));
+                let least = if self.top_line == 0 {
+                    -self.head_h
+                } else {
+                    px(0.0)
+                };
+                self.offset = self.offset.min(h - px(1.0)).max(least);
                 break;
             }
         }
@@ -769,9 +809,14 @@ impl EditorView {
             y += h;
             ix += 1;
         }
+        let head_y =
+            (self.top_line == 0 && self.offset < px(0.0)).then(|| -self.offset - self.head_h);
+        let foot_y = (ix == count && y < view_h).then_some(y);
         self.frame = Frame {
             bounds,
             lines,
+            head_y,
+            foot_y,
             stale: false,
         };
     }
@@ -794,7 +839,11 @@ impl EditorView {
         let caret_bottom = caret_top + laid.row_h;
         if c < self.top_line || (c == self.top_line && caret_top < self.offset) {
             self.top_line = c;
-            self.offset = caret_top;
+            self.offset = if c == 0 {
+                caret_top - self.head_h
+            } else {
+                caret_top
+            };
             return;
         }
         let mut y = -self.offset;
@@ -814,7 +863,8 @@ impl EditorView {
             line_y -= self.laid(top, window).height();
         }
         self.top_line = top;
-        self.offset = (-line_y).max(px(0.0));
+        let least = if top == 0 { -self.head_h } else { px(0.0) };
+        self.offset = (-line_y).max(least);
     }
 
     /// The byte under a window point, from the last frame.
@@ -1372,7 +1422,7 @@ impl EditorView {
                 if x1 <= x0 {
                     continue;
                 }
-                let y = o.y + l.y + laid.row_h * row as f32;
+                let y = o.y + l.y + laid.pad_top + laid.row_h * row as f32;
                 out.push(Bounds::from_corners(
                     point(o.x + x0, y),
                     point(o.x + x1, y + laid.row_h),
@@ -1398,7 +1448,7 @@ impl EditorView {
             for l in &self.frame.lines {
                 // A glyph that fails to raster leaves a gap; the rest still paints.
                 let _ = l.laid.wrapped.paint(
-                    point(o.x, o.y + l.y),
+                    point(o.x, o.y + l.y + l.laid.pad_top),
                     l.laid.row_h,
                     TextAlign::Left,
                     None,
@@ -1622,10 +1672,12 @@ impl EntityInputHandler for EditorView {
 }
 
 impl Render for EditorView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
         let paint_view = view.clone();
         let field = self.render_find(cx);
+        let head = self.head.clone().map(|f| f(window, cx));
+        let foot = self.foot.clone().map(|f| f(window, cx));
         div()
             .id("rnote-editor")
             .track_focus(&self.focus)
@@ -1642,10 +1694,39 @@ impl Render for EditorView {
             .child(
                 canvas(
                     move |bounds, window, cx| {
-                        view.update(cx, |this, _| this.layout(bounds, window));
+                        let width = view.read(cx).wrap_width.min(bounds.size.width);
+                        let space =
+                            size(AvailableSpace::Definite(width), AvailableSpace::MinContent);
+                        let mut head = head;
+                        let head_h = head
+                            .as_mut()
+                            .map_or(px(0.0), |h| h.layout_as_root(space, window, cx).height);
+                        let (head_y, foot_y) = view.update(cx, |this, _| {
+                            this.set_head_h(head_h);
+                            this.layout(bounds, window);
+                            (this.frame.head_y, this.frame.foot_y)
+                        });
+                        let o = bounds.origin;
+                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                            let head = head.zip(head_y).map(|(mut h, y)| {
+                                h.prepaint_at(point(o.x, o.y + y), window, cx);
+                                h
+                            });
+                            let foot = foot.zip(foot_y).map(|(mut f, y)| {
+                                f.layout_as_root(space, window, cx);
+                                f.prepaint_at(point(o.x, o.y + y), window, cx);
+                                f
+                            });
+                            (head, foot)
+                        })
                     },
-                    move |bounds, (), window, cx| {
+                    move |bounds, (head, foot), window, cx| {
                         paint_view.update(cx, |this, cx| this.paint(bounds, window, cx));
+                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                            for mut e in head.into_iter().chain(foot) {
+                                e.paint(window, cx);
+                            }
+                        });
                     },
                 )
                 .size_full(),
