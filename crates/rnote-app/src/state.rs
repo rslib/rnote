@@ -80,8 +80,8 @@ fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
 }
 
 impl AppState {
-    pub fn path() -> PathBuf {
-        data_dir().join("app-state.json")
+    pub fn path_in(dir: &Path) -> PathBuf {
+        dir.join("app-state.json")
     }
 
     /// Reads the file. A missing or broken file, or a layout that is not
@@ -153,21 +153,29 @@ pub struct Saved {
     pub app: AppState,
     pub tree: TreeCache,
     tree_writer: TreeWriter,
+    /// The folder the files load from and save to.
+    dir: PathBuf,
 }
 
 impl gpui_kit::Global for Saved {}
 
 impl Saved {
     pub fn load() -> Saved {
+        Saved::load_from(data_dir())
+    }
+
+    /// The files in `dir` in place of the data folder.
+    pub fn load_from(dir: PathBuf) -> Saved {
         Saved {
-            app: AppState::load(&AppState::path()),
-            tree: TreeCache::load(&TreeCache::path()),
+            app: AppState::load(&AppState::path_in(&dir)),
+            tree: TreeCache::load(&TreeCache::path_in(&dir)),
             tree_writer: TreeWriter::default(),
+            dir,
         }
     }
 
     pub fn save_app(&self) {
-        if let Err(e) = self.app.save(&AppState::path()) {
+        if let Err(e) = self.app.save(&AppState::path_in(&self.dir)) {
             eprintln!("rnote: cannot save the app state: {e}");
         }
     }
@@ -177,17 +185,18 @@ impl Saved {
     pub fn save_tree(cx: &mut gpui_kit::App) {
         let saved = cx.global::<Saved>();
         let writer = saved.tree_writer.clone();
+        let path = TreeCache::path_in(&saved.dir);
         if writer.queue(saved.tree.clone()) {
             cx.background_executor()
-                .spawn(async move { writer.run(&TreeCache::path()) })
+                .spawn(async move { writer.run(&path) })
                 .detach();
         }
     }
 }
 
 impl TreeCache {
-    pub fn path() -> PathBuf {
-        data_dir().join("app-tree-cache.json")
+    pub fn path_in(dir: &Path) -> PathBuf {
+        dir.join("app-tree-cache.json")
     }
 
     pub fn load(path: &Path) -> TreeCache {

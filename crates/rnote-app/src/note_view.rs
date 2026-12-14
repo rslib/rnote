@@ -10,7 +10,7 @@ use gpui_kit::{AnyElement, App, ClickEvent, FontWeight, Window, div, px};
 
 use crate::editor::{Decor, EditorStyle};
 use crate::fonts::UI;
-use crate::sidebar::recent;
+use crate::sidebar::{recent, tree};
 use crate::style::{
     AGENT_DOT, BACK_BOTTOM, BACK_GAP, BACK_MAX, BACK_ROW_H, BACK_TITLE_W, BACK_TOP, BODY_LINE,
     BODY_PX, CRUMB_GAP, HEADING_BODY, HEADING_LINE, HEADING_SPACE, HEADINGS, MEDIUM, PAGE_TOP,
@@ -64,11 +64,13 @@ pub fn starts_with_title(text: &str, title: &str) -> bool {
     first.strip_prefix("# ").is_some_and(|h| h.trim() == title)
 }
 
-/// The folder path above the title: `Projects / DFTracer`.
-fn crumb(path: &str) -> String {
+/// The folders above the title, each as its name and its full folder path.
+fn crumb(path: &str) -> Vec<(String, String)> {
     match path.rsplit_once('/') {
-        Some((dir, _)) => dir.split('/').collect::<Vec<_>>().join(" / "),
-        None => String::new(),
+        Some((dir, _)) => tree::folders_to(dir)
+            .map(|f| (tree::file_name(f).to_string(), f.to_string()))
+            .collect(),
+        None => Vec::new(),
     }
 }
 
@@ -148,9 +150,12 @@ pub fn sources(rows: impl IntoIterator<Item = (String, usize)>) -> Vec<(String, 
 /// Opens a note from a list: the path, and true to open it in a split.
 pub type OpenNote = Rc<dyn Fn(&str, bool, &mut App)>;
 
+/// Shows a folder in the sidebar's tree: the folder's path.
+pub type RevealFolder = Rc<dyn Fn(&str, &mut App)>;
+
 /// The part above the note's first line: the folder path, then the title unless the
-/// note starts with it as an H1.
-pub fn head(path: &str, title: Option<String>, p: Palette) -> Decor {
+/// note starts with it as an H1. A click on a folder of the path reveals it in the tree.
+pub fn head(path: &str, title: Option<String>, p: Palette, reveal: RevealFolder) -> Decor {
     let crumb = crumb(path);
     Rc::new(move |_, _| {
         v_flex()
@@ -158,11 +163,26 @@ pub fn head(path: &str, title: Option<String>, p: Palette) -> Decor {
             .pt(px(PAGE_TOP))
             .font_family(UI)
             .child(
-                div()
+                h_flex()
                     .h(px(UI_PX * BODY_LINE))
                     .text_size(px(UI_PX))
                     .text_color(fill(p.muted))
-                    .child(crumb.clone()),
+                    .children(crumb.iter().enumerate().flat_map(|(i, (name, folder))| {
+                        let reveal = reveal.clone();
+                        let folder = folder.clone();
+                        let segment = div()
+                            .id(("crumb", i))
+                            .flex_none()
+                            .cursor_pointer()
+                            .block_mouse_except_scroll()
+                            .hover(|d| d.text_color(fill(p.ink)).underline())
+                            .child(name.clone())
+                            .on_click(move |_, _, cx| reveal(&folder, cx))
+                            .into_any_element();
+                        let divider =
+                            (i > 0).then(|| div().flex_none().child(" / ").into_any_element());
+                        divider.into_iter().chain(Some(segment))
+                    })),
             )
             .child(div().h(px(CRUMB_GAP)))
             .when_some(title.clone(), |d, t| {
@@ -571,9 +591,16 @@ mod tests {
     }
 
     #[test]
-    fn the_crumb_joins_folders() {
-        assert_eq!(crumb("Projects/DFTracer/a.md"), "Projects / DFTracer");
-        assert_eq!(crumb("a.md"), "");
+    fn the_crumb_gives_each_folder_with_its_path() {
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(
+            crumb("Projects/DFTracer/a.md"),
+            [
+                pair("Projects", "Projects"),
+                pair("DFTracer", "Projects/DFTracer")
+            ]
+        );
+        assert!(crumb("a.md").is_empty());
     }
 
     #[test]

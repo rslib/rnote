@@ -130,6 +130,12 @@ pub struct Draft {
     pub name: String,
 }
 
+/// What the workspace asks of the window around it.
+pub enum WorkspaceEvent {
+    /// Show this folder in the sidebar's tree.
+    RevealFolder(String),
+}
+
 pub struct Workspace {
     vault: Entity<Vault>,
     eds: Editors<Entity<EditorView>>,
@@ -140,6 +146,8 @@ pub struct Workspace {
     held: Vec<Entity<EditorView>>,
     _sub: Subscription,
 }
+
+impl gpui_kit::EventEmitter<WorkspaceEvent> for Workspace {}
 
 impl Workspace {
     pub fn new(vault: Entity<Vault>, cx: &mut Context<Self>) -> Workspace {
@@ -1134,7 +1142,12 @@ impl Workspace {
                         };
                         let ed = self.editor(&key, (text, hash), &style, page.text_w, window, cx);
                         let back = self.vault.update(cx, |v, cx| v.backlinks(path, cx));
-                        let head = note_view::head(path, (!first_is_title).then_some(title), p);
+                        let head = note_view::head(
+                            path,
+                            (!first_is_title).then_some(title),
+                            p,
+                            self.reveal_folder(cx),
+                        );
                         let foot = note_view::foot(&back, p, self.open_note());
                         ed.update(cx, |e, _| e.set_decor(Some(head), foot));
                         if v.focused && self.vault.read(cx).focus_note {
@@ -1203,6 +1216,17 @@ impl Workspace {
         let vault = self.vault.clone();
         std::rc::Rc::new(move |path, split, cx| {
             vault.update(cx, |v, cx| v.open_from_list(path, split, cx));
+        })
+    }
+
+    /// Asks the window to show a folder of the page's path in the sidebar's tree.
+    fn reveal_folder(&self, cx: &Context<Self>) -> note_view::RevealFolder {
+        let me = cx.entity().downgrade();
+        std::rc::Rc::new(move |folder, cx| {
+            me.update(cx, |_, cx| {
+                cx.emit(WorkspaceEvent::RevealFolder(folder.to_string()))
+            })
+            .ok();
         })
     }
 

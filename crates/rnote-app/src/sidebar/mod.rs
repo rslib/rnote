@@ -1,6 +1,8 @@
 //! The left sidebar: the vault name, the Files and Recent tabs and the tree.
 
 pub mod recent;
+#[cfg(test)]
+mod tests;
 pub mod tree;
 
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
@@ -105,6 +107,24 @@ impl Sidebar {
             self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
             cx.notify();
         }
+    }
+
+    /// Shows `folder` in the Files tree: unfolds it and the folders above it, selects its
+    /// row, scrolls to it and gives the tree the keyboard.
+    pub fn reveal(&mut self, folder: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.view = View::Files;
+        self.vault.update(cx, |v, cx| {
+            for dir in tree::folders_to(folder) {
+                v.set_folder_open(dir, true, cx);
+            }
+            v.focus_note = false;
+        });
+        self.sync_rows(cx);
+        if let Some(ix) = self.index_of(folder) {
+            self.select(ix, cx);
+        }
+        window.focus(&self.focus, cx);
+        cx.notify();
     }
 
     fn selected_row(&self) -> Option<&Row> {

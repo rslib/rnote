@@ -97,6 +97,7 @@ Cmd+L inserts `[[name]]` when the name finds only that note, else `[[folder/name
 |---|---|
 | Click on a tab | Show the note |
 | Double click on a preview tab | Keep the tab |
+| Click on a folder of the path above the title | Show the folder in the Files tree |
 
 An edit in a preview tab also keeps it.
 

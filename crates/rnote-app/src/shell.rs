@@ -24,7 +24,7 @@ use crate::theme::{self, Color, Look, fill, tint};
 use crate::vault::EngineHandle;
 use crate::vault::Vault;
 use crate::workspace::layout::{Axis, Dir};
-use crate::workspace::{Draft, Workspace};
+use crate::workspace::{Draft, Workspace, WorkspaceEvent};
 use crate::workspace::{SidebarHidden, sidebar_beside};
 
 struct Open {
@@ -32,6 +32,7 @@ struct Open {
     sidebar: Entity<Sidebar>,
     workspace: Entity<Workspace>,
     _sub: Subscription,
+    _reveal: Subscription,
 }
 
 pub struct Shell {
@@ -297,6 +298,7 @@ impl Shell {
                 cx.notify();
             }
         });
+        let reveal = cx.subscribe_in(&workspace, window, Self::on_workspace_event);
         window.set_window_title(&vault.read(cx).title());
         let app = cx.global::<Saved>().app.clone();
         actions::set_menus(&app, cx);
@@ -306,6 +308,7 @@ impl Shell {
             sidebar,
             workspace,
             _sub: sub,
+            _reveal: reveal,
         });
         cx.notify();
     }
@@ -325,6 +328,28 @@ impl Shell {
             .as_ref()
             .and_then(|o| o.vault.read(cx).state.layout.current().map(str::to_string));
         cx.notify();
+    }
+
+    /// Shows the sidebar if it is hidden: beside the page on a wide window, over it on a
+    /// narrow one.
+    fn show_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if !sidebar_beside(window.viewport_size().width.as_f32(), cx) && !self.overlay {
+            self.toggle_sidebar(window, cx);
+        }
+    }
+
+    fn on_workspace_event(
+        &mut self,
+        _: &Entity<Workspace>,
+        ev: &WorkspaceEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let WorkspaceEvent::RevealFolder(folder) = ev;
+        self.show_sidebar(window, cx);
+        if let Some(o) = &self.open {
+            o.sidebar.update(cx, |s, cx| s.reveal(folder, window, cx));
+        }
     }
 
     fn with_vault(

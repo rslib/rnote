@@ -42,7 +42,7 @@ fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
-fn file_name(path: &str) -> &str {
+pub fn file_name(path: &str) -> &str {
     path.rsplit_once('/').map_or(path, |(_, n)| n)
 }
 
@@ -137,6 +137,13 @@ pub fn rows(paths: &Paths, open: &BTreeSet<String>) -> Vec<Row> {
     out
 }
 
+/// The folder `path` and each folder above it, outermost first: `A/B` gives `A`, `A/B`.
+pub fn folders_to(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/')
+        .map(|(i, _)| &path[..i])
+        .chain(std::iter::once(path))
+}
+
 /// The first free `Untitled.md`, `Untitled 2.md`, ... in the vault root.
 pub fn untitled(paths: &Paths) -> String {
     let taken = |name: &str| {
@@ -183,6 +190,15 @@ pub fn first_note(paths: &Paths) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_folders_to_a_path_start_at_the_outermost() {
+        assert_eq!(
+            folders_to("Projects/DFTracer").collect::<Vec<_>>(),
+            ["Projects", "Projects/DFTracer"]
+        );
+        assert_eq!(folders_to("Projects").collect::<Vec<_>>(), ["Projects"]);
+    }
 
     /// A list in the engine's order: sorted by bytes.
     fn p(v: &[&str]) -> Paths {

@@ -402,6 +402,13 @@ pub struct Vault {
 impl Vault {
     /// Shows the vault from what the app saved, and opens it in the engine.
     pub fn new(path: String, cx: &mut Context<Self>) -> Vault {
+        let mut v = Vault::bare(path, cx);
+        v.start(cx);
+        v
+    }
+
+    /// The vault as `new` shows it, before the engine is asked to open it.
+    pub(crate) fn bare(path: String, cx: &mut Context<Self>) -> Vault {
         let engine = cx.global::<EngineHandle>().0.clone();
         let saved = cx.global::<Saved>();
         let state = saved.app.vaults.get(&path).cloned().unwrap_or_default();
@@ -454,7 +461,6 @@ impl Vault {
             })
             .ok();
         }));
-        v.start(cx);
         v
     }
 
