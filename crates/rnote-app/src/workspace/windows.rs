@@ -968,6 +968,39 @@ fn a_link_under_the_card_is_not_named(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_card_of_a_short_window_stays_off_the_pointer(cx: &mut TestAppContext) {
+    let vault = setup(cx);
+    // A note long enough for the tallest card.
+    let long: String = (0..12)
+        .map(|i| format!("line {i} of the note\n\n"))
+        .collect();
+    vault.update(cx, |v, _| {
+        let body = NoteBody::Text(long.clone().into(), text_hash(&long).into());
+        v.notes.insert("B.md".into(), body);
+    });
+    let (win, ws) = window(cx);
+    cx.simulate_window_resize(win.into(), size(px(1280.), px(400.)));
+    ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(win, cx);
+    let ed = ws.read_with(cx, |w, _| w.eds.open[&key(0, "A.md")].view.clone());
+    ed.update(cx, |e, cx| e.insert("\n\n\n[[B]] one\n", cx));
+    draw(win, cx);
+    let link = ed.read_with(cx, |e, _| e.text().find("[[B]]").expect("typed") + 2);
+    let at = ed
+        .read_with(cx, |e, _| e.caret_bounds(link))
+        .expect("the link is drawn")
+        .center();
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.simulate_mouse_move(at, None, Modifiers::command());
+    cx.executor().advance_clock(crate::peek::EDITOR_PEEK);
+    draw(win, cx);
+    draw(win, cx);
+    // A card over the pointer would take the hover from the editor and drop itself.
+    assert!(ed.read_with(cx, |e, _| e.hover_link().is_some()));
+    assert!(ws.read_with(cx, |w, _| w.peek.is_some()), "the card stays");
+}
+
+#[gpui_kit::test]
 fn letting_go_of_cmd_anywhere_hides_the_card(cx: &mut TestAppContext) {
     let _vault = setup(cx);
     let (win, ws) = window(cx);

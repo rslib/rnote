@@ -1514,6 +1514,8 @@ impl EditorView {
 
     fn on_mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !self.dragging || e.pressed_button != Some(MouseButton::Left) {
+            // A window that comes back to the front hears no new hover, only the move.
+            self.pointer_in = true;
             self.hover_at(Some(e.position), e.modifiers.platform, cx);
             return;
         }

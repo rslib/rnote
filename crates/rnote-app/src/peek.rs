@@ -30,13 +30,16 @@ const PEEK_LINES: usize = 8;
 const PEEK_GAP: f32 = 18.0;
 
 /// Where the card of a link under the pointer at `at` goes in a window `view_h` px
-/// high: below the pointer, or above it when the card has no room below.
-pub fn card_place(at: Point<Pixels>, view_h: Pixels) -> (Point<Pixels>, Anchor) {
+/// high, and how tall it may be there: below the pointer, or above it when the card
+/// has more room there. It never reaches over the pointer.
+pub fn card_place(at: Point<Pixels>, view_h: Pixels) -> (Point<Pixels>, Anchor, Pixels) {
     let below = at.y + px(PEEK_GAP);
-    if below + px(PEEK_H) <= view_h {
-        (point(at.x, below), Anchor::TopLeft)
+    let room_below = (view_h - below).max(px(0.0));
+    let room_above = (at.y - px(PEEK_GAP)).max(px(0.0));
+    if room_below >= px(PEEK_H) || room_below >= room_above {
+        (point(at.x, below), Anchor::TopLeft, room_below)
     } else {
-        (point(at.x, at.y - px(PEEK_GAP)), Anchor::BottomLeft)
+        (point(at.x, room_above), Anchor::BottomLeft, room_above)
     }
 }
 
@@ -158,10 +161,21 @@ mod tests {
     #[test]
     fn the_card_goes_above_the_pointer_near_the_bottom() {
         let h = px(800.0);
-        let (at, anchor) = card_place(point(px(100.0), px(200.0)), h);
+        let (at, anchor, _) = card_place(point(px(100.0), px(200.0)), h);
         assert_eq!((at.y, anchor), (px(218.0), Anchor::TopLeft));
-        let (at, anchor) = card_place(point(px(100.0), px(700.0)), h);
+        let (at, anchor, _) = card_place(point(px(100.0), px(700.0)), h);
         assert_eq!((at.y, anchor), (px(682.0), Anchor::BottomLeft));
+        // A short window: the side with more room, and no taller than that room.
+        let (at, anchor, room) = card_place(point(px(100.0), px(170.0)), px(400.0));
+        assert_eq!(
+            (at.y, anchor, room),
+            (px(188.0), Anchor::TopLeft, px(212.0))
+        );
+        let (at, anchor, room) = card_place(point(px(100.0), px(250.0)), px(400.0));
+        assert_eq!(
+            (at.y, anchor, room),
+            (px(232.0), Anchor::BottomLeft, px(232.0))
+        );
     }
 
     #[test]

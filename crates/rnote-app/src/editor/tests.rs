@@ -457,6 +457,28 @@ fn a_key_lets_go_of_the_named_link(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn cmd_after_the_window_went_inactive_names_no_link_until_the_pointer_moves(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = open(cx, "[[Target]] first");
+    let in_link = spot(&view, 3, cx);
+    let hover = |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).hover_link());
+    cx.update(|window, _| window.activate_window());
+    cx.run_until_parked();
+    cx.simulate_mouse_move(in_link, None, Modifiers::none());
+    cx.simulate_modifiers_change(Modifiers::command());
+    assert!(hover(cx).is_some());
+    cx.simulate_modifiers_change(Modifiers::none());
+    cx.deactivate_window();
+    cx.simulate_modifiers_change(Modifiers::command());
+    assert_eq!(hover(cx), None, "the pointer may be in another app");
+    cx.simulate_modifiers_change(Modifiers::none());
+    cx.simulate_mouse_move(in_link, None, Modifiers::none());
+    cx.simulate_modifiers_change(Modifiers::command());
+    assert!(hover(cx).is_some(), "a move over the text says it is back");
+}
+
+#[gpui_kit::test]
 fn cmd_after_the_pointer_leaves_the_window_names_no_link(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "[[Target]] first");
     let in_link = spot(&view, 3, cx);

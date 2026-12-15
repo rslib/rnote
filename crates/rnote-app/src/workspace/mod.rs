@@ -1976,14 +1976,14 @@ impl Render for Workspace {
             )
             .child(main)
             .when_some(self.peek.clone(), |d, (card, at)| {
-                let (at, anchor) = card_place(at, view_h);
+                let (at, anchor, room) = card_place(at, view_h);
                 d.child(deferred(
                     anchored()
                         .anchor(anchor)
                         .position(at)
                         .snap_to_window()
                         // The text under the card is not under the pointer.
-                        .child(div().occlude().child(card)),
+                        .child(div().occlude().max_h(room).overflow_hidden().child(card)),
                 ))
             })
     }
