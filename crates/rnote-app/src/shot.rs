@@ -1,8 +1,10 @@
-//! `--shot <one|end|split|split3|start> <vault>`: opens the vault in a window that never
-//! takes the keyboard and sets a layout for a screenshot. `one` opens the first note of
-//! `RNOTE_SHOT_NOTES` (a comma list of vault paths) with its folders open, `end` scrolls
-//! it to its last lines, `split` splits and opens the second note in the new pane,
-//! `split3` does that again for the third, `start` leaves one pane with no note.
+//! `--shot <one|end|tasks|menu|split|split3|moved|start> <vault>`: opens the vault in a
+//! window that never takes the keyboard and sets a layout for a screenshot. `one` opens
+//! the first note of `RNOTE_SHOT_NOTES` (a comma list of vault paths) with its folders
+//! open, `end` scrolls it to its last lines, `tasks` to its `## Plan` heading and `menu`
+//! opens its tab's right-click menu. `split` splits and opens the second note in the new
+//! pane, `split3` does that again for the third, `moved` moves the second note's tab to a
+//! new window, and `start` leaves one pane with no note.
 //! `RNOTE_SHOT_SIDEBAR=open` also opens the sidebar over the page, as on a narrow window.
 //! When the notes are drawn it prints `ready`, then it stays open until `LIMIT` passes or
 //! a SIGTERM comes. Either way it stops its private engine before it exits, unless
@@ -13,13 +15,14 @@ use std::process::exit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use gpui_kit::{App, Entity, Global};
+use gpui_kit::{App, Entity, Global, Modifiers, MouseButton, point, px};
 use rnote_client::proto::Op;
 
 use crate::sidebar::tree;
+use crate::style::{BUTTON_GAP, HEADER_H, SIDEBAR_W, TOGGLE_HIT, sidebar_docked, toggle_x};
 use crate::vault::{EngineHandle, NoteBody, Vault};
-use crate::workspace::Workspace;
 use crate::workspace::layout::{Axis, Dir};
+use crate::workspace::{Workspace, click};
 
 /// The longest a shot window stays open.
 const LIMIT: Duration = Duration::from_secs(15);
@@ -27,6 +30,12 @@ const LIMIT: Duration = Duration::from_secs(15);
 const SETTLE: Duration = Duration::from_millis(1200);
 /// The lines that `end` leaves in view above the backlinks.
 const END_LINES: usize = 14;
+/// The heading that `tasks` puts near the top, and the lines it keeps above it.
+const TASKS_AT: &str = "## Plan";
+const TASKS_ABOVE: usize = 3;
+/// How far into the first tab `menu` right-clicks, after the sidebar or the title
+/// bar's buttons.
+const MENU_TAB_IN: f32 = 48.0;
 const POLL: Duration = Duration::from_millis(50);
 
 /// The layout of a shot.
@@ -34,8 +43,11 @@ const POLL: Duration = Duration::from_millis(50);
 pub enum Layout {
     One,
     End,
+    Tasks,
+    Menu,
     Split,
     Split3,
+    Moved,
     Start,
 }
 
@@ -44,6 +56,9 @@ impl Layout {
         match s {
             "one" => Some(Layout::One),
             "end" => Some(Layout::End),
+            "tasks" => Some(Layout::Tasks),
+            "menu" => Some(Layout::Menu),
+            "moved" => Some(Layout::Moved),
             "split" => Some(Layout::Split),
             "split3" => Some(Layout::Split3),
             "start" => Some(Layout::Start),
@@ -142,8 +157,10 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
             wait().await;
         }
         let shown: Vec<String> = match layout {
-            Layout::One | Layout::End => notes.into_iter().take(1).collect(),
-            Layout::Split => notes.into_iter().take(2).collect(),
+            Layout::One | Layout::End | Layout::Tasks | Layout::Menu => {
+                notes.into_iter().take(1).collect()
+            }
+            Layout::Split | Layout::Moved => notes.into_iter().take(2).collect(),
             Layout::Split3 => notes.into_iter().take(3).collect(),
             Layout::Start => Vec::new(),
         };
@@ -179,8 +196,46 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
         }) {
             wait().await;
         }
-        if layout == Layout::End {
-            cx.update(|cx| workspace.update(cx, |w, cx| w.scroll_near_end(END_LINES, cx)));
+        match layout {
+            Layout::End => {
+                cx.update(|cx| workspace.update(cx, |w, cx| w.scroll_near_end(END_LINES, cx)));
+            }
+            Layout::Tasks => cx.update(|cx| {
+                let line = match vault.read(cx).notes.get(&shown[0]) {
+                    Some(NoteBody::Text(text, _)) => text.lines().position(|l| l == TASKS_AT),
+                    _ => None,
+                };
+                let top = line.unwrap_or(0).saturating_sub(TASKS_ABOVE);
+                workspace.update(cx, |w, cx| w.scroll_to_top(top, cx));
+            }),
+            Layout::Menu => cx.update(|cx| {
+                for w in cx.windows() {
+                    w.update(cx, |_, window, cx| {
+                        let docked = sidebar_docked(window.viewport_size().width.as_f32());
+                        // A narrow window's strip starts after the sidebar and search buttons.
+                        let buttons = toggle_x() + 2.0 * TOGGLE_HIT + BUTTON_GAP;
+                        let start = if docked { SIDEBAR_W } else { buttons };
+                        let at = point(px(start + MENU_TAB_IN), px(HEADER_H / 2.0));
+                        click(window, at, MouseButton::Right, Modifiers::default(), cx)
+                    })
+                    .ok();
+                }
+            }),
+            Layout::Moved => {
+                cx.update(|cx| {
+                    if let Some(w) = cx.windows().first().copied() {
+                        let ws = workspace.clone();
+                        w.update(cx, |_, window, cx| {
+                            crate::shell::move_tab_to_window(ws, None, window, cx)
+                        })
+                        .ok();
+                    }
+                });
+                while cx.update(|cx| cx.windows().len() < 2) {
+                    wait().await;
+                }
+            }
+            _ => {}
         }
         if std::env::var("RNOTE_SHOT_SIDEBAR").is_ok_and(|v| v == "open") {
             cx.update(|cx| {
@@ -209,6 +264,9 @@ mod tests {
         assert_eq!(Layout::parse("end"), Some(Layout::End));
         assert_eq!(Layout::parse("split3"), Some(Layout::Split3));
         assert_eq!(Layout::parse("split"), Some(Layout::Split));
+        assert_eq!(Layout::parse("tasks"), Some(Layout::Tasks));
+        assert_eq!(Layout::parse("menu"), Some(Layout::Menu));
+        assert_eq!(Layout::parse("moved"), Some(Layout::Moved));
         assert_eq!(Layout::parse("start"), Some(Layout::Start));
         assert_eq!(Layout::parse("two"), None);
         assert_eq!(size_from(Some("1280x820")), Some((1280.0, 820.0)));

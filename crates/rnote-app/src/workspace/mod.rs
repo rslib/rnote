@@ -911,6 +911,16 @@ impl Workspace {
     /// Scrolls the focused note so its last `keep` lines are at the top of the view,
     /// with the backlinks under them.
     pub fn scroll_near_end(&mut self, keep: usize, cx: &mut Context<Self>) {
+        self.scroll_focused(|count| count.saturating_sub(keep), cx);
+    }
+
+    /// Scrolls the focused tab so 0-based `line` is the top line.
+    pub fn scroll_to_top(&mut self, line: usize, cx: &mut Context<Self>) {
+        self.scroll_focused(|_| line, cx);
+    }
+
+    /// Scrolls the focused tab to the line that `top` gives for its line count.
+    fn scroll_focused(&mut self, top: impl FnOnce(usize) -> usize, cx: &mut Context<Self>) {
         let Some(path) = self.layout.current() else {
             return;
         };
@@ -918,7 +928,7 @@ impl Workspace {
         if let Some(ed) = self.eds.open.get(&key) {
             ed.view.update(cx, |e, cx| {
                 let count = e.editor().buffer().line_count();
-                e.scroll_to_line(count.saturating_sub(keep), cx);
+                e.scroll_to_line(top(count), cx);
             });
         }
     }
@@ -1156,28 +1166,8 @@ impl Workspace {
                 platform: true,
                 ..Modifiers::default()
             };
-            cx.update(|window, cx| {
-                window.dispatch_event(
-                    PlatformInput::MouseDown(MouseDownEvent {
-                        button: MouseButton::Left,
-                        position,
-                        modifiers,
-                        click_count: 1,
-                        first_mouse: false,
-                    }),
-                    cx,
-                );
-                window.dispatch_event(
-                    PlatformInput::MouseUp(MouseUpEvent {
-                        button: MouseButton::Left,
-                        position,
-                        modifiers,
-                        click_count: 1,
-                    }),
-                    cx,
-                );
-            })
-            .ok();
+            cx.update(|window, cx| click(window, position, MouseButton::Left, modifiers, cx))
+                .ok();
             loop {
                 let shown = this
                     .update(cx, |ws, _| {
@@ -1674,6 +1664,35 @@ impl Workspace {
 fn saves_alone(ed: &Ed<Entity<EditorView>>, cx: &App) -> bool {
     let e = ed.view.read(cx);
     e.is_dirty() && !e.needs_attention() && !e.is_stopped() && ed.gone.is_none() && !ed.orphan
+}
+
+/// A scripted press and release of `button` at `position` in `window`.
+pub fn click(
+    window: &mut Window,
+    position: Point<Pixels>,
+    button: MouseButton,
+    modifiers: Modifiers,
+    cx: &mut App,
+) {
+    window.dispatch_event(
+        PlatformInput::MouseDown(MouseDownEvent {
+            button,
+            position,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }),
+        cx,
+    );
+    window.dispatch_event(
+        PlatformInput::MouseUp(MouseUpEvent {
+            button,
+            position,
+            modifiers,
+            click_count: 1,
+        }),
+        cx,
+    );
 }
 
 /// The right-click menu of tab `key` in window `me`.
