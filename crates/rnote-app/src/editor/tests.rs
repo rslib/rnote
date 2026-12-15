@@ -447,6 +447,16 @@ fn cmd_after_a_key_names_the_link_under_a_resting_pointer(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn a_key_lets_go_of_the_named_link(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "[[Target]] first");
+    let in_link = spot(&view, 3, cx);
+    cx.simulate_mouse_move(in_link, None, Modifiers::command());
+    assert!(cx.update(|_, cx| view.read(cx).hover_link()).is_some());
+    cx.simulate_keystrokes("cmd-right");
+    assert_eq!(cx.update(|_, cx| view.read(cx).hover_link()), None);
+}
+
+#[gpui_kit::test]
 fn cmd_after_the_pointer_leaves_the_window_names_no_link(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "[[Target]] first");
     let in_link = spot(&view, 3, cx);

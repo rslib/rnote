@@ -964,7 +964,7 @@ fn a_link_under_the_card_is_not_named(cx: &mut TestAppContext) {
     );
     vcx.simulate_mouse_move(a, None, Modifiers::command());
     let named = ed.read_with(cx, |e, _| e.hover_link().map(|h| h.0));
-    assert_ne!(named.as_deref(), Some("A"));
+    assert_eq!(named, None);
 }
 
 #[gpui_kit::test]

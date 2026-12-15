@@ -1294,6 +1294,8 @@ impl EditorView {
     }
 
     fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A key can move the text under the pointer; the next Cmd press names it again.
+        self.hover_at(None, false, cx);
         let k = &e.keystroke;
         let m = &k.modifiers;
         let cmd_only = m.platform && !m.control && !m.alt && !m.function;
