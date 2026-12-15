@@ -42,6 +42,8 @@ pub enum Layout {
     End,
     Tasks,
     Menu,
+    /// A kept tab and a preview tab beside it, as after a single click in the sidebar.
+    Preview,
     Split,
     Split3,
     Moved,
@@ -55,6 +57,7 @@ impl Layout {
             "end" => Some(Layout::End),
             "tasks" => Some(Layout::Tasks),
             "menu" => Some(Layout::Menu),
+            "preview" => Some(Layout::Preview),
             "moved" => Some(Layout::Moved),
             "split" => Some(Layout::Split),
             "split3" => Some(Layout::Split3),
@@ -146,7 +149,7 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
             Layout::One | Layout::End | Layout::Tasks | Layout::Menu => {
                 notes.into_iter().take(1).collect()
             }
-            Layout::Split | Layout::Moved => notes.into_iter().take(2).collect(),
+            Layout::Split | Layout::Moved | Layout::Preview => notes.into_iter().take(2).collect(),
             Layout::Split3 => notes.into_iter().take(3).collect(),
             Layout::Start => Vec::new(),
         };
@@ -162,6 +165,10 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
                 for (i, note) in shown.iter().enumerate() {
                     if let Some((dir, _)) = note.rsplit_once('/') {
                         vault.update(cx, |v, cx| v.open_folders(tree::folders_to(dir), cx));
+                    }
+                    if i > 0 && layout == Layout::Preview {
+                        w.preview_note(note, cx);
+                        continue;
                     }
                     if i > 0 {
                         w.split(Axis::Row, cx);
@@ -250,6 +257,7 @@ mod tests {
         assert_eq!(Layout::parse("split"), Some(Layout::Split));
         assert_eq!(Layout::parse("tasks"), Some(Layout::Tasks));
         assert_eq!(Layout::parse("menu"), Some(Layout::Menu));
+        assert_eq!(Layout::parse("preview"), Some(Layout::Preview));
         assert_eq!(Layout::parse("moved"), Some(Layout::Moved));
         assert_eq!(Layout::parse("start"), Some(Layout::Start));
         assert_eq!(Layout::parse("two"), None);
