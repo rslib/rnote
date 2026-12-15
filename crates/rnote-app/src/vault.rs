@@ -636,10 +636,11 @@ impl Vault {
     pub fn touch_recent(&self, cx: &mut App) {
         let app = &mut cx.global_mut::<Saved>().app;
         // A link to this folder, saved before vaults took their real path, goes.
-        let had = app.recent.len();
-        app.recent
-            .retain(|r| *r == self.path || folder_key(r) != self.path);
-        if app.recent.first() == Some(&self.path) && app.recent.len() == had {
+        let link = |r: &String| *r != self.path && folder_key(r) == self.path;
+        let had = (app.recent.len(), app.vaults.len());
+        app.recent.retain(|r| !link(r));
+        app.vaults.retain(|k, _| !link(k));
+        if app.recent.first() == Some(&self.path) && (app.recent.len(), app.vaults.len()) == had {
             self.persist(cx);
             return;
         }

@@ -625,7 +625,7 @@ fn a_saved_link_to_the_vault_folder_leaves_the_recent_list(cx: &mut TestAppConte
     let gone = dir.path().join("gone").to_string_lossy().into_owned();
     cx.update(|cx| {
         let link = link.to_string_lossy().into_owned();
-        cx.global_mut::<Saved>().app.recent = vec![link, other.clone(), gone.clone()];
+        cx.global_mut::<Saved>().app.recent = vec![real.clone(), link, other.clone(), gone.clone()];
         let v = cx.new(|cx| Vault::bare(real.clone(), cx));
         v.update(cx, |v, cx| v.touch_recent(cx));
     });
@@ -637,7 +637,7 @@ fn a_saved_link_to_the_vault_folder_leaves_the_recent_list(cx: &mut TestAppConte
 
 #[gpui_kit::test]
 fn a_vault_keeps_the_state_saved_under_a_link_to_its_folder(cx: &mut TestAppContext) {
-    let (_vault, _data) = setup_in(cx);
+    let (_vault, data) = setup_in(cx);
     let dir = tempfile::tempdir().unwrap();
     let (real, link) = (dir.path().join("real"), dir.path().join("link"));
     std::fs::create_dir(&real).unwrap();
@@ -650,7 +650,14 @@ fn a_vault_keeps_the_state_saved_under_a_link_to_its_folder(cx: &mut TestAppCont
             .vault_mut(&link.to_string_lossy());
         old.last_note = Some("A.md".into());
         let v = cx.new(|cx| Vault::bare(real.clone(), cx));
+        v.update(cx, |v, cx| v.touch_recent(cx));
         v.read(cx).state.last_note.clone()
     });
     assert_eq!(last.as_deref(), Some("A.md"));
+    let saved = AppState::load(&AppState::path_in(&data)).vaults;
+    assert!(
+        !saved.contains_key(&*link.to_string_lossy()),
+        "the link key goes"
+    );
+    assert_eq!(saved[&real].last_note.as_deref(), Some("A.md"));
 }
