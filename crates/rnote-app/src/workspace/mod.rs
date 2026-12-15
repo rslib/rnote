@@ -31,7 +31,7 @@ use crate::style::{
     TAB_MAX_W, TAB_MIN_W, TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, UNDERLINE, sidebar_docked, toggle_x,
 };
 use crate::theme::{Look, Palette, fill, tint};
-use crate::vault::{NoteBody, PathChange, Save, Vault, VaultEvent};
+use crate::vault::{NOTICE_FOR, NoteBody, PathChange, Save, Vault, VaultEvent};
 pub use editors::EdKey;
 use editors::{Ed, Editors};
 use layout::{Axis, Dir, Layout, Node, PaneId, Rect};
@@ -153,6 +153,9 @@ pub struct Workspace {
     held: Vec<Entity<EditorView>>,
     /// Tabs on their way to a new window.
     moving: HashSet<EdKey>,
+    /// A notice about what this window did; the vault's notices show in every window.
+    notice: Option<String>,
+    notice_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
 }
 
@@ -190,6 +193,8 @@ impl Workspace {
             smoke_edit: false,
             held: Vec::new(),
             moving: HashSet::new(),
+            notice: None,
+            notice_task: None,
             _subs: vec![sub, events],
         }
     }
@@ -209,6 +214,31 @@ impl Workspace {
         if let Some(next) = next.and_then(|n| n.upgrade()) {
             next.update(cx, |w, cx| w.layout_changed(cx));
         }
+    }
+
+    /// Shows `msg` in this window's notice line for a few seconds.
+    pub fn set_notice(&mut self, msg: String, cx: &mut Context<Self>) {
+        self.notice = Some(msg);
+        self.notice_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_FOR).await;
+            this.update(cx, |w, cx| {
+                w.notice = None;
+                cx.notify();
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
+    /// The notice line, and true for an error: the vault's error, else this window's
+    /// notice, else the vault's.
+    pub fn notice(&self, cx: &App) -> Option<(String, bool)> {
+        let vault = self.vault.read(cx);
+        if let Some(e) = &vault.error {
+            return Some((e.clone(), true));
+        }
+        let n = self.notice.as_ref().or(vault.notice.as_ref())?;
+        Some((n.clone(), false))
     }
 
     /// True for the vault's main window, the one whose layout is saved.
@@ -307,8 +337,7 @@ impl Workspace {
     /// Cmd+click on a link: opens its note in a new tab, or in a new pane with `split`.
     fn open_link(&mut self, target: &str, split: bool, cx: &mut Context<Self>) {
         let Some(path) = self.vault.read(cx).resolve_link(target) else {
-            let msg = format!("No note named {target}.");
-            self.vault.update(cx, |v, cx| v.set_notice(msg, cx));
+            self.set_notice(format!("No note named {target}."), cx);
             return;
         };
         self.open_from_list(&path, split, cx);
@@ -334,9 +363,7 @@ impl Workspace {
             }
         };
         if !done {
-            self.vault.update(cx, |v, cx| {
-                v.set_notice("No room for another split".into(), cx)
-            });
+            self.set_notice("No room for another split".into(), cx);
             return false;
         }
         self.focus_note = true;
@@ -613,10 +640,8 @@ impl Workspace {
             }
             EditorEvent::ConflictShown => {
                 self.show_conflict(key, 0, cx);
-                let name = key.1.clone();
-                self.vault.update(cx, |v, cx| {
-                    v.set_notice(format!("{name} changed on disk too. Autosave waits."), cx);
-                });
+                let msg = format!("{} changed on disk too. Autosave waits.", key.1);
+                self.set_notice(msg, cx);
             }
         }
     }
@@ -650,15 +675,9 @@ impl Workspace {
                 {
                     ed.gone = Some(path.to_string());
                 }
-                let path = path.to_string();
-                self.vault.update(cx, |v, cx| {
-                    v.set_notice(
-                        format!(
-                            "{path} moved or was deleted. Its last edit is kept until you quit."
-                        ),
-                        cx,
-                    )
-                });
+                let msg =
+                    format!("{path} moved or was deleted. Its last edit is kept until you quit.");
+                self.set_notice(msg, cx);
             }
         }
     }
@@ -876,8 +895,10 @@ impl Workspace {
             return;
         };
         let Some(target) = link_target(path, |t| v.resolve_link(t)) else {
-            let msg = format!("No link text finds {path}, so no link was added.");
-            self.vault.update(cx, |v, cx| v.set_notice(msg, cx));
+            self.set_notice(
+                format!("No link text finds {path}, so no link was added."),
+                cx,
+            );
             return;
         };
         let link = format!("[[{target}]]");
@@ -1486,16 +1507,7 @@ impl Workspace {
                     .get(k)
                     .is_some_and(|ed| ed.view.read(cx).needs_attention())
         });
-        let notice = if v.focused {
-            let vault = self.vault.read(cx);
-            match (&vault.error, &vault.notice) {
-                (Some(e), _) => Some((e.clone(), true)),
-                (None, Some(n)) => Some((n.clone(), false)),
-                _ => None,
-            }
-        } else {
-            None
-        };
+        let notice = if v.focused { self.notice(cx) } else { None };
         let strip = f.split.then(|| self.strip(Some(v), f, cx));
         v_flex()
             .size_full()

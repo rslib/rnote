@@ -253,9 +253,10 @@ fn a_move_with_an_edit_that_cannot_save_only_says_so(cx: &mut TestAppContext) {
     assert_eq!(window_count(cx), 1);
     assert_eq!(a.read_with(cx, |w, _| w.layout.clone()), before);
     assert_eq!(
-        vault.read_with(cx, |v, _| v.notice.clone()).as_deref(),
+        a.read_with(cx, |w, _| w.notice.clone()).as_deref(),
         Some(MOVE_UNSAVED)
     );
+    assert_eq!(vault.read_with(cx, |v, _| v.notice.clone()), None);
 }
 
 #[gpui_kit::test]
@@ -370,6 +371,7 @@ fn a_tab_closed_while_its_edits_save_opens_no_window(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(window_count(cx), 1);
     assert_eq!(vault.read_with(cx, |v, _| v.notice.clone()), None);
+    assert_eq!(a.read_with(cx, |w, _| w.notice.clone()), None);
 }
 
 #[gpui_kit::test]
@@ -489,4 +491,24 @@ fn a_link_to_a_vault_folder_opens_the_same_vault(cx: &mut TestAppContext) {
     });
     let opened = cx.update(|cx| vault::open(link.to_string_lossy().into_owned(), cx));
     assert_eq!(opened, shown);
+}
+
+#[gpui_kit::test]
+fn a_notice_shows_only_in_the_window_that_caused_it(cx: &mut TestAppContext) {
+    let vault = setup(cx);
+    let (_, a) = window(cx);
+    let (_, b) = window(cx);
+    b.update(cx, |w, cx| w.open_link("Nope", false, cx));
+    let notice = |ws: &Entity<Workspace>, cx: &mut TestAppContext| {
+        ws.read_with(cx, |w, cx| w.notice(cx).map(|(text, _)| text))
+    };
+    assert_eq!(notice(&b, cx).as_deref(), Some("No note named Nope."));
+    assert_eq!(notice(&a, cx), None);
+    vault.update(cx, |v, cx| v.set_notice("Rename undone".into(), cx));
+    assert_eq!(notice(&a, cx).as_deref(), Some("Rename undone"));
+    assert_eq!(
+        notice(&b, cx).as_deref(),
+        Some("No note named Nope."),
+        "its own comes first"
+    );
 }

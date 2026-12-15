@@ -27,7 +27,7 @@ use crate::workspace::layout::{Layout, renamed};
 const SLOW_START: Duration = Duration::from_secs(1);
 
 /// How long a notice stays.
-const NOTICE_FOR: Duration = Duration::from_secs(5);
+pub(crate) const NOTICE_FOR: Duration = Duration::from_secs(5);
 
 /// The most change records one `history` call reads when the stream lagged.
 const LAG_PAGE: usize = 200;

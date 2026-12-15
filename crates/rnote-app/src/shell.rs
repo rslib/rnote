@@ -147,11 +147,11 @@ async fn move_tab(
     let Some(vault) = cx.update(|cx| Some(source.upgrade()?.read(cx).vault().clone())) else {
         return;
     };
-    let unsaved = |cx: &mut AsyncApp| {
-        cx.update(|cx| vault.update(cx, |v, cx| v.set_notice(MOVE_UNSAVED.into(), cx)))
+    let notice = |msg: String, cx: &mut AsyncApp| {
+        source.update(cx, |w, cx| w.set_notice(msg, cx)).ok();
     };
     if !saved {
-        unsaved(cx);
+        notice(MOVE_UNSAVED.into(), cx);
         return;
     }
     let opening = cx.update(|cx| {
@@ -165,10 +165,7 @@ async fn move_tab(
         open_shell(bounds, Some(folder), Some(key.1.clone()), cx)
     });
     if let Err(e) = opening.await {
-        cx.update(|cx| {
-            let msg = format!("Cannot open a new window: {e}");
-            vault.update(cx, |v, cx| v.set_notice(msg, cx));
-        });
+        notice(format!("Cannot open a new window: {e}"), cx);
         return;
     }
     // Edits typed while the window opened save before the tab leaves; the new
@@ -184,7 +181,7 @@ async fn move_tab(
             cx.update(|cx| source.update(cx, |w, cx| w.moved_out(key, cx)))
                 .ok();
         }
-        Some(false) => unsaved(cx),
+        Some(false) => notice(MOVE_UNSAVED.into(), cx),
         None => {}
     }
 }
@@ -428,7 +425,7 @@ impl Shell {
             .collect()
     }
 
-    /// Names the notes with unsaved edits in the vault's notice line.
+    /// Names the notes with unsaved edits in this window's notice line.
     fn warn_unsaved(&mut self, then: &str, cx: &mut Context<Self>) {
         let mut names: Vec<String> = self.drafts(cx).into_iter().map(|d| d.name).collect();
         if names.is_empty() {
@@ -437,7 +434,7 @@ impl Shell {
         names.sort();
         names.dedup();
         let msg = format!("Edits in {} are not saved. {then}", names.join(", "));
-        self.with_vault(cx, |v, cx| v.set_notice(msg, cx));
+        self.with_workspace(cx, |w, cx| w.set_notice(msg, cx));
     }
 
     /// Shows the vault at `path` in this window: the vault another window shows on
@@ -554,16 +551,6 @@ impl Shell {
         self.show_sidebar(window, cx);
         if let Some(o) = &self.open {
             o.sidebar.update(cx, |s, cx| s.reveal(folder, window, cx));
-        }
-    }
-
-    fn with_vault(
-        &mut self,
-        cx: &mut Context<Self>,
-        f: impl FnOnce(&mut Vault, &mut Context<Vault>),
-    ) {
-        if let Some(o) = &self.open {
-            o.vault.update(cx, f);
         }
     }
 
