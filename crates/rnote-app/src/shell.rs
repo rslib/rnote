@@ -347,6 +347,19 @@ pub fn plan_start(
     }
 }
 
+/// Opens the windows of `plan` one at a time, so the first window on a vault is its
+/// main one, and shows each saved window's panes.
+pub fn open_planned(plan: Vec<Opening>, cx: &mut App) -> Task<()> {
+    cx.spawn(async move |cx| {
+        for o in plan {
+            let opening = cx.update(|cx| open_shell(o.bounds, None, o.vault, None, cx));
+            if let (Ok((_, shell)), Some((layout, hidden))) = (opening.await, o.restore) {
+                cx.update(|cx| shell.update(cx, |s, cx| s.restore(layout, hidden, cx)));
+            }
+        }
+    })
+}
+
 /// Saved bounds `[x, y, w, h]` moved and cut to lie on `display`.
 fn fit(b: [f32; 4], display: Bounds<Pixels>) -> Bounds<Pixels> {
     let (dw, dh) = (display.size.width.as_f32(), display.size.height.as_f32());
@@ -1376,5 +1389,48 @@ mod tests {
         let paths = a.read_with(cx, |w, _| w.layout().paths().join(","));
         assert_eq!(paths, "A.md,B.md");
         assert!(a.read_with(cx, |w, _| w.sidebar_hidden()));
+    }
+
+    #[gpui_kit::test]
+    fn the_planned_windows_open_in_order_with_their_panes(cx: &mut TestAppContext) {
+        let _vault = setup(cx);
+        let mut two = Layout::default();
+        two.open("B.md");
+        let at = b(0., 0., 900., 700.);
+        let plan = vec![
+            Opening {
+                vault: Some(crate::workspace::windows::VAULT.into()),
+                bounds: at,
+                restore: None,
+            },
+            Opening {
+                vault: Some(crate::workspace::windows::VAULT.into()),
+                bounds: at,
+                restore: Some((two, true)),
+            },
+        ];
+        let before = cx.update(|cx| cx.windows().len());
+        let task = cx.update(|cx| open_planned(plan, cx));
+        cx.run_until_parked();
+        drop(task);
+        let shells: Vec<Entity<Shell>> = cx.update(|cx| {
+            cx.global::<Shells>()
+                .0
+                .iter()
+                .filter_map(WeakEntity::upgrade)
+                .collect()
+        });
+        assert_eq!(cx.update(|cx| cx.windows().len()), before + 2);
+        let ws = |s: &Entity<Shell>, cx: &mut TestAppContext| {
+            s.read_with(cx, |s, _| s.workspace().cloned()).unwrap()
+        };
+        let second = ws(&shells[1], cx);
+        let paths = second.read_with(cx, |w, _| w.layout().paths().join(","));
+        assert_eq!(paths, "B.md", "the saved panes, not the vault's first note");
+        assert!(second.read_with(cx, |w, _| w.sidebar_hidden()));
+        assert!(
+            ws(&shells[0], cx).read_with(cx, |w, cx| w.is_main(cx)),
+            "the first is the main one"
+        );
     }
 }

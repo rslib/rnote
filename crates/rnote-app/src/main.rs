@@ -207,17 +207,7 @@ fn main() -> ExitCode {
                 display,
                 fresh,
             );
-            cx.spawn(async move |cx| {
-                // One at a time, so the first window on a vault is its main one.
-                for o in plan {
-                    let opening =
-                        cx.update(|cx| shell::open_shell(o.bounds, None, o.vault, None, cx));
-                    if let (Ok((_, shell)), Some((layout, hidden))) = (opening.await, o.restore) {
-                        cx.update(|cx| shell.update(cx, |s, cx| s.restore(layout, hidden, cx)));
-                    }
-                }
-            })
-            .detach();
+            shell::open_planned(plan, cx).detach();
         });
     ExitCode::SUCCESS
 }
