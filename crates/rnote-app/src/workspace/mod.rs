@@ -297,9 +297,16 @@ impl Workspace {
     }
 
     /// True for the vault's main window, the one whose layout is saved.
-    #[cfg(test)]
-    pub(crate) fn layout(&self) -> &Layout {
+    pub fn layout(&self) -> &Layout {
         &self.layout
+    }
+
+    /// Shows `layout` in place of the panes this window has, when it is whole.
+    pub fn restore(&mut self, layout: Layout, cx: &mut Context<Self>) {
+        if layout.is_valid() {
+            self.layout = layout;
+            self.remember_current(cx);
+        }
     }
 
     pub fn is_main(&self, cx: &App) -> bool {

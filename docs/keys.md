@@ -115,7 +115,11 @@ A note that you open with a key, a link or Cmd+K opens in a tab that stays.
 The tab's edits save first, and the new window shows only that note.
 When an edit cannot save, the tab stays and the app shows "Move the tab after its edits are saved."
 Each window on a vault has its own panes and tabs.
-The next start opens only the first window of the vault, with its tabs.
+The next start opens each window that was open at the last quit, with its tabs, splits, sidebar and size.
+A window whose vault folder is gone stays closed.
+Each window opens on the main display, so a window from a second display moves there.
+`rnote <folder>` opens only that vault.
+To open only the newest vault with its last note, add `startup = "last_note"` to the theme file (Cmd+,).
 
 ## In the Files tree
 

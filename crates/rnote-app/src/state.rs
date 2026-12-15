@@ -49,6 +49,20 @@ pub struct AppState {
     pub recent: Vec<String>,
     /// Per vault, keyed by its folder.
     pub vaults: BTreeMap<String, VaultState>,
+    /// The windows open at the last quit, in the order they opened.
+    pub windows: Vec<SavedWindow>,
+}
+
+/// One window of the last session.
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SavedWindow {
+    /// The vault's real folder path.
+    pub vault: String,
+    /// Left, top, width and height in px, from the top left of the window's display.
+    pub bounds: [f32; 4],
+    pub layout: Layout,
+    pub sidebar_hidden: bool,
 }
 
 /// The last Files tree of each vault, as note paths, keyed by the vault folder.

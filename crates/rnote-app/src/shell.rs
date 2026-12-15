@@ -21,11 +21,12 @@ use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::{UI, tabular};
 use crate::sidebar::Sidebar;
 use crate::smoke;
-use crate::state::Saved;
+use crate::state::{Saved, SavedWindow};
 use crate::style::{HEADER_H, SIDEBAR_W, TRAFFIC_LIGHTS, UI_PX, first_tab_point, sidebar_docked};
+use crate::theme::Startup;
 use crate::theme::{self, Color, Look, fill, tint};
 use crate::vault::{self, EngineHandle, Vault};
-use crate::workspace::layout::{Axis, Dir};
+use crate::workspace::layout::{Axis, Dir, Layout};
 use crate::workspace::{Draft, EdKey, Walk, Workspace, WorkspaceEvent, sidebar_beside};
 
 struct Open {
@@ -49,7 +50,10 @@ pub struct Shell {
     overlay: bool,
     /// The note open when the overlay opened: picking another one closes it.
     overlay_note: Option<String>,
+    /// The window's place on its display, kept for the next start.
+    bounds: Bounds<Pixels>,
     _appearance: Subscription,
+    _moved: Subscription,
 }
 
 /// How long a quit, a window close or a tab move waits for unsaved edits to reach the disk.
@@ -82,7 +86,7 @@ fn window_options(
             appears_transparent: true,
             traffic_light_position: Some(point(px(TRAFFIC_LIGHTS.0), px(TRAFFIC_LIGHTS.1))),
         }),
-        window_min_size: Some(size(px(640.0), px(400.0))),
+        window_min_size: Some(size(px(MIN_W), px(MIN_H))),
         // A scripted run must not take the keyboard from whatever the user types in.
         focus: !scripted,
         // gpui stops drawing a covered window, and an unfocused one sits under
@@ -270,6 +274,119 @@ struct Shells(Vec<WeakEntity<Shell>>);
 
 impl Global for Shells {}
 
+/// One window the start opens: on `vault`, at `bounds`, with `restore`'s panes and
+/// sidebar in place of the vault's own.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Opening {
+    pub vault: Option<String>,
+    pub bounds: Bounds<Pixels>,
+    pub restore: Option<(Layout, bool)>,
+}
+
+/// The smallest window, as `window_options` sets it.
+const MIN_W: f32 = 640.0;
+const MIN_H: f32 = 400.0;
+
+/// The windows a start opens. A vault folder named on the command line opens alone.
+/// Else `Restore` opens the saved windows whose folders still exist, and `LastNote`
+/// opens the newest vault with only its last note. A window that fits no display
+/// moves onto `display`; with nothing to restore, the newest vault opens at `fresh`.
+pub fn plan_start(
+    asked: Option<String>,
+    startup: Startup,
+    saved: &Saved,
+    display: Bounds<Pixels>,
+    fresh: Bounds<Pixels>,
+) -> Vec<Opening> {
+    let newest = |restore| Opening {
+        vault: saved.app.recent.iter().find_map(|p| vault::real_path(p)),
+        bounds: fresh,
+        restore,
+    };
+    if let Some(p) = asked {
+        return vec![Opening {
+            vault: Some(vault::folder_key(&p)),
+            bounds: fresh,
+            restore: None,
+        }];
+    }
+    match startup {
+        Startup::Restore => {
+            let back: Vec<Opening> = saved
+                .app
+                .windows
+                .iter()
+                .filter_map(|w| {
+                    Some(Opening {
+                        vault: Some(vault::real_path(&w.vault)?),
+                        bounds: fit(w.bounds, display),
+                        restore: Some((w.layout.clone(), w.sidebar_hidden)),
+                    })
+                })
+                .collect();
+            if back.is_empty() {
+                vec![newest(None)]
+            } else {
+                back
+            }
+        }
+        Startup::LastNote => {
+            let mut first = newest(None);
+            let last = first
+                .vault
+                .as_ref()
+                .and_then(|v| saved.app.vaults.get(v))
+                .and_then(|s| s.last_note.clone());
+            let mut layout = Layout::default();
+            if let Some(n) = last {
+                layout.open(&n);
+            }
+            first.restore = Some((layout, false));
+            vec![first]
+        }
+    }
+}
+
+/// Saved bounds `[x, y, w, h]` moved and cut to lie on `display`.
+fn fit(b: [f32; 4], display: Bounds<Pixels>) -> Bounds<Pixels> {
+    let (dw, dh) = (display.size.width.as_f32(), display.size.height.as_f32());
+    let w = b[2].clamp(MIN_W.min(dw), dw);
+    let h = b[3].clamp(MIN_H.min(dh), dh);
+    let x = b[0].clamp(0.0, dw - w);
+    let y = b[1].clamp(0.0, dh - h);
+    Bounds::new(display.origin + point(px(x), px(y)), size(px(w), px(h)))
+}
+
+/// Saves the open windows but `skip` as the session the next start opens.
+pub fn save_session(skip: Option<EntityId>, cx: &mut App) {
+    let shells: Vec<Entity<Shell>> = cx
+        .global::<Shells>()
+        .0
+        .iter()
+        .filter_map(WeakEntity::upgrade)
+        .filter(|s| Some(s.entity_id()) != skip)
+        .collect();
+    let windows = shells
+        .iter()
+        .filter_map(|s| {
+            let s = s.read(cx);
+            let w = s.workspace()?.read(cx);
+            let b = s.bounds;
+            Some(SavedWindow {
+                vault: w.vault().read(cx).path.clone(),
+                bounds: [b.origin.x, b.origin.y, b.size.width, b.size.height].map(|v| v.as_f32()),
+                layout: w.layout().clone(),
+                sidebar_hidden: w.sidebar_hidden(),
+            })
+        })
+        .collect();
+    let saved = cx.global_mut::<Saved>();
+    if saved.app.windows != windows {
+        saved.app.windows = windows;
+        saved.save_app();
+    }
+}
+
 /// A quit or a window close: the drafts its last warning named, and whether one is
 /// waiting for saves now. A press while one waits does nothing, so a press is always
 /// judged by the warning the user saw before it.
@@ -310,6 +427,7 @@ pub fn quit(cx: &mut App) {
         let left = cx.update(|cx| drafts_in(&shells, cx));
         if saved || warned_of(&left, warned.as_ref()) {
             cx.update(|cx| {
+                save_session(None, cx);
                 if smoke::armed(cx) {
                     smoke::mark(cx, "quit");
                 } else {
@@ -386,6 +504,9 @@ impl Shell {
             theme::window_appearance_changed(window.appearance(), cx);
         });
         theme::window_appearance_changed(window.appearance(), cx);
+        let moved = cx.observe_window_bounds(window, |this, window, _| {
+            this.bounds = window.bounds();
+        });
         let me = cx.entity().downgrade();
         let shells = &mut cx.default_global::<Shells>().0;
         shells.retain(|s| s.upgrade().is_some());
@@ -394,6 +515,15 @@ impl Shell {
             let Some(shell) = me.upgrade() else {
                 return true;
             };
+            // The last window stays in the session, so the next start opens it again.
+            let others = cx
+                .global::<Shells>()
+                .0
+                .iter()
+                .filter(|s| s.upgrade().is_some())
+                .count()
+                > 1;
+            save_session(others.then(|| shell.entity_id()), cx);
             if !shell.read(cx).has_drafts(cx) {
                 return true;
             }
@@ -435,7 +565,9 @@ impl Shell {
             marked: false,
             overlay: false,
             overlay_note: None,
+            bounds: window.bounds(),
             _appearance: appearance,
+            _moved: moved,
         };
         if let Some(path) = vault {
             shell.open_vault(path, note, window, cx);
@@ -444,6 +576,18 @@ impl Shell {
         }
         window.focus(&shell.focus, cx);
         shell
+    }
+
+    /// Shows a saved window's panes and sidebar. A window with no tab then opens
+    /// the vault's first note.
+    pub fn restore(&mut self, layout: Layout, sidebar_hidden: bool, cx: &mut Context<Self>) {
+        if let Some(w) = self.workspace().cloned() {
+            w.update(cx, |w, cx| {
+                w.restore(layout, cx);
+                w.set_sidebar_hidden(sidebar_hidden, cx);
+                w.open_first(cx);
+            });
+        }
     }
 
     /// The panes of the vault this window shows.
@@ -1114,5 +1258,123 @@ mod tests {
             !warned_of(&[draft(1, 11)], Some(&w)),
             "the same editor typed since"
         );
+    }
+
+    fn b(x: f32, y: f32, w: f32, h: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
+    }
+
+    /// Saved state in a fresh data folder with real vault folders `one` and `two`.
+    fn saved_with(windows: &[(&str, [f32; 4])]) -> (tempfile::TempDir, Saved, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut saved = Saved::load_from(dir.path().join("data"));
+        let [one, two] = ["one", "two"].map(|n| {
+            std::fs::create_dir(dir.path().join(n)).unwrap();
+            vault::folder_key(&dir.path().join(n).to_string_lossy())
+        });
+        saved.app.recent = vec![two.clone(), one.clone()];
+        for (name, bounds) in windows {
+            let vault = match *name {
+                "one" => one.clone(),
+                "two" => two.clone(),
+                gone => gone.to_string(),
+            };
+            let mut layout = Layout::default();
+            layout.open("A.md");
+            saved.app.windows.push(SavedWindow {
+                vault,
+                bounds: *bounds,
+                layout,
+                sidebar_hidden: true,
+            });
+        }
+        (dir, saved, one, two)
+    }
+
+    #[test]
+    fn a_start_restores_the_saved_windows_whose_folders_still_exist() {
+        let display = b(0., 0., 1440., 900.);
+        let fresh = b(80., 40., 1280., 820.);
+        let (_dir, saved, one, two) = saved_with(&[
+            ("one", [100., 50., 900., 700.]),
+            ("/no/such/vault", [0., 0., 900., 700.]),
+            ("two", [1300., 850., 3000., 200.]),
+        ]);
+        let plan = plan_start(None, Startup::Restore, &saved, display, fresh);
+        assert_eq!(plan.len(), 2, "the window on a gone folder stays closed");
+        assert_eq!(plan[0].vault.as_deref(), Some(&*one));
+        assert_eq!(plan[0].bounds, b(100., 50., 900., 700.));
+        let (layout, hidden) = plan[0].restore.clone().unwrap();
+        assert_eq!(layout.paths(), ["A.md"]);
+        assert!(hidden);
+        assert_eq!(plan[1].vault.as_deref(), Some(&*two));
+        assert_eq!(
+            plan[1].bounds,
+            b(0., 500., 1440., 400.),
+            "cut to the display and moved onto it"
+        );
+        // A folder named on the command line opens alone, as before.
+        let asked = plan_start(Some(one.clone()), Startup::Restore, &saved, display, fresh);
+        assert_eq!(
+            asked,
+            [Opening {
+                vault: Some(one),
+                bounds: fresh,
+                restore: None
+            }]
+        );
+    }
+
+    #[test]
+    fn a_start_with_nothing_saved_or_last_note_opens_the_newest_vault_once() {
+        let display = b(0., 0., 1440., 900.);
+        let fresh = b(80., 40., 1280., 820.);
+        let (_dir, mut saved, _one, two) = saved_with(&[]);
+        let plan = plan_start(None, Startup::Restore, &saved, display, fresh);
+        assert_eq!(
+            plan,
+            [Opening {
+                vault: Some(two.clone()),
+                bounds: fresh,
+                restore: None
+            }]
+        );
+        saved.app.vault_mut(&two).last_note = Some("B.md".into());
+        let plan = plan_start(None, Startup::LastNote, &saved, display, fresh);
+        assert_eq!(plan.len(), 1);
+        let (layout, hidden) = plan[0].restore.clone().unwrap();
+        assert_eq!(layout.paths(), ["B.md"], "only the last note");
+        assert!(!hidden);
+    }
+
+    #[gpui_kit::test]
+    fn the_session_saves_each_open_window_and_a_restore_shows_it(cx: &mut TestAppContext) {
+        let _vault = setup(cx);
+        let (wa, a) = window(cx);
+        let (_wb, b) = window(cx);
+        a.update(cx, |w, cx| w.open_note("A.md", cx));
+        b.update(cx, |w, cx| {
+            w.open_note("B.md", cx);
+            w.set_sidebar_hidden(true, cx);
+        });
+        cx.update(|cx| save_session(None, cx));
+        let windows = cx.update(|cx| cx.global::<Saved>().app.windows.clone());
+        assert_eq!(windows.len(), 2);
+        assert_eq!(windows[0].layout.paths(), ["A.md"]);
+        assert_eq!(windows[1].layout.paths(), ["A.md", "B.md"]);
+        assert!(windows[1].sidebar_hidden);
+        let shell_a = wa.update(cx, |_, _, cx| cx.entity_id()).unwrap();
+        cx.update(|cx| save_session(Some(shell_a), cx));
+        let windows = cx.update(|cx| cx.global::<Saved>().app.windows.clone());
+        assert_eq!(windows.len(), 1, "a closed window leaves the session");
+        // A restore shows the saved panes and sidebar in a window.
+        let saved = windows[0].clone();
+        wa.update(cx, |s, _, cx| {
+            s.restore(saved.layout, saved.sidebar_hidden, cx)
+        })
+        .unwrap();
+        let paths = a.read_with(cx, |w, _| w.layout().paths().join(","));
+        assert_eq!(paths, "A.md,B.md");
+        assert!(a.read_with(cx, |w, _| w.sidebar_hidden()));
     }
 }

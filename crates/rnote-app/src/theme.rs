@@ -217,6 +217,31 @@ impl Look {
     }
 }
 
+/// What a start with no vault folder named opens: the key `startup` of the theme file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Startup {
+    /// `"restore"`: every window of the last session.
+    #[default]
+    Restore,
+    /// `"last_note"`: one window on the newest vault with its last note.
+    LastNote,
+}
+
+/// The `startup` key of theme file text. A missing or unknown value is `Restore`, and
+/// it never fails the colors, which read on their own.
+pub fn startup_from(text: &str) -> Startup {
+    let table: toml::Table = toml::from_str(text).unwrap_or_default();
+    match table.get("startup").and_then(|v| v.as_str()) {
+        Some("last_note") => Startup::LastNote,
+        _ => Startup::Restore,
+    }
+}
+
+/// The startup setting of the theme file in the data folder.
+pub fn startup() -> Startup {
+    std::fs::read_to_string(file_path()).map_or(Startup::Restore, |t| startup_from(&t))
+}
+
 /// The theme file in the data folder.
 pub fn file_path() -> PathBuf {
     data_dir().join("theme.toml")
@@ -417,6 +442,23 @@ mod tests {
         assert_eq!(read_config_at(&f).unwrap(), ThemeConfig::default());
         std::fs::write(&f, "[light").unwrap();
         assert!(read_config_at(&f).is_err());
+    }
+
+    #[test]
+    fn startup_reads_its_key_alone_and_defaults_to_restore() {
+        assert_eq!(startup_from(""), Startup::Restore);
+        assert_eq!(startup_from("startup = \"last_note\"\n"), Startup::LastNote);
+        assert_eq!(startup_from("startup = \"restore\"\n"), Startup::Restore);
+        assert_eq!(startup_from("startup = \"typo\"\n"), Startup::Restore);
+        assert_eq!(startup_from("startup = 3\n"), Startup::Restore);
+        let text = "startup = \"last_note\"\n[light]\npaper = \"#E8E9EC\"\n";
+        assert_eq!(startup_from(text), Startup::LastNote);
+        let colors = ThemeConfig::from_toml(text).unwrap();
+        assert_eq!(
+            colors.light.paper,
+            Color(0xE8E9EC),
+            "the key leaves the colors as they are"
+        );
     }
 
     #[test]

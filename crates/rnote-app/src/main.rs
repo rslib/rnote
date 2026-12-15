@@ -26,7 +26,6 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui_kit::prelude::*;
 use gpui_kit::{Bounds, px, size};
 
 use crate::actions::{OpenThemeFile, Quit};
@@ -120,14 +119,6 @@ fn parse_args() -> Result<Args, String> {
     Ok(out)
 }
 
-/// The folder to open at start: the one asked for, else the newest recent one that still exists.
-fn start_vault(asked: Option<String>, saved: &Saved) -> Option<String> {
-    match asked {
-        Some(p) => Some(vault::folder_key(&p)),
-        None => saved.app.recent.iter().find_map(|p| vault::real_path(p)),
-    }
-}
-
 fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     rnote_client::no_large_cache("rnote");
@@ -171,7 +162,6 @@ fn main() -> ExitCode {
             gpui_kit::init(cx);
             fonts::register(cx);
             let saved = Saved::load();
-            let vault = start_vault(args.vault.clone(), &saved);
             actions::set_menus(&saved.app, cx);
             cx.set_global(saved);
             cx.set_global(EngineHandle(engine.clone()));
@@ -203,8 +193,31 @@ fn main() -> ExitCode {
             if args.scripted() {
                 cx.set_global(shell::Scripted);
             }
-            let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
-            shell::open_shell(bounds, None, vault, None, cx).detach_and_log_err(cx);
+            let fresh = Bounds::centered(None, size(px(w), px(h)), cx);
+            let display = cx.primary_display().map_or(fresh, |d| d.bounds());
+            let startup = if args.scripted() {
+                theme::Startup::Restore
+            } else {
+                theme::startup()
+            };
+            let plan = shell::plan_start(
+                args.vault.clone(),
+                startup,
+                cx.global::<Saved>(),
+                display,
+                fresh,
+            );
+            cx.spawn(async move |cx| {
+                // One at a time, so the first window on a vault is its main one.
+                for o in plan {
+                    let opening =
+                        cx.update(|cx| shell::open_shell(o.bounds, None, o.vault, None, cx));
+                    if let (Ok((_, shell)), Some((layout, hidden))) = (opening.await, o.restore) {
+                        cx.update(|cx| shell.update(cx, |s, cx| s.restore(layout, hidden, cx)));
+                    }
+                }
+            })
+            .detach();
         });
     ExitCode::SUCCESS
 }
