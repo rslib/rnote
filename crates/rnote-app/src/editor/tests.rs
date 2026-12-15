@@ -1518,6 +1518,7 @@ fn a_link_named_after_a_key_is_let_go_on_the_find_bar(cx: &mut TestAppContext) {
                 .last()
         })
         .expect("the first row reaches under the bar");
+    let under = point(under.x, px(FIND_INSET + 8.0));
     cx.update(|window, cx| view.update(cx, |v, cx| v.open_find(window, cx)));
     cx.update(|window, cx| {
         let f = view.read(cx).focus.clone();
