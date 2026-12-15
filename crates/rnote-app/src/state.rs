@@ -63,6 +63,9 @@ pub struct SavedWindow {
     pub bounds: [f32; 4],
     pub layout: Layout,
     pub sidebar_hidden: bool,
+    /// The uuid of the window's display, so a start opens it there again.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub display: Option<String>,
 }
 
 /// The last Files tree of each vault, as note paths, keyed by the vault folder.
@@ -245,6 +248,7 @@ mod tests {
             bounds: [10.0, 20.0, 900.0, 700.0],
             layout,
             sidebar_hidden: true,
+            display: Some("uuid-1".into()),
         });
         s.save(&f).unwrap();
         assert_eq!(AppState::load(&f), s);

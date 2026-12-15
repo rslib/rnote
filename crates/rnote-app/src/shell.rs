@@ -52,6 +52,8 @@ pub struct Shell {
     overlay_note: Option<String>,
     /// The window's place on its display, kept for the next start.
     bounds: Bounds<Pixels>,
+    /// The uuid of the window's display.
+    display: Option<String>,
     _appearance: Subscription,
     _moved: Subscription,
 }
@@ -280,7 +282,52 @@ impl Global for Shells {}
 pub struct Opening {
     pub vault: Option<String>,
     pub bounds: Bounds<Pixels>,
+    /// The display's id, or None for the main display.
+    pub display: Option<u64>,
     pub restore: Option<(Layout, bool)>,
+}
+
+/// A display a start can open a window on.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Screen {
+    pub uuid: Option<String>,
+    pub id: u64,
+    pub bounds: Bounds<Pixels>,
+}
+
+/// The uuid of the display `window` is on.
+fn display_uuid(window: &Window, cx: &App) -> Option<String> {
+    Some(window.display(cx)?.uuid().ok()?.to_string())
+}
+
+/// The displays of this machine, the main one first.
+pub fn screens(cx: &App) -> Vec<Screen> {
+    let main = cx.primary_display().map(|d| d.id());
+    let mut all: Vec<Screen> = cx
+        .displays()
+        .into_iter()
+        .map(|d| Screen {
+            uuid: d.uuid().ok().map(|u| u.to_string()),
+            id: d.id().into(),
+            bounds: d.bounds(),
+        })
+        .collect();
+    all.sort_by_key(|s| Some(DisplayId::new(s.id)) != main);
+    all
+}
+
+/// How often the running app saves its windows, so a crash loses little.
+const SESSION_EVERY: Duration = Duration::from_secs(10);
+
+/// Saves the session every `SESSION_EVERY` while the app runs. A save writes only
+/// when a window changed.
+pub fn keep_session(cx: &mut App) -> Task<()> {
+    cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor().timer(SESSION_EVERY).await;
+            cx.update(|cx| save_session(None, cx));
+        }
+    })
 }
 
 /// The smallest window, as `window_options` sets it.
@@ -289,27 +336,31 @@ const MIN_H: f32 = 400.0;
 
 /// The windows a start opens. A vault folder named on the command line opens alone.
 /// Else `Restore` opens the saved windows whose folders still exist, and `LastNote`
-/// opens the newest vault with only its last note. A window that fits no display
-/// moves onto `display`; with nothing to restore, the newest vault opens at `fresh`.
+/// opens the newest vault with only its last note. A saved window opens on its own
+/// display of `screens` when that is there, else on the first one, and moves to fit
+/// on it; with nothing to restore, the newest vault opens at `fresh`.
 pub fn plan_start(
     asked: Option<String>,
     startup: Startup,
     saved: &Saved,
-    display: Bounds<Pixels>,
+    screens: &[Screen],
     fresh: Bounds<Pixels>,
 ) -> Vec<Opening> {
     let newest = |restore| Opening {
         vault: saved.app.recent.iter().find_map(|p| vault::real_path(p)),
         bounds: fresh,
+        display: None,
         restore,
     };
     if let Some(p) = asked {
         return vec![Opening {
             vault: Some(vault::folder_key(&p)),
             bounds: fresh,
+            display: None,
             restore: None,
         }];
     }
+    let main = screens.first().map_or(fresh, |s| s.bounds);
     match startup {
         Startup::Restore => {
             let back: Vec<Opening> = saved
@@ -317,9 +368,13 @@ pub fn plan_start(
                 .windows
                 .iter()
                 .filter_map(|w| {
+                    let own = screens
+                        .iter()
+                        .find(|s| s.uuid.is_some() && s.uuid == w.display);
                     Some(Opening {
                         vault: Some(vault::real_path(&w.vault)?),
-                        bounds: fit(w.bounds, display),
+                        bounds: fit(w.bounds, own.map_or(main, |s| s.bounds)),
+                        display: own.map(|s| s.id),
                         restore: Some((w.layout.clone(), w.sidebar_hidden)),
                     })
                 })
@@ -348,20 +403,45 @@ pub fn plan_start(
 }
 
 /// Opens the windows of `plan` one at a time, so the first window on a vault is its
-/// main one, and shows each saved window's panes.
+/// main one, and shows each saved window's panes. A window that cannot open is named
+/// in the notice line of the first one that did.
 pub fn open_planned(plan: Vec<Opening>, cx: &mut App) -> Task<()> {
     cx.spawn(async move |cx| {
+        let (mut first, mut failed) = (None, 0);
         for o in plan {
-            let opening = cx.update(|cx| open_shell(o.bounds, None, o.vault, None, cx));
-            match (opening.await, o.restore) {
-                (Ok((_, shell)), Some((layout, hidden))) => {
-                    cx.update(|cx| shell.update(cx, |s, cx| s.restore(layout, hidden, cx)));
+            let display = o.display.map(DisplayId::new);
+            let opening = cx.update(|cx| open_shell(o.bounds, display, o.vault, None, cx));
+            match opening.await {
+                Ok((_, shell)) => {
+                    if let Some((layout, hidden)) = o.restore {
+                        cx.update(|cx| shell.update(cx, |s, cx| s.restore(layout, hidden, cx)));
+                    }
+                    first.get_or_insert(shell);
                 }
-                (Ok(_), None) => {}
-                (Err(e), _) => eprintln!("rnote: cannot open a window: {e}"),
+                Err(e) => {
+                    eprintln!("rnote: cannot open a window: {e}");
+                    failed += 1;
+                }
             }
         }
+        if let Some(shell) = first {
+            cx.update(|cx| tell_failed(&shell, failed, cx));
+        }
     })
+}
+
+/// Names in `shell`'s notice line the `failed` windows of the last session that did
+/// not open.
+fn tell_failed(shell: &Entity<Shell>, failed: usize, cx: &mut App) {
+    let Some(ws) = shell.read(cx).workspace().cloned() else {
+        return;
+    };
+    let msg = match failed {
+        0 => return,
+        1 => "A window of the last session did not open.".to_string(),
+        n => format!("{n} windows of the last session did not open."),
+    };
+    ws.update(cx, |w, cx| w.set_notice(msg, cx));
 }
 
 /// Saved bounds `[x, y, w, h]` moved and cut to lie on `display`.
@@ -408,6 +488,7 @@ pub fn save_session(skip: Option<EntityId>, cx: &mut App) {
                 bounds: [b.origin.x, b.origin.y, b.size.width, b.size.height].map(|v| v.as_f32()),
                 layout: w.layout().clone(),
                 sidebar_hidden: w.sidebar_hidden(),
+                display: s.display.clone(),
             })
         })
         .collect::<Vec<_>>();
@@ -538,8 +619,9 @@ impl Shell {
             theme::window_appearance_changed(window.appearance(), cx);
         });
         theme::window_appearance_changed(window.appearance(), cx);
-        let moved = cx.observe_window_bounds(window, |this, window, _| {
+        let moved = cx.observe_window_bounds(window, |this, window, cx| {
             this.bounds = window.bounds();
+            this.display = display_uuid(window, cx);
         });
         let me = cx.entity().downgrade();
         let shells = &mut cx.default_global::<Shells>().0;
@@ -597,6 +679,7 @@ impl Shell {
             overlay: false,
             overlay_note: None,
             bounds: window.bounds(),
+            display: display_uuid(window, cx),
             _appearance: appearance,
             _moved: moved,
         };
@@ -1295,6 +1378,14 @@ mod tests {
         Bounds::new(point(px(x), px(y)), size(px(w), px(h)))
     }
 
+    fn screen(uuid: Option<&str>, id: u64, bounds: Bounds<Pixels>) -> Screen {
+        Screen {
+            uuid: uuid.map(String::from),
+            id,
+            bounds,
+        }
+    }
+
     /// Saved state in a fresh data folder with real vault folders `one` and `two`.
     fn saved_with(windows: &[(&str, [f32; 4])]) -> (tempfile::TempDir, Saved, String, String) {
         let dir = tempfile::tempdir().unwrap();
@@ -1317,6 +1408,7 @@ mod tests {
                 bounds: *bounds,
                 layout,
                 sidebar_hidden: true,
+                display: None,
             });
         }
         (dir, saved, one, two)
@@ -1324,14 +1416,14 @@ mod tests {
 
     #[test]
     fn a_start_restores_the_saved_windows_whose_folders_still_exist() {
-        let display = b(0., 0., 1440., 900.);
+        let display = [screen(None, 1, b(0., 0., 1440., 900.))];
         let fresh = b(80., 40., 1280., 820.);
         let (_dir, saved, one, two) = saved_with(&[
             ("one", [100., 50., 900., 700.]),
             ("/no/such/vault", [0., 0., 900., 700.]),
             ("two", [1300., 850., 3000., 200.]),
         ]);
-        let plan = plan_start(None, Startup::Restore, &saved, display, fresh);
+        let plan = plan_start(None, Startup::Restore, &saved, &display, fresh);
         assert_eq!(plan.len(), 2, "the window on a gone folder stays closed");
         assert_eq!(plan[0].vault.as_deref(), Some(&*one));
         assert_eq!(plan[0].bounds, b(100., 50., 900., 700.));
@@ -1345,33 +1437,59 @@ mod tests {
             "cut to the display and moved onto it"
         );
         // A folder named on the command line opens alone, as before.
-        let asked = plan_start(Some(one.clone()), Startup::Restore, &saved, display, fresh);
+        let asked = plan_start(Some(one.clone()), Startup::Restore, &saved, &display, fresh);
         assert_eq!(
             asked,
             [Opening {
                 vault: Some(one),
                 bounds: fresh,
+                display: None,
                 restore: None
             }]
         );
     }
 
     #[test]
+    fn a_saved_window_opens_on_its_own_display_when_it_is_there() {
+        let fresh = b(80., 40., 1280., 820.);
+        let (_dir, mut saved, ..) = saved_with(&[
+            ("one", [100., 50., 2000., 700.]),
+            ("two", [100., 50., 2000., 700.]),
+        ]);
+        saved.app.windows[0].display = Some("side".into());
+        saved.app.windows[1].display = Some("gone".into());
+        let screens = [
+            screen(Some("main"), 1, b(0., 0., 1440., 900.)),
+            screen(Some("side"), 2, b(0., 0., 2560., 1440.)),
+        ];
+        let plan = plan_start(None, Startup::Restore, &saved, &screens, fresh);
+        assert_eq!(plan[0].display, Some(2));
+        assert_eq!(
+            plan[0].bounds,
+            b(100., 50., 2000., 700.),
+            "fits the side display"
+        );
+        assert_eq!(plan[1].display, None, "a gone display gives the main one");
+        assert_eq!(plan[1].bounds, b(0., 50., 1440., 700.));
+    }
+
+    #[test]
     fn a_start_plan_with_nothing_saved_or_last_note_names_the_newest_vault_once() {
-        let display = b(0., 0., 1440., 900.);
+        let display = [screen(None, 1, b(0., 0., 1440., 900.))];
         let fresh = b(80., 40., 1280., 820.);
         let (_dir, mut saved, _one, two) = saved_with(&[]);
-        let plan = plan_start(None, Startup::Restore, &saved, display, fresh);
+        let plan = plan_start(None, Startup::Restore, &saved, &display, fresh);
         assert_eq!(
             plan,
             [Opening {
                 vault: Some(two.clone()),
                 bounds: fresh,
+                display: None,
                 restore: None
             }]
         );
         saved.app.vault_mut(&two).last_note = Some("B.md".into());
-        let plan = plan_start(None, Startup::LastNote, &saved, display, fresh);
+        let plan = plan_start(None, Startup::LastNote, &saved, &display, fresh);
         assert_eq!(plan.len(), 1);
         let (layout, hidden) = plan[0].restore.clone().unwrap();
         assert_eq!(layout.paths(), ["B.md"], "only the last note");
@@ -1394,6 +1512,10 @@ mod tests {
         assert_eq!(windows[0].layout.paths(), ["A.md"]);
         assert_eq!(windows[1].layout.paths(), ["A.md", "B.md"]);
         assert!(windows[1].sidebar_hidden);
+        assert!(
+            windows[0].display.is_some(),
+            "the display goes in the session"
+        );
         let shell_a = wa.update(cx, |_, _, cx| cx.entity_id()).unwrap();
         cx.update(|cx| save_session(Some(shell_a), cx));
         let windows = cx.update(|cx| cx.global::<Saved>().app.windows.clone());
@@ -1419,11 +1541,13 @@ mod tests {
             Opening {
                 vault: Some(crate::workspace::windows::VAULT.into()),
                 bounds: at,
+                display: None,
                 restore: None,
             },
             Opening {
                 vault: Some(crate::workspace::windows::VAULT.into()),
                 bounds: at,
+                display: None,
                 restore: Some((two, true)),
             },
         ];
@@ -1485,6 +1609,47 @@ mod tests {
         );
         close(empty, cx);
         assert_eq!(saved(cx), 1, "a window on no vault keeps the session");
+    }
+
+    #[gpui_kit::test]
+    fn the_running_app_saves_its_windows_now_and_then(cx: &mut TestAppContext) {
+        let _vault = setup(cx);
+        let (_w, ws) = window(cx);
+        ws.update(cx, |w, cx| w.open_note("A.md", cx));
+        let _keep = cx.update(keep_session);
+        let paths = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                cx.global::<Saved>()
+                    .app
+                    .windows
+                    .iter()
+                    .map(|w| w.layout.paths().join(","))
+                    .collect::<Vec<_>>()
+            })
+        };
+        assert!(paths(cx).is_empty());
+        cx.executor().advance_clock(SESSION_EVERY);
+        cx.run_until_parked();
+        assert_eq!(paths(cx), ["A.md"]);
+        ws.update(cx, |w, cx| w.open_note("B.md", cx));
+        cx.executor().advance_clock(SESSION_EVERY);
+        cx.run_until_parked();
+        assert_eq!(paths(cx), ["A.md,B.md"], "a change saves at the next tick");
+    }
+
+    #[gpui_kit::test]
+    fn a_window_that_did_not_open_is_named_in_the_first_one(cx: &mut TestAppContext) {
+        let _vault = setup(cx);
+        let (w, ws) = window(cx);
+        let shell = w.update(cx, |_, _, cx| cx.entity()).unwrap();
+        let notice = |cx: &mut TestAppContext| ws.read_with(cx, |w, cx| w.notice(cx).map(|n| n.0));
+        cx.update(|cx| tell_failed(&shell, 0, cx));
+        assert_eq!(notice(cx), None);
+        cx.update(|cx| tell_failed(&shell, 2, cx));
+        assert_eq!(
+            notice(cx).as_deref(),
+            Some("2 windows of the last session did not open.")
+        );
     }
 
     #[gpui_kit::test]
