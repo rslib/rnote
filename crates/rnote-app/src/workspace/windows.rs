@@ -621,15 +621,21 @@ fn a_saved_link_to_the_vault_folder_leaves_the_recent_list(cx: &mut TestAppConte
     std::fs::create_dir(&real).unwrap();
     std::os::unix::fs::symlink(&real, &link).unwrap();
     let real = vault::folder_key(&real.to_string_lossy());
+    let other = vault::folder_key(&dir.path().to_string_lossy());
+    let gone = dir.path().join("gone").to_string_lossy().into_owned();
     cx.update(|cx| {
-        cx.global_mut::<Saved>().app.recent = vec![link.to_string_lossy().into_owned()];
+        let link = link.to_string_lossy().into_owned();
+        cx.global_mut::<Saved>().app.recent = vec![link, other.clone(), gone.clone()];
         let v = cx.new(|cx| Vault::bare(real.clone(), cx));
         v.update(cx, |v, cx| v.touch_recent(cx));
     });
-    assert_eq!(AppState::load(&AppState::path_in(&data)).recent, [real]);
+    assert_eq!(
+        AppState::load(&AppState::path_in(&data)).recent,
+        [real, other, gone]
+    );
 }
 
-#[gpui::test]
+#[gpui_kit::test]
 fn a_vault_keeps_the_state_saved_under_a_link_to_its_folder(cx: &mut TestAppContext) {
     let (_vault, _data) = setup_in(cx);
     let dir = tempfile::tempdir().unwrap();
