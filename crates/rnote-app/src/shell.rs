@@ -377,10 +377,6 @@ fn fit(b: [f32; 4], display: Bounds<Pixels>) -> Bounds<Pixels> {
 /// Window `closing` goes: the session keeps the other vault windows, or this one when
 /// it is the last, so the next start opens it again.
 fn save_closing(closing: &Entity<Shell>, cx: &mut App) {
-    // A window on no vault is never in the session, so its close changes nothing.
-    if closing.read(cx).workspace().is_none() {
-        return;
-    }
     let closing = closing.entity_id();
     let others = cx
         .global::<Shells>()
@@ -391,7 +387,8 @@ fn save_closing(closing: &Entity<Shell>, cx: &mut App) {
     save_session(others.then_some(closing), cx);
 }
 
-/// Saves the open windows but `skip` as the session the next start opens.
+/// Saves the open windows but `skip` as the session the next start opens. With no
+/// vault window left, the saved session stays as it was.
 pub fn save_session(skip: Option<EntityId>, cx: &mut App) {
     let shells: Vec<Entity<Shell>> = cx
         .global::<Shells>()
@@ -413,7 +410,10 @@ pub fn save_session(skip: Option<EntityId>, cx: &mut App) {
                 sidebar_hidden: w.sidebar_hidden(),
             })
         })
-        .collect();
+        .collect::<Vec<_>>();
+    if windows.is_empty() {
+        return;
+    }
     let saved = cx.global_mut::<Saved>();
     if saved.app.windows != windows {
         saved.app.windows = windows;
@@ -1476,6 +1476,12 @@ mod tests {
             saved(cx),
             1,
             "the last vault window stays for the next start"
+        );
+        cx.update(|cx| save_session(None, cx));
+        assert_eq!(
+            saved(cx),
+            1,
+            "a quit with no vault window keeps the session"
         );
         close(empty, cx);
         assert_eq!(saved(cx), 1, "a window on no vault keeps the session");

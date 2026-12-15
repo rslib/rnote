@@ -64,7 +64,8 @@ impl History {
 
     /// Takes one step `way` in pane `id` and gives the note to show there, which
     /// counts as shown. Notes that `keep` refuses on the way are forgotten. None, with
-    /// the trail as it was but for those notes, when nothing is that way.
+    /// the trail as it was but for those notes and the note on screen, when nothing is
+    /// that way.
     pub fn walk(&mut self, id: PaneId, way: Walk, keep: impl Fn(&str) -> bool) -> Option<String> {
         let t = self.0.get_mut(&id)?;
         let (from, to) = match way {
