@@ -353,8 +353,12 @@ pub fn open_planned(plan: Vec<Opening>, cx: &mut App) -> Task<()> {
     cx.spawn(async move |cx| {
         for o in plan {
             let opening = cx.update(|cx| open_shell(o.bounds, None, o.vault, None, cx));
-            if let (Ok((_, shell)), Some((layout, hidden))) = (opening.await, o.restore) {
-                cx.update(|cx| shell.update(cx, |s, cx| s.restore(layout, hidden, cx)));
+            match (opening.await, o.restore) {
+                (Ok((_, shell)), Some((layout, hidden))) => {
+                    cx.update(|cx| shell.update(cx, |s, cx| s.restore(layout, hidden, cx)));
+                }
+                (Ok(_), None) => {}
+                (Err(e), _) => eprintln!("rnote: cannot open a window: {e}"),
             }
         }
     })
