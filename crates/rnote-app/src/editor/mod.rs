@@ -122,6 +122,8 @@ pub struct EditorView {
     dragging: bool,
     /// The wiki link under the pointer while Cmd is held, and the pointer.
     hover: Option<(String, Point<Pixels>)>,
+    /// The pointer is on the text area; gpui keeps the last point after it leaves the window.
+    pointer_in: bool,
     caret_on: bool,
     blink_epoch: u64,
     blink_task: Option<Task<()>>,
@@ -218,6 +220,7 @@ impl EditorView {
             upstream: false,
             dragging: false,
             hover: None,
+            pointer_in: false,
             caret_on: true,
             blink_epoch: 0,
             blink_task: None,
@@ -1910,6 +1913,7 @@ impl Render for EditorView {
             // A Cmd press after a key names a link, so leaving must clear it after a key too.
             .hover_listener_mode(gpui_kit::HoverListenerMode::InputModalityIndependent)
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.pointer_in = *hovered;
                 if !hovered {
                     this.hover_at(None, false, cx);
                 }
@@ -1919,11 +1923,12 @@ impl Render for EditorView {
             .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, window, cx| {
                 // After a key, gpui hides all hover until the pointer moves; Cmd needs the hit.
                 let at = window.mouse_position();
-                let on = this
-                    .frame
-                    .hitbox
-                    .as_ref()
-                    .is_some_and(|h| h.is_hovered_at(at, window));
+                let on = this.pointer_in
+                    && this
+                        .frame
+                        .hitbox
+                        .as_ref()
+                        .is_some_and(|h| h.is_hovered_at(at, window));
                 let at = on.then_some(at);
                 this.hover_at(at, e.modifiers.platform, cx);
             }))

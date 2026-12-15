@@ -447,6 +447,20 @@ fn cmd_after_a_key_names_the_link_under_a_resting_pointer(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn cmd_after_the_pointer_leaves_the_window_names_no_link(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "[[Target]] first");
+    let in_link = spot(&view, 3, cx);
+    cx.simulate_mouse_move(in_link, None, Modifiers::none());
+    cx.simulate_event(gpui_kit::MouseExitEvent {
+        position: in_link,
+        pressed_button: None,
+        modifiers: Modifiers::none(),
+    });
+    cx.simulate_modifiers_change(Modifiers::command());
+    assert_eq!(cx.update(|_, cx| view.read(cx).hover_link()), None);
+}
+
+#[gpui_kit::test]
 fn cmd_left_of_a_line_that_starts_with_a_link_names_nothing(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "[[Target]] first");
     let start = spot(&view, 0, cx);
@@ -1464,6 +1478,8 @@ fn cmd_over_the_find_bar_names_no_link_under_it(cx: &mut TestAppContext) {
                 .last()
         })
         .expect("the first row reaches under the bar");
+    // Well inside the bar, not on its edge.
+    let under = point(under.x, px(FIND_INSET + 8.0));
     cx.simulate_mouse_move(under, None, Modifiers::command());
     assert!(cx.update(|_, cx| view.read(cx).hover_link()).is_some());
     cx.update(|window, cx| view.update(cx, |v, cx| v.open_find(window, cx)));

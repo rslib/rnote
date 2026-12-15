@@ -936,6 +936,38 @@ fn a_tab_whose_new_window_opened_leaves_the_session_before_its_last_save(cx: &mu
 }
 
 #[gpui_kit::test]
+fn a_link_under_the_card_is_not_named(cx: &mut TestAppContext) {
+    let _vault = setup(cx);
+    let (win, ws) = window(cx);
+    ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(win, cx);
+    let ed = ws.read_with(cx, |w, _| w.eds.open[&key(0, "A.md")].view.clone());
+    ed.update(cx, |e, cx| e.insert("[[B]] one\n\n[[A]] two\n", cx));
+    draw(win, cx);
+    let spot = |name: &str, cx: &mut TestAppContext| {
+        let at = ed.read_with(cx, |e, _| e.text().find(name).expect("typed") + 2);
+        ed.read_with(cx, |e, _| e.caret_bounds(at))
+            .expect("the link is drawn")
+            .center()
+    };
+    let (b, a) = (spot("[[B]]", cx), spot("[[A]]", cx));
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.simulate_mouse_move(b, None, Modifiers::command());
+    cx.executor().advance_clock(crate::peek::EDITOR_PEEK);
+    draw(win, cx);
+    assert!(ws.read_with(cx, |w, _| w.peek.is_some()));
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    let card = vcx.debug_bounds("peek-B.md").expect("the card is drawn");
+    assert!(
+        card.contains(&a),
+        "the card covers the second link: {card:?} {a:?}"
+    );
+    vcx.simulate_mouse_move(a, None, Modifiers::command());
+    let named = ed.read_with(cx, |e, _| e.hover_link().map(|h| h.0));
+    assert_ne!(named.as_deref(), Some("A"));
+}
+
+#[gpui_kit::test]
 fn letting_go_of_cmd_anywhere_hides_the_card(cx: &mut TestAppContext) {
     let _vault = setup(cx);
     let (win, ws) = window(cx);

@@ -1982,7 +1982,8 @@ impl Render for Workspace {
                         .anchor(anchor)
                         .position(at)
                         .snap_to_window()
-                        .child(card),
+                        // The text under the card is not under the pointer.
+                        .child(div().occlude().child(card)),
                 ))
             })
     }
