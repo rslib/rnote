@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyWindowHandle, App, AsyncApp, Bounds, Context, Entity, EntityId, FocusHandle, Focusable,
-    Global, PathPromptOptions, Pixels, Point, Size, Subscription, Task, TitlebarOptions,
+    AnyWindowHandle, App, AsyncApp, Bounds, Context, DisplayId, Entity, EntityId, FocusHandle,
+    Focusable, Global, PathPromptOptions, Pixels, Point, Size, Subscription, Task, TitlebarOptions,
     WeakEntity, Window, WindowBounds, WindowControlArea, WindowKind, WindowOptions, div, point, px,
     size,
 };
@@ -70,11 +70,16 @@ pub struct Scripted;
 
 impl Global for Scripted {}
 
-/// The options of every window: `bounds`, the title bar under the window buttons,
-/// and the keyboard unless the run is scripted.
-fn window_options(bounds: Bounds<Pixels>, scripted: bool) -> WindowOptions {
+/// The options of every window: `bounds` on `display` (else the main display), the
+/// title bar under the window buttons, and the keyboard unless the run is scripted.
+fn window_options(
+    bounds: Bounds<Pixels>,
+    display: Option<DisplayId>,
+    scripted: bool,
+) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id: display,
         titlebar: Some(TitlebarOptions {
             title: Some("rnote".into()),
             appears_transparent: true,
@@ -94,16 +99,18 @@ fn window_options(bounds: Bounds<Pixels>, scripted: bool) -> WindowOptions {
     }
 }
 
-/// Opens a window at `bounds` with a shell on the vault at `vault`, and `note` as its
-/// one tab. It takes the keyboard, except in a scripted run.
+/// Opens a window at `bounds` on `display` with a shell on the vault at `vault`, and
+/// `note` as its one tab. It takes the keyboard, except in a scripted run.
 pub fn open_shell(
     bounds: Bounds<Pixels>,
+    display: Option<DisplayId>,
     vault: Option<String>,
     note: Option<String>,
     cx: &mut App,
 ) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Shell>)>> {
     let scripted = cx.has_global::<Scripted>();
-    let opening = gpui_kit::open_window(window_options(bounds, scripted), cx, move |window, cx| {
+    let options = window_options(bounds, display, scripted);
+    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         cx.new(|cx| Shell::new(vault, note, window, cx))
     });
     if !scripted {
@@ -123,34 +130,33 @@ pub fn move_tab_to_window(
     window: &Window,
     cx: &mut App,
 ) {
-    let bounds = moved_bounds(window.bounds(), window.display(cx).map(|d| d.bounds()));
-    move_tab_into(source, tab, bounds, cx);
+    let display = window.display(cx);
+    let bounds = moved_bounds(window.bounds(), display.as_ref().map(|d| d.bounds()));
+    move_tab_into(source, tab, bounds, display.map(|d| d.id()), cx);
 }
 
-/// Moves tab `key` of `source` to a new window with its tab strip under `at`, the
-/// point on the screen where a drag of the tab let go.
-/// The new window is `size`, the size of the source window.
+/// Moves tab `key` of `source` to a new window of `size` with its tab strip under
+/// `at`, where a drag of the tab let go. `at` counts from the source window's
+/// `display`, as gpui places windows; the new window opens on that display, moved in
+/// to stay on it.
 pub fn drop_tab_to_window(
     source: Entity<Workspace>,
     key: EdKey,
     at: Point<Pixels>,
     size: Size<Pixels>,
+    display: Option<(DisplayId, Bounds<Pixels>)>,
     cx: &mut App,
 ) {
-    let display = cx
-        .displays()
-        .into_iter()
-        .map(|d| d.bounds())
-        .find(|d| d.contains(&at));
-    let bounds = dropped_bounds(size, at, display);
-    move_tab_into(source, Some(key), bounds, cx);
+    let bounds = dropped_bounds(size, at, display.map(|d| d.1));
+    move_tab_into(source, Some(key), bounds, display.map(|d| d.0), cx);
 }
 
-/// `move_tab_to_window` with the new window at `bounds`.
+/// `move_tab_to_window` with the new window at `bounds` on `display`.
 fn move_tab_into(
     source: Entity<Workspace>,
     tab: Option<EdKey>,
     bounds: Bounds<Pixels>,
+    display: Option<DisplayId>,
     cx: &mut App,
 ) {
     let Some(key) = source.update(cx, |w, _| w.begin_move(tab)) else {
@@ -159,7 +165,7 @@ fn move_tab_into(
     source.update(cx, |w, cx| w.flush_tab(&key, cx));
     let weak = source.downgrade();
     cx.spawn(async move |cx| {
-        move_tab(cx, &weak, &key, bounds).await;
+        move_tab(cx, &weak, &key, bounds, display).await;
         if let Some(source) = weak.upgrade() {
             cx.update(|cx| source.update(cx, |w, _| w.end_move(&key)));
         }
@@ -173,6 +179,7 @@ async fn move_tab(
     source: &WeakEntity<Workspace>,
     key: &EdKey,
     bounds: Bounds<Pixels>,
+    display: Option<DisplayId>,
 ) {
     let Some(saved) = settle_tab(cx, source, key).await else {
         return;
@@ -195,7 +202,7 @@ async fn move_tab(
             vault.update(cx, |v, _| v.took_save(&key.1, text));
         }
         let folder = vault.read(cx).path.clone();
-        open_shell(bounds, Some(folder), Some(key.1.clone()), cx)
+        open_shell(bounds, display, Some(folder), Some(key.1.clone()), cx)
     });
     if let Err(e) = opening.await {
         notice(format!("Cannot open a new window: {e}"), cx);
@@ -976,6 +983,11 @@ mod tests {
             at(10., 5.),
             point(px(0.), px(0.)),
             "moved in from the near corner"
+        );
+        assert_eq!(
+            at(500., -80.).y,
+            px(0.),
+            "a drop above the display stays on it"
         );
         let free = dropped_bounds(win, point(px(-300.), px(50.)), None);
         assert_eq!(free.origin, point(px(-300.), px(50.)) - grip);

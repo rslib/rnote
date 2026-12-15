@@ -578,6 +578,25 @@ fn a_tab_dragged_out_of_the_window_moves_to_a_new_window(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn a_tab_flung_out_of_the_window_in_one_move_still_moves(cx: &mut TestAppContext) {
+    let vault = setup(cx);
+    let (wa, a) = split_window(cx);
+    let mut vcx = VisualTestContext::from_window(wa.into(), cx);
+    let from = vcx.debug_bounds("tab-0-A.md").expect("the tab").center();
+    let out = point(px(300.), px(-30.));
+    vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(out, Some(MouseButton::Left), Modifiers::none());
+    vcx.simulate_mouse_up(out, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(window_count(cx), 2);
+    let b = other(&vault, &a, cx);
+    assert_eq!(
+        b.read_with(cx, |w, _| w.layout.panes[0].tabs.clone()),
+        ["A.md"]
+    );
+}
+
+#[gpui_kit::test]
 fn a_tab_dragged_and_let_go_inside_the_window_stays(cx: &mut TestAppContext) {
     let _vault = setup(cx);
     let (wa, a) = split_window(cx);

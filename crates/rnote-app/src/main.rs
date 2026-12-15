@@ -204,7 +204,7 @@ fn main() -> ExitCode {
                 cx.set_global(shell::Scripted);
             }
             let bounds = Bounds::centered(None, size(px(w), px(h)), cx);
-            shell::open_shell(bounds, vault, None, cx).detach_and_log_err(cx);
+            shell::open_shell(bounds, None, vault, None, cx).detach_and_log_err(cx);
         });
     ExitCode::SUCCESS
 }

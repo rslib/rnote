@@ -14,9 +14,9 @@ use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, AsyncWindowContext, Bounds, ClickEvent, Context, DragMoveEvent, Entity,
-    EntityId, Focusable, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
-    PlatformInput, Point, Subscription, Task, WeakEntity, Window, WindowControlArea, div, px,
+    AnyElement, App, AsyncWindowContext, Bounds, ClickEvent, Context, Entity, EntityId, Focusable,
+    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput, Point,
+    Subscription, Task, WeakEntity, Window, WindowControlArea, div, px,
 };
 
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
@@ -156,8 +156,8 @@ pub struct Workspace {
     /// A notice about what this window did; the vault's notices show in every window.
     notice: Option<String>,
     notice_task: Option<Task<()>>,
-    /// The tab a drag carries and where the pointer was last, in the window.
-    drag_out: Option<(EdKey, Point<Pixels>)>,
+    /// The tab that a drag from this window carries.
+    drag_out: Option<EdKey>,
     _subs: Vec<Subscription>,
 }
 
@@ -167,6 +167,7 @@ pub struct DraggedTab {
     key: EdKey,
     name: String,
     p: Palette,
+    from: WeakEntity<Workspace>,
 }
 
 /// The tab's name under the pointer while it drags.
@@ -273,7 +274,7 @@ impl Workspace {
     /// The mouse went up at `at` in the window: a tab drag that ends outside the
     /// window moves the tab to a new window there.
     fn drop_out(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((key, _)) = self.drag_out.take() else {
+        let Some(key) = self.drag_out.take() else {
             return;
         };
         let inside = Bounds::new(Point::default(), window.viewport_size()).contains(&at);
@@ -285,7 +286,8 @@ impl Workspace {
             window.bounds().origin + at,
             window.bounds().size,
         );
-        cx.defer(move |cx| crate::shell::drop_tab_to_window(me, key, screen, size, cx));
+        let display = window.display(cx).map(|d| (d.id(), d.bounds()));
+        cx.defer(move |cx| crate::shell::drop_tab_to_window(me, key, screen, size, display, cx));
     }
 
     /// True for the vault's main window, the one whose layout is saved.
@@ -1368,6 +1370,7 @@ impl Workspace {
                     key: (id, path.clone()),
                     name: name.clone(),
                     p,
+                    from: me.clone(),
                 };
                 let active = i == v.active;
                 let preview = v.preview.as_deref() == Some(path.as_str());
@@ -1415,7 +1418,13 @@ impl Workspace {
                             this.keep_tab(id, &keep, cx);
                         }
                     }))
-                    .on_drag(dragged, |t, _, _, cx| cx.new(|_| TabGhost(t.clone())))
+                    .on_drag(dragged, |t, _, _, cx| {
+                        // The drag starts here: a first move may already leave the window.
+                        t.from
+                            .update(cx, |w, _| w.drag_out = Some(t.key.clone()))
+                            .ok();
+                        cx.new(|_| TabGhost(t.clone()))
+                    })
                     .debug_selector(|| format!("tab-{id}-{path}"))
                     .context_menu(tab_menu(me.clone(), (id, path.clone())))
                     .into_any_element()
@@ -1813,9 +1822,10 @@ impl Render for Workspace {
             .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, _| {
                 this.drag_out = None;
             }))
-            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<DraggedTab>, _, cx| {
-                this.drag_out = Some((e.drag(cx).key.clone(), e.event.position));
-            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, _| this.drag_out = None),
+            )
             .on_mouse_up_out(
                 MouseButton::Left,
                 cx.listener(|this, e: &MouseUpEvent, window, cx| {
