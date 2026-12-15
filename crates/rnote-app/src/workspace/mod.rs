@@ -17,14 +17,14 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AsyncWindowContext, Bounds, ClickEvent, Context, Entity, EntityId, Focusable,
     Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput, Point,
-    Subscription, Task, WeakEntity, Window, WindowControlArea, anchored, deferred, div, point, px,
+    Subscription, Task, WeakEntity, Window, WindowControlArea, anchored, deferred, div, px,
 };
 
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::editor::bench::bench_key;
 use crate::editor::{EditorEvent, EditorStyle, EditorView};
 use crate::note_view::{self, StartAction};
-use crate::peek::{EDITOR_PEEK, Peek, peeker};
+use crate::peek::{EDITOR_PEEK, Peek, card_place, peeker};
 use crate::sidebar;
 use crate::smoke;
 use crate::style::{
@@ -304,7 +304,8 @@ impl Workspace {
         cx.defer(move |cx| crate::shell::drop_tab_to_window(me, key, screen, size, display, cx));
     }
 
-    /// True for the vault's main window, the one whose layout is saved.
+    /// The panes and tabs of this window.
+    #[cfg(test)]
     pub fn layout(&self) -> &Layout {
         &self.layout
     }
@@ -331,6 +332,7 @@ impl Workspace {
         self.remember_current(cx);
     }
 
+    /// True for the vault's main window, the one whose layout is saved.
     pub fn is_main(&self, cx: &App) -> bool {
         self.vault.read(cx).main_window() == Some(self.id)
     }
@@ -532,6 +534,16 @@ impl Workspace {
         self.focus_note = true;
         self.layout.close(key.0, &key.1);
         self.remember_current(cx);
+    }
+
+    /// The panes to keep for the next start: without the tabs on their way to a new
+    /// window, which that window keeps.
+    pub fn session_layout(&self) -> Layout {
+        let mut l = self.layout.clone();
+        for (pane, path) in &self.moving {
+            l.close(*pane, path);
+        }
+        l
     }
 
     /// Cmd+[ and Cmd+]: shows the note the focused pane showed before or after. A note
@@ -1852,6 +1864,7 @@ impl Render for Workspace {
         let p = look.palette;
         let style = note_view::editor_style(look);
         let window_w = window.viewport_size().width.as_f32();
+        let view_h = window.viewport_size().height;
         let docked = sidebar_beside(window_w, self.sidebar_hidden);
         let avail = (window_w - if docked { SIDEBAR_W } else { 0.0 }).max(0.0);
         self.area = Some(PaneArea {
@@ -1943,9 +1956,11 @@ impl Render for Workspace {
             )
             .child(main)
             .when_some(self.peek.clone(), |d, (card, at)| {
+                let (at, anchor) = card_place(at, view_h);
                 d.child(deferred(
                     anchored()
-                        .position(point(at.x, at.y + px(PEEK_BELOW)))
+                        .anchor(anchor)
+                        .position(at)
                         .snap_to_window()
                         .child(card),
                 ))
@@ -1983,9 +1998,6 @@ pub fn search_field(p: Palette) -> AnyElement {
         )
         .into_any_element()
 }
-
-/// How far below the pointer the card of a link starts, in px, so it clears the line.
-const PEEK_BELOW: f32 = 18.0;
 
 /// Sends `key` to whatever has the keyboard, for the smoke run.
 fn press(key: &str, cx: &mut AsyncWindowContext) {

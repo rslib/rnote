@@ -147,9 +147,9 @@ pub fn sources(rows: impl IntoIterator<Item = (String, usize)>) -> Vec<(String, 
     out
 }
 
-/// Opens a note from a list: the path, and true to open it in a split.
 use crate::peek::{LIST_PEEK, PeekFn};
 
+/// Opens a note from a list: the path, and true to open it in a split.
 pub type OpenNote = Rc<dyn Fn(&str, bool, &mut App)>;
 
 /// Shows a folder in the sidebar's tree: the folder's path.

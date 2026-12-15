@@ -5,7 +5,10 @@ use std::time::Duration;
 
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyView, App, Context, Entity, FontWeight, Subscription, Window, div, px};
+use gpui_kit::{
+    Anchor, AnyView, App, Context, Entity, FontWeight, Pixels, Point, Subscription, Window, div,
+    point, px,
+};
 
 use crate::fonts::UI;
 use crate::sidebar::tree;
@@ -21,6 +24,21 @@ const PEEK_W: f32 = 360.0;
 const PEEK_H: f32 = 240.0;
 /// The lines with text the card shows.
 const PEEK_LINES: usize = 8;
+
+/// How far below or above the pointer the card of a link starts, in px, so it clears
+/// the line and never sits under the pointer.
+const PEEK_GAP: f32 = 18.0;
+
+/// Where the card of a link under the pointer at `at` goes in a window `view_h` px
+/// high: below the pointer, or above it when the card has no room below.
+pub fn card_place(at: Point<Pixels>, view_h: Pixels) -> (Point<Pixels>, Anchor) {
+    let below = at.y + px(PEEK_GAP);
+    if below + px(PEEK_H) <= view_h {
+        (point(at.x, below), Anchor::TopLeft)
+    } else {
+        (point(at.x, at.y - px(PEEK_GAP)), Anchor::BottomLeft)
+    }
+}
 
 /// Builds the card for a note path, for a list row's hover.
 pub type PeekFn = Rc<dyn Fn(&str, &mut App) -> AnyView>;
@@ -135,6 +153,15 @@ mod tests {
         assert_eq!(opening("No title\nnext"), "No title\nnext");
         let long: String = (0..20).map(|i| format!("l{i}\n")).collect();
         assert_eq!(opening(&long).lines().count(), PEEK_LINES);
+    }
+
+    #[test]
+    fn the_card_goes_above_the_pointer_near_the_bottom() {
+        let h = px(800.0);
+        let (at, anchor) = card_place(point(px(100.0), px(200.0)), h);
+        assert_eq!((at.y, anchor), (px(218.0), Anchor::TopLeft));
+        let (at, anchor) = card_place(point(px(100.0), px(700.0)), h);
+        assert_eq!((at.y, anchor), (px(682.0), Anchor::BottomLeft));
     }
 
     #[test]

@@ -490,7 +490,7 @@ pub fn save_session(skip: Option<EntityId>, cx: &mut App) {
             Some(SavedWindow {
                 vault: w.vault().read(cx).path.clone(),
                 bounds: [b.origin.x, b.origin.y, b.size.width, b.size.height].map(|v| v.as_f32()),
-                layout: w.layout().clone(),
+                layout: w.session_layout(),
                 sidebar_hidden: w.sidebar_hidden(),
                 display: s.display.clone(),
             })

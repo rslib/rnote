@@ -879,3 +879,17 @@ fn a_cmd_rest_on_a_link_shows_the_card_of_its_note_until_it_leaves(cx: &mut Test
     rest(cx);
     assert_eq!(card(cx), None);
 }
+
+#[gpui_kit::test]
+fn a_tab_on_its_way_to_a_new_window_stays_out_of_the_session(cx: &mut TestAppContext) {
+    let _vault = setup(cx);
+    let (_win, ws) = window(cx);
+    ws.update(cx, |w, cx| {
+        w.open_note("A.md", cx);
+        w.open_note("B.md", cx);
+        w.moving.insert(key(0, "B.md"));
+    });
+    cx.update(|cx| crate::shell::save_session(None, cx));
+    let saved = cx.update(|cx| cx.global::<Saved>().app.windows[0].layout.paths().join(","));
+    assert_eq!(saved, "A.md", "the new window keeps it");
+}
