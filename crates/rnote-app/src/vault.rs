@@ -408,7 +408,7 @@ struct RenameUndo {
 }
 
 pub struct Vault {
-    /// The folder, as the user opened it.
+    /// The vault's real folder path, with links resolved.
     pub path: String,
     /// The engine's name for the vault, once it has opened it.
     pub name: Option<String>,
@@ -625,7 +625,11 @@ impl Vault {
     /// A window opened the vault: it goes to the top of the recent vaults, saved.
     pub fn touch_recent(&self, cx: &mut App) {
         let app = &mut cx.global_mut::<Saved>().app;
-        if app.recent.first() == Some(&self.path) {
+        // A link to this folder, saved before vaults took their real path, goes.
+        let had = app.recent.len();
+        app.recent
+            .retain(|r| *r == self.path || folder_key(r) != self.path);
+        if app.recent.first() == Some(&self.path) && app.recent.len() == had {
             self.persist(cx);
             return;
         }

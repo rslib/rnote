@@ -612,3 +612,19 @@ fn a_tab_dragged_and_let_go_inside_the_window_stays(cx: &mut TestAppContext) {
     assert_eq!(window_count(cx), 1);
     assert_eq!(a.read_with(cx, |w, _| w.layout.panes.clone()), before);
 }
+
+#[gpui_kit::test]
+fn a_saved_link_to_the_vault_folder_leaves_the_recent_list(cx: &mut TestAppContext) {
+    let (_vault, data) = setup_in(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let (real, link) = (dir.path().join("real"), dir.path().join("link"));
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let real = vault::folder_key(&real.to_string_lossy());
+    cx.update(|cx| {
+        cx.global_mut::<Saved>().app.recent = vec![link.to_string_lossy().into_owned()];
+        let v = cx.new(|cx| Vault::bare(real.clone(), cx));
+        v.update(cx, |v, cx| v.touch_recent(cx));
+    });
+    assert_eq!(AppState::load(&AppState::path_in(&data)).recent, [real]);
+}
