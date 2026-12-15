@@ -15,8 +15,8 @@ use std::process::exit;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+use crate::engine::stop_and_exit;
 use gpui_kit::{App, Entity, Global, Modifiers, MouseButton, point, px};
-use rnote_client::proto::Op;
 
 use crate::sidebar::tree;
 use crate::style::{BUTTON_GAP, HEADER_H, SIDEBAR_W, TOGGLE_HIT, sidebar_docked, toggle_x};
@@ -122,19 +122,8 @@ fn stop(cx: &mut App) {
     if std::env::var("RNOTE_SHOT_KEEP_ENGINE").is_ok_and(|v| v == "1") {
         exit(0);
     }
-    let stop = cx
-        .global::<EngineHandle>()
-        .0
-        .call::<serde_json::Value>(None, Op::Shutdown);
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(2));
-        exit(0);
-    });
-    cx.spawn(async move |_| {
-        let _ = stop.await;
-        exit(0);
-    })
-    .detach();
+    let engine = cx.global::<EngineHandle>().0.clone();
+    stop_and_exit(&engine, 0, cx);
 }
 
 /// Sets the shot's layout once the vault's tree is in, then prints `ready` when its

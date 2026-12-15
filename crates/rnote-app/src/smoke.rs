@@ -14,12 +14,11 @@
 //! the linked note and quits at once; the quit must save that last edit first.
 
 use std::collections::BTreeSet;
-use std::process::exit;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::engine::stop_and_exit;
 use gpui_kit::{App, Global};
-use rnote_client::proto::Op;
 
 use crate::engine::Engine;
 
@@ -112,14 +111,8 @@ pub fn mark(cx: &mut App, step: &'static str) {
             fail(cx, &format!("`{step}` before the steps {missing:?}"));
             return;
         }
-        let s = cx.global_mut::<Smoke>();
-        // The engine of a smoke run is private (its runtime folder is a temp one).
-        let stop = s.engine.call::<serde_json::Value>(None, Op::Shutdown);
-        cx.spawn(async move |cx| {
-            let _ = stop.await;
-            cx.update(|_| exit(0));
-        })
-        .detach();
+        let engine = cx.global::<Smoke>().engine.clone();
+        stop_and_exit(&engine, 0, cx);
     }
 }
 
@@ -136,17 +129,8 @@ pub fn fail(cx: &mut App, msg: &str) {
         return;
     };
     eprintln!("smoke: {msg}");
-    let stop = s.engine.call::<serde_json::Value>(None, Op::Shutdown);
-    // A hung engine must not keep the run alive.
-    std::thread::spawn(|| {
-        std::thread::sleep(Duration::from_secs(2));
-        exit(1);
-    });
-    cx.spawn(async move |_| {
-        let _ = stop.await;
-        exit(1);
-    })
-    .detach();
+    let engine = s.engine.clone();
+    stop_and_exit(&engine, 1, cx);
 }
 
 #[cfg(test)]

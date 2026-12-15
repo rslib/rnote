@@ -185,3 +185,19 @@ impl Engine {
         (Watch { task }, rx)
     }
 }
+
+/// Stops `engine`, then exits the app with `code`. A scripted run (`--smoke`, `--shot`)
+/// owns a private engine, so it must not leave it running; an engine that does not
+/// answer in 2 s does not keep the app alive.
+pub fn stop_and_exit(engine: &Engine, code: i32, cx: &mut gpui_kit::App) {
+    let stop = engine.call::<serde_json::Value>(None, Op::Shutdown);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(2));
+        std::process::exit(code);
+    });
+    cx.spawn(async move |_| {
+        let _ = stop.await;
+        std::process::exit(code);
+    })
+    .detach();
+}
