@@ -57,6 +57,7 @@ pub struct Shell {
     _appearance: Subscription,
     _moved: Subscription,
     _moved_screen: Subscription,
+    _active: Subscription,
 }
 
 /// How long a quit, a window close or a tab move waits for unsaved edits to reach the disk.
@@ -212,6 +213,7 @@ async fn move_tab(
         notice(format!("Cannot open a new window: {e}"), cx);
         return;
     }
+    source.update(cx, |w, _| w.handed_over(key)).ok();
     // Edits typed while the window opened save before the tab leaves; the new
     // window's editor takes them from the disk.
     if cx
@@ -632,6 +634,14 @@ impl Shell {
         let moved_screen = cx.observe_window_display(window, |this, window, cx| {
             this.display = display_uuid(window, cx);
         });
+        // A Cmd that goes up in another app never reaches this window.
+        let active = cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active()
+                && let Some(ws) = this.workspace().cloned()
+            {
+                ws.update(cx, |w, cx| w.drop_peek(cx));
+            }
+        });
         let me = cx.entity().downgrade();
         let shells = &mut cx.default_global::<Shells>().0;
         shells.retain(|s| s.upgrade().is_some());
@@ -692,6 +702,7 @@ impl Shell {
             _appearance: appearance,
             _moved: moved,
             _moved_screen: moved_screen,
+            _active: active,
         };
         if let Some(path) = vault {
             shell.open_vault(path, note, window, cx);

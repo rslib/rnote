@@ -887,11 +887,15 @@ fn a_tab_on_its_way_to_a_new_window_stays_out_of_the_session(cx: &mut TestAppCon
     ws.update(cx, |w, cx| {
         w.open_note("A.md", cx);
         w.open_note("B.md", cx);
-        w.moving.insert(key(0, "B.md"));
+        w.begin_move(Some(key(0, "B.md")));
     });
-    cx.update(|cx| crate::shell::save_session(None, cx));
-    let saved = cx.update(|cx| cx.global::<Saved>().app.windows[0].layout.paths().join(","));
-    assert_eq!(saved, "A.md", "the new window keeps it");
+    let saved = |cx: &mut TestAppContext| {
+        cx.update(|cx| crate::shell::save_session(None, cx));
+        cx.update(|cx| cx.global::<Saved>().app.windows[0].layout.paths().join(","))
+    };
+    assert_eq!(saved(cx), "A.md,B.md", "no new window shows it yet");
+    ws.update(cx, |w, _| w.handed_over(&key(0, "B.md")));
+    assert_eq!(saved(cx), "A.md", "the new window keeps it");
 }
 
 #[gpui_kit::test]

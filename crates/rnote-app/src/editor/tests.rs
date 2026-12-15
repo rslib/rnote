@@ -343,6 +343,55 @@ fn cmd_over_a_wiki_link_names_it_until_the_pointer_or_cmd_leaves(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn a_scroll_forgets_the_link_and_a_forgotten_link_names_itself_again(cx: &mut TestAppContext) {
+    let note: String = std::iter::once("[[Target]]\n".to_string())
+        .chain((0..200).map(|i| format!("line {i}\n")))
+        .collect();
+    let (view, cx) = open(cx, &note);
+    let log = events(&view, cx);
+    let hover = |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).hover_link());
+    let in_link = spot(&view, 3, cx);
+    cx.simulate_mouse_move(in_link, None, Modifiers::command());
+    assert!(hover(cx).is_some());
+    cx.simulate_event(ScrollEvent {
+        position: in_link,
+        delta: ScrollDelta::Pixels(point(px(0.0), px(-300.0))),
+        ..Default::default()
+    });
+    assert_eq!(
+        hover(cx),
+        None,
+        "a scroll moves the text from under the pointer"
+    );
+    draw(cx);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.scroll_to_line(0, cx)));
+    draw(cx);
+    cx.simulate_mouse_move(in_link, None, Modifiers::command());
+    assert!(hover(cx).is_some());
+    let before = log.borrow().len();
+    cx.update(|_, cx| view.update(cx, |v, _| v.forget_hover()));
+    cx.simulate_mouse_move(in_link, None, Modifiers::command());
+    assert_eq!(log.borrow().len(), before + 1, "the same link speaks again");
+}
+
+#[gpui_kit::test]
+fn cmd_past_the_end_of_a_wrapped_row_names_nothing(cx: &mut TestAppContext) {
+    let note = "[[Target]]".repeat(80);
+    let (view, cx) = open(cx, &note);
+    let first = spot(&view, 0, cx);
+    let wrap = (1..note.len())
+        .find(|&b| spot(&view, b, cx).y > first.y)
+        .expect("the line wraps");
+    // The last glyph of the first row is in a link, and right of it is margin.
+    let last = spot(&view, wrap - 1, cx);
+    let margin = point(last.x + px(400.0), last.y);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.hover_at(Some(margin), true, cx)));
+    assert_eq!(cx.update(|_, cx| view.read(cx).hover_link()), None);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.hover_at(Some(last), true, cx)));
+    assert!(cx.update(|_, cx| view.read(cx).hover_link()).is_some());
+}
+
+#[gpui_kit::test]
 fn cmd_left_of_a_line_that_starts_with_a_link_names_nothing(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "[[Target]] first");
     let start = spot(&view, 0, cx);

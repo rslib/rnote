@@ -1489,7 +1489,18 @@ impl EditorView {
         let on_row = at.y >= c.origin.y && at.y < c.origin.y + c.size.height;
         // A point left of the text hits the line's first byte, whose caret is right of it.
         let in_text = at.x + px(HOVER_SLACK) >= c.origin.x;
-        (on_row && in_text).then(|| self.link_at(byte)).flatten()
+        // Past a wrapped row's end the hit is its last glyph, whose right edge is left
+        // of the point; that edge draws at the end of the row, as an upstream caret.
+        let buf = self.editor.buffer();
+        let mut next = (byte + 1).min(buf.len());
+        while !buf.is_char_boundary(next) {
+            next += 1;
+        }
+        let right = self.caret_rect(next, true)?.origin.x;
+        let in_glyph = at.x <= right + px(HOVER_SLACK);
+        (on_row && in_text && in_glyph)
+            .then(|| self.link_at(byte))
+            .flatten()
     }
 
     fn on_mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {

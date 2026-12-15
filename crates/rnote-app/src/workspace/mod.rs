@@ -157,6 +157,8 @@ pub struct Workspace {
     held: Vec<Entity<EditorView>>,
     /// Tabs on their way to a new window.
     moving: HashSet<EdKey>,
+    /// Moving tabs whose new window is open, so that window keeps them for the session.
+    handed: HashSet<EdKey>,
     /// A notice about what this window did; the vault's notices show in every window.
     notice: Option<String>,
     notice_task: Option<Task<()>>,
@@ -233,6 +235,7 @@ impl Workspace {
             smoke_edit: false,
             held: Vec::new(),
             moving: HashSet::new(),
+            handed: HashSet::new(),
             notice: None,
             notice_task: None,
             peek: None,
@@ -353,6 +356,8 @@ impl Workspace {
 
     pub fn set_sidebar_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
         self.sidebar_hidden = hidden;
+        // The sidebar can take the room of a pane, and the editor under a card with it.
+        self.drop_peek(cx);
         cx.notify();
     }
 
@@ -360,7 +365,7 @@ impl Workspace {
     /// itself only from the main window.
     fn layout_changed(&mut self, cx: &mut Context<Self>) {
         // The editor under a card may leave the screen with no word of it.
-        self.hover_link(None, cx);
+        self.drop_peek(cx);
         self.history.track(&self.layout);
         let layout = self.is_main(cx).then(|| self.layout.clone());
         self.vault.update(cx, |v, cx| v.keep_state(layout, cx));
@@ -545,11 +550,11 @@ impl Workspace {
         self.remember_current(cx);
     }
 
-    /// The panes to keep for the next start: without the tabs on their way to a new
-    /// window, which that window keeps.
+    /// The panes to keep for the next start: without the moving tabs that a new
+    /// window already shows, which that window keeps.
     pub fn session_layout(&self) -> Layout {
         let mut l = self.layout.clone();
-        for (pane, path) in &self.moving {
+        for (pane, path) in &self.handed {
             l.close(*pane, path);
         }
         l
@@ -610,9 +615,15 @@ impl Workspace {
         self.moving.insert(key.clone()).then_some(key)
     }
 
+    /// The new window of moving tab `key` is open and shows it.
+    pub fn handed_over(&mut self, key: &EdKey) {
+        self.handed.insert(key.clone());
+    }
+
     /// The move of `key` ended, done or not.
     pub fn end_move(&mut self, key: &EdKey) {
         self.moving.remove(key);
+        self.handed.remove(key);
     }
 
     /// The tab that Move tab to new window takes: `tab` while it is still open, else
