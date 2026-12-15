@@ -472,6 +472,15 @@ impl Workspace {
         }));
     }
 
+    /// Hides the card of a link, and lets each editor forget its link, so Cmd on the
+    /// same link shows the card again.
+    pub fn drop_peek(&mut self, cx: &mut Context<Self>) {
+        self.hover_link(None, cx);
+        for ed in self.eds.open.values() {
+            ed.view.update(cx, |e, _| e.forget_hover());
+        }
+    }
+
     /// Cmd+click on a link: opens its note in a new tab, or in a new pane with `split`.
     fn open_link(&mut self, target: &str, split: bool, cx: &mut Context<Self>) {
         let Some(path) = self.vault.read(cx).resolve_link(target) else {

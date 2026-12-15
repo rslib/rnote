@@ -1465,6 +1465,12 @@ impl EditorView {
         self.hover.clone()
     }
 
+    /// Forgets the link under the pointer with no word of it, as when the card closed
+    /// from outside, so the next Cmd on that link shows the card again.
+    pub fn forget_hover(&mut self) {
+        self.hover = None;
+    }
+
     /// Notes the link under `at` when `cmd` is held, and says so when that changes.
     fn hover_at(&mut self, at: Option<Point<Pixels>>, cmd: bool, cx: &mut Context<Self>) {
         let now = at
@@ -1893,7 +1899,8 @@ impl Render for EditorView {
                     this.hover_at(None, false, cx);
                 }
             }))
-            // Every editor in the window hears a Cmd press; only the one under the pointer acts.
+            // Only the editor with the keyboard hears Cmd, and acts when the pointer is on it;
+            // the shell hides the card when Cmd goes up anywhere.
             .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, window, cx| {
                 if this.pointer_in {
                     let at = window.mouse_position();

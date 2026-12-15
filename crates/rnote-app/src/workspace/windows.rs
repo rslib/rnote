@@ -893,3 +893,20 @@ fn a_tab_on_its_way_to_a_new_window_stays_out_of_the_session(cx: &mut TestAppCon
     let saved = cx.update(|cx| cx.global::<Saved>().app.windows[0].layout.paths().join(","));
     assert_eq!(saved, "A.md", "the new window keeps it");
 }
+
+#[gpui_kit::test]
+fn letting_go_of_cmd_anywhere_hides_the_card(cx: &mut TestAppContext) {
+    let _vault = setup(cx);
+    let (win, ws) = window(cx);
+    draw(win, cx);
+    ws.update(cx, |w, cx| {
+        w.hover_link(Some(("B".into(), point(px(200.), px(300.)))), cx)
+    });
+    cx.executor().advance_clock(crate::peek::EDITOR_PEEK);
+    cx.run_until_parked();
+    assert!(ws.read_with(cx, |w, _| w.peek.is_some()));
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.simulate_modifiers_change(Modifiers::command());
+    vcx.simulate_modifiers_change(Modifiers::none());
+    assert!(ws.read_with(cx, |w, _| w.peek.is_none()));
+}

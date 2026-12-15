@@ -7,9 +7,9 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, App, AsyncApp, Bounds, Context, DisplayId, Entity, EntityId, FocusHandle,
-    Focusable, Global, MouseButton, NavigationDirection, PathPromptOptions, Pixels, Point, Size,
-    Subscription, Task, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowControlArea,
-    WindowKind, WindowOptions, div, point, px, size,
+    Focusable, Global, ModifiersChangedEvent, MouseButton, NavigationDirection, PathPromptOptions,
+    Pixels, Point, Size, Subscription, Task, TitlebarOptions, WeakEntity, Window, WindowBounds,
+    WindowControlArea, WindowKind, WindowOptions, div, point, px, size,
 };
 
 use crate::actions::{
@@ -56,6 +56,7 @@ pub struct Shell {
     display: Option<String>,
     _appearance: Subscription,
     _moved: Subscription,
+    _moved_screen: Subscription,
 }
 
 /// How long a quit, a window close or a tab move waits for unsaved edits to reach the disk.
@@ -627,6 +628,10 @@ impl Shell {
             this.bounds = window.bounds();
             this.display = display_uuid(window, cx);
         });
+        // macOS tells of a new display apart from the move, in either order.
+        let moved_screen = cx.observe_window_display(window, |this, window, cx| {
+            this.display = display_uuid(window, cx);
+        });
         let me = cx.entity().downgrade();
         let shells = &mut cx.default_global::<Shells>().0;
         shells.retain(|s| s.upgrade().is_some());
@@ -686,6 +691,7 @@ impl Shell {
             display: display_uuid(window, cx),
             _appearance: appearance,
             _moved: moved,
+            _moved_screen: moved_screen,
         };
         if let Some(path) = vault {
             shell.open_vault(path, note, window, cx);
@@ -1036,6 +1042,14 @@ impl Render for Shell {
         let root = h_flex()
             .key_context("Shell")
             .track_focus(&self.focus)
+            // Cmd goes up to the focused editor alone; the card may be over another pane.
+            .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, _, cx| {
+                if !e.modifiers.platform
+                    && let Some(ws) = this.workspace().cloned()
+                {
+                    ws.update(cx, |w, cx| w.drop_peek(cx));
+                }
+            }))
             .size_full()
             .bg(fill(p.paper))
             .text_color(fill(p.ink))
@@ -1657,6 +1671,31 @@ mod tests {
         cx.executor().advance_clock(SESSION_EVERY);
         cx.run_until_parked();
         assert_eq!(paths(cx), ["A.md,B.md"], "a change saves at the next tick");
+    }
+
+    #[gpui_kit::test]
+    fn only_a_run_that_is_not_scripted_saves_its_windows_now_and_then(cx: &mut TestAppContext) {
+        let _vault = setup(cx);
+        let opening = || Opening {
+            vault: Some(crate::workspace::windows::VAULT.into()),
+            bounds: b(0., 0., 900., 700.),
+            display: None,
+            restore: None,
+        };
+        let saved =
+            |cx: &mut TestAppContext| cx.update(|cx| cx.global::<Saved>().app.windows.len());
+        cx.update(|cx| cx.set_global(Scripted));
+        let _first = cx.update(|cx| open_planned(vec![opening()], cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(SESSION_EVERY);
+        cx.run_until_parked();
+        assert_eq!(saved(cx), 0, "a scripted run keeps the user's session");
+        cx.update(|cx| cx.remove_global::<Scripted>());
+        let _second = cx.update(|cx| open_planned(vec![opening()], cx));
+        cx.run_until_parked();
+        cx.executor().advance_clock(SESSION_EVERY);
+        cx.run_until_parked();
+        assert_eq!(saved(cx), 2);
     }
 
     #[gpui_kit::test]
