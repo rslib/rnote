@@ -41,6 +41,9 @@ A second Cmd+Q quits without them.
 
 Each pane stays at least 480 px wide and 280 px high.
 A split to the right that leaves less room splits down, and a split with no room in either way shows "No room for another split".
+When the window gets narrower, panes side by side show stacked.
+When there is no room to stack them, the pane with the focus fills the window, and Ctrl+Cmd+arrows show the other one.
+The window keeps the side by side panes, so they come back when it gets wider.
 A split shows the same note in both panes.
 The copy in the new pane is a preview tab with an italic title, and the next note you open in that pane takes its place.
 
@@ -81,8 +84,10 @@ Find ignores case unless the query has a capital letter.
 | Triple click | Select the line |
 | Cmd+click on a wiki link | Open the linked note in a tab of this pane |
 | Cmd+Option+click on a wiki link | Open the linked note in a split to the right |
+| Hold Cmd and point at a wiki link | Show the start of the linked note after 300 ms |
 
 A plain click on a link moves the caret, so you can edit the link text.
+In backlinks, the Files tree and Recent, the pointer on a note for 600 ms shows the start of the note.
 
 ## In the finder
 
@@ -116,8 +121,10 @@ The tab's edits save first, and the new window shows only that note.
 When an edit cannot save, the tab stays and the app shows "Move the tab after its edits are saved."
 Each window on a vault has its own panes and tabs.
 The next start opens each window that was open at the last quit, with its tabs, splits, sidebar and size.
+The app also saves the windows every 10 seconds, so a crash loses at most the last 10 seconds of them.
 A window whose vault folder is gone stays closed.
-Each window opens on the main display, so a window from a second display moves there.
+Each window opens on the display it was on; when that display is gone, it opens on the main display.
+When a window cannot open, the first window that opens says so.
 `rnote <folder>` opens only that vault.
 To open only the newest vault with its last note, add `startup = "last_note"` to the theme file (Cmd+,).
 
