@@ -1466,10 +1466,54 @@ fn cmd_over_the_find_bar_names_no_link_under_it(cx: &mut TestAppContext) {
         .expect("the first row reaches under the bar");
     cx.simulate_mouse_move(under, None, Modifiers::command());
     assert!(cx.update(|_, cx| view.read(cx).hover_link()).is_some());
-    cx.update(|_, cx| view.update(cx, |v, _| v.forget_hover()));
-    cx.simulate_keystrokes("cmd-f");
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_find(window, cx)));
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).hover_link()),
+        None,
+        "the bar opens over the link"
+    );
     draw(cx);
     cx.simulate_mouse_move(under, None, Modifiers::none());
+    cx.simulate_mouse_move(under, None, Modifiers::command());
+    assert_eq!(cx.update(|_, cx| view.read(cx).hover_link()), None);
+    cx.simulate_modifiers_change(Modifiers::none());
+    cx.simulate_modifiers_change(Modifiers::command());
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).hover_link()),
+        None,
+        "a Cmd press"
+    );
+}
+
+#[gpui_kit::test]
+fn a_link_named_after_a_key_is_let_go_on_the_find_bar(cx: &mut TestAppContext) {
+    let (view, cx) = open_findable(cx, &"[[Target]] ".repeat(40));
+    cx.simulate_resize(size(px(WIDTH), px(400.0)));
+    draw(cx);
+    let first = spot(&view, 0, cx);
+    let under = cx
+        .update(|_, cx| {
+            let v = view.read(cx);
+            (1..40 * 11)
+                .filter_map(|b| v.caret_bounds(b))
+                .map(|c| point(c.origin.x + px(1.0), c.origin.y + c.size.height / 2.0))
+                .take_while(|p| p.y == first.y)
+                .filter(|p| p.x > px(WIDTH - 150.0) && v.link_under(*p).is_some())
+                .last()
+        })
+        .expect("the first row reaches under the bar");
+    cx.update(|window, cx| view.update(cx, |v, cx| v.open_find(window, cx)));
+    cx.update(|window, cx| {
+        let f = view.read(cx).focus.clone();
+        window.focus(&f, cx);
+    });
+    draw(cx);
+    let beside = spot(&view, 3, cx);
+    cx.simulate_mouse_move(beside, None, Modifiers::none());
+    cx.simulate_keystrokes("right");
+    draw(cx);
+    cx.simulate_modifiers_change(Modifiers::command());
+    assert!(cx.update(|_, cx| view.read(cx).hover_link()).is_some());
     cx.simulate_mouse_move(under, None, Modifiers::command());
     assert_eq!(cx.update(|_, cx| view.read(cx).hover_link()), None);
 }
