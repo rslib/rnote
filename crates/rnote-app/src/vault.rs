@@ -334,10 +334,13 @@ impl Global for Vaults {}
 /// The vault at `path`: the one a window shows now, else a new one. A vault drops with
 /// its last window.
 pub fn open(path: String, cx: &mut App) -> Entity<Vault> {
+    // The real path names the vault everywhere, so its saved state and its place in
+    // the recent list are the same through a link.
+    let path = folder_key(&path);
     let live = cx
         .default_global::<Vaults>()
         .0
-        .get(&folder_key(&path))
+        .get(&path)
         .and_then(WeakEntity::upgrade);
     live.unwrap_or_else(|| {
         let vault = cx.new(|cx| Vault::new(path, cx));

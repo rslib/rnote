@@ -19,7 +19,7 @@ use crate::engine::stop_and_exit;
 use gpui_kit::{App, Entity, Global, Modifiers, MouseButton, point, px};
 
 use crate::sidebar::tree;
-use crate::style::{BUTTON_GAP, HEADER_H, SIDEBAR_W, TOGGLE_HIT, sidebar_docked, toggle_x};
+use crate::style::first_tab_point;
 use crate::vault::{EngineHandle, NoteBody, Vault};
 use crate::workspace::layout::{Axis, Dir};
 use crate::workspace::{Workspace, click};
@@ -33,9 +33,6 @@ const END_LINES: usize = 14;
 /// The heading that `tasks` puts near the top, and the lines it keeps above it.
 const TASKS_AT: &str = "## Plan";
 const TASKS_ABOVE: usize = 3;
-/// How far into the first tab `menu` right-clicks, after the sidebar or the title
-/// bar's buttons.
-const MENU_TAB_IN: f32 = 48.0;
 const POLL: Duration = Duration::from_millis(50);
 
 /// The layout of a shot.
@@ -201,11 +198,8 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
             Layout::Menu => cx.update(|cx| {
                 for w in cx.windows() {
                     w.update(cx, |_, window, cx| {
-                        let docked = sidebar_docked(window.viewport_size().width.as_f32());
-                        // A narrow window's strip starts after the sidebar and search buttons.
-                        let buttons = toggle_x() + 2.0 * TOGGLE_HIT + BUTTON_GAP;
-                        let start = if docked { SIDEBAR_W } else { buttons };
-                        let at = point(px(start + MENU_TAB_IN), px(HEADER_H / 2.0));
+                        let (x, y) = first_tab_point(window.viewport_size().width.as_f32());
+                        let at = point(px(x), px(y));
                         click(window, at, MouseButton::Right, Modifiers::default(), cx)
                     })
                     .ok();

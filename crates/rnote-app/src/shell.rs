@@ -22,7 +22,7 @@ use crate::fonts::{UI, tabular};
 use crate::sidebar::Sidebar;
 use crate::smoke;
 use crate::state::Saved;
-use crate::style::{HEADER_H, SIDEBAR_W, TRAFFIC_LIGHTS, UI_PX, sidebar_docked};
+use crate::style::{HEADER_H, SIDEBAR_W, TRAFFIC_LIGHTS, UI_PX, first_tab_point, sidebar_docked};
 use crate::theme::{self, Color, Look, fill, tint};
 use crate::vault::{self, EngineHandle, Vault};
 use crate::workspace::layout::{Axis, Dir};
@@ -61,9 +61,6 @@ pub const MOVE_UNSAVED: &str = "Move the tab after its edits are saved.";
 
 /// How far right and down a moved tab's window opens from the window it left, in px.
 const MOVED_OFFSET: f32 = 32.0;
-/// Where the pointer sits in a window made by a tab drop: over the top strip, near
-/// its left end.
-const DROP_GRIP: (f32, f32) = (120.0, HEADER_H / 2.0);
 
 /// Set in a scripted run (`--smoke`, `--bench`, `--shot`): no window takes the keyboard.
 pub struct Scripted;
@@ -251,14 +248,15 @@ fn moved_bounds(at: Bounds<Pixels>, display: Option<Bounds<Pixels>>) -> Bounds<P
     if fits { moved } else { at }
 }
 
-/// The window of a dropped tab: `size`, with the pointer `at` over its tab strip,
+/// The window of a dropped tab: `size`, with the pointer `at` over its one tab,
 /// moved in to stay on `display`.
 fn dropped_bounds(
     size: Size<Pixels>,
     at: Point<Pixels>,
     display: Option<Bounds<Pixels>>,
 ) -> Bounds<Pixels> {
-    let mut origin = at - point(px(DROP_GRIP.0), px(DROP_GRIP.1));
+    let (x, y) = first_tab_point(size.width.as_f32());
+    let mut origin = at - point(px(x), px(y));
     if let Some(d) = display {
         origin.x = origin.x.min(d.right() - size.width).max(d.left());
         origin.y = origin.y.min(d.bottom() - size.height).max(d.top());
@@ -972,7 +970,8 @@ mod tests {
             size(px(1920.), px(1080.)),
         ));
         let at = |x: f32, y: f32| dropped_bounds(win, point(px(x), px(y)), display).origin;
-        let grip = point(px(DROP_GRIP.0), px(DROP_GRIP.1));
+        let (x, y) = crate::style::first_tab_point(800.);
+        let grip = point(px(x), px(y));
         assert_eq!(at(500., 300.), point(px(500.), px(300.)) - grip);
         assert_eq!(
             at(1900., 1070.),

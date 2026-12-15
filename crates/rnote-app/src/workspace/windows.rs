@@ -492,6 +492,13 @@ fn a_link_to_a_vault_folder_opens_the_same_vault(cx: &mut TestAppContext) {
     });
     let opened = cx.update(|cx| vault::open(link.to_string_lossy().into_owned(), cx));
     assert_eq!(opened, shown);
+    let (real, link) = (real.to_string_lossy(), link.to_string_lossy());
+    assert_eq!(
+        vault::folder_key(&link),
+        vault::folder_key(&real),
+        "a vault opened through the link is saved under the real path"
+    );
+    assert_ne!(vault::folder_key(&link), link);
 }
 
 #[gpui_kit::test]

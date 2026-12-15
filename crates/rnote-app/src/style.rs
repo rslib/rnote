@@ -54,6 +54,20 @@ pub fn toggle_x() -> f32 {
     LIGHTS_END + TOGGLE_GAP - (TOGGLE_HIT - TOGGLE_ICON) / 2.0
 }
 
+/// A point on the first tab of a window `window_w` wide: after the docked sidebar, or
+/// after the sidebar and search buttons of a narrow window.
+pub fn first_tab_point(window_w: f32) -> (f32, f32) {
+    let strip = if sidebar_docked(window_w) {
+        SIDEBAR_W
+    } else {
+        toggle_x() + 2.0 * TOGGLE_HIT + BUTTON_GAP
+    };
+    (strip + FIRST_TAB_IN, HEADER_H / 2.0)
+}
+
+/// How far into the first tab `first_tab_point` lands.
+const FIRST_TAB_IN: f32 = 48.0;
+
 /// The sidebar.
 pub const SIDEBAR_W: f32 = 250.0;
 /// Below this window width the sidebar hides and opens over the page.
