@@ -201,6 +201,14 @@ impl EditorView {
                 this.caret_on = true;
                 cx.notify();
             }),
+            // gpui ends no hover when the window goes to the back, and the pointer may go
+            // anywhere; the next move over the text brings it back.
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.pointer_in = false;
+                    this.hover_at(None, false, cx);
+                }
+            }),
         ];
         EditorView {
             editor: Editor::new(text),
@@ -1514,6 +1522,8 @@ impl EditorView {
 
     fn on_mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !self.dragging || e.pressed_button != Some(MouseButton::Left) {
+            // The hover did not end at the back, so it does not start again on the move.
+            self.pointer_in = true;
             self.hover_at(Some(e.position), e.modifiers.platform, cx);
             return;
         }

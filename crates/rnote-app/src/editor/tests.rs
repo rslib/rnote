@@ -470,8 +470,13 @@ fn cmd_after_the_window_went_inactive_names_no_link_until_the_pointer_moves(
     assert!(hover(cx).is_some());
     cx.simulate_modifiers_change(Modifiers::none());
     cx.deactivate_window();
+    // The test window puts the pointer at 0,0 here, so check the flag itself.
+    assert!(
+        !cx.update(|_, cx| view.read(cx).pointer_in),
+        "the pointer may be in another app"
+    );
     cx.simulate_modifiers_change(Modifiers::command());
-    assert_eq!(hover(cx), None, "the pointer may be in another app");
+    assert_eq!(hover(cx), None);
     cx.simulate_modifiers_change(Modifiers::none());
     cx.simulate_mouse_move(in_link, None, Modifiers::none());
     cx.simulate_modifiers_change(Modifiers::command());
