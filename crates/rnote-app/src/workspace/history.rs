@@ -27,6 +27,18 @@ pub enum Walk {
     Forward,
 }
 
+impl Trail {
+    /// No note twice in a row, and no step to the note on screen.
+    fn clean(&mut self) {
+        for list in [&mut self.back, &mut self.forward] {
+            list.dedup();
+            while list.last().is_some() && list.last() == self.shown.as_ref() {
+                list.pop();
+            }
+        }
+    }
+}
+
 impl History {
     /// Notes what each pane of `layout` shows now: a pane that shows another note than
     /// before puts the old one behind it and forgets the notes ahead.
@@ -46,19 +58,27 @@ impl History {
                 t.forward.clear();
             }
             t.shown = now;
+            t.clean();
         }
     }
 
     /// Takes one step `way` in pane `id` and gives the note to show there, which
-    /// counts as shown. None when nothing is that way.
-    pub fn walk(&mut self, id: PaneId, way: Walk) -> Option<String> {
+    /// counts as shown. Notes that `keep` refuses on the way are forgotten. None, with
+    /// the trail as it was but for those notes, when nothing is that way.
+    pub fn walk(&mut self, id: PaneId, way: Walk, keep: impl Fn(&str) -> bool) -> Option<String> {
         let t = self.0.get_mut(&id)?;
         let (from, to) = match way {
             Walk::Back => (&mut t.back, &mut t.forward),
             Walk::Forward => (&mut t.forward, &mut t.back),
         };
-        let next = from.pop()?;
+        let next = loop {
+            let p = from.pop()?;
+            if keep(&p) {
+                break p;
+            }
+        };
         to.extend(t.shown.replace(next.clone()));
+        t.clean();
         Some(next)
     }
 
@@ -69,6 +89,7 @@ impl History {
                 *p = n;
             }
         });
+        self.0.values_mut().for_each(Trail::clean);
     }
 
     /// A note or folder went: every trail forgets it, and a step that would show the
@@ -78,17 +99,11 @@ impl History {
         for t in self.0.values_mut() {
             for list in [&mut t.back, &mut t.forward] {
                 list.retain(|p| !gone(p));
-                list.dedup();
             }
             if t.shown.as_ref().is_some_and(gone) {
                 t.shown = None;
             }
-            if t.back.last() == t.shown.as_ref() {
-                t.back.pop();
-            }
-            if t.forward.last() == t.shown.as_ref() {
-                t.forward.pop();
-            }
+            t.clean();
         }
     }
 
@@ -119,16 +134,16 @@ mod tests {
             shown(&mut l, &mut h, p);
         }
         let id = l.focused;
-        assert_eq!(h.walk(id, Walk::Back).as_deref(), Some("b.md"));
-        assert_eq!(h.walk(id, Walk::Back).as_deref(), Some("a.md"));
-        assert_eq!(h.walk(id, Walk::Back), None);
-        assert_eq!(h.walk(id, Walk::Forward).as_deref(), Some("b.md"));
+        assert_eq!(h.walk(id, Walk::Back, |_| true).as_deref(), Some("b.md"));
+        assert_eq!(h.walk(id, Walk::Back, |_| true).as_deref(), Some("a.md"));
+        assert_eq!(h.walk(id, Walk::Back, |_| true), None);
+        assert_eq!(h.walk(id, Walk::Forward, |_| true).as_deref(), Some("b.md"));
         // The window shows the note the walk gave; a new note forgets the notes ahead.
         l.select_tab(2);
         h.track(&l);
         shown(&mut l, &mut h, "d.md");
-        assert_eq!(h.walk(id, Walk::Forward), None);
-        assert_eq!(h.walk(id, Walk::Back).as_deref(), Some("b.md"));
+        assert_eq!(h.walk(id, Walk::Forward, |_| true), None);
+        assert_eq!(h.walk(id, Walk::Back, |_| true).as_deref(), Some("b.md"));
     }
 
     #[test]
@@ -141,8 +156,15 @@ mod tests {
         h.remove("a2.md");
         h.remove("a.md");
         let id = l.focused;
-        assert_eq!(h.walk(id, Walk::Back).as_deref(), Some("Docs/b.md"));
-        assert_eq!(h.walk(id, Walk::Back), None, "b twice in a row is one step");
+        assert_eq!(
+            h.walk(id, Walk::Back, |_| true).as_deref(),
+            Some("Docs/b.md")
+        );
+        assert_eq!(
+            h.walk(id, Walk::Back, |_| true),
+            None,
+            "b twice in a row is one step"
+        );
     }
 
     #[test]
@@ -156,5 +178,61 @@ mod tests {
         h.track(&l);
         assert_eq!(l.panes.len(), 1);
         assert_eq!(h.0.len(), 1);
+    }
+
+    #[test]
+    fn a_walk_past_only_gone_notes_leaves_the_trail_as_it_was() {
+        let (mut l, mut h) = (Layout::default(), History::default());
+        for p in ["a.md", "gone.md", "c.md"] {
+            shown(&mut l, &mut h, p);
+        }
+        let id = l.focused;
+        let keep = |p: &str| p != "gone.md";
+        assert_eq!(
+            h.walk(id, Walk::Back, keep).as_deref(),
+            Some("a.md"),
+            "gone is skipped"
+        );
+        assert_eq!(h.walk(id, Walk::Back, keep), None);
+        assert_eq!(h.walk(id, Walk::Forward, keep).as_deref(), Some("c.md"));
+        // Only gone notes behind: nothing moves, and c stays the note on screen.
+        let (mut l, mut h) = (Layout::default(), History::default());
+        for p in ["gone.md", "c.md"] {
+            shown(&mut l, &mut h, p);
+        }
+        let id = l.focused;
+        assert_eq!(h.walk(id, Walk::Back, keep), None);
+        assert_eq!(
+            h.walk(id, Walk::Forward, keep),
+            None,
+            "c is not ahead of itself"
+        );
+        shown(&mut l, &mut h, "d.md");
+        assert_eq!(h.walk(id, Walk::Back, keep).as_deref(), Some("c.md"));
+    }
+
+    #[test]
+    fn a_deleted_note_on_screen_leaves_no_step_to_the_tab_that_takes_its_place() {
+        let (mut l, mut h) = (Layout::default(), History::default());
+        for p in ["a.md", "b.md", "c.md"] {
+            shown(&mut l, &mut h, p);
+        }
+        h.remove("c.md");
+        l.remove_path("c.md");
+        h.track(&l);
+        let id = l.focused;
+        assert_eq!(l.current(), Some("b.md"));
+        assert_eq!(
+            h.walk(id, Walk::Back, |_| true).as_deref(),
+            Some("a.md"),
+            "not b again"
+        );
+        // A rename onto the note on screen leaves no step to it either.
+        let (mut l, mut h) = (Layout::default(), History::default());
+        for p in ["a.md", "b.md"] {
+            shown(&mut l, &mut h, p);
+        }
+        h.rename("a.md", "b.md");
+        assert_eq!(h.walk(l.focused, Walk::Back, |_| true), None);
     }
 }

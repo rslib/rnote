@@ -215,6 +215,8 @@ impl Workspace {
                 Layout::default()
             }
         });
+        let mut history = History::default();
+        history.track(&layout);
         Workspace {
             vault,
             id: cx.entity_id(),
@@ -230,7 +232,7 @@ impl Workspace {
             notice: None,
             notice_task: None,
             drag_out: None,
-            history: History::default(),
+            history,
             _subs: vec![sub, events],
         }
     }
@@ -301,12 +303,26 @@ impl Workspace {
         &self.layout
     }
 
-    /// Shows `layout` in place of the panes this window has, when it is whole.
+    /// Shows `layout` in place of the panes this window has, when it is whole, with no
+    /// notes behind or ahead, and reads its notes.
     pub fn restore(&mut self, layout: Layout, cx: &mut Context<Self>) {
-        if layout.is_valid() {
-            self.layout = layout;
-            self.remember_current(cx);
+        if !layout.is_valid() {
+            return;
         }
+        self.layout = layout;
+        self.history = History::default();
+        let paths: Vec<String> = self
+            .layout
+            .paths()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        self.vault.update(cx, |v, cx| {
+            for p in &paths {
+                v.load_note(p, cx);
+            }
+        });
+        self.remember_current(cx);
     }
 
     pub fn is_main(&self, cx: &App) -> bool {
@@ -488,14 +504,9 @@ impl Workspace {
     pub fn walk(&mut self, way: Walk, cx: &mut Context<Self>) {
         // A note that went while no event said so, such as before this start, is skipped.
         let files = self.vault.read(cx).files.clone();
-        let path = loop {
-            let Some(p) = self.history.walk(self.layout.focused, way) else {
-                return;
-            };
-            if files.is_empty() || files.contains(&p) {
-                break p;
-            }
-            self.history.remove(&p);
+        let keep = |p: &str| files.is_empty() || files.contains(p);
+        let Some(path) = self.history.walk(self.layout.focused, way, keep) else {
+            return;
         };
         self.focus_note = true;
         self.layout.open_preview(&path);

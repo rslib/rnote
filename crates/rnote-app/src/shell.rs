@@ -370,6 +370,18 @@ fn fit(b: [f32; 4], display: Bounds<Pixels>) -> Bounds<Pixels> {
     Bounds::new(display.origin + point(px(x), px(y)), size(px(w), px(h)))
 }
 
+/// Window `closing` goes: the session keeps the other vault windows, or this one when
+/// it is the last, so the next start opens it again.
+fn save_closing(closing: EntityId, cx: &mut App) {
+    let others = cx
+        .global::<Shells>()
+        .0
+        .iter()
+        .filter_map(WeakEntity::upgrade)
+        .any(|s| s.entity_id() != closing && s.read(cx).workspace().is_some());
+    save_session(others.then_some(closing), cx);
+}
+
 /// Saves the open windows but `skip` as the session the next start opens.
 pub fn save_session(skip: Option<EntityId>, cx: &mut App) {
     let shells: Vec<Entity<Shell>> = cx
@@ -528,16 +540,8 @@ impl Shell {
             let Some(shell) = me.upgrade() else {
                 return true;
             };
-            // The last window stays in the session, so the next start opens it again.
-            let others = cx
-                .global::<Shells>()
-                .0
-                .iter()
-                .filter(|s| s.upgrade().is_some())
-                .count()
-                > 1;
-            save_session(others.then(|| shell.entity_id()), cx);
             if !shell.read(cx).has_drafts(cx) {
+                save_closing(shell.entity_id(), cx);
                 return true;
             }
             if shell.read(cx).close.busy {
@@ -554,6 +558,11 @@ impl Shell {
                 let saved = settle(cx, |cx| edits_in(std::slice::from_ref(&me), cx)).await;
                 let left = cx.update(|cx| drafts_in(std::slice::from_ref(&me), cx));
                 if saved || warned_of(&left, warned.as_ref()) {
+                    cx.update(|cx| {
+                        if let Some(s) = me.upgrade() {
+                            save_closing(s.entity_id(), cx);
+                        }
+                    });
                     win.update(cx, |_, window, _| window.remove_window()).ok();
                 } else {
                     me.update(cx, |s, cx| {
@@ -1431,6 +1440,33 @@ mod tests {
         assert!(
             ws(&shells[0], cx).read_with(cx, |w, cx| w.is_main(cx)),
             "the first is the main one"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_closed_window_leaves_the_session_but_the_last_one_stays(cx: &mut TestAppContext) {
+        let _vault = setup(cx);
+        let (wa, _a) = window(cx);
+        let (wb, _b) = window(cx);
+        let saved =
+            |cx: &mut TestAppContext| cx.update(|cx| cx.global::<Saved>().app.windows.len());
+        cx.update(|cx| save_session(None, cx));
+        assert_eq!(saved(cx), 2);
+        let close = |w: WindowHandle<Shell>, cx: &mut TestAppContext| {
+            assert!(VisualTestContext::from_window(w.into(), cx).simulate_close());
+            // The test window only asks; the app removes a window that may close.
+            w.update(cx, |_, window, _| window.remove_window()).unwrap();
+            cx.run_until_parked();
+        };
+        close(wa, cx);
+        assert_eq!(saved(cx), 1, "the closed window goes");
+        // A window on no vault does not count as another window.
+        let (_empty, _) = cx.add_window_view(|window, cx| Shell::new(None, None, window, cx));
+        close(wb, cx);
+        assert_eq!(
+            saved(cx),
+            1,
+            "the last vault window stays for the next start"
         );
     }
 }

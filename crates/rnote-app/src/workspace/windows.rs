@@ -726,3 +726,42 @@ fn back_skips_a_note_the_vault_no_longer_has(cx: &mut TestAppContext) {
     let current = ws.read_with(cx, |w, _| w.layout.current().map(str::to_string));
     assert_eq!(current.as_deref(), Some("A.md"));
 }
+
+#[gpui_kit::test]
+fn back_reaches_the_note_a_window_opened_with(cx: &mut TestAppContext) {
+    let vault = setup(cx);
+    vault.update(cx, |v, _| v.state.layout.open("A.md"));
+    let (_win, ws) = window(cx);
+    ws.update(cx, |w, cx| {
+        w.open_note("B.md", cx);
+        w.walk(Walk::Back, cx);
+    });
+    let current = ws.read_with(cx, |w, _| w.layout.current().map(str::to_string));
+    assert_eq!(current.as_deref(), Some("A.md"));
+}
+
+#[gpui_kit::test]
+fn a_restore_reads_its_notes_and_starts_with_no_steps_back(cx: &mut TestAppContext) {
+    let vault = setup(cx);
+    let (_win, ws) = window(cx);
+    ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    vault.update(cx, |v, _| {
+        v.notes.remove("B.md");
+    });
+    let mut l = Layout::default();
+    l.open("B.md");
+    ws.update(cx, |w, cx| {
+        w.restore(l, cx);
+        w.walk(Walk::Back, cx);
+    });
+    assert!(
+        vault.read_with(cx, |v, _| v.notes.contains_key("B.md")),
+        "B is asked for"
+    );
+    let current = ws.read_with(cx, |w, _| w.layout.current().map(str::to_string));
+    assert_eq!(
+        current.as_deref(),
+        Some("B.md"),
+        "A is not behind a restored window"
+    );
+}
