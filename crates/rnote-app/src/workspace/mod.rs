@@ -291,6 +291,11 @@ impl Workspace {
     }
 
     /// True for the vault's main window, the one whose layout is saved.
+    #[cfg(test)]
+    pub(crate) fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
     pub fn is_main(&self, cx: &App) -> bool {
         self.vault.read(cx).main_window() == Some(self.id)
     }
@@ -357,6 +362,16 @@ impl Workspace {
     pub fn open_note(&mut self, path: &str, cx: &mut Context<Self>) {
         self.focus_note = true;
         self.layout.open(path);
+        self.layout.keep(self.layout.focused, path);
+        self.vault.update(cx, |v, cx| v.opened(path, cx));
+        self.layout_changed(cx);
+    }
+
+    /// A single click on a note in a list: opens it as the preview tab, which the next
+    /// single click replaces. `open_note` keeps it.
+    pub fn preview_note(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.focus_note = true;
+        self.layout.open_preview(path);
         self.vault.update(cx, |v, cx| v.opened(path, cx));
         self.layout_changed(cx);
     }

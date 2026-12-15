@@ -914,6 +914,62 @@ mod tests {
         draw(win, cx);
     }
 
+    /// Clicks `count` times on the tree row `row`, such as `row-A.md`, in `win`.
+    fn click_row(
+        win: WindowHandle<Shell>,
+        row: &'static str,
+        count: usize,
+        cx: &mut TestAppContext,
+    ) {
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        let at = vcx.debug_bounds(row).expect("the row").center();
+        for click_count in 1..=count {
+            vcx.simulate_event(gpui_kit::MouseDownEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: at,
+                modifiers: Modifiers::none(),
+                click_count,
+                first_mouse: false,
+            });
+            vcx.simulate_event(gpui_kit::MouseUpEvent {
+                button: gpui_kit::MouseButton::Left,
+                position: at,
+                modifiers: Modifiers::none(),
+                click_count,
+            });
+        }
+        vcx.run_until_parked();
+        draw(win, cx);
+    }
+
+    #[gpui_kit::test]
+    fn a_row_click_opens_a_preview_that_a_double_click_keeps(cx: &mut TestAppContext) {
+        let (win, ws) = window_at(1280.0, cx);
+        let pane = |cx: &mut TestAppContext| {
+            let p = ws.read_with(cx, |w, _| w.layout().focused_pane().clone());
+            (p.tabs, p.preview)
+        };
+        click_row(win, "row-A.md", 1, cx);
+        assert_eq!(
+            pane(cx),
+            (vec!["Docs/C.md".into(), "A.md".into()], Some("A.md".into()))
+        );
+        click_row(win, "row-B.md", 1, cx);
+        assert_eq!(
+            pane(cx),
+            (vec!["Docs/C.md".into(), "B.md".into()], Some("B.md".into())),
+            "B takes the preview's place"
+        );
+        click_row(win, "row-B.md", 2, cx);
+        assert_eq!(
+            pane(cx),
+            (vec!["Docs/C.md".into(), "B.md".into()], None),
+            "kept"
+        );
+        click_row(win, "row-A.md", 1, cx);
+        assert_eq!(pane(cx).0, ["Docs/C.md", "B.md", "A.md"]);
+    }
+
     fn overlay(win: WindowHandle<Shell>, cx: &mut TestAppContext) -> bool {
         win.read_with(cx, |s, _| s.overlay).unwrap()
     }

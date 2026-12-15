@@ -140,7 +140,9 @@ impl Sidebar {
         self.rows.iter().find(|r| r.path == p)
     }
 
-    fn activate(&mut self, ix: usize, alt: bool, cx: &mut Context<Self>) {
+    /// Opens the row: a folder folds or unfolds, with all below it on `alt`; a note
+    /// opens as the preview tab on `preview`, else as a kept tab.
+    fn activate(&mut self, ix: usize, alt: bool, preview: bool, cx: &mut Context<Self>) {
         let Some(row) = self.rows.get(ix).cloned() else {
             return;
         };
@@ -149,6 +151,10 @@ impl Sidebar {
             RowKind::Folder { .. } => {
                 self.vault
                     .update(cx, |v, cx| v.toggle_folder(&row.path, alt, cx));
+            }
+            RowKind::Note if preview => {
+                self.workspace
+                    .update(cx, |w, cx| w.preview_note(&row.path, cx));
             }
             RowKind::Note => {
                 self.workspace
@@ -217,7 +223,7 @@ impl Sidebar {
 
     fn on_toggle(&mut self, _: &TreeToggle, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(ix) = self.selected.as_deref().and_then(|p| self.index_of(p)) {
-            self.activate(ix, false, cx);
+            self.activate(ix, false, false, cx);
         }
     }
 
@@ -377,6 +383,7 @@ impl Sidebar {
         let menu_path = row.path.clone();
         let menu_open = matches!(row.kind, RowKind::Folder { open: true, .. });
         let focus = self.focus.clone();
+        let selector = format!("row-{}", row.path);
         let row_el = h_flex()
             .id(("row", ix))
             .relative()
@@ -441,8 +448,9 @@ impl Sidebar {
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
                 window.focus(&this.focus, cx);
                 this.workspace.update(cx, |w, _| w.focus_note = false);
-                this.activate(ix, ev.modifiers().alt, cx);
+                this.activate(ix, ev.modifiers().alt, ev.click_count() < 2, cx);
             }))
+            .debug_selector(|| selector)
             .context_menu(move |menu, _, _| {
                 let menu = menu.action_context(focus.clone());
                 if folder {
@@ -605,9 +613,12 @@ impl Sidebar {
                 )
             })
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                this.workspace.update(cx, |w, cx| {
-                    w.open_from_list(&path, ev.modifiers().platform, cx)
-                });
+                this.workspace
+                    .update(cx, |w, cx| match ev.modifiers().platform {
+                        true => w.open_from_list(&path, true, cx),
+                        false if ev.click_count() < 2 => w.preview_note(&path, cx),
+                        false => w.open_note(&path, cx),
+                    });
             }))
             .into_any_element()
     }

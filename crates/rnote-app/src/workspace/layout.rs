@@ -266,6 +266,16 @@ impl Layout {
         }
     }
 
+    /// Opens `path` as the focused pane's preview tab: as `open`, and a new tab is the
+    /// preview that the next note takes the place of. A tab that is open stays as it is.
+    pub fn open_preview(&mut self, path: &str) {
+        let had = self.focused_pane().tabs.iter().any(|t| t == path);
+        self.open(path);
+        if !had && let Some(p) = self.pane_mut(self.focused) {
+            p.preview = Some(path.to_string());
+        }
+    }
+
     /// Makes the preview tab `path` of pane `id` a normal tab. Returns false when it was
     /// not the preview.
     pub fn keep(&mut self, id: PaneId, path: &str) -> bool {
@@ -537,6 +547,22 @@ mod tests {
         assert_eq!(l.focused_pane().tabs, ["f.md"]);
         let back = serde_json::from_str::<Layout>(&serde_json::to_string(&l).unwrap()).unwrap();
         assert_eq!(back, l);
+    }
+
+    #[test]
+    fn a_preview_open_replaces_the_last_preview_and_leaves_open_tabs() {
+        let mut l = Layout::default();
+        l.open("a.md");
+        l.open_preview("b.md");
+        l.open_preview("c.md");
+        assert_eq!(l.focused_pane().tabs, ["a.md", "c.md"], "c takes b's place");
+        assert_eq!(l.focused_pane().preview.as_deref(), Some("c.md"));
+        l.open_preview("a.md");
+        assert_eq!(l.focused_pane().active, 0, "an open tab only gets focus");
+        assert_eq!(l.focused_pane().preview.as_deref(), Some("c.md"));
+        assert!(l.keep(l.focused, "c.md"));
+        l.open_preview("d.md");
+        assert_eq!(l.focused_pane().tabs, ["a.md", "c.md", "d.md"]);
     }
 
     #[test]

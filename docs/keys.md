@@ -102,6 +102,8 @@ Cmd+L inserts `[[name]]` when the name finds only that note, else `[[folder/name
 | Drag a tab out of the window | Move that tab to a new window where you let go |
 
 An edit in a preview tab also keeps it.
+A preview tab has an italic title, and the next note you click in the sidebar takes its place.
+A note that you open with a key, a link or Cmd+K opens in a tab that stays.
 
 "Move tab to new window" is also a command in Cmd+K, for the open tab of the pane with the focus.
 The tab's edits save first, and the new window shows only that note.
@@ -121,7 +123,8 @@ The next start opens only the first window of the vault, with its tabs.
 | Escape | Stop the rename |
 | Cmd+Backspace | Delete the note, after a question |
 | Cmd+Z | Undo the last rename |
-| Click | Open the note, or open or close the folder |
+| Click | Open the note as a preview tab, or open or close the folder |
+| Double click on a note | Open the note in a tab that stays |
 | Option+click on a folder | Open or close the folder and all folders in it |
 | Right-click | Show the menu of the row |
 
@@ -129,7 +132,8 @@ The next start opens only the first window of the vault, with its tabs.
 
 | Click | Action |
 |---|---|
-| Click on a row | Open the note in a tab |
+| Click on a row | Open the note as a preview tab |
+| Double click on a row | Open the note in a tab that stays |
 | Cmd+click on a row | Open the note in a split to the right |
 
 ## What's next
