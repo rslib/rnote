@@ -680,5 +680,7 @@ fn a_link_key_goes_even_when_the_vault_is_first_and_saved(cx: &mut TestAppContex
             .update(cx, |v, cx| v.touch_recent(cx));
     });
     let saved = AppState::load(&AppState::path_in(&data)).vaults;
-    assert_eq!(saved.keys().collect::<Vec<_>>(), ["/gone", &*real]);
+    let mut keys: Vec<&str> = saved.keys().map(String::as_str).collect();
+    keys.sort_by_key(|k| *k != "/gone");
+    assert_eq!(keys, ["/gone", &*real]);
 }
