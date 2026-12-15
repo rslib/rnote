@@ -79,6 +79,15 @@ pub(crate) fn editor_text(ws: &Entity<Workspace>, key: &EdKey, cx: &App) -> Opti
     Some(ws.read(cx).eds.open.get(key)?.view.read(cx).text())
 }
 
+/// Types `text` in the focused tab of `ws`, which leaves a draft.
+pub(crate) fn type_in(ws: &Entity<Workspace>, text: &str, cx: &mut TestAppContext) {
+    let ed = ws.read_with(cx, |w, _| {
+        let p = w.layout.focused_pane();
+        w.eds.open[&(p.id, p.tabs[p.active].clone())].view.clone()
+    });
+    ed.update(cx, |e, cx| e.insert(text, cx));
+}
+
 /// Answers each save of `ed` as the engine would, and keeps the texts it saved.
 fn answer_saves(
     ed: &Entity<EditorView>,

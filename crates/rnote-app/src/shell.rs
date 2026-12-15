@@ -376,7 +376,12 @@ fn fit(b: [f32; 4], display: Bounds<Pixels>) -> Bounds<Pixels> {
 
 /// Window `closing` goes: the session keeps the other vault windows, or this one when
 /// it is the last, so the next start opens it again.
-fn save_closing(closing: EntityId, cx: &mut App) {
+fn save_closing(closing: &Entity<Shell>, cx: &mut App) {
+    // A window on no vault is never in the session, so its close changes nothing.
+    if closing.read(cx).workspace().is_none() {
+        return;
+    }
+    let closing = closing.entity_id();
     let others = cx
         .global::<Shells>()
         .0
@@ -545,7 +550,7 @@ impl Shell {
                 return true;
             };
             if !shell.read(cx).has_drafts(cx) {
-                save_closing(shell.entity_id(), cx);
+                save_closing(&shell, cx);
                 return true;
             }
             if shell.read(cx).close.busy {
@@ -564,7 +569,7 @@ impl Shell {
                 if saved || warned_of(&left, warned.as_ref()) {
                     cx.update(|cx| {
                         if let Some(s) = me.upgrade() {
-                            save_closing(s.entity_id(), cx);
+                            save_closing(&s, cx);
                         }
                     });
                     win.update(cx, |_, window, _| window.remove_window()).ok();
@@ -1465,12 +1470,30 @@ mod tests {
         close(wa, cx);
         assert_eq!(saved(cx), 1, "the closed window goes");
         // A window on no vault does not count as another window.
-        let (_empty, _) = cx.add_window_view(|window, cx| Shell::new(None, None, window, cx));
+        let empty = cx.add_window(|window, cx| Shell::new(None, None, window, cx));
         close(wb, cx);
         assert_eq!(
             saved(cx),
             1,
             "the last vault window stays for the next start"
+        );
+        close(empty, cx);
+        assert_eq!(saved(cx), 1, "a window on no vault keeps the session");
+    }
+
+    #[gpui_kit::test]
+    fn a_close_that_waits_on_an_edit_keeps_the_session(cx: &mut TestAppContext) {
+        let _vault = setup(cx);
+        let (_wa, _a) = window(cx);
+        let (wb, b) = window(cx);
+        crate::workspace::windows::draw(wb, cx);
+        crate::workspace::windows::type_in(&b, "x", cx);
+        cx.update(|cx| save_session(None, cx));
+        assert!(!VisualTestContext::from_window(wb.into(), cx).simulate_close());
+        assert_eq!(
+            cx.update(|cx| cx.global::<Saved>().app.windows.len()),
+            2,
+            "a close that may yet be cancelled saves nothing"
         );
     }
 }

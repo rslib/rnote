@@ -73,7 +73,7 @@ impl History {
         };
         let next = loop {
             let p = from.pop()?;
-            if keep(&p) {
+            if t.shown.as_deref() != Some(p.as_str()) && keep(&p) {
                 break p;
             }
         };
@@ -209,6 +209,13 @@ mod tests {
         );
         shown(&mut l, &mut h, "d.md");
         assert_eq!(h.walk(id, Walk::Back, keep).as_deref(), Some("c.md"));
+        // A skip that lands on the note on screen walks on past it.
+        let (mut l, mut h) = (Layout::default(), History::default());
+        for p in ["x.md", "a.md", "gone.md", "a.md"] {
+            shown(&mut l, &mut h, p);
+        }
+        let id = l.focused;
+        assert_eq!(h.walk(id, Walk::Back, keep).as_deref(), Some("x.md"));
     }
 
     #[test]
