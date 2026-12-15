@@ -970,8 +970,9 @@ mod tests {
             size(px(1920.), px(1080.)),
         ));
         let at = |x: f32, y: f32| dropped_bounds(win, point(px(x), px(y)), display).origin;
-        let (x, y) = crate::style::first_tab_point(800.);
-        let grip = point(px(x), px(y));
+        assert_eq!(crate::style::first_tab_point(800.), (199., 20.), "narrow");
+        assert_eq!(crate::style::first_tab_point(1280.), (298., 20.), "docked");
+        let grip = point(px(199.), px(20.));
         assert_eq!(at(500., 300.), point(px(500.), px(300.)) - grip);
         assert_eq!(
             at(1900., 1070.),
