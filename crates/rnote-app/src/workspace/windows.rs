@@ -684,3 +684,45 @@ fn a_link_key_goes_even_when_the_vault_is_first_and_saved(cx: &mut TestAppContex
     keys.sort_by_key(|k| *k != "/gone");
     assert_eq!(keys, ["/gone", &*real]);
 }
+
+#[gpui_kit::test]
+fn back_and_forward_keys_walk_the_notes_and_reopen_a_closed_one(cx: &mut TestAppContext) {
+    let _vault = setup(cx);
+    cx.update(crate::actions::bind_keys);
+    let (win, ws) = window(cx);
+    ws.update(cx, |w, cx| {
+        w.open_note("A.md", cx);
+        w.open_note("B.md", cx);
+    });
+    draw(win, cx);
+    let current =
+        |cx: &mut TestAppContext| ws.read_with(cx, |w, _| w.layout.current().map(str::to_string));
+    let keys = |k: &str, cx: &mut TestAppContext| {
+        VisualTestContext::from_window(win.into(), cx).simulate_keystrokes(k);
+        draw(win, cx);
+    };
+    keys("cmd-[", cx);
+    assert_eq!(current(cx).as_deref(), Some("A.md"));
+    keys("cmd-]", cx);
+    assert_eq!(current(cx).as_deref(), Some("B.md"));
+    ws.update(cx, |w, cx| w.close_tab(cx));
+    keys("cmd-[", cx);
+    let pane = ws.read_with(cx, |w, _| w.layout.focused_pane().clone());
+    assert_eq!(pane.tabs, ["A.md", "B.md"], "the closed tab opens again");
+    assert_eq!(pane.preview.as_deref(), Some("B.md"));
+}
+
+#[gpui_kit::test]
+fn back_skips_a_note_the_vault_no_longer_has(cx: &mut TestAppContext) {
+    let vault = setup(cx);
+    let (_win, ws) = window(cx);
+    ws.update(cx, |w, cx| {
+        for p in ["A.md", "Gone.md", "B.md"] {
+            w.open_note(p, cx);
+        }
+    });
+    vault.update(cx, |v, _| assert!(!v.files.contains("Gone.md")));
+    ws.update(cx, |w, cx| w.walk(Walk::Back, cx));
+    let current = ws.read_with(cx, |w, _| w.layout.current().map(str::to_string));
+    assert_eq!(current.as_deref(), Some("A.md"));
+}

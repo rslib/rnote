@@ -7,14 +7,14 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, App, AsyncApp, Bounds, Context, DisplayId, Entity, EntityId, FocusHandle,
-    Focusable, Global, PathPromptOptions, Pixels, Point, Size, Subscription, Task, TitlebarOptions,
-    WeakEntity, Window, WindowBounds, WindowControlArea, WindowKind, WindowOptions, div, point, px,
-    size,
+    Focusable, Global, MouseButton, NavigationDirection, PathPromptOptions, Pixels, Point, Size,
+    Subscription, Task, TitlebarOptions, WeakEntity, Window, WindowBounds, WindowControlArea,
+    WindowKind, WindowOptions, div, point, px, size,
 };
 
 use crate::actions::{
-    self, CloseTab, FocusDown, FocusLeft, FocusRight, FocusUp, MoveTabToWindow, NewNote,
-    OpenFinder, OpenRecent, OpenThemeFile, OpenVault, SelectTab, SplitDown, SplitRight,
+    self, CloseTab, FocusDown, FocusLeft, FocusRight, FocusUp, GoBack, GoForward, MoveTabToWindow,
+    NewNote, OpenFinder, OpenRecent, OpenThemeFile, OpenVault, SelectTab, SplitDown, SplitRight,
     ToggleSidebar,
 };
 use crate::finder::{Command, Finder, FinderEvent};
@@ -26,7 +26,7 @@ use crate::style::{HEADER_H, SIDEBAR_W, TRAFFIC_LIGHTS, UI_PX, first_tab_point, 
 use crate::theme::{self, Color, Look, fill, tint};
 use crate::vault::{self, EngineHandle, Vault};
 use crate::workspace::layout::{Axis, Dir};
-use crate::workspace::{Draft, EdKey, Workspace, WorkspaceEvent, sidebar_beside};
+use crate::workspace::{Draft, EdKey, Walk, Workspace, WorkspaceEvent, sidebar_beside};
 
 struct Open {
     vault: Entity<Vault>,
@@ -744,6 +744,8 @@ fn commands(has_tab: bool) -> Vec<Command> {
         c("Split right", "Cmd+\\", Box::new(SplitRight)),
         c("Split down", "Cmd+Shift+\\", Box::new(SplitDown)),
         c("Close tab", "Cmd+W", Box::new(CloseTab)),
+        c("Back", "Cmd+[", Box::new(GoBack)),
+        c("Forward", "Cmd+]", Box::new(GoForward)),
     ];
     if has_tab {
         list.push(c("Move tab to new window", "", Box::new(MoveTabToWindow)));
@@ -788,6 +790,22 @@ impl Render for Shell {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.close_tab(cx));
             }))
+            .on_action(cx.listener(|this, _: &GoBack, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| w.walk(Walk::Back, cx));
+            }))
+            .on_action(cx.listener(|this, _: &GoForward, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| w.walk(Walk::Forward, cx));
+            }))
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                |_, window, cx| window.dispatch_action(Box::new(GoBack), cx),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                |_, window, cx| window.dispatch_action(Box::new(GoForward), cx),
+            )
             .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| {

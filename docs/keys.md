@@ -26,8 +26,14 @@ The code that binds them is `crates/rnote-app/src/actions.rs`, the editor's `on_
 | Cmd+Option+Down | Move the focus to the pane below |
 | Cmd+1 to Cmd+8 | Show tab 1 to 8 of the pane |
 | Cmd+9 | Show the last tab of the pane |
+| Cmd+[ or the mouse back button | Show the note the pane showed before |
+| Cmd+] or the mouse forward button | Show the note the pane showed after |
 | Cmd+, | Open the theme file |
 | Cmd+Q | Quit after the open edits save |
+
+Each pane keeps its own list for Cmd+[ and Cmd+], up to 50 notes back.
+A note whose tab closed opens again as a preview tab, and a note that no longer exists is skipped.
+The list starts empty at each start.
 
 Cmd+Q waits up to 5 seconds for the edits to save.
 When an edit waits on a conflict or does not save, the app stops the quit once and names the notes.

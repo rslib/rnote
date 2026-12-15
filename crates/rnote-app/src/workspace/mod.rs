@@ -2,6 +2,7 @@
 //! A lone pane puts its tabs in the title bar instead.
 
 mod editors;
+mod history;
 pub mod layout;
 #[cfg(test)]
 pub(crate) mod windows;
@@ -34,6 +35,8 @@ use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::{NOTICE_FOR, NoteBody, PathChange, Save, Vault, VaultEvent};
 pub use editors::EdKey;
 use editors::{Ed, Editors};
+use history::History;
+pub use history::Walk;
 use layout::{Axis, Dir, Layout, Node, PaneId, Rect};
 use rnote_editor::Pick;
 
@@ -158,6 +161,8 @@ pub struct Workspace {
     notice_task: Option<Task<()>>,
     /// The tab that a drag from this window carries.
     drag_out: Option<EdKey>,
+    /// The notes each pane showed, for back and forward.
+    history: History,
     _subs: Vec<Subscription>,
 }
 
@@ -225,6 +230,7 @@ impl Workspace {
             notice: None,
             notice_task: None,
             drag_out: None,
+            history: History::default(),
             _subs: vec![sub, events],
         }
     }
@@ -322,6 +328,7 @@ impl Workspace {
     /// Saves the vault's state after a change of this window's layout; the layout
     /// itself only from the main window.
     fn layout_changed(&mut self, cx: &mut Context<Self>) {
+        self.history.track(&self.layout);
         let layout = self.is_main(cx).then(|| self.layout.clone());
         self.vault.update(cx, |v, cx| v.keep_state(layout, cx));
         cx.notify();
@@ -331,9 +338,16 @@ impl Workspace {
         match ev {
             VaultEvent::Path(change) => {
                 match change {
-                    PathChange::Moved(from, to) => self.layout.rename_path(from, to),
-                    PathChange::Deleted(path) => self.layout.remove_path(path),
+                    PathChange::Moved(from, to) => {
+                        self.history.rename(from, to);
+                        self.layout.rename_path(from, to);
+                    }
+                    PathChange::Deleted(path) => {
+                        self.history.remove(path);
+                        self.layout.remove_path(path);
+                    }
                 }
+                self.history.track(&self.layout);
                 // A save that found no note goes again once a move says where the note went.
                 for view in self.eds.follow(vec![change.clone()]) {
                     view.update(cx, |e, cx| e.resume(cx));
@@ -459,6 +473,26 @@ impl Workspace {
     pub fn moved_out(&mut self, key: &EdKey, cx: &mut Context<Self>) {
         self.focus_note = true;
         self.layout.close(key.0, &key.1);
+        self.remember_current(cx);
+    }
+
+    /// Cmd+[ and Cmd+]: shows the note the focused pane showed before or after. A note
+    /// whose tab closed opens again as the preview tab.
+    pub fn walk(&mut self, way: Walk, cx: &mut Context<Self>) {
+        // A note that went while no event said so, such as before this start, is skipped.
+        let files = self.vault.read(cx).files.clone();
+        let path = loop {
+            let Some(p) = self.history.walk(self.layout.focused, way) else {
+                return;
+            };
+            if files.is_empty() || files.contains(&p) {
+                break p;
+            }
+            self.history.remove(&p);
+        };
+        self.focus_note = true;
+        self.layout.open_preview(&path);
+        self.vault.update(cx, |v, cx| v.opened(&path, cx));
         self.remember_current(cx);
     }
 

@@ -29,6 +29,8 @@ gpui_kit::actions!(
         OpenFinder,
         ToggleSidebar,
         MoveTabToWindow,
+        GoBack,
+        GoForward,
     ]
 );
 
@@ -54,6 +56,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-n", NewNote, None),
         KeyBinding::new("cmd-o", OpenVault, None),
         KeyBinding::new("cmd-w", CloseTab, None),
+        KeyBinding::new("cmd-[", GoBack, None),
+        KeyBinding::new("cmd-]", GoForward, None),
         KeyBinding::new("cmd-\\", SplitRight, None),
         KeyBinding::new("cmd-shift-\\", SplitDown, None),
         KeyBinding::new("cmd-alt-left", FocusLeft, None),
@@ -110,6 +114,9 @@ pub fn set_menus(state: &AppState, cx: &mut App) {
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
             MenuItem::action("Split Right", SplitRight),
             MenuItem::action("Split Down", SplitDown),
+            MenuItem::separator(),
+            MenuItem::action("Back", GoBack),
+            MenuItem::action("Forward", GoForward),
         ]),
     ]);
 }
