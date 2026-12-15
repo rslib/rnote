@@ -99,6 +99,7 @@ Cmd+L inserts `[[name]]` when the name finds only that note, else `[[folder/name
 | Double click on a preview tab | Keep the tab |
 | Click on a folder of the path above the title | Show the folder in the Files tree |
 | Right-click on a tab, Move tab to new window | Move that tab to a new window |
+| Drag a tab out of the window | Move that tab to a new window where you let go |
 
 An edit in a preview tab also keeps it.
 

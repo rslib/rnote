@@ -7,8 +7,9 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, App, AsyncApp, Bounds, Context, Entity, EntityId, FocusHandle, Focusable,
-    Global, PathPromptOptions, Pixels, Subscription, Task, TitlebarOptions, WeakEntity, Window,
-    WindowBounds, WindowControlArea, WindowKind, WindowOptions, div, point, px, size,
+    Global, PathPromptOptions, Pixels, Point, Size, Subscription, Task, TitlebarOptions,
+    WeakEntity, Window, WindowBounds, WindowControlArea, WindowKind, WindowOptions, div, point, px,
+    size,
 };
 
 use crate::actions::{
@@ -60,6 +61,9 @@ pub const MOVE_UNSAVED: &str = "Move the tab after its edits are saved.";
 
 /// How far right and down a moved tab's window opens from the window it left, in px.
 const MOVED_OFFSET: f32 = 32.0;
+/// Where the pointer sits in a window made by a tab drop: over the top strip, near
+/// its left end.
+const DROP_GRIP: (f32, f32) = (120.0, HEADER_H / 2.0);
 
 /// Set in a scripted run (`--smoke`, `--bench`, `--shot`): no window takes the keyboard.
 pub struct Scripted;
@@ -119,11 +123,40 @@ pub fn move_tab_to_window(
     window: &Window,
     cx: &mut App,
 ) {
+    let bounds = moved_bounds(window.bounds(), window.display(cx).map(|d| d.bounds()));
+    move_tab_into(source, tab, bounds, cx);
+}
+
+/// Moves tab `key` of `source` to a new window with its tab strip under `at`, the
+/// point on the screen where a drag of the tab let go.
+/// The new window is `size`, the size of the source window.
+pub fn drop_tab_to_window(
+    source: Entity<Workspace>,
+    key: EdKey,
+    at: Point<Pixels>,
+    size: Size<Pixels>,
+    cx: &mut App,
+) {
+    let display = cx
+        .displays()
+        .into_iter()
+        .map(|d| d.bounds())
+        .find(|d| d.contains(&at));
+    let bounds = dropped_bounds(size, at, display);
+    move_tab_into(source, Some(key), bounds, cx);
+}
+
+/// `move_tab_to_window` with the new window at `bounds`.
+fn move_tab_into(
+    source: Entity<Workspace>,
+    tab: Option<EdKey>,
+    bounds: Bounds<Pixels>,
+    cx: &mut App,
+) {
     let Some(key) = source.update(cx, |w, _| w.begin_move(tab)) else {
         return;
     };
     source.update(cx, |w, cx| w.flush_tab(&key, cx));
-    let bounds = moved_bounds(window.bounds(), window.display(cx).map(|d| d.bounds()));
     let weak = source.downgrade();
     cx.spawn(async move |cx| {
         move_tab(cx, &weak, &key, bounds).await;
@@ -209,6 +242,21 @@ fn moved_bounds(at: Bounds<Pixels>, display: Option<Bounds<Pixels>>) -> Bounds<P
         d.contains(&moved.origin) && moved.right() <= d.right() && moved.bottom() <= d.bottom()
     });
     if fits { moved } else { at }
+}
+
+/// The window of a dropped tab: `size`, with the pointer `at` over its tab strip,
+/// moved in to stay on `display`.
+fn dropped_bounds(
+    size: Size<Pixels>,
+    at: Point<Pixels>,
+    display: Option<Bounds<Pixels>>,
+) -> Bounds<Pixels> {
+    let mut origin = at - point(px(DROP_GRIP.0), px(DROP_GRIP.1));
+    if let Some(d) = display {
+        origin.x = origin.x.min(d.right() - size.width).max(d.left());
+        origin.y = origin.y.min(d.bottom() - size.height).max(d.top());
+    }
+    Bounds::new(origin, size)
 }
 
 /// Every window's shell, so a quit can save all of them.
@@ -458,10 +506,9 @@ impl Shell {
                 self.closing.push(old.workspace);
             }
         }
-        let left = self
-            .closing
-            .iter()
-            .position(|w| w.read(cx).vault().read(cx).path == path);
+        let left = self.closing.iter().position(|w| {
+            vault::folder_key(&w.read(cx).vault().read(cx).path) == vault::folder_key(&path)
+        });
         let workspace = match left {
             Some(i) => {
                 let w = self.closing.remove(i);
@@ -882,6 +929,30 @@ mod tests {
             id: (EntityId::from(id), rev),
             name: format!("{id}.md"),
         }
+    }
+
+    #[test]
+    fn a_dropped_tab_opens_its_window_under_the_pointer_and_on_the_display() {
+        let win = size(px(800.), px(600.));
+        let display = Some(Bounds::new(
+            point(px(0.), px(0.)),
+            size(px(1920.), px(1080.)),
+        ));
+        let at = |x: f32, y: f32| dropped_bounds(win, point(px(x), px(y)), display).origin;
+        let grip = point(px(DROP_GRIP.0), px(DROP_GRIP.1));
+        assert_eq!(at(500., 300.), point(px(500.), px(300.)) - grip);
+        assert_eq!(
+            at(1900., 1070.),
+            point(px(1120.), px(480.)),
+            "moved in from the far corner"
+        );
+        assert_eq!(
+            at(10., 5.),
+            point(px(0.), px(0.)),
+            "moved in from the near corner"
+        );
+        let free = dropped_bounds(win, point(px(-300.), px(50.)), None);
+        assert_eq!(free.origin, point(px(-300.), px(50.)) - grip);
     }
 
     #[test]

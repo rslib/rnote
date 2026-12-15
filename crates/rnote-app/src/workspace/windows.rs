@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Entity, Modifiers, MouseButton, Subscription, TestAppContext,
-    VisualTestContext, WindowHandle, px, size,
+    AnyWindowHandle, App, AppContext, Entity, Modifiers, MouseButton, Pixels, Point, Subscription,
+    TestAppContext, VisualTestContext, WindowHandle, point, px, size,
 };
 
 use super::*;
@@ -517,14 +517,7 @@ fn a_notice_shows_only_in_the_window_that_caused_it(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_right_click_on_a_tab_then_its_menu_item_moves_that_tab(cx: &mut TestAppContext) {
     let vault = setup(cx);
-    let (wa, a) = window(cx);
-    cx.simulate_window_resize(wa.into(), size(px(1280.), px(820.)));
-    a.update(cx, |w, cx| {
-        w.open_note("A.md", cx);
-        w.split(Axis::Column, cx);
-        w.open_note("B.md", cx);
-    });
-    draw(wa, cx);
+    let (wa, a) = split_window(cx);
     let mut vcx = VisualTestContext::from_window(wa.into(), cx);
     let tab = vcx.debug_bounds("tab-0-A.md").expect("tab A.md of pane 0");
     vcx.simulate_mouse_down(tab.center(), MouseButton::Right, Modifiers::none());
@@ -538,4 +531,58 @@ fn a_right_click_on_a_tab_then_its_menu_item_moves_that_tab(cx: &mut TestAppCont
         b.read_with(cx, |w, _| w.layout.panes[0].tabs.clone()),
         ["A.md"]
     );
+}
+
+/// Drags tab `selector` of `wa` to `to`, in window points, and lets go there.
+fn drag_tab(
+    wa: WindowHandle<Shell>,
+    selector: &'static str,
+    to: Point<Pixels>,
+    cx: &mut TestAppContext,
+) {
+    let mut vcx = VisualTestContext::from_window(wa.into(), cx);
+    let from = vcx.debug_bounds(selector).expect("the tab").center();
+    let left = Some(MouseButton::Left);
+    vcx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+    vcx.simulate_mouse_move(from + point(px(20.), px(0.)), left, Modifiers::none());
+    vcx.simulate_mouse_move(to, left, Modifiers::none());
+    vcx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+    vcx.run_until_parked();
+}
+
+/// A window with A.md in the left pane and B.md in the right one.
+fn split_window(cx: &mut TestAppContext) -> (WindowHandle<Shell>, Entity<Workspace>) {
+    let (wa, a) = window(cx);
+    cx.simulate_window_resize(wa.into(), size(px(1280.), px(820.)));
+    a.update(cx, |w, cx| {
+        w.open_note("A.md", cx);
+        w.split(Axis::Column, cx);
+        w.open_note("B.md", cx);
+    });
+    draw(wa, cx);
+    (wa, a)
+}
+
+#[gpui_kit::test]
+fn a_tab_dragged_out_of_the_window_moves_to_a_new_window(cx: &mut TestAppContext) {
+    let vault = setup(cx);
+    let (wa, a) = split_window(cx);
+    drag_tab(wa, "tab-0-A.md", point(px(-60.), px(300.)), cx);
+    assert_eq!(window_count(cx), 2);
+    let b = other(&vault, &a, cx);
+    assert_eq!(
+        b.read_with(cx, |w, _| w.layout.panes[0].tabs.clone()),
+        ["A.md"]
+    );
+    assert_eq!(a.read_with(cx, |w, _| w.layout.panes.len()), 1);
+}
+
+#[gpui_kit::test]
+fn a_tab_dragged_and_let_go_inside_the_window_stays(cx: &mut TestAppContext) {
+    let _vault = setup(cx);
+    let (wa, a) = split_window(cx);
+    let before = a.read_with(cx, |w, _| w.layout.panes.clone());
+    drag_tab(wa, "tab-0-A.md", point(px(600.), px(400.)), cx);
+    assert_eq!(window_count(cx), 1);
+    assert_eq!(a.read_with(cx, |w, _| w.layout.panes.clone()), before);
 }

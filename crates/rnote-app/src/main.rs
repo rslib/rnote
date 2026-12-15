@@ -122,14 +122,9 @@ fn parse_args() -> Result<Args, String> {
 
 /// The folder to open at start: the one asked for, else the newest recent one that still exists.
 fn start_vault(asked: Option<String>, saved: &Saved) -> Option<String> {
-    let abs = |p: &str| {
-        std::fs::canonicalize(p)
-            .map(|c| c.to_string_lossy().into_owned())
-            .ok()
-    };
     match asked {
-        Some(p) => Some(abs(&p).unwrap_or(p)),
-        None => saved.app.recent.iter().find_map(|p| abs(p)),
+        Some(p) => Some(vault::folder_key(&p)),
+        None => saved.app.recent.iter().find_map(|p| vault::real_path(p)),
     }
 }
 

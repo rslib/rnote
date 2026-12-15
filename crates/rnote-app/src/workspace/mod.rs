@@ -14,9 +14,9 @@ use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, AsyncWindowContext, ClickEvent, Context, Entity, EntityId, Focusable,
-    Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, PlatformInput, Subscription,
-    Task, WeakEntity, Window, WindowControlArea, div, px,
+    AnyElement, App, AsyncWindowContext, Bounds, ClickEvent, Context, DragMoveEvent, Entity,
+    EntityId, Focusable, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels,
+    PlatformInput, Point, Subscription, Task, WeakEntity, Window, WindowControlArea, div, px,
 };
 
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
@@ -156,7 +156,35 @@ pub struct Workspace {
     /// A notice about what this window did; the vault's notices show in every window.
     notice: Option<String>,
     notice_task: Option<Task<()>>,
+    /// The tab a drag carries and where the pointer was last, in the window.
+    drag_out: Option<(EdKey, Point<Pixels>)>,
     _subs: Vec<Subscription>,
+}
+
+/// A tab under a drag: a drop outside the window moves it to a new window.
+#[derive(Clone)]
+pub struct DraggedTab {
+    key: EdKey,
+    name: String,
+    p: Palette,
+}
+
+/// The tab's name under the pointer while it drags.
+struct TabGhost(DraggedTab);
+
+impl Render for TabGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let p = self.0.p;
+        div()
+            .px(px(TAB_PAD))
+            .py(px(6.0))
+            .rounded(px(RADIUS))
+            .bg(fill(p.paper))
+            .border_1()
+            .border_color(tint(p.ink, HINT))
+            .text_color(fill(p.ink))
+            .child(self.0.name.clone())
+    }
 }
 
 impl gpui_kit::EventEmitter<WorkspaceEvent> for Workspace {}
@@ -195,6 +223,7 @@ impl Workspace {
             moving: HashSet::new(),
             notice: None,
             notice_task: None,
+            drag_out: None,
             _subs: vec![sub, events],
         }
     }
@@ -239,6 +268,24 @@ impl Workspace {
         }
         let n = self.notice.as_ref().or(vault.notice.as_ref())?;
         Some((n.clone(), false))
+    }
+
+    /// The mouse went up at `at` in the window: a tab drag that ends outside the
+    /// window moves the tab to a new window there.
+    fn drop_out(&mut self, at: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((key, _)) = self.drag_out.take() else {
+            return;
+        };
+        let inside = Bounds::new(Point::default(), window.viewport_size()).contains(&at);
+        if inside || !cx.has_active_drag() {
+            return;
+        }
+        let (me, screen, size) = (
+            cx.entity(),
+            window.bounds().origin + at,
+            window.bounds().size,
+        );
+        cx.defer(move |cx| crate::shell::drop_tab_to_window(me, key, screen, size, cx));
     }
 
     /// True for the vault's main window, the one whose layout is saved.
@@ -663,6 +710,8 @@ impl Workspace {
             Route::Lossy(text) => {
                 view.update(cx, |e, cx| e.save_gone(cx));
                 self.vault.update(cx, |v, cx| v.show_lossy(path, text, cx));
+                let msg = format!("{path} is not valid UTF-8. Your edit is kept until you quit.");
+                self.set_notice(msg, cx);
             }
             Route::Gone => {
                 view.update(cx, |e, cx| e.save_gone(cx));
@@ -1325,6 +1374,11 @@ impl Workspace {
             .enumerate()
             .map(|(i, path)| {
                 let name = sidebar::tree::title(path).to_string();
+                let dragged = DraggedTab {
+                    key: (id, path.clone()),
+                    name: name.clone(),
+                    p,
+                };
                 let active = i == v.active;
                 let preview = v.preview.as_deref() == Some(path.as_str());
                 let keep = path.clone();
@@ -1371,6 +1425,7 @@ impl Workspace {
                             this.keep_tab(id, &keep, cx);
                         }
                     }))
+                    .on_drag(dragged, |t, _, _, cx| cx.new(|_| TabGhost(t.clone())))
                     .debug_selector(|| format!("tab-{id}-{path}"))
                     .context_menu(tab_menu(me.clone(), (id, path.clone())))
                     .into_any_element()
@@ -1733,6 +1788,21 @@ impl Render for Workspace {
             .min_w_0()
             .h_full()
             .bg(fill(p.paper))
+            .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| {
+                this.drag_out = None;
+            }))
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, _| {
+                this.drag_out = None;
+            }))
+            .on_drag_move(cx.listener(|this, e: &DragMoveEvent<DraggedTab>, _, cx| {
+                this.drag_out = Some((e.drag(cx).key.clone(), e.event.position));
+            }))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, e: &MouseUpEvent, window, cx| {
+                    this.drop_out(e.position, window, cx)
+                }),
+            )
             .child(main)
     }
 }

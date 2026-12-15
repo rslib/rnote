@@ -356,9 +356,15 @@ pub fn share(vault: &Entity<Vault>, cx: &mut App) {
 
 /// The registry key of a vault folder: its real path, so a link to the folder finds
 /// the same vault. A path that does not resolve is its own key.
-fn folder_key(path: &str) -> String {
+pub fn folder_key(path: &str) -> String {
+    real_path(path).unwrap_or_else(|| path.to_string())
+}
+
+/// `path` with its links resolved, or none when it does not exist.
+pub fn real_path(path: &str) -> Option<String> {
     std::fs::canonicalize(path)
-        .map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned())
+        .map(|p| p.to_string_lossy().into_owned())
+        .ok()
 }
 
 /// The hash the engine gives `text` on disk, as hex.
@@ -1253,10 +1259,7 @@ impl Vault {
         if let Some(slot) = self.notes.get_mut(path) {
             *slot = NoteBody::Lossy(text.into());
         }
-        self.set_notice(
-            format!("{path} is not valid UTF-8. Your edit is kept until you quit."),
-            cx,
-        );
+        cx.notify();
     }
 
     /// The hash of `path` as the app shows it: the loaded text's, else a fresh read's.
