@@ -899,6 +899,43 @@ fn a_tab_on_its_way_to_a_new_window_stays_out_of_the_session(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn a_tab_whose_new_window_opened_leaves_the_session_before_its_last_save(cx: &mut TestAppContext) {
+    let _vault = setup(cx);
+    let (wa, a) = window(cx);
+    a.update(cx, |w, cx| {
+        w.open_note("A.md", cx);
+        w.open_note("B.md", cx);
+    });
+    draw(wa, cx);
+    let ed = a.read_with(cx, |w, _| w.eds.open[&key(0, "B.md")].view.clone());
+    // A key typed as the new window opens: its save never comes back here.
+    let typed = Rc::new(std::cell::Cell::new(false));
+    let _late = cx.update(|cx| {
+        let (ed, typed) = (ed.clone(), typed.clone());
+        cx.observe_new(move |_: &mut Workspace, _, cx| {
+            if !typed.replace(true) {
+                ed.update(cx, |e, cx| e.insert("y", cx));
+            }
+        })
+    });
+    cx.update_window(wa.into(), |_, window, cx| {
+        move_tab_to_window(a.clone(), None, window, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(window_count(cx), 2);
+    assert!(typed.get());
+    assert_eq!(
+        a.read_with(cx, |w, _| w.layout.focused_pane().tabs.clone()),
+        ["A.md", "B.md"],
+        "the tab waits for its save"
+    );
+    cx.update(|cx| crate::shell::save_session(None, cx));
+    let first = cx.update(|cx| cx.global::<Saved>().app.windows[0].layout.paths().join(","));
+    assert_eq!(first, "A.md", "the new window keeps it");
+}
+
+#[gpui_kit::test]
 fn letting_go_of_cmd_anywhere_hides_the_card(cx: &mut TestAppContext) {
     let _vault = setup(cx);
     let (win, ws) = window(cx);
@@ -913,6 +950,21 @@ fn letting_go_of_cmd_anywhere_hides_the_card(cx: &mut TestAppContext) {
     vcx.simulate_modifiers_change(Modifiers::command());
     vcx.simulate_modifiers_change(Modifiers::none());
     assert!(ws.read_with(cx, |w, _| w.peek.is_none()));
+    // Cmd that goes up in another app never comes here.
+    ws.update(cx, |w, cx| {
+        w.hover_link(Some(("B".into(), point(px(200.), px(300.)))), cx)
+    });
+    cx.executor().advance_clock(crate::peek::EDITOR_PEEK);
+    cx.run_until_parked();
+    assert!(ws.read_with(cx, |w, _| w.peek.is_some()));
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.update(|window, _| window.activate_window());
+    vcx.run_until_parked();
+    vcx.deactivate_window();
+    assert!(
+        ws.read_with(cx, |w, _| w.peek.is_none()),
+        "the window goes inactive"
+    );
 }
 
 #[gpui_kit::test]

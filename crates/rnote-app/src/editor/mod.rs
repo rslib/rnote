@@ -1422,15 +1422,15 @@ impl EditorView {
             }
             return;
         }
-        if e.modifiers.platform {
-            let at = self.hit(e.position, true);
-            if let Some(target) = self.link_at(at) {
-                cx.emit(EditorEvent::OpenLink {
-                    target,
-                    split: e.modifiers.alt,
-                });
-                return;
-            }
+        // A click opens the link that the hover names, and no link off the text.
+        if e.modifiers.platform
+            && let Some(target) = self.link_under(e.position)
+        {
+            cx.emit(EditorEvent::OpenLink {
+                target,
+                split: e.modifiers.alt,
+            });
+            return;
         }
         let (at, up) = self.hit_at(e.position, false);
         let sel = match e.click_count {

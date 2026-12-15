@@ -387,8 +387,18 @@ fn cmd_past_the_end_of_a_wrapped_row_names_nothing(cx: &mut TestAppContext) {
     let margin = point(last.x + px(400.0), last.y);
     cx.update(|_, cx| view.update(cx, |v, cx| v.hover_at(Some(margin), true, cx)));
     assert_eq!(cx.update(|_, cx| view.read(cx).hover_link()), None);
+    let log = events(&view, cx);
+    let opened = |log: &Rc<RefCell<Vec<EditorEvent>>>| {
+        log.borrow()
+            .iter()
+            .any(|e| matches!(e, EditorEvent::OpenLink { .. }))
+    };
+    press(cx, margin, Modifiers::command(), 1);
+    assert!(!opened(&log), "a click in the margin opens nothing");
     cx.update(|_, cx| view.update(cx, |v, cx| v.hover_at(Some(last), true, cx)));
     assert!(cx.update(|_, cx| view.read(cx).hover_link()).is_some());
+    press(cx, last, Modifiers::command(), 1);
+    assert!(opened(&log));
 }
 
 #[gpui_kit::test]
