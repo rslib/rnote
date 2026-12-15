@@ -1352,7 +1352,7 @@ mod tests {
     }
 
     #[test]
-    fn a_start_with_nothing_saved_or_last_note_opens_the_newest_vault_once() {
+    fn a_start_plan_with_nothing_saved_or_last_note_names_the_newest_vault_once() {
         let display = b(0., 0., 1440., 900.);
         let fresh = b(80., 40., 1280., 820.);
         let (_dir, mut saved, _one, two) = saved_with(&[]);

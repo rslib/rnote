@@ -238,8 +238,31 @@ mod tests {
         v.last_note = Some("Daily/a.md".into());
         v.layout.open("a.md");
         v.layout.split(Axis::Row);
+        let mut layout = Layout::default();
+        layout.open("b.md");
+        s.windows.push(SavedWindow {
+            vault: "/v/one".into(),
+            bounds: [10.0, 20.0, 900.0, 700.0],
+            layout,
+            sidebar_hidden: true,
+        });
         s.save(&f).unwrap();
         assert_eq!(AppState::load(&f), s);
+    }
+
+    #[test]
+    fn a_file_from_before_saved_windows_keeps_its_vaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("s.json");
+        std::fs::write(
+            &f,
+            r#"{"recent":["/v/one"],"vaults":{"/v/one":{"last_note":"a.md"}}}"#,
+        )
+        .unwrap();
+        let s = AppState::load(&f);
+        assert_eq!(s.recent, ["/v/one"]);
+        assert_eq!(s.vaults["/v/one"].last_note.as_deref(), Some("a.md"));
+        assert!(s.windows.is_empty());
     }
 
     #[test]

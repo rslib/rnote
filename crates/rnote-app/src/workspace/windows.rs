@@ -765,3 +765,27 @@ fn a_restore_reads_its_notes_and_starts_with_no_steps_back(cx: &mut TestAppConte
         "A is not behind a restored window"
     );
 }
+
+#[gpui_kit::test]
+fn an_edit_or_a_second_open_keeps_a_preview_tab(cx: &mut TestAppContext) {
+    let _vault = setup(cx);
+    let (win, ws) = window(cx);
+    ws.update(cx, |w, cx| {
+        w.open_note("A.md", cx);
+        w.preview_note("B.md", cx);
+    });
+    draw(win, cx);
+    let preview =
+        |cx: &mut TestAppContext| ws.read_with(cx, |w, _| w.layout.focused_pane().preview.clone());
+    assert_eq!(preview(cx).as_deref(), Some("B.md"));
+    let ed = ws.read_with(cx, |w, _| w.eds.open[&key(0, "B.md")].view.clone());
+    ed.update(cx, |e, cx| e.insert("x", cx));
+    draw(win, cx);
+    assert_eq!(preview(cx), None, "typing keeps the tab");
+    // Opening a preview's note again, as Cmd+K or a key does, keeps it too.
+    ws.update(cx, |w, cx| {
+        w.preview_note("C.md", cx);
+        w.open_note("C.md", cx);
+    });
+    assert_eq!(preview(cx), None, "an open keeps the preview");
+}
