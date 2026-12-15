@@ -190,7 +190,8 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
                 cx.update(|cx| workspace.update(cx, |w, cx| w.scroll_near_end(END_LINES, cx)));
             }
             Layout::Tasks => cx.update(|cx| {
-                let line = match vault.read(cx).notes.get(&shown[0]) {
+                let note = shown.first().and_then(|n| vault.read(cx).notes.get(n));
+                let line = match note {
                     Some(NoteBody::Text(text, _)) => text.lines().position(|l| l == TASKS_AT),
                     _ => None,
                 };
@@ -210,7 +211,7 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
                     .ok();
                 }
             }),
-            Layout::Moved => {
+            Layout::Moved if shown.len() == 2 => {
                 cx.update(|cx| {
                     if let Some(w) = cx.windows().first().copied() {
                         let ws = workspace.clone();

@@ -170,8 +170,10 @@ pub fn head(path: &str, title: Option<String>, p: Palette, reveal: RevealFolder)
                     .children(crumb.iter().enumerate().flat_map(|(i, (name, folder))| {
                         let reveal = reveal.clone();
                         let folder = folder.clone();
+                        let selector = format!("crumb-{name}");
                         let segment = div()
                             .id(("crumb", i))
+                            .debug_selector(|| selector)
                             .flex_none()
                             .cursor_pointer()
                             .block_mouse_except_scroll()
