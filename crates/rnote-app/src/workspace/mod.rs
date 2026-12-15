@@ -17,13 +17,14 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AsyncWindowContext, Bounds, ClickEvent, Context, Entity, EntityId, Focusable,
     Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput, Point,
-    Subscription, Task, WeakEntity, Window, WindowControlArea, div, px,
+    Subscription, Task, WeakEntity, Window, WindowControlArea, anchored, deferred, div, point, px,
 };
 
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::editor::bench::bench_key;
 use crate::editor::{EditorEvent, EditorStyle, EditorView};
 use crate::note_view::{self, StartAction};
+use crate::peek::{EDITOR_PEEK, Peek, peeker};
 use crate::sidebar;
 use crate::smoke;
 use crate::style::{
@@ -159,6 +160,9 @@ pub struct Workspace {
     /// A notice about what this window did; the vault's notices show in every window.
     notice: Option<String>,
     notice_task: Option<Task<()>>,
+    /// The card of the note a link under the pointer names, and where the pointer is.
+    peek: Option<(Entity<Peek>, Point<Pixels>)>,
+    peek_task: Option<Task<()>>,
     /// The tab that a drag from this window carries.
     drag_out: Option<EdKey>,
     /// The notes each pane showed, for back and forward.
@@ -231,6 +235,8 @@ impl Workspace {
             moving: HashSet::new(),
             notice: None,
             notice_task: None,
+            peek: None,
+            peek_task: None,
             drag_out: None,
             history,
             _subs: vec![sub, events],
@@ -433,6 +439,33 @@ impl Workspace {
     pub fn open_today(&mut self, cx: &mut Context<Self>) {
         let made = self.vault.update(cx, |v, cx| v.today(cx));
         self.open_made(made, cx);
+    }
+
+    /// Shows the card of the note that the link under the pointer names, after
+    /// `EDITOR_PEEK` at rest; None hides it.
+    pub(crate) fn hover_link(
+        &mut self,
+        hover: Option<(String, Point<Pixels>)>,
+        cx: &mut Context<Self>,
+    ) {
+        self.peek_task = None;
+        if self.peek.take().is_some() {
+            cx.notify();
+        }
+        let Some((path, at)) =
+            hover.and_then(|(t, at)| Some((self.vault.read(cx).resolve_link(&t)?, at)))
+        else {
+            return;
+        };
+        self.peek_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(EDITOR_PEEK).await;
+            this.update(cx, |w, cx| {
+                let v = w.vault.clone();
+                w.peek = Some((cx.new(|cx| Peek::new(v, &path, cx)), at));
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// Cmd+click on a link: opens its note in a new tab, or in a new pane with `split`.
@@ -744,6 +777,10 @@ impl Workspace {
                         .ok();
                 })
                 .detach();
+            }
+            EditorEvent::HoverLink => {
+                let hover = view.read(cx).hover_link();
+                self.hover_link(hover, cx);
             }
             EditorEvent::OpenLink { target, split } => {
                 self.focus_pane(key.0, cx);
@@ -1598,7 +1635,8 @@ impl Workspace {
                             p,
                             self.reveal_folder(cx),
                         );
-                        let foot = note_view::foot(&back, p, self.open_listed(cx));
+                        let foot =
+                            note_view::foot(&back, p, self.open_listed(cx), peeker(&self.vault));
                         ed.update(cx, |e, _| e.set_decor(Some(head), foot));
                         if v.focused && self.focus_note {
                             window.focus(&ed.focus_handle(cx), cx);
@@ -1901,6 +1939,14 @@ impl Render for Workspace {
                 }),
             )
             .child(main)
+            .when_some(self.peek.clone(), |d, (card, at)| {
+                d.child(deferred(
+                    anchored()
+                        .position(point(at.x, at.y + px(PEEK_BELOW)))
+                        .snap_to_window()
+                        .child(card),
+                ))
+            })
     }
 }
 
@@ -1934,6 +1980,9 @@ pub fn search_field(p: Palette) -> AnyElement {
         )
         .into_any_element()
 }
+
+/// How far below the pointer the card of a link starts, in px, so it clears the line.
+const PEEK_BELOW: f32 = 18.0;
 
 /// Sends `key` to whatever has the keyboard, for the smoke run.
 fn press(key: &str, cx: &mut AsyncWindowContext) {

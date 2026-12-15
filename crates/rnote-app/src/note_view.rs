@@ -148,6 +148,8 @@ pub fn sources(rows: impl IntoIterator<Item = (String, usize)>) -> Vec<(String, 
 }
 
 /// Opens a note from a list: the path, and true to open it in a split.
+use crate::peek::{LIST_PEEK, PeekFn};
+
 pub type OpenNote = Rc<dyn Fn(&str, bool, &mut App)>;
 
 /// Shows a folder in the sidebar's tree: the folder's path.
@@ -205,7 +207,7 @@ pub fn head(path: &str, title: Option<String>, p: Palette, reveal: RevealFolder)
 /// The notes that link here, after the note: a 48 px gap, a hairline, "Linked from",
 /// then one line each, the title and the linking line. Past `BACK_MAX` the rest is a
 /// count. A click opens the note, Cmd+click in a split. None when nothing links here.
-pub fn foot(back: &[Backlink], p: Palette, open: OpenNote) -> Option<Decor> {
+pub fn foot(back: &[Backlink], p: Palette, open: OpenNote, peek: PeekFn) -> Option<Decor> {
     if back.is_empty() {
         return None;
     }
@@ -215,18 +217,21 @@ pub fn foot(back: &[Backlink], p: Palette, open: OpenNote) -> Option<Decor> {
             .w_full()
             .pb(px(BACK_BOTTOM))
             .child(div().h(px(BACK_TOP)))
-            .child(backlinks(&back, p, &open))
+            .child(backlinks(&back, p, &open, &peek))
             .into_any_element()
     }))
 }
 
 /// The backlinks list under a hairline: each note's title and the line that links here.
-fn backlinks(back: &[Backlink], p: Palette, open: &OpenNote) -> AnyElement {
+fn backlinks(back: &[Backlink], p: Palette, open: &OpenNote, peek: &PeekFn) -> AnyElement {
     let rows = back.iter().take(BACK_MAX).enumerate().map(|(i, b)| {
         let open = open.clone();
         let path = b.path.clone();
+        let (peek, peek_path) = (peek.clone(), b.path.clone());
         h_flex()
             .id(("backlink", i))
+            .hoverable_tooltip(move |_, cx| peek(&peek_path, cx))
+            .tooltip_show_delay(LIST_PEEK)
             .h(px(BACK_ROW_H))
             .items_center()
             .gap(px(BACK_GAP))

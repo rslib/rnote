@@ -8,6 +8,8 @@ pub mod tree;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::tooltip::Tooltip;
+
+use crate::peek::{LIST_PEEK, peeker};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -345,6 +347,7 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let row = self.rows[ix].clone();
+        let peek = peeker(&self.vault);
         let selected = focused && self.selected.as_deref() == Some(row.path.as_str());
         let folder = matches!(row.kind, RowKind::Folder { .. });
         // The row starts `ROW_INSET` in from the sidebar edge, so its fill has room round it.
@@ -451,6 +454,11 @@ impl Sidebar {
                 this.activate(ix, ev.modifiers().alt, ev.click_count() < 2, cx);
             }))
             .debug_selector(|| selector)
+            .when(!folder, |d| {
+                let path = row.path.clone();
+                d.hoverable_tooltip(move |_, cx| peek(&path, cx))
+                    .tooltip_show_delay(LIST_PEEK)
+            })
             .context_menu(move |menu, _, _| {
                 let menu = menu.action_context(focus.clone());
                 if folder {
@@ -559,8 +567,11 @@ impl Sidebar {
         let path = e.path.clone();
         let id = e.id;
         let agent = e.is_agent();
+        let (peek, peek_path) = (peeker(&self.vault), e.path.clone());
         v_flex()
             .id(("recent-row", id as usize))
+            .hoverable_tooltip(move |_, cx| peek(&peek_path, cx))
+            .tooltip_show_delay(LIST_PEEK)
             .px(px(SIDEBAR_PAD_X))
             .py(px(RECENT_PAD_Y))
             .gap(px(2.0))

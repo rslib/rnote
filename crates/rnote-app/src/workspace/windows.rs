@@ -841,3 +841,37 @@ fn a_side_by_side_split_stacks_when_the_window_narrows(cx: &mut TestAppContext) 
         "the saved panes stay side by side"
     );
 }
+
+#[gpui_kit::test]
+fn a_cmd_rest_on_a_link_shows_the_card_of_its_note_until_it_leaves(cx: &mut TestAppContext) {
+    let _vault = setup(cx);
+    let (_win, ws) = window(cx);
+    let card = |cx: &mut TestAppContext| {
+        ws.read_with(cx, |w, cx| {
+            w.peek.as_ref().map(|(c, _)| c.read(cx).path().to_string())
+        })
+    };
+    let at = point(px(200.), px(300.));
+    let rest = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(crate::peek::EDITOR_PEEK);
+        cx.run_until_parked();
+    };
+    ws.update(cx, |w, cx| w.hover_link(Some(("B".into(), at)), cx));
+    cx.run_until_parked();
+    assert_eq!(card(cx), None, "not at once");
+    rest(cx);
+    assert_eq!(card(cx).as_deref(), Some("B.md"));
+    ws.update(cx, |w, cx| w.hover_link(None, cx));
+    assert_eq!(card(cx), None, "gone when the pointer leaves");
+    // A pointer that leaves before the rest ends shows nothing.
+    ws.update(cx, |w, cx| {
+        w.hover_link(Some(("B".into(), at)), cx);
+        w.hover_link(None, cx);
+    });
+    rest(cx);
+    assert_eq!(card(cx), None);
+    // A link to no note has no card.
+    ws.update(cx, |w, cx| w.hover_link(Some(("Nope".into(), at)), cx));
+    rest(cx);
+    assert_eq!(card(cx), None);
+}

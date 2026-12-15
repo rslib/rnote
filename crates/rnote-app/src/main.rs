@@ -11,6 +11,7 @@ mod finder;
 mod fonts;
 mod note_view;
 mod paths;
+mod peek;
 mod shell;
 mod shot;
 mod sidebar;
@@ -48,7 +49,7 @@ pub fn write_heap_profile() {
     drop(HEAP.lock().map(|mut h| h.take()));
 }
 
-const USAGE: &str = "usage: rnote [--smoke | --smoke-edit | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|moved|start>] [<vault folder>]";
+const USAGE: &str = "usage: rnote [--smoke | --smoke-edit | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|moved|start>] [<vault folder>]";
 
 struct Args {
     smoke: bool,

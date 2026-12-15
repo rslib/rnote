@@ -1219,6 +1219,24 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn a_rest_on_a_tree_row_shows_the_card_of_its_note(cx: &mut TestAppContext) {
+        let (win, _ws) = window_at(1280.0, cx);
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        let at = vcx.debug_bounds("row-B.md").expect("the row").center();
+        vcx.simulate_mouse_move(at, None, Modifiers::none());
+        let early = Duration::from_millis(100);
+        vcx.executor().advance_clock(crate::peek::LIST_PEEK - early);
+        vcx.run_until_parked();
+        assert!(
+            vcx.debug_bounds("peek-B.md").is_none(),
+            "not before the rest"
+        );
+        vcx.executor().advance_clock(early);
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("peek-B.md").is_some(), "after a rest");
+    }
+
+    #[gpui_kit::test]
     fn a_row_click_opens_a_preview_that_a_double_click_keeps(cx: &mut TestAppContext) {
         let (win, ws) = window_at(1280.0, cx);
         let pane = |cx: &mut TestAppContext| {

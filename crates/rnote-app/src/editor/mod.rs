@@ -18,9 +18,10 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AvailableSpace, BorderStyle, Bounds, ClipboardItem, ContentMask, Context,
     CursorStyle, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, Hitbox, HitboxBehavior, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollEvent, Subscription, Task,
-    TextAlign, UTF16Selection, Window, canvas, div, fill, point, px, quad, size, transparent_black,
+    Focusable, Hitbox, HitboxBehavior, Hsla, KeyDownEvent, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollEvent,
+    Subscription, Task, TextAlign, UTF16Selection, Window, canvas, div, fill, point, px, quad,
+    size, transparent_black,
 };
 use rnote_editor::motion::{self, Motion};
 use rnote_editor::{
@@ -58,6 +59,9 @@ const TASK_CORNER: f32 = 0.2;
 pub enum EditorEvent {
     /// Cmd+click on a wiki link; `split` with Option held too.
     OpenLink { target: String, split: bool },
+    /// The pointer came to rest on another wiki link with Cmd held, or left one:
+    /// `hover_link` says which and where.
+    HoverLink,
     /// Write `text` over the note whose hash is `base`. Answer with `saved` or `conflict`.
     SaveRequested { text: String, base: String },
     /// A merge left conflicts, or a retry conflicted again; autosave waits for `conflicts_resolved`.
@@ -111,6 +115,8 @@ pub struct EditorView {
     /// The caret at a wrap draws at the end of the row above, not the start of the next.
     upstream: bool,
     dragging: bool,
+    /// The wiki link under the pointer while Cmd is held, and the pointer.
+    hover: Option<(String, Point<Pixels>)>,
     caret_on: bool,
     blink_epoch: u64,
     blink_task: Option<Task<()>>,
@@ -206,6 +212,7 @@ impl EditorView {
             marked: None,
             upstream: false,
             dragging: false,
+            hover: None,
             caret_on: true,
             blink_epoch: 0,
             blink_task: None,
@@ -1398,6 +1405,7 @@ impl EditorView {
 
     fn on_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus, cx);
+        self.hover_at(None, false, cx);
         if !e.modifiers.shift
             && let Some(at) = self.task_at(e.position)
         {
@@ -1446,8 +1454,25 @@ impl EditorView {
         self.upstream = up && e.click_count <= 1;
     }
 
+    /// The wiki link under the pointer while Cmd is held, and where the pointer is.
+    pub fn hover_link(&self) -> Option<(String, Point<Pixels>)> {
+        self.hover.clone()
+    }
+
+    /// Notes the link under `at` when `cmd` is held, and says so when that changes.
+    fn hover_at(&mut self, at: Option<Point<Pixels>>, cmd: bool, cx: &mut Context<Self>) {
+        let now = at
+            .filter(|_| cmd)
+            .and_then(|at| Some((self.link_at(self.hit(at, true))?, at)));
+        if now.as_ref().map(|h| &h.0) != self.hover.as_ref().map(|h| &h.0) {
+            self.hover = now;
+            cx.emit(EditorEvent::HoverLink);
+        }
+    }
+
     fn on_mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if !self.dragging || e.pressed_button != Some(MouseButton::Left) {
+            self.hover_at(Some(e.position), e.modifiers.platform, cx);
             return;
         }
         let (at, up) = self.hit_at(e.position, false);
@@ -1844,6 +1869,15 @@ impl Render for EditorView {
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if !hovered {
+                    this.hover_at(None, false, cx);
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, window, cx| {
+                let at = window.mouse_position();
+                this.hover_at(Some(at), e.modifiers.platform, cx);
+            }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))

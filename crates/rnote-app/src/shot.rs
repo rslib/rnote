@@ -33,6 +33,9 @@ const END_LINES: usize = 14;
 /// The heading that `tasks` puts near the top, and the lines it keeps above it.
 const TASKS_AT: &str = "## Plan";
 const TASKS_ABOVE: usize = 3;
+/// The link that `peek` shows the card of, and where the pointer rests.
+const PEEK_LINK: &str = "DFTracer";
+const PEEK_AT: (f32, f32) = (640.0, 200.0);
 const POLL: Duration = Duration::from_millis(50);
 
 /// The layout of a shot.
@@ -48,6 +51,8 @@ pub enum Layout {
     Split3,
     /// Two notes saved side by side, as a restore on a narrower window shows them.
     Narrow,
+    /// The card of a linked note, as after a Cmd+hover on the link.
+    Peek,
     Moved,
     Start,
 }
@@ -64,6 +69,7 @@ impl Layout {
             "split" => Some(Layout::Split),
             "split3" => Some(Layout::Split3),
             "narrow" => Some(Layout::Narrow),
+            "peek" => Some(Layout::Peek),
             "start" => Some(Layout::Start),
             _ => None,
         }
@@ -149,7 +155,7 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
             wait().await;
         }
         let shown: Vec<String> = match layout {
-            Layout::One | Layout::End | Layout::Tasks | Layout::Menu => {
+            Layout::One | Layout::End | Layout::Tasks | Layout::Menu | Layout::Peek => {
                 notes.into_iter().take(1).collect()
             }
             Layout::Split | Layout::Moved | Layout::Preview | Layout::Narrow => {
@@ -208,6 +214,10 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
             wait().await;
         }
         match layout {
+            Layout::Peek => cx.update(|cx| {
+                let at = point(px(PEEK_AT.0), px(PEEK_AT.1));
+                workspace.update(cx, |w, cx| w.hover_link(Some((PEEK_LINK.into(), at)), cx));
+            }),
             Layout::End => {
                 cx.update(|cx| workspace.update(cx, |w, cx| w.scroll_near_end(END_LINES, cx)));
             }
@@ -279,6 +289,7 @@ mod tests {
         assert_eq!(Layout::parse("moved"), Some(Layout::Moved));
         assert_eq!(Layout::parse("start"), Some(Layout::Start));
         assert_eq!(Layout::parse("narrow"), Some(Layout::Narrow));
+        assert_eq!(Layout::parse("peek"), Some(Layout::Peek));
         assert_eq!(Layout::parse("two"), None);
         assert_eq!(size_from(Some("1280x820")), Some((1280.0, 820.0)));
         assert_eq!(size_from(Some(" 800x820 ")), Some((800.0, 820.0)));

@@ -317,6 +317,28 @@ fn cmd_click_on_a_wiki_link_opens_it(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn cmd_over_a_wiki_link_names_it_until_the_pointer_or_cmd_leaves(cx: &mut TestAppContext) {
+    let note = "See [[Target note|alias]] now";
+    let (view, cx) = open(cx, note);
+    let log = events(&view, cx);
+    let hover = |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).hover_link());
+    let (in_link, outside) = (spot(&view, 9, cx), spot(&view, 1, cx));
+    cx.simulate_mouse_move(in_link, None, Modifiers::default());
+    assert_eq!(hover(cx), None, "no Cmd, no card");
+    cx.simulate_mouse_move(in_link, None, Modifiers::command());
+    assert_eq!(hover(cx).map(|h| h.0).as_deref(), Some("Target note"));
+    let also_in = spot(&view, 10, cx);
+    cx.simulate_mouse_move(also_in, None, Modifiers::command());
+    assert_eq!(log.borrow().len(), 1, "the same link says nothing new");
+    cx.simulate_mouse_move(outside, None, Modifiers::command());
+    assert_eq!(hover(cx), None);
+    cx.simulate_mouse_move(in_link, None, Modifiers::command());
+    cx.simulate_modifiers_change(Modifiers::default());
+    assert_eq!(hover(cx), None, "letting go of Cmd ends it");
+    assert_eq!(*log.borrow(), vec![EditorEvent::HoverLink; 4]);
+}
+
+#[gpui_kit::test]
 fn mouse_selects_words_lines_and_drags(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "alpha beta gamma\nnext");
     let sel = |cx: &mut VisualTestContext| {
