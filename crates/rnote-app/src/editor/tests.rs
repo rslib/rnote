@@ -392,6 +392,39 @@ fn cmd_past_the_end_of_a_wrapped_row_names_nothing(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn cmd_over_a_row_cut_by_the_top_edge_names_nothing_past_the_edge(cx: &mut TestAppContext) {
+    let note: String = std::iter::once("[[Target]]\n".to_string())
+        .chain((0..200).map(|i| format!("line {i}\n")))
+        .collect();
+    let (view, cx) = open(cx, &note);
+    let row = cx
+        .update(|_, cx| view.read(cx).caret_bounds(3))
+        .expect("in view");
+    // Scroll the first row half out above the top edge.
+    let top = cx.update(|_, cx| view.read(cx).frame.bounds.origin.y);
+    let cut = row.origin.y - top + row.size.height / 2.0;
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.autoscroll = false;
+            v.offset += cut;
+            cx.notify();
+        })
+    });
+    draw(cx);
+    let row = cx
+        .update(|_, cx| view.read(cx).caret_bounds(3))
+        .expect("in view");
+    assert!(row.origin.y < top, "the row reaches past the edge");
+    let x = row.origin.x + px(1.0);
+    let above = point(x, top - px(2.0));
+    cx.update(|_, cx| view.update(cx, |v, cx| v.hover_at(Some(above), true, cx)));
+    assert_eq!(cx.update(|_, cx| view.read(cx).hover_link()), None);
+    let below = point(x, top + px(2.0));
+    cx.update(|_, cx| view.update(cx, |v, cx| v.hover_at(Some(below), true, cx)));
+    assert!(cx.update(|_, cx| view.read(cx).hover_link()).is_some());
+}
+
+#[gpui_kit::test]
 fn cmd_left_of_a_line_that_starts_with_a_link_names_nothing(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "[[Target]] first");
     let start = spot(&view, 0, cx);

@@ -858,6 +858,7 @@ impl Shell {
             return;
         }
         self.overlay = !self.overlay;
+        self.with_workspace(cx, |w, cx| w.drop_peek(cx));
         self.overlay_note = self
             .open
             .as_ref()

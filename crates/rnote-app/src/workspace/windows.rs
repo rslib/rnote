@@ -954,4 +954,78 @@ fn dropping_the_card_makes_the_editor_forget_its_link(cx: &mut TestAppContext) {
     assert!(ed.read_with(cx, |e, _| e.hover_link().is_some()));
     ws.update(cx, |w, cx| w.drop_peek(cx));
     assert!(ed.read_with(cx, |e, _| e.hover_link().is_none()));
+    // Each change of the panes or the sidebar drops it too.
+    let named = |cx: &mut TestAppContext| {
+        draw(win, cx);
+        let at = ed
+            .read_with(cx, |e, _| e.caret_bounds(link))
+            .expect("the link is drawn")
+            .center();
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        vcx.simulate_mouse_move(at, None, Modifiers::command());
+        assert!(ed.read_with(cx, |e, _| e.hover_link().is_some()));
+    };
+    named(cx);
+    ws.update(cx, |w, cx| w.set_sidebar_hidden(true, cx));
+    assert!(ed.read_with(cx, |e, _| e.hover_link().is_none()), "sidebar");
+    named(cx);
+    ws.update(cx, |w, cx| w.split(Axis::Row, cx));
+    assert!(ed.read_with(cx, |e, _| e.hover_link().is_none()), "split");
+}
+
+#[gpui_kit::test]
+fn the_sidebar_over_a_narrow_page_hides_the_card_and_the_links_under_it(cx: &mut TestAppContext) {
+    let _vault = setup(cx);
+    let (win, ws) = window(cx);
+    cx.simulate_window_resize(win.into(), size(px(800.), px(820.)));
+    ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(win, cx);
+    let ed = ws.read_with(cx, |w, _| w.eds.open[&key(0, "A.md")].view.clone());
+    ed.update(cx, |e, cx| {
+        e.insert(" [[B]] and a few words to the right [[B]] ", cx)
+    });
+    draw(win, cx);
+    let spot = |nth: usize, cx: &mut TestAppContext| {
+        let link = ed.read_with(cx, |e, _| {
+            e.text().match_indices("[[B]]").nth(nth).expect("typed").0 + 2
+        });
+        ed.read_with(cx, |e, _| e.caret_bounds(link))
+            .expect("the link is drawn")
+            .center()
+    };
+    let (under, beside) = (spot(0, cx), spot(1, cx));
+    let edge = px(crate::style::SIDEBAR_W);
+    assert!(
+        under.x < edge && beside.x > edge,
+        "one link under the sidebar, one beside"
+    );
+    // The pointer stays on the page beside the sidebar, so only the toggle drops the card.
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.simulate_mouse_move(beside, None, Modifiers::command());
+    cx.executor().advance_clock(crate::peek::EDITOR_PEEK);
+    cx.run_until_parked();
+    assert!(ws.read_with(cx, |w, _| w.peek.is_some()));
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.dispatch_action(crate::actions::ToggleSidebar);
+    assert!(
+        ws.read_with(cx, |w, _| w.peek.is_none()),
+        "the sidebar opens"
+    );
+    assert!(ed.read_with(cx, |e, _| e.hover_link().is_none()));
+    draw(win, cx);
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.simulate_modifiers_change(Modifiers::none());
+    vcx.simulate_mouse_move(under, None, Modifiers::none());
+    vcx.simulate_modifiers_change(Modifiers::command());
+    assert!(
+        ed.read_with(cx, |e, _| e.hover_link().is_none()),
+        "the link is under the sidebar"
+    );
+    vcx.simulate_modifiers_change(Modifiers::none());
+    vcx.simulate_mouse_move(beside, None, Modifiers::none());
+    vcx.simulate_modifiers_change(Modifiers::command());
+    assert!(
+        ed.read_with(cx, |e, _| e.hover_link().is_some()),
+        "the link beside the sidebar still names itself"
+    );
 }

@@ -94,6 +94,8 @@ struct Frame {
     foot_y: Option<Pixels>,
     /// The text changed after this frame was laid out.
     stale: bool,
+    /// The whole text area, to tell if the pointer is on it and not on what covers it.
+    hitbox: Option<Hitbox>,
 }
 
 /// The source editor of one note.
@@ -886,6 +888,7 @@ impl EditorView {
             head_y,
             foot_y,
             stale: false,
+            hitbox: None,
         };
     }
 
@@ -1481,6 +1484,10 @@ impl EditorView {
 
     /// The wiki link drawn under `at`, not one that a hit past the text clamps to.
     fn link_under(&self, at: Point<Pixels>) -> Option<String> {
+        // A row cut by the top or bottom edge reaches past the bounds.
+        if !self.frame.bounds.contains(&at) {
+            return None;
+        }
         let byte = self.hit(at, true);
         let c = self.caret_bounds(byte)?;
         let on_row = at.y >= c.origin.y && at.y < c.origin.y + c.size.height;
@@ -1905,11 +1912,16 @@ impl Render for EditorView {
                     this.hover_at(None, false, cx);
                 }
             }))
-            // Only the editor with the keyboard hears Cmd; a pointer off its text names no
-            // link, and the shell hides the card when Cmd goes up anywhere.
+            // Only the editor with the keyboard hears Cmd, also with the pointer on what
+            // covers it; the shell hides the card when Cmd goes up anywhere.
             .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, window, cx| {
-                let at = window.mouse_position();
-                this.hover_at(Some(at), e.modifiers.platform, cx);
+                let on = this
+                    .frame
+                    .hitbox
+                    .as_ref()
+                    .is_some_and(|h| h.is_hovered(window));
+                let at = on.then(|| window.mouse_position());
+                this.hover_at(at, e.modifiers.platform, cx);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -1941,6 +1953,8 @@ impl Render for EditorView {
                                 f.prepaint_at(point(o.x, o.y + y), window, cx);
                                 f
                             });
+                            let whole = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                            view.update(cx, |this, _| this.frame.hitbox = Some(whole));
                             let boxes: Vec<Hitbox> = boxes
                                 .into_iter()
                                 .map(|b| window.insert_hitbox(b, HitboxBehavior::Normal))
