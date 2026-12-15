@@ -137,6 +137,58 @@ fn place(n: &Node, r: Rect, out: &mut Vec<(PaneId, Rect)>) {
     }
 }
 
+/// Each pane of `n` and its place, as fractions of the whole.
+pub fn rects_of(n: &Node) -> Vec<(PaneId, Rect)> {
+    let mut out = Vec::new();
+    place(
+        n,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            w: 1.0,
+            h: 1.0,
+        },
+        &mut out,
+    );
+    out
+}
+
+fn holds(n: &Node, id: PaneId) -> bool {
+    match n {
+        Node::Pane(p) => *p == id,
+        Node::Split { first, second, .. } => holds(first, id) || holds(second, id),
+    }
+}
+
+/// `n` as `w` x `h` px show it: a split turns the other way when only that way
+/// keeps the least pane size, and with no room either way shows the side that
+/// holds `focused`.
+fn shown(n: &Node, w: f32, h: f32, focused: PaneId) -> Node {
+    let Node::Split {
+        axis,
+        first,
+        second,
+    } = n
+    else {
+        return n.clone();
+    };
+    match split_room(w, h, *axis) {
+        Some(a) => {
+            let (sw, sh) = match a {
+                Axis::Row => (w / 2.0, h),
+                Axis::Column => (w, h / 2.0),
+            };
+            Node::Split {
+                axis: a,
+                first: Box::new(shown(first, sw, sh, focused)),
+                second: Box::new(shown(second, sw, sh, focused)),
+            }
+        }
+        None if holds(second, focused) => shown(second, w, h, focused),
+        None => shown(first, w, h, focused),
+    }
+}
+
 fn split_at(n: &mut Node, at: PaneId, axis: Axis, new: PaneId) {
     match n {
         Node::Pane(id) if *id == at => {
@@ -218,18 +270,13 @@ impl Layout {
     }
 
     pub fn rects(&self) -> Vec<(PaneId, Rect)> {
-        let mut out = Vec::new();
-        place(
-            &self.root,
-            Rect {
-                x: 0.0,
-                y: 0.0,
-                w: 1.0,
-                h: 1.0,
-            },
-            &mut out,
-        );
-        out
+        rects_of(&self.root)
+    }
+
+    /// The pane tree as an area of `w` x `h` px shows it, so a narrow window stacks
+    /// the splits it has no width for. The saved tree stays as it is.
+    pub fn view(&self, w: f32, h: f32) -> Node {
+        shown(&self.root, w, h, self.focused)
     }
 
     /// Every path that a tab holds, once.
@@ -621,6 +668,40 @@ mod tests {
         assert_eq!(split_room(960.0, 560.0, Axis::Row), Some(Axis::Row));
         assert_eq!(split_room(959.0, 560.0, Axis::Row), Some(Axis::Column));
         assert_eq!(split_room(959.0, 559.0, Axis::Row), None);
+    }
+
+    #[test]
+    fn a_narrow_area_stacks_a_split_or_shows_the_focused_side() {
+        let mut l = Layout::default();
+        l.open("a.md");
+        l.split(Axis::Row);
+        let row = l.root.clone();
+        assert_eq!(l.view(960.0, 560.0), row, "wide enough: as saved");
+        let Node::Split { axis, .. } = l.view(959.0, 560.0) else {
+            panic!("still two panes");
+        };
+        assert_eq!(axis, Axis::Column, "too narrow: stacked");
+        assert_eq!(
+            l.view(959.0, 559.0),
+            Node::Pane(l.focused),
+            "no room: the focused side"
+        );
+        l.move_focus(Dir::Left);
+        assert_eq!(l.view(959.0, 559.0), Node::Pane(l.focused));
+        assert_eq!(l.root, row, "the saved tree stays");
+        // Nested: a split inside a stack keeps its own room rule.
+        l.split(Axis::Column);
+        let Node::Split { axis, first, .. } = l.view(959.0, 1200.0) else {
+            panic!("a split");
+        };
+        assert_eq!(axis, Axis::Column);
+        assert!(matches!(
+            *first,
+            Node::Split {
+                axis: Axis::Column,
+                ..
+            }
+        ));
     }
 
     #[test]

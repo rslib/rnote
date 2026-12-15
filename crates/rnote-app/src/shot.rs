@@ -46,6 +46,8 @@ pub enum Layout {
     Preview,
     Split,
     Split3,
+    /// Two notes saved side by side, as a restore on a narrower window shows them.
+    Narrow,
     Moved,
     Start,
 }
@@ -61,6 +63,7 @@ impl Layout {
             "moved" => Some(Layout::Moved),
             "split" => Some(Layout::Split),
             "split3" => Some(Layout::Split3),
+            "narrow" => Some(Layout::Narrow),
             "start" => Some(Layout::Start),
             _ => None,
         }
@@ -149,7 +152,9 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
             Layout::One | Layout::End | Layout::Tasks | Layout::Menu => {
                 notes.into_iter().take(1).collect()
             }
-            Layout::Split | Layout::Moved | Layout::Preview => notes.into_iter().take(2).collect(),
+            Layout::Split | Layout::Moved | Layout::Preview | Layout::Narrow => {
+                notes.into_iter().take(2).collect()
+            }
             Layout::Split3 => notes.into_iter().take(3).collect(),
             Layout::Start => Vec::new(),
         };
@@ -170,10 +175,23 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
                         w.preview_note(note, cx);
                         continue;
                     }
+                    if layout == Layout::Narrow {
+                        continue;
+                    }
                     if i > 0 {
                         w.split(Axis::Row, cx);
                     }
                     w.open_note(note, cx);
+                }
+                if layout == Layout::Narrow {
+                    let mut saved = crate::workspace::layout::Layout::default();
+                    for (i, note) in shown.iter().enumerate() {
+                        if i > 0 {
+                            saved.split(Axis::Row);
+                        }
+                        saved.open(note);
+                    }
+                    w.restore(saved, cx);
                 }
                 // A split keeps the focus in the left pane, as a user who reads there.
                 if layout == Layout::Split {
@@ -260,6 +278,7 @@ mod tests {
         assert_eq!(Layout::parse("preview"), Some(Layout::Preview));
         assert_eq!(Layout::parse("moved"), Some(Layout::Moved));
         assert_eq!(Layout::parse("start"), Some(Layout::Start));
+        assert_eq!(Layout::parse("narrow"), Some(Layout::Narrow));
         assert_eq!(Layout::parse("two"), None);
         assert_eq!(size_from(Some("1280x820")), Some((1280.0, 820.0)));
         assert_eq!(size_from(Some(" 800x820 ")), Some((800.0, 820.0)));

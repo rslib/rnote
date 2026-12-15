@@ -798,3 +798,46 @@ fn an_edit_or_a_second_open_keeps_a_preview_tab(cx: &mut TestAppContext) {
     });
     assert_eq!(preview(cx), None, "an open keeps the preview");
 }
+
+#[gpui_kit::test]
+fn a_side_by_side_split_stacks_when_the_window_narrows(cx: &mut TestAppContext) {
+    let _vault = setup(cx);
+    let (win, ws) = window(cx);
+    cx.simulate_window_resize(win.into(), size(px(1280.), px(820.)));
+    ws.update(cx, |w, cx| {
+        w.open_note("A.md", cx);
+        w.split(Axis::Row, cx);
+        w.open_note("B.md", cx);
+    });
+    let tabs = |w: f32, h: f32, cx: &mut TestAppContext| {
+        cx.simulate_window_resize(win.into(), size(px(w), px(h)));
+        draw(win, cx);
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        (
+            vcx.debug_bounds("tab-0-A.md"),
+            vcx.debug_bounds("tab-1-B.md"),
+        )
+    };
+    let (a, b) = tabs(1280., 820., cx);
+    let (a, b) = (a.expect("tab A"), b.expect("tab B"));
+    assert!(b.origin.x > a.origin.x, "side by side");
+    let (a, b) = tabs(800., 820., cx);
+    let (a, b) = (a.expect("tab A"), b.expect("tab B"));
+    assert!(b.origin.y > a.origin.y, "stacked on a narrow window");
+    let (a, b) = tabs(800., 500., cx);
+    assert!(
+        a.is_none() && b.is_some(),
+        "only the focused pane on a small one"
+    );
+    let rows = ws.read_with(cx, |w, _| w.layout.root.clone());
+    assert!(
+        matches!(
+            rows,
+            Node::Split {
+                axis: Axis::Row,
+                ..
+            }
+        ),
+        "the saved panes stay side by side"
+    );
+}

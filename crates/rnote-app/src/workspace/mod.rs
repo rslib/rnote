@@ -1820,7 +1820,8 @@ impl Render for Workspace {
         let (root, panes) = {
             let v = self.vault.read(cx);
             let l = &self.layout;
-            let rects: Vec<(PaneId, Rect)> = l.rects();
+            let root = l.view(avail, window.viewport_size().height.as_f32());
+            let rects: Vec<(PaneId, Rect)> = layout::rects_of(&root);
             let panes: Vec<PaneView> = l
                 .panes
                 .iter()
@@ -1850,7 +1851,7 @@ impl Render for Workspace {
                     }
                 })
                 .collect();
-            (l.root.clone(), panes)
+            (root, panes)
         };
         let open: HashSet<EdKey> = panes
             .iter()
