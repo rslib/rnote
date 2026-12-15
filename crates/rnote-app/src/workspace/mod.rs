@@ -1371,6 +1371,7 @@ impl Workspace {
                             this.keep_tab(id, &keep, cx);
                         }
                     }))
+                    .debug_selector(|| format!("tab-{id}-{path}"))
                     .context_menu(tab_menu(me.clone(), (id, path.clone())))
                     .into_any_element()
             })

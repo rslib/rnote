@@ -7,7 +7,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Entity, Subscription, TestAppContext, WindowHandle,
+    AnyWindowHandle, App, AppContext, Entity, Modifiers, MouseButton, Subscription, TestAppContext,
+    VisualTestContext, WindowHandle, px, size,
 };
 
 use super::*;
@@ -510,5 +511,31 @@ fn a_notice_shows_only_in_the_window_that_caused_it(cx: &mut TestAppContext) {
         notice(&b, cx).as_deref(),
         Some("No note named Nope."),
         "its own comes first"
+    );
+}
+
+#[gpui_kit::test]
+fn a_right_click_on_a_tab_then_its_menu_item_moves_that_tab(cx: &mut TestAppContext) {
+    let vault = setup(cx);
+    let (wa, a) = window(cx);
+    cx.simulate_window_resize(wa.into(), size(px(1280.), px(820.)));
+    a.update(cx, |w, cx| {
+        w.open_note("A.md", cx);
+        w.split(Axis::Column, cx);
+        w.open_note("B.md", cx);
+    });
+    draw(wa, cx);
+    let mut vcx = VisualTestContext::from_window(wa.into(), cx);
+    let tab = vcx.debug_bounds("tab-0-A.md").expect("tab A.md of pane 0");
+    vcx.simulate_mouse_down(tab.center(), MouseButton::Right, Modifiers::none());
+    vcx.simulate_mouse_up(tab.center(), MouseButton::Right, Modifiers::none());
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("down enter");
+    vcx.run_until_parked();
+    assert_eq!(window_count(cx), 2);
+    let b = other(&vault, &a, cx);
+    assert_eq!(
+        b.read_with(cx, |w, _| w.layout.panes[0].tabs.clone()),
+        ["A.md"]
     );
 }

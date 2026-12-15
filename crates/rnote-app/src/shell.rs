@@ -826,7 +826,56 @@ impl Render for Shell {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::{TestAppContext, WindowHandle, px, size};
+
     use super::*;
+    use crate::workspace::windows::{draw, setup, window};
+
+    /// A window on the test vault at `w` by 820 px, after a frame.
+    fn window_at(w: f32, cx: &mut TestAppContext) -> (WindowHandle<Shell>, Entity<Workspace>) {
+        let (win, ws) = window(cx);
+        cx.simulate_window_resize(win.into(), size(px(w), px(820.)));
+        draw(win, cx);
+        (win, ws)
+    }
+
+    /// A click on a folder of the path above the title in `ws`.
+    fn click_crumb(ws: &Entity<Workspace>, cx: &mut TestAppContext) {
+        ws.update(cx, |_, cx| {
+            cx.emit(WorkspaceEvent::RevealFolder(String::new()))
+        });
+        cx.run_until_parked();
+    }
+
+    fn overlay(win: WindowHandle<Shell>, cx: &mut TestAppContext) -> bool {
+        win.read_with(cx, |s, _| s.overlay).unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_click_shows_a_hidden_sidebar_beside_a_wide_page(cx: &mut TestAppContext) {
+        let _vault = setup(cx);
+        let (win, ws) = window_at(1280.0, cx);
+        ws.update(cx, |w, cx| w.set_sidebar_hidden(true, cx));
+        click_crumb(&ws, cx);
+        assert!(!ws.read_with(cx, |w, _| w.sidebar_hidden()));
+        assert!(!overlay(win, cx));
+        click_crumb(&ws, cx);
+        assert!(
+            !ws.read_with(cx, |w, _| w.sidebar_hidden()),
+            "a second click keeps it"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_folder_click_on_a_narrow_window_shows_the_sidebar_over_the_page(cx: &mut TestAppContext) {
+        let _vault = setup(cx);
+        let (win, ws) = window_at(800.0, cx);
+        assert!(!overlay(win, cx));
+        click_crumb(&ws, cx);
+        assert!(overlay(win, cx));
+        click_crumb(&ws, cx);
+        assert!(overlay(win, cx), "a second click keeps it");
+    }
 
     fn draft(id: u64, rev: u64) -> Draft {
         Draft {
