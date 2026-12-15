@@ -1995,6 +1995,8 @@ impl EditorView {
             div()
                 .id("rnote-find")
                 .absolute()
+                // The text under the bar is not under the pointer.
+                .occlude()
                 .top(px(FIND_INSET))
                 .right(px(FIND_INSET))
                 .w(px(FIND_W))

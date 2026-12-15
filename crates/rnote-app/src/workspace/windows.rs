@@ -936,6 +936,37 @@ fn a_tab_whose_new_window_opened_leaves_the_session_before_its_last_save(cx: &mu
 }
 
 #[gpui_kit::test]
+fn cmd_over_the_finder_names_no_link_under_it(cx: &mut TestAppContext) {
+    let _vault = setup(cx);
+    let (win, ws) = window(cx);
+    ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(win, cx);
+    let ed = ws.read_with(cx, |w, _| w.eds.open[&key(0, "A.md")].view.clone());
+    // Low on the page, under the dim and below the panel.
+    cx.simulate_window_resize(win.into(), size(px(1280.), px(820.)));
+    let lines = "
+"
+    .repeat(30);
+    ed.update(cx, |e, cx| e.insert(&format!("{lines} [[B]] "), cx));
+    draw(win, cx);
+    let link = ed.read_with(cx, |e, _| e.text().find("[[B]]").expect("typed") + 2);
+    let at = ed
+        .read_with(cx, |e, _| e.caret_bounds(link))
+        .expect("the link is drawn")
+        .center();
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.simulate_mouse_move(at, None, Modifiers::command());
+    assert!(ed.read_with(cx, |e, _| e.hover_link().is_some()));
+    ed.update(cx, |e, _| e.forget_hover());
+    vcx.simulate_mouse_move(at, None, Modifiers::none());
+    vcx.dispatch_action(crate::actions::OpenFinder);
+    draw(win, cx);
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.simulate_mouse_move(at, None, Modifiers::command());
+    assert!(ed.read_with(cx, |e, _| e.hover_link().is_none()));
+}
+
+#[gpui_kit::test]
 fn letting_go_of_cmd_anywhere_hides_the_card(cx: &mut TestAppContext) {
     let _vault = setup(cx);
     let (win, ws) = window(cx);

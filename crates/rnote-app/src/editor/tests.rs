@@ -1435,6 +1435,34 @@ fn editor_focused(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> bool
 }
 
 #[gpui_kit::test]
+fn cmd_over_the_find_bar_names_no_link_under_it(cx: &mut TestAppContext) {
+    let (view, cx) = open_findable(cx, &"[[Target]] ".repeat(40));
+    cx.simulate_resize(size(px(WIDTH), px(400.0)));
+    draw(cx);
+    let first = spot(&view, 0, cx);
+    // A byte of the first row near its right end, where the bar will be.
+    let under = cx
+        .update(|_, cx| {
+            let v = view.read(cx);
+            (1..40 * 11)
+                .filter_map(|b| v.caret_bounds(b))
+                .map(|c| point(c.origin.x + px(1.0), c.origin.y + c.size.height / 2.0))
+                .take_while(|p| p.y == first.y)
+                .filter(|p| p.x > px(WIDTH - 150.0) && v.link_under(*p).is_some())
+                .last()
+        })
+        .expect("the first row reaches under the bar");
+    cx.simulate_mouse_move(under, None, Modifiers::command());
+    assert!(cx.update(|_, cx| view.read(cx).hover_link()).is_some());
+    cx.update(|_, cx| view.update(cx, |v, _| v.forget_hover()));
+    cx.simulate_keystrokes("cmd-f");
+    draw(cx);
+    cx.simulate_mouse_move(under, None, Modifiers::none());
+    cx.simulate_mouse_move(under, None, Modifiers::command());
+    assert_eq!(cx.update(|_, cx| view.read(cx).hover_link()), None);
+}
+
+#[gpui_kit::test]
 fn cmd_f_starts_with_the_selection_and_typing_selects_the_first_match(cx: &mut TestAppContext) {
     let (view, cx) = open_findable(cx, "Alpha beta alpha\nALPHA gamma");
     cx.update(|_, cx| {
