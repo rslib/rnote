@@ -325,7 +325,7 @@ pub struct EngineHandle(pub Arc<Engine>);
 
 impl Global for EngineHandle {}
 
-/// The open vaults by folder, so every window on a folder shows one `Vault`.
+/// The open vaults by real folder path, so every window on a folder shows one `Vault`.
 #[derive(Default)]
 struct Vaults(HashMap<String, WeakEntity<Vault>>);
 
@@ -337,7 +337,7 @@ pub fn open(path: String, cx: &mut App) -> Entity<Vault> {
     let live = cx
         .default_global::<Vaults>()
         .0
-        .get(&path)
+        .get(&folder_key(&path))
         .and_then(WeakEntity::upgrade);
     live.unwrap_or_else(|| {
         let vault = cx.new(|cx| Vault::new(path, cx));
@@ -348,10 +348,17 @@ pub fn open(path: String, cx: &mut App) -> Entity<Vault> {
 
 /// Lets `open` give `vault` to the next window on its folder.
 pub fn share(vault: &Entity<Vault>, cx: &mut App) {
-    let path = vault.read(cx).path.clone();
+    let key = folder_key(&vault.read(cx).path);
     let open = &mut cx.default_global::<Vaults>().0;
     open.retain(|_, v| v.upgrade().is_some());
-    open.insert(path, vault.downgrade());
+    open.insert(key, vault.downgrade());
+}
+
+/// The registry key of a vault folder: its real path, so a link to the folder finds
+/// the same vault. A path that does not resolve is its own key.
+fn folder_key(path: &str) -> String {
+    std::fs::canonicalize(path)
+        .map_or_else(|_| path.to_string(), |p| p.to_string_lossy().into_owned())
 }
 
 /// The hash the engine gives `text` on disk, as hex.

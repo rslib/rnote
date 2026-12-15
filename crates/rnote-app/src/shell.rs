@@ -100,13 +100,7 @@ pub fn open_shell(
 ) -> Task<gpui_kit::Result<(AnyWindowHandle, Entity<Shell>)>> {
     let scripted = cx.has_global::<Scripted>();
     let opening = gpui_kit::open_window(window_options(bounds, scripted), cx, move |window, cx| {
-        cx.new(|cx| {
-            let shell = Shell::new(vault, window, cx);
-            if let (Some(note), Some(o)) = (note, &shell.open) {
-                o.workspace.update(cx, |w, cx| w.open_note(&note, cx));
-            }
-            shell
-        })
+        cx.new(|cx| Shell::new(vault, note, window, cx))
     });
     if !scripted {
         cx.activate(true);
@@ -332,7 +326,12 @@ impl Focusable for Shell {
 }
 
 impl Shell {
-    pub fn new(vault: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Shell {
+    pub fn new(
+        vault: Option<String>,
+        note: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Shell {
         let appearance = cx.observe_window_appearance(window, |_, window, cx| {
             theme::window_appearance_changed(window.appearance(), cx);
         });
@@ -389,7 +388,7 @@ impl Shell {
             _appearance: appearance,
         };
         if let Some(path) = vault {
-            shell.open_vault(path, window, cx);
+            shell.open_vault(path, note, window, cx);
         } else {
             window.set_window_title("rnote");
         }
@@ -442,8 +441,15 @@ impl Shell {
     }
 
     /// Shows the vault at `path` in this window: the vault another window shows on
-    /// that folder, else a new one.
-    pub fn open_vault(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+    /// that folder, else a new one. A new window shows `note` as its one tab, else
+    /// the vault's first note when another window is the main one.
+    pub fn open_vault(
+        &mut self,
+        path: String,
+        note: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let mut hidden = false;
         if let Some(old) = self.open.take() {
             hidden = old.workspace.read(cx).sidebar_hidden();
@@ -467,7 +473,14 @@ impl Shell {
             }
             None => {
                 let vault = vault::open(path, cx);
-                cx.new(|cx| Workspace::new(vault, cx))
+                let w = cx.new(|cx| Workspace::new(vault, cx));
+                // The vault's first tree came before this window; the main one keeps its layout.
+                w.update(cx, |w, cx| match note {
+                    Some(note) => w.open_note(&note, cx),
+                    None if !w.is_main(cx) => w.open_first(cx),
+                    None => {}
+                });
+                w
             }
         };
         workspace.update(cx, |w, cx| w.set_sidebar_hidden(hidden, cx));
@@ -662,8 +675,10 @@ impl Shell {
                 && let Some(p) = paths.first()
             {
                 let path = p.to_string_lossy().into_owned();
-                this.update_in(cx, |this, window, cx| this.open_vault(path, window, cx))
-                    .ok();
+                this.update_in(cx, |this, window, cx| {
+                    this.open_vault(path, None, window, cx)
+                })
+                .ok();
             }
         })
         .detach();
@@ -672,7 +687,7 @@ impl Shell {
     fn on_open_recent(&mut self, a: &OpenRecent, window: &mut Window, cx: &mut Context<Self>) {
         self.close_finder(window, cx);
         if let Some(p) = cx.global::<Saved>().app.recent.get(a.0).cloned() {
-            self.open_vault(p, window, cx);
+            self.open_vault(p, None, window, cx);
         }
     }
 }

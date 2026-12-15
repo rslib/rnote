@@ -261,14 +261,16 @@ impl Workspace {
                 }
             }
             VaultEvent::Disk { path, text, hash } => self.follow_disk(path, text, hash, cx),
-            VaultEvent::FirstTree => {
-                if self.is_main(cx)
-                    && self.layout.paths().is_empty()
-                    && let Some(p) = self.vault.read(cx).first_note()
-                {
-                    self.open_note(&p, cx);
-                }
-            }
+            VaultEvent::FirstTree => self.open_first(cx),
+        }
+    }
+
+    /// Opens the vault's first note when this window has no tab.
+    pub fn open_first(&mut self, cx: &mut Context<Self>) {
+        if self.layout.paths().is_empty()
+            && let Some(p) = self.vault.read(cx).first_note()
+        {
+            self.open_note(&p, cx);
         }
     }
 

@@ -58,7 +58,7 @@ fn setup_in(cx: &mut TestAppContext) -> (Entity<Vault>, PathBuf) {
 
 /// A new window with a shell on `VAULT`, and its panes.
 pub(crate) fn window(cx: &mut TestAppContext) -> (WindowHandle<Shell>, Entity<Workspace>) {
-    let w = cx.add_window(|window, cx| Shell::new(Some(VAULT.into()), window, cx));
+    let w = cx.add_window(|window, cx| Shell::new(Some(VAULT.into()), None, window, cx));
     let ws = w
         .read_with(cx, |s, _| s.workspace().cloned())
         .unwrap()
@@ -448,11 +448,45 @@ fn opening_a_vault_another_window_shows_moves_it_to_the_top_of_recent(cx: &mut T
         vault::share(&v, cx);
         v
     });
-    let wo = cx.add_window(|window, cx| Shell::new(Some("/other".into()), window, cx));
+    let wo = cx.add_window(|window, cx| Shell::new(Some("/other".into()), None, window, cx));
     let recent = || AppState::load(&AppState::path_in(&data)).recent;
     assert_eq!(recent().first().map(String::as_str), Some("/other"));
     let (wb, _) = window(cx);
     draw(wb, cx);
     assert_eq!(recent().first().map(String::as_str), Some(VAULT));
     drop((other, wo));
+}
+
+#[gpui_kit::test]
+fn a_second_window_on_a_shown_vault_opens_its_first_note(cx: &mut TestAppContext) {
+    let _vault = setup(cx);
+    let (wa, a) = window(cx);
+    draw(wa, cx);
+    let (wb, b) = window(cx);
+    draw(wb, cx);
+    assert_eq!(
+        a.read_with(cx, |w, _| w.current().map(str::to_string)),
+        None
+    );
+    assert_eq!(
+        b.read_with(cx, |w, _| w.current().map(str::to_string)),
+        Some("A.md".to_string())
+    );
+}
+
+#[gpui_kit::test]
+fn a_link_to_a_vault_folder_opens_the_same_vault(cx: &mut TestAppContext) {
+    let _vault = setup(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let real = dir.path().join("real");
+    let link = dir.path().join("link");
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let shown = cx.update(|cx| {
+        let v = cx.new(|cx| Vault::bare(real.to_string_lossy().into_owned(), cx));
+        vault::share(&v, cx);
+        v
+    });
+    let opened = cx.update(|cx| vault::open(link.to_string_lossy().into_owned(), cx));
+    assert_eq!(opened, shown);
 }
