@@ -44,6 +44,7 @@ impl Drop for StopEngine {
         if let Ok(mut s) = std::os::unix::net::UnixStream::connect(self.0.join("engine.sock")) {
             let _ = s.write_all(b"{\"id\":1,\"op\":\"shutdown\"}\n");
             // The engine drops a client that is gone before it checks who it is.
+            let _ = s.set_read_timeout(Some(std::time::Duration::from_secs(5)));
             let _ = std::io::BufReader::new(s).read_line(&mut String::new());
         }
     }
