@@ -320,8 +320,8 @@ pub fn screens(cx: &App) -> Vec<Screen> {
 const SESSION_EVERY: Duration = Duration::from_secs(10);
 
 /// Saves the session every `SESSION_EVERY` while the app runs. A save writes only
-/// when a window changed.
-pub fn keep_session(cx: &mut App) -> Task<()> {
+/// when a window changed. A scripted run never starts it, so it keeps the user's.
+fn keep_session(cx: &mut App) -> Task<()> {
     cx.spawn(async move |cx| {
         loop {
             cx.background_executor().timer(SESSION_EVERY).await;
@@ -404,7 +404,7 @@ pub fn plan_start(
 
 /// Opens the windows of `plan` one at a time, so the first window on a vault is its
 /// main one, and shows each saved window's panes. A window that cannot open is named
-/// in the notice line of the first one that did.
+/// in the notice line of the first one that did. Then the session saves now and then.
 pub fn open_planned(plan: Vec<Opening>, cx: &mut App) -> Task<()> {
     cx.spawn(async move |cx| {
         let (mut first, mut failed) = (None, 0);
@@ -426,6 +426,10 @@ pub fn open_planned(plan: Vec<Opening>, cx: &mut App) -> Task<()> {
         }
         if let Some(shell) = first {
             cx.update(|cx| tell_failed(&shell, failed, cx));
+        }
+        // Saving before every window is open would drop the ones still to come.
+        if !cx.update(|cx| cx.has_global::<Scripted>()) {
+            cx.update(|cx| keep_session(cx).detach());
         }
     })
 }

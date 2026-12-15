@@ -863,6 +863,10 @@ fn a_cmd_rest_on_a_link_shows_the_card_of_its_note_until_it_leaves(cx: &mut Test
     assert_eq!(card(cx).as_deref(), Some("B.md"));
     ws.update(cx, |w, cx| w.hover_link(None, cx));
     assert_eq!(card(cx), None, "gone when the pointer leaves");
+    ws.update(cx, |w, cx| w.hover_link(Some(("B".into(), at)), cx));
+    rest(cx);
+    ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    assert_eq!(card(cx), None, "gone when the tab under it changes");
     // A pointer that leaves before the rest ends shows nothing.
     ws.update(cx, |w, cx| {
         w.hover_link(Some(("B".into(), at)), cx);

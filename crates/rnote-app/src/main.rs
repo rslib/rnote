@@ -209,10 +209,6 @@ fn main() -> ExitCode {
                 fresh,
             );
             shell::open_planned(plan, cx).detach();
-            // A scripted run must not write over the user's session.
-            if !args.scripted() {
-                shell::keep_session(cx).detach();
-            }
         });
     ExitCode::SUCCESS
 }

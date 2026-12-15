@@ -54,6 +54,9 @@ const TASK_BORDER: Pixels = px(1.5);
 /// The corner radius of a task box as a part of its side.
 const TASK_CORNER: f32 = 0.2;
 
+/// How far left of a character the pointer still counts as on it, in px.
+const HOVER_SLACK: f32 = 4.0;
+
 /// What the editor asks of its caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorEvent {
@@ -117,6 +120,8 @@ pub struct EditorView {
     dragging: bool,
     /// The wiki link under the pointer while Cmd is held, and the pointer.
     hover: Option<(String, Point<Pixels>)>,
+    /// The pointer is over the editor, so a Cmd press there can name a link.
+    pointer_in: bool,
     caret_on: bool,
     blink_epoch: u64,
     blink_task: Option<Task<()>>,
@@ -213,6 +218,7 @@ impl EditorView {
             upstream: false,
             dragging: false,
             hover: None,
+            pointer_in: false,
             caret_on: true,
             blink_epoch: 0,
             blink_task: None,
@@ -1463,14 +1469,25 @@ impl EditorView {
     fn hover_at(&mut self, at: Option<Point<Pixels>>, cmd: bool, cx: &mut Context<Self>) {
         let now = at
             .filter(|_| cmd)
-            .and_then(|at| Some((self.link_at(self.hit(at, true))?, at)));
+            .and_then(|at| Some((self.link_under(at)?, at)));
         if now.as_ref().map(|h| &h.0) != self.hover.as_ref().map(|h| &h.0) {
             self.hover = now;
             cx.emit(EditorEvent::HoverLink);
         }
     }
 
+    /// The wiki link drawn under `at`, not one that a hit past the text clamps to.
+    fn link_under(&self, at: Point<Pixels>) -> Option<String> {
+        let byte = self.hit(at, true);
+        let c = self.caret_bounds(byte)?;
+        let on_row = at.y >= c.origin.y && at.y < c.origin.y + c.size.height;
+        // A point left of the text hits the line's first byte, whose caret is right of it.
+        let in_text = at.x + px(HOVER_SLACK) >= c.origin.x;
+        (on_row && in_text).then(|| self.link_at(byte)).flatten()
+    }
+
     fn on_mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        self.pointer_in = true;
         if !self.dragging || e.pressed_button != Some(MouseButton::Left) {
             self.hover_at(Some(e.position), e.modifiers.platform, cx);
             return;
@@ -1495,6 +1512,7 @@ impl EditorView {
     fn on_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let d = e.delta.pixel_delta(self.style.body_line_height());
         self.offset -= d.y;
+        self.hover_at(None, false, cx);
         cx.notify();
     }
 
@@ -1870,13 +1888,17 @@ impl Render for EditorView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                this.pointer_in = *hovered;
                 if !hovered {
                     this.hover_at(None, false, cx);
                 }
             }))
+            // Every editor in the window hears a Cmd press; only the one under the pointer acts.
             .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, window, cx| {
-                let at = window.mouse_position();
-                this.hover_at(Some(at), e.modifiers.platform, cx);
+                if this.pointer_in {
+                    let at = window.mouse_position();
+                    this.hover_at(Some(at), e.modifiers.platform, cx);
+                }
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

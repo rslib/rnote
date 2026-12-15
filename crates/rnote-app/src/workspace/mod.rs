@@ -357,6 +357,8 @@ impl Workspace {
     /// Saves the vault's state after a change of this window's layout; the layout
     /// itself only from the main window.
     fn layout_changed(&mut self, cx: &mut Context<Self>) {
+        // The editor under a card may leave the screen with no word of it.
+        self.hover_link(None, cx);
         self.history.track(&self.layout);
         let layout = self.is_main(cx).then(|| self.layout.clone());
         self.vault.update(cx, |v, cx| v.keep_state(layout, cx));
@@ -555,7 +557,8 @@ impl Workspace {
 
     pub fn move_focus(&mut self, dir: Dir, cx: &mut Context<Self>) {
         self.focus_note = true;
-        self.layout.move_focus(dir);
+        let area = self.area.map(|a| (a.w, a.h));
+        self.layout.move_focus_in(dir, area);
         self.remember_current(cx);
     }
 

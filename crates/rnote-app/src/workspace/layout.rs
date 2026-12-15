@@ -454,9 +454,20 @@ impl Layout {
     }
 
     /// Moves the focus to the neighbor pane in `dir`, if there is one.
+    #[cfg(test)]
     pub fn move_focus(&mut self, dir: Dir) {
+        self.move_focus_in(dir, None);
+    }
+
+    /// `move_focus` among the panes as an area of `area` px shows them: a stacked
+    /// view moves up and down. A view of one pane moves among the saved panes.
+    pub fn move_focus_in(&mut self, dir: Dir, area: Option<(f32, f32)>) {
         const EPS: f32 = 1e-4;
-        let rects = self.rects();
+        let shown = area.map(|(w, h)| rects_of(&self.view(w, h)));
+        let rects = match shown {
+            Some(r) if r.len() > 1 => r,
+            _ => self.rects(),
+        };
         let Some((_, me)) = rects.iter().find(|(id, _)| *id == self.focused).copied() else {
             return;
         };
@@ -702,6 +713,22 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn the_focus_moves_the_way_a_narrow_area_shows_the_panes() {
+        let mut l = Layout::default();
+        l.open("a.md");
+        l.split(Axis::Row);
+        let right = l.focused;
+        let stacked = Some((959.0, 560.0));
+        l.move_focus_in(Dir::Up, stacked);
+        assert_ne!(l.focused, right, "up reaches the pane shown above");
+        l.move_focus_in(Dir::Down, stacked);
+        assert_eq!(l.focused, right);
+        // One pane shown: the saved panes still let the other one come forward.
+        l.move_focus_in(Dir::Left, Some((959.0, 559.0)));
+        assert_ne!(l.focused, right);
     }
 
     #[test]

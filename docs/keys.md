@@ -42,7 +42,7 @@ A second Cmd+Q quits without them.
 Each pane stays at least 480 px wide and 280 px high.
 A split to the right that leaves less room splits down, and a split with no room in either way shows "No room for another split".
 When the window gets narrower, panes side by side show stacked.
-When there is no room to stack them, the pane with the focus fills the window, and Ctrl+Cmd+arrows show the other one.
+When there is no room to stack them, the pane with the focus fills the window, and Cmd+Option+arrows show the other one.
 The window keeps the side by side panes, so they come back when it gets wider.
 A split shows the same note in both panes.
 The copy in the new pane is a preview tab with an italic title, and the next note you open in that pane takes its place.

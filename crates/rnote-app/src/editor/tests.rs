@@ -336,6 +336,24 @@ fn cmd_over_a_wiki_link_names_it_until_the_pointer_or_cmd_leaves(cx: &mut TestAp
     cx.simulate_modifiers_change(Modifiers::default());
     assert_eq!(hover(cx), None, "letting go of Cmd ends it");
     assert_eq!(*log.borrow(), vec![EditorEvent::HoverLink; 4]);
+    // Below the last line a hit clamps to it, but no link is drawn there.
+    let below = point(in_link.x, in_link.y + px(200.0));
+    cx.simulate_mouse_move(below, None, Modifiers::command());
+    assert_eq!(hover(cx), None);
+}
+
+#[gpui_kit::test]
+fn cmd_left_of_a_line_that_starts_with_a_link_names_nothing(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "[[Target]] first");
+    let start = spot(&view, 0, cx);
+    // A Cmd press reaches the editor with the pointer where it is, also left of the text.
+    let left = point(start.x - px(20.0), start.y);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.hover_at(Some(left), true, cx)));
+    assert_eq!(cx.update(|_, cx| view.read(cx).hover_link()), None);
+    let in_link = spot(&view, 3, cx);
+    cx.simulate_mouse_move(in_link, None, Modifiers::command());
+    let name = cx.update(|_, cx| view.read(cx).hover_link()).map(|h| h.0);
+    assert_eq!(name.as_deref(), Some("Target"));
 }
 
 #[gpui_kit::test]
