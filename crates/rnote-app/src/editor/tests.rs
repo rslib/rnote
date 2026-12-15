@@ -435,6 +435,18 @@ fn cmd_over_a_row_cut_by_the_top_edge_names_nothing_past_the_edge(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+fn cmd_after_a_key_names_the_link_under_a_resting_pointer(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "[[Target]] first");
+    let in_link = spot(&view, 3, cx);
+    cx.simulate_mouse_move(in_link, None, Modifiers::none());
+    cx.simulate_keystrokes("right");
+    draw(cx);
+    cx.simulate_modifiers_change(Modifiers::command());
+    let name = cx.update(|_, cx| view.read(cx).hover_link()).map(|h| h.0);
+    assert_eq!(name.as_deref(), Some("Target"));
+}
+
+#[gpui_kit::test]
 fn cmd_left_of_a_line_that_starts_with_a_link_names_nothing(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "[[Target]] first");
     let start = spot(&view, 0, cx);

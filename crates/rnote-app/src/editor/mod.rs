@@ -1915,12 +1915,14 @@ impl Render for EditorView {
             // Only the editor with the keyboard hears Cmd, also with the pointer on what
             // covers it; the shell hides the card when Cmd goes up anywhere.
             .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, window, cx| {
+                // After a key, gpui hides all hover until the pointer moves; Cmd needs the hit.
+                let at = window.mouse_position();
                 let on = this
                     .frame
                     .hitbox
                     .as_ref()
-                    .is_some_and(|h| h.is_hovered(window));
-                let at = on.then(|| window.mouse_position());
+                    .is_some_and(|h| h.is_hovered_at(at, window));
+                let at = on.then_some(at);
                 this.hover_at(at, e.modifiers.platform, cx);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
