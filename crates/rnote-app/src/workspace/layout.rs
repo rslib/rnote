@@ -460,12 +460,13 @@ impl Layout {
     }
 
     /// `move_focus` among the panes as an area of `area` px shows them: a stacked
-    /// view moves up and down. A view of one pane moves among the saved panes.
+    /// view moves up and down. A view that hides a pane moves among the saved panes,
+    /// so every pane stays in reach.
     pub fn move_focus_in(&mut self, dir: Dir, area: Option<(f32, f32)>) {
         const EPS: f32 = 1e-4;
         let shown = area.map(|(w, h)| rects_of(&self.view(w, h)));
         let rects = match shown {
-            Some(r) if r.len() > 1 => r,
+            Some(r) if r.len() == self.panes.len() => r,
             _ => self.rects(),
         };
         let Some((_, me)) = rects.iter().find(|(id, _)| *id == self.focused).copied() else {
@@ -729,6 +730,18 @@ mod tests {
         // One pane shown: the saved panes still let the other one come forward.
         l.move_focus_in(Dir::Left, Some((959.0, 559.0)));
         assert_ne!(l.focused, right);
+        // Three panes, the top pair hidden to one: its other side stays in reach.
+        let mut l = Layout::default();
+        l.open("a.md");
+        l.split(Axis::Row);
+        let (left, right) = (l.panes[0].id, l.focused);
+        l.move_focus(Dir::Left);
+        l.split(Axis::Column);
+        l.focus(right);
+        let small = Some((900.0, 600.0));
+        assert_eq!(rects_of(&l.view(900.0, 600.0)).len(), 2, "one pane hidden");
+        l.move_focus_in(Dir::Left, small);
+        assert_eq!(l.focused, left);
     }
 
     #[test]

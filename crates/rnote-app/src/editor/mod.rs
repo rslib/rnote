@@ -120,8 +120,6 @@ pub struct EditorView {
     dragging: bool,
     /// The wiki link under the pointer while Cmd is held, and the pointer.
     hover: Option<(String, Point<Pixels>)>,
-    /// The pointer is over the editor, so a Cmd press there can name a link.
-    pointer_in: bool,
     caret_on: bool,
     blink_epoch: u64,
     blink_task: Option<Task<()>>,
@@ -218,7 +216,6 @@ impl EditorView {
             upstream: false,
             dragging: false,
             hover: None,
-            pointer_in: false,
             caret_on: true,
             blink_epoch: 0,
             blink_task: None,
@@ -1504,7 +1501,6 @@ impl EditorView {
     }
 
     fn on_mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
-        self.pointer_in = true;
         if !self.dragging || e.pressed_button != Some(MouseButton::Left) {
             self.hover_at(Some(e.position), e.modifiers.platform, cx);
             return;
@@ -1905,18 +1901,15 @@ impl Render for EditorView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-                this.pointer_in = *hovered;
                 if !hovered {
                     this.hover_at(None, false, cx);
                 }
             }))
-            // Only the editor with the keyboard hears Cmd, and acts when the pointer is on it;
-            // the shell hides the card when Cmd goes up anywhere.
+            // Only the editor with the keyboard hears Cmd; a pointer off its text names no
+            // link, and the shell hides the card when Cmd goes up anywhere.
             .on_modifiers_changed(cx.listener(|this, e: &ModifiersChangedEvent, window, cx| {
-                if this.pointer_in {
-                    let at = window.mouse_position();
-                    this.hover_at(Some(at), e.modifiers.platform, cx);
-                }
+                let at = window.mouse_position();
+                this.hover_at(Some(at), e.modifiers.platform, cx);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))

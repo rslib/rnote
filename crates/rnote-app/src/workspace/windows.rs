@@ -914,3 +914,44 @@ fn letting_go_of_cmd_anywhere_hides_the_card(cx: &mut TestAppContext) {
     vcx.simulate_modifiers_change(Modifiers::none());
     assert!(ws.read_with(cx, |w, _| w.peek.is_none()));
 }
+
+#[gpui_kit::test]
+fn the_focus_keys_move_the_way_the_window_shows_the_panes(cx: &mut TestAppContext) {
+    let _vault = setup(cx);
+    let (win, ws) = window(cx);
+    cx.simulate_window_resize(win.into(), size(px(1280.), px(820.)));
+    ws.update(cx, |w, cx| {
+        w.open_note("A.md", cx);
+        w.split(Axis::Row, cx);
+    });
+    let focused = |cx: &mut TestAppContext| ws.read_with(cx, |w, _| w.layout.focused);
+    let right = focused(cx);
+    draw(win, cx);
+    ws.update(cx, |w, cx| w.move_focus(Dir::Up, cx));
+    assert_eq!(focused(cx), right, "side by side: nothing is above");
+    cx.simulate_window_resize(win.into(), size(px(800.), px(820.)));
+    draw(win, cx);
+    ws.update(cx, |w, cx| w.move_focus(Dir::Up, cx));
+    assert_ne!(focused(cx), right, "stacked: the other pane is above");
+}
+
+#[gpui_kit::test]
+fn dropping_the_card_makes_the_editor_forget_its_link(cx: &mut TestAppContext) {
+    let _vault = setup(cx);
+    let (win, ws) = window(cx);
+    ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(win, cx);
+    let ed = ws.read_with(cx, |w, _| w.eds.open[&key(0, "A.md")].view.clone());
+    ed.update(cx, |e, cx| e.insert(" [[B]] ", cx));
+    draw(win, cx);
+    let link = ed.read_with(cx, |e, _| e.text().find("[[B]]").expect("typed") + 2);
+    let at = ed
+        .read_with(cx, |e, _| e.caret_bounds(link))
+        .expect("the link is drawn")
+        .center();
+    let mut vcx = VisualTestContext::from_window(win.into(), cx);
+    vcx.simulate_mouse_move(at, None, Modifiers::command());
+    assert!(ed.read_with(cx, |e, _| e.hover_link().is_some()));
+    ws.update(cx, |w, cx| w.drop_peek(cx));
+    assert!(ed.read_with(cx, |e, _| e.hover_link().is_none()));
+}

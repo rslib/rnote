@@ -475,8 +475,11 @@ fn save_closing(closing: &Entity<Shell>, cx: &mut App) {
 }
 
 /// Saves the open windows but `skip` as the session the next start opens. With no
-/// vault window left, the saved session stays as it was.
+/// vault window left, or in a scripted run, the saved session stays as it was.
 pub fn save_session(skip: Option<EntityId>, cx: &mut App) {
+    if cx.has_global::<Scripted>() {
+        return;
+    }
     let shells: Vec<Entity<Shell>> = cx
         .global::<Shells>()
         .0
@@ -1701,6 +1704,8 @@ mod tests {
         cx.executor().advance_clock(SESSION_EVERY);
         cx.run_until_parked();
         assert_eq!(saved(cx), 0, "a scripted run keeps the user's session");
+        cx.update(|cx| save_session(None, cx));
+        assert_eq!(saved(cx), 0, "also at its quit");
         cx.update(|cx| cx.remove_global::<Scripted>());
         let _second = cx.update(|cx| open_planned(vec![opening()], cx));
         cx.run_until_parked();
