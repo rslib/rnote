@@ -628,3 +628,23 @@ fn a_saved_link_to_the_vault_folder_leaves_the_recent_list(cx: &mut TestAppConte
     });
     assert_eq!(AppState::load(&AppState::path_in(&data)).recent, [real]);
 }
+
+#[gpui::test]
+fn a_vault_keeps_the_state_saved_under_a_link_to_its_folder(cx: &mut TestAppContext) {
+    let (_vault, _data) = setup_in(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let (real, link) = (dir.path().join("real"), dir.path().join("link"));
+    std::fs::create_dir(&real).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let real = vault::folder_key(&real.to_string_lossy());
+    let last = cx.update(|cx| {
+        let old = cx
+            .global_mut::<Saved>()
+            .app
+            .vault_mut(&link.to_string_lossy());
+        old.last_note = Some("A.md".into());
+        let v = cx.new(|cx| Vault::bare(real.clone(), cx));
+        v.read(cx).state.last_note.clone()
+    });
+    assert_eq!(last.as_deref(), Some("A.md"));
+}

@@ -471,7 +471,17 @@ impl Vault {
     pub(crate) fn bare(path: String, cx: &mut Context<Self>) -> Vault {
         let engine = cx.global::<EngineHandle>().0.clone();
         let saved = cx.global::<Saved>();
-        let state = saved.app.vaults.get(&path).cloned().unwrap_or_default();
+        // State saved under a link to this folder, before vaults took their real path.
+        let state = saved
+            .app
+            .vaults
+            .get(&path)
+            .or_else(|| {
+                let mut old = saved.app.vaults.iter();
+                old.find(|(k, _)| folder_key(k) == path).map(|(_, s)| s)
+            })
+            .cloned()
+            .unwrap_or_default();
         let files = saved.tree.trees.get(&path).cloned().unwrap_or_default();
         let mut v = Vault {
             path,
