@@ -20,11 +20,12 @@ use crate::vault::{FileMeta, LARGE_FILE, is_note};
 const READERS: usize = 3;
 
 /// Bump on any schema change; an index with another version is dropped and built again.
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 
 const DROP: &str = "
 DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS links; DROP TABLE IF EXISTS tags;
-DROP TABLE IF EXISTS headings; DROP TABLE IF EXISTS block_ids; DROP TABLE IF EXISTS fts;
+DROP TABLE IF EXISTS properties; DROP TABLE IF EXISTS headings; DROP TABLE IF EXISTS block_ids;
+DROP TABLE IF EXISTS fts;
 ";
 
 const SCHEMA: &str = "
@@ -58,6 +59,14 @@ CREATE INDEX IF NOT EXISTS links_name ON links(target_name);
 CREATE INDEX IF NOT EXISTS links_dst ON links(dst);
 CREATE TABLE IF NOT EXISTS tags(tag TEXT NOT NULL, file INTEGER NOT NULL, PRIMARY KEY(tag, file)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS tags_file ON tags(file);
+CREATE TABLE IF NOT EXISTS properties(
+    file INTEGER NOT NULL,
+    ord INTEGER NOT NULL,
+    key TEXT NOT NULL,
+    val TEXT NOT NULL,
+    PRIMARY KEY(file, ord, val)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS properties_key_val ON properties(key, val);
 CREATE TABLE IF NOT EXISTS headings(
     file INTEGER NOT NULL, ord INTEGER NOT NULL, level INTEGER NOT NULL, text TEXT NOT NULL, start INTEGER NOT NULL,
     PRIMARY KEY(file, ord)
@@ -632,6 +641,7 @@ fn clear_note(tx: &Connection, id: u32) -> rusqlite::Result<()> {
     for sql in [
         "DELETE FROM links WHERE src = ?1",
         "DELETE FROM tags WHERE file = ?1",
+        "DELETE FROM properties WHERE file = ?1",
         "DELETE FROM headings WHERE file = ?1",
         "DELETE FROM block_ids WHERE file = ?1",
         "DELETE FROM fts WHERE rowid = ?1",
@@ -674,6 +684,36 @@ fn write_note(tx: &Connection, id: u32, path: &str, p: &Parsed) -> rusqlite::Res
             "INSERT OR IGNORE INTO tags(tag, file) VALUES (?1, ?2)",
             params![t.to_lowercase(), id],
         )?;
+    }
+    for (ord, prop) in n.properties.iter().enumerate() {
+        let key = prop.key.to_lowercase();
+        let insert_prop = |val: String| -> rusqlite::Result<()> {
+            tx.execute(
+                "INSERT OR IGNORE INTO properties(file, ord, key, val) VALUES (?1, ?2, ?3, ?4)",
+                params![id, ord as i64, &key, val],
+            )?;
+            Ok(())
+        };
+        match &prop.value {
+            rnote_core::PropValue::Text(s) | rnote_core::PropValue::Number(s) => {
+                insert_prop(s.to_lowercase())?;
+            }
+            rnote_core::PropValue::Bool(b) => {
+                insert_prop(if *b { "true" } else { "false" }.to_string())?;
+            }
+            rnote_core::PropValue::List(items) => {
+                if items.is_empty() {
+                    insert_prop(String::new())?;
+                } else {
+                    for item in items {
+                        insert_prop(item.to_lowercase())?;
+                    }
+                }
+            }
+            rnote_core::PropValue::Null => {
+                insert_prop(String::new())?;
+            }
+        }
     }
     for (ord, h) in n.headings.iter().enumerate() {
         tx.execute(

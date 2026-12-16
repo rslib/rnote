@@ -12,11 +12,29 @@ pub struct Note {
     /// Tags from the text and the front matter, without `#`, each once, in first-seen order.
     pub tags: Vec<String>,
     pub aliases: Vec<String>,
+    /// YAML front matter properties, in source order.
+    pub properties: Vec<Property>,
     pub links: Vec<Link>,
     pub headings: Vec<Heading>,
     /// Block IDs (`^id`) and the index in `blocks` of the block each one names.
     pub block_ids: Vec<(String, usize)>,
     pub blocks: Vec<Block>,
+}
+
+/// One key-value property from a note's YAML front matter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Property {
+    pub key: String,
+    pub value: PropValue,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PropValue {
+    Text(String),
+    Number(String),
+    Bool(bool),
+    List(Vec<String>),
+    Null,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -260,12 +278,127 @@ fn push_unique(out: &mut Vec<String>, s: &str) {
     }
 }
 
+/// Returns the note text after any leading YAML front matter (`---` ... `---`),
+/// or `text` unchanged when there is none.
+pub fn strip_front_matter(text: &str) -> &str {
+    extract_front_matter(text).map_or(text, |(_, rest)| rest)
+}
+
+/// Parses only the leading YAML front matter (`---` ... `---`) without parsing
+/// the Markdown body. Returns an empty vec when there is no valid front matter.
+pub fn parse_front_matter(text: &str) -> Vec<Property> {
+    let Some((body, _)) = extract_front_matter(text) else {
+        return Vec::new();
+    };
+    let Ok(docs) = Yaml::load_from_str(body) else {
+        return Vec::new();
+    };
+    let Some(doc) = docs.first() else {
+        return Vec::new();
+    };
+    extract_properties(doc)
+}
+
+fn extract_front_matter(text: &str) -> Option<(&str, &str)> {
+    let s = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let first_end = s.find('\n')?;
+    let first_line = s[..first_end].trim_end_matches(['\r', ' ', '\t']);
+    if first_line != "---" {
+        return None;
+    }
+    let rest = &s[first_end + 1..];
+    let mut pos = 0;
+    for line in rest.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n', ' ', '\t']);
+        if trimmed == "---" {
+            return Some((&rest[..pos], &rest[pos + line.len()..]));
+        }
+        pos += line.len();
+    }
+    let tail = rest[pos..].trim_end_matches(['\r', ' ', '\t']);
+    if tail == "---" {
+        return Some((&rest[..pos], ""));
+    }
+    None
+}
+
+fn extract_properties(doc: &Yaml) -> Vec<Property> {
+    let Some(map) = doc.as_mapping() else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(map.len());
+    for (k, v) in map {
+        let Some(key) = yaml_scalar_string(k) else {
+            continue;
+        };
+        if key.is_empty() {
+            continue;
+        }
+        out.push(Property {
+            key,
+            value: yaml_prop_value(v),
+        });
+    }
+    out
+}
+
+fn yaml_scalar_string(v: &Yaml) -> Option<String> {
+    if let Some(s) = v.as_str() {
+        Some(s.to_string())
+    } else if let Some(i) = v.as_integer() {
+        Some(i.to_string())
+    } else if let Some(f) = v.as_floating_point() {
+        Some(f.to_string())
+    } else {
+        v.as_bool()
+            .map(|b| if b { "true" } else { "false" }.to_string())
+    }
+}
+
+fn yaml_value_string(v: &Yaml) -> String {
+    match yaml_prop_value(v) {
+        PropValue::Text(s) | PropValue::Number(s) => s,
+        PropValue::Bool(b) => if b { "true" } else { "false" }.to_string(),
+        PropValue::List(l) => l.join(", "),
+        PropValue::Null => String::new(),
+    }
+}
+
+fn yaml_prop_value(v: &Yaml) -> PropValue {
+    if v.is_null() {
+        PropValue::Null
+    } else if let Some(b) = v.as_bool() {
+        PropValue::Bool(b)
+    } else if let Some(i) = v.as_integer() {
+        PropValue::Number(i.to_string())
+    } else if let Some(f) = v.as_floating_point() {
+        PropValue::Number(f.to_string())
+    } else if let Some(s) = v.as_str() {
+        PropValue::Text(s.to_string())
+    } else if let Some(seq) = v.as_vec() {
+        let items = seq.iter().map(yaml_value_string).collect();
+        PropValue::List(items)
+    } else if let Some(map) = v.as_mapping() {
+        let pairs: Vec<String> = map
+            .iter()
+            .filter_map(|(k, val)| {
+                let key = yaml_scalar_string(k)?;
+                Some(format!("{key}: {}", yaml_value_string(val)))
+            })
+            .collect();
+        PropValue::Text(pairs.join(", "))
+    } else {
+        PropValue::Null
+    }
+}
+
 fn front_matter(raw: &str, note: &mut Note) {
     let body = raw.trim().trim_start_matches("---").trim_end_matches("---");
     let Ok(docs) = Yaml::load_from_str(body) else {
         return;
     };
     let Some(doc) = docs.first() else { return };
+    note.properties = extract_properties(doc);
     for (keys, out) in [
         (["tags", "tag"], &mut note.tags),
         (["aliases", "alias"], &mut note.aliases),
@@ -459,5 +592,44 @@ mod tests {
     fn front_matter_tags_as_comma_string() {
         let n = parse("---\ntags: a, b\n---\nbody #c\n");
         assert_eq!(n.tags, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn front_matter_properties_preserve_order_and_types() {
+        let text = "---\nstatus: in-progress\npriority: 2\nratio: 1.5\ndone: false\nlabels: [ui, perf]\nempty:\n---\n# Title\nBody\n";
+        let n = parse(text);
+        let fast = parse_front_matter(text);
+        assert_eq!(n.properties, fast);
+        assert_eq!(
+            n.properties,
+            vec![
+                Property {
+                    key: "status".into(),
+                    value: PropValue::Text("in-progress".into()),
+                },
+                Property {
+                    key: "priority".into(),
+                    value: PropValue::Number("2".into()),
+                },
+                Property {
+                    key: "ratio".into(),
+                    value: PropValue::Number("1.5".into()),
+                },
+                Property {
+                    key: "done".into(),
+                    value: PropValue::Bool(false),
+                },
+                Property {
+                    key: "labels".into(),
+                    value: PropValue::List(vec!["ui".into(), "perf".into()]),
+                },
+                Property {
+                    key: "empty".into(),
+                    value: PropValue::Null,
+                },
+            ]
+        );
+        assert!(parse_front_matter("# No front matter\n---\nk: v\n---\n").is_empty());
+        assert!(parse_front_matter("---\n: bad yaml [\n---\n").is_empty());
     }
 }

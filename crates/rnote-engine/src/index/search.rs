@@ -21,6 +21,8 @@ pub struct Query {
     /// Words and phrases, each with `true` when it is excluded.
     pub terms: Vec<(String, bool)>,
     pub tags: Vec<(String, bool)>,
+    /// Front matter property filters: `(key, optional value, negated)`.
+    pub props: Vec<(String, Option<String>, bool)>,
     pub paths: Vec<(String, bool)>,
     pub files: Vec<(String, bool)>,
     /// Groups of words and phrases that must share one line, or with `true` must not.
@@ -31,6 +33,7 @@ impl Query {
     fn is_empty(&self) -> bool {
         self.terms.is_empty()
             && self.tags.is_empty()
+            && self.props.is_empty()
             && self.paths.is_empty()
             && self.files.is_empty()
             && self.lines.is_empty()
@@ -125,6 +128,20 @@ pub fn parse_query(q: &str) -> Query {
             Some(("tag", v)) => out
                 .tags
                 .push((unquote(v).trim_start_matches('#').to_lowercase(), neg)),
+            Some(("prop", v)) => {
+                let raw = unquote(v);
+                if let Some((k, val)) = raw.split_once('=') {
+                    let k = k.trim().to_lowercase();
+                    if !k.is_empty() {
+                        out.props.push((k, Some(val.trim().to_lowercase()), neg));
+                    }
+                } else {
+                    let k = raw.trim().to_lowercase();
+                    if !k.is_empty() {
+                        out.props.push((k, None, neg));
+                    }
+                }
+            }
             Some(("path", v)) => out.paths.push((unquote(v).to_lowercase(), neg)),
             Some(("file", v)) => out.files.push((unquote(v).to_lowercase(), neg)),
             Some(("line", v)) => {
@@ -201,6 +218,17 @@ pub(crate) fn run(
         );
         fargs.push(Value::Text(tag.clone()));
         fargs.push(Value::Text(format!("{}/%", like_escape(tag))));
+    }
+    for (key, val, neg) in &q.props {
+        let not = if *neg { "NOT " } else { "" };
+        if let Some(val) = val {
+            filters += &format!(" AND f.id {not}IN (SELECT file FROM properties WHERE key = ? AND val = ?)");
+            fargs.push(Value::Text(key.clone()));
+            fargs.push(Value::Text(val.clone()));
+        } else {
+            filters += &format!(" AND f.id {not}IN (SELECT file FROM properties WHERE key = ?)");
+            fargs.push(Value::Text(key.clone()));
+        }
     }
     for (col, list) in [("f.path_fold", &q.paths), ("f.name_fold", &q.files)] {
         for (v, neg) in list {

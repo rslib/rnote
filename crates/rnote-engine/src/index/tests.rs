@@ -297,6 +297,32 @@ fn search_negatives_lines_and_unicode_paths() {
 }
 
 #[test]
+fn search_front_matter_properties() {
+    let f = vault();
+    f.write(
+        "Tasks/t1.md",
+        "---\r\nstatus: Todo\r\npriority: 1\r\ndone: false\r\nlabels: [backend, perf]\r\nowner:\r\n---\r\nFix store\r\n",
+    );
+    f.write(
+        "Tasks/t2.md",
+        "---\nstatus: Done\npriority: 2\nlabels: []\n---\nShipped\n",
+    );
+    assert_eq!(f.search("prop:status=todo"), ["Tasks/t1.md"]);
+    assert_eq!(f.search("prop:labels=perf"), ["Tasks/t1.md"]);
+    assert_eq!(f.search("prop:priority=1"), ["Tasks/t1.md"]);
+    assert_eq!(f.search("prop:done=false"), ["Tasks/t1.md"]);
+    assert_eq!(f.search("prop:owner"), ["Tasks/t1.md"]);
+    let mut has_labels = f.search("prop:labels");
+    has_labels.sort();
+    assert_eq!(has_labels, ["Tasks/t1.md", "Tasks/t2.md"]);
+    assert_eq!(f.search("prop:status -prop:owner"), ["Tasks/t2.md"]);
+    let mut has_status = f.search("prop:status");
+    has_status.sort();
+    assert_eq!(has_status, ["Tasks/t1.md", "Tasks/t2.md"]);
+    assert_eq!(f.search("prop:status -prop:status=done"), ["Tasks/t1.md"]);
+}
+
+#[test]
 fn line_filter_is_not_cut_by_a_candidate_cap() {
     let f = vault();
     let ups = (0..400)
