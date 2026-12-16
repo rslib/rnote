@@ -20,12 +20,12 @@ use crate::vault::{FileMeta, LARGE_FILE, is_note};
 const READERS: usize = 3;
 
 /// Bump on any schema change; an index with another version is dropped and built again.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 const DROP: &str = "
 DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS links; DROP TABLE IF EXISTS tags;
-DROP TABLE IF EXISTS properties; DROP TABLE IF EXISTS headings; DROP TABLE IF EXISTS block_ids;
-DROP TABLE IF EXISTS fts;
+DROP TABLE IF EXISTS properties; DROP TABLE IF EXISTS task_items; DROP TABLE IF EXISTS headings;
+DROP TABLE IF EXISTS block_ids; DROP TABLE IF EXISTS fts;
 ";
 
 const SCHEMA: &str = "
@@ -67,6 +67,15 @@ CREATE TABLE IF NOT EXISTS properties(
     PRIMARY KEY(file, ord, val)
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS properties_key_val ON properties(key, val);
+CREATE TABLE IF NOT EXISTS task_items(
+    file INTEGER NOT NULL,
+    line INTEGER NOT NULL,
+    done INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    scheduled TEXT,
+    deadline TEXT,
+    PRIMARY KEY(file, line)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS headings(
     file INTEGER NOT NULL, ord INTEGER NOT NULL, level INTEGER NOT NULL, text TEXT NOT NULL, start INTEGER NOT NULL,
     PRIMARY KEY(file, ord)
@@ -635,6 +644,110 @@ impl Index {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
+
+    /// Every task note (notes with a `status` front matter property) and every inline
+    /// dated checkbox, filtered by `keep` when given.
+    pub fn tasks(
+        &self,
+        keep: Option<&dyn Fn(&str) -> bool>,
+    ) -> Result<rnote_client::proto::TasksReply> {
+        use rnote_client::proto::{TaskItemRow, TaskNote, TasksReply};
+        use std::collections::BTreeMap;
+
+        self.read(|c| {
+            let mut by_file: BTreeMap<String, TaskNote> = BTreeMap::new();
+            {
+                let mut st = c.prepare(
+                    "SELECT f.path, p.key, p.val
+                     FROM properties p
+                     JOIN files f ON f.id = p.file
+                     WHERE p.file IN (SELECT file FROM properties WHERE key = 'status')
+                     ORDER BY f.path, p.ord",
+                )?;
+                let rows = st.query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (path, key, val) = row?;
+                    if keep.is_some_and(|k| !k(&path)) {
+                        continue;
+                    }
+                    let entry = by_file.entry(path.clone()).or_insert_with(|| TaskNote {
+                        path,
+                        status: String::new(),
+                        priority: None,
+                        scheduled: None,
+                        deadline: None,
+                        closed: None,
+                        repeat: None,
+                        assignee: None,
+                        effort: None,
+                        tags: Vec::new(),
+                        blocked_by: Vec::new(),
+                    });
+                    let non_empty = || (!val.is_empty()).then(|| val.clone());
+                    match key.as_str() {
+                        "status" => entry.status = val,
+                        "priority" => entry.priority = non_empty(),
+                        "scheduled" => entry.scheduled = rnote_core::normalize_ymd(&val),
+                        "deadline" | "due" => {
+                            if entry.deadline.is_none() || key == "deadline" {
+                                entry.deadline = rnote_core::normalize_ymd(&val);
+                            }
+                        }
+                        "closed" => entry.closed = rnote_core::normalize_ymd(&val),
+                        "repeat" => entry.repeat = non_empty(),
+                        "assignee" => entry.assignee = non_empty(),
+                        "effort" => entry.effort = non_empty(),
+                        "tags" | "tag" | "labels" | "label" => {
+                            if !val.is_empty() && !entry.tags.contains(&val) {
+                                entry.tags.push(val);
+                            }
+                        }
+                        "blocked_by" if !val.is_empty() && !entry.blocked_by.contains(&val) => {
+                            entry.blocked_by.push(val);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let notes: Vec<TaskNote> = by_file
+                .into_values()
+                .filter(|n| rnote_core::TaskStatus::parse(&n.status).is_some())
+                .collect();
+            let mut items = Vec::new();
+            {
+                let mut st = c.prepare(
+                    "SELECT f.path, t.line, t.done, t.text, t.scheduled, t.deadline
+                     FROM task_items t
+                     JOIN files f ON f.id = t.file
+                     ORDER BY f.path, t.line",
+                )?;
+                let rows = st.query_map([], |r| {
+                    Ok(TaskItemRow {
+                        path: r.get(0)?,
+                        line: r.get::<_, i64>(1)? as usize,
+                        done: r.get::<_, i64>(2)? != 0,
+                        text: r.get(3)?,
+                        scheduled: r.get(4)?,
+                        deadline: r.get(5)?,
+                    })
+                })?;
+                for row in rows {
+                    let item = row?;
+                    if keep.is_some_and(|k| !k(&item.path)) {
+                        continue;
+                    }
+                    items.push(item);
+                }
+            }
+            Ok(TasksReply { notes, items })
+        })
+    }
 }
 
 fn clear_note(tx: &Connection, id: u32) -> rusqlite::Result<()> {
@@ -642,6 +755,7 @@ fn clear_note(tx: &Connection, id: u32) -> rusqlite::Result<()> {
         "DELETE FROM links WHERE src = ?1",
         "DELETE FROM tags WHERE file = ?1",
         "DELETE FROM properties WHERE file = ?1",
+        "DELETE FROM task_items WHERE file = ?1",
         "DELETE FROM headings WHERE file = ?1",
         "DELETE FROM block_ids WHERE file = ?1",
         "DELETE FROM fts WHERE rowid = ?1",
@@ -714,6 +828,20 @@ fn write_note(tx: &Connection, id: u32, path: &str, p: &Parsed) -> rusqlite::Res
                 insert_prop(String::new())?;
             }
         }
+    }
+    for item in &n.task_items {
+        tx.execute(
+            "INSERT OR REPLACE INTO task_items(file, line, done, text, scheduled, deadline)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                id,
+                item.line as i64,
+                i64::from(item.done),
+                &item.text,
+                item.scheduled.as_deref(),
+                item.deadline.as_deref(),
+            ],
+        )?;
     }
     for (ord, h) in n.headings.iter().enumerate() {
         tx.execute(

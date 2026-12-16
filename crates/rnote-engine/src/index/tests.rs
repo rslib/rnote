@@ -323,6 +323,32 @@ fn search_front_matter_properties() {
 }
 
 #[test]
+fn tasks_query_returns_task_notes_and_dated_items() {
+    let f = vault();
+    f.write(
+        "Tasks/ship.md",
+        "---\nstatus: in-progress\npriority: high\nscheduled: 2026-12-16\ndeadline: 2026-12-20\nrepeat: +1w\nassignee: agent:claude\n---\n# Ship\n- [ ] Bench 100k (due 2026-12-18)\n",
+    );
+    f.write(
+        "Meetings/sync.md",
+        "# Sync\n- [ ] Send PDF (due 2026-12-19)\n- [ ] Plain item\n",
+    );
+    let reply = f.index.tasks(None).unwrap();
+    assert_eq!(reply.notes.len(), 1);
+    assert_eq!(reply.notes[0].path, "Tasks/ship.md");
+    assert_eq!(reply.notes[0].status, "in-progress");
+    assert_eq!(reply.notes[0].priority.as_deref(), Some("high"));
+    assert_eq!(reply.notes[0].repeat.as_deref(), Some("+1w"));
+    assert_eq!(reply.notes[0].assignee.as_deref(), Some("agent:claude"));
+    assert_eq!(reply.items.len(), 2);
+    assert_eq!(reply.items[0].path, "Meetings/sync.md");
+    assert_eq!(reply.items[0].text, "Send PDF");
+    assert_eq!(reply.items[0].deadline.as_deref(), Some("2026-12-19"));
+    assert_eq!(reply.items[1].path, "Tasks/ship.md");
+    assert_eq!(reply.items[1].text, "Bench 100k");
+}
+
+#[test]
 fn line_filter_is_not_cut_by_a_candidate_cap() {
     let f = vault();
     let ups = (0..400)

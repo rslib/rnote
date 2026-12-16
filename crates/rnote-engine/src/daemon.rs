@@ -541,6 +541,13 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
                 Seq(tags.iter().map(|(tag, count)| Tag { tag, count: *count })),
             )
         }
+        Op::Tasks => {
+            let keep = filter
+                .as_ref()
+                .map(|f| move |p: &str| f.rule(p, Action::Read) == Rule::Allow);
+            let keep = keep.as_ref().map(|k| k as &dyn Fn(&str) -> bool);
+            put(out, v.index.tasks(keep)?)
+        }
         Op::History {
             path,
             limit,

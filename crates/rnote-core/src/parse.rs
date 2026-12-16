@@ -14,6 +14,8 @@ pub struct Note {
     pub aliases: Vec<String>,
     /// YAML front matter properties, in source order.
     pub properties: Vec<Property>,
+    /// Inline `- [ ]` / `- [x]` checkbox lines that carry a scheduled or deadline date.
+    pub task_items: Vec<crate::task::TaskItem>,
     pub links: Vec<Link>,
     pub headings: Vec<Heading>,
     /// Block IDs (`^id`) and the index in `blocks` of the block each one names.
@@ -194,6 +196,7 @@ pub fn parse(text: &str) -> Note {
             target_range: l.target_range,
         })
         .collect();
+    note.task_items = crate::task::parse_task_items(text);
     note
 }
 
