@@ -249,7 +249,16 @@ impl Workspace {
     /// Shows the vault again after `leave`, as its newest window.
     pub fn join(&mut self, cx: &mut Context<Self>) {
         let me = cx.entity().downgrade();
-        self.vault.update(cx, |v, _| v.join(me));
+        // Away from the vault, its tabs' notes may have left the loaded notes.
+        let tabs = self.tab_paths();
+        self.vault.update(cx, |v, cx| {
+            v.join(me);
+            for p in tabs {
+                if !v.notes.contains_key(&p) {
+                    v.load_note(&p, cx);
+                }
+            }
+        });
         self.layout_changed(cx);
     }
 

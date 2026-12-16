@@ -1050,10 +1050,14 @@ impl Vault {
     /// Reads `path` for a link card. The note leaves the loaded notes once
     /// `PEEK_KEEP` newer cards read theirs, unless a window shows it by then.
     pub fn peek_note(&mut self, path: &str, cx: &mut Context<Self>) {
-        if self.notes.contains_key(path) {
+        if let Some(i) = self.peeked.iter().position(|p| p == path) {
+            self.peeked.remove(i);
+        } else if self.notes.contains_key(path) {
             return;
         }
-        self.load_note(path, cx);
+        if !self.notes.contains_key(path) {
+            self.load_note(path, cx);
+        }
         self.peeked.push_back(path.to_string());
         if self.peeked.len() > PEEK_KEEP {
             // A card can open while its window updates, so read the windows after that.
@@ -1081,6 +1085,7 @@ impl Vault {
 
     /// A window opened `path`: it is the last note, and it loads.
     pub fn opened(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.peeked.retain(|p| p != path);
         self.state.last_note = Some(path.to_string());
         self.load_note(path, cx);
     }
@@ -1295,6 +1300,10 @@ impl Vault {
         if let Some(b) = self.notes.remove(from) {
             self.notes.insert(to.to_string(), b);
         }
+        self.peeked.retain(|p| p != to);
+        for p in self.peeked.iter_mut().filter(|p| *p == from) {
+            *p = to.to_string();
+        }
         if let Some(w) = self.writers.remove(from) {
             self.writers.insert(to.to_string(), w);
         }
@@ -1375,6 +1384,7 @@ impl Vault {
         cx.emit(VaultEvent::Path(PathChange::Deleted(path.to_string())));
         self.reads.forget(path);
         self.notes.remove(path);
+        self.peeked.retain(|p| p != path);
         self.writers.remove(path);
         if let Some(files) = self.files.with_removed(path) {
             self.files = Arc::new(files);

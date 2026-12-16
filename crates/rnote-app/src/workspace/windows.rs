@@ -1179,3 +1179,102 @@ fn notes_read_only_for_cards_leave_once_newer_cards_read_theirs(cx: &mut TestApp
         assert!((0..PEEK_KEEP).all(|i| v.notes.contains_key(&format!("N{i}.md"))));
     });
 }
+
+#[gpui_kit::test]
+fn a_card_note_is_followed_through_a_move_a_delete_a_save_and_a_new_card(cx: &mut TestAppContext) {
+    use crate::peek::Peek;
+    use crate::vault::PEEK_KEEP;
+    use rnote_client::proto::ChangeRecord;
+    let vault = setup(cx);
+    let (_win, ws) = window(cx);
+    let peek = |path: &str, cx: &mut TestAppContext| {
+        let v = vault.clone();
+        ws.update(cx, |_, cx| {
+            cx.new(|cx| Peek::new(v, path, cx));
+        });
+    };
+    let record = |kind: &str, path: &str, path2: Option<&str>, seq: i64| ChangeRecord {
+        id: seq,
+        group: None,
+        kind: kind.into(),
+        path: path.into(),
+        path2: path2.map(str::to_string),
+        parent: None,
+        new: None,
+        writer: "outside".into(),
+        reason: None,
+        time_ms: 0,
+        state: "done".into(),
+        seq: Some(seq),
+    };
+    for p in ["R.md", "D.md", "S.md", "K.md"] {
+        peek(p, cx);
+    }
+    vault.update(cx, |v, cx| {
+        v.on_change(record("move", "R.md", Some("R2.md"), 1), false, cx);
+        v.on_change(record("delete", "D.md", None, 2), false, cx);
+        v.took_save("S.md", "saved".into());
+    });
+    for i in 0..PEEK_KEEP - 2 {
+        peek(&format!("N{i}.md"), cx);
+    }
+    peek("K.md", cx);
+    peek("N30.md", cx);
+    peek("N31.md", cx);
+    cx.run_until_parked();
+    vault.read_with(cx, |v, _| {
+        assert!(!v.notes.contains_key("R2.md"), "a moved card note leaves");
+        assert!(
+            !v.notes.contains_key("N0.md"),
+            "a deleted note holds no place"
+        );
+        assert!(
+            v.notes.contains_key("K.md"),
+            "a new card makes its note new"
+        );
+        assert!(v.notes.contains_key("S.md"), "a saved note stays");
+        assert!((1..32).all(|i| v.notes.contains_key(&format!("N{i}.md"))));
+    });
+}
+
+#[gpui_kit::test]
+fn a_deleted_card_note_takes_no_place_from_older_ones(cx: &mut TestAppContext) {
+    use crate::peek::Peek;
+    use crate::vault::PEEK_KEEP;
+    use rnote_client::proto::ChangeRecord;
+    let vault = setup(cx);
+    let (_win, ws) = window(cx);
+    let peek = |path: &str, cx: &mut TestAppContext| {
+        let v = vault.clone();
+        ws.update(cx, |_, cx| {
+            cx.new(|cx| Peek::new(v, path, cx));
+        });
+    };
+    peek("N0.md", cx);
+    peek("D.md", cx);
+    vault.update(cx, |v, cx| {
+        let delete = ChangeRecord {
+            id: 1,
+            group: None,
+            kind: "delete".into(),
+            path: "D.md".into(),
+            path2: None,
+            parent: None,
+            new: None,
+            writer: "outside".into(),
+            reason: None,
+            time_ms: 0,
+            state: "done".into(),
+            seq: Some(1),
+        };
+        v.on_change(delete, false, cx);
+    });
+    for i in 1..PEEK_KEEP {
+        peek(&format!("N{i}.md"), cx);
+    }
+    cx.run_until_parked();
+    assert!(
+        vault.read_with(cx, |v, _| v.notes.contains_key("N0.md")),
+        "the oldest of 32 card notes stays"
+    );
+}
