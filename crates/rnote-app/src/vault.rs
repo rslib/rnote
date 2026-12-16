@@ -1698,6 +1698,11 @@ fn rereads(records: &[ChangeRecord], open: &[String]) -> Vec<String> {
                 out.retain(|p| p != &r.path && p != to);
                 out.push(to.clone());
             }
+            // A note that is not loaded moved over a loaded one: its text replaces it.
+            ("move", Some(to)) if open.contains(to) => {
+                out.retain(|p| p != to);
+                out.push(to.clone());
+            }
             _ => {}
         }
     }
@@ -1843,6 +1848,11 @@ mod tests {
             rereads(&[change(7, "move", "C.md", Some("E.md"))], &open),
             ["E.md"],
             "a moved note may still wait for its first read"
+        );
+        assert_eq!(
+            rereads(&[change(8, "move", "X.md", Some("C.md"))], &open),
+            ["C.md"],
+            "a note moved over a loaded one replaces its text"
         );
     }
 
