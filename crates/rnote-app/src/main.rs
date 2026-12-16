@@ -49,12 +49,14 @@ pub fn write_heap_profile() {
     drop(HEAP.lock().map(|mut h| h.take()));
 }
 
-const USAGE: &str = "usage: rnote [--smoke | --smoke-edit | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|moved|start>] [<vault folder>]";
+const USAGE: &str = "usage: rnote [--smoke | --smoke-edit | --smoke-restore | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|moved|start>] [<vault folder>]";
 
 struct Args {
     smoke: bool,
     /// The smoke run also types into the note and follows a link.
     smoke_edit: bool,
+    /// The smoke run opens the saved windows and prints where they are.
+    smoke_restore: bool,
     /// `--bench`: where the run writes its report.
     bench: Option<PathBuf>,
     /// `--shot`: the layout to set for a screenshot.
@@ -73,6 +75,7 @@ fn parse_args() -> Result<Args, String> {
     let mut out = Args {
         smoke: false,
         smoke_edit: false,
+        smoke_restore: false,
         bench: None,
         shot: None,
         vault: None,
@@ -85,6 +88,10 @@ fn parse_args() -> Result<Args, String> {
             "--smoke-edit" => {
                 out.smoke = true;
                 out.smoke_edit = true;
+            }
+            "--smoke-restore" => {
+                out.smoke = true;
+                out.smoke_restore = true;
             }
             "--bench" => bench = true,
             "--shot" => {
@@ -112,7 +119,12 @@ fn parse_args() -> Result<Args, String> {
     if out.shot.is_some() && (out.smoke || bench) {
         return Err(format!("--shot goes alone\n{USAGE}"));
     }
-    if out.scripted() && out.vault.is_none() {
+    if out.smoke_restore && (out.smoke_edit || out.vault.is_some()) {
+        return Err(format!(
+            "--smoke-restore goes alone and opens the saved windows\n{USAGE}"
+        ));
+    }
+    if out.scripted() && out.vault.is_none() && !out.smoke_restore {
         return Err(format!(
             "--smoke, --bench and --shot need a vault folder\n{USAGE}"
         ));
@@ -178,7 +190,13 @@ fn main() -> ExitCode {
             })
             .detach();
             if args.smoke {
-                smoke::arm(start, engine.clone(), args.smoke_edit, cx);
+                smoke::arm(
+                    start,
+                    engine.clone(),
+                    args.smoke_edit,
+                    args.smoke_restore,
+                    cx,
+                );
             }
             if let Some(report) = args.bench.clone() {
                 bench::arm(start, engine.clone(), report, cx);

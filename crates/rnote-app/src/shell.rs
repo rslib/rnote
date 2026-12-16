@@ -430,11 +430,39 @@ pub fn open_planned(plan: Vec<Opening>, cx: &mut App) -> Task<()> {
         if let Some(shell) = first {
             cx.update(|cx| tell_failed(&shell, failed, cx));
         }
+        if cx.update(|cx| smoke::restoring(cx)) {
+            cx.update(|cx| {
+                print_windows(cx);
+                smoke::mark(cx, "windows");
+            });
+            return;
+        }
         // Saving before every window is open would drop the ones still to come.
         if !cx.update(|cx| cx.has_global::<Scripted>()) {
             cx.update(|cx| keep_session(cx).detach());
         }
     })
+}
+
+/// Prints each display and where each window is, for `--smoke-restore`.
+fn print_windows(cx: &mut App) {
+    for s in screens(cx) {
+        let (w, h) = (s.bounds.size.width.as_f32(), s.bounds.size.height.as_f32());
+        println!("screen {} {w:.0}x{h:.0}", s.uuid.unwrap_or_default());
+    }
+    for handle in cx.windows() {
+        let Ok((uuid, b)) = handle.update(cx, |_, window, cx| {
+            (display_uuid(window, cx), window.bounds())
+        }) else {
+            continue;
+        };
+        let [x, y, w, h] =
+            [b.origin.x, b.origin.y, b.size.width, b.size.height].map(|v| v.as_f32());
+        println!(
+            "window {} {x:.0} {y:.0} {w:.0} {h:.0}",
+            uuid.unwrap_or_default()
+        );
+    }
 }
 
 /// Names in `shell`'s notice line the `failed` windows of the last session that did

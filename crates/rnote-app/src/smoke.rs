@@ -12,6 +12,9 @@
 //! (`finder`), and finds a word with Cmd+F (`find`). It moves the first note's tab to a
 //! new window and waits for that window to show it alone (`moved`). Last it types into
 //! the linked note and quits at once; the quit must save that last edit first.
+//! `--smoke-restore` opens the windows saved in `RNOTE_DATA_DIR` and, once all are
+//! open, prints each display (`screen <uuid> <w>x<h>`) and each window
+//! (`window <display uuid> <x> <y> <w> <h>`), then exits (`windows`).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -28,6 +31,7 @@ const LIMIT: Duration = Duration::from_secs(10);
 /// The step that ends a successful run, without and with the edit steps.
 const LAST: &str = "note";
 const LAST_EDIT: &str = "quit";
+const LAST_RESTORE: &str = "windows";
 
 /// The steps an edit run must mark before `quit`; a run without one of them fails.
 const EDIT_STEPS: &[&str] = &[
@@ -50,12 +54,19 @@ struct Smoke {
     start: Instant,
     engine: Arc<Engine>,
     edit: bool,
+    restore: bool,
     done: BTreeSet<&'static str>,
 }
 
 impl Smoke {
     fn last(&self) -> &'static str {
-        if self.edit { LAST_EDIT } else { LAST }
+        if self.restore {
+            LAST_RESTORE
+        } else if self.edit {
+            LAST_EDIT
+        } else {
+            LAST
+        }
     }
 }
 
@@ -69,14 +80,20 @@ pub fn wants_edit(cx: &App) -> bool {
     cx.try_global::<Smoke>().is_some_and(|s| s.edit)
 }
 
+/// True in a `--smoke-restore` run.
+pub fn restoring(cx: &App) -> bool {
+    cx.try_global::<Smoke>().is_some_and(|s| s.restore)
+}
+
 impl Global for Smoke {}
 
 /// Starts the clock and the 10 s limit.
-pub fn arm(start: Instant, engine: Arc<Engine>, edit: bool, cx: &mut App) {
+pub fn arm(start: Instant, engine: Arc<Engine>, edit: bool, restore: bool, cx: &mut App) {
     cx.set_global(Smoke {
         start,
         engine,
         edit,
+        restore,
         done: BTreeSet::new(),
     });
     cx.spawn(async move |cx| {
