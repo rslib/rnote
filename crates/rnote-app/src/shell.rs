@@ -433,7 +433,11 @@ pub fn open_planned(plan: Vec<Opening>, cx: &mut App) -> Task<()> {
         if cx.update(|cx| smoke::restoring(cx)) {
             cx.update(|cx| {
                 print_windows(cx);
-                smoke::mark(cx, "windows");
+                if failed > 0 {
+                    smoke::fail(cx, &format!("{failed} saved windows did not open"));
+                } else {
+                    smoke::mark(cx, "windows");
+                }
             });
             return;
         }
