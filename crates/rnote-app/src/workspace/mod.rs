@@ -1886,7 +1886,7 @@ impl Workspace {
                 {
                     *kind = next;
                     let named = !key.read(cx).value().trim().is_empty();
-                    let focus = if next == AddKind::Text && named {
+                    let focus = if next != AddKind::Object && named {
                         val
                     } else {
                         key
@@ -1899,10 +1899,13 @@ impl Workspace {
             PropIntent::Tab => {
                 if let Some(PropEditView::Entry { val, kind, .. }) =
                     self.editing_prop.as_ref().map(|r| &r.view)
-                    && *kind == AddKind::Text
+                    && *kind != AddKind::Object
                 {
                     val.clone().update(cx, |i, cx| i.focus(window, cx));
                 }
+            }
+            PropIntent::Commit => {
+                self.finish_prop_edit(true, true, cx);
             }
             PropIntent::Toggle(at) => {
                 let set = self.collapsed_props.entry(path.to_string()).or_default();

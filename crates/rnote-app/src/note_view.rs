@@ -242,6 +242,8 @@ pub enum PropIntent {
     Kind(AddKind),
     /// Tab in the name input of a new entry.
     Tab,
+    /// Commits the open add row (e.g. clicking the `Add` button).
+    Commit,
     Toggle(Vec<PropStep>),
     Apply(PropOp),
 }
@@ -284,7 +286,14 @@ pub fn entry_op(parent: &[PropStep], name: &str, kind: AddKind, value: &str) -> 
     }
     let node = match kind {
         AddKind::Text => PropNode::Scalar(scalar_from_input(value)),
-        AddKind::List => PropNode::List(Vec::new()),
+        AddKind::List => PropNode::List(
+            value
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| PropNode::Scalar(scalar_from_input(s)))
+                .collect(),
+        ),
         AddKind::Object => PropNode::Map(Vec::new()),
     };
     Some(PropOp::AddEntry(parent.to_vec(), name.to_string(), node))
@@ -807,6 +816,7 @@ impl Rows<'_> {
                     cx.stop_propagation();
                 })
         });
+        let commit = self.strip.act.clone();
         h_flex()
             .w_full()
             .items_center()
@@ -826,9 +836,31 @@ impl Rows<'_> {
                     .items_center()
                     .gap(px(10.0))
                     .child(h_flex().flex_none().gap(px(8.0)).children(kinds))
-                    .when(kind == AddKind::Text, |d| {
+                    .when(kind != AddKind::Object, |d| {
                         d.child(div().flex_1().min_w_0().child(self.bare_input(val)))
-                    }),
+                    })
+                    .when(kind == AddKind::Object, |d| {
+                        d.child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(fill(p.muted))
+                                .child("{}"),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("prop-add-commit")
+                            .flex_none()
+                            .cursor_pointer()
+                            .text_color(fill(p.muted))
+                            .hover(|d| d.text_color(fill(p.ink)))
+                            .child("Add")
+                            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                commit(PropIntent::Commit, window, cx);
+                                cx.stop_propagation();
+                            }),
+                    ),
             )
             .into_any_element()
     }
@@ -1273,12 +1305,16 @@ mod tests {
                 PropNode::Scalar(PropScalar::Bool(true))
             ))
         );
-        let node = |kind| match entry_op(&[], "k", kind, "ignored") {
+        let node = |kind, val| match entry_op(&[], "k", kind, val) {
             Some(PropOp::AddEntry(_, _, n)) => n,
             other => panic!("{other:?}"),
         };
-        assert_eq!(node(AddKind::List), PropNode::List(Vec::new()));
-        assert_eq!(node(AddKind::Object), PropNode::Map(Vec::new()));
+        assert_eq!(node(AddKind::List, ""), PropNode::List(Vec::new()));
+        assert_eq!(
+            node(AddKind::List, "a, b"),
+            PropNode::List(vec![text("a"), text("b")])
+        );
+        assert_eq!(node(AddKind::Object, "ignored"), PropNode::Map(Vec::new()));
     }
 
     #[test]
