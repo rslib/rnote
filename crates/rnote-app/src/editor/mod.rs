@@ -25,7 +25,8 @@ use gpui_kit::{
 };
 use rnote_editor::motion::{self, Motion};
 use rnote_editor::{
-    Conflict, Editor, Merged, Pick, Replace, Selection, Selections, changed_range, merge3, resolve,
+    Buffer, Conflict, Editor, Merged, Pick, Replace, Selection, Selections, changed_range, merge3,
+    resolve,
 };
 
 use crate::style::{
@@ -128,9 +129,9 @@ pub struct EditorView {
     blink_epoch: u64,
     blink_task: Option<Task<()>>,
     base: String,
-    base_text: String,
+    base_text: Buffer,
     /// The text of the save on the way.
-    in_flight: Option<String>,
+    in_flight: Option<Buffer>,
     /// Edits that no save holds yet.
     dirty: bool,
     /// The pause ended while a save was on the way.
@@ -210,8 +211,10 @@ impl EditorView {
                 }
             }),
         ];
+        let editor = Editor::new(text);
+        let base_text = editor.buffer().clone();
         EditorView {
-            editor: Editor::new(text),
+            editor,
             style,
             wrap_width,
             laid_width: px(0.0),
@@ -233,7 +236,7 @@ impl EditorView {
             blink_epoch: 0,
             blink_task: None,
             base,
-            base_text: text.to_string(),
+            base_text,
             in_flight: None,
             dirty: false,
             save_again: false,
@@ -530,7 +533,7 @@ impl EditorView {
         self.map_marks(&edits);
         self.text_changed();
         self.base = hash;
-        self.base_text = text;
+        self.base_text = self.editor.buffer().clone();
         cx.notify();
     }
 
@@ -647,16 +650,22 @@ impl EditorView {
             self.held_conflict = Some((theirs_text, theirs_hash));
             return;
         }
+        let base = self.base_text.text();
         let mine = self.editor.text();
-        let merged = merge3(&self.base_text, &mine, &theirs_text);
+        let merged = merge3(&base, &mine, &theirs_text);
         let edits = self
             .editor
-            .apply_merge(&merged.text, &self.base_text, &theirs_text);
+            .apply_merge(&merged.text, &base, &theirs_text);
         self.map_marks(&edits);
         self.text_changed();
         self.base = theirs_hash;
         let same = merged.text == theirs_text;
-        self.base_text = theirs_text;
+        self.base_text = if same {
+            debug_assert_eq!(self.editor.text(), theirs_text);
+            self.editor.buffer().clone()
+        } else {
+            Buffer::new(&theirs_text)
+        };
         self.autoscroll = true;
         cx.notify();
         if merged.conflicts.is_empty() && same {
@@ -1165,13 +1174,23 @@ impl EditorView {
                     return;
                 }
             }
-            let _ = this.update(cx, |this, cx| {
-                if this.blink_epoch == epoch {
-                    this.caret_on = true;
-                    this.blink_task = None;
-                    cx.notify();
-                }
-            });
+            let trim = this
+                .update(cx, |this, cx| {
+                    if this.blink_epoch == epoch {
+                        this.caret_on = true;
+                        this.blink_task = None;
+                        cx.notify();
+                        true
+                    } else {
+                        false
+                    }
+                })
+                .unwrap_or(false);
+            if trim {
+                cx.background_executor()
+                    .spawn(async { rnote_client::trim_memory() })
+                    .await;
+            }
         }));
     }
 
@@ -1206,7 +1225,7 @@ impl EditorView {
             return;
         }
         let text = self.editor.text();
-        self.in_flight = Some(text.clone());
+        self.in_flight = Some(self.editor.buffer().clone());
         self.dirty = false;
         self.retry_task = None;
         self.sent_at = Some(self.now(cx));

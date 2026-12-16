@@ -43,6 +43,23 @@ pub fn no_large_cache(name: &str) {
     eprintln!("{name}: start without the malloc large cache: {err}");
 }
 
+/// Returns freed heap pages to the OS when the allocator keeps them cached.
+pub fn trim_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut libc::c_void, goal: libc::size_t) -> libc::size_t;
+        }
+        unsafe {
+            malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 /// True when `exe` lies in the `Contents/MacOS` folder of a `.app` bundle.
 #[cfg(any(target_os = "macos", test))]
 fn in_app_bundle(exe: &std::path::Path) -> bool {

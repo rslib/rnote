@@ -852,14 +852,13 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
 }
 
 /// How long the engine must be quiet before it returns freed heap pages.
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 const QUIET: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Returns freed heap pages to the OS after each burst of work. glibc keeps
-/// them otherwise, which holds RSS at the peak of the last scan or search.
-/// It sleeps on `worked`, so an idle engine never wakes for it. macOS needs no
-/// trimmer: the engine starts with its large cache off (see the binary).
-#[cfg(all(target_os = "linux", target_env = "gnu"))]
+/// Returns freed heap pages to the OS after each burst of work. Allocators keep
+/// them cached otherwise, which holds RSS at the peak of the last scan or search.
+/// It sleeps on `worked`, so an idle engine never wakes for it.
+#[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
 async fn trimmer(engine: Arc<Engine>) {
     loop {
         engine.worked.notified().await;
@@ -867,7 +866,7 @@ async fn trimmer(engine: Arc<Engine>) {
             .await
             .is_ok()
         {}
-        let _ = tokio::task::spawn_blocking(|| unsafe { libc::malloc_trim(0) }).await;
+        let _ = tokio::task::spawn_blocking(rnote_client::trim_memory).await;
     }
 }
 
@@ -892,7 +891,7 @@ pub async fn run() -> io::Result<()> {
     fs::set_permissions(&sock, fs::Permissions::from_mode(0o600))?;
 
     let engine = Engine::new(registry::data_dir())?;
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    #[cfg(any(target_os = "macos", all(target_os = "linux", target_env = "gnu")))]
     tokio::spawn(trimmer(engine.clone()));
     engine.open_registered().await;
     let me = unsafe { libc::geteuid() };
