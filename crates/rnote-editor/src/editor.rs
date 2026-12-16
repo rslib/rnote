@@ -196,9 +196,33 @@ impl Editor {
         self.change(edits, now)
     }
 
+    /// Applies arbitrary non-overlapping `(range, text)` edits in one undo step,
+    /// recording the current selections as `before` and `after` (when given) as the
+    /// resulting selections for both undo and redo.
+    pub fn apply_edits(
+        &mut self,
+        edits: Vec<(Range<usize>, String)>,
+        after: Option<Selections>,
+        now: Instant,
+    ) -> bool {
+        self.commit();
+        let done = self.change_with_after(edits, after, now);
+        self.commit();
+        done
+    }
+
     /// Applies one replace per selection. Overlapping ranges merge first.
     /// The cursors end after the new text. Gives false when no text changed.
-    fn change(&mut self, mut edits: Vec<(Range<usize>, String)>, now: Instant) -> bool {
+    fn change(&mut self, edits: Vec<(Range<usize>, String)>, now: Instant) -> bool {
+        self.change_with_after(edits, None, now)
+    }
+
+    fn change_with_after(
+        &mut self,
+        mut edits: Vec<(Range<usize>, String)>,
+        after: Option<Selections>,
+        now: Instant,
+    ) -> bool {
         edits.sort_by_key(|(r, _)| (r.start, r.end));
         let mut merged: Vec<(Range<usize>, String)> = Vec::with_capacity(edits.len());
         for (r, t) in edits {
@@ -242,7 +266,23 @@ impl Editor {
         if done.is_empty() {
             return false;
         }
-        self.selections = Selections::new(cursors);
+        self.selections = match after {
+            Some(sel) => {
+                let fix = |o: usize| {
+                    let mut o = o.min(self.buffer.len());
+                    while !self.buffer.is_char_boundary(o) {
+                        o -= 1;
+                    }
+                    o
+                };
+                Selections::new(
+                    sel.iter()
+                        .map(|s| Selection::new(fix(s.anchor), fix(s.head)))
+                        .collect(),
+                )
+            }
+            None => Selections::new(cursors),
+        };
         self.record(done, before, now);
         true
     }

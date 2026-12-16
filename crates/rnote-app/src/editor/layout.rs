@@ -5,8 +5,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::{
-    Bounds, Font, FontStyle, Pixels, Point, SharedString, TextRun, UnderlineStyle, Window,
-    WrappedLine, font, point, px, size,
+    Bounds, Font, FontStyle, Pixels, Point, SharedString, StrikethroughStyle, TextRun,
+    UnderlineStyle, Window, WrappedLine, font, point, px, size,
 };
 use rnote_core::Link;
 use rnote_editor::Buffer;
@@ -28,6 +28,42 @@ pub struct LineMarks {
     /// The end of the leading `#` marks and the space after them.
     pub heading_marks: usize,
     pub wiki_links: Vec<Link>,
+    /// `[label](url)` links and bare `http://` and `https://` URLs, by position.
+    pub urls: Vec<MdLink>,
+}
+
+/// An external link in a line. A bare URL has `label == range`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MdLink {
+    /// The whole link in the line, brackets and URL included.
+    pub range: Range<usize>,
+    /// The text that shows when the marks hide.
+    pub label: Range<usize>,
+    pub url: String,
+}
+
+/// What a click on a link opens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkTarget {
+    Wiki(String),
+    External(String),
+}
+
+/// The link under byte `at` of `text`: a wiki link first, then an external one.
+pub fn link_at_byte(text: &str, m: &LineMarks, at: usize) -> Option<LinkTarget> {
+    if at >= text.len() {
+        return None;
+    }
+    m.wiki_links
+        .iter()
+        .find(|l| l.range.contains(&at))
+        .map(|l| LinkTarget::Wiki(l.target.clone()))
+        .or_else(|| {
+            m.urls
+                .iter()
+                .find(|u| u.range.contains(&at))
+                .map(|u| LinkTarget::External(u.url.clone()))
+        })
 }
 
 /// Parses one line with the note parser. A line out of its note loses multi-line context,
@@ -45,7 +81,7 @@ pub fn marks(text: &str) -> LineMarks {
         }
         None => 0,
     };
-    let wiki_links = note
+    let wiki_links: Vec<Link> = note
         .links
         .into_iter()
         .filter(|l| {
@@ -55,11 +91,205 @@ pub fn marks(text: &str) -> LineMarks {
                     .is_some_and(|s| s.starts_with("[[") || s.starts_with("![["))
         })
         .collect();
+    let urls = urls_of(text, &wiki_links);
     LineMarks {
         kind: level.map_or(LineKind::Body, LineKind::Heading),
         heading_marks,
         wiki_links,
+        urls,
     }
+}
+
+/// The code spans of `b` as (open, tick count, close), left to right. `shut` says a byte
+/// that cannot open a span.
+fn code_spans(b: &[u8], shut: impl Fn(usize) -> bool) -> Vec<(usize, usize, usize)> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'`' || shut(i) {
+            i += 1;
+            continue;
+        }
+        let n = b[i..].iter().take_while(|&&c| c == b'`').count();
+        let mut j = i + n;
+        let mut close = None;
+        while j < b.len() {
+            if b[j] == b'`' {
+                let k = b[j..].iter().take_while(|&&c| c == b'`').count();
+                if k == n {
+                    close = Some(j);
+                    break;
+                }
+                j += k;
+            } else {
+                j += 1;
+            }
+        }
+        match close {
+            Some(j) => {
+                out.push((i, n, j));
+                i = j + n;
+            }
+            None => i += n,
+        }
+    }
+    out
+}
+
+/// The `[label](url)` links and the bare URLs of a line, outside code spans and wiki
+/// links. An image is skipped with its URL.
+fn urls_of(text: &str, wiki: &[Link]) -> Vec<MdLink> {
+    let b = text.as_bytes();
+    let wiki: Vec<Range<usize>> = wiki.iter().map(|l| l.range.clone()).collect();
+    let mut taken: Vec<Range<usize>> = code_spans(b, |i| wiki.iter().any(|r| r.contains(&i)))
+        .into_iter()
+        .map(|(i, n, j)| i..j + n)
+        .collect();
+    taken.extend(wiki.iter().cloned());
+    let inside = |taken: &[Range<usize>], i: usize| taken.iter().any(|r| r.contains(&i));
+
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] != b'[' || inside(&taken, i) {
+            i += 1;
+            continue;
+        }
+        let Some((range, label, url)) = md_link(text, i, &taken, &wiki) else {
+            i += 1;
+            continue;
+        };
+        i = range.end;
+        taken.push(range.clone());
+        if !text[..range.start].ends_with('!') {
+            out.push(MdLink { range, label, url });
+        }
+    }
+
+    let mut i = 0;
+    while i < b.len() {
+        let scheme = if b[i] == b'h' {
+            ["https://", "http://"]
+                .into_iter()
+                .find(|s| b[i..].starts_with(s.as_bytes()))
+        } else {
+            None
+        };
+        let Some(scheme) = scheme else {
+            i += 1;
+            continue;
+        };
+        let body = i + scheme.len();
+        let after_word = text[..i]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+        if after_word || inside(&taken, i) {
+            i = body;
+            continue;
+        }
+        let mut end = body;
+        while end < b.len()
+            && !matches!(b[end], b' ' | b'\t' | b'<' | b'>' | b'"' | b'`')
+            && !inside(&taken, end)
+        {
+            end += 1;
+        }
+        while end > body {
+            let t = &b[i..end];
+            let count = |c: u8| t.iter().filter(|&&x| x == c).count();
+            let trim = match t[t.len() - 1] {
+                b'.' | b',' | b';' | b':' | b'!' | b'?' | b'\'' | b'*' | b'~' => true,
+                b')' => count(b')') > count(b'('),
+                b']' => count(b']') > count(b'['),
+                _ => false,
+            };
+            if !trim {
+                break;
+            }
+            end -= 1;
+        }
+        if end > body {
+            out.push(MdLink {
+                range: i..end,
+                label: i..end,
+                url: text[i..end].to_string(),
+            });
+        }
+        i = end.max(body);
+    }
+    out.sort_by_key(|l| l.range.start);
+    out
+}
+
+/// True when `url` starts with `http://` or `https://` (ASCII case-insensitive)
+/// and has at least one byte after the scheme.
+pub(super) fn is_http_url(url: &str) -> bool {
+    (url.len() > 7
+        && url
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"http://")))
+        || (url.len() > 8
+            && url
+                .as_bytes()
+                .get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"https://")))
+}
+
+/// The link whose label opens at the `[` at byte `i`: its range, label and URL. The URL
+/// has no whitespace and its parens balance; the label is not empty and holds no wiki link.
+fn md_link(
+    text: &str,
+    i: usize,
+    taken: &[Range<usize>],
+    wiki: &[Range<usize>],
+) -> Option<(Range<usize>, Range<usize>, String)> {
+    let b = text.as_bytes();
+    let mut depth = 0;
+    let mut j = i;
+    let close = loop {
+        match *b.get(j)? {
+            _ if taken.iter().any(|r| r.contains(&j)) => {}
+            b'\\' => j += 1,
+            b'[' => depth += 1,
+            b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    break j;
+                }
+            }
+            _ => {}
+        }
+        j += 1;
+    };
+    if close == i + 1 || b.get(close + 1) != Some(&b'(') {
+        return None;
+    }
+    let start = close + 2;
+    let mut depth = 0;
+    let mut k = start;
+    let end = loop {
+        match *b.get(k)? {
+            b' ' | b'\t' => return None,
+            b'\\' => k += 1,
+            b'(' => depth += 1,
+            b')' if depth == 0 => break k,
+            b')' => depth -= 1,
+            _ => {}
+        }
+        k += 1;
+    };
+    let range = i..end + 1;
+    let url = &text[start..end];
+    if !is_http_url(url)
+        || wiki
+            .iter()
+            .any(|r| r.start < range.end && range.start < r.end)
+    {
+        return None;
+    }
+    Some((range, i + 1..close, url.to_string()))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -70,6 +300,10 @@ struct Attr {
     strong: bool,
     em: bool,
     link: bool,
+    strike: bool,
+    highlight: bool,
+    /// Inside an inline code span.
+    code: bool,
     /// Code spans and links: emphasis does not reach in.
     shut: bool,
     marked: bool,
@@ -111,6 +345,8 @@ enum Lead {
     Task,
     /// `>` and a space after it, if any: hidden, with a bar left of the text.
     Quote,
+    /// Digits, a dot and a space: muted, never hidden.
+    Ordered,
 }
 
 impl Lead {
@@ -119,7 +355,7 @@ impl Lead {
         match self {
             Lead::Bullet => Some(BULLET),
             Lead::Task => Some(TASK_SLOT),
-            Lead::Quote => None,
+            Lead::Quote | Lead::Ordered => None,
         }
     }
 }
@@ -138,6 +374,10 @@ fn lead(text: &str) -> Option<(Range<usize>, Lead)> {
     if rest.first() == Some(&b'>') {
         let n = if rest.get(1) == Some(&b' ') { 2 } else { 1 };
         return Some((at..at + n, Lead::Quote));
+    }
+    let digits = rest.iter().take_while(|c| c.is_ascii_digit()).count();
+    if (1..=9).contains(&digits) && rest.get(digits..digits + 2) == Some(b". ") {
+        return Some((at..at + digits + 2, Lead::Ordered));
     }
     if rest.len() < 2 || !matches!(rest[0], b'-' | b'*' | b'+') || rest[1] != b' ' {
         return None;
@@ -246,6 +486,7 @@ fn plain(text: &str) -> LineMarks {
         },
         heading_marks: 0,
         wiki_links: Vec::new(),
+        urls: Vec::new(),
     }
 }
 
@@ -436,6 +677,12 @@ pub fn runs(
             set(&mut attr, open..at + 1, &|a| a.hide = true);
         }
     }
+    for u in &m.urls {
+        set(&mut attr, u.range.clone(), &|a| a.shut = true);
+        set(&mut attr, u.range.start..u.label.start, &hidden);
+        set(&mut attr, u.label.end..u.range.end, &hidden);
+        set(&mut attr, u.label.clone(), &|a| a.link = true);
+    }
     let rule = show != Show::Verbatim && m.kind == LineKind::Body && is_break(text);
     if rule {
         set(&mut attr, 0..text.len(), &|a| a.muted = true);
@@ -444,7 +691,7 @@ pub fn runs(
     let lead = (!rule && show != Show::Verbatim && m.kind == LineKind::Body)
         .then(|| lead(text))
         .flatten()
-        .filter(|(_, k)| !reveal || *k == Lead::Task);
+        .filter(|(_, k)| !reveal || matches!(k, Lead::Task | Lead::Ordered));
     if let Some((r, k)) = &lead {
         let quote = !reveal && *k == Lead::Quote;
         set(&mut attr, r.clone(), &|a| {
@@ -513,6 +760,9 @@ fn run(len: usize, a: Attr, base: &Font, style: &EditorStyle) -> TextRun {
     if a.em && !a.muted {
         f.style = FontStyle::Italic;
     }
+    if a.code && !a.muted {
+        f.family = style.mono_family.clone();
+    }
     let underline = if a.marked {
         Some(UnderlineStyle {
             thickness: px(1.0),
@@ -536,9 +786,12 @@ fn run(len: usize, a: Attr, base: &Font, style: &EditorStyle) -> TextRun {
         } else {
             style.ink
         },
-        background_color: None,
+        background_color: a.highlight.then_some(style.highlight),
         underline,
-        strikethrough: None,
+        strikethrough: a.strike.then(|| StrikethroughStyle {
+            thickness: px(1.0),
+            color: None,
+        }),
     }
 }
 
@@ -553,48 +806,25 @@ fn is_break(text: &str) -> bool {
     text.len() - t.len() <= 3 && only && t.matches(c).count() >= 3
 }
 
-/// Marks code spans, `**strong**`, `__strong__`, `*em*` and `_em_`. The note parser gives
+/// Marks code spans, `**strong**`, `__strong__`, `~~strike~~`, `==highlight==`, `*em*` and
+/// `_em_`. The note parser gives
 /// no inline ranges, so this pairs the marks itself, with the flanking rule: an opener has
 /// no space after it and a closer has no space before it. A `_` mark also has no letter or
 /// digit on its outer side, so `snake_case` stays as typed.
 fn inline_marks(text: &str, attr: &mut [Attr]) {
-    let b = text.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] != b'`' || attr[i].shut {
-            i += 1;
-            continue;
-        }
-        let n = b[i..].iter().take_while(|&&c| c == b'`').count();
-        let mut j = i + n;
-        let mut close = None;
-        while j < b.len() {
-            if b[j] == b'`' {
-                let k = b[j..].iter().take_while(|&&c| c == b'`').count();
-                if k == n {
-                    close = Some(j);
-                    break;
-                }
-                j += k;
-            } else {
-                j += 1;
-            }
-        }
-        match close {
-            Some(j) => {
-                for (x, a) in attr.iter_mut().enumerate().take(j + n).skip(i) {
-                    let mark = x < i + n || x >= j;
-                    a.shut = true;
-                    a.muted |= mark;
-                    a.hide |= mark;
-                }
-                i = j + n;
-            }
-            None => i += n,
+    for (i, n, j) in code_spans(text.as_bytes(), |x| attr[x].shut) {
+        for (x, a) in attr.iter_mut().enumerate().take(j + n).skip(i) {
+            let mark = x < i + n || x >= j;
+            a.shut = true;
+            a.muted |= mark;
+            a.hide |= mark;
+            a.code |= !mark;
         }
     }
     pair(text, attr, "**", |a| a.strong = true);
     pair(text, attr, "__", |a| a.strong = true);
+    pair(text, attr, "~~", |a| a.strike = true);
+    pair(text, attr, "==", |a| a.highlight = true);
     pair(text, attr, "*", |a| a.em = true);
     pair(text, attr, "_", |a| a.em = true);
 }
@@ -915,5 +1145,214 @@ impl LineCache {
         };
         self.now.insert(key, l.clone());
         l
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lay(text: &str, show: Show) -> (String, Vec<TextRun>) {
+        let style = EditorStyle::default_light();
+        let m = line_marks(text, show);
+        let st = runs(text, false, &m, None, show, &style);
+        (
+            st.shown.map_or_else(|| text.to_string(), |s| s.text),
+            st.runs,
+        )
+    }
+
+    fn run_at(runs: &[TextRun], byte: usize) -> &TextRun {
+        let mut end = 0;
+        for r in runs {
+            end += r.len;
+            if byte < end {
+                return r;
+            }
+        }
+        panic!("byte {byte} is past the runs");
+    }
+
+    fn of<'a>(shown: &str, runs: &'a [TextRun], needle: &str) -> &'a TextRun {
+        let at = shown.find(needle).expect("needle in shown text");
+        let (a, b) = (run_at(runs, at), run_at(runs, at + needle.len() - 1));
+        assert_eq!(a.len, b.len, "{needle:?} is one run");
+        a
+    }
+
+    #[test]
+    fn strikethrough_hides_marks_and_strikes_the_inner_text() {
+        let s = EditorStyle::default_light();
+        let (shown, runs) = lay("a ~~gone~~ b", Show::Preview);
+        assert_eq!(shown, "a gone b");
+        assert!(of(&shown, &runs, "gone").strikethrough.is_some());
+        assert!(of(&shown, &runs, "a ").strikethrough.is_none());
+
+        let (shown, runs) = lay("a ~~gone~~ b", Show::Marks);
+        assert_eq!(shown, "a ~~gone~~ b");
+        assert_eq!(run_at(&runs, 2).color, s.muted);
+        assert!(run_at(&runs, 2).strikethrough.is_none());
+        assert!(run_at(&runs, 4).strikethrough.is_some());
+    }
+
+    #[test]
+    fn highlight_hides_marks_and_tints_the_inner_text() {
+        let s = EditorStyle::default_light();
+        let (shown, runs) = lay("a ==key== b", Show::Preview);
+        assert_eq!(shown, "a key b");
+        assert_eq!(of(&shown, &runs, "key").background_color, Some(s.highlight));
+        assert_eq!(of(&shown, &runs, "a ").background_color, None);
+
+        let (shown, runs) = lay("a ==key== b", Show::Marks);
+        assert_eq!(shown, "a ==key== b");
+        assert_eq!(run_at(&runs, 2).background_color, None);
+        assert_eq!(run_at(&runs, 2).color, s.muted);
+        assert_eq!(run_at(&runs, 4).background_color, Some(s.highlight));
+    }
+
+    #[test]
+    fn a_lone_pair_mark_stays_as_typed() {
+        let (shown, _) = lay("a == b and ~~ c", Show::Preview);
+        assert_eq!(shown, "a == b and ~~ c");
+    }
+
+    #[test]
+    fn inline_code_uses_the_mono_family_and_hides_its_ticks() {
+        let s = EditorStyle::default_light();
+        let (shown, runs) = lay("run `go test` now", Show::Preview);
+        assert_eq!(shown, "run go test now");
+        assert_eq!(of(&shown, &runs, "go test").font.family, s.mono_family);
+        assert_eq!(of(&shown, &runs, "run ").font.family, s.text_family);
+
+        let (shown, runs) = lay("run `go test` now", Show::Marks);
+        assert_eq!(run_at(&runs, 4).color, s.muted);
+        assert_eq!(run_at(&runs, 4).font.family, s.text_family);
+        assert_eq!(run_at(&runs, 5).font.family, s.mono_family);
+        assert_eq!(shown, "run `go test` now");
+    }
+
+    #[test]
+    fn markdown_link_parses_label_and_url() {
+        let text = "see [docs](https://example.com/a_(b)) ok";
+        let m = marks(text);
+        assert_eq!(m.urls.len(), 1);
+        let u = &m.urls[0];
+        assert_eq!(&text[u.range.clone()], "[docs](https://example.com/a_(b))");
+        assert_eq!(&text[u.label.clone()], "docs");
+        assert_eq!(u.url, "https://example.com/a_(b)");
+    }
+
+    #[test]
+    fn markdown_link_shows_only_the_underlined_label_off_the_caret_line() {
+        let s = EditorStyle::default_light();
+        let text = "see [docs](https://example.com) ok";
+        let (shown, runs) = lay(text, Show::Preview);
+        assert_eq!(shown, "see docs ok");
+        let label = of(&shown, &runs, "docs");
+        assert_eq!(label.underline.and_then(|u| u.color), Some(s.link_line));
+        assert_eq!(label.color, s.ink);
+
+        let (shown, runs) = lay(text, Show::Marks);
+        assert_eq!(shown, text);
+        assert_eq!(run_at(&runs, 4).color, s.muted);
+        assert!(run_at(&runs, 4).underline.is_none());
+        assert_eq!(run_at(&runs, 5).color, s.ink);
+        assert!(run_at(&runs, 5).underline.is_some());
+        let url = of(&shown, &runs, "](https://example.com)");
+        assert_eq!(url.color, s.muted);
+        assert!(url.underline.is_none());
+    }
+
+    #[test]
+    fn emphasis_does_not_reach_into_a_link_url() {
+        let (shown, _) = lay("[a](https://x.com/a_b_c)", Show::Preview);
+        assert_eq!(shown, "a");
+    }
+
+    #[test]
+    fn images_wiki_links_and_code_are_not_markdown_links() {
+        assert!(marks("![alt](https://example.com/a.png)").urls.is_empty());
+        let m = marks("[[Note]](https://example.com)");
+        assert_eq!(m.wiki_links.len(), 1);
+        assert!(
+            m.urls
+                .iter()
+                .all(|u| u.label == u.range && u.range.start >= 8)
+        );
+        assert!(marks("`[a](https://example.com)`").urls.is_empty());
+        assert!(marks("[a] (x)").urls.is_empty());
+        assert!(marks("[](x)").urls.is_empty());
+        assert!(marks("[a]()").urls.is_empty());
+    }
+
+    #[test]
+    fn bare_urls_are_underlined_and_never_hidden() {
+        let s = EditorStyle::default_light();
+        let text = "go https://example.com/a, then (http://b.org/x_(y)).";
+        let m = marks(text);
+        let urls: Vec<&str> = m.urls.iter().map(|u| u.url.as_str()).collect();
+        assert_eq!(urls, ["https://example.com/a", "http://b.org/x_(y)"]);
+        for u in &m.urls {
+            assert_eq!(u.label, u.range);
+        }
+        let (shown, runs) = lay(text, Show::Preview);
+        assert_eq!(shown, text);
+        let first = of(&shown, &runs, "https://example.com/a");
+        assert_eq!(first.underline.and_then(|u| u.color), Some(s.link_line));
+        assert_eq!(first.color, s.ink);
+    }
+
+    #[test]
+    fn bare_urls_skip_code_images_and_markdown_links() {
+        assert!(marks("`https://example.com`").urls.is_empty());
+        assert!(marks("![a](https://example.com/a.png)").urls.is_empty());
+        assert_eq!(marks("[a](https://example.com)").urls.len(), 1);
+        assert!(marks("nothttps://example.com").urls.is_empty());
+        assert!(marks("see https:// alone").urls.is_empty());
+    }
+
+    #[test]
+    fn ordered_list_prefix_is_muted_and_stays_visible() {
+        let s = EditorStyle::default_light();
+        for (text, mark) in [("1. item", 3), ("  12. item", 6)] {
+            for show in [Show::Preview, Show::Marks] {
+                let (shown, runs) = lay(text, show);
+                assert_eq!(shown, text);
+                assert_eq!(
+                    run_at(&runs, text.len() - 5).color,
+                    s.muted,
+                    "{text:?} {show:?}"
+                );
+                assert_eq!(run_at(&runs, mark).color, s.ink, "{text:?} {show:?}");
+            }
+        }
+        let (_, runs) = lay("1.item", Show::Preview);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].color, s.ink);
+    }
+
+    #[test]
+    fn link_at_byte_finds_wiki_markdown_and_bare_links() {
+        let text = "[[Note]] [a](https://a.com) https://b.com end";
+        let m = marks(text);
+        let at = |needle: &str| text.find(needle).expect("needle in text");
+        assert_eq!(
+            link_at_byte(text, &m, at("Note")),
+            Some(LinkTarget::Wiki("Note".into()))
+        );
+        assert_eq!(
+            link_at_byte(text, &m, at("a]")),
+            Some(LinkTarget::External("https://a.com".into()))
+        );
+        assert_eq!(
+            link_at_byte(text, &m, at("https://a.com)")),
+            Some(LinkTarget::External("https://a.com".into()))
+        );
+        assert_eq!(
+            link_at_byte(text, &m, at("b.com")),
+            Some(LinkTarget::External("https://b.com".into()))
+        );
+        assert_eq!(link_at_byte(text, &m, at("end")), None);
+        assert_eq!(link_at_byte(text, &m, text.len() + 3), None);
     }
 }

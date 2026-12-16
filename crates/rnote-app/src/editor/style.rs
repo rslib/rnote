@@ -1,5 +1,12 @@
 use gpui_kit::{FontWeight, Hsla, Pixels, SharedString, px, rgb, rgba};
 
+#[cfg(target_os = "macos")]
+const MONO: &str = "Menlo";
+#[cfg(target_os = "windows")]
+const MONO: &str = "Consolas";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+const MONO: &str = "DejaVu Sans Mono";
+
 /// How the editor sets the text. The caller passes it; nothing in the editor is hard-coded.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditorStyle {
@@ -8,6 +15,8 @@ pub struct EditorStyle {
     /// H1 and H2.
     pub display_family: SharedString,
     pub ui_family: SharedString,
+    /// Inline code, and code blocks.
+    pub mono_family: SharedString,
     pub body_size: Pixels,
     /// Line height as a factor of the body size.
     pub line_height: f32,
@@ -33,6 +42,8 @@ pub struct EditorStyle {
     pub selection: Hsla,
     /// The thin underline of a wiki link.
     pub link_line: Hsla,
+    /// The paper tint behind `==text==`.
+    pub highlight: Hsla,
     pub caret_width: Pixels,
 }
 
@@ -45,6 +56,7 @@ impl EditorStyle {
             rule: rgb(0xD64545).into(),
             selection: rgba(0xD645452E).into(),
             link_line: rgba(0x1A1C1F59).into(),
+            highlight: rgba(0xF2C94C38).into(),
             ..Self::base()
         }
     }
@@ -57,6 +69,7 @@ impl EditorStyle {
             rule: rgb(0xF0716B).into(),
             selection: rgba(0xF0716B47).into(),
             link_line: rgba(0xE8E6E373).into(),
+            highlight: rgba(0xE8A93538).into(),
             ..Self::base()
         }
     }
@@ -66,6 +79,7 @@ impl EditorStyle {
             text_family: crate::fonts::UI.into(),
             display_family: crate::fonts::UI.into(),
             ui_family: crate::fonts::UI.into(),
+            mono_family: MONO.into(),
             body_size: px(15.5),
             line_height: 1.6,
             heading_sizes: [px(30.0), px(20.0), px(17.0)],
@@ -82,6 +96,7 @@ impl EditorStyle {
             rule: Hsla::default(),
             selection: Hsla::default(),
             link_line: Hsla::default(),
+            highlight: Hsla::default(),
             caret_width: px(2.0),
         }
     }

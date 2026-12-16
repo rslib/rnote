@@ -10,6 +10,7 @@ pub(crate) mod windows;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, InputState};
@@ -179,6 +180,9 @@ pub struct Workspace {
     task_input: Option<(Entity<InputState>, Subscription)>,
     /// Cached front matter property trees per open note path, keyed by content hash.
     props_cache: HashMap<String, (SharedString, PropTree)>,
+    /// The note paths and tags that the editors complete from, with the vault data they
+    /// came from, so they are built again only when that changes.
+    completions: Option<Completions>,
     /// The maps and lists of each note's strip that the user folded.
     collapsed_props: HashMap<String, HashSet<Vec<rnote_core::PropStep>>>,
     /// The pane area of the last frame; none before the first.
@@ -206,6 +210,14 @@ pub struct Workspace {
     /// The notes each pane showed, for back and forward.
     history: History,
     _subs: Vec<Subscription>,
+}
+
+/// The lists the editors complete `[[` and `#` from, and the vault data they came from.
+struct Completions {
+    files: Arc<crate::paths::Paths>,
+    tasks: Arc<rnote_client::proto::TasksReply>,
+    notes: Rc<[String]>,
+    tags: Rc<[String]>,
 }
 
 /// A tab under a drag: a drop outside the window moves it to a new window.
@@ -269,6 +281,7 @@ impl Workspace {
             raw_yaml: HashSet::new(),
             task_input: None,
             props_cache: HashMap::new(),
+            completions: None,
             collapsed_props: HashMap::new(),
             area: None,
             sidebar_hidden: false,
@@ -722,6 +735,38 @@ impl Workspace {
     pub fn saved_text(&self, key: &EdKey, cx: &App) -> Option<String> {
         let e = self.eds.open.get(key)?.view.read(cx);
         (!e.is_dirty()).then(|| e.text())
+    }
+
+    /// The vault's note paths and the tags of its task notes, shared and rebuilt only when
+    /// the vault's lists change.
+    fn completion_lists(&mut self, cx: &App) -> (Rc<[String]>, Rc<[String]>) {
+        let v = self.vault.read(cx);
+        let fresh = self
+            .completions
+            .as_ref()
+            .is_none_or(|c| !Arc::ptr_eq(&c.files, &v.files) || !Arc::ptr_eq(&c.tasks, &v.tasks));
+        if fresh {
+            let notes: Rc<[String]> = v.files.iter().map(str::to_string).collect();
+            let mut tags: Vec<String> = v
+                .tasks
+                .notes
+                .iter()
+                .flat_map(|n| n.tags.iter())
+                .map(|t| t.trim_start_matches('#').to_string())
+                .filter(|t| !t.is_empty())
+                .collect();
+            tags.sort();
+            tags.dedup();
+            self.completions = Some(Completions {
+                files: v.files.clone(),
+                tasks: v.tasks.clone(),
+                notes,
+                tags: tags.into(),
+            });
+        }
+        self.completions
+            .as_ref()
+            .map_or_else(Default::default, |c| (c.notes.clone(), c.tags.clone()))
     }
 
     /// The editor of `key`, made from the loaded note the first time it shows.
@@ -2139,6 +2184,8 @@ impl Workspace {
                             };
                             let ed =
                                 self.editor(&key, (text, hash), &style, page.text_w, window, cx);
+                            let (notes, tags) = self.completion_lists(cx);
+                            ed.update(cx, |e, _| e.set_completions(notes, tags));
                             let back = self.vault.update(cx, |v, cx| v.backlinks(path, cx));
                             let head_title = (!first_is_title).then(|| {
                                 if let Some(r) = self

@@ -5,6 +5,7 @@
 pub mod bench;
 mod find;
 mod layout;
+mod markdown_edit;
 mod style;
 #[cfg(test)]
 mod tests;
@@ -31,10 +32,12 @@ use rnote_editor::{
 
 use crate::style::{
     FIND_CURRENT, FIND_GAP, FIND_INSET, FIND_MATCH, FIND_PAD_X, FIND_PAD_Y, FIND_PX, FIND_W,
+    SMALL_PX,
 };
 use crate::theme::{self, Look, Palette};
 use find::Find;
-use layout::{LaidLine, LineCache, Show, TaskBox};
+use layout::{LaidLine, LineCache, LinkTarget, Show, TaskBox};
+use markdown_edit::{EnterAction, Trigger, TriggerKind};
 pub use style::EditorStyle;
 
 /// Edits this long apart end a save pause.
@@ -55,6 +58,16 @@ const TASK_BORDER: Pixels = px(1.5);
 /// The corner radius of a task box as a part of its side.
 const TASK_CORNER: f32 = 0.2;
 
+/// What Tab adds in front of a list line.
+const LIST_INDENT: &str = "  ";
+/// The most items the completion popup lists.
+const COMPLETION_MAX: usize = 8;
+/// The completion popup's width, row height and gap under the caret, in px.
+const COMPLETION_W: f32 = 280.0;
+const COMPLETION_ROW: f32 = 22.0;
+const COMPLETION_GAP: f32 = 4.0;
+const COMPLETION_BAR: f32 = 2.0;
+
 /// How far left of a character the pointer still counts as on it, in px.
 const HOVER_SLACK: f32 = 4.0;
 
@@ -73,6 +86,25 @@ pub enum EditorEvent {
     /// The editor cannot tell whether a read came before or after its save landed: read
     /// the note again and give it to `disk_changed`.
     RereadWanted,
+}
+
+/// One line of the completion popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompletionItem {
+    label: String,
+    /// What replaces the trigger and the query when the item is taken.
+    insert: String,
+    detail: Option<String>,
+}
+
+/// The open `[[` or `#` completion popup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CompletionState {
+    trigger: Trigger,
+    /// The line of the trigger, from 0.
+    line: usize,
+    items: Vec<CompletionItem>,
+    selected: usize,
 }
 
 struct FrameLine {
@@ -123,6 +155,12 @@ pub struct EditorView {
     dragging: bool,
     /// The wiki link under the pointer while Cmd is held, and the pointer.
     hover: Option<(String, Point<Pixels>)>,
+    /// Cmd is held over a wiki or external link.
+    link_hot: bool,
+    /// The note paths and the tags that completion offers.
+    notes: Rc<[String]>,
+    tags: Rc<[String]>,
+    completion: Option<CompletionState>,
     /// The pointer is on the text area; gpui keeps the last point after it leaves the window.
     pointer_in: bool,
     caret_on: bool,
@@ -201,6 +239,7 @@ impl EditorView {
             cx.on_blur(&focus, window, |this, _, cx| {
                 this.blink_task = None;
                 this.caret_on = true;
+                this.completion = None;
                 cx.notify();
             }),
             // gpui ends no hover when the window goes to the back, and the pointer may go
@@ -232,6 +271,10 @@ impl EditorView {
             upstream: false,
             dragging: false,
             hover: None,
+            link_hot: false,
+            notes: Rc::from(Vec::new()),
+            tags: Rc::from(Vec::new()),
+            completion: None,
             pointer_in: false,
             caret_on: true,
             blink_epoch: 0,
@@ -549,6 +592,7 @@ impl EditorView {
     fn text_changed(&mut self) {
         self.frame.stale = true;
         self.verbatim = None;
+        self.completion = None;
         if self.find_open {
             let min = self.first_visible_byte();
             let from = self.selection_range().map_or(min, |r| r.start.max(min));
@@ -926,7 +970,10 @@ impl EditorView {
 
     /// True when line `ix` is in a code fence or the front matter.
     fn is_verbatim(&self, ix: usize) -> bool {
-        let v = self.verbatim.as_deref().unwrap_or_default();
+        let v = match &self.verbatim {
+            Some(v) => std::borrow::Cow::Borrowed(v.as_slice()),
+            None => std::borrow::Cow::Owned(layout::verbatim_lines(self.editor.buffer())),
+        };
         let i = v.partition_point(|r| r.end <= ix);
         v.get(i).is_some_and(|r| r.start <= ix)
     }
@@ -1126,17 +1173,13 @@ impl EditorView {
         b
     }
 
-    fn link_at(&self, byte: usize) -> Option<String> {
+    fn link_at(&self, byte: usize) -> Option<LinkTarget> {
         let byte = self.snap(byte);
         let buf = self.editor.buffer();
         let ix = buf.byte_to_line(byte);
-        let start = buf.line_to_byte(ix);
-        let o = byte - start;
-        layout::marks(&self.line_text(ix))
-            .wiki_links
-            .into_iter()
-            .find(|l| l.range.start <= o && o < l.range.end)
-            .map(|l| l.target)
+        let text = self.line_text(ix);
+        let o = byte - buf.line_to_byte(ix);
+        layout::link_at_byte(&text, &layout::marks(&text), o)
     }
 
     /// `edits` are the replaces that the edit made, as `edit_with` gives them.
@@ -1145,6 +1188,7 @@ impl EditorView {
         self.upstream = false;
         self.map_marks(edits);
         self.clamp_selections();
+        self.refresh_completion(true);
         self.dirty = true;
         self.fails = 0;
         self.retry_task = None;
@@ -1157,6 +1201,7 @@ impl EditorView {
     /// A move leaves an IME composition open: only the input handler ends it, with a
     /// commit, an unmark or an edit over the marked text.
     fn after_move(&mut self, cx: &mut Context<Self>) {
+        self.refresh_completion(false);
         self.upstream = false;
         self.autoscroll = true;
         self.reset_blink(cx);
@@ -1440,6 +1485,301 @@ impl EditorView {
         self.composition_ended(cx);
     }
 
+    /// The caret when there is one selection and it is empty.
+    fn single_caret(&self) -> Option<usize> {
+        let sels = self.editor.selections();
+        let s = sels.iter().next().filter(|_| sels.len() == 1)?;
+        s.is_empty().then_some(s.head)
+    }
+
+    /// The line of byte `at`, its start byte and its text.
+    fn line_at(&self, at: usize) -> (usize, usize, String) {
+        let buf = self.editor.buffer();
+        let ix = buf.byte_to_line(at);
+        (ix, buf.line_to_byte(ix), self.line_text(ix))
+    }
+
+    /// The caret, its line, the line start and the line text where a smart key may edit:
+    /// one empty caret, past the hidden front matter, on a line that is not a code fence
+    /// or front matter.
+    fn caret_in_prose(&self) -> Option<(usize, usize, usize, String)> {
+        let at = self.single_caret()?;
+        let (ix, start, text) = self.line_at(at);
+        (at >= self.first_visible_byte() && !self.is_verbatim(ix)).then_some((at, ix, start, text))
+    }
+
+    /// Replaces `range` with `text` as an undo step of its own and puts the selection on
+    /// `select`. Gives the replace, or `None` when it would touch the hidden front matter
+    /// or change nothing.
+    fn replace_select(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        select: Range<usize>,
+        now: Instant,
+    ) -> Option<Vec<Replace>> {
+        if range.start < self.first_visible_byte() {
+            return None;
+        }
+        let plan = vec![(range.clone(), text.len())];
+        let after = Selections::new(vec![Selection::new(select.start, select.end)]);
+        self.edit_with(plan, |ed| {
+            ed.apply_edits(vec![(range, text.to_string())], Some(after), now)
+        })
+    }
+
+    /// Enter: continues or leaves a list, task or quote, else breaks the line.
+    fn enter_edit(&mut self, now: Instant) -> Option<Vec<Replace>> {
+        let Some((at, _, start, line)) = self.caret_in_prose() else {
+            let plan = self.planned_edits(None, 1);
+            return self.edit_with(plan, |ed| ed.insert("\n", now));
+        };
+        match markdown_edit::smart_enter(&line, at - start) {
+            EnterAction::Continue(prefix) => {
+                let text = format!("\n{prefix}");
+                let plan = self.planned_edits(None, text.len());
+                self.edit_with(plan, |ed| ed.insert(&text, now))
+            }
+            EnterAction::ClearPrefix(len) => {
+                self.replace_select(start..start + len, "", start..start, now)
+            }
+            EnterAction::Newline => {
+                let plan = self.planned_edits(None, 1);
+                self.edit_with(plan, |ed| ed.insert("\n", now))
+            }
+        }
+    }
+
+    /// The lines that the selections span, from the first visible one, once each. A
+    /// selection that ends at a line start leaves that line out.
+    fn spanned_lines(&self) -> Vec<usize> {
+        let buf = self.editor.buffer();
+        let min = self.first_visible_line();
+        let mut lines: Vec<usize> = Vec::new();
+        for s in self.editor.selections().iter() {
+            let first = buf.byte_to_line(s.start());
+            let mut last = buf.byte_to_line(s.end());
+            if last > first && buf.line_to_byte(last) == s.end() {
+                last -= 1;
+            }
+            lines.extend((first..=last).filter(|&l| l >= min));
+        }
+        lines.dedup();
+        lines
+    }
+
+    /// Tab on a list line or over several lines indents each line; Shift+Tab removes a
+    /// step of indent from each. One undo step. Gives `None` when no line changes.
+    fn indent_edit(&mut self, outdent: bool, now: Instant) -> Option<Vec<Replace>> {
+        let lines = self.spanned_lines();
+        let unit = if !outdent
+            && lines
+                .iter()
+                .all(|&l| !self.is_verbatim(l) && markdown_edit::is_list_line(&self.line_text(l)))
+        {
+            LIST_INDENT
+        } else {
+            TAB
+        };
+        let plan: Vec<Replace> = lines
+            .iter()
+            .filter_map(|&l| {
+                let start = self.editor.buffer().line_to_byte(l);
+                if !outdent {
+                    return Some((start..start, unit.len()));
+                }
+                let n = markdown_edit::outdent_bytes(&self.line_text(l));
+                (n > 0).then_some((start..start + n, 0))
+            })
+            .collect();
+        if plan.is_empty() {
+            return None;
+        }
+        let mut moved = self.editor.selections().clone();
+        for (r, len) in plan.iter().rev() {
+            moved.map_edit(r.clone(), *len);
+        }
+        let text = if outdent { "" } else { unit };
+        let edits: Vec<(Range<usize>, String)> = plan
+            .iter()
+            .map(|(r, _)| (r.clone(), text.to_string()))
+            .collect();
+        self.edit_with(plan, |ed| ed.apply_edits(edits, Some(moved), now))
+    }
+
+    /// Cmd+B, Cmd+I, Cmd+E and the like: wraps the selection in `mark`, or unwraps it.
+    fn wrap_edit(&mut self, mark: &str, now: Instant) -> Option<Vec<Replace>> {
+        let sel = self.single_selection()?;
+        let w = markdown_edit::toggle_wrap(&self.editor.text(), sel, mark);
+        self.replace_select(w.replace, &w.text, w.select, now)
+    }
+
+    /// Cmd+Shift+K: turns the selection into a Markdown link.
+    fn link_edit(&mut self, now: Instant) -> Option<Vec<Replace>> {
+        let sel = self.single_selection()?;
+        let w = markdown_edit::wrap_link(&self.editor.text(), sel);
+        self.replace_select(w.replace, &w.text, w.select, now)
+    }
+
+    fn single_selection(&self) -> Option<Range<usize>> {
+        let sels = self.editor.selections();
+        let s = sels.iter().next().filter(|_| sels.len() == 1)?;
+        Some(s.range())
+    }
+
+    /// Cmd+Enter: cycles the task box of the caret line, or makes the line a task.
+    fn task_line_edit(&mut self, now: Instant) -> Option<Vec<Replace>> {
+        let (at, _, start, line) = self.caret_in_prose()?;
+        let new = markdown_edit::toggle_task_prefix(&line);
+        let tail = line.len() - (at - start);
+        let caret = start + new.len().saturating_sub(tail);
+        self.replace_select(start..start + line.len(), &new, caret..caret, now)
+    }
+
+    /// Backspace between an empty pair such as `()` deletes both.
+    fn pair_backspace(&mut self, now: Instant) -> Option<Vec<Replace>> {
+        let (at, _, start, line) = self.caret_in_prose()?;
+        if at <= self.first_visible_byte() {
+            return None;
+        }
+        let (before, after) = line.split_at(at - start);
+        if !markdown_edit::is_empty_pair(before.chars().next_back(), after.chars().next()) {
+            return None;
+        }
+        let from = at - before.chars().next_back()?.len_utf8();
+        self.replace_select(from..at + 1, "", from..from, now)
+    }
+
+    /// Typing one char: steps over a closing char that is next, or adds the closing char
+    /// of an opening one. Gives true when it took the char.
+    fn type_pair(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
+        let Some((at, _, start, line)) = self.caret_in_prose() else {
+            return false;
+        };
+        let (before, after) = line.split_at(at - start);
+        let (prev, next) = (before.chars().next_back(), after.chars().next());
+        let quote = matches!(text, "\"" | "`");
+        if matches!(text, ")" | "]" | "}" | "\"" | "`") && next.is_some_and(|c| text.starts_with(c))
+        {
+            self.editor
+                .set_selections(Selections::new(vec![Selection::cursor(at + 1)]));
+            self.after_move(cx);
+            return true;
+        }
+        let Some(close) = markdown_edit::closing_pair(text) else {
+            return false;
+        };
+        let word = prev.is_some_and(|c| c.is_alphanumeric());
+        let doubled = prev.is_some_and(|c| text.starts_with(c));
+        if !markdown_edit::should_auto_close(next) || (quote && (word || doubled)) {
+            return false;
+        }
+        let now = self.now(cx);
+        let pair = format!("{text}{close}");
+        let caret = at + text.len();
+        let Some(edits) = self.replace_select(at..at, &pair, caret..caret, now) else {
+            return false;
+        };
+        self.after_edit(&edits, cx);
+        self.composition_ended(cx);
+        true
+    }
+
+    /// Replaces the popup's state from the caret: a `[[` or `#` trigger before it. With
+    /// `open` false an open popup only follows its own trigger.
+    fn refresh_completion(&mut self, open: bool) {
+        let can_open = open && self.active;
+        let state = self.completion_at().filter(|c| {
+            !c.items.is_empty()
+                && (can_open
+                    || self.completion.as_ref().is_some_and(|old| {
+                        old.line == c.line
+                            && old.trigger.kind == c.trigger.kind
+                            && old.trigger.start_col == c.trigger.start_col
+                    }))
+        });
+        self.completion = match (state, self.completion.take()) {
+            (Some(mut c), Some(old)) if old.trigger == c.trigger && old.line == c.line => {
+                c.selected = old.selected.min(c.items.len() - 1);
+                Some(c)
+            }
+            (state, _) => state,
+        };
+    }
+
+    fn completion_at(&self) -> Option<CompletionState> {
+        let (at, ix, start, line) = self.caret_in_prose()?;
+        let trigger = markdown_edit::detect_trigger(&line[..at - start])?;
+        let items = match trigger.kind {
+            TriggerKind::WikiLink => note_items(&self.notes, &trigger.query),
+            TriggerKind::Tag => tag_items(&self.tags, &trigger.query),
+            TriggerKind::Slash => return None,
+        };
+        Some(CompletionState {
+            trigger,
+            line: ix,
+            items,
+            selected: 0,
+        })
+    }
+
+    fn step_completion(&mut self, down: bool) {
+        if let Some(c) = &mut self.completion {
+            let n = c.items.len();
+            c.selected = if down {
+                (c.selected + 1) % n
+            } else {
+                (c.selected + n - 1) % n
+            };
+        }
+    }
+
+    /// Takes the selected item of the popup in place of the trigger and its query.
+    fn accept_completion(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(c) = self.completion.take() else {
+            return false;
+        };
+        let (Some(at), Some(item)) = (self.single_caret(), c.items.get(c.selected)) else {
+            return false;
+        };
+        let buf = self.editor.buffer();
+        let from = buf.line_to_byte(c.line) + c.trigger.start_col;
+        let expected_prefix = match c.trigger.kind {
+            TriggerKind::WikiLink => "[[",
+            TriggerKind::Tag => "#",
+            TriggerKind::Slash => "/",
+        };
+        if at < from
+            || !buf
+                .slice(from..at)
+                .is_some_and(|s| s.starts_with(expected_prefix))
+        {
+            return false;
+        }
+        let mut to = at;
+        if c.trigger.kind == TriggerKind::WikiLink
+            && item.insert.ends_with("]]")
+            && buf.slice(at..at + 2).as_deref() == Some("]]")
+        {
+            to += 2;
+        }
+        let now = self.now(cx);
+        let insert = item.insert.clone();
+        let end = from + insert.len();
+        if let Some(edits) = self.replace_select(from..to, &insert, end..end, now) {
+            self.after_edit(&edits, cx);
+            self.composition_ended(cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// Hands the popup the note paths and tags to offer; the lists are shared.
+    pub fn set_completions(&mut self, notes: Rc<[String]>, tags: Rc<[String]>) {
+        self.notes = notes;
+        self.tags = tags;
+    }
+
     fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // A key can move the text under the pointer; the next Cmd press names it again.
         self.hover_at(None, false, cx);
@@ -1475,6 +1815,22 @@ impl EditorView {
         }
         let (cmd, alt, shift) = (m.platform, m.alt, m.shift);
         let now = self.now(cx);
+        if self.completion.is_some() && !cmd && !alt {
+            match e.keystroke.key.as_str() {
+                "down" | "up" if !shift => {
+                    self.step_completion(e.keystroke.key == "down");
+                    cx.notify();
+                    return true;
+                }
+                "enter" | "tab" if !shift => return self.accept_completion(cx),
+                "escape" if !shift => {
+                    self.completion = None;
+                    cx.notify();
+                    return true;
+                }
+                _ => {}
+            }
+        }
         let motion = match e.keystroke.key.as_str() {
             "left" if cmd => Some(Motion::LineStart),
             "left" if alt => Some(Motion::WordLeft),
@@ -1566,11 +1922,36 @@ impl EditorView {
                 backspace(self, Motion::CharLeft, Editor::backspace)
             }
             "backspace" if alt => backspace(self, Motion::WordLeft, Editor::backspace_word),
-            "backspace" => backspace(self, Motion::CharLeft, Editor::backspace),
+            "backspace" => self
+                .pair_backspace(now)
+                .or_else(|| backspace(self, Motion::CharLeft, Editor::backspace)),
             "delete" if alt => delete(self, Motion::WordRight, Editor::delete_word_forward),
             "delete" => delete(self, Motion::CharRight, Editor::delete_forward),
-            "enter" if !cmd => insert(self, "\n"),
-            "tab" if !cmd && !alt => insert(self, TAB),
+            "enter" if cmd && !shift => self.task_line_edit(now),
+            "enter" if !cmd => self.enter_edit(now),
+            "tab" if shift && !cmd && !alt => self.indent_edit(true, now),
+            "tab" if !cmd && !alt => {
+                let buf = self.editor.buffer();
+                let multi = self
+                    .editor
+                    .selections()
+                    .iter()
+                    .any(|s| buf.byte_to_line(s.start()) != buf.byte_to_line(s.end()));
+                let list = self
+                    .caret_in_prose()
+                    .is_some_and(|(.., line)| markdown_edit::is_list_line(&line));
+                if multi || list {
+                    self.indent_edit(false, now)
+                } else {
+                    insert(self, TAB)
+                }
+            }
+            "b" if cmd && !shift => self.wrap_edit("**", now),
+            "i" if cmd && !shift => self.wrap_edit("*", now),
+            "e" if cmd && !shift => self.wrap_edit("`", now),
+            "x" if cmd && shift => self.wrap_edit("~~", now),
+            "h" if cmd && shift => self.wrap_edit("==", now),
+            "k" if cmd && shift => self.link_edit(now),
             "a" if cmd && !shift => {
                 let min = self.first_visible_byte();
                 if min > 0 {
@@ -1640,10 +2021,14 @@ impl EditorView {
         if e.modifiers.platform
             && let Some(target) = self.link_under(e.position)
         {
-            cx.emit(EditorEvent::OpenLink {
-                target,
-                split: e.modifiers.alt,
-            });
+            match target {
+                LinkTarget::Wiki(target) => cx.emit(EditorEvent::OpenLink {
+                    target,
+                    split: e.modifiers.alt,
+                }),
+                LinkTarget::External(url) if layout::is_http_url(&url) => cx.open_url(&url),
+                LinkTarget::External(_) => {}
+            }
             return;
         }
         let (at, up) = self.hit_at(e.position, false);
@@ -1687,17 +2072,26 @@ impl EditorView {
 
     /// Notes the link under `at` when `cmd` is held, and says so when that changes.
     fn hover_at(&mut self, at: Option<Point<Pixels>>, cmd: bool, cx: &mut Context<Self>) {
-        let now = at
+        let under = at
             .filter(|_| cmd)
             .and_then(|at| Some((self.link_under(at)?, at)));
+        if under.is_some() != self.link_hot {
+            self.link_hot = under.is_some();
+            cx.notify();
+        }
+        // Only a wiki link names a note to peek at.
+        let now = under.and_then(|(t, at)| match t {
+            LinkTarget::Wiki(target) => Some((target, at)),
+            LinkTarget::External(_) => None,
+        });
         if now.as_ref().map(|h| &h.0) != self.hover.as_ref().map(|h| &h.0) {
             self.hover = now;
             cx.emit(EditorEvent::HoverLink);
         }
     }
 
-    /// The wiki link drawn under `at`, not one that a hit past the text clamps to.
-    fn link_under(&self, at: Point<Pixels>) -> Option<String> {
+    /// The link drawn under `at`, not one that a hit past the text clamps to.
+    fn link_under(&self, at: Point<Pixels>) -> Option<LinkTarget> {
         // A row cut by the top or bottom edge reaches past the bounds.
         if !self.frame.bounds.contains(&at) {
             return None;
@@ -1900,6 +2294,95 @@ impl EditorView {
 
 /// Draws a task box whose line starts at `line`: a muted outline, or when checked a muted
 /// square with a check in the page color.
+/// Lowercases `s` only when it has an uppercase char.
+fn lower(s: &str) -> std::borrow::Cow<'_, str> {
+    if s.chars().any(char::is_uppercase) {
+        std::borrow::Cow::Owned(s.to_lowercase())
+    } else {
+        std::borrow::Cow::Borrowed(s)
+    }
+}
+
+/// The first `COMPLETION_MAX` of `names` that `query` matches without regard to case:
+/// those that start with it, then those that hold it. `key` gives the text to match and
+/// the text to start with.
+fn rank<'a>(
+    names: &'a [String],
+    query: &str,
+    key: impl Fn(&'a str) -> (&'a str, &'a str),
+) -> Vec<&'a str> {
+    let q = lower(query);
+    let (mut head, mut rest) = (Vec::new(), Vec::new());
+    for n in names {
+        let (whole, lead) = key(n);
+        if lower(lead).starts_with(&*q) || lower(whole).starts_with(&*q) {
+            head.push(n.as_str());
+            if head.len() == COMPLETION_MAX {
+                break;
+            }
+        } else if rest.len() < COMPLETION_MAX && lower(whole).contains(&*q) {
+            rest.push(n.as_str());
+        }
+    }
+    head.extend(rest);
+    head.truncate(COMPLETION_MAX);
+    head
+}
+
+/// The last path part of `path`, without `.md`.
+fn note_title(path: &str) -> &str {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    name.strip_suffix(".md").unwrap_or(name)
+}
+
+/// Wiki-link items for the notes that `query` matches by title or path. A link names the
+/// title, or the path when another note has the title too.
+fn note_items(notes: &[String], query: &str) -> Vec<CompletionItem> {
+    if query.contains(['|', '#', '^']) {
+        return Vec::new();
+    }
+    let strip = |p: &str| p.strip_suffix(".md").unwrap_or(p).to_string();
+    rank(notes, query, |p| {
+        let p = p.strip_suffix(".md").unwrap_or(p);
+        (p, note_title(p))
+    })
+    .into_iter()
+    .map(|path| {
+        let title = note_title(path);
+        let shared = notes.iter().filter(|p| note_title(p) == title).count() > 1;
+        let folder = path.rsplit_once('/').map(|(dir, _)| dir.to_string());
+        CompletionItem {
+            label: title.to_string(),
+            insert: format!(
+                "[[{}]]",
+                if shared {
+                    strip(path)
+                } else {
+                    title.to_string()
+                }
+            ),
+            detail: folder,
+        }
+    })
+    .collect()
+}
+
+/// Tag items for the tags that `query` matches.
+fn tag_items(tags: &[String], query: &str) -> Vec<CompletionItem> {
+    fn bare(t: &str) -> &str {
+        t.strip_prefix('#').unwrap_or(t)
+    }
+    let q = query.strip_prefix('#').unwrap_or(query);
+    rank(tags, q, |t| (bare(t), bare(t)))
+        .into_iter()
+        .map(|t| CompletionItem {
+            label: format!("#{}", bare(t)),
+            insert: format!("#{} ", bare(t)),
+            detail: None,
+        })
+        .collect()
+}
+
 fn paint_task(t: &TaskBox, line: Point<Pixels>, muted: Hsla, paper: Hsla, window: &mut Window) {
     let b = Bounds::new(line + t.bounds.origin, t.bounds.size);
     let s = b.size.width;
@@ -2015,6 +2498,10 @@ impl EntityInputHandler for EditorView {
         cx: &mut Context<Self>,
     ) {
         let target = range.map(|r| self.range_from_utf16(&r));
+        if target.is_none() && self.marked.is_none() && text.len() == 1 && self.type_pair(text, cx)
+        {
+            return;
+        }
         self.insert_over(target, text, cx);
     }
 
@@ -2113,6 +2600,7 @@ impl Render for EditorView {
         let view = cx.entity();
         let paint_view = view.clone();
         let field = self.render_find(cx);
+        let popup = self.render_completion(cx);
         let head = self.head.clone().map(|f| f(window, cx));
         let foot = self.foot.clone().map(|f| f(window, cx));
         div()
@@ -2121,7 +2609,11 @@ impl Render for EditorView {
             .key_context("Editor")
             .relative()
             .size_full()
-            .cursor(CursorStyle::IBeam)
+            .cursor(if self.link_hot {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::IBeam
+            })
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
@@ -2201,6 +2693,7 @@ impl Render for EditorView {
                 .size_full(),
             )
             .children(field)
+            .children(popup)
     }
 }
 
@@ -2255,6 +2748,74 @@ impl EditorView {
                         .text_color(theme::fill(p.muted))
                         .child(self.find.label()),
                 ),
+        )
+    }
+
+    /// The completion popup under the caret: a hairline box of rows, the picked one
+    /// marked by a bar on its left.
+    fn render_completion(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let c = self.completion.as_ref()?;
+        let caret = self.caret_rect(self.head(), self.upstream)?;
+        let o = self.frame.bounds.origin;
+        let p = Self::palette(cx);
+        let x = (caret.origin.x - o.x)
+            .min(self.frame.bounds.size.width - px(COMPLETION_W))
+            .max(px(0.0));
+        let y = caret.origin.y - o.y + caret.size.height + px(COMPLETION_GAP);
+        let rows = c.items.iter().enumerate().map(|(i, item)| {
+            let picked = i == c.selected;
+            div()
+                .id(("rnote-completion-row", i))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(FIND_GAP))
+                .h(px(COMPLETION_ROW))
+                .px(px(FIND_PAD_X))
+                .border_l(px(COMPLETION_BAR))
+                .border_color(if picked {
+                    theme::fill(p.ink)
+                } else {
+                    theme::fill(p.paper)
+                })
+                .text_color(theme::fill(if picked { p.ink } else { p.muted }))
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _: &MouseDownEvent, _, cx| {
+                        if let Some(c) = &mut this.completion {
+                            c.selected = i;
+                        }
+                        this.accept_completion(cx);
+                        cx.stop_propagation();
+                    }),
+                )
+                .child(div().min_w_0().truncate().child(item.label.clone()))
+                .children(
+                    item.detail
+                        .clone()
+                        .map(|d| div().flex_none().text_color(theme::fill(p.muted)).child(d)),
+                )
+        });
+        Some(
+            div()
+                .id("rnote-completion")
+                .absolute()
+                .occlude()
+                .top(y)
+                .left(x)
+                .w(px(COMPLETION_W))
+                .flex()
+                .flex_col()
+                .bg(theme::fill(p.paper))
+                .border_1()
+                .border_color(theme::fill(p.hairline))
+                .font_family(self.style.ui_family.clone())
+                .text_size(px(SMALL_PX))
+                .cursor(CursorStyle::Arrow)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .children(rows),
         )
     }
 

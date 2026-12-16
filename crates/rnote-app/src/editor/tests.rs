@@ -3082,3 +3082,248 @@ fn hide_front_matter_multi_caret_backspace_find_and_bom(cx: &mut TestAppContext)
         });
     });
 }
+
+fn select(view: &Entity<EditorView>, a: usize, b: usize, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_selections(Selections::new(vec![Selection::new(a, b)]), cx)
+        })
+    });
+}
+
+fn at_end(view: &Entity<EditorView>, cx: &mut VisualTestContext) {
+    let n = text(view, cx).len();
+    select(view, n, n, cx);
+}
+
+#[gpui_kit::test]
+fn enter_continues_lists_and_leaves_an_empty_one(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "- one");
+    at_end(&view, cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), "- one\n- ");
+    cx.simulate_input("two");
+    cx.simulate_keystrokes("enter enter");
+    assert_eq!(text(&view, cx), "- one\n- two\n");
+    assert_eq!(head(&view, cx), 12);
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(text(&view, cx), "- one\n- two\n- ", "one undo step");
+
+    let (view, cx) = open(cx, "1. a");
+    at_end(&view, cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), "1. a\n2. ");
+
+    let (view, cx) = open(cx, "- [x] done");
+    at_end(&view, cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), "- [x] done\n- [ ] ");
+
+    let (view, cx) = open(cx, "```\n- code");
+    at_end(&view, cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        text(&view, cx),
+        "```\n- code\n",
+        "a code fence keeps a plain Enter"
+    );
+}
+
+#[gpui_kit::test]
+fn tab_and_shift_tab_move_list_lines(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "- a\n- b");
+    at_end(&view, cx);
+    cx.simulate_keystrokes("tab");
+    assert_eq!(text(&view, cx), "- a\n  - b");
+    assert_eq!(head(&view, cx), 9);
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(text(&view, cx), "- a\n- b");
+    assert_eq!(head(&view, cx), 7);
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(text(&view, cx), "- a\n- b", "nothing to remove");
+
+    select(&view, 0, 7, cx);
+    cx.simulate_keystrokes("tab");
+    assert_eq!(text(&view, cx), "  - a\n  - b");
+    assert_eq!(sel(&view, cx), 2..11);
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(text(&view, cx), "- a\n- b");
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(
+        text(&view, cx),
+        "  - a\n  - b",
+        "one undo step for both lines"
+    );
+
+    let (view, cx) = open(cx, "plain");
+    at_end(&view, cx);
+    cx.simulate_keystrokes("tab");
+    assert_eq!(text(&view, cx), "plain    ");
+}
+
+#[gpui_kit::test]
+fn cmd_shortcuts_wrap_and_unwrap(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "hello world");
+    select(&view, 6, 11, cx);
+    cx.simulate_keystrokes("cmd-b");
+    assert_eq!(text(&view, cx), "hello **world**");
+    assert_eq!(sel(&view, cx), 8..13);
+    cx.simulate_keystrokes("cmd-b");
+    assert_eq!(text(&view, cx), "hello world");
+    assert_eq!(sel(&view, cx), 6..11);
+    cx.simulate_keystrokes("cmd-i");
+    assert_eq!(text(&view, cx), "hello *world*");
+    cx.simulate_keystrokes("cmd-i cmd-e");
+    assert_eq!(text(&view, cx), "hello `world`");
+    cx.simulate_keystrokes("cmd-e cmd-shift-x");
+    assert_eq!(text(&view, cx), "hello ~~world~~");
+    cx.simulate_keystrokes("cmd-shift-x cmd-shift-h");
+    assert_eq!(text(&view, cx), "hello ==world==");
+
+    let (view, cx) = open(cx, "see text");
+    select(&view, 4, 8, cx);
+    cx.simulate_keystrokes("cmd-shift-k");
+    assert_eq!(text(&view, cx), "see [text](url)");
+    assert_eq!(sel(&view, cx), 11..14);
+
+    let (view, cx) = open(cx, "- item");
+    at_end(&view, cx);
+    cx.simulate_keystrokes("cmd-enter");
+    assert_eq!(text(&view, cx), "- [ ] item");
+    assert_eq!(head(&view, cx), 10);
+    cx.simulate_keystrokes("cmd-enter");
+    assert_eq!(text(&view, cx), "- [x] item");
+}
+
+#[gpui_kit::test]
+fn typing_closes_pairs_and_steps_over_the_closer(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    cx.simulate_input("(");
+    assert_eq!(text(&view, cx), "()");
+    assert_eq!(head(&view, cx), 1);
+    cx.simulate_input("x)");
+    assert_eq!(text(&view, cx), "(x)");
+    assert_eq!(head(&view, cx), 3);
+
+    let (view, cx) = open(cx, "");
+    cx.simulate_input("[");
+    cx.simulate_keystrokes("backspace");
+    assert_eq!(text(&view, cx), "", "backspace in an empty pair takes both");
+
+    let (view, cx) = open(cx, "");
+    cx.simulate_input("```");
+    assert_eq!(text(&view, cx), "```");
+    let (view, cx) = open(cx, "");
+    cx.simulate_input("say \"hi\" it's");
+    assert_eq!(text(&view, cx), "say \"hi\" it's");
+
+    let (view, cx) = open(cx, "");
+    cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("(".into())));
+    cx.simulate_keystrokes("cmd-v");
+    assert_eq!(text(&view, cx), "(", "a paste adds no closer");
+
+    let (view, cx) = open(cx, "```\n");
+    at_end(&view, cx);
+    cx.simulate_input("(");
+    assert_eq!(text(&view, cx), "```\n(", "a code fence adds no closer");
+
+    let (view, cx) = open(cx, "a");
+    at_end(&view, cx);
+    cx.simulate_input("(");
+    assert_eq!(text(&view, cx), "a()");
+    cx.simulate_keystrokes("left");
+    cx.simulate_input("(");
+    assert_eq!(text(&view, cx), "a(()", "no closer before an opener");
+}
+
+fn labels(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<String> {
+    cx.update(|_, cx| {
+        view.read(cx)
+            .completion
+            .as_ref()
+            .map(|c| c.items.iter().map(|i| i.label.clone()).collect())
+            .unwrap_or_default()
+    })
+}
+
+fn offer(view: &Entity<EditorView>, cx: &mut VisualTestContext) {
+    let notes: Rc<[String]> = ["Alpha.md", "Beta.md", "notes/Gamma.md", "notes/Alpine.md"]
+        .map(String::from)
+        .into();
+    let tags: Rc<[String]> = ["rust", "python", "rustacean"].map(String::from).into();
+    cx.update(|_, cx| view.update(cx, |v, _| v.set_completions(notes, tags)));
+}
+
+#[gpui_kit::test]
+fn a_wiki_link_popup_filters_moves_and_inserts_once(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    offer(&view, cx);
+    cx.simulate_input("[[");
+    draw(cx);
+    assert_eq!(text(&view, cx), "[[]]");
+    assert_eq!(labels(&view, cx), ["Alpha", "Beta", "Gamma", "Alpine"]);
+    cx.simulate_input("alp");
+    assert_eq!(labels(&view, cx), ["Alpha", "Alpine"]);
+    cx.simulate_keystrokes("down");
+    assert_eq!(
+        text(&view, cx),
+        "[[alp]]",
+        "an arrow key moves the pick, not the caret"
+    );
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), "[[Alpine]]");
+    assert_eq!(head(&view, cx), 10);
+    assert!(labels(&view, cx).is_empty());
+
+    let (view, cx) = open(cx, "");
+    offer(&view, cx);
+    cx.simulate_input("[[amm");
+    assert_eq!(labels(&view, cx), ["Gamma"]);
+    cx.simulate_keystrokes("tab");
+    assert_eq!(text(&view, cx), "[[Gamma]]");
+
+    let (view, cx) = open(cx, "");
+    offer(&view, cx);
+    cx.simulate_input("[[b");
+    cx.simulate_keystrokes("escape");
+    assert!(labels(&view, cx).is_empty());
+    assert_eq!(text(&view, cx), "[[b]]");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        text(&view, cx),
+        "[[b\n]]",
+        "with no popup Enter breaks the line"
+    );
+}
+
+#[gpui_kit::test]
+fn a_tag_popup_offers_tags_and_adds_a_space(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    offer(&view, cx);
+    cx.simulate_input("#ru");
+    assert_eq!(labels(&view, cx), ["#rust", "#rustacean"]);
+    cx.simulate_keystrokes("down enter");
+    assert_eq!(text(&view, cx), "#rustacean ");
+    assert!(labels(&view, cx).is_empty());
+    cx.simulate_input("# ");
+    assert!(labels(&view, cx).is_empty(), "a heading mark is no tag");
+    cx.simulate_keystrokes("left left");
+    assert!(labels(&view, cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn cmd_click_on_an_external_link_opens_the_url_and_names_no_note(cx: &mut TestAppContext) {
+    let note = "See [site](https://example.com/a) and https://b.org/x now";
+    let (view, cx) = open(cx, note);
+    let log = events(&view, cx);
+    let label = spot(&view, 6, cx);
+    cx.simulate_mouse_move(label, None, Modifiers::command());
+    assert!(log.borrow().is_empty(), "no note card for an outside link");
+    press(cx, label, Modifiers::command(), 1);
+    assert_eq!(cx.opened_url().as_deref(), Some("https://example.com/a"));
+    let bare = spot(&view, note.find("b.org").unwrap(), cx);
+    press(cx, bare, Modifiers::command(), 1);
+    assert_eq!(cx.opened_url().as_deref(), Some("https://b.org/x"));
+    assert!(log.borrow().is_empty());
+    assert!(cx.update(|_, cx| view.read(cx).hover_link()).is_none());
+}
