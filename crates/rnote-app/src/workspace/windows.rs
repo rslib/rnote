@@ -1278,3 +1278,44 @@ fn a_deleted_card_note_takes_no_place_from_older_ones(cx: &mut TestAppContext) {
         "the oldest of 32 card notes stays"
     );
 }
+
+#[gpui_kit::test]
+fn a_move_over_a_card_note_keeps_it_a_card_note(cx: &mut TestAppContext) {
+    use crate::peek::Peek;
+    use crate::vault::PEEK_KEEP;
+    use rnote_client::proto::ChangeRecord;
+    let vault = setup(cx);
+    let (_win, ws) = window(cx);
+    let peek = |path: &str, cx: &mut TestAppContext| {
+        let v = vault.clone();
+        ws.update(cx, |_, cx| {
+            cx.new(|cx| Peek::new(v, path, cx));
+        });
+    };
+    peek("T.md", cx);
+    vault.update(cx, |v, cx| {
+        let over = ChangeRecord {
+            id: 1,
+            group: None,
+            kind: "move".into(),
+            path: "X.md".into(),
+            path2: Some("T.md".into()),
+            parent: None,
+            new: None,
+            writer: "outside".into(),
+            reason: None,
+            time_ms: 0,
+            state: "done".into(),
+            seq: Some(1),
+        };
+        v.on_change(over, false, cx);
+    });
+    for i in 0..PEEK_KEEP {
+        peek(&format!("N{i}.md"), cx);
+    }
+    cx.run_until_parked();
+    assert!(
+        !vault.read_with(cx, |v, _| v.notes.contains_key("T.md")),
+        "the card note under the moved one still leaves"
+    );
+}

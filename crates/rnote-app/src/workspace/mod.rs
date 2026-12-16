@@ -255,7 +255,7 @@ impl Workspace {
             v.join(me);
             for p in tabs {
                 if !v.notes.contains_key(&p) {
-                    v.load_note(&p, cx);
+                    v.read_note(&p, true, cx);
                 }
             }
         });

@@ -1297,12 +1297,13 @@ impl Vault {
             .last_note
             .take()
             .map(|l| if l == from { to.to_string() } else { l });
+        // A move of a note that is not loaded over a card's note leaves that entry.
         if let Some(b) = self.notes.remove(from) {
             self.notes.insert(to.to_string(), b);
-        }
-        self.peeked.retain(|p| p != to);
-        for p in self.peeked.iter_mut().filter(|p| *p == from) {
-            *p = to.to_string();
+            self.peeked.retain(|p| p != to);
+            for p in self.peeked.iter_mut().filter(|p| *p == from) {
+                *p = to.to_string();
+            }
         }
         if let Some(w) = self.writers.remove(from) {
             self.writers.insert(to.to_string(), w);
