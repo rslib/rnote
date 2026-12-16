@@ -1026,6 +1026,12 @@ impl Vault {
             }
         }
         self.history.set_store_bytes(total as i64)?;
+        drop(_w);
+        if freed > 0
+            && let Err(e) = self.store.compact()
+        {
+            eprintln!("rnote-engine: compact store: {e}");
+        }
         Ok(freed)
     }
 }

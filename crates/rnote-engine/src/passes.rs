@@ -66,6 +66,7 @@ impl Vault {
         let r = self.hash_chunks(pool, stop);
         // Each worker's compressor goes on every exit, errors included.
         pool.broadcast(|_| crate::store::Store::drop_lazy_packer());
+        self.store.shrink_memory();
         r
     }
 
@@ -126,36 +127,55 @@ impl Vault {
     }
 
     fn index_cold(&self, entries: &[Entry]) -> Result<()> {
-        let stored = std::sync::atomic::AtomicU64::new(0);
+        let mut stored = 0u64;
         for chunk in entries.chunks(COLD_CHUNK) {
-            let ups: Vec<Update> = chunk
+            let prepared: Vec<(Update, Option<crate::store::PreparedLazy>)> = chunk
                 .par_iter()
                 .filter_map(|e| {
                     let mut f = open_in_vault(&self.root, &e.path).ok()?;
                     let meta = FileMeta::of(&f.metadata().ok()?);
                     if !vault::is_text(&e.path) {
-                        return Some(Update::attachment(&e.path, meta));
+                        return Some((Update::attachment(&e.path, meta), None));
                     }
                     let mut bytes = Vec::new();
                     f.read_to_end(&mut bytes).ok()?;
                     // The first copy comes from the bytes the index sees, so an
                     // outside edit made before the hash pass ends still rolls back.
-                    if meta.size <= LARGE_FILE {
-                        match self.store.put_lazy(&bytes) {
-                            Ok((_, n)) => {
-                                stored.fetch_add(n, Ordering::Relaxed);
+                    let packed = if meta.size <= LARGE_FILE {
+                        match self.store.prepare_lazy(&bytes) {
+                            Ok(p) => Some(p),
+                            Err(err) => {
+                                eprintln!("rnote-engine: first copy of {}: {err}", e.path);
+                                None
                             }
-                            Err(err) => eprintln!("rnote-engine: first copy of {}: {err}", e.path),
                         }
-                    }
-                    Some(Update::prepare(&e.path, meta, &bytes))
+                    } else {
+                        None
+                    };
+                    Some((Update::prepare(&e.path, meta, &bytes), packed))
                 })
                 .collect();
+            let mut ups = Vec::with_capacity(prepared.len());
+            let mut batch = Vec::with_capacity(prepared.len());
+            for (u, p) in prepared {
+                ups.push(u);
+                match p {
+                    Some(crate::store::PreparedLazy::Pack(h, data)) => batch.push((h, data)),
+                    Some(crate::store::PreparedLazy::Stored(n)) => stored += n,
+                    None => {}
+                }
+            }
+            if !batch.is_empty() {
+                match self.store.put_packed_batch(batch) {
+                    Ok(n) => stored += n,
+                    Err(err) => eprintln!("rnote-engine: first copies batch: {err}"),
+                }
+            }
             self.index.apply(ups)?;
         }
         rayon::broadcast(|_| crate::store::Store::drop_lazy_packer());
-        self.history
-            .add_store_bytes(stored.load(Ordering::Relaxed) as i64)?;
+        self.store.shrink_memory();
+        self.history.add_store_bytes(stored as i64)?;
         // Only speed and memory depend on it, so a failure does not fail the open.
         if let Err(e) = self.index.optimize() {
             eprintln!("rnote-engine: optimize the search index: {e}");
