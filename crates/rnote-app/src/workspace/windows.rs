@@ -1319,3 +1319,54 @@ fn a_move_over_a_card_note_keeps_it_a_card_note(cx: &mut TestAppContext) {
         "the card note under the moved one still leaves"
     );
 }
+
+#[gpui_kit::test]
+fn a_card_note_a_restored_tab_shows_stays(cx: &mut TestAppContext) {
+    use crate::peek::Peek;
+    use crate::vault::PEEK_KEEP;
+    let vault = setup(cx);
+    let (_win, ws) = window(cx);
+    let peek = |path: &str, cx: &mut TestAppContext| {
+        let v = vault.clone();
+        ws.update(cx, |_, cx| {
+            cx.new(|cx| Peek::new(v, path, cx));
+        });
+    };
+    peek("T.md", cx);
+    let mut l = Layout::default();
+    l.open("T.md");
+    ws.update(cx, |w, cx| w.restore(l, cx));
+    for i in 0..PEEK_KEEP {
+        peek(&format!("N{i}.md"), cx);
+    }
+    cx.run_until_parked();
+    assert!(
+        vault.read_with(cx, |v, _| v.notes.contains_key("T.md")),
+        "a note in a restored tab stays"
+    );
+}
+
+#[gpui_kit::test]
+fn an_opened_card_note_takes_no_place_from_older_ones(cx: &mut TestAppContext) {
+    use crate::peek::Peek;
+    use crate::vault::PEEK_KEEP;
+    let vault = setup(cx);
+    let (_win, ws) = window(cx);
+    let peek = |path: &str, cx: &mut TestAppContext| {
+        let v = vault.clone();
+        ws.update(cx, |_, cx| {
+            cx.new(|cx| Peek::new(v, path, cx));
+        });
+    };
+    peek("N0.md", cx);
+    peek("O.md", cx);
+    ws.update(cx, |w, cx| w.open_note("O.md", cx));
+    for i in 1..PEEK_KEEP {
+        peek(&format!("N{i}.md"), cx);
+    }
+    cx.run_until_parked();
+    assert!(
+        vault.read_with(cx, |v, _| v.notes.contains_key("N0.md")),
+        "the oldest of 32 card notes stays"
+    );
+}
