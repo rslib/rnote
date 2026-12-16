@@ -411,6 +411,7 @@ pub fn plan_start(
 pub fn open_planned(plan: Vec<Opening>, cx: &mut App) -> Task<()> {
     cx.spawn(async move |cx| {
         let (mut first, mut failed) = (None, 0);
+        let restored = plan.iter().filter(|o| o.restore.is_some()).count();
         for o in plan {
             let display = o.display.map(DisplayId::new);
             let opening = cx.update(|cx| open_shell(o.bounds, display, o.vault, None, cx));
@@ -435,6 +436,8 @@ pub fn open_planned(plan: Vec<Opening>, cx: &mut App) -> Task<()> {
                 print_windows(cx);
                 if failed > 0 {
                     smoke::fail(cx, &format!("{failed} saved windows did not open"));
+                } else if restored == 0 {
+                    smoke::fail(cx, "no saved window to open");
                 } else {
                     smoke::mark(cx, "windows");
                 }
