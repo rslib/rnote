@@ -256,7 +256,11 @@ pub fn verbatim_lines(buf: &Buffer) -> Vec<Range<usize>> {
     let rope = buf.rope();
     let chars = |ix: usize| rope.line(ix).chars().peekable();
     let mut out = Vec::new();
-    if rule_of(&mut chars(0)) {
+    let mut line0 = chars(0);
+    if line0.peek() == Some(&'\u{feff}') {
+        line0.next();
+    }
+    if rule_of(&mut line0) {
         each_line_led_by(buf, '-', |ix| {
             let end = ix > 0 && rule_of(&mut chars(ix));
             if end {

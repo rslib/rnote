@@ -68,14 +68,29 @@ pub struct Find {
 
 impl Find {
     /// Finds `query` in `text`; the current match is the first at or after `from`.
+    #[cfg(test)]
     pub fn search(&mut self, text: &str, query: &str, from: usize) {
+        self.search_min(text, query, from, 0);
+    }
+
+    /// Finds `query` in `text`, ignoring matches that start before `min_byte`.
+    pub fn search_min(&mut self, text: &str, query: &str, from: usize, min_byte: usize) {
         self.query = query.to_string();
-        self.refresh(text, from);
+        self.refresh_min(text, from, min_byte);
     }
 
     /// Finds the query again in the changed `text`, from `from` as `search` does.
+    #[cfg(test)]
     pub fn refresh(&mut self, text: &str, from: usize) {
+        self.refresh_min(text, from, 0);
+    }
+
+    /// Finds the query again in the changed `text`, ignoring matches before `min_byte`.
+    pub fn refresh_min(&mut self, text: &str, from: usize, min_byte: usize) {
         self.matches = find_all(text, &self.query);
+        if min_byte > 0 {
+            self.matches.retain(|m| m.start >= min_byte);
+        }
         self.current = self.wrap(self.matches.partition_point(|m| m.start < from));
     }
 

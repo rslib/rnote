@@ -170,6 +170,41 @@ pub enum TitleHead {
     Editing(Entity<InputState>, TitleAction),
 }
 
+/// What a click on a property starts to edit.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PropTarget {
+    /// The value of the property `key`, which now reads `current`.
+    Value { key: String, current: String },
+    /// A new `key: value` property.
+    New,
+}
+
+/// Starts an inline property edit.
+pub type PropEditAction = Rc<dyn Fn(PropTarget, &mut Window, &mut App)>;
+
+/// The properties strip of a note and how it edits.
+#[derive(Clone)]
+pub struct PropsStrip {
+    pub props: Rc<[Property]>,
+    /// The input that is open, and what it edits.
+    pub editing: Option<(PropTarget, Entity<InputState>)>,
+    pub edit: PropEditAction,
+    pub cancel: TitleAction,
+    /// Shows the raw YAML in the editor instead of the strip.
+    pub raw: TitleAction,
+}
+
+/// What the page shows for the note's YAML front matter. The YAML is in the editor
+/// or in the strip, never in both.
+#[derive(Clone)]
+pub enum PropsHead {
+    /// No front matter to show: a plain note stays clean.
+    Hidden,
+    Strip(PropsStrip),
+    /// The raw YAML is in the editor; the link folds it back into the strip.
+    Folded(TitleAction),
+}
+
 /// The part above the note's first line: the folder path, then the title unless the
 /// note starts with it as an H1, then a compact properties strip when YAML front
 /// matter is present. A click on a folder reveals it in the tree; a click on the
@@ -177,7 +212,7 @@ pub enum TitleHead {
 pub fn head(
     path: &str,
     title: Option<TitleHead>,
-    props: Rc<[Property]>,
+    props: PropsHead,
     p: Palette,
     reveal: RevealFolder,
 ) -> Decor {
@@ -231,30 +266,178 @@ pub fn head(
                         .block_mouse_except_scroll()
                         .border_b_1()
                         .border_color(fill(p.hairline))
-                        .text_size(px(TITLE_PX))
-                        .line_height(px(TITLE_PX * TITLE_LINE))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(fill(p.ink))
                         .on_action(move |_: &Escape, window, cx| on_cancel(window, cx))
-                        .child(
+                        .child(Styled::h(
                             Input::new(&input)
                                 .appearance(false)
                                 .bordered(false)
                                 .focus_bordered(false)
+                                .p_0()
+                                .text_size(px(TITLE_PX))
+                                .line_height(px(TITLE_PX * TITLE_LINE))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(fill(p.ink))
                                 .w_full(),
-                        )
+                            px(TITLE_PX * TITLE_LINE),
+                        ))
                         .into_any_element(),
                 };
                 d.child(el).child(div().h(px(TITLE_GAP)))
             })
-            .when(!props.is_empty(), |d| d.child(properties_strip(&props, p)))
+            .when_some(
+                match &props {
+                    PropsHead::Hidden => None,
+                    PropsHead::Strip(strip) => Some(properties_strip(strip, p)),
+                    PropsHead::Folded(fold) => Some(properties_link(fold.clone(), p)),
+                },
+                |d, el| d.child(el),
+            )
             .into_any_element()
     })
 }
 
-/// Compact read-only strip of YAML front matter properties on flat paper between
-/// thin hairlines (no gray panels or pills).
-fn properties_strip(props: &[Property], p: Palette) -> AnyElement {
+/// The link above raw YAML that folds it back into the properties strip.
+fn properties_link(fold: TitleAction, p: Palette) -> AnyElement {
+    div()
+        .id("note-properties-fold")
+        .mb(px(TITLE_GAP))
+        .text_size(px(SMALL_PX))
+        .text_color(fill(p.muted))
+        .cursor_pointer()
+        .block_mouse_except_scroll()
+        .hover(|d| d.text_color(fill(p.ink)))
+        .child("Properties")
+        .on_click(move |_, window, cx| fold(window, cx))
+        .into_any_element()
+}
+
+/// A borderless input at the strip's type size on a hairline.
+fn strip_input(input: &Entity<InputState>, cancel: TitleAction, p: Palette) -> AnyElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .border_b_1()
+        .border_color(fill(p.hairline))
+        .on_action(move |_: &Escape, window, cx| cancel(window, cx))
+        .child(Styled::h(
+            Input::new(input)
+                .appearance(false)
+                .bordered(false)
+                .focus_bordered(false)
+                .p_0()
+                .text_size(px(SMALL_PX))
+                .text_color(fill(p.ink))
+                .w_full(),
+            px(SMALL_PX * BODY_LINE),
+        ))
+        .into_any_element()
+}
+
+/// The text that a click on a value puts in the input, or None for a list, which
+/// the strip shows but does not edit.
+fn editable_value(value: &PropValue) -> Option<String> {
+    match value {
+        PropValue::Text(s) | PropValue::Number(s) => Some(s.clone()),
+        PropValue::Bool(b) => Some(b.to_string()),
+        PropValue::Null => Some(String::new()),
+        PropValue::List(_) => None,
+    }
+}
+
+/// Strip of YAML front matter properties on flat paper between thin hairlines (no
+/// gray panels or pills). A click on a value edits it; the last row adds a property
+/// or shows the raw YAML.
+fn properties_strip(strip: &PropsStrip, p: Palette) -> AnyElement {
+    let rows = strip.props.iter().enumerate().map(|(i, prop)| {
+        let is_tags = matches!(
+            prop.key.to_ascii_lowercase().as_str(),
+            "tags" | "tag" | "labels" | "label"
+        );
+        let editing = strip
+            .editing
+            .as_ref()
+            .filter(|(t, _)| matches!(t, PropTarget::Value { key, .. } if *key == prop.key));
+        let val_el: AnyElement = if let Some((_, input)) = editing {
+            strip_input(input, strip.cancel.clone(), p)
+        } else {
+            let shown = div().flex_1().min_w_0().truncate();
+            let shown = match &prop.value {
+                PropValue::List(items) => {
+                    let joined = if is_tags {
+                        items
+                            .iter()
+                            .map(|s| format!("#{}", s.trim_start_matches('#')))
+                            .collect::<Vec<_>>()
+                            .join("  ")
+                    } else {
+                        items.join(", ")
+                    };
+                    shown
+                        .text_color(fill(if is_tags { p.muted } else { p.ink }))
+                        .child(if joined.is_empty() {
+                            "\u{2014}".to_string()
+                        } else {
+                            joined
+                        })
+                }
+                PropValue::Bool(b) => shown.text_color(fill(p.muted)).child(b.to_string()),
+                PropValue::Text(s) | PropValue::Number(s) => {
+                    shown.text_color(fill(p.ink)).child(s.clone())
+                }
+                PropValue::Null => shown.text_color(fill(p.muted)).child("\u{2014}"),
+            };
+            match editable_value(&prop.value) {
+                Some(current) => {
+                    let edit = strip.edit.clone();
+                    let key = prop.key.clone();
+                    shown
+                        .id(("note-prop-value", i))
+                        .cursor_text()
+                        .on_click(move |_, window, cx| {
+                            let target = PropTarget::Value {
+                                key: key.clone(),
+                                current: current.clone(),
+                            };
+                            edit(target, window, cx);
+                        })
+                        .into_any_element()
+                }
+                None => shown.into_any_element(),
+            }
+        };
+        h_flex()
+            .w_full()
+            .items_start()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(92.0))
+                    .truncate()
+                    .text_color(fill(p.muted))
+                    .child(prop.key.clone()),
+            )
+            .child(val_el)
+    });
+    let adding = strip
+        .editing
+        .as_ref()
+        .filter(|(t, _)| *t == PropTarget::New);
+    let add: AnyElement = if let Some((_, input)) = adding {
+        strip_input(input, strip.cancel.clone(), p)
+    } else {
+        let edit = strip.edit.clone();
+        div()
+            .id("note-prop-add")
+            .flex_none()
+            .text_color(fill(p.muted))
+            .cursor_pointer()
+            .hover(|d| d.text_color(fill(p.ink)))
+            .child("+ Add property")
+            .on_click(move |_, window, cx| edit(PropTarget::New, window, cx))
+            .into_any_element()
+    };
+    let raw = strip.raw.clone();
     v_flex()
         .id("note-properties")
         .w_full()
@@ -267,66 +450,25 @@ fn properties_strip(props: &[Property], p: Palette) -> AnyElement {
         .font_family(UI)
         .text_size(px(SMALL_PX))
         .block_mouse_except_scroll()
-        .children(props.iter().map(|prop| {
-            let is_tags = matches!(
-                prop.key.to_ascii_lowercase().as_str(),
-                "tags" | "tag" | "labels" | "label"
-            );
-            let val_el: AnyElement = match &prop.value {
-                PropValue::List(items) => {
-                    let joined = if is_tags {
-                        items
-                            .iter()
-                            .map(|s| format!("#{}", s.trim_start_matches('#')))
-                            .collect::<Vec<_>>()
-                            .join("  ")
-                    } else {
-                        items.join(", ")
-                    };
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .truncate()
-                        .text_color(fill(if is_tags { p.muted } else { p.ink }))
-                        .child(if joined.is_empty() {
-                            "—".to_string()
-                        } else {
-                            joined
-                        })
-                        .into_any_element()
-                }
-                PropValue::Bool(b) => div()
-                    .flex_1()
-                    .text_color(fill(p.muted))
-                    .child(if *b { "true" } else { "false" })
-                    .into_any_element(),
-                PropValue::Text(s) | PropValue::Number(s) => div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(fill(p.ink))
-                    .child(s.clone())
-                    .into_any_element(),
-                PropValue::Null => div()
-                    .flex_1()
-                    .text_color(fill(p.muted))
-                    .child("—")
-                    .into_any_element(),
-            };
+        .children(rows)
+        .child(
             h_flex()
                 .w_full()
-                .items_start()
+                .items_center()
+                .justify_between()
                 .gap(px(12.0))
+                .child(add)
                 .child(
                     div()
+                        .id("note-prop-yaml")
                         .flex_none()
-                        .w(px(92.0))
-                        .truncate()
                         .text_color(fill(p.muted))
-                        .child(prop.key.clone()),
-                )
-                .child(val_el)
-        }))
+                        .cursor_pointer()
+                        .hover(|d| d.text_color(fill(p.ink)))
+                        .child("YAML")
+                        .on_click(move |_, window, cx| raw(window, cx)),
+                ),
+        )
         .into_any_element()
 }
 

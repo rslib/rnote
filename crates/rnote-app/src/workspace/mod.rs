@@ -26,7 +26,7 @@ use gpui_kit::{
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::editor::bench::bench_key;
 use crate::editor::{EditorEvent, EditorStyle, EditorView};
-use crate::note_view::{self, StartAction, TitleHead};
+use crate::note_view::{self, PropTarget, PropsHead, PropsStrip, StartAction, TitleHead};
 use crate::peek::{EDITOR_PEEK, Peek, card_place, peeker};
 use crate::sidebar;
 use crate::smoke;
@@ -147,6 +147,15 @@ struct TitleRename {
     _sub: Subscription,
 }
 
+/// Active inline edit of a front matter property in a pane's strip.
+struct PropEdit {
+    pane: PaneId,
+    path: String,
+    target: PropTarget,
+    input: Entity<InputState>,
+    _sub: Subscription,
+}
+
 /// One window's panes on a vault. Each window has its own layout; the vault's main
 /// window saves its layout for the next start.
 pub struct Workspace {
@@ -158,6 +167,12 @@ pub struct Workspace {
     pub focus_note: bool,
     /// Active inline title rename, if any.
     renaming_title: Option<TitleRename>,
+    /// Active inline property edit, if any.
+    editing_prop: Option<PropEdit>,
+    /// Notes whose front matter the user edits as raw YAML instead of in the strip.
+    raw_yaml: HashSet<String>,
+    /// The quick-add field of the Tasks views, made when the first one shows.
+    task_input: Option<(Entity<InputState>, Subscription)>,
     /// Cached front matter properties per open note path, keyed by content hash.
     props_cache: HashMap<String, (SharedString, Rc<[rnote_core::Property]>)>,
     /// The pane area of the last frame; none before the first.
@@ -244,6 +259,9 @@ impl Workspace {
             layout,
             focus_note: true,
             renaming_title: None,
+            editing_prop: None,
+            raw_yaml: HashSet::new(),
+            task_input: None,
             props_cache: HashMap::new(),
             area: None,
             sidebar_hidden: false,
@@ -1755,6 +1773,153 @@ impl Workspace {
         }
     }
 
+    fn start_prop_edit(
+        &mut self,
+        pane: PaneId,
+        path: String,
+        target: PropTarget,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_pane(pane, cx);
+        if let Some(r) = self.editing_prop.as_ref() {
+            let typed = r.input.read(cx).value().to_string();
+            self.finish_prop_edit(Some(typed), false, cx);
+        }
+        let input = cx.new(|cx| match &target {
+            PropTarget::Value { current, .. } => {
+                InputState::new(window, cx).default_value(current.clone())
+            }
+            PropTarget::New => InputState::new(window, cx).placeholder("key: value"),
+        });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, ev: &InputEvent, _window, cx| match ev {
+                InputEvent::PressEnter { .. } => {
+                    let typed = input.read(cx).value().to_string();
+                    this.finish_prop_edit(Some(typed), true, cx);
+                }
+                InputEvent::Blur => {
+                    let typed = input.read(cx).value().to_string();
+                    this.finish_prop_edit(Some(typed), false, cx);
+                }
+                _ => {}
+            },
+        );
+        input.update(cx, |i, cx| {
+            i.focus(window, cx);
+            i.select_all(window, cx);
+        });
+        self.focus_note = false;
+        self.editing_prop = Some(PropEdit {
+            pane,
+            path,
+            target,
+            input,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    /// Ends the property edit: `typed` is written, None drops it.
+    fn finish_prop_edit(&mut self, typed: Option<String>, refocus: bool, cx: &mut Context<Self>) {
+        let Some(r) = self.editing_prop.take() else {
+            return;
+        };
+        if let Some(t) = typed
+            && let Some((key, value)) = prop_change(&r.target, &t)
+        {
+            self.vault
+                .update(cx, |v, cx| v.set_note_property(&r.path, &key, &value, cx));
+        }
+        if refocus {
+            self.focus_note = true;
+        }
+        cx.notify();
+    }
+
+    fn reconcile_prop_edit(&mut self, panes: &[PaneView], cx: &mut Context<Self>) {
+        let keep = self.editing_prop.as_ref().is_some_and(|r| {
+            !self.raw_yaml.contains(&r.path)
+                && self
+                    .props_cache
+                    .get(&r.path)
+                    .is_some_and(|(_, props)| !props.is_empty())
+                && panes.iter().any(|v| {
+                    v.id == r.pane
+                        && v.focused
+                        && v.tabs.get(v.active) == Some(&r.path)
+                        && matches!(v.body, Some(NoteBody::Text(..)))
+                })
+        });
+        if !keep && let Some(r) = self.editing_prop.as_ref() {
+            let typed = r.input.read(cx).value().to_string();
+            self.finish_prop_edit(Some(typed), false, cx);
+        }
+    }
+
+    /// Shows `path`'s front matter as raw YAML in the editor, or folds it back into the strip.
+    fn toggle_raw_yaml(&mut self, path: &str, cx: &mut Context<Self>) {
+        if let Some(r) = self.editing_prop.as_ref() {
+            let typed = r.input.read(cx).value().to_string();
+            self.finish_prop_edit(Some(typed), false, cx);
+        }
+        if !self.raw_yaml.remove(path) {
+            self.raw_yaml.insert(path.to_string());
+        }
+        self.focus_note = true;
+        cx.notify();
+    }
+
+    /// The quick-add field of the Tasks views. Enter makes a task in the focused view.
+    fn quick_add_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some((input, _)) = &self.task_input {
+            return input.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("New task\u{2026}"));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Focus => this.focus_note = false,
+                InputEvent::PressEnter { .. } => this.submit_quick_task(input, window, cx),
+                _ => {}
+            },
+        );
+        self.task_input = Some((input.clone(), sub));
+        input
+    }
+
+    fn submit_quick_task(
+        &mut self,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let title = input.read(cx).value().trim().to_string();
+        let Some(kind) = self
+            .layout
+            .current()
+            .and_then(crate::tasks_view::TasksKind::parse)
+        else {
+            return;
+        };
+        if title.is_empty() {
+            return;
+        }
+        let (status, scheduled) =
+            crate::tasks_view::quick_add_spec(kind, &crate::tasks_view::today_ymd());
+        self.vault.update(cx, |v, cx| {
+            v.create_task(&title, status, scheduled.as_deref(), cx)
+        });
+        input.update(cx, |i, cx| i.set_value("", window, cx));
+    }
+
     fn cached_props(
         &mut self,
         path: &str,
@@ -1770,6 +1935,59 @@ impl Workspace {
         self.props_cache
             .insert(path.to_string(), (hash.clone(), props.clone()));
         props
+    }
+
+    fn task_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.task_input
+            .as_ref()
+            .is_some_and(|(i, _)| i.focus_handle(cx).is_focused(window))
+    }
+
+    /// What the page shows for the front matter of `path` in pane `id`.
+    fn props_head(
+        &self,
+        id: PaneId,
+        path: &str,
+        props: Rc<[rnote_core::Property]>,
+        raw: bool,
+        cx: &mut Context<Self>,
+    ) -> PropsHead {
+        if props.is_empty() {
+            return PropsHead::Hidden;
+        }
+        let ws = cx.entity().downgrade();
+        let toggle: note_view::TitleAction = {
+            let (ws, path) = (ws.clone(), path.to_string());
+            Rc::new(move |_window, cx| {
+                let _ = ws.update(cx, |this, cx| this.toggle_raw_yaml(&path, cx));
+            })
+        };
+        if raw {
+            return PropsHead::Folded(toggle);
+        }
+        let editing = self
+            .editing_prop
+            .as_ref()
+            .filter(|r| r.pane == id && r.path == path)
+            .map(|r| (r.target.clone(), r.input.clone()));
+        let edit: note_view::PropEditAction = {
+            let (ws, path) = (ws.clone(), path.to_string());
+            Rc::new(move |target, window, cx| {
+                let _ = ws.update(cx, |this, cx| {
+                    this.start_prop_edit(id, path.clone(), target, window, cx);
+                });
+            })
+        };
+        let cancel: note_view::TitleAction = Rc::new(move |_window, cx| {
+            let _ = ws.update(cx, |this, cx| this.finish_prop_edit(None, true, cx));
+        });
+        PropsHead::Strip(PropsStrip {
+            props,
+            editing,
+            edit,
+            cancel,
+            raw: toggle,
+        })
     }
 
     fn pane(
@@ -1815,7 +2033,8 @@ impl Workspace {
                     });
                 }),
             };
-            crate::tasks_view::render(kind, &tasks, &today, p, page, actions)
+            let quick_add = self.quick_add_input(window, cx);
+            crate::tasks_view::render(kind, &tasks, &today, p, page, actions, &quick_add)
         } else {
             match (&v.body, v.tabs.get(v.active)) {
                 (Some(b), Some(path)) => {
@@ -1863,8 +2082,23 @@ impl Workspace {
                                 }
                             });
                             let props = self.cached_props(path, text, hash);
-                            let head =
-                                note_view::head(path, head_title, props, p, self.reveal_folder(cx));
+                            let can_hide = ed.read(cx).can_hide_front_matter();
+                            let raw = self.raw_yaml.contains(path) || !can_hide;
+                            let props_head = if can_hide {
+                                self.props_head(id, path, props.clone(), raw, cx)
+                            } else {
+                                note_view::PropsHead::Hidden
+                            };
+                            ed.update(cx, |e, _| {
+                                e.set_hide_front_matter(!props.is_empty() && !raw)
+                            });
+                            let head = note_view::head(
+                                path,
+                                head_title,
+                                props_head,
+                                p,
+                                self.reveal_folder(cx),
+                            );
                             let foot = note_view::foot(
                                 &back,
                                 p,
@@ -1872,7 +2106,12 @@ impl Workspace {
                                 peeker(&self.vault),
                             );
                             ed.update(cx, |e, _| e.set_decor(Some(head), foot));
-                            if v.focused && self.focus_note && self.renaming_title.is_none() {
+                            if v.focused
+                                && self.focus_note
+                                && self.renaming_title.is_none()
+                                && self.editing_prop.is_none()
+                                && !self.task_input_focused(window, cx)
+                            {
                                 window.focus(&ed.focus_handle(cx), cx);
                                 self.focus_note = false;
                             }
@@ -2009,6 +2248,22 @@ impl Workspace {
     }
 }
 
+/// The property and value that the text typed in an edit of `target` sets, or None
+/// when it changes nothing. An empty value on an existing key removes it.
+fn prop_change(target: &PropTarget, typed: &str) -> Option<(String, String)> {
+    match target {
+        PropTarget::Value { key, current } => {
+            let value = typed.trim();
+            (value != current.trim()).then(|| (key.clone(), value.to_string()))
+        }
+        PropTarget::New => {
+            let (key, value) = typed.split_once(':')?;
+            let (key, value) = (key.trim(), value.trim());
+            (!key.is_empty() && !value.is_empty()).then(|| (key.to_string(), value.to_string()))
+        }
+    }
+}
+
 /// True while `ed`'s edits can still reach the disk without the user.
 fn saves_alone(ed: &Ed<Entity<EditorView>>, cx: &App) -> bool {
     let e = ed.view.read(cx);
@@ -2135,6 +2390,9 @@ impl Render for Workspace {
         self.props_cache
             .retain(|p, _| open.iter().any(|(_, path)| path == p));
         self.reconcile_title_rename(&panes, cx);
+        self.reconcile_prop_edit(&panes, cx);
+        self.raw_yaml
+            .retain(|p| open.iter().any(|(_, path)| path == p));
         let lone = match &root {
             Node::Pane(id) => panes.iter().find(|v| v.id == *id),
             Node::Split { .. } => None,
@@ -2330,7 +2588,8 @@ fn link_target(path: &str, resolve: impl Fn(&str) -> Option<String>) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::{
-        NoteBody, Route, Save, Way, clamp_shown, jump_is_stale, link_target, route, ways_out,
+        NoteBody, PropTarget, Route, Save, Way, clamp_shown, jump_is_stale, link_target,
+        prop_change, route, ways_out,
     };
 
     #[test]
@@ -2443,5 +2702,30 @@ mod tests {
             route(Save::Saved("h2".into()), true, true),
             Route::Saved("h2".into())
         );
+    }
+
+    #[test]
+    fn a_property_edit_sets_removes_or_ignores() {
+        let value = |current: &str| PropTarget::Value {
+            key: "status".into(),
+            current: current.into(),
+        };
+        let set = |k: &str, v: &str| Some((k.to_string(), v.to_string()));
+        assert_eq!(prop_change(&value("todo"), " done "), set("status", "done"));
+        assert_eq!(prop_change(&value("todo"), "todo"), None);
+        assert_eq!(prop_change(&value("todo"), ""), set("status", ""));
+        assert_eq!(prop_change(&value(""), "  "), None);
+    }
+
+    #[test]
+    fn a_new_property_splits_on_the_first_colon() {
+        let add = |t: &str| prop_change(&PropTarget::New, t);
+        let set = |k: &str, v: &str| Some((k.to_string(), v.to_string()));
+        assert_eq!(add("status: todo"), set("status", "todo"));
+        assert_eq!(add(" deadline :2026-12-24 "), set("deadline", "2026-12-24"));
+        assert_eq!(add("link: http://a.b"), set("link", "http://a.b"));
+        assert_eq!(add("status"), None);
+        assert_eq!(add(": todo"), None);
+        assert_eq!(add("status:  "), None);
     }
 }

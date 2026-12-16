@@ -349,17 +349,75 @@ fn split_yaml_comment(val: &str) -> (&str, &str) {
     }
 }
 
+fn split_kv_colon(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let first = *bytes.first()?;
+    if first == b'"' || first == b'\'' {
+        let mut i = 1;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if first == b'"' && b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if first == b'\'' && b == b'\'' && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            if b == first {
+                let rest = &line[i + 1..];
+                let colon = rest.find(':')?;
+                if rest[..colon].chars().all(|c| c == ' ' || c == '\t') {
+                    let split = i + 1 + colon;
+                    return Some((&line[..split], &line[split + 1..]));
+                }
+                return None;
+            }
+            i += 1;
+        }
+        return None;
+    }
+    line.split_once(':')
+}
+
+fn unquote_yaml_key(raw_k: &str) -> String {
+    let t = raw_k.trim();
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        let inner = &t[1..t.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\'
+                && let Some(next) = chars.next()
+            {
+                out.push(next);
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+        return t[1..t.len() - 1].replace("''", "'");
+    }
+    t.to_string()
+}
+
 fn kv_parts<'a>(line: &'a str, key: &str) -> Option<(&'a str, &'a str, &'a str)> {
     if line.starts_with([' ', '\t']) {
         return None;
     }
-    let (raw_k, raw_v) = line.split_once(':')?;
-    let k_trimmed = raw_k.trim().trim_matches(['"', '\'']);
+    let (raw_k, raw_v) = split_kv_colon(line)?;
+    let k_trimmed = unquote_yaml_key(raw_k);
     if !k_trimmed.eq_ignore_ascii_case(key) {
         return None;
     }
     let (val, comment) = split_yaml_comment(raw_v);
     Some((raw_k, val, comment))
+}
+
+fn is_nested_continuation(next: &str) -> bool {
+    next.starts_with([' ', '\t']) || next == "-" || next.starts_with("- ")
 }
 
 /// Reads the current `TaskStatus` from a note's YAML front matter, if present and valid.
@@ -465,7 +523,7 @@ pub fn set_front_matter_status(text: &str, new_status: TaskStatus, today: &str) 
             if let Some((raw_k, _, comment)) = kv_parts(&lines[i], "closed") {
                 if lines
                     .get(i + 1)
-                    .is_some_and(|next| next.starts_with([' ', '\t']))
+                    .is_some_and(|next| is_nested_continuation(next))
                 {
                     has_nested_closed = true;
                     continue;
@@ -484,7 +542,7 @@ pub fn set_front_matter_status(text: &str, new_status: TaskStatus, today: &str) 
             let remove = kv_parts(&lines[i], "closed").is_some()
                 && !lines
                     .get(i + 1)
-                    .is_some_and(|next| next.starts_with([' ', '\t']));
+                    .is_some_and(|next| is_nested_continuation(next));
             if remove {
                 lines.remove(i);
             } else {
@@ -505,6 +563,176 @@ pub fn set_front_matter_status(text: &str, new_status: TaskStatus, today: &str) 
     out.push_str(&after_open[close_start..close_end]);
     out.push_str(&after_open[close_end..]);
     Some(out)
+}
+
+/// Sets or removes a top-level scalar property in a note's YAML front matter.
+///
+/// - When `value` is empty, removes matching scalar lines (leaving nested blocks alone).
+/// - When the note has no front matter and `value` is non-empty, prepends a new block.
+/// - Preserves BOM, line endings, quoted keys, and inline `# comments`.
+pub fn set_front_matter_property(text: &str, key: &str, value: &str) -> String {
+    let key = key.trim();
+    if key.is_empty()
+        || key.contains(['\n', '\r'])
+        || key.starts_with([
+            '#', '-', '?', '"', '\'', '[', '{', '*', '&', '!', '%', '@', '`',
+        ])
+    {
+        return text.to_string();
+    }
+    let val_clean = value.replace(['\r', '\n'], " ");
+    let val_trim = val_clean.trim();
+
+    let has_bom = text.starts_with('\u{feff}');
+    let s = text.strip_prefix('\u{feff}').unwrap_or(text);
+
+    if let Some(first_end) = s.find('\n')
+        && s[..first_end].trim_end_matches(['\r', ' ', '\t']) == "---"
+    {
+        let nl = if s[..first_end].ends_with('\r') {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let after_open = &s[first_end + 1..];
+        let mut close_start = None;
+        let mut close_end = None;
+        let mut pos = 0;
+        for line in after_open.split_inclusive('\n') {
+            if line.trim_end_matches(['\r', '\n', ' ', '\t']) == "---" {
+                close_start = Some(pos);
+                close_end = Some(pos + line.len());
+                break;
+            }
+            pos += line.len();
+        }
+        if let Some((close_start, close_end)) = close_start.zip(close_end) {
+            let fm_body = &after_open[..close_start];
+            let mut lines: Vec<String> = fm_body
+                .lines()
+                .map(|l| l.trim_end_matches('\r').to_string())
+                .collect();
+
+            let mut removed_any = false;
+            if val_trim.is_empty() {
+                let mut i = 0;
+                while i < lines.len() {
+                    let remove = kv_parts(&lines[i], key).is_some()
+                        && !lines
+                            .get(i + 1)
+                            .is_some_and(|next| is_nested_continuation(next));
+                    if remove {
+                        lines.remove(i);
+                        removed_any = true;
+                    } else {
+                        i += 1;
+                    }
+                }
+            } else {
+                let formatted = format_yaml_scalar(val_trim);
+                let mut replaced = false;
+                let mut has_nested = false;
+                for i in 0..lines.len() {
+                    if let Some((raw_k, _, comment)) = kv_parts(&lines[i], key) {
+                        if lines
+                            .get(i + 1)
+                            .is_some_and(|next| is_nested_continuation(next))
+                        {
+                            has_nested = true;
+                            continue;
+                        }
+                        lines[i] = format!("{raw_k}: {formatted}{comment}");
+                        replaced = true;
+                        break;
+                    }
+                }
+                if !replaced && !has_nested {
+                    let yaml_key = format_yaml_key(key);
+                    lines.push(format!("{yaml_key}: {formatted}"));
+                }
+            }
+
+            if removed_any && lines.is_empty() {
+                let mut out = String::with_capacity(after_open.len().saturating_sub(close_end) + 3);
+                if has_bom {
+                    out.push('\u{feff}');
+                }
+                out.push_str(&after_open[close_end..]);
+                return out;
+            }
+
+            let mut out = String::with_capacity(text.len() + key.len() + val_trim.len() + 16);
+            if has_bom {
+                out.push('\u{feff}');
+            }
+            out.push_str(&s[..first_end + 1]);
+            for l in &lines {
+                out.push_str(l);
+                out.push_str(nl);
+            }
+            out.push_str(&after_open[close_start..close_end]);
+            out.push_str(&after_open[close_end..]);
+            return out;
+        }
+    }
+
+    if val_trim.is_empty() {
+        return text.to_string();
+    }
+    let nl = if s.contains("\r\n") { "\r\n" } else { "\n" };
+    let yaml_key = format_yaml_key(key);
+    let formatted = format_yaml_scalar(val_trim);
+    let mut out = String::with_capacity(text.len() + yaml_key.len() + formatted.len() + 24);
+    if has_bom {
+        out.push('\u{feff}');
+    }
+    out.push_str("---");
+    out.push_str(nl);
+    out.push_str(&yaml_key);
+    out.push_str(": ");
+    out.push_str(&formatted);
+    out.push_str(nl);
+    out.push_str("---");
+    out.push_str(nl);
+    out.push_str(s);
+    out
+}
+
+fn format_yaml_key(key: &str) -> String {
+    if key.contains(':') || key.contains('#') || key.contains(['"', '\'']) {
+        let escaped = key.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        key.to_string()
+    }
+}
+
+fn is_valid_yaml_value(v: &str) -> bool {
+    let probe = format!("---\nk: {v}\n---\n");
+    crate::parse::parse_front_matter(&probe).len() == 1
+}
+
+fn format_yaml_scalar(v: &str) -> String {
+    let looks_structured = (v.starts_with('[') && v.ends_with(']'))
+        || (v.starts_with('{') && v.ends_with('}'))
+        || (v.starts_with('"') && v.ends_with('"') && v.len() >= 2)
+        || (v.starts_with('\'') && v.ends_with('\'') && v.len() >= 2);
+    if looks_structured && is_valid_yaml_value(v) {
+        return v.to_string();
+    }
+    let needs_quote = looks_structured
+        || v.contains(": ")
+        || v.contains(" #")
+        || v.ends_with(':')
+        || v.starts_with([
+            '#', '&', '*', '!', '|', '>', '%', '@', '`', ',', '?', '-', '[', '{', '"', '\'',
+        ]);
+    if needs_quote || !is_valid_yaml_value(v) {
+        let escaped = v.replace('\\', "\\\\").replace('"', "\\\"");
+        format!("\"{escaped}\"")
+    } else {
+        v.to_string()
+    }
 }
 
 /// Toggles `- [ ]` <-> `- [x]` on a 1-based line number, returning the updated text.
@@ -776,5 +1004,55 @@ mod tests {
         let checked =
             toggle_checkbox_line_matching(note, 2, "two", None, Some("2026-12-20")).unwrap();
         assert_eq!(checked, "one\n  - [x] two (due 2026-12-20)\nthree\n");
+    }
+
+    #[test]
+    fn set_property_updates_adds_removes_and_prepends() {
+        let note = "---\nstatus: todo # active\npriority: high\n---\nBody\n";
+        let updated = set_front_matter_property(note, "status", "doing");
+        assert_eq!(
+            updated,
+            "---\nstatus: doing # active\npriority: high\n---\nBody\n"
+        );
+
+        let added = set_front_matter_property(&updated, "deadline", "2026-12-24");
+        assert!(added.contains("deadline: 2026-12-24\n---\n"));
+
+        let removed = set_front_matter_property(&added, "priority", "");
+        assert!(!removed.contains("priority:"));
+        assert!(removed.contains("status: doing # active\n"));
+
+        let plain = "# Note\nHello\n";
+        let with_fm = set_front_matter_property(plain, "tags", "[work, urgent]");
+        assert_eq!(with_fm, "---\ntags: [work, urgent]\n---\n# Note\nHello\n");
+
+        // Unbalanced quotes and malformed flow lists are quoted so YAML stays valid.
+        let unbal = set_front_matter_property(note, "title", "\"hello");
+        assert!(!crate::parse::parse_front_matter(&unbal).is_empty());
+        let bad_list = set_front_matter_property(note, "tags", "[\"broken]");
+        assert!(!crate::parse::parse_front_matter(&bad_list).is_empty());
+
+        // Quoted key with colon is updated in place without duplicating.
+        let colon_note = "---\n\"a:b\": old\n---\nBody\n";
+        let colon_upd = set_front_matter_property(colon_note, "a:b", "new");
+        assert_eq!(colon_upd, "---\n\"a:b\": new\n---\nBody\n");
+
+        // Unindented block lists are preserved untouched.
+        let block_list = "---\ntags:\n- a\n- b\n---\nBody\n";
+        assert_eq!(
+            set_front_matter_property(block_list, "tags", "x"),
+            block_list
+        );
+        assert_eq!(
+            set_front_matter_property(block_list, "tags", ""),
+            block_list
+        );
+
+        // Removing the last property drops the empty front matter block.
+        let single = "---\nstatus: todo\n---\nBody\n";
+        assert_eq!(set_front_matter_property(single, "status", ""), "Body\n");
+
+        // Invalid leading key characters are rejected.
+        assert_eq!(set_front_matter_property(note, "#comment", "x"), note);
     }
 }

@@ -5,9 +5,10 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, ClickEvent, FontWeight, div, px};
+use gpui_kit::{AnyElement, App, ClickEvent, Entity, FontWeight, div, px};
 use rnote_client::proto::{TaskItemRow, TaskNote, TasksReply};
 use rnote_core::{TaskPriority, TaskStatus};
 
@@ -100,6 +101,86 @@ pub fn today_ymd() -> String {
     let offset = crate::sidebar::recent::local_offset(now);
     let days = (now.div_euclid(1000) + offset).div_euclid(86_400);
     rnote_core::date_from_unix_days(days)
+}
+
+/// The status and scheduled date that a task typed into the quick-add row of `kind` gets.
+pub fn quick_add_spec(kind: TasksKind, today: &str) -> (TaskStatus, Option<String>) {
+    match kind {
+        TasksKind::Today => (TaskStatus::Todo, Some(today.to_string())),
+        TasksKind::Backlog => (TaskStatus::Backlog, None),
+        _ => (TaskStatus::Todo, None),
+    }
+}
+
+/// The longest file name stem of a quick-added task, in UTF-8 bytes.
+const TASK_NAME_MAX: usize = 180;
+
+/// The vault root path for a task note titled `title`: the title as a safe file name,
+/// numbered (`Name 2.md`) while `taken` says a note has it. None for an empty title.
+pub fn task_note_path(title: &str, taken: impl Fn(&str) -> bool) -> Option<String> {
+    let title = title.trim();
+    if title.is_empty() {
+        return None;
+    }
+    let safe: String = title
+        .chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '[' | ']' | '#' | '^' => '-',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect();
+    let spaced = safe.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut bytes = 0usize;
+    let stem: String = spaced
+        .chars()
+        .take_while(|c| {
+            bytes += c.len_utf8();
+            bytes <= TASK_NAME_MAX
+        })
+        .collect();
+    let stem = stem.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    let stem = if stem.is_empty() { "Task" } else { stem };
+    let first = format!("{stem}.md");
+    if !taken(&first) {
+        return Some(first);
+    }
+    (2..).map(|n| format!("{stem} {n}.md")).find(|p| !taken(p))
+}
+
+/// The text of a new task note: front matter with the status and a scheduled date.
+pub fn task_note_text(status: TaskStatus, scheduled: Option<&str>) -> String {
+    let mut text = format!("---\nstatus: {}\n", status.as_str());
+    if let Some(day) = scheduled {
+        text.push_str(&format!("scheduled: {day}\n"));
+    }
+    text.push_str("---\n\n");
+    text
+}
+
+/// The quick-add row under the heading: a muted plus and a borderless field over a hairline.
+fn quick_add_row(input: &Entity<InputState>, p: Palette) -> AnyElement {
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap(px(8.0))
+        .pb(px(6.0))
+        .mb(px(8.0))
+        .border_b_1()
+        .border_color(fill(p.hairline))
+        .text_size(px(UI_PX))
+        .child(div().flex_none().text_color(fill(p.muted)).child("+"))
+        .child(
+            Input::new(input)
+                .appearance(false)
+                .bordered(false)
+                .focus_bordered(false)
+                .p_0()
+                .text_size(px(UI_PX))
+                .text_color(fill(p.ink))
+                .flex_1(),
+        )
+        .into_any_element()
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -227,6 +308,7 @@ pub fn render(
     p: Palette,
     page: Page,
     actions: TaskActions,
+    quick_add: &Entity<InputState>,
 ) -> AnyElement {
     let header = h_flex()
         .w_full()
@@ -299,6 +381,7 @@ pub fn render(
                 .pt(px(PAGE_TOP))
                 .pb(px(48.0))
                 .child(header)
+                .child(quick_add_row(quick_add, p))
                 .child(body),
         )
         .into_any_element()
@@ -843,7 +926,94 @@ fn format_dates(sched: Option<&str>, due: Option<&str>, closed: Option<&str>) ->
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
+
+    fn path_with(existing: &[&str], title: &str) -> Option<String> {
+        let taken: HashSet<String> = existing.iter().map(|s| s.to_ascii_lowercase()).collect();
+        task_note_path(title, |p| taken.contains(&p.to_ascii_lowercase()))
+    }
+
+    #[test]
+    fn a_task_title_is_a_safe_file_name() {
+        assert_eq!(path_with(&[], "Send PDF").as_deref(), Some("Send PDF.md"));
+        assert_eq!(
+            path_with(&[], "  a/b\\c:d*e?f\"g<h>i|j  ").as_deref(),
+            Some("a-b-c-d-e-f-g-h-i-j.md")
+        );
+        assert_eq!(path_with(&[], "a   b\tc").as_deref(), Some("a b c.md"));
+        assert_eq!(path_with(&[], "..hidden. ").as_deref(), Some("hidden.md"));
+        assert_eq!(path_with(&[], "...").as_deref(), Some("Task.md"));
+        assert_eq!(
+            path_with(&[], &"x".repeat(200)).map(|p| p.len()),
+            Some(TASK_NAME_MAX + 3)
+        );
+    }
+
+    #[test]
+    fn an_empty_task_title_makes_no_path() {
+        assert_eq!(path_with(&[], ""), None);
+        assert_eq!(path_with(&[], "  \n "), None);
+    }
+
+    #[test]
+    fn a_task_path_avoids_the_notes_in_the_vault() {
+        assert_eq!(
+            path_with(&["Plan.md"], "Plan").as_deref(),
+            Some("Plan 2.md")
+        );
+        assert_eq!(
+            path_with(&["Plan.md", "Plan 2.md"], "Plan").as_deref(),
+            Some("Plan 3.md")
+        );
+        assert_eq!(
+            path_with(&["plan.md"], "Plan").as_deref(),
+            Some("Plan 2.md")
+        );
+        assert_eq!(
+            path_with(&["Plan 2.md"], "Plan").as_deref(),
+            Some("Plan.md")
+        );
+    }
+
+    #[test]
+    fn a_new_task_note_has_status_and_scheduled_front_matter() {
+        assert_eq!(
+            task_note_text(TaskStatus::Todo, Some("2026-12-24")),
+            "---\nstatus: todo\nscheduled: 2026-12-24\n---\n\n"
+        );
+        assert_eq!(
+            task_note_text(TaskStatus::Backlog, None),
+            "---\nstatus: backlog\n---\n\n"
+        );
+        let text = task_note_text(TaskStatus::Todo, Some("2026-12-24"));
+        assert_eq!(
+            rnote_core::front_matter_status(&text),
+            Some(TaskStatus::Todo)
+        );
+    }
+
+    #[test]
+    fn quick_add_sets_status_and_date_by_view() {
+        let day = "2026-12-16";
+        assert_eq!(
+            quick_add_spec(TasksKind::Today, day),
+            (TaskStatus::Todo, Some(day.to_string()))
+        );
+        assert_eq!(
+            quick_add_spec(TasksKind::Backlog, day),
+            (TaskStatus::Backlog, None)
+        );
+        for kind in [
+            TasksKind::Upcoming,
+            TasksKind::Anytime,
+            TasksKind::Board,
+            TasksKind::Agents,
+        ] {
+            assert_eq!(quick_add_spec(kind, day), (TaskStatus::Todo, None));
+        }
+    }
 
     #[test]
     fn counts_split_today_upcoming_anytime_backlog_and_agents() {

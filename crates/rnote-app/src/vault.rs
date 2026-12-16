@@ -830,6 +830,95 @@ impl Vault {
         .detach();
     }
 
+    /// Sets the front matter scalar `key` of `path` to `value`; an empty `value` removes it.
+    pub fn set_note_property(
+        &mut self,
+        path: &str,
+        key: &str,
+        value: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let (path, key, value) = (path.to_string(), key.to_string(), value.to_string());
+        let read = self.call::<Read>(Op::Read { path: path.clone() });
+        cx.spawn(async move |this, cx| {
+            let note = match read.await {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = this.update(cx, |v, cx| {
+                        v.fail(format!("Cannot read note: {e}"), cx);
+                    });
+                    return;
+                }
+            };
+            if note.lossy == Some(true) {
+                let _ = this.update(cx, |v, cx| v.fail("Cannot edit read-only note".into(), cx));
+                return;
+            }
+            let updated = if key.eq_ignore_ascii_case("status")
+                && let Some(st) = rnote_core::TaskStatus::parse(value.trim())
+            {
+                let today = crate::tasks_view::today_ymd();
+                rnote_core::set_front_matter_status(&note.text, st, &today).unwrap_or_else(|| {
+                    rnote_core::set_front_matter_property(&note.text, &key, &value)
+                })
+            } else {
+                rnote_core::set_front_matter_property(&note.text, &key, &value)
+            };
+            if updated == note.text {
+                return;
+            }
+            let write = this
+                .update(cx, |v, _| {
+                    v.call::<Written>(Op::Write {
+                        path: path.clone(),
+                        base: note.hash,
+                        text: updated,
+                        reason: None,
+                        lossy: false,
+                    })
+                })
+                .ok();
+            if let Some(write) = write {
+                match write.await {
+                    Ok(_) => {
+                        let _ = this.update(cx, |v, cx| v.refresh_tasks(cx));
+                    }
+                    Err(e) => {
+                        let _ = this.update(cx, |v, cx| {
+                            v.fail(format!("Cannot update property: {e}"), cx);
+                            v.refresh_tasks(cx);
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Makes a task note in the vault root titled `title`, with `status` and an
+    /// optional `scheduled` date in its front matter. An empty title makes nothing.
+    pub fn create_task(
+        &mut self,
+        title: &str,
+        status: rnote_core::TaskStatus,
+        scheduled: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = crate::tasks_view::task_note_path(title, |p| {
+            self.files.iter().any(|f| f.eq_ignore_ascii_case(p))
+        }) else {
+            return;
+        };
+        let text = crate::tasks_view::task_note_text(status, scheduled);
+        let made = self.create(path, text, cx);
+        cx.spawn(async move |this, cx| {
+            if made.await.is_some() {
+                let _ = this.update(cx, |v, cx| v.refresh_tasks(cx));
+            }
+        })
+        .detach();
+    }
+
     /// Toggles an inline `- [ ]` / `- [x]` checkbox on `line` (1-based) in `path`
     /// only when its cleaned text and inline dates still match.
     pub fn toggle_task_item(

@@ -17,5 +17,6 @@ pub use scan::split_alias;
 pub use task::{
     RepeatKind, RepeatUnit, Repeater, TaskItem, TaskPriority, TaskStatus, date_from_unix_days,
     format_ymd, front_matter_status, normalize_ymd, parse_task_items, parse_ymd,
-    set_front_matter_status, toggle_checkbox_line, toggle_checkbox_line_matching,
+    set_front_matter_property, set_front_matter_status, toggle_checkbox_line,
+    toggle_checkbox_line_matching,
 };

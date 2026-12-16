@@ -2776,3 +2776,309 @@ fn a_tab_before_dashes_makes_no_thematic_break() {
     let b = styled_as("\t---", None, layout::Show::Preview);
     assert!(b.iter().all(|x| x.0 == s.ink));
 }
+
+#[gpui_kit::test]
+fn hide_front_matter_first_visible_line_and_byte(cx: &mut TestAppContext) {
+    let note = "---\ntitle: Test\ntags: [a, b]\n---\nBody line 1\nBody line 2";
+    let expected_byte = "---\ntitle: Test\ntags: [a, b]\n---\n".len();
+    let (view, cx) = open(cx, note);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(!v.is_hiding_front_matter());
+        assert_eq!(v.first_visible_line(), 0);
+        assert_eq!(v.first_visible_byte(), 0);
+    });
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_hide_front_matter(true);
+            cx.notify();
+        });
+    });
+    draw(cx);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(v.is_hiding_front_matter());
+        assert_eq!(v.first_visible_line(), 4);
+        assert_eq!(v.first_visible_byte(), expected_byte);
+        assert_eq!(v.top_line(), 4);
+        assert_eq!(v.head(), expected_byte);
+        assert_eq!(v.rows_in_view().first().map(|r| r.0), Some(4));
+    });
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_hide_front_matter(false);
+            cx.notify();
+        });
+    });
+    draw(cx);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert!(!v.is_hiding_front_matter());
+        assert_eq!(v.first_visible_line(), 0);
+        assert_eq!(v.first_visible_byte(), 0);
+        assert_eq!(v.top_line(), 0);
+    });
+
+    // A fenced code block at line 0 must NOT be hidden.
+    let (fence_view, fence_cx) = open(cx, "```\n---\n```\nBody");
+    fence_cx.update(|_, cx| {
+        fence_view.update(cx, |v, cx| {
+            v.set_hide_front_matter(true);
+            cx.notify();
+        });
+    });
+    draw(fence_cx);
+    fence_cx.update(|_, cx| {
+        let v = fence_view.read(cx);
+        assert_eq!(v.first_visible_line(), 0);
+        assert_eq!(v.first_visible_byte(), 0);
+        assert_eq!(v.rows_in_view().first().map(|r| r.0), Some(0));
+    });
+
+    // Unclosed front matter must NOT be hidden.
+    let (unclosed_view, unclosed_cx) = open(cx, "---\ntitle: Test\nBody");
+    unclosed_cx.update(|_, cx| {
+        unclosed_view.update(cx, |v, cx| {
+            v.set_hide_front_matter(true);
+            cx.notify();
+        });
+    });
+    draw(unclosed_cx);
+    unclosed_cx.update(|_, cx| {
+        assert_eq!(unclosed_view.read(cx).first_visible_line(), 0);
+    });
+
+    // Front matter with no body line after closing `---` stays safe.
+    let (only_fm_view, only_fm_cx) = open(cx, "---\ntitle: Test\n---");
+    only_fm_cx.update(|_, cx| {
+        only_fm_view.update(cx, |v, cx| {
+            v.set_hide_front_matter(true);
+            cx.notify();
+        });
+    });
+    draw(only_fm_cx);
+    only_fm_cx.update(|_, cx| {
+        let v = only_fm_view.read(cx);
+        assert_eq!(v.first_visible_line(), 0);
+        assert!(!v.rows_in_view().is_empty());
+    });
+}
+
+#[gpui_kit::test]
+fn hide_front_matter_backspace_and_select_all(cx: &mut TestAppContext) {
+    let prefix = "---\na: 1\n---\n";
+    let note = "---\na: 1\n---\nBody\nMore";
+    let min_byte = prefix.len();
+    let (view, cx) = open(cx, note);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_hide_front_matter(true);
+            cx.notify();
+        });
+    });
+    draw(cx);
+    assert_eq!(head(&view, cx), min_byte);
+
+    cx.simulate_keystrokes("backspace");
+    assert_eq!(text(&view, cx), note);
+    assert_eq!(head(&view, cx), min_byte);
+
+    cx.simulate_keystrokes("cmd-backspace");
+    assert_eq!(text(&view, cx), note);
+    assert_eq!(head(&view, cx), min_byte);
+
+    cx.simulate_keystrokes("alt-backspace");
+    assert_eq!(text(&view, cx), note);
+    assert_eq!(head(&view, cx), min_byte);
+
+    // Alt+backspace after leading spaces on the first body line must stop at min_byte.
+    cx.simulate_input("  ");
+    assert_eq!(text(&view, cx), "---\na: 1\n---\n  Body\nMore");
+    cx.simulate_keystrokes("alt-backspace");
+    assert_eq!(text(&view, cx), note);
+    assert_eq!(head(&view, cx), min_byte);
+
+    // A selection entirely inside hidden YAML clamps to min_byte and backspace does nothing.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_selections(Selections::new(vec![Selection::new(2, 6)]), cx);
+        });
+    });
+    cx.simulate_keystrokes("backspace");
+    assert_eq!(text(&view, cx), note);
+    assert_eq!(head(&view, cx), min_byte);
+
+    // A selection spanning from YAML into the body clamps to min_byte..end before backspace.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_selections(Selections::new(vec![Selection::new(2, min_byte + 2)]), cx);
+        });
+    });
+    cx.simulate_keystrokes("backspace");
+    assert_eq!(text(&view, cx), "---\na: 1\n---\ndy\nMore");
+    assert_eq!(head(&view, cx), min_byte);
+
+    // Cmd+A selects only the body (min_byte..len).
+    cx.simulate_keystrokes("cmd-a");
+    let full_len = text(&view, cx).len();
+    assert_eq!(sel(&view, cx), min_byte..full_len);
+}
+
+#[gpui_kit::test]
+fn hide_front_matter_navigation_scroll_head_and_remote_clamp(cx: &mut TestAppContext) {
+    let prefix = "---\na: 1\n---\n";
+    let body: String = (0..80).map(|i| format!("body line {i}\n")).collect();
+    let note = format!("{prefix}{body}");
+    let min_byte = prefix.len();
+    let (view, cx) = open(cx, &note);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_decor(
+                Some(Rc::new(|_, _| div().h(px(40.0)).into_any_element())),
+                None,
+            );
+            cx.notify();
+        });
+    });
+    draw(cx);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.top_line(), 0);
+        assert_eq!(v.frame.head_y, Some(px(0.0)));
+    });
+
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_hide_front_matter(true);
+            cx.notify();
+        });
+    });
+    draw(cx);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.top_line(), 3);
+        assert_eq!(v.frame.head_y, Some(px(0.0)));
+        assert_eq!(v.head(), min_byte);
+    });
+
+    // Toggling back to false at the top reveals YAML right away.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_hide_front_matter(false);
+            cx.notify();
+        });
+    });
+    draw(cx);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.top_line(), 0);
+        assert_eq!(v.frame.head_y, Some(px(0.0)));
+    });
+
+    // Hide again and test scroll + navigation bounds.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_hide_front_matter(true);
+            cx.notify();
+        });
+    });
+    draw(cx);
+    cx.simulate_keystrokes("cmd-down");
+    draw(cx);
+    assert!(cx.update(|_, cx| view.read(cx).top_line()) > 3);
+
+    cx.simulate_keystrokes("cmd-up");
+    draw(cx);
+    assert_eq!(cx.update(|_, cx| view.read(cx).top_line()), 3);
+    assert_eq!(head(&view, cx), min_byte);
+
+    cx.simulate_keystrokes("right right");
+    assert_eq!(head(&view, cx), min_byte + 2);
+    cx.simulate_keystrokes("up");
+    assert_eq!(head(&view, cx), min_byte);
+    cx.simulate_keystrokes("left");
+    assert_eq!(head(&view, cx), min_byte);
+    cx.simulate_keystrokes("right right home");
+    assert_eq!(head(&view, cx), min_byte);
+
+    cx.update(|_, cx| view.update(cx, |v, cx| v.go_to_line(0, cx)));
+    assert_eq!(head(&view, cx), min_byte);
+
+    cx.update(|_, cx| view.update(cx, |v, cx| v.scroll_to_line(0, cx)));
+    draw(cx);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.top_line(), 3);
+        assert_eq!(v.frame.head_y, Some(px(0.0)));
+    });
+
+    // Wheel scroll up at top stops at min_line and keeps head visible.
+    let p = spot(&view, min_byte, cx);
+    cx.simulate_event(ScrollEvent {
+        position: p,
+        delta: ScrollDelta::Pixels(point(px(0.0), px(200.0))),
+        ..Default::default()
+    });
+    draw(cx);
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        assert_eq!(v.top_line(), 3);
+        assert_eq!(v.frame.head_y, Some(px(0.0)));
+    });
+
+    // Clicking above the first visible line lands at >= min_byte.
+    let above = point(p.x, p.y - px(20.0));
+    press(cx, above, Modifiers::none(), 1);
+    assert!(head(&view, cx) >= min_byte);
+
+    // Remote disk_changed adding a YAML line clamps the caret to the new min_byte.
+    let new_prefix = "---\na: 1\nb: 2\n---\n";
+    let new_note = format!("{new_prefix}{body}");
+    disk(&view, &new_note, "h1", cx);
+    draw(cx);
+    assert_eq!(head(&view, cx), new_prefix.len());
+}
+
+#[gpui_kit::test]
+fn hide_front_matter_multi_caret_backspace_find_and_bom(cx: &mut TestAppContext) {
+    // 1. Multi-caret backspace: one caret at min_byte, one in body must not touch YAML.
+    let prefix = "---\nstatus: todo\n---\n";
+    let note = format!("{prefix}hello world\n");
+    let min_byte = prefix.len();
+    let (view, cx) = open(cx, &note);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_hide_front_matter(true);
+            v.editor.set_selections(Selections::new(vec![
+                Selection::new(min_byte, min_byte),
+                Selection::new(min_byte + 5, min_byte + 5),
+            ]));
+            cx.notify();
+        });
+    });
+    cx.simulate_keystrokes("backspace");
+    assert_eq!(text(&view, cx), format!("{prefix}hell world\n"));
+
+    // 2. Find ignores hidden YAML and typing after Escape cannot overwrite it.
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.find_typed("status", cx);
+        });
+    });
+    assert!(cx.update(|_, cx| view.read(cx).find.matches.is_empty()));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| v.insert("X", cx));
+    });
+    assert!(text(&view, cx).starts_with(prefix));
+
+    // 3. BOM-prefixed front matter is hidden cleanly.
+    let bom_note = "\u{feff}---\nstatus: todo\n---\nBody\n";
+    let (bom_view, cx) = open(cx, bom_note);
+    cx.update(|_, cx| {
+        bom_view.update(cx, |v, _| {
+            assert!(v.can_hide_front_matter());
+            v.set_hide_front_matter(true);
+            assert_eq!(v.first_visible_line(), 3);
+        });
+    });
+}

@@ -170,6 +170,7 @@ pub struct EditorView {
     active: bool,
     /// The line ranges that draw as typed; None after the text changed.
     verbatim: Option<Vec<Range<usize>>>,
+    hide_front_matter: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -261,6 +262,7 @@ impl EditorView {
             find_open: false,
             active: false,
             verbatim: None,
+            hide_front_matter: false,
             find_origin: 0,
             _subs: subs,
         }
@@ -308,10 +310,107 @@ impl EditorView {
         }
     }
 
-    /// Scrolls so `line` is at the top; line 0 shows the head too.
+    /// Hides or shows YAML front matter lines at the top of the note.
+    pub fn set_hide_front_matter(&mut self, hide: bool) {
+        if self.hide_front_matter == hide {
+            return;
+        }
+        let prev_min_line = self.first_visible_line();
+        self.hide_front_matter = hide;
+        let min_line = self.first_visible_line();
+        if hide {
+            if self.top_line < min_line {
+                let at_top = self.top_line == 0 && self.offset <= -self.head_h + px(0.5);
+                self.top_line = min_line;
+                self.offset = if at_top { -self.head_h } else { px(0.0) };
+            }
+            self.clamp_selections();
+        } else if self.top_line == prev_min_line && self.offset <= -self.head_h + px(0.5) {
+            self.top_line = 0;
+        }
+        if self.find_open {
+            let from = self.selection_range().map_or(0, |r| r.start);
+            let min = self.first_visible_byte();
+            self.find.refresh_min(&self.editor.text(), from, min);
+        }
+        self.frame.stale = true;
+    }
+
+    /// True when YAML front matter lines are hidden.
+    #[cfg(test)]
+    pub fn is_hiding_front_matter(&self) -> bool {
+        self.hide_front_matter
+    }
+
+    /// True when this note has a closed front matter block followed by a body line
+    /// that the editor can hide.
+    pub fn can_hide_front_matter(&self) -> bool {
+        self.front_matter_end_line() > 0
+    }
+
+    fn front_matter_end_line(&self) -> usize {
+        let buf = self.editor.buffer();
+        let verbatim = match &self.verbatim {
+            Some(v) => std::borrow::Cow::Borrowed(v.as_slice()),
+            None => std::borrow::Cow::Owned(layout::verbatim_lines(buf)),
+        };
+        let Some(first) = verbatim.first() else {
+            return 0;
+        };
+        let line0 = self.line_text(0);
+        if first.start == 0
+            && first.end < buf.line_count()
+            && line0.trim_start_matches('\u{feff}').trim_end() == "---"
+        {
+            first.end
+        } else {
+            0
+        }
+    }
+
+    /// The first line shown in the editor, skipping hidden front matter when a body follows it.
+    pub fn first_visible_line(&self) -> usize {
+        if !self.hide_front_matter {
+            return 0;
+        }
+        self.front_matter_end_line()
+    }
+
+    /// The byte offset of `first_visible_line()`.
+    pub fn first_visible_byte(&self) -> usize {
+        self.editor.buffer().line_to_byte(self.first_visible_line())
+    }
+
+    fn clamp_selections(&mut self) {
+        if !self.hide_front_matter {
+            return;
+        }
+        let min = self.first_visible_byte();
+        if min == 0
+            || self
+                .editor
+                .selections()
+                .iter()
+                .all(|s| s.anchor >= min && s.head >= min)
+        {
+            return;
+        }
+        let list = self
+            .editor
+            .selections()
+            .iter()
+            .map(|s| Selection::new(s.anchor.max(min), s.head.max(min)))
+            .collect();
+        self.editor.set_selections(Selections::new(list));
+    }
+
+    /// Scrolls so `line` is at the top; the first visible line shows the head too.
     pub fn scroll_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
-        self.top_line = line.min(self.editor.buffer().line_count().saturating_sub(1));
-        self.offset = if self.top_line == 0 {
+        let min_line = self.first_visible_line();
+        self.top_line = line
+            .max(min_line)
+            .min(self.editor.buffer().line_count().saturating_sub(1));
+        self.offset = if self.top_line == min_line {
             -self.head_h
         } else {
             px(0.0)
@@ -329,7 +428,7 @@ impl EditorView {
     /// A new head height; a view at the top of the old head stays at the top, so a new
     /// view, whose head starts at 0 px, opens with its head in view.
     fn set_head_h(&mut self, h: Pixels) {
-        if self.top_line == 0 && self.offset <= -self.head_h + px(0.5) {
+        if self.top_line <= self.first_visible_line() && self.offset <= -self.head_h + px(0.5) {
             self.offset = -h;
         }
         self.head_h = h;
@@ -337,6 +436,7 @@ impl EditorView {
 
     /// Puts the caret at the start of `line` (0-based) and scrolls it into view.
     pub fn go_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        let line = line.max(self.first_visible_line());
         let at = self.editor.buffer().line_to_byte(line);
         self.editor
             .set_selections(Selections::new(vec![Selection::new(at, at)]));
@@ -394,8 +494,10 @@ impl EditorView {
             s.select_all(window, cx);
         });
         self.find_open = true;
-        self.find_origin = sel.start;
-        self.find.search(&self.editor.text(), &query, sel.start);
+        let min = self.first_visible_byte();
+        self.find_origin = sel.start.max(min);
+        self.find
+            .search_min(&self.editor.text(), &query, self.find_origin, min);
         window.focus(&input.focus_handle(cx), cx);
         cx.notify();
     }
@@ -411,8 +513,9 @@ impl EditorView {
 
     /// The query changed: select the first match from where the field opened.
     fn find_typed(&mut self, query: &str, cx: &mut Context<Self>) {
+        let min = self.first_visible_byte();
         self.find
-            .search(&self.editor.text(), query, self.find_origin);
+            .search_min(&self.editor.text(), query, self.find_origin.max(min), min);
         if let Some(r) = self.find.current_range() {
             self.select_match(r, cx);
         }
@@ -421,9 +524,11 @@ impl EditorView {
 
     /// Selects the next (or previous) match of the last query, wrapping.
     fn find_step(&mut self, forward: bool, cx: &mut Context<Self>) {
-        let sel = self.selection_range().unwrap_or(0..0);
+        let min = self.first_visible_byte();
+        let sel = self.selection_range().unwrap_or(min..min);
         if !self.find_open {
-            self.find.refresh(&self.editor.text(), sel.start);
+            self.find
+                .refresh_min(&self.editor.text(), sel.start.max(min), min);
         }
         if let Some(r) = self.find.step(sel, forward) {
             self.select_match(r, cx);
@@ -432,8 +537,11 @@ impl EditorView {
     }
 
     fn select_match(&mut self, r: Range<usize>, cx: &mut Context<Self>) {
+        let min = self.first_visible_byte();
+        let start = r.start.max(min);
+        let end = r.end.max(start);
         self.editor
-            .set_selections(Selections::new(vec![Selection::new(r.start, r.end)]));
+            .set_selections(Selections::new(vec![Selection::new(start, end)]));
         self.after_move(cx);
     }
 
@@ -442,8 +550,9 @@ impl EditorView {
         self.frame.stale = true;
         self.verbatim = None;
         if self.find_open {
-            let from = self.selection_range().map_or(0, |r| r.start);
-            self.find.refresh(&self.editor.text(), from);
+            let min = self.first_visible_byte();
+            let from = self.selection_range().map_or(min, |r| r.start.max(min));
+            self.find.refresh_min(&self.editor.text(), from, min);
         }
     }
 
@@ -532,6 +641,7 @@ impl EditorView {
         let edits = self.editor.apply_remote(&text);
         self.map_marks(&edits);
         self.text_changed();
+        self.clamp_selections();
         self.base = hash;
         self.base_text = self.editor.buffer().clone();
         cx.notify();
@@ -653,11 +763,10 @@ impl EditorView {
         let base = self.base_text.text();
         let mine = self.editor.text();
         let merged = merge3(&base, &mine, &theirs_text);
-        let edits = self
-            .editor
-            .apply_merge(&merged.text, &base, &theirs_text);
+        let edits = self.editor.apply_merge(&merged.text, &base, &theirs_text);
         self.map_marks(&edits);
         self.text_changed();
+        self.clamp_selections();
         self.base = theirs_hash;
         let same = merged.text == theirs_text;
         self.base_text = if same {
@@ -856,10 +965,11 @@ impl EditorView {
         }
         self.cache.begin_frame();
         let count = self.editor.buffer().line_count();
-        self.top_line = self.top_line.min(count.saturating_sub(1));
+        let min_line = self.first_visible_line();
+        self.top_line = self.top_line.max(min_line).min(count.saturating_sub(1));
         let view_h = bounds.size.height;
 
-        while self.offset < px(0.0) && self.top_line > 0 {
+        while self.offset < px(0.0) && self.top_line > min_line {
             self.top_line -= 1;
             let h = self.laid(self.top_line, window).height();
             self.offset += h;
@@ -870,7 +980,7 @@ impl EditorView {
                 self.offset -= h;
                 self.top_line += 1;
             } else {
-                let least = if self.top_line == 0 {
+                let least = if self.top_line == min_line {
                     -self.head_h
                 } else {
                     px(0.0)
@@ -899,8 +1009,8 @@ impl EditorView {
             y += h;
             ix += 1;
         }
-        let head_y =
-            (self.top_line == 0 && self.offset < px(0.0)).then(|| -self.offset - self.head_h);
+        let head_y = (self.top_line == min_line && self.offset < px(0.0))
+            .then(|| -self.offset - self.head_h);
         let foot_y = (ix == count && y < view_h).then_some(y);
         self.frame = Frame {
             bounds,
@@ -921,16 +1031,17 @@ impl EditorView {
     }
 
     fn scroll_to_caret(&mut self, view_h: Pixels, window: &Window) {
-        let head = self.head();
+        let min_line = self.first_visible_line();
+        let head = self.head().max(self.first_visible_byte());
         let buf = self.editor.buffer();
-        let c = buf.byte_to_line(head);
+        let c = buf.byte_to_line(head).max(min_line);
         let c_start = buf.line_to_byte(c);
         let laid = self.laid(c, window);
         let caret_top = laid.position_at(head - c_start, self.upstream).y;
         let caret_bottom = caret_top + laid.row_h;
         if c < self.top_line || (c == self.top_line && caret_top < self.offset) {
             self.top_line = c;
-            self.offset = if c == 0 {
+            self.offset = if c == min_line {
                 caret_top - self.head_h
             } else {
                 caret_top
@@ -949,12 +1060,16 @@ impl EditorView {
         }
         let mut top = c;
         let mut line_y = view_h - caret_bottom;
-        while line_y > px(0.0) && top > 0 {
+        while line_y > px(0.0) && top > min_line {
             top -= 1;
             line_y -= self.laid(top, window).height();
         }
         self.top_line = top;
-        let least = if top == 0 { -self.head_h } else { px(0.0) };
+        let least = if top == min_line {
+            -self.head_h
+        } else {
+            px(0.0)
+        };
         self.offset = (-line_y).max(least);
     }
 
@@ -967,11 +1082,12 @@ impl EditorView {
     /// The byte is a char boundary of the current text, also when the text changed
     /// after the last frame.
     fn hit_at(&self, p: Point<Pixels>, floor: bool) -> (usize, bool) {
+        let min_byte = self.first_visible_byte();
         let o = self.frame.bounds.origin;
         let local = point(p.x - o.x, p.y - o.y);
         let lines = &self.frame.lines;
         let Some(first) = lines.first() else {
-            return (0, false);
+            return (min_byte, false);
         };
         let stale = self.frame.stale;
         let line_start = |l: &FrameLine| {
@@ -982,7 +1098,7 @@ impl EditorView {
             }
         };
         if local.y < first.y {
-            return (self.snap(line_start(first)), false);
+            return (self.snap(line_start(first)).max(min_byte), false);
         }
         let line = lines
             .iter()
@@ -994,7 +1110,10 @@ impl EditorView {
         } else {
             line.laid.len()
         };
-        (self.snap(line_start(line) + at.min(len)), up && !stale)
+        (
+            self.snap(line_start(line) + at.min(len)).max(min_byte),
+            up && !stale,
+        )
     }
 
     /// `byte` clamped to the text and moved back onto a char boundary.
@@ -1025,6 +1144,7 @@ impl EditorView {
         self.text_changed();
         self.upstream = false;
         self.map_marks(edits);
+        self.clamp_selections();
         self.dirty = true;
         self.fails = 0;
         self.retry_task = None;
@@ -1376,6 +1496,7 @@ impl EditorView {
             } else {
                 self.editor.move_by(mo);
             }
+            self.clamp_selections();
             self.after_move(cx);
             return true;
         }
@@ -1383,23 +1504,84 @@ impl EditorView {
             let plan = this.planned_edits(Some(m), 0);
             this.edit_with(plan, |ed| f(ed, now))
         };
+        let backspace = |this: &mut Self, m: Motion, f: fn(&mut Editor, Instant) -> bool| {
+            this.clamp_selections();
+            let min = this.first_visible_byte();
+            let mut pinned_at_min = false;
+            if min > 0 {
+                let mut movable = Vec::new();
+                for s in this.editor.selections().iter() {
+                    if s.is_empty() && s.head <= min {
+                        pinned_at_min = true;
+                    } else {
+                        movable.push(*s);
+                    }
+                }
+                if movable.is_empty() {
+                    return None;
+                }
+                if pinned_at_min {
+                    this.editor.set_selections(Selections::new(movable));
+                }
+            }
+            if min > 0 && m == Motion::WordLeft {
+                let buf = this.editor.buffer();
+                let mut adjusted = false;
+                let list: Vec<Selection> = this
+                    .editor
+                    .selections()
+                    .iter()
+                    .map(|s| {
+                        if s.is_empty()
+                            && s.head > min
+                            && motion::apply(buf, *s, m, false).head < min
+                        {
+                            adjusted = true;
+                            Selection::new(s.head, min)
+                        } else {
+                            *s
+                        }
+                    })
+                    .collect();
+                if adjusted {
+                    this.editor.set_selections(Selections::new(list));
+                }
+            }
+            let res = delete(this, m, f);
+            if pinned_at_min {
+                let mut list: Vec<Selection> = this.editor.selections().iter().copied().collect();
+                list.insert(0, Selection::new(min, min));
+                this.editor.set_selections(Selections::new(list));
+            }
+            res
+        };
         let insert = |this: &mut Self, text: &str| {
             let plan = this.planned_edits(None, text.len());
             this.edit_with(plan, |ed| ed.insert(text, now))
         };
+        self.clamp_selections();
         let edits = match e.keystroke.key.as_str() {
             "backspace" if cmd => {
                 self.editor.extend_by(Motion::LineStart);
-                delete(self, Motion::CharLeft, Editor::backspace)
+                backspace(self, Motion::CharLeft, Editor::backspace)
             }
-            "backspace" if alt => delete(self, Motion::WordLeft, Editor::backspace_word),
-            "backspace" => delete(self, Motion::CharLeft, Editor::backspace),
+            "backspace" if alt => backspace(self, Motion::WordLeft, Editor::backspace_word),
+            "backspace" => backspace(self, Motion::CharLeft, Editor::backspace),
             "delete" if alt => delete(self, Motion::WordRight, Editor::delete_word_forward),
             "delete" => delete(self, Motion::CharRight, Editor::delete_forward),
             "enter" if !cmd => insert(self, "\n"),
             "tab" if !cmd && !alt => insert(self, TAB),
             "a" if cmd && !shift => {
-                self.editor.select_all();
+                let min = self.first_visible_byte();
+                if min > 0 {
+                    self.editor
+                        .set_selections(Selections::new(vec![Selection::new(
+                            min,
+                            self.editor.buffer().len(),
+                        )]));
+                } else {
+                    self.editor.select_all();
+                }
                 self.after_move(cx);
                 return true;
             }
@@ -1777,6 +1959,7 @@ impl EditorView {
             self.editor
                 .set_selections(Selections::new(vec![Selection::new(r.start, r.end)]));
         }
+        self.clamp_selections();
         self.marked = None;
         let now = self.now(cx);
         let plan = self.planned_edits(None, text.len());
@@ -1855,6 +2038,7 @@ impl EntityInputHandler for EditorView {
             });
         self.editor
             .set_selections(Selections::new(vec![Selection::new(r.start, r.end)]));
+        self.clamp_selections();
         let r = self
             .editor
             .selections()
