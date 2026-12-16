@@ -22,6 +22,7 @@ pub enum TriggerKind {
     WikiLink,
     Tag,
     Slash,
+    Callout,
 }
 
 /// Active inline completion trigger and its byte start on the current line.
@@ -317,8 +318,31 @@ fn prefix_trigger(
     preceded_ok.then_some((start_col, &line[query_start..]))
 }
 
-/// Detects an active wiki-link, tag, or slash completion trigger before the caret.
+/// Detects `> [!kind` before the caret: the `[!` that opens a callout header and its query.
+fn callout_trigger(line: &str) -> Option<Trigger> {
+    let mut rest = line.trim_start();
+    if !rest.starts_with('>') {
+        return None;
+    }
+    while let Some(r) = rest.strip_prefix('>') {
+        rest = r.trim_start_matches(' ');
+    }
+    let query = rest.strip_prefix("[!")?;
+    query
+        .bytes()
+        .all(|b| b.is_ascii_alphabetic())
+        .then(|| Trigger {
+            kind: TriggerKind::Callout,
+            start_col: line.len() - rest.len(),
+            query: query.to_string(),
+        })
+}
+
+/// Detects an active wiki-link, tag, slash or callout completion trigger before the caret.
 pub fn detect_trigger(line_before_caret: &str) -> Option<Trigger> {
+    if let Some(t) = callout_trigger(line_before_caret) {
+        return Some(t);
+    }
     if let Some(open) = line_before_caret.rfind("[[") {
         let after = &line_before_caret[open + 2..];
         if !after.contains("]]") && !after.contains('\n') {
@@ -691,5 +715,35 @@ mod tests {
         assert_eq!(detect_trigger("a/b"), None);
         assert_eq!(detect_trigger("/cmd "), None);
         assert_eq!(detect_trigger("/café"), None);
+    }
+
+    #[test]
+    fn detects_callout_and_note_embed_triggers() {
+        let callout = |start_col: usize, query: &str| {
+            Some(Trigger {
+                kind: TriggerKind::Callout,
+                start_col,
+                query: query.to_string(),
+            })
+        };
+        assert_eq!(detect_trigger("> [!"), callout(2, ""));
+        assert_eq!(detect_trigger("> [!ti"), callout(2, "ti"));
+        assert_eq!(detect_trigger(">[!Warn"), callout(1, "Warn"));
+        assert_eq!(detect_trigger("  > [!n"), callout(4, "n"));
+        assert_eq!(detect_trigger("> > [!c"), callout(4, "c"));
+        assert_eq!(detect_trigger("> [!tip] "), None);
+        assert_eq!(detect_trigger("> [!tip]"), None);
+        assert_eq!(detect_trigger("[!tip"), None);
+        assert_eq!(detect_trigger("> [!ti1"), None);
+        assert_eq!(detect_trigger("> text [!ti"), None);
+
+        assert_eq!(
+            detect_trigger("![[plan"),
+            Some(Trigger {
+                kind: TriggerKind::WikiLink,
+                start_col: 1,
+                query: "plan".to_string(),
+            })
+        );
     }
 }

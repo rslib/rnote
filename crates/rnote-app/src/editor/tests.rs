@@ -3279,7 +3279,7 @@ fn a_wiki_link_popup_filters_moves_and_inserts_once(cx: &mut TestAppContext) {
     offer(&view, cx);
     cx.simulate_input("[[amm");
     assert_eq!(labels(&view, cx), ["Gamma"]);
-    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("enter");
     assert_eq!(text(&view, cx), "[[Gamma]]");
 
     let (view, cx) = open(cx, "");
@@ -3294,6 +3294,127 @@ fn a_wiki_link_popup_filters_moves_and_inserts_once(cx: &mut TestAppContext) {
         "[[b\n]]",
         "with no popup Enter breaks the line"
     );
+}
+
+fn selected(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> usize {
+    cx.update(|_, cx| {
+        view.read(cx)
+            .completion
+            .as_ref()
+            .map_or(usize::MAX, |c| c.selected)
+    })
+}
+
+#[gpui_kit::test]
+fn tab_and_shift_tab_cycle_the_popup_and_enter_takes_the_pick(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    offer(&view, cx);
+    cx.simulate_input("[[");
+    assert_eq!(selected(&view, cx), 0);
+    cx.simulate_keystrokes("tab");
+    assert_eq!(selected(&view, cx), 1);
+    assert_eq!(text(&view, cx), "[[]]", "tab types no spaces");
+    cx.simulate_keystrokes("tab tab tab");
+    assert_eq!(selected(&view, cx), 0, "tab wraps around");
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(selected(&view, cx), 3, "shift-tab goes back and wraps");
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(selected(&view, cx), 2);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), "[[Gamma]]");
+    assert!(labels(&view, cx).is_empty());
+
+    let (view, cx) = open(cx, "");
+    offer(&view, cx);
+    cx.simulate_input("[[");
+    cx.simulate_keystrokes("tab escape");
+    assert!(labels(&view, cx).is_empty());
+    assert_eq!(text(&view, cx), "[[]]");
+}
+
+#[gpui_kit::test]
+fn enter_with_the_function_flag_or_a_typed_newline_takes_the_pick(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    cx.simulate_input("/divide");
+    assert_eq!(labels(&view, cx), ["Divider"]);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), "---");
+    assert!(labels(&view, cx).is_empty());
+
+    let (view, cx) = open(cx, "");
+    cx.simulate_input("/divide");
+    cx.simulate_keystrokes("fn-enter");
+    assert_eq!(text(&view, cx), "---", "fn-enter is still Enter");
+
+    let (view, cx) = open(cx, "");
+    cx.simulate_input("/divide");
+    cx.simulate_input("\n");
+    assert_eq!(
+        text(&view, cx),
+        "---",
+        "a newline from the IME takes the pick"
+    );
+
+    let (view, cx) = open(cx, "");
+    cx.simulate_input("/divide");
+    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), "---");
+}
+
+#[gpui_kit::test]
+fn a_callout_popup_takes_the_auto_closed_bracket(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    cx.simulate_input("> [");
+    assert_eq!(text(&view, cx), "> []");
+    cx.simulate_input("!");
+    assert_eq!(
+        labels(&view, cx),
+        ["Note", "Tip", "Important", "Warning", "Caution"]
+    );
+    cx.simulate_input("ti");
+    assert_eq!(labels(&view, cx), ["Tip", "Caution"]);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), "> [!tip] ");
+    assert_eq!(head(&view, cx), 9);
+    assert!(labels(&view, cx).is_empty());
+
+    let (view, cx) = open(cx, "");
+    cx.simulate_input("> [!");
+    cx.simulate_keystrokes("tab tab");
+    assert_eq!(selected(&view, cx), 2);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), "> [!important] ");
+
+    let (view, cx) = open(cx, "");
+    cx.simulate_input("> [!");
+    cx.simulate_keystrokes("escape");
+    assert!(labels(&view, cx).is_empty());
+    assert_eq!(text(&view, cx), "> [!]");
+}
+
+#[gpui_kit::test]
+fn a_note_embed_popup_gives_one_pair_of_brackets(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    offer(&view, cx);
+    cx.simulate_input("![[");
+    assert_eq!(text(&view, cx), "![[]]");
+    cx.simulate_input("be");
+    assert_eq!(labels(&view, cx), ["Beta"]);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), "![[Beta]]");
+    assert_eq!(head(&view, cx), 9);
+
+    let (view, cx) = open(cx, "");
+    offer(&view, cx);
+    cx.simulate_input("/embed");
+    assert_eq!(labels(&view, cx), ["Note embed"]);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), "![[]]");
+    assert_eq!(head(&view, cx), 3);
+    assert_eq!(labels(&view, cx).len(), 4, "the note list opens inside");
+    cx.simulate_keystrokes("down enter");
+    assert_eq!(text(&view, cx), "![[Beta]]");
 }
 
 #[gpui_kit::test]
@@ -3647,7 +3768,7 @@ fn accepting_a_slash_command_puts_the_caret_inside_the_block(cx: &mut TestAppCon
     let (view, cx) = open(cx, "a ");
     at_end(&view, cx);
     cx.simulate_input("/task");
-    cx.simulate_keystrokes("tab");
+    cx.simulate_keystrokes("enter");
     assert_eq!(text(&view, cx), "a - [ ] ");
     assert_eq!(head(&view, cx), 8);
 
@@ -3731,7 +3852,7 @@ fn a_callout_header_hides_its_tag_and_shows_the_label_in_bold() {
     assert_eq!(b.len(), "Heads up".len());
     assert!(
         b.iter()
-            .all(|x| x.2.weight == s.strong_weight && x.0 == s.ink)
+            .all(|x| x.2.weight == s.strong_weight && x.0 == s.callout_warning)
     );
 
     let plain = styled_as("> [!note]", None, Show::Preview);
@@ -3740,7 +3861,11 @@ fn a_callout_header_hides_its_tag_and_shows_the_label_in_bold() {
         "Note".len(),
         "a header with no title shows its kind"
     );
-    assert!(plain.iter().all(|x| x.2.weight == s.strong_weight));
+    assert!(
+        plain
+            .iter()
+            .all(|x| x.2.weight == s.strong_weight && x.0 == s.callout_note)
+    );
 
     let on_caret = styled_as("> [!note] T", None, Show::Marks);
     assert_eq!(on_caret.len(), "> [!note] T".len());
@@ -3766,6 +3891,67 @@ fn a_callout_header_draws_a_bar_and_names_its_kind(cx: &mut TestAppContext) {
         Some(blocks::CalloutKind::Tip)
     );
     assert_eq!(shown(&view, 3, cx), "Tip");
+}
+
+#[test]
+fn each_callout_kind_has_its_own_color_in_both_themes() {
+    use blocks::CalloutKind::{Caution, Important, Note, Tip, Warning};
+    use layout::Show;
+    for s in [EditorStyle::default_light(), EditorStyle::default_dark()] {
+        let colors = [Note, Tip, Important, Warning, Caution].map(|k| s.callout_color(k));
+        for (i, a) in colors.iter().enumerate() {
+            assert_ne!(*a, gpui_kit::Hsla::default());
+            assert_ne!(*a, s.ink);
+            assert_ne!(*a, s.muted);
+            for b in &colors[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+    }
+    let s = EditorStyle::default_light();
+    for (tag, kind) in [
+        ("note", Note),
+        ("tip", Tip),
+        ("important", Important),
+        ("warning", Warning),
+        ("caution", Caution),
+    ] {
+        let b = styled_as(&format!("> [!{tag}] T"), None, Show::Preview);
+        assert!(b.iter().all(|x| x.0 == s.callout_color(kind)), "{tag}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_callout_body_bar_takes_the_color_of_its_header(cx: &mut TestAppContext) {
+    let (view, cx) = open(
+        cx,
+        "x\n> [!tip] T\n> one\n> two\n\n> plain\n> [!caution]\n> body\n\n> [!bogus]\n> after",
+    );
+    let bar = |ix: usize, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            view.read(cx)
+                .frame
+                .lines
+                .iter()
+                .find(|l| l.ix == ix)
+                .expect("line in view")
+                .bar
+        })
+    };
+    use blocks::CalloutKind::{Caution, Tip};
+    assert_eq!(bar(0, cx), None);
+    assert_eq!(bar(1, cx), Some(Tip));
+    assert_eq!(bar(2, cx), Some(Tip));
+    assert_eq!(bar(3, cx), Some(Tip));
+    assert_eq!(
+        bar(5, cx),
+        None,
+        "a plain quote after a gap keeps the muted bar"
+    );
+    assert_eq!(bar(6, cx), Some(Caution));
+    assert_eq!(bar(7, cx), Some(Caution));
+    assert_eq!(bar(9, cx), None, "an unknown kind is no callout");
+    assert_eq!(bar(10, cx), None, "a blank line ended the run");
 }
 
 fn line_y(view: &Entity<EditorView>, ix: usize, cx: &mut VisualTestContext) -> Pixels {

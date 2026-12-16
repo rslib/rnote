@@ -314,6 +314,8 @@ struct Attr {
     mono: bool,
     /// The syntax color of a fenced code token.
     tok: Option<TokenKind>,
+    /// The title of a callout: set in the callout's color.
+    accent: Option<CalloutKind>,
 }
 
 /// True when `text` is the note's first line and an H1 whose text is the note's title.
@@ -806,9 +808,13 @@ pub fn runs(
             a.hide = quote;
         });
     }
-    if let Some((marker, true, _)) = &callout {
+    if let Some((marker, true, head)) = &callout {
         set(&mut attr, marker.clone(), &hidden);
-        set(&mut attr, marker.end..text.len(), &|a| a.strong = true);
+        let kind = head.kind;
+        set(&mut attr, marker.end..text.len(), &|a| {
+            a.strong = true;
+            a.accent = Some(kind);
+        });
     }
     if parsed && !rule && display_math.is_none() {
         inline_marks(text, &mut attr);
@@ -839,6 +845,7 @@ pub fn runs(
             head.label.clone(),
             Attr {
                 strong: true,
+                accent: Some(head.kind),
                 ..Attr::default()
             },
         )),
@@ -960,7 +967,7 @@ fn run(len: usize, a: Attr, base: &Font, style: &EditorStyle) -> TextRun {
                 Some(TokenKind::Comment) => style.code_comment,
                 Some(TokenKind::Number) => style.code_number,
                 Some(TokenKind::Type) => style.code_type,
-                None => style.ink,
+                None => a.accent.map_or(style.ink, |k| style.callout_color(k)),
             }
         },
         background_color: a.highlight.then_some(style.highlight),

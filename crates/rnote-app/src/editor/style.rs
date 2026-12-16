@@ -1,3 +1,4 @@
+use super::blocks::CalloutKind;
 use gpui_kit::{FontWeight, Hsla, Pixels, SharedString, px, rgb, rgba};
 
 #[cfg(target_os = "macos")]
@@ -50,6 +51,12 @@ pub struct EditorStyle {
     pub code_comment: Hsla,
     pub code_number: Hsla,
     pub code_type: Hsla,
+    /// Bar and header colors of the five callout kinds.
+    pub callout_note: Hsla,
+    pub callout_tip: Hsla,
+    pub callout_important: Hsla,
+    pub callout_warning: Hsla,
+    pub callout_caution: Hsla,
     pub caret_width: Pixels,
 }
 
@@ -68,6 +75,11 @@ impl EditorStyle {
             code_comment: rgb(0x8A8F98).into(),
             code_number: rgb(0xB0642B).into(),
             code_type: rgb(0x2F6C8F).into(),
+            callout_note: rgb(0x4A6FA5).into(),
+            callout_tip: rgb(0x2E7D5B).into(),
+            callout_important: rgb(0x7B4B94).into(),
+            callout_warning: rgb(0xA8691E).into(),
+            callout_caution: rgb(0xB83C3C).into(),
             ..Self::base()
         }
     }
@@ -86,6 +98,11 @@ impl EditorStyle {
             code_comment: rgb(0x7D828A).into(),
             code_number: rgb(0xE0A070).into(),
             code_type: rgb(0x7FB5D6).into(),
+            callout_note: rgb(0x8FAEDD).into(),
+            callout_tip: rgb(0x7FC49E).into(),
+            callout_important: rgb(0xB99BD6).into(),
+            callout_warning: rgb(0xE0B063).into(),
+            callout_caution: rgb(0xE8837C).into(),
             ..Self::base()
         }
     }
@@ -118,7 +135,23 @@ impl EditorStyle {
             code_comment: Hsla::default(),
             code_number: Hsla::default(),
             code_type: Hsla::default(),
+            callout_note: Hsla::default(),
+            callout_tip: Hsla::default(),
+            callout_important: Hsla::default(),
+            callout_warning: Hsla::default(),
+            callout_caution: Hsla::default(),
             caret_width: px(2.0),
+        }
+    }
+
+    /// The accent of a callout of `kind`.
+    pub fn callout_color(&self, kind: CalloutKind) -> Hsla {
+        match kind {
+            CalloutKind::Note => self.callout_note,
+            CalloutKind::Tip => self.callout_tip,
+            CalloutKind::Important => self.callout_important,
+            CalloutKind::Warning => self.callout_warning,
+            CalloutKind::Caution => self.callout_caution,
         }
     }
 

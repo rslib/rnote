@@ -857,6 +857,21 @@ fn in_ranges(at: usize, ranges: &[Range<usize>]) -> bool {
     ranges.iter().any(|r| r.contains(&at))
 }
 
+/// Returns the callout kinds as `(name, label)`, filtered case-insensitively by `query`.
+pub fn callout_items(query: &str) -> Vec<(&'static str, &'static str)> {
+    let mut items = vec![
+        ("note", "Note"),
+        ("tip", "Tip"),
+        ("important", "Important"),
+        ("warning", "Warning"),
+        ("caution", "Caution"),
+    ];
+    let q = query.to_ascii_lowercase();
+    items.retain(|(name, _)| name.contains(&q));
+    items.sort_by_key(|(name, _)| !name.starts_with(&q));
+    items
+}
+
 /// Returns slash commands filtered case-insensitively by `query`, using `today` for `date`.
 pub fn slash_items(query: &str, today: &str) -> Vec<SlashItem> {
     let mut items = vec![
@@ -931,6 +946,12 @@ pub fn slash_items(query: &str, today: &str) -> Vec<SlashItem> {
             label: "Math block",
             insert: "$$\n\n$$".to_string(),
             caret_back: 3,
+        },
+        SlashItem {
+            name: "embed",
+            label: "Note embed",
+            insert: "![[]]".to_string(),
+            caret_back: 2,
         },
         SlashItem {
             name: "date",
@@ -1487,7 +1508,12 @@ mod tests {
     #[test]
     fn slash_commands_and_math_helpers() {
         let all = slash_items("", "2026-12-16");
-        assert_eq!(all.len(), 13);
+        assert_eq!(all.len(), 14);
+        let embed = all.iter().find(|i| i.name == "embed").unwrap();
+        assert_eq!(embed.insert, "![[]]");
+        assert_eq!(embed.caret_back, 2);
+        let divider = slash_items("divide", "2026-12-16");
+        assert_eq!(divider[0].insert, "---");
         let code = all.iter().find(|i| i.name == "code").unwrap();
         assert_eq!(code.insert, "```\n\n```");
         assert_eq!(code.caret_back, 4);
@@ -1536,5 +1562,21 @@ mod tests {
             "\u{2211} \u{220f} \u{222b} \u{2202} \u{2207} \u{00b1} \u{2213} \u{00d7} \u{00b7} \u{00f7} \u{2265} \u{2260} \u{2248} \u{2261} \u{2192} \u{2190} \u{21d4} \u{2282} \u{2286} \u{222a} \u{2229} \u{2205} \u{221a} \u{2026} \u{2026} \u{0391} \u{03a9}"
         );
         assert_eq!(pretty_math("caf\u{e9} \\"), "caf\u{e9} \\");
+    }
+
+    #[test]
+    fn callout_items_list_the_five_kinds_and_filter() {
+        let names = |q: &str| callout_items(q).iter().map(|i| i.0).collect::<Vec<_>>();
+        assert_eq!(
+            names(""),
+            ["note", "tip", "important", "warning", "caution"]
+        );
+        assert_eq!(names("TI"), ["tip", "caution"]);
+        assert_eq!(names("warn"), ["warning"]);
+        assert!(names("zzz").is_empty());
+        for (name, label) in callout_items("") {
+            let head = parse_callout_head(&format!("> [!{name}]")).unwrap();
+            assert_eq!(head.label, label);
+        }
     }
 }

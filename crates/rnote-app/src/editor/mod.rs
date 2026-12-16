@@ -64,6 +64,8 @@ const TASK_CORNER: f32 = 0.2;
 
 /// What Tab adds in front of a list line.
 const LIST_INDENT: &str = "  ";
+/// How many lines above a quote line the search for its callout header reaches.
+const CALLOUT_SCAN: usize = 64;
 /// The most items the completion popup lists.
 const COMPLETION_MAX: usize = 8;
 /// The completion popup's width, row height and gap under the caret, in px.
@@ -135,6 +137,8 @@ struct FrameLine {
     /// From the top of the text area.
     y: Pixels,
     laid: Rc<LaidLine>,
+    /// The callout whose color the quote bar takes: the line's own, or its header's above.
+    bar: Option<CalloutKind>,
 }
 
 /// What an embed line shows under its text.
@@ -1057,6 +1061,24 @@ impl EditorView {
         s
     }
 
+    /// The callout kind of quote line `ix`: its own, else that of the header that opens
+    /// the unbroken run of `>` lines above it.
+    fn callout_bar(&self, ix: usize, own: Option<CalloutKind>) -> Option<CalloutKind> {
+        if own.is_some() {
+            return own;
+        }
+        for up in (ix.saturating_sub(CALLOUT_SCAN)..ix).rev() {
+            let text = self.line_text(up);
+            if !text.trim_start().starts_with('>') {
+                return None;
+            }
+            if let Some(head) = blocks::parse_callout_head(&text) {
+                return Some(head.kind);
+            }
+        }
+        None
+    }
+
     fn laid(&mut self, ix: usize, window: &Window) -> Rc<LaidLine> {
         let text = self.line_text(ix);
         let start = self.editor.buffer().line_to_byte(ix);
@@ -1413,11 +1435,17 @@ impl EditorView {
             }
             let laid = self.laid(ix, window);
             let h = laid.height();
+            let bar = if laid.quote {
+                self.callout_bar(ix, laid.callout)
+            } else {
+                None
+            };
             lines.push(FrameLine {
                 ix,
                 start: self.editor.buffer().line_to_byte(ix),
                 y,
                 laid,
+                bar,
             });
             y += h;
             ix += 1;
@@ -2136,6 +2164,15 @@ impl EditorView {
         let items = match trigger.kind {
             TriggerKind::WikiLink => note_items(&self.notes, &trigger.query),
             TriggerKind::Tag => tag_items(&self.tags, &trigger.query),
+            TriggerKind::Callout => blocks::callout_items(&trigger.query)
+                .into_iter()
+                .map(|(name, label)| CompletionItem {
+                    label: label.to_string(),
+                    insert: format!("[!{name}] "),
+                    detail: None,
+                    caret_back: 0,
+                })
+                .collect(),
             TriggerKind::Slash => {
                 let today = crate::tasks_view::today_ymd();
                 blocks::slash_items(&trigger.query, &today)
@@ -2182,6 +2219,7 @@ impl EditorView {
             TriggerKind::WikiLink => "[[",
             TriggerKind::Tag => "#",
             TriggerKind::Slash => "/",
+            TriggerKind::Callout => "[!",
         };
         if at < from
             || !buf
@@ -2196,6 +2234,9 @@ impl EditorView {
             && buf.slice(at..at + 2).as_deref() == Some("]]")
         {
             to += 2;
+        }
+        if c.trigger.kind == TriggerKind::Callout && buf.slice(at..at + 1).as_deref() == Some("]") {
+            to += 1;
         }
         let now = self.now(cx);
         let insert = item.insert.clone();
@@ -2244,20 +2285,22 @@ impl EditorView {
 
     fn handle_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let m = &e.keystroke.modifiers;
-        if m.control || m.function {
-            return false;
-        }
         let (cmd, alt, shift) = (m.platform, m.alt, m.shift);
-        let now = self.now(cx);
-        if self.completion.is_some() && !cmd && !alt {
-            match e.keystroke.key.as_str() {
-                "down" | "up" if !shift => {
-                    self.step_completion(e.keystroke.key == "down");
+        // The Return key sets `function` on a Mac keyboard with Fn held or on the numpad.
+        if self.completion.is_some() && !m.control && !cmd && !alt {
+            match (e.keystroke.key.as_str(), shift) {
+                ("tab", _) => {
+                    self.step_completion(!shift);
                     cx.notify();
                     return true;
                 }
-                "enter" | "tab" if !shift => return self.accept_completion(cx),
-                "escape" if !shift => {
+                (key @ ("down" | "up"), false) => {
+                    self.step_completion(key == "down");
+                    cx.notify();
+                    return true;
+                }
+                ("enter" | "return", false) => return self.accept_completion(cx),
+                ("escape", false) => {
                     self.completion = None;
                     cx.notify();
                     return true;
@@ -2265,6 +2308,10 @@ impl EditorView {
                 _ => {}
             }
         }
+        if m.control || m.function {
+            return false;
+        }
+        let now = self.now(cx);
         if cmd && alt && !shift {
             match e.keystroke.key.as_str() {
                 "[" => {
@@ -2691,11 +2738,7 @@ impl EditorView {
                 if l.laid.quote {
                     let h = l.laid.row_h * l.laid.rows() as f32;
                     let bar = Bounds::new(point(o.x, top), size(layout::QUOTE_BAR, h));
-                    let color = match l.laid.callout {
-                        Some(CalloutKind::Warning | CalloutKind::Caution) => style.rule,
-                        Some(_) => style.ink,
-                        None => style.muted,
-                    };
+                    let color = l.bar.map_or(style.muted, |k| style.callout_color(k));
                     window.paint_quad(fill(bar, color));
                 }
                 if let Some(t) = &l.laid.task {
@@ -3118,6 +3161,14 @@ impl EntityInputHandler for EditorView {
         cx: &mut Context<Self>,
     ) {
         let target = range.map(|r| self.range_from_utf16(&r));
+        if target.is_none()
+            && self.marked.is_none()
+            && self.completion.is_some()
+            && matches!(text, "\n" | "\r")
+            && self.accept_completion(cx)
+        {
+            return;
+        }
         if target.is_none() && self.marked.is_none() && text.len() == 1 && self.type_pair(text, cx)
         {
             return;
