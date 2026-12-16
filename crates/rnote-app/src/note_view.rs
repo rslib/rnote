@@ -4,9 +4,11 @@
 
 use std::rc::Rc;
 
+use gpui_kit::component::input::{Escape, Input, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, ClickEvent, FontWeight, Window, div, px};
+use gpui_kit::{AnyElement, App, ClickEvent, Entity, FontWeight, Window, div, px};
+use rnote_core::{PropValue, Property};
 
 use crate::editor::{Decor, EditorStyle};
 use crate::fonts::UI;
@@ -57,10 +59,14 @@ pub fn editor_style(look: &Look) -> EditorStyle {
     }
 }
 
-/// True when the note's first line is an H1 with the note's title, so the page
-/// shows that line as the title and no second one above it.
+/// True when the note's first line (after any YAML front matter) is an H1 with
+/// the note's title, so the page shows that line as the title and no second one above it.
 pub fn starts_with_title(text: &str, title: &str) -> bool {
-    let first = text.lines().next().unwrap_or("");
+    let body = rnote_core::strip_front_matter(text);
+    let first = body
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .unwrap_or("");
     first.strip_prefix("# ").is_some_and(|h| h.trim() == title)
 }
 
@@ -155,9 +161,29 @@ pub type OpenNote = Rc<dyn Fn(&str, bool, &mut App)>;
 /// Shows a folder in the sidebar's tree: the folder's path.
 pub type RevealFolder = Rc<dyn Fn(&str, &mut App)>;
 
+/// Callback invoked from the note header (start or cancel inline title rename).
+pub type TitleAction = Rc<dyn Fn(&mut Window, &mut App)>;
+
+/// What the title slot above the note shows.
+#[derive(Clone)]
+pub enum TitleHead {
+    /// Static title; clicking it starts inline rename.
+    Static(String, TitleAction),
+    /// Active inline rename input; Escape cancels, Enter/Blur commits.
+    Editing(Entity<InputState>, TitleAction),
+}
+
 /// The part above the note's first line: the folder path, then the title unless the
-/// note starts with it as an H1. A click on a folder of the path reveals it in the tree.
-pub fn head(path: &str, title: Option<String>, p: Palette, reveal: RevealFolder) -> Decor {
+/// note starts with it as an H1, then a compact properties strip when YAML front
+/// matter is present. A click on a folder reveals it in the tree; a click on the
+/// title renames the note inline.
+pub fn head(
+    path: &str,
+    title: Option<TitleHead>,
+    props: Rc<[Property]>,
+    p: Palette,
+    reveal: RevealFolder,
+) -> Decor {
     let crumb = crumb(path);
     Rc::new(move |_, _| {
         v_flex()
@@ -189,19 +215,111 @@ pub fn head(path: &str, title: Option<String>, p: Palette, reveal: RevealFolder)
                     })),
             )
             .child(div().h(px(CRUMB_GAP)))
-            .when_some(title.clone(), |d, t| {
-                d.child(
-                    div()
+            .when_some(title.clone(), |d, head_title| {
+                let el = match head_title {
+                    TitleHead::Static(t, on_rename) => div()
+                        .id("note-title")
+                        .cursor_text()
+                        .block_mouse_except_scroll()
                         .text_size(px(TITLE_PX))
                         .line_height(px(TITLE_PX * TITLE_LINE))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(fill(p.ink))
-                        .child(t),
-                )
-                .child(div().h(px(TITLE_GAP)))
+                        .child(t)
+                        .on_click(move |_, window, cx| on_rename(window, cx))
+                        .into_any_element(),
+                    TitleHead::Editing(input, on_cancel) => div()
+                        .id("note-title-edit")
+                        .w_full()
+                        .block_mouse_except_scroll()
+                        .border_b_1()
+                        .border_color(fill(p.hairline))
+                        .text_size(px(TITLE_PX))
+                        .line_height(px(TITLE_PX * TITLE_LINE))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(fill(p.ink))
+                        .on_action(move |_: &Escape, window, cx| on_cancel(window, cx))
+                        .child(
+                            Input::new(&input)
+                                .appearance(false)
+                                .bordered(false)
+                                .focus_bordered(false)
+                                .w_full(),
+                        )
+                        .into_any_element(),
+                };
+                d.child(el).child(div().h(px(TITLE_GAP)))
             })
+            .when(!props.is_empty(), |d| d.child(properties_strip(&props, p)))
             .into_any_element()
     })
+}
+
+/// Compact read-only strip of YAML front matter properties above the note text.
+fn properties_strip(props: &[Property], p: Palette) -> AnyElement {
+    v_flex()
+        .id("note-properties")
+        .w_full()
+        .py(px(8.0))
+        .px(px(10.0))
+        .mb(px(TITLE_GAP))
+        .rounded(px(6.0))
+        .bg(tint(p.ink, 0.03))
+        .border_1()
+        .border_color(fill(p.hairline))
+        .gap(px(4.0))
+        .font_family(UI)
+        .text_size(px(SMALL_PX))
+        .block_mouse_except_scroll()
+        .children(props.iter().map(|prop| {
+            let val_el: AnyElement = match &prop.value {
+                PropValue::List(items) => h_flex()
+                    .flex_1()
+                    .flex_wrap()
+                    .gap(px(4.0))
+                    .children(items.iter().map(|item| {
+                        div()
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(tint(p.ink, 0.06))
+                            .text_color(fill(p.ink))
+                            .child(item.clone())
+                    }))
+                    .into_any_element(),
+                PropValue::Bool(b) => div()
+                    .flex_1()
+                    .text_color(fill(p.muted))
+                    .child(if *b { "true" } else { "false" })
+                    .into_any_element(),
+                PropValue::Text(s) | PropValue::Number(s) => div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(fill(p.ink))
+                    .child(s.clone())
+                    .into_any_element(),
+                PropValue::Null => div()
+                    .flex_1()
+                    .text_color(fill(p.muted))
+                    .child("—")
+                    .into_any_element(),
+            };
+            h_flex()
+                .w_full()
+                .items_start()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_none()
+                        .w(px(104.0))
+                        .truncate()
+                        .text_color(fill(p.muted))
+                        .child(prop.key.clone()),
+                )
+                .child(val_el)
+        }))
+        .into_any_element()
 }
 
 /// The notes that link here, after the note: a 48 px gap, a hairline, "Linked from",
@@ -591,6 +709,8 @@ mod tests {
     fn a_first_h1_with_the_title_is_the_title() {
         assert!(starts_with_title("# Plan\n\ntext", "Plan"));
         assert!(starts_with_title("# Plan  \n", "Plan"));
+        assert!(starts_with_title("---\ntags: [a]\n---\n\n# Plan\ntext", "Plan"));
+        assert!(!starts_with_title("---\ntags: [a]\n---\nbody\n# Plan\n", "Plan"));
         assert!(!starts_with_title("# Plans\n", "Plan"));
         assert!(!starts_with_title("## Plan\n", "Plan"));
         assert!(!starts_with_title("text\n# Plan\n", "Plan"));

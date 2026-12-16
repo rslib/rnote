@@ -7,23 +7,26 @@ pub mod layout;
 #[cfg(test)]
 pub(crate) mod windows;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AsyncWindowContext, Bounds, ClickEvent, Context, Entity, EntityId, Focusable,
     Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, PlatformInput, Point,
-    Subscription, Task, WeakEntity, Window, WindowControlArea, anchored, deferred, div, px,
+    SharedString, Subscription, Task, WeakEntity, Window, WindowControlArea, anchored, deferred,
+    div, px,
 };
 
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::editor::bench::bench_key;
 use crate::editor::{EditorEvent, EditorStyle, EditorView};
-use crate::note_view::{self, StartAction};
+use crate::note_view::{self, StartAction, TitleHead};
 use crate::peek::{EDITOR_PEEK, Peek, card_place, peeker};
 use crate::sidebar;
 use crate::smoke;
@@ -136,6 +139,14 @@ pub enum WorkspaceEvent {
     RevealFolder(String),
 }
 
+/// Active inline title rename in a pane header.
+struct TitleRename {
+    pane: PaneId,
+    path: String,
+    input: Entity<InputState>,
+    _sub: Subscription,
+}
+
 /// One window's panes on a vault. Each window has its own layout; the vault's main
 /// window saves its layout for the next start.
 pub struct Workspace {
@@ -145,6 +156,10 @@ pub struct Workspace {
     /// The focused pane's editor takes the keyboard when it shows: set by an action on
     /// the panes, cleared when the tree takes the keyboard.
     pub focus_note: bool,
+    /// Active inline title rename, if any.
+    renaming_title: Option<TitleRename>,
+    /// Cached front matter properties per open note path, keyed by content hash.
+    props_cache: HashMap<String, (SharedString, Rc<[rnote_core::Property]>)>,
     /// The pane area of the last frame; none before the first.
     area: Option<PaneArea>,
     /// The user hid the sidebar on a window wide enough to keep it beside the page.
@@ -228,6 +243,8 @@ impl Workspace {
             id: cx.entity_id(),
             layout,
             focus_note: true,
+            renaming_title: None,
+            props_cache: HashMap::new(),
             area: None,
             sidebar_hidden: false,
             eds: Editors::default(),
@@ -1653,6 +1670,101 @@ impl Workspace {
             .into_any_element()
     }
 
+    fn start_title_rename(
+        &mut self,
+        pane: PaneId,
+        path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_pane(pane, cx);
+        if self
+            .renaming_title
+            .as_ref()
+            .is_some_and(|r| r.pane == pane && r.path == path)
+        {
+            return;
+        }
+        let current = sidebar::tree::title(&path).to_string();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(current));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, ev: &InputEvent, _window, cx| match ev {
+                InputEvent::PressEnter { .. } => {
+                    let typed = input.read(cx).value().to_string();
+                    this.finish_title_rename(Some(typed), true, cx);
+                }
+                InputEvent::Blur => {
+                    let typed = input.read(cx).value().to_string();
+                    this.finish_title_rename(Some(typed), false, cx);
+                }
+                _ => {}
+            },
+        );
+        input.update(cx, |i, cx| {
+            i.focus(window, cx);
+            i.select_all(window, cx);
+        });
+        self.focus_note = false;
+        self.renaming_title = Some(TitleRename {
+            pane,
+            path,
+            input,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn finish_title_rename(
+        &mut self,
+        typed: Option<String>,
+        refocus: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(r) = self.renaming_title.take() else {
+            return;
+        };
+        if let Some(t) = typed
+            && t.trim() != sidebar::tree::title(&r.path)
+            && let Some(to) = sidebar::tree::renamed_path(&r.path, &t)
+        {
+            self.vault
+                .update(cx, |v, cx| v.rename_note(&r.path, &to, cx));
+        }
+        if refocus {
+            self.focus_note = true;
+        }
+        cx.notify();
+    }
+
+    fn reconcile_title_rename(&mut self, panes: &[PaneView], cx: &mut Context<Self>) {
+        let keep = self.renaming_title.as_ref().is_some_and(|r| {
+            panes.iter().any(|v| {
+                v.id == r.pane
+                    && v.focused
+                    && v.tabs.get(v.active) == Some(&r.path)
+                    && matches!(&v.body, Some(NoteBody::Text(text, _)) if !note_view::starts_with_title(text, sidebar::tree::title(&r.path)))
+            })
+        });
+        if !keep && let Some(r) = self.renaming_title.as_ref() {
+            let typed = r.input.read(cx).value().to_string();
+            self.finish_title_rename(Some(typed), false, cx);
+        }
+    }
+
+    fn cached_props(&mut self, path: &str, text: &str, hash: &SharedString) -> Rc<[rnote_core::Property]> {
+        if let Some((h, props)) = self.props_cache.get(path)
+            && h == hash
+        {
+            return props.clone();
+        }
+        let props: Rc<[rnote_core::Property]> = rnote_core::parse_front_matter(text).into();
+        self.props_cache
+            .insert(path.to_string(), (hash.clone(), props.clone()));
+        props
+    }
+
     fn pane(
         &mut self,
         v: &PaneView,
@@ -1682,16 +1794,44 @@ impl Workspace {
                         };
                         let ed = self.editor(&key, (text, hash), &style, page.text_w, window, cx);
                         let back = self.vault.update(cx, |v, cx| v.backlinks(path, cx));
+                        let head_title = (!first_is_title).then(|| {
+                            if let Some(r) = self
+                                .renaming_title
+                                .as_ref()
+                                .filter(|r| r.pane == id && r.path == *path)
+                            {
+                                let ws = cx.entity().downgrade();
+                                let on_cancel: note_view::TitleAction =
+                                    Rc::new(move |_window, cx| {
+                                        let _ = ws.update(cx, |this, cx| {
+                                            this.finish_title_rename(None, true, cx);
+                                        });
+                                    });
+                                TitleHead::Editing(r.input.clone(), on_cancel)
+                            } else {
+                                let ws = cx.entity().downgrade();
+                                let p_path = path.clone();
+                                let on_rename: note_view::TitleAction =
+                                    Rc::new(move |window, cx| {
+                                        let _ = ws.update(cx, |this, cx| {
+                                            this.start_title_rename(id, p_path.clone(), window, cx);
+                                        });
+                                    });
+                                TitleHead::Static(title, on_rename)
+                            }
+                        });
+                        let props = self.cached_props(path, text, hash);
                         let head = note_view::head(
                             path,
-                            (!first_is_title).then_some(title),
+                            head_title,
+                            props,
                             p,
                             self.reveal_folder(cx),
                         );
                         let foot =
                             note_view::foot(&back, p, self.open_listed(cx), peeker(&self.vault));
                         ed.update(cx, |e, _| e.set_decor(Some(head), foot));
-                        if v.focused && self.focus_note {
+                        if v.focused && self.focus_note && self.renaming_title.is_none() {
                             window.focus(&ed.focus_handle(cx), cx);
                             self.focus_note = false;
                         }
@@ -1950,6 +2090,9 @@ impl Render for Workspace {
             .flat_map(|v| v.tabs.iter().map(move |t| (v.id, t.clone())))
             .collect();
         self.sweep(&open, cx);
+        self.props_cache
+            .retain(|p, _| open.iter().any(|(_, path)| path == p));
+        self.reconcile_title_rename(&panes, cx);
         let lone = match &root {
             Node::Pane(id) => panes.iter().find(|v| v.id == *id),
             Node::Split { .. } => None,
