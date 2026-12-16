@@ -3,6 +3,7 @@
 
 mod hash;
 mod parse;
+mod props;
 mod resolve;
 mod scan;
 mod task;
@@ -12,11 +13,14 @@ pub use parse::{
     Block, BlockKind, Heading, Link, Note, PropValue, Property, Subpath, parse, parse_front_matter,
     strip_front_matter,
 };
+pub use props::{
+    PropNode, PropScalar, PropStep, add_map_entry, emit_yaml_map, parse_front_matter_tree,
+    push_list_item, remove_prop_at, scalar_from_input, set_prop_at,
+};
 pub use resolve::{Resolution, link_key, link_matches, name_key, note_key, pick, strip_md};
 pub use scan::split_alias;
 pub use task::{
     RepeatKind, RepeatUnit, Repeater, TaskItem, TaskPriority, TaskStatus, date_from_unix_days,
     format_ymd, front_matter_status, normalize_ymd, parse_task_items, parse_ymd,
-    set_front_matter_property, set_front_matter_status, toggle_checkbox_line,
-    toggle_checkbox_line_matching,
+    set_front_matter_status, toggle_checkbox_line, toggle_checkbox_line_matching,
 };

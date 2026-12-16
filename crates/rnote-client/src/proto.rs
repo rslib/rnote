@@ -3,6 +3,18 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Raised when an `Op` or its reply changes in a way an older engine cannot serve.
+/// A client restarts an engine that reports a lower number in its `status` reply.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// The part of the `status` reply that a client reads. An engine from before the
+/// check sends no `protocol`, which reads as 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct StatusReply {
+    #[serde(default)]
+    pub protocol: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub id: u64,

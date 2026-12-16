@@ -5,7 +5,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use rnote_engine::client::{CallError, Client, Subscription};
-use rnote_engine::proto::{ChangeRecord, ErrorKind, Event, Op};
+use rnote_engine::proto::{ChangeRecord, ErrorKind, Event, Op, PROTOCOL_VERSION};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -123,6 +123,7 @@ async fn serves_a_vault_over_the_socket() {
     let status = call(&mut c, None, None, Op::Status).await;
     assert_eq!(status["vaults"][0]["name"], name.as_str());
     assert_eq!(status["vaults"][0]["ready"], true);
+    assert_eq!(status["protocol"], PROTOCOL_VERSION);
 
     let list = call(
         &mut c,
@@ -661,4 +662,87 @@ async fn a_subscriber_hears_when_the_agents_change_once_per_burst() {
         got = next_agents(&mut sub).await;
     }
     assert!(got.is_empty(), "{got:?}");
+}
+
+/// An engine that answers `status` without a `protocol`, like one from before the check.
+/// With `stops` it leaves on `shutdown`; without, it ignores it.
+fn stale_engine(sock: &Path, stops: bool) -> tokio::task::JoinHandle<()> {
+    let listener = tokio::net::UnixListener::bind(sock).unwrap();
+    let sock = sock.to_path_buf();
+    tokio::spawn(async move {
+        loop {
+            let (s, _) = listener.accept().await.unwrap();
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r);
+            let mut line = String::new();
+            while r.read_line(&mut line).await.unwrap() > 0 {
+                let v: Value = serde_json::from_str(&line).unwrap();
+                line.clear();
+                let ok = if v["op"] == "status" {
+                    r#"{"pid":1,"vaults":[]}"#
+                } else {
+                    "{}"
+                };
+                let reply = format!("{{\"id\":{},\"ok\":{ok}}}\n", v["id"]);
+                w.write_all(reply.as_bytes()).await.unwrap();
+                if stops && v["op"] == "shutdown" {
+                    std::fs::remove_file(&sock).unwrap();
+                    return;
+                }
+            }
+        }
+    })
+}
+
+#[tokio::test]
+async fn a_stale_engine_is_replaced_by_a_current_one() {
+    let d = Dirs::new();
+    let sock = d.run.path().join("engine.sock");
+    let stale = stale_engine(&sock, true);
+    let mut old = Client::connect_to(&sock).await.unwrap();
+    let s = call(&mut old, None, None, Op::Status).await;
+    assert!(s.get("protocol").is_none());
+    drop(old);
+
+    let spawned = std::cell::RefCell::new(None);
+    let mut c = Client::connect_or_spawn_at(&sock, || {
+        *spawned.borrow_mut() = Some(Engine {
+            child: d.command().spawn()?,
+            sock: sock.clone(),
+        });
+        Ok(())
+    })
+    .await
+    .unwrap();
+    assert!(
+        spawned.borrow().is_some(),
+        "the stale engine was not replaced"
+    );
+    stale.await.unwrap();
+    let s = call(&mut c, None, None, Op::Status).await;
+    assert_eq!(s["protocol"], PROTOCOL_VERSION);
+}
+
+#[tokio::test]
+async fn a_current_engine_is_kept() {
+    let d = Dirs::new();
+    let e = d.start();
+    let mut c = Client::connect_or_spawn_at(&e.sock, || panic!("a current engine was replaced"))
+        .await
+        .unwrap();
+    let s = call(&mut c, None, None, Op::Status).await;
+    assert_eq!(s["protocol"], PROTOCOL_VERSION);
+}
+
+#[tokio::test]
+async fn a_stale_engine_that_does_not_stop_fails_without_a_second_start() {
+    let d = Dirs::new();
+    let sock = d.run.path().join("engine.sock");
+    let stale = stale_engine(&sock, false);
+    let err = Client::connect_or_spawn_at(&sock, || panic!("started beside a live engine"))
+        .await
+        .err()
+        .expect("a stale engine that stays must fail");
+    assert!(err.to_string().contains("did not stop"), "{err}");
+    stale.abort();
 }

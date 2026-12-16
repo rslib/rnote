@@ -10,7 +10,7 @@ use gpui_kit::{
     WeakEntity,
 };
 use rnote_client::proto::{ChangeRecord, ErrorKind, Event, Op, TasksReply};
-use rnote_core::Resolution;
+use rnote_core::{PropNode, PropScalar, PropStep, Resolution};
 
 use crate::engine::{
     Engine, EngineError, Feed, HistoryRow, NoteText as Read, Opened, Renamed, Watch, Written,
@@ -375,6 +375,51 @@ pub fn real_path(path: &str) -> Option<String> {
 /// The hash the engine gives `text` on disk, as hex.
 pub fn text_hash(text: &str) -> String {
     String::from_utf8_lossy(&rnote_core::hash(text.as_bytes()).hex()).into_owned()
+}
+
+/// One edit of a note's front matter tree, applied by [`Vault::edit_front_matter`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PropOp {
+    Set(Vec<PropStep>, PropNode),
+    Remove(Vec<PropStep>),
+    PushItem(Vec<PropStep>, PropNode),
+    AddEntry(Vec<PropStep>, String, PropNode),
+}
+
+impl PropOp {
+    /// `text` after the edit, or `text` itself when the edit changes nothing. A
+    /// task `status` goes through the task rules so `repeat` and `closed` stay in step.
+    pub fn apply(&self, text: &str, today: &str) -> String {
+        match self {
+            PropOp::Set(path, node) => {
+                if let ([PropStep::Key(key)], PropNode::Scalar(PropScalar::Text(s))) =
+                    (path.as_slice(), node)
+                    && key.eq_ignore_ascii_case("status")
+                    && let Some(st) = rnote_core::TaskStatus::parse(s.trim())
+                    && let Some(updated) = rnote_core::set_front_matter_status(text, st, today)
+                {
+                    return updated;
+                }
+                rnote_core::set_prop_at(text, path, node.clone())
+            }
+            PropOp::Remove(path) => rnote_core::remove_prop_at(text, path),
+            PropOp::PushItem(path, item) => rnote_core::push_list_item(text, path, item.clone()),
+            PropOp::AddEntry(path, key, node) => {
+                if path.is_empty()
+                    && key.eq_ignore_ascii_case("status")
+                    && let PropNode::Scalar(PropScalar::Text(s)) = node
+                    && let Some(st) = rnote_core::TaskStatus::parse(s.trim())
+                    && !rnote_core::parse_front_matter_tree(text)
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case(key))
+                    && let Some(updated) = rnote_core::set_front_matter_status(text, st, today)
+                {
+                    return updated;
+                }
+                rnote_core::add_map_entry(text, path, key, node.clone())
+            }
+        }
+    }
 }
 
 /// The text of one note as far as it is known.
@@ -830,15 +875,9 @@ impl Vault {
         .detach();
     }
 
-    /// Sets the front matter scalar `key` of `path` to `value`; an empty `value` removes it.
-    pub fn set_note_property(
-        &mut self,
-        path: &str,
-        key: &str,
-        value: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let (path, key, value) = (path.to_string(), key.to_string(), value.to_string());
+    /// Applies `op` to the front matter tree of `path` and writes the note back.
+    pub fn edit_front_matter(&mut self, path: &str, op: PropOp, cx: &mut Context<Self>) {
+        let path = path.to_string();
         let read = self.call::<Read>(Op::Read { path: path.clone() });
         cx.spawn(async move |this, cx| {
             let note = match read.await {
@@ -854,16 +893,7 @@ impl Vault {
                 let _ = this.update(cx, |v, cx| v.fail("Cannot edit read-only note".into(), cx));
                 return;
             }
-            let updated = if key.eq_ignore_ascii_case("status")
-                && let Some(st) = rnote_core::TaskStatus::parse(value.trim())
-            {
-                let today = crate::tasks_view::today_ymd();
-                rnote_core::set_front_matter_status(&note.text, st, &today).unwrap_or_else(|| {
-                    rnote_core::set_front_matter_property(&note.text, &key, &value)
-                })
-            } else {
-                rnote_core::set_front_matter_property(&note.text, &key, &value)
-            };
+            let updated = op.apply(&note.text, &crate::tasks_view::today_ymd());
             if updated == note.text {
                 return;
             }
@@ -2014,6 +2044,47 @@ fn next_page(page: &[ChangeRecord], limit: usize) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(k: &str) -> PropStep {
+        PropStep::Key(k.into())
+    }
+
+    fn text_node(s: &str) -> PropNode {
+        PropNode::Scalar(PropScalar::Text(s.into()))
+    }
+
+    #[test]
+    fn a_status_set_keeps_the_task_rules() {
+        let text = "---\nstatus: todo\n---\nbody\n";
+        let op = PropOp::Set(vec![key("Status")], text_node(" done "));
+        let done = op.apply(text, "2026-12-16");
+        assert!(done.contains("status: done\n"), "{done}");
+        assert!(
+            done.contains("closed: 2026-12-16\n"),
+            "closed is stamped: {done}"
+        );
+        let plain = PropOp::Set(vec![key("status")], text_node("waiting"));
+        assert!(
+            plain
+                .apply(text, "2026-12-16")
+                .contains("status: waiting\n")
+        );
+    }
+
+    #[test]
+    fn each_prop_op_edits_the_tree() {
+        let text = "---\ntags: [a]\nmeta:\n  k: v\n---\nbody\n";
+        let today = "2026-12-16";
+        let push = PropOp::PushItem(vec![key("tags")], text_node("b")).apply(text, today);
+        assert!(push.contains("b"), "{push}");
+        let add =
+            PropOp::AddEntry(vec![key("meta")], "n".into(), text_node("1")).apply(text, today);
+        assert!(add.contains("n:"), "{add}");
+        let gone = PropOp::Remove(vec![key("meta"), key("k")]).apply(text, today);
+        assert!(!gone.contains("k: v"), "{gone}");
+        let same = PropOp::Remove(vec![key("nope")]).apply(text, today);
+        assert_eq!(same, text, "a missing path changes nothing");
+    }
 
     fn rec(seq: Option<i64>) -> ChangeRecord {
         ChangeRecord {

@@ -11,13 +11,19 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 
 use crate::paths::{ensure_runtime_dir, socket_path};
-use crate::proto::{ErrorBody, Event, Op, Response};
+use crate::proto::{ErrorBody, Event, Op, PROTOCOL_VERSION, Response, StatusReply};
 
 /// Buffer capacity kept between calls, so one large note does not pin its memory.
 const KEEP_BUF: usize = 64 * 1024;
 
 /// How long a starter waits for a new engine's socket before one last try.
 const SPAWN_WAIT: Duration = Duration::from_secs(5);
+
+/// How long a starter waits for a stale engine to leave before it gives up.
+const STOP_WAIT: Duration = SPAWN_WAIT;
+
+/// How long a starter waits for `Status` or `Shutdown` on an existing engine.
+const HANDSHAKE_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, thiserror::Error)]
 pub enum CallError {
@@ -107,20 +113,68 @@ impl Client {
     }
 
     /// Connects, starting the engine when none answers: waits up to 5 s for its
-    /// socket, then tries once more.
+    /// socket, then tries once more. An engine with an older protocol is asked to
+    /// stop and is replaced, once.
     pub async fn connect_or_spawn() -> io::Result<Client> {
-        if let Ok(c) = Self::connect().await {
-            return Ok(c);
+        let sock = socket_path(&ensure_runtime_dir()?);
+        Self::connect_or_spawn_at(&sock, spawn_engine).await
+    }
+
+    /// Like `connect_or_spawn` for the socket `sock`, starting an engine with `spawn`.
+    pub async fn connect_or_spawn_at(
+        sock: &std::path::Path,
+        spawn: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<Client> {
+        if let Ok(mut c) = Self::connect_to(sock).await {
+            let proto = tokio::time::timeout(HANDSHAKE_WAIT, c.protocol())
+                .await
+                .map_err(|_| {
+                    io::Error::new(io::ErrorKind::TimedOut, "engine status timed out")
+                })??;
+            if proto >= PROTOCOL_VERSION {
+                return Ok(c);
+            }
+            let _ = tokio::time::timeout(HANDSHAKE_WAIT, c.call(None, None, &Op::Shutdown)).await;
+            drop(c);
+            let until = Instant::now() + STOP_WAIT;
+            loop {
+                match Self::connect_to(sock).await {
+                    Err(_) => break,
+                    Ok(mut live) => {
+                        if let Ok(Ok(p)) =
+                            tokio::time::timeout(HANDSHAKE_WAIT, live.protocol()).await
+                            && p >= PROTOCOL_VERSION
+                        {
+                            return Ok(live);
+                        }
+                        drop(live);
+                    }
+                }
+                if Instant::now() >= until {
+                    return Err(io::Error::other(
+                        "an engine with an older protocol is running and did not stop",
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
         }
-        spawn_engine()?;
+        spawn()?;
         let until = Instant::now() + SPAWN_WAIT;
         while Instant::now() < until {
             tokio::time::sleep(Duration::from_millis(25)).await;
-            if let Ok(c) = Self::connect().await {
+            if let Ok(c) = Self::connect_to(sock).await {
                 return Ok(c);
             }
         }
-        Self::connect().await
+        Self::connect_to(sock).await
+    }
+
+    async fn protocol(&mut self) -> io::Result<u32> {
+        let s: StatusReply = self
+            .call_as(None, None, &Op::Status)
+            .await
+            .map_err(io::Error::other)?;
+        Ok(s.protocol)
     }
 
     /// Sends one request and returns the raw JSON text of its result. The text

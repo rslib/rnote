@@ -2,13 +2,16 @@
 //! column, the notes that link to it after the text, and the start page of a pane
 //! with no note.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 
-use gpui_kit::component::input::{Escape, Input, InputState};
+use gpui_kit::component::input::{Escape, IndentInline, Input, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, ClickEvent, Entity, FontWeight, Window, div, px};
-use rnote_core::{PropValue, Property};
+use gpui_kit::{
+    AnyElement, App, ClickEvent, Entity, FontWeight, MouseButton, SharedString, Window, div, px,
+};
+use rnote_core::{PropNode, PropScalar, PropStep, scalar_from_input};
 
 use crate::editor::{Decor, EditorStyle};
 use crate::fonts::UI;
@@ -19,7 +22,7 @@ use crate::style::{
     PARA_GAP, Page, SMALL_PX, START_TOP, TITLE_GAP, TITLE_LINE, TITLE_PX, UI_PX,
 };
 use crate::theme::{Look, Palette, fill, tint};
-use crate::vault::NoteBody;
+use crate::vault::{NoteBody, PropOp};
 
 /// What a note with bytes that are not valid UTF-8 shows above its text.
 pub const LOSSY: &str = "This note is not valid UTF-8, so rnote opens it read-only.";
@@ -170,28 +173,133 @@ pub enum TitleHead {
     Editing(Entity<InputState>, TitleAction),
 }
 
-/// What a click on a property starts to edit.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PropTarget {
-    /// The value of the property `key`, which now reads `current`.
-    Value { key: String, current: String },
-    /// A new `key: value` property.
-    New,
+/// What a new property in the strip holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AddKind {
+    Text,
+    List,
+    Object,
 }
 
-/// Starts an inline property edit.
-pub type PropEditAction = Rc<dyn Fn(PropTarget, &mut Window, &mut App)>;
+/// The input row that is open in the strip.
+#[derive(Clone)]
+pub enum PropEditView {
+    /// The value of the scalar at `path`, which read `current` when the edit began.
+    Value {
+        path: Vec<PropStep>,
+        current: String,
+        input: Entity<InputState>,
+    },
+    /// A new entry in the map at `parent` (the root map when empty).
+    Entry {
+        parent: Vec<PropStep>,
+        key: Entity<InputState>,
+        val: Entity<InputState>,
+        kind: AddKind,
+    },
+    /// A new item at the end of the list at `list`.
+    Item {
+        list: Vec<PropStep>,
+        input: Entity<InputState>,
+    },
+}
+
+impl PropEditView {
+    /// The inputs of the row, the first one takes the focus.
+    pub fn inputs(&self) -> Vec<&Entity<InputState>> {
+        match self {
+            PropEditView::Value { input, .. } | PropEditView::Item { input, .. } => vec![input],
+            PropEditView::Entry { key, val, .. } => vec![key, val],
+        }
+    }
+
+    /// The op that the typed text makes, or None when there is nothing to write.
+    pub fn op(&self, cx: &App) -> Option<PropOp> {
+        let typed = |i: &Entity<InputState>| i.read(cx).value().to_string();
+        match self {
+            PropEditView::Value {
+                path,
+                current,
+                input,
+            } => value_op(path, current, &typed(input)),
+            PropEditView::Entry {
+                parent,
+                key,
+                val,
+                kind,
+            } => entry_op(parent, &typed(key), *kind, &typed(val)),
+            PropEditView::Item { list, input } => item_op(list, &typed(input)),
+        }
+    }
+}
+
+/// What a click in the strip asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PropIntent {
+    Edit(Vec<PropStep>, String),
+    AddEntry(Vec<PropStep>),
+    AddItem(Vec<PropStep>),
+    Kind(AddKind),
+    /// Tab in the name input of a new entry.
+    Tab,
+    Toggle(Vec<PropStep>),
+    Apply(PropOp),
+}
+
+/// Runs what a click in the strip asks for.
+pub type PropAction = Rc<dyn Fn(PropIntent, &mut Window, &mut App)>;
 
 /// The properties strip of a note and how it edits.
 #[derive(Clone)]
 pub struct PropsStrip {
-    pub props: Rc<[Property]>,
-    /// The input that is open, and what it edits.
-    pub editing: Option<(PropTarget, Entity<InputState>)>,
-    pub edit: PropEditAction,
+    pub props: Rc<[(String, PropNode)]>,
+    /// Paths of the maps and lists that the user folded.
+    pub collapsed: Rc<HashSet<Vec<PropStep>>>,
+    pub editing: Option<PropEditView>,
+    pub act: PropAction,
     pub cancel: TitleAction,
     /// Shows the raw YAML in the editor instead of the strip.
     pub raw: TitleAction,
+}
+
+/// The op that typing `typed` over the scalar at `path` makes, or None when the
+/// text did not change. Empty text removes the value.
+pub fn value_op(path: &[PropStep], current: &str, typed: &str) -> Option<PropOp> {
+    let typed = typed.trim();
+    if typed == current.trim() {
+        return None;
+    }
+    Some(if typed.is_empty() {
+        PropOp::Remove(path.to_vec())
+    } else {
+        PropOp::Set(path.to_vec(), PropNode::Scalar(scalar_from_input(typed)))
+    })
+}
+
+/// The op that a new entry row makes, or None when it has no name.
+pub fn entry_op(parent: &[PropStep], name: &str, kind: AddKind, value: &str) -> Option<PropOp> {
+    let name = name.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let node = match kind {
+        AddKind::Text => PropNode::Scalar(scalar_from_input(value)),
+        AddKind::List => PropNode::List(Vec::new()),
+        AddKind::Object => PropNode::Map(Vec::new()),
+    };
+    Some(PropOp::AddEntry(parent.to_vec(), name.to_string(), node))
+}
+
+/// The op that a new list item makes, or None when the text is empty.
+pub fn item_op(list: &[PropStep], typed: &str) -> Option<PropOp> {
+    let typed = typed.trim();
+    (!typed.is_empty())
+        .then(|| PropOp::PushItem(list.to_vec(), PropNode::Scalar(scalar_from_input(typed))))
+}
+
+/// True when every item is a scalar, so the list reads inline on one row.
+pub fn is_flat_list(items: &[PropNode]) -> bool {
+    items.iter().all(|i| matches!(i, PropNode::Scalar(_)))
 }
 
 /// What the page shows for the note's YAML front matter. The YAML is in the editor
@@ -311,131 +419,449 @@ fn properties_link(fold: TitleAction, p: Palette) -> AnyElement {
         .into_any_element()
 }
 
-/// A borderless input at the strip's type size on a hairline.
-fn strip_input(input: &Entity<InputState>, cancel: TitleAction, p: Palette) -> AnyElement {
-    div()
-        .flex_1()
-        .min_w_0()
-        .border_b_1()
-        .border_color(fill(p.hairline))
-        .on_action(move |_: &Escape, window, cx| cancel(window, cx))
-        .child(Styled::h(
+/// The deepest level of nested maps and lists that the strip draws open.
+const MAX_DEPTH: usize = 6;
+/// The width of the name column of a property row.
+const KEY_W: f32 = 92.0;
+/// Space left of the rows of a nested map or list.
+const NEST_PAD: f32 = 14.0;
+
+fn is_tag_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "tags" | "tag" | "labels" | "label"
+    )
+}
+
+fn child_path(path: &[PropStep], step: PropStep) -> Vec<PropStep> {
+    let mut out = path.to_vec();
+    out.push(step);
+    out
+}
+
+fn path_id(prefix: &str, path: &[PropStep]) -> SharedString {
+    let mut id = prefix.to_string();
+    for step in path {
+        match step {
+            PropStep::Key(k) => id.push_str(&format!("/k{}:{k}", k.len())),
+            PropStep::Index(i) => id.push_str(&format!("/i{i}")),
+        }
+    }
+    id.into()
+}
+
+fn scalar_text(s: &PropScalar) -> String {
+    match s {
+        PropScalar::Text(t) | PropScalar::Number(t) => t.clone(),
+        PropScalar::Bool(b) => b.to_string(),
+        PropScalar::Null => String::new(),
+    }
+}
+
+/// The rows of the properties strip: one per node, nested maps and lists indented
+/// under a left hairline.
+struct Rows<'a> {
+    strip: &'a PropsStrip,
+    p: Palette,
+}
+
+impl Rows<'_> {
+    fn node(
+        &self,
+        label: String,
+        path: Vec<PropStep>,
+        node: &PropNode,
+        depth: usize,
+    ) -> AnyElement {
+        match node {
+            PropNode::Scalar(s) => self.scalar_row(label, path, s),
+            PropNode::List(items) if is_flat_list(items) => self.flat_list_row(label, path, items),
+            PropNode::List(_) | PropNode::Map(_) => self.branch_row(label, path, node, depth),
+        }
+    }
+
+    fn name(&self, label: String) -> AnyElement {
+        div()
+            .flex_none()
+            .w(px(KEY_W))
+            .truncate()
+            .text_color(fill(self.p.muted))
+            .child(label)
+            .into_any_element()
+    }
+
+    fn quiet(&self, id: SharedString, text: &str, intent: PropIntent) -> AnyElement {
+        let (act, p) = (self.strip.act.clone(), self.p);
+        div()
+            .id(id)
+            .flex_none()
+            .text_color(fill(p.muted))
+            .cursor_pointer()
+            .hover(|d| d.text_color(fill(p.ink)))
+            .child(text.to_string())
+            .on_click(move |_, window, cx| act(intent.clone(), window, cx))
+            .into_any_element()
+    }
+
+    fn remove(&self, path: &[PropStep]) -> AnyElement {
+        self.quiet(
+            path_id("prop-rm", path),
+            "\u{d7}",
+            PropIntent::Apply(PropOp::Remove(path.to_vec())),
+        )
+    }
+
+    fn bare_input(&self, input: &Entity<InputState>) -> AnyElement {
+        Styled::h(
             Input::new(input)
                 .appearance(false)
                 .bordered(false)
                 .focus_bordered(false)
                 .p_0()
                 .text_size(px(SMALL_PX))
-                .text_color(fill(p.ink))
+                .text_color(fill(self.p.ink))
                 .w_full(),
             px(SMALL_PX * BODY_LINE),
-        ))
+        )
         .into_any_element()
-}
-
-/// The text that a click on a value puts in the input, or None for a list, which
-/// the strip shows but does not edit.
-fn editable_value(value: &PropValue) -> Option<String> {
-    match value {
-        PropValue::Text(s) | PropValue::Number(s) => Some(s.clone()),
-        PropValue::Bool(b) => Some(b.to_string()),
-        PropValue::Null => Some(String::new()),
-        PropValue::List(_) => None,
     }
-}
 
-/// Strip of YAML front matter properties on flat paper between thin hairlines (no
-/// gray panels or pills). A click on a value edits it; the last row adds a property
-/// or shows the raw YAML.
-fn properties_strip(strip: &PropsStrip, p: Palette) -> AnyElement {
-    let rows = strip.props.iter().enumerate().map(|(i, prop)| {
-        let is_tags = matches!(
-            prop.key.to_ascii_lowercase().as_str(),
-            "tags" | "tag" | "labels" | "label"
-        );
-        let editing = strip
-            .editing
-            .as_ref()
-            .filter(|(t, _)| matches!(t, PropTarget::Value { key, .. } if *key == prop.key));
-        let val_el: AnyElement = if let Some((_, input)) = editing {
-            strip_input(input, strip.cancel.clone(), p)
-        } else {
-            let shown = div().flex_1().min_w_0().truncate();
-            let shown = match &prop.value {
-                PropValue::List(items) => {
-                    let joined = if is_tags {
-                        items
-                            .iter()
-                            .map(|s| format!("#{}", s.trim_start_matches('#')))
-                            .collect::<Vec<_>>()
-                            .join("  ")
-                    } else {
-                        items.join(", ")
-                    };
-                    shown
-                        .text_color(fill(if is_tags { p.muted } else { p.ink }))
-                        .child(if joined.is_empty() {
-                            "\u{2014}".to_string()
-                        } else {
-                            joined
-                        })
-                }
-                PropValue::Bool(b) => shown.text_color(fill(p.muted)).child(b.to_string()),
-                PropValue::Text(s) | PropValue::Number(s) => {
-                    shown.text_color(fill(p.ink)).child(s.clone())
-                }
-                PropValue::Null => shown.text_color(fill(p.muted)).child("\u{2014}"),
-            };
-            match editable_value(&prop.value) {
-                Some(current) => {
-                    let edit = strip.edit.clone();
-                    let key = prop.key.clone();
-                    shown
-                        .id(("note-prop-value", i))
-                        .cursor_text()
+    /// A borderless input that closes on Escape; `width` None fills the row.
+    fn input(&self, input: &Entity<InputState>, width: Option<f32>) -> AnyElement {
+        let cancel = self.strip.cancel.clone();
+        let cell = match width {
+            Some(w) => div().flex_none().w(px(w)),
+            None => div().flex_1().min_w_0(),
+        };
+        cell.on_action(move |_: &Escape, window, cx| cancel(window, cx))
+            .child(self.bare_input(input))
+            .into_any_element()
+    }
+
+    fn scalar_row(&self, label: String, path: Vec<PropStep>, s: &PropScalar) -> AnyElement {
+        let p = self.p;
+        let editing = match &self.strip.editing {
+            Some(PropEditView::Value {
+                path: ep, input, ..
+            }) if *ep == path => Some(input),
+            _ => None,
+        };
+        let cell = if let Some(input) = editing {
+            self.input(input, None)
+        } else if let PropScalar::Bool(b) = s {
+            let act = self.strip.act.clone();
+            let toggled = PropOp::Set(path.clone(), PropNode::Scalar(PropScalar::Bool(!b)));
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .id(path_id("prop-bool", &path))
+                        .flex_none()
+                        .text_color(fill(p.ink))
+                        .cursor_pointer()
+                        .hover(|d| d.underline())
+                        .child(b.to_string())
                         .on_click(move |_, window, cx| {
-                            let target = PropTarget::Value {
-                                key: key.clone(),
-                                current: current.clone(),
-                            };
-                            edit(target, window, cx);
-                        })
-                        .into_any_element()
-                }
-                None => shown.into_any_element(),
-            }
+                            act(PropIntent::Apply(toggled.clone()), window, cx)
+                        }),
+                )
+                .into_any_element()
+        } else {
+            let act = self.strip.act.clone();
+            let current = scalar_text(s);
+            let (text, color) = if matches!(s, PropScalar::Null) {
+                ("\u{2014}".to_string(), p.muted)
+            } else {
+                (current.clone(), p.ink)
+            };
+            let edit_path = path.clone();
+            div()
+                .id(path_id("prop-val", &path))
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(fill(color))
+                .cursor_text()
+                .child(text)
+                .on_click(move |_, window, cx| {
+                    act(
+                        PropIntent::Edit(edit_path.clone(), current.clone()),
+                        window,
+                        cx,
+                    )
+                })
+                .into_any_element()
         };
         h_flex()
             .w_full()
             .items_start()
             .gap(px(12.0))
+            .child(self.name(label))
+            .child(cell)
+            .child(self.remove(&path))
+            .into_any_element()
+    }
+
+    fn flat_list_row(&self, label: String, path: Vec<PropStep>, items: &[PropNode]) -> AnyElement {
+        let p = self.p;
+        let tags = path.len() == 1 && matches!(&path[0], PropStep::Key(k) if is_tag_key(k));
+        let adding = match &self.strip.editing {
+            Some(PropEditView::Item { list, input }) if *list == path => Some(input),
+            _ => None,
+        };
+        let shown = items.iter().enumerate().map(|(i, item)| {
+            let at = child_path(&path, PropStep::Index(i));
+            let text = match item {
+                PropNode::Scalar(PropScalar::Null) => "\u{2014}".to_string(),
+                PropNode::Scalar(s) if tags => {
+                    format!("#{}", scalar_text(s).trim_start_matches('#'))
+                }
+                PropNode::Scalar(s) => scalar_text(s),
+                _ => String::new(),
+            };
+            let (color, rm) = (if tags { p.muted } else { p.ink }, self.remove(&at));
+            h_flex()
+                .flex_none()
+                .gap(px(2.0))
+                .child(div().text_color(fill(color)).child(text))
+                .child(rm)
+        });
+        let tail = match adding {
+            Some(input) => self.input(input, Some(120.0)),
+            None => self.quiet(
+                path_id("prop-push", &path),
+                "+",
+                PropIntent::AddItem(path.clone()),
+            ),
+        };
+        h_flex()
+            .w_full()
+            .items_start()
+            .gap(px(12.0))
+            .child(self.name(label))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .flex_wrap()
+                    .items_center()
+                    .gap_x(px(10.0))
+                    .gap_y(px(2.0))
+                    .children(shown)
+                    .child(tail),
+            )
+            .child(self.remove(&path))
+            .into_any_element()
+    }
+
+    fn branch_row(
+        &self,
+        label: String,
+        path: Vec<PropStep>,
+        node: &PropNode,
+        depth: usize,
+    ) -> AnyElement {
+        let p = self.p;
+        let (count, open, close) = match node {
+            PropNode::Map(e) => (e.len(), '{', '}'),
+            PropNode::List(i) => (i.len(), '[', ']'),
+            PropNode::Scalar(_) => return div().into_any_element(),
+        };
+        let collapsed = self.strip.collapsed.contains(&path);
+        let arrow = if collapsed { '\u{25b8}' } else { '\u{25be}' };
+        let act = self.strip.act.clone();
+        let toggle_path = path.clone();
+        let head = h_flex()
+            .w_full()
+            .items_start()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .id(path_id("prop-fold", &path))
+                    .flex_none()
+                    .w(px(KEY_W))
+                    .truncate()
+                    .text_color(fill(p.muted))
+                    .cursor_pointer()
+                    .hover(|d| d.text_color(fill(p.ink)))
+                    .child(format!("{arrow} {label}"))
+                    .on_click(move |_, window, cx| {
+                        act(PropIntent::Toggle(toggle_path.clone()), window, cx)
+                    }),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_color(fill(p.muted))
+                    .when(collapsed, |d| d.child(format!("{open}{count}{close}"))),
+            )
+            .child(self.remove(&path));
+        let body = (!collapsed).then(|| {
+            let rows: Vec<AnyElement> = match node {
+                PropNode::Map(entries) => entries
+                    .iter()
+                    .map(|(k, c)| {
+                        let at = child_path(&path, PropStep::Key(k.clone()));
+                        self.node(k.clone(), at, c, depth + 1)
+                    })
+                    .collect(),
+                PropNode::List(items) => items
+                    .iter()
+                    .enumerate()
+                    .map(|(i, c)| {
+                        let at = child_path(&path, PropStep::Index(i));
+                        self.node(format!("[{i}]"), at, c, depth + 1)
+                    })
+                    .collect(),
+                PropNode::Scalar(_) => Vec::new(),
+            };
+            let tail = match node {
+                PropNode::Map(_) => self.entry_tail(&path),
+                _ => self.item_tail(&path),
+            };
+            let mut box_el = v_flex().w_full().gap(px(4.0));
+            if depth < MAX_DEPTH {
+                box_el = box_el
+                    .ml(px(4.0))
+                    .pl(px(NEST_PAD))
+                    .border_l_1()
+                    .border_color(fill(p.hairline));
+            }
+            box_el.children(rows).child(tail)
+        });
+        v_flex()
+            .w_full()
+            .gap(px(4.0))
+            .child(head)
+            .children(body)
+            .into_any_element()
+    }
+
+    /// The end of a map: the new entry row when it is open here, else `+ Add`.
+    fn entry_tail(&self, path: &[PropStep]) -> AnyElement {
+        match &self.strip.editing {
+            Some(PropEditView::Entry {
+                parent,
+                key,
+                val,
+                kind,
+            }) if parent == path => self.add_row(key, val, *kind),
+            _ => self.quiet(
+                path_id("prop-add", path),
+                "+ Add",
+                PropIntent::AddEntry(path.to_vec()),
+            ),
+        }
+    }
+
+    /// The end of a list of maps and lists: the item input when it is open, else
+    /// the buttons that add an item.
+    fn item_tail(&self, path: &[PropStep]) -> AnyElement {
+        match &self.strip.editing {
+            Some(PropEditView::Item { list, input }) if list == path => self.input(input, None),
+            _ => h_flex()
+                .gap(px(10.0))
+                .child(self.quiet(
+                    path_id("prop-add-text", path),
+                    "+ Text",
+                    PropIntent::AddItem(path.to_vec()),
+                ))
+                .child(self.quiet(
+                    path_id("prop-add-obj", path),
+                    "+ Object",
+                    PropIntent::Apply(PropOp::PushItem(path.to_vec(), PropNode::Map(Vec::new()))),
+                ))
+                .into_any_element(),
+        }
+    }
+
+    /// The row of a new entry: the name under the name column, then the type
+    /// switcher and, for text, the value.
+    fn add_row(
+        &self,
+        key: &Entity<InputState>,
+        val: &Entity<InputState>,
+        kind: AddKind,
+    ) -> AnyElement {
+        let p = self.p;
+        let cancel = self.strip.cancel.clone();
+        let tab = self.strip.act.clone();
+        let kinds = [
+            (AddKind::Text, "Text"),
+            (AddKind::List, "List"),
+            (AddKind::Object, "Object"),
+        ]
+        .map(|(k, text)| {
+            let act = self.strip.act.clone();
+            div()
+                .id(text)
+                .flex_none()
+                .text_color(fill(if k == kind { p.ink } else { p.muted }))
+                .cursor_pointer()
+                .hover(|d| d.text_color(fill(p.ink)))
+                .child(text)
+                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                    act(PropIntent::Kind(k), window, cx);
+                    cx.stop_propagation();
+                })
+        });
+        h_flex()
+            .w_full()
+            .items_center()
+            .gap(px(12.0))
+            .on_action(move |_: &Escape, window, cx| cancel(window, cx))
             .child(
                 div()
                     .flex_none()
-                    .w(px(92.0))
-                    .truncate()
-                    .text_color(fill(p.muted))
-                    .child(prop.key.clone()),
+                    .w(px(KEY_W))
+                    .on_action(move |_: &IndentInline, window, cx| tab(PropIntent::Tab, window, cx))
+                    .child(self.bare_input(key)),
             )
-            .child(val_el)
-    });
-    let adding = strip
-        .editing
-        .as_ref()
-        .filter(|(t, _)| *t == PropTarget::New);
-    let add: AnyElement = if let Some((_, input)) = adding {
-        strip_input(input, strip.cancel.clone(), p)
-    } else {
-        let edit = strip.edit.clone();
-        div()
-            .id("note-prop-add")
-            .flex_none()
-            .text_color(fill(p.muted))
-            .cursor_pointer()
-            .hover(|d| d.text_color(fill(p.ink)))
-            .child("+ Add property")
-            .on_click(move |_, window, cx| edit(PropTarget::New, window, cx))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(h_flex().flex_none().gap(px(8.0)).children(kinds))
+                    .when(kind == AddKind::Text, |d| {
+                        d.child(div().flex_1().min_w_0().child(self.bare_input(val)))
+                    }),
+            )
             .into_any_element()
+    }
+}
+
+/// Strip of YAML front matter properties on flat paper between thin hairlines (no
+/// gray panels or pills). Every value shows by its type: a click edits a scalar,
+/// toggles a boolean, folds a map or adds to a list. The last row adds a property
+/// or shows the raw YAML.
+fn properties_strip(strip: &PropsStrip, p: Palette) -> AnyElement {
+    let rows = Rows { strip, p };
+    let items: Vec<AnyElement> = strip
+        .props
+        .iter()
+        .map(|(k, n)| rows.node(k.clone(), vec![PropStep::Key(k.clone())], n, 0))
+        .collect();
+    let adding_root = match &strip.editing {
+        Some(PropEditView::Entry {
+            parent,
+            key,
+            val,
+            kind,
+        }) if parent.is_empty() => Some(rows.add_row(key, val, *kind)),
+        _ => None,
+    };
+    let add: AnyElement = if adding_root.is_some() {
+        div().into_any_element()
+    } else {
+        rows.quiet(
+            "note-prop-add".into(),
+            "+ Add property",
+            PropIntent::AddEntry(Vec::new()),
+        )
     };
     let raw = strip.raw.clone();
     v_flex()
@@ -450,7 +876,8 @@ fn properties_strip(strip: &PropsStrip, p: Palette) -> AnyElement {
         .font_family(UI)
         .text_size(px(SMALL_PX))
         .block_mouse_except_scroll()
-        .children(rows)
+        .children(items)
+        .children(adding_root)
         .child(
             h_flex()
                 .w_full()
@@ -794,6 +1221,93 @@ pub fn welcome(p: Palette) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn key(k: &str) -> PropStep {
+        PropStep::Key(k.into())
+    }
+
+    fn text(s: &str) -> PropNode {
+        PropNode::Scalar(PropScalar::Text(s.into()))
+    }
+
+    #[test]
+    fn a_value_edit_sets_removes_or_ignores() {
+        let path = [key("status")];
+        assert_eq!(value_op(&path, "todo", "todo "), None);
+        assert_eq!(value_op(&path, "", "  "), None, "a null stays null");
+        assert_eq!(
+            value_op(&path, "todo", " done "),
+            Some(PropOp::Set(path.to_vec(), text("done")))
+        );
+        assert_eq!(
+            value_op(&path, "todo", ""),
+            Some(PropOp::Remove(path.to_vec()))
+        );
+        assert_eq!(
+            value_op(&path, "a", "3"),
+            Some(PropOp::Set(
+                path.to_vec(),
+                PropNode::Scalar(PropScalar::Number("3".into()))
+            ))
+        );
+    }
+
+    #[test]
+    fn a_new_entry_needs_a_name_and_follows_its_kind() {
+        let parent = [key("meta")];
+        assert_eq!(entry_op(&parent, "  ", AddKind::Text, "x"), None);
+        assert_eq!(
+            entry_op(&parent, " k ", AddKind::Text, ""),
+            Some(PropOp::AddEntry(
+                parent.to_vec(),
+                "k".into(),
+                PropNode::Scalar(PropScalar::Null)
+            )),
+            "an empty value is a null"
+        );
+        assert_eq!(
+            entry_op(&[], "k", AddKind::Text, "true"),
+            Some(PropOp::AddEntry(
+                Vec::new(),
+                "k".into(),
+                PropNode::Scalar(PropScalar::Bool(true))
+            ))
+        );
+        let node = |kind| match entry_op(&[], "k", kind, "ignored") {
+            Some(PropOp::AddEntry(_, _, n)) => n,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(node(AddKind::List), PropNode::List(Vec::new()));
+        assert_eq!(node(AddKind::Object), PropNode::Map(Vec::new()));
+    }
+
+    #[test]
+    fn a_new_item_needs_text() {
+        let list = [key("tags")];
+        assert_eq!(item_op(&list, "  "), None);
+        assert_eq!(
+            item_op(&list, " x "),
+            Some(PropOp::PushItem(list.to_vec(), text("x")))
+        );
+    }
+
+    #[test]
+    fn only_a_list_of_scalars_is_flat() {
+        assert!(is_flat_list(&[]));
+        assert!(is_flat_list(&[
+            text("a"),
+            PropNode::Scalar(PropScalar::Null)
+        ]));
+        assert!(!is_flat_list(&[text("a"), PropNode::Map(Vec::new())]));
+        assert!(!is_flat_list(&[PropNode::List(Vec::new())]));
+    }
+
+    #[test]
+    fn a_path_names_its_element_once() {
+        let a = path_id("p", &[key("a"), PropStep::Index(1)]);
+        let b = path_id("p", &[key("a"), key("1")]);
+        assert_ne!(a, b);
+    }
 
     #[test]
     fn the_linking_line_is_the_line_around_the_link() {

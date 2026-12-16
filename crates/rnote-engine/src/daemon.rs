@@ -322,7 +322,14 @@ impl Engine {
                         })
                     })
                     .collect();
-                put(out, json!({ "pid": std::process::id(), "vaults": list }))
+                put(
+                    out,
+                    json!({
+                        "pid": std::process::id(),
+                        "protocol": rnote_client::proto::PROTOCOL_VERSION,
+                        "vaults": list,
+                    }),
+                )
             }
             Op::Shutdown => put(out, json!({})),
             Op::Agents => put(out, &*self.agent_list.borrow()),

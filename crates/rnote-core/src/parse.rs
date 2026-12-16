@@ -302,7 +302,7 @@ pub fn parse_front_matter(text: &str) -> Vec<Property> {
     extract_properties(doc)
 }
 
-fn extract_front_matter(text: &str) -> Option<(&str, &str)> {
+pub(crate) fn extract_front_matter(text: &str) -> Option<(&str, &str)> {
     let s = text.strip_prefix('\u{feff}').unwrap_or(text);
     let first_end = s.find('\n')?;
     let first_line = s[..first_end].trim_end_matches(['\r', ' ', '\t']);
