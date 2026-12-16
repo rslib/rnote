@@ -1,7 +1,7 @@
 //! One open vault as the views see it: the file list, the open notes, the pane
 //! layout and the calls to the engine. Views read it and call its methods.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +25,8 @@ use crate::workspace::layout::{Layout, renamed};
 
 /// How long the "Starting" mark waits for the engine before it shows.
 const SLOW_START: Duration = Duration::from_secs(1);
+/// How many notes that only link cards read stay loaded.
+pub(crate) const PEEK_KEEP: usize = 32;
 
 /// How long a notice stays.
 pub(crate) const NOTICE_FOR: Duration = Duration::from_secs(5);
@@ -457,6 +459,8 @@ pub struct Vault {
     backlinks: HashMap<String, Backs>,
     agents: Agents,
     reads: Reads,
+    /// The notes that a link card read and no window has shown since, oldest first.
+    peeked: VecDeque<String>,
 }
 
 impl Vault {
@@ -513,6 +517,7 @@ impl Vault {
             backlinks: HashMap::new(),
             agents: Agents::default(),
             reads: Reads::default(),
+            peeked: VecDeque::new(),
         };
         for p in v.state.layout.paths() {
             v.notes.insert(p.to_string(), NoteBody::Loading);
@@ -1042,6 +1047,38 @@ impl Vault {
         }
     }
 
+    /// Reads `path` for a link card. The note leaves the loaded notes once
+    /// `PEEK_KEEP` newer cards read theirs, unless a window shows it by then.
+    pub fn peek_note(&mut self, path: &str, cx: &mut Context<Self>) {
+        if self.notes.contains_key(path) {
+            return;
+        }
+        self.load_note(path, cx);
+        self.peeked.push_back(path.to_string());
+        if self.peeked.len() > PEEK_KEEP {
+            // A card can open while its window updates, so read the windows after that.
+            let this = cx.entity().downgrade();
+            cx.defer(move |cx| {
+                this.update(cx, |v, cx| v.trim_peeked(cx)).ok();
+            });
+        }
+    }
+
+    fn trim_peeked(&mut self, cx: &mut Context<Self>) {
+        let shown: HashSet<String> = self
+            .windows()
+            .flat_map(|w| w.read(cx).tab_paths())
+            .collect();
+        while self.peeked.len() > PEEK_KEEP {
+            let Some(p) = self.peeked.pop_front() else {
+                break;
+            };
+            if !shown.contains(&p) && !self.peeked.contains(&p) {
+                self.notes.remove(&p);
+            }
+        }
+    }
+
     /// A window opened `path`: it is the last note, and it loads.
     pub fn opened(&mut self, path: &str, cx: &mut Context<Self>) {
         self.state.last_note = Some(path.to_string());
@@ -1052,6 +1089,7 @@ impl Vault {
     /// the note starts from it.
     pub fn took_save(&mut self, path: &str, text: String) {
         let hash = text_hash(&text);
+        self.peeked.retain(|p| p != path);
         self.notes
             .insert(path.to_string(), NoteBody::Text(text.into(), hash.into()));
     }

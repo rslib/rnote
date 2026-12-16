@@ -1146,3 +1146,36 @@ fn the_sidebar_over_a_narrow_page_hides_the_card_and_the_links_under_it(cx: &mut
         "the link beside the sidebar still names itself"
     );
 }
+
+#[gpui_kit::test]
+fn notes_read_only_for_cards_leave_once_newer_cards_read_theirs(cx: &mut TestAppContext) {
+    use crate::peek::Peek;
+    use crate::vault::PEEK_KEEP;
+    let vault = setup(cx);
+    let (_win, ws) = window(cx);
+    vault.update(cx, |v, _| {
+        v.notes.remove("B.md");
+    });
+    let peek = |path: String, cx: &mut TestAppContext| {
+        let v = vault.clone();
+        ws.update(cx, |_, cx| {
+            cx.new(|cx| Peek::new(v, &path, cx));
+        });
+    };
+    peek("B.md".into(), cx);
+    peek("C.md".into(), cx);
+    ws.update(cx, |w, cx| w.open_note("B.md", cx));
+    for i in 0..PEEK_KEEP {
+        peek(format!("N{i}.md"), cx);
+    }
+    cx.run_until_parked();
+    vault.read_with(cx, |v, _| {
+        assert!(
+            !v.notes.contains_key("C.md"),
+            "the oldest card's note leaves"
+        );
+        assert!(v.notes.contains_key("B.md"), "a note in a tab stays");
+        assert!(v.notes.contains_key("A.md"), "a note no card read stays");
+        assert!((0..PEEK_KEEP).all(|i| v.notes.contains_key(&format!("N{i}.md"))));
+    });
+}

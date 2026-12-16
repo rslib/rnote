@@ -335,6 +335,15 @@ impl Workspace {
         self.remember_current(cx);
     }
 
+    /// The notes in the tabs of this window.
+    pub fn tab_paths(&self) -> Vec<String> {
+        self.layout
+            .paths()
+            .into_iter()
+            .map(str::to_string)
+            .collect()
+    }
+
     /// True for the vault's main window, the one whose layout is saved.
     pub fn is_main(&self, cx: &App) -> bool {
         self.vault.read(cx).main_window() == Some(self.id)

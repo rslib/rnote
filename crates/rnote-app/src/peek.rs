@@ -62,9 +62,7 @@ impl Peek {
     /// The card of `path`; it reads the note when the vault has not yet.
     pub fn new(vault: Entity<Vault>, path: &str, cx: &mut Context<Self>) -> Peek {
         let seen = cx.observe(&vault, |_, _, cx| cx.notify());
-        if !vault.read(cx).notes.contains_key(path) {
-            vault.update(cx, |v, cx| v.load_note(path, cx));
-        }
+        vault.update(cx, |v, cx| v.peek_note(path, cx));
         Peek {
             vault,
             path: path.into(),
