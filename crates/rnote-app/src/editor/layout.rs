@@ -11,6 +11,7 @@ use gpui_kit::{
 use rnote_core::Link;
 use rnote_editor::Buffer;
 
+use super::blocks::{self, CalloutKind, TokenKind};
 use super::style::EditorStyle;
 
 /// How a line looks as a whole.
@@ -309,6 +310,10 @@ struct Attr {
     marked: bool,
     /// The text of a done task: muted in color only.
     done: bool,
+    /// Set in the mono family: code, tables and math.
+    mono: bool,
+    /// The syntax color of a fenced code token.
+    tok: Option<TokenKind>,
 }
 
 /// True when `text` is the note's first line and an H1 whose text is the note's title.
@@ -406,7 +411,7 @@ pub struct Shown {
 }
 
 /// The text shown when the marks hide; `sign` replaces the mark over its range.
-fn shown(text: &str, attr: &[Attr], sign: Option<(Range<usize>, &str)>) -> Shown {
+fn shown(text: &str, attr: &[Attr], sign: Option<(Range<usize>, &str, Attr)>) -> Shown {
     let mut out = Shown {
         text: String::with_capacity(text.len()),
         attr: Vec::with_capacity(text.len()),
@@ -416,13 +421,9 @@ fn shown(text: &str, attr: &[Attr], sign: Option<(Range<usize>, &str)>) -> Shown
     let mut chars = text.char_indices().peekable();
     while let Some(&(i, c)) = chars.peek() {
         let d = out.text.len() as u32;
-        if let Some((r, s)) = sign.as_ref().filter(|(r, _)| r.start == i) {
+        if let Some((r, s, a)) = sign.as_ref().filter(|(r, ..)| r.start == i) {
             out.text.push_str(s);
-            let a = Attr {
-                muted: true,
-                ..Attr::default()
-            };
-            out.attr.extend(std::iter::repeat_n(a, s.len()));
+            out.attr.extend(std::iter::repeat_n(*a, s.len()));
             out.to_src
                 .extend(std::iter::repeat_n(r.end as u32, s.len()));
             out.to_disp[r.clone()].fill(d);
@@ -455,24 +456,51 @@ pub struct Styled {
     pub quote: bool,
     /// The task mark that the line draws as a box, and whether it is checked.
     pub task: Option<(Range<usize>, bool)>,
+    /// The line is the header of a callout, which draws its quote bar in the callout's color.
+    pub callout: Option<CalloutKind>,
 }
 
 /// How a line treats its Markdown marks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Show {
     /// The marks hide, and a list or quote mark turns into a sign.
     Preview,
     /// The marks show, muted: the line holds the caret, a selection or IME text.
     Marks,
-    /// The line is in a code fence or the front matter: no mark is styled.
+    /// The line is in the front matter: no mark is styled.
     Verbatim,
+    /// The line is in a code fence, fence lines included, with the fence's language tag.
+    Code(Option<SharedString>),
+    /// The line is in a `$$` block; `raw` when it holds the caret.
+    Math { raw: bool },
+    /// As `Preview`, with this many px of room under the rows for an embedded image or note.
+    Embed(u32),
 }
 
-/// The marks of a line drawn as `show` gives: a verbatim line is not parsed.
-pub fn line_marks(text: &str, show: Show) -> LineMarks {
-    match show {
-        Show::Verbatim => plain(text),
-        Show::Preview | Show::Marks => marks(text),
+impl Show {
+    fn previews(&self) -> bool {
+        matches!(self, Show::Preview | Show::Embed(_))
+    }
+
+    /// True when the line's Markdown marks are parsed.
+    fn parses(&self) -> bool {
+        matches!(self, Show::Preview | Show::Marks | Show::Embed(_))
+    }
+
+    fn extra(&self) -> Pixels {
+        match self {
+            Show::Embed(h) => px(*h as f32),
+            _ => px(0.0),
+        }
+    }
+}
+
+/// The marks of a line drawn as `show` gives: a line that is not parsed has none.
+pub fn line_marks(text: &str, show: &Show) -> LineMarks {
+    if show.parses() {
+        marks(text)
+    } else {
+        plain(text)
     }
 }
 
@@ -537,6 +565,37 @@ pub fn verbatim_lines(buf: &Buffer) -> Vec<Range<usize>> {
     }
     if let Some((start, ..)) = open {
         out.push(start..usize::MAX);
+    }
+    out
+}
+
+/// True when `text` is a code fence line, as `verbatim_lines` finds them.
+pub fn is_fence_line(text: &str) -> bool {
+    fence_of(text.chars().peekable()).is_some()
+}
+
+/// The line ranges of the `$$` blocks, delimiter lines included, outside `verbatim`. A
+/// `$$` line that never closes starts no block.
+pub fn math_lines(buf: &Buffer, verbatim: &[Range<usize>]) -> Vec<Range<usize>> {
+    let rope = buf.rope();
+    if !rope.chunks().any(|c| c.contains('$')) {
+        return Vec::new();
+    }
+    let verbatim_at = |ix: usize| {
+        let i = verbatim.partition_point(|r| r.end <= ix);
+        verbatim.get(i).is_some_and(|r| r.start <= ix)
+    };
+    let mut out = Vec::new();
+    let mut open = None;
+    for ix in 0..buf.line_count() {
+        let line = rope.line(ix);
+        if line.len_bytes() > 16 || verbatim_at(ix) || line.to_string().trim() != "$$" {
+            continue;
+        }
+        match open.take() {
+            Some(start) => out.push(start..ix + 1),
+            None => open = Some(ix),
+        }
     }
     out
 }
@@ -612,10 +671,11 @@ pub fn runs(
     first: bool,
     m: &LineMarks,
     marked: Option<Range<usize>>,
-    show: Show,
+    show: &Show,
     style: &EditorStyle,
 ) -> Styled {
-    let reveal = show != Show::Preview;
+    let reveal = !show.previews();
+    let parsed = show.parses();
     let (size, row_h, mut base) = match m.kind {
         LineKind::Heading(1) if is_title(text, first, m, style) => {
             let mut f = font(style.display_family.clone());
@@ -683,12 +743,58 @@ pub fn runs(
         set(&mut attr, u.label.end..u.range.end, &hidden);
         set(&mut attr, u.label.clone(), &|a| a.link = true);
     }
-    let rule = show != Show::Verbatim && m.kind == LineKind::Body && is_break(text);
+    let rule = parsed && m.kind == LineKind::Body && is_break(text);
     if rule {
         set(&mut attr, 0..text.len(), &|a| a.muted = true);
     }
+    match show {
+        Show::Code(lang) => {
+            set(&mut attr, 0..text.len(), &|a| a.mono = true);
+            if is_fence_line(text) {
+                set(&mut attr, 0..text.len(), &|a| a.muted = true);
+            } else if let Some(lang) = lang {
+                for sp in blocks::highlight_code_line(lang, text) {
+                    let kind = sp.kind;
+                    set(&mut attr, sp.range, &|a| a.tok = Some(kind));
+                }
+            }
+        }
+        Show::Math { raw } => {
+            let em = !raw;
+            set(&mut attr, 0..text.len(), &|a| {
+                a.mono = true;
+                a.em = em;
+            });
+            if text.trim() == "$$" {
+                set(&mut attr, 0..text.len(), &|a| a.muted = true);
+            }
+        }
+        _ => {}
+    }
+    if parsed && !rule && m.kind == LineKind::Body && blocks::is_table_row(text) {
+        let rule_row = blocks::is_table_separator(text);
+        set(&mut attr, 0..text.len(), &|a| {
+            a.mono = true;
+            a.muted |= rule_row;
+        });
+        for (i, b) in text.bytes().enumerate() {
+            if b == b'|' {
+                attr[i].muted = true;
+            }
+        }
+    }
+    let callout = (show.previews() && !rule && m.kind == LineKind::Body)
+        .then(|| {
+            let head = blocks::parse_callout_head(text)?;
+            let (marker, titled) = callout_marker(text)?;
+            Some((marker, titled, head))
+        })
+        .flatten();
+    let display_math = (show.previews() && !rule && m.kind == LineKind::Body)
+        .then(|| display_math(text))
+        .flatten();
     // On the caret line a task mark shows muted; a bullet or quote mark shows as typed.
-    let lead = (!rule && show != Show::Verbatim && m.kind == LineKind::Body)
+    let lead = (!rule && parsed && m.kind == LineKind::Body)
         .then(|| lead(text))
         .flatten()
         .filter(|(_, k)| !reveal || matches!(k, Lead::Task | Lead::Ordered));
@@ -700,7 +806,11 @@ pub fn runs(
             a.hide = quote;
         });
     }
-    if show != Show::Verbatim && !rule {
+    if let Some((marker, true, _)) = &callout {
+        set(&mut attr, marker.clone(), &hidden);
+        set(&mut attr, marker.end..text.len(), &|a| a.strong = true);
+    }
+    if parsed && !rule && display_math.is_none() {
         inline_marks(text, &mut attr);
     }
     let task = lead
@@ -719,12 +829,37 @@ pub fn runs(
         set(&mut attr, r, &|a| a.marked = true);
     }
 
-    let sign = lead
-        .as_ref()
-        .filter(|_| !reveal)
-        .and_then(|(r, k)| k.sign().map(|s| (r.clone(), s)));
-    let shown = (!reveal && (sign.is_some() || attr.iter().any(|a| a.hide)))
-        .then(|| shown(text, &attr, sign));
+    let muted_sign = Attr {
+        muted: true,
+        ..Attr::default()
+    };
+    let sign: Option<(Range<usize>, String, Attr)> = match (&callout, &display_math) {
+        (Some((marker, false, head)), _) => Some((
+            marker.clone(),
+            head.label.clone(),
+            Attr {
+                strong: true,
+                ..Attr::default()
+            },
+        )),
+        (_, Some((r, pretty))) => Some((
+            r.clone(),
+            pretty.clone(),
+            Attr {
+                em: true,
+                mono: true,
+                ..Attr::default()
+            },
+        )),
+        _ => lead
+            .as_ref()
+            .filter(|_| !reveal)
+            .and_then(|(r, k)| k.sign().map(|s| (r.clone(), s.to_string(), muted_sign))),
+    };
+    let shown = (!reveal && (sign.is_some() || attr.iter().any(|a| a.hide))).then(|| {
+        let sign = sign.as_ref().map(|(r, s, a)| (r.clone(), s.as_str(), *a));
+        shown(text, &attr, sign)
+    });
     let runs = runs_of(shown.as_ref().map_or(&attr, |s| &s.attr), &base, style);
     Styled {
         size,
@@ -733,7 +868,42 @@ pub fn runs(
         shown,
         quote: !reveal && matches!(lead, Some((_, Lead::Quote))),
         task,
+        callout: callout.map(|(.., head)| head.kind),
     }
+}
+
+/// The range of a callout header's `> [!kind]`, its fold mark and the spaces after it, and
+/// whether a title follows.
+fn callout_marker(text: &str) -> Option<(Range<usize>, bool)> {
+    let skip = |at: usize| text.len() - text[at..].trim_start().len();
+    let start = skip(0);
+    if !text[start..].starts_with('>') {
+        return None;
+    }
+    let tag = skip(start + 1);
+    let mut at = tag + 2 + text[tag..].strip_prefix("[!")?.find(']')? + 1;
+    if matches!(text.as_bytes().get(at), Some(b'+' | b'-'))
+        && text[at + 1..]
+            .chars()
+            .next()
+            .is_none_or(char::is_whitespace)
+    {
+        at += 1;
+    }
+    let end = skip(at);
+    Some((start..end, end < text.trim_end().len()))
+}
+
+/// The span of a line that is only `$$...$$` and what it shows: the math with its commands
+/// set as symbols.
+fn display_math(text: &str) -> Option<(Range<usize>, String)> {
+    let t = text.trim();
+    let inner = t.strip_prefix("$$")?.strip_suffix("$$")?;
+    if inner.trim().is_empty() || inner.contains("$$") {
+        return None;
+    }
+    let start = text.len() - text.trim_start().len();
+    Some((start..start + t.len(), blocks::pretty_math(inner.trim())))
 }
 
 fn runs_of(attr: &[Attr], base: &Font, style: &EditorStyle) -> Vec<TextRun> {
@@ -760,7 +930,7 @@ fn run(len: usize, a: Attr, base: &Font, style: &EditorStyle) -> TextRun {
     if a.em && !a.muted {
         f.style = FontStyle::Italic;
     }
-    if a.code && !a.muted {
+    if a.mono || (a.code && !a.muted) {
         f.family = style.mono_family.clone();
     }
     let underline = if a.marked {
@@ -784,7 +954,14 @@ fn run(len: usize, a: Attr, base: &Font, style: &EditorStyle) -> TextRun {
         color: if a.muted || a.done {
             style.muted
         } else {
-            style.ink
+            match a.tok {
+                Some(TokenKind::Keyword) => style.code_keyword,
+                Some(TokenKind::String) => style.code_string,
+                Some(TokenKind::Comment) => style.code_comment,
+                Some(TokenKind::Number) => style.code_number,
+                Some(TokenKind::Type) => style.code_type,
+                None => style.ink,
+            }
         },
         background_color: a.highlight.then_some(style.highlight),
         underline,
@@ -812,13 +989,28 @@ fn is_break(text: &str) -> bool {
 /// no space after it and a closer has no space before it. A `_` mark also has no letter or
 /// digit on its outer side, so `snake_case` stays as typed.
 fn inline_marks(text: &str, attr: &mut [Attr]) {
-    for (i, n, j) in code_spans(text.as_bytes(), |x| attr[x].shut) {
+    let spans = code_spans(text.as_bytes(), |x| attr[x].shut);
+    let code: Vec<Range<usize>> = spans.iter().map(|&(i, n, j)| i..j + n).collect();
+    for (i, n, j) in spans {
         for (x, a) in attr.iter_mut().enumerate().take(j + n).skip(i) {
             let mark = x < i + n || x >= j;
             a.shut = true;
             a.muted |= mark;
             a.hide |= mark;
             a.code |= !mark;
+        }
+    }
+    for r in blocks::inline_math_spans(text, &code) {
+        if attr[r.clone()].iter().any(|a| a.shut) {
+            continue;
+        }
+        for (x, a) in attr.iter_mut().enumerate().take(r.end).skip(r.start) {
+            let delim = x == r.start || x + 1 == r.end;
+            a.shut = true;
+            a.muted |= delim;
+            a.hide |= delim;
+            a.mono |= !delim;
+            a.em |= !delim;
         }
     }
     pair(text, attr, "**", |a| a.strong = true);
@@ -890,6 +1082,10 @@ pub struct LaidLine {
     pub quote: bool,
     /// A task mark drawn as a box.
     pub task: Option<TaskBox>,
+    /// The line heads a callout: its bar takes the callout's color.
+    pub callout: Option<CalloutKind>,
+    /// Empty space under the rows, where an embedded image or note goes.
+    pub extra: Pixels,
     len: usize,
     /// The byte of `wrapped` where each row starts.
     shown_starts: Vec<usize>,
@@ -905,7 +1101,7 @@ impl LaidLine {
         text: &str,
         first: bool,
         marked: Option<Range<usize>>,
-        show: Show,
+        show: &Show,
         width: Pixels,
         style: &EditorStyle,
         window: &Window,
@@ -920,6 +1116,8 @@ impl LaidLine {
                 caret_h: style.caret_height(style.body_size),
                 quote: false,
                 task: None,
+                callout: None,
+                extra: px(0.0),
                 len: 0,
                 shown_starts: vec![0],
                 to_disp: Vec::new(),
@@ -965,6 +1163,8 @@ impl LaidLine {
             caret_h: style.caret_height(st.size),
             quote: st.quote,
             task: None,
+            callout: st.callout,
+            extra: show.extra(),
             len: text.len(),
             shown_starts,
             to_disp,
@@ -1010,9 +1210,9 @@ impl LaidLine {
         self.starts.len()
     }
 
-    /// The height of all rows and the space above them.
+    /// The height of all rows and the space above and below them.
     pub fn height(&self) -> Pixels {
-        self.pad_top + self.row_h * self.rows() as f32
+        self.pad_top + self.row_h * self.rows() as f32 + self.extra
     }
 
     /// The length of the source text in bytes.
@@ -1154,8 +1354,8 @@ mod tests {
 
     fn lay(text: &str, show: Show) -> (String, Vec<TextRun>) {
         let style = EditorStyle::default_light();
-        let m = line_marks(text, show);
-        let st = runs(text, false, &m, None, show, &style);
+        let m = line_marks(text, &show);
+        let st = runs(text, false, &m, None, &show, &style);
         (
             st.shown.map_or_else(|| text.to_string(), |s| s.text),
             st.runs,
@@ -1316,7 +1516,7 @@ mod tests {
         let s = EditorStyle::default_light();
         for (text, mark) in [("1. item", 3), ("  12. item", 6)] {
             for show in [Show::Preview, Show::Marks] {
-                let (shown, runs) = lay(text, show);
+                let (shown, runs) = lay(text, show.clone());
                 assert_eq!(shown, text);
                 assert_eq!(
                     run_at(&runs, text.len() - 5).color,

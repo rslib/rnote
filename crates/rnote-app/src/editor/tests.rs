@@ -143,7 +143,7 @@ fn a_long_line_wraps_to_the_width() {
             &line,
             false,
             None,
-            layout::Show::Marks,
+            &layout::Show::Marks,
             px(100_000.0),
             &style,
             window,
@@ -726,8 +726,8 @@ fn styled_as(
     show: layout::Show,
 ) -> Vec<(gpui_kit::Hsla, Option<gpui_kit::Hsla>, gpui_kit::Font)> {
     let style = EditorStyle::default_light();
-    let m = super::layout::line_marks(text, show);
-    let runs = super::layout::runs(text, false, &m, marked, show, &style).runs;
+    let m = super::layout::line_marks(text, &show);
+    let runs = super::layout::runs(text, false, &m, marked, &show, &style).runs;
     runs.iter()
         .flat_map(|r| {
             std::iter::repeat_n(
@@ -2404,7 +2404,7 @@ fn a_thematic_break_draws_as_typed_and_muted() {
     let breaks = ["***", "___", "****", "* * *", "- - -", "  ---", "_ _ _"];
     for text in breaks {
         for show in [layout::Show::Preview, layout::Show::Marks] {
-            let b = styled_as(text, None, show);
+            let b = styled_as(text, None, show.clone());
             assert_eq!(b.len(), text.len(), "{text}");
             assert!(b.iter().all(|x| x.0 == s.muted), "{text} {show:?}");
         }
@@ -3326,4 +3326,541 @@ fn cmd_click_on_an_external_link_opens_the_url_and_names_no_note(cx: &mut TestAp
     assert_eq!(cx.opened_url().as_deref(), Some("https://b.org/x"));
     assert!(log.borrow().is_empty());
     assert!(cx.update(|_, cx| view.read(cx).hover_link()).is_none());
+}
+
+fn overlays(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<Overlay> {
+    cx.update(|_, cx| view.read(cx).frame.overlays.clone())
+}
+
+fn lines_in_view(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<usize> {
+    cx.update(|_, cx| view.read(cx).rows_in_view())
+        .into_iter()
+        .map(|(ix, _)| ix)
+        .collect()
+}
+
+fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
+    cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+}
+
+#[test]
+fn a_code_line_draws_mono_with_syntax_colors_and_a_fence_line_muted() {
+    use layout::Show;
+    let s = EditorStyle::default_light();
+    let line = "let n = 42; // hi";
+    let b = styled_as(line, None, Show::Code(Some("rust".into())));
+    assert_eq!(b.len(), line.len());
+    assert!(b.iter().all(|x| x.2.family == s.mono_family));
+    let at = |needle: &str| line.find(needle).expect("needle in line");
+    assert_eq!(b[at("let")].0, s.code_keyword);
+    assert_eq!(b[at("42")].0, s.code_number);
+    assert_eq!(b[at("// hi")].0, s.code_comment);
+    assert_eq!(b[at("n =")].0, s.ink);
+
+    let plain = styled_as(line, None, Show::Code(None));
+    assert!(
+        plain
+            .iter()
+            .all(|x| x.0 == s.ink && x.2.family == s.mono_family)
+    );
+    let fence = styled_as("```rust", None, Show::Code(Some("rust".into())));
+    assert!(
+        fence
+            .iter()
+            .all(|x| x.0 == s.muted && x.2.family == s.mono_family)
+    );
+    let front = styled_as("title: x", None, Show::Verbatim);
+    assert!(
+        front
+            .iter()
+            .all(|x| x.0 == s.ink && x.2.family != s.mono_family)
+    );
+}
+
+#[gpui_kit::test]
+fn changing_the_fence_language_shapes_its_lines_again(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "x\n```rust\nlet a = 1;\n```");
+    let before = cx.update(|_, cx| view.read(cx).shaped_lines());
+    cx.update(|_, cx| view.update(cx, |v, cx| v.set_text("x\n```py\nlet a = 1;\n```", cx)));
+    draw(cx);
+    let after = cx.update(|_, cx| view.read(cx).shaped_lines());
+    assert!(
+        after - before >= 2,
+        "the fence and its code line shape again"
+    );
+    let lang = cx.update(|_, cx| view.update(cx, |v, _| v.show_of(2, "let a = 1;", 0..10)));
+    assert_eq!(lang, layout::Show::Code(Some("py".into())));
+}
+
+#[gpui_kit::test]
+fn the_front_matter_stays_plain_and_a_fence_is_code(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "---\na: 1\n---\n```\ncode\n```");
+    let shows = cx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            (v.show_of(1, "a: 1", 0..4), v.show_of(4, "code", 0..4))
+        })
+    });
+    assert_eq!(shows.0, layout::Show::Verbatim);
+    assert_eq!(shows.1, layout::Show::Code(None));
+}
+
+#[gpui_kit::test]
+fn a_code_block_offers_its_language_and_copy_off_the_caret_line(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "x\n```rust\nlet a = 1;\nlet b = 2;\n```\ny");
+    let tags: Vec<_> = overlays(&view, cx)
+        .into_iter()
+        .filter_map(|o| match o {
+            Overlay::Code { fence, lang, .. } => Some((fence, lang)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tags, [(1, Some(SharedString::from("rust")))]);
+
+    cx.update(|_, cx| view.update(cx, |v, cx| v.go_to_line(1, cx)));
+    draw(cx);
+    assert!(
+        !overlays(&view, cx)
+            .iter()
+            .any(|o| matches!(o, Overlay::Code { .. })),
+        "the caret line shows its fence as typed"
+    );
+}
+
+#[gpui_kit::test]
+fn copy_puts_the_lines_inside_the_fence_on_the_clipboard(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "x\n```rust\nlet a = 1;\nlet b = 2;\n```\ny");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.copy_code(1, cx)));
+    assert_eq!(clipboard(cx).as_deref(), Some("let a = 1;\nlet b = 2;"));
+
+    let (view, cx) = open(cx, "```\na\nb");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.copy_code(0, cx)));
+    assert_eq!(
+        clipboard(cx).as_deref(),
+        Some("a\nb"),
+        "an open fence runs to the end"
+    );
+
+    cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("keep".into())));
+    let (view, cx) = open(cx, "plain\n```\na\n```");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.copy_code(0, cx)));
+    cx.update(|_, cx| view.update(cx, |v, cx| v.copy_code(2, cx)));
+    assert_eq!(
+        clipboard(cx).as_deref(),
+        Some("keep"),
+        "only a fence line copies"
+    );
+}
+
+#[test]
+fn a_table_row_draws_mono_with_muted_pipes_and_a_muted_separator() {
+    use layout::Show;
+    let s = EditorStyle::default_light();
+    let row = "| a | b |";
+    for show in [Show::Preview, Show::Marks] {
+        let b = styled_as(row, None, show);
+        assert!(b.iter().all(|x| x.2.family == s.mono_family));
+        for (i, c) in row.char_indices() {
+            let want = if c == '|' { s.muted } else { s.ink };
+            assert_eq!(b[i].0, want, "byte {i}");
+        }
+    }
+    let sep = styled_as("| --- | :-: |", None, Show::Preview);
+    assert!(
+        sep.iter()
+            .all(|x| x.0 == s.muted && x.2.family == s.mono_family)
+    );
+    let prose = styled_as("a | b", None, Show::Preview);
+    assert!(prose.iter().all(|x| x.2.family != s.mono_family));
+}
+
+#[gpui_kit::test]
+fn tab_and_shift_tab_jump_between_table_cells(cx: &mut TestAppContext) {
+    let note = "| a | b |\n| --- | --- |\n| 1 | 2 |";
+    let (view, cx) = open(cx, note);
+    select(&view, 2, 2, cx);
+    cx.simulate_keystrokes("tab");
+    assert_eq!(head(&view, cx), 6, "the text of the next cell");
+    assert_eq!(text(&view, cx), note, "no spaces are typed");
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(head(&view, cx), 2);
+
+    let (view, cx) = open(cx, "| a | b |\n");
+    select(&view, 0, 0, cx);
+    cx.simulate_keystrokes("shift-tab");
+    assert_eq!(head(&view, cx), 0, "nothing before the first cell");
+    assert_eq!(text(&view, cx), "| a | b |\n");
+
+    let (view, cx) = open(cx, "plain");
+    at_end(&view, cx);
+    cx.simulate_keystrokes("tab");
+    assert_eq!(
+        text(&view, cx),
+        "plain    ",
+        "a line that is no table row takes the spaces"
+    );
+}
+
+const FOLDING: &str = "# A\nbody1\nbody2\n## B\nb\n# C\nc";
+
+#[gpui_kit::test]
+fn cmd_alt_brackets_fold_and_unfold_the_heading_at_the_caret(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, FOLDING);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3, 4, 5, 6]);
+    select(&view, 6, 6, cx);
+    cx.simulate_keystrokes("cmd-alt-[");
+    draw(cx);
+    assert_eq!(
+        lines_in_view(&view, cx),
+        [0, 5, 6],
+        "A hides its lines and B"
+    );
+    assert_eq!(head(&view, cx), 3, "the caret leaves the folded lines");
+
+    let fold = overlays(&view, cx).into_iter().find_map(|o| match o {
+        Overlay::Fold {
+            heading: 0, folded, ..
+        } => Some(folded),
+        _ => None,
+    });
+    assert_eq!(fold, Some(true));
+
+    cx.simulate_keystrokes("cmd-alt-]");
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(text(&view, cx), FOLDING, "folding edits nothing");
+}
+
+#[gpui_kit::test]
+fn toggle_fold_hides_a_section_and_a_line_that_is_no_heading_does_nothing(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, FOLDING);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(3, cx)));
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3, 5, 6]);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(1, cx)));
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(6, cx)));
+    draw(cx);
+    assert_eq!(
+        lines_in_view(&view, cx),
+        [0, 1, 2, 3, 5, 6],
+        "no heading, no fold"
+    );
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(3, cx)));
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3, 4, 5, 6]);
+
+    let (view, cx) = open(cx, "# A\n```\n# not\n```\n# B");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 4], "a fence holds no heading");
+}
+
+#[gpui_kit::test]
+fn go_to_line_unfolds_the_heading_over_a_folded_line(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, FOLDING);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 5, 6]);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.go_to_line(4, cx)));
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3, 4, 5, 6]);
+    assert_eq!(head(&view, cx), 21);
+}
+
+#[gpui_kit::test]
+fn an_edit_that_changes_the_line_count_drops_the_folds(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, FOLDING);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(0, cx)));
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 5, 6]);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_text("new\n# A\nbody1\nbody2\n## B\nb\n# C\nc", cx)
+        })
+    });
+    draw(cx);
+    assert_eq!(lines_in_view(&view, cx), [0, 1, 2, 3, 4, 5, 6, 7]);
+}
+
+#[gpui_kit::test]
+fn a_folded_heading_shows_its_dots_and_a_heading_without_lines_no_button(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "x\n# A\n# B\nb");
+    let folds: Vec<(usize, bool)> = overlays(&view, cx)
+        .into_iter()
+        .filter_map(|o| match o {
+            Overlay::Fold {
+                heading, folded, ..
+            } => Some((heading, folded)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(folds, [(2, false)], "A has nothing under it");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.toggle_fold(2, cx)));
+    draw(cx);
+    let folded = overlays(&view, cx).into_iter().any(|o| {
+        matches!(
+            o,
+            Overlay::Fold {
+                heading: 2,
+                folded: true,
+                ..
+            }
+        )
+    });
+    assert!(folded);
+}
+
+#[gpui_kit::test]
+fn typing_a_slash_offers_the_commands_and_filters_them(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    cx.simulate_input("/");
+    let all = labels(&view, cx);
+    assert!(all.len() > 8 && all.contains(&"Code block".to_string()));
+    cx.simulate_input("co");
+    assert_eq!(labels(&view, cx), ["Code block"]);
+    cx.simulate_keystrokes("backspace backspace backspace");
+    assert!(labels(&view, cx).is_empty(), "no slash, no popup");
+
+    let (view, cx) = open(cx, "word/co");
+    at_end(&view, cx);
+    cx.simulate_input("d");
+    assert!(
+        labels(&view, cx).is_empty(),
+        "a slash inside a word is no command"
+    );
+}
+
+#[gpui_kit::test]
+fn accepting_a_slash_command_puts_the_caret_inside_the_block(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    cx.simulate_input("/code");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), "```\n\n```");
+    assert_eq!(head(&view, cx), 4);
+    assert!(labels(&view, cx).is_empty());
+
+    let (view, cx) = open(cx, "");
+    cx.simulate_input("/math");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), "$$\n\n$$");
+    assert_eq!(head(&view, cx), 3);
+
+    let (view, cx) = open(cx, "a ");
+    at_end(&view, cx);
+    cx.simulate_input("/task");
+    cx.simulate_keystrokes("tab");
+    assert_eq!(text(&view, cx), "a - [ ] ");
+    assert_eq!(head(&view, cx), 8);
+
+    let (view, cx) = open(cx, "");
+    cx.simulate_input("/date");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), crate::tasks_view::today_ymd());
+}
+
+#[test]
+fn inline_math_hides_its_dollars_and_sets_the_inside_in_italic_mono() {
+    use layout::Show;
+    let s = EditorStyle::default_light();
+    let b = styled_as("a $x_1$ b", None, Show::Preview);
+    assert_eq!(b.len(), "a x_1 b".len(), "the dollars hide");
+    for (i, x) in b.iter().enumerate().take(5).skip(2) {
+        assert_eq!(x.2.family, s.mono_family, "byte {i}");
+        assert_eq!(x.2.style, gpui_kit::FontStyle::Italic);
+    }
+    assert_ne!(b[0].2.family, s.mono_family);
+    assert_eq!(b[5].2.style, gpui_kit::FontStyle::Normal);
+
+    let on_caret = styled_as("a $x$ b", None, Show::Marks);
+    assert_eq!(on_caret.len(), 7);
+    assert_eq!(
+        on_caret[2].0, s.muted,
+        "a dollar shows muted on the caret line"
+    );
+    assert_eq!(on_caret[3].2.style, gpui_kit::FontStyle::Italic);
+
+    let price = styled_as("it costs $5 or $ 6", None, Show::Preview);
+    assert_eq!(
+        price.len(),
+        "it costs $5 or $ 6".len(),
+        "a price is no math"
+    );
+}
+
+#[gpui_kit::test]
+fn display_math_shows_symbols_off_the_caret_line_and_a_block_sets_mono(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "x\n$$\\alpha + \\beta$$\n$$\ny = \\pi\n$$\nz");
+    assert_eq!(shown(&view, 1, cx), "\u{3b1} + \u{3b2}");
+    for ix in [2, 3, 4] {
+        assert_eq!(
+            shown(&view, ix, cx),
+            ["$$", "y = \\pi", "$$"][ix - 2],
+            "a block line keeps its text"
+        );
+    }
+    let s = EditorStyle::default_light();
+    let inside = styled_as("y = \\pi", None, layout::Show::Math { raw: false });
+    assert!(inside.iter().all(|x| x.2.family == s.mono_family));
+    assert!(
+        inside
+            .iter()
+            .all(|x| x.2.style == gpui_kit::FontStyle::Italic)
+    );
+    let raw = styled_as("y = \\pi", None, layout::Show::Math { raw: true });
+    assert!(raw.iter().all(|x| x.2.style == gpui_kit::FontStyle::Normal));
+    let delim = styled_as("$$", None, layout::Show::Math { raw: false });
+    assert!(delim.iter().all(|x| x.0 == s.muted));
+
+    go_to(&view, 1, cx);
+    assert_eq!(
+        shown(&view, 1, cx),
+        "$$\\alpha + \\beta$$",
+        "the caret line shows the source"
+    );
+}
+
+fn go_to(view: &Entity<EditorView>, line: usize, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| view.update(cx, |v, cx| v.go_to_line(line, cx)));
+    draw(cx);
+}
+
+#[test]
+fn a_callout_header_hides_its_tag_and_shows_the_label_in_bold() {
+    use layout::Show;
+    let s = EditorStyle::default_light();
+    let b = styled_as("> [!warning] Heads up", None, Show::Preview);
+    assert_eq!(b.len(), "Heads up".len());
+    assert!(
+        b.iter()
+            .all(|x| x.2.weight == s.strong_weight && x.0 == s.ink)
+    );
+
+    let plain = styled_as("> [!note]", None, Show::Preview);
+    assert_eq!(
+        plain.len(),
+        "Note".len(),
+        "a header with no title shows its kind"
+    );
+    assert!(plain.iter().all(|x| x.2.weight == s.strong_weight));
+
+    let on_caret = styled_as("> [!note] T", None, Show::Marks);
+    assert_eq!(on_caret.len(), "> [!note] T".len());
+    assert_eq!(
+        on_caret[0].0, s.ink,
+        "the caret line shows a quote mark as typed"
+    );
+
+    let not_callout = styled_as("> [!other] T", None, Show::Preview);
+    assert_eq!(not_callout.len(), "T".len() + "[!other] ".len());
+}
+
+#[gpui_kit::test]
+fn a_callout_header_draws_a_bar_and_names_its_kind(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "x\n> [!warning] Heads up\n> body\n> [!tip]");
+    let head = laid_of(&view, 1, cx);
+    assert_eq!(head.callout, Some(blocks::CalloutKind::Warning));
+    assert!(head.quote);
+    assert_eq!(shown(&view, 1, cx), "Heads up");
+    assert_eq!(laid_of(&view, 2, cx).callout, None);
+    assert_eq!(
+        laid_of(&view, 3, cx).callout,
+        Some(blocks::CalloutKind::Tip)
+    );
+    assert_eq!(shown(&view, 3, cx), "Tip");
+}
+
+fn line_y(view: &Entity<EditorView>, ix: usize, cx: &mut VisualTestContext) -> Pixels {
+    cx.update(|_, cx| {
+        view.read(cx)
+            .frame
+            .lines
+            .iter()
+            .find(|l| l.ix == ix)
+            .expect("line in view")
+            .y
+    })
+}
+
+#[gpui_kit::test]
+fn an_image_embed_takes_room_under_its_line(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("pic.png"), b"png").unwrap();
+    let (view, cx) = open(cx, "x\n![alt](pic.png)\n![gone](none.png)\nafter");
+    let root = dir.path().to_path_buf();
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_embed_context(Some(root), "n.md".into(), None);
+            cx.notify();
+        })
+    });
+    draw(cx);
+    let embed = laid_of(&view, 1, cx);
+    assert_eq!(embed.extra, px(EMBED_IMAGE_H + EMBED_GAP));
+    assert_eq!(
+        line_y(&view, 2, cx),
+        line_y(&view, 1, cx) + embed.height(),
+        "the next line starts under the image"
+    );
+    assert_eq!(
+        laid_of(&view, 2, cx).extra,
+        px(0.0),
+        "a missing file draws no room"
+    );
+    let image = overlays(&view, cx).into_iter().find_map(|o| match o {
+        Overlay::Embed {
+            block: EmbedBlock::Image(p),
+            ..
+        } => Some(p),
+        _ => None,
+    });
+    assert!(image.is_some_and(|p| p.ends_with("pic.png")));
+
+    go_to(&view, 1, cx);
+    assert_eq!(
+        laid_of(&view, 1, cx).extra,
+        px(0.0),
+        "the caret line shows its source only"
+    );
+}
+
+#[gpui_kit::test]
+fn a_note_embed_shows_its_first_lines_and_a_click_opens_the_note(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "x\n![[Other]]\nafter");
+    let log = events(&view, cx);
+    let peek: PeekNote =
+        Rc::new(|t| (t == "Other").then(|| "---\nk: 1\n---\n# Other\n\nl1\nl2".to_string()));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_embed_context(None, "n.md".into(), Some(peek));
+            cx.notify();
+        })
+    });
+    draw(cx);
+    let embed = laid_of(&view, 1, cx);
+    assert_eq!(embed.extra, px(3.0 * EMBED_NOTE_ROW + EMBED_GAP));
+    let (y, lines) = overlays(&view, cx)
+        .into_iter()
+        .find_map(|o| match o {
+            Overlay::Embed {
+                y,
+                block: EmbedBlock::Note { lines, target },
+            } => {
+                assert_eq!(target, "Other");
+                Some((y, lines))
+            }
+            _ => None,
+        })
+        .expect("a note overlay");
+    assert_eq!(&lines[..], ["# Other", "l1", "l2"]);
+
+    let o = cx.update(|_, cx| view.read(cx).frame.bounds.origin);
+    press(
+        cx,
+        point(o.x + px(40.0), o.y + y + px(5.0)),
+        Modifiers::default(),
+        1,
+    );
+    assert!(log.borrow().contains(&EditorEvent::OpenLink {
+        target: "Other".into(),
+        split: false
+    }));
 }

@@ -1,8 +1,9 @@
 //! The source-mode editor: a gpui view over `rnote_editor::Editor`.
 //! Markdown marks hide off the caret line and show muted on it; headings are set by size
-//! and weight. Code fences and the front matter draw as typed.
+//! and weight. Code fences draw in mono with syntax colors and the front matter as typed.
 
 pub mod bench;
+mod blocks;
 mod find;
 mod layout;
 mod markdown_edit;
@@ -10,7 +11,9 @@ mod style;
 #[cfg(test)]
 mod tests;
 
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -21,8 +24,8 @@ use gpui_kit::{
     CursorStyle, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
     Focusable, Hitbox, HitboxBehavior, Hsla, KeyDownEvent, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollEvent,
-    Subscription, Task, TextAlign, UTF16Selection, Window, canvas, div, fill, point, px, quad,
-    size, transparent_black,
+    SharedString, Subscription, Task, TextAlign, UTF16Selection, Window, canvas, div, fill, img,
+    point, px, quad, size, transparent_black,
 };
 use rnote_editor::motion::{self, Motion};
 use rnote_editor::{
@@ -32,9 +35,10 @@ use rnote_editor::{
 
 use crate::style::{
     FIND_CURRENT, FIND_GAP, FIND_INSET, FIND_MATCH, FIND_PAD_X, FIND_PAD_Y, FIND_PX, FIND_W,
-    SMALL_PX,
+    SMALL_PX, UI_PX,
 };
 use crate::theme::{self, Look, Palette};
+use blocks::{CalloutKind, EmbedKind};
 use find::Find;
 use layout::{LaidLine, LineCache, LinkTarget, Show, TaskBox};
 use markdown_edit::{EnterAction, Trigger, TriggerKind};
@@ -71,6 +75,22 @@ const COMPLETION_BAR: f32 = 2.0;
 /// How far left of a character the pointer still counts as on it, in px.
 const HOVER_SLACK: f32 = 4.0;
 
+/// The room an embedded image takes under its line, and the gap after it, in px.
+const EMBED_IMAGE_H: f32 = 320.0;
+const EMBED_GAP: f32 = 8.0;
+/// The most lines of an embedded note, the height of each and the inset of its bar, in px.
+const EMBED_NOTE_LINES: usize = 5;
+const EMBED_NOTE_ROW: f32 = 20.0;
+const EMBED_NOTE_INSET: f32 = 10.0;
+const EMBED_NOTE_BAR: f32 = 2.0;
+/// The width of the fold button left of a heading, and the gap to the text, in px.
+const FOLD_W: f32 = 16.0;
+const FOLD_GAP: f32 = 4.0;
+/// The gap between a folded heading's text and its `...`, in px.
+const FOLD_DOTS_GAP: f32 = 6.0;
+/// The gap between the language tag and `Copy` over a code block, in px.
+const CODE_TAG_GAP: f32 = 10.0;
+
 /// What the editor asks of its caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorEvent {
@@ -95,6 +115,8 @@ struct CompletionItem {
     /// What replaces the trigger and the query when the item is taken.
     insert: String,
     detail: Option<String>,
+    /// How many bytes before the end of `insert` the caret goes.
+    caret_back: usize,
 }
 
 /// The open `[[` or `#` completion popup.
@@ -115,6 +137,46 @@ struct FrameLine {
     laid: Rc<LaidLine>,
 }
 
+/// What an embed line shows under its text.
+#[derive(Debug, Clone)]
+enum EmbedBlock {
+    Image(PathBuf),
+    Note { target: String, lines: Rc<[String]> },
+}
+
+/// A control or block drawn over the text, placed from the frame.
+#[derive(Debug, Clone)]
+enum Overlay {
+    /// The opening fence of a code block: the language tag and `Copy`.
+    Code {
+        fence: usize,
+        y: Pixels,
+        row_h: Pixels,
+        lang: Option<SharedString>,
+    },
+    /// A heading with lines under it: the fold button, and when folded a `...` after its text.
+    Fold {
+        heading: usize,
+        y: Pixels,
+        row_h: Pixels,
+        folded: bool,
+        end: Point<Pixels>,
+    },
+    /// An embedded image or note, from `y` to the end of its room.
+    Embed { y: Pixels, block: EmbedBlock },
+}
+
+/// What the editor needs to draw embedded images and notes.
+#[derive(Default)]
+struct EmbedContext {
+    root: Option<PathBuf>,
+    note_path: String,
+    peek: Option<PeekNote>,
+}
+
+/// Gives the text of the note that a link target names, when it is loaded.
+pub type PeekNote = Rc<dyn Fn(&str) -> Option<String>>;
+
 /// Builds a part of the page that scrolls with the text, such as the title or the backlinks.
 pub type Decor = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
 
@@ -129,6 +191,7 @@ struct Frame {
     stale: bool,
     /// The whole text area, to tell if the pointer is on it and not on what covers it.
     hitbox: Option<Hitbox>,
+    overlays: Vec<Overlay>,
 }
 
 /// The source editor of one note.
@@ -208,6 +271,19 @@ pub struct EditorView {
     active: bool,
     /// The line ranges that draw as typed; None after the text changed.
     verbatim: Option<Vec<Range<usize>>>,
+    /// The line ranges of `$$` blocks; None after the text changed.
+    math: Option<Vec<Range<usize>>>,
+    /// The headings (from line 0) whose lines under them are folded away.
+    folded_headings: HashSet<usize>,
+    /// The line count when a heading last folded: another count drops the folds.
+    folded_lines: usize,
+    /// Each folded heading with its folded lines; None after a change.
+    folds: Option<Vec<(usize, Range<usize>)>>,
+    embed: EmbedContext,
+    /// The image path of an embed line by the path in the text.
+    embed_images: HashMap<String, Option<PathBuf>>,
+    /// The first lines of an embedded note by its target.
+    embed_notes: HashMap<String, Option<Rc<[String]>>>,
     hide_front_matter: bool,
     _subs: Vec<Subscription>,
 }
@@ -305,6 +381,13 @@ impl EditorView {
             find_open: false,
             active: false,
             verbatim: None,
+            math: None,
+            folded_headings: HashSet::new(),
+            folded_lines: 0,
+            folds: None,
+            embed: EmbedContext::default(),
+            embed_images: HashMap::new(),
+            embed_notes: HashMap::new(),
             hide_front_matter: false,
             find_origin: 0,
             _subs: subs,
@@ -468,6 +551,26 @@ impl EditorView {
         self.foot = foot;
     }
 
+    /// Tells the editor where the note lives and how to read a note it embeds, so
+    /// `![alt](path)` and `![[note]]` lines draw their image or first lines. `peek_note` gives
+    /// the text of the note a link target names, when it is loaded. The next frame draws them.
+    pub fn set_embed_context(
+        &mut self,
+        vault_root: Option<PathBuf>,
+        note_path: String,
+        peek_note: Option<PeekNote>,
+    ) {
+        if self.embed.root != vault_root || self.embed.note_path != note_path {
+            self.embed_images.clear();
+        }
+        self.embed = EmbedContext {
+            root: vault_root,
+            note_path,
+            peek: peek_note,
+        };
+        self.embed_notes.clear();
+    }
+
     /// A new head height; a view at the top of the old head stays at the top, so a new
     /// view, whose head starts at 0 px, opens with its head in view.
     fn set_head_h(&mut self, h: Pixels) {
@@ -480,6 +583,7 @@ impl EditorView {
     /// Puts the caret at the start of `line` (0-based) and scrolls it into view.
     pub fn go_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
         let line = line.max(self.first_visible_line());
+        self.reveal_line(line);
         let at = self.editor.buffer().line_to_byte(line);
         self.editor
             .set_selections(Selections::new(vec![Selection::new(at, at)]));
@@ -583,6 +687,7 @@ impl EditorView {
         let min = self.first_visible_byte();
         let start = r.start.max(min);
         let end = r.end.max(start);
+        self.reveal_line(self.editor.buffer().byte_to_line(start));
         self.editor
             .set_selections(Selections::new(vec![Selection::new(start, end)]));
         self.after_move(cx);
@@ -592,6 +697,11 @@ impl EditorView {
     fn text_changed(&mut self) {
         self.frame.stale = true;
         self.verbatim = None;
+        self.math = None;
+        self.folds = None;
+        if self.editor.buffer().line_count() != self.folded_lines {
+            self.folded_headings.clear();
+        }
         self.completion = None;
         if self.find_open {
             let min = self.first_visible_byte();
@@ -955,27 +1065,263 @@ impl EditorView {
             let (a, b) = (m.start.max(start), m.end.min(end));
             (a < b).then(|| a - start..b - start)
         });
-        let show = if self.is_verbatim(ix) {
-            Show::Verbatim
-        } else if self.reveals(start..end) {
-            Show::Marks
-        } else {
-            Show::Preview
-        };
+        let show = self.show_of(ix, &text, start..end);
         let (width, style) = (self.laid_width, &self.style);
-        self.cache.get(text, marked, ix == 0, show, |t, m| {
-            LaidLine::shape(t, ix == 0, m, show, width, style, window)
+        self.cache.get(text, marked, ix == 0, show.clone(), |t, m| {
+            LaidLine::shape(t, ix == 0, m, &show, width, style, window)
         })
     }
 
-    /// True when line `ix` is in a code fence or the front matter.
-    fn is_verbatim(&self, ix: usize) -> bool {
+    /// How line `ix`, whose text is `text` and whose bytes are `line`, draws.
+    fn show_of(&mut self, ix: usize, text: &str, line: Range<usize>) -> Show {
+        if let Some(r) = self.verbatim_range(ix) {
+            return match self.code_fence(&r) {
+                Some(lang) => Show::Code(lang),
+                None => Show::Verbatim,
+            };
+        }
+        let raw = self.reveals(line);
+        if self.in_math(ix) {
+            return Show::Math { raw };
+        }
+        if raw {
+            return Show::Marks;
+        }
+        match self.embed_extra(text) {
+            Some(h) => Show::Embed(h),
+            None => Show::Preview,
+        }
+    }
+
+    /// The lines of the code fence or front matter that holds line `ix`.
+    fn verbatim_range(&self, ix: usize) -> Option<Range<usize>> {
         let v = match &self.verbatim {
             Some(v) => std::borrow::Cow::Borrowed(v.as_slice()),
             None => std::borrow::Cow::Owned(layout::verbatim_lines(self.editor.buffer())),
         };
         let i = v.partition_point(|r| r.end <= ix);
-        v.get(i).is_some_and(|r| r.start <= ix)
+        v.get(i).filter(|r| r.start <= ix).cloned()
+    }
+
+    /// True when line `ix` is in a code fence or the front matter.
+    fn is_verbatim(&self, ix: usize) -> bool {
+        self.verbatim_range(ix).is_some()
+    }
+
+    /// The language tag of the fence that opens the verbatim lines `r`, or `None` when `r`
+    /// is the front matter.
+    fn code_fence(&self, r: &Range<usize>) -> Option<Option<SharedString>> {
+        let first = self.line_text(r.start);
+        layout::is_fence_line(&first)
+            .then(|| blocks::fence_language(&first).map(SharedString::from))
+    }
+
+    fn in_math(&self, ix: usize) -> bool {
+        self.math.as_deref().is_some_and(|m| {
+            let i = m.partition_point(|r| r.end <= ix);
+            m.get(i).is_some_and(|r| r.start <= ix)
+        })
+    }
+
+    /// What `text` embeds when it is only an image or note embed that can be drawn.
+    fn embed_block(&mut self, text: &str) -> Option<EmbedBlock> {
+        match blocks::parse_standalone_embed(text)? {
+            EmbedKind::Image { path, .. } => {
+                let root = self.embed.root.as_deref()?;
+                let note_path = &self.embed.note_path;
+                let abs = self
+                    .embed_images
+                    .entry(path.clone())
+                    .or_insert_with(|| blocks::resolve_vault_image(root, note_path, &path))
+                    .clone()?;
+                Some(EmbedBlock::Image(abs))
+            }
+            EmbedKind::Note { target } => {
+                let peek = self.embed.peek.as_ref()?;
+                let lines = self
+                    .embed_notes
+                    .entry(target.clone())
+                    .or_insert_with(|| peek(&target).and_then(|t| excerpt(&t)))
+                    .clone()?;
+                Some(EmbedBlock::Note { target, lines })
+            }
+        }
+    }
+
+    /// The px of room under `text` for what it embeds, or `None` when it embeds nothing.
+    fn embed_extra(&mut self, text: &str) -> Option<u32> {
+        let h = match self.embed_block(text)? {
+            EmbedBlock::Image(_) => EMBED_IMAGE_H,
+            EmbedBlock::Note { lines, .. } => lines.len() as f32 * EMBED_NOTE_ROW,
+        };
+        Some((h + EMBED_GAP) as u32)
+    }
+
+    /// The lines of each fold: the verbatim lines, then each folded heading's range.
+    fn ensure_folds(&mut self) {
+        if self.folds.is_some() {
+            return;
+        }
+        let mut folds = Vec::new();
+        if !self.folded_headings.is_empty() {
+            let text = self.editor.text();
+            let lines: Vec<&str> = text.split('\n').collect();
+            let verbatim = self.verbatim_or_scan();
+            let mut heads: Vec<usize> = self.folded_headings.iter().copied().collect();
+            heads.sort_unstable();
+            folds.extend(
+                heads.into_iter().filter_map(|h| {
+                    blocks::heading_fold_range(&lines, h, &verbatim).map(|r| (h, r))
+                }),
+            );
+        }
+        self.folds = Some(folds);
+    }
+
+    fn verbatim_or_scan(&self) -> Vec<Range<usize>> {
+        self.verbatim
+            .clone()
+            .unwrap_or_else(|| layout::verbatim_lines(self.editor.buffer()))
+    }
+
+    /// True when a fold hides line `ix`.
+    fn is_hidden(&self, ix: usize) -> bool {
+        self.folds
+            .as_deref()
+            .is_some_and(|f| f.iter().any(|(_, r)| r.contains(&ix)))
+    }
+
+    /// The height of line `ix` in the flow: none when a fold hides it.
+    fn line_h(&mut self, ix: usize, window: &Window) -> Pixels {
+        if self.is_hidden(ix) {
+            px(0.0)
+        } else {
+            self.laid(ix, window).height()
+        }
+    }
+
+    /// Unfolds each heading whose folded lines hold line `ix`.
+    fn reveal_line(&mut self, ix: usize) {
+        if self.folded_headings.is_empty() {
+            return;
+        }
+        self.ensure_folds();
+        let open: Vec<usize> = self
+            .folds
+            .iter()
+            .flatten()
+            .filter(|(_, r)| r.contains(&ix))
+            .map(|(h, _)| *h)
+            .collect();
+        if open.is_empty() {
+            return;
+        }
+        for h in open {
+            self.folded_headings.remove(&h);
+        }
+        self.folds = None;
+        self.frame.stale = true;
+    }
+
+    /// A caret that a move put on a folded line unfolds it.
+    fn reveal_caret(&mut self) {
+        if let Some(at) = self.single_caret() {
+            self.reveal_line(self.editor.buffer().byte_to_line(at));
+        }
+    }
+
+    /// Folds the lines under heading `heading_line` (from 0) or, when they are folded,
+    /// shows them again. A line that is no heading, or a heading with nothing under it,
+    /// changes nothing.
+    pub fn toggle_fold(&mut self, heading_line: usize, cx: &mut Context<Self>) {
+        if self.folded_headings.remove(&heading_line) {
+            self.folds = None;
+            self.frame.stale = true;
+            cx.notify();
+            return;
+        }
+        let text = self.editor.text();
+        let lines: Vec<&str> = text.split('\n').collect();
+        let verbatim = self.verbatim_or_scan();
+        if let Some(range) = blocks::heading_fold_range(&lines, heading_line, &verbatim) {
+            self.fold(heading_line, range, cx);
+        }
+    }
+
+    fn fold(&mut self, heading: usize, range: Range<usize>, cx: &mut Context<Self>) {
+        self.folded_headings.insert(heading);
+        self.folded_lines = self.editor.buffer().line_count();
+        self.folds = None;
+        self.frame.stale = true;
+        let buf = self.editor.buffer();
+        if self.editor.selections().iter().any(|s| {
+            let lo = buf.byte_to_line(s.start());
+            let hi = buf.byte_to_line(s.end());
+            lo < range.end && hi >= range.start
+        }) {
+            let at = buf.line_to_byte(heading) + self.line_text(heading).len();
+            self.editor
+                .set_selections(Selections::new(vec![Selection::cursor(at)]));
+            self.autoscroll = true;
+        }
+        cx.notify();
+    }
+
+    /// Cmd+Alt+[ folds the nearest heading at or above the caret that has lines under it
+    /// and is not folded; Cmd+Alt+] unfolds the nearest folded one.
+    fn fold_at_caret(&mut self, fold: bool, cx: &mut Context<Self>) {
+        let line = self.editor.buffer().byte_to_line(self.head());
+        if !fold {
+            if let Some(h) = (0..=line).rev().find(|h| self.folded_headings.contains(h)) {
+                self.toggle_fold(h, cx);
+            }
+            return;
+        }
+        let text = self.editor.text();
+        let lines: Vec<&str> = text.split('\n').collect();
+        let verbatim = self.verbatim_or_scan();
+        let found = (self.first_visible_line()..=line).rev().find_map(|ix| {
+            if self.folded_headings.contains(&ix) {
+                return None;
+            }
+            blocks::heading_fold_range(&lines, ix, &verbatim).map(|r| (ix, r))
+        });
+        if let Some((h, range)) = found {
+            self.fold(h, range, cx);
+        }
+    }
+
+    /// The lines inside the code fence that opens at line `fence`, one per line.
+    fn code_body(&self, fence: usize) -> Option<String> {
+        let r = self.verbatim_range(fence).filter(|r| r.start == fence)?;
+        self.code_fence(&r)?;
+        let count = self.editor.buffer().line_count();
+        let end = if r.end <= count { r.end - 1 } else { count };
+        let lines: Vec<String> = (fence + 1..end.max(fence + 1))
+            .map(|ix| self.line_text(ix))
+            .collect();
+        Some(lines.join("\n"))
+    }
+
+    /// Puts the lines inside the code fence that opens at line `fence` on the clipboard.
+    fn copy_code(&mut self, fence: usize, cx: &mut Context<Self>) {
+        if let Some(code) = self.code_body(fence) {
+            cx.write_to_clipboard(ClipboardItem::new_string(code));
+        }
+    }
+
+    /// Tab and Shift+Tab on a table row move the caret to the next or previous cell.
+    fn table_jump(&mut self, backward: bool, cx: &mut Context<Self>) -> bool {
+        let Some((at, _, start, line)) = self.caret_in_prose() else {
+            return false;
+        };
+        let Some(col) = blocks::next_table_cell(&line, at - start, backward) else {
+            return false;
+        };
+        self.editor
+            .set_selections(Selections::new(vec![Selection::cursor(start + col)]));
+        self.after_move(cx);
+        true
     }
 
     /// True when the line over `line` (without its break) shows its marks: it holds the
@@ -1005,6 +1351,14 @@ impl EditorView {
         if self.verbatim.is_none() {
             self.verbatim = Some(layout::verbatim_lines(self.editor.buffer()));
         }
+        if self.math.is_none() {
+            let math = layout::math_lines(
+                self.editor.buffer(),
+                self.verbatim.as_deref().unwrap_or_default(),
+            );
+            self.math = Some(math);
+        }
+        self.ensure_folds();
         let width = self.wrap_width.min(bounds.size.width).max(px(1.0));
         if width != self.laid_width {
             self.cache.clear();
@@ -1018,11 +1372,11 @@ impl EditorView {
 
         while self.offset < px(0.0) && self.top_line > min_line {
             self.top_line -= 1;
-            let h = self.laid(self.top_line, window).height();
+            let h = self.line_h(self.top_line, window);
             self.offset += h;
         }
         loop {
-            let h = self.laid(self.top_line, window).height();
+            let h = self.line_h(self.top_line, window);
             if self.top_line + 1 < count && self.offset >= h {
                 self.offset -= h;
                 self.top_line += 1;
@@ -1037,6 +1391,14 @@ impl EditorView {
             }
         }
 
+        // A fold that grew over the top line leaves the view at the heading above it.
+        if self.is_hidden(self.top_line) {
+            while self.top_line > min_line && self.is_hidden(self.top_line) {
+                self.top_line -= 1;
+            }
+            self.offset = px(0.0);
+        }
+
         if std::mem::take(&mut self.autoscroll) {
             self.scroll_to_caret(view_h, window);
         }
@@ -1045,6 +1407,10 @@ impl EditorView {
         let mut y = -self.offset;
         let mut ix = self.top_line;
         while ix < count && y < view_h {
+            if self.is_hidden(ix) {
+                ix += 1;
+                continue;
+            }
             let laid = self.laid(ix, window);
             let h = laid.height();
             lines.push(FrameLine {
@@ -1059,6 +1425,7 @@ impl EditorView {
         let head_y = (self.top_line == min_line && self.offset < px(0.0))
             .then(|| -self.offset - self.head_h);
         let foot_y = (ix == count && y < view_h).then_some(y);
+        let overlays = self.overlays_for(&lines);
         self.frame = Frame {
             bounds,
             lines,
@@ -1066,7 +1433,61 @@ impl EditorView {
             foot_y,
             stale: false,
             hitbox: None,
+            overlays,
         };
+    }
+
+    /// The controls and blocks over the lines in view: the code block tags, the fold
+    /// buttons and the embedded images and notes.
+    fn overlays_for(&mut self, lines: &[FrameLine]) -> Vec<Overlay> {
+        let count = self.editor.buffer().line_count();
+        let mut out = Vec::new();
+        for l in lines {
+            let text = self.line_text(l.ix);
+            if let Some(r) = self.verbatim_range(l.ix) {
+                if r.start == l.ix
+                    && !self.reveals(l.start..l.start + text.len())
+                    && let Some(lang) = self.code_fence(&r)
+                {
+                    out.push(Overlay::Code {
+                        fence: l.ix,
+                        y: l.y + l.laid.pad_top,
+                        row_h: l.laid.row_h,
+                        lang,
+                    });
+                }
+                continue;
+            }
+            if l.laid.extra > px(0.0)
+                && let Some(block) = self.embed_block(&text)
+            {
+                out.push(Overlay::Embed {
+                    y: l.y + l.laid.height() - l.laid.extra,
+                    block,
+                });
+            }
+            let Some(level) = blocks::heading_level(&text) else {
+                continue;
+            };
+            let folded = self.folds.iter().flatten().any(|(h, _)| *h == l.ix);
+            let foldable = folded
+                || (l.ix + 1 < count && {
+                    let next = self.line_text(l.ix + 1);
+                    self.is_verbatim(l.ix + 1)
+                        || blocks::heading_level(&next).is_none_or(|n| n > level)
+                });
+            if foldable {
+                let end = l.laid.position_at(l.laid.len(), false);
+                out.push(Overlay::Fold {
+                    heading: l.ix,
+                    y: l.y + l.laid.pad_top,
+                    row_h: l.laid.row_h,
+                    folded,
+                    end: point(end.x, l.y + end.y),
+                });
+            }
+        }
+        out
     }
 
     fn head(&self) -> usize {
@@ -1097,7 +1518,7 @@ impl EditorView {
         }
         let mut y = -self.offset;
         for i in self.top_line..c {
-            y += self.laid(i, window).height();
+            y += self.line_h(i, window);
             if y > view_h {
                 break;
             }
@@ -1109,7 +1530,7 @@ impl EditorView {
         let mut line_y = view_h - caret_bottom;
         while line_y > px(0.0) && top > min_line {
             top -= 1;
-            line_y -= self.laid(top, window).height();
+            line_y -= self.line_h(top, window);
         }
         self.top_line = top;
         let least = if top == min_line {
@@ -1188,6 +1609,7 @@ impl EditorView {
         self.upstream = false;
         self.map_marks(edits);
         self.clamp_selections();
+        self.reveal_caret();
         self.refresh_completion(true);
         self.dirty = true;
         self.fails = 0;
@@ -1201,6 +1623,7 @@ impl EditorView {
     /// A move leaves an IME composition open: only the input handler ends it, with a
     /// commit, an unmark or an edit over the marked text.
     fn after_move(&mut self, cx: &mut Context<Self>) {
+        self.reveal_caret();
         self.refresh_completion(false);
         self.upstream = false;
         self.autoscroll = true;
@@ -1713,7 +2136,18 @@ impl EditorView {
         let items = match trigger.kind {
             TriggerKind::WikiLink => note_items(&self.notes, &trigger.query),
             TriggerKind::Tag => tag_items(&self.tags, &trigger.query),
-            TriggerKind::Slash => return None,
+            TriggerKind::Slash => {
+                let today = crate::tasks_view::today_ymd();
+                blocks::slash_items(&trigger.query, &today)
+                    .into_iter()
+                    .map(|i| CompletionItem {
+                        label: i.label.to_string(),
+                        insert: i.insert,
+                        detail: Some(format!("/{}", i.name)),
+                        caret_back: i.caret_back,
+                    })
+                    .collect()
+            }
         };
         Some(CompletionState {
             trigger,
@@ -1765,8 +2199,8 @@ impl EditorView {
         }
         let now = self.now(cx);
         let insert = item.insert.clone();
-        let end = from + insert.len();
-        if let Some(edits) = self.replace_select(from..to, &insert, end..end, now) {
+        let caret = from + insert.len() - item.caret_back.min(insert.len());
+        if let Some(edits) = self.replace_select(from..to, &insert, caret..caret, now) {
             self.after_edit(&edits, cx);
             self.composition_ended(cx);
         }
@@ -1830,6 +2264,22 @@ impl EditorView {
                 }
                 _ => {}
             }
+        }
+        if cmd && alt && !shift {
+            match e.keystroke.key.as_str() {
+                "[" => {
+                    self.fold_at_caret(true, cx);
+                    return true;
+                }
+                "]" => {
+                    self.fold_at_caret(false, cx);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        if e.keystroke.key == "tab" && !cmd && !alt && self.table_jump(shift, cx) {
+            return true;
         }
         let motion = match e.keystroke.key.as_str() {
             "left" if cmd => Some(Motion::LineStart),
@@ -2241,7 +2691,12 @@ impl EditorView {
                 if l.laid.quote {
                     let h = l.laid.row_h * l.laid.rows() as f32;
                     let bar = Bounds::new(point(o.x, top), size(layout::QUOTE_BAR, h));
-                    window.paint_quad(fill(bar, style.muted));
+                    let color = match l.laid.callout {
+                        Some(CalloutKind::Warning | CalloutKind::Caution) => style.rule,
+                        Some(_) => style.ink,
+                        None => style.muted,
+                    };
+                    window.paint_quad(fill(bar, color));
                 }
                 if let Some(t) = &l.laid.task {
                     paint_task(t, point(o.x, o.y + l.y), style.muted, paper, window);
@@ -2292,6 +2747,157 @@ impl EditorView {
     }
 }
 
+/// `bounds` and the strip left of it, where the fold buttons sit.
+fn gutter(bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+    let w = px(FOLD_W + FOLD_GAP);
+    Bounds::new(
+        point(bounds.origin.x - w, bounds.origin.y),
+        size(bounds.size.width + w, bounds.size.height),
+    )
+}
+
+/// Builds and places the elements of `overlays` for a text area at `o`, `text_w` wide.
+#[allow(clippy::too_many_arguments)]
+fn build_overlays(
+    view: &Entity<EditorView>,
+    overlays: Vec<Overlay>,
+    o: Point<Pixels>,
+    text_w: Pixels,
+    style: &EditorStyle,
+    p: Palette,
+    window: &mut Window,
+    cx: &mut App,
+) -> Vec<AnyElement> {
+    let line = size(AvailableSpace::MinContent, AvailableSpace::MinContent);
+    let block = size(AvailableSpace::Definite(text_w), AvailableSpace::MinContent);
+    let small = |row_h: Pixels| {
+        div()
+            .flex()
+            .items_center()
+            .h(row_h)
+            .font_family(style.ui_family.clone())
+            .text_size(px(SMALL_PX))
+            .text_color(theme::fill(p.muted))
+    };
+    let mut out = Vec::new();
+    for (n, ov) in overlays.into_iter().enumerate() {
+        let mut place = |mut el: AnyElement, at: Point<Pixels>, space, right: bool| {
+            let sz = el.layout_as_root(space, window, cx);
+            let x = if right {
+                at.x + text_w - sz.width
+            } else {
+                at.x
+            };
+            el.prepaint_at(point(x, at.y), window, cx);
+            out.push(el);
+        };
+        match ov {
+            Overlay::Code {
+                fence,
+                y,
+                row_h,
+                lang,
+            } => {
+                let v = view.clone();
+                let copy = div()
+                    .id(("rnote-code-copy", fence))
+                    .cursor(CursorStyle::PointingHand)
+                    .child("Copy")
+                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                        v.update(cx, |this, cx| this.copy_code(fence, cx));
+                        cx.stop_propagation();
+                    });
+                let row = small(row_h)
+                    .gap(px(CODE_TAG_GAP))
+                    .children(lang)
+                    .child(copy);
+                place(row.into_any_element(), point(o.x, o.y + y), line, true);
+            }
+            Overlay::Fold {
+                heading,
+                y,
+                row_h,
+                folded,
+                end,
+            } => {
+                let toggle = |el: gpui_kit::Stateful<gpui_kit::Div>| {
+                    let v = view.clone();
+                    el.cursor(CursorStyle::PointingHand).on_mouse_down(
+                        MouseButton::Left,
+                        move |_, _, cx| {
+                            v.update(cx, |this, cx| this.toggle_fold(heading, cx));
+                            cx.stop_propagation();
+                        },
+                    )
+                };
+                let glyph = if folded { "\u{25b8}" } else { "\u{25be}" };
+                let button = small(row_h)
+                    .id(("rnote-fold", heading))
+                    .w(px(FOLD_W))
+                    .justify_center()
+                    .child(glyph);
+                let button = toggle(button);
+                let at = point(o.x - px(FOLD_W + FOLD_GAP), o.y + y);
+                place(button.into_any_element(), at, line, false);
+                if folded {
+                    let dots = small(row_h)
+                        .id(("rnote-fold-dots", heading))
+                        .child("\u{2026}");
+                    let dots = toggle(dots);
+                    let at = point(o.x + end.x + px(FOLD_DOTS_GAP), o.y + end.y);
+                    place(dots.into_any_element(), at, line, false);
+                }
+            }
+            Overlay::Embed { y, block: b } => {
+                let at = point(o.x, o.y + y);
+                match b {
+                    EmbedBlock::Image(path) => {
+                        let el = div()
+                            .w(text_w)
+                            .h(px(EMBED_IMAGE_H))
+                            .child(img(path).max_w(text_w).max_h(px(EMBED_IMAGE_H)));
+                        place(el.into_any_element(), at, block, false);
+                    }
+                    EmbedBlock::Note { target, lines } => {
+                        let v = view.clone();
+                        let el = div()
+                            .id(("rnote-embed-note", n))
+                            .w(text_w)
+                            .h(px(lines.len() as f32 * EMBED_NOTE_ROW))
+                            .pl(px(EMBED_NOTE_INSET))
+                            .border_l(px(EMBED_NOTE_BAR))
+                            .border_color(theme::fill(p.hairline))
+                            .font_family(style.ui_family.clone())
+                            .text_size(px(UI_PX))
+                            .text_color(theme::fill(p.muted))
+                            .cursor(CursorStyle::PointingHand)
+                            .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                let target = target.clone();
+                                v.update(cx, |_, cx| {
+                                    cx.emit(EditorEvent::OpenLink {
+                                        target,
+                                        split: false,
+                                    })
+                                });
+                                cx.stop_propagation();
+                            })
+                            .children(lines.iter().map(|l| {
+                                div()
+                                    .h(px(EMBED_NOTE_ROW))
+                                    .flex()
+                                    .items_center()
+                                    .truncate()
+                                    .child(l.clone())
+                            }));
+                        place(el.into_any_element(), at, block, false);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Draws a task box whose line starts at `line`: a muted outline, or when checked a muted
 /// square with a check in the page color.
 /// Lowercases `s` only when it has an uppercase char.
@@ -2329,6 +2935,18 @@ fn rank<'a>(
     head
 }
 
+/// The first lines with text of a note, after its front matter.
+fn excerpt(text: &str) -> Option<Rc<[String]>> {
+    let lines: Rc<[String]> = rnote_core::strip_front_matter(text)
+        .lines()
+        .map(str::trim_end)
+        .filter(|l| !l.trim().is_empty())
+        .take(EMBED_NOTE_LINES)
+        .map(String::from)
+        .collect();
+    (!lines.is_empty()).then_some(lines)
+}
+
 /// The last path part of `path`, without `.md`.
 fn note_title(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -2362,6 +2980,7 @@ fn note_items(notes: &[String], query: &str) -> Vec<CompletionItem> {
                 }
             ),
             detail: folder,
+            caret_back: 0,
         }
     })
     .collect()
@@ -2379,6 +2998,7 @@ fn tag_items(tags: &[String], query: &str) -> Vec<CompletionItem> {
             label: format!("#{}", bare(t)),
             insert: format!("#{} ", bare(t)),
             detail: None,
+            caret_back: 0,
         })
         .collect()
 }
@@ -2652,13 +3272,32 @@ impl Render for EditorView {
                         let head_h = head
                             .as_mut()
                             .map_or(px(0.0), |h| h.layout_as_root(space, window, cx).height);
-                        let (head_y, foot_y, boxes) = view.update(cx, |this, _| {
-                            this.set_head_h(head_h);
-                            this.layout(bounds, window);
-                            let boxes: Vec<_> = this.task_rects().map(|(b, ..)| b).collect();
-                            (this.frame.head_y, this.frame.foot_y, boxes)
-                        });
+                        let (head_y, foot_y, boxes, overlays, text_w, style) =
+                            view.update(cx, |this, _| {
+                                this.set_head_h(head_h);
+                                this.layout(bounds, window);
+                                let boxes: Vec<_> = this.task_rects().map(|(b, ..)| b).collect();
+                                (
+                                    this.frame.head_y,
+                                    this.frame.foot_y,
+                                    boxes,
+                                    this.frame.overlays.clone(),
+                                    this.laid_width,
+                                    this.style.clone(),
+                                )
+                            });
                         let o = bounds.origin;
+                        let palette = Self::palette(cx);
+                        let overlays = window.with_content_mask(
+                            Some(ContentMask {
+                                bounds: gutter(bounds),
+                            }),
+                            |window| {
+                                build_overlays(
+                                    &view, overlays, o, text_w, &style, palette, window, cx,
+                                )
+                            },
+                        );
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
                             let head = head.zip(head_y).map(|(mut h, y)| {
                                 h.prepaint_at(point(o.x, o.y + y), window, cx);
@@ -2675,10 +3314,10 @@ impl Render for EditorView {
                                 .into_iter()
                                 .map(|b| window.insert_hitbox(b, HitboxBehavior::Normal))
                                 .collect();
-                            (head, foot, boxes)
+                            (head, foot, boxes, overlays)
                         })
                     },
-                    move |bounds, (head, foot, boxes), window, cx| {
+                    move |bounds, (head, foot, boxes, overlays), window, cx| {
                         for b in &boxes {
                             window.set_cursor_style(CursorStyle::PointingHand, b);
                         }
@@ -2688,6 +3327,16 @@ impl Render for EditorView {
                                 e.paint(window, cx);
                             }
                         });
+                        window.with_content_mask(
+                            Some(ContentMask {
+                                bounds: gutter(bounds),
+                            }),
+                            |window| {
+                                for mut e in overlays {
+                                    e.paint(window, cx);
+                                }
+                            },
+                        );
                     },
                 )
                 .size_full(),

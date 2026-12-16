@@ -44,6 +44,12 @@ pub struct EditorStyle {
     pub link_line: Hsla,
     /// The paper tint behind `==text==`.
     pub highlight: Hsla,
+    /// Syntax colors of fenced code.
+    pub code_keyword: Hsla,
+    pub code_string: Hsla,
+    pub code_comment: Hsla,
+    pub code_number: Hsla,
+    pub code_type: Hsla,
     pub caret_width: Pixels,
 }
 
@@ -57,6 +63,11 @@ impl EditorStyle {
             selection: rgba(0xD645452E).into(),
             link_line: rgba(0x1A1C1F59).into(),
             highlight: rgba(0xF2C94C38).into(),
+            code_keyword: rgb(0x7B4B94).into(),
+            code_string: rgb(0x3F7A55).into(),
+            code_comment: rgb(0x8A8F98).into(),
+            code_number: rgb(0xB0642B).into(),
+            code_type: rgb(0x2F6C8F).into(),
             ..Self::base()
         }
     }
@@ -70,6 +81,11 @@ impl EditorStyle {
             selection: rgba(0xF0716B47).into(),
             link_line: rgba(0xE8E6E373).into(),
             highlight: rgba(0xE8A93538).into(),
+            code_keyword: rgb(0xC39BD8).into(),
+            code_string: rgb(0x8FC3A0).into(),
+            code_comment: rgb(0x7D828A).into(),
+            code_number: rgb(0xE0A070).into(),
+            code_type: rgb(0x7FB5D6).into(),
             ..Self::base()
         }
     }
@@ -97,6 +113,11 @@ impl EditorStyle {
             selection: Hsla::default(),
             link_line: Hsla::default(),
             highlight: Hsla::default(),
+            code_keyword: Hsla::default(),
+            code_string: Hsla::default(),
+            code_comment: Hsla::default(),
+            code_number: Hsla::default(),
+            code_type: Hsla::default(),
             caret_width: px(2.0),
         }
     }

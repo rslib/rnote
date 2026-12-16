@@ -26,7 +26,7 @@ use gpui_kit::{
 
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::editor::bench::bench_key;
-use crate::editor::{EditorEvent, EditorStyle, EditorView};
+use crate::editor::{EditorEvent, EditorStyle, EditorView, PeekNote};
 use crate::note_view::{
     self, AddKind, PropEditView, PropIntent, PropsHead, PropsStrip, StartAction, TitleHead,
 };
@@ -40,6 +40,11 @@ use crate::style::{
 };
 use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::{NOTICE_FOR, NoteBody, PathChange, Save, Vault, VaultEvent};
+
+/// The most embedded notes of one note that the editor asks the vault to load.
+const EMBEDS_MAX: usize = 32;
+/// The most bytes of an embedded note that the editor gets: enough for its first lines.
+const EMBED_READ: usize = 8192;
 pub use editors::EdKey;
 use editors::{Ed, Editors};
 use history::History;
@@ -767,6 +772,35 @@ impl Workspace {
         self.completions
             .as_ref()
             .map_or_else(Default::default, |c| (c.notes.clone(), c.tags.clone()))
+    }
+
+    /// What an editor of the note `text` needs to draw its `![[note]]` embeds: it asks the
+    /// vault to load each embedded note, and the answer reads the ones loaded so far.
+    fn embed_peek(&self, text: &str, cx: &mut Context<Self>) -> PeekNote {
+        let targets: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("![[")?.strip_suffix("]]"))
+            .take(EMBEDS_MAX)
+            .collect();
+        let mut bodies: HashMap<String, SharedString> = HashMap::new();
+        for target in targets {
+            let name = target.split(['|', '#']).next().unwrap_or("").trim();
+            let Some(path) = self.vault.read(cx).resolve_link(name) else {
+                continue;
+            };
+            self.vault.update(cx, |v, cx| v.peek_note(&path, cx));
+            if let Some(NoteBody::Text(body, _)) = self.vault.read(cx).notes.get(&path) {
+                bodies.insert(target.to_string(), body.clone());
+            }
+        }
+        Rc::new(move |target| {
+            let body = bodies.get(target)?;
+            let mut end = body.len().min(EMBED_READ);
+            while !body.is_char_boundary(end) {
+                end -= 1;
+            }
+            Some(body[..end].to_string())
+        })
     }
 
     /// The editor of `key`, made from the loaded note the first time it shows.
@@ -2186,6 +2220,12 @@ impl Workspace {
                                 self.editor(&key, (text, hash), &style, page.text_w, window, cx);
                             let (notes, tags) = self.completion_lists(cx);
                             ed.update(cx, |e, _| e.set_completions(notes, tags));
+                            let root = std::path::PathBuf::from(&self.vault.read(cx).path);
+                            let peek = self.embed_peek(text, cx);
+                            let note_path = path.clone();
+                            ed.update(cx, |e, _| {
+                                e.set_embed_context(Some(root), note_path, Some(peek))
+                            });
                             let back = self.vault.update(cx, |v, cx| v.backlinks(path, cx));
                             let head_title = (!first_is_title).then(|| {
                                 if let Some(r) = self
