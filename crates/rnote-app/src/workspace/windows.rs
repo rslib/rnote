@@ -1310,6 +1310,10 @@ fn a_move_over_a_card_note_keeps_it_a_card_note(cx: &mut TestAppContext) {
         };
         v.on_change(over, false, cx);
     });
+    assert!(
+        vault.read_with(cx, |v, _| v.notes.contains_key("T.md")),
+        "the card note under the moved one stays loaded for its card"
+    );
     for i in 0..PEEK_KEEP {
         peek(&format!("N{i}.md"), cx);
     }
