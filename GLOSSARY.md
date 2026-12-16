@@ -32,6 +32,28 @@ A wiki link seen from the note it points to.
 A block quote with a type marker, such as `> [!note]`, that shows as a styled box.
 _Avoid_: Admonition
 
+## Tasks
+
+**Task note**:
+A Markdown note whose YAML front matter includes a `status` property (`backlog`, `todo`, `in-progress`, `done` or `canceled`).
+_Avoid_: Ticket, issue card
+
+**Task item**:
+A `- [ ]` or `- [x]` checkbox line inside any note, optionally carrying an inline date such as `(due 2026-12-20)` or `(sched 2026-12-18)`.
+_Avoid_: Inline ticket
+
+**Scheduled date**:
+The `scheduled` date (`YYYY-MM-DD`) when you plan to start working on a task; it rolls into Today and is never overdue.
+_Avoid_: Due date
+
+**Deadline**:
+The `deadline` date (`YYYY-MM-DD`) when a task must be finished; overdue deadlines show in rule red.
+_Avoid_: Scheduled date
+
+**Repeater**:
+An Org-style recurrence rule in `repeat` (`+1w`, `.+1w`, `++1w`) that advances a task's dates when marked done.
+_Avoid_: Cron job
+
 ## Editing
 
 **Live preview**:
