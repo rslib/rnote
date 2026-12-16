@@ -18,6 +18,7 @@ mod sidebar;
 mod smoke;
 mod state;
 mod style;
+mod tasks_view;
 mod theme;
 mod vault;
 mod workspace;

@@ -63,10 +63,7 @@ pub fn editor_style(look: &Look) -> EditorStyle {
 /// the note's title, so the page shows that line as the title and no second one above it.
 pub fn starts_with_title(text: &str, title: &str) -> bool {
     let body = rnote_core::strip_front_matter(text);
-    let first = body
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("");
+    let first = body.lines().find(|l| !l.trim().is_empty()).unwrap_or("");
     first.strip_prefix("# ").is_some_and(|h| h.trim() == title)
 }
 
@@ -255,38 +252,49 @@ pub fn head(
     })
 }
 
-/// Compact read-only strip of YAML front matter properties above the note text.
+/// Compact read-only strip of YAML front matter properties on flat paper between
+/// thin hairlines (no gray panels or pills).
 fn properties_strip(props: &[Property], p: Palette) -> AnyElement {
     v_flex()
         .id("note-properties")
         .w_full()
         .py(px(8.0))
-        .px(px(10.0))
         .mb(px(TITLE_GAP))
-        .rounded(px(6.0))
-        .bg(tint(p.ink, 0.03))
-        .border_1()
+        .border_t_1()
+        .border_b_1()
         .border_color(fill(p.hairline))
         .gap(px(4.0))
         .font_family(UI)
         .text_size(px(SMALL_PX))
         .block_mouse_except_scroll()
         .children(props.iter().map(|prop| {
+            let is_tags = matches!(
+                prop.key.to_ascii_lowercase().as_str(),
+                "tags" | "tag" | "labels" | "label"
+            );
             let val_el: AnyElement = match &prop.value {
-                PropValue::List(items) => h_flex()
-                    .flex_1()
-                    .flex_wrap()
-                    .gap(px(4.0))
-                    .children(items.iter().map(|item| {
-                        div()
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(tint(p.ink, 0.06))
-                            .text_color(fill(p.ink))
-                            .child(item.clone())
-                    }))
-                    .into_any_element(),
+                PropValue::List(items) => {
+                    let joined = if is_tags {
+                        items
+                            .iter()
+                            .map(|s| format!("#{}", s.trim_start_matches('#')))
+                            .collect::<Vec<_>>()
+                            .join("  ")
+                    } else {
+                        items.join(", ")
+                    };
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(fill(if is_tags { p.muted } else { p.ink }))
+                        .child(if joined.is_empty() {
+                            "—".to_string()
+                        } else {
+                            joined
+                        })
+                        .into_any_element()
+                }
                 PropValue::Bool(b) => div()
                     .flex_1()
                     .text_color(fill(p.muted))
@@ -312,7 +320,7 @@ fn properties_strip(props: &[Property], p: Palette) -> AnyElement {
                 .child(
                     div()
                         .flex_none()
-                        .w(px(104.0))
+                        .w(px(92.0))
                         .truncate()
                         .text_color(fill(p.muted))
                         .child(prop.key.clone()),
@@ -709,8 +717,14 @@ mod tests {
     fn a_first_h1_with_the_title_is_the_title() {
         assert!(starts_with_title("# Plan\n\ntext", "Plan"));
         assert!(starts_with_title("# Plan  \n", "Plan"));
-        assert!(starts_with_title("---\ntags: [a]\n---\n\n# Plan\ntext", "Plan"));
-        assert!(!starts_with_title("---\ntags: [a]\n---\nbody\n# Plan\n", "Plan"));
+        assert!(starts_with_title(
+            "---\ntags: [a]\n---\n\n# Plan\ntext",
+            "Plan"
+        ));
+        assert!(!starts_with_title(
+            "---\ntags: [a]\n---\nbody\n# Plan\n",
+            "Plan"
+        ));
         assert!(!starts_with_title("# Plans\n", "Plan"));
         assert!(!starts_with_title("## Plan\n", "Plan"));
         assert!(!starts_with_title("text\n# Plan\n", "Plan"));

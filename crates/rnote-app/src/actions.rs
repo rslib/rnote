@@ -27,6 +27,7 @@ gpui_kit::actions!(
         TreeDelete,
         TreeUndo,
         OpenFinder,
+        OpenTasks,
         ToggleSidebar,
         MoveTabToWindow,
         GoBack,
@@ -51,6 +52,7 @@ pub fn bind_keys(cx: &mut App) {
     let mut keys = vec![
         KeyBinding::new("cmd-q", Quit, None),
         KeyBinding::new("cmd-k", OpenFinder, None),
+        KeyBinding::new("cmd-shift-t", OpenTasks, None),
         KeyBinding::new("cmd-shift-s", ToggleSidebar, None),
         KeyBinding::new("cmd-,", OpenThemeFile, None),
         KeyBinding::new("cmd-n", NewNote, None),

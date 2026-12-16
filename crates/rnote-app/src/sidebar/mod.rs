@@ -41,6 +41,7 @@ use tree::{Row, RowKind};
 enum View {
     Files,
     Recent,
+    Tasks,
 }
 
 struct Renaming {
@@ -490,6 +491,83 @@ fn agent_dot(p: Palette) -> impl IntoElement {
 }
 
 impl Sidebar {
+    /// Tasks: computed views (Today, Upcoming, Anytime, Backlog, Board, Agents).
+    fn tasks(&self, p: Palette, open: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
+        let today = crate::tasks_view::today_ymd();
+        let counts = crate::tasks_view::counts(&self.vault.read(cx).tasks, &today);
+        let row = |kind: crate::tasks_view::TasksKind, count: Option<usize>| {
+            let path = kind.path();
+            let active = open == Some(path);
+            let ws = self.workspace.clone();
+            h_flex()
+                .id(("tasks-nav", kind as usize))
+                .h(px(ROW_H))
+                .px(px(SIDEBAR_PAD_X))
+                .items_center()
+                .justify_between()
+                .cursor_pointer()
+                .relative()
+                .when(active, |d| {
+                    d.font_weight(MEDIUM).text_color(fill(p.ink)).child(
+                        div()
+                            .absolute()
+                            .left(px(6.0))
+                            .top(px(6.0))
+                            .bottom(px(6.0))
+                            .w(px(2.0))
+                            .rounded(px(1.0))
+                            .bg(fill(p.rule)),
+                    )
+                })
+                .when(!active, |d| {
+                    d.text_color(fill(p.muted))
+                        .hover(|h| h.text_color(fill(p.ink)))
+                })
+                .child(kind.sidebar_label())
+                .when_some(count, |d, n| {
+                    d.child(
+                        div()
+                            .text_size(px(SMALL_PX))
+                            .text_color(fill(p.muted))
+                            .child(n.to_string()),
+                    )
+                })
+                .on_click(move |_, _, cx| {
+                    ws.update(cx, |w, cx| w.open_note(path, cx));
+                })
+        };
+        v_flex()
+            .id("tasks-sidebar")
+            .flex_1()
+            .min_h_0()
+            .child(row(crate::tasks_view::TasksKind::Today, Some(counts.today)))
+            .child(row(
+                crate::tasks_view::TasksKind::Upcoming,
+                Some(counts.upcoming),
+            ))
+            .child(row(
+                crate::tasks_view::TasksKind::Anytime,
+                Some(counts.anytime),
+            ))
+            .child(row(
+                crate::tasks_view::TasksKind::Backlog,
+                Some(counts.backlog),
+            ))
+            .child(
+                div()
+                    .mx(px(SIDEBAR_PAD_X))
+                    .my(px(6.0))
+                    .h(px(1.0))
+                    .bg(fill(p.hair_side)),
+            )
+            .child(row(crate::tasks_view::TasksKind::Board, None))
+            .child(row(
+                crate::tasks_view::TasksKind::Agents,
+                Some(counts.agents),
+            ))
+            .into_any_element()
+    }
+
     /// Recent: changes newest first under day headings, with the "Agents only" toggle.
     fn recent(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let now = recent::now_ms();
@@ -762,6 +840,12 @@ impl Render for Sidebar {
             .min_h_0()
             .into_any_element(),
             View::Recent => self.recent(p, cx),
+            View::Tasks => self.tasks(p, open_path.as_deref(), cx),
+        };
+        let subtitle = if slow {
+            "Starting".to_string()
+        } else {
+            path.clone()
         };
         let tip = if slow { "Starting".to_string() } else { path };
         v_flex()
@@ -786,23 +870,19 @@ impl Render for Sidebar {
                     .h(px(HEADER_H))
                     .w_full()
                     .flex_none()
+                    .items_center()
+                    .gap(px(6.0))
                     .pl(px(toggle_x()))
+                    .pr(px(10.0))
                     .window_control_area(WindowControlArea::Drag)
-                    .child(crate::workspace::sidebar_button(p)),
-            )
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .pt(px(4.0))
+                    .child(crate::workspace::sidebar_button(p))
                     .child(
                         h_flex()
                             .id("vault")
-                            .h(px(row_h))
-                            .flex_none()
+                            .flex_1()
+                            .min_w_0()
                             .items_center()
                             .gap(px(4.0))
-                            .px(px(SIDEBAR_PAD_X))
                             .cursor_pointer()
                             .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                             .on_click(|_, window, cx| {
@@ -817,9 +897,26 @@ impl Render for Sidebar {
                             )
                             .child(
                                 Icon::new(IconName::ChevronDown)
+                                    .flex_none()
                                     .size(px(TRIANGLE_PX))
                                     .text_color(fill(p.muted)),
                             ),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .pt(px(2.0))
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(SIDEBAR_PAD_X))
+                            .pb(px(4.0))
+                            .text_size(px(SMALL_PX))
+                            .text_color(fill(p.muted))
+                            .truncate()
+                            .child(subtitle),
                     )
                     .child(
                         div()
@@ -843,7 +940,8 @@ impl Render for Sidebar {
                                 self.view == View::Recent,
                                 p,
                                 cx,
-                            )),
+                            ))
+                            .child(tab("Tasks", View::Tasks, self.view == View::Tasks, p, cx)),
                     )
                     .child(list),
             )

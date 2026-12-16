@@ -14,8 +14,8 @@ use gpui_kit::{
 
 use crate::actions::{
     self, CloseTab, FocusDown, FocusLeft, FocusRight, FocusUp, GoBack, GoForward, MoveTabToWindow,
-    NewNote, OpenFinder, OpenRecent, OpenThemeFile, OpenVault, SelectTab, SplitDown, SplitRight,
-    ToggleSidebar,
+    NewNote, OpenFinder, OpenRecent, OpenTasks, OpenThemeFile, OpenVault, SelectTab, SplitDown,
+    SplitRight, ToggleSidebar,
 };
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::{UI, tabular};
@@ -1167,6 +1167,12 @@ impl Render for Shell {
             .on_action(cx.listener(Self::on_move_tab))
             .on_action(cx.listener(|this, _: &OpenFinder, window, cx| {
                 this.open_finder(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenTasks, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| {
+                    w.open_note(crate::tasks_view::TasksKind::Today.path(), cx);
+                });
             }))
             .on_action(
                 cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),

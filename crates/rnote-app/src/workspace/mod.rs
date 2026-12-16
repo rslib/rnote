@@ -1539,7 +1539,9 @@ impl Workspace {
             .iter()
             .enumerate()
             .map(|(i, path)| {
-                let name = sidebar::tree::title(path).to_string();
+                let name = crate::tasks_view::tab_label(path)
+                    .unwrap_or_else(|| sidebar::tree::title(path))
+                    .to_string();
                 let dragged = DraggedTab {
                     key: (id, path.clone()),
                     name: name.clone(),
@@ -1753,7 +1755,12 @@ impl Workspace {
         }
     }
 
-    fn cached_props(&mut self, path: &str, text: &str, hash: &SharedString) -> Rc<[rnote_core::Property]> {
+    fn cached_props(
+        &mut self,
+        path: &str,
+        text: &str,
+        hash: &SharedString,
+    ) -> Rc<[rnote_core::Property]> {
         if let Some((h, props)) = self.props_cache.get(path)
             && h == hash
         {
@@ -1781,75 +1788,110 @@ impl Workspace {
             self.jump = None;
         }
         let page = Page::new(v.width, BODY_PX, f.split);
-        let body = match (&v.body, v.tabs.get(v.active)) {
-            (Some(b), Some(path)) => {
-                let editor = match b {
-                    NoteBody::Text(text, hash) => {
-                        let key = (id, path.clone());
-                        let title = sidebar::tree::title(path).to_string();
-                        let first_is_title = note_view::starts_with_title(text, &title);
-                        let style = EditorStyle {
-                            title: first_is_title.then(|| title.clone().into()),
-                            ..f.style.clone()
-                        };
-                        let ed = self.editor(&key, (text, hash), &style, page.text_w, window, cx);
-                        let back = self.vault.update(cx, |v, cx| v.backlinks(path, cx));
-                        let head_title = (!first_is_title).then(|| {
-                            if let Some(r) = self
-                                .renaming_title
-                                .as_ref()
-                                .filter(|r| r.pane == id && r.path == *path)
-                            {
-                                let ws = cx.entity().downgrade();
-                                let on_cancel: note_view::TitleAction =
-                                    Rc::new(move |_window, cx| {
-                                        let _ = ws.update(cx, |this, cx| {
-                                            this.finish_title_rename(None, true, cx);
+        let body = if let Some(kind) = v
+            .tabs
+            .get(v.active)
+            .and_then(|p| crate::tasks_view::TasksKind::parse(p))
+        {
+            let tasks = self.vault.read(cx).tasks.clone();
+            let today = crate::tasks_view::today_ymd();
+            let ws_at = cx.entity().downgrade();
+            let vault_cycle = self.vault.clone();
+            let vault_toggle = self.vault.clone();
+            let actions = crate::tasks_view::TaskActions {
+                open_note: self.open_listed(cx),
+                open_at: Rc::new(move |p, line, cx| {
+                    let _ = ws_at.update(cx, |w, cx| {
+                        w.jump = Some((p.to_string(), line));
+                        w.open_note(p, cx);
+                    });
+                }),
+                cycle_status: Rc::new(move |p, cx| {
+                    vault_cycle.update(cx, |v, cx| v.cycle_task_status(p, cx));
+                }),
+                toggle_item: Rc::new(move |p, line, expected, sched, due, cx| {
+                    vault_toggle.update(cx, |v, cx| {
+                        v.toggle_task_item(p, line, expected, sched, due, cx)
+                    });
+                }),
+            };
+            crate::tasks_view::render(kind, &tasks, &today, p, page, actions)
+        } else {
+            match (&v.body, v.tabs.get(v.active)) {
+                (Some(b), Some(path)) => {
+                    let editor = match b {
+                        NoteBody::Text(text, hash) => {
+                            let key = (id, path.clone());
+                            let title = sidebar::tree::title(path).to_string();
+                            let first_is_title = note_view::starts_with_title(text, &title);
+                            let style = EditorStyle {
+                                title: first_is_title.then(|| title.clone().into()),
+                                ..f.style.clone()
+                            };
+                            let ed =
+                                self.editor(&key, (text, hash), &style, page.text_w, window, cx);
+                            let back = self.vault.update(cx, |v, cx| v.backlinks(path, cx));
+                            let head_title = (!first_is_title).then(|| {
+                                if let Some(r) = self
+                                    .renaming_title
+                                    .as_ref()
+                                    .filter(|r| r.pane == id && r.path == *path)
+                                {
+                                    let ws = cx.entity().downgrade();
+                                    let on_cancel: note_view::TitleAction =
+                                        Rc::new(move |_window, cx| {
+                                            let _ = ws.update(cx, |this, cx| {
+                                                this.finish_title_rename(None, true, cx);
+                                            });
                                         });
-                                    });
-                                TitleHead::Editing(r.input.clone(), on_cancel)
-                            } else {
-                                let ws = cx.entity().downgrade();
-                                let p_path = path.clone();
-                                let on_rename: note_view::TitleAction =
-                                    Rc::new(move |window, cx| {
-                                        let _ = ws.update(cx, |this, cx| {
-                                            this.start_title_rename(id, p_path.clone(), window, cx);
+                                    TitleHead::Editing(r.input.clone(), on_cancel)
+                                } else {
+                                    let ws = cx.entity().downgrade();
+                                    let p_path = path.clone();
+                                    let on_rename: note_view::TitleAction =
+                                        Rc::new(move |window, cx| {
+                                            let _ = ws.update(cx, |this, cx| {
+                                                this.start_title_rename(
+                                                    id,
+                                                    p_path.clone(),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
                                         });
-                                    });
-                                TitleHead::Static(title, on_rename)
+                                    TitleHead::Static(title, on_rename)
+                                }
+                            });
+                            let props = self.cached_props(path, text, hash);
+                            let head =
+                                note_view::head(path, head_title, props, p, self.reveal_folder(cx));
+                            let foot = note_view::foot(
+                                &back,
+                                p,
+                                self.open_listed(cx),
+                                peeker(&self.vault),
+                            );
+                            ed.update(cx, |e, _| e.set_decor(Some(head), foot));
+                            if v.focused && self.focus_note && self.renaming_title.is_none() {
+                                window.focus(&ed.focus_handle(cx), cx);
+                                self.focus_note = false;
                             }
-                        });
-                        let props = self.cached_props(path, text, hash);
-                        let head = note_view::head(
-                            path,
-                            head_title,
-                            props,
-                            p,
-                            self.reveal_folder(cx),
-                        );
-                        let foot =
-                            note_view::foot(&back, p, self.open_listed(cx), peeker(&self.vault));
-                        ed.update(cx, |e, _| e.set_decor(Some(head), foot));
-                        if v.focused && self.focus_note && self.renaming_title.is_none() {
-                            window.focus(&ed.focus_handle(cx), cx);
-                            self.focus_note = false;
+                            if v.focused
+                                && let Some((_, line)) = self.jump.take_if(|(at, _)| at == path)
+                            {
+                                ed.update(cx, |e, cx| e.go_to_line(line, cx));
+                            }
+                            if v.focused {
+                                self.after_note_drawn(ed.clone(), path.clone(), window, cx);
+                            }
+                            Some(ed.into_any_element())
                         }
-                        if v.focused
-                            && let Some((_, line)) = self.jump.take_if(|(at, _)| at == path)
-                        {
-                            ed.update(cx, |e, cx| e.go_to_line(line, cx));
-                        }
-                        if v.focused {
-                            self.after_note_drawn(ed.clone(), path.clone(), window, cx);
-                        }
-                        Some(ed.into_any_element())
-                    }
-                    _ => None,
-                };
-                note_view::render(b, p, page, editor)
+                        _ => None,
+                    };
+                    note_view::render(b, p, page, editor)
+                }
+                _ => self.start_page(page, p, cx),
             }
-            _ => self.start_page(page, p, cx),
         };
         let editable = matches!(v.body, Some(NoteBody::Text(..)));
         let stuck = v.tabs.get(v.active).map(|t| (id, t.clone())).filter(|k| {

@@ -9,7 +9,7 @@ use gpui_kit::{
     App, AppContext, Context, Entity, EntityId, EventEmitter, Global, SharedString, Task,
     WeakEntity,
 };
-use rnote_client::proto::{ChangeRecord, ErrorKind, Event, Op};
+use rnote_client::proto::{ChangeRecord, ErrorKind, Event, Op, TasksReply};
 use rnote_core::Resolution;
 
 use crate::engine::{
@@ -450,6 +450,9 @@ pub struct Vault {
     /// The stream was live once, so a drop means the engine stopped.
     was_live: bool,
     refresh: Refresh,
+    tasks_refresh: Refresh,
+    /// Cached task notes and inline dated checkboxes from the engine.
+    pub tasks: Arc<TasksReply>,
     undo: Option<RenameUndo>,
     holds: Holds,
     notice_task: Option<Task<()>>,
@@ -509,6 +512,8 @@ impl Vault {
             live: false,
             was_live: false,
             refresh: Refresh::default(),
+            tasks_refresh: Refresh::default(),
+            tasks: Arc::new(TasksReply::default()),
             undo: None,
             holds: Holds::default(),
             notice_task: None,
@@ -520,7 +525,9 @@ impl Vault {
             peeked: VecDeque::new(),
         };
         for p in v.state.layout.paths() {
-            v.notes.insert(p.to_string(), NoteBody::Loading);
+            if !crate::tasks_view::is_tasks_tab(p) {
+                v.notes.insert(p.to_string(), NoteBody::Loading);
+            }
         }
         v._slow_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(SLOW_START).await;
@@ -715,6 +722,7 @@ impl Vault {
     /// Lists the vault. Before the replay baseline is known it waits: a move between
     /// the list and the baseline would never be replayed.
     pub fn refresh_tree(&mut self, cx: &mut Context<Self>) {
+        self.refresh_tasks(cx);
         if self.name.is_none() || !self.start.lets_read() || !self.refresh.begin() {
             return;
         }
@@ -735,6 +743,157 @@ impl Vault {
                 }
             })
             .ok();
+        })
+        .detach();
+    }
+
+    /// Reads the vault's task notes and dated checkboxes from the engine.
+    pub fn refresh_tasks(&mut self, cx: &mut Context<Self>) {
+        if self.name.is_none() || !self.start.lets_read() || !self.tasks_refresh.begin() {
+            return;
+        }
+        let call = self.call::<TasksReply>(Op::Tasks);
+        cx.spawn(async move |this, cx| {
+            let r = call.await;
+            this.update(cx, |v, cx| {
+                let stale = v.tasks_refresh.end();
+                match r {
+                    Ok(_) if stale => {}
+                    Ok(tasks) => {
+                        v.tasks = Arc::new(tasks);
+                        cx.notify();
+                    }
+                    Err(e) => v.fail(format!("Cannot load tasks: {e}"), cx),
+                }
+                if stale {
+                    v.refresh_tasks(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Cycles a task note's `status` in YAML front matter (`todo` -> `in-progress` -> `done` -> `todo`).
+    pub fn cycle_task_status(&mut self, path: &str, cx: &mut Context<Self>) {
+        let today = crate::tasks_view::today_ymd();
+        let path = path.to_string();
+        let read = self.call::<Read>(Op::Read { path: path.clone() });
+        cx.spawn(async move |this, cx| {
+            let note = match read.await {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = this.update(cx, |v, cx| {
+                        v.fail(format!("Cannot read task: {e}"), cx);
+                        v.refresh_tasks(cx);
+                    });
+                    return;
+                }
+            };
+            if note.lossy == Some(true) {
+                return;
+            }
+            let Some(current) = rnote_core::front_matter_status(&note.text) else {
+                let _ = this.update(cx, |v, cx| v.refresh_tasks(cx));
+                return;
+            };
+            let next = current.next_cycle();
+            let Some(updated) = rnote_core::set_front_matter_status(&note.text, next, &today)
+            else {
+                return;
+            };
+            let write = this
+                .update(cx, |v, _| {
+                    v.call::<Written>(Op::Write {
+                        path: path.clone(),
+                        base: note.hash,
+                        text: updated,
+                        reason: None,
+                        lossy: false,
+                    })
+                })
+                .ok();
+            if let Some(write) = write {
+                match write.await {
+                    Ok(_) => {
+                        let _ = this.update(cx, |v, cx| v.refresh_tasks(cx));
+                    }
+                    Err(e) => {
+                        let _ = this.update(cx, |v, cx| {
+                            v.fail(format!("Cannot update task: {e}"), cx);
+                            v.refresh_tasks(cx);
+                        });
+                    }
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Toggles an inline `- [ ]` / `- [x]` checkbox on `line` (1-based) in `path`
+    /// only when its cleaned text and inline dates still match.
+    pub fn toggle_task_item(
+        &mut self,
+        path: &str,
+        line: usize,
+        expected_text: &str,
+        expected_scheduled: Option<&str>,
+        expected_deadline: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let path = path.to_string();
+        let expected = expected_text.to_string();
+        let expected_sched = expected_scheduled.map(str::to_string);
+        let expected_due = expected_deadline.map(str::to_string);
+        let read = self.call::<Read>(Op::Read { path: path.clone() });
+        cx.spawn(async move |this, cx| {
+            let note = match read.await {
+                Ok(n) => n,
+                Err(e) => {
+                    let _ = this.update(cx, |v, cx| {
+                        v.fail(format!("Cannot read note: {e}"), cx);
+                        v.refresh_tasks(cx);
+                    });
+                    return;
+                }
+            };
+            if note.lossy == Some(true) {
+                return;
+            }
+            let Some(updated) = rnote_core::toggle_checkbox_line_matching(
+                &note.text,
+                line,
+                &expected,
+                expected_sched.as_deref(),
+                expected_due.as_deref(),
+            ) else {
+                let _ = this.update(cx, |v, cx| v.refresh_tasks(cx));
+                return;
+            };
+            let write = this
+                .update(cx, |v, _| {
+                    v.call::<Written>(Op::Write {
+                        path: path.clone(),
+                        base: note.hash,
+                        text: updated,
+                        reason: None,
+                        lossy: false,
+                    })
+                })
+                .ok();
+            if let Some(write) = write {
+                match write.await {
+                    Ok(_) => {
+                        let _ = this.update(cx, |v, cx| v.refresh_tasks(cx));
+                    }
+                    Err(e) => {
+                        let _ = this.update(cx, |v, cx| {
+                            v.fail(format!("Cannot update task item: {e}"), cx);
+                            v.refresh_tasks(cx);
+                        });
+                    }
+                }
+            }
         })
         .detach();
     }
@@ -867,6 +1026,9 @@ impl Vault {
         }
         self.note_change(&record, cx);
         self.holds.record(&record);
+        if !replay {
+            self.refresh_tasks(cx);
+        }
         // Moves and deletes, the app's own included, take effect only here, in record
         // order: a reply could land after a later record and undo it.
         match record.kind.as_str() {
@@ -996,6 +1158,10 @@ impl Vault {
 
     /// `load_note`; with `to_editors` the text also goes to `disk` for open editors.
     pub fn read_note(&mut self, path: &str, to_editors: bool, cx: &mut Context<Self>) {
+        if crate::tasks_view::is_tasks_tab(path) {
+            self.refresh_tasks(cx);
+            return;
+        }
         self.notes
             .entry(path.to_string())
             .or_insert(NoteBody::Loading);
@@ -1085,6 +1251,10 @@ impl Vault {
 
     /// A window opened `path`: it is the last note, and it loads.
     pub fn opened(&mut self, path: &str, cx: &mut Context<Self>) {
+        if crate::tasks_view::is_tasks_tab(path) {
+            self.refresh_tasks(cx);
+            return;
+        }
         self.peeked.retain(|p| p != path);
         self.state.last_note = Some(path.to_string());
         self.load_note(path, cx);
