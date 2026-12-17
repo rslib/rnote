@@ -222,7 +222,9 @@ pub(crate) fn run(
     for (key, val, neg) in &q.props {
         let not = if *neg { "NOT " } else { "" };
         if let Some(val) = val {
-            filters += &format!(" AND f.id {not}IN (SELECT file FROM properties WHERE key = ? AND val = ?)");
+            filters += &format!(
+                " AND f.id {not}IN (SELECT file FROM properties WHERE key = ? AND val = ?)"
+            );
             fargs.push(Value::Text(key.clone()));
             fargs.push(Value::Text(val.clone()));
         } else {
