@@ -71,7 +71,7 @@ The copy in the new pane is a preview tab with an italic title, and the next not
 | Cmd+Shift+X | Toggle strikethrough (`~~`) |
 | Cmd+Shift+H | Toggle highlight (`==`) |
 | Cmd+Shift+K | Wrap the selection in a Markdown link |
-| Cmd+Return | Toggle a task checkbox on the current line |
+| Cmd+Return | Turn a line into a task, or toggle its checkbox |
 | Cmd+Option+[ | Fold the heading section at the caret |
 | Cmd+Option+] | Unfold the heading section at the caret |
 | Cmd+A | Select the whole note |
@@ -89,9 +89,9 @@ Find ignores case unless the query has a capital letter.
 
 | Type | Opens |
 |---|---|
-| `/` at line start | Slash menu for headings, lists, code, tables, callouts, math, dividers and embeds |
-| `[[` | Note link picker |
-| `#` | Tag picker |
+| `/` at line start or after a space | Slash menu for headings, lists, code, tables, callouts, math, dividers and embeds |
+| `[[` | Note link picker (when notes match) |
+| `#` | Tag picker (when tags match) |
 | `> [!` | Callout kind picker (`note`, `tip`, `warning`, `info`, `danger`) |
 
 While a popup is open, `Up`, `Down`, `Tab` and `Shift+Tab` move the pick, `Return` inserts it and `Escape` closes the popup.
@@ -110,7 +110,7 @@ While a popup is open, `Up`, `Down`, `Tab` and `Shift+Tab` move the pick, `Retur
 | Hold Cmd and point at a wiki link | Show the start of the linked note after 300 ms |
 | Click on a task checkbox | Toggle the checkbox |
 | Click on a note title | Rename the note inline |
-| Click on a folded heading or note embed | Unfold the heading, or open the embedded note |
+| Click on a fold button, fold dots, or note embed | Fold or unfold the heading, or open the embedded note |
 
 A plain click on a link moves the caret, so you can edit the link text.
 In backlinks, the Files tree and Recent, the pointer on a note for 600 ms shows the start of the note.
