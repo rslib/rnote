@@ -13,6 +13,7 @@ The code that binds them is `crates/rnote-app/src/actions.rs`, the editor's `on_
 | Key | Action |
 |---|---|
 | Cmd+K | Open the finder for notes, text in notes and commands |
+| Cmd+Shift+T | Open the Tasks view |
 | Cmd+Shift+S | Hide or show the sidebar |
 | Cmd+N | Make a new note, `Untitled.md` |
 | Cmd+O | Open a vault folder |
@@ -61,8 +62,18 @@ The copy in the new pane is a preview tab with an italic title, and the next not
 | Backspace, Delete | Delete one character back or forward |
 | Option+Backspace, Option+Delete | Delete one word back or forward |
 | Cmd+Backspace | Delete to the start of the line |
-| Return | Start a new line |
-| Tab | Insert four spaces |
+| Return | Start a new line, continue a list or quote, or accept an open popup |
+| Tab | Cycle an open popup, jump to the next table cell, indent a list, or insert four spaces |
+| Shift+Tab | Cycle an open popup backwards, jump to the previous table cell, or outdent a list |
+| Cmd+B | Toggle bold (`**`) |
+| Cmd+I | Toggle italic (`*`) |
+| Cmd+E | Toggle inline code (`` ` ``) |
+| Cmd+Shift+X | Toggle strikethrough (`~~`) |
+| Cmd+Shift+H | Toggle highlight (`==`) |
+| Cmd+Shift+K | Wrap the selection in a Markdown link |
+| Cmd+Return | Toggle a task checkbox on the current line |
+| Cmd+Option+[ | Fold the heading section at the caret |
+| Cmd+Option+] | Unfold the heading section at the caret |
 | Cmd+A | Select the whole note |
 | Cmd+C, Cmd+X, Cmd+V | Copy, cut and paste |
 | Cmd+Z | Undo |
@@ -70,9 +81,20 @@ The copy in the new pane is a preview tab with an italic title, and the next not
 | Cmd+F | Open find in the note |
 | Cmd+G | Go to the next match |
 | Cmd+Shift+G | Go to the previous match |
-| Escape | Close find |
+| Escape | Close an open popup, or close find |
 
 Find ignores case unless the query has a capital letter.
+
+### Triggers and popups
+
+| Type | Opens |
+|---|---|
+| `/` at line start | Slash menu for headings, lists, code, tables, callouts, math, dividers and embeds |
+| `[[` | Note link picker |
+| `#` | Tag picker |
+| `> [!` | Callout kind picker (`note`, `tip`, `warning`, `info`, `danger`) |
+
+While a popup is open, `Up`, `Down`, `Tab` and `Shift+Tab` move the pick, `Return` inserts it and `Escape` closes the popup.
 
 ## Mouse in a note
 
@@ -84,7 +106,11 @@ Find ignores case unless the query has a capital letter.
 | Triple click | Select the line |
 | Cmd+click on a wiki link | Open the linked note in a tab of this pane |
 | Cmd+Option+click on a wiki link | Open the linked note in a split to the right |
+| Cmd+click on an external link | Open an `http://` or `https://` link in the default browser |
 | Hold Cmd and point at a wiki link | Show the start of the linked note after 300 ms |
+| Click on a task checkbox | Toggle the checkbox |
+| Click on a note title | Rename the note inline |
+| Click on a folded heading or note embed | Unfold the heading, or open the embedded note |
 
 A plain click on a link moves the caret, so you can edit the link text.
 In backlinks, the Files tree and Recent, the pointer on a note for 600 ms shows the start of the note.
