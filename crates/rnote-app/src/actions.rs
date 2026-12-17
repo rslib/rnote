@@ -90,6 +90,7 @@ pub fn bind_keys(cx: &mut App) {
         .map(|(k, n)| KeyBinding::new(k, SelectTab(n), None)),
     );
     cx.bind_keys(keys);
+    crate::editor::bind_keys(cx);
     crate::finder::bind_keys(cx);
 }
 

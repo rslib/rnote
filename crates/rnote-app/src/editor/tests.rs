@@ -4050,3 +4050,61 @@ fn a_note_embed_shows_its_first_lines_and_a_click_opens_the_note(cx: &mut TestAp
         split: false
     }));
 }
+
+#[gpui_kit::test]
+fn tab_cycles_completion_inside_gpui_kit_root(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::bind_keys(cx);
+    });
+    let mut editor = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let view = cx.new(|cx| {
+            EditorView::new(
+                "",
+                "h0".into(),
+                EditorStyle::default_light(),
+                px(WIDTH),
+                window,
+                cx,
+            )
+        });
+        editor = Some(view.clone());
+        gpui_kit::component::Root::new(view, window, cx)
+    });
+    let view = editor.expect("editor view");
+    cx.update(|window, cx| {
+        let focus = view.read(cx).focus_handle(cx);
+        window.focus(&focus, cx);
+    });
+    draw(cx);
+    cx.simulate_input("/");
+    draw(cx);
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).completion.as_ref().map(|c| c.selected)),
+        Some(0)
+    );
+
+    cx.simulate_keystrokes("tab");
+    draw(cx);
+    assert!(editor_focused(&view, cx), "Root::Tab must not steal focus");
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).completion.as_ref().map(|c| c.selected)),
+        Some(1)
+    );
+
+    cx.simulate_keystrokes("shift-tab");
+    draw(cx);
+    assert!(
+        editor_focused(&view, cx),
+        "Root::TabPrev must not steal focus"
+    );
+    assert_eq!(
+        cx.update(|_, cx| view.read(cx).completion.as_ref().map(|c| c.selected)),
+        Some(0)
+    );
+
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    assert_eq!(text(&view, cx), "# ");
+}

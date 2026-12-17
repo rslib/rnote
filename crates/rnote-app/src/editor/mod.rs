@@ -22,10 +22,10 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AvailableSpace, BorderStyle, Bounds, ClipboardItem, ContentMask, Context,
     CursorStyle, ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, Hitbox, HitboxBehavior, Hsla, KeyDownEvent, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, ScrollEvent,
-    SharedString, Subscription, Task, TextAlign, UTF16Selection, Window, canvas, div, fill, img,
-    point, px, quad, size, transparent_black,
+    Focusable, Hitbox, HitboxBehavior, Hsla, KeyBinding, KeyDownEvent, ModifiersChangedEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point,
+    ScrollEvent, SharedString, Subscription, Task, TextAlign, UTF16Selection, Window, canvas, div,
+    fill, img, point, px, quad, size, transparent_black,
 };
 use rnote_editor::motion::{self, Motion};
 use rnote_editor::{
@@ -55,6 +55,19 @@ const RETRY_MAX: Duration = Duration::from_secs(8);
 const BLINK: Duration = Duration::from_millis(500);
 /// The caret stops blinking (stays on) this long after the last input.
 const BLINK_FOR: Duration = Duration::from_secs(5);
+gpui_kit::actions!(rnote_editor, [Tab, ShiftTab]);
+
+const EDITOR_CONTEXT: &str = "Editor";
+
+/// Binds Tab and Shift+Tab inside `"Editor"` so `gpui_kit::Root`'s focus traversal
+/// does not steal them from completion cycling, tables, and list indentation.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", Tab, Some(EDITOR_CONTEXT)),
+        KeyBinding::new("shift-tab", ShiftTab, Some(EDITOR_CONTEXT)),
+    ]);
+}
+
 /// What Tab inserts; spaces shape the same in every font.
 const TAB: &str = "    ";
 /// The border of a task box and the stroke of its check.
@@ -2283,6 +2296,58 @@ impl EditorView {
         }
     }
 
+    fn on_tab(&mut self, shift: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) {
+            if shift {
+                window.focus_prev(cx);
+            } else {
+                window.focus_next(cx);
+            }
+            return;
+        }
+        self.hover_at(None, false, cx);
+        self.handle_tab(shift, cx);
+    }
+
+    fn handle_tab(&mut self, shift: bool, cx: &mut Context<Self>) {
+        if self.completion.is_some() {
+            self.step_completion(!shift);
+            cx.notify();
+            return;
+        }
+        if self.table_jump(shift, cx) {
+            return;
+        }
+        let now = self.now(cx);
+        self.clamp_selections();
+        let edits = if shift {
+            self.indent_edit(true, now)
+        } else {
+            let buf = self.editor.buffer();
+            let multi = self
+                .editor
+                .selections()
+                .iter()
+                .any(|s| buf.byte_to_line(s.start()) != buf.byte_to_line(s.end()));
+            let list = self
+                .caret_in_prose()
+                .is_some_and(|(.., line)| markdown_edit::is_list_line(&line));
+            if multi || list {
+                self.indent_edit(false, now)
+            } else {
+                let plan = self.planned_edits(None, TAB.len());
+                self.edit_with(plan, |ed| ed.insert(TAB, now))
+            }
+        };
+        match edits {
+            Some(edits) => {
+                self.after_edit(&edits, cx);
+                self.composition_ended(cx);
+            }
+            None => self.after_move(cx),
+        }
+    }
+
     fn handle_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let m = &e.keystroke.modifiers;
         let (cmd, alt, shift) = (m.platform, m.alt, m.shift);
@@ -2290,8 +2355,7 @@ impl EditorView {
         if self.completion.is_some() && !m.control && !cmd && !alt {
             match (e.keystroke.key.as_str(), shift) {
                 ("tab", _) => {
-                    self.step_completion(!shift);
-                    cx.notify();
+                    self.handle_tab(shift, cx);
                     return true;
                 }
                 (key @ ("down" | "up"), false) => {
@@ -2325,7 +2389,8 @@ impl EditorView {
                 _ => {}
             }
         }
-        if e.keystroke.key == "tab" && !cmd && !alt && self.table_jump(shift, cx) {
+        if e.keystroke.key == "tab" && !cmd && !alt {
+            self.handle_tab(shift, cx);
             return true;
         }
         let motion = match e.keystroke.key.as_str() {
@@ -2426,23 +2491,6 @@ impl EditorView {
             "delete" => delete(self, Motion::CharRight, Editor::delete_forward),
             "enter" if cmd && !shift => self.task_line_edit(now),
             "enter" if !cmd => self.enter_edit(now),
-            "tab" if shift && !cmd && !alt => self.indent_edit(true, now),
-            "tab" if !cmd && !alt => {
-                let buf = self.editor.buffer();
-                let multi = self
-                    .editor
-                    .selections()
-                    .iter()
-                    .any(|s| buf.byte_to_line(s.start()) != buf.byte_to_line(s.end()));
-                let list = self
-                    .caret_in_prose()
-                    .is_some_and(|(.., line)| markdown_edit::is_list_line(&line));
-                if multi || list {
-                    self.indent_edit(false, now)
-                } else {
-                    insert(self, TAB)
-                }
-            }
             "b" if cmd && !shift => self.wrap_edit("**", now),
             "i" if cmd && !shift => self.wrap_edit("*", now),
             "e" if cmd && !shift => self.wrap_edit("`", now),
@@ -3277,7 +3325,9 @@ impl Render for EditorView {
         div()
             .id("rnote-editor")
             .track_focus(&self.focus)
-            .key_context("Editor")
+            .key_context(EDITOR_CONTEXT)
+            .on_action(cx.listener(|this, _: &Tab, window, cx| this.on_tab(false, window, cx)))
+            .on_action(cx.listener(|this, _: &ShiftTab, window, cx| this.on_tab(true, window, cx)))
             .relative()
             .size_full()
             .cursor(if self.link_hot {
