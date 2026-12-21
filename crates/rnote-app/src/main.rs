@@ -17,6 +17,7 @@ mod history_view;
 mod note_view;
 mod panel;
 mod paths;
+mod pdf_view;
 mod peek;
 mod shell;
 mod shot;

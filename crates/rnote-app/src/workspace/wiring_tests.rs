@@ -1295,3 +1295,101 @@ fn a_query_block_lists_the_vault_notes_and_a_row_click_opens_the_note(cx: &mut T
         assert_eq!(w.layout.focused_pane().tabs, ["Index.md", "Tasks/New.md"]);
     });
 }
+
+const NOTE_WITH_PDF: &str = "# A\n\nSee [[doc.pdf#page=2]].\n";
+
+fn pdf_vault(cx: &mut TestAppContext) -> Dir {
+    let d = dir_vault(&[("A.md", NOTE_WITH_PDF)], cx);
+    std::fs::write(
+        d.root.join("doc.pdf"),
+        crate::pdf_view::testing::sample_pdf(),
+    )
+    .unwrap();
+    d.vault.update(cx, |v, _| {
+        v.files = Arc::new(["A.md", "doc.pdf"].iter().collect());
+    });
+    cx.executor().allow_parking();
+    d
+}
+
+fn pdf_view(d: &Dir, cx: &mut TestAppContext) -> Entity<crate::pdf_view::PdfView> {
+    d.ws.read_with(cx, |w, _| w.pdfs[&(0, "doc.pdf".to_string())].view.clone())
+}
+
+fn until_pdf_opens(d: &Dir, view: &Entity<crate::pdf_view::PdfView>, cx: &mut TestAppContext) {
+    for _ in 0..200 {
+        draw(d.w, cx);
+        if view.read_with(cx, |v, _| v.page_count()) == 2 {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("the PDF never opened");
+}
+
+#[gpui_kit::test]
+fn a_pdf_page_link_opens_the_pdf_tab_and_jumps_to_the_page(cx: &mut TestAppContext) {
+    let d = pdf_vault(cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+
+    d.ws.update(cx, |w, cx| w.open_link_target("doc.pdf#page=2", false, cx));
+    draw(d.w, cx);
+    assert_eq!(
+        d.ws.read_with(cx, |w, _| w.current().map(str::to_string))
+            .as_deref(),
+        Some("doc.pdf")
+    );
+    let view = pdf_view(&d, cx);
+    until_pdf_opens(&d, &view, cx);
+    assert_eq!(view.read_with(cx, |v, _| v.current_page()), 2);
+    assert_eq!(notice(&d, cx), None);
+
+    let ed = editor(&d, 0, "A.md", cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    emit(&ed, link("doc.pdf#p=1", false), cx);
+    draw(d.w, cx);
+    assert_eq!(view.read_with(cx, |v, _| v.current_page()), 1);
+
+    d.ws.update(cx, |w, cx| w.close_tab(cx));
+    draw(d.w, cx);
+    assert!(
+        d.ws.read_with(cx, |w, _| w.pdfs.is_empty()),
+        "a closed tab drops its view"
+    );
+}
+
+#[gpui_kit::test]
+fn the_right_panel_lists_the_pdf_outline_and_a_click_jumps(cx: &mut TestAppContext) {
+    let d = pdf_vault(cx);
+    d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(d.w, cx);
+    let view = pdf_view(&d, cx);
+    until_pdf_opens(&d, &view, cx);
+
+    let (vault, ws) = (d.vault.clone(), d.ws.clone());
+    let (_panel, vcx) = cx.add_window_view(|_, cx| crate::panel::RightPanel::new(vault, ws, cx));
+    vcx.run_until_parked();
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+    let titles = d.ws.read_with(vcx, |w, cx| {
+        w.active_pdf_outline(cx)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.title, e.page))
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(
+        titles,
+        [
+            ("Intro".to_string(), Some(1)),
+            ("Results".to_string(), Some(2))
+        ]
+    );
+
+    let row = vcx
+        .debug_bounds("pdf-outline-item-1")
+        .expect("the second row");
+    vcx.simulate_click(row.center(), gpui_kit::Modifiers::default());
+    assert_eq!(view.read_with(vcx, |v, _| v.current_page()), 2);
+}

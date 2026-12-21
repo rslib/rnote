@@ -1,0 +1,12 @@
+[package]
+name = "rnote-pdf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+mupdf = { version = "0.8.0", default-features = false, features = ["base14-fonts", "system-fonts"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

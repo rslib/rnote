@@ -312,6 +312,27 @@ Each dropped file after the first sits 32 px further down and right, so they do 
 
 While a text card, a shape or a block is open for typing, the keys Delete, R, [, ], +, - and 0 type text, and Cmd+Z, Cmd+Shift+Z, Cmd+D and Cmd+V act on the field and not on the board.
 
+## In a PDF
+
+A `.pdf` file opens as a tab that shows its pages in one column.
+`[[paper.pdf#page=3]]` in a note opens the PDF at page 3, and the Outline tab of the right panel lists the PDF's own outline, where a click on a row scrolls to its page.
+Only the pages near the current one render, so a long file stays fast.
+
+| Key or click | Action |
+|---|---|
+| Page Down, Right | Show the next page |
+| Page Up, Left | Show the previous page |
+| + or = | Zoom in |
+| - | Zoom out |
+| 0 | Zoom to 100% |
+| Cmd+scroll | Zoom |
+| Click on Prev or Next | Show the previous or next page |
+| Click on Fit | Fit the widest page to the pane |
+| Click on Paper, Tint or Invert | Show the pages as printed, in dark tones that keep colors, or inverted |
+
+The zoom goes from 50% to 300%.
+A light theme starts on Paper and a dark theme on Tint, until you click one of the three.
+
 ## What's next
 
 - [Connect an AI agent to a vault](mcp.md)

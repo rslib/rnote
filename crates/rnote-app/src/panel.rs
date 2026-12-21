@@ -9,6 +9,7 @@ use gpui_kit::{
     FocusHandle, Focusable, Subscription, Window, WindowControlArea, canvas, div, point, px,
 };
 use rnote_client::proto::Op;
+use rnote_pdf::OutlineEntry;
 use serde::Deserialize;
 
 use crate::actions::OpenGraph;
@@ -243,6 +244,7 @@ impl RightPanel {
                     && !crate::history_view::is_history_tab(p)
                     && !crate::graph_view::is_graph_tab(p)
                     && !rnote_core::is_board_path(p)
+                    && !rnote_pdf::is_pdf_path(p)
             })
             .map(str::to_string)
     }
@@ -381,7 +383,56 @@ impl RightPanel {
             .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
     }
 
+    fn render_pdf_outline(
+        &self,
+        entries: Vec<OutlineEntry>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if entries.is_empty() {
+            return empty_state("No outline.", p);
+        }
+        v_flex()
+            .w_full()
+            .children(entries.into_iter().enumerate().map(|(i, e)| {
+                let indent = e.depth as f32 * INDENT_STEP;
+                let page = e.page;
+                let row = div()
+                    .id(("pdf-outline-item", i))
+                    .debug_selector(move || format!("pdf-outline-item-{i}"))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .pl(px(indent))
+                    .py(px(4.0))
+                    .text_color(fill(if page.is_some() { p.ink } else { p.muted }))
+                    .child(div().flex_1().min_w_0().truncate().child(e.title))
+                    .children(page.map(|n| {
+                        div()
+                            .flex_none()
+                            .text_color(fill(p.muted))
+                            .child(n.to_string())
+                    }));
+                match page {
+                    Some(n) => row
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(tint(p.ink, ROW_HOVER)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.workspace
+                                .update(cx, |w, cx| w.jump_active_pdf_page(n, cx));
+                        }))
+                        .into_any_element(),
+                    None => row.into_any_element(),
+                }
+            }))
+            .into_any_element()
+    }
+
     fn render_outline(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(entries) = self.workspace.read(cx).active_pdf_outline(cx) {
+            return self.render_pdf_outline(entries, p, cx);
+        }
         let items = match &self.parsed {
             Some((_, _, _, items, _)) if !items.is_empty() => items.clone(),
             _ => return empty_state("No headings.", p),

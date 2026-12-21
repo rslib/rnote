@@ -40,6 +40,7 @@ use crate::history_view::{self, DiffKind, DiffLine, line_diff};
 use crate::note_view::{
     self, AddKind, PropEditView, PropIntent, PropsHead, PropsStrip, StartAction, TitleHead,
 };
+use crate::pdf_view::PdfView;
 use crate::peek::{EDITOR_PEEK, Peek, card_place, peeker};
 use crate::sidebar;
 use crate::smoke;
@@ -50,6 +51,7 @@ use crate::style::{
 };
 use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::{NOTICE_FOR, NoteBody, PathChange, Save, Vault, VaultEvent};
+use rnote_pdf::{OutlineEntry, PdfService, PdfTarget};
 
 /// The most embedded notes of one note that the editor asks the vault to load.
 const EMBEDS_MAX: usize = 32;
@@ -222,6 +224,9 @@ pub struct Workspace {
     eds: Editors<Entity<EditorView>>,
     /// The board view of each `.rboard` tab that has been shown.
     boards: HashMap<EdKey, BoardEntry>,
+    /// The PDF view of each `.pdf` tab that has been shown, over one shared service.
+    pdfs: HashMap<EdKey, PdfEntry>,
+    pdf_service: PdfService,
     /// The graph view of each pane whose `@graph` tab has been shown.
     graphs: HashMap<PaneId, GraphEntry>,
     /// A note and 0-based line to put the caret on when its editor next shows focused.
@@ -306,6 +311,12 @@ struct BoardEntry {
     _obs: Subscription,
 }
 
+/// The view of one PDF tab, and its hold on the view's changes.
+struct PdfEntry {
+    view: Entity<PdfView>,
+    _obs: Subscription,
+}
+
 /// The view of one graph tab, and its hold on the view's events.
 struct GraphEntry {
     view: Entity<GraphView>,
@@ -355,6 +366,30 @@ struct QueryState {
 
 /// The first `max_bytes` of the note `rel` of the vault `root`, or `None` when it cannot be
 /// read, is not a regular file, is a symlink, or lies outside the vault once links resolve.
+/// Resolves a vault-relative PDF path, rejecting symlinks and escapes outside `root`.
+fn resolve_vault_pdf(root: &std::path::Path, rel: &str) -> Result<PathBuf, String> {
+    if rel.is_empty()
+        || std::path::Path::new(rel).is_absolute()
+        || rel
+            .split(['/', '\\'])
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        return Err(format!("invalid PDF path: {rel}"));
+    }
+    let canon_root =
+        std::fs::canonicalize(root).map_err(|e| format!("cannot read vault folder: {e}"))?;
+    let cand = canon_root.join(rel);
+    let meta = std::fs::symlink_metadata(&cand).map_err(|e| format!("cannot open {rel}: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!("refusing to open symlinked PDF: {rel}"));
+    }
+    let canon = std::fs::canonicalize(&cand).map_err(|e| format!("cannot open {rel}: {e}"))?;
+    if !canon.starts_with(&canon_root) || !canon.is_file() {
+        return Err(format!("PDF path escapes the vault: {rel}"));
+    }
+    Ok(canon)
+}
+
 pub(crate) fn read_vault_head(
     root: &std::path::Path,
     rel: &str,
@@ -512,6 +547,8 @@ impl Workspace {
             sidebar_hidden: false,
             eds: Editors::default(),
             boards: HashMap::new(),
+            pdfs: HashMap::new(),
+            pdf_service: PdfService::new(),
             graphs: HashMap::new(),
             jump: None,
             pending_caret: HashMap::new(),
@@ -716,6 +753,7 @@ impl Workspace {
                 match change {
                     PathChange::Moved(from, to) => {
                         self.rekey_boards(from, to);
+                        self.drop_pdfs(from, cx);
                         let dir = format!("{to}/");
                         let moved: Vec<_> = self
                             .boards
@@ -728,6 +766,7 @@ impl Workspace {
                         }
                     }
                     PathChange::Deleted(gone) => {
+                        self.drop_pdfs(gone, cx);
                         let dir = format!("{gone}/");
                         self.boards.retain(|k, b| {
                             if k.1 != *gone && !k.1.starts_with(&dir) {
@@ -765,6 +804,23 @@ impl Workspace {
             };
             let path = format!("{to}{}", &k.1[from.len()..]);
             self.boards.insert((k.0, path), entry);
+        }
+    }
+
+    /// Forgets the PDF views of `path`, or of a file under the folder `path`; releases
+    /// their GPU textures so closing or moving a PDF never leaks images.
+    fn drop_pdfs(&mut self, path: &str, cx: &mut Context<Self>) {
+        let dir = format!("{path}/");
+        let gone: Vec<EdKey> = self
+            .pdfs
+            .keys()
+            .filter(|k| k.1 == path || k.1.starts_with(&dir))
+            .cloned()
+            .collect();
+        for k in gone {
+            if let Some(entry) = self.pdfs.remove(&k) {
+                entry.view.update(cx, |v, cx| v.release_images(cx));
+            }
         }
     }
 
@@ -1383,6 +1439,16 @@ impl Workspace {
             return;
         };
         self.open_from_list(&path, split, cx);
+        if rnote_pdf::is_pdf_path(&path) {
+            if let Some(PdfTarget::Page(page)) =
+                sub.as_deref().and_then(rnote_pdf::parse_pdf_subpath)
+            {
+                let key = (self.layout.focused, path);
+                let view = self.pdf_view(&key, cx);
+                view.update(cx, |v, cx| v.jump_to_page(page, cx));
+            }
+            return;
+        }
         if let Some(sub) = sub {
             self.caret_after_open(&path, Caret::Subpath(sub), cx);
         }
@@ -2183,6 +2249,77 @@ impl Workspace {
                 );
             }
         }
+    }
+
+    /// The PDF view of `key`, made the first time its tab shows or a link jumps in it.
+    fn pdf_view(&mut self, key: &EdKey, cx: &mut Context<Self>) -> Entity<PdfView> {
+        if let Some(e) = self.pdfs.get(key) {
+            return e.view.clone();
+        }
+        let root = PathBuf::from(&self.vault.read(cx).path);
+        let service = self.pdf_service.clone();
+        let rel = key.1.clone();
+        let view = match resolve_vault_pdf(&root, &rel) {
+            Ok(abs) => cx.new(|cx| PdfView::new(service, abs, rel, cx)),
+            Err(msg) => cx.new(|cx| PdfView::with_error(service, rel, msg, cx)),
+        };
+        let obs = cx.observe(&view, |_, _, cx| cx.notify());
+        self.pdfs.insert(
+            key.clone(),
+            PdfEntry {
+                view: view.clone(),
+                _obs: obs,
+            },
+        );
+        view
+    }
+
+    /// The pane body of a `.pdf` tab: the pages fill the pane.
+    fn pdf_pane(
+        &mut self,
+        v: &PaneView,
+        path: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let view = self.pdf_view(&(v.id, path.to_string()), cx);
+        if v.focused
+            && (self.focus_note || self.focus.is_focused(window))
+            && self.renaming_title.is_none()
+            && self.editing_prop.is_none()
+            && self.prompt_bar.is_none()
+            && !self.task_input_focused(window, cx)
+        {
+            window.focus(&view.focus_handle(cx), cx);
+            self.focus_note = false;
+        }
+        view.into_any_element()
+    }
+
+    /// The outline of the PDF in the focused pane, empty until the file has opened;
+    /// none when the focused tab is not a PDF.
+    pub fn active_pdf_outline(&self, cx: &App) -> Option<Vec<OutlineEntry>> {
+        let path = self
+            .layout
+            .current()
+            .filter(|p| rnote_pdf::is_pdf_path(p))?;
+        let key = (self.layout.focused, path.to_string());
+        Some(
+            self.pdfs
+                .get(&key)
+                .map(|e| e.view.read(cx).outline().to_vec())
+                .unwrap_or_default(),
+        )
+    }
+
+    /// Scrolls the PDF of the focused pane to `page` (1-based).
+    pub fn jump_active_pdf_page(&mut self, page: usize, cx: &mut Context<Self>) {
+        let Some(path) = self.layout.current().filter(|p| rnote_pdf::is_pdf_path(p)) else {
+            return;
+        };
+        let key = (self.layout.focused, path.to_string());
+        let view = self.pdf_view(&key, cx);
+        view.update(cx, |v, cx| v.jump_to_page(page, cx));
     }
 
     /// The board view of `key`, made from the loaded text the first time it shows.
@@ -3102,6 +3239,17 @@ impl Workspace {
             let v = b.view.read(cx);
             open.contains(k) || v.is_dirty() || v.is_saving()
         });
+        let gone_pdfs: Vec<EdKey> = self
+            .pdfs
+            .keys()
+            .filter(|k| !open.contains(*k))
+            .cloned()
+            .collect();
+        for k in gone_pdfs {
+            if let Some(entry) = self.pdfs.remove(&k) {
+                entry.view.update(cx, |v, cx| v.release_images(cx));
+            }
+        }
         self.graphs
             .retain(|pane, _| open.iter().any(|(p, path)| p == pane && is_graph_tab(path)));
     }
@@ -3806,6 +3954,8 @@ impl Workspace {
             .and_then(|t| history_view::note_path_of(t))
         {
             self.history_page(v, note, f, cx)
+        } else if let Some(path) = v.tabs.get(v.active).filter(|p| rnote_pdf::is_pdf_path(p)) {
+            self.pdf_pane(v, path, window, cx)
         } else if let Some(path) = v.tabs.get(v.active).filter(|p| {
             crate::vault::is_binary_path(p)
                 || (matches!(v.body, Some(NoteBody::Lossy(_))) && !is_note_path(p))
