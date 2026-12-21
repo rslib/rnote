@@ -55,9 +55,12 @@ pub fn seed_of(id: &str) -> u64 {
     })
 }
 
-/// Parses `#RGB`, `#RRGGBB` and `#RRGGBBAA`, in any case.
+/// Parses `#RGB`, `#RGBA`, `#RRGGBB` and `#RRGGBBAA`, in any case.
 pub fn parse_hex_color(s: &str) -> Option<Hsla> {
-    let h = s.strip_prefix('#')?;
+    hex_digits(s.strip_prefix('#')?)
+}
+
+fn hex_digits(h: &str) -> Option<Hsla> {
     if !h.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
@@ -65,6 +68,7 @@ pub fn parse_hex_color(s: &str) -> Option<Hsla> {
     let byte = |i: usize| u8::from_str_radix(&h[i..i + 2], 16).ok();
     let (r, g, b, a) = match h.len() {
         3 => (nib(0)?, nib(1)?, nib(2)?, 255),
+        4 => (nib(0)?, nib(1)?, nib(2)?, nib(3)?),
         6 => (byte(0)?, byte(2)?, byte(4)?, 255),
         8 => (byte(0)?, byte(2)?, byte(4)?, byte(6)?),
         _ => return None,
@@ -79,6 +83,116 @@ pub fn parse_hex_color(s: &str) -> Option<Hsla> {
         }
         .into(),
     )
+}
+
+const NAMED_COLORS: [(&str, u32); 20] = [
+    ("black", 0x00_00_00),
+    ("white", 0xff_ff_ff),
+    ("gray", 0x80_80_80),
+    ("grey", 0x80_80_80),
+    ("red", 0xff_00_00),
+    ("orange", 0xff_a5_00),
+    ("yellow", 0xff_ff_00),
+    ("green", 0x00_80_00),
+    ("teal", 0x00_80_80),
+    ("cyan", 0x00_ff_ff),
+    ("blue", 0x00_00_ff),
+    ("indigo", 0x4b_00_82),
+    ("purple", 0x80_00_80),
+    ("violet", 0xee_82_ee),
+    ("pink", 0xff_c0_cb),
+    ("magenta", 0xff_00_ff),
+    ("brown", 0xa5_2a_2a),
+    ("coral", 0xff_7f_50),
+    ("gold", 0xff_d7_00),
+    ("navy", 0x00_00_80),
+];
+
+fn named_color(name: &str) -> Option<Hsla> {
+    let (_, rgb) = NAMED_COLORS
+        .iter()
+        .find(|(n, _)| n.eq_ignore_ascii_case(name))?;
+    let c = |shift: u32| ((rgb >> shift) & 0xff) as f32 / 255.0;
+    Some(
+        Rgba {
+            r: c(16),
+            g: c(8),
+            b: c(0),
+            a: 1.0,
+        }
+        .into(),
+    )
+}
+
+fn number(s: &str) -> Option<f32> {
+    s.parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+/// A number, or a percent that maps `0..=100` onto `0..=full`.
+fn scaled(s: &str, full: f32) -> Option<f32> {
+    match s.strip_suffix('%') {
+        Some(p) => number(p).map(|v| v / 100.0 * full),
+        None => number(s),
+    }
+}
+
+fn alpha_of(s: &str) -> Option<f32> {
+    scaled(s, 1.0).map(|v| v.clamp(0.0, 1.0))
+}
+
+/// Parses `rgb()`, `rgba()`, `hsl()` and `hsla()` with commas or the space and slash form.
+fn parse_function(s: &str) -> Option<Hsla> {
+    let (name, rest) = s.split_once('(')?;
+    let inner = rest.strip_suffix(')')?;
+    let parts: Vec<&str> = inner
+        .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if !matches!(parts.len(), 3 | 4) {
+        return None;
+    }
+    let a = parts.get(3).map_or(Some(1.0), |p| alpha_of(p))?;
+    match name.trim().to_ascii_lowercase().as_str() {
+        "rgb" | "rgba" => {
+            let c = |i: usize| scaled(parts[i], 255.0).map(|v| v.clamp(0.0, 255.0) / 255.0);
+            Some(
+                Rgba {
+                    r: c(0)?,
+                    g: c(1)?,
+                    b: c(2)?,
+                    a,
+                }
+                .into(),
+            )
+        }
+        "hsl" | "hsla" => {
+            let hue = number(parts[0].strip_suffix("deg").unwrap_or(parts[0]))?;
+            let pct = |i: usize| {
+                let p = parts[i].strip_suffix('%').unwrap_or(parts[i]);
+                number(p).map(|v| v.clamp(0.0, 100.0) / 100.0)
+            };
+            Some(Hsla {
+                h: hue.rem_euclid(360.0) / 360.0,
+                s: pct(1)?,
+                l: pct(2)?,
+                a,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Parses a CSS color: hex (`#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`, with or without the
+/// `#`), `rgb()`, `rgba()`, `hsl()`, `hsla()` and the common color names. Gives `None`
+/// for anything else, including `transparent`.
+pub fn parse_color(s: &str) -> Option<Hsla> {
+    let s = s.trim();
+    if s.contains('(') {
+        return parse_function(s);
+    }
+    parse_hex_color(s)
+        .or_else(|| hex_digits(s))
+        .or_else(|| named_color(s))
 }
 
 fn path_len(pts: &[[f32; 2]]) -> f32 {
@@ -465,6 +579,7 @@ mod tests {
     fn hex_colors_parse_in_three_forms_and_any_case() {
         let red = parse_hex_color("#F00").unwrap();
         assert_eq!(red, parse_hex_color("#ff0000").unwrap());
+        assert_eq!(parse_hex_color("#f008"), parse_hex_color("#ff000088"));
         assert_eq!(red.a, 1.0);
         let half = parse_hex_color("#FF000080").unwrap();
         assert!((half.a - 128.0 / 255.0).abs() < 1e-3);
@@ -478,11 +593,112 @@ mod tests {
 
     #[test]
     fn bad_hex_colors_give_none() {
-        for bad in [
-            "", "#", "ff0000", "#ff", "#ffff", "#fffff", "#gg0000", "#ff00000",
-        ] {
+        for bad in ["", "#", "ff0000", "#ff", "#fffff", "#gg0000", "#ff00000"] {
             assert!(parse_hex_color(bad).is_none(), "{bad}");
         }
         assert!(parse_hex_color("#é12").is_none());
+    }
+
+    fn rgb_of(c: Hsla) -> [u8; 4] {
+        let r: Rgba = c.into();
+        [r.r, r.g, r.b, r.a].map(|v| (v * 255.0).round() as u8)
+    }
+
+    fn rgba(s: &str) -> [u8; 4] {
+        rgb_of(parse_color(s).unwrap_or_else(|| panic!("{s} parses")))
+    }
+
+    #[test]
+    fn parse_color_reads_every_hex_form_with_or_without_the_hash() {
+        assert_eq!(rgba("#f00"), [255, 0, 0, 255]);
+        assert_eq!(rgba("#f008"), [255, 0, 0, 136]);
+        assert_eq!(rgba("#1971c2"), [25, 113, 194, 255]);
+        assert_eq!(rgba("#FF000080"), [255, 0, 0, 128]);
+        assert_eq!(rgba("1971c2"), [25, 113, 194, 255]);
+        assert_eq!(rgba("F00"), [255, 0, 0, 255]);
+        assert_eq!(rgba("ff000080"), [255, 0, 0, 128]);
+        assert_eq!(rgba("  #1971c2  "), [25, 113, 194, 255]);
+        assert_eq!(parse_color("#1971c2"), parse_hex_color("#1971c2"));
+    }
+
+    #[test]
+    fn parse_color_reads_rgb_with_commas_and_with_spaces() {
+        assert_eq!(rgba("rgb(255, 100, 0)"), [255, 100, 0, 255]);
+        assert_eq!(rgba("rgb(255,100,0)"), [255, 100, 0, 255]);
+        assert_eq!(rgba("RGB(255, 100, 0)"), [255, 100, 0, 255]);
+        assert_eq!(rgba("rgba(25, 113, 194, 0.5)"), [25, 113, 194, 128]);
+        assert_eq!(rgba("rgb(255 100 0 / 50%)"), [255, 100, 0, 128]);
+        assert_eq!(rgba("rgb(255 100 0 / 0.5)"), [255, 100, 0, 128]);
+        assert_eq!(rgba("rgb(255 100 0)"), [255, 100, 0, 255]);
+        assert_eq!(rgba("rgb(100%, 0%, 50%)"), [255, 0, 128, 255]);
+        assert_eq!(rgba("rgba(255, 100, 0, 50%)"), [255, 100, 0, 128]);
+    }
+
+    #[test]
+    fn parse_color_clamps_rgb_and_alpha() {
+        assert_eq!(rgba("rgb(300, -20, 0)"), [255, 0, 0, 255]);
+        assert_eq!(rgba("rgba(0, 0, 0, 7)"), [0, 0, 0, 255]);
+        assert_eq!(rgba("rgba(0, 0, 0, -1)"), [0, 0, 0, 0]);
+        assert_eq!(rgba("rgba(0, 0, 0, 250%)"), [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn parse_color_reads_hsl_and_wraps_the_hue() {
+        assert_eq!(rgba("hsl(0, 100%, 50%)"), [255, 0, 0, 255]);
+        assert_eq!(rgba("hsl(120, 100%, 25%)"), [0, 128, 0, 255]);
+        assert_eq!(rgba("hsl(240 100% 50%)"), [0, 0, 255, 255]);
+        assert_eq!(rgba("hsla(0, 100%, 50%, 0.5)"), [255, 0, 0, 128]);
+        assert_eq!(rgba("hsl(0 100% 50% / 50%)"), [255, 0, 0, 128]);
+        assert_eq!(rgba("hsl(360, 100%, 50%)"), rgba("hsl(0, 100%, 50%)"));
+        assert_eq!(rgba("hsl(480, 100%, 50%)"), rgba("hsl(120, 100%, 50%)"));
+        assert_eq!(rgba("hsl(-120, 100%, 50%)"), rgba("hsl(240, 100%, 50%)"));
+        assert_eq!(rgba("hsl(0deg, 100%, 50%)"), [255, 0, 0, 255]);
+        assert_eq!(rgba("hsl(0, 250%, -5%)"), [0, 0, 0, 255]);
+        let blue = parse_color("hsl(210, 80%, 50%)").unwrap();
+        assert!((blue.h - 210.0 / 360.0).abs() < 1e-6);
+        assert_eq!((blue.s, blue.l, blue.a), (0.8, 0.5, 1.0));
+    }
+
+    #[test]
+    fn parse_color_reads_names_in_any_case() {
+        assert_eq!(rgba("red"), [255, 0, 0, 255]);
+        assert_eq!(rgba("Navy"), [0, 0, 128, 255]);
+        assert_eq!(rgba("GOLD"), [255, 215, 0, 255]);
+        assert_eq!(rgba("gray"), rgba("grey"));
+        for name in [
+            "black", "white", "gray", "grey", "red", "orange", "yellow", "green", "teal", "cyan",
+            "blue", "indigo", "purple", "violet", "pink", "magenta", "brown", "coral", "gold",
+            "navy",
+        ] {
+            assert!(parse_color(name).is_some(), "{name}");
+        }
+    }
+
+    #[test]
+    fn parse_color_rejects_what_is_not_a_color() {
+        for bad in [
+            "",
+            "   ",
+            "#",
+            "transparent",
+            "nope",
+            "#gg0000",
+            "#ff00000",
+            "ff",
+            "fffff",
+            "rgb(1, 2)",
+            "rgb(1, 2, 3, 4, 5)",
+            "rgb(1, 2, x)",
+            "rgb(1, 2, 3",
+            "rgb 1, 2, 3)",
+            "rgb(1, 2, 3, bad)",
+            "rgb(nan, 0, 0)",
+            "hsl(a, 10%, 10%)",
+            "hsl(10, 10%)",
+            "hwb(0, 0%, 0%)",
+            "red!",
+        ] {
+            assert!(parse_color(bad).is_none(), "{bad:?}");
+        }
     }
 }

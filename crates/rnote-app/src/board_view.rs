@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -22,8 +22,8 @@ use rnote_core::{
 };
 
 use crate::board_rough::{
-    dash_polyline, hatch_polygon, hatch_rect, parse_hex_color, rough_polyline,
-    rounded_rect_polyline, seed_of,
+    dash_polyline, hatch_polygon, hatch_rect, parse_color, rough_polyline, rounded_rect_polyline,
+    seed_of,
 };
 use crate::editor::blocks::resolve_vault_image;
 use crate::editor::custom_blocks::{
@@ -902,13 +902,24 @@ const CORNER_RADIUS: f32 = 10.0;
 const SOLID_FILL_ALPHA: f32 = 0.18;
 const HATCH_FILL_ALPHA: f32 = 0.35;
 const HATCH_PX: f32 = 1.0;
-/// The colors of the Stroke and Fill swatches in the style strip.
+/// The colors of the Stroke and Fill swatches in the style panel.
 const SWATCHES: [&str; 6] = [
     "#e03131", "#e8590c", "#2f9e44", "#1971c2", "#7048e8", "#868e96",
 ];
 const WIDTHS: [(&str, f32); 3] = [("S", 1.0), ("M", 2.0), ("L", 4.0)];
-const STYLE_H: f32 = 32.0;
-const SWATCH_PX: f32 = 14.0;
+const OPACITIES: [(&str, Option<f32>); 4] = [
+    ("25%", Some(0.25)),
+    ("50%", Some(0.5)),
+    ("75%", Some(0.75)),
+    ("100%", None),
+];
+const SWATCH_PX: f32 = 18.0;
+const PANEL_W: f32 = 216.0;
+const PANEL_MARGIN: f32 = 12.0;
+const PANEL_PAD: f32 = 12.0;
+const PANEL_GAP: f32 = 10.0;
+const PANEL_RADIUS: f32 = 6.0;
+const COLOR_HINT: &str = "#hex, rgb(), hsl()";
 /// The most snapshots that undo keeps.
 const UNDO_DEPTH: usize = 64;
 /// The default size of a file node that a paste or drop makes.
@@ -916,7 +927,7 @@ const FILE_SIZE: (f32, f32) = (280.0, 200.0);
 /// How far each of several dropped files sits from the one before, in board units.
 pub const DROP_STEP: f32 = 32.0;
 
-/// One change that the style strip makes to the picked item.
+/// One change that the style panel makes to the picked item.
 #[derive(Debug, Clone, PartialEq)]
 enum StyleEdit {
     Stroke(Option<String>),
@@ -926,6 +937,62 @@ enum StyleEdit {
     Line(StrokeStyle),
     Roughness(u8),
     Rounded(bool),
+    Opacity(Option<f32>),
+    Route(EdgeRoute),
+}
+
+/// The two color fields of the style panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ColorSlot {
+    Stroke,
+    Fill,
+}
+
+impl ColorSlot {
+    fn value(self, style: &BoardStyle) -> Option<&String> {
+        match self {
+            ColorSlot::Stroke => style.stroke.as_ref(),
+            ColorSlot::Fill => style.fill.as_ref(),
+        }
+    }
+
+    fn edit(self, color: Option<String>) -> StyleEdit {
+        match self {
+            ColorSlot::Stroke => StyleEdit::Stroke(color),
+            ColorSlot::Fill => StyleEdit::Fill(color),
+        }
+    }
+}
+
+/// A color field of the style panel. `typed` is set while the text came from the user
+/// and has not been applied yet; `sel` is the item the field showed before, which the
+/// typed color goes to even when a press has moved the pick since.
+struct ColorInput {
+    state: Entity<InputState>,
+    typed: bool,
+    sel: Option<BoardSel>,
+    _events: Subscription,
+}
+
+struct ColorInputs {
+    stroke: ColorInput,
+    fill: ColorInput,
+}
+
+impl ColorInputs {
+    fn slot(&self, slot: ColorSlot) -> &ColorInput {
+        match slot {
+            ColorSlot::Stroke => &self.stroke,
+            ColorSlot::Fill => &self.fill,
+        }
+    }
+
+    fn slot_mut(&mut self, slot: ColorSlot) -> &mut ColorInput {
+        match slot {
+            ColorSlot::Stroke => &mut self.stroke,
+            ColorSlot::Fill => &mut self.fill,
+        }
+    }
 }
 
 /// Where a node goes in the paint order, which is its order in the board.
@@ -983,8 +1050,18 @@ fn node_of<'a>(board: &'a Board, sel: &BoardSel) -> Option<&'a BoardNode> {
 }
 
 /// Applies a style change to an item; true when the item changed. A fill and rounded
-/// corners are for the nodes that can take them.
+/// corners are for the nodes that can take them, and a route is for an edge.
 fn set_style(board: &mut Board, sel: &BoardSel, edit: StyleEdit) -> bool {
+    if let StyleEdit::Route(route) = edit {
+        let BoardSel::Edge(id) = sel else {
+            return false;
+        };
+        return board
+            .edges
+            .iter_mut()
+            .find(|e| e.id == *id)
+            .is_some_and(|e| std::mem::replace(&mut e.route, route) != route);
+    }
     let node = node_of(board, sel);
     let allowed = match edit {
         StyleEdit::Fill(_) | StyleEdit::FillStyle(_) => node.is_some_and(fillable),
@@ -1006,6 +1083,8 @@ fn set_style(board: &mut Board, sel: &BoardSel, edit: StyleEdit) -> bool {
         StyleEdit::Line(l) => style.stroke_style = l,
         StyleEdit::Roughness(r) => style.roughness = r.min(2),
         StyleEdit::Rounded(r) => style.rounded = r,
+        StyleEdit::Opacity(o) => style.opacity = o,
+        StyleEdit::Route(_) => {}
     }
     *style != before
 }
@@ -1308,7 +1387,7 @@ fn paint_world_polylines(
 
 /// A color from a hex string, or a canvas preset.
 fn color_of(c: &str) -> Option<Hsla> {
-    parse_hex_color(c).or_else(|| preset_color(c).map(fill))
+    parse_color(c).or_else(|| preset_color(c).map(fill))
 }
 
 fn faded(mut c: Hsla, opacity: Option<f32>) -> Hsla {
@@ -1634,6 +1713,8 @@ pub struct BoardView {
     /// The boards before each edit, newest last, and the boards that undo took off.
     undo: Vec<Board>,
     redo: Vec<Board>,
+    /// The color fields of the style panel, made on the first frame that shows it.
+    colors: Option<ColorInputs>,
 }
 
 impl EventEmitter<BoardViewEvent> for BoardView {}
@@ -1680,6 +1761,7 @@ impl BoardView {
             presses: Presses::default(),
             undo: Vec::new(),
             redo: Vec::new(),
+            colors: None,
         }
     }
 
@@ -1741,9 +1823,15 @@ impl BoardView {
         self.finish_draw(BoardTool::Rect, [0.0, 0.0], [50.0, 50.0], cx);
     }
 
-    /// True while an edit is unsaved, or the inline field holds text not yet in the board.
+    /// True while an edit is unsaved, or an inline/color field holds text not yet in the board.
     pub fn is_dirty(&self) -> bool {
-        self.pending || self.inflight || self.edit.as_ref().is_some_and(|e| e.dirty)
+        self.pending
+            || self.inflight
+            || self.edit.as_ref().is_some_and(|e| e.dirty)
+            || self
+                .colors
+                .as_ref()
+                .is_some_and(|c| c.stroke.typed || c.fill.typed)
     }
 
     /// True while an edit can still reach the disk without the user.
@@ -1789,6 +1877,10 @@ impl BoardView {
                     self.selected = None;
                 }
                 self.edit = None;
+                if let Some(c) = self.colors.as_mut() {
+                    c.stroke.typed = false;
+                    c.fill.typed = false;
+                }
                 self.undo.clear();
                 self.redo.clear();
             }
@@ -1946,9 +2038,11 @@ impl BoardView {
         }));
     }
 
-    /// Closes the inline field into the board, then saves at once.
+    /// Closes the inline field and pending color fields into the board, then saves at once.
     pub fn flush(&mut self, cx: &mut Context<Self>) {
         self.commit_edit(cx);
+        self.commit_color(ColorSlot::Stroke, cx);
+        self.commit_color(ColorSlot::Fill, cx);
         self.write(cx);
     }
 
@@ -2050,13 +2144,143 @@ impl BoardView {
 
     /// Changes the style of the picked item.
     fn apply_style(&mut self, edit: StyleEdit, cx: &mut Context<Self>) {
+        let sel = self.selected.clone();
+        self.apply_style_to(sel, edit, cx);
+    }
+
+    fn apply_style_to(&mut self, sel: Option<BoardSel>, edit: StyleEdit, cx: &mut Context<Self>) {
         self.commit_edit(cx);
-        let Some(sel) = self.selected.clone() else {
+        let Some(sel) = sel else {
             return;
         };
         if self.record(|b| set_style(b, &sel, edit)) {
             self.mark_dirty(cx);
         }
+    }
+
+    /// A style change from a press on the panel. The board takes the keyboard back, so
+    /// the color fields show the new value.
+    fn apply_panel_style(&mut self, edit: StyleEdit, window: &mut Window, cx: &mut Context<Self>) {
+        let slot = match edit {
+            StyleEdit::Stroke(_) => Some(ColorSlot::Stroke),
+            StyleEdit::Fill(_) => Some(ColorSlot::Fill),
+            _ => None,
+        };
+        if let (Some(slot), Some(colors)) = (slot, self.colors.as_mut()) {
+            colors.slot_mut(slot).typed = false;
+        }
+        window.focus(&self.focus, cx);
+        self.apply_style(edit, cx);
+    }
+
+    fn color_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.colors.as_ref().is_some_and(|c| {
+            [&c.stroke, &c.fill]
+                .iter()
+                .any(|i| i.state.focus_handle(cx).is_focused(window))
+        })
+    }
+
+    fn ensure_color_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.colors.is_some() {
+            return;
+        }
+        let make = |slot: ColorSlot, window: &mut Window, cx: &mut Context<Self>| {
+            let state = cx.new(|cx| InputState::new(window, cx).placeholder(COLOR_HINT));
+            let events = cx.subscribe_in(
+                &state,
+                window,
+                move |this, _, ev: &InputEvent, window, cx| {
+                    this.on_color_event(slot, ev, window, cx)
+                },
+            );
+            ColorInput {
+                state,
+                typed: false,
+                sel: None,
+                _events: events,
+            }
+        };
+        self.colors = Some(ColorInputs {
+            stroke: make(ColorSlot::Stroke, window, cx),
+            fill: make(ColorSlot::Fill, window, cx),
+        });
+    }
+
+    /// Shows the picked item's colors in the fields. A field with text that waits to be
+    /// applied, and a field the user is in, keep their text.
+    fn sync_colors(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(colors) = self.colors.as_mut() else {
+            return;
+        };
+        let style = self
+            .selected
+            .as_ref()
+            .and_then(|s| style_of(&self.board, s));
+        for slot in [ColorSlot::Stroke, ColorSlot::Fill] {
+            let input = colors.slot_mut(slot);
+            if input.typed {
+                continue;
+            }
+            input.sel = self.selected.clone();
+            let want = style
+                .and_then(|s| slot.value(s))
+                .cloned()
+                .unwrap_or_default();
+            let state = &input.state;
+            if state.focus_handle(cx).is_focused(window) || state.read(cx).value().as_ref() == want
+            {
+                continue;
+            }
+            state.update(cx, |s, cx| s.set_value(want, window, cx));
+        }
+    }
+
+    fn on_color_event(
+        &mut self,
+        slot: ColorSlot,
+        ev: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match ev {
+            InputEvent::Change => {
+                if let Some(colors) = self.colors.as_mut() {
+                    let input = colors.slot_mut(slot);
+                    if input.state.focus_handle(cx).is_focused(window) {
+                        input.typed = true;
+                    }
+                }
+                cx.notify();
+            }
+            InputEvent::PressEnter { .. } => {
+                self.commit_color(slot, cx);
+                window.focus(&self.focus, cx);
+            }
+            InputEvent::Blur => self.commit_color(slot, cx),
+            InputEvent::Focus => {}
+        }
+    }
+
+    /// Applies the text that the user typed in a color field: nothing clears the color,
+    /// a color applies and anything else is dropped, which the next frame replaces with
+    /// the current value.
+    fn commit_color(&mut self, slot: ColorSlot, cx: &mut Context<Self>) {
+        let Some(colors) = self.colors.as_mut() else {
+            return;
+        };
+        let input = colors.slot_mut(slot);
+        if !std::mem::take(&mut input.typed) {
+            return;
+        }
+        let text = input.state.read(cx).value().trim().to_string();
+        let sel = input.sel.clone();
+        if text.is_empty() {
+            self.apply_style_to(sel, slot.edit(None), cx);
+        } else if parse_color(&text).is_some() {
+            self.apply_style_to(sel, slot.edit(Some(text)), cx);
+        }
+        cx.notify();
     }
 
     /// Moves the picked node in the paint order.
@@ -2549,6 +2773,18 @@ impl BoardView {
     fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let m = &k.modifiers;
+        if self.color_input_focused(window, cx) {
+            if k.key == "escape" {
+                if let Some(colors) = self.colors.as_mut() {
+                    colors.stroke.typed = false;
+                    colors.fill.typed = false;
+                }
+                window.focus(&self.focus, cx);
+                cx.notify();
+                cx.stop_propagation();
+            }
+            return;
+        }
         if let Some(edit) = &self.edit {
             let done = match k.key.as_str() {
                 "escape" => true,
@@ -2716,7 +2952,33 @@ impl BoardView {
         row.into_any_element()
     }
 
-    /// A control of the style strip that applies `edit` when pressed.
+    /// A small bordered control of the style panel.
+    fn chip(
+        &self,
+        id: impl Into<ElementId>,
+        label: &str,
+        active: bool,
+        p: Palette,
+    ) -> Stateful<gpui_kit::Div> {
+        let (line, text) = if active {
+            (fill(p.ink), fill(p.ink))
+        } else {
+            (fill(p.hairline), fill(p.muted))
+        };
+        div()
+            .id(id)
+            .px(px(6.0))
+            .py(px(2.0))
+            .rounded(px(3.0))
+            .border_1()
+            .border_color(line)
+            .text_color(text)
+            .cursor(CursorStyle::PointingHand)
+            .hover(move |s| s.text_color(fill(p.ink)))
+            .child(label.to_string())
+    }
+
+    /// A control of the style panel that applies `edit` when pressed.
     fn style_button(
         &self,
         id: (&'static str, usize),
@@ -2726,16 +2988,16 @@ impl BoardView {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Stateful<gpui_kit::Div> {
-        self.button(id, label.to_string(), active, p).on_mouse_down(
+        self.chip(id, label, active, p).on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _, _, cx| {
-                this.apply_style(edit.clone(), cx);
+            cx.listener(move |this, _, window, cx| {
+                this.apply_panel_style(edit.clone(), window, cx);
                 cx.stop_propagation();
             }),
         )
     }
 
-    /// A color square of the style strip that applies `edit` when pressed.
+    /// A color square of the style panel that applies `edit` when pressed.
     fn swatch(
         &self,
         id: (&'static str, usize),
@@ -2761,84 +3023,134 @@ impl BoardView {
         }
         el.on_mouse_down(
             MouseButton::Left,
-            cx.listener(move |this, _, _, cx| {
-                this.apply_style(edit.clone(), cx);
+            cx.listener(move |this, _, window, cx| {
+                this.apply_panel_style(edit.clone(), window, cx);
                 cx.stop_propagation();
             }),
         )
     }
 
-    /// The strip under the toolbar that styles the picked item.
-    fn style_strip(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let sel = self.selected.clone()?;
-        let style = style_of(&self.board, &sel)?.clone();
-        let node = node_of(&self.board, &sel);
-        let group = |name: &str| {
-            h_flex()
-                .gap(px(TOOLBAR_GAP / 2.0))
-                .items_center()
-                .h_full()
-                .child(div().text_color(fill(p.muted)).child(name.to_string()))
+    fn panel_row() -> gpui_kit::Div {
+        h_flex().flex_wrap().gap(px(6.0)).items_center()
+    }
+
+    fn panel_section(name: &str, body: impl IntoElement, p: Palette) -> gpui_kit::Div {
+        v_flex()
+            .gap(px(6.0))
+            .child(div().text_color(fill(p.muted)).child(name.to_string()))
+            .child(body)
+    }
+
+    /// The Stroke or Fill section: preset swatches, then a field that takes any CSS color.
+    fn color_section(
+        &self,
+        slot: ColorSlot,
+        current: Option<&String>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui_kit::Div> {
+        let colors = self.colors.as_ref()?;
+        let (name, id, default) = match slot {
+            ColorSlot::Stroke => ("Stroke", "stroke", Some(fill(p.ink))),
+            ColorSlot::Fill => ("Fill", "fill", None),
         };
-        let is = |hex: &str, have: &Option<String>| {
-            have.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(hex))
-        };
-        let mut stroke = group("Stroke").child(self.swatch(
-            ("stroke", 0),
-            Some(fill(p.ink)),
-            style.stroke.is_none(),
-            StyleEdit::Stroke(None),
+        let is = |hex: &str| current.is_some_and(|c| c.eq_ignore_ascii_case(hex));
+        let mut swatches = Self::panel_row().child(self.swatch(
+            (id, 0),
+            default,
+            current.is_none(),
+            slot.edit(None),
             p,
             cx,
         ));
         for (i, hex) in SWATCHES.iter().enumerate() {
-            stroke = stroke.child(self.swatch(
-                ("stroke", i + 1),
+            swatches = swatches.child(self.swatch(
+                (id, i + 1),
                 color_of(hex),
-                is(hex, &style.stroke),
-                StyleEdit::Stroke(Some((*hex).into())),
+                is(hex),
+                slot.edit(Some((*hex).into())),
                 p,
                 cx,
             ));
         }
-        let mut row = h_flex()
-            .absolute()
-            .top(px(0.0))
-            .left(px(0.0))
-            .w_full()
-            .h(px(STYLE_H))
-            .px(px(TOOLBAR_GAP))
-            .gap(px(TOOLBAR_GAP))
+        let state = &colors.slot(slot).state;
+        let value = state.read(cx).value();
+        let text = value.trim();
+        let valid = text.is_empty() || parse_color(text).is_some();
+        let mut preview = div()
+            .flex_none()
+            .w(px(SWATCH_PX))
+            .h(px(SWATCH_PX))
+            .border_1()
+            .border_color(fill(p.hairline));
+        if let Some(c) = parse_color(text).or(default) {
+            preview = preview.bg(c);
+        }
+        let field = div()
+            .flex_1()
+            .min_w_0()
+            .px(px(6.0))
+            .rounded(px(3.0))
+            .border_1()
+            .border_color(if valid {
+                fill(p.hairline)
+            } else {
+                fill(p.rule)
+            })
+            .child(Styled::h(
+                Input::new(state)
+                    .appearance(false)
+                    .bordered(false)
+                    .focus_bordered(false)
+                    .p_0()
+                    .text_size(px(SMALL_PX))
+                    .text_color(fill(p.ink))
+                    .w_full(),
+                px(SMALL_PX * 1.6),
+            ));
+        let input_row = h_flex()
+            .gap(px(6.0))
             .items_center()
-            .overflow_hidden()
+            .child(preview)
+            .child(field);
+        Some(Self::panel_section(
+            name,
+            v_flex().gap(px(8.0)).child(swatches).child(input_row),
+            p,
+        ))
+    }
+
+    /// The floating panel at the left of the board that styles the picked item.
+    fn style_panel(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.error.is_some() {
+            return None;
+        }
+        let sel = self.selected.clone()?;
+        let style = style_of(&self.board, &sel)?.clone();
+        let node = node_of(&self.board, &sel);
+        let max_h = (self.viewport[1] - 2.0 * PANEL_MARGIN).max(40.0);
+        let mut panel = v_flex()
+            .id("board-style-panel")
+            .absolute()
+            .top(px(PANEL_MARGIN))
+            .left(px(PANEL_MARGIN))
+            .w(px(PANEL_W))
+            .max_h(px(max_h))
+            .overflow_y_scroll()
+            .gap(px(PANEL_GAP))
+            .p(px(PANEL_PAD))
             .bg(fill(p.paper))
-            .border_b_1()
+            .border_1()
             .border_color(fill(p.hairline))
+            .rounded(px(PANEL_RADIUS))
             .text_size(px(SMALL_PX))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(stroke);
+            .on_scroll(|_, _, cx| cx.stop_propagation());
+        panel = panel.child(self.color_section(ColorSlot::Stroke, style.stroke.as_ref(), p, cx)?);
         if node.is_some_and(fillable) {
-            let mut bg = group("Fill").child(self.swatch(
-                ("fill", 0),
-                None,
-                style.fill.is_none(),
-                StyleEdit::Fill(None),
-                p,
-                cx,
-            ));
-            for (i, hex) in SWATCHES.iter().enumerate() {
-                bg = bg.child(self.swatch(
-                    ("fill", i + 1),
-                    color_of(hex),
-                    is(hex, &style.fill),
-                    StyleEdit::Fill(Some((*hex).into())),
-                    p,
-                    cx,
-                ));
-            }
-            row = row.child(bg);
+            panel = panel.child(self.color_section(ColorSlot::Fill, style.fill.as_ref(), p, cx)?);
             if style.fill.is_some() {
-                let mut kinds = group("Pattern");
+                let mut kinds = Self::panel_row();
                 for (i, (label, kind)) in [
                     ("Solid", FillStyle::Solid),
                     ("Hatch", FillStyle::Hachure),
@@ -2856,10 +3168,10 @@ impl BoardView {
                         cx,
                     ));
                 }
-                row = row.child(kinds);
+                panel = panel.child(Self::panel_section("Pattern", kinds, p));
             }
         }
-        let mut width = group("Width");
+        let mut width = Self::panel_row();
         for (i, (label, w)) in WIDTHS.into_iter().enumerate() {
             width = width.child(self.style_button(
                 ("width", i),
@@ -2870,7 +3182,8 @@ impl BoardView {
                 cx,
             ));
         }
-        let mut line = group("Line");
+        panel = panel.child(Self::panel_section("Width", width, p));
+        let mut line = Self::panel_row();
         for (i, (label, kind)) in [
             ("Solid", StrokeStyle::Solid),
             ("Dash", StrokeStyle::Dashed),
@@ -2888,8 +3201,9 @@ impl BoardView {
                 cx,
             ));
         }
-        let mut sketch = group("Sketch");
-        for (i, label) in ["0", "1", "2"].into_iter().enumerate() {
+        panel = panel.child(Self::panel_section("Line", line, p));
+        let mut sketch = Self::panel_row();
+        for (i, label) in ["Clean", "Sketch", "Rough"].into_iter().enumerate() {
             let level = i as u8;
             sketch = sketch.child(self.style_button(
                 ("sketch", i),
@@ -2900,9 +3214,9 @@ impl BoardView {
                 cx,
             ));
         }
-        row = row.child(width).child(line).child(sketch);
+        panel = panel.child(Self::panel_section("Sketch", sketch, p));
         if node.is_some_and(roundable) {
-            let mut corner = group("Corner");
+            let mut corner = Self::panel_row();
             for (i, (label, round)) in [("Sharp", false), ("Round", true)].into_iter().enumerate() {
                 corner = corner.child(self.style_button(
                     ("corner", i),
@@ -2913,28 +3227,67 @@ impl BoardView {
                     cx,
                 ));
             }
-            row = row.child(corner);
+            panel = panel.child(Self::panel_section("Corners", corner, p));
+        }
+        let shown = style.opacity.unwrap_or(1.0);
+        let mut opacity = Self::panel_row();
+        for (i, (label, value)) in OPACITIES.into_iter().enumerate() {
+            let active = (shown - value.unwrap_or(1.0)).abs() < 0.005;
+            opacity = opacity.child(self.style_button(
+                ("opacity", i),
+                label,
+                active,
+                StyleEdit::Opacity(value),
+                p,
+                cx,
+            ));
+        }
+        panel = panel.child(Self::panel_section("Opacity", opacity, p));
+        if let BoardSel::Edge(id) = &sel
+            && let Some(e) = self.board.edges.iter().find(|e| e.id == *id)
+        {
+            let mut route = Self::panel_row();
+            for (i, (label, kind)) in [
+                ("Straight", EdgeRoute::Straight),
+                ("Elbow", EdgeRoute::Elbow),
+                ("Curved", EdgeRoute::Curved),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                route = route.child(self.style_button(
+                    ("route", i),
+                    label,
+                    e.route == kind,
+                    StyleEdit::Route(kind),
+                    p,
+                    cx,
+                ));
+            }
+            panel = panel.child(Self::panel_section("Route", route, p));
         }
         if node.is_some() {
-            let mut layer = group("Layer");
-            for (i, (label, to)) in [("Back", Layer::Back), ("Front", Layer::Front)]
-                .into_iter()
-                .enumerate()
+            let mut layer = Self::panel_row();
+            for (i, (label, to)) in [
+                ("Back", Layer::Back),
+                ("Down", Layer::Backward),
+                ("Up", Layer::Forward),
+                ("Front", Layer::Front),
+            ]
+            .into_iter()
+            .enumerate()
             {
-                layer = layer.child(
-                    self.button(("layer", i), label.into(), false, p)
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                this.set_layer(to, cx);
-                                cx.stop_propagation();
-                            }),
-                        ),
-                );
+                layer = layer.child(self.chip(("layer", i), label, false, p).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        this.set_layer(to, cx);
+                        cx.stop_propagation();
+                    }),
+                ));
             }
-            row = row.child(layer);
+            panel = panel.child(Self::panel_section("Layers", layer, p));
         }
-        Some(row.into_any_element())
+        Some(panel.into_any_element())
     }
 
     fn visible(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
@@ -3425,7 +3778,7 @@ impl BoardView {
 }
 
 impl Render for BoardView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = Self::palette(cx);
         let root = v_flex()
             .id("rnote-board")
@@ -3441,6 +3794,10 @@ impl Render for BoardView {
             .children(self.conflict_banner(p, cx));
         if let Some(e) = self.error.clone() {
             return root.child(self.error_page(e, p));
+        }
+        if self.selected.is_some() {
+            self.ensure_color_inputs(window, cx);
+            self.sync_colors(window, cx);
         }
         let (under, over, prep) = (cx.entity(), cx.entity(), cx.entity());
         let cursor = if self.tool == BoardTool::Select {
@@ -3511,7 +3868,7 @@ impl Render for BoardView {
                 .size_full(),
             )
             .children(self.edit_el(p))
-            .children(self.style_strip(p, cx));
+            .children(self.style_panel(p, cx));
         root.child(area)
     }
 }
@@ -3851,16 +4208,16 @@ mod tests {
 
     #[gpui_kit::test]
     fn dragging_the_corner_handle_resizes_and_saves(cx: &mut TestAppContext) {
-        let (view, cx, log) = open(CARD, cx);
-        drag(&view, (150.0, 120.0), &[], cx);
+        let (view, cx, log) = open(CARD_CLEAR, cx);
+        drag(&view, (400.0, 120.0), &[], cx);
         assert_eq!(
             view.read_with(cx, |v, _| v.selected.clone()),
             Some(BoardSel::Node("n".into()))
         );
         settle(cx);
-        drag(&view, (200.0, 150.0), &[(250.0, 180.0), (260.0, 200.0)], cx);
+        drag(&view, (450.0, 150.0), &[(500.0, 180.0), (510.0, 200.0)], cx);
         let n = board_of(&view, cx).nodes[0].clone();
-        assert_eq!((n.x, n.y, n.w, n.h), (100.0, 100.0, 160.0, 100.0));
+        assert_eq!((n.x, n.y, n.w, n.h), (350.0, 100.0, 160.0, 100.0));
         settle(cx);
         assert_eq!(log.borrow().len(), 1);
     }
@@ -4090,6 +4447,9 @@ mod tests {
 
     const CARD: &str =
         r#"{"nodes":[{"id":"n","type":"text","text":"a","x":100,"y":100,"w":100,"h":50}]}"#;
+    /// A card right of the style panel, so a picked card is not under it.
+    const CARD_CLEAR: &str =
+        r#"{"nodes":[{"id":"n","type":"text","text":"a","x":350,"y":100,"w":100,"h":50}]}"#;
 
     #[gpui_kit::test]
     fn dragging_a_selected_card_moves_it_and_delete_removes_it(cx: &mut TestAppContext) {
@@ -4164,9 +4524,9 @@ mod tests {
     #[gpui_kit::test]
     fn a_double_click_on_a_note_card_opens_the_note(cx: &mut TestAppContext) {
         let json =
-            r#"{"nodes":[{"id":"n","type":"note","path":"A.md","x":100,"y":100,"w":100,"h":50}]}"#;
+            r#"{"nodes":[{"id":"n","type":"note","path":"A.md","x":350,"y":100,"w":100,"h":50}]}"#;
         let (view, cx, log) = open(json, cx);
-        let p = at(&view, 150.0, 120.0, cx);
+        let p = at(&view, 400.0, 120.0, cx);
         cx.simulate_event(MouseDownEvent {
             position: p,
             modifiers: Modifiers::default(),
@@ -4843,15 +5203,15 @@ mod tests {
     fn a_press_on_a_mermaid_block_selects_it_and_a_double_press_edits_its_source(
         cx: &mut TestAppContext,
     ) {
-        let json = r#"{"nodes":[{"id":"m","type":"block","lang":"mermaid","source":"flowchart LR\n  A --> B","x":0,"y":0,"w":300,"h":200}]}"#;
+        let json = r#"{"nodes":[{"id":"m","type":"block","lang":"mermaid","source":"flowchart LR\n  A --> B","x":300,"y":0,"w":300,"h":200}]}"#;
         let (view, cx, _) = open(json, cx);
         draw(cx);
-        press(&view, (150.0, 100.0), 1, cx);
+        press(&view, (450.0, 100.0), 1, cx);
         assert_eq!(
             view.read_with(cx, |v, _| v.selected.clone()),
             Some(BoardSel::Node("m".into()))
         );
-        press(&view, (150.0, 100.0), 1, cx);
+        press(&view, (450.0, 100.0), 1, cx);
         assert!(editing(&view, cx), "two quick presses edit the source");
     }
 
@@ -5078,12 +5438,12 @@ mod tests {
     #[gpui_kit::test]
     fn a_double_click_on_a_line_or_an_arrow_opens_no_label_field(cx: &mut TestAppContext) {
         let json = r#"{"nodes":[
-            {"id":"l","type":"shape","shape":"line","x":0,"y":100,"w":200,"h":0},
-            {"id":"r","type":"shape","shape":"arrow","x":0,"y":300,"w":200,"h":0}]}"#;
+            {"id":"l","type":"shape","shape":"line","x":300,"y":100,"w":200,"h":0},
+            {"id":"r","type":"shape","shape":"arrow","x":300,"y":300,"w":200,"h":0}]}"#;
         let (view, cx, _) = open(json, cx);
-        press(&view, (100.0, 100.0), 2, cx);
+        press(&view, (400.0, 100.0), 2, cx);
         assert!(!editing(&view, cx));
-        press(&view, (100.0, 300.0), 2, cx);
+        press(&view, (400.0, 300.0), 2, cx);
         assert!(!editing(&view, cx));
         assert_eq!(
             view.read_with(cx, |v, _| v.selected.clone()),
@@ -5245,13 +5605,13 @@ mod tests {
         };
         let old = Some("#00ff00".to_string());
         let pen = Pen::of(&styled, &old, default, 1.5, false, 2.0);
-        assert_eq!(pen.color.h, parse_hex_color("#ff0000").unwrap().h);
+        assert_eq!(pen.color.h, parse_color("#ff0000").unwrap().h);
         assert_eq!(pen.color.a, 0.5);
         assert_eq!((pen.px, pen.world), (4.0, 2.0));
         assert!(pen.is_custom());
         let plain = BoardStyle::default();
         let pen = Pen::of(&plain, &old, default, 1.5, false, 2.0);
-        assert_eq!(pen.color.h, parse_hex_color("#00ff00").unwrap().h);
+        assert_eq!(pen.color.h, parse_color("#00ff00").unwrap().h);
         assert_eq!((pen.px, pen.world), (1.5, 1.5), "a default width stays put");
         assert!(!pen.is_custom());
         let pen = Pen::of(&plain, &None, default, 2.0, true, 3.0);
@@ -5314,7 +5674,10 @@ mod tests {
         {"id":"c","type":"text","text":"t","x":400,"y":0,"w":100,"h":60}]}"#;
 
     fn pick(view: &Entity<BoardView>, id: &str, cx: &mut VisualTestContext) {
-        view.update(cx, |v, _| v.selected = Some(BoardSel::Node(id.into())));
+        view.update(cx, |v, cx| {
+            v.selected = Some(BoardSel::Node(id.into()));
+            cx.notify();
+        });
     }
 
     fn order(view: &Entity<BoardView>, cx: &mut VisualTestContext) -> Vec<String> {
@@ -5347,24 +5710,25 @@ mod tests {
 
     #[gpui_kit::test]
     fn a_move_is_one_undo_step_and_a_click_is_none(cx: &mut TestAppContext) {
-        let (view, cx, _) = open(CARD, cx);
-        press(&view, (150.0, 120.0), 1, cx);
+        let (view, cx, _) = open(CARD_CLEAR, cx);
+        press(&view, (400.0, 120.0), 1, cx);
         assert_eq!(view.read_with(cx, |v, _| v.undo.len()), 0, "a click");
-        drag(&view, (150.0, 120.0), &[(170.0, 150.0), (180.0, 160.0)], cx);
+        drag(&view, (400.0, 120.0), &[(420.0, 150.0), (430.0, 160.0)], cx);
         assert_eq!(view.read_with(cx, |v, _| v.undo.len()), 1);
-        assert_eq!(board_of(&view, cx).nodes[0].x, 130.0);
+        assert_eq!(board_of(&view, cx).nodes[0].x, 380.0);
         cx.simulate_keystrokes("cmd-z");
-        assert_eq!(board_of(&view, cx).nodes[0].x, 100.0);
+        assert_eq!(board_of(&view, cx).nodes[0].x, 350.0);
         cx.simulate_keystrokes("cmd-shift-z");
-        assert_eq!(board_of(&view, cx).nodes[0].x, 130.0);
+        assert_eq!(board_of(&view, cx).nodes[0].x, 380.0);
     }
 
     #[gpui_kit::test]
     fn a_resize_and_a_delete_are_undo_steps(cx: &mut TestAppContext) {
-        let (view, cx, _) = open(THREE, cx);
+        let json = THREE.replace(r#""x":0,"#, r#""x":300,"#);
+        let (view, cx, _) = open(&json, cx);
         pick(&view, "a", cx);
         draw(cx);
-        drag(&view, (100.0, 60.0), &[(150.0, 90.0)], cx);
+        drag(&view, (400.0, 60.0), &[(450.0, 90.0)], cx);
         assert_eq!(board_of(&view, cx).nodes[0].w, 150.0);
         cx.simulate_keystrokes("cmd-z");
         assert_eq!(board_of(&view, cx).nodes[0].w, 100.0);
@@ -5426,31 +5790,265 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_style_strip_shows_only_for_a_pick(cx: &mut TestAppContext) {
+    fn the_style_panel_shows_only_for_a_pick(cx: &mut TestAppContext) {
         let (view, cx, _) = open(THREE, cx);
-        let strip = |cx: &mut VisualTestContext| {
+        let panel = |cx: &mut VisualTestContext| {
             cx.update(|_, cx| {
                 view.update(cx, |v, cx| {
                     let p = BoardView::palette(cx);
-                    v.style_strip(p, cx).is_some()
+                    v.style_panel(p, cx).is_some()
                 })
             })
         };
-        assert!(!strip(cx));
+        assert!(!panel(cx));
         pick(&view, "a", cx);
-        assert!(strip(cx));
         draw(cx);
+        assert!(panel(cx));
         view.update(cx, |v, _| v.selected = None);
-        assert!(!strip(cx));
+        assert!(!panel(cx));
     }
 
     #[gpui_kit::test]
-    fn the_strip_does_not_move_the_canvas(cx: &mut TestAppContext) {
+    fn the_style_panel_does_not_move_the_canvas(cx: &mut TestAppContext) {
         let (view, cx, _) = open(THREE, cx);
         let before = view.read_with(cx, |v, _| v.origin);
         pick(&view, "a", cx);
         draw(cx);
         assert_eq!(view.read_with(cx, |v, _| v.origin), before);
+    }
+
+    fn color_state(
+        view: &Entity<BoardView>,
+        slot: ColorSlot,
+        cx: &mut VisualTestContext,
+    ) -> Entity<InputState> {
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            v.colors
+                .as_ref()
+                .expect("the panel made its fields")
+                .slot(slot)
+                .state
+                .clone()
+        })
+    }
+
+    fn focus_color(view: &Entity<BoardView>, slot: ColorSlot, cx: &mut VisualTestContext) {
+        draw(cx);
+        let state = color_state(view, slot, cx);
+        cx.update(|window, cx| {
+            let handle = state.focus_handle(cx);
+            window.focus(&handle, cx);
+        });
+        draw(cx);
+    }
+
+    fn shown_color(
+        view: &Entity<BoardView>,
+        slot: ColorSlot,
+        cx: &mut VisualTestContext,
+    ) -> String {
+        let state = color_state(view, slot, cx);
+        cx.update(|_, cx| state.read(cx).value().to_string())
+    }
+
+    fn panel_style(view: &Entity<BoardView>, cx: &mut VisualTestContext) -> BoardStyle {
+        board_of(view, cx).nodes[0].style.clone()
+    }
+
+    #[gpui_kit::test]
+    fn a_typed_css_color_applies_on_enter_and_a_bad_one_is_dropped(cx: &mut TestAppContext) {
+        let (view, cx, _) = open(THREE, cx);
+        pick(&view, "a", cx);
+        focus_color(&view, ColorSlot::Stroke, cx);
+        cx.simulate_input("rgb(255, 100, 0)");
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        assert_eq!(
+            panel_style(&view, cx).stroke.as_deref(),
+            Some("rgb(255, 100, 0)")
+        );
+        assert!(!cx.update(|window, cx| view.read(cx).color_input_focused(window, cx)));
+
+        focus_color(&view, ColorSlot::Fill, cx);
+        cx.simulate_input("hsl(210, 80%, 50%)");
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        assert_eq!(
+            panel_style(&view, cx).fill.as_deref(),
+            Some("hsl(210, 80%, 50%)")
+        );
+
+        focus_color(&view, ColorSlot::Stroke, cx);
+        cx.simulate_input("x");
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        assert_eq!(
+            panel_style(&view, cx).stroke.as_deref(),
+            Some("rgb(255, 100, 0)"),
+            "text that is no color changes nothing"
+        );
+        assert_eq!(
+            shown_color(&view, ColorSlot::Stroke, cx),
+            "rgb(255, 100, 0)",
+            "the field shows the color again"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_color_field_applies_on_blur_and_clears_when_empty(cx: &mut TestAppContext) {
+        let (view, cx, _) = open(THREE, cx);
+        cx.update(|window, _| window.activate_window());
+        pick(&view, "a", cx);
+        focus_color(&view, ColorSlot::Stroke, cx);
+        cx.simulate_input("  Navy ");
+        cx.update(|window, cx| {
+            let f = view.read(cx).focus.clone();
+            window.focus(&f, cx);
+        });
+        draw(cx);
+        assert_eq!(panel_style(&view, cx).stroke.as_deref(), Some("Navy"));
+        assert_eq!(shown_color(&view, ColorSlot::Stroke, cx), "Navy");
+
+        focus_color(&view, ColorSlot::Stroke, cx);
+        cx.simulate_keystrokes("cmd-a backspace enter");
+        draw(cx);
+        assert_eq!(panel_style(&view, cx).stroke, None, "empty is the default");
+        assert_eq!(shown_color(&view, ColorSlot::Stroke, cx), "");
+    }
+
+    #[gpui_kit::test]
+    fn a_swatch_press_replaces_the_text_in_a_field(cx: &mut TestAppContext) {
+        let (view, cx, _) = open(THREE, cx);
+        pick(&view, "a", cx);
+        focus_color(&view, ColorSlot::Fill, cx);
+        cx.simulate_input("red");
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_panel_style(StyleEdit::Fill(Some("#1971c2".into())), window, cx)
+            })
+        });
+        draw(cx);
+        assert_eq!(panel_style(&view, cx).fill.as_deref(), Some("#1971c2"));
+        assert_eq!(shown_color(&view, ColorSlot::Fill, cx), "#1971c2");
+    }
+
+    #[gpui_kit::test]
+    fn the_fields_follow_the_pick(cx: &mut TestAppContext) {
+        let (view, cx, _) = open(THREE, cx);
+        pick(&view, "a", cx);
+        view.update(cx, |v, cx| {
+            v.apply_style(StyleEdit::Stroke(Some("#e03131".into())), cx)
+        });
+        draw(cx);
+        assert_eq!(shown_color(&view, ColorSlot::Stroke, cx), "#e03131");
+        pick(&view, "b", cx);
+        draw(cx);
+        assert_eq!(shown_color(&view, ColorSlot::Stroke, cx), "");
+    }
+
+    #[gpui_kit::test]
+    fn opacity_and_route_come_from_the_panel(cx: &mut TestAppContext) {
+        let json = format!(
+            r#"{{"nodes":[{},{}],"edges":[{{"id":"e","from":"a","to":"b"}}]}}"#,
+            shape_node("a", 0.0, 0.0, 100.0, 60.0),
+            shape_node("b", 300.0, 0.0, 100.0, 60.0)
+        );
+        let (view, cx, _) = open(&json, cx);
+        pick(&view, "a", cx);
+        draw(cx);
+        for (value, want) in [
+            (Some(0.25), Some(0.25)),
+            (Some(0.5), Some(0.5)),
+            (None, None),
+        ] {
+            cx.update(|window, cx| {
+                view.update(cx, |v, cx| {
+                    v.apply_panel_style(StyleEdit::Opacity(value), window, cx)
+                })
+            });
+            assert_eq!(panel_style(&view, cx).opacity, want);
+        }
+        view.update(cx, |v, cx| {
+            v.selected = Some(BoardSel::Edge("e".into()));
+            cx.notify();
+        });
+        draw(cx);
+        for route in [EdgeRoute::Elbow, EdgeRoute::Curved, EdgeRoute::Straight] {
+            cx.update(|window, cx| {
+                view.update(cx, |v, cx| {
+                    v.apply_panel_style(StyleEdit::Route(route), window, cx)
+                })
+            });
+            assert_eq!(board_of(&view, cx).edges[0].route, route);
+        }
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_panel_style(StyleEdit::Opacity(Some(0.75)), window, cx)
+            })
+        });
+        assert_eq!(board_of(&view, cx).edges[0].style.opacity, Some(0.75));
+    }
+
+    #[test]
+    fn opacity_and_route_edits_report_only_a_change() {
+        let mut b = board();
+        add_edge(&mut b, "node-1", "shape-1");
+        let rect = BoardSel::Node("shape-1".into());
+        assert!(set_style(&mut b, &rect, StyleEdit::Opacity(Some(0.5))));
+        assert!(!set_style(&mut b, &rect, StyleEdit::Opacity(Some(0.5))));
+        assert!(set_style(&mut b, &rect, StyleEdit::Opacity(None)));
+        assert!(!set_style(
+            &mut b,
+            &rect,
+            StyleEdit::Route(EdgeRoute::Elbow)
+        ));
+        let edge = BoardSel::Edge("edge-1".into());
+        assert!(set_style(
+            &mut b,
+            &edge,
+            StyleEdit::Route(EdgeRoute::Curved)
+        ));
+        assert!(!set_style(
+            &mut b,
+            &edge,
+            StyleEdit::Route(EdgeRoute::Curved)
+        ));
+        assert_eq!(b.edges[0].route, EdgeRoute::Curved);
+        assert!(!set_style(
+            &mut b,
+            &BoardSel::Edge("none".into()),
+            StyleEdit::Route(EdgeRoute::Elbow)
+        ));
+    }
+
+    #[gpui_kit::test]
+    fn board_shortcuts_do_not_fire_while_a_color_field_is_focused(cx: &mut TestAppContext) {
+        let (view, cx, _) = open(THREE, cx);
+        pick(&view, "a", cx);
+        focus_color(&view, ColorSlot::Stroke, cx);
+        let zoom = view.read_with(cx, |v, _| v.zoom);
+        cx.simulate_input("r");
+        cx.simulate_keystrokes("delete backspace 0 [ ] - cmd-d cmd-z");
+        cx.simulate_input("+-0");
+        assert_eq!(board_of(&view, cx).nodes.len(), 3, "nothing was deleted");
+        assert_eq!(order(&view, cx), ["a", "b", "c"], "no layer move");
+        assert_eq!(view.read_with(cx, |v, _| v.zoom), zoom, "no zoom or fit");
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selected.clone()),
+            Some(BoardSel::Node("a".into()))
+        );
+        assert!(
+            cx.update(|window, cx| view.read(cx).color_input_focused(window, cx)),
+            "the field keeps the keyboard"
+        );
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert!(!cx.update(|window, cx| view.read(cx).color_input_focused(window, cx)));
+        assert_eq!(panel_style(&view, cx).stroke, None, "escape drops the text");
+        assert_eq!(shown_color(&view, ColorSlot::Stroke, cx), "");
+        cx.simulate_keystrokes("delete");
+        assert_eq!(board_of(&view, cx).nodes.len(), 2, "the board has it again");
     }
 
     #[gpui_kit::test]

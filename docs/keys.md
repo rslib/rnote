@@ -254,18 +254,27 @@ The bar over the board has the tools Select, Text, Block, Rect, Ellipse, Diamond
 Route and Delete show when an item is picked.
 A board saves 0.4 seconds after the last change.
 
-A strip of style controls shows over the top of the board while an item is picked.
-It sets the picked item's look, and each press is one undo step:
+A floating style panel shows at the top left of the board while an item is picked.
+It sets the picked item's look, and each press is one undo step.
+A click in the panel does not drop the pick or pan the board, and the panel scrolls when the pane is short:
 
 | Control | Choices |
 |---|---|
-| Stroke | The default ink or one of 6 colors |
-| Fill (nodes) | None or one of 6 colors; with a fill set, Pattern: Solid, Hatch or Cross |
+| Stroke | The default ink, one of 6 colors, or a color that you type |
+| Fill (nodes) | None, one of 6 colors, or a color that you type; with a fill set, Pattern: Solid, Hatch or Cross |
 | Width | S (1), M (2) or L (4) |
 | Line | Solid, Dash or Dot |
-| Sketch | 0 (clean), 1 (hand-drawn) or 2 (rough); the wobble stays the same while you pan or zoom |
-| Corner (cards and rectangles) | Sharp or Round |
-| Layer (nodes) | Back or Front |
+| Sketch | Clean, Sketch (hand-drawn) or Rough; the wobble stays the same while you pan or zoom |
+| Corners (cards and rectangles) | Sharp or Round |
+| Opacity | 25%, 50%, 75% or 100% |
+| Route (edges) | Straight, Elbow or Curved |
+| Layers (nodes) | Back, Down, Up or Front |
+
+The Stroke and Fill fields take any CSS color: `#hex` (`#RGB`, `#RGBA`, `#RRGGBB` or `#RRGGBBAA`, with or without the `#`), `rgb()` or `rgba()`, `hsl()` or `hsla()` (with commas, or with spaces and a `/` before the alpha), and the names black, white, gray, grey, red, orange, yellow, green, teal, cyan, blue, indigo, purple, violet, pink, magenta, brown, coral, gold and navy.
+A small square beside the field shows the color, and the field border turns red while the text is no color.
+Enter or a click outside the field applies the color, and an empty field goes back to the default.
+Text that is no color is dropped, and the field shows the current color again; Escape drops the text too.
+While a color field has the keyboard, the keys Delete, Backspace, R, [, ], +, - and 0 type text, and Cmd+Z, Cmd+D and Cmd+V act on the field and not on the board.
 
 An image or file goes on the board two ways.
 Paste with Cmd+V an image or the files that you copied in Finder, and a file node shows at the middle of the view.
@@ -287,7 +296,7 @@ Each dropped file after the first sits 32 px further down and right, so they do 
 | Cmd+Z | Undo the last change to the board, up to 64 steps |
 | Cmd+Shift+Z | Redo |
 | Cmd+D | Copy the picked node or stroke, 24 px down and right, and pick the copy |
-| [ or ] | Move the picked node one step back or forward in the paint order |
+| [ or ] | Move the picked node one step back or forward in the paint order (Down and Up in the panel) |
 | Shift+[ or Shift+] | Move the picked node to the back or to the front |
 | Cmd+V | Add the image or files on the clipboard as a file node at the middle of the view |
 | Double-click on a text card, a shape or a block | Type in it (the text, the label or the source); Escape or a click outside keeps it; Enter keeps a shape label |
