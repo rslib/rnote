@@ -6,12 +6,12 @@ rnote owns its visual board format (`.rboard`) and its vault configuration forma
 - Vault configuration and custom template variables live in one optional `.rnote/config.ts` file (TypeScript, type-stripped and run in a headless QuickJS sandbox).
   Built-in template placeholders (`{{date}}`, `{{date:...}}`, `{{time}}`, `{{title}}`, `{{folder}}`, `{{uuid}}`, `{{cursor}}`, `{{?prompt}}`) work with zero config file.
 - `.rnote/vault.toml` remains a 1-line internal vault UUID so engine startup never boots JS to read an ID.
-  `.rnote/rules.toml` remains supported as a fallback until agent rules move into `.rnote/config.ts` in Milestone B.
+  `.rnote/rules.toml` remains supported as a fallback even after Milestone B when `.rnote/config.ts` does not define rules.
 
 ## Considered options
 
 - **Two separate visual formats (`.excalidraw.md` plus `.canvas`).**
-  Rejected because `.excalidraw.md` uses compressed JSON that is hostile to AI agents, maintaining two separate canvas engines doubles UI complexity and users cannot mix live note or PDF cards with freehand sketches on one board.
+  Rejected because Obsidian's Excalidraw plugin commonly writes compressed JSON (even if rnote emitted plain JSON, round-tripping risked format friction), maintaining two separate canvas engines doubles UI complexity and users cannot mix live note or PDF cards with freehand sketches on one board.
 - **JSON Canvas 1.0 superset in `.canvas`.**
   Rejected because saving a `.canvas` file in Obsidian risks stripping rnote's drawing layer silently; owning `.rboard` avoids format lock-in while leaving a simple one-way `.canvas` or `.excalidraw.md` importer possible later.
 - **Static `.rnote/config.toml` for vault settings and template variables.**
