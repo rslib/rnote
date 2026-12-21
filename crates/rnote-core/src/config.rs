@@ -1,7 +1,7 @@
 //! Vault configuration loader (`.rnote/config.ts`) powered by QuickJS and
 //! date pattern formatting.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::io::Read;
 use std::path::{Component, Path};
@@ -45,6 +45,32 @@ impl Default for VaultConfig {
 /// Error returned while reading, stripping or evaluating `.rnote/config.ts`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfigError(pub String);
+
+/// Decision for an agent vault action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RuleDecision {
+    Allow,
+    Ask,
+    Deny,
+}
+
+/// Per-action rule overrides for the default scope or one folder.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct RuleSetConfig {
+    pub read: Option<RuleDecision>,
+    pub search: Option<RuleDecision>,
+    pub create: Option<RuleDecision>,
+    pub edit: Option<RuleDecision>,
+    pub rename: Option<RuleDecision>,
+    pub delete: Option<RuleDecision>,
+}
+
+/// Agent folder rules loaded from `config.rules` in `.rnote/config.ts`.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct VaultRulesConfig {
+    pub default: RuleSetConfig,
+    pub folders: BTreeMap<String, RuleSetConfig>,
+}
 
 impl fmt::Display for ConfigError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1604,6 +1630,155 @@ pub fn load_vault_config(vault_root: &Path) -> Result<VaultConfig, ConfigError> 
     }
 }
 
+fn expect_plain_object<'js>(val: Value<'js>, what: &str) -> Result<Object<'js>, ConfigError> {
+    if val.is_array() || val.is_function() || val.is_promise() {
+        return Err(ConfigError(format!("{what} must be a plain object")));
+    }
+    val.into_object()
+        .ok_or_else(|| ConfigError(format!("{what} must be a plain object")))
+}
+
+fn parse_rule_decision(
+    val: Value<'_>,
+    context: &str,
+    action: &str,
+) -> Result<Option<RuleDecision>, ConfigError> {
+    if val.is_undefined() {
+        return Ok(None);
+    }
+    let s = val
+        .into_string()
+        .ok_or_else(|| {
+            ConfigError(format!(
+                "{context}.{action} must be \"allow\", \"ask\", or \"deny\""
+            ))
+        })?
+        .to_string()
+        .map_err(|e| ConfigError(format!("{context}.{action} string conversion failed: {e}")))?;
+    match s.as_str() {
+        "allow" => Ok(Some(RuleDecision::Allow)),
+        "ask" => Ok(Some(RuleDecision::Ask)),
+        "deny" => Ok(Some(RuleDecision::Deny)),
+        _ => Err(ConfigError(format!(
+            "{context}.{action} must be \"allow\", \"ask\", or \"deny\", got \"{s}\""
+        ))),
+    }
+}
+
+fn parse_rule_set<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    val: Value<'js>,
+    context: &str,
+) -> Result<RuleSetConfig, ConfigError> {
+    let obj = expect_plain_object(val, context)?;
+    let keys: Vec<String> = obj
+        .own_keys::<String>(Filter::new().string())
+        .collect::<Result<Vec<_>, _>>()
+        .catch(ctx)
+        .map_err(|e| ConfigError(format!("failed reading {context} keys: {e}")))?;
+    let mut set = RuleSetConfig::default();
+    for key in keys {
+        match key.as_str() {
+            "read" | "search" | "create" | "edit" | "rename" | "delete" => {}
+            _ => {
+                return Err(ConfigError(format!(
+                    "unknown action \"{key}\" in {context}"
+                )));
+            }
+        }
+        let entry: Value = obj
+            .get(key.as_str())
+            .catch(ctx)
+            .map_err(|e| ConfigError(format!("failed reading {context}.{key}: {e}")))?;
+        let decision = parse_rule_decision(entry, context, &key)?;
+        match key.as_str() {
+            "read" => set.read = decision,
+            "search" => set.search = decision,
+            "create" => set.create = decision,
+            "edit" => set.edit = decision,
+            "rename" => set.rename = decision,
+            "delete" => set.delete = decision,
+            _ => unreachable!(),
+        }
+    }
+    Ok(set)
+}
+
+fn parse_vault_rules<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    obj: &Object<'js>,
+) -> Result<Option<VaultRulesConfig>, ConfigError> {
+    let rules_val: Value = obj
+        .get("rules")
+        .catch(ctx)
+        .map_err(|e| ConfigError(format!("failed reading config.rules: {e}")))?;
+    if rules_val.is_undefined() || rules_val.is_null() {
+        return Ok(None);
+    }
+    let rules_obj = expect_plain_object(rules_val, "config.rules")?;
+    let keys: Vec<String> = rules_obj
+        .own_keys::<String>(Filter::new().string())
+        .collect::<Result<Vec<_>, _>>()
+        .catch(ctx)
+        .map_err(|e| ConfigError(format!("failed reading config.rules keys: {e}")))?;
+
+    let mut cfg = VaultRulesConfig::default();
+    for key in keys {
+        match key.as_str() {
+            "default" => {
+                let val: Value = rules_obj.get("default").catch(ctx).map_err(|e| {
+                    ConfigError(format!("failed reading config.rules.default: {e}"))
+                })?;
+                if !val.is_undefined() {
+                    cfg.default = parse_rule_set(ctx, val, "config.rules.default")?;
+                }
+            }
+            "folders" => {
+                let val: Value = rules_obj.get("folders").catch(ctx).map_err(|e| {
+                    ConfigError(format!("failed reading config.rules.folders: {e}"))
+                })?;
+                if !val.is_undefined() {
+                    let folders_obj = expect_plain_object(val, "config.rules.folders")?;
+                    let folder_keys: Vec<String> = folders_obj
+                        .own_keys::<String>(Filter::new().string())
+                        .collect::<Result<Vec<_>, _>>()
+                        .catch(ctx)
+                        .map_err(|e| {
+                            ConfigError(format!("failed reading config.rules.folders keys: {e}"))
+                        })?;
+                    for folder in folder_keys {
+                        let entry: Value =
+                            folders_obj.get(folder.as_str()).catch(ctx).map_err(|e| {
+                                ConfigError(format!(
+                                    "failed reading config.rules.folders[\"{folder}\"]: {e}"
+                                ))
+                            })?;
+                        if entry.is_undefined() {
+                            continue;
+                        }
+                        let ctx_name = format!("config.rules.folders[\"{folder}\"]");
+                        let set = parse_rule_set(ctx, entry, &ctx_name)?;
+                        cfg.folders
+                            .insert(folder.trim_matches('/').to_lowercase(), set);
+                    }
+                }
+            }
+            _ => {
+                return Err(ConfigError(format!(
+                    "unknown key \"{key}\" in config.rules"
+                )));
+            }
+        }
+    }
+    Ok(Some(cfg))
+}
+
+/// Loads `config.rules` from `.rnote/config.ts` in `vault_root`, returning `None`
+/// when the file is missing or `config.rules` is `undefined` or `null`.
+pub fn load_vault_rules(vault_root: &Path) -> Result<Option<VaultRulesConfig>, ConfigError> {
+    Ok(with_config_object(vault_root, |ctx, obj| parse_vault_rules(&ctx, &obj))?.flatten())
+}
+
 fn is_promise_or_thenable<'js>(
     ctx: &rquickjs::Ctx<'js>,
     val: &Value<'js>,
@@ -2189,6 +2364,127 @@ export default {
         ] {
             let v = TempVault::new(&[(".rnote/config.ts", bad)]);
             assert!(load_vault_config(&v.root).is_err(), "expected err: {bad}");
+        }
+    }
+
+    #[test]
+    fn load_vault_rules_returns_none_when_missing_or_unset() {
+        let missing = TempVault::new(&[]);
+        assert_eq!(load_vault_rules(&missing.root).unwrap(), None);
+
+        for src in [
+            r#"export default { dailyDir: "daily" };"#,
+            r#"export default { rules: undefined };"#,
+            r#"export default { rules: null };"#,
+        ] {
+            let vault = TempVault::new(&[(".rnote/config.ts", src)]);
+            assert_eq!(
+                load_vault_rules(&vault.root).unwrap(),
+                None,
+                "expected None for {src}"
+            );
+        }
+    }
+
+    #[test]
+    fn load_vault_rules_evaluates_programmatic_rules_and_normalizes_folders() {
+        let vault = TempVault::new(&[(
+            ".rnote/config.ts",
+            r#"
+type Decision = "allow" | "ask" | "deny";
+const locked = (read: Decision): { read: Decision; edit: Decision; delete: Decision } => ({
+  read,
+  edit: "deny",
+  delete: "deny",
+});
+const readonlyFolders = ["Projects/Archive", "/Private/Keys/"];
+const folders: Record<string, Record<string, Decision>> = Object.fromEntries(
+  readonlyFolders.map((name) => [name, locked(name.includes("Private") ? "deny" : "allow")]),
+);
+folders["/Journal/"] = { create: "allow", search: "ask", rename: "ask" };
+
+export default {
+  dailyDir: "journal",
+  rules: {
+    default: {
+      read: "allow",
+      search: "allow",
+      create: "allow",
+      edit: "ask",
+      rename: "ask",
+      delete: "deny",
+    },
+    folders,
+  },
+};
+"#,
+        )]);
+        let rules = load_vault_rules(&vault.root).unwrap().unwrap();
+        assert_eq!(
+            rules.default,
+            RuleSetConfig {
+                read: Some(RuleDecision::Allow),
+                search: Some(RuleDecision::Allow),
+                create: Some(RuleDecision::Allow),
+                edit: Some(RuleDecision::Ask),
+                rename: Some(RuleDecision::Ask),
+                delete: Some(RuleDecision::Deny),
+            }
+        );
+        assert_eq!(
+            rules.folders.get("projects/archive"),
+            Some(&RuleSetConfig {
+                read: Some(RuleDecision::Allow),
+                edit: Some(RuleDecision::Deny),
+                delete: Some(RuleDecision::Deny),
+                ..RuleSetConfig::default()
+            })
+        );
+        assert_eq!(
+            rules.folders.get("private/keys"),
+            Some(&RuleSetConfig {
+                read: Some(RuleDecision::Deny),
+                edit: Some(RuleDecision::Deny),
+                delete: Some(RuleDecision::Deny),
+                ..RuleSetConfig::default()
+            })
+        );
+        assert_eq!(
+            rules.folders.get("journal"),
+            Some(&RuleSetConfig {
+                search: Some(RuleDecision::Ask),
+                create: Some(RuleDecision::Allow),
+                rename: Some(RuleDecision::Ask),
+                ..RuleSetConfig::default()
+            })
+        );
+    }
+
+    #[test]
+    fn load_vault_rules_rejects_invalid_keys_actions_and_values() {
+        for bad in [
+            r#"export default { rules: "allow" };"#,
+            r#"export default { rules: [] };"#,
+            r#"export default { rules: () => ({}) };"#,
+            r#"export default { rules: { extra: {} } };"#,
+            r#"export default { rules: { default: "allow" } };"#,
+            r#"export default { rules: { default: null } };"#,
+            r#"export default { rules: { folders: "Secret" } };"#,
+            r#"export default { rules: { folders: null } };"#,
+            r#"export default { rules: { folders: { Secret: "deny" } } };"#,
+            r#"export default { rules: { folders: { Secret: null } } };"#,
+            r#"export default { rules: { default: { move: "allow" } } };"#,
+            r#"export default { rules: { default: { edit: "maybe" } } };"#,
+            r#"export default { rules: { default: { edit: 123 } } };"#,
+            r#"export default { rules: { default: { edit: null } } };"#,
+            r#"export default { rules: { folders: { Secret: { move: "deny" } } } };"#,
+            r#"export default { rules: { folders: { Secret: { read: "ALLOW" } } } };"#,
+        ] {
+            let v = TempVault::new(&[(".rnote/config.ts", bad)]);
+            assert!(
+                load_vault_rules(&v.root).is_err(),
+                "expected error for {bad}"
+            );
         }
     }
 }

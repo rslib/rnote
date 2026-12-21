@@ -28,6 +28,7 @@ gpui_kit::actions!(
         TreeUndo,
         OpenFinder,
         OpenTasks,
+        OpenHistory,
         ToggleSidebar,
         ToggleSourceMode,
         OpenDailyNote,

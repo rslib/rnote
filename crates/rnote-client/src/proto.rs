@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// Raised when an `Op` or its reply changes in a way an older engine cannot serve.
 /// A client restarts an engine that reports a lower number in its `status` reply.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 /// The part of the `status` reply that a client reads. An engine from before the
 /// check sends no `protocol`, which reads as 0.
@@ -110,6 +110,10 @@ pub enum Op {
     },
     Rollback {
         change: i64,
+    },
+    /// Reads one snapshot's UTF-8 text by blake3 hash for the app's history diff view.
+    Snapshot {
+        hash: String,
     },
     /// Turns the connection into a stream of `Event` lines for the vault. The
     /// reply comes first; after it the connection takes no more requests.
@@ -219,6 +223,11 @@ pub struct TaskItemRow {
     pub scheduled: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub deadline: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SnapshotReply {
+    pub text: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]

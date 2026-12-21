@@ -15,6 +15,7 @@ use rnote_core::{PropNode, PropScalar, PropStep, Resolution};
 use crate::engine::{
     Engine, EngineError, Feed, HistoryRow, NoteText as Read, Opened, Renamed, Watch, Written,
 };
+use crate::history_view;
 use crate::note_view::{self, Backlink};
 use crate::paths::{NoteList, Paths};
 use crate::sidebar::{recent, tree};
@@ -51,6 +52,46 @@ struct BackRow {
 #[derive(Debug, Default)]
 struct Backs {
     rows: Vec<Backlink>,
+    fresh: bool,
+    loading: bool,
+}
+
+/// The most change records a history tab lists.
+const HISTORY_CAP: usize = 50;
+/// The most bytes of note texts kept for diffs, and of one text among them.
+const TEXTS_MAX: usize = 8 << 20;
+const TEXT_MAX: usize = 1 << 20;
+
+/// Note texts the app has read, by hash, oldest first, for the history's diffs:
+/// the engine names the texts of a change record by hash only.
+#[derive(Debug, Default)]
+struct Texts {
+    by_hash: HashMap<String, SharedString>,
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+impl Texts {
+    fn keep(&mut self, hash: &str, text: &str) {
+        if text.len() > TEXT_MAX || self.by_hash.contains_key(hash) {
+            return;
+        }
+        self.bytes += text.len();
+        self.order.push_back(hash.to_string());
+        self.by_hash
+            .insert(hash.to_string(), text.to_string().into());
+        while self.bytes > TEXTS_MAX
+            && let Some(old) = self.order.pop_front()
+        {
+            self.bytes -= self.by_hash.remove(&old).map_or(0, |t| t.len());
+        }
+    }
+}
+
+/// The change records of one note as last read, newest first.
+#[derive(Debug, Default)]
+struct NoteHistory {
+    rows: Option<Arc<[ChangeRecord]>>,
     fresh: bool,
     loading: bool,
 }
@@ -505,6 +546,10 @@ pub struct Vault {
     /// Changes by you, other apps and agents, newest first, for the Recent view.
     pub recent: Vec<recent::Entry>,
     backlinks: HashMap<String, Backs>,
+    histories: HashMap<String, NoteHistory>,
+    texts: Texts,
+    snaps_pending: HashSet<String>,
+    snaps_missing: HashSet<String>,
     agents: Agents,
     reads: Reads,
     /// The notes that a link card read and no window has shown since, oldest first.
@@ -581,11 +626,16 @@ impl Vault {
             _slow_task: None,
             recent: Vec::new(),
             backlinks: HashMap::new(),
+            histories: HashMap::new(),
+            texts: Texts::default(),
+            snaps_pending: HashSet::new(),
+            snaps_missing: HashSet::new(),
             agents: Agents::default(),
             reads: Reads::default(),
             peeked: VecDeque::new(),
         };
         for p in v.state.layout.paths() {
+            let p = history_view::note_path_of(p).unwrap_or(p);
             if !crate::tasks_view::is_tasks_tab(p) {
                 v.notes.insert(p.to_string(), NoteBody::Loading);
             }
@@ -1297,6 +1347,8 @@ impl Vault {
             self.refresh_tasks(cx);
             return;
         }
+        // A history tab needs the note's text for its diffs.
+        let path = history_view::note_path_of(path).unwrap_or(path);
         self.notes
             .entry(path.to_string())
             .or_insert(NoteBody::Loading);
@@ -1325,6 +1377,11 @@ impl Vault {
         r: Result<Read, EngineError>,
         cx: &mut Context<Self>,
     ) {
+        if let Ok(n) = &r
+            && !is_lossy(n)
+        {
+            self.texts.keep(&n.hash, &n.text);
+        }
         let Some(to_editors) = self.reads.finish(path, id) else {
             return;
         };
@@ -1390,6 +1447,15 @@ impl Vault {
             self.refresh_tasks(cx);
             return;
         }
+        if let Some(note) = history_view::note_path_of(path) {
+            self.peeked.retain(|p| p != note);
+            // Opening the tab again retries a failed read.
+            if let Some(h) = self.histories.get_mut(note) {
+                h.fresh = false;
+            }
+            self.load_note(note, cx);
+            return;
+        }
         self.peeked.retain(|p| p != path);
         self.state.last_note = Some(path.to_string());
         self.load_note(path, cx);
@@ -1400,8 +1466,10 @@ impl Vault {
     pub fn took_save(&mut self, path: &str, text: String) {
         let hash = text_hash(&text);
         self.peeked.retain(|p| p != path);
+        let (text, hash): (SharedString, SharedString) = (text.into(), hash.into());
+        self.texts.keep(&hash, &text);
         self.notes
-            .insert(path.to_string(), NoteBody::Text(text.into(), hash.into()));
+            .insert(path.to_string(), NoteBody::Text(text, hash));
     }
 
     /// The note a wiki link `target` goes to, as the engine resolves it.
@@ -1830,6 +1898,11 @@ impl Vault {
     /// Adds a change to Recent and marks the backlinks it can change as stale.
     fn note_change(&mut self, record: &ChangeRecord, cx: &mut Context<Self>) {
         recent::merge(&mut self.recent, recent::entry(record), recent::CAP);
+        for (path, h) in self.histories.iter_mut() {
+            if record.path == *path || record.path2.as_deref() == Some(path.as_str()) {
+                h.fresh = false;
+            }
+        }
         let own = (record.kind == "write").then_some(record.path.as_str());
         for (path, b) in self.backlinks.iter_mut() {
             // A note's own text holds no link to it, so its own writes keep its backlinks.
@@ -1843,6 +1916,10 @@ impl Vault {
     /// The notes that link to `path`, as last read; reads them again when they are
     /// stale. The reply notifies the vault.
     pub fn backlinks(&mut self, path: &str, cx: &mut Context<Self>) -> Vec<Backlink> {
+        // The right panel asks for the focused tab, which may be no file.
+        if history_view::is_history_tab(path) {
+            return Vec::new();
+        }
         let b = self.backlinks.entry(path.to_string()).or_default();
         let rows = b.rows.clone();
         if b.fresh || b.loading || self.name.is_none() {
@@ -1906,25 +1983,138 @@ impl Vault {
         self.backlinks.get(path).map_or(&[], |b| &b.rows)
     }
 
+    /// The change records of `path`, newest first, as last read; reads them again when
+    /// they are stale. None until the first reply, which notifies the vault.
+    pub fn history_of(
+        &mut self,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<Arc<[ChangeRecord]>> {
+        let h = self.histories.entry(path.to_string()).or_default();
+        let rows = h.rows.clone();
+        if h.fresh || h.loading || self.name.is_none() {
+            return rows;
+        }
+        h.loading = true;
+        h.fresh = true;
+        let read = self.call::<Vec<ChangeRecord>>(Op::History {
+            path: Some(path.to_string()),
+            limit: HISTORY_CAP,
+            after: None,
+        });
+        let path = path.to_string();
+        cx.spawn(async move |this, cx| {
+            let r = read.await;
+            this.update(cx, |v, cx| {
+                let Some(h) = v.histories.get_mut(&path) else {
+                    return;
+                };
+                h.loading = false;
+                match r {
+                    Ok(rows) => h.rows = Some(rows.into()),
+                    // It stays fresh, so a frame does not ask again at once.
+                    Err(e) => v.fail(format!("Cannot read the history of {path}: {e}"), cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+        rows
+    }
+
+    /// Stands in for a `history` reply.
+    #[cfg(test)]
+    pub(crate) fn set_history(&mut self, path: &str, rows: Vec<ChangeRecord>) {
+        let h = self.histories.entry(path.to_string()).or_default();
+        h.rows = Some(rows.into());
+        h.fresh = true;
+    }
+
+    /// The text that hashes to `hash`, when the app has read it.
+    pub fn text_of(&self, hash: &str) -> Option<SharedString> {
+        self.texts.by_hash.get(hash).cloned()
+    }
+
+    /// Loads one snapshot from the engine's store by hash into the diff cache when absent.
+    pub fn ensure_snapshot(&mut self, hash: &str, cx: &mut Context<Self>) {
+        if self.texts.by_hash.contains_key(hash)
+            || self.snaps_pending.contains(hash)
+            || self.snaps_missing.contains(hash)
+        {
+            return;
+        }
+        let key = hash.to_string();
+        self.snaps_pending.insert(key.clone());
+        let fut =
+            self.call::<rnote_client::proto::SnapshotReply>(Op::Snapshot { hash: key.clone() });
+        cx.spawn(async move |this, cx| {
+            let reply = fut.await;
+            let _ = this.update(cx, |v, cx| {
+                v.snaps_pending.remove(&key);
+                match reply {
+                    Ok(rnote_client::proto::SnapshotReply { text: Some(t) })
+                        if t.len() <= TEXT_MAX =>
+                    {
+                        v.texts.keep(&key, &t);
+                        cx.notify();
+                    }
+                    _ => {
+                        v.snaps_missing.insert(key);
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Undo on an agent row of Recent: rolls back that change. The engine's error,
     /// such as a later edit on top or a folder rule that asks first, shows as the notice.
     pub fn undo_change(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.roll_back(
+            id,
+            |v, e, cx| v.set_notice(format!("Cannot undo: {e}"), cx),
+            cx,
+        );
+    }
+
+    /// Rollback in a history tab: the engine's error stays until the next action.
+    pub fn rollback(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.roll_back(
+            id,
+            |v, e, cx| v.fail(format!("Cannot roll back: {e}"), cx),
+            cx,
+        );
+    }
+
+    /// The paths that a rollback of record `id` moves or deletes: undoing a move moves
+    /// the note back and undoing a create deletes it. A group goes as a whole.
+    fn paths_undone_by(&self, id: i64) -> Vec<String> {
+        let listed = self.histories.values().filter_map(|h| h.rows.as_deref());
+        let mut known: Vec<recent::Entry> = self.recent.clone();
+        known.extend(listed.flatten().filter_map(recent::entry));
+        // Each record once: a hold is released once per record.
+        known.sort_by_key(|e| e.id);
+        known.dedup_by_key(|e| e.id);
+        let group = known.iter().find(|e| e.id == id).and_then(|e| e.group);
+        known
+            .into_iter()
+            .filter(|e| e.id == id || (group.is_some() && e.group == group))
+            .filter(|e| matches!(e.kind.as_str(), "move" | "create"))
+            .map(|e| e.path)
+            .collect()
+    }
+
+    fn roll_back(
+        &mut self,
+        id: i64,
+        refused: fn(&mut Vault, EngineError, &mut Context<Vault>),
+        cx: &mut Context<Self>,
+    ) {
         if !self.may_change_paths(cx) {
             return;
         }
-        // Undoing a move moves the note back and undoing a create deletes it.
-        let group = self
-            .recent
-            .iter()
-            .find(|e| e.id == id)
-            .and_then(|e| e.group);
-        let held: Vec<String> = self
-            .recent
-            .iter()
-            .filter(|e| e.id == id || (group.is_some() && e.group == group))
-            .filter(|e| matches!(e.kind.as_str(), "move" | "create"))
-            .map(|e| e.path.clone())
-            .collect();
+        let held = self.paths_undone_by(id);
         for p in &held {
             self.holds.hold(p);
         }
@@ -1936,7 +2126,7 @@ impl Vault {
                     for p in &held {
                         v.holds.release(p);
                     }
-                    v.set_notice(format!("Cannot undo: {e}"), cx);
+                    refused(v, e, cx);
                 }
             })
             .ok();
@@ -2218,6 +2408,21 @@ mod tests {
         let mut b = Baseline::default();
         assert!(!b.known(0), "no read ran before it");
         assert_eq!(b.seq(), Some(0));
+    }
+
+    #[test]
+    fn the_oldest_texts_leave_once_the_cache_is_full() {
+        let mut t = Texts::default();
+        t.keep("big", &"x".repeat(TEXT_MAX + 1));
+        assert!(t.by_hash.is_empty(), "a huge note is not kept");
+        let one = "x".repeat(TEXT_MAX);
+        for i in 0..=TEXTS_MAX / TEXT_MAX {
+            t.keep(&i.to_string(), &one);
+            t.keep(&i.to_string(), &one);
+        }
+        assert!(t.bytes <= TEXTS_MAX, "{}", t.bytes);
+        assert!(!t.by_hash.contains_key("0"));
+        assert!(t.by_hash.contains_key("1"));
     }
 
     #[test]

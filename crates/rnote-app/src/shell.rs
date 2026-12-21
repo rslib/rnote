@@ -15,8 +15,9 @@ use gpui_kit::{
 use crate::actions::{
     self, CloseTab, FocusDown, FocusEditor, FocusLeft, FocusRight, FocusRightPanel, FocusSidebar,
     FocusUp, GoBack, GoForward, InsertTemplate, MoveTabToWindow, NewNote, OpenDailyNote,
-    OpenFinder, OpenRecent, OpenSearch, OpenTasks, OpenThemeFile, OpenVault, OpenVaultConfig,
-    SelectTab, SplitDown, SplitRight, ToggleRightPanel, ToggleSidebar, ToggleSourceMode,
+    OpenFinder, OpenHistory, OpenRecent, OpenSearch, OpenTasks, OpenThemeFile, OpenVault,
+    OpenVaultConfig, SelectTab, SplitDown, SplitRight, ToggleRightPanel, ToggleSidebar,
+    ToggleSourceMode,
 };
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::{UI, tabular};
@@ -1233,6 +1234,7 @@ fn commands(has_tab: bool) -> Vec<Command> {
         "Cmd+Option+\\",
         Box::new(ToggleRightPanel),
     ));
+    list.push(c("Open Note History", "", Box::new(OpenHistory)));
     list.push(c("Insert Template", "", Box::new(InsertTemplate)));
     list.push(c("Open Vault Config", "", Box::new(OpenVaultConfig)));
     list.push(c("Open vault", "Cmd+O", Box::new(OpenVault)));
@@ -1349,6 +1351,10 @@ impl Render for Shell {
                 this.with_workspace(cx, |w, cx| {
                     w.open_note(crate::tasks_view::TasksKind::Today.path(), cx);
                 });
+            }))
+            .on_action(cx.listener(|this, _: &OpenHistory, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| w.open_current_history(cx));
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
                 this.close_finder(window, cx);
@@ -1469,7 +1475,7 @@ mod tests {
     use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, WindowHandle, px, size};
 
     use super::*;
-    use crate::vault::{NoteBody, text_hash};
+    use crate::vault::{NoteBody, PathChange, VaultEvent, text_hash};
     use crate::workspace::windows::{draw, setup, window};
 
     const C: &str = "# C\n\ngamma\n";
@@ -1709,6 +1715,104 @@ mod tests {
         };
         assert_eq!(key("Search in Vault").as_deref(), Some("Cmd+Shift+F"));
         assert_eq!(key("Toggle Right Panel").as_deref(), Some("Cmd+Option+\\"));
+    }
+
+    #[test]
+    fn cmd_k_lists_open_note_history() {
+        let names: Vec<String> = commands(false).iter().map(|c| c.name.to_string()).collect();
+        assert!(names.iter().any(|n| n == "Open Note History"));
+    }
+
+    #[gpui_kit::test]
+    fn open_note_history_shows_the_tab_and_never_reads_its_path(cx: &mut TestAppContext) {
+        let (win, ws) = window_at(1280.0, cx);
+        dispatch(win, crate::actions::OpenHistory, cx);
+        let current =
+            |cx: &mut TestAppContext| ws.read_with(cx, |w, _| w.current().map(str::to_string));
+        assert_eq!(current(cx).as_deref(), Some("@history/Docs/C.md"));
+        dispatch(win, crate::actions::OpenHistory, cx);
+        assert_eq!(current(cx).as_deref(), Some("@history/Docs/C.md"));
+        let vault = win
+            .read_with(cx, |s, _| s.open.as_ref().unwrap().vault.clone())
+            .unwrap();
+        vault.read_with(cx, |v, _| {
+            assert!(!v.notes.keys().any(|p| p.starts_with("@history/")));
+        });
+        vault.update(cx, |_, cx| {
+            cx.emit(VaultEvent::Path(PathChange::Moved(
+                "Docs/C.md".into(),
+                "Docs/D.md".into(),
+            )));
+        });
+        cx.run_until_parked();
+        assert_eq!(current(cx).as_deref(), Some("@history/Docs/D.md"));
+    }
+
+    #[gpui_kit::test]
+    fn diff_on_a_recent_row_opens_the_history_with_that_change(cx: &mut TestAppContext) {
+        let (win, ws) = window_at(1280.0, cx);
+        let vault = win
+            .read_with(cx, |s, _| s.open.as_ref().unwrap().vault.clone())
+            .unwrap();
+        let record = |id: i64, parent: &str, new: &str| rnote_client::proto::ChangeRecord {
+            id,
+            group: None,
+            kind: "write".into(),
+            path: "Docs/C.md".into(),
+            path2: None,
+            parent: Some(text_hash(parent)),
+            new: Some(text_hash(new)),
+            writer: "agent:x".into(),
+            reason: Some("tidy".into()),
+            time_ms: id,
+            state: "done".into(),
+            seq: Some(id),
+        };
+        let rows = vec![record(8, C, "# C\n"), record(7, "old\n", C)];
+        vault.update(cx, |v, cx| {
+            v.took_save("Docs/C.md", "old\n".into());
+            v.took_save("Docs/C.md", C.into());
+            v.recent = rows
+                .iter()
+                .filter_map(crate::sidebar::recent::entry)
+                .collect();
+            v.set_history("Docs/C.md", rows.clone());
+            cx.notify();
+        });
+        sidebar_of(win, cx).update(cx, |s, cx| {
+            s.show_recent(cx);
+        });
+        draw(win, cx);
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        let at = vcx.debug_bounds("diff-7").expect("the Diff link").center();
+        vcx.simulate_click(at, Modifiers::none());
+        vcx.run_until_parked();
+        draw(win, cx);
+        assert_eq!(
+            ws.read_with(cx, |w, _| w.current().map(str::to_string))
+                .as_deref(),
+            Some("@history/Docs/C.md"),
+            "the row under the link does not open the note"
+        );
+        assert_eq!(
+            ws.read_with(cx, |w, _| w.history_pick("Docs/C.md")),
+            Some(7)
+        );
+        for (width, side_by_side) in [(1280.0, true), (700.0, false)] {
+            cx.simulate_window_resize(win.into(), size(px(width), px(820.)));
+            draw(win, cx);
+            let mut vcx = VisualTestContext::from_window(win.into(), cx);
+            let list = vcx.debug_bounds("history-list").expect("the list");
+            let detail = vcx.debug_bounds("history-detail").expect("the diff");
+            assert!(detail.size.height > px(300.), "{width}: {detail:?}");
+            assert!(detail.size.width > px(300.), "{width}: {detail:?}");
+            assert!(list.size.height > px(50.), "{width}: {list:?}");
+            assert_eq!(
+                list.right() <= detail.left(),
+                side_by_side,
+                "{width}: {list:?} {detail:?}"
+            );
+        }
     }
 
     fn right_panel(win: WindowHandle<Shell>, cx: &mut TestAppContext) -> Entity<RightPanel> {

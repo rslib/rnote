@@ -148,6 +148,10 @@ async fn an_agent_works_a_vault_over_mcp() {
         "tags",
         "history",
         "rollback",
+        "tasks_list",
+        "task_set_status",
+        "task_toggle_item",
+        "note_set_property",
     ] {
         assert!(tools.iter().any(|n| n == t), "missing tool {t}");
     }
@@ -433,4 +437,188 @@ async fn the_app_lists_an_agent_before_its_first_tool_call() {
         assert!(Instant::now() < end, "the agent stayed listed");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn structured_task_and_property_tools_edit_notes() {
+    let engine = engine_exe();
+    let data = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    std::fs::write(
+        root.join("t1.md"),
+        "---\nstatus: todo # keep\nassignee: ray\n---\n# T1\n\n- [ ] first item (due 2026-12-25)\n- [x] second item (sched 2026-12-21)\n- [ ] loose item\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("t2.md"),
+        "---\nstatus: done\nassignee: Alex\nclosed: 2026-01-01\n---\n# T2\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("plain.md"), "# Plain\n").unwrap();
+    let _stop = StopEngine(run.path().to_path_buf());
+    let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
+        c.args(["--agent", "e2e", "--vault"])
+            .arg(&root)
+            .env("RNOTE_ENGINE", &engine)
+            .env("RNOTE_DATA_DIR", data.path())
+            .env("RNOTE_RUNTIME_DIR", run.path());
+    });
+    let a = Agent {
+        mcp: ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap(),
+    };
+
+    let all = a.ok("tasks_list", json!({})).await;
+    assert_eq!(paths(&all["notes"], "path"), ["t1.md", "t2.md"]);
+    let items = all["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    let open = a.ok("tasks_list", json!({ "include_done": false })).await;
+    assert_eq!(paths(&open["notes"], "path"), ["t1.md"]);
+    assert_eq!(open["items"].as_array().unwrap().len(), 1);
+    assert_eq!(open["items"][0]["text"], "first item");
+    let by_status = a.ok("tasks_list", json!({ "status": "DONE" })).await;
+    assert_eq!(paths(&by_status["notes"], "path"), ["t2.md"]);
+    let by_who = a.ok("tasks_list", json!({ "assignee": "ALEX" })).await;
+    assert_eq!(paths(&by_who["notes"], "path"), ["t2.md"]);
+
+    let line = open["items"][0]["line"].as_u64().unwrap();
+    assert_eq!(open["items"][0]["deadline"], "2026-12-25");
+    let e = a
+        .err(
+            "task_toggle_item",
+            json!({ "path": "t1.md", "line": line, "expected_text": "other item", "deadline": "2026-12-25" }),
+        )
+        .await;
+    assert!(e.starts_with("bad"), "{e}");
+    let e = a
+        .err(
+            "task_toggle_item",
+            json!({ "path": "t1.md", "line": line, "expected_text": "first item" }),
+        )
+        .await;
+    assert!(e.starts_with("bad"), "{e}");
+    a.ok(
+        "task_toggle_item",
+        json!({
+            "path": "t1.md", "line": line, "expected_text": "first item",
+            "deadline": "2026-12-25", "reason": "test"
+        }),
+    )
+    .await;
+    assert!(disk(&root, "t1.md").contains("- [x] first item (due 2026-12-25)"));
+    a.ok(
+        "task_toggle_item",
+        json!({ "path": "t1.md", "line": 9, "expected_text": "loose item" }),
+    )
+    .await;
+    assert!(disk(&root, "t1.md").contains("- [x] loose item"));
+
+    let r = a
+        .ok(
+            "task_set_status",
+            json!({ "path": "t1.md", "status": "done", "today": "2026-12-20" }),
+        )
+        .await;
+    assert!(r["record"].is_i64(), "{r}");
+    let text = disk(&root, "t1.md");
+    assert!(text.contains("status: done # keep\n"), "{text}");
+    assert!(text.contains("closed: 2026-12-20\n"), "{text}");
+    a.ok(
+        "task_set_status",
+        json!({ "path": "t1.md", "status": "in-progress" }),
+    )
+    .await;
+    let text = disk(&root, "t1.md");
+    assert!(text.contains("status: in-progress # keep\n"), "{text}");
+    assert!(!text.contains("closed:"), "{text}");
+    let e = a
+        .err(
+            "task_set_status",
+            json!({ "path": "t1.md", "status": "nope" }),
+        )
+        .await;
+    assert!(e.starts_with("bad"), "{e}");
+    std::fs::write(root.join("bare.md"), "# Bare\n").unwrap();
+    a.ok(
+        "task_set_status",
+        json!({ "path": "bare.md", "status": "done", "today": "2026-12-20" }),
+    )
+    .await;
+    assert_eq!(
+        disk(&root, "bare.md"),
+        "---\nstatus: done\nclosed: 2026-12-20\n---\n# Bare\n"
+    );
+    let e = a
+        .err(
+            "task_set_status",
+            json!({ "path": "t1.md", "status": "done", "today": "20-12-2026" }),
+        )
+        .await;
+    assert!(e.starts_with("bad"), "{e}");
+
+    a.ok(
+        "note_set_property",
+        json!({ "path": "plain.md", "key": "priority", "value": 2 }),
+    )
+    .await;
+    a.ok(
+        "note_set_property",
+        json!({ "path": "plain.md", "key": "labels", "value": ["a", "b"] }),
+    )
+    .await;
+    a.ok(
+        "note_set_property",
+        json!({ "path": "plain.md", "key": "title", "value": "Hello" }),
+    )
+    .await;
+    let text = disk(&root, "plain.md");
+    assert!(text.starts_with("---\n"), "{text}");
+    for want in ["priority: 2", "title: Hello", "labels: [a, b]", "# Plain"] {
+        assert!(text.contains(want), "{want} in {text}");
+    }
+    a.ok(
+        "note_set_property",
+        json!({ "path": "plain.md", "key": "priority", "value": null }),
+    )
+    .await;
+    a.ok(
+        "note_set_property",
+        json!({ "path": "plain.md", "key": "labels" }),
+    )
+    .await;
+    let text = disk(&root, "plain.md");
+    assert!(
+        !text.contains("priority") && !text.contains("labels"),
+        "{text}"
+    );
+    assert!(text.contains("title: Hello"), "{text}");
+    a.ok(
+        "note_set_property",
+        json!({ "path": "plain.md", "key": "title" }),
+    )
+    .await;
+    assert_eq!(disk(&root, "plain.md"), "# Plain\n");
+    let same = a
+        .ok(
+            "note_set_property",
+            json!({ "path": "plain.md", "key": "title" }),
+        )
+        .await;
+    assert_eq!(same["unchanged"], true);
+
+    a.ok(
+        "note_set_property",
+        json!({ "path": "t2.md", "key": "status", "value": "todo" }),
+    )
+    .await;
+    let text = disk(&root, "t2.md");
+    assert!(text.contains("status: todo\n"), "{text}");
+    assert!(!text.contains("closed:"), "{text}");
+
+    a.mcp.cancel().await.unwrap();
+    let mut c = Client::connect_to(&run.path().join("engine.sock"))
+        .await
+        .unwrap();
+    c.call(None, None, &Op::Shutdown).await.unwrap();
 }

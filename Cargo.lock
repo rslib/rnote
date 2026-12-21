@@ -6648,8 +6648,10 @@ dependencies = [
 name = "rnote-mcp"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "rmcp",
  "rnote-client",
+ "rnote-core",
  "schemars",
  "serde",
  "serde_json",

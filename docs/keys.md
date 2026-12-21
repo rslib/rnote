@@ -185,6 +185,20 @@ To open only the newest vault with its last note, add `startup = "last_note"` to
 | Click on a row | Open the note as a preview tab |
 | Double click on a row | Open the note in a tab that stays |
 | Cmd+click on a row | Open the note in a split to the right |
+| Click on Diff | Open the note's history with that change selected |
+
+## In a note's history
+
+"Open Note History" in Cmd+K, or Diff on a row of Recent, opens the history as a tab.
+It lists the last 50 changes of the note, newest first.
+
+| Click | Action |
+|---|---|
+| Click on a change | Show its diff |
+| Click on Rollback | Undo that change; a rename rolls back with its link updates |
+| Click on Open note | Open the note |
+
+Snapshots are fetched from the engine's snapshot store on demand when not already cached in the app.
 
 ## What's next
 

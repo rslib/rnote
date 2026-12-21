@@ -709,6 +709,26 @@ impl Vault {
         })
     }
 
+    /// Reads one snapshot's UTF-8 text by blake3 hash for the desktop app's diff view.
+    /// Agents are refused because hashes bypass folder read rules.
+    pub fn snapshot(&self, hex: &str, who: &Who) -> Result<Option<String>> {
+        if !matches!(who.writer, Writer::App) {
+            return Err(Error::Denied("snapshot".into()));
+        }
+        let h: Hash = hex
+            .parse()
+            .map_err(|e: String| Error::Bad(format!("hash: {e}")))?;
+        let bytes = match self.store.get(&h) {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        if bytes.len() > 1024 * 1024 {
+            return Ok(None);
+        }
+        Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    }
+
     /// True when `who` may read each path that record `r` names.
     pub fn visible(&self, r: &Record, who: &Who) -> Result<bool> {
         Ok(who.allowed(&self.rules, &r.path, Action::Read)?

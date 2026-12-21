@@ -892,3 +892,24 @@ fn a_write_over_bytes_that_are_not_utf8_needs_lossy() {
         .unwrap();
     assert_eq!(t.text("a.md"), "one ?\n");
 }
+
+#[test]
+fn snapshot_reads_for_app_and_denies_agents() {
+    let t = T::new(&[("a.md", "before\n")]);
+    let base = t.h("a.md");
+    t.v.write("a.md", base, b"after\n", &Who::app()).unwrap();
+    let hex = base.to_string();
+    assert_eq!(
+        t.v.snapshot(&hex, &Who::app()).unwrap().as_deref(),
+        Some("before\n")
+    );
+    assert!(matches!(
+        t.v.snapshot(&hex, &agent()),
+        Err(Error::Denied(_))
+    ));
+    assert!(matches!(
+        t.v.snapshot("not-a-hash", &Who::app()),
+        Err(Error::Bad(_))
+    ));
+    assert_eq!(t.v.snapshot(&"0".repeat(64), &Who::app()).unwrap(), None);
+}

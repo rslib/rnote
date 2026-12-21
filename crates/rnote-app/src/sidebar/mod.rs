@@ -596,6 +596,12 @@ impl Sidebar {
             .into_any_element()
     }
 
+    #[cfg(test)]
+    pub(crate) fn show_recent(&mut self, cx: &mut Context<Self>) {
+        self.view = View::Recent;
+        cx.notify();
+    }
+
     /// Recent: changes newest first under day headings, with the "Agents only" toggle.
     fn recent(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let now = recent::now_ms();
@@ -671,6 +677,7 @@ impl Sidebar {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let path = e.path.clone();
+        let diff_path = e.path.clone();
         let id = e.id;
         let agent = e.is_agent();
         let (peek, peek_path) = (peeker(&self.vault), e.path.clone());
@@ -704,6 +711,20 @@ impl Sidebar {
                     .text_color(fill(p.muted))
                     .when(agent, |d| d.child(agent_dot(p)))
                     .child(div().flex_1().min_w_0().truncate().child(e.who()))
+                    .child(
+                        div()
+                            .id(("diff", id as usize))
+                            .debug_selector(move || format!("diff-{id}"))
+                            .flex_none()
+                            .underline()
+                            .cursor_pointer()
+                            .child("Diff")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.workspace
+                                    .update(cx, |w, cx| w.open_history(&diff_path, Some(id), cx));
+                            })),
+                    )
                     .when_some(undo, |d, label| {
                         d.child(
                             div()

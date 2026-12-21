@@ -15,9 +15,11 @@ use rmcp::service::RequestContext;
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router,
 };
-use rnote_client::proto::Op;
+use rnote_client::proto::{Op, TasksReply};
 use rnote_client::{CallError, Client};
+use rnote_core::{PropNode, PropScalar, PropStep, TaskStatus};
 use serde::Deserialize;
+use serde_json::Value;
 use tokio::sync::Mutex;
 
 const USAGE: &str = "usage: rnote-mcp [--agent <id>] [--vault <path>]";
@@ -68,6 +70,114 @@ struct Server {
 
 fn tool_error(text: String) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(text)])
+}
+
+fn bad(text: impl std::fmt::Display) -> String {
+    format!("bad: {text}")
+}
+
+/// The local calendar date as `YYYY-MM-DD`, from the C library's time zone rules.
+fn local_today() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let t = now as libc::time_t;
+    // SAFETY: `localtime_r` writes only `tm`, which is a plain C struct, and reads `t`.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
+    let offset = if ok { tm.tm_gmtoff as i64 } else { 0 };
+    rnote_core::date_from_unix_days((now + offset).div_euclid(86_400))
+}
+
+fn prop_node(v: &Value) -> PropNode {
+    match v {
+        Value::Null => PropNode::Scalar(PropScalar::Null),
+        Value::Bool(b) => PropNode::Scalar(PropScalar::Bool(*b)),
+        Value::Number(n) => PropNode::Scalar(PropScalar::Number(n.to_string())),
+        Value::String(s) => PropNode::Scalar(PropScalar::Text(s.clone())),
+        Value::Array(a) => PropNode::List(a.iter().map(prop_node).collect()),
+        Value::Object(o) => {
+            PropNode::Map(o.iter().map(|(k, v)| (k.clone(), prop_node(v))).collect())
+        }
+    }
+}
+
+/// Sets `status` with the task rules (`closed` stamp, `repeat` advance). A note
+/// with no front matter gets a block first. Returns `Ok(None)` when unchanged.
+fn apply_status(text: &str, status: TaskStatus, today: &str) -> Result<Option<String>, String> {
+    let tree = rnote_core::parse_front_matter_tree(text);
+    if let Some((_, node)) = tree.iter().find(|(k, _)| k == "status")
+        && !matches!(node, PropNode::Scalar(_))
+    {
+        return Err(bad("status is not a scalar property"));
+    }
+    let next = rnote_core::set_front_matter_status(text, status, today)
+        .or_else(|| {
+            let key = [PropStep::Key("status".into())];
+            let node = PropNode::Scalar(PropScalar::Text(status.as_str().into()));
+            let with = rnote_core::set_prop_at(text, &key, node);
+            rnote_core::set_front_matter_status(&with, status, today)
+        })
+        .ok_or_else(|| bad("the front matter of this note cannot be edited"))?;
+    if next == text {
+        Ok(None)
+    } else {
+        Ok(Some(next))
+    }
+}
+
+fn checked_today(today: Option<String>) -> Result<String, String> {
+    match today {
+        None => Ok(local_today()),
+        Some(t) if rnote_core::parse_ymd(&t).is_some() => Ok(t),
+        Some(t) => Err(bad(format!("today must be YYYY-MM-DD, not {t:?}"))),
+    }
+}
+
+/// The new text for a property edit. `Ok(None)` means the note already has it.
+fn edit_property(text: &str, key: &str, value: Option<&Value>) -> Result<Option<String>, String> {
+    if key.trim().is_empty() {
+        return Err(bad("key is empty"));
+    }
+    let path = [PropStep::Key(key.to_string())];
+    let tree = rnote_core::parse_front_matter_tree(text);
+    let current = tree.iter().find(|(k, _)| k == key).map(|(_, n)| n);
+    let Some(value) = value.filter(|v| !v.is_null()) else {
+        if current.is_none() {
+            return Ok(None);
+        }
+        let new = rnote_core::remove_prop_at(text, &path);
+        return if new == text {
+            Err(bad("the property could not be removed"))
+        } else {
+            Ok(Some(new))
+        };
+    };
+    if key == "status"
+        && let Some(st) = value.as_str().and_then(TaskStatus::parse)
+    {
+        return apply_status(text, st, &local_today());
+    }
+    let node = prop_node(value);
+    if current == Some(&node) {
+        return Ok(None);
+    }
+    let new = rnote_core::set_prop_at(text, &path, node);
+    if new == text {
+        Err(bad(
+            "the property could not be set: the key is not valid or the front matter cannot be edited",
+        ))
+    } else {
+        Ok(Some(new))
+    }
+}
+
+fn result_text(r: &CallToolResult) -> String {
+    r.content
+        .first()
+        .and_then(|c| c.as_text())
+        .map(|t| t.text.clone())
+        .unwrap_or_default()
 }
 
 impl Server {
@@ -152,6 +262,69 @@ impl Server {
                 }
             };
         }
+    }
+}
+
+impl Server {
+    /// Reads a note for a read-modify-write tool: its hash and text.
+    async fn read_note(
+        &self,
+        vault: &Option<String>,
+        path: &str,
+        ctx: &RequestContext<RoleServer>,
+    ) -> Result<(String, String), Box<CallToolResult>> {
+        #[derive(Deserialize)]
+        struct Note {
+            hash: String,
+            text: String,
+            lossy: bool,
+        }
+        let r = self
+            .run(vault.clone(), Op::Read { path: path.into() }, ctx)
+            .await;
+        if r.is_error == Some(true) {
+            return Err(Box::new(r));
+        }
+        let n: Note = serde_json::from_str(&result_text(&r))
+            .map_err(|e| Box::new(tool_error(format!("engine: {e}"))))?;
+        if n.lossy {
+            return Err(Box::new(tool_error(bad(
+                "the note is not valid UTF-8; use write with lossy to replace it",
+            ))));
+        }
+        Ok((n.hash, n.text))
+    }
+
+    /// Reads a note, applies `edit` and writes the result back against the hash
+    /// that the read returned, so a change made meanwhile is a conflict.
+    async fn rewrite(
+        &self,
+        vault: Option<String>,
+        path: String,
+        reason: Option<String>,
+        ctx: &RequestContext<RoleServer>,
+        edit: impl FnOnce(&str) -> Result<Option<String>, String>,
+    ) -> CallToolResult {
+        let (base, text) = match self.read_note(&vault, &path, ctx).await {
+            Ok(n) => n,
+            Err(r) => return *r,
+        };
+        let text = match edit(&text) {
+            Ok(Some(t)) => t,
+            Ok(None) => {
+                let same = serde_json::json!({ "record": null, "hash": base, "unchanged": true });
+                return CallToolResult::success(vec![ContentBlock::text(same.to_string())]);
+            }
+            Err(e) => return tool_error(e),
+        };
+        let op = Op::Write {
+            path,
+            base,
+            text,
+            reason,
+            lossy: false,
+        };
+        self.run(vault, op, ctx).await
     }
 }
 
@@ -256,6 +429,54 @@ struct RollbackArgs {
     vault: Option<String>,
     /// The change record ID from `history`.
     change: i64,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct TasksListArgs {
+    vault: Option<String>,
+    /// Only notes with this status: backlog, todo, in-progress, done or canceled.
+    status: Option<String>,
+    /// Only notes with this assignee.
+    assignee: Option<String>,
+    /// Set to false to leave out done and canceled notes and checked items. Default true.
+    include_done: Option<bool>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct TaskSetStatusArgs {
+    vault: Option<String>,
+    path: String,
+    /// backlog, todo, in-progress, done or canceled.
+    status: String,
+    /// The date as YYYY-MM-DD for `closed` and for a repeat. Default: today, local time.
+    today: Option<String>,
+    reason: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct TaskToggleItemArgs {
+    vault: Option<String>,
+    path: String,
+    /// The 1-based line of the checkbox, as `tasks_list` returns it.
+    line: usize,
+    /// The item's text as `tasks_list` returns it. A different text on that line is an error.
+    expected_text: String,
+    /// The item's `scheduled` date from `tasks_list`, when it has one.
+    scheduled: Option<String>,
+    /// The item's `deadline` date from `tasks_list`, when it has one.
+    deadline: Option<String>,
+    reason: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct NoteSetPropertyArgs {
+    vault: Option<String>,
+    path: String,
+    /// A top-level front matter key.
+    key: String,
+    /// A string, number, bool, list or map. Leave out or send null to remove the key.
+    value: Option<Value>,
+    reason: Option<String>,
 }
 
 #[tool_router]
@@ -424,6 +645,112 @@ impl Server {
             after: None,
         };
         self.run(a.vault, op, &ctx).await
+    }
+
+    #[tool(
+        description = "Task notes (front matter status, priority, dates, assignee) and dated checkbox items. Returns {notes, items}."
+    )]
+    async fn tasks_list(
+        &self,
+        Parameters(a): Parameters<TasksListArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let r = self.run(a.vault, Op::Tasks, &ctx).await;
+        if r.is_error == Some(true) {
+            return r;
+        }
+        let mut t: TasksReply = match serde_json::from_str(&result_text(&r)) {
+            Ok(t) => t,
+            Err(e) => return tool_error(format!("engine: {e}")),
+        };
+        let want_status = match a.status.as_deref().map(TaskStatus::parse) {
+            Some(None) => return tool_error(bad("unknown status")),
+            Some(Some(s)) => Some(s),
+            None => None,
+        };
+        if want_status.is_some() || a.assignee.is_some() || a.include_done == Some(false) {
+            t.notes.retain(|n| {
+                let status = TaskStatus::parse(&n.status);
+                want_status.is_none_or(|w| status == Some(w))
+                    && a.assignee.as_deref().is_none_or(|w| {
+                        n.assignee
+                            .as_deref()
+                            .is_some_and(|x| x.eq_ignore_ascii_case(w))
+                    })
+                    && (a.include_done != Some(false) || !status.is_some_and(TaskStatus::is_closed))
+            });
+        }
+        if a.include_done == Some(false) {
+            t.items.retain(|i| !i.done);
+        }
+        match serde_json::to_string(&t) {
+            Ok(j) => CallToolResult::success(vec![ContentBlock::text(j)]),
+            Err(e) => tool_error(format!("engine: {e}")),
+        }
+    }
+
+    #[tool(
+        description = "Set a task note's status. Stamps `closed` for done and canceled, removes it otherwise, and moves the dates of a `repeat` task forward when it is done. Keeps YAML comments."
+    )]
+    async fn task_set_status(
+        &self,
+        Parameters(a): Parameters<TaskSetStatusArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let Some(status) = TaskStatus::parse(&a.status) else {
+            return tool_error(bad(
+                "status must be backlog, todo, in-progress, done or canceled",
+            ));
+        };
+        let today = match checked_today(a.today) {
+            Ok(t) => t,
+            Err(e) => return tool_error(e),
+        };
+        self.rewrite(a.vault, a.path, a.reason, &ctx, |text| {
+            apply_status(text, status, &today)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Check or uncheck one checkbox item. Pass the line and text that tasks_list returned; a line that no longer holds that item is an error."
+    )]
+    async fn task_toggle_item(
+        &self,
+        Parameters(a): Parameters<TaskToggleItemArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        self.rewrite(a.vault, a.path, a.reason, &ctx, |text| {
+            rnote_core::toggle_checkbox_line_matching(
+                text,
+                a.line,
+                &a.expected_text,
+                a.scheduled.as_deref(),
+                a.deadline.as_deref(),
+            )
+            .map(Some)
+            .ok_or_else(|| {
+                bad(format!(
+                    "line {} is not the checkbox item {:?}; read the note and list the tasks again",
+                    a.line, a.expected_text
+                ))
+            })
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Set or remove one top-level front matter property. Leave out value to remove it. Setting `status` to a task status follows the rules of task_set_status."
+    )]
+    async fn note_set_property(
+        &self,
+        Parameters(a): Parameters<NoteSetPropertyArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        self.rewrite(a.vault, a.path, a.reason, &ctx, |text| {
+            edit_property(text, &a.key, a.value.as_ref())
+        })
+        .await
     }
 
     #[tool(description = "Undo a change record. A rename undoes its whole group, links included.")]

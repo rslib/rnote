@@ -11,8 +11,8 @@ mod task;
 pub mod template;
 
 pub use config::{
-    ConfigError, VaultConfig, eval_template_var, eval_template_vars, format_date,
-    load_vault_config, strip_typescript,
+    ConfigError, RuleDecision, RuleSetConfig, VaultConfig, VaultRulesConfig, eval_template_var,
+    eval_template_vars, format_date, load_vault_config, load_vault_rules, strip_typescript,
 };
 pub use hash::{Hash, hash, hash_reader};
 pub use parse::{

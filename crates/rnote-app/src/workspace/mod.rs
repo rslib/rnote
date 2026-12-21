@@ -31,6 +31,7 @@ use gpui_kit::{
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::editor::bench::bench_key;
 use crate::editor::{EditorEvent, EditorStyle, EditorView, PeekNote};
+use crate::history_view;
 use crate::note_view::{
     self, AddKind, PropEditView, PropIntent, PropsHead, PropsStrip, StartAction, TitleHead,
 };
@@ -226,6 +227,8 @@ pub struct Workspace {
     prompt_bar: Option<PromptBar>,
     /// The notes each pane showed, for back and forward.
     history: History,
+    /// The picked record and diff of each open history tab, by note path.
+    diffs: HashMap<String, history_view::ViewState>,
     _subs: Vec<Subscription>,
 }
 
@@ -359,6 +362,7 @@ impl Workspace {
             drag_out: None,
             prompt_bar: None,
             history,
+            diffs: HashMap::new(),
             _subs: vec![sub, events],
         }
     }
@@ -527,6 +531,9 @@ impl Workspace {
                     PathChange::Moved(from, to) => {
                         self.history.rename(from, to);
                         self.layout.rename_path(from, to);
+                        let tab = |p: &str| history_view::history_path(p);
+                        self.history.rename(&tab(from), &tab(to));
+                        self.layout.rename_path(&tab(from), &tab(to));
                     }
                     PathChange::Deleted(path) => {
                         self.history.remove(path);
@@ -574,6 +581,27 @@ impl Workspace {
         self.layout.open_preview(path);
         self.vault.update(cx, |v, cx| v.opened(path, cx));
         self.layout_changed(cx);
+    }
+
+    /// Opens the history of note `note` in the focused pane, with record `pick`
+    /// selected, or with none the newest.
+    pub fn open_history(&mut self, note: &str, pick: Option<i64>, cx: &mut Context<Self>) {
+        self.diffs.entry(note.to_string()).or_default().pick = pick;
+        self.open_note(&history_view::history_path(note), cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn history_pick(&self, note: &str) -> Option<i64> {
+        self.diffs.get(note).and_then(|d| d.pick)
+    }
+
+    /// Cmd+K, Open Note History: the history of the focused pane's note.
+    pub fn open_current_history(&mut self, cx: &mut Context<Self>) {
+        match self.layout.current().map(str::to_string) {
+            Some(p) if history_view::is_history_tab(&p) => {}
+            Some(p) if is_note_path(&p) => self.open_history(&p, None, cx),
+            _ => self.set_notice("Open a note to see its history.".into(), cx),
+        }
     }
 
     /// Opens the note that `made` gives, once it is there.
@@ -1207,7 +1235,11 @@ impl Workspace {
     }
 
     fn remember_current(&mut self, cx: &mut Context<Self>) {
-        if let Some(p) = self.layout.current().map(str::to_string) {
+        let note = self
+            .layout
+            .current()
+            .filter(|p| !history_view::is_history_tab(p));
+        if let Some(p) = note.map(str::to_string) {
             self.vault.update(cx, |v, _| v.state.last_note = Some(p));
         }
         self.layout_changed(cx);
@@ -2195,9 +2227,11 @@ impl Workspace {
             .iter()
             .enumerate()
             .map(|(i, path)| {
-                let name = crate::tasks_view::tab_label(path)
-                    .unwrap_or_else(|| sidebar::tree::title(path))
-                    .to_string();
+                let name = history_view::tab_label(path).unwrap_or_else(|| {
+                    crate::tasks_view::tab_label(path)
+                        .unwrap_or_else(|| sidebar::tree::title(path))
+                        .to_string()
+                });
                 let dragged = DraggedTab {
                     key: (id, path.clone()),
                     name: name.clone(),
@@ -2645,6 +2679,78 @@ impl Workspace {
         input.update(cx, |i, cx| i.set_value("", window, cx));
     }
 
+    /// The history tab of note `note` in pane `v`.
+    fn history_page(
+        &mut self,
+        v: &PaneView,
+        note: &str,
+        f: &Frame,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let records = self
+            .vault
+            .update(cx, |vault, cx| vault.history_of(note, cx));
+        let state = self.diffs.entry(note.to_string()).or_default();
+        let missing: Vec<String> = records
+            .as_deref()
+            .and_then(|rows| state.selected(rows))
+            .map(|r| {
+                let vault = self.vault.read(cx);
+                r.parent
+                    .iter()
+                    .chain(r.new.iter())
+                    .filter(|h| vault.text_of(h).is_none())
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !missing.is_empty() {
+            self.vault.update(cx, |v, cx| {
+                for h in &missing {
+                    v.ensure_snapshot(h, cx);
+                }
+            });
+        }
+        let state = self.diffs.entry(note.to_string()).or_default();
+        let vault = self.vault.read(cx);
+        let picked = records
+            .as_deref()
+            .and_then(|rows| state.selected(rows))
+            .map(|r| (r, state.show(r, |h| vault.text_of(h))));
+        let ws = cx.entity().downgrade();
+        let pick = {
+            let (ws, note) = (ws.clone(), note.to_string());
+            Rc::new(move |id, cx: &mut App| {
+                let _ = ws.update(cx, |w, cx| {
+                    w.diffs.entry(note.clone()).or_default().pick = Some(id);
+                    cx.notify();
+                });
+            })
+        };
+        let open = {
+            let note = note.to_string();
+            Rc::new(move |cx: &mut App| {
+                let _ = ws.update(cx, |w, cx| w.open_note(&note, cx));
+            })
+        };
+        let rollback = {
+            let vault = self.vault.clone();
+            Rc::new(move |id, cx: &mut App| vault.update(cx, |v, cx| v.rollback(id, cx)))
+        };
+        history_view::render(history_view::Page {
+            pane: v.id as usize,
+            note,
+            records: records.as_deref(),
+            picked,
+            width: v.width,
+            p: f.p,
+            mono: f.style.mono_family.clone(),
+            pick,
+            open,
+            rollback,
+        })
+    }
+
     fn cached_props(&mut self, path: &str, text: &str, hash: &SharedString) -> PropTree {
         if let Some((h, props)) = self.props_cache.get(path)
             && h == hash
@@ -2763,6 +2869,12 @@ impl Workspace {
             };
             let quick_add = self.quick_add_input(window, cx);
             crate::tasks_view::render(kind, &tasks, &today, p, page, actions, &quick_add)
+        } else if let Some(note) = v
+            .tabs
+            .get(v.active)
+            .and_then(|t| history_view::note_path_of(t))
+        {
+            self.history_page(v, note, f, cx)
         } else {
             match (&v.body, v.tabs.get(v.active)) {
                 (Some(b), Some(path)) => {
@@ -3129,6 +3241,10 @@ impl Render for Workspace {
         self.reconcile_prop_edit(&panes, cx);
         self.raw_yaml
             .retain(|p| open.iter().any(|(_, path)| path == p));
+        self.diffs.retain(|note, _| {
+            open.iter()
+                .any(|(_, path)| history_view::note_path_of(path) == Some(note))
+        });
         self.collapsed_props
             .retain(|p, _| open.iter().any(|(_, path)| path == p));
         let lone = match &root {

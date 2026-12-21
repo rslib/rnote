@@ -9,6 +9,7 @@ mod editor;
 mod engine;
 mod finder;
 mod fonts;
+mod history_view;
 mod note_view;
 mod panel;
 mod paths;

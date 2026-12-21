@@ -44,6 +44,19 @@ claude mcp add rnote -- ~/.cargo/bin/rnote-mcp --agent claude-code --vault ~/Not
 5. Ask the agent for the history, then to roll back one of its changes.
    A rollback of a rename also puts back each link that the rename changed.
 
+## Task and property tools
+
+Besides the note tools (`list`, `read`, `search`, `create`, `write`, `edit`, `rename`, `delete`, `backlinks`, `outlinks`, `nearby`, `tags`, `history`, `rollback`), the server has four tools that edit tasks and front matter without a whole-note write.
+Each one reads the note and writes it back against the hash it read, so a change made in between is a `conflict`.
+Each takes an optional `reason` for the history.
+
+| Tool | What it does |
+|---|---|
+| `tasks_list` | Returns `{ notes, items }`: task notes and dated checkbox items. `status` and `assignee` filter the notes, ignoring case. `include_done: false` leaves out done and canceled notes and checked items. |
+| `task_set_status` | Sets `status` to `backlog`, `todo`, `in-progress`, `done` or `canceled`. It stamps `closed` for done and canceled, removes `closed` otherwise, and moves the dates of a `repeat` task forward when it is done. `today` (`YYYY-MM-DD`) defaults to the local date. YAML comments stay. |
+| `task_toggle_item` | Checks or unchecks one checkbox. Pass the `line` and `expected_text` that `tasks_list` returned, plus its `scheduled` and `deadline` when it has them. A line that no longer holds that item is an error. |
+| `note_set_property` | Sets one top-level front matter key to a string, number, bool, list or map, or removes it when `value` is left out or null. Setting `status` to a task status follows the rules of `task_set_status`. |
+
 ## Other ways to do it
 
 Another MCP client takes the same command and arguments.

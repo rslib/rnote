@@ -566,6 +566,12 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             after: Some(after),
         } => put(out, v.history_after(path.as_deref(), after, limit, &w)?),
         Op::Rollback { change } => put(out, v.rollback(change, &w)?),
+        Op::Snapshot { hash } => put(
+            out,
+            rnote_client::proto::SnapshotReply {
+                text: v.snapshot(&hash, &w)?,
+            },
+        ),
         Op::OpenVault { .. }
         | Op::Status
         | Op::Shutdown
