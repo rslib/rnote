@@ -17,7 +17,10 @@ use rmcp::{
 };
 use rnote_client::proto::{Op, TasksReply};
 use rnote_client::{CallError, Client};
-use rnote_core::{PropNode, PropScalar, PropStep, TaskStatus};
+use rnote_core::{
+    Board, BoardEdge, BoardLayoutMode, BoardNode, BoardNodeKind, PropNode, PropScalar, PropStep,
+    TaskStatus,
+};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -169,6 +172,210 @@ fn edit_property(text: &str, key: &str, value: Option<&Value>) -> Result<Option<
         ))
     } else {
         Ok(Some(new))
+    }
+}
+
+const BOARD_ORIGIN: f32 = 60.0;
+const BOARD_STEP: f32 = 60.0;
+
+fn check_board_path(path: &str) -> Result<(), Box<CallToolResult>> {
+    if rnote_core::is_board_path(path) {
+        Ok(())
+    } else {
+        Err(Box::new(tool_error(bad(format!(
+            "{path:?} is not a .rboard file; board tools only edit .rboard paths"
+        )))))
+    }
+}
+
+fn board_bounds_json(board: &Board) -> Value {
+    rnote_core::board_bounds(board).map_or(Value::Null, |(x0, y0, x1, y1)| {
+        serde_json::json!([x0, y0, x1, y1])
+    })
+}
+
+fn default_node_size(node_type: &str) -> (f32, f32) {
+    match node_type {
+        "note" | "block" | "board" => (280.0, 180.0),
+        "group" => (400.0, 260.0),
+        _ => (220.0, 100.0),
+    }
+}
+
+/// Whether a node, edge or stroke of the board already uses this ID.
+fn id_taken(board: &Board, id: &str) -> bool {
+    board.nodes.iter().any(|n| n.id == id)
+        || board.edges.iter().any(|e| e.id == id)
+        || board.strokes.iter().any(|s| s.id == id)
+}
+
+/// The first `{prefix}-N` that no node, edge or stroke uses.
+fn fresh_id(prefix: &str, board: &Board) -> String {
+    (1..)
+        .map(|n| format!("{prefix}-{n}"))
+        .find(|id| !id_taken(board, id))
+        .expect("unbounded range")
+}
+
+fn blank_id(map: &serde_json::Map<String, Value>) -> bool {
+    match map.get("id") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty(),
+        Some(_) => false,
+    }
+}
+
+/// Appends the nodes, filling an omitted ID, size and position, and returns the new IDs.
+fn add_nodes(board: &mut Board, nodes: Vec<Value>) -> Result<Vec<String>, String> {
+    let mut added = Vec::new();
+    for (i, node) in nodes.into_iter().enumerate() {
+        let Value::Object(mut map) = node else {
+            return Err(bad(format!("nodes[{i}] must be an object")));
+        };
+        if blank_id(&map) {
+            let id = fresh_id("node", board);
+            map.insert("id".into(), Value::String(id));
+        }
+        let node_type = map.get("type").and_then(Value::as_str).unwrap_or_default();
+        let (dw, dh) = default_node_size(node_type);
+        for (key, default) in [("w", dw), ("h", dh)] {
+            if map.get(key).is_none_or(Value::is_null) {
+                map.insert(key.into(), serde_json::json!(default));
+            }
+        }
+        let (auto_x, auto_y) = rnote_core::board_bounds(board)
+            .map_or((BOARD_ORIGIN, BOARD_ORIGIN), |(_, y0, x1, _)| {
+                (x1 + BOARD_STEP, y0)
+            });
+        for (key, default) in [("x", auto_x), ("y", auto_y)] {
+            if map.get(key).is_none_or(Value::is_null) {
+                map.insert(key.into(), serde_json::json!(default));
+            }
+        }
+        let node: BoardNode = serde_json::from_value(Value::Object(map))
+            .map_err(|e| bad(format!("nodes[{i}]: {e}")))?;
+        if let BoardNodeKind::Unknown { node_type, .. } = &node.kind {
+            return Err(bad(format!(
+                "nodes[{i}]: unknown type {node_type:?}; use text, note, block, board, file, link, group or shape"
+            )));
+        }
+        if id_taken(board, &node.id) {
+            return Err(bad(format!(
+                "nodes[{i}]: id {:?} is already used by a node, edge or stroke",
+                node.id
+            )));
+        }
+        added.push(node.id.clone());
+        board.nodes.push(node);
+    }
+    let first_new = board.nodes.len() - added.len();
+    for node in &board.nodes[first_new..] {
+        let Some(pid) = &node.parent else { continue };
+        let is_group = *pid != node.id
+            && board
+                .nodes
+                .iter()
+                .any(|n| n.id == *pid && matches!(n.kind, BoardNodeKind::Group { .. }));
+        if !is_group {
+            return Err(bad(format!(
+                "node {:?} has parent {pid:?}, which is not a group node on the board",
+                node.id
+            )));
+        }
+    }
+    Ok(added)
+}
+
+/// Appends the edges, filling an omitted ID, and returns the new IDs.
+/// Both ends of an edge must be nodes of the board.
+fn add_edges(board: &mut Board, edges: Vec<Value>) -> Result<Vec<String>, String> {
+    let mut added = Vec::new();
+    for (i, edge) in edges.into_iter().enumerate() {
+        let Value::Object(mut map) = edge else {
+            return Err(bad(format!("edges[{i}] must be an object")));
+        };
+        if blank_id(&map) {
+            let id = fresh_id("edge", board);
+            map.insert("id".into(), Value::String(id));
+        }
+        let edge: BoardEdge = serde_json::from_value(Value::Object(map))
+            .map_err(|e| bad(format!("edges[{i}]: {e}")))?;
+        for end in [&edge.from, &edge.to] {
+            if !board.nodes.iter().any(|n| &n.id == end) {
+                return Err(bad(format!(
+                    "edges[{i}] points at node {end:?}, which is not on the board"
+                )));
+            }
+        }
+        if id_taken(board, &edge.id) {
+            return Err(bad(format!(
+                "edges[{i}]: id {:?} is already used by a node, edge or stroke",
+                edge.id
+            )));
+        }
+        added.push(edge.id.clone());
+        board.edges.push(edge);
+    }
+    Ok(added)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Removed {
+    nodes: usize,
+    edges: usize,
+    strokes: usize,
+}
+
+/// Removes the nodes, edges and strokes with these IDs, the edges of a removed node
+/// and the `parent` link to a removed node. An ID that matches nothing is an error.
+fn remove_ids(board: &mut Board, ids: &[String]) -> Result<Removed, String> {
+    let known = |id: &String| {
+        board.nodes.iter().any(|n| &n.id == id)
+            || board.edges.iter().any(|e| &e.id == id)
+            || board.strokes.iter().any(|s| &s.id == id)
+    };
+    if let Some(id) = ids.iter().find(|id| !known(id)) {
+        return Err(bad(format!(
+            "no node, edge or stroke has id {id:?}; read the board for its ids"
+        )));
+    }
+    let gone = |id: &String| ids.contains(id);
+    let removed_nodes: Vec<String> = board
+        .nodes
+        .iter()
+        .filter(|n| gone(&n.id))
+        .map(|n| n.id.clone())
+        .collect();
+    let nodes = board.nodes.len();
+    board.nodes.retain(|n| !gone(&n.id));
+    let edges = board.edges.len();
+    board.edges.retain(|e| {
+        !gone(&e.id) && !removed_nodes.contains(&e.from) && !removed_nodes.contains(&e.to)
+    });
+    let strokes = board.strokes.len();
+    board.strokes.retain(|s| !gone(&s.id));
+    for n in &mut board.nodes {
+        if n.parent.as_ref().is_some_and(|p| removed_nodes.contains(p)) {
+            n.parent = None;
+        }
+    }
+    Ok(Removed {
+        nodes: nodes - board.nodes.len(),
+        edges: edges - board.edges.len(),
+        strokes: strokes - board.strokes.len(),
+    })
+}
+
+fn parse_layout_mode(mode: Option<&str>) -> Result<BoardLayoutMode, String> {
+    match mode.unwrap_or("flow_lr") {
+        "flow_lr" => Ok(BoardLayoutMode::FlowLr),
+        "flow_td" => Ok(BoardLayoutMode::FlowTd),
+        "grid" => Ok(BoardLayoutMode::Grid),
+        "row" => Ok(BoardLayoutMode::Row),
+        "column" => Ok(BoardLayoutMode::Column),
+        other => Err(bad(format!(
+            "unknown mode {other:?}; use flow_lr, flow_td, grid, row or column"
+        ))),
     }
 }
 
@@ -328,6 +535,115 @@ impl Server {
     }
 }
 
+impl Server {
+    /// Reads a board for a read-modify-write tool: its hash and parsed content.
+    async fn read_board(
+        &self,
+        vault: &Option<String>,
+        path: &str,
+        ctx: &RequestContext<RoleServer>,
+    ) -> Result<(String, Board), Box<CallToolResult>> {
+        let (hash, text) = self.read_note(vault, path, ctx).await?;
+        let board = rnote_core::parse_board(&text)
+            .map_err(|e| Box::new(tool_error(bad(format!("{path}: {e}")))))?;
+        Ok((hash, board))
+    }
+
+    /// Validates and saves the board, then returns the engine's reply with `path`
+    /// and `extra` added. `to.base` is the hash of the text the change started from; a
+    /// board that is not on disk yet (`base` is none) is created.
+    async fn save_board(
+        &self,
+        to: BoardTarget,
+        board: &Board,
+        extra: serde_json::Map<String, Value>,
+        ctx: &RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let BoardTarget {
+            vault,
+            path,
+            base,
+            reason,
+        } = to;
+        let text = match rnote_core::serialize_board(board) {
+            Ok(t) => t,
+            Err(e) => return tool_error(bad(e)),
+        };
+        let op = match base {
+            Some(base) => Op::Write {
+                path: path.clone(),
+                base,
+                text,
+                reason,
+                lossy: false,
+            },
+            None => Op::Create {
+                path: path.clone(),
+                text,
+                reason,
+            },
+        };
+        let r = self.run(vault, op, ctx).await;
+        if r.is_error == Some(true) {
+            return r;
+        }
+        let Ok(Value::Object(mut out)) = serde_json::from_str(&result_text(&r)) else {
+            return tool_error("engine: unexpected reply".into());
+        };
+        out.insert("path".into(), Value::String(path));
+        if out.contains_key("suggestion") {
+            out.insert("status".into(), Value::String("pending_suggestion".into()));
+            out.insert(
+                "note".into(),
+                Value::String(
+                    "queued as a suggestion, not written to disk; wait for approval before dependent edits"
+                        .into(),
+                ),
+            );
+        }
+        out.extend(extra);
+        CallToolResult::success(vec![ContentBlock::text(Value::Object(out).to_string())])
+    }
+
+    /// Reads a board, applies `edit`, and saves it against the hash of the read
+    /// (or `base_hash` when the agent passes one, so a change made since is a conflict).
+    async fn rewrite_board(
+        &self,
+        mut to: BoardTarget,
+        ctx: &RequestContext<RoleServer>,
+        edit: impl FnOnce(&mut Board) -> Result<serde_json::Map<String, Value>, String>,
+    ) -> CallToolResult {
+        if let Err(r) = check_board_path(&to.path) {
+            return *r;
+        }
+        let (hash, mut board) = match self.read_board(&to.vault, &to.path, ctx).await {
+            Ok(b) => b,
+            Err(r) => return *r,
+        };
+        let extra = match edit(&mut board) {
+            Ok(e) => e,
+            Err(e) => return tool_error(e),
+        };
+        to.base = Some(to.base.unwrap_or(hash));
+        self.save_board(to, &board, extra, ctx).await
+    }
+}
+
+/// Where a board tool saves, and the hash and history reason that go with the write.
+struct BoardTarget {
+    vault: Option<String>,
+    path: String,
+    base: Option<String>,
+    reason: Option<String>,
+}
+
+fn json_map(v: Value) -> serde_json::Map<String, Value> {
+    match v {
+        Value::Object(m) => m,
+        _ => serde_json::Map::new(),
+    }
+}
+
 #[derive(Deserialize, schemars::JsonSchema)]
 struct ListArgs {
     /// The vault name; may be left out when rnote-mcp runs with --vault.
@@ -476,6 +792,71 @@ struct NoteSetPropertyArgs {
     key: String,
     /// A string, number, bool, list or map. Leave out or send null to remove the key.
     value: Option<Value>,
+    reason: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct BoardReadArgs {
+    vault: Option<String>,
+    /// A `.rboard` path inside the vault.
+    path: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct BoardAddNodesArgs {
+    vault: Option<String>,
+    /// A `.rboard` path inside the vault.
+    path: String,
+    /// Node objects: `type` (text, note, block, board, file, link, group or shape) with its
+    /// fields, such as `text`, `path`, `lang` and `source`, `url`, `label` or `shape`. Optional
+    /// `id`, `x`, `y`, `w`, `h`, `color`, `parent` (a group's id) and `style`. A node without
+    /// `id` gets one, a node without a size gets the default for its type, and a node
+    /// without `x` or `y` goes to the right of the existing nodes. A used `id` is an error.
+    nodes: Vec<Value>,
+    /// Set to true to start a new board when the file does not exist.
+    create: Option<bool>,
+    /// The hash from `board_read`; the write is a conflict when the board changed since.
+    base_hash: Option<String>,
+    reason: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct BoardAddEdgesArgs {
+    vault: Option<String>,
+    /// A `.rboard` path inside the vault.
+    path: String,
+    /// Edge objects: `from` and `to` (node ids that are on the board), optional `id`,
+    /// `label`, `from_side` and `to_side` (top, right, bottom, left), `route` (straight,
+    /// curved or elbow), `from_arrow`, `to_arrow`, `color` and `style`.
+    edges: Vec<Value>,
+    /// The hash from `board_read`; the write is a conflict when the board changed since.
+    base_hash: Option<String>,
+    reason: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct BoardRemoveArgs {
+    vault: Option<String>,
+    /// A `.rboard` path inside the vault.
+    path: String,
+    /// The ids of nodes, edges and strokes to remove. An id that matches nothing is an error.
+    ids: Vec<String>,
+    /// The hash from `board_read`; the write is a conflict when the board changed since.
+    base_hash: Option<String>,
+    reason: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct BoardLayoutArgs {
+    vault: Option<String>,
+    /// A `.rboard` path inside the vault.
+    path: String,
+    /// flow_lr (default), flow_td, grid, row or column.
+    mode: Option<String>,
+    /// The space between nodes. Default 60.
+    gap: Option<f32>,
+    /// The hash from `board_read`; the write is a conflict when the board changed since.
+    base_hash: Option<String>,
     reason: Option<String>,
 }
 
@@ -749,6 +1130,151 @@ impl Server {
     ) -> CallToolResult {
         self.rewrite(a.vault, a.path, a.reason, &ctx, |text| {
             edit_property(text, &a.key, a.value.as_ref())
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Read a .rboard diagram. Returns {path, hash, version, nodes, edges, strokes, bounds}; bounds is [x0, y0, x1, y1] or null. Pass the hash as base_hash to the board edit tools."
+    )]
+    async fn board_read(
+        &self,
+        Parameters(a): Parameters<BoardReadArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        if let Err(r) = check_board_path(&a.path) {
+            return *r;
+        }
+        let (hash, board) = match self.read_board(&a.vault, &a.path, &ctx).await {
+            Ok(b) => b,
+            Err(r) => return *r,
+        };
+        let out = serde_json::json!({
+            "path": a.path,
+            "hash": hash,
+            "version": board.version,
+            "nodes": board.nodes,
+            "edges": board.edges,
+            "strokes": board.strokes,
+            "bounds": board_bounds_json(&board),
+        });
+        CallToolResult::success(vec![ContentBlock::text(out.to_string())])
+    }
+
+    #[tool(
+        description = "Add nodes to a .rboard diagram, validated. Fills an omitted id, size and position. A used id is an error. With create true a missing board is created. Returns {path, hash, added_ids, node_count}. See skills/rboard/SKILL.md."
+    )]
+    async fn board_add_nodes(
+        &self,
+        Parameters(a): Parameters<BoardAddNodesArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        if let Err(r) = check_board_path(&a.path) {
+            return *r;
+        }
+        let (hash, mut board) = match self.read_board(&a.vault, &a.path, &ctx).await {
+            Ok((h, b)) => (Some(h), b),
+            Err(r) if a.create == Some(true) && result_text(&r).starts_with("not_found") => {
+                if a.base_hash.is_some() {
+                    return tool_error(
+                        "conflict: board does not exist at the given base_hash".into(),
+                    );
+                }
+                (None, Board::default())
+            }
+            Err(r) => return *r,
+        };
+        let added = match add_nodes(&mut board, a.nodes) {
+            Ok(ids) => ids,
+            Err(e) => return tool_error(e),
+        };
+        let extra = json_map(serde_json::json!({
+            "added_ids": added,
+            "node_count": board.nodes.len(),
+        }));
+        let to = BoardTarget {
+            vault: a.vault,
+            path: a.path,
+            base: hash.map(|h| a.base_hash.unwrap_or(h)),
+            reason: a.reason,
+        };
+        self.save_board(to, &board, extra, &ctx).await
+    }
+
+    #[tool(
+        description = "Add edges to a .rboard diagram. Both ends must be nodes on the board, and a used edge id is an error. Fills an omitted id. Returns {path, hash, added_ids, edge_count}."
+    )]
+    async fn board_add_edges(
+        &self,
+        Parameters(a): Parameters<BoardAddEdgesArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let to = BoardTarget {
+            vault: a.vault,
+            path: a.path,
+            base: a.base_hash,
+            reason: a.reason,
+        };
+        self.rewrite_board(to, &ctx, |board| {
+            let added = add_edges(board, a.edges)?;
+            Ok(json_map(serde_json::json!({
+                "added_ids": added,
+                "edge_count": board.edges.len(),
+            })))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Remove nodes, edges and strokes from a .rboard diagram by id. Removing a node also removes its edges and clears the parent of its children. Returns {path, hash, removed_nodes, removed_edges, removed_strokes}."
+    )]
+    async fn board_remove(
+        &self,
+        Parameters(a): Parameters<BoardRemoveArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let to = BoardTarget {
+            vault: a.vault,
+            path: a.path,
+            base: a.base_hash,
+            reason: a.reason,
+        };
+        self.rewrite_board(to, &ctx, |board| {
+            let r = remove_ids(board, &a.ids)?;
+            Ok(json_map(serde_json::json!({
+                "removed_nodes": r.nodes,
+                "removed_edges": r.edges,
+                "removed_strokes": r.strokes,
+            })))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Arrange the nodes of a .rboard diagram so none overlap, and resize each group to wrap its children. mode is flow_lr (default), flow_td, grid, row or column. Returns {path, hash, bounds, node_count}."
+    )]
+    async fn board_layout(
+        &self,
+        Parameters(a): Parameters<BoardLayoutArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let mode = match parse_layout_mode(a.mode.as_deref()) {
+            Ok(m) => m,
+            Err(e) => return tool_error(e),
+        };
+        let gap = a.gap.unwrap_or(BOARD_STEP);
+        let to = BoardTarget {
+            vault: a.vault,
+            path: a.path,
+            base: a.base_hash,
+            reason: a.reason,
+        };
+        self.rewrite_board(to, &ctx, |board| {
+            rnote_core::layout_board(board, mode, gap);
+            Ok(json_map(serde_json::json!({
+                "bounds": board_bounds_json(board),
+                "node_count": board.nodes.len(),
+            })))
         })
         .await
     }

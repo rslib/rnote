@@ -1,7 +1,7 @@
 //! Unified `.rboard` JSON board model, serialization, bounds, and importers
 //! for Obsidian JSON Canvas and Excalidraw.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
 use serde::de::{DeserializeOwned, Error as DeError};
@@ -580,6 +580,455 @@ pub fn board_bounds(board: &Board) -> Option<(f32, f32, f32, f32)> {
         }
     }
     acc.bounds
+}
+
+const LAYOUT_ORIGIN: f32 = 60.0;
+const LAYOUT_GAP_MIN: f32 = 16.0;
+const LAYOUT_GAP_MAX: f32 = 400.0;
+const LAYOUT_GAP_DEFAULT: f32 = 60.0;
+const GROUP_PAD_SIDE: f32 = 24.0;
+const GROUP_PAD_BOTTOM: f32 = 24.0;
+const GROUP_PAD_TOP: f32 = 40.0;
+
+/// Arrangement strategy used by [`layout_board`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BoardLayoutMode {
+    #[default]
+    FlowLr,
+    FlowTd,
+    Grid,
+    Row,
+    Column,
+}
+
+fn is_group(node: &BoardNode) -> bool {
+    matches!(node.kind, BoardNodeKind::Group { .. })
+}
+
+fn node_size(node: &BoardNode) -> (f32, f32) {
+    let w = if node.w.is_finite() {
+        node.w.abs()
+    } else {
+        0.0
+    };
+    let h = if node.h.is_finite() {
+        node.h.abs()
+    } else {
+        0.0
+    };
+    (w, h)
+}
+
+fn node_rect(node: &BoardNode) -> Option<(f32, f32, f32, f32)> {
+    if !node.x.is_finite() || !node.y.is_finite() {
+        return None;
+    }
+    let (w, h) = node_size(node);
+    let x0 = if node.w.is_finite() && node.w < 0.0 {
+        node.x + node.w
+    } else {
+        node.x
+    };
+    let y0 = if node.h.is_finite() && node.h < 0.0 {
+        node.y + node.h
+    } else {
+        node.y
+    };
+    let x1 = x0 + w;
+    let y1 = y0 + h;
+    if x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite() {
+        Some((x0, y0, x1, y1))
+    } else {
+        None
+    }
+}
+
+fn set_node_top_left(node: &mut BoardNode, bx: f32, by: f32) {
+    node.x = if node.w.is_finite() && node.w < 0.0 {
+        let adjusted = bx - node.w;
+        if adjusted.is_finite() { adjusted } else { bx }
+    } else {
+        bx
+    };
+    node.y = if node.h.is_finite() && node.h < 0.0 {
+        let adjusted = by - node.h;
+        if adjusted.is_finite() { adjusted } else { by }
+    } else {
+        by
+    };
+}
+
+fn layout_linear(board: &mut Board, items: &[usize], gap: f32, horizontal: bool) {
+    let mut cursor = LAYOUT_ORIGIN;
+    for &idx in items {
+        let (w, h) = node_size(&board.nodes[idx]);
+        let (bx, by) = if horizontal {
+            (cursor, LAYOUT_ORIGIN)
+        } else {
+            (LAYOUT_ORIGIN, cursor)
+        };
+        set_node_top_left(&mut board.nodes[idx], bx, by);
+        cursor += if horizontal { w } else { h } + gap;
+    }
+}
+
+fn layout_grid(board: &mut Board, items: &[usize], gap: f32) {
+    let n = items.len();
+    if n == 0 {
+        return;
+    }
+    let cols = (n as f32).sqrt().ceil().max(1.0) as usize;
+    let rows = n.div_ceil(cols);
+    let mut col_widths = vec![0.0_f32; cols];
+    let mut row_heights = vec![0.0_f32; rows];
+    for (pos, &idx) in items.iter().enumerate() {
+        let (w, h) = node_size(&board.nodes[idx]);
+        col_widths[pos % cols] = col_widths[pos % cols].max(w);
+        row_heights[pos / cols] = row_heights[pos / cols].max(h);
+    }
+
+    let mut col_x = Vec::with_capacity(cols);
+    let mut x = LAYOUT_ORIGIN;
+    for cw in col_widths {
+        col_x.push(x);
+        x += cw + gap;
+    }
+
+    let mut row_y = Vec::with_capacity(rows);
+    let mut y = LAYOUT_ORIGIN;
+    for rh in row_heights {
+        row_y.push(y);
+        y += rh + gap;
+    }
+
+    for (pos, &idx) in items.iter().enumerate() {
+        set_node_top_left(&mut board.nodes[idx], col_x[pos % cols], row_y[pos / cols]);
+    }
+}
+
+fn assign_board_layers(
+    node_count: usize,
+    resolved_edges: &[(usize, usize)],
+    forest: &GroupForest,
+    items: &[usize],
+) -> Vec<Vec<usize>> {
+    let n = items.len();
+    if n == 0 {
+        return Vec::new();
+    }
+
+    let mut node_to_item = vec![None; node_count];
+    let mut stack = Vec::new();
+    for (pos, &item) in items.iter().enumerate() {
+        stack.push(item);
+        while let Some(cur) = stack.pop() {
+            node_to_item[cur] = Some(pos);
+            stack.extend_from_slice(&forest.children[cur]);
+        }
+    }
+
+    let mut seen_edges = HashSet::new();
+    let mut edges = Vec::new();
+    let mut adj = vec![Vec::new(); n];
+    let mut raw_in_degree = vec![0_usize; n];
+    for &(u_node, v_node) in resolved_edges {
+        let (Some(u), Some(v)) = (node_to_item[u_node], node_to_item[v_node]) else {
+            continue;
+        };
+        if u == v || !seen_edges.insert((u, v)) {
+            continue;
+        }
+        let ei = edges.len();
+        edges.push((u, v));
+        adj[u].push((v, ei));
+        raw_in_degree[v] += 1;
+    }
+
+    // Break cycles via DFS back-edges so Kahn's algorithm assigns every node.
+    let mut state = vec![0_u8; n];
+    let mut is_back_edge = vec![false; edges.len()];
+    let mut roots: Vec<usize> = (0..n).filter(|&i| raw_in_degree[i] == 0).collect();
+    roots.extend(0..n);
+
+    for root in roots {
+        if state[root] != 0 {
+            continue;
+        }
+        let mut stack = vec![(root, 0_usize)];
+        state[root] = 1;
+        while let Some((u, pos)) = stack.last_mut() {
+            let u = *u;
+            if *pos < adj[u].len() {
+                let (v, ei) = adj[u][*pos];
+                *pos += 1;
+                if state[v] == 1 {
+                    is_back_edge[ei] = true;
+                } else if state[v] == 0 {
+                    state[v] = 1;
+                    stack.push((v, 0));
+                }
+            } else {
+                state[u] = 2;
+                stack.pop();
+            }
+        }
+    }
+
+    let mut dag_adj = vec![Vec::new(); n];
+    let mut in_degree = vec![0_usize; n];
+    for (ei, &(u, v)) in edges.iter().enumerate() {
+        if !is_back_edge[ei] {
+            dag_adj[u].push(v);
+            in_degree[v] += 1;
+        }
+    }
+
+    let mut queue = VecDeque::new();
+    for (i, &deg) in in_degree.iter().enumerate() {
+        if deg == 0 {
+            queue.push_back(i);
+        }
+    }
+
+    let mut layers = vec![0_usize; n];
+    while let Some(u) = queue.pop_front() {
+        for &v in &dag_adj[u] {
+            layers[v] = layers[v].max(layers[u] + 1);
+            in_degree[v] -= 1;
+            if in_degree[v] == 0 {
+                queue.push_back(v);
+            }
+        }
+    }
+
+    let max_layer = layers.iter().copied().max().unwrap_or(0);
+    let mut grouped = vec![Vec::new(); max_layer + 1];
+    for (pos, &layer) in layers.iter().enumerate() {
+        grouped[layer].push(items[pos]);
+    }
+    grouped
+}
+
+fn layout_flow(
+    board: &mut Board,
+    forest: &GroupForest,
+    resolved_edges: &[(usize, usize)],
+    items: &[usize],
+    gap: f32,
+    horizontal: bool,
+) {
+    let layers = assign_board_layers(board.nodes.len(), resolved_edges, forest, items);
+    let mut major = LAYOUT_ORIGIN;
+    for layer in layers {
+        if layer.is_empty() {
+            continue;
+        }
+        let mut max_major_span = 0.0_f32;
+        let mut minor = LAYOUT_ORIGIN;
+        for &idx in &layer {
+            let (w, h) = node_size(&board.nodes[idx]);
+            let (bx, by, major_span, minor_span) = if horizontal {
+                (major, minor, w, h)
+            } else {
+                (minor, major, h, w)
+            };
+            set_node_top_left(&mut board.nodes[idx], bx, by);
+            max_major_span = max_major_span.max(major_span);
+            minor += minor_span + gap;
+        }
+        major += max_major_span + gap;
+    }
+}
+
+struct GroupForest {
+    roots: Vec<usize>,
+    children: Vec<Vec<usize>>,
+}
+
+fn build_group_forest(nodes: &[BoardNode]) -> GroupForest {
+    let n = nodes.len();
+    let mut id_to_group = HashMap::new();
+    for (idx, node) in nodes.iter().enumerate() {
+        if is_group(node) {
+            id_to_group.entry(node.id.as_str()).or_insert(idx);
+        }
+    }
+
+    let mut parent = vec![None; n];
+    for (idx, node) in nodes.iter().enumerate() {
+        if let Some(pid) = node.parent.as_deref()
+            && let Some(&pidx) = id_to_group.get(pid)
+            && pidx != idx
+        {
+            parent[idx] = Some(pidx);
+        }
+    }
+
+    // Break parent cycles so the forest is strictly acyclic and idempotent across calls.
+    let mut state = vec![0_u8; n];
+    for start in 0..n {
+        if state[start] != 0 {
+            continue;
+        }
+        let mut cur = start;
+        let mut path = Vec::new();
+        loop {
+            state[cur] = 1;
+            path.push(cur);
+            let Some(p) = parent[cur] else {
+                break;
+            };
+            if state[p] == 1 {
+                parent[cur] = None;
+                break;
+            }
+            if state[p] == 2 {
+                break;
+            }
+            cur = p;
+        }
+        for node_idx in path {
+            state[node_idx] = 2;
+        }
+    }
+
+    let mut roots = Vec::new();
+    let mut children = vec![Vec::new(); n];
+    for (idx, p) in parent.into_iter().enumerate() {
+        match p {
+            Some(pidx) => children[pidx].push(idx),
+            None => roots.push(idx),
+        }
+    }
+    GroupForest { roots, children }
+}
+
+fn translate_descendants(
+    board: &mut Board,
+    forest: &GroupForest,
+    group_idx: usize,
+    dx: f32,
+    dy: f32,
+) {
+    if (dx == 0.0 && dy == 0.0) || !dx.is_finite() || !dy.is_finite() {
+        return;
+    }
+    let mut stack = forest.children[group_idx].clone();
+    while let Some(cur) = stack.pop() {
+        board.nodes[cur].x += dx;
+        board.nodes[cur].y += dy;
+        stack.extend_from_slice(&forest.children[cur]);
+    }
+}
+
+fn resize_group_to_children(board: &mut Board, gidx: usize, children: &[usize]) {
+    let mut acc = Bounds::default();
+    for &child in children {
+        if let Some((x0, y0, x1, y1)) = node_rect(&board.nodes[child]) {
+            acc.include_point(x0, y0);
+            acc.include_point(x1, y1);
+        }
+    }
+    if let Some((min_x, min_y, max_x, max_y)) = acc.bounds {
+        board.nodes[gidx].x = min_x - GROUP_PAD_SIDE;
+        board.nodes[gidx].y = min_y - GROUP_PAD_TOP;
+        board.nodes[gidx].w = (max_x - min_x) + GROUP_PAD_SIDE * 2.0;
+        board.nodes[gidx].h = (max_y - min_y) + GROUP_PAD_TOP + GROUP_PAD_BOTTOM;
+    }
+}
+
+fn layout_container(
+    board: &mut Board,
+    forest: &GroupForest,
+    resolved_edges: &[(usize, usize)],
+    items: &[usize],
+    mode: BoardLayoutMode,
+    gap: f32,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let old_positions: Vec<(f32, f32)> = items
+        .iter()
+        .map(|&idx| (board.nodes[idx].x, board.nodes[idx].y))
+        .collect();
+
+    match mode {
+        BoardLayoutMode::FlowLr => layout_flow(board, forest, resolved_edges, items, gap, true),
+        BoardLayoutMode::FlowTd => layout_flow(board, forest, resolved_edges, items, gap, false),
+        BoardLayoutMode::Grid => layout_grid(board, items, gap),
+        BoardLayoutMode::Row => layout_linear(board, items, gap, true),
+        BoardLayoutMode::Column => layout_linear(board, items, gap, false),
+    }
+
+    for (&idx, (old_x, old_y)) in items.iter().zip(old_positions) {
+        if !forest.children[idx].is_empty() {
+            let dx = board.nodes[idx].x - old_x;
+            let dy = board.nodes[idx].y - old_y;
+            translate_descendants(board, forest, idx, dx, dy);
+        }
+    }
+}
+
+/// Arranges groups and nodes hierarchically according to `mode` and `gap`,
+/// resizing non-empty groups to wrap their children.
+pub fn layout_board(board: &mut Board, mode: BoardLayoutMode, gap: f32) {
+    let gap = if gap.is_finite() {
+        gap.clamp(LAYOUT_GAP_MIN, LAYOUT_GAP_MAX)
+    } else {
+        LAYOUT_GAP_DEFAULT
+    };
+    let forest = build_group_forest(&board.nodes);
+    let resolved_edges: Vec<(usize, usize)> =
+        if matches!(mode, BoardLayoutMode::FlowLr | BoardLayoutMode::FlowTd) {
+            let mut id_to_node = HashMap::with_capacity(board.nodes.len());
+            for (idx, node) in board.nodes.iter().enumerate() {
+                id_to_node.entry(node.id.as_str()).or_insert(idx);
+            }
+            board
+                .edges
+                .iter()
+                .filter_map(|edge| {
+                    let &u = id_to_node.get(edge.from.as_str())?;
+                    let &v = id_to_node.get(edge.to.as_str())?;
+                    Some((u, v))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+    let mut post_order_groups = Vec::new();
+    let mut stack: Vec<(usize, bool)> = forest.roots.iter().rev().map(|&r| (r, false)).collect();
+    while let Some((idx, expanded)) = stack.pop() {
+        if forest.children[idx].is_empty() {
+            continue;
+        }
+        if expanded {
+            post_order_groups.push(idx);
+        } else {
+            stack.push((idx, true));
+            for &child in forest.children[idx].iter().rev() {
+                if !forest.children[child].is_empty() {
+                    stack.push((child, false));
+                }
+            }
+        }
+    }
+
+    for gidx in post_order_groups {
+        layout_container(
+            board,
+            &forest,
+            &resolved_edges,
+            &forest.children[gidx],
+            mode,
+            gap,
+        );
+        resize_group_to_children(board, gidx, &forest.children[gidx]);
+    }
+    layout_container(board, &forest, &resolved_edges, &forest.roots, mode, gap);
 }
 
 #[derive(Default, Deserialize)]
@@ -1857,5 +2306,424 @@ N4IgLgngDgpiBcIYA8DGBzAXgSwM4HsAHCAYwE8BXAOwDoAmgFwFMATKgYQCcBLAgOwC2qAMwAaJAA50
         assert_eq!(imported.nodes[0].style.opacity, Some(0.05));
         assert_eq!(imported.nodes[1].style.stroke_width, Some(24.0));
         assert_eq!(imported.nodes[1].style.opacity, Some(0.5));
+    }
+
+    fn make_text_node(id: &str, w: f32, h: f32, parent: Option<&str>) -> BoardNode {
+        BoardNode {
+            id: id.into(),
+            x: 0.0,
+            y: 0.0,
+            w,
+            h,
+            color: None,
+            parent: parent.map(str::to_string),
+            style: BoardStyle::default(),
+            kind: BoardNodeKind::Text { text: id.into() },
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn make_group_node(
+        id: &str,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        parent: Option<&str>,
+    ) -> BoardNode {
+        BoardNode {
+            id: id.into(),
+            x,
+            y,
+            w,
+            h,
+            color: None,
+            parent: parent.map(str::to_string),
+            style: BoardStyle::default(),
+            kind: BoardNodeKind::Group { label: id.into() },
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn make_edge(id: &str, from: &str, to: &str) -> BoardEdge {
+        BoardEdge {
+            id: id.into(),
+            from: from.into(),
+            to: to.into(),
+            from_side: None,
+            to_side: None,
+            route: EdgeRoute::Straight,
+            from_arrow: false,
+            to_arrow: true,
+            label: None,
+            color: None,
+            style: BoardStyle::default(),
+            extra: BTreeMap::new(),
+        }
+    }
+
+    fn normalized_rect(n: &BoardNode) -> (f32, f32, f32, f32) {
+        let x0 = n.x.min(n.x + n.w);
+        let x1 = n.x.max(n.x + n.w);
+        let y0 = n.y.min(n.y + n.h);
+        let y1 = n.y.max(n.y + n.h);
+        (x0, y0, x1, y1)
+    }
+
+    fn assert_no_non_group_overlaps(board: &Board) {
+        let items: Vec<&BoardNode> = board
+            .nodes
+            .iter()
+            .filter(|n| !matches!(n.kind, BoardNodeKind::Group { .. }))
+            .collect();
+        assert_no_box_overlaps(&items);
+    }
+
+    fn find_node<'a>(board: &'a Board, id: &str) -> &'a BoardNode {
+        board.nodes.iter().find(|n| n.id == id).unwrap()
+    }
+
+    #[test]
+    fn board_layout_mode_serializes_as_snake_case() {
+        let modes = [
+            (BoardLayoutMode::FlowLr, "\"flow_lr\""),
+            (BoardLayoutMode::FlowTd, "\"flow_td\""),
+            (BoardLayoutMode::Grid, "\"grid\""),
+            (BoardLayoutMode::Row, "\"row\""),
+            (BoardLayoutMode::Column, "\"column\""),
+        ];
+        for (mode, expected) in modes {
+            let json = serde_json::to_string(&mode).unwrap();
+            assert_eq!(json, expected);
+            let back: BoardLayoutMode = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, mode);
+        }
+    }
+
+    #[test]
+    fn layout_board_flow_lr_and_flow_td_respect_edges_and_cycles() {
+        let mut dag = Board {
+            version: BOARD_VERSION,
+            nodes: vec![
+                make_text_node("c", 120.0, 50.0, None),
+                make_text_node("a", 100.0, 40.0, None),
+                make_text_node("b", 140.0, 60.0, None),
+                make_group_node("g_ignored", 0.0, 0.0, 20.0, 20.0, None),
+            ],
+            edges: vec![
+                make_edge("e1", "a", "b"),
+                make_edge("e2", "b", "c"),
+                make_edge("e3", "a", "c"),
+                make_edge("e_self", "a", "a"),
+                make_edge("e_missing", "a", "does_not_exist"),
+                make_edge("e_group", "g_ignored", "a"),
+            ],
+            strokes: Vec::new(),
+            extra: BTreeMap::new(),
+        };
+
+        let mut lr = dag.clone();
+        layout_board(&mut lr, BoardLayoutMode::FlowLr, 50.0);
+        assert_no_non_group_overlaps(&lr);
+        let a = find_node(&lr, "a");
+        let b = find_node(&lr, "b");
+        let c = find_node(&lr, "c");
+        assert!(a.x + a.w + 50.0 <= b.x + f32::EPSILON);
+        assert!(b.x + b.w + 50.0 <= c.x + f32::EPSILON);
+
+        layout_board(&mut dag, BoardLayoutMode::FlowTd, 50.0);
+        assert_no_non_group_overlaps(&dag);
+        let a = find_node(&dag, "a");
+        let b = find_node(&dag, "b");
+        let c = find_node(&dag, "c");
+        assert!(a.y + a.h + 50.0 <= b.y + f32::EPSILON);
+        assert!(b.y + b.h + 50.0 <= c.y + f32::EPSILON);
+
+        let mut cyclic = Board {
+            version: BOARD_VERSION,
+            nodes: vec![
+                make_text_node("d", 80.0, 40.0, None),
+                make_text_node("x", 80.0, 40.0, None),
+                make_text_node("y", 80.0, 40.0, None),
+                make_text_node("z", 80.0, 40.0, None),
+            ],
+            edges: vec![
+                make_edge("c1", "x", "y"),
+                make_edge("c2", "y", "z"),
+                make_edge("c3", "z", "x"),
+                make_edge("c4", "z", "d"),
+            ],
+            strokes: Vec::new(),
+            extra: BTreeMap::new(),
+        };
+        let mut cyclic_td = cyclic.clone();
+        layout_board(&mut cyclic, BoardLayoutMode::FlowLr, 40.0);
+        assert_no_non_group_overlaps(&cyclic);
+        let first = cyclic.clone();
+        layout_board(&mut cyclic, BoardLayoutMode::FlowLr, 40.0);
+        assert_eq!(cyclic, first);
+
+        layout_board(&mut cyclic_td, BoardLayoutMode::FlowTd, 40.0);
+        assert_no_non_group_overlaps(&cyclic_td);
+    }
+
+    #[test]
+    fn layout_board_grid_row_column_no_overlaps_and_gap_clamping() {
+        let neg_shape = BoardNode {
+            id: "arrow".into(),
+            x: 500.0,
+            y: 500.0,
+            w: -80.0,
+            h: -40.0,
+            color: None,
+            parent: None,
+            style: BoardStyle::default(),
+            kind: BoardNodeKind::Shape {
+                shape: ShapeKind::Arrow,
+                label: None,
+            },
+            extra: BTreeMap::new(),
+        };
+        let base = Board {
+            version: BOARD_VERSION,
+            nodes: vec![
+                make_text_node("n1", 100.0, 50.0, None),
+                neg_shape,
+                make_text_node("n3", 150.0, 90.0, None),
+                make_text_node("n4", 70.0, 30.0, None),
+                make_text_node("n5", 110.0, 60.0, None),
+            ],
+            edges: Vec::new(),
+            strokes: Vec::new(),
+            extra: BTreeMap::new(),
+        };
+
+        let mut row = base.clone();
+        layout_board(&mut row, BoardLayoutMode::Row, 2.0);
+        assert_no_non_group_overlaps(&row);
+        assert_eq!(find_node(&row, "n1").x, 60.0);
+        assert_eq!(find_node(&row, "n1").y, 60.0);
+        let arrow_row = find_node(&row, "arrow");
+        assert_eq!(arrow_row.w, -80.0);
+        assert_eq!(arrow_row.h, -40.0);
+        assert_eq!(normalized_rect(arrow_row), (176.0, 60.0, 256.0, 100.0));
+        assert_eq!(find_node(&row, "n3").x, 272.0);
+
+        let mut col = base.clone();
+        layout_board(&mut col, BoardLayoutMode::Column, f32::NAN);
+        assert_no_non_group_overlaps(&col);
+        assert_eq!(find_node(&col, "n1").x, 60.0);
+        assert_eq!(find_node(&col, "n1").y, 60.0);
+        assert_eq!(normalized_rect(find_node(&col, "arrow")).1, 170.0);
+
+        let mut grid = base;
+        layout_board(&mut grid, BoardLayoutMode::Grid, 1000.0);
+        assert_no_non_group_overlaps(&grid);
+        assert_eq!(find_node(&grid, "n1").x, 60.0);
+        assert_eq!(find_node(&grid, "n1").y, 60.0);
+        // 5 items -> 3 cols; col 0 max_w = max(100, 70) = 100, clamped gap = 400 -> col 1 at 560.
+        assert_eq!(normalized_rect(find_node(&grid, "arrow")).0, 560.0);
+        // row 0 max_h = max(50, 40, 90) = 90, clamped gap = 400 -> row 1 at 550.
+        assert_eq!(find_node(&grid, "n4").y, 550.0);
+    }
+
+    #[test]
+    fn layout_board_resizes_nested_groups_and_handles_group_cycles() {
+        let mut board = Board {
+            version: BOARD_VERSION,
+            nodes: vec![
+                make_group_node("g_outer", 0.0, 0.0, 10.0, 10.0, None),
+                make_group_node("g_inner", 0.0, 0.0, 10.0, 10.0, Some("g_outer")),
+                make_group_node("g_empty", -5.0, -5.0, 42.0, 33.0, None),
+                make_text_node("n1", 100.0, 40.0, Some("g_inner")),
+                make_text_node("n2", 120.0, 50.0, Some("g_inner")),
+                make_text_node("n3", 80.0, 60.0, Some("g_outer")),
+            ],
+            edges: vec![make_edge("e1", "n1", "n2"), make_edge("e2", "n2", "n3")],
+            strokes: Vec::new(),
+            extra: BTreeMap::new(),
+        };
+
+        layout_board(&mut board, BoardLayoutMode::FlowLr, 60.0);
+        assert_no_non_group_overlaps(&board);
+
+        let n1 = normalized_rect(find_node(&board, "n1"));
+        let n2 = normalized_rect(find_node(&board, "n2"));
+        let n3 = normalized_rect(find_node(&board, "n3"));
+        let inner = find_node(&board, "g_inner");
+        let outer = find_node(&board, "g_outer");
+        let empty = find_node(&board, "g_empty");
+
+        let inner_min_x = n1.0.min(n2.0);
+        let inner_min_y = n1.1.min(n2.1);
+        let inner_max_x = n1.2.max(n2.2);
+        let inner_max_y = n1.3.max(n2.3);
+        assert_eq!(inner.x, inner_min_x - 24.0);
+        assert_eq!(inner.y, inner_min_y - 40.0);
+        assert_eq!(inner.w, (inner_max_x - inner_min_x) + 48.0);
+        assert_eq!(inner.h, (inner_max_y - inner_min_y) + 64.0);
+
+        let inner_rect = normalized_rect(inner);
+        let outer_min_x = inner_rect.0.min(n3.0);
+        let outer_min_y = inner_rect.1.min(n3.1);
+        let outer_max_x = inner_rect.2.max(n3.2);
+        let outer_max_y = inner_rect.3.max(n3.3);
+        assert_eq!(outer.x, outer_min_x - 24.0);
+        assert_eq!(outer.y, outer_min_y - 40.0);
+        assert_eq!(outer.w, (outer_max_x - outer_min_x) + 48.0);
+        assert_eq!(outer.h, (outer_max_y - outer_min_y) + 64.0);
+
+        assert_eq!((empty.w, empty.h), (42.0, 33.0));
+        assert_no_box_overlaps(&[outer, empty]);
+        assert_no_box_overlaps(&[inner, find_node(&board, "n3")]);
+
+        let mut cyclic_groups = Board {
+            version: BOARD_VERSION,
+            nodes: vec![
+                make_group_node("ga", 0.0, 0.0, 10.0, 10.0, Some("gb")),
+                make_group_node("gb", 0.0, 0.0, 10.0, 10.0, Some("ga")),
+                make_text_node("item", 100.0, 50.0, Some("ga")),
+            ],
+            edges: Vec::new(),
+            strokes: Vec::new(),
+            extra: BTreeMap::new(),
+        };
+        layout_board(&mut cyclic_groups, BoardLayoutMode::Row, 60.0);
+        for node in &cyclic_groups.nodes {
+            assert!(
+                node.x.is_finite()
+                    && node.y.is_finite()
+                    && node.w.is_finite()
+                    && node.h.is_finite()
+            );
+        }
+    }
+
+    fn assert_no_box_overlaps(nodes: &[&BoardNode]) {
+        for (i, a) in nodes.iter().enumerate() {
+            assert!(
+                a.x.is_finite() && a.y.is_finite() && a.w.is_finite() && a.h.is_finite(),
+                "non-finite node {}",
+                a.id
+            );
+            let (ax0, ay0, ax1, ay1) = normalized_rect(a);
+            for b in nodes.iter().skip(i + 1) {
+                let (bx0, by0, bx1, by1) = normalized_rect(b);
+                let overlap_x = ax0 < bx1 && ax1 > bx0;
+                let overlap_y = ay0 < by1 && ay1 > by0;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "boxes {} ({ax0},{ay0}..{ax1},{ay1}) and {} ({bx0},{by0}..{bx1},{by1}) overlap",
+                    a.id,
+                    b.id
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn layout_board_hierarchical_groups_prevent_overlap_and_lift_edges() {
+        let base = Board {
+            version: BOARD_VERSION,
+            nodes: vec![
+                make_group_node("g_empty", 60.0, 60.0, 42.0, 33.0, None),
+                make_text_node("g1_a", 100.0, 40.0, Some("g1")),
+                make_text_node("g2_a", 110.0, 50.0, Some("g2")),
+                make_text_node("ungrouped", 90.0, 45.0, None),
+                make_text_node("g1_b", 120.0, 60.0, Some("g1")),
+                make_text_node("g2_b", 80.0, 35.0, Some("g2")),
+                make_group_node("g1", 0.0, 0.0, 10.0, 10.0, None),
+                make_group_node("g2", 0.0, 0.0, 10.0, 10.0, None),
+            ],
+            edges: vec![
+                make_edge("e_in_g1", "g1_a", "g1_b"),
+                make_edge("e_in_g2", "g2_a", "g2_b"),
+                make_edge("e_cross", "g1_b", "g2_a"),
+                make_edge("e_out", "g2_b", "ungrouped"),
+            ],
+            strokes: Vec::new(),
+            extra: BTreeMap::new(),
+        };
+
+        for mode in [
+            BoardLayoutMode::FlowLr,
+            BoardLayoutMode::FlowTd,
+            BoardLayoutMode::Grid,
+            BoardLayoutMode::Row,
+            BoardLayoutMode::Column,
+        ] {
+            let mut board = base.clone();
+            let gap = 50.0;
+            layout_board(&mut board, mode, gap);
+
+            let g1 = find_node(&board, "g1");
+            let g2 = find_node(&board, "g2");
+            let g_empty = find_node(&board, "g_empty");
+            let ungrouped = find_node(&board, "ungrouped");
+            let g1_a = find_node(&board, "g1_a");
+            let g1_b = find_node(&board, "g1_b");
+            let g2_a = find_node(&board, "g2_a");
+            let g2_b = find_node(&board, "g2_b");
+
+            assert_no_box_overlaps(&[g1, g2, g_empty, ungrouped]);
+            assert_no_box_overlaps(&[g1_a, g1_b]);
+            assert_no_box_overlaps(&[g2_a, g2_b]);
+            assert_eq!((g_empty.w, g_empty.h), (42.0, 33.0));
+
+            for (group, children) in [(g1, [g1_a, g1_b]), (g2, [g2_a, g2_b])] {
+                for child in children {
+                    assert!(child.x >= group.x + GROUP_PAD_SIDE - f32::EPSILON);
+                    assert!(child.y >= group.y + GROUP_PAD_TOP - f32::EPSILON);
+                    assert!(child.x + child.w <= group.x + group.w - GROUP_PAD_SIDE + f32::EPSILON);
+                    assert!(
+                        child.y + child.h <= group.y + group.h - GROUP_PAD_BOTTOM + f32::EPSILON
+                    );
+                }
+            }
+
+            if mode == BoardLayoutMode::FlowLr {
+                assert!(g1_a.x + g1_a.w + gap <= g1_b.x + f32::EPSILON);
+                assert!(g2_a.x + g2_a.w + gap <= g2_b.x + f32::EPSILON);
+                assert!(g1.x + g1.w + gap <= g2.x + f32::EPSILON);
+                assert!(g2.x + g2.w + gap <= ungrouped.x + f32::EPSILON);
+            } else if mode == BoardLayoutMode::FlowTd {
+                assert!(g1_a.y + g1_a.h + gap <= g1_b.y + f32::EPSILON);
+                assert!(g2_a.y + g2_a.h + gap <= g2_b.y + f32::EPSILON);
+                assert!(g1.y + g1.h + gap <= g2.y + f32::EPSILON);
+                assert!(g2.y + g2.h + gap <= ungrouped.y + f32::EPSILON);
+            }
+        }
+    }
+
+    #[test]
+    fn layout_board_cyclic_group_parents_are_idempotent() {
+        let mut board = Board {
+            version: BOARD_VERSION,
+            nodes: vec![
+                make_group_node("g1", 0.0, 0.0, 10.0, 10.0, Some("g2")),
+                make_group_node("g2", 0.0, 0.0, 10.0, 10.0, Some("g1")),
+                make_text_node("n1", 100.0, 50.0, Some("g1")),
+                make_text_node("n2", 120.0, 40.0, Some("g2")),
+            ],
+            edges: Vec::new(),
+            strokes: Vec::new(),
+            extra: BTreeMap::new(),
+        };
+
+        layout_board(&mut board, BoardLayoutMode::FlowLr, 60.0);
+        let first = board.clone();
+        for node in &first.nodes {
+            assert!(
+                node.x.is_finite()
+                    && node.y.is_finite()
+                    && node.w.is_finite()
+                    && node.h.is_finite()
+            );
+        }
+
+        for _ in 0..4 {
+            layout_board(&mut board, BoardLayoutMode::FlowLr, 60.0);
+            assert_eq!(board, first);
+        }
     }
 }

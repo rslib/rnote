@@ -57,6 +57,34 @@ Each takes an optional `reason` for the history.
 | `task_toggle_item` | Checks or unchecks one checkbox. Pass the `line` and `expected_text` that `tasks_list` returned, plus its `scheduled` and `deadline` when it has them. A line that no longer holds that item is an error. |
 | `note_set_property` | Sets one top-level front matter key to a string, number, bool, list or map, or removes it when `value` is left out or null. Setting `status` to a task status follows the rules of `task_set_status`. |
 
+## Board tools
+
+A `.rboard` file is a diagram of nodes, edges and pen strokes.
+Five tools let an agent read, build, edit and arrange one without writing the JSON by hand.
+Each tool checks the board before it saves, and goes through the engine, so the vault's `read`, `create` and `edit` rules and the history apply as they do for a note.
+A `path` that does not end in `.rboard` is a `bad` error, so these tools never change a Markdown note.
+`board_add_nodes`, `board_add_edges`, `board_remove` and `board_layout` write the board back against the hash they read.
+Pass the `hash` from `board_read` as `base_hash` to make a change made since a `conflict`.
+Each takes an optional `reason` for the history.
+For the node types, colors and layout advice, point the agent at [`skills/rboard/SKILL.md`](../skills/rboard/SKILL.md).
+
+| Tool | What it does |
+|---|---|
+| `board_read` | Returns `{ path, hash, version, nodes, edges, strokes, bounds }`. `bounds` is `[x0, y0, x1, y1]`, or `null` for an empty board. |
+| `board_add_nodes` | Adds the node objects in `nodes`. A node without `id` gets `node-1`, `node-2` and so on. A node without `w` and `h` gets a size for its type: 280 by 180 for `note`, `block` and `board`, 220 by 100 for `text`, `shape`, `link` and `file`, 400 by 260 for `group`. A node without `x` or `y` goes to the right of the existing nodes, or at 60, 60 on an empty board. An `id` that is in use is an error. `create: true` starts a new board when the file does not exist. Returns `{ path, hash, added_ids, node_count }`. |
+| `board_add_edges` | Adds the edge objects in `edges`. Each needs `from` and `to`, and both must be nodes on the board, else the call fails and names the missing id. An edge without `id` gets `edge-1`, `edge-2` and so on. Returns `{ path, hash, added_ids, edge_count }`. |
+| `board_remove` | Removes the nodes, edges and strokes with these `ids`. A removed node also takes its edges, and its children lose their `parent`. An id that matches nothing is an error. Returns `{ path, hash, removed_nodes, removed_edges, removed_strokes }`. |
+| `board_layout` | Moves the nodes so none overlap and resizes each group to wrap its children. `mode` is `flow_lr` (default), `flow_td`, `grid`, `row` or `column`. `gap` is the space between nodes and defaults to 60. Returns `{ path, hash, bounds, node_count }`. |
+
+An `id` is unique across the nodes, edges and strokes of a board.
+`board_add_nodes` rejects a node `type` that is not `text`, `note`, `block`, `board`, `file`, `link`, `group` or `shape`.
+It also rejects a `parent` that is not a `group` node on the board or in the same call.
+With `create: true` and a `base_hash`, a board that does not exist is a `conflict`.
+
+When a folder rule is `ask`, a write does not change the board.
+The reply holds `status: "pending_suggestion"` and a `suggestion`, and no new `hash`.
+Wait for the user to approve it before you send edits that depend on it.
+
 ## Other ways to do it
 
 Another MCP client takes the same command and arguments.

@@ -622,3 +622,290 @@ async fn structured_task_and_property_tools_edit_notes() {
         .unwrap();
     c.call(None, None, &Op::Shutdown).await.unwrap();
 }
+
+fn rects(board: &Value) -> Vec<(String, f64, f64, f64, f64)> {
+    board["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|n| n["type"] != "group")
+        .map(|n| {
+            (
+                n["id"].as_str().unwrap().to_string(),
+                n["x"].as_f64().unwrap(),
+                n["y"].as_f64().unwrap(),
+                n["w"].as_f64().unwrap(),
+                n["h"].as_f64().unwrap(),
+            )
+        })
+        .collect()
+}
+
+fn assert_no_overlap(board: &Value) {
+    let r = rects(board);
+    for (i, a) in r.iter().enumerate() {
+        for b in &r[i + 1..] {
+            let apart =
+                a.1 + a.3 <= b.1 || b.1 + b.3 <= a.1 || a.2 + a.4 <= b.2 || b.2 + b.4 <= a.2;
+            assert!(apart, "{} overlaps {}", a.0, b.0);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn structured_board_tools_build_and_lay_out_a_diagram() {
+    let engine = engine_exe();
+    let data = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let _stop = StopEngine(run.path().to_path_buf());
+    let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
+        c.args(["--agent", "e2e", "--vault"])
+            .arg(&root)
+            .env("RNOTE_ENGINE", &engine)
+            .env("RNOTE_DATA_DIR", data.path())
+            .env("RNOTE_RUNTIME_DIR", run.path());
+    });
+    let a = Agent {
+        mcp: ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap(),
+    };
+
+    let tools: Vec<String> = a
+        .mcp
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    for t in [
+        "board_read",
+        "board_add_nodes",
+        "board_add_edges",
+        "board_remove",
+        "board_layout",
+    ] {
+        assert!(tools.iter().any(|n| n == t), "{t} missing from {tools:?}");
+    }
+
+    let made = a
+        .ok(
+            "board_add_nodes",
+            json!({
+                "path": "Arch.rboard",
+                "create": true,
+                "nodes": [
+                    { "id": "app", "type": "note", "path": "App.md" },
+                    { "id": "engine", "type": "block", "lang": "mermaid", "source": "graph TD; A-->B" },
+                    { "type": "shape", "shape": "rect", "label": "DB", "style": { "stroke": "#1971c2", "roughness": 1 } },
+                    { "id": "core", "type": "group", "label": "Core" },
+                    { "id": "svc", "type": "text", "text": "svc", "parent": "core" }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(
+        made["added_ids"],
+        json!(["app", "engine", "node-1", "core", "svc"])
+    );
+    assert_eq!(made["node_count"], 5);
+    assert!(root.join("Arch.rboard").exists());
+
+    let board = a.ok("board_read", json!({ "path": "Arch.rboard" })).await;
+    assert_eq!(board["hash"], made["hash"]);
+    assert_eq!(board["nodes"].as_array().unwrap().len(), 5);
+    assert_eq!(board["nodes"][0]["x"], 60.0);
+    assert_eq!(board["nodes"][0]["y"], 60.0);
+    assert_eq!(board["nodes"][0]["w"], 280.0);
+    assert_eq!(board["nodes"][2]["w"], 220.0);
+    assert_eq!(board["nodes"][2]["style"]["stroke"], "#1971c2");
+    assert_eq!(board["nodes"][3]["w"], 400.0);
+    assert!(board["bounds"].is_array());
+    assert_no_overlap(&board);
+
+    let e = a
+        .err(
+            "board_add_nodes",
+            json!({ "path": "Arch.rboard", "nodes": [{ "id": "app", "type": "text", "text": "x" }] }),
+        )
+        .await;
+    assert!(e.starts_with("bad") && e.contains("app"), "{e}");
+    let e = a
+        .err(
+            "board_add_nodes",
+            json!({ "path": "Nope.rboard", "nodes": [{ "type": "text", "text": "x" }] }),
+        )
+        .await;
+    assert!(e.starts_with("not_found"), "{e}");
+
+    for (nodes, needle) in [
+        (json!([{ "type": "shpe", "label": "x" }]), "shpe"),
+        (
+            json!([{ "id": "bad-parent", "type": "text", "text": "x", "parent": "nope" }]),
+            "nope",
+        ),
+        (
+            json!([{ "id": "bad-parent", "type": "text", "text": "x", "parent": "app" }]),
+            "app",
+        ),
+        (
+            json!([{ "id": "g-self", "type": "group", "label": "G", "parent": "g-self" }]),
+            "g-self",
+        ),
+    ] {
+        let e = a
+            .err(
+                "board_add_nodes",
+                json!({ "path": "Arch.rboard", "nodes": nodes }),
+            )
+            .await;
+        assert!(e.starts_with("bad") && e.contains(needle), "{e}");
+    }
+    let e = a
+        .err(
+            "board_add_nodes",
+            json!({
+                "path": "Missing.rboard",
+                "create": true,
+                "base_hash": made["hash"],
+                "nodes": [{ "type": "text", "text": "x" }]
+            }),
+        )
+        .await;
+    assert!(e.starts_with("conflict"), "{e}");
+    assert!(!root.join("Missing.rboard").exists());
+
+    let edges = a
+        .ok(
+            "board_add_edges",
+            json!({
+                "path": "Arch.rboard",
+                "edges": [
+                    { "from": "app", "to": "engine", "label": "calls" },
+                    { "from": "engine", "to": "node-1", "route": "elbow" },
+                    { "from": "app", "to": "svc", "id": "app-svc" }
+                ]
+            }),
+        )
+        .await;
+    assert_eq!(edges["added_ids"], json!(["edge-1", "edge-2", "app-svc"]));
+    assert_eq!(edges["edge_count"], 3);
+    let before = disk(&root, "Arch.rboard");
+    let e = a
+        .err(
+            "board_add_edges",
+            json!({ "path": "Arch.rboard", "edges": [{ "from": "app", "to": "missing" }] }),
+        )
+        .await;
+    assert!(e.starts_with("bad") && e.contains("missing"), "{e}");
+    let e = a
+        .err(
+            "board_add_edges",
+            json!({ "path": "Arch.rboard", "edges": [{ "id": "edge-1", "from": "app", "to": "core" }] }),
+        )
+        .await;
+    assert!(e.starts_with("bad") && e.contains("edge-1"), "{e}");
+    let e = a
+        .err(
+            "board_add_edges",
+            json!({ "path": "Arch.rboard", "edges": [{ "id": "app", "from": "app", "to": "core" }] }),
+        )
+        .await;
+    assert!(e.starts_with("bad") && e.contains("app"), "{e}");
+    assert_eq!(disk(&root, "Arch.rboard"), before);
+
+    let stale = made["hash"].as_str().unwrap();
+    let e = a
+        .err(
+            "board_add_edges",
+            json!({ "path": "Arch.rboard", "base_hash": stale, "edges": [{ "from": "app", "to": "core" }] }),
+        )
+        .await;
+    assert!(e.starts_with("conflict"), "{e}");
+
+    let laid = a
+        .ok(
+            "board_layout",
+            json!({ "path": "Arch.rboard", "mode": "flow_lr" }),
+        )
+        .await;
+    assert_eq!(laid["node_count"], 5);
+    assert!(laid["bounds"].is_array());
+    let e = a
+        .err(
+            "board_layout",
+            json!({ "path": "Arch.rboard", "mode": "spiral" }),
+        )
+        .await;
+    assert!(e.starts_with("bad"), "{e}");
+    let board = a.ok("board_read", json!({ "path": "Arch.rboard" })).await;
+    assert_eq!(board["hash"], laid["hash"]);
+    assert_eq!(board["bounds"], laid["bounds"]);
+    assert_no_overlap(&board);
+    let by_id = |id: &str| {
+        rects(&board)
+            .into_iter()
+            .find(|r| r.0 == id)
+            .unwrap_or_else(|| panic!("{id} missing"))
+    };
+    assert!(
+        by_id("app").1 < by_id("engine").1,
+        "flow_lr puts app left of engine"
+    );
+    assert!(by_id("engine").1 < by_id("node-1").1);
+
+    let removed = a
+        .ok(
+            "board_remove",
+            json!({ "path": "Arch.rboard", "ids": ["engine", "core"] }),
+        )
+        .await;
+    assert_eq!(removed["removed_nodes"], 2);
+    assert_eq!(removed["removed_edges"], 2);
+    assert_eq!(removed["removed_strokes"], 0);
+    let board = a.ok("board_read", json!({ "path": "Arch.rboard" })).await;
+    let ids: Vec<&str> = board["nodes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| n["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["app", "node-1", "svc"]);
+    let edge_ids: Vec<&str> = board["edges"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(edge_ids, ["app-svc"]);
+    assert!(board["nodes"][2].get("parent").is_none(), "{board}");
+    let e = a
+        .err(
+            "board_remove",
+            json!({ "path": "Arch.rboard", "ids": ["ghost"] }),
+        )
+        .await;
+    assert!(e.starts_with("bad") && e.contains("ghost"), "{e}");
+
+    for (tool, args) in [
+        ("board_read", json!({ "path": "Note.md" })),
+        (
+            "board_add_nodes",
+            json!({ "path": "Note.md", "create": true, "nodes": [{ "type": "text", "text": "x" }] }),
+        ),
+        ("board_add_edges", json!({ "path": "Note.md", "edges": [] })),
+        ("board_remove", json!({ "path": "Note.md", "ids": ["a"] })),
+        ("board_layout", json!({ "path": "Note.md" })),
+    ] {
+        let e = a.err(tool, args).await;
+        assert!(e.starts_with("bad") && e.contains(".rboard"), "{tool}: {e}");
+    }
+    assert!(!root.join("Note.md").exists());
+
+    a.mcp.cancel().await.unwrap();
+    let mut c = Client::connect_to(&run.path().join("engine.sock"))
+        .await
+        .unwrap();
+    c.call(None, None, &Op::Shutdown).await.unwrap();
+}
