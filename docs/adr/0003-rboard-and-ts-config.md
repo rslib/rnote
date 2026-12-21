@@ -21,4 +21,4 @@ rnote owns its visual board format (`.rboard`) and its vault configuration forma
 
 - Agents can read and edit both spatial note boards and diagram shapes in one plain JSON file.
 - Users get one TypeScript file for vault paths, computed template variables and later agent rules, without needing Node or external tooling.
-- Existing Obsidian `.canvas` or `.excalidraw.md` files require an explicit import rather than round-trip editing.
+- Existing Obsidian `.canvas`, `.excalidraw` and `.excalidraw.md` files are supported via a built-in importer into `.rboard` rather than round-trip editing.
