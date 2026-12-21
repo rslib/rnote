@@ -1,6 +1,7 @@
-//! The left sidebar: the vault name, the Files and Recent tabs and the tree.
+//! The left sidebar: the vault name, the Files, Recent, Tasks and Search tabs and the tree.
 
 pub mod recent;
+pub mod search;
 #[cfg(test)]
 mod tests;
 pub mod tree;
@@ -44,6 +45,7 @@ enum View {
     Files,
     Recent,
     Tasks,
+    Search,
 }
 
 struct Renaming {
@@ -65,6 +67,8 @@ pub struct Sidebar {
     view: View,
     /// Recent hides your own edits.
     agents_only: bool,
+    /// Made when the Search tab first shows: its field needs a window.
+    search: Option<search::Search>,
     _subs: Vec<Subscription>,
 }
 
@@ -101,6 +105,7 @@ impl Sidebar {
             scroll: UniformListScrollHandle::new(),
             view: View::Files,
             agents_only: false,
+            search: None,
             _subs: vec![events, vault_sub, panes],
         }
     }
@@ -126,6 +131,24 @@ impl Sidebar {
             self.scroll.scroll_to_item(ix, ScrollStrategy::Nearest);
             cx.notify();
         }
+    }
+
+    /// Makes the Search tab ask `call` instead of the engine.
+    #[cfg(test)]
+    pub fn use_search_call(
+        &mut self,
+        call: crate::finder::EngineCall,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.ensure_search(window, cx).call = Some(call);
+    }
+
+    /// The text of the Search field; none before the Search tab first shows.
+    #[cfg(test)]
+    pub fn search_query(&self, cx: &App) -> Option<String> {
+        let s = self.search.as_ref()?;
+        Some(s.input.read(cx).value().to_string())
     }
 
     /// Shows `folder` in the Files tree: unfolds it and the folders above it, selects its
@@ -801,9 +824,13 @@ fn tab(
         })
         .when(!on, |d| d.text_color(fill(p.muted)))
         .child(label)
-        .on_click(cx.listener(move |this, _, _, cx| {
-            this.view = view;
-            cx.notify();
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if view == View::Search {
+                this.open_search(None, window, cx);
+            } else {
+                this.view = view;
+                cx.notify();
+            }
         }))
 }
 
@@ -846,6 +873,7 @@ impl Render for Sidebar {
             .into_any_element(),
             View::Recent => self.recent(p, cx),
             View::Tasks => self.tasks(p, open_path.as_deref(), cx),
+            View::Search => self.search_view(p, window, cx),
         };
         let subtitle = if slow {
             "Starting".to_string()
@@ -855,7 +883,7 @@ impl Render for Sidebar {
         let tip = if slow { "Starting".to_string() } else { path };
         v_flex()
             .bg(fill(p.side))
-            .key_context(TREE)
+            .when(self.view != View::Search, |d| d.key_context(TREE))
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::on_up))
             .on_action(cx.listener(Self::on_down))
@@ -946,7 +974,14 @@ impl Render for Sidebar {
                                 p,
                                 cx,
                             ))
-                            .child(tab("Tasks", View::Tasks, self.view == View::Tasks, p, cx)),
+                            .child(tab("Tasks", View::Tasks, self.view == View::Tasks, p, cx))
+                            .child(tab(
+                                "Search",
+                                View::Search,
+                                self.view == View::Search,
+                                p,
+                                cx,
+                            )),
                     )
                     .child(list),
             )

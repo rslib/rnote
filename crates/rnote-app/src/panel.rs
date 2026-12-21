@@ -1,0 +1,936 @@
+//! The right panel: Outline, Links and Tags for the active note and vault.
+
+use std::collections::HashSet;
+
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, App, ClickEvent, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
+    Subscription, Window, WindowControlArea, div, px,
+};
+use rnote_client::proto::Op;
+use serde::Deserialize;
+
+use crate::engine::EngineError;
+use crate::fonts::UI;
+use crate::style::{HEADER_H, MEDIUM, SMALL_PX, UI_LINE, UI_PX, UNDERLINE};
+use crate::theme::{Look, Palette, fill, tint};
+use crate::vault::{EngineHandle, NoteBody, Vault};
+use crate::workspace::Workspace;
+
+pub const PANEL_W: f32 = 248.0;
+const PAD_X: f32 = 16.0;
+const TAB_GAP: f32 = 16.0;
+const INDENT_STEP: f32 = 12.0;
+const ROW_HOVER: f32 = 0.04;
+
+/// Events emitted by [`RightPanel`] for the shell to route to the sidebar or workspace.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RightPanelEvent {
+    SearchTag(String),
+    JumpToLine(usize),
+    OpenLink(String),
+}
+
+/// Active tab of [`RightPanel`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PanelTab {
+    #[default]
+    Outline,
+    Links,
+    Tags,
+}
+
+/// One heading entry shown in the Outline tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutlineItem {
+    pub level: u8,
+    pub text: String,
+    pub line: usize,
+}
+
+/// One outgoing wiki link shown in the Links tab.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutgoingLink {
+    pub label: String,
+    pub target: String,
+}
+
+/// Extracts headings with 0-based line numbers from Markdown source. Lines end at `\n`
+/// alone, as in the editor's buffer.
+pub fn extract_outline(text: &str) -> Vec<OutlineItem> {
+    let bytes = text.as_bytes();
+    let (mut at, mut line) = (0, 0);
+    rnote_core::parse(text)
+        .headings
+        .into_iter()
+        .map(|h| {
+            let end = h.range.start.min(bytes.len());
+            if end < at {
+                (at, line) = (0, 0);
+            }
+            line += bytes[at..end].iter().filter(|&&b| b == b'\n').count();
+            at = end;
+            OutlineItem {
+                level: h.level,
+                text: h.text,
+                line,
+            }
+        })
+        .collect()
+}
+
+/// Extracts unique wiki links in order of appearance, keeping any `#subpath`.
+pub fn extract_outgoing_links(text: &str) -> Vec<OutgoingLink> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for link in rnote_core::parse(text).links {
+        let target = match link.subpath {
+            Some(rnote_core::Subpath::Heading(h)) => format!("{}#{h}", link.target),
+            Some(rnote_core::Subpath::Block(b)) => format!("{}#^{b}", link.target),
+            None => link.target,
+        };
+        if target.is_empty() || !seen.insert(target.clone()) {
+            continue;
+        }
+        let label = link
+            .alias
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| target.clone());
+        out.push(OutgoingLink { label, target });
+    }
+    out
+}
+
+#[derive(Debug, Deserialize)]
+struct TagRow {
+    tag: String,
+}
+
+/// Right-hand inspector showing Outline, Links and Tags for the focused pane.
+pub struct RightPanel {
+    vault: Entity<Vault>,
+    workspace: Entity<Workspace>,
+    tab: PanelTab,
+    focus: FocusHandle,
+    tags: Vec<String>,
+    tags_stale: bool,
+    tags_gen: u64,
+    tags_error: Option<String>,
+    last_tree_rev: u64,
+    last_recent_id: Option<i64>,
+    parsed: Option<Parsed>,
+    editor_sub: Option<(EntityId, Subscription)>,
+    _obs: Vec<Subscription>,
+}
+
+/// The outline and outgoing links of one note state, keyed by path, editor entity, and edit stamp.
+type Parsed = (
+    String,
+    Option<EntityId>,
+    u64,
+    Vec<OutlineItem>,
+    Vec<OutgoingLink>,
+);
+
+impl Focusable for RightPanel {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl EventEmitter<RightPanelEvent> for RightPanel {}
+
+impl RightPanel {
+    /// Creates a panel observing `vault` and `workspace` for changes.
+    pub fn new(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut Context<Self>) -> Self {
+        let vault_sub = cx.observe(&vault, |this, v, cx| {
+            let v = v.read(cx);
+            let rev = v.tree_rev;
+            let recent_id = v.recent.first().map(|r| r.id);
+            if rev != this.last_tree_rev || recent_id != this.last_recent_id {
+                this.last_tree_rev = rev;
+                this.last_recent_id = recent_id;
+                this.tags_stale = true;
+            }
+            cx.notify();
+        });
+        let ws_sub = cx.observe(&workspace, |this, _, cx| {
+            this.watch_editor(cx);
+            cx.notify();
+        });
+        let (last_tree_rev, last_recent_id) = {
+            let v = vault.read(cx);
+            (v.tree_rev, v.recent.first().map(|r| r.id))
+        };
+        let mut panel = RightPanel {
+            vault,
+            workspace,
+            tab: PanelTab::default(),
+            focus: cx.focus_handle(),
+            tags: Vec::new(),
+            tags_stale: true,
+            tags_gen: 0,
+            tags_error: None,
+            last_tree_rev,
+            last_recent_id,
+            parsed: None,
+            editor_sub: None,
+            _obs: vec![vault_sub, ws_sub],
+        };
+        panel.watch_editor(cx);
+        panel
+    }
+
+    /// Redraws on each edit of the focused pane's editor, so the outline follows the typing.
+    fn watch_editor(&mut self, cx: &mut Context<Self>) {
+        let view = self.workspace.read(cx).focused_editor();
+        let id = view.as_ref().map(|v| v.entity_id());
+        if self.editor_sub.as_ref().map(|(i, _)| *i) == id {
+            return;
+        }
+        self.editor_sub = view.map(|v| (v.entity_id(), cx.observe(&v, |_, _, cx| cx.notify())));
+    }
+
+    /// Switches the active tab and schedules a redraw.
+    pub fn set_tab(&mut self, tab: PanelTab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        if tab == PanelTab::Tags {
+            self.tags_stale = true;
+        }
+        cx.notify();
+    }
+
+    fn active_path(&self, cx: &App) -> Option<String> {
+        self.workspace
+            .read(cx)
+            .current()
+            .filter(|p| !crate::tasks_view::is_tasks_tab(p))
+            .map(str::to_string)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn parsed_key(&self) -> Option<(String, u64)> {
+        self.parsed.as_ref().map(|(p, _, g, ..)| (p.clone(), *g))
+    }
+
+    /// Parses the active note when its path, editor instance, or edit stamp changed.
+    fn refresh_parsed(&mut self, cx: &App) {
+        let key = self
+            .active_path(cx)
+            .and_then(|_| self.workspace.read(cx).active_note_key(cx));
+        let Some((path, ed_id, stamp)) = key else {
+            self.parsed = None;
+            return;
+        };
+        if matches!(&self.parsed, Some((p, id, g, ..)) if *p == path && *id == ed_id && *g == stamp)
+        {
+            return;
+        }
+        let text = self.workspace.read(cx).active_note_text(cx);
+        self.parsed = text.map(|t| {
+            (
+                path,
+                ed_id,
+                stamp,
+                extract_outline(&t),
+                extract_outgoing_links(&t),
+            )
+        });
+    }
+
+    fn refresh_tags(&mut self, cx: &mut Context<Self>) {
+        if !self.tags_stale {
+            return;
+        }
+        let Some(name) = self.vault.read(cx).name.clone() else {
+            return;
+        };
+        if !cx.has_global::<EngineHandle>() {
+            return;
+        }
+        self.tags_stale = false;
+        self.tags_gen += 1;
+        let generation = self.tags_gen;
+        let engine = cx.global::<EngineHandle>().0.clone();
+        cx.spawn(async move |this, cx| {
+            let r = engine.call::<Vec<TagRow>>(Some(&name), Op::Tags).await;
+            this.update(cx, |panel, cx| panel.apply_tags(generation, r, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Takes the reply of request `generation`; a reply that a newer request outran is dropped.
+    fn apply_tags(
+        &mut self,
+        generation: u64,
+        reply: Result<Vec<TagRow>, EngineError>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.tags_gen != generation {
+            return;
+        }
+        match reply {
+            Ok(rows) => {
+                self.tags_error = None;
+                self.tags = rows
+                    .into_iter()
+                    .filter_map(|r| {
+                        let t = r.tag.trim_start_matches('#').to_string();
+                        (!t.is_empty()).then_some(t)
+                    })
+                    .collect();
+                self.tags.sort();
+                self.tags.dedup();
+            }
+            Err(e) => self.tags_error = Some(e.to_string()),
+        }
+        cx.notify();
+    }
+
+    fn collect_tags(&self, cx: &App) -> Vec<String> {
+        let v = self.vault.read(cx);
+        let mut tags = if v.name.is_some() && cx.has_global::<EngineHandle>() {
+            self.tags.clone()
+        } else {
+            let mut out: Vec<String> = v
+                .tasks
+                .notes
+                .iter()
+                .flat_map(|n| n.tags.iter().cloned())
+                .collect();
+            for body in v.notes.values() {
+                if let NoteBody::Text(t, _) | NoteBody::Lossy(t) = body {
+                    out.extend(rnote_core::parse(t).tags);
+                }
+            }
+            out
+        };
+        for t in &mut tags {
+            if let Some(stripped) = t.strip_prefix('#') {
+                *t = stripped.to_string();
+            }
+        }
+        tags.retain(|t| !t.is_empty());
+        tags.sort();
+        tags.dedup();
+        tags
+    }
+
+    fn tab_button(
+        &self,
+        label: &'static str,
+        tab: PanelTab,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let active = self.tab == tab;
+        div()
+            .id(label)
+            .h_full()
+            .flex()
+            .items_center()
+            .cursor_pointer()
+            .text_color(if active { fill(p.ink) } else { fill(p.muted) })
+            .when(active, |d| {
+                d.font_weight(MEDIUM)
+                    .border_b(px(UNDERLINE))
+                    .border_color(fill(p.ink))
+            })
+            .when(!active, |d| d.hover(|h| h.text_color(fill(p.ink))))
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
+    }
+
+    fn render_outline(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let items = match &self.parsed {
+            Some((_, _, _, items, _)) if !items.is_empty() => items.clone(),
+            _ => return empty_state("No headings.", p),
+        };
+        v_flex()
+            .w_full()
+            .children(items.into_iter().enumerate().map(|(i, item)| {
+                let indent = f32::from(item.level.saturating_sub(1)) * INDENT_STEP;
+                let line = item.line;
+                panel_row(("outline-item", i), item.text, indent, false, p).on_click(cx.listener(
+                    move |_, _, _, cx| {
+                        cx.emit(RightPanelEvent::JumpToLine(line));
+                    },
+                ))
+            }))
+            .into_any_element()
+    }
+
+    fn render_links(
+        &mut self,
+        path: Option<&str>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let backlinks = match path {
+            Some(path) => self.vault.update(cx, |v, cx| v.backlinks(path, cx)),
+            None => Vec::new(),
+        };
+        let outgoing = self
+            .parsed
+            .as_ref()
+            .map(|(.., links)| links.clone())
+            .unwrap_or_default();
+        let back_rows = if backlinks.is_empty() {
+            vec![empty_state("No backlinks.", p)]
+        } else {
+            backlinks
+                .into_iter()
+                .enumerate()
+                .map(|(i, b)| {
+                    let target = b.path;
+                    panel_row(("panel-backlink", i), b.title, 0.0, false, p)
+                        .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                            this.workspace.update(cx, |w, cx| {
+                                w.open_from_list(&target, ev.modifiers().platform, cx)
+                            });
+                        }))
+                        .into_any_element()
+                })
+                .collect()
+        };
+        let out_rows = if outgoing.is_empty() {
+            vec![empty_state("No outgoing links.", p)]
+        } else {
+            outgoing
+                .into_iter()
+                .enumerate()
+                .map(|(i, link)| {
+                    let target = link.target;
+                    panel_row(("panel-outlink", i), link.label, 0.0, false, p)
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(RightPanelEvent::OpenLink(target.clone()));
+                        }))
+                        .into_any_element()
+                })
+                .collect()
+        };
+        v_flex()
+            .w_full()
+            .child(section_label("Backlinks", p))
+            .children(back_rows)
+            .child(div().my(px(10.0)).h(px(1.0)).w_full().bg(fill(p.hairline)))
+            .child(section_label("Outgoing links", p))
+            .children(out_rows)
+            .into_any_element()
+    }
+
+    fn render_tags(&mut self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        self.refresh_tags(cx);
+        let tags = self.collect_tags(cx);
+        if let (true, Some(e)) = (tags.is_empty(), &self.tags_error) {
+            return empty_state(format!("Tags unavailable: {e}"), p);
+        }
+        if tags.is_empty() {
+            return empty_state("No tags.", p);
+        }
+        v_flex()
+            .w_full()
+            .children(tags.into_iter().enumerate().map(|(i, tag)| {
+                let label = format!("#{tag}");
+                panel_row(("panel-tag", i), label, 0.0, true, p).on_click(cx.listener(
+                    move |_, _, _, cx| {
+                        cx.emit(RightPanelEvent::SearchTag(tag.clone()));
+                    },
+                ))
+            }))
+            .into_any_element()
+    }
+}
+
+fn section_label(label: &'static str, p: Palette) -> impl IntoElement {
+    div()
+        .pb(px(4.0))
+        .text_size(px(SMALL_PX))
+        .text_color(fill(p.muted))
+        .child(label)
+}
+
+fn empty_state(label: impl Into<String>, p: Palette) -> AnyElement {
+    div()
+        .py(px(4.0))
+        .text_color(fill(p.muted))
+        .child(label.into())
+        .into_any_element()
+}
+
+fn panel_row(
+    id: (&'static str, usize),
+    label: String,
+    indent: f32,
+    muted: bool,
+    p: Palette,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let (prefix, index) = id;
+    div()
+        .id(id)
+        .debug_selector(move || format!("{prefix}-{index}"))
+        .w_full()
+        .pl(px(indent))
+        .py(px(4.0))
+        .truncate()
+        .cursor_pointer()
+        .text_color(if muted { fill(p.muted) } else { fill(p.ink) })
+        .hover(move |d| d.text_color(fill(p.ink)).bg(tint(p.ink, ROW_HOVER)))
+        .child(label)
+}
+
+impl Render for RightPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = cx.global::<Look>().palette;
+        self.watch_editor(cx);
+        let path = self.active_path(cx);
+        if self.tab != PanelTab::Tags {
+            self.refresh_parsed(cx);
+        }
+        let body = match self.tab {
+            PanelTab::Outline => self.render_outline(p, cx),
+            PanelTab::Links => self.render_links(path.as_deref(), p, cx),
+            PanelTab::Tags => self.render_tags(p, cx),
+        };
+        v_flex()
+            .id("right-panel")
+            .track_focus(&self.focus)
+            .w(px(PANEL_W))
+            .flex_none()
+            .h_full()
+            .bg(fill(p.paper))
+            .border_l_1()
+            .border_color(fill(p.hairline))
+            .font_family(UI)
+            .text_size(px(UI_PX))
+            .line_height(gpui_kit::relative(UI_LINE))
+            .text_color(fill(p.ink))
+            .child(
+                h_flex()
+                    .h(px(HEADER_H))
+                    .w_full()
+                    .flex_none()
+                    .px(px(PAD_X))
+                    .gap(px(TAB_GAP))
+                    .items_stretch()
+                    .border_b_1()
+                    .border_color(fill(p.hairline))
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(self.tab_button("Outline", PanelTab::Outline, p, cx))
+                    .child(self.tab_button("Links", PanelTab::Links, p, cx))
+                    .child(self.tab_button("Tags", PanelTab::Tags, p, cx)),
+            )
+            .child(
+                v_flex()
+                    .id("right-panel-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .px(px(PAD_X))
+                    .py(px(12.0))
+                    .child(body),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::Arc;
+
+    use gpui_kit::{Modifiers, TestAppContext};
+
+    use super::*;
+    use crate::engine::Engine;
+    use crate::state::Saved;
+    use crate::theme::{Palette, ThemeConfig};
+    use crate::vault::text_hash;
+
+    #[test]
+    fn extract_outline_handles_levels_front_matter_fences_and_utf8() {
+        let doc = "\
+---
+title: Notes
+tags: [a, b]
+---
+# Heading 1
+
+Intro café — résumé 日本語
+
+## Heading 2
+
+```markdown
+# Not a heading
+### Also ignored
+```
+
+### Heading 3
+#### Heading 4
+##### Heading 5
+###### Heading 6
+";
+        let items = extract_outline(doc);
+        assert_eq!(
+            items,
+            vec![
+                OutlineItem {
+                    level: 1,
+                    text: "Heading 1".into(),
+                    line: 4,
+                },
+                OutlineItem {
+                    level: 2,
+                    text: "Heading 2".into(),
+                    line: 8,
+                },
+                OutlineItem {
+                    level: 3,
+                    text: "Heading 3".into(),
+                    line: 15,
+                },
+                OutlineItem {
+                    level: 4,
+                    text: "Heading 4".into(),
+                    line: 16,
+                },
+                OutlineItem {
+                    level: 5,
+                    text: "Heading 5".into(),
+                    line: 17,
+                },
+                OutlineItem {
+                    level: 6,
+                    text: "Heading 6".into(),
+                    line: 18,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_outline_handles_empty_and_multibyte_lines() {
+        assert!(extract_outline("").is_empty());
+        let doc = "αβγ\nδ\n## Café\n";
+        assert_eq!(
+            extract_outline(doc),
+            vec![OutlineItem {
+                level: 2,
+                text: "Café".into(),
+                line: 2,
+            }]
+        );
+    }
+
+    #[test]
+    fn extract_outgoing_links_preserves_subpath_and_dedups_in_order() {
+        let doc = "\
+See [[Note]] and [[Note#Heading]] and [[Note|Alias]].
+Also [[Other#^block]] and [[#Local]] and [[Note#Heading|Ignored dup]].
+```\n[[CodeFence]]\n```
+";
+        let links = extract_outgoing_links(doc);
+        assert_eq!(
+            links,
+            vec![
+                OutgoingLink {
+                    label: "Note".into(),
+                    target: "Note".into(),
+                },
+                OutgoingLink {
+                    label: "Note#Heading".into(),
+                    target: "Note#Heading".into(),
+                },
+                OutgoingLink {
+                    label: "Other#^block".into(),
+                    target: "Other#^block".into(),
+                },
+                OutgoingLink {
+                    label: "#Local".into(),
+                    target: "#Local".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_outgoing_links_uses_alias_and_handles_empty() {
+        assert!(extract_outgoing_links("").is_empty());
+        let links = extract_outgoing_links("[[Note|Custom Label]] and [[Second#Sec|Sec Alias]]");
+        assert_eq!(
+            links,
+            vec![
+                OutgoingLink {
+                    label: "Custom Label".into(),
+                    target: "Note".into(),
+                },
+                OutgoingLink {
+                    label: "Sec Alias".into(),
+                    target: "Second#Sec".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn extract_outline_counts_newlines_only() {
+        let heading = |line| {
+            vec![OutlineItem {
+                level: 1,
+                text: "H".into(),
+                line,
+            }]
+        };
+        assert_eq!(extract_outline("a\r\nb\r\n# H\r\n"), heading(2));
+        assert_eq!(extract_outline("a\rb\n# H\n"), heading(1));
+    }
+
+    #[test]
+    fn extract_outline_numbers_many_headings_in_one_pass() {
+        let doc: String = (0..2000).map(|i| format!("# H{i}\n\ntext\n")).collect();
+        let items = extract_outline(&doc);
+        assert_eq!(items.len(), 2000);
+        assert!(items.iter().enumerate().all(|(i, h)| h.line == i * 3));
+    }
+
+    struct Fixture {
+        panel: Entity<RightPanel>,
+        vault: Entity<Vault>,
+    }
+
+    fn fixture(
+        name: Option<&str>,
+        cx: &mut TestAppContext,
+    ) -> (Fixture, gpui_kit::VisualTestContext) {
+        let data = tempfile::tempdir().unwrap().keep();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Look {
+                config: ThemeConfig::default(),
+                dark_window: false,
+                palette: Palette::LIGHT,
+            });
+            cx.set_global(Saved::load_from(data));
+            cx.set_global(EngineHandle(Arc::new(Engine::new().unwrap())));
+        });
+        let note = "# Top\n\nSee [[Other]].\n";
+        let name = name.map(str::to_string);
+        let vault = cx.update(|cx| {
+            cx.new(|cx| {
+                let mut v = Vault::bare("/vault".into(), cx);
+                v.name = name;
+                v.files = Arc::new(["Main.md", "Other.md"].iter().collect());
+                v.notes.insert(
+                    "Main.md".into(),
+                    NoteBody::Text(note.into(), text_hash(note).into()),
+                );
+                v
+            })
+        });
+        let ws = cx.update(|cx| cx.new(|cx| Workspace::new(vault.clone(), cx)));
+        ws.update(cx, |w, cx| w.open_note("Main.md", cx));
+        let (panel, vcx) = cx.add_window_view({
+            let vault = vault.clone();
+            |_, cx| RightPanel::new(vault, ws, cx)
+        });
+        (Fixture { panel, vault }, vcx.clone())
+    }
+
+    fn redraw(vcx: &mut gpui_kit::VisualTestContext) {
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    fn set_note(f: &Fixture, text: &str, vcx: &mut gpui_kit::VisualTestContext) {
+        f.vault.update(vcx, |v, cx| {
+            v.notes.insert(
+                "Main.md".into(),
+                NoteBody::Text(text.into(), text_hash(text).into()),
+            );
+            cx.notify();
+        });
+    }
+
+    fn parsed_key(f: &Fixture, vcx: &gpui_kit::VisualTestContext) -> Option<(String, u64)> {
+        f.panel.read_with(vcx, |p, _| p.parsed_key())
+    }
+
+    #[gpui_kit::test]
+    fn an_unchanged_note_is_not_parsed_again_and_the_tags_tab_never_parses(
+        cx: &mut TestAppContext,
+    ) {
+        let (f, mut vcx) = fixture(None, cx);
+        redraw(&mut vcx);
+        let first = parsed_key(&f, &vcx).expect("parsed");
+        f.panel.update(&mut vcx, |p, _| {
+            p.parsed.as_mut().unwrap().3.clear();
+        });
+        f.panel.update(&mut vcx, |_, cx| cx.notify());
+        redraw(&mut vcx);
+        assert_eq!(parsed_key(&f, &vcx).unwrap(), first);
+        assert!(
+            f.panel
+                .read_with(&vcx, |p, _| p.parsed.as_ref().unwrap().3.is_empty()),
+            "a redraw at the same stamp keeps the cache"
+        );
+
+        f.panel
+            .update(&mut vcx, |p, cx| p.set_tab(PanelTab::Tags, cx));
+        set_note(&f, "# One\n\n## Two\n", &mut vcx);
+        redraw(&mut vcx);
+        assert_eq!(parsed_key(&f, &vcx).unwrap(), first, "no parse on Tags");
+
+        f.panel
+            .update(&mut vcx, |p, cx| p.set_tab(PanelTab::Outline, cx));
+        redraw(&mut vcx);
+        assert_ne!(parsed_key(&f, &vcx).unwrap(), first);
+        assert!(vcx.debug_bounds("outline-item-1").is_some());
+    }
+
+    #[gpui_kit::test]
+    fn tags_go_stale_only_when_the_tree_changes(cx: &mut TestAppContext) {
+        let (f, mut vcx) = fixture(None, cx);
+        let stale = |f: &Fixture, vcx: &gpui_kit::VisualTestContext| {
+            f.panel.read_with(vcx, |p, _| p.tags_stale)
+        };
+        f.panel.update(&mut vcx, |p, _| p.tags_stale = false);
+        f.vault.update(&mut vcx, |_, cx| cx.notify());
+        vcx.run_until_parked();
+        assert!(!stale(&f, &vcx), "an unrelated vault change");
+        f.vault.update(&mut vcx, |v, cx| {
+            v.tree_rev += 1;
+            cx.notify();
+        });
+        vcx.run_until_parked();
+        assert!(stale(&f, &vcx), "a tree change");
+    }
+
+    fn row(tag: &str) -> TagRow {
+        TagRow { tag: tag.into() }
+    }
+
+    fn engine_error() -> EngineError {
+        EngineError {
+            kind: None,
+            message: "down".into(),
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_stale_tags_reply_is_dropped_and_a_current_one_is_kept(cx: &mut TestAppContext) {
+        let (f, mut vcx) = fixture(Some("v"), cx);
+        let tags = |f: &Fixture, vcx: &gpui_kit::VisualTestContext| {
+            f.panel.read_with(vcx, |p, _| p.tags.clone())
+        };
+        f.panel.update(&mut vcx, |p, cx| {
+            p.tags_gen = 2;
+            p.apply_tags(1, Ok(vec![row("#old")]), cx);
+        });
+        assert!(tags(&f, &vcx).is_empty(), "generation 1 lost to 2");
+        f.panel.update(&mut vcx, |p, cx| {
+            p.apply_tags(2, Ok(vec![row("#b"), row("a"), row("#a")]), cx);
+        });
+        assert_eq!(tags(&f, &vcx), ["a", "b"]);
+        f.panel.update(&mut vcx, |p, cx| {
+            p.tags_gen = 3;
+            p.apply_tags(2, Err(engine_error()), cx);
+        });
+        assert!(f.panel.read_with(&vcx, |p, _| p.tags_error.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn a_tags_error_is_kept_without_a_refetch_or_a_local_scan(cx: &mut TestAppContext) {
+        let (f, mut vcx) = fixture(Some("v"), cx);
+        f.panel.update(&mut vcx, |p, cx| {
+            p.tags_stale = false;
+            p.tags_gen = 1;
+            p.apply_tags(1, Err(engine_error()), cx);
+        });
+        let (stale, gen_, error) = f.panel.read_with(&vcx, |p, _| {
+            (p.tags_stale, p.tags_gen, p.tags_error.clone())
+        });
+        assert!(!stale, "no refetch on the next frame");
+        assert_eq!(gen_, 1);
+        assert_eq!(error.as_deref(), Some("down"));
+        let tags = f.panel.read_with(&vcx, |p, cx| p.collect_tags(cx));
+        assert!(tags.is_empty(), "the note scan is for a missing engine");
+    }
+
+    #[gpui_kit::test]
+    fn right_panel_renders_tabs_and_emits_events(cx: &mut TestAppContext) {
+        let data = tempfile::tempdir().unwrap().keep();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            cx.set_global(Look {
+                config: ThemeConfig::default(),
+                dark_window: false,
+                palette: Palette::LIGHT,
+            });
+            cx.set_global(Saved::load_from(data));
+            cx.set_global(EngineHandle(Arc::new(Engine::new().unwrap())));
+        });
+        let note = "# Top\n\nSee [[Other#Part]] and #rust.\n\n## Sub\n";
+        let vault = cx.update(|cx| {
+            cx.new(|cx| {
+                let mut v = Vault::bare("/vault".into(), cx);
+                v.files = Arc::new(["Main.md", "Other.md"].iter().collect());
+                v.notes.insert(
+                    "Main.md".into(),
+                    NoteBody::Text(note.into(), text_hash(note).into()),
+                );
+                v
+            })
+        });
+        let ws = cx.update(|cx| cx.new(|cx| Workspace::new(vault.clone(), cx)));
+        ws.update(cx, |w, cx| w.open_note("Main.md", cx));
+        let (panel, vcx) = cx.add_window_view(|_, cx| RightPanel::new(vault, ws, cx));
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let log = events.clone();
+        let _sub = vcx.update(|_, cx| {
+            cx.subscribe(&panel, move |_, ev: &RightPanelEvent, _| {
+                log.borrow_mut().push(ev.clone());
+            })
+        });
+
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let at = vcx
+            .debug_bounds("outline-item-0")
+            .expect("first outline item")
+            .center();
+        vcx.simulate_click(at, Modifiers::none());
+        let at = vcx
+            .debug_bounds("outline-item-1")
+            .expect("second outline item")
+            .center();
+        vcx.simulate_click(at, Modifiers::none());
+        vcx.run_until_parked();
+
+        panel.update(vcx, |p, cx| p.set_tab(PanelTab::Links, cx));
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let at = vcx
+            .debug_bounds("panel-outlink-0")
+            .expect("outgoing link item")
+            .center();
+        vcx.simulate_click(at, Modifiers::none());
+        vcx.run_until_parked();
+
+        panel.update(vcx, |p, cx| p.set_tab(PanelTab::Tags, cx));
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let at = vcx.debug_bounds("panel-tag-0").expect("tag item").center();
+        vcx.simulate_click(at, Modifiers::none());
+        vcx.run_until_parked();
+
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                RightPanelEvent::JumpToLine(0),
+                RightPanelEvent::JumpToLine(4),
+                RightPanelEvent::OpenLink("Other#Part".into()),
+                RightPanelEvent::SearchTag("rust".into()),
+            ]
+        );
+    }
+}

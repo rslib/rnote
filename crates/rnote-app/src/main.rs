@@ -10,6 +10,7 @@ mod engine;
 mod finder;
 mod fonts;
 mod note_view;
+mod panel;
 mod paths;
 mod peek;
 mod shell;

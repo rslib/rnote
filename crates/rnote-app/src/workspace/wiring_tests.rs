@@ -468,3 +468,53 @@ fn a_note_that_nothing_embeds_still_gives_its_headings_to_completion(cx: &mut Te
     assert_eq!(parsed.block_ids[0].0, "bid");
     assert_eq!(ed.read_with(cx, |e, _| e.peek_note("Missing")), None);
 }
+
+#[gpui_kit::test]
+fn the_active_note_text_follows_unsaved_edits_and_falls_back_to_the_vault(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", A), ("B.md", B)], cx);
+    assert_eq!(cx.read(|cx| d.ws.read(cx).active_note_text(cx)), None);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    assert_eq!(
+        cx.read(|cx| d.ws.read(cx).active_note_text(cx)).as_deref(),
+        Some(A),
+        "no editor yet: the vault's text"
+    );
+    draw(d.w, cx);
+    super::windows::type_in(&d.ws, "## Typed\n", cx);
+    let live = cx.read(|cx| d.ws.read(cx).active_note_text(cx)).unwrap();
+    assert!(live.contains("## Typed"), "the open edit shows: {live}");
+    assert!(
+        !d.vault.read_with(
+            cx,
+            |v, _| matches!(&v.notes["A.md"], NoteBody::Text(t, _) if t.contains("## Typed"))
+        ),
+        "the vault still holds the saved text"
+    );
+}
+
+#[gpui_kit::test]
+fn jump_active_line_puts_the_caret_on_the_line_of_the_focused_note(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", A)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    d.ws.update(cx, |w, cx| w.jump_active_line(4, cx));
+    let line4: usize = A.split_inclusive('\n').take(4).map(str::len).sum();
+    assert_eq!(caret(&ed, cx), line4);
+}
+
+#[gpui_kit::test]
+fn open_link_target_opens_a_note_with_its_subpath(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", A), ("B.md", B)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    d.ws.update(cx, |w, cx| w.open_link_target("B#Part", false, cx));
+    draw(d.w, cx);
+    assert_eq!(
+        d.ws.read_with(cx, |w, _| w.current().map(str::to_string))
+            .as_deref(),
+        Some("B.md")
+    );
+    let b = editor(&d, 0, "B.md", cx);
+    assert_eq!(caret(&b, cx), B.find("## Part").unwrap());
+}

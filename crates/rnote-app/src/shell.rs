@@ -13,12 +13,14 @@ use gpui_kit::{
 };
 
 use crate::actions::{
-    self, CloseTab, FocusDown, FocusLeft, FocusRight, FocusUp, GoBack, GoForward, InsertTemplate,
-    MoveTabToWindow, NewNote, OpenDailyNote, OpenFinder, OpenRecent, OpenTasks, OpenThemeFile,
-    OpenVault, OpenVaultConfig, SelectTab, SplitDown, SplitRight, ToggleSidebar, ToggleSourceMode,
+    self, CloseTab, FocusDown, FocusEditor, FocusLeft, FocusRight, FocusRightPanel, FocusSidebar,
+    FocusUp, GoBack, GoForward, InsertTemplate, MoveTabToWindow, NewNote, OpenDailyNote,
+    OpenFinder, OpenRecent, OpenSearch, OpenTasks, OpenThemeFile, OpenVault, OpenVaultConfig,
+    SelectTab, SplitDown, SplitRight, ToggleRightPanel, ToggleSidebar, ToggleSourceMode,
 };
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::{UI, tabular};
+use crate::panel::{PANEL_W, RightPanel, RightPanelEvent};
 use crate::sidebar::Sidebar;
 use crate::smoke;
 use crate::state::{Saved, SavedWindow};
@@ -26,13 +28,14 @@ use crate::style::{HEADER_H, SIDEBAR_W, TRAFFIC_LIGHTS, UI_PX, first_tab_point, 
 use crate::theme::Startup;
 use crate::theme::{self, Color, Look, fill, tint};
 use crate::vault::{self, EngineHandle, Vault};
-use crate::workspace::layout::{Axis, Dir, Layout};
+use crate::workspace::layout::{Axis, Dir, Layout, PANE_MIN_W};
 use crate::workspace::{Draft, EdKey, Walk, Workspace, WorkspaceEvent, sidebar_beside};
 
 struct Open {
     vault: Entity<Vault>,
     sidebar: Entity<Sidebar>,
     workspace: Entity<Workspace>,
+    right_panel: Entity<RightPanel>,
     _subs: Vec<Subscription>,
 }
 
@@ -46,6 +49,8 @@ pub struct Shell {
     close: Attempt,
     focus: FocusHandle,
     marked: bool,
+    /// The right panel shows beside the panes: closed until Cmd+Option+\ or Cmd+Option+3.
+    right_panel_open: bool,
     /// The sidebar shows over the page on a narrow window.
     overlay: bool,
     /// The note open when the overlay opened: picking another one closes it.
@@ -271,6 +276,15 @@ fn dropped_bounds(
         origin.y = origin.y.min(d.bottom() - size.height).max(d.top());
     }
     Bounds::new(origin, size)
+}
+
+/// The search query that lists the notes with `tag`.
+fn tag_query(tag: &str) -> String {
+    if tag.chars().any(char::is_whitespace) {
+        format!("tag:\"{tag}\"")
+    } else {
+        format!("tag:{tag}")
+    }
 }
 
 /// Every window's shell, so a quit can save all of them.
@@ -733,6 +747,7 @@ impl Shell {
             close: Attempt::default(),
             focus: cx.focus_handle(),
             marked: false,
+            right_panel_open: false,
             overlay: false,
             overlay_note: None,
             bounds: window.bounds(),
@@ -864,6 +879,8 @@ impl Shell {
             }
         });
         let reveal = cx.subscribe_in(&workspace, window, Self::on_workspace_event);
+        let right_panel = cx.new(|cx| RightPanel::new(vault.clone(), workspace.clone(), cx));
+        let panel_events = cx.subscribe_in(&right_panel, window, Self::on_panel_event);
         window.set_window_title(&vault.read(cx).title());
         let app = cx.global::<Saved>().app.clone();
         actions::set_menus(&app, cx);
@@ -872,7 +889,8 @@ impl Shell {
             vault,
             sidebar,
             workspace,
-            _subs: vec![title, note, reveal],
+            right_panel,
+            _subs: vec![title, note, reveal, panel_events],
         });
         cx.notify();
     }
@@ -886,9 +904,13 @@ impl Shell {
 
     /// Cmd+Shift+S or the sidebar button: hides or shows the sidebar beside the page on a
     /// wide window, opens or closes it over the page on a narrow one.
-    fn toggle_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if sidebar_docked(window.viewport_size().width.as_f32()) {
-            self.with_workspace(cx, |w, cx| w.set_sidebar_hidden(!w.sidebar_hidden(), cx));
+            let hide = !self.sidebar_hidden(cx);
+            self.with_workspace(cx, |w, cx| w.set_sidebar_hidden(hide, cx));
+            if hide {
+                self.restore_focus(window, cx);
+            }
             cx.notify();
             return;
         }
@@ -898,16 +920,106 @@ impl Shell {
             .open
             .as_ref()
             .and_then(|o| o.workspace.read(cx).current().map(str::to_string));
+        if !self.overlay {
+            self.restore_focus(window, cx);
+        }
         cx.notify();
+    }
+
+    /// Gives the keyboard back to the note, or to the shell when no note is open, so a
+    /// hidden panel never leaves the window without a focus for its shortcuts.
+    fn restore_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let focused = match &self.open {
+            Some(o) => o
+                .workspace
+                .update(cx, |w, cx| w.focus_active_editor(window, cx)),
+            None => false,
+        };
+        if !focused {
+            window.focus(&self.focus, cx);
+        }
     }
 
     /// Shows the sidebar if it is hidden: beside the page on a wide window, over it on a
     /// narrow one.
-    fn show_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
+    fn show_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let hidden = self.sidebar_hidden(cx);
         if !sidebar_beside(window.viewport_size().width.as_f32(), hidden) && !self.overlay {
             self.toggle_sidebar(window, cx);
         }
+    }
+
+    /// Shows the sidebar beside the page when the user hid it; on a narrow window it opens
+    /// over the page.
+    fn reveal_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sidebar_hidden(cx) {
+            self.with_workspace(cx, |w, cx| w.set_sidebar_hidden(false, cx));
+        }
+        self.show_sidebar(window, cx);
+    }
+
+    fn on_panel_event(
+        &mut self,
+        _: &Entity<RightPanel>,
+        ev: &RightPanelEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(o) = &self.open else {
+            return;
+        };
+        let (sidebar, workspace) = (o.sidebar.clone(), o.workspace.clone());
+        match ev {
+            RightPanelEvent::SearchTag(tag) => {
+                self.reveal_sidebar(window, cx);
+                sidebar.update(cx, |s, cx| s.open_search(Some(&tag_query(tag)), window, cx));
+            }
+            RightPanelEvent::JumpToLine(line) => workspace.update(cx, |w, cx| {
+                w.jump_active_line(*line, cx);
+                w.focus_active_editor(window, cx);
+            }),
+            RightPanelEvent::OpenLink(target) => {
+                workspace.update(cx, |w, cx| w.open_link_target(target, false, cx))
+            }
+        }
+    }
+
+    /// Cmd+Shift+F: the Search tab with the keyboard in its field.
+    fn on_open_search(&mut self, _: &OpenSearch, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_finder(window, cx);
+        self.reveal_sidebar(window, cx);
+        if let Some(o) = &self.open {
+            o.sidebar
+                .update(cx, |s, cx| s.open_search(None, window, cx));
+        }
+    }
+
+    fn on_focus_sidebar(&mut self, _: &FocusSidebar, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_finder(window, cx);
+        self.reveal_sidebar(window, cx);
+        if let Some(o) = &self.open {
+            o.sidebar.update(cx, |s, cx| s.focus_sidebar(window, cx));
+        }
+    }
+
+    fn on_focus_editor(&mut self, _: &FocusEditor, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_finder(window, cx);
+        self.restore_focus(window, cx);
+    }
+
+    fn on_focus_right_panel(
+        &mut self,
+        _: &FocusRightPanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_finder(window, cx);
+        let Some(o) = &self.open else {
+            return;
+        };
+        self.right_panel_open = true;
+        window.focus(&o.right_panel.read(cx).focus_handle(cx), cx);
+        cx.notify();
     }
 
     fn on_workspace_event(
@@ -1115,6 +1227,12 @@ fn commands(has_tab: bool) -> Vec<Command> {
         "Cmd+Option+T",
         Box::new(OpenDailyNote),
     ));
+    list.push(c("Search in Vault", "Cmd+Shift+F", Box::new(OpenSearch)));
+    list.push(c(
+        "Toggle Right Panel",
+        "Cmd+Option+\\",
+        Box::new(ToggleRightPanel),
+    ));
     list.push(c("Insert Template", "", Box::new(InsertTemplate)));
     list.push(c("Open Vault Config", "", Box::new(OpenVaultConfig)));
     list.push(c("Open vault", "Cmd+O", Box::new(OpenVault)));
@@ -1133,6 +1251,15 @@ impl Render for Shell {
         );
         if docked {
             self.overlay = false;
+        }
+        let room = window.viewport_size().width.as_f32() - if docked { SIDEBAR_W } else { 0.0 };
+        let panel_beside = self.right_panel_open && room - PANEL_W >= PANE_MIN_W;
+        let panel_over = self.right_panel_open && !panel_beside;
+        if let Some(o) = &self.open {
+            let inset = if panel_beside { PANEL_W } else { 0.0 };
+            if o.workspace.read(cx).right_inset() != inset {
+                o.workspace.update(cx, |w, cx| w.set_right_inset(inset, cx));
+            }
         }
         if !self.marked {
             self.marked = true;
@@ -1223,9 +1350,10 @@ impl Render for Shell {
                     w.open_note(crate::tasks_view::TasksKind::Today.path(), cx);
                 });
             }))
-            .on_action(
-                cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
+                this.close_finder(window, cx);
+                this.toggle_sidebar(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &ToggleSourceMode, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.toggle_source_mode(cx));
@@ -1235,17 +1363,39 @@ impl Render for Shell {
                 this.with_workspace(cx, |w, cx| w.open_daily_note(window, cx));
             }))
             .on_action(cx.listener(Self::on_insert_template))
+            .on_action(cx.listener(Self::on_open_search))
+            .on_action(cx.listener(|this, _: &ToggleRightPanel, window, cx| {
+                this.close_finder(window, cx);
+                this.right_panel_open = !this.right_panel_open;
+                if !this.right_panel_open {
+                    this.restore_focus(window, cx);
+                }
+                cx.notify();
+            }))
+            .on_action(cx.listener(Self::on_focus_sidebar))
+            .on_action(cx.listener(Self::on_focus_editor))
+            .on_action(cx.listener(Self::on_focus_right_panel))
             .on_action(cx.listener(|this, _: &OpenVaultConfig, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.open_vault_config(cx));
             }))
-            .capture_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _, cx| {
-                if this.overlay && ev.keystroke.key == "escape" {
-                    this.overlay = false;
+            .capture_key_down(
+                cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                    if ev.keystroke.key != "escape" {
+                        return;
+                    }
+                    if this.overlay {
+                        this.overlay = false;
+                    } else if panel_over {
+                        this.right_panel_open = false;
+                    } else {
+                        return;
+                    }
+                    this.restore_focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();
-                }
-            }))
+                }),
+            )
             .relative();
         let root = match &self.open {
             Some(o) if docked => root
@@ -1284,12 +1434,36 @@ impl Render for Shell {
                     .child(crate::note_view::welcome(p)),
             ),
         };
+        let root = match &self.open {
+            Some(o) if panel_beside => root.child(o.right_panel.clone()),
+            Some(o) if panel_over => root.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .right_0()
+                    .h_full()
+                    .w(px(PANEL_W))
+                    .bg(fill(p.paper))
+                    .occlude()
+                    .shadow(vec![gpui_kit::BoxShadow {
+                        color: tint(Color(0x000000), 0.18),
+                        offset: gpui_kit::point(px(0.0), px(0.0)),
+                        blur_radius: px(24.0),
+                        spread_radius: px(0.0),
+                        inset: false,
+                    }])
+                    .child(o.right_panel.clone()),
+            ),
+            _ => root,
+        };
         root.when_some(self.finder.as_ref(), |d, (f, _, _)| d.child(f.clone()))
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
     use std::sync::Arc;
 
     use gpui_kit::{Modifiers, TestAppContext, VisualTestContext, WindowHandle, px, size};
@@ -1523,6 +1697,305 @@ mod tests {
         ] {
             assert!(names.iter().any(|x| x == n), "{n} is missing");
         }
+    }
+
+    #[test]
+    fn cmd_k_lists_search_in_vault_and_toggle_right_panel() {
+        let list = commands(false);
+        let key = |n: &str| {
+            list.iter()
+                .find(|c| c.name == n)
+                .map(|c| c.key_hint.to_string())
+        };
+        assert_eq!(key("Search in Vault").as_deref(), Some("Cmd+Shift+F"));
+        assert_eq!(key("Toggle Right Panel").as_deref(), Some("Cmd+Option+\\"));
+    }
+
+    fn right_panel(win: WindowHandle<Shell>, cx: &mut TestAppContext) -> Entity<RightPanel> {
+        win.read_with(cx, |s, _| s.open.as_ref().unwrap().right_panel.clone())
+            .unwrap()
+    }
+
+    fn panel_open(win: WindowHandle<Shell>, cx: &mut TestAppContext) -> bool {
+        win.read_with(cx, |s, _| s.right_panel_open).unwrap()
+    }
+
+    fn dispatch(win: WindowHandle<Shell>, action: impl gpui_kit::Action, cx: &mut TestAppContext) {
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        vcx.dispatch_action(action);
+        vcx.run_until_parked();
+        draw(win, cx);
+    }
+
+    #[gpui_kit::test]
+    fn the_right_panel_starts_closed_and_toggles_and_takes_the_keyboard(cx: &mut TestAppContext) {
+        let (win, _) = window_at(1280.0, cx);
+        assert!(!panel_open(win, cx));
+        dispatch(win, crate::actions::ToggleRightPanel, cx);
+        assert!(panel_open(win, cx));
+        dispatch(win, crate::actions::ToggleRightPanel, cx);
+        assert!(!panel_open(win, cx));
+        dispatch(win, crate::actions::FocusRightPanel, cx);
+        assert!(panel_open(win, cx), "the focus opens it");
+        let panel = right_panel(win, cx);
+        let focused = win
+            .update(cx, |_, window, cx| {
+                panel.read(cx).focus_handle(cx).is_focused(window)
+            })
+            .unwrap();
+        assert!(focused);
+    }
+
+    #[gpui_kit::test]
+    fn the_right_panel_takes_room_beside_a_wide_page_and_floats_over_a_narrow_one(
+        cx: &mut TestAppContext,
+    ) {
+        let (win, ws) = window_at(1280.0, cx);
+        dispatch(win, crate::actions::ToggleRightPanel, cx);
+        assert_eq!(ws.read_with(cx, |w, _| w.right_inset()), PANEL_W);
+        dispatch(win, crate::actions::ToggleRightPanel, cx);
+        assert_eq!(ws.read_with(cx, |w, _| w.right_inset()), 0.0);
+
+        let (win, ws) = window_at(700.0, cx);
+        dispatch(win, crate::actions::ToggleRightPanel, cx);
+        assert!(panel_open(win, cx));
+        assert_eq!(
+            ws.read_with(cx, |w, _| w.right_inset()),
+            0.0,
+            "no room beside the panes: the panel floats"
+        );
+    }
+
+    fn sidebar_of(win: WindowHandle<Shell>, cx: &mut TestAppContext) -> Entity<Sidebar> {
+        win.read_with(cx, |s, _| s.open.as_ref().unwrap().sidebar.clone())
+            .unwrap()
+    }
+
+    fn hide_sidebar(win: WindowHandle<Shell>, ws: &Entity<Workspace>, cx: &mut TestAppContext) {
+        ws.update(cx, |w, cx| w.set_sidebar_hidden(true, cx));
+        draw(win, cx);
+    }
+
+    fn editor_focused(
+        win: WindowHandle<Shell>,
+        ws: &Entity<Workspace>,
+        cx: &mut TestAppContext,
+    ) -> bool {
+        let ed = ws.read_with(cx, |w, _| w.focused_editor()).unwrap();
+        win.update(cx, |_, window, cx| ed.focus_handle(cx).is_focused(window))
+            .unwrap()
+    }
+
+    #[gpui_kit::test]
+    fn open_search_shows_a_hidden_sidebar_on_the_search_tab(cx: &mut TestAppContext) {
+        let (win, ws) = window_at(1280.0, cx);
+        hide_sidebar(win, &ws, cx);
+        dispatch(win, crate::actions::OpenSearch, cx);
+        assert!(!ws.read_with(cx, |w, _| w.sidebar_hidden()));
+        let sidebar = sidebar_of(win, cx);
+        assert_eq!(
+            sidebar.read_with(cx, |s, cx| s.search_query(cx)),
+            Some(String::new())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn focus_sidebar_shows_a_hidden_sidebar_and_focus_editor_returns_to_the_note(
+        cx: &mut TestAppContext,
+    ) {
+        let (win, ws) = window_at(1280.0, cx);
+        hide_sidebar(win, &ws, cx);
+        dispatch(win, crate::actions::FocusSidebar, cx);
+        assert!(!ws.read_with(cx, |w, _| w.sidebar_hidden()));
+        assert!(!ws.read_with(cx, |w, _| w.focus_note));
+        assert!(!editor_focused(win, &ws, cx));
+        dispatch(win, crate::actions::FocusEditor, cx);
+        assert!(editor_focused(win, &ws, cx), "the note has the keyboard");
+    }
+
+    fn shell_focused(win: WindowHandle<Shell>, cx: &mut TestAppContext) -> bool {
+        win.update(cx, |s, window, cx| s.focus.contains_focused(window, cx))
+            .unwrap()
+    }
+
+    fn close_every_tab(win: WindowHandle<Shell>, ws: &Entity<Workspace>, cx: &mut TestAppContext) {
+        ws.update(cx, |w, cx| w.close_tab(cx));
+        draw(win, cx);
+        assert!(ws.read_with(cx, |w, _| w.focused_editor().is_none()));
+        win.update(cx, |s, window, cx| window.focus(&s.focus, cx))
+            .unwrap();
+        draw(win, cx);
+    }
+
+    #[test]
+    fn a_tag_with_a_space_is_quoted_in_its_search() {
+        assert_eq!(tag_query("rust"), "tag:rust");
+        assert_eq!(tag_query("to do"), "tag:\"to do\"");
+    }
+
+    #[gpui_kit::test]
+    fn shortcuts_survive_a_closed_right_panel_with_no_open_note(cx: &mut TestAppContext) {
+        let (win, ws) = window_at(1280.0, cx);
+        close_every_tab(win, &ws, cx);
+        dispatch(win, crate::actions::FocusRightPanel, cx);
+        assert!(panel_open(win, cx));
+        dispatch(win, crate::actions::ToggleRightPanel, cx);
+        assert!(!panel_open(win, cx));
+        assert!(shell_focused(win, cx), "the shell keeps the keyboard");
+        dispatch(win, crate::actions::ToggleRightPanel, cx);
+        assert!(panel_open(win, cx), "the shortcut still works");
+    }
+
+    #[gpui_kit::test]
+    fn shortcuts_survive_a_hidden_sidebar_with_no_open_note(cx: &mut TestAppContext) {
+        let (win, ws) = window_at(1280.0, cx);
+        close_every_tab(win, &ws, cx);
+        dispatch(win, crate::actions::OpenSearch, cx);
+        assert!(!ws.read_with(cx, |w, _| w.sidebar_hidden()));
+        dispatch(win, crate::actions::ToggleSidebar, cx);
+        assert!(ws.read_with(cx, |w, _| w.sidebar_hidden()));
+        assert!(shell_focused(win, cx), "the shell keeps the keyboard");
+        dispatch(win, crate::actions::ToggleSidebar, cx);
+        assert!(!ws.read_with(cx, |w, _| w.sidebar_hidden()), "reopens");
+    }
+
+    #[gpui_kit::test]
+    fn hiding_the_sidebar_or_the_right_panel_returns_the_keyboard_to_the_note(
+        cx: &mut TestAppContext,
+    ) {
+        let (win, ws) = window_at(1280.0, cx);
+        dispatch(win, crate::actions::FocusSidebar, cx);
+        assert!(!editor_focused(win, &ws, cx));
+        dispatch(win, crate::actions::ToggleSidebar, cx);
+        assert!(ws.read_with(cx, |w, _| w.sidebar_hidden()));
+        assert!(editor_focused(win, &ws, cx));
+        dispatch(win, crate::actions::FocusRightPanel, cx);
+        assert!(!editor_focused(win, &ws, cx));
+        dispatch(win, crate::actions::ToggleRightPanel, cx);
+        assert!(!panel_open(win, cx));
+        assert!(editor_focused(win, &ws, cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_outline_follows_typing_in_the_active_editor(cx: &mut TestAppContext) {
+        let (win, ws) = window_at(1280.0, cx);
+        dispatch(win, crate::actions::ToggleRightPanel, cx);
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        assert!(vcx.debug_bounds("outline-item-0").is_some());
+        assert!(vcx.debug_bounds("outline-item-1").is_none());
+        let panel = right_panel(win, cx);
+        let before = panel.read_with(cx, |p, _| p.parsed_key()).expect("parsed");
+
+        let notified = Rc::new(RefCell::new(0));
+        let count = notified.clone();
+        let _sub = cx.update(|cx| cx.observe(&panel, move |_, _| *count.borrow_mut() += 1));
+        let view = ws.read_with(cx, |w, _| w.focused_editor()).unwrap();
+        view.update(cx, |e, cx| e.insert_at(0, "## New\n", cx));
+        cx.run_until_parked();
+        assert!(*notified.borrow() > 0, "the panel hears the edit itself");
+        draw(win, cx);
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        assert!(
+            vcx.debug_bounds("outline-item-1").is_some(),
+            "the heading shows with no other change"
+        );
+        assert_ne!(panel.read_with(cx, |p, _| p.parsed_key()).unwrap(), before);
+    }
+
+    #[gpui_kit::test]
+    fn escape_closes_a_floating_right_panel_and_returns_the_keyboard(cx: &mut TestAppContext) {
+        let (win, ws) = window_at(700.0, cx);
+        dispatch(win, crate::actions::FocusRightPanel, cx);
+        assert!(panel_open(win, cx));
+        assert!(!editor_focused(win, &ws, cx));
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(!panel_open(win, cx));
+        assert!(editor_focused(win, &ws, cx));
+    }
+
+    #[gpui_kit::test]
+    fn escape_closes_a_floating_right_panel_with_no_open_note(cx: &mut TestAppContext) {
+        let (win, ws) = window_at(700.0, cx);
+        close_every_tab(win, &ws, cx);
+        dispatch(win, crate::actions::FocusRightPanel, cx);
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(!panel_open(win, cx));
+        assert!(shell_focused(win, cx));
+    }
+
+    #[gpui_kit::test]
+    fn escape_leaves_a_docked_right_panel_open(cx: &mut TestAppContext) {
+        let (win, _) = window_at(1280.0, cx);
+        dispatch(win, crate::actions::FocusRightPanel, cx);
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(panel_open(win, cx));
+    }
+
+    #[gpui_kit::test]
+    fn escape_closes_the_sidebar_overlay_and_returns_the_keyboard(cx: &mut TestAppContext) {
+        let (win, ws) = window_at(800.0, cx);
+        dispatch(win, crate::actions::FocusSidebar, cx);
+        assert!(overlay(win, cx));
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        assert!(!overlay(win, cx));
+        assert!(editor_focused(win, &ws, cx));
+    }
+
+    #[gpui_kit::test]
+    fn right_panel_events_reach_the_sidebar_and_the_workspace(cx: &mut TestAppContext) {
+        let (win, ws) = window_at(1280.0, cx);
+        let panel = right_panel(win, cx);
+        let sidebar = sidebar_of(win, cx);
+        let asked = Rc::new(RefCell::new(Vec::new()));
+        let log = asked.clone();
+        let call: crate::finder::EngineCall = Rc::new(move |op| {
+            log.borrow_mut().push(format!("{op:?}"));
+            Box::pin(async { Ok(serde_json::json!([])) })
+        });
+        win.update(cx, |_, window, cx| {
+            sidebar.update(cx, |s, cx| s.use_search_call(call, window, cx));
+        })
+        .unwrap();
+
+        hide_sidebar(win, &ws, cx);
+        panel.update(cx, |_, cx| {
+            cx.emit(RightPanelEvent::SearchTag("rust".into()))
+        });
+        draw(win, cx);
+        assert!(!ws.read_with(cx, |w, _| w.sidebar_hidden()));
+        assert_eq!(
+            sidebar.read_with(cx, |s, cx| s.search_query(cx)).as_deref(),
+            Some("tag:rust")
+        );
+        assert_eq!(asked.borrow().len(), 1, "one search for the tag");
+
+        panel.update(cx, |_, cx| cx.emit(RightPanelEvent::JumpToLine(2)));
+        draw(win, cx);
+        let ed = ws.read_with(cx, |w, _| w.focused_editor()).unwrap();
+        assert_eq!(
+            ed.read_with(cx, |e, _| e.selection_range().unwrap().start),
+            C.find("gamma").unwrap()
+        );
+        assert!(
+            editor_focused(win, &ws, cx),
+            "the jump gives the note the keyboard"
+        );
+
+        panel.update(cx, |_, cx| cx.emit(RightPanelEvent::OpenLink("B".into())));
+        draw(win, cx);
+        assert_eq!(
+            ws.read_with(cx, |w, _| w.current().map(str::to_string))
+                .as_deref(),
+            Some("B.md")
+        );
     }
 
     #[test]

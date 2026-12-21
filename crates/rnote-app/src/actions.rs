@@ -36,6 +36,11 @@ gpui_kit::actions!(
         MoveTabToWindow,
         GoBack,
         GoForward,
+        OpenSearch,
+        ToggleRightPanel,
+        FocusSidebar,
+        FocusEditor,
+        FocusRightPanel,
     ]
 );
 
@@ -60,6 +65,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-s", ToggleSidebar, None),
         KeyBinding::new("cmd-shift-e", ToggleSourceMode, None),
         KeyBinding::new("cmd-alt-t", OpenDailyNote, None),
+        KeyBinding::new("cmd-shift-f", OpenSearch, None),
+        KeyBinding::new("cmd-alt-\\", ToggleRightPanel, None),
+        KeyBinding::new("cmd-alt-1", FocusSidebar, None),
+        KeyBinding::new("cmd-alt-2", FocusEditor, None),
+        KeyBinding::new("cmd-alt-3", FocusRightPanel, None),
         KeyBinding::new("cmd-,", OpenThemeFile, None),
         KeyBinding::new("cmd-n", NewNote, None),
         KeyBinding::new("cmd-o", OpenVault, None),
@@ -124,6 +134,8 @@ pub fn set_menus(state: &AppState, cx: &mut App) {
         ]),
         Menu::new("View").items([
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
+            MenuItem::action("Toggle Right Panel", ToggleRightPanel),
+            MenuItem::action("Search in Vault", OpenSearch),
             MenuItem::action("Toggle Source Mode", ToggleSourceMode),
             MenuItem::action("Split Right", SplitRight),
             MenuItem::action("Split Down", SplitDown),

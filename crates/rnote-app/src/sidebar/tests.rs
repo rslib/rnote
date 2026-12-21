@@ -107,3 +107,221 @@ fn the_selection_follows_a_rename_in_every_sidebar_of_the_vault(cx: &mut TestApp
         );
     }
 }
+
+mod search_tab {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use serde_json::{Value, json};
+    use tokio::sync::oneshot;
+
+    use super::*;
+    use crate::engine::EngineError;
+    use crate::finder::EngineCall;
+    use crate::sidebar::search::PAUSE;
+    use rnote_client::proto::Op;
+
+    type Answer = oneshot::Sender<Result<Value, EngineError>>;
+
+    /// An engine that holds each search until the test answers it.
+    #[derive(Default)]
+    struct Fake {
+        searches: RefCell<Vec<(String, Option<Answer>)>>,
+    }
+
+    impl Fake {
+        fn call(self: &Rc<Self>) -> EngineCall {
+            let fake = self.clone();
+            Rc::new(move |op| match op {
+                Op::Search { query, .. } => {
+                    let (tx, rx) = oneshot::channel();
+                    fake.searches.borrow_mut().push((query, Some(tx)));
+                    Box::pin(async move {
+                        rx.await.unwrap_or_else(|_| {
+                            Err(EngineError {
+                                kind: None,
+                                message: "dropped".into(),
+                            })
+                        })
+                    })
+                }
+                other => panic!("unexpected op {other:?}"),
+            })
+        }
+
+        fn sent(&self) -> Vec<String> {
+            self.searches.borrow().iter().map(|s| s.0.clone()).collect()
+        }
+
+        fn answer(&self, ix: usize, hits: Value) {
+            let tx = self.searches.borrow_mut()[ix].1.take().unwrap();
+            let _ = tx.send(Ok(hits));
+        }
+    }
+
+    fn wired(cx: &mut TestAppContext) -> (Rc<Fake>, Entity<Sidebar>, &mut VisualTestContext) {
+        let (_, _, sidebar, cx) = setup(cx);
+        let fake = Rc::new(Fake::default());
+        cx.update(|window, cx| {
+            sidebar.update(cx, |s, cx| {
+                s.ensure_search(window, cx).call = Some(fake.call());
+            });
+        });
+        (fake, sidebar, cx)
+    }
+
+    fn summary(sidebar: &Entity<Sidebar>, cx: &mut VisualTestContext) -> String {
+        sidebar.read_with(cx, |s, _| s.search.as_ref().unwrap().results.summary())
+    }
+
+    fn typed(sidebar: &Entity<Sidebar>, cx: &mut VisualTestContext) -> String {
+        sidebar.read_with(cx, |s, cx| {
+            s.search
+                .as_ref()
+                .unwrap()
+                .input
+                .read(cx)
+                .value()
+                .to_string()
+        })
+    }
+
+    fn field_focused(sidebar: &Entity<Sidebar>, cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| {
+            let input = sidebar.read(cx).search.as_ref().unwrap().input.clone();
+            input.read(cx).focus_handle(cx).is_focused(window)
+        })
+    }
+
+    #[gpui_kit::test]
+    fn open_search_shows_the_tab_fills_the_field_searches_and_takes_the_keyboard(
+        cx: &mut TestAppContext,
+    ) {
+        let (fake, sidebar, cx) = wired(cx);
+        cx.update(|window, cx| {
+            sidebar.update(cx, |s, cx| s.open_search(Some("plan"), window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(sidebar.read_with(cx, |s, _| s.view), View::Search);
+        assert_eq!(typed(&sidebar, cx), "plan");
+        assert_eq!(fake.sent(), ["plan"], "one search, with no pause");
+        assert_eq!(summary(&sidebar, cx), "Searching...");
+        assert!(field_focused(&sidebar, cx), "the field has the keyboard");
+        fake.answer(
+            0,
+            json!([
+                {"path": "a.md", "line": 3, "snippet": "  the   plan "},
+                {"path": "a.md", "line": 8, "snippet": "plan b"}
+            ]),
+        );
+        cx.run_until_parked();
+        assert_eq!(summary(&sidebar, cx), "2 matches in 1 note");
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+    }
+
+    #[gpui_kit::test]
+    fn open_search_without_a_query_leaves_the_field_alone(cx: &mut TestAppContext) {
+        let (fake, sidebar, cx) = wired(cx);
+        cx.update(|window, cx| {
+            sidebar.update(cx, |s, cx| s.open_search(None, window, cx));
+        });
+        cx.run_until_parked();
+        assert_eq!(sidebar.read_with(cx, |s, _| s.view), View::Search);
+        assert!(fake.sent().is_empty());
+        assert_eq!(summary(&sidebar, cx), "");
+    }
+
+    #[gpui_kit::test]
+    fn typing_waits_for_a_pause_and_a_newer_search_drops_the_older_reply(cx: &mut TestAppContext) {
+        let (fake, sidebar, cx) = wired(cx);
+        cx.update(|window, cx| {
+            sidebar.update(cx, |s, cx| s.open_search(None, window, cx));
+        });
+        cx.simulate_input("ab");
+        cx.run_until_parked();
+        assert!(fake.sent().is_empty(), "no search before the pause");
+        cx.executor().advance_clock(PAUSE);
+        cx.run_until_parked();
+        assert_eq!(fake.sent(), ["ab"]);
+        cx.simulate_input("c");
+        cx.executor().advance_clock(PAUSE);
+        cx.run_until_parked();
+        assert_eq!(fake.sent(), ["ab", "abc"]);
+        fake.answer(1, json!([{"path": "new.md", "line": 1, "snippet": "abc"}]));
+        fake.answer(0, json!([{"path": "old.md", "line": 1, "snippet": "ab"}]));
+        cx.run_until_parked();
+        let (text, paths) = sidebar.read_with(cx, |s, _| {
+            let r = &s.search.as_ref().unwrap().results;
+            (
+                r.summary(),
+                r.groups()
+                    .iter()
+                    .map(|g| g.path.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
+        assert_eq!(text, "1 note");
+        assert_eq!(paths, ["new.md"]);
+    }
+
+    #[gpui_kit::test]
+    fn enter_searches_at_once_and_does_not_rename_the_selected_row(cx: &mut TestAppContext) {
+        let (fake, sidebar, cx) = wired(cx);
+        sidebar.update(cx, |s, _| s.selected = Some("z.md".into()));
+        cx.update(|window, cx| {
+            sidebar.update(cx, |s, cx| s.open_search(None, window, cx));
+        });
+        cx.simulate_input("xy");
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(fake.sent(), ["xy"]);
+        assert!(sidebar.read_with(cx, |s, _| s.renaming.is_none()));
+    }
+
+    #[gpui_kit::test]
+    fn an_engine_error_shows_as_the_summary(cx: &mut TestAppContext) {
+        let (fake, sidebar, cx) = wired(cx);
+        cx.update(|window, cx| {
+            sidebar.update(cx, |s, cx| s.open_search(Some("tag:"), window, cx));
+        });
+        cx.run_until_parked();
+        let tx = fake.searches.borrow_mut()[0].1.take().unwrap();
+        let _ = tx.send(Err(EngineError {
+            kind: None,
+            message: "bad query".into(),
+        }));
+        cx.run_until_parked();
+        assert_eq!(summary(&sidebar, cx), "bad query");
+    }
+
+    #[gpui_kit::test]
+    fn a_match_opens_its_note(cx: &mut TestAppContext) {
+        let (_, ws, sidebar, cx) = setup(cx);
+        sidebar.update(cx, |s, cx| s.open_hit("Projects/b.md", Some(4), cx));
+        assert_eq!(
+            ws.read_with(cx, |w, _| w.current().map(str::to_string))
+                .as_deref(),
+            Some("Projects/b.md")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn focus_sidebar_goes_to_the_field_on_search_else_the_tree(cx: &mut TestAppContext) {
+        let (_, sidebar, cx) = wired(cx);
+        cx.update(|window, cx| {
+            sidebar.update(cx, |s, cx| {
+                s.open_search(None, window, cx);
+                s.view = View::Files;
+                s.focus_sidebar(window, cx);
+            });
+        });
+        assert!(cx.update(|window, cx| sidebar.read(cx).focus.is_focused(window)));
+        cx.update(|window, cx| {
+            sidebar.update(cx, |s, cx| {
+                s.view = View::Search;
+                s.focus_sidebar(window, cx);
+            });
+        });
+        assert!(field_focused(&sidebar, cx));
+    }
+}

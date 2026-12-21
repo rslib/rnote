@@ -181,6 +181,8 @@ pub struct Workspace {
     /// The focused pane's editor takes the keyboard when it shows: set by an action on
     /// the panes, cleared when the tree takes the keyboard.
     pub focus_note: bool,
+    /// The width the shell gives to a right panel beside the panes, in px.
+    right_inset: f32,
     /// Active inline title rename, if any.
     renaming_title: Option<TitleRename>,
     /// Active inline property edit, if any.
@@ -333,6 +335,7 @@ impl Workspace {
             id: cx.entity_id(),
             layout,
             focus_note: true,
+            right_inset: 0.0,
             renaming_title: None,
             editing_prop: None,
             raw_yaml: HashSet::new(),
@@ -480,6 +483,19 @@ impl Workspace {
     /// The pane area of the last frame, for the split rule; none before the first frame.
     pub fn area(&self) -> Option<PaneArea> {
         self.area
+    }
+
+    pub fn right_inset(&self) -> f32 {
+        self.right_inset
+    }
+
+    /// Takes `w` px off the right of the pane area, for a panel beside the panes.
+    pub fn set_right_inset(&mut self, w: f32, cx: &mut Context<Self>) {
+        if self.right_inset != w {
+            self.right_inset = w;
+            self.drop_peek(cx);
+            cx.notify();
+        }
     }
 
     pub fn sidebar_hidden(&self) -> bool {
@@ -837,7 +853,67 @@ impl Workspace {
         }
     }
 
-    fn focused_editor(&self) -> Option<Entity<EditorView>> {
+    /// The text of the focused pane's note: the open editor's, with unsaved edits, else the
+    /// vault's.
+    pub fn active_note_text(&self, cx: &App) -> Option<String> {
+        if let Some(ed) = self.focused_editor() {
+            return Some(ed.read(cx).text());
+        }
+        match self.vault.read(cx).notes.get(self.layout.current()?)? {
+            NoteBody::Text(t, _) | NoteBody::Lossy(t) => Some(t.to_string()),
+            _ => None,
+        }
+    }
+
+    /// Puts the caret at the start of `line` (0-based) in the focused pane's open note.
+    pub fn jump_active_line(&mut self, line: usize, cx: &mut Context<Self>) {
+        if let Some(view) = self.focused_editor() {
+            view.update(cx, |e, cx| e.go_to_line(line, cx));
+        }
+    }
+
+    /// Gives the keyboard to the focused pane's note; to its editor when that shows.
+    /// Returns false when no editor is open, so the caller must place the focus.
+    pub fn focus_active_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let focused = match self.focused_editor() {
+            Some(view) => {
+                window.focus(&view.focus_handle(cx), cx);
+                self.focus_note = false;
+                true
+            }
+            None => {
+                self.focus_note = true;
+                false
+            }
+        };
+        cx.notify();
+        focused
+    }
+
+    /// The focused pane's note path with a stamp that changes when its editor instance or
+    /// text does: `(editor_id, edit_gen)` when open, else `(None, content_hash)`.
+    pub fn active_note_key(&self, cx: &App) -> Option<(String, Option<gpui_kit::EntityId>, u64)> {
+        let path = self.layout.current()?;
+        if let Some(ed) = self.focused_editor() {
+            return Some((
+                path.to_string(),
+                Some(ed.entity_id()),
+                ed.read(cx).edit_gen(),
+            ));
+        }
+        let stamp = match self.vault.read(cx).notes.get(path)? {
+            NoteBody::Text(_, hash) => {
+                let mut h = std::hash::DefaultHasher::new();
+                std::hash::Hash::hash(&**hash, &mut h);
+                std::hash::Hasher::finish(&h)
+            }
+            NoteBody::Lossy(t) => t.len() as u64,
+            _ => return None,
+        };
+        Some((path.to_string(), None, stamp))
+    }
+
+    pub fn focused_editor(&self) -> Option<Entity<EditorView>> {
         let key = (self.layout.focused, self.layout.current()?.to_string());
         self.eds.open.get(&key).map(|ed| ed.view.clone())
     }
@@ -1017,6 +1093,11 @@ impl Workspace {
         if let Some(sub) = sub {
             self.caret_after_open(&path, Caret::Subpath(sub), cx);
         }
+    }
+
+    /// `open_link` for a link a panel names, such as `Note#Heading`.
+    pub fn open_link_target(&mut self, target: &str, split: bool, cx: &mut Context<Self>) {
+        self.open_link(target, split, cx);
     }
 
     /// A click on a row of Recent or the backlinks: opens the note, in a new pane with `split`.
@@ -2996,7 +3077,7 @@ impl Render for Workspace {
         let window_w = window.viewport_size().width.as_f32();
         let view_h = window.viewport_size().height;
         let docked = sidebar_beside(window_w, self.sidebar_hidden);
-        let avail = (window_w - if docked { SIDEBAR_W } else { 0.0 }).max(0.0);
+        let avail = (window_w - if docked { SIDEBAR_W } else { 0.0 } - self.right_inset).max(0.0);
         self.area = Some(PaneArea {
             w: avail,
             h: window.viewport_size().height.as_f32(),
