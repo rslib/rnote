@@ -1293,14 +1293,29 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.close_tab(cx));
+                this.restore_focus(window, cx);
             }))
             .on_action(cx.listener(|this, _: &GoBack, window, cx| {
                 this.close_finder(window, cx);
-                this.with_workspace(cx, |w, cx| w.walk(Walk::Back, cx));
+                let mut moved = false;
+                this.with_workspace(cx, |w, cx| {
+                    w.walk(Walk::Back, cx);
+                    moved = w.focus_note;
+                });
+                if moved {
+                    this.restore_focus(window, cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &GoForward, window, cx| {
                 this.close_finder(window, cx);
-                this.with_workspace(cx, |w, cx| w.walk(Walk::Forward, cx));
+                let mut moved = false;
+                this.with_workspace(cx, |w, cx| {
+                    w.walk(Walk::Forward, cx);
+                    moved = w.focus_note;
+                });
+                if moved {
+                    this.restore_focus(window, cx);
+                }
             }))
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
@@ -1325,22 +1340,27 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &FocusLeft, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.move_focus(Dir::Left, cx));
+                this.restore_focus(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusRight, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.move_focus(Dir::Right, cx));
+                this.restore_focus(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusUp, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.move_focus(Dir::Up, cx));
+                this.restore_focus(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusDown, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.move_focus(Dir::Down, cx));
+                this.restore_focus(window, cx);
             }))
             .on_action(cx.listener(|this, a: &SelectTab, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.select_tab(a.0, cx));
+                this.restore_focus(window, cx);
             }))
             .on_action(cx.listener(Self::on_move_tab))
             .on_action(cx.listener(|this, _: &OpenFinder, window, cx| {
@@ -1351,10 +1371,12 @@ impl Render for Shell {
                 this.with_workspace(cx, |w, cx| {
                     w.open_note(crate::tasks_view::TasksKind::Today.path(), cx);
                 });
+                this.restore_focus(window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenHistory, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.open_current_history(cx));
+                this.restore_focus(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
                 this.close_finder(window, cx);
@@ -2436,6 +2458,58 @@ mod tests {
             cx.update(|cx| cx.global::<Saved>().app.windows.len()),
             2,
             "a close that may yet be cancelled saves nothing"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn cmd_1_2_3_switches_tabs_across_tasks_and_notes_without_losing_focus(
+        cx: &mut TestAppContext,
+    ) {
+        let _vault = setup(cx);
+        let (win, ws) = window(cx);
+        cx.update(crate::actions::bind_keys);
+        ws.update(cx, |w, cx| {
+            w.open_note("A.md", cx);
+            w.open_note(crate::tasks_view::TasksKind::Today.path(), cx);
+            w.open_note("B.md", cx);
+            w.select_tab(1, cx);
+        });
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            ws.read_with(&vcx, |w, _| w.current().map(str::to_string))
+                .as_deref(),
+            Some("A.md")
+        );
+
+        vcx.simulate_keystrokes("cmd-2");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            ws.read_with(&vcx, |w, _| w.current().map(str::to_string))
+                .as_deref(),
+            Some(crate::tasks_view::TasksKind::Today.path())
+        );
+
+        vcx.simulate_keystrokes("cmd-3");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            ws.read_with(&vcx, |w, _| w.current().map(str::to_string))
+                .as_deref(),
+            Some("B.md"),
+            "cmd-3 must still work after switching onto a Tasks tab"
+        );
+
+        vcx.simulate_keystrokes("cmd-1");
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(
+            ws.read_with(&vcx, |w, _| w.current().map(str::to_string))
+                .as_deref(),
+            Some("A.md"),
+            "cmd-1 must switch back to tab 1"
         );
     }
 }

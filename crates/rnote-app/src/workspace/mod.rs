@@ -178,6 +178,7 @@ struct PropEdit {
 pub struct Workspace {
     vault: Entity<Vault>,
     id: EntityId,
+    focus: gpui_kit::FocusHandle,
     layout: Layout,
     /// The focused pane's editor takes the keyboard when it shows: set by an action on
     /// the panes, cleared when the tree takes the keyboard.
@@ -336,6 +337,7 @@ impl Workspace {
         Workspace {
             vault,
             id: cx.entity_id(),
+            focus: cx.focus_handle(),
             layout,
             focus_note: true,
             right_inset: 0.0,
@@ -2956,7 +2958,7 @@ impl Workspace {
                             );
                             ed.update(cx, |e, _| e.set_decor(Some(head), foot));
                             if v.focused
-                                && self.focus_note
+                                && (self.focus_note || self.focus.is_focused(window))
                                 && self.renaming_title.is_none()
                                 && self.editing_prop.is_none()
                                 && self.prompt_bar.is_none()
@@ -3262,6 +3264,15 @@ impl Render for Workspace {
             Some(v) => self.pane(v, &f, window, cx),
             None => self.node(&root, &panes, &f, window, cx),
         };
+        if self.focus_note
+            && self.renaming_title.is_none()
+            && self.editing_prop.is_none()
+            && self.prompt_bar.is_none()
+            && !self.task_input_focused(window, cx)
+        {
+            window.focus(&self.focus, cx);
+            self.focus_note = false;
+        }
         let main = v_flex()
             .flex_1()
             .min_w_0()
@@ -3269,6 +3280,7 @@ impl Render for Workspace {
             .children(header)
             .child(div().flex_1().min_h_0().child(body));
         h_flex()
+            .track_focus(&self.focus)
             .flex_1()
             .min_w_0()
             .h_full()
