@@ -484,6 +484,27 @@ fn get_or_open_doc<'a>(
     Ok((mtime_ns, &last.doc))
 }
 
+fn open_pdf_bytes(bytes: &[u8]) -> Result<Document, String> {
+    if bytes.is_empty() {
+        return Err("PDF is empty".to_string());
+    }
+    let doc = Document::from_bytes(bytes, "application/pdf")
+        .map_err(|e| format!("failed to open PDF from bytes: {e}"))?;
+    if !doc.is_pdf() {
+        return Err("file is not a valid PDF".to_string());
+    }
+    if doc.needs_password().unwrap_or(false) {
+        return Err("PDF requires a password".to_string());
+    }
+    let count = doc
+        .page_count()
+        .map_err(|e| format!("failed to count PDF pages: {e}"))?;
+    if count <= 0 {
+        return Err("PDF has no pages".to_string());
+    }
+    Ok(doc)
+}
+
 /// Extracts plain text for each non-empty page of an in-memory PDF, stopping early
 /// if `stop` is set. Opens the document directly from `bytes` so callers avoid path
 /// races and drop all MuPDF state as soon as this returns.
@@ -493,14 +514,10 @@ pub fn extract_pages_from_bytes(
     max_page_bytes: usize,
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<(Vec<(usize, String)>, bool), String> {
-    let doc = Document::from_bytes(bytes, "application/pdf")
-        .map_err(|e| format!("failed to open PDF from bytes: {e}"))?;
+    let doc = open_pdf_bytes(bytes)?;
     let count = doc
         .page_count()
         .map_err(|e| format!("failed to count PDF pages: {e}"))?;
-    if count <= 0 {
-        return Err("PDF has no pages".to_string());
-    }
     let page_limit = (count as usize).min(max_pages);
     let mut pages = Vec::new();
     let mut had_error = false;
@@ -590,11 +607,14 @@ fn flatten_outline(
     }
 }
 
-fn handle_meta(docs: &mut Vec<CachedDoc>, path: &Path) -> Result<PdfMeta, String> {
-    let (mtime_ns, doc) = get_or_open_doc(docs, path)?;
+fn meta_of_doc(doc: &Document, mtime_ns: i64) -> Result<PdfMeta, String> {
     let count = doc
         .page_count()
-        .map_err(|e| format!("failed to get page count: {e}"))? as usize;
+        .map_err(|e| format!("failed to get page count: {e}"))?;
+    if count <= 0 {
+        return Err("PDF has no pages".to_string());
+    }
+    let count = count as usize;
 
     let mut page_sizes = Vec::with_capacity(count);
     for idx in 0..count {
@@ -618,6 +638,92 @@ fn handle_meta(docs: &mut Vec<CachedDoc>, path: &Path) -> Result<PdfMeta, String
         outline,
         mtime_ns,
     })
+}
+
+/// Reads PDF page count, sizes and outline directly from in-memory bytes.
+pub fn meta_from_bytes(bytes: &[u8]) -> Result<PdfMeta, String> {
+    let doc = open_pdf_bytes(bytes)?;
+    meta_of_doc(&doc, 0)
+}
+
+/// Reads plain text for 1-based inclusive page range `from_page..=to_page` from
+/// in-memory PDF bytes, capping each page at `max_page_bytes`.
+pub fn read_pages_from_bytes(
+    bytes: &[u8],
+    from_page: usize,
+    to_page: usize,
+    max_page_bytes: usize,
+) -> Result<(usize, Vec<(usize, String)>), String> {
+    if from_page == 0 || to_page < from_page {
+        return Err("from_page must be >= 1 and to_page must be >= from_page".to_string());
+    }
+    let doc = open_pdf_bytes(bytes)?;
+    let count = doc
+        .page_count()
+        .map_err(|e| format!("failed to count PDF pages: {e}"))?;
+    let page_count = count as usize;
+    if to_page > page_count {
+        return Err(format!(
+            "page range {from_page}..={to_page} out of bounds (1..={page_count})"
+        ));
+    }
+    let mut pages = Vec::with_capacity(to_page - from_page + 1);
+    for page_num in from_page..=to_page {
+        let pdf_page = load_page_1based(&doc, page_num)?;
+        let text_page = pdf_page
+            .to_text_page(TextPageFlags::empty())
+            .map_err(|e| format!("failed to extract text on page {page_num}: {e}"))?;
+        let mut text = String::new();
+        for block in text_page.blocks() {
+            if block.r#type() != TextBlockType::Text {
+                continue;
+            }
+            let mut wrote_block = false;
+            for line in block.lines() {
+                let mut wrote_line = false;
+                for tc in line.chars() {
+                    if let Some(ch) = tc.char() {
+                        text.push(ch);
+                        wrote_line = true;
+                    }
+                }
+                if wrote_line {
+                    text.push('\n');
+                    wrote_block = true;
+                }
+            }
+            if wrote_block && !text.ends_with("\n\n") {
+                text.push('\n');
+            }
+            if text.len() >= max_page_bytes {
+                break;
+            }
+        }
+        if text.len() > max_page_bytes {
+            text.truncate(text.floor_char_boundary(max_page_bytes));
+        }
+        pages.push((page_num, text));
+    }
+    Ok((page_count, pages))
+}
+
+/// Searches in-memory PDF bytes for `query`, returning at most `max_hits` matches.
+pub fn search_from_bytes(
+    bytes: &[u8],
+    query: &str,
+    max_hits: usize,
+) -> Result<Vec<SearchHit>, String> {
+    let trimmed = query.trim();
+    if trimmed.is_empty() || max_hits == 0 {
+        return Ok(Vec::new());
+    }
+    let doc = open_pdf_bytes(bytes)?;
+    search_doc(&doc, trimmed, max_hits)
+}
+
+fn handle_meta(docs: &mut Vec<CachedDoc>, path: &Path) -> Result<PdfMeta, String> {
+    let (mtime_ns, doc) = get_or_open_doc(docs, path)?;
+    meta_of_doc(doc, mtime_ns)
 }
 
 fn render_region(
@@ -861,13 +967,7 @@ fn build_snippet(
     }
 }
 
-fn handle_search(
-    docs: &mut Vec<CachedDoc>,
-    path: &Path,
-    query: &str,
-    max_hits: usize,
-) -> Result<Vec<SearchHit>, String> {
-    let (_, doc) = get_or_open_doc(docs, path)?;
+fn search_doc(doc: &Document, query: &str, max_hits: usize) -> Result<Vec<SearchHit>, String> {
     let count = doc
         .page_count()
         .map_err(|e| format!("failed to get page count: {e}"))? as usize;
@@ -924,6 +1024,16 @@ fn handle_search(
     }
 
     Ok(results)
+}
+
+fn handle_search(
+    docs: &mut Vec<CachedDoc>,
+    path: &Path,
+    query: &str,
+    max_hits: usize,
+) -> Result<Vec<SearchHit>, String> {
+    let (_, doc) = get_or_open_doc(docs, path)?;
+    search_doc(doc, query, max_hits)
 }
 
 #[cfg(test)]

@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::{Entity, TestAppContext, VisualTestContext, WindowHandle};
+use gpui_kit::{
+    Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, Pixels, TestAppContext,
+    VisualTestContext, WindowHandle,
+};
 use rnote_client::proto::{ChangeRecord, Event, Presence, Suggestion};
 
 use super::windows::{draw, setup_at, window_at};
@@ -1548,5 +1551,66 @@ fn a_highlight_change_that_cannot_be_written_says_so(cx: &mut TestAppContext) {
         std::fs::read_to_string(d.root.join(DOC_NOTES)).unwrap(),
         doc_highlight("on disk"),
         "the file is as it was"
+    );
+}
+
+/// Draws until `selector` is on screen.
+fn until_drawn(d: &Dir, selector: &'static str, cx: &mut TestAppContext) -> Bounds<Pixels> {
+    for _ in 0..300 {
+        draw(d.w, cx);
+        if let Some(bounds) = VisualTestContext::from_window(d.w.into(), cx).debug_bounds(selector)
+        {
+            return bounds;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    panic!("{selector} never showed");
+}
+
+#[gpui_kit::test]
+fn a_pdf_card_on_a_board_draws_and_a_double_click_opens_its_page(cx: &mut TestAppContext) {
+    let board = r#"{"nodes":[{"id":"f","type":"file","path":"doc.pdf#page=2","x":0,"y":0,"w":280,"h":200}]}"#;
+    let d = dir_vault(&[("arch.rboard", board)], cx);
+    std::fs::write(
+        d.root.join("doc.pdf"),
+        crate::pdf_view::testing::sample_pdf(),
+    )
+    .unwrap();
+    d.vault.update(cx, |v, _| {
+        v.files = Arc::new(["arch.rboard", "doc.pdf"].iter().collect());
+    });
+    cx.executor().allow_parking();
+    let board = open_board(&d, cx);
+    let card = until_drawn(&d, "board-pdf-page", cx);
+    assert_eq!(board.read_with(cx, |b, _| b.thumb_count()), 1);
+
+    let mut window = VisualTestContext::from_window(d.w.into(), cx);
+    window.simulate_event(MouseDownEvent {
+        position: card.center(),
+        modifiers: Modifiers::default(),
+        button: MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    draw(d.w, cx);
+    assert_eq!(
+        d.ws.read_with(cx, |w, _| w.current().map(str::to_string))
+            .as_deref(),
+        Some("doc.pdf")
+    );
+    let view = pdf_view(&d, cx);
+    until_pdf_opens(&d, &view, cx);
+    assert_eq!(view.read_with(cx, |v, _| v.current_page()), 2);
+
+    d.ws.update(cx, |w, cx| {
+        w.layout.close(0, "arch.rboard");
+        w.layout_changed(cx);
+    });
+    draw(d.w, cx);
+    assert!(d.ws.read_with(cx, |w, _| w.boards.is_empty()));
+    assert_eq!(
+        board.read_with(cx, |b, _| b.thumb_count()),
+        0,
+        "a dropped board releases its thumbnails"
     );
 }

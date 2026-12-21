@@ -381,10 +381,8 @@ struct QueryState {
     rev: u64,
 }
 
-/// The first `max_bytes` of the note `rel` of the vault `root`, or `None` when it cannot be
-/// read, is not a regular file, is a symlink, or lies outside the vault once links resolve.
 /// Resolves a vault-relative PDF path, rejecting symlinks and escapes outside `root`.
-fn resolve_vault_pdf(root: &std::path::Path, rel: &str) -> Result<PathBuf, String> {
+pub(crate) fn resolve_vault_pdf(root: &std::path::Path, rel: &str) -> Result<PathBuf, String> {
     if rel.is_empty()
         || std::path::Path::new(rel).is_absolute()
         || rel
@@ -407,6 +405,8 @@ fn resolve_vault_pdf(root: &std::path::Path, rel: &str) -> Result<PathBuf, Strin
     Ok(canon)
 }
 
+/// The first `max_bytes` of the note `rel` of the vault `root`, or `None` when it cannot be
+/// read, is not a regular file, is a symlink, or lies outside the vault once links resolve.
 pub(crate) fn read_vault_head(
     root: &std::path::Path,
     rel: &str,
@@ -770,7 +770,7 @@ impl Workspace {
                 }
                 match change {
                     PathChange::Moved(from, to) => {
-                        self.rekey_boards(from, to);
+                        self.rekey_boards(from, to, cx);
                         self.drop_pdfs(from, cx);
                         let dir = format!("{to}/");
                         let moved: Vec<_> = self
@@ -786,12 +786,10 @@ impl Workspace {
                     PathChange::Deleted(gone) => {
                         self.drop_pdfs(gone, cx);
                         let dir = format!("{gone}/");
-                        self.boards.retain(|k, b| {
-                            if k.1 != *gone && !k.1.starts_with(&dir) {
-                                return true;
-                            }
-                            let v = b.view.read(cx);
-                            v.is_dirty() || v.has_conflict()
+                        self.retain_boards(cx, |k, v| {
+                            (k.1 != *gone && !k.1.starts_with(&dir))
+                                || v.is_dirty()
+                                || v.has_conflict()
                         });
                     }
                 }
@@ -808,7 +806,7 @@ impl Workspace {
 
     /// Board views of `from`, or of a file under the folder `from`, follow it to `to`, with
     /// their unsaved edits.
-    fn rekey_boards(&mut self, from: &str, to: &str) {
+    fn rekey_boards(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
         let dir = format!("{from}/");
         let moved: Vec<EdKey> = self
             .boards
@@ -821,7 +819,24 @@ impl Workspace {
                 continue;
             };
             let path = format!("{to}{}", &k.1[from.len()..]);
-            self.boards.insert((k.0, path), entry);
+            if let Some(replaced) = self.boards.insert((k.0, path), entry) {
+                replaced.view.update(cx, |b, cx| b.release_images(cx));
+            }
+        }
+    }
+
+    /// Drops the board views that `keep` refuses, and their PDF thumbnails from the GPU.
+    fn retain_boards(&mut self, cx: &mut Context<Self>, keep: impl Fn(&EdKey, &BoardView) -> bool) {
+        let gone: Vec<EdKey> = self
+            .boards
+            .iter()
+            .filter(|(k, b)| !keep(k, b.view.read(cx)))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in gone {
+            if let Some(entry) = self.boards.remove(&k) {
+                entry.view.update(cx, |b, cx| b.release_images(cx));
+            }
         }
     }
 
@@ -2688,8 +2703,9 @@ impl Workspace {
             peek: Some(peek),
             query: Some(query),
             vault_rev,
+            pdf: Some(self.pdf_service.clone()),
         };
-        view.update(cx, |b, _| b.set_context(ctx));
+        view.update(cx, |b, cx| b.set_context(ctx, cx));
         if v.focused
             && (self.focus_note || self.focus.is_focused(window))
             && self.renaming_title.is_none()
@@ -3519,10 +3535,7 @@ impl Workspace {
         }
         // A draft that waits on a conflict stays until its tab opens again.
         self.eds.retiring.retain(|ed| ed.view.read(cx).is_dirty());
-        self.boards.retain(|k, b| {
-            let v = b.view.read(cx);
-            open.contains(k) || v.is_dirty() || v.is_saving()
-        });
+        self.retain_boards(cx, |k, v| open.contains(k) || v.is_dirty() || v.is_saving());
         let gone_pdfs: Vec<EdKey> = self
             .pdfs
             .keys()

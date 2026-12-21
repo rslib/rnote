@@ -1327,6 +1327,13 @@ impl Vault {
                     self.read_note(&record.path, true, cx);
                 }
             }
+            "write"
+                if rnote_pdf::is_pdf_path(&record.path)
+                    || record.path.ends_with(".pdf.highlights.md") =>
+            {
+                self.content_rev = self.content_rev.wrapping_add(1);
+                cx.notify();
+            }
             _ => {}
         }
     }

@@ -3,6 +3,12 @@
 //! Usage: `rnote-mcp [--agent <id>] [--vault <path>]`. The agent ID falls back to
 //! `RNOTE_AGENT`, then to the MCP client's name.
 
+use std::ffi::CString;
+use std::fs::File;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -21,6 +27,7 @@ use rnote_core::{
     Board, BoardEdge, BoardLayoutMode, BoardNode, BoardNodeKind, PropNode, PropScalar, PropStep,
     TaskStatus,
 };
+use rnote_pdf::{HighlightColor, HighlightKind, PdfHighlight};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Mutex;
@@ -177,6 +184,191 @@ fn edit_property(text: &str, key: &str, value: Option<&Value>) -> Result<Option<
 
 const BOARD_ORIGIN: f32 = 60.0;
 const BOARD_STEP: f32 = 60.0;
+const MAX_PDF_BYTES: u64 = 100 * 1024 * 1024;
+const MAX_PDF_READ_PAGES: usize = 20;
+const MAX_PDF_PAGE_BYTES: usize = 64 * 1024;
+const DEFAULT_PDF_SEARCH_LIMIT: usize = 20;
+const MAX_PDF_SEARCH_LIMIT: usize = 100;
+
+fn check_pdf_path(path: &str) -> Result<(), Box<CallToolResult>> {
+    let valid_segments = !path.is_empty()
+        && !path.contains('\0')
+        && !path.contains('\\')
+        && !path.starts_with('/')
+        && path
+            .split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
+    if valid_segments && rnote_pdf::is_pdf_path(path) {
+        Ok(())
+    } else {
+        Err(Box::new(tool_error(bad(format!(
+            "{path:?} is not a valid relative .pdf path inside the vault"
+        )))))
+    }
+}
+
+fn openat_nofollow(dir: &OwnedFd, name: &str, flags: libc::c_int) -> std::io::Result<OwnedFd> {
+    let c_name = CString::new(name)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad path"))?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn open_pdf_no_symlink(vault_root: &Path, rel: &str) -> Result<Vec<u8>, Box<CallToolResult>> {
+    use std::io::Read;
+
+    let canon_root = std::fs::canonicalize(vault_root)
+        .map_err(|e| Box::new(tool_error(format!("io: vault root: {e}"))))?;
+    let root_file = File::open(&canon_root)
+        .map_err(|e| Box::new(tool_error(format!("io: vault root: {e}"))))?;
+    let mut dir = OwnedFd::from(root_file);
+    let mut parts = rel.split('/').peekable();
+    let mut opened = None;
+    while let Some(part) = parts.next() {
+        let flags = if parts.peek().is_some() {
+            libc::O_RDONLY | libc::O_DIRECTORY
+        } else {
+            libc::O_RDONLY | libc::O_NONBLOCK
+        };
+        let fd = match openat_nofollow(&dir, part, flags) {
+            Ok(fd) => fd,
+            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                return Err(Box::new(tool_error(format!(
+                    "denied: {rel} goes through a symlink"
+                ))));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Box::new(tool_error(format!("not_found: {rel}"))));
+            }
+            Err(e) => return Err(Box::new(tool_error(format!("io: {rel}: {e}")))),
+        };
+        if parts.peek().is_some() {
+            dir = fd;
+        } else {
+            opened = Some(File::from(fd));
+        }
+    }
+    let file = opened.ok_or_else(|| Box::new(tool_error(bad(format!("invalid path: {rel}")))))?;
+    let fmeta = file
+        .metadata()
+        .map_err(|e| Box::new(tool_error(format!("io: {rel}: {e}"))))?;
+    if !fmeta.is_file() {
+        return Err(Box::new(tool_error(bad(format!(
+            "{rel} is not a regular file"
+        )))));
+    }
+    if fmeta.len() == 0 {
+        return Err(Box::new(tool_error(bad(format!("{rel} is empty")))));
+    }
+    if fmeta.len() > MAX_PDF_BYTES {
+        return Err(Box::new(tool_error(bad(format!(
+            "{rel} exceeds the {} byte PDF limit",
+            MAX_PDF_BYTES
+        )))));
+    }
+    let joined = canon_root.join(rel);
+    let lmeta = std::fs::symlink_metadata(&joined)
+        .map_err(|e| Box::new(tool_error(format!("io: {rel}: {e}"))))?;
+    if lmeta.file_type().is_symlink() || lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
+        return Err(Box::new(tool_error(format!(
+            "denied: {rel} changed or goes through a symlink"
+        ))));
+    }
+    let canon = std::fs::canonicalize(&joined)
+        .map_err(|e| Box::new(tool_error(format!("io: {rel}: {e}"))))?;
+    if !canon.starts_with(&canon_root) || canon != joined {
+        return Err(Box::new(tool_error(format!(
+            "denied: {rel} resolves outside the vault"
+        ))));
+    }
+    // Reject paths whose platform bytes differ from the UTF-8 relative path.
+    if canon.as_os_str().as_bytes() != joined.as_os_str().as_bytes() {
+        return Err(Box::new(tool_error(format!(
+            "denied: {rel} resolves to a different path"
+        ))));
+    }
+    let mut bytes = Vec::with_capacity(fmeta.len().min(MAX_PDF_BYTES) as usize);
+    file.take(MAX_PDF_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| Box::new(tool_error(format!("io: {rel}: {e}"))))?;
+    if bytes.is_empty() {
+        return Err(Box::new(tool_error(bad(format!("{rel} is empty")))));
+    }
+    if bytes.len() as u64 > MAX_PDF_BYTES {
+        return Err(Box::new(tool_error(bad(format!(
+            "{rel} exceeds the {} byte PDF limit",
+            MAX_PDF_BYTES
+        )))));
+    }
+    Ok(bytes)
+}
+
+fn validate_highlight_rects(rects: &[[f32; 4]]) -> Result<(), String> {
+    if rects.is_empty() {
+        return Err(bad("rects must not be empty"));
+    }
+    for (i, r) in rects.iter().enumerate() {
+        if r.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) {
+            return Err(bad(format!(
+                "rects[{i}] values must be finite numbers in 0.0..=1.0"
+            )));
+        }
+        if r[2] <= 0.0 || r[3] <= 0.0 {
+            return Err(bad(format!("rects[{i}] width and height must be positive")));
+        }
+        if r[0] + r[2] > 1.0 + 1e-6 || r[1] + r[3] > 1.0 + 1e-6 {
+            return Err(bad(format!("rects[{i}] extends outside page bounds")));
+        }
+    }
+    Ok(())
+}
+
+fn highlight_json(h: &PdfHighlight) -> Value {
+    serde_json::json!({
+        "id": h.id,
+        "page": h.page,
+        "kind": h.kind.name(),
+        "color": h.color.name(),
+        "rects": h.rects,
+        "quote": h.quote,
+        "comment": h.comment,
+    })
+}
+
+fn finish_write_reply(
+    r: CallToolResult,
+    path: String,
+    extra: serde_json::Map<String, Value>,
+) -> CallToolResult {
+    if r.is_error == Some(true) {
+        return r;
+    }
+    let Ok(Value::Object(mut out)) = serde_json::from_str(&result_text(&r)) else {
+        return tool_error("engine: unexpected reply".into());
+    };
+    out.insert("path".into(), Value::String(path));
+    if out.contains_key("suggestion") {
+        out.insert("status".into(), Value::String("pending_suggestion".into()));
+        out.insert(
+            "note".into(),
+            Value::String(
+                "queued as a suggestion, not written to disk; wait for approval before dependent edits"
+                    .into(),
+            ),
+        );
+    }
+    out.extend(extra);
+    CallToolResult::success(vec![ContentBlock::text(Value::Object(out).to_string())])
+}
 
 fn check_board_path(path: &str) -> Result<(), Box<CallToolResult>> {
     if rnote_core::is_board_path(path) {
@@ -584,25 +776,7 @@ impl Server {
             },
         };
         let r = self.run(vault, op, ctx).await;
-        if r.is_error == Some(true) {
-            return r;
-        }
-        let Ok(Value::Object(mut out)) = serde_json::from_str(&result_text(&r)) else {
-            return tool_error("engine: unexpected reply".into());
-        };
-        out.insert("path".into(), Value::String(path));
-        if out.contains_key("suggestion") {
-            out.insert("status".into(), Value::String("pending_suggestion".into()));
-            out.insert(
-                "note".into(),
-                Value::String(
-                    "queued as a suggestion, not written to disk; wait for approval before dependent edits"
-                        .into(),
-                ),
-            );
-        }
-        out.extend(extra);
-        CallToolResult::success(vec![ContentBlock::text(Value::Object(out).to_string())])
+        finish_write_reply(r, path, extra)
     }
 
     /// Reads a board, applies `edit`, and saves it against the hash of the read
@@ -792,6 +966,139 @@ struct NoteSetPropertyArgs {
     key: String,
     /// A string, number, bool, list or map. Leave out or send null to remove the key.
     value: Option<Value>,
+    reason: Option<String>,
+}
+
+impl Server {
+    async fn vault_root(
+        &self,
+        vault: &Option<String>,
+        ctx: &RequestContext<RoleServer>,
+    ) -> Result<PathBuf, Box<CallToolResult>> {
+        let client_name = ctx.peer.peer_info().map(|i| i.client_info.name.clone());
+        let agent = self.agent.as_deref().or(client_name.as_deref());
+        let mut conn = self.conn.lock().await;
+        let conn = &mut *conn;
+        let mut resent = false;
+        loop {
+            if let Err(e) = self.ready(conn, agent).await {
+                conn.client = None;
+                return Err(Box::new(tool_error(format!("engine: {e}"))));
+            }
+            let Some(name) = vault.clone().or_else(|| conn.vault.clone()) else {
+                return Err(Box::new(tool_error(match &conn.open_error {
+                    Some(e) => format!("bad: --vault did not open: {e}"),
+                    None => "bad: name a vault, or start rnote-mcp with --vault".into(),
+                })));
+            };
+            let client = conn.client.as_mut().expect("ready connected");
+            match client.call_as::<Value>(None, agent, &Op::Status).await {
+                Ok(status) => {
+                    let root = status["vaults"].as_array().and_then(|list| {
+                        list.iter()
+                            .find(|v| v["name"].as_str() == Some(name.as_str()))
+                            .and_then(|v| v["path"].as_str())
+                    });
+                    return root
+                        .map(PathBuf::from)
+                        .ok_or_else(|| Box::new(tool_error(format!("not_found: vault {name}"))));
+                }
+                Err(CallError::Engine(e)) => {
+                    let kind = serde_json::to_value(e.kind).unwrap_or_default();
+                    return Err(Box::new(tool_error(format!(
+                        "{}: {}",
+                        kind.as_str().unwrap_or("error"),
+                        e.message
+                    ))));
+                }
+                Err(CallError::Unsent(_)) if !resent => {
+                    resent = true;
+                    conn.client = None;
+                }
+                Err(CallError::Io(e) | CallError::Unsent(e)) => {
+                    conn.client = None;
+                    return Err(Box::new(tool_error(format!("engine: {e}"))));
+                }
+            }
+        }
+    }
+
+    async fn resolve_readable_pdf(
+        &self,
+        vault: &Option<String>,
+        path: &str,
+        ctx: &RequestContext<RoleServer>,
+    ) -> Result<Vec<u8>, Box<CallToolResult>> {
+        check_pdf_path(path)?;
+        let root = self.vault_root(vault, ctx).await?;
+        let folder = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let list = self
+            .run(
+                vault.clone(),
+                Op::List {
+                    folder: folder.into(),
+                },
+                ctx,
+            )
+            .await;
+        if list.is_error == Some(true) {
+            return Err(Box::new(list));
+        }
+        let rows: Vec<Value> = serde_json::from_str(&result_text(&list))
+            .map_err(|e| Box::new(tool_error(format!("engine: {e}"))))?;
+        if !rows.iter().any(|r| r["path"].as_str() == Some(path)) {
+            return Err(Box::new(tool_error(format!(
+                "not_found: {path} is not visible in vault"
+            ))));
+        }
+        open_pdf_no_symlink(&root, path)
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct PdfPathArgs {
+    vault: Option<String>,
+    /// A relative `.pdf` path inside the vault.
+    path: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct PdfReadPagesArgs {
+    vault: Option<String>,
+    /// A relative `.pdf` path inside the vault.
+    path: String,
+    /// First 1-based page number to read.
+    from_page: usize,
+    /// Last 1-based page number to read (inclusive). Defaults to `from_page`.
+    to_page: Option<usize>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct PdfSearchArgs {
+    vault: Option<String>,
+    /// A relative `.pdf` path inside the vault.
+    path: String,
+    /// Non-empty text to search for inside the PDF.
+    query: String,
+    /// Maximum hits to return (default 20, max 100).
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct PdfAddHighlightArgs {
+    vault: Option<String>,
+    /// A relative `.pdf` path inside the vault.
+    path: String,
+    /// 1-based page number.
+    page: usize,
+    /// Highlight kind: `text` (default) or `area`.
+    kind: Option<String>,
+    /// Highlight color: `yellow` (default), `green`, `blue` or `red`.
+    color: Option<String>,
+    /// Normalized `[x, y, w, h]` rects in 0.0..=1.0 with positive width and height.
+    rects: Vec<[f32; 4]>,
+    quote: Option<String>,
+    comment: Option<String>,
     reason: Option<String>,
 }
 
@@ -1277,6 +1584,240 @@ impl Server {
             })))
         })
         .await
+    }
+
+    #[tool(
+        description = "Read the page count and outline (table of contents) of a .pdf file in the vault. Returns {path, page_count, outline: [{title, page, depth}]}."
+    )]
+    async fn pdf_outline(
+        &self,
+        Parameters(a): Parameters<PdfPathArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let pdf_bytes = match self.resolve_readable_pdf(&a.vault, &a.path, &ctx).await {
+            Ok(b) => b,
+            Err(r) => return *r,
+        };
+        let meta = match tokio::task::spawn_blocking(move || rnote_pdf::meta_from_bytes(&pdf_bytes))
+            .await
+        {
+            Ok(Ok(m)) => m,
+            Ok(Err(e)) => return tool_error(bad(e)),
+            Err(e) => return tool_error(format!("engine: {e}")),
+        };
+        let outline: Vec<Value> = meta
+            .outline
+            .into_iter()
+            .map(|e| serde_json::json!({ "title": e.title, "page": e.page, "depth": e.depth }))
+            .collect();
+        let out = serde_json::json!({
+            "path": a.path,
+            "page_count": meta.page_count,
+            "outline": outline,
+        });
+        CallToolResult::success(vec![ContentBlock::text(out.to_string())])
+    }
+
+    #[tool(
+        description = "Read text from a 1-based page range of a .pdf file (max 20 pages, 64 KiB per page). Returns {path, page_count, pages: [{page, text}]}."
+    )]
+    async fn pdf_read_pages(
+        &self,
+        Parameters(a): Parameters<PdfReadPagesArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let to_page = a.to_page.unwrap_or(a.from_page);
+        if a.from_page == 0 || to_page < a.from_page {
+            return tool_error(bad(
+                "from_page must be >= 1 and to_page must be >= from_page",
+            ));
+        }
+        let diff = to_page - a.from_page;
+        if diff >= MAX_PDF_READ_PAGES {
+            return tool_error(bad(format!(
+                "requested more than {MAX_PDF_READ_PAGES} pages; maximum is {MAX_PDF_READ_PAGES} pages per call"
+            )));
+        }
+        let pdf_bytes = match self.resolve_readable_pdf(&a.vault, &a.path, &ctx).await {
+            Ok(b) => b,
+            Err(r) => return *r,
+        };
+        let from = a.from_page;
+        let res = tokio::task::spawn_blocking(move || {
+            rnote_pdf::read_pages_from_bytes(&pdf_bytes, from, to_page, MAX_PDF_PAGE_BYTES)
+        })
+        .await;
+        let (page_count, raw_pages) = match res {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => return tool_error(bad(e)),
+            Err(e) => return tool_error(format!("engine: {e}")),
+        };
+        let pages: Vec<Value> = raw_pages
+            .into_iter()
+            .map(|(page, text)| serde_json::json!({ "page": page, "text": text }))
+            .collect();
+        let out = serde_json::json!({
+            "path": a.path,
+            "page_count": page_count,
+            "pages": pages,
+        });
+        CallToolResult::success(vec![ContentBlock::text(out.to_string())])
+    }
+
+    #[tool(
+        description = "Search text inside a .pdf file. Returns {path, hits: [{page, snippet, rects}]}."
+    )]
+    async fn pdf_search(
+        &self,
+        Parameters(a): Parameters<PdfSearchArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        if a.query.trim().is_empty() {
+            return tool_error(bad("query must not be empty"));
+        }
+        let limit = a
+            .limit
+            .unwrap_or(DEFAULT_PDF_SEARCH_LIMIT)
+            .min(MAX_PDF_SEARCH_LIMIT);
+        if limit == 0 {
+            return tool_error(bad("limit must be >= 1"));
+        }
+        let pdf_bytes = match self.resolve_readable_pdf(&a.vault, &a.path, &ctx).await {
+            Ok(b) => b,
+            Err(r) => return *r,
+        };
+        let query = a.query;
+        let hits = match tokio::task::spawn_blocking(move || {
+            rnote_pdf::search_from_bytes(&pdf_bytes, &query, limit)
+        })
+        .await
+        {
+            Ok(Ok(h)) => h,
+            Ok(Err(e)) => return tool_error(bad(e)),
+            Err(e) => return tool_error(format!("engine: {e}")),
+        };
+        let hits: Vec<Value> = hits
+            .into_iter()
+            .map(|h| serde_json::json!({ "page": h.page, "snippet": h.snippet, "rects": h.rects }))
+            .collect();
+        let out = serde_json::json!({ "path": a.path, "hits": hits });
+        CallToolResult::success(vec![ContentBlock::text(out.to_string())])
+    }
+
+    #[tool(
+        description = "Read highlights from a PDF's .highlights.md sidecar. Returns {path, sidecar_path, highlights: [{id, page, kind, color, rects, quote, comment}]}."
+    )]
+    async fn pdf_highlights(
+        &self,
+        Parameters(a): Parameters<PdfPathArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        if let Err(r) = self.resolve_readable_pdf(&a.vault, &a.path, &ctx).await {
+            return *r;
+        }
+        let sidecar = rnote_pdf::sidecar_path(&a.path);
+        let highlights = match self.read_note(&a.vault, &sidecar, &ctx).await {
+            Ok((_, text)) => rnote_pdf::parse_highlights(&text)
+                .iter()
+                .map(highlight_json)
+                .collect::<Vec<_>>(),
+            Err(r) if result_text(&r).starts_with("not_found") => Vec::new(),
+            Err(r) => return *r,
+        };
+        let out = serde_json::json!({
+            "path": a.path,
+            "sidecar_path": sidecar,
+            "highlights": highlights,
+        });
+        CallToolResult::success(vec![ContentBlock::text(out.to_string())])
+    }
+
+    #[tool(
+        description = "Append a highlight to a PDF's .highlights.md sidecar through the engine. Validates page bounds, normalized rects, kind and color."
+    )]
+    async fn pdf_add_highlight(
+        &self,
+        Parameters(a): Parameters<PdfAddHighlightArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        if a.page == 0 {
+            return tool_error(bad("page must be >= 1"));
+        }
+        if let Err(e) = validate_highlight_rects(&a.rects) {
+            return tool_error(e);
+        }
+        let kind = match a.kind.as_deref() {
+            None => HighlightKind::Text,
+            Some(s) => match HighlightKind::parse(s) {
+                Some(k) => k,
+                None => return tool_error(bad(format!("unknown kind {s:?}; use text or area"))),
+            },
+        };
+        let color = match a.color.as_deref() {
+            None => HighlightColor::Yellow,
+            Some(s) => match HighlightColor::parse(s) {
+                Some(c) => c,
+                None => {
+                    return tool_error(bad(format!(
+                        "unknown color {s:?}; use yellow, green, blue or red"
+                    )));
+                }
+            },
+        };
+        let pdf_bytes = match self.resolve_readable_pdf(&a.vault, &a.path, &ctx).await {
+            Ok(b) => b,
+            Err(r) => return *r,
+        };
+        let meta = match tokio::task::spawn_blocking(move || rnote_pdf::meta_from_bytes(&pdf_bytes))
+            .await
+        {
+            Ok(Ok(m)) => m,
+            Ok(Err(e)) => return tool_error(bad(e)),
+            Err(e) => return tool_error(format!("engine: {e}")),
+        };
+        if a.page > meta.page_count {
+            return tool_error(bad(format!(
+                "page {} out of range (1..={})",
+                a.page, meta.page_count
+            )));
+        }
+        let sidecar = rnote_pdf::sidecar_path(&a.path);
+        let (base, existing_md) = match self.read_note(&a.vault, &sidecar, &ctx).await {
+            Ok((h, text)) => (Some(h), text),
+            Err(r) if result_text(&r).starts_with("not_found") => (None, String::new()),
+            Err(r) => return *r,
+        };
+        let mut highlights = rnote_pdf::parse_highlights(&existing_md);
+        let id = rnote_pdf::next_highlight_id(&highlights);
+        let hl = PdfHighlight {
+            id: id.clone(),
+            page: a.page,
+            kind,
+            color,
+            rects: a.rects,
+            quote: a.quote.unwrap_or_default(),
+            comment: a.comment,
+        };
+        highlights.push(hl.clone());
+        let text = rnote_pdf::merge_highlights_into_markdown(&existing_md, &a.path, &highlights);
+        let op = match base {
+            Some(base) => Op::Write {
+                path: sidecar.clone(),
+                base,
+                text,
+                reason: a.reason,
+                lossy: false,
+            },
+            None => Op::Create {
+                path: sidecar.clone(),
+                text,
+                reason: a.reason,
+            },
+        };
+        let r = self.run(a.vault, op, &ctx).await;
+        let mut extra = json_map(highlight_json(&hl));
+        extra.insert("sidecar_path".into(), Value::String(sidecar));
+        finish_write_reply(r, a.path, extra)
     }
 
     #[tool(description = "Undo a change record. A rename undoes its whole group, links included.")]

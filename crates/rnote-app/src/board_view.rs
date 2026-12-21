@@ -2,9 +2,10 @@
 //! paper, and the miniature that `![[name.rboard]]` shows in a note.
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex};
@@ -12,14 +13,16 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, ContentMask, Context, CursorStyle, ElementId, Entity, EventEmitter,
     ExternalPaths, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Rgba, ScrollEvent, SharedString,
-    Stateful, Subscription, Task, Window, canvas, div, img, point, px, transparent_black,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, PathBuilder, Pixels, Point, RenderImage, Rgba,
+    ScrollEvent, SharedString, Stateful, Subscription, Task, Window, canvas, div, img, point, px,
+    transparent_black,
 };
 use rnote_core::{
     Board, BoardEdge, BoardNode, BoardNodeKind, BoardStroke, BoardStyle, EdgeRoute, EdgeSide,
     FillStyle, ShapeKind, StrokeStyle, board_bounds, import_excalidraw, import_json_canvas,
     parse_board,
 };
+use rnote_pdf::{PdfService, PdfTarget, TintMode, parse_highlights, parse_pdf_subpath};
 
 use crate::board_markdown;
 use crate::board_rough::{
@@ -33,8 +36,10 @@ use crate::editor::custom_blocks::{
 use crate::editor::{EditorStyle, PeekNote, QueryData, QueryProvider};
 use crate::fonts::UI;
 use crate::paths::Paths;
+use crate::pdf_view::render_image;
 use crate::style::{MEDIUM, SMALL_PX, UI_PX};
 use crate::theme::{Color, Look, Palette, fill, tint};
+use crate::workspace::{read_vault_head, resolve_vault_pdf};
 
 pub const ZOOM_MIN: f32 = 0.25;
 pub const ZOOM_MAX: f32 = 3.0;
@@ -164,8 +169,8 @@ pub enum BoardSel {
 pub enum BoardViewEvent {
     /// The serialized board to write.
     Save(String),
-    /// A note, a nested board or a table row was opened: a vault path, with `#subpath`
-    /// when the node names a heading or block.
+    /// A note, a nested board, a PDF or a table row was opened: a vault path, with
+    /// `#subpath` when the node names a heading, block, page or highlight.
     OpenNote(String),
     /// The board could not be saved, and why.
     Error(String),
@@ -195,6 +200,8 @@ pub struct BoardContext {
     /// Changes whenever the vault's files or loaded notes change: the views redraw the
     /// notes and boards they show only when it moves.
     pub vault_rev: u64,
+    /// Draws the thumbnails of the PDF cards; with none they show the file name.
+    pub pdf: Option<PdfService>,
 }
 
 enum Drag {
@@ -925,6 +932,13 @@ const COLOR_HINT: &str = "#hex, rgb(), hsl()";
 const UNDO_DEPTH: usize = 64;
 /// The default size of a file node that a paste or drop makes.
 const FILE_SIZE: (f32, f32) = (280.0, 200.0);
+
+const PDF_THUMBS: usize = 32;
+const PDF_PAGE_SCALE: f32 = 1.5;
+const PDF_CROP_SCALE: f32 = 2.0;
+/// The room kept around a highlight on its card, as a fraction of the page.
+const PDF_CROP_MARGIN: f32 = 0.04;
+const SIDECAR_MAX_BYTES: usize = 4 << 20;
 /// How far each of several dropped files sits from the one before, in board units.
 pub const DROP_STEP: f32 = 32.0;
 
@@ -1299,6 +1313,113 @@ fn note_target(path: &str, subpath: Option<&str>) -> String {
         Some(s) if !s.is_empty() => format!("{path}#{s}"),
         _ => path.to_string(),
     }
+}
+
+/// The PDF path and the `#` subpath of a File node's path, when it names a PDF.
+fn pdf_card(path: &str) -> Option<(&str, Option<&str>)> {
+    let (base, sub) = match path.split_once('#') {
+        Some((base, sub)) => (base, Some(sub)),
+        None => (path, None),
+    };
+    rnote_pdf::is_pdf_path(base).then_some((base, sub))
+}
+
+fn pdf_caption(base: &str, sub: Option<&str>, missing: bool) -> String {
+    let name = base.rsplit('/').next().unwrap_or(base);
+    let at = match sub.and_then(parse_pdf_subpath) {
+        Some(PdfTarget::Highlight(id)) if missing => format!("#{id} not found"),
+        Some(PdfTarget::Highlight(id)) => format!("#{id}"),
+        Some(PdfTarget::Page(page)) => format!("p. {page}"),
+        None => "p. 1".to_string(),
+    };
+    format!("{name} \u{b7} {at}")
+}
+
+fn card_tint(cx: &App) -> TintMode {
+    if cx.try_global::<Look>().is_some_and(Look::is_dark) {
+        TintMode::Tint
+    } else {
+        TintMode::Paper
+    }
+}
+
+/// The `[x, y, w, h]` that holds all of `rects` and the margin, inside the page.
+fn crop_around(rects: &[[f32; 4]]) -> Option<[f32; 4]> {
+    let [x0, y0, x1, y1] = rects
+        .iter()
+        .map(|&[x, y, w, h]| [x, y, x + w, y + h])
+        .reduce(|a, b| {
+            [
+                a[0].min(b[0]),
+                a[1].min(b[1]),
+                a[2].max(b[2]),
+                a[3].max(b[3]),
+            ]
+        })?;
+    let (x0, y0) = (
+        (x0 - PDF_CROP_MARGIN).clamp(0.0, 1.0),
+        (y0 - PDF_CROP_MARGIN).clamp(0.0, 1.0),
+    );
+    let (x1, y1) = (
+        (x1 + PDF_CROP_MARGIN).clamp(0.0, 1.0),
+        (y1 + PDF_CROP_MARGIN).clamp(0.0, 1.0),
+    );
+    (x1 > x0 && y1 > y0).then_some([x0, y0, x1 - x0, y1 - y0])
+}
+
+/// Finds the file, page and crop that `card` names in the vault `root`. A highlight that
+/// is not in the sidecar shows page 1.
+fn plan_shot(root: &Path, card: &str) -> Result<PdfShot, String> {
+    let (base, sub) = pdf_card(card).ok_or_else(|| format!("not a PDF: {card}"))?;
+    let file = resolve_vault_pdf(root, base)?;
+    let modified = file.metadata().and_then(|m| m.modified()).ok();
+    let (mut page, mut crop, mut missing) = (1, None, false);
+    match sub.and_then(parse_pdf_subpath) {
+        Some(PdfTarget::Page(n)) => page = n,
+        Some(PdfTarget::Highlight(id)) => {
+            let found = read_vault_head(root, &rnote_pdf::sidecar_path(base), SIDECAR_MAX_BYTES)
+                .and_then(|text| parse_highlights(&text).into_iter().find(|h| h.id == id))
+                .and_then(|h| Some((h.page, crop_around(&h.rects)?)));
+            match found {
+                Some((n, rect)) => (page, crop) = (n, Some(rect)),
+                None => missing = true,
+            }
+        }
+        None => {}
+    }
+    Ok(PdfShot {
+        file,
+        modified,
+        page,
+        crop,
+        missing,
+    })
+}
+
+/// Renders what `card` names, or nothing when that is still `seen`. Blocks on the PDF
+/// workers.
+fn draw_card(
+    service: &PdfService,
+    root: &Path,
+    card: &str,
+    tint: TintMode,
+    seen: Option<PdfShot>,
+) -> Drawn {
+    let Ok(shot) = plan_shot(root, card) else {
+        return Some((None, None));
+    };
+    if seen.as_ref() == Some(&shot) {
+        return None;
+    }
+    let image = match shot.crop {
+        Some(rect) => service
+            .render_crop(&shot.file, shot.page, rect, PDF_CROP_SCALE, tint)
+            .and_then(|page| render_image(&page)),
+        None => service
+            .render_page(&shot.file, shot.page, PDF_PAGE_SCALE, tint)
+            .and_then(|page| render_image(&page)),
+    };
+    Some((Some(shot), image.ok()))
 }
 
 /// The first free `Untitled.rboard`, `Untitled 2.rboard`, ... in the vault root.
@@ -1676,6 +1797,52 @@ impl Presses {
 /// A Note node's path and subpath.
 type ExcerptKey = (String, Option<String>);
 
+/// A File node's path as written, and the tint it is drawn with.
+type ThumbKey = (String, TintMode);
+
+/// What a PDF card draws: compared to tell when its thumbnail is out of date.
+#[derive(Clone, PartialEq)]
+struct PdfShot {
+    file: PathBuf,
+    modified: Option<SystemTime>,
+    page: usize,
+    /// `[x, y, w, h]` of the highlight, as fractions of the page.
+    crop: Option<[f32; 4]>,
+    /// The card names a highlight that the sidecar does not have.
+    missing: bool,
+}
+
+#[derive(Clone)]
+enum PdfFace {
+    Loading,
+    Shown(Arc<RenderImage>),
+    Failed,
+}
+
+struct PdfThumb {
+    face: PdfFace,
+    /// What `face` was drawn from; `None` before the first answer and after a bad path.
+    shot: Option<PdfShot>,
+    busy: bool,
+    /// The number of the last render asked for, so an older answer is dropped.
+    ask: u64,
+    /// The `vault_rev` it was last asked at.
+    rev: u64,
+    /// The last frame with a card of it on screen.
+    used: u64,
+}
+
+impl PdfThumb {
+    /// The face to show, and whether the card's highlight is missing.
+    fn answer(&self) -> (PdfFace, bool) {
+        let missing = self.shot.as_ref().is_some_and(|s| s.missing);
+        (self.face.clone(), missing)
+    }
+}
+
+/// What a render found and drew; `None` when nothing changed since the last one.
+type Drawn = Option<(Option<PdfShot>, Option<Arc<RenderImage>>)>;
+
 pub struct BoardView {
     board: Board,
     /// Why the file cannot be shown; the file is never written while this is set.
@@ -1714,6 +1881,10 @@ pub struct BoardView {
     /// The boards that Board nodes show, one level deep: they do not nest further.
     nested: HashMap<String, Option<Rc<Board>>>,
     images: HashMap<String, Option<PathBuf>>,
+    /// The thumbnails of the PDF cards, at most `PDF_THUMBS`.
+    thumbs: HashMap<ThumbKey, PdfThumb>,
+    thumb_asks: u64,
+    frame: u64,
     mono: SharedString,
     presses: Presses,
     /// The boards before each edit, newest last, and the boards that undo took off.
@@ -1737,6 +1908,8 @@ impl BoardView {
             Ok(b) => (b, None),
             Err(e) => (Board::default(), Some(e)),
         };
+        // A window that changes vaults drops its boards without a call to `release_images`.
+        cx.on_release(Self::drop_thumbs).detach();
         BoardView {
             board,
             error,
@@ -1763,6 +1936,9 @@ impl BoardView {
             excerpts: HashMap::new(),
             nested: HashMap::new(),
             images: HashMap::new(),
+            thumbs: HashMap::new(),
+            thumb_asks: 0,
+            frame: 0,
             mono: EditorStyle::default_light().mono_family,
             presses: Presses::default(),
             undo: Vec::new(),
@@ -1773,16 +1949,38 @@ impl BoardView {
 
     /// Tells the view where its vault is and how to read the notes, boards, images and
     /// `query` blocks of its nodes. The next frame draws them.
-    pub fn set_context(&mut self, ctx: BoardContext) {
-        let moved = self.ctx.vault_root != ctx.vault_root || self.ctx.path != ctx.path;
+    pub fn set_context(&mut self, ctx: BoardContext, cx: &mut Context<Self>) {
+        let vault_changed = self.ctx.vault_root != ctx.vault_root;
+        let moved = vault_changed || self.ctx.path != ctx.path;
         if moved {
             self.images.clear();
+        }
+        if vault_changed {
+            self.drop_thumbs(cx);
         }
         if moved || self.ctx.vault_rev != ctx.vault_rev {
             self.excerpts.clear();
             self.nested.clear();
         }
         self.ctx = ctx;
+    }
+
+    /// Drops every PDF thumbnail from the GPU, before the view goes away.
+    pub fn release_images(&mut self, cx: &mut Context<Self>) {
+        self.drop_thumbs(cx);
+    }
+
+    fn drop_thumbs(&mut self, cx: &mut App) {
+        for (_, thumb) in self.thumbs.drain() {
+            if let PdfFace::Shown(image) = thumb.face {
+                cx.drop_image(image, None);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn thumb_count(&self) -> usize {
+        self.thumbs.len()
     }
 
     /// The vault paths of the notes and boards that this board's nodes show, once each.
@@ -2546,6 +2744,11 @@ impl BoardView {
                                     Some(note_target(path, subpath.as_deref()))
                                 }
                                 BoardNodeKind::Board { path } if open => Some(path.clone()),
+                                BoardNodeKind::File { path }
+                                    if open && pdf_card(path).is_some() =>
+                                {
+                                    Some(path.clone())
+                                }
                                 _ => None,
                             };
                             if let Some(target) = target {
@@ -3350,6 +3553,104 @@ impl BoardView {
         abs
     }
 
+    /// The thumbnail of the PDF card `card`, asking for it when it is new or the vault
+    /// changed. `None` with no vault or PDF service, or with the cache full of cards on screen.
+    fn pdf_face(&mut self, card: &str, cx: &mut Context<Self>) -> Option<(PdfFace, bool)> {
+        let root = self.ctx.vault_root.clone()?;
+        let service = self.ctx.pdf.clone()?;
+        let key = (card.to_string(), card_tint(cx));
+        let rev = self.ctx.vault_rev;
+        let seen = match self.thumbs.get_mut(&key) {
+            Some(t) => {
+                t.used = self.frame;
+                if t.busy || t.rev == rev {
+                    return Some(t.answer());
+                }
+                t.shot.clone()
+            }
+            None => {
+                if !self.make_thumb_room(cx) {
+                    return None;
+                }
+                None
+            }
+        };
+        self.thumb_asks += 1;
+        let ask = self.thumb_asks;
+        let thumb = self.thumbs.entry(key.clone()).or_insert(PdfThumb {
+            face: PdfFace::Loading,
+            shot: None,
+            busy: false,
+            ask,
+            rev,
+            used: self.frame,
+        });
+        (thumb.busy, thumb.ask, thumb.rev) = (true, ask, rev);
+        let answer = thumb.answer();
+        cx.spawn(async move |this, cx| {
+            let tint = key.1;
+            let card = key.0.clone();
+            let drawn = cx
+                .background_executor()
+                .spawn(async move { draw_card(&service, &root, &card, tint, seen) })
+                .await;
+            this.update(cx, |this, cx| this.thumb_ready(key, ask, drawn, cx))
+                .ok();
+        })
+        .detach();
+        Some(answer)
+    }
+
+    /// Drops the thumbnail that was on screen longest ago when the cache is full. False
+    /// when each one is on screen now, so that cards past the cap do not evict each other.
+    fn make_thumb_room(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.thumbs.len() < PDF_THUMBS {
+            return true;
+        }
+        let oldest = self
+            .thumbs
+            .iter()
+            .filter(|(_, t)| t.used < self.frame)
+            .min_by_key(|(_, t)| t.used)
+            .map(|(k, _)| k.clone());
+        let Some(thumb) = oldest.and_then(|k| self.thumbs.remove(&k)) else {
+            return false;
+        };
+        if let PdfFace::Shown(image) = thumb.face {
+            cx.drop_image(image, None);
+        }
+        true
+    }
+
+    /// Keeps the answer to ask number `ask`; `drawn` is `None` when nothing changed.
+    fn thumb_ready(&mut self, key: ThumbKey, ask: u64, drawn: Drawn, cx: &mut Context<Self>) {
+        let Some(thumb) = self.thumbs.get_mut(&key).filter(|t| t.ask == ask) else {
+            return;
+        };
+        thumb.busy = false;
+        if let Some((shot, image)) = drawn {
+            thumb.shot = shot;
+            let face = image.map_or(PdfFace::Failed, PdfFace::Shown);
+            if let PdfFace::Shown(old) = std::mem::replace(&mut thumb.face, face) {
+                cx.drop_image(old, None);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Marks the thumbnails of the cards among `shown` as on screen in this frame.
+    fn touch_thumbs(&mut self, shown: &[usize], cx: &App) {
+        self.frame += 1;
+        let tint = card_tint(cx);
+        for &i in shown {
+            if let BoardNodeKind::File { path } = &self.board.nodes[i].kind
+                && let Some(thumb) = self.thumbs.get_mut(&(path.clone(), tint))
+            {
+                thumb.used = self.frame;
+            }
+        }
+    }
+
     fn query_data(&self, lang: &str) -> QueryData {
         match (&self.ctx.query, self.registry.uses_vault(lang)) {
             (Some(q), true) => q(),
@@ -3422,7 +3723,12 @@ impl BoardView {
             .child(body)
     }
 
-    fn file_el(&mut self, path: &str, z: f32, p: Palette) -> gpui_kit::Div {
+    fn file_el(&mut self, path: &str, z: f32, p: Palette, cx: &mut Context<Self>) -> gpui_kit::Div {
+        if let Some((base, sub)) = pdf_card(path)
+            && let Some((face, missing)) = self.pdf_face(path, cx)
+        {
+            return self.pdf_el(pdf_caption(base, sub, missing), face, z, p);
+        }
         if let Some(abs) = self.image_path(path) {
             return div().size_full().child(img(abs).w_full().h_full());
         }
@@ -3431,6 +3737,28 @@ impl BoardView {
             .gap(px(2.0 * z))
             .child(div().font_weight(MEDIUM).truncate().child(name))
             .child(self.muted_small(p, z).child(path.to_string()))
+    }
+
+    /// The page or highlight of a PDF over its one-line caption.
+    fn pdf_el(&self, caption: String, face: PdfFace, z: f32, p: Palette) -> gpui_kit::Div {
+        let note = |text: &str, id: &'static str| {
+            self.muted_small(p, z)
+                .debug_selector(move || id.into())
+                .child(text.to_string())
+        };
+        let body = match face {
+            PdfFace::Shown(image) => div()
+                .debug_selector(|| "board-pdf-page".into())
+                .size_full()
+                .child(img(image).size_full().object_fit(ObjectFit::Contain)),
+            PdfFace::Loading => note("Loading PDF...", "board-pdf-loading"),
+            PdfFace::Failed => note("PDF unavailable", "board-pdf-unavailable"),
+        };
+        v_flex()
+            .size_full()
+            .gap(px(2.0 * z))
+            .child(div().flex_1().min_h_0().child(body))
+            .child(self.muted_small(p, z).child(caption))
     }
 
     fn code_el(&self, lang: &str, source: &str, z: f32, p: Palette) -> gpui_kit::Div {
@@ -3573,7 +3901,7 @@ impl BoardView {
             }
             BoardNodeKind::Board { path } => el = el.child(self.board_el(path, z, p)),
             BoardNodeKind::File { path } => {
-                el = el.child(self.file_el(path, z, p));
+                el = el.child(self.file_el(path, z, p, cx));
             }
             BoardNodeKind::Link { url } => {
                 el = el
@@ -3820,6 +4148,7 @@ impl Render for BoardView {
                 self.visible(n.x, n.y, n.w, n.h)
             })
             .collect();
+        self.touch_thumbs(&shown, cx);
         let mut nodes: Vec<AnyElement> = Vec::with_capacity(shown.len());
         for i in shown {
             let n = self.board.nodes[i].clone();
@@ -5084,7 +5413,7 @@ mod tests {
 
     fn set_ctx(view: &Entity<BoardView>, ctx: BoardContext, cx: &mut VisualTestContext) {
         view.update(cx, |v, cx| {
-            v.set_context(ctx);
+            v.set_context(ctx, cx);
             cx.notify();
         });
         draw(cx);
@@ -5115,6 +5444,7 @@ mod tests {
             peek: Some(peek),
             query: Some(query),
             vault_rev: 0,
+            pdf: None,
         }
     }
 
@@ -6293,5 +6623,212 @@ mod tests {
         view.update(cx, |v, _| v.zoom = 0.5);
         draw(cx);
         assert_eq!(board_of(&view, cx).nodes.len(), 6);
+    }
+
+    fn pdf_dir() -> (tempfile::TempDir, BoardContext) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("paper.pdf"),
+            crate::pdf_view::testing::sample_pdf(),
+        )
+        .unwrap();
+        let ctx = BoardContext {
+            vault_root: Some(dir.path().to_path_buf()),
+            path: "arch.rboard".into(),
+            pdf: Some(PdfService::new()),
+            ..BoardContext::default()
+        };
+        (dir, ctx)
+    }
+
+    fn file_board(paths: &[&str]) -> String {
+        let nodes: Vec<String> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let x = 20 + 30 * i;
+                format!(
+                    r#"{{"id":"f{i}","type":"file","path":"{path}","x":{x},"y":60,"w":260,"h":200}}"#
+                )
+            })
+            .collect();
+        format!(r#"{{"nodes":[{}]}}"#, nodes.join(","))
+    }
+
+    /// Draws until no thumbnail waits for the PDF workers.
+    fn until_thumbs(view: &Entity<BoardView>, cx: &mut VisualTestContext) {
+        for _ in 0..300 {
+            draw(cx);
+            if view.read_with(cx, |v, _| v.thumbs.values().all(|t| !t.busy)) {
+                draw(cx);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("a thumbnail never answered");
+    }
+
+    fn thumb(
+        view: &Entity<BoardView>,
+        path: &str,
+        cx: &mut VisualTestContext,
+    ) -> (PdfFace, Option<PdfShot>) {
+        view.read_with(cx, |v, _| {
+            let t = &v.thumbs[&(path.to_string(), TintMode::Paper)];
+            (t.face.clone(), t.shot.clone())
+        })
+    }
+
+    fn shown(face: PdfFace) -> Arc<RenderImage> {
+        match face {
+            PdfFace::Shown(image) => image,
+            PdfFace::Loading => panic!("still loading"),
+            PdfFace::Failed => panic!("failed"),
+        }
+    }
+
+    fn open_pdf_board<'a>(
+        paths: &[&str],
+        ctx: &BoardContext,
+        cx: &'a mut TestAppContext,
+    ) -> (Entity<BoardView>, &'a mut VisualTestContext) {
+        cx.executor().allow_parking();
+        let (view, cx, _) = open(&file_board(paths), cx);
+        set_ctx(&view, ctx.clone(), cx);
+        until_thumbs(&view, cx);
+        (view, cx)
+    }
+
+    #[gpui_kit::test]
+    fn a_pdf_card_draws_its_page_once_and_keeps_the_image(cx: &mut TestAppContext) {
+        let (_dir, ctx) = pdf_dir();
+        let (view, cx) = open_pdf_board(&["paper.pdf#page=2"], &ctx, cx);
+        let (face, shot) = thumb(&view, "paper.pdf#page=2", cx);
+        let image = shown(face);
+        assert_eq!(shot.map(|s| (s.page, s.crop)), Some((2, None)));
+        assert!(cx.debug_bounds("board-pdf-page").is_some());
+
+        for _ in 0..3 {
+            view.update(cx, |_, cx| cx.notify());
+            draw(cx);
+        }
+        assert_eq!(view.read_with(cx, |v, _| v.thumb_asks), 1);
+        assert_eq!(shown(thumb(&view, "paper.pdf#page=2", cx).0).id, image.id);
+
+        view.update(cx, |v, cx| v.release_images(cx));
+        assert_eq!(view.read_with(cx, |v, _| v.thumb_count()), 0);
+    }
+
+    #[gpui_kit::test]
+    fn a_missing_or_outside_pdf_shows_the_fallback_and_is_asked_once(cx: &mut TestAppContext) {
+        let (dir, ctx) = pdf_dir();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("out.pdf");
+        std::fs::write(&target, crate::pdf_view::testing::sample_pdf()).unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join("link.pdf")).unwrap();
+        let absolute = target.to_str().unwrap().to_string();
+        let paths = ["gone.pdf", "link.pdf", "../out.pdf", absolute.as_str()];
+        let (view, cx) = open_pdf_board(&paths, &ctx, cx);
+        for path in paths {
+            assert!(
+                matches!(thumb(&view, path, cx).0, PdfFace::Failed),
+                "{path}"
+            );
+        }
+        assert!(cx.debug_bounds("board-pdf-unavailable").is_some());
+        for _ in 0..3 {
+            view.update(cx, |_, cx| cx.notify());
+            draw(cx);
+        }
+        assert_eq!(view.read_with(cx, |v, _| v.thumb_asks), 4);
+    }
+
+    #[gpui_kit::test]
+    fn a_highlight_card_crops_to_it_and_follows_the_sidecar(cx: &mut TestAppContext) {
+        let (dir, ctx) = pdf_dir();
+        let card = "paper.pdf#hl-1";
+        let (view, cx) = open_pdf_board(&["paper.pdf#page=2", card], &ctx, cx);
+        let shot = thumb(&view, card, cx).1.unwrap();
+        assert_eq!((shot.page, shot.crop, shot.missing), (1, None, true));
+        let before = shown(thumb(&view, "paper.pdf#page=2", cx).0);
+
+        let side = rnote_pdf::serialize_highlights(
+            "paper.pdf",
+            &[rnote_pdf::PdfHighlight {
+                id: "hl-1".into(),
+                page: 2,
+                kind: rnote_pdf::HighlightKind::Area,
+                color: rnote_pdf::HighlightColor::Yellow,
+                rects: vec![[0.02, 0.2, 0.3, 0.1], [0.1, 0.35, 0.4, 0.05]],
+                quote: String::new(),
+                comment: None,
+            }],
+        );
+        std::fs::write(dir.path().join("paper.pdf.highlights.md"), side).unwrap();
+        let moved = BoardContext {
+            vault_rev: 1,
+            ..ctx.clone()
+        };
+        set_ctx(&view, moved, cx);
+        until_thumbs(&view, cx);
+        let (face, shot) = thumb(&view, card, cx);
+        let shot = shot.unwrap();
+        assert_eq!((shot.page, shot.missing), (2, false));
+        // The union of both rects with the margin, clamped at the left edge of the page.
+        let want = [0.0, 0.16, 0.54, 0.28];
+        let got = shot.crop.unwrap();
+        assert!(
+            got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5),
+            "{got:?}"
+        );
+        let page = shown(thumb(&view, "paper.pdf#page=2", cx).0);
+        assert_eq!(page.id, before.id, "an unchanged card is not drawn again");
+        let crop = shown(face);
+        assert_ne!(
+            crop.size(0).height.0 * page.size(0).width.0,
+            crop.size(0).width.0 * page.size(0).height.0,
+            "a crop does not have the shape of the page"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn more_pdf_cards_than_the_cap_do_not_evict_each_other(cx: &mut TestAppContext) {
+        let (_dir, ctx) = pdf_dir();
+        let names: Vec<String> = (0..PDF_THUMBS + 4).map(|i| format!("p{i}.pdf")).collect();
+        let paths: Vec<&str> = names.iter().map(String::as_str).collect();
+        let (view, cx) = open_pdf_board(&paths, &ctx, cx);
+        let on_screen = view.read_with(cx, |v, _| {
+            let nodes = v.board.nodes.iter();
+            nodes.filter(|n| v.visible(n.x, n.y, n.w, n.h)).count()
+        });
+        assert!(on_screen > PDF_THUMBS);
+        for _ in 0..3 {
+            view.update(cx, |_, cx| cx.notify());
+            until_thumbs(&view, cx);
+        }
+        assert_eq!(view.read_with(cx, |v, _| v.thumb_count()), PDF_THUMBS);
+        assert_eq!(view.read_with(cx, |v, _| v.thumb_asks), PDF_THUMBS as u64);
+
+        // A card that left the screen makes room for a new one.
+        view.update(cx, |v, cx| {
+            v.disk_changed(&file_board(&["new.pdf"]), "h1", cx);
+        });
+        until_thumbs(&view, cx);
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.thumb_count(), PDF_THUMBS);
+            let key = ("new.pdf".to_string(), TintMode::Paper);
+            assert!(v.thumbs.contains_key(&key));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_double_click_on_a_pdf_card_opens_it_at_its_subpath(cx: &mut TestAppContext) {
+        let json = file_board(&["paper.pdf#page=2"]);
+        let (view, cx, log) = open(&json, cx);
+        press(&view, (100.0, 100.0), 2, cx);
+        assert_eq!(
+            *log.borrow(),
+            [BoardViewEvent::OpenNote("paper.pdf#page=2".into())]
+        );
     }
 }

@@ -178,7 +178,11 @@ fn skips_unchanged_and_marks_empty_and_corrupt_pdfs() {
     assert_eq!(pdf_status(&db, "good.pdf").as_deref(), Some("ok"));
 
     fs::write(root.join("good.pdf"), build_pdf(&["gamma delta longer"])).unwrap();
-    v.observe("good.pdf").unwrap();
+    let rec_id = v.observe("good.pdf").unwrap();
+    assert!(
+        rec_id.is_some(),
+        "outside write to a PDF must emit a change record for live subscribers"
+    );
     let pending = v.index.pdfs_needing_index().unwrap();
     assert_eq!(pending.len(), 1);
     assert_eq!(pending[0].path, "good.pdf");

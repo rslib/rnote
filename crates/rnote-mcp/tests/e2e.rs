@@ -909,3 +909,367 @@ async fn structured_board_tools_build_and_lay_out_a_diagram() {
         .unwrap();
     c.call(None, None, &Op::Shutdown).await.unwrap();
 }
+
+fn build_test_pdf(pages: &[&str], outline: &[(&str, usize)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"%PDF-1.4\n");
+
+    let mut offsets = vec![0usize];
+    let mut push_obj = |id: usize, body: &str| {
+        offsets.resize(offsets.len().max(id + 1), 0);
+        offsets[id] = out.len();
+        out.extend_from_slice(format!("{id} 0 obj\n{body}\nendobj\n").as_bytes());
+    };
+
+    let page_count = pages.len();
+    let kids: Vec<String> = (0..page_count)
+        .map(|i| format!("{} 0 R", 4 + i * 2))
+        .collect();
+    let outlines_id = 4 + page_count * 2;
+    let first_item_id = outlines_id + 1;
+    let catalog = if outline.is_empty() {
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string()
+    } else {
+        format!("<< /Type /Catalog /Pages 2 0 R /Outlines {outlines_id} 0 R >>")
+    };
+
+    push_obj(1, &catalog);
+    push_obj(
+        2,
+        &format!(
+            "<< /Type /Pages /Kids [{}] /Count {page_count} >>",
+            kids.join(" ")
+        ),
+    );
+    push_obj(3, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>");
+
+    for (i, text) in pages.iter().enumerate() {
+        let page_id = 4 + i * 2;
+        let content_id = page_id + 1;
+        let escaped = text
+            .replace('\\', "\\\\")
+            .replace('(', "\\(")
+            .replace(')', "\\)");
+        let stream = format!("BT /F1 18 Tf 72 700 Td ({escaped}) Tj ET");
+        push_obj(
+            page_id,
+            &format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] \
+                 /Resources << /Font << /F1 3 0 R >> >> /Contents {content_id} 0 R >>"
+            ),
+        );
+        push_obj(
+            content_id,
+            &format!(
+                "<< /Length {} >>\nstream\n{stream}\nendstream",
+                stream.len()
+            ),
+        );
+    }
+
+    if !outline.is_empty() {
+        let last_item_id = first_item_id + outline.len() - 1;
+        push_obj(
+            outlines_id,
+            &format!(
+                "<< /Type /Outlines /First {first_item_id} 0 R /Last {last_item_id} 0 R /Count {} >>",
+                outline.len()
+            ),
+        );
+        for (i, (title, page_idx)) in outline.iter().enumerate() {
+            let id = first_item_id + i;
+            let page_id = 4 + page_idx * 2;
+            let mut extra = String::new();
+            if i > 0 {
+                extra.push_str(&format!(" /Prev {} 0 R", id - 1));
+            }
+            if i + 1 < outline.len() {
+                extra.push_str(&format!(" /Next {} 0 R", id + 1));
+            }
+            push_obj(
+                id,
+                &format!(
+                    "<< /Title ({title}) /Parent {outlines_id} 0 R{extra} \
+                     /Dest [{page_id} 0 R /Fit] >>"
+                ),
+            );
+        }
+    }
+
+    let xref_offset = out.len();
+    let total_objs = offsets.len();
+    out.extend_from_slice(format!("xref\n0 {total_objs}\n").as_bytes());
+    out.extend_from_slice(b"0000000000 65535 f \n");
+    for off in offsets.iter().skip(1) {
+        out.extend_from_slice(format!("{off:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!("trailer\n<< /Size {total_objs} /Root 1 0 R >>\nstartxref\n{xref_offset}\n%%EOF\n")
+            .as_bytes(),
+    );
+    out
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn structured_pdf_tools_read_search_and_highlight() {
+    let engine = engine_exe();
+    let data = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let pdf_bytes = build_test_pdf(
+        &[
+            "Chapter One alpha beta gamma",
+            "Chapter Two delta epsilon gamma",
+        ],
+        &[("Chapter One", 0), ("Chapter Two", 1)],
+    );
+    std::fs::create_dir_all(root.join("papers")).unwrap();
+    std::fs::create_dir_all(root.join("secret")).unwrap();
+    std::fs::create_dir_all(root.join(".rnote")).unwrap();
+    std::fs::write(root.join("papers/sample.pdf"), &pdf_bytes).unwrap();
+    std::fs::write(root.join("secret/hidden.pdf"), &pdf_bytes).unwrap();
+    std::fs::write(outside.path().join("escape.pdf"), &pdf_bytes).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("escape.pdf"), root.join("link.pdf")).unwrap();
+    std::fs::write(
+        root.join(".rnote/rules.toml"),
+        "[folders.\"secret\"]\nread = \"deny\"\n",
+    )
+    .unwrap();
+    let _stop = StopEngine(run.path().to_path_buf());
+    let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
+        c.args(["--agent", "e2e", "--vault"])
+            .arg(&root)
+            .env("RNOTE_ENGINE", &engine)
+            .env("RNOTE_DATA_DIR", data.path())
+            .env("RNOTE_RUNTIME_DIR", run.path());
+    });
+    let a = Agent {
+        mcp: ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap(),
+    };
+
+    let tools: Vec<String> = a
+        .mcp
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    for t in [
+        "pdf_outline",
+        "pdf_read_pages",
+        "pdf_search",
+        "pdf_highlights",
+        "pdf_add_highlight",
+    ] {
+        assert!(tools.iter().any(|n| n == t), "{t} missing from {tools:?}");
+    }
+
+    let outline = a
+        .ok("pdf_outline", json!({ "path": "papers/sample.pdf" }))
+        .await;
+    assert_eq!(outline["path"], "papers/sample.pdf");
+    assert_eq!(outline["page_count"], 2);
+    assert_eq!(outline["outline"][0]["title"], "Chapter One");
+    assert_eq!(outline["outline"][0]["page"], 1);
+    assert_eq!(outline["outline"][0]["depth"], 0);
+    assert_eq!(outline["outline"][1]["title"], "Chapter Two");
+    assert_eq!(outline["outline"][1]["page"], 2);
+
+    let pages = a
+        .ok(
+            "pdf_read_pages",
+            json!({ "path": "papers/sample.pdf", "from_page": 1, "to_page": 2 }),
+        )
+        .await;
+    assert_eq!(pages["page_count"], 2);
+    assert_eq!(pages["pages"].as_array().unwrap().len(), 2);
+    assert_eq!(pages["pages"][0]["page"], 1);
+    assert!(
+        pages["pages"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("alpha beta gamma")
+    );
+    assert_eq!(pages["pages"][1]["page"], 2);
+    assert!(
+        pages["pages"][1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("delta epsilon")
+    );
+
+    let one_page = a
+        .ok(
+            "pdf_read_pages",
+            json!({ "path": "papers/sample.pdf", "from_page": 2 }),
+        )
+        .await;
+    assert_eq!(one_page["pages"].as_array().unwrap().len(), 1);
+    assert_eq!(one_page["pages"][0]["page"], 2);
+
+    let hits = a
+        .ok(
+            "pdf_search",
+            json!({ "path": "papers/sample.pdf", "query": "gamma", "limit": 10 }),
+        )
+        .await;
+    assert_eq!(hits["path"], "papers/sample.pdf");
+    let hit_list = hits["hits"].as_array().unwrap();
+    assert_eq!(hit_list.len(), 2);
+    assert_eq!(hit_list[0]["page"], 1);
+    assert_eq!(hit_list[1]["page"], 2);
+    assert!(hit_list[0]["snippet"].as_str().unwrap().contains("gamma"));
+    assert!(!hit_list[0]["rects"].as_array().unwrap().is_empty());
+
+    let empty_hl = a
+        .ok("pdf_highlights", json!({ "path": "papers/sample.pdf" }))
+        .await;
+    assert_eq!(empty_hl["path"], "papers/sample.pdf");
+    assert_eq!(empty_hl["sidecar_path"], "papers/sample.pdf.highlights.md");
+    assert_eq!(empty_hl["highlights"], json!([]));
+
+    let added = a
+        .ok(
+            "pdf_add_highlight",
+            json!({
+                "path": "papers/sample.pdf",
+                "page": 1,
+                "kind": "text",
+                "color": "green",
+                "rects": [[0.1, 0.1, 0.4, 0.05]],
+                "quote": "alpha beta gamma",
+                "comment": "key point",
+                "reason": "test highlight"
+            }),
+        )
+        .await;
+    assert_eq!(added["id"], "hl-1");
+    assert_eq!(added["path"], "papers/sample.pdf");
+    assert_eq!(added["sidecar_path"], "papers/sample.pdf.highlights.md");
+    assert_eq!(added["page"], 1);
+    assert!(root.join("papers/sample.pdf.highlights.md").exists());
+
+    let added2 = a
+        .ok(
+            "pdf_add_highlight",
+            json!({
+                "path": "papers/sample.pdf",
+                "page": 2,
+                "kind": "area",
+                "rects": [[0.2, 0.2, 0.3, 0.2]],
+                "comment": "figure box"
+            }),
+        )
+        .await;
+    assert_eq!(added2["id"], "hl-2");
+
+    let hl = a
+        .ok("pdf_highlights", json!({ "path": "papers/sample.pdf" }))
+        .await;
+    let hls = hl["highlights"].as_array().unwrap();
+    assert_eq!(hls.len(), 2);
+    assert_eq!(hls[0]["id"], "hl-1");
+    assert_eq!(hls[0]["kind"], "text");
+    assert_eq!(hls[0]["color"], "green");
+    assert_eq!(hls[0]["quote"], "alpha beta gamma");
+    assert_eq!(hls[0]["comment"], "key point");
+    assert_eq!(hls[1]["id"], "hl-2");
+    assert_eq!(hls[1]["kind"], "area");
+    assert_eq!(hls[1]["color"], "yellow");
+    assert_eq!(hls[1]["comment"], "figure box");
+
+    for bad_path in ["../escape.pdf", "/etc/passwd.pdf", "note.md", ""] {
+        let e = a.err("pdf_outline", json!({ "path": bad_path })).await;
+        assert!(e.starts_with("bad"), "{bad_path:?}: {e}");
+    }
+    let e = a
+        .err("pdf_outline", json!({ "path": "secret/hidden.pdf" }))
+        .await;
+    assert!(
+        e.starts_with("denied") || e.starts_with("not_found"),
+        "hidden pdf: {e}"
+    );
+    let e = a
+        .err("pdf_highlights", json!({ "path": "secret/hidden.pdf" }))
+        .await;
+    assert!(
+        e.starts_with("denied") || e.starts_with("not_found"),
+        "hidden sidecar: {e}"
+    );
+    let e = a.err("pdf_outline", json!({ "path": "link.pdf" })).await;
+    assert!(
+        e.starts_with("denied") || e.starts_with("not_found"),
+        "symlink pdf: {e}"
+    );
+    let e = a
+        .err(
+            "pdf_search",
+            json!({ "path": "papers/sample.pdf", "query": "   " }),
+        )
+        .await;
+    assert!(e.starts_with("bad"), "{e}");
+    let e = a
+        .err(
+            "pdf_read_pages",
+            json!({ "path": "papers/sample.pdf", "from_page": 0 }),
+        )
+        .await;
+    assert!(e.starts_with("bad"), "{e}");
+    let e = a
+        .err(
+            "pdf_read_pages",
+            json!({ "path": "papers/sample.pdf", "from_page": 2, "to_page": 1 }),
+        )
+        .await;
+    assert!(e.starts_with("bad"), "{e}");
+    let e = a
+        .err(
+            "pdf_read_pages",
+            json!({ "path": "papers/sample.pdf", "from_page": 1, "to_page": 25 }),
+        )
+        .await;
+    assert!(e.starts_with("bad"), "{e}");
+    let e = a
+        .err(
+            "pdf_add_highlight",
+            json!({
+                "path": "papers/sample.pdf",
+                "page": 3,
+                "rects": [[0.1, 0.1, 0.2, 0.2]]
+            }),
+        )
+        .await;
+    assert!(e.starts_with("bad"), "{e}");
+    let e = a
+        .err(
+            "pdf_add_highlight",
+            json!({
+                "path": "papers/sample.pdf",
+                "page": 1,
+                "rects": [[0.8, 0.1, 0.5, 0.2]]
+            }),
+        )
+        .await;
+    assert!(e.starts_with("bad"), "{e}");
+    let e = a
+        .err(
+            "pdf_add_highlight",
+            json!({
+                "path": "papers/sample.pdf",
+                "page": 1,
+                "color": "purple",
+                "rects": [[0.1, 0.1, 0.2, 0.2]]
+            }),
+        )
+        .await;
+    assert!(e.starts_with("bad"), "{e}");
+
+    a.mcp.cancel().await.unwrap();
+    let mut c = Client::connect_to(&run.path().join("engine.sock"))
+        .await
+        .unwrap();
+    c.call(None, None, &Op::Shutdown).await.unwrap();
+}

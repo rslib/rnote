@@ -1079,8 +1079,30 @@ impl Vault {
         };
         let meta = FileMeta::of(&file.metadata()?);
         if !text {
-            if row.is_none_or(|r| r.size != meta.size || r.mtime_ns != meta.mtime_ns) {
+            if row
+                .as_ref()
+                .is_none_or(|r| r.size != meta.size || r.mtime_ns != meta.mtime_ns)
+            {
+                let kind = if row.is_some() {
+                    Kind::Write
+                } else {
+                    Kind::Create
+                };
                 self.index.apply(vec![Update::attachment(rel, meta)])?;
+                if rnote_pdf::is_pdf_path(rel) {
+                    let id = self.history.record_quiet(&NewRecord {
+                        group: None,
+                        kind,
+                        path: rel,
+                        path2: None,
+                        parent: None,
+                        new: None,
+                        writer: &outside,
+                        reason: None,
+                    })?;
+                    self.history.publish()?;
+                    return Ok(Some(id));
+                }
             }
             return Ok(None);
         }

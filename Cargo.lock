@@ -6774,6 +6774,7 @@ dependencies = [
  "rmcp",
  "rnote-client",
  "rnote-core",
+ "rnote-pdf",
  "schemars",
  "serde",
  "serde_json",

@@ -264,7 +264,7 @@ fn is_dark(cx: &App) -> bool {
 }
 
 /// BGRA pixels are the order that `RenderImage` keeps, though the buffer type says RGBA.
-fn render_image(page: &RenderedPage) -> Result<Arc<RenderImage>, String> {
+pub(crate) fn render_image(page: &RenderedPage) -> Result<Arc<RenderImage>, String> {
     let buf = image::RgbaImage::from_raw(page.width, page.height, page.bgra.clone())
         .ok_or_else(|| "rendered page has the wrong size".to_string())?;
     Ok(Arc::new(RenderImage::new(vec![image::Frame::new(buf)])))
