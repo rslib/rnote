@@ -756,6 +756,99 @@ fn empty_board() -> String {
     rnote_core::serialize_board(&rnote_core::Board::default()).unwrap()
 }
 
+fn file_nodes(
+    view: &Entity<crate::board_view::BoardView>,
+    cx: &mut TestAppContext,
+) -> Vec<(String, f32, f32)> {
+    let board = rnote_core::parse_board(&view.read_with(cx, |b, _| b.text())).unwrap();
+    board
+        .nodes
+        .into_iter()
+        .filter_map(|n| match n.kind {
+            rnote_core::BoardNodeKind::File { path } => {
+                Some((path, n.x + n.w / 2.0, n.y + n.h / 2.0))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn a_pasted_image_on_a_board_lands_in_attachments_and_adds_a_file_node(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("arch.rboard", &empty_board())], cx);
+    let view = open_board(&d, cx);
+    view.update(cx, |_, cx| {
+        cx.emit(BoardViewEvent::PasteImage {
+            world: [100.0, 50.0],
+            bytes: vec![1, 2, 3],
+            ext: "png".into(),
+        })
+    });
+    cx.run_until_parked();
+
+    let names = files_in(&d.root.join("attachments"));
+    assert_eq!(names.len(), 1);
+    assert!(names[0].starts_with("Pasted image ") && names[0].ends_with(".png"));
+    assert_eq!(
+        std::fs::read(d.root.join("attachments").join(&names[0])).unwrap(),
+        [1, 2, 3]
+    );
+    assert_eq!(
+        file_nodes(&view, cx),
+        [(format!("attachments/{}", names[0]), 100.0, 50.0)]
+    );
+    assert!(view.read_with(cx, |b, _| b.is_dirty()));
+}
+
+#[gpui_kit::test]
+fn dropped_files_on_a_board_become_file_nodes_that_step_apart(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("arch.rboard", &empty_board())], cx);
+    std::fs::create_dir(d.root.join("img")).unwrap();
+    std::fs::write(d.root.join("img/in.png"), b"in").unwrap();
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("out.pdf"), b"out").unwrap();
+    std::fs::create_dir(other.path().join("folder")).unwrap();
+    let view = open_board(&d, cx);
+    view.update(cx, |_, cx| {
+        cx.emit(BoardViewEvent::DropFiles {
+            world: [10.0, 20.0],
+            paths: vec![
+                d.root.join("img/in.png"),
+                other.path().join("folder"),
+                other.path().join("out.pdf"),
+            ],
+        })
+    });
+    cx.run_until_parked();
+
+    assert_eq!(files_in(&d.root.join("attachments")), ["out.pdf"]);
+    assert_eq!(
+        file_nodes(&view, cx),
+        [
+            ("img/in.png".to_string(), 10.0, 20.0),
+            ("attachments/out.pdf".to_string(), 42.0, 52.0),
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn a_paste_for_a_board_that_closed_adds_nothing(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("arch.rboard", &empty_board())], cx);
+    let view = open_board(&d, cx);
+    view.update(cx, |_, cx| {
+        cx.emit(BoardViewEvent::PasteImage {
+            world: [0.0, 0.0],
+            bytes: vec![1],
+            ext: "png".into(),
+        })
+    });
+    d.vault.update(cx, |_, cx| {
+        cx.emit(VaultEvent::Path(PathChange::Deleted("arch.rboard".into())))
+    });
+    cx.run_until_parked();
+    assert!(file_nodes(&view, cx).is_empty());
+}
+
 #[gpui_kit::test]
 fn a_dirty_board_counts_as_a_draft_and_flush_all_sends_it(cx: &mut TestAppContext) {
     let d = dir_vault(&[("arch.rboard", &empty_board())], cx);

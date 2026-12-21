@@ -10,16 +10,21 @@ use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Bounds, ContentMask, Context, CursorStyle, Entity, EventEmitter, FocusHandle,
-    Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, ScrollEvent, SharedString, Stateful, Subscription, Task, Window,
-    canvas, div, img, point, px, transparent_black,
+    AnyElement, App, Bounds, ContentMask, Context, CursorStyle, ElementId, Entity, EventEmitter,
+    ExternalPaths, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Rgba, ScrollEvent, SharedString,
+    Stateful, Subscription, Task, Window, canvas, div, img, point, px, transparent_black,
 };
 use rnote_core::{
-    Board, BoardEdge, BoardNode, BoardNodeKind, BoardStroke, EdgeRoute, EdgeSide, ShapeKind,
-    board_bounds, import_excalidraw, import_json_canvas, parse_board,
+    Board, BoardEdge, BoardNode, BoardNodeKind, BoardStroke, BoardStyle, EdgeRoute, EdgeSide,
+    FillStyle, ShapeKind, StrokeStyle, board_bounds, import_excalidraw, import_json_canvas,
+    parse_board,
 };
 
+use crate::board_rough::{
+    dash_polyline, hatch_polygon, hatch_rect, parse_hex_color, rough_polyline,
+    rounded_rect_polyline, seed_of,
+};
 use crate::editor::blocks::resolve_vault_image;
 use crate::editor::custom_blocks::{
     self, BlockCache, BlockContext, BlockRegistry, BlockStyle, EditSource, OpenRow,
@@ -56,6 +61,10 @@ const NODE_TEXT_PX: f32 = 14.0;
 const NODE_BORDER: f32 = 1.0;
 const SELECT_BORDER: f32 = 1.5;
 const GROUP_HEADER: f32 = 24.0;
+/// The default width (in px) of a shape's line and of an edge, and of a picked edge.
+const SHAPE_LINE: f32 = 1.5;
+const EDGE_LINE: f32 = 1.5;
+const EDGE_SELECTED: f32 = 2.0;
 const ARROW_HEAD: f32 = 12.0;
 const ARROW_SPREAD: f32 = 0.45;
 const ELLIPSE_STEPS: usize = 48;
@@ -66,6 +75,8 @@ const CURVE_REACH: f32 = 0.4;
 const STROKE_MIN_PX: f32 = 1.0;
 const MINI_PAD: f32 = 12.0;
 const MINI_SCALE_MAX: f32 = 1.5;
+/// The widest line (in px) that a miniature draws.
+const MINI_WIDTH_MAX: f32 = 3.0;
 /// Text smaller than this (in px) is not drawn.
 const TEXT_MIN_PX: f32 = 5.0;
 /// A block draws its content from this zoom up.
@@ -148,7 +159,7 @@ pub enum BoardSel {
     Stroke(String),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum BoardViewEvent {
     /// The serialized board to write.
     Save(String),
@@ -157,6 +168,17 @@ pub enum BoardViewEvent {
     OpenNote(String),
     /// The board could not be saved, and why.
     Error(String),
+    /// An image was pasted: store it, then add a file node at `world`.
+    PasteImage {
+        world: [f32; 2],
+        bytes: Vec<u8>,
+        ext: String,
+    },
+    /// Files were dropped or pasted: store them, then add a file node for each at `world`.
+    DropFiles {
+        world: [f32; 2],
+        paths: Vec<PathBuf>,
+    },
 }
 
 /// What a board reads besides its own file: the vault, to draw the notes, boards, images
@@ -214,6 +236,8 @@ struct Edit {
     single_line: bool,
     /// The field changed since it opened.
     dirty: bool,
+    /// The board as it was when the field opened: the undo step of what is typed.
+    before: Board,
     _blur: Subscription,
 }
 
@@ -602,6 +626,7 @@ fn push_node(board: &mut Board, prefix: &str, rect: [f32; 4], kind: BoardNodeKin
         h: rect[3],
         color: None,
         parent: None,
+        style: BoardStyle::default(),
         kind,
         extra: Default::default(),
     });
@@ -649,6 +674,7 @@ pub fn add_edge(board: &mut Board, from: &str, to: &str) -> Option<String> {
         to_arrow: true,
         label: None,
         color: None,
+        style: BoardStyle::default(),
         extra: Default::default(),
     });
     Some(id)
@@ -665,6 +691,7 @@ pub fn add_stroke(board: &mut Board, points: Vec<[f32; 2]>) -> Option<String> {
         points,
         width: 2.0,
         color: None,
+        style: BoardStyle::default(),
     });
     Some(id)
 }
@@ -867,6 +894,175 @@ pub fn resize_item(board: &mut Board, sel: &BoardSel, w: f32, h: f32) -> bool {
     true
 }
 
+/// How far a copy sits from its original, in board units.
+const DUPLICATE_SHIFT: f32 = 24.0;
+/// The radius of a rounded card or rectangle, in board units.
+const CORNER_RADIUS: f32 = 10.0;
+/// The share of its color that a solid fill shows.
+const SOLID_FILL_ALPHA: f32 = 0.18;
+const HATCH_PX: f32 = 1.0;
+/// The colors of the Stroke and Fill swatches in the style strip.
+const SWATCHES: [&str; 6] = [
+    "#e03131", "#e8590c", "#2f9e44", "#1971c2", "#7048e8", "#868e96",
+];
+const WIDTHS: [(&str, f32); 3] = [("S", 1.0), ("M", 2.0), ("L", 4.0)];
+const STYLE_H: f32 = 32.0;
+const SWATCH_PX: f32 = 14.0;
+/// The most snapshots that undo keeps.
+const UNDO_DEPTH: usize = 64;
+/// The default size of a file node that a paste or drop makes.
+const FILE_SIZE: (f32, f32) = (280.0, 200.0);
+/// How far each of several dropped files sits from the one before, in board units.
+pub const DROP_STEP: f32 = 32.0;
+
+/// One change that the style strip makes to the picked item.
+#[derive(Debug, Clone, PartialEq)]
+enum StyleEdit {
+    Stroke(Option<String>),
+    Fill(Option<String>),
+    FillStyle(FillStyle),
+    Width(Option<f32>),
+    Line(StrokeStyle),
+    Roughness(u8),
+    Rounded(bool),
+}
+
+/// Where a node goes in the paint order, which is its order in the board.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Layer {
+    Back,
+    Backward,
+    Forward,
+    Front,
+}
+
+fn style_of<'a>(board: &'a Board, sel: &BoardSel) -> Option<&'a BoardStyle> {
+    match sel {
+        BoardSel::Node(id) => board.nodes.iter().find(|n| n.id == *id).map(|n| &n.style),
+        BoardSel::Edge(id) => board.edges.iter().find(|e| e.id == *id).map(|e| &e.style),
+        BoardSel::Stroke(id) => board.strokes.iter().find(|s| s.id == *id).map(|s| &s.style),
+    }
+}
+
+fn style_mut<'a>(board: &'a mut Board, sel: &BoardSel) -> Option<&'a mut BoardStyle> {
+    match sel {
+        BoardSel::Node(id) => board
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == *id)
+            .map(|n| &mut n.style),
+        BoardSel::Edge(id) => board
+            .edges
+            .iter_mut()
+            .find(|e| e.id == *id)
+            .map(|e| &mut e.style),
+        BoardSel::Stroke(id) => board
+            .strokes
+            .iter_mut()
+            .find(|s| s.id == *id)
+            .map(|s| &mut s.style),
+    }
+}
+
+/// True for a node that a fill can cover: a card or a closed shape.
+fn fillable(n: &BoardNode) -> bool {
+    shape_of(n).is_none_or(|s| !is_line(s) && s != ShapeKind::Text)
+}
+
+/// True for a node with square corners that can round: a card or a rectangle.
+fn roundable(n: &BoardNode) -> bool {
+    shape_of(n).is_none_or(|s| s == ShapeKind::Rect)
+}
+
+fn node_of<'a>(board: &'a Board, sel: &BoardSel) -> Option<&'a BoardNode> {
+    match sel {
+        BoardSel::Node(id) => board.nodes.iter().find(|n| n.id == *id),
+        _ => None,
+    }
+}
+
+/// Applies a style change to an item; true when the item changed. A fill and rounded
+/// corners are for the nodes that can take them.
+fn set_style(board: &mut Board, sel: &BoardSel, edit: StyleEdit) -> bool {
+    let node = node_of(board, sel);
+    let allowed = match edit {
+        StyleEdit::Fill(_) | StyleEdit::FillStyle(_) => node.is_some_and(fillable),
+        StyleEdit::Rounded(_) => node.is_some_and(roundable),
+        _ => true,
+    };
+    if !allowed {
+        return false;
+    }
+    let Some(style) = style_mut(board, sel) else {
+        return false;
+    };
+    let before = style.clone();
+    match edit {
+        StyleEdit::Stroke(c) => style.stroke = c,
+        StyleEdit::Fill(c) => style.fill = c,
+        StyleEdit::FillStyle(f) => style.fill_style = f,
+        StyleEdit::Width(w) => style.stroke_width = w,
+        StyleEdit::Line(l) => style.stroke_style = l,
+        StyleEdit::Roughness(r) => style.roughness = r.min(2),
+        StyleEdit::Rounded(r) => style.rounded = r,
+    }
+    *style != before
+}
+
+/// Moves a node in the paint order; true when its place changed.
+fn move_layer(board: &mut Board, id: &str, to: Layer) -> bool {
+    let Some(i) = board.nodes.iter().position(|n| n.id == id) else {
+        return false;
+    };
+    let last = board.nodes.len() - 1;
+    let j = match to {
+        Layer::Back => 0,
+        Layer::Backward => i.saturating_sub(1),
+        Layer::Forward => (i + 1).min(last),
+        Layer::Front => last,
+    };
+    if i == j {
+        return false;
+    }
+    let n = board.nodes.remove(i);
+    board.nodes.insert(j, n);
+    true
+}
+
+/// The id prefix of `id` without its number: `shape` for `shape-3`.
+fn id_prefix(id: &str) -> &str {
+    id.rsplit_once('-')
+        .filter(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .map_or("node", |(p, _)| p)
+}
+
+/// Copies a node or a stroke, shifted down and right, with a new id on top of the others.
+fn duplicate_item(board: &mut Board, sel: &BoardSel) -> Option<BoardSel> {
+    match sel {
+        BoardSel::Node(id) => {
+            let mut n = board.nodes.iter().find(|n| n.id == *id)?.clone();
+            n.id = next_id(board, id_prefix(id));
+            n.x += DUPLICATE_SHIFT;
+            n.y += DUPLICATE_SHIFT;
+            let copy = BoardSel::Node(n.id.clone());
+            board.nodes.push(n);
+            Some(copy)
+        }
+        BoardSel::Stroke(id) => {
+            let mut s = board.strokes.iter().find(|s| s.id == *id)?.clone();
+            s.id = next_id(board, "stroke");
+            for p in &mut s.points {
+                p[0] += DUPLICATE_SHIFT;
+                p[1] += DUPLICATE_SHIFT;
+            }
+            let copy = BoardSel::Stroke(s.id.clone());
+            board.strokes.push(s);
+            Some(copy)
+        }
+        BoardSel::Edge(_) => None,
+    }
+}
+
 fn sel_exists(board: &Board, sel: &BoardSel) -> bool {
     match sel {
         BoardSel::Node(id) => board.nodes.iter().any(|n| n.id == *id),
@@ -922,8 +1118,18 @@ fn preset_color(c: &str) -> Option<Color> {
     Some(Color(hex))
 }
 
-fn item_color(c: &Option<String>, default: Hsla) -> Hsla {
-    c.as_deref().and_then(preset_color).map_or(default, fill)
+fn image_ext(format: gpui_kit::ImageFormat) -> &'static str {
+    use gpui_kit::ImageFormat as F;
+    match format {
+        F::Png => "png",
+        F::Jpeg => "jpeg",
+        F::Webp => "webp",
+        F::Gif => "gif",
+        F::Svg => "svg",
+        F::Bmp => "bmp",
+        F::Tiff => "tiff",
+        _ => "png",
+    }
 }
 
 fn stem(path: &str) -> &str {
@@ -1099,9 +1305,206 @@ fn paint_world_polylines(
     }
 }
 
+/// A color from a hex string, or a canvas preset.
+fn color_of(c: &str) -> Option<Hsla> {
+    parse_hex_color(c).or_else(|| preset_color(c).map(fill))
+}
+
+fn faded(mut c: Hsla, opacity: Option<f32>) -> Hsla {
+    c.a *= opacity.unwrap_or(1.0).clamp(0.0, 1.0);
+    c
+}
+
+/// `top` laid over the opaque `ground`.
+fn over(top: Hsla, ground: Hsla) -> Hsla {
+    let (t, g) = (Rgba::from(top), Rgba::from(ground));
+    let mix = |a: f32, b: f32| a * t.a + b * (1.0 - t.a);
+    Rgba {
+        r: mix(t.r, g.r),
+        g: mix(t.g, g.g),
+        b: mix(t.b, g.b),
+        a: 1.0,
+    }
+    .into()
+}
+
+/// How a line of an item is drawn: the color and opacity, the width in px and in board
+/// units, the dash pattern and the roughness.
+struct Pen {
+    color: Hsla,
+    px: f32,
+    world: f32,
+    line: StrokeStyle,
+    rough: u8,
+}
+
+impl Pen {
+    /// The pen of an item's style. `legacy` is the item's old `color`. A width that the
+    /// style sets grows with the zoom; `default_w` grows with it only when `scales`.
+    fn of(
+        style: &BoardStyle,
+        legacy: &Option<String>,
+        default: Hsla,
+        default_w: f32,
+        scales: bool,
+        z: f32,
+    ) -> Pen {
+        let color = style
+            .stroke
+            .as_deref()
+            .and_then(color_of)
+            .or_else(|| legacy.as_deref().and_then(color_of))
+            .unwrap_or(default);
+        let px = match style.stroke_width {
+            Some(w) => (w * z).max(STROKE_MIN_PX),
+            None if scales => (default_w * z).max(STROKE_MIN_PX),
+            None => default_w,
+        };
+        Pen {
+            color: faded(color, style.opacity),
+            px,
+            world: style.stroke_width.unwrap_or(default_w),
+            line: style.stroke_style,
+            rough: style.roughness,
+        }
+    }
+
+    /// True when the line needs a path of its own: a border cannot draw it.
+    fn is_custom(&self) -> bool {
+        self.rough > 0 || self.line != StrokeStyle::Solid
+    }
+}
+
+/// Paints one board-space line by hand: wobbled, then dashed, as its pen says.
+fn paint_styled(
+    window: &mut Window,
+    origin: Point<Pixels>,
+    pan: [f32; 2],
+    zoom: f32,
+    line: &[[f32; 2]],
+    seed: u64,
+    pen: &Pen,
+) {
+    if !pen.is_custom() {
+        let pts: Vec<_> = line.iter().map(|&w| to_px(origin, pan, zoom, w)).collect();
+        paint_polyline(window, &pts, pen.px, pen.color);
+        return;
+    }
+    for pass in rough_polyline(seed, line, pen.rough) {
+        let pieces = dash_polyline(&pass, pen.line, pen.world);
+        paint_world_polylines(window, origin, pan, zoom, &pieces, pen.px, pen.color);
+    }
+}
+
+fn paint_filled(
+    window: &mut Window,
+    origin: Point<Pixels>,
+    pan: [f32; 2],
+    zoom: f32,
+    poly: &[[f32; 2]],
+    color: Hsla,
+) {
+    let mut pts = poly.iter().map(|&w| to_px(origin, pan, zoom, w));
+    let Some(first) = pts.next() else {
+        return;
+    };
+    let mut b = PathBuilder::fill();
+    b.move_to(first);
+    for p in pts {
+        b.line_to(p);
+    }
+    b.close();
+    if let Ok(path) = b.build() {
+        window.paint_path(path, color);
+    }
+}
+
+/// The closed outline of a node's box, round when the style says so.
+fn box_outline(n: &BoardNode) -> Vec<[f32; 2]> {
+    let (x0, y0, x1, y1) = norm(n.x, n.y, n.w, n.h);
+    if n.style.rounded {
+        rounded_rect_polyline(x0, y0, x1, y1, CORNER_RADIUS)
+    } else {
+        vec![[x0, y0], [x1, y0], [x1, y1], [x0, y1], [x0, y0]]
+    }
+}
+
 /// The outline polylines of a node: the shape of a Shape node, else its box.
 fn node_outline(n: &BoardNode) -> Vec<Vec<[f32; 2]>> {
-    shape_polylines(shape_of(n).unwrap_or(ShapeKind::Rect), n.x, n.y, n.w, n.h)
+    match shape_of(n) {
+        Some(ShapeKind::Rect) if n.style.rounded => vec![box_outline(n)],
+        Some(shape) => shape_polylines(shape, n.x, n.y, n.w, n.h),
+        None => vec![box_outline(n)],
+    }
+}
+
+/// The border pen of a card: a picked card keeps a color that its style sets.
+fn card_pen(n: &BoardNode, selected: bool, p: Palette, z: f32) -> Pen {
+    let mut pen = Pen::of(&n.style, &n.color, fill(p.hairline), NODE_BORDER, false, z);
+    if selected {
+        if n.style.stroke.is_none() {
+            pen.color = faded(fill(p.ink), n.style.opacity);
+        }
+        pen.px = pen.px.max(SELECT_BORDER);
+    }
+    pen
+}
+
+fn shape_pen(n: &BoardNode, selected: bool, p: Palette, z: f32) -> Pen {
+    let mut pen = Pen::of(&n.style, &n.color, fill(p.ink), SHAPE_LINE, false, z);
+    if selected && n.style.stroke.is_none() {
+        pen.color = faded(fill(p.ink), n.style.opacity);
+    }
+    pen
+}
+
+fn edge_pen(e: &BoardEdge, selected: bool, p: Palette, z: f32) -> Pen {
+    let mut pen = Pen::of(&e.style, &e.color, fill(p.muted), EDGE_LINE, false, z);
+    if selected {
+        if e.style.stroke.is_none() {
+            pen.color = faded(fill(p.ink), e.style.opacity);
+        }
+        pen.px = pen.px.max(EDGE_SELECTED);
+    }
+    pen
+}
+
+/// The hatch of a card as an element under its content.
+fn hatch_el(n: &BoardNode, color: Hsla, z: f32) -> AnyElement {
+    let lines = hatch_lines(n);
+    let (x0, y0, ..) = norm(n.x, n.y, n.w, n.h);
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let pan = [-x0 * z, -y0 * z];
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                paint_world_polylines(window, bounds.origin, pan, z, &lines, HATCH_PX, color);
+            });
+        },
+    )
+    .absolute()
+    .size_full()
+    .into_any_element()
+}
+
+/// The fill color of a node's style, before the tint of a solid fill.
+fn fill_color(style: &BoardStyle) -> Option<Hsla> {
+    style
+        .fill
+        .as_deref()
+        .and_then(color_of)
+        .map(|c| faded(c, style.opacity))
+}
+
+/// The hatch lines inside a node, in board space.
+fn hatch_lines(n: &BoardNode) -> Vec<Vec<[f32; 2]>> {
+    let (fs, rough, seed) = (n.style.fill_style, n.style.roughness, seed_of(&n.id));
+    if !n.style.rounded && matches!(shape_of(n), None | Some(ShapeKind::Rect)) {
+        let (x0, y0, x1, y1) = norm(n.x, n.y, n.w, n.h);
+        return hatch_rect(seed, x0, y0, x1, y1, fs, rough);
+    }
+    let poly = node_outline(n).into_iter().next().unwrap_or_default();
+    hatch_polygon(seed_of(&n.id), &poly, n.style.fill_style, n.style.roughness)
 }
 
 /// Paints a crisp miniature of `board` that fits `bounds`: node outlines, edges and
@@ -1125,20 +1528,36 @@ pub fn paint_miniature(board: &Board, bounds: Bounds<Pixels>, p: Palette, window
     let ink = tint(p.ink, 0.7);
     let muted = fill(p.muted);
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
+        let width = |style: &BoardStyle, base: f32| {
+            style
+                .stroke_width
+                .map_or(base, |w| (w * zoom).clamp(base, MINI_WIDTH_MAX))
+        };
         for e in &board.edges {
             if let Some(g) = edge_geometry(board, e, ARROW_HEAD / zoom.max(0.5)) {
-                paint_world_polylines(window, o, pan, zoom, &[g.route], 1.0, muted);
-                paint_world_polylines(window, o, pan, zoom, &g.heads, 1.0, muted);
+                let pen = Pen::of(&e.style, &e.color, muted, 1.0, false, zoom);
+                let w = width(&e.style, 1.0);
+                paint_world_polylines(window, o, pan, zoom, &[g.route], w, pen.color);
+                paint_world_polylines(window, o, pan, zoom, &g.heads, w, pen.color);
             }
         }
         for n in &board.nodes {
-            let color = item_color(&n.color, ink);
-            paint_world_polylines(window, o, pan, zoom, &node_outline(n), 1.0, color);
+            let pen = Pen::of(&n.style, &n.color, ink, 1.0, false, zoom);
+            let w = width(&n.style, 1.0);
+            if let Some(c) = fill_color(&n.style).filter(|_| n.style.fill_style == FillStyle::Solid)
+                && fillable(n)
+                && let Some(poly) = node_outline(n).first()
+            {
+                let tint = faded(c, Some(SOLID_FILL_ALPHA));
+                paint_filled(window, o, pan, zoom, poly, tint);
+            }
+            paint_world_polylines(window, o, pan, zoom, &node_outline(n), w, pen.color);
         }
         for s in &board.strokes {
             let lines = [s.points.clone()];
-            let color = item_color(&s.color, ink);
-            paint_world_polylines(window, o, pan, zoom, &lines, 1.5, color);
+            let pen = Pen::of(&s.style, &s.color, ink, 1.5, false, zoom);
+            let w = width(&s.style, 1.5);
+            paint_world_polylines(window, o, pan, zoom, &lines, w, pen.color);
         }
     });
 }
@@ -1210,6 +1629,9 @@ pub struct BoardView {
     images: HashMap<String, Option<PathBuf>>,
     mono: SharedString,
     presses: Presses,
+    /// The boards before each edit, newest last, and the boards that undo took off.
+    undo: Vec<Board>,
+    redo: Vec<Board>,
 }
 
 impl EventEmitter<BoardViewEvent> for BoardView {}
@@ -1254,6 +1676,8 @@ impl BoardView {
             images: HashMap::new(),
             mono: EditorStyle::default_light().mono_family,
             presses: Presses::default(),
+            undo: Vec::new(),
+            redo: Vec::new(),
         }
     }
 
@@ -1363,10 +1787,60 @@ impl BoardView {
                     self.selected = None;
                 }
                 self.edit = None;
+                self.undo.clear();
+                self.redo.clear();
             }
             Err(e) => self.error = Some(e),
         }
         self.last_text = text.to_string();
+    }
+
+    /// Keeps `before`, the board as it was ahead of an edit, as one undo step.
+    fn remember(&mut self, before: Board) {
+        if self.undo.len() == UNDO_DEPTH {
+            self.undo.remove(0);
+        }
+        self.undo.push(before);
+        self.redo.clear();
+    }
+
+    /// Runs an edit of the board and keeps one undo step when it changed something.
+    fn record(&mut self, edit: impl FnOnce(&mut Board) -> bool) -> bool {
+        let before = self.board.clone();
+        let changed = edit(&mut self.board);
+        if changed {
+            self.remember(before);
+        }
+        changed
+    }
+
+    fn step_history(&mut self, back: bool, cx: &mut Context<Self>) {
+        let (from, to) = if back {
+            (&mut self.undo, &mut self.redo)
+        } else {
+            (&mut self.redo, &mut self.undo)
+        };
+        let Some(board) = from.pop() else {
+            return;
+        };
+        to.push(std::mem::replace(&mut self.board, board));
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|s| !sel_exists(&self.board, s))
+        {
+            self.selected = None;
+        }
+        self.mark_dirty(cx);
+    }
+
+    /// Puts the board back as it was before the last edit.
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        self.step_history(true, cx);
+    }
+
+    fn redo(&mut self, cx: &mut Context<Self>) {
+        self.step_history(false, cx);
     }
 
     /// Keeps the edits here and the disk text apart, and stops autosave until the user picks.
@@ -1564,12 +2038,113 @@ impl BoardView {
 
     fn delete_selected(&mut self, cx: &mut Context<Self>) {
         if let Some(sel) = self.selected.take()
-            && delete_item(&mut self.board, &sel)
+            && self.record(|b| delete_item(b, &sel))
         {
             self.edit = None;
             self.mark_dirty(cx);
         }
         cx.notify();
+    }
+
+    /// Changes the style of the picked item.
+    fn apply_style(&mut self, edit: StyleEdit, cx: &mut Context<Self>) {
+        self.commit_edit(cx);
+        let Some(sel) = self.selected.clone() else {
+            return;
+        };
+        if self.record(|b| set_style(b, &sel, edit)) {
+            self.mark_dirty(cx);
+        }
+    }
+
+    /// Moves the picked node in the paint order.
+    fn set_layer(&mut self, to: Layer, cx: &mut Context<Self>) {
+        self.commit_edit(cx);
+        let Some(BoardSel::Node(id)) = self.selected.clone() else {
+            return;
+        };
+        if self.record(|b| move_layer(b, &id, to)) {
+            self.mark_dirty(cx);
+        }
+    }
+
+    /// Copies the picked node or stroke, shifted, and picks the copy.
+    fn duplicate_selected(&mut self, cx: &mut Context<Self>) {
+        self.commit_edit(cx);
+        let Some(sel) = self.selected.clone() else {
+            return;
+        };
+        let mut copy = None;
+        if self.record(|b| {
+            copy = duplicate_item(b, &sel);
+            copy.is_some()
+        }) {
+            self.selected = copy;
+            self.mark_dirty(cx);
+        }
+    }
+
+    /// Adds a file node for the vault file `path`, centered on `world`, and picks it.
+    /// Gives its id, or nothing when the board cannot be edited.
+    pub fn add_file_node(
+        &mut self,
+        path: String,
+        world: [f32; 2],
+        cx: &mut Context<Self>,
+    ) -> String {
+        if self.error.is_some() {
+            return String::new();
+        }
+        self.commit_edit(cx);
+        let (w, h) = FILE_SIZE;
+        let rect = [world[0] - w / 2.0, world[1] - h / 2.0, w, h];
+        self.images.remove(&path);
+        let mut id = String::new();
+        self.record(|b| {
+            id = push_node(b, "file", rect, BoardNodeKind::File { path });
+            true
+        });
+        self.selected = Some(BoardSel::Node(id.clone()));
+        self.mark_dirty(cx);
+        id
+    }
+
+    /// The middle of the visible board, in board coordinates.
+    fn view_center(&self) -> [f32; 2] {
+        screen_to_world(
+            self.pan,
+            self.zoom,
+            [self.viewport[0] / 2.0, self.viewport[1] / 2.0],
+        )
+    }
+
+    /// Sends an image or the files on the clipboard to the workspace, which stores them.
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        let world = self.view_center();
+        let files = item.entries().iter().find_map(|e| match e {
+            gpui_kit::ClipboardEntry::ExternalPaths(p) if !p.paths().is_empty() => {
+                Some(p.paths().to_vec())
+            }
+            _ => None,
+        });
+        if let Some(paths) = files {
+            cx.emit(BoardViewEvent::DropFiles { world, paths });
+            return;
+        }
+        let image = item.entries().iter().find_map(|e| match e {
+            gpui_kit::ClipboardEntry::Image(img) => Some(img),
+            _ => None,
+        });
+        if let Some(img) = image {
+            cx.emit(BoardViewEvent::PasteImage {
+                world,
+                bytes: img.bytes().to_vec(),
+                ext: image_ext(img.format()).into(),
+            });
+        }
     }
 
     fn set_tool(&mut self, tool: BoardTool, cx: &mut Context<Self>) {
@@ -1583,12 +2158,18 @@ impl BoardView {
         let Some(BoardSel::Edge(id)) = &self.selected else {
             return false;
         };
-        let Some(e) = self.board.edges.iter_mut().find(|e| e.id == *id) else {
-            return false;
-        };
-        e.route = next_route(e.route);
-        self.mark_dirty(cx);
-        true
+        let id = id.clone();
+        let turned = self.record(|b| {
+            let Some(e) = b.edges.iter_mut().find(|e| e.id == id) else {
+                return false;
+            };
+            e.route = next_route(e.route);
+            true
+        });
+        if turned {
+            self.mark_dirty(cx);
+        }
+        turned
     }
 
     /// Opens the inline field over a node that has text to edit.
@@ -1654,6 +2235,7 @@ impl BoardView {
             state,
             single_line,
             dirty: false,
+            before: self.board.clone(),
             _blur: blur,
         });
         cx.notify();
@@ -1672,6 +2254,9 @@ impl BoardView {
             .iter_mut()
             .find(|n| n.id == edit.node)
             .is_some_and(|n| set_edit_text(n, &value));
+        if self.board != edit.before {
+            self.remember(edit.before);
+        }
         if changed {
             self.mark_dirty(cx);
         }
@@ -1800,6 +2385,11 @@ impl BoardView {
         let at = self.world_at(e.position);
         let local = self.local(e.position);
         let zoom = self.zoom;
+        let unmoved = matches!(
+            self.drag,
+            Some(Drag::Move { moved: false, .. } | Drag::Resize { moved: false, .. })
+        );
+        let before = unmoved.then(|| self.board.clone());
         match self.drag.as_mut() {
             Some(Drag::Pan { mouse, pan }) => {
                 self.pan = [pan[0] + local[0] - mouse[0], pan[1] + local[1] - mouse[1]];
@@ -1838,6 +2428,15 @@ impl BoardView {
             }
             None => return,
         }
+        let moved = matches!(
+            self.drag,
+            Some(Drag::Move { moved: true, .. } | Drag::Resize { moved: true, .. })
+        );
+        if let Some(before) = before
+            && moved
+        {
+            self.remember(before);
+        }
         cx.notify();
     }
 
@@ -1853,8 +2452,12 @@ impl BoardView {
                 }
             }
             Drag::Pen { points } => {
-                if let Some(id) = add_stroke(&mut self.board, points) {
-                    self.selected = Some(BoardSel::Stroke(id));
+                let mut made = None;
+                if self.record(|b| {
+                    made = add_stroke(b, points);
+                    made.is_some()
+                }) {
+                    self.selected = made.map(BoardSel::Stroke);
                     self.mark_dirty(cx);
                 }
             }
@@ -1872,10 +2475,14 @@ impl BoardView {
                     HIT_SLOP_PX / self.zoom,
                 )
                 .map(|n| n.id.clone());
+                let mut made = None;
                 if let Some(to) = to
-                    && let Some(id) = add_edge(&mut self.board, &from, &to)
+                    && self.record(|b| {
+                        made = add_edge(b, &from, &to);
+                        made.is_some()
+                    })
                 {
-                    self.selected = Some(BoardSel::Edge(id));
+                    self.selected = made.map(BoardSel::Edge);
                     self.tool = BoardTool::Select;
                     self.mark_dirty(cx);
                 }
@@ -1905,11 +2512,19 @@ impl BoardView {
             let (x0, y0, x1, y1) = norm(start[0], start[1], dx, dy);
             (x0, y0, x1 - x0, y1 - y0)
         };
-        let id = match tool {
-            BoardTool::Text => add_text_node(&mut self.board, x, y, w, h),
-            BoardTool::Block => add_block_node(&mut self.board, x, y, w, h),
-            _ => add_shape(&mut self.board, tool.shape()?, x, y, w, h),
-        };
+        let mut id = String::new();
+        let added = self.record(|b| {
+            id = match (tool, tool.shape()) {
+                (BoardTool::Text, _) => add_text_node(b, x, y, w, h),
+                (BoardTool::Block, _) => add_block_node(b, x, y, w, h),
+                (_, Some(kind)) => add_shape(b, kind, x, y, w, h),
+                _ => return false,
+            };
+            true
+        });
+        if !added {
+            return None;
+        }
         let sel = BoardSel::Node(id);
         self.selected = Some(sel.clone());
         self.tool = BoardTool::Select;
@@ -1945,10 +2560,37 @@ impl BoardView {
             }
             return;
         }
+        if (m.platform || m.control) && !m.alt {
+            if self.error.is_some() {
+                return;
+            }
+            match k.key.as_str() {
+                "z" if m.shift => self.redo(cx),
+                "z" => self.undo(cx),
+                "d" if !m.shift => self.duplicate_selected(cx),
+                "v" if !m.shift => self.paste(cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
         if m.platform || m.control || m.alt {
             return;
         }
+        let shifted = m.shift || matches!(k.key_char.as_deref(), Some("{" | "}"));
         match (k.key.as_str(), k.key_char.as_deref()) {
+            ("[" | "]", _) | (_, Some("{" | "}")) => {
+                let down = k.key == "[" || k.key_char.as_deref() == Some("{");
+                self.set_layer(
+                    match (down, shifted) {
+                        (true, true) => Layer::Back,
+                        (true, false) => Layer::Backward,
+                        (false, true) => Layer::Front,
+                        (false, false) => Layer::Forward,
+                    },
+                    cx,
+                );
+            }
             ("backspace" | "delete", _) => self.delete_selected(cx),
             ("escape", _) => {
                 self.selected = None;
@@ -1971,7 +2613,7 @@ impl BoardView {
 
     fn button(
         &self,
-        id: &'static str,
+        id: impl Into<ElementId>,
         label: String,
         active: bool,
         p: Palette,
@@ -2070,6 +2712,227 @@ impl BoardView {
             );
         }
         row.into_any_element()
+    }
+
+    /// A control of the style strip that applies `edit` when pressed.
+    fn style_button(
+        &self,
+        id: (&'static str, usize),
+        label: &str,
+        active: bool,
+        edit: StyleEdit,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<gpui_kit::Div> {
+        self.button(id, label.to_string(), active, p).on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                this.apply_style(edit.clone(), cx);
+                cx.stop_propagation();
+            }),
+        )
+    }
+
+    /// A color square of the style strip that applies `edit` when pressed.
+    fn swatch(
+        &self,
+        id: (&'static str, usize),
+        color: Option<Hsla>,
+        active: bool,
+        edit: StyleEdit,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> Stateful<gpui_kit::Div> {
+        let mut el = div()
+            .id(id)
+            .w(px(SWATCH_PX))
+            .h(px(SWATCH_PX))
+            .cursor(CursorStyle::PointingHand)
+            .border(px(if active { SELECT_BORDER } else { NODE_BORDER }))
+            .border_color(if active {
+                fill(p.ink)
+            } else {
+                fill(p.hairline)
+            });
+        if let Some(c) = color {
+            el = el.bg(c);
+        }
+        el.on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, _, cx| {
+                this.apply_style(edit.clone(), cx);
+                cx.stop_propagation();
+            }),
+        )
+    }
+
+    /// The strip under the toolbar that styles the picked item.
+    fn style_strip(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let sel = self.selected.clone()?;
+        let style = style_of(&self.board, &sel)?.clone();
+        let node = node_of(&self.board, &sel);
+        let group = |name: &str| {
+            h_flex()
+                .gap(px(TOOLBAR_GAP / 2.0))
+                .items_center()
+                .h_full()
+                .child(div().text_color(fill(p.muted)).child(name.to_string()))
+        };
+        let is = |hex: &str, have: &Option<String>| {
+            have.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(hex))
+        };
+        let mut stroke = group("Stroke").child(self.swatch(
+            ("stroke", 0),
+            Some(fill(p.ink)),
+            style.stroke.is_none(),
+            StyleEdit::Stroke(None),
+            p,
+            cx,
+        ));
+        for (i, hex) in SWATCHES.iter().enumerate() {
+            stroke = stroke.child(self.swatch(
+                ("stroke", i + 1),
+                color_of(hex),
+                is(hex, &style.stroke),
+                StyleEdit::Stroke(Some((*hex).into())),
+                p,
+                cx,
+            ));
+        }
+        let mut row = h_flex()
+            .absolute()
+            .top(px(0.0))
+            .left(px(0.0))
+            .w_full()
+            .h(px(STYLE_H))
+            .px(px(TOOLBAR_GAP))
+            .gap(px(TOOLBAR_GAP))
+            .items_center()
+            .overflow_hidden()
+            .bg(fill(p.paper))
+            .border_b_1()
+            .border_color(fill(p.hairline))
+            .text_size(px(SMALL_PX))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(stroke);
+        if node.is_some_and(fillable) {
+            let mut bg = group("Fill").child(self.swatch(
+                ("fill", 0),
+                None,
+                style.fill.is_none(),
+                StyleEdit::Fill(None),
+                p,
+                cx,
+            ));
+            for (i, hex) in SWATCHES.iter().enumerate() {
+                bg = bg.child(self.swatch(
+                    ("fill", i + 1),
+                    color_of(hex),
+                    is(hex, &style.fill),
+                    StyleEdit::Fill(Some((*hex).into())),
+                    p,
+                    cx,
+                ));
+            }
+            row = row.child(bg);
+            if style.fill.is_some() {
+                let mut kinds = group("Pattern");
+                for (i, (label, kind)) in [
+                    ("Solid", FillStyle::Solid),
+                    ("Hatch", FillStyle::Hachure),
+                    ("Cross", FillStyle::CrossHatch),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    kinds = kinds.child(self.style_button(
+                        ("pattern", i),
+                        label,
+                        style.fill_style == kind,
+                        StyleEdit::FillStyle(kind),
+                        p,
+                        cx,
+                    ));
+                }
+                row = row.child(kinds);
+            }
+        }
+        let mut width = group("Width");
+        for (i, (label, w)) in WIDTHS.into_iter().enumerate() {
+            width = width.child(self.style_button(
+                ("width", i),
+                label,
+                style.stroke_width == Some(w),
+                StyleEdit::Width(Some(w)),
+                p,
+                cx,
+            ));
+        }
+        let mut line = group("Line");
+        for (i, (label, kind)) in [
+            ("Solid", StrokeStyle::Solid),
+            ("Dash", StrokeStyle::Dashed),
+            ("Dot", StrokeStyle::Dotted),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            line = line.child(self.style_button(
+                ("line", i),
+                label,
+                style.stroke_style == kind,
+                StyleEdit::Line(kind),
+                p,
+                cx,
+            ));
+        }
+        let mut sketch = group("Sketch");
+        for (i, label) in ["0", "1", "2"].into_iter().enumerate() {
+            let level = i as u8;
+            sketch = sketch.child(self.style_button(
+                ("sketch", i),
+                label,
+                style.roughness == level,
+                StyleEdit::Roughness(level),
+                p,
+                cx,
+            ));
+        }
+        row = row.child(width).child(line).child(sketch);
+        if node.is_some_and(roundable) {
+            let mut corner = group("Corner");
+            for (i, (label, round)) in [("Sharp", false), ("Round", true)].into_iter().enumerate() {
+                corner = corner.child(self.style_button(
+                    ("corner", i),
+                    label,
+                    style.rounded == round,
+                    StyleEdit::Rounded(round),
+                    p,
+                    cx,
+                ));
+            }
+            row = row.child(corner);
+        }
+        if node.is_some() {
+            let mut layer = group("Layer");
+            for (i, (label, to)) in [("Back", Layer::Back), ("Front", Layer::Front)]
+                .into_iter()
+                .enumerate()
+            {
+                layer = layer.child(
+                    self.button(("layer", i), label.into(), false, p)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.set_layer(to, cx);
+                                cx.stop_propagation();
+                            }),
+                        ),
+                );
+            }
+            row = row.child(layer);
+        }
+        Some(row.into_any_element())
     }
 
     fn visible(&self, x: f32, y: f32, w: f32, h: f32) -> bool {
@@ -2299,15 +3162,28 @@ impl BoardView {
                 .justify_center()
                 .px(px(NODE_PAD * z)),
             None => {
-                let base = item_color(&n.color, fill(p.hairline));
-                let el = el
+                let pen = card_pen(n, selected, p, z);
+                let st = &n.style;
+                let border = if pen.is_custom() { 0.0 } else { pen.px };
+                let mut el = el
                     .p(px(NODE_PAD * z))
-                    .border(px(if selected { SELECT_BORDER } else { NODE_BORDER }))
-                    .border_color(if selected { fill(p.ink) } else { base });
-                if is_group(n) {
-                    el
-                } else {
-                    el.bg(fill(p.paper))
+                    .border(px(border))
+                    .border_color(pen.color);
+                if st.rounded {
+                    el = el.rounded(px(CORNER_RADIUS * z));
+                }
+                let color = fill_color(st);
+                if fillable(n) && st.fill_style != FillStyle::Solid && color.is_some() {
+                    el = el.child(hatch_el(n, color.unwrap_or(pen.color), z));
+                }
+                let tint = color
+                    .filter(|_| st.fill_style == FillStyle::Solid)
+                    .map(|c| faded(c, Some(SOLID_FILL_ALPHA)));
+                match (is_group(n), tint) {
+                    (true, Some(t)) => el.bg(t),
+                    (true, None) => el,
+                    (false, Some(t)) => el.bg(over(t, fill(p.paper))),
+                    (false, None) => el.bg(fill(p.paper)),
                 }
             }
         };
@@ -2578,6 +3454,14 @@ impl Render for BoardView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_scroll(cx.listener(Self::on_scroll))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                if !paths.paths().is_empty() && this.error.is_none() {
+                    cx.emit(BoardViewEvent::DropFiles {
+                        world: this.world_at(window.mouse_position()),
+                        paths: paths.paths().to_vec(),
+                    });
+                }
+            }))
             .child(
                 canvas(
                     move |bounds, _, cx| prep.update(cx, |this, cx| this.set_viewport(bounds, cx)),
@@ -2609,7 +3493,8 @@ impl Render for BoardView {
                 .absolute()
                 .size_full(),
             )
-            .children(self.edit_el(p));
+            .children(self.edit_el(p))
+            .children(self.style_strip(p, cx));
         root.child(area)
     }
 }
@@ -2624,31 +3509,35 @@ impl BoardView {
                 continue;
             };
             let selected = self.selected == Some(BoardSel::Edge(e.id.clone()));
-            let (color, width) = if selected {
-                (fill(p.ink), 2.0)
-            } else {
-                (item_color(&e.color, muted), 1.5)
-            };
-            paint_world_polylines(window, o, pan, z, &[g.route], width, color);
-            paint_world_polylines(window, o, pan, z, &g.heads, width, color);
+            let pen = edge_pen(e, selected, p, z);
+            paint_styled(window, o, pan, z, &g.route, seed_of(&e.id), &pen);
+            paint_world_polylines(window, o, pan, z, &g.heads, pen.px, pen.color);
         }
         for n in &self.board.nodes {
             let Some(shape) = shape_of(n) else {
                 continue;
             };
             let selected = self.selected == Some(BoardSel::Node(n.id.clone()));
-            let color = if selected {
-                fill(p.ink)
-            } else {
-                item_color(&n.color, fill(p.ink))
-            };
-            let lines = shape_polylines(shape, n.x, n.y, n.w, n.h);
+            let lines = node_outline(n);
+            if fillable(n)
+                && let Some(c) = fill_color(&n.style)
+            {
+                if n.style.fill_style == FillStyle::Solid {
+                    let tint = faded(c, Some(SOLID_FILL_ALPHA));
+                    paint_filled(window, o, pan, z, &lines[0], tint);
+                } else {
+                    let hatch = hatch_lines(n);
+                    paint_world_polylines(window, o, pan, z, &hatch, HATCH_PX, c);
+                }
+            }
             let unlabeled_text = matches!(&n.kind, BoardNodeKind::Shape { label: None, .. })
                 && shape == ShapeKind::Text;
             if unlabeled_text {
                 paint_world_polylines(window, o, pan, z, &lines, 1.0, hair);
             } else if shape != ShapeKind::Text {
-                paint_world_polylines(window, o, pan, z, &lines, 1.5, color);
+                let pen = shape_pen(n, selected, p, z);
+                paint_styled(window, o, pan, z, &lines[0], seed_of(&n.id), &pen);
+                paint_world_polylines(window, o, pan, z, &lines[1..], pen.px, pen.color);
             }
         }
         match &self.drag {
@@ -2672,10 +3561,18 @@ impl BoardView {
     fn paint_over(&self, bounds: Bounds<Pixels>, p: Palette, window: &mut Window) {
         let (o, pan, z) = (bounds.origin, self.pan, self.zoom);
         let ink = fill(p.ink);
+        for n in &self.board.nodes {
+            if shape_of(n).is_some() {
+                continue;
+            }
+            let pen = card_pen(n, self.selected == Some(BoardSel::Node(n.id.clone())), p, z);
+            if pen.is_custom() {
+                paint_styled(window, o, pan, z, &box_outline(n), seed_of(&n.id), &pen);
+            }
+        }
         for s in &self.board.strokes {
-            let pts: Vec<_> = s.points.iter().map(|&w| to_px(o, pan, z, w)).collect();
-            let width = (s.width * z).max(STROKE_MIN_PX);
-            paint_polyline(window, &pts, width, item_color(&s.color, ink));
+            let pen = Pen::of(&s.style, &s.color, ink, s.width, true, z);
+            paint_styled(window, o, pan, z, &s.points, seed_of(&s.id), &pen);
         }
         if let Some(Drag::Pen { points }) = &self.drag {
             let pts: Vec<_> = points.iter().map(|&w| to_px(o, pan, z, w)).collect();
@@ -3310,6 +4207,7 @@ mod tests {
             to_arrow: true,
             label: None,
             color: None,
+            style: BoardStyle::default(),
             extra: Default::default(),
         }
     }
@@ -3323,6 +4221,7 @@ mod tests {
             h,
             color: None,
             parent: parent.map(String::from),
+            style: BoardStyle::default(),
             kind: BoardNodeKind::Group { label: id.into() },
             extra: Default::default(),
         }
@@ -4248,5 +5147,493 @@ mod tests {
         assert_eq!(preset_color("#D64545"), Some(Color(0xD64545)));
         assert_eq!(preset_color("4"), Some(Color(0x1F7A63)));
         assert_eq!(preset_color("nope"), None);
+    }
+
+    #[test]
+    fn style_edits_set_each_field_and_report_only_a_change() {
+        let mut b = board();
+        let rect = BoardSel::Node("shape-1".into());
+        let edits = [
+            StyleEdit::Stroke(Some("#e03131".into())),
+            StyleEdit::Fill(Some("#1971c2".into())),
+            StyleEdit::FillStyle(FillStyle::CrossHatch),
+            StyleEdit::Width(Some(4.0)),
+            StyleEdit::Line(StrokeStyle::Dashed),
+            StyleEdit::Roughness(2),
+            StyleEdit::Rounded(true),
+        ];
+        for edit in edits {
+            assert!(set_style(&mut b, &rect, edit.clone()), "{edit:?}");
+            assert!(!set_style(&mut b, &rect, edit.clone()), "{edit:?} twice");
+        }
+        let style = &b.nodes[1].style;
+        assert_eq!(style.stroke.as_deref(), Some("#e03131"));
+        assert_eq!(style.fill.as_deref(), Some("#1971c2"));
+        assert_eq!(style.fill_style, FillStyle::CrossHatch);
+        assert_eq!(style.stroke_width, Some(4.0));
+        assert_eq!(style.stroke_style, StrokeStyle::Dashed);
+        assert_eq!((style.roughness, style.rounded), (2, true));
+        assert!(set_style(&mut b, &rect, StyleEdit::Roughness(0)));
+        assert!(set_style(&mut b, &rect, StyleEdit::Roughness(9)));
+        assert_eq!(b.nodes[1].style.roughness, 2, "the top level is 2");
+        assert!(set_style(&mut b, &rect, StyleEdit::Stroke(None)));
+        assert_eq!(b.nodes[1].style.stroke, None);
+        let back = rnote_core::parse_board(&rnote_core::serialize_board(&b).unwrap()).unwrap();
+        assert_eq!(back, b, "the style survives a save");
+    }
+
+    #[test]
+    fn a_fill_and_round_corners_go_only_to_the_nodes_that_take_them() {
+        let mut b = board();
+        add_edge(&mut b, "node-1", "shape-1");
+        add_stroke(&mut b, vec![[0.0, 0.0], [5.0, 5.0]]);
+        let fill_it = || StyleEdit::Fill(Some("#2f9e44".into()));
+        let arrow = BoardSel::Node("shape-3".into());
+        let ellipse = BoardSel::Node("shape-2".into());
+        let card = BoardSel::Node("node-1".into());
+        assert!(!set_style(&mut b, &arrow, fill_it()));
+        assert!(!set_style(&mut b, &arrow, StyleEdit::Rounded(true)));
+        assert!(set_style(&mut b, &ellipse, fill_it()));
+        assert!(!set_style(&mut b, &ellipse, StyleEdit::Rounded(true)));
+        assert!(set_style(&mut b, &card, fill_it()));
+        assert!(set_style(&mut b, &card, StyleEdit::Rounded(true)));
+        let edge = BoardSel::Edge("edge-1".into());
+        let stroke = BoardSel::Stroke("stroke-1".into());
+        for sel in [&edge, &stroke] {
+            assert!(!set_style(&mut b, sel, fill_it()));
+            assert!(!set_style(&mut b, sel, StyleEdit::Rounded(true)));
+            assert!(set_style(&mut b, sel, StyleEdit::Line(StrokeStyle::Dotted)));
+            assert!(set_style(&mut b, sel, StyleEdit::Roughness(1)));
+            assert!(set_style(&mut b, sel, StyleEdit::Width(Some(2.0))));
+        }
+        assert_eq!(b.edges[0].style.stroke_style, StrokeStyle::Dotted);
+        assert_eq!(b.strokes[0].style.roughness, 1);
+        assert!(!set_style(
+            &mut b,
+            &BoardSel::Node("none".into()),
+            fill_it()
+        ));
+    }
+
+    #[test]
+    fn a_pen_takes_the_style_then_the_old_color_then_the_default() {
+        let default = Hsla::black();
+        let styled = BoardStyle {
+            stroke: Some("#ff0000".into()),
+            opacity: Some(0.5),
+            stroke_width: Some(2.0),
+            roughness: 1,
+            ..BoardStyle::default()
+        };
+        let old = Some("#00ff00".to_string());
+        let pen = Pen::of(&styled, &old, default, 1.5, false, 2.0);
+        assert_eq!(pen.color.h, parse_hex_color("#ff0000").unwrap().h);
+        assert_eq!(pen.color.a, 0.5);
+        assert_eq!((pen.px, pen.world), (4.0, 2.0));
+        assert!(pen.is_custom());
+        let plain = BoardStyle::default();
+        let pen = Pen::of(&plain, &old, default, 1.5, false, 2.0);
+        assert_eq!(pen.color.h, parse_hex_color("#00ff00").unwrap().h);
+        assert_eq!((pen.px, pen.world), (1.5, 1.5), "a default width stays put");
+        assert!(!pen.is_custom());
+        let pen = Pen::of(&plain, &None, default, 2.0, true, 3.0);
+        assert_eq!((pen.color, pen.px), (default, 6.0));
+        let dashed = BoardStyle {
+            stroke_style: StrokeStyle::Dashed,
+            ..BoardStyle::default()
+        };
+        assert!(Pen::of(&dashed, &None, default, 1.5, false, 1.0).is_custom());
+    }
+
+    #[test]
+    fn layers_move_a_node_in_the_paint_order() {
+        let mut b = board();
+        let order = |b: &Board| -> Vec<String> { b.nodes.iter().map(|n| n.id.clone()).collect() };
+        assert!(move_layer(&mut b, "node-1", Layer::Front));
+        assert_eq!(order(&b), ["shape-1", "shape-2", "shape-3", "node-1"]);
+        assert!(!move_layer(&mut b, "node-1", Layer::Front));
+        assert!(!move_layer(&mut b, "node-1", Layer::Forward));
+        assert!(move_layer(&mut b, "node-1", Layer::Backward));
+        assert_eq!(order(&b), ["shape-1", "shape-2", "node-1", "shape-3"]);
+        assert!(move_layer(&mut b, "shape-3", Layer::Back));
+        assert_eq!(order(&b), ["shape-3", "shape-1", "shape-2", "node-1"]);
+        assert!(move_layer(&mut b, "shape-3", Layer::Forward));
+        assert_eq!(order(&b), ["shape-1", "shape-3", "shape-2", "node-1"]);
+        assert!(!move_layer(&mut b, "nope", Layer::Back));
+    }
+
+    #[test]
+    fn a_copy_has_a_new_id_a_shift_and_the_style() {
+        let mut b = board();
+        set_style(
+            &mut b,
+            &BoardSel::Node("shape-1".into()),
+            StyleEdit::Roughness(1),
+        );
+        let copy = duplicate_item(&mut b, &BoardSel::Node("shape-1".into()));
+        assert_eq!(copy, Some(BoardSel::Node("shape-4".into())));
+        let n = b.nodes.last().unwrap();
+        assert_eq!((n.x, n.y), (224.0, 24.0));
+        assert_eq!(n.style.roughness, 1);
+        assert_eq!(b.nodes[1].x, 200.0, "the original stays");
+        add_stroke(&mut b, vec![[0.0, 0.0], [5.0, 5.0]]);
+        let copy = duplicate_item(&mut b, &BoardSel::Stroke("stroke-1".into()));
+        assert_eq!(copy, Some(BoardSel::Stroke("stroke-2".into())));
+        assert_eq!(b.strokes[1].points, [[24.0, 24.0], [29.0, 29.0]]);
+        add_edge(&mut b, "node-1", "shape-1");
+        assert_eq!(
+            duplicate_item(&mut b, &BoardSel::Edge("edge-1".into())),
+            None
+        );
+        assert_eq!(id_prefix("abc"), "node");
+        assert_eq!(id_prefix("shape-12"), "shape");
+        assert_eq!(id_prefix("a-b"), "node");
+    }
+
+    const THREE: &str = r#"{"nodes":[
+        {"id":"a","type":"shape","shape":"rect","x":0,"y":0,"w":100,"h":60},
+        {"id":"b","type":"shape","shape":"ellipse","x":200,"y":0,"w":100,"h":60},
+        {"id":"c","type":"text","text":"t","x":400,"y":0,"w":100,"h":60}]}"#;
+
+    fn pick(view: &Entity<BoardView>, id: &str, cx: &mut VisualTestContext) {
+        view.update(cx, |v, _| v.selected = Some(BoardSel::Node(id.into())));
+    }
+
+    fn order(view: &Entity<BoardView>, cx: &mut VisualTestContext) -> Vec<String> {
+        board_of(view, cx).nodes.into_iter().map(|n| n.id).collect()
+    }
+
+    #[gpui_kit::test]
+    fn cmd_z_and_cmd_shift_z_undo_and_redo_a_draw(cx: &mut TestAppContext) {
+        let (view, cx, log) = open("{}", cx);
+        view.update(cx, |v, cx| v.set_tool(BoardTool::Rect, cx));
+        drag(&view, (100.0, 100.0), &[(150.0, 120.0), (200.0, 160.0)], cx);
+        assert_eq!(board_of(&view, cx).nodes.len(), 1);
+        cx.simulate_keystrokes("cmd-z");
+        assert!(board_of(&view, cx).nodes.is_empty());
+        assert_eq!(view.read_with(cx, |v, _| v.selected.clone()), None);
+        cx.simulate_keystrokes("cmd-z");
+        assert!(board_of(&view, cx).nodes.is_empty(), "nothing more to undo");
+        cx.simulate_keystrokes("cmd-shift-z");
+        assert_eq!(board_of(&view, cx).nodes.len(), 1);
+        cx.simulate_keystrokes("cmd-shift-z");
+        assert_eq!(board_of(&view, cx).nodes.len(), 1);
+        settle(cx);
+        let saved = log
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e, BoardViewEvent::Save(_)))
+            .count();
+        assert_eq!(saved, 1, "the steps in one pause save once");
+    }
+
+    #[gpui_kit::test]
+    fn a_move_is_one_undo_step_and_a_click_is_none(cx: &mut TestAppContext) {
+        let (view, cx, _) = open(CARD, cx);
+        press(&view, (150.0, 120.0), 1, cx);
+        assert_eq!(view.read_with(cx, |v, _| v.undo.len()), 0, "a click");
+        drag(&view, (150.0, 120.0), &[(170.0, 150.0), (180.0, 160.0)], cx);
+        assert_eq!(view.read_with(cx, |v, _| v.undo.len()), 1);
+        assert_eq!(board_of(&view, cx).nodes[0].x, 130.0);
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(board_of(&view, cx).nodes[0].x, 100.0);
+        cx.simulate_keystrokes("cmd-shift-z");
+        assert_eq!(board_of(&view, cx).nodes[0].x, 130.0);
+    }
+
+    #[gpui_kit::test]
+    fn a_resize_and_a_delete_are_undo_steps(cx: &mut TestAppContext) {
+        let (view, cx, _) = open(THREE, cx);
+        pick(&view, "a", cx);
+        draw(cx);
+        drag(&view, (100.0, 60.0), &[(150.0, 90.0)], cx);
+        assert_eq!(board_of(&view, cx).nodes[0].w, 150.0);
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(board_of(&view, cx).nodes[0].w, 100.0);
+        pick(&view, "b", cx);
+        cx.simulate_keystrokes("delete");
+        assert_eq!(board_of(&view, cx).nodes.len(), 2);
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(order(&view, cx), ["a", "b", "c"]);
+    }
+
+    #[gpui_kit::test]
+    fn undo_keeps_64_steps_and_a_disk_reload_clears_them(cx: &mut TestAppContext) {
+        let (view, cx, _) = open(THREE, cx);
+        pick(&view, "a", cx);
+        for i in 0..70 {
+            let w = Some(1.0 + i as f32 * 0.1);
+            view.update(cx, |v, cx| v.apply_style(StyleEdit::Width(w), cx));
+        }
+        assert_eq!(view.read_with(cx, |v, _| v.undo.len()), UNDO_DEPTH);
+        view.update(cx, |v, _| v.adopt(THREE));
+        assert_eq!(
+            view.read_with(cx, |v, _| (v.undo.len(), v.redo.len())),
+            (0, 0)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_new_edit_drops_the_redo_steps(cx: &mut TestAppContext) {
+        let (view, cx, _) = open(THREE, cx);
+        pick(&view, "a", cx);
+        view.update(cx, |v, cx| v.apply_style(StyleEdit::Roughness(1), cx));
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(view.read_with(cx, |v, _| v.redo.len()), 1);
+        view.update(cx, |v, cx| v.apply_style(StyleEdit::Roughness(2), cx));
+        assert_eq!(view.read_with(cx, |v, _| v.redo.len()), 0);
+    }
+
+    #[gpui_kit::test]
+    fn a_style_edit_is_one_undo_step_that_marks_the_board_dirty(cx: &mut TestAppContext) {
+        let (view, cx, log) = open(THREE, cx);
+        pick(&view, "a", cx);
+        view.update(cx, |v, cx| {
+            v.apply_style(StyleEdit::Stroke(Some("#e03131".into())), cx);
+            v.apply_style(StyleEdit::Stroke(Some("#e03131".into())), cx);
+        });
+        assert_eq!(
+            view.read_with(cx, |v, _| v.undo.len()),
+            1,
+            "a no-op is no step"
+        );
+        assert!(view.read_with(cx, |v, _| v.is_dirty()));
+        settle(cx);
+        let BoardViewEvent::Save(text) = log.borrow()[0].clone() else {
+            panic!("a save")
+        };
+        assert!(text.contains("#e03131"), "{text}");
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(board_of(&view, cx).nodes[0].style, BoardStyle::default());
+    }
+
+    #[gpui_kit::test]
+    fn the_style_strip_shows_only_for_a_pick(cx: &mut TestAppContext) {
+        let (view, cx, _) = open(THREE, cx);
+        let strip = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                view.update(cx, |v, cx| {
+                    let p = BoardView::palette(cx);
+                    v.style_strip(p, cx).is_some()
+                })
+            })
+        };
+        assert!(!strip(cx));
+        pick(&view, "a", cx);
+        assert!(strip(cx));
+        draw(cx);
+        view.update(cx, |v, _| v.selected = None);
+        assert!(!strip(cx));
+    }
+
+    #[gpui_kit::test]
+    fn the_strip_does_not_move_the_canvas(cx: &mut TestAppContext) {
+        let (view, cx, _) = open(THREE, cx);
+        let before = view.read_with(cx, |v, _| v.origin);
+        pick(&view, "a", cx);
+        draw(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.origin), before);
+    }
+
+    #[gpui_kit::test]
+    fn cmd_d_copies_the_picked_node_and_picks_the_copy(cx: &mut TestAppContext) {
+        let (view, cx, _) = open(THREE, cx);
+        cx.simulate_keystrokes("cmd-d");
+        assert_eq!(board_of(&view, cx).nodes.len(), 3, "nothing picked");
+        pick(&view, "c", cx);
+        cx.simulate_keystrokes("cmd-d");
+        let b = board_of(&view, cx);
+        assert_eq!(b.nodes.len(), 4);
+        let copy = b.nodes.last().unwrap();
+        assert_ne!(copy.id, "c");
+        assert_eq!((copy.x, copy.y), (424.0, 24.0));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selected.clone()),
+            Some(BoardSel::Node(copy.id.clone()))
+        );
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(board_of(&view, cx).nodes.len(), 3);
+    }
+
+    #[gpui_kit::test]
+    fn cmd_d_copies_a_stroke(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("{}", cx);
+        view.update(cx, |v, cx| v.set_tool(BoardTool::Pen, cx));
+        drag(&view, (50.0, 50.0), &[(60.0, 60.0), (80.0, 70.0)], cx);
+        assert_eq!(board_of(&view, cx).strokes.len(), 1);
+        cx.simulate_keystrokes("cmd-d");
+        let b = board_of(&view, cx);
+        assert_eq!(b.strokes.len(), 2);
+        assert_eq!(b.strokes[1].points[0], [74.0, 74.0]);
+    }
+
+    #[gpui_kit::test]
+    fn the_bracket_keys_move_the_picked_node_in_the_paint_order(cx: &mut TestAppContext) {
+        let (view, cx, _) = open(THREE, cx);
+        pick(&view, "c", cx);
+        cx.simulate_keystrokes("[");
+        assert_eq!(order(&view, cx), ["a", "c", "b"]);
+        cx.simulate_keystrokes("shift-[");
+        assert_eq!(order(&view, cx), ["c", "a", "b"]);
+        cx.simulate_keystrokes("]");
+        assert_eq!(order(&view, cx), ["a", "c", "b"]);
+        cx.simulate_keystrokes("shift-]");
+        assert_eq!(order(&view, cx), ["a", "b", "c"]);
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(order(&view, cx), ["a", "c", "b"]);
+    }
+
+    #[gpui_kit::test]
+    fn a_typed_field_is_one_undo_step_and_the_shortcuts_wait_for_it(cx: &mut TestAppContext) {
+        let (view, cx, _) = open(CARD, cx);
+        press(&view, (150.0, 120.0), 2, cx);
+        draw(cx);
+        cx.simulate_input("zz");
+        cx.simulate_keystrokes("cmd-d");
+        assert_eq!(board_of(&view, cx).nodes.len(), 1, "no copy while typing");
+        assert_eq!(view.read_with(cx, |v, _| v.undo.len()), 0);
+        cx.simulate_keystrokes("escape");
+        assert_eq!(view.read_with(cx, |v, _| v.undo.len()), 1);
+        cx.simulate_keystrokes("cmd-z");
+        let BoardNodeKind::Text { text } = board_of(&view, cx).nodes[0].kind.clone() else {
+            panic!("a text node")
+        };
+        assert_eq!(text, "a");
+    }
+
+    #[gpui_kit::test]
+    fn add_file_node_centers_a_file_card_picks_it_and_can_be_undone(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("{}", cx);
+        let id = view.update(cx, |v, cx| {
+            v.add_file_node("attachments/a.png".into(), [100.0, 50.0], cx)
+        });
+        let b = board_of(&view, cx);
+        let n = &b.nodes[0];
+        assert_eq!(n.id, id);
+        assert_eq!(
+            n.kind,
+            BoardNodeKind::File {
+                path: "attachments/a.png".into()
+            }
+        );
+        assert_eq!((n.x, n.y, n.w, n.h), (-40.0, -50.0, 280.0, 200.0));
+        assert_eq!(
+            view.read_with(cx, |v, _| (v.selected.clone(), v.is_dirty())),
+            (Some(BoardSel::Node(id)), true)
+        );
+        let second = view.update(cx, |v, cx| v.add_file_node("b.pdf".into(), [0.0, 0.0], cx));
+        assert_ne!(second, n.id);
+        cx.simulate_keystrokes("cmd-z");
+        assert_eq!(board_of(&view, cx).nodes.len(), 1);
+    }
+
+    fn center(view: &Entity<BoardView>, cx: &mut VisualTestContext) -> [f32; 2] {
+        view.read_with(cx, |v, _| v.view_center())
+    }
+
+    #[gpui_kit::test]
+    fn cmd_v_sends_a_pasted_image_at_the_middle_of_the_view(cx: &mut TestAppContext) {
+        let (view, cx, log) = open("{}", cx);
+        let world = center(&view, cx);
+        assert!(world[0] > 0.0 && world[1] > 0.0);
+        let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Jpeg, vec![1, 2, 3]);
+        cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&image)));
+        cx.simulate_keystrokes("cmd-v");
+        assert_eq!(
+            *log.borrow(),
+            vec![BoardViewEvent::PasteImage {
+                world,
+                bytes: vec![1, 2, 3],
+                ext: "jpeg".into()
+            }]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn cmd_v_prefers_copied_files_and_ignores_plain_text(cx: &mut TestAppContext) {
+        let (view, cx, log) = open("{}", cx);
+        let world = center(&view, cx);
+        cx.update(|_, cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("hi".into())));
+        cx.simulate_keystrokes("cmd-v");
+        assert!(log.borrow().is_empty());
+        let paths = ExternalPaths([PathBuf::from("/tmp/a.png")].into_iter().collect());
+        cx.update(|_, cx| {
+            cx.write_to_clipboard(gpui_kit::ClipboardItem {
+                entries: vec![
+                    gpui_kit::ClipboardEntry::String(gpui_kit::ClipboardString::new(
+                        "a.png".into(),
+                    )),
+                    gpui_kit::ClipboardEntry::ExternalPaths(paths.clone()),
+                ],
+            })
+        });
+        cx.simulate_keystrokes("cmd-v");
+        assert_eq!(
+            *log.borrow(),
+            vec![BoardViewEvent::DropFiles {
+                world,
+                paths: paths.paths().to_vec()
+            }]
+        );
+        assert!(
+            board_of(&view, cx).nodes.is_empty(),
+            "the workspace adds the node"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn dropping_files_on_the_canvas_sends_them_at_the_drop_point(cx: &mut TestAppContext) {
+        let (view, cx, log) = open("{}", cx);
+        view.update(cx, |v, _| {
+            v.pan = [10.0, 20.0];
+            v.zoom = 2.0;
+        });
+        draw(cx);
+        let spot = at(&view, 310.0, 220.0, cx);
+        let paths = ExternalPaths(
+            [PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.pdf")]
+                .into_iter()
+                .collect(),
+        );
+        cx.simulate_event(gpui_kit::FileDropEvent::Entered {
+            position: spot,
+            paths: paths.clone(),
+        });
+        cx.simulate_event(gpui_kit::FileDropEvent::Submit { position: spot });
+        assert_eq!(
+            *log.borrow(),
+            vec![BoardViewEvent::DropFiles {
+                world: [150.0, 100.0],
+                paths: paths.paths().to_vec()
+            }]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_style_shows_on_the_canvas_for_every_kind_of_item(cx: &mut TestAppContext) {
+        let json = r##"{"nodes":[
+            {"id":"a","type":"shape","shape":"rect","x":0,"y":0,"w":120,"h":80,
+             "style":{"stroke":"#e03131","fill":"#1971c2","fill_style":"hachure","roughness":2,"rounded":true,"stroke_style":"dashed","stroke_width":4,"opacity":0.5}},
+            {"id":"b","type":"shape","shape":"ellipse","x":200,"y":0,"w":120,"h":80,
+             "style":{"fill":"#2f9e44","fill_style":"cross_hatch","roughness":1}},
+            {"id":"c","type":"shape","shape":"diamond","x":400,"y":0,"w":120,"h":80,"style":{"fill":"#7048e8"}},
+            {"id":"d","type":"text","text":"card","x":0,"y":200,"w":160,"h":80,
+             "style":{"stroke":"#e8590c","fill":"#868e96","fill_style":"cross_hatch","roughness":1,"rounded":true,"stroke_style":"dotted"}},
+            {"id":"e","type":"text","text":"solid","x":300,"y":200,"w":160,"h":80,"style":{"fill":"#e03131"}},
+            {"id":"g","type":"group","label":"grp","x":500,"y":200,"w":160,"h":80,"style":{"fill":"#e03131"}}],
+          "edges":[{"id":"x","from":"a","to":"b","style":{"stroke":"#2f9e44","roughness":2,"stroke_style":"dashed"}}],
+          "strokes":[{"id":"s","points":[[0,400],[50,420],[100,400]],"style":{"stroke":"#1971c2","roughness":2,"stroke_style":"dotted","opacity":0.7}}]}"##;
+        let (view, cx, _) = open(json, cx);
+        pick(&view, "a", cx);
+        draw(cx);
+        view.update(cx, |v, _| v.selected = Some(BoardSel::Node("d".into())));
+        draw(cx);
+        view.update(cx, |v, _| v.selected = Some(BoardSel::Stroke("s".into())));
+        draw(cx);
+        view.update(cx, |v, _| v.selected = Some(BoardSel::Edge("x".into())));
+        draw(cx);
+        view.update(cx, |v, _| v.zoom = 0.5);
+        draw(cx);
+        assert_eq!(board_of(&view, cx).nodes.len(), 6);
     }
 }

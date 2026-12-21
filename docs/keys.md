@@ -254,6 +254,25 @@ The bar over the board has the tools Select, Text, Block, Rect, Ellipse, Diamond
 Route and Delete show when an item is picked.
 A board saves 0.4 seconds after the last change.
 
+A strip of style controls shows over the top of the board while an item is picked.
+It sets the picked item's look, and each press is one undo step:
+
+| Control | Choices |
+|---|---|
+| Stroke | The default ink or one of 6 colors |
+| Fill (nodes) | None or one of 6 colors; with a fill set, Pattern: Solid, Hatch or Cross |
+| Width | S (1), M (2) or L (4) |
+| Line | Solid, Dash or Dot |
+| Sketch | 0 (clean), 1 (hand-drawn) or 2 (rough); the wobble stays the same while you pan or zoom |
+| Corner (cards and rectangles) | Sharp or Round |
+| Layer (nodes) | Back or Front |
+
+An image or file goes on the board two ways.
+Paste with Cmd+V an image or the files that you copied in Finder, and a file node shows at the middle of the view.
+Or drop files on the board, and a file node shows at the drop point.
+An image is stored in the attachments folder, and a file already in the vault is linked where it is.
+Each dropped file after the first sits 32 px further down and right, so they do not stack.
+
 | Key or mouse | Action |
 |---|---|
 | Drag the background | Pan |
@@ -265,6 +284,12 @@ A board saves 0.4 seconds after the last change.
 | Drag a picked node | Move it; a group takes the nodes inside it along |
 | Drag the square at the corner of a picked node | Resize it |
 | Backspace or Delete | Remove the picked node, edge or stroke, and the edges of a node |
+| Cmd+Z | Undo the last change to the board, up to 64 steps |
+| Cmd+Shift+Z | Redo |
+| Cmd+D | Copy the picked node or stroke, 24 px down and right, and pick the copy |
+| [ or ] | Move the picked node one step back or forward in the paint order |
+| Shift+[ or Shift+] | Move the picked node to the back or to the front |
+| Cmd+V | Add the image or files on the clipboard as a file node at the middle of the view |
 | Double-click on a text card, a shape or a block | Type in it (the text, the label or the source); Escape or a click outside keeps it; Enter keeps a shape label |
 | Double-click or Cmd+click on a note node | Open the note, at its heading or block |
 | Double-click or Cmd+click on a board node | Open the board |
@@ -274,8 +299,9 @@ A board saves 0.4 seconds after the last change.
 | R, with an edge picked | Change its route: Straight, Elbow, Curved |
 | Drag with Pen | Draw a stroke; it saves when you let go |
 | Escape | Drop the pick and go back to Select |
+| Drop files on the board | Add a file node for each at the drop point |
 
-Shortcut keys (Delete, R, +, - and 0) type text while a text card, a shape or a block is open for typing.
+While a text card, a shape or a block is open for typing, the keys Delete, R, [, ], +, - and 0 type text, and Cmd+Z, Cmd+Shift+Z, Cmd+D and Cmd+V act on the field and not on the board.
 
 ## What's next
 

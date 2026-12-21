@@ -29,7 +29,7 @@ use gpui_kit::{
 };
 
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
-use crate::board_view::{BoardContext, BoardView, BoardViewEvent};
+use crate::board_view::{BoardContext, BoardView, BoardViewEvent, DROP_STEP};
 use crate::editor::bench::bench_key;
 use crate::editor::{
     EditorEvent, EditorStyle, EditorView, MarginKind, MarginMark, PeekNote, QueryData,
@@ -1246,6 +1246,36 @@ impl Workspace {
         self.finish_attach(view, task, cx);
     }
 
+    /// Adds a file node on the board for each vault path that `task` stores, the first
+    /// centered on `world` and the rest `DROP_STEP` further down and right each.
+    fn attach_to_board(
+        &mut self,
+        view: Entity<BoardView>,
+        world: [f32; 2],
+        task: Task<(Vec<String>, Vec<String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn(async move |this, cx| {
+            let (stored, errors) = task.await;
+            this.update(cx, |w, cx| {
+                if !errors.is_empty() {
+                    let msg = errors.join(" ");
+                    w.vault.update(cx, |v, cx| v.fail(msg, cx));
+                }
+                if w.board_key(&view).is_none() {
+                    return;
+                }
+                for (i, path) in stored.into_iter().enumerate() {
+                    let shift = DROP_STEP * i as f32;
+                    let at = [world[0] + shift, world[1] + shift];
+                    view.update(cx, |b, cx| b.add_file_node(path, at, cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn finish_attach(
         &mut self,
         view: Entity<EditorView>,
@@ -2077,6 +2107,36 @@ impl Workspace {
             BoardViewEvent::Error(msg) => {
                 let msg = format!("{}: {msg}", key.1);
                 self.vault.update(cx, |v, cx| v.fail(msg, cx));
+            }
+            BoardViewEvent::PasteImage { world, bytes, ext } => {
+                let (root, cfg) = self.vault_config(cx);
+                let (at, bytes, ext) = (Stamp::now(), bytes.clone(), ext.clone());
+                let task = cx.background_executor().spawn(async move {
+                    match vault_files::store_pasted(&root, &cfg.attachments_dir, &at, &ext, &bytes)
+                    {
+                        Ok(path) => (vec![path], Vec::new()),
+                        Err(e) => (
+                            Vec::new(),
+                            vec![format!("Cannot save the pasted image: {e}")],
+                        ),
+                    }
+                });
+                self.attach_to_board(view, *world, task, cx);
+            }
+            BoardViewEvent::DropFiles { world, paths } => {
+                let (root, cfg) = self.vault_config(cx);
+                let paths = paths.clone();
+                let task = cx.background_executor().spawn(async move {
+                    let (embeds, errors) =
+                        vault_files::store_dropped(&root, &cfg.attachments_dir, &paths);
+                    let stored = embeds
+                        .iter()
+                        .filter_map(|e| e.strip_prefix("![[")?.strip_suffix("]]"))
+                        .map(String::from)
+                        .collect();
+                    (stored, errors)
+                });
+                self.attach_to_board(view, *world, task, cx);
             }
             BoardViewEvent::Save(text) => {
                 let path = key.1.clone();

@@ -14,9 +14,9 @@ mod task;
 pub mod template;
 
 pub use board::{
-    BOARD_VERSION, Board, BoardEdge, BoardNode, BoardNodeKind, BoardStroke, EdgeRoute, EdgeSide,
-    ShapeKind, board_bounds, import_excalidraw, import_json_canvas, is_board_path, parse_board,
-    serialize_board,
+    BOARD_VERSION, Board, BoardEdge, BoardNode, BoardNodeKind, BoardStroke, BoardStyle, EdgeRoute,
+    EdgeSide, FillStyle, ShapeKind, StrokeStyle, board_bounds, import_excalidraw,
+    import_json_canvas, is_board_path, parse_board, serialize_board,
 };
 
 pub use config::{

@@ -46,6 +46,76 @@ impl Default for Board {
     }
 }
 
+/// Fill pattern for a [`BoardStyle`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FillStyle {
+    #[default]
+    Solid,
+    Hachure,
+    CrossHatch,
+}
+
+/// Stroke dash pattern for a [`BoardStyle`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StrokeStyle {
+    #[default]
+    Solid,
+    Dashed,
+    Dotted,
+}
+
+fn is_default_fill_style(style: &FillStyle) -> bool {
+    *style == FillStyle::Solid
+}
+
+fn is_default_stroke_style(style: &StrokeStyle) -> bool {
+    *style == StrokeStyle::Solid
+}
+
+fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
+}
+
+/// Excalidraw-compatible visual styling for nodes, edges, and strokes.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BoardStyle {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<String>,
+    #[serde(default, skip_serializing_if = "is_default_fill_style")]
+    pub fill_style: FillStyle,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke_width: Option<f32>,
+    #[serde(default, skip_serializing_if = "is_default_stroke_style")]
+    pub stroke_style: StrokeStyle,
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub roughness: u8,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub rounded: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opacity: Option<f32>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+impl BoardStyle {
+    /// Returns `true` when all style fields hold their default values.
+    pub fn is_default(&self) -> bool {
+        self.stroke.is_none()
+            && self.fill.is_none()
+            && self.fill_style == FillStyle::default()
+            && self.stroke_width.is_none()
+            && self.stroke_style == StrokeStyle::default()
+            && self.roughness == 0
+            && !self.rounded
+            && self.opacity.is_none()
+            && self.extra.is_empty()
+    }
+}
+
 /// A spatial item on a board.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BoardNode {
@@ -56,6 +126,7 @@ pub struct BoardNode {
     pub h: f32,
     pub color: Option<String>,
     pub parent: Option<String>,
+    pub style: BoardStyle,
     pub kind: BoardNodeKind,
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -99,7 +170,7 @@ pub enum BoardNodeKind {
 fn is_reserved_node_key(key: &str, kind: &BoardNodeKind) -> bool {
     if matches!(
         key,
-        "id" | "x" | "y" | "w" | "h" | "color" | "parent" | "type"
+        "id" | "x" | "y" | "w" | "h" | "color" | "parent" | "style" | "type"
     ) {
         return true;
     }
@@ -258,6 +329,9 @@ impl Serialize for BoardNode {
         if let Some(parent) = &self.parent {
             map.serialize_entry("parent", parent)?;
         }
+        if !self.style.is_default() {
+            map.serialize_entry("style", &self.style)?;
+        }
         serialize_kind_entries(&mut map, &self.kind)?;
         for (k, v) in &self.extra {
             if !is_reserved_node_key(k, &self.kind)
@@ -280,6 +354,7 @@ impl<'de> Deserialize<'de> for BoardNode {
         let h = take_required(&mut map, "h")?;
         let color = take_optional(&mut map, "color")?;
         let parent = take_optional(&mut map, "parent")?;
+        let style = take_optional(&mut map, "style")?.unwrap_or_default();
         let node_type: String = take_required(&mut map, "type")?;
         let kind = deserialize_kind_from_map(node_type, &mut map)?;
         let extra = map.into_iter().collect();
@@ -291,6 +366,7 @@ impl<'de> Deserialize<'de> for BoardNode {
             h,
             color,
             parent,
+            style,
             kind,
             extra,
         })
@@ -353,6 +429,8 @@ pub struct BoardEdge {
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "BoardStyle::is_default")]
+    pub style: BoardStyle,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
 }
@@ -378,6 +456,8 @@ pub struct BoardStroke {
     pub width: f32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    #[serde(default, skip_serializing_if = "BoardStyle::is_default")]
+    pub style: BoardStyle,
 }
 
 const MAX_COORD: f32 = 1_000_000.0;
@@ -388,6 +468,26 @@ fn check_finite(value: f32, label: &str) -> Result<(), String> {
     } else {
         Err(format!("out-of-range coordinate or dimension for {label}"))
     }
+}
+
+fn validate_style(style: &BoardStyle, context: &str) -> Result<(), String> {
+    if let Some(w) = style.stroke_width
+        && (!w.is_finite() || w <= 0.0 || w > 24.0)
+    {
+        return Err(format!("invalid {context}.style.stroke_width: {w}"));
+    }
+    if let Some(o) = style.opacity
+        && (!o.is_finite() || o <= 0.0 || o > 1.0)
+    {
+        return Err(format!("invalid {context}.style.opacity: {o}"));
+    }
+    if style.roughness > 2 {
+        return Err(format!(
+            "invalid {context}.style.roughness: {}",
+            style.roughness
+        ));
+    }
+    Ok(())
 }
 
 fn validate_board(board: &Board) -> Result<(), String> {
@@ -402,9 +502,14 @@ fn validate_board(board: &Board) -> Result<(), String> {
         check_finite(node.y, "node.y")?;
         check_finite(node.w, "node.w")?;
         check_finite(node.h, "node.h")?;
+        validate_style(&node.style, "node")?;
+    }
+    for edge in &board.edges {
+        validate_style(&edge.style, "edge")?;
     }
     for stroke in &board.strokes {
         check_finite(stroke.width, "stroke.width")?;
+        validate_style(&stroke.style, "stroke")?;
         for &[px, py] in &stroke.points {
             check_finite(px, "stroke.point.x")?;
             check_finite(py, "stroke.point.y")?;
@@ -571,6 +676,7 @@ pub fn import_json_canvas(src: &str) -> Result<Board, String> {
                 h: node.height,
                 color: node.color,
                 parent: None,
+                style: BoardStyle::default(),
                 kind,
                 extra: BTreeMap::new(),
             }
@@ -591,6 +697,7 @@ pub fn import_json_canvas(src: &str) -> Result<Board, String> {
             to_arrow: edge.to_end.as_deref() != Some("none"),
             label: edge.label,
             color: edge.color,
+            style: BoardStyle::default(),
             extra: BTreeMap::new(),
         })
         .collect();
@@ -631,7 +738,19 @@ struct ExcalidrawElement {
     #[serde(default)]
     stroke_color: Option<String>,
     #[serde(default)]
+    background_color: Option<String>,
+    #[serde(default)]
+    fill_style: Option<String>,
+    #[serde(default)]
     stroke_width: Option<f32>,
+    #[serde(default)]
+    stroke_style: Option<String>,
+    #[serde(default)]
+    roughness: Option<f32>,
+    #[serde(default)]
+    roundness: Option<serde_json::Value>,
+    #[serde(default)]
+    opacity: Option<f32>,
     #[serde(default)]
     text: Option<String>,
     #[serde(default)]
@@ -732,7 +851,48 @@ pub fn import_excalidraw(src: &str) -> Result<Board, String> {
         let id = elem.id.unwrap_or_else(|| format!("excalidraw-{idx}"));
         let color = elem
             .stroke_color
-            .filter(|c| !c.is_empty() && c != "transparent");
+            .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("transparent"));
+        let fill = elem
+            .background_color
+            .filter(|c| !c.is_empty() && !c.eq_ignore_ascii_case("transparent"));
+        let fill_style = match elem.fill_style.as_deref() {
+            Some("hachure") => FillStyle::Hachure,
+            Some("cross-hatch") => FillStyle::CrossHatch,
+            _ => FillStyle::Solid,
+        };
+        let stroke_style = match elem.stroke_style.as_deref() {
+            Some("dashed") => StrokeStyle::Dashed,
+            Some("dotted") => StrokeStyle::Dotted,
+            _ => StrokeStyle::Solid,
+        };
+        let roughness = elem
+            .roughness
+            .filter(|r| r.is_finite())
+            .map(|r| r.round().clamp(0.0, 2.0) as u8)
+            .unwrap_or(0);
+        let rounded = elem.roundness.as_ref().is_some_and(|v| !v.is_null());
+        let opacity = elem.opacity.filter(|o| o.is_finite()).and_then(|o| {
+            if o >= 100.0 {
+                None
+            } else {
+                Some((o / 100.0).clamp(0.05, 1.0))
+            }
+        });
+        let stroke_width = elem
+            .stroke_width
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .map(|w| w.clamp(0.5, 24.0));
+        let style = BoardStyle {
+            stroke: color.clone(),
+            fill,
+            fill_style,
+            stroke_width,
+            stroke_style,
+            roughness,
+            rounded,
+            opacity,
+            extra: BTreeMap::new(),
+        };
 
         let shape_kind = match elem.kind.as_str() {
             "rectangle" => ShapeKind::Rect,
@@ -752,6 +912,7 @@ pub fn import_excalidraw(src: &str) -> Result<Board, String> {
                     points,
                     width: elem.stroke_width.unwrap_or_else(default_stroke_width),
                     color,
+                    style,
                 });
                 continue;
             }
@@ -780,6 +941,7 @@ pub fn import_excalidraw(src: &str) -> Result<Board, String> {
             h,
             color,
             parent: None,
+            style,
             kind: BoardNodeKind::Shape {
                 shape: shape_kind,
                 label: (shape_kind == ShapeKind::Text)
@@ -902,7 +1064,7 @@ mod tests {
     { "id": "l1", "x": 50, "y": 50, "w": 140, "h": 60, "type": "link", "url": "https://example.org" },
     { "id": "g1", "x": -10, "y": -10, "w": 400, "h": 300, "type": "group", "label": "Group A" },
     { "id": "s1", "x": 60, "y": 60, "w": 80, "h": 80, "type": "shape", "shape": "diamond", "label": "Branch" },
-    { "id": "u1", "x": 70, "y": 70, "w": 90, "h": 40, "color": "3", "parent": "g1", "type": "future_plugin", "payload": { "nested": [1, 2] }, "flag": false }
+    { "id": "u1", "x": 70, "y": 70, "w": 90, "h": 40, "color": "3", "parent": "g1", "style": { "stroke": "#111111", "rounded": true }, "type": "future_plugin", "payload": { "nested": [1, 2] }, "flag": false }
   ]
 }"##;
         let board = parse_board(raw).expect("all 9 node kinds should parse");
@@ -975,6 +1137,8 @@ mod tests {
         );
         assert_eq!(board.nodes[8].color.as_deref(), Some("3"));
         assert_eq!(board.nodes[8].parent.as_deref(), Some("g1"));
+        assert_eq!(board.nodes[8].style.stroke.as_deref(), Some("#111111"));
+        assert!(board.nodes[8].style.rounded);
         assert!(board.nodes[8].extra.is_empty());
 
         let serialized = serialize_board(&board).expect("board should serialize");
@@ -1075,6 +1239,7 @@ mod tests {
             h: 10.0,
             color: None,
             parent: None,
+            style: BoardStyle::default(),
             kind: BoardNodeKind::Text { text: "bad".into() },
             extra: BTreeMap::new(),
         });
@@ -1096,6 +1261,7 @@ mod tests {
                     h: 50.0,
                     color: None,
                     parent: None,
+                    style: BoardStyle::default(),
                     kind: BoardNodeKind::Text { text: "hi".into() },
                     extra: BTreeMap::new(),
                 },
@@ -1107,6 +1273,7 @@ mod tests {
                     h: 80.0,
                     color: None,
                     parent: None,
+                    style: BoardStyle::default(),
                     kind: BoardNodeKind::Shape {
                         shape: ShapeKind::Arrow,
                         label: None,
@@ -1120,6 +1287,7 @@ mod tests {
                 points: vec![[5.0, -15.0], [150.0, 60.0]],
                 width: 2.0,
                 color: None,
+                style: BoardStyle::default(),
             }],
             extra: BTreeMap::new(),
         };
@@ -1359,5 +1527,335 @@ N4IgLgngDgpiBcIYA8DGBzAXgSwM4HsAHCAYwE8BXAOwDoAmgFwFMATKgYQCcBLAgOwC2qAMwAaJAA50
 
         let huge = r#"{ "version": 1, "nodes": [{ "id": "n1", "type": "text", "text": "x", "x": 1e12, "y": 0, "w": 10, "h": 10 }] }"#;
         assert!(parse_board(huge).is_err());
+    }
+
+    #[test]
+    fn board_style_round_trips_on_nodes_edges_and_strokes_and_omits_defaults() {
+        let style = BoardStyle {
+            stroke: Some("#e03131".into()),
+            fill: Some("#ffc9c9".into()),
+            fill_style: FillStyle::Hachure,
+            stroke_width: Some(3.5),
+            stroke_style: StrokeStyle::Dashed,
+            roughness: 2,
+            rounded: true,
+            opacity: Some(0.8),
+            extra: BTreeMap::new(),
+        };
+        let board = Board {
+            version: BOARD_VERSION,
+            nodes: vec![
+                BoardNode {
+                    id: "n1".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    w: 100.0,
+                    h: 60.0,
+                    color: None,
+                    parent: None,
+                    style: style.clone(),
+                    kind: BoardNodeKind::Shape {
+                        shape: ShapeKind::Rect,
+                        label: None,
+                    },
+                    extra: BTreeMap::new(),
+                },
+                BoardNode {
+                    id: "n_default".into(),
+                    x: 10.0,
+                    y: 10.0,
+                    w: 50.0,
+                    h: 50.0,
+                    color: None,
+                    parent: None,
+                    style: BoardStyle::default(),
+                    kind: BoardNodeKind::Text {
+                        text: "plain".into(),
+                    },
+                    extra: BTreeMap::new(),
+                },
+            ],
+            edges: vec![
+                BoardEdge {
+                    id: "e1".into(),
+                    from: "n1".into(),
+                    to: "n_default".into(),
+                    from_side: None,
+                    to_side: None,
+                    route: EdgeRoute::Straight,
+                    from_arrow: false,
+                    to_arrow: true,
+                    label: None,
+                    color: None,
+                    style: BoardStyle {
+                        stroke: Some("#1971c2".into()),
+                        stroke_style: StrokeStyle::Dotted,
+                        ..BoardStyle::default()
+                    },
+                    extra: BTreeMap::new(),
+                },
+                BoardEdge {
+                    id: "e_default".into(),
+                    from: "n_default".into(),
+                    to: "n1".into(),
+                    from_side: None,
+                    to_side: None,
+                    route: EdgeRoute::Straight,
+                    from_arrow: false,
+                    to_arrow: true,
+                    label: None,
+                    color: None,
+                    style: BoardStyle::default(),
+                    extra: BTreeMap::new(),
+                },
+            ],
+            strokes: vec![
+                BoardStroke {
+                    id: "s1".into(),
+                    points: vec![[0.0, 0.0], [10.0, 10.0]],
+                    width: 2.0,
+                    color: None,
+                    style: BoardStyle {
+                        stroke: Some("#2f9e44".into()),
+                        roughness: 1,
+                        opacity: Some(0.5),
+                        ..BoardStyle::default()
+                    },
+                },
+                BoardStroke {
+                    id: "s_default".into(),
+                    points: vec![[1.0, 1.0], [2.0, 2.0]],
+                    width: 2.0,
+                    color: None,
+                    style: BoardStyle::default(),
+                },
+            ],
+            extra: BTreeMap::new(),
+        };
+
+        let serialized = serialize_board(&board).expect("styled board should serialize");
+        let val: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        assert!(val["nodes"][0].get("style").is_some());
+        assert!(val["nodes"][1].get("style").is_none());
+        assert!(val["edges"][0].get("style").is_some());
+        assert!(val["edges"][1].get("style").is_none());
+        assert!(val["strokes"][0].get("style").is_some());
+        assert!(val["strokes"][1].get("style").is_none());
+
+        let reparsed = parse_board(&serialized).expect("styled board should reparse");
+        assert_eq!(board, reparsed);
+        assert!(reparsed.nodes[0].extra.is_empty());
+        assert!(reparsed.edges[0].extra.is_empty());
+    }
+
+    #[test]
+    fn board_style_validation_rejects_invalid_values() {
+        let make_board_with_style = |style: BoardStyle| Board {
+            version: BOARD_VERSION,
+            nodes: vec![BoardNode {
+                id: "n1".into(),
+                x: 0.0,
+                y: 0.0,
+                w: 10.0,
+                h: 10.0,
+                color: None,
+                parent: None,
+                style,
+                kind: BoardNodeKind::Text { text: "x".into() },
+                extra: BTreeMap::new(),
+            }],
+            edges: Vec::new(),
+            strokes: Vec::new(),
+            extra: BTreeMap::new(),
+        };
+
+        for bad_w in [0.0, -1.0, 24.5, f32::NAN, f32::INFINITY] {
+            let b = make_board_with_style(BoardStyle {
+                stroke_width: Some(bad_w),
+                ..BoardStyle::default()
+            });
+            assert!(
+                serialize_board(&b).is_err(),
+                "expected stroke_width={bad_w} to fail"
+            );
+        }
+
+        for bad_o in [0.0, -0.1, 1.1, f32::NAN, f32::NEG_INFINITY] {
+            let b = make_board_with_style(BoardStyle {
+                opacity: Some(bad_o),
+                ..BoardStyle::default()
+            });
+            assert!(
+                serialize_board(&b).is_err(),
+                "expected opacity={bad_o} to fail"
+            );
+        }
+
+        let bad_rough = make_board_with_style(BoardStyle {
+            roughness: 3,
+            ..BoardStyle::default()
+        });
+        assert!(serialize_board(&bad_rough).is_err());
+
+        assert!(
+            parse_board(
+                r#"{ "version": 1, "nodes": [{ "id": "n1", "x": 0, "y": 0, "w": 10, "h": 10, "type": "text", "text": "x", "style": { "stroke_width": 0 } }] }"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_board(
+                r#"{ "version": 1, "edges": [{ "id": "e1", "from": "a", "to": "b", "style": { "opacity": 1.5 } }] }"#
+            )
+            .is_err()
+        );
+        assert!(
+            parse_board(
+                r#"{ "version": 1, "strokes": [{ "id": "s1", "points": [[0, 0]], "style": { "roughness": 4 } }] }"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn import_excalidraw_maps_full_style_on_shapes_and_strokes() {
+        let json = r##"{
+  "type": "excalidraw",
+  "version": 2,
+  "elements": [
+    {
+      "id": "r1",
+      "type": "rectangle",
+      "x": 10,
+      "y": 20,
+      "width": 120,
+      "height": 80,
+      "strokeColor": "#e03131",
+      "backgroundColor": "#ffc9c9",
+      "fillStyle": "hachure",
+      "strokeWidth": 4,
+      "strokeStyle": "dashed",
+      "roughness": 2,
+      "roundness": { "type": 3 },
+      "opacity": 80
+    },
+    {
+      "id": "e1",
+      "type": "ellipse",
+      "x": 200,
+      "y": 20,
+      "width": 60,
+      "height": 60,
+      "strokeColor": "transparent",
+      "backgroundColor": "transparent",
+      "fillStyle": "cross-hatch",
+      "strokeStyle": "dotted",
+      "roughness": 9,
+      "roundness": null,
+      "opacity": 100
+    },
+    {
+      "id": "fd1",
+      "type": "freedraw",
+      "x": 5,
+      "y": 5,
+      "strokeColor": "#1971c2",
+      "strokeWidth": 2,
+      "strokeStyle": "dashed",
+      "roughness": 1,
+      "opacity": 60,
+      "points": [[0, 0], [10, 10]]
+    }
+  ]
+}"##;
+        let board = import_excalidraw(json).expect("styled excalidraw should import");
+        assert_eq!(board.nodes.len(), 2);
+
+        let r1 = &board.nodes[0];
+        assert_eq!(r1.color.as_deref(), Some("#e03131"));
+        assert_eq!(
+            r1.style,
+            BoardStyle {
+                stroke: Some("#e03131".into()),
+                fill: Some("#ffc9c9".into()),
+                fill_style: FillStyle::Hachure,
+                stroke_width: Some(4.0),
+                stroke_style: StrokeStyle::Dashed,
+                roughness: 2,
+                rounded: true,
+                opacity: Some(0.8),
+                extra: BTreeMap::new(),
+            }
+        );
+
+        let e1 = &board.nodes[1];
+        assert_eq!(e1.color, None);
+        assert_eq!(
+            e1.style,
+            BoardStyle {
+                stroke: None,
+                fill: None,
+                fill_style: FillStyle::CrossHatch,
+                stroke_width: None,
+                stroke_style: StrokeStyle::Dotted,
+                roughness: 2,
+                rounded: false,
+                opacity: None,
+                extra: BTreeMap::new(),
+            }
+        );
+
+        assert_eq!(board.strokes.len(), 1);
+        let fd1 = &board.strokes[0];
+        assert_eq!(fd1.color.as_deref(), Some("#1971c2"));
+        assert_eq!(fd1.width, 2.0);
+        assert_eq!(
+            fd1.style,
+            BoardStyle {
+                stroke: Some("#1971c2".into()),
+                fill: None,
+                fill_style: FillStyle::Solid,
+                stroke_width: Some(2.0),
+                stroke_style: StrokeStyle::Dashed,
+                roughness: 1,
+                rounded: false,
+                opacity: Some(0.6),
+                extra: BTreeMap::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn style_preserves_unknown_fields_and_excalidraw_clamps_extremes() {
+        let json = r##"{
+            "version": 1,
+            "nodes": [{
+                "id": "n1", "type": "text", "x": 0, "y": 0, "w": 80, "h": 40, "text": "hi",
+                "style": { "stroke": "#1971c2", "futureGlow": 42 }
+            }]
+        }"##;
+        let parsed = parse_board(json).expect("unknown style fields parse");
+        assert_eq!(
+            parsed.nodes[0].style.extra.get("futureGlow"),
+            Some(&serde_json::json!(42))
+        );
+        let back = serialize_board(&parsed).expect("round-trip");
+        assert!(back.contains("\"futureGlow\": 42"));
+
+        let ex = r#"{
+            "type": "excalidraw",
+            "elements": [{
+                "id": "x1", "type": "rectangle", "x": 0, "y": 0, "width": 50, "height": 40,
+                "strokeWidth": 0, "opacity": -10
+            }, {
+                "id": "x2", "type": "rectangle", "x": 60, "y": 0, "width": 50, "height": 40,
+                "strokeWidth": 99, "opacity": 50
+            }]
+        }"#;
+        let imported = import_excalidraw(ex).expect("clamped excalidraw imports");
+        assert_eq!(imported.nodes[0].style.stroke_width, None);
+        assert_eq!(imported.nodes[0].style.opacity, Some(0.05));
+        assert_eq!(imported.nodes[1].style.stroke_width, Some(24.0));
+        assert_eq!(imported.nodes[1].style.opacity, Some(0.5));
     }
 }
