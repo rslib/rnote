@@ -102,8 +102,18 @@ fn children<'a>(paths: &'a Paths, dir: &str) -> Vec<Entry<'a>> {
     out
 }
 
-fn walk(paths: &Paths, open: &BTreeSet<String>, dir: &str, depth: usize, out: &mut Vec<Row>) {
+fn walk(
+    paths: &Paths,
+    open: &BTreeSet<String>,
+    hidden: &str,
+    dir: &str,
+    depth: usize,
+    out: &mut Vec<Row>,
+) {
     for e in children(paths, dir) {
+        if e.path == hidden {
+            continue;
+        }
         let name = file_name(e.path);
         if let Some(count) = e.count {
             let is_open = open.contains(e.path);
@@ -117,7 +127,7 @@ fn walk(paths: &Paths, open: &BTreeSet<String>, dir: &str, depth: usize, out: &m
                 },
             });
             if is_open {
-                walk(paths, open, e.path, depth + 1, out);
+                walk(paths, open, hidden, e.path, depth + 1, out);
             }
         } else {
             out.push(Row {
@@ -130,10 +140,11 @@ fn walk(paths: &Paths, open: &BTreeSet<String>, dir: &str, depth: usize, out: &m
     }
 }
 
-/// The visible rows: folders first, then names ignoring case; a closed folder hides its content.
-pub fn rows(paths: &Paths, open: &BTreeSet<String>) -> Vec<Row> {
+/// The visible rows: folders first, then names ignoring case; a closed folder hides its
+/// content. The folder `hidden`, such as the attachments folder, has no row.
+pub fn rows(paths: &Paths, open: &BTreeSet<String>, hidden: &str) -> Vec<Row> {
     let mut out = Vec::new();
-    walk(paths, open, "", 0, &mut out);
+    walk(paths, open, hidden, "", 0, &mut out);
     out
 }
 
@@ -224,7 +235,7 @@ mod tests {
             "alpha/A.md",
         ]);
         let open: BTreeSet<String> = ["alpha".to_string(), "Zeta".to_string()].into();
-        let r = rows(&files, &open);
+        let r = rows(&files, &open, "");
         assert_eq!(
             names(&r),
             ["alpha", " A", " z", "Zeta", " n", "a", "b", "B2"]
@@ -234,7 +245,7 @@ mod tests {
     #[test]
     fn closed_folders_hide_content_and_count_notes() {
         let files = p(&["d/a.md", "d/e/b.md", "d/e/c.md"]);
-        let r = rows(&files, &BTreeSet::new());
+        let r = rows(&files, &BTreeSet::new(), "");
         assert_eq!(r.len(), 1);
         assert_eq!(
             r[0].kind,
@@ -244,10 +255,10 @@ mod tests {
             }
         );
         let open: BTreeSet<String> = ["d".to_string()].into();
-        let r = rows(&files, &open);
+        let r = rows(&files, &open, "");
         assert_eq!(names(&r), ["d", " e", " a"]);
         let open: BTreeSet<String> = ["d".to_string(), "d/e".to_string()].into();
-        let r = rows(&files, &open);
+        let r = rows(&files, &open, "");
         assert_eq!(names(&r), ["d", " e", "  b", "  c", " a"]);
         assert_eq!(r[2].path, "d/e/b.md");
         assert_eq!(
@@ -260,10 +271,31 @@ mod tests {
     }
 
     #[test]
+    fn the_hidden_folder_has_no_row_at_any_depth() {
+        let files = p(&["attachments/a.md", "assets/img/b.md", "assets/c.md", "d.md"]);
+        let open: BTreeSet<String> = ["assets".to_string()].into();
+        let paths = |hidden: &str| -> Vec<String> {
+            rows(&files, &open, hidden)
+                .into_iter()
+                .map(|r| r.path)
+                .collect()
+        };
+        assert_eq!(
+            paths("attachments"),
+            ["assets", "assets/img", "assets/c.md", "d.md"]
+        );
+        assert_eq!(
+            paths("assets/img"),
+            ["assets", "assets/c.md", "attachments", "d.md"]
+        );
+        assert_eq!(paths("").len(), 5);
+    }
+
+    #[test]
     fn an_open_folder_under_a_closed_one_stays_hidden() {
         let files = p(&["d/e/b.md"]);
         let open: BTreeSet<String> = ["d/e".to_string()].into();
-        assert_eq!(names(&rows(&files, &open)), ["d"]);
+        assert_eq!(names(&rows(&files, &open, "")), ["d"]);
     }
 
     #[test]
@@ -320,7 +352,7 @@ mod tests {
             "e/f/g/h.md",
         ]);
         let open: BTreeSet<String> = ["d".to_string(), "e".to_string()].into();
-        let r = rows(&files, &open);
+        let r = rows(&files, &open, "");
         assert_eq!(names(&r), ["d", " e", " a", " e", "d0", "e", " f", "d"]);
         let counts: Vec<usize> = r
             .iter()
@@ -341,7 +373,7 @@ mod tests {
         let files: Paths = v.iter().collect();
         let open: BTreeSet<String> = (0..2_000).map(|i| format!("f{i}")).collect();
         let t = std::time::Instant::now();
-        let r = rows(&files, &open);
+        let r = rows(&files, &open, "");
         assert_eq!(r.len(), 102_000);
         assert!(
             t.elapsed() < std::time::Duration::from_secs(2),

@@ -1,13 +1,19 @@
 //! Vault model shared by the engine, the MCP server and the app: content
 //! hashes, the note parser and link resolution.
 
+pub mod config;
 mod hash;
 mod parse;
 mod props;
 mod resolve;
 mod scan;
 mod task;
+pub mod template;
 
+pub use config::{
+    ConfigError, VaultConfig, eval_template_var, eval_template_vars, format_date,
+    load_vault_config, strip_typescript,
+};
 pub use hash::{Hash, hash, hash_reader};
 pub use parse::{
     Block, BlockKind, Heading, Link, Note, PropValue, Property, Subpath, parse, parse_front_matter,
@@ -23,4 +29,7 @@ pub use task::{
     RepeatKind, RepeatUnit, Repeater, TaskItem, TaskPriority, TaskStatus, date_from_unix_days,
     format_ymd, front_matter_status, normalize_ymd, parse_task_items, parse_ymd,
     set_front_matter_status, toggle_checkbox_line, toggle_checkbox_line_matching,
+};
+pub use template::{
+    RenderedTemplate, TemplateContext, TemplatePrompt, find_prompts, render_template,
 };

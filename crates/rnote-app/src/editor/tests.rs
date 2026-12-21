@@ -4108,3 +4108,235 @@ fn tab_cycles_completion_inside_gpui_kit_root(cx: &mut TestAppContext) {
     draw(cx);
     assert_eq!(text(&view, cx), "# ");
 }
+
+const SOURCE_NOTE: &str =
+    "---\ntitle: T\n---\n# Head\n\ntext **b**\n\n$$\nx\n$$\n\n```rust\nlet a;\n```\n\n![[Other]]\n";
+
+#[gpui_kit::test]
+fn source_mode_shows_raw_marks_and_front_matter(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, SOURCE_NOTE);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            assert!(!v.source_mode());
+            v.set_hide_front_matter(true);
+            assert_eq!(v.first_visible_line(), 3);
+            v.set_source_mode(true, cx);
+            assert!(v.source_mode());
+            assert_eq!(v.first_visible_line(), 0);
+            assert_eq!(v.first_visible_byte(), 0);
+            let show = |v: &mut EditorView, ix: usize| {
+                let t = v.line_text(ix);
+                let s = v.editor.buffer().line_to_byte(ix);
+                v.show_of(ix, &t, s..s + t.len())
+            };
+            assert_eq!(show(v, 1), Show::Verbatim);
+            assert_eq!(show(v, 3), Show::Marks);
+            assert_eq!(show(v, 5), Show::Marks);
+            assert_eq!(show(v, 8), Show::Math { raw: true });
+            assert_eq!(show(v, 12), Show::Code(Some("rust".into())));
+            assert_eq!(show(v, 15), Show::Marks);
+            v.set_source_mode(false, cx);
+            assert_eq!(v.first_visible_line(), 3);
+            assert_eq!(show(v, 5), Show::Preview);
+            assert_eq!(show(v, 8), Show::Math { raw: false });
+        })
+    });
+}
+
+fn image_clip(bytes: &[u8], format: gpui_kit::ImageFormat) -> ClipboardItem {
+    ClipboardItem::new_image(&gpui_kit::Image::from_bytes(format, bytes.to_vec()))
+}
+
+#[gpui_kit::test]
+fn pasting_an_image_emits_paste_image_and_text_still_pastes(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    let log = events(&view, cx);
+    cx.update(|_, cx| cx.write_to_clipboard(image_clip(&[1, 2, 3], gpui_kit::ImageFormat::Jpeg)));
+    cx.simulate_keystrokes("cmd-v");
+    cx.update(|_, cx| cx.write_to_clipboard(image_clip(&[9], gpui_kit::ImageFormat::Svg)));
+    cx.simulate_keystrokes("cmd-v");
+    assert_eq!(
+        *log.borrow(),
+        vec![
+            EditorEvent::PasteImage {
+                bytes: vec![1, 2, 3],
+                ext: "jpeg".into()
+            },
+            EditorEvent::PasteImage {
+                bytes: vec![9],
+                ext: "svg".into()
+            },
+        ]
+    );
+    assert_eq!(text(&view, cx), "");
+    cx.update(|_, cx| cx.write_to_clipboard(ClipboardItem::new_string("hi".into())));
+    cx.simulate_keystrokes("cmd-v");
+    assert_eq!(text(&view, cx), "hi");
+    assert_eq!(log.borrow().len(), 2);
+}
+
+#[gpui_kit::test]
+fn pasting_copied_files_prefers_their_paths_over_the_file_name_text(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    let log = events(&view, cx);
+    let paths = gpui_kit::ExternalPaths([PathBuf::from("/tmp/a.png")].into_iter().collect());
+    cx.update(|_, cx| {
+        cx.write_to_clipboard(ClipboardItem {
+            entries: vec![
+                gpui_kit::ClipboardEntry::String(gpui_kit::ClipboardString::new("a.png".into())),
+                gpui_kit::ClipboardEntry::ExternalPaths(paths.clone()),
+            ],
+        })
+    });
+    cx.simulate_keystrokes("cmd-v");
+    assert_eq!(
+        *log.borrow(),
+        vec![EditorEvent::DropFiles {
+            paths: paths.paths().to_vec()
+        }]
+    );
+    assert_eq!(text(&view, cx), "");
+}
+
+#[gpui_kit::test]
+fn dropping_files_on_the_editor_emits_drop_files(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "body");
+    let log = events(&view, cx);
+    let at = spot(&view, 1, cx);
+    let paths = gpui_kit::ExternalPaths(
+        [PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.pdf")]
+            .into_iter()
+            .collect(),
+    );
+    cx.simulate_event(gpui_kit::FileDropEvent::Entered {
+        position: at,
+        paths: paths.clone(),
+    });
+    cx.simulate_event(gpui_kit::FileDropEvent::Submit { position: at });
+    assert_eq!(
+        *log.borrow(),
+        vec![EditorEvent::DropFiles {
+            paths: paths.paths().to_vec()
+        }]
+    );
+}
+
+#[gpui_kit::test]
+fn insert_puts_an_embed_at_the_caret_as_one_undo_step(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "ab");
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_selections(Selections::new(vec![Selection::new(1, 1)]), cx);
+            v.insert("![[pic.png]]", cx);
+        })
+    });
+    assert_eq!(text(&view, cx), "a![[pic.png]]b");
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(text(&view, cx), "ab");
+}
+
+const SUBPATH_NOTE: &str = "intro\n\n# Top\n\nPara one ^blk-1\n\n## Sub Head\n\n- item ^it\n";
+
+#[gpui_kit::test]
+fn go_to_subpath_jumps_to_headings_and_blocks(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, SUBPATH_NOTE);
+    let jump = |s: &str, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.go_to_subpath(s, cx)))
+    };
+    let line = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            v.editor.buffer().byte_to_line(v.head())
+        })
+    };
+    assert!(jump("#sub head", cx));
+    assert_eq!(line(cx), 6);
+    assert!(jump("Top", cx));
+    assert_eq!(line(cx), 2);
+    assert!(jump("#^blk-1", cx));
+    assert_eq!(line(cx), 4);
+    assert!(jump("^it", cx));
+    assert_eq!(line(cx), 8);
+    assert!(!jump("#Missing", cx));
+    assert!(!jump("#^nope", cx));
+    assert_eq!(line(cx), 8);
+}
+
+#[gpui_kit::test]
+fn a_click_on_a_heading_or_block_link_keeps_the_subpath(cx: &mut TestAppContext) {
+    let note = "[[Note#Heading|Alias]]\n[[Note#^id]]\n[[#Local]]\n[[^blk]]\n[[Note]]";
+    let (view, cx) = open(cx, note);
+    let log = events(&view, cx);
+    for needle in ["Note#H", "Note#^", "#Local", "^blk", "Note]]"] {
+        let at = note.find(needle).expect("needle") + 2;
+        let p = spot(&view, at, cx);
+        press(cx, p, Modifiers::command(), 1);
+    }
+    let targets: Vec<String> = log
+        .borrow()
+        .iter()
+        .filter_map(|e| match e {
+            EditorEvent::OpenLink { target, .. } => Some(target.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        targets,
+        ["Note#Heading", "Note#^id", "#Local", "^blk", "Note"]
+    );
+}
+
+fn peek_of(note: &'static str) -> PeekNote {
+    Rc::new(move |t: &str| (t == "Other").then(|| note.to_string()))
+}
+
+#[gpui_kit::test]
+fn wiki_completion_offers_headings_and_block_ids(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "# Alpha\n\n## Beta Two\n\npara ^p1\n\n");
+    offer(&view, cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            let end = v.text().len();
+            v.set_selections(Selections::new(vec![Selection::new(end, end)]), cx);
+        })
+    });
+    cx.simulate_input("[[#");
+    assert_eq!(labels(&view, cx), ["#Alpha", "#Beta Two"]);
+    cx.simulate_input("be");
+    assert_eq!(labels(&view, cx), ["#Beta Two"]);
+    cx.simulate_keystrokes("enter");
+    assert!(text(&view, cx).ends_with("[[#Beta Two]]"));
+
+    cx.simulate_input("\n[[^");
+    assert_eq!(labels(&view, cx), ["#^p1"]);
+    cx.simulate_keystrokes("enter");
+    assert!(text(&view, cx).ends_with("[[#^p1]]"));
+}
+
+#[gpui_kit::test]
+fn wiki_completion_reads_headings_of_another_note_through_peek(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    offer(&view, cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            v.set_embed_context(
+                None,
+                "x.md".into(),
+                Some(peek_of("# One\n\n## Two\n\nline ^zz\n")),
+            )
+        })
+    });
+    cx.simulate_input("[[Other#");
+    assert_eq!(labels(&view, cx), ["Other#One", "Other#Two"]);
+    cx.simulate_input("tw");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), "[[Other#Two]]");
+
+    cx.simulate_input(" [[Other#^");
+    assert_eq!(labels(&view, cx), ["Other#^zz"]);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), "[[Other#Two]] [[Other#^zz]]");
+
+    cx.simulate_input(" [[Nope#");
+    assert!(labels(&view, cx).is_empty());
+}

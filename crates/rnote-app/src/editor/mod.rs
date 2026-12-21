@@ -121,6 +121,10 @@ pub enum EditorEvent {
     /// The editor cannot tell whether a read came before or after its save landed: read
     /// the note again and give it to `disk_changed`.
     RereadWanted,
+    /// An image came from the clipboard: store `bytes` as an attachment with extension `ext`.
+    PasteImage { bytes: Vec<u8>, ext: String },
+    /// Files were dropped on the editor, or pasted from the file manager.
+    DropFiles { paths: Vec<PathBuf> },
 }
 
 /// One line of the completion popup.
@@ -246,6 +250,7 @@ pub struct EditorView {
     caret_on: bool,
     blink_epoch: u64,
     blink_task: Option<Task<()>>,
+    edit_gen: u64,
     base: String,
     base_text: Buffer,
     /// The text of the save on the way.
@@ -302,6 +307,7 @@ pub struct EditorView {
     /// The first lines of an embedded note by its target.
     embed_notes: HashMap<String, Option<Rc<[String]>>>,
     hide_front_matter: bool,
+    source_mode: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -372,6 +378,7 @@ impl EditorView {
             caret_on: true,
             blink_epoch: 0,
             blink_task: None,
+            edit_gen: 0,
             base,
             base_text,
             in_flight: None,
@@ -406,6 +413,7 @@ impl EditorView {
             embed_images: HashMap::new(),
             embed_notes: HashMap::new(),
             hide_front_matter: false,
+            source_mode: false,
             find_origin: 0,
             _subs: subs,
         }
@@ -479,6 +487,37 @@ impl EditorView {
         self.frame.stale = true;
     }
 
+    /// True when every line shows its raw Markdown, front matter included.
+    pub fn source_mode(&self) -> bool {
+        self.source_mode
+    }
+
+    /// Shows the raw Markdown of every line, or the rendered note again.
+    pub fn set_source_mode(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.source_mode == on {
+            return;
+        }
+        let prev_min_line = self.first_visible_line();
+        self.source_mode = on;
+        let min_line = self.first_visible_line();
+        if self.top_line < min_line {
+            let at_top = self.top_line == 0 && self.offset <= -self.head_h + px(0.5);
+            self.top_line = min_line;
+            self.offset = if at_top { -self.head_h } else { px(0.0) };
+        } else if self.top_line == prev_min_line && self.offset <= -self.head_h + px(0.5) {
+            self.top_line = min_line;
+        }
+        self.clamp_selections();
+        if self.find_open {
+            let from = self.selection_range().map_or(0, |r| r.start);
+            let min = self.first_visible_byte();
+            self.find.refresh_min(&self.editor.text(), from, min);
+        }
+        self.cache.clear();
+        self.frame.stale = true;
+        cx.notify();
+    }
+
     /// True when YAML front matter lines are hidden.
     #[cfg(test)]
     pub fn is_hiding_front_matter(&self) -> bool {
@@ -513,7 +552,7 @@ impl EditorView {
 
     /// The first line shown in the editor, skipping hidden front matter when a body follows it.
     pub fn first_visible_line(&self) -> usize {
-        if !self.hide_front_matter {
+        if !self.hide_front_matter || self.source_mode {
             return 0;
         }
         self.front_matter_end_line()
@@ -600,16 +639,113 @@ impl EditorView {
     /// Puts the caret at the start of `line` (0-based) and scrolls it into view.
     pub fn go_to_line(&mut self, line: usize, cx: &mut Context<Self>) {
         let line = line.max(self.first_visible_line());
-        self.reveal_line(line);
         let at = self.editor.buffer().line_to_byte(line);
+        self.go_to_byte(at, cx);
+    }
+
+    /// Puts the caret on byte `at`, or at the first visible line when that byte is
+    /// hidden, and scrolls to it.
+    pub fn go_to_byte(&mut self, at: usize, cx: &mut Context<Self>) {
+        let buf = self.editor.buffer();
+        let first = self.first_visible_line();
+        let mut at = at.min(buf.len());
+        let mut line = buf.byte_to_line(at);
+        if line < first {
+            line = first;
+            at = buf.line_to_byte(first);
+        }
+        self.reveal_line(line);
         self.editor
             .set_selections(Selections::new(vec![Selection::new(at, at)]));
         self.after_move(cx);
     }
 
+    /// Puts the caret on the heading or block that `subpath` names, such as `#Heading`,
+    /// `Heading`, `#^id` or `^id`. False when the note holds none.
+    pub fn go_to_subpath(&mut self, subpath: &str, cx: &mut Context<Self>) -> bool {
+        let sub = subpath.trim();
+        let sub = sub.strip_prefix('#').unwrap_or(sub);
+        let text = self.text();
+        let note = rnote_core::parse(&text);
+        let at = match sub.strip_prefix('^') {
+            Some(id) => note
+                .block_ids
+                .iter()
+                .find(|(name, _)| name == id)
+                .and_then(|(_, b)| note.blocks.get(*b))
+                .map(|b| b.range.start),
+            None => {
+                let key = subpath_key(sub);
+                note.headings
+                    .iter()
+                    .find(|h| subpath_key(&h.text) == key)
+                    .map(|h| h.range.start)
+            }
+        };
+        let Some(at) = at else {
+            return false;
+        };
+        let line = self.editor.buffer().byte_to_line(at);
+        self.go_to_line(line, cx);
+        true
+    }
+
     /// Types `text` over the selection, as a paste does.
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
         self.insert_over(None, text, cx);
+    }
+
+    #[cfg(test)]
+    pub fn peek_note(&self, note: &str) -> Option<String> {
+        self.embed.peek.as_ref()?(note)
+    }
+
+    /// The byte of the caret: the head of the last selection.
+    pub fn caret(&self) -> usize {
+        self.editor
+            .selections()
+            .iter()
+            .next_back()
+            .map_or(0, |s| s.head)
+    }
+
+    /// Increments on every buffer change.
+    pub fn edit_gen(&self) -> u64 {
+        self.edit_gen
+    }
+
+    /// Types `text` at byte `offset`, kept inside the text. Each selection stays on the
+    /// text it covered, moved by what went in before it.
+    pub fn insert_at(&mut self, offset: usize, text: &str, cx: &mut Context<Self>) {
+        let buf = self.editor.buffer();
+        let mut at = offset.min(buf.len());
+        while !buf.is_char_boundary(at) {
+            at -= 1;
+        }
+        let kept = self.editor.selections().clone();
+        self.editor
+            .set_selections(Selections::new(vec![Selection::new(at, at)]));
+        self.insert_over(None, text, cx);
+        let moved = kept
+            .iter()
+            .map(|s| {
+                if s.is_empty() {
+                    let p = if s.head >= at {
+                        s.head + text.len()
+                    } else {
+                        s.head
+                    };
+                    Selection::new(p, p)
+                } else if s.start() >= at {
+                    Selection::new(s.anchor + text.len(), s.head + text.len())
+                } else {
+                    let shift = |p: usize| if p > at { p + text.len() } else { p };
+                    Selection::new(shift(s.anchor), shift(s.head))
+                }
+            })
+            .collect();
+        self.editor.set_selections(Selections::new(moved));
+        cx.notify();
     }
 
     /// The range of the last selection.
@@ -712,6 +848,7 @@ impl EditorView {
 
     /// The text changed: the frame is old and the open field finds again.
     fn text_changed(&mut self) {
+        self.edit_gen = self.edit_gen.wrapping_add(1);
         self.frame.stale = true;
         self.verbatim = None;
         self.math = None;
@@ -1113,6 +1250,13 @@ impl EditorView {
             return match self.code_fence(&r) {
                 Some(lang) => Show::Code(lang),
                 None => Show::Verbatim,
+            };
+        }
+        if self.source_mode {
+            return if self.in_math(ix) {
+                Show::Math { raw: true }
+            } else {
+                Show::Marks
             };
         }
         let raw = self.reveals(line);
@@ -2175,7 +2319,13 @@ impl EditorView {
         let (at, ix, start, line) = self.caret_in_prose()?;
         let trigger = markdown_edit::detect_trigger(&line[..at - start])?;
         let items = match trigger.kind {
-            TriggerKind::WikiLink => note_items(&self.notes, &trigger.query),
+            TriggerKind::WikiLink => {
+                let mut items = note_items(&self.notes, &trigger.query);
+                if items.is_empty() {
+                    items = self.subpath_items(&trigger.query);
+                }
+                items
+            }
             TriggerKind::Tag => tag_items(&self.tags, &trigger.query),
             TriggerKind::Callout => blocks::callout_items(&trigger.query)
                 .into_iter()
@@ -2205,6 +2355,53 @@ impl EditorView {
             items,
             selected: 0,
         })
+    }
+
+    /// Items for the headings or block IDs of a note: the current one for `#` and `^`, or
+    /// the one that `Note#` names when `peek_note` can read it.
+    fn subpath_items(&self, query: &str) -> Vec<CompletionItem> {
+        let (note, rest) = match query.split_once('#') {
+            Some(parts) => parts,
+            None if query.starts_with('^') => ("", query),
+            None => return Vec::new(),
+        };
+        if rest.contains('|') || note.contains(['|', '^']) {
+            return Vec::new();
+        }
+        let text = if note.is_empty() {
+            self.text()
+        } else {
+            match self.embed.peek.as_ref().and_then(|peek| peek(note)) {
+                Some(t) => t,
+                None => return Vec::new(),
+            }
+        };
+        let parsed = rnote_core::parse(&text);
+        let (names, mark, filter): (Vec<String>, &str, &str) = match rest.strip_prefix('^') {
+            Some(q) => (
+                parsed.block_ids.iter().map(|(id, _)| id.clone()).collect(),
+                "^",
+                q,
+            ),
+            None => (
+                parsed
+                    .headings
+                    .iter()
+                    .map(|h| subpath_text(&h.text))
+                    .collect(),
+                "",
+                rest,
+            ),
+        };
+        rank(&names, filter, |n| (n, n))
+            .into_iter()
+            .map(|n| CompletionItem {
+                label: format!("{note}#{mark}{n}"),
+                insert: format!("[[{note}#{mark}{n}]]"),
+                detail: None,
+                caret_back: 0,
+            })
+            .collect()
     }
 
     fn step_completion(&mut self, down: bool) {
@@ -2531,10 +2728,36 @@ impl EditorView {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
                 edits
             }
-            "v" if cmd && !shift => match cx.read_from_clipboard().and_then(|c| c.text()) {
-                Some(t) => insert(self, &t),
-                None => return true,
-            },
+            "v" if cmd && !shift => {
+                let Some(item) = cx.read_from_clipboard() else {
+                    return true;
+                };
+                let files = item.entries().iter().find_map(|e| match e {
+                    gpui_kit::ClipboardEntry::ExternalPaths(p) if !p.paths().is_empty() => {
+                        Some(p.paths().to_vec())
+                    }
+                    _ => None,
+                });
+                // Finder puts the file names on the clipboard as text beside the paths.
+                if let Some(paths) = files {
+                    cx.emit(EditorEvent::DropFiles { paths });
+                    return true;
+                }
+                if let Some(t) = clipboard_text(&item) {
+                    insert(self, &t)
+                } else {
+                    if let Some(img) = item.entries().iter().find_map(|e| match e {
+                        gpui_kit::ClipboardEntry::Image(img) => Some(img),
+                        _ => None,
+                    }) {
+                        cx.emit(EditorEvent::PasteImage {
+                            bytes: img.bytes().to_vec(),
+                            ext: image_ext(img.format()).into(),
+                        });
+                    }
+                    return true;
+                }
+            }
             "z" if cmd && shift => self.history_edit(true),
             "z" if cmd => self.history_edit(false),
             _ => return false,
@@ -2626,7 +2849,10 @@ impl EditorView {
         }
         // Only a wiki link names a note to peek at.
         let now = under.and_then(|(t, at)| match t {
-            LinkTarget::Wiki(target) => Some((target, at)),
+            LinkTarget::Wiki(target) => {
+                let note = target.split('#').next().unwrap_or_default().to_string();
+                Some((note, at))
+            }
             LinkTarget::External(_) => None,
         });
         if now.as_ref().map(|h| &h.0) != self.hover.as_ref().map(|h| &h.0) {
@@ -3038,6 +3264,48 @@ fn excerpt(text: &str) -> Option<Rc<[String]>> {
     (!lines.is_empty()).then_some(lines)
 }
 
+/// The text of the clipboard's string entries, not the paths of copied files.
+fn clipboard_text(item: &ClipboardItem) -> Option<String> {
+    let text: String = item
+        .entries()
+        .iter()
+        .filter_map(|e| match e {
+            gpui_kit::ClipboardEntry::String(s) => Some(s.text().as_str()),
+            _ => None,
+        })
+        .collect();
+    (!text.is_empty()).then_some(text)
+}
+
+/// The file extension for a clipboard image format.
+fn image_ext(format: gpui_kit::ImageFormat) -> &'static str {
+    use gpui_kit::ImageFormat as F;
+    match format {
+        F::Png => "png",
+        F::Jpeg => "jpeg",
+        F::Webp => "webp",
+        F::Gif => "gif",
+        F::Svg => "svg",
+        F::Bmp => "bmp",
+        F::Tiff => "tiff",
+        _ => "png",
+    }
+}
+
+/// A heading as a link writes it: `[ ] | # ^` become spaces, as Obsidian does.
+fn subpath_text(heading: &str) -> String {
+    let spaced: String = heading
+        .chars()
+        .map(|c| if "[]|#^".contains(c) { ' ' } else { c })
+        .collect();
+    spaced.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What two headings must share to match in a link, without regard to case.
+fn subpath_key(heading: &str) -> String {
+    subpath_text(heading).to_lowercase()
+}
+
 /// The last path part of `path`, without `.md`.
 fn note_title(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
@@ -3336,6 +3604,15 @@ impl Render for EditorView {
                 CursorStyle::IBeam
             })
             .on_key_down(cx.listener(Self::on_key))
+            .on_drop(
+                cx.listener(|_, paths: &gpui_kit::ExternalPaths, _window, cx| {
+                    if !paths.paths().is_empty() {
+                        cx.emit(EditorEvent::DropFiles {
+                            paths: paths.paths().to_vec(),
+                        });
+                    }
+                }),
+            )
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             // A Cmd press after a key names a link, so leaving must clear it after a key too.

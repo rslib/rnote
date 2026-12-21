@@ -1,0 +1,470 @@
+//! Links to headings and blocks, source mode, attachments, daily notes and templates,
+//! on a vault folder that is real, so the files they write can be read back.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gpui_kit::{Entity, TestAppContext, WindowHandle};
+
+use super::windows::{draw, setup_at, window_at};
+use super::*;
+use crate::shell::Shell;
+use crate::vault::text_hash;
+
+struct Dir {
+    vault: Entity<Vault>,
+    root: PathBuf,
+    w: WindowHandle<Shell>,
+    ws: Entity<Workspace>,
+}
+
+/// A window on a new vault folder whose loaded notes are `notes`, sorted by path.
+fn dir_vault(notes: &[(&str, &str)], cx: &mut TestAppContext) -> Dir {
+    let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+    let path = root.to_str().unwrap().to_string();
+    let (vault, _) = setup_at(&path, cx);
+    vault.update(cx, |v, _| {
+        v.files = Arc::new(notes.iter().map(|n| n.0).collect());
+        v.notes.clear();
+        for (p, t) in notes {
+            v.notes.insert(
+                (*p).into(),
+                NoteBody::Text((*t).into(), text_hash(t).into()),
+            );
+        }
+    });
+    let (w, ws) = window_at(&path, cx);
+    Dir { vault, root, w, ws }
+}
+
+fn editor(d: &Dir, pane: PaneId, path: &str, cx: &mut TestAppContext) -> Entity<EditorView> {
+    d.ws.read_with(cx, |w, _| {
+        w.eds.open[&(pane, path.to_string())].view.clone()
+    })
+}
+
+fn emit(view: &Entity<EditorView>, ev: EditorEvent, cx: &mut TestAppContext) {
+    view.update(cx, |_, cx| cx.emit(ev));
+}
+
+fn link(target: &str, split: bool) -> EditorEvent {
+    EditorEvent::OpenLink {
+        target: target.into(),
+        split,
+    }
+}
+
+fn caret(view: &Entity<EditorView>, cx: &mut TestAppContext) -> usize {
+    view.read_with(cx, |e, _| e.selection_range().unwrap().start)
+}
+
+fn text(view: &Entity<EditorView>, cx: &mut TestAppContext) -> String {
+    view.read_with(cx, |e, _| e.text())
+}
+
+fn notice(d: &Dir, cx: &mut TestAppContext) -> Option<String> {
+    cx.read(|cx| d.ws.read(cx).notice(cx).map(|n| n.0))
+}
+
+fn files_in(dir: &Path) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    out.sort();
+    out
+}
+
+const A: &str = "# A\n\n## Sec\n\nalpha\n\n## Deep Dive\n\nbeta ^blk\n\n[[B#Part]]\n";
+const B: &str = "# B\n\ntext\n\n## Part\n\nmore ^bid\n";
+
+#[gpui_kit::test]
+fn a_heading_or_block_link_moves_the_caret_in_the_open_note(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", A)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+
+    emit(&ed, link("#Deep Dive", false), cx);
+    assert_eq!(caret(&ed, cx), A.find("## Deep Dive").unwrap());
+    emit(&ed, link("^blk", false), cx);
+    assert_eq!(caret(&ed, cx), A.find("beta ^blk").unwrap());
+    emit(&ed, link("#Sec", false), cx);
+    assert_eq!(caret(&ed, cx), A.find("## Sec").unwrap());
+    assert_eq!(notice(&d, cx), None);
+
+    emit(&ed, link("#Missing", false), cx);
+    assert_eq!(caret(&ed, cx), A.find("## Sec").unwrap(), "the caret stays");
+    assert_eq!(
+        notice(&d, cx).as_deref(),
+        Some("No heading or block #Missing in A.md.")
+    );
+}
+
+#[gpui_kit::test]
+fn a_link_to_a_heading_of_another_note_opens_it_and_jumps_once_it_shows(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", A), ("B.md", B)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+
+    d.ws.update(cx, |w, cx| {
+        w.open_link("B#Part", false, cx);
+        assert_eq!(w.layout.focused_pane().tabs, ["A.md", "B.md"]);
+        assert_eq!(
+            w.pending_caret.get(&0),
+            Some(&("B.md".to_string(), Caret::Subpath("Part".into()))),
+            "B has no editor yet, so the jump waits"
+        );
+    });
+    draw(d.w, cx);
+    assert!(d.ws.read_with(cx, |w, _| w.pending_caret.is_empty()));
+    let b = editor(&d, 0, "B.md", cx);
+    assert_eq!(caret(&b, cx), B.find("## Part").unwrap());
+
+    let a = editor(&d, 0, "A.md", cx);
+    emit(&a, link("B#^bid", false), cx);
+    draw(d.w, cx);
+    assert_eq!(caret(&b, cx), B.find("more ^bid").unwrap());
+}
+
+#[gpui_kit::test]
+fn a_link_to_a_block_of_a_note_that_is_open_jumps_at_once(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", A), ("B.md", B)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    d.ws.update(cx, |w, cx| w.open_note("B.md", cx));
+    draw(d.w, cx);
+    let (a, b) = (editor(&d, 0, "A.md", cx), editor(&d, 0, "B.md", cx));
+    assert_eq!(caret(&a, cx), 0);
+
+    d.ws.update(cx, |w, cx| {
+        w.open_link("A#Deep Dive", false, cx);
+        assert!(w.pending_caret.is_empty());
+    });
+    assert_eq!(caret(&a, cx), A.find("## Deep Dive").unwrap());
+    assert_eq!(caret(&b, cx), 0);
+}
+
+#[gpui_kit::test]
+fn a_split_link_jumps_in_the_new_pane_and_a_missing_note_says_so(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", A), ("B.md", B)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+
+    emit(&ed, link("Nope#Part", false), cx);
+    assert_eq!(notice(&d, cx).as_deref(), Some("No note named Nope."));
+
+    emit(&ed, link("B#Part", true), cx);
+    let focused = d.ws.read_with(cx, |w, _| w.layout.focused);
+    assert_ne!(focused, 0);
+    draw(d.w, cx);
+    let b = editor(&d, focused, "B.md", cx);
+    assert_eq!(caret(&b, cx), B.find("## Part").unwrap());
+}
+
+#[gpui_kit::test]
+fn source_mode_toggles_on_the_focused_note(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", A)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    assert!(!ed.read_with(cx, |e, _| e.source_mode()));
+    d.ws.update(cx, |w, cx| w.toggle_source_mode(cx));
+    assert!(ed.read_with(cx, |e, _| e.source_mode()));
+    d.ws.update(cx, |w, cx| w.toggle_source_mode(cx));
+    assert!(!ed.read_with(cx, |e, _| e.source_mode()));
+}
+
+fn paste(ed: &Entity<EditorView>, cx: &mut TestAppContext) {
+    emit(
+        ed,
+        EditorEvent::PasteImage {
+            bytes: vec![1, 2, 3],
+            ext: "png".into(),
+        },
+        cx,
+    );
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_pasted_image_lands_in_the_attachments_folder_and_embeds(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "# A\n")], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    paste(&ed, cx);
+    paste(&ed, cx);
+
+    let names = files_in(&d.root.join("attachments"));
+    assert_eq!(names.len(), 2);
+    assert!(
+        names
+            .iter()
+            .all(|n| n.starts_with("Pasted image ") && n.ends_with(".png"))
+    );
+    let body = text(&ed, cx);
+    for n in &names {
+        assert!(body.contains(&format!("![[attachments/{n}]]")), "{body}");
+        assert_eq!(
+            std::fs::read(d.root.join("attachments").join(n)).unwrap(),
+            [1, 2, 3]
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn the_config_picks_the_attachments_folder_and_a_broken_one_shows_its_error(
+    cx: &mut TestAppContext,
+) {
+    let d = dir_vault(&[("A.md", "# A\n")], cx);
+    std::fs::create_dir(d.root.join(".rnote")).unwrap();
+    std::fs::write(
+        d.root.join(".rnote/config.ts"),
+        "export default { attachmentsDir: \"assets/img\" };\n",
+    )
+    .unwrap();
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    paste(&ed, cx);
+    assert_eq!(files_in(&d.root.join("assets/img")).len(), 1);
+    assert!(!d.root.join("attachments").exists());
+
+    std::fs::write(d.root.join(".rnote/config.ts"), "export default {\n").unwrap();
+    paste(&ed, cx);
+    assert_eq!(
+        files_in(&d.root.join("attachments")).len(),
+        1,
+        "the defaults"
+    );
+    let error = cx.read(|cx| d.vault.read(cx).error.clone()).unwrap();
+    assert!(error.starts_with(".rnote/config.ts:"), "{error}");
+}
+
+#[gpui_kit::test]
+fn dropped_files_are_linked_inside_the_vault_and_copied_from_outside(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "# A\n")], cx);
+    std::fs::create_dir(d.root.join("img")).unwrap();
+    std::fs::write(d.root.join("img/in.png"), b"in").unwrap();
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("out.pdf"), b"out").unwrap();
+    std::fs::create_dir(other.path().join("folder")).unwrap();
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+
+    emit(
+        &ed,
+        EditorEvent::DropFiles {
+            paths: vec![
+                d.root.join("img/in.png"),
+                other.path().join("folder"),
+                other.path().join("out.pdf"),
+            ],
+        },
+        cx,
+    );
+    cx.run_until_parked();
+    assert!(text(&ed, cx).contains("![[img/in.png]]\n![[attachments/out.pdf]]"));
+    assert_eq!(files_in(&d.root.join("attachments")), ["out.pdf"]);
+    assert_eq!(
+        files_in(&d.root.join("img")),
+        ["in.png"],
+        "the linked file stays"
+    );
+}
+
+#[gpui_kit::test]
+fn the_daily_note_of_today_opens_when_it_is_there(cx: &mut TestAppContext) {
+    let today = vault_files::daily_path(&VaultConfig::default(), &Stamp::now()).unwrap();
+    let d = dir_vault(&[("A.md", "# A\n"), (&today, "# today\n")], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    cx.update_window(d.w.into(), |_, window, cx| {
+        d.ws.update(cx, |w, cx| w.open_daily_note(window, cx));
+    })
+    .unwrap();
+    assert_eq!(
+        d.ws.read_with(cx, |w, _| w.layout.current().map(str::to_string)),
+        Some(today)
+    );
+}
+
+#[gpui_kit::test]
+fn a_template_goes_in_at_the_caret_expanded_and_the_caret_follows_its_marker(
+    cx: &mut TestAppContext,
+) {
+    let d = dir_vault(&[("Notes/A.md", "# A\nrest\n")], cx);
+    std::fs::create_dir_all(d.root.join("templates/sub")).unwrap();
+    std::fs::write(
+        d.root.join("templates/t.typ"),
+        "{{title}} in {{folder}}: {{?who:me}}{{cursor}}!\n",
+    )
+    .unwrap();
+    std::fs::write(d.root.join("templates/sub/u.py"), "x = 1\n").unwrap();
+    std::fs::write(d.root.join("templates/.hidden"), "no").unwrap();
+    d.ws.update(cx, |w, cx| w.open_note("Notes/A.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "Notes/A.md", cx);
+
+    let choices = d.ws.update(cx, |w, cx| w.template_choices(cx));
+    assert_eq!(choices.unwrap(), ["templates/sub/u.py", "templates/t.typ"]);
+
+    ed.update(cx, |e, cx| e.go_to_byte(4, cx));
+    cx.update_window(d.w.into(), |_, window, cx| {
+        d.ws.update(cx, |w, cx| w.insert_template("templates/t.typ", window, cx));
+    })
+    .unwrap();
+    answer(&d, None, cx);
+    assert_eq!(text(&ed, cx), "# A\nA in Notes: me!\nrest\n");
+    assert_eq!(caret(&ed, cx), 4 + "A in Notes: me".len());
+}
+
+/// Types `value` into the open prompt, when given, and presses Enter on it.
+fn answer(d: &Dir, value: Option<&str>, cx: &mut TestAppContext) {
+    cx.update_window(d.w.into(), |_, window, cx| {
+        if let Some(v) = value {
+            let input = d.ws.read(cx).prompt_bar.as_ref().unwrap().input.clone();
+            input.update(cx, |i, cx| i.set_value(v.to_string(), window, cx));
+        }
+        d.ws.update(cx, |w, cx| w.answer_prompt(window, cx));
+    })
+    .unwrap();
+}
+
+fn prompt_open(d: &Dir, cx: &mut TestAppContext) -> bool {
+    d.ws.read_with(cx, |w, _| w.prompt_bar.is_some())
+}
+
+#[gpui_kit::test]
+fn the_prompt_bar_collects_each_answer_and_renders_them_into_the_note(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "# A\n")], cx);
+    std::fs::create_dir_all(d.root.join("templates")).unwrap();
+    std::fs::write(
+        d.root.join("templates/r.md"),
+        "Reviewer: {{?reviewer:alice}}\nTeam: {{?team}} {{?reviewer}}\n",
+    )
+    .unwrap();
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    ed.update(cx, |e, cx| e.go_to_byte(4, cx));
+    cx.update_window(d.w.into(), |_, window, cx| {
+        d.ws.update(cx, |w, cx| w.insert_template("templates/r.md", window, cx));
+    })
+    .unwrap();
+    assert!(prompt_open(&d, cx));
+    assert_eq!(text(&ed, cx), "# A\n", "nothing goes in before the answers");
+    draw(d.w, cx);
+
+    answer(&d, Some("bob"), cx);
+    assert!(prompt_open(&d, cx), "the second prompt is next");
+    assert_eq!(text(&ed, cx), "# A\n");
+    answer(&d, Some("red"), cx);
+    assert!(!prompt_open(&d, cx));
+    assert_eq!(text(&ed, cx), "# A\nReviewer: bob\nTeam: red bob\n");
+}
+
+#[gpui_kit::test]
+fn escape_drops_a_template_that_waits_for_answers(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "# A\n")], cx);
+    std::fs::create_dir_all(d.root.join("templates")).unwrap();
+    std::fs::write(d.root.join("templates/r.md"), "{{?who:me}}\n").unwrap();
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    cx.update_window(d.w.into(), |_, window, cx| {
+        d.ws.update(cx, |w, cx| w.insert_template("templates/r.md", window, cx));
+    })
+    .unwrap();
+    assert!(prompt_open(&d, cx));
+    d.ws.update(cx, |w, cx| w.cancel_prompt(cx));
+    assert!(!prompt_open(&d, cx));
+    assert_eq!(text(&ed, cx), "# A\n");
+}
+
+#[gpui_kit::test]
+fn the_daily_template_asks_its_prompts_before_the_note_is_made(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "# A\n")], cx);
+    std::fs::create_dir_all(d.root.join("templates")).unwrap();
+    std::fs::create_dir_all(d.root.join(".rnote")).unwrap();
+    std::fs::write(
+        d.root.join(".rnote/config.ts"),
+        "export default { dailyTemplate: \"day.md\" };\n",
+    )
+    .unwrap();
+    std::fs::write(
+        d.root.join("templates/day.md"),
+        "# {{title}}\nwith {{?who:me}}\n",
+    )
+    .unwrap();
+    cx.update_window(d.w.into(), |_, window, cx| {
+        d.ws.update(cx, |w, cx| w.open_daily_note(window, cx));
+    })
+    .unwrap();
+    assert!(
+        prompt_open(&d, cx),
+        "the template asks before the note exists"
+    );
+    d.ws.update(cx, |w, cx| w.cancel_prompt(cx));
+    assert!(!prompt_open(&d, cx));
+    assert!(!d.root.join("daily").exists());
+}
+
+#[gpui_kit::test]
+fn an_attachment_lands_where_the_caret_was_even_if_it_moved_while_copying(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "# A\n\nrest\n")], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    ed.update(cx, |e, cx| e.go_to_byte(4, cx));
+    d.ws.update(cx, |w, cx| {
+        let done = Task::ready((vec!["![[attachments/p.png]]".to_string()], Vec::new()));
+        w.finish_attach(ed.clone(), done, cx);
+    });
+    let end = text(&ed, cx).len();
+    ed.update(cx, |e, cx| e.go_to_byte(end, cx));
+    cx.run_until_parked();
+    let body = "# A\n![[attachments/p.png]]\nrest\n";
+    assert_eq!(text(&ed, cx), body);
+    assert_eq!(
+        caret(&ed, cx),
+        body.len(),
+        "the later caret moves with the text"
+    );
+}
+
+#[gpui_kit::test]
+fn no_template_or_no_note_gives_a_notice_instead_of_a_picker(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "# A\n")], cx);
+    assert_eq!(d.ws.update(cx, |w, cx| w.template_choices(cx)), None);
+    assert_eq!(
+        notice(&d, cx).as_deref(),
+        Some("Open a note to insert a template into.")
+    );
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    assert_eq!(d.ws.update(cx, |w, cx| w.template_choices(cx)), None);
+    assert_eq!(
+        notice(&d, cx).as_deref(),
+        Some("No templates in templates.")
+    );
+}
+
+#[gpui_kit::test]
+fn a_note_that_nothing_embeds_still_gives_its_headings_to_completion(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "# A\n"), ("B.md", B)], cx);
+    std::fs::write(d.root.join("B.md"), B).unwrap();
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    let body = ed.read_with(cx, |e, _| e.peek_note("B")).unwrap();
+    let parsed = rnote_core::parse(&body);
+    assert_eq!(parsed.headings.len(), 2);
+    assert_eq!(parsed.block_ids[0].0, "bid");
+    assert_eq!(ed.read_with(cx, |e, _| e.peek_note("Missing")), None);
+}

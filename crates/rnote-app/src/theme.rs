@@ -401,16 +401,17 @@ pub fn open_in_editor(cx: &mut App) {
         eprintln!("rnote: cannot write {}: {e}", path.display());
         return;
     }
+    open_path_in_editor(&path);
+}
+
+/// Opens `path` in the system's text editor.
+pub fn open_path_in_editor(path: &Path) {
     let (cmd, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
         ("open", &["-t"])
     } else {
         ("xdg-open", &[])
     };
-    if let Err(e) = std::process::Command::new(cmd)
-        .args(args)
-        .arg(&path)
-        .spawn()
-    {
+    if let Err(e) = std::process::Command::new(cmd).args(args).arg(path).spawn() {
         eprintln!("rnote: cannot open {}: {e}", path.display());
     }
 }

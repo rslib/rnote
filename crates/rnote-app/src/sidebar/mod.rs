@@ -5,6 +5,8 @@ pub mod recent;
 mod tests;
 pub mod tree;
 
+use std::path::Path;
+
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::tooltip::Tooltip;
@@ -107,7 +109,10 @@ impl Sidebar {
         let v = self.vault.read(cx);
         if self.rev != Some(v.tree_rev) {
             self.rev = Some(v.tree_rev);
-            self.rows = tree::rows(&v.files, &v.state.open_folders);
+            let hidden = rnote_core::load_vault_config(Path::new(&v.path))
+                .unwrap_or_default()
+                .attachments_dir;
+            self.rows = tree::rows(&v.files, &v.state.open_folders, hidden.trim_matches('/'));
         }
     }
 

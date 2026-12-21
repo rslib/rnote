@@ -8,5 +8,6 @@ repository.workspace = true
 [dependencies]
 blake3 = "1.8.9"
 comrak = "1.4.0"
+rquickjs = "0.14"
 saphyr = "0.4.1"
 serde = { version = "1.0.230", features = ["derive"] }

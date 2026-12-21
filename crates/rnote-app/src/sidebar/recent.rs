@@ -171,12 +171,6 @@ pub fn when(time_ms: i64, today: i64, offset_s: i64) -> String {
     }
 }
 
-/// The day as `2026-12-13`, for the name of a daily note.
-pub fn iso_date(day: i64) -> String {
-    let (y, m, d) = civil(day);
-    format!("{y:04}-{m:02}-{d:02}")
-}
-
 /// The rows of the start page, as indexes into `rows` (newest first): the notes
 /// agents changed, at most `agents_max`, and the notes changed by anyone, at most
 /// `recent_max`. Each note once per list; a deleted note is left out.
@@ -480,9 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn a_day_prints_as_an_iso_date() {
-        assert_eq!(iso_date(0), "1970-01-01");
-        assert_eq!(iso_date(day_of(1_797_204_600_000, 0)), "2026-12-13");
+    fn a_time_prints_as_a_clock_today_and_yesterday_the_day_before() {
         let today = day_of(1_797_204_600_000, 0);
         assert_eq!(
             when(1_797_204_600_000, today, 0),

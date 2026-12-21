@@ -58,7 +58,13 @@ pub fn link_at_byte(text: &str, m: &LineMarks, at: usize) -> Option<LinkTarget> 
     m.wiki_links
         .iter()
         .find(|l| l.range.contains(&at))
-        .map(|l| LinkTarget::Wiki(l.target.clone()))
+        .map(|l| {
+            LinkTarget::Wiki(match &l.subpath {
+                Some(rnote_core::Subpath::Heading(h)) => format!("{}#{h}", l.target),
+                Some(rnote_core::Subpath::Block(id)) => format!("{}#^{id}", l.target),
+                None => l.target.clone(),
+            })
+        })
         .or_else(|| {
             m.urls
                 .iter()
@@ -1561,5 +1567,17 @@ mod tests {
         );
         assert_eq!(link_at_byte(text, &m, at("end")), None);
         assert_eq!(link_at_byte(text, &m, text.len() + 3), None);
+    }
+
+    #[test]
+    fn link_at_byte_keeps_the_subpath_and_drops_the_alias() {
+        let text = "[[Note#Head|Al]] [[Note#^id]] [[#Local]] [[^blk]]";
+        let m = marks(text);
+        let at = |needle: &str| text.find(needle).expect("needle in text");
+        let wiki = |s: &str| Some(LinkTarget::Wiki(s.into()));
+        assert_eq!(link_at_byte(text, &m, at("Note#H")), wiki("Note#Head"));
+        assert_eq!(link_at_byte(text, &m, at("Note#^")), wiki("Note#^id"));
+        assert_eq!(link_at_byte(text, &m, at("#Local")), wiki("#Local"));
+        assert_eq!(link_at_byte(text, &m, at("^blk")), wiki("^blk"));
     }
 }

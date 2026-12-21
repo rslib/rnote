@@ -15,6 +15,8 @@ The code that binds them is `crates/rnote-app/src/actions.rs`, the editor's `on_
 | Cmd+K | Open the finder for notes, text in notes and commands |
 | Cmd+Shift+T | Open the Tasks view |
 | Cmd+Shift+S | Hide or show the sidebar |
+| Cmd+Shift+E | Show the raw Markdown of the note, or the rendered note again |
+| Cmd+Option+T | Open today's daily note, made from the daily template when it is not there |
 | Cmd+N | Make a new note, `Untitled.md` |
 | Cmd+O | Open a vault folder |
 | Cmd+W | Close the tab |

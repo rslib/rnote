@@ -511,6 +511,22 @@ pub struct Vault {
     peeked: VecDeque<String>,
 }
 
+/// The file of `files` that a wiki link `target` goes to, as the engine resolves it.
+pub fn resolve_in(files: &Paths, target: &str) -> Option<String> {
+    let key = rnote_core::link_key(target);
+    if key.is_empty() {
+        return None;
+    }
+    let found: Vec<&str> = files
+        .iter()
+        .filter(|p| rnote_core::link_matches(&key, p))
+        .collect();
+    match rnote_core::pick(target, &found) {
+        Resolution::Found(p) | Resolution::Ambiguous { path: p, .. } => Some(p),
+        Resolution::Missing => None,
+    }
+}
+
 impl Vault {
     /// Shows the vault from what the app saved, and opens it in the engine.
     pub fn new(path: String, cx: &mut Context<Self>) -> Vault {
@@ -628,7 +644,7 @@ impl Vault {
         .detach();
     }
 
-    fn fail(&mut self, msg: String, cx: &mut Context<Self>) {
+    pub fn fail(&mut self, msg: String, cx: &mut Context<Self>) {
         smoke::fail(cx, &msg);
         self.error = Some(msg);
         cx.notify();
@@ -1390,19 +1406,7 @@ impl Vault {
 
     /// The note a wiki link `target` goes to, as the engine resolves it.
     pub fn resolve_link(&self, target: &str) -> Option<String> {
-        let key = rnote_core::link_key(target);
-        if key.is_empty() {
-            return None;
-        }
-        let found: Vec<&str> = self
-            .files
-            .iter()
-            .filter(|p| rnote_core::link_matches(&key, p))
-            .collect();
-        match rnote_core::pick(target, &found) {
-            Resolution::Found(p) | Resolution::Ambiguous { path: p, .. } => Some(p),
-            Resolution::Missing => None,
-        }
+        resolve_in(&self.files, target)
     }
 
     /// Writes `text` over `path` if its hash is still `base`. On a conflict it reads
@@ -1460,21 +1464,8 @@ impl Vault {
         self.create(path, String::new(), cx)
     }
 
-    /// Today on the start page: `Daily/<date>.md`, made with the date as its title
-    /// when it is not there. Gives its path once it is there.
-    pub fn today(&mut self, cx: &mut Context<Self>) -> Task<Option<String>> {
-        let now = recent::now_ms();
-        let date = recent::iso_date(recent::day_of(now, recent::local_offset(now)));
-        let path = format!("Daily/{date}.md");
-        if self.files.contains(&path) {
-            Task::ready(Some(path))
-        } else {
-            self.create(path, format!("# {date}\n\n"), cx)
-        }
-    }
-
     /// Makes the note `path` with `text`. Gives `path` once it is made.
-    fn create(
+    pub fn create(
         &mut self,
         path: String,
         text: String,

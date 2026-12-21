@@ -29,6 +29,10 @@ gpui_kit::actions!(
         OpenFinder,
         OpenTasks,
         ToggleSidebar,
+        ToggleSourceMode,
+        OpenDailyNote,
+        InsertTemplate,
+        OpenVaultConfig,
         MoveTabToWindow,
         GoBack,
         GoForward,
@@ -54,6 +58,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-k", OpenFinder, None),
         KeyBinding::new("cmd-shift-t", OpenTasks, None),
         KeyBinding::new("cmd-shift-s", ToggleSidebar, None),
+        KeyBinding::new("cmd-shift-e", ToggleSourceMode, None),
+        KeyBinding::new("cmd-alt-t", OpenDailyNote, None),
         KeyBinding::new("cmd-,", OpenThemeFile, None),
         KeyBinding::new("cmd-n", NewNote, None),
         KeyBinding::new("cmd-o", OpenVault, None),
@@ -103,11 +109,14 @@ pub fn set_menus(state: &AppState, cx: &mut App) {
     cx.set_menus([
         Menu::new("rnote").items([
             MenuItem::action("Open Theme File", OpenThemeFile),
+            MenuItem::action("Open Vault Config", OpenVaultConfig),
             MenuItem::separator(),
             MenuItem::action("Quit rnote", Quit),
         ]),
         Menu::new("File").items([
             MenuItem::action("New Note", NewNote),
+            MenuItem::action("Open Daily Note", OpenDailyNote),
+            MenuItem::action("Insert Template", InsertTemplate),
             MenuItem::action("Open Vault...", OpenVault),
             MenuItem::submenu(Menu::new("Open Recent").items(recent)),
             MenuItem::separator(),
@@ -115,6 +124,7 @@ pub fn set_menus(state: &AppState, cx: &mut App) {
         ]),
         Menu::new("View").items([
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
+            MenuItem::action("Toggle Source Mode", ToggleSourceMode),
             MenuItem::action("Split Right", SplitRight),
             MenuItem::action("Split Down", SplitDown),
             MenuItem::separator(),

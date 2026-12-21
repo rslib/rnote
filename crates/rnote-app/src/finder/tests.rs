@@ -326,3 +326,49 @@ fn a_new_query_drops_the_hits_of_the_old_one(cx: &mut TestAppContext) {
         "Return opens no hit of the old query"
     );
 }
+
+#[gpui_kit::test]
+fn a_template_box_lists_files_only_and_picks_one(cx: &mut TestAppContext) {
+    let fake = Rc::new(Fake::default());
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        bind_keys(cx);
+        cx.set_global(Look {
+            config: ThemeConfig::default(),
+            dark_window: false,
+            palette: Palette::LIGHT,
+        });
+    });
+    let call = fake.call();
+    let files: Arc<Paths> = Arc::new(
+        ["templates/meeting.md", "templates/paper.tex"]
+            .iter()
+            .collect(),
+    );
+    let (view, cx) = cx.add_window_view(|window, cx| Finder::templates(files, call, window, cx));
+    cx.update(|window, cx| {
+        let f = view.read(cx).focus_handle(cx);
+        window.focus(&f, cx);
+    });
+    draw(cx);
+    let log = events(&view, cx);
+
+    cx.simulate_input("pap");
+    draw(cx);
+    wait(cx, SEARCH_PAUSE * 2);
+    assert!(
+        fake.sent().is_empty(),
+        "a template box never searches the text"
+    );
+    assert_eq!(rows(&view, cx), vec![Row::Note(1)]);
+
+    cx.simulate_keystrokes("cmd-l");
+    assert_eq!(last(&log), None, "no link is inserted from a template box");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        last(&log),
+        Some(FinderEvent::PickTemplate {
+            path: "templates/paper.tex".into()
+        })
+    );
+}

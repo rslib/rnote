@@ -32,6 +32,11 @@ pub(crate) fn setup(cx: &mut TestAppContext) -> Entity<Vault> {
 
 /// `setup`, and the data folder.
 fn setup_in(cx: &mut TestAppContext) -> (Entity<Vault>, PathBuf) {
+    setup_at(VAULT, cx)
+}
+
+/// `setup_in` for a vault folder other than `VAULT`.
+pub(crate) fn setup_at(path: &str, cx: &mut TestAppContext) -> (Entity<Vault>, PathBuf) {
     let data = tempfile::tempdir().unwrap().keep();
     let v = cx.update(|cx| {
         gpui_kit::init(cx);
@@ -43,7 +48,7 @@ fn setup_in(cx: &mut TestAppContext) -> (Entity<Vault>, PathBuf) {
         cx.set_global(Saved::load_from(data.clone()));
         cx.set_global(EngineHandle(Arc::new(Engine::new().unwrap())));
         let v = cx.new(|cx| {
-            let mut v = Vault::bare(VAULT.into(), cx);
+            let mut v = Vault::bare(path.into(), cx);
             v.files = Arc::new(["A.md", "B.md"].iter().collect());
             for (p, t) in [("A.md", A), ("B.md", B)] {
                 v.notes
@@ -59,7 +64,16 @@ fn setup_in(cx: &mut TestAppContext) -> (Entity<Vault>, PathBuf) {
 
 /// A new window with a shell on `VAULT`, and its panes.
 pub(crate) fn window(cx: &mut TestAppContext) -> (WindowHandle<Shell>, Entity<Workspace>) {
-    let w = cx.add_window(|window, cx| Shell::new(Some(VAULT.into()), None, window, cx));
+    window_at(VAULT, cx)
+}
+
+/// `window` on the vault folder `path`.
+pub(crate) fn window_at(
+    path: &str,
+    cx: &mut TestAppContext,
+) -> (WindowHandle<Shell>, Entity<Workspace>) {
+    let path = path.to_string();
+    let w = cx.add_window(move |window, cx| Shell::new(Some(path), None, window, cx));
     let ws = w
         .read_with(cx, |s, _| s.workspace().cloned())
         .unwrap()

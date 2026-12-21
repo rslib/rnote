@@ -13,9 +13,9 @@ use gpui_kit::{
 };
 
 use crate::actions::{
-    self, CloseTab, FocusDown, FocusLeft, FocusRight, FocusUp, GoBack, GoForward, MoveTabToWindow,
-    NewNote, OpenFinder, OpenRecent, OpenTasks, OpenThemeFile, OpenVault, SelectTab, SplitDown,
-    SplitRight, ToggleSidebar,
+    self, CloseTab, FocusDown, FocusLeft, FocusRight, FocusUp, GoBack, GoForward, InsertTemplate,
+    MoveTabToWindow, NewNote, OpenDailyNote, OpenFinder, OpenRecent, OpenTasks, OpenThemeFile,
+    OpenVault, OpenVaultConfig, SelectTab, SplitDown, SplitRight, ToggleSidebar, ToggleSourceMode,
 };
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::{UI, tabular};
@@ -951,15 +951,45 @@ impl Shell {
             window.focus(&f.focus_handle(cx), cx);
             return;
         }
-        let v = o.vault.read(cx);
-        let paths = v.files.clone();
-        let name = v.name.clone();
-        let engine = cx.global::<EngineHandle>().0.clone();
-        let call: crate::finder::EngineCall = std::rc::Rc::new(move |op| {
-            Box::pin(engine.call::<serde_json::Value>(name.as_deref(), op))
-        });
+        let paths = o.vault.read(cx).files.clone();
+        let call = self.engine_call(cx);
         let commands = commands(o.workspace.read(cx).current().is_some());
         let finder = cx.new(|cx| Finder::new(paths, commands, call, window, cx));
+        self.show_finder(finder, window, cx);
+    }
+
+    /// Insert Template: the finder over the template files, then the pick goes into
+    /// the focused note.
+    fn on_insert_template(
+        &mut self,
+        _: &InsertTemplate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_finder(window, cx);
+        let Some(o) = &self.open else {
+            return;
+        };
+        let Some(files) = o.workspace.update(cx, |w, cx| w.template_choices(cx)) else {
+            return;
+        };
+        let paths: std::sync::Arc<crate::paths::Paths> =
+            std::sync::Arc::new(files.iter().collect());
+        let call = self.engine_call(cx);
+        let finder = cx.new(|cx| Finder::templates(paths, call, window, cx));
+        self.show_finder(finder, window, cx);
+    }
+
+    fn engine_call(&self, cx: &App) -> crate::finder::EngineCall {
+        let name = self
+            .open
+            .as_ref()
+            .and_then(|o| o.vault.read(cx).name.clone());
+        let engine = cx.global::<EngineHandle>().0.clone();
+        std::rc::Rc::new(move |op| Box::pin(engine.call::<serde_json::Value>(name.as_deref(), op)))
+    }
+
+    fn show_finder(&mut self, finder: Entity<Finder>, window: &mut Window, cx: &mut Context<Self>) {
         let sub = cx.subscribe_in(&finder, window, Self::on_finder_event);
         let before = window.focused(cx);
         window.focus(&finder.focus_handle(cx), cx);
@@ -1008,6 +1038,13 @@ impl Shell {
                 self.close_finder(window, cx);
                 if let Some(a) = action {
                     window.dispatch_action(a, cx);
+                }
+            }
+            FinderEvent::PickTemplate { path } => {
+                self.close_finder(window, cx);
+                if let Some(o) = &self.open {
+                    o.workspace
+                        .update(cx, |w, cx| w.insert_template(path, window, cx));
                 }
             }
             FinderEvent::Dismiss => self.close_finder(window, cx),
@@ -1068,6 +1105,18 @@ fn commands(has_tab: bool) -> Vec<Command> {
     if has_tab {
         list.push(c("Move tab to new window", "", Box::new(MoveTabToWindow)));
     }
+    list.push(c(
+        "Toggle Source Mode",
+        "Cmd+Shift+E",
+        Box::new(ToggleSourceMode),
+    ));
+    list.push(c(
+        "Open Daily Note",
+        "Cmd+Option+T",
+        Box::new(OpenDailyNote),
+    ));
+    list.push(c("Insert Template", "", Box::new(InsertTemplate)));
+    list.push(c("Open Vault Config", "", Box::new(OpenVaultConfig)));
     list.push(c("Open vault", "Cmd+O", Box::new(OpenVault)));
     list.push(c("Open theme file", "Cmd+,", Box::new(OpenThemeFile)));
     list
@@ -1177,6 +1226,19 @@ impl Render for Shell {
             .on_action(
                 cx.listener(|this, _: &ToggleSidebar, window, cx| this.toggle_sidebar(window, cx)),
             )
+            .on_action(cx.listener(|this, _: &ToggleSourceMode, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| w.toggle_source_mode(cx));
+            }))
+            .on_action(cx.listener(|this, _: &OpenDailyNote, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| w.open_daily_note(window, cx));
+            }))
+            .on_action(cx.listener(Self::on_insert_template))
+            .on_action(cx.listener(|this, _: &OpenVaultConfig, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| w.open_vault_config(cx));
+            }))
             .capture_key_down(cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _, cx| {
                 if this.overlay && ev.keystroke.key == "escape" {
                     this.overlay = false;
@@ -1448,6 +1510,19 @@ mod tests {
         };
         assert!(names(true).iter().any(|n| n == "Move tab to new window"));
         assert!(!names(false).iter().any(|n| n == "Move tab to new window"));
+    }
+
+    #[test]
+    fn cmd_k_lists_source_mode_daily_note_template_and_vault_config() {
+        let names: Vec<String> = commands(false).iter().map(|c| c.name.to_string()).collect();
+        for n in [
+            "Toggle Source Mode",
+            "Open Daily Note",
+            "Insert Template",
+            "Open Vault Config",
+        ] {
+            assert!(names.iter().any(|x| x == n), "{n} is missing");
+        }
     }
 
     #[test]

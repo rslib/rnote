@@ -683,8 +683,20 @@ pub fn parse_standalone_embed(line: &str) -> Option<EmbedKind> {
         if inner.trim().is_empty() || inner.contains("[[") || inner.contains("]]") {
             return None;
         }
-        return Some(EmbedKind::Note {
-            target: inner.to_string(),
+        let file = inner.split(['|', '#']).next().unwrap_or("").trim();
+        let is_image = Path::new(file)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(is_image_ext);
+        return Some(if is_image {
+            EmbedKind::Image {
+                alt: String::new(),
+                path: file.to_string(),
+            }
+        } else {
+            EmbedKind::Note {
+                target: inner.to_string(),
+            }
         });
     }
 
@@ -782,7 +794,7 @@ pub fn resolve_vault_image(vault_root: &Path, note_path: &str, rel_path: &str) -
 fn is_image_ext(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
-        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg"
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "tiff"
     )
 }
 
@@ -1371,6 +1383,26 @@ mod tests {
             parse_standalone_embed("![[Other Note]]"),
             Some(EmbedKind::Note {
                 target: "Other Note".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_standalone_embed("![[attachments/pic.png]]"),
+            Some(EmbedKind::Image {
+                alt: String::new(),
+                path: "attachments/pic.png".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_standalone_embed("![[a/B.JPEG|300]]"),
+            Some(EmbedKind::Image {
+                alt: String::new(),
+                path: "a/B.JPEG".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_standalone_embed("![[notes.png.md]]"),
+            Some(EmbedKind::Note {
+                target: "notes.png.md".to_string(),
             })
         );
         assert_eq!(

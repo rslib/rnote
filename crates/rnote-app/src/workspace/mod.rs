@@ -4,16 +4,20 @@
 mod editors;
 mod history;
 pub mod layout;
+mod vault_files;
 #[cfg(test)]
 pub(crate) mod windows;
+#[cfg(test)]
+mod wiring_tests;
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
@@ -43,14 +47,16 @@ use crate::vault::{NOTICE_FOR, NoteBody, PathChange, Save, Vault, VaultEvent};
 
 /// The most embedded notes of one note that the editor asks the vault to load.
 const EMBEDS_MAX: usize = 32;
-/// The most bytes of an embedded note that the editor gets: enough for its first lines.
-const EMBED_READ: usize = 8192;
+/// The most bytes of a note that the editor gets for an embed or a `[[Note#` completion.
+const PEEK_READ: usize = 256 * 1024;
 pub use editors::EdKey;
 use editors::{Ed, Editors};
 use history::History;
 pub use history::Walk;
 use layout::{Axis, Dir, Layout, Node, PaneId, Rect};
+use rnote_core::{RenderedTemplate, TemplateContext, TemplatePrompt, VaultConfig};
 use rnote_editor::Pick;
+use vault_files::{LinkJump, Stamp};
 
 /// What one pane needs to draw, copied out of the vault.
 struct PaneView {
@@ -197,6 +203,8 @@ pub struct Workspace {
     eds: Editors<Entity<EditorView>>,
     /// A note and 0-based line to put the caret on when its editor next shows focused.
     jump: Option<(String, usize)>,
+    /// Where to put the caret of a note when its editor first shows in a pane.
+    pending_caret: HashMap<PaneId, (String, Caret)>,
     smoke_edit: bool,
     /// Editors whose save waits for an own rename or delete to land.
     held: Vec<Entity<EditorView>>,
@@ -212,9 +220,53 @@ pub struct Workspace {
     peek_task: Option<Task<()>>,
     /// The tab that a drag from this window carries.
     drag_out: Option<EdKey>,
+    /// The prompts of a template that wait for answers.
+    prompt_bar: Option<PromptBar>,
     /// The notes each pane showed, for back and forward.
     history: History,
     _subs: Vec<Subscription>,
+}
+
+/// What a template is expanded into once its prompts are answered.
+enum TemplateTarget {
+    /// The caret of this editor.
+    Insert(Entity<EditorView>),
+    /// A new daily note at this vault path.
+    Daily(String),
+}
+
+/// A template that waits for the answers to its `{{?name}}` prompts, one at a time.
+struct PromptBar {
+    target: TemplateTarget,
+    src: String,
+    ctx: TemplateContext,
+    prompts: Vec<TemplatePrompt>,
+    answers: HashMap<String, String>,
+    ix: usize,
+    input: Entity<InputState>,
+    _sub: Subscription,
+}
+
+/// Where an attachment goes: the editor of a note and the byte of its caret when the
+/// file was pasted or dropped.
+struct AttachAt {
+    view: Entity<EditorView>,
+    offset: usize,
+    edit_gen: u64,
+}
+
+/// True for a path that holds a note, as opposed to an image or a PDF.
+fn is_note_path(path: &str) -> bool {
+    path.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("md"))
+}
+
+/// A caret place that waits for an editor to show.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Caret {
+    Byte(usize),
+    /// A heading or block, as `EditorView::go_to_subpath` reads it.
+    Subpath(String),
 }
 
 /// The lists the editors complete `[[` and `#` from, and the vault data they came from.
@@ -292,6 +344,7 @@ impl Workspace {
             sidebar_hidden: false,
             eds: Editors::default(),
             jump: None,
+            pending_caret: HashMap::new(),
             smoke_edit: false,
             held: Vec::new(),
             moving: HashSet::new(),
@@ -301,6 +354,7 @@ impl Workspace {
             peek: None,
             peek_task: None,
             drag_out: None,
+            prompt_bar: None,
             history,
             _subs: vec![sub, events],
         }
@@ -522,10 +576,384 @@ impl Workspace {
         self.open_made(made, cx);
     }
 
-    /// Today on the start page: opens today's note, made when it is not there.
-    pub fn open_today(&mut self, cx: &mut Context<Self>) {
-        let made = self.vault.update(cx, |v, cx| v.today(cx));
-        self.open_made(made, cx);
+    /// Opens today's daily note, made from the daily template when it is not there.
+    /// Cmd+Option+T and Today on the start page both come here. A template with
+    /// prompts asks them first.
+    pub fn open_daily_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (root, cfg) = self.vault_config(cx);
+        let at = Stamp::now();
+        let Some(raw_path) = vault_files::daily_path(&cfg, &at) else {
+            self.set_notice(
+                "dailyFormat gives a path outside the daily folder.".into(),
+                cx,
+            );
+            return;
+        };
+        let path = vault_files::resolve_daily_case(self.vault.read(cx).files.iter(), &raw_path);
+        if self.vault.read(cx).files.contains(&path) {
+            self.open_note(&path, cx);
+            return;
+        }
+        if let Some(src) = vault_files::daily_template_source(&root, &cfg)
+            && !rnote_core::find_prompts(&src).is_empty()
+        {
+            let title = at.format(&cfg.daily_format);
+            let ctx = at.context(&title, cfg.daily_dir.trim_matches('/'));
+            self.ask_template(TemplateTarget::Daily(path), src, ctx, window, cx);
+            return;
+        }
+        let Some(daily) = vault_files::daily_note(&root, &cfg, &at) else {
+            return;
+        };
+        if daily.template_missing {
+            let name = cfg.daily_template.as_deref().unwrap_or_default();
+            self.set_notice(format!("No readable daily template {name}."), cx);
+        }
+        self.create_daily(path, daily.text, cx);
+    }
+
+    fn create_daily(&mut self, path: String, rendered: RenderedTemplate, cx: &mut Context<Self>) {
+        let cursor = rendered.cursor;
+        let made = self
+            .vault
+            .update(cx, |v, cx| v.create(path, rendered.text, cx));
+        cx.spawn(async move |this, cx| {
+            if let Some(path) = made.await {
+                this.update(cx, |w, cx| {
+                    w.open_note(&path, cx);
+                    if let Some(at) = cursor {
+                        w.caret_after_open(&path, Caret::Byte(at), cx);
+                    }
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// The template files to pick from, or None with a notice when there is no note to
+    /// insert into or no template.
+    pub fn template_choices(&mut self, cx: &mut Context<Self>) -> Option<Vec<String>> {
+        if self.focused_editor().is_none() {
+            self.set_notice("Open a note to insert a template into.".into(), cx);
+            return None;
+        }
+        let (root, cfg) = self.vault_config(cx);
+        let files = vault_files::template_files(&root, &cfg);
+        if files.is_empty() {
+            self.set_notice(format!("No templates in {}.", cfg.templates_dir), cx);
+            return None;
+        }
+        Some(files)
+    }
+
+    /// Types the template file `path` (a vault path), expanded, at the caret of the
+    /// focused note and gives that note the keyboard.
+    pub fn insert_template(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.focused_editor() else {
+            return;
+        };
+        let root = PathBuf::from(&self.vault.read(cx).path);
+        let src = match vault_files::read_in_vault(&root, path) {
+            Ok(s) => s,
+            Err(e) => {
+                self.set_notice(format!("Cannot read {path}: {e}"), cx);
+                return;
+            }
+        };
+        let note = self.layout.current().unwrap_or_default();
+        let folder = note.rsplit_once('/').map_or("", |(d, _)| d);
+        let ctx = Stamp::now().context(sidebar::tree::title(note), folder);
+        self.ask_template(TemplateTarget::Insert(view), src, ctx, window, cx);
+    }
+
+    /// Expands `src` into `target` now, or after the user answers its prompts.
+    fn ask_template(
+        &mut self,
+        target: TemplateTarget,
+        src: String,
+        ctx: TemplateContext,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let prompts = rnote_core::find_prompts(&src);
+        let Some(first) = prompts.first() else {
+            self.finish_template(target, &src, &ctx, &HashMap::new(), window, cx);
+            return;
+        };
+        let default = first.default.clone().unwrap_or_default();
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(default));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Focus => this.focus_note = false,
+                InputEvent::PressEnter { .. } => this.answer_prompt(window, cx),
+                _ => {}
+            },
+        );
+        input.update(cx, |i, cx| i.focus(window, cx));
+        self.focus_note = false;
+        self.prompt_bar = Some(PromptBar {
+            target,
+            src,
+            ctx,
+            prompts,
+            answers: HashMap::new(),
+            ix: 0,
+            input,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    /// Keeps the typed answer, then shows the next prompt or expands the template.
+    fn answer_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(bar) = self.prompt_bar.as_mut() else {
+            return;
+        };
+        let typed = bar.input.read(cx).value().to_string();
+        bar.answers.insert(bar.prompts[bar.ix].name.clone(), typed);
+        bar.ix += 1;
+        if let Some(next) = bar.prompts.get(bar.ix) {
+            let default = next.default.clone().unwrap_or_default();
+            bar.input
+                .update(cx, |i, cx| i.set_value(default, window, cx));
+            cx.notify();
+            return;
+        }
+        if let Some(bar) = self.prompt_bar.take() {
+            self.finish_template(bar.target, &bar.src, &bar.ctx, &bar.answers, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn cancel_prompt(&mut self, cx: &mut Context<Self>) {
+        if self.prompt_bar.take().is_some() {
+            self.focus_note = true;
+            cx.notify();
+        }
+    }
+
+    fn finish_template(
+        &mut self,
+        target: TemplateTarget,
+        src: &str,
+        ctx: &TemplateContext,
+        answers: &HashMap<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let root = PathBuf::from(&self.vault.read(cx).path);
+        let rendered = vault_files::render_with(&root, src, ctx, answers);
+        match target {
+            TemplateTarget::Insert(view) => {
+                view.update(cx, |e, cx| {
+                    let start = e.selection_range().map_or(0, |r| r.start);
+                    e.insert(&rendered.text, cx);
+                    if let Some(rel) = rendered.cursor {
+                        e.go_to_byte(start + rel, cx);
+                    }
+                });
+                window.focus(&view.focus_handle(cx), cx);
+            }
+            TemplateTarget::Daily(path) => self.create_daily(path, rendered, cx),
+        }
+    }
+
+    /// The prompt line of the focused pane: the prompt's name, and the field with its
+    /// answer. Enter keeps the answer and Escape drops the template.
+    fn prompt_line(&self, p: Palette, text_x: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let bar = self.prompt_bar.as_ref()?;
+        let name = &bar.prompts[bar.ix].name;
+        let label = if bar.prompts.len() > 1 {
+            format!("{name} ({}/{})", bar.ix + 1, bar.prompts.len())
+        } else {
+            name.clone()
+        };
+        let input = Styled::h(
+            Input::new(&bar.input)
+                .appearance(false)
+                .bordered(false)
+                .focus_bordered(false)
+                .p_0()
+                .text_size(px(SMALL_PX))
+                .text_color(fill(p.ink))
+                .w_full(),
+            px(SMALL_PX * 1.4),
+        );
+        Some(
+            h_flex()
+                .id("template-prompt")
+                .w_full()
+                .flex_none()
+                .h(px(BANNER_H))
+                .pl(px(text_x))
+                .pr(px(TAB_PAD))
+                .gap(px(BUTTON_GAP))
+                .items_center()
+                .border_b_1()
+                .border_color(fill(p.hairline))
+                .text_size(px(SMALL_PX))
+                .text_color(fill(p.muted))
+                .on_action(cx.listener(|this, _: &Escape, _, cx| this.cancel_prompt(cx)))
+                .child(div().flex_none().child(label))
+                .child(div().flex_1().min_w_0().child(input))
+                .into_any_element(),
+        )
+    }
+
+    /// Opens `.rnote/config.ts` in the system editor, made first when it is not there.
+    /// The engine does not serve `.rnote`, so the pane cannot show it.
+    pub fn open_vault_config(&mut self, cx: &mut Context<Self>) {
+        let root = PathBuf::from(&self.vault.read(cx).path);
+        match vault_files::ensure_config(&root) {
+            Ok(path) => crate::theme::open_path_in_editor(&path),
+            Err(e) => {
+                let msg = format!("Cannot make .rnote/config.ts: {e}");
+                self.vault.update(cx, |v, cx| v.fail(msg, cx));
+            }
+        }
+    }
+
+    /// Shows the raw Markdown of the focused note, or the rendered note again.
+    pub fn toggle_source_mode(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = self.focused_editor() {
+            view.update(cx, |e, cx| e.set_source_mode(!e.source_mode(), cx));
+        }
+    }
+
+    /// The vault's folder and `.rnote/config.ts` settings. A config that does not load
+    /// shows as the vault's error and gives the defaults.
+    fn vault_config(&mut self, cx: &mut Context<Self>) -> (PathBuf, VaultConfig) {
+        let root = PathBuf::from(&self.vault.read(cx).path);
+        match rnote_core::load_vault_config(&root) {
+            Ok(cfg) => (root, cfg),
+            Err(e) => {
+                let msg = format!(".rnote/config.ts: {e}");
+                self.vault.update(cx, |v, cx| v.fail(msg, cx));
+                (root, VaultConfig::default())
+            }
+        }
+    }
+
+    fn focused_editor(&self) -> Option<Entity<EditorView>> {
+        let key = (self.layout.focused, self.layout.current()?.to_string());
+        self.eds.open.get(&key).map(|ed| ed.view.clone())
+    }
+
+    /// Puts the caret at `caret` of `path` in the focused pane: now when its editor
+    /// exists, else when the editor first shows.
+    fn caret_after_open(&mut self, path: &str, caret: Caret, cx: &mut Context<Self>) {
+        let pane = self.layout.focused;
+        match self.eds.open.get(&(pane, path.to_string())) {
+            Some(ed) => {
+                let view = ed.view.clone();
+                self.place_caret(&view, path, &caret, cx);
+            }
+            None => {
+                self.pending_caret.insert(pane, (path.to_string(), caret));
+            }
+        }
+    }
+
+    fn place_caret(
+        &mut self,
+        view: &Entity<EditorView>,
+        path: &str,
+        caret: &Caret,
+        cx: &mut Context<Self>,
+    ) {
+        match caret {
+            Caret::Byte(at) => view.update(cx, |e, cx| e.go_to_byte(*at, cx)),
+            Caret::Subpath(sub) => {
+                if !view.update(cx, |e, cx| e.go_to_subpath(sub, cx)) {
+                    self.set_notice(format!("No heading or block {sub} in {path}."), cx);
+                }
+            }
+        }
+    }
+
+    /// Stores a pasted image in the attachments folder and types its embed.
+    fn paste_image(
+        &mut self,
+        view: Entity<EditorView>,
+        bytes: Vec<u8>,
+        ext: String,
+        cx: &mut Context<Self>,
+    ) {
+        let (root, cfg) = self.vault_config(cx);
+        let at = Stamp::now();
+        let task = cx.background_executor().spawn(async move {
+            match vault_files::store_pasted(&root, &cfg.attachments_dir, &at, &ext, &bytes) {
+                Ok(name) => (vec![format!("![[{name}]]")], Vec::new()),
+                Err(e) => (
+                    Vec::new(),
+                    vec![format!("Cannot save the pasted image: {e}")],
+                ),
+            }
+        });
+        self.finish_attach(view, task, cx);
+    }
+
+    /// Links the dropped files that are in the vault, copies the others into the
+    /// attachments folder and types an embed for each.
+    fn drop_files(
+        &mut self,
+        view: Entity<EditorView>,
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let (root, cfg) = self.vault_config(cx);
+        let task = cx
+            .background_executor()
+            .spawn(async move { vault_files::store_dropped(&root, &cfg.attachments_dir, &paths) });
+        self.finish_attach(view, task, cx);
+    }
+
+    fn finish_attach(
+        &mut self,
+        view: Entity<EditorView>,
+        task: Task<(Vec<String>, Vec<String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let at = self.eds.open.values().find(|ed| ed.view == view).map(|_| {
+            let ed = view.read(cx);
+            AttachAt {
+                view: view.clone(),
+                offset: ed.caret(),
+                edit_gen: ed.edit_gen(),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let (embeds, errors) = task.await;
+            this.update(cx, |w, cx| {
+                if !errors.is_empty() {
+                    let msg = errors.join(" ");
+                    w.vault.update(cx, |v, cx| v.fail(msg, cx));
+                }
+                if embeds.is_empty() {
+                    return;
+                }
+                let text = embeds.join("\n");
+                match at {
+                    Some(at) if w.eds.open.values().any(|ed| ed.view == at.view) => {
+                        at.view.update(cx, |e, cx| {
+                            let offset = if e.edit_gen() == at.edit_gen {
+                                at.offset
+                            } else {
+                                e.caret()
+                            };
+                            e.insert_at(offset, &text, cx);
+                        });
+                    }
+                    Some(_) => w.set_notice(format!("Added {text}, its note is closed."), cx),
+                    None => view.update(cx, |e, cx| e.insert(&text, cx)),
+                }
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Shows the card of the note that the link under the pointer names, after
@@ -539,9 +967,12 @@ impl Workspace {
         if self.peek.take().is_some() {
             cx.notify();
         }
-        let Some((path, at)) =
-            hover.and_then(|(t, at)| Some((self.vault.read(cx).resolve_link(&t)?, at)))
-        else {
+        let Some((path, at)) = hover.and_then(|(t, at)| {
+            let LinkJump::Note { note, .. } = vault_files::split_link(&t) else {
+                return None;
+            };
+            Some((self.vault.read(cx).resolve_link(&note)?, at))
+        }) else {
             return;
         };
         self.peek_task = Some(cx.spawn(async move |this, cx| {
@@ -564,13 +995,28 @@ impl Workspace {
         }
     }
 
-    /// Cmd+click on a link: opens its note in a new tab, or in a new pane with `split`.
+    /// Cmd+click on a link: opens its note in a new tab, or in a new pane with `split`,
+    /// and puts the caret on its heading or block. A link of only a heading or block
+    /// moves the caret in the focused note.
     fn open_link(&mut self, target: &str, split: bool, cx: &mut Context<Self>) {
-        let Some(path) = self.vault.read(cx).resolve_link(target) else {
-            self.set_notice(format!("No note named {target}."), cx);
+        let (note, sub) = match vault_files::split_link(target) {
+            LinkJump::Here(sub) => {
+                if let (Some(view), Some(path)) = (self.focused_editor(), self.layout.current()) {
+                    let path = path.to_string();
+                    self.place_caret(&view, &path, &Caret::Subpath(sub), cx);
+                }
+                return;
+            }
+            LinkJump::Note { note, sub } => (note, sub),
+        };
+        let Some(path) = self.vault.read(cx).resolve_link(&note) else {
+            self.set_notice(format!("No note named {note}."), cx);
             return;
         };
         self.open_from_list(&path, split, cx);
+        if let Some(sub) = sub {
+            self.caret_after_open(&path, Caret::Subpath(sub), cx);
+        }
     }
 
     /// A click on a row of Recent or the backlinks: opens the note, in a new pane with `split`.
@@ -774,28 +1220,49 @@ impl Workspace {
             .map_or_else(Default::default, |c| (c.notes.clone(), c.tags.clone()))
     }
 
-    /// What an editor of the note `text` needs to draw its `![[note]]` embeds: it asks the
-    /// vault to load each embedded note, and the answer reads the ones loaded so far.
+    /// What an editor of the note `text` needs to draw its `![[note]]` embeds and to
+    /// complete `[[Note#`: it asks the vault to load each embedded note, and the answer
+    /// reads any note of the vault, from the loaded ones first, else from disk.
     fn embed_peek(&self, text: &str, cx: &mut Context<Self>) -> PeekNote {
         let targets: Vec<&str> = text
             .lines()
             .filter_map(|l| l.trim().strip_prefix("![[")?.strip_suffix("]]"))
             .take(EMBEDS_MAX)
             .collect();
-        let mut bodies: HashMap<String, SharedString> = HashMap::new();
+        let mut wanted: HashSet<String> = self.eds.open.keys().map(|k| k.1.clone()).collect();
         for target in targets {
             let name = target.split(['|', '#']).next().unwrap_or("").trim();
-            let Some(path) = self.vault.read(cx).resolve_link(name) else {
-                continue;
-            };
-            self.vault.update(cx, |v, cx| v.peek_note(&path, cx));
-            if let Some(NoteBody::Text(body, _)) = self.vault.read(cx).notes.get(&path) {
-                bodies.insert(target.to_string(), body.clone());
+            if let Some(path) = self.vault.read(cx).resolve_link(name)
+                && is_note_path(&path)
+            {
+                self.vault.update(cx, |v, cx| v.peek_note(&path, cx));
+                wanted.insert(path);
             }
         }
+        let vault = self.vault.read(cx);
+        let loaded: HashMap<String, SharedString> = wanted
+            .into_iter()
+            .filter_map(|path| match vault.notes.get(&path) {
+                Some(NoteBody::Text(t, _)) => Some((path, t.clone())),
+                _ => None,
+            })
+            .collect();
+        let (files, root) = (vault.files.clone(), PathBuf::from(&vault.path));
         Rc::new(move |target| {
-            let body = bodies.get(target)?;
-            let mut end = body.len().min(EMBED_READ);
+            let name = target.split(['|', '#']).next().unwrap_or("").trim();
+            let path = crate::vault::resolve_in(&files, name).filter(|p| is_note_path(p))?;
+            let body = match loaded.get(&path) {
+                Some(b) => b.to_string(),
+                None => {
+                    let small = std::fs::metadata(root.join(&path))
+                        .is_ok_and(|m| m.len() <= PEEK_READ as u64);
+                    if !small {
+                        return None;
+                    }
+                    vault_files::read_in_vault(&root, &path).ok()?
+                }
+            };
+            let mut end = body.len().min(PEEK_READ);
             while !body.is_char_boundary(end) {
                 end -= 1;
             }
@@ -960,6 +1427,10 @@ impl Workspace {
                 self.focus_pane(key.0, cx);
                 self.open_link(target, *split, cx);
             }
+            EditorEvent::PasteImage { bytes, ext } => {
+                self.paste_image(view, bytes.clone(), ext.clone(), cx);
+            }
+            EditorEvent::DropFiles { paths } => self.drop_files(view, paths.clone(), cx),
             EditorEvent::RereadWanted if self.ed_of(&view).is_some_and(|ed| ed.orphan) => {}
             EditorEvent::RereadWanted => {
                 let path = key.1.clone();
@@ -2174,6 +2645,13 @@ impl Workspace {
         {
             self.jump = None;
         }
+        if self
+            .pending_caret
+            .get(&id)
+            .is_some_and(|(at, _)| v.tabs.get(v.active) != Some(at))
+        {
+            self.pending_caret.remove(&id);
+        }
         let page = Page::new(v.width, BODY_PX, f.split);
         let body = if let Some(kind) = v
             .tabs
@@ -2261,7 +2739,8 @@ impl Workspace {
                             let props = self.cached_props(path, text, hash);
                             let can_hide = ed.read(cx).can_hide_front_matter();
                             let raw = self.raw_yaml.contains(path) || !can_hide;
-                            let props_head = if can_hide {
+                            let source = ed.read(cx).source_mode();
+                            let props_head = if can_hide && !source {
                                 self.props_head(id, path, props.clone(), raw, cx)
                             } else {
                                 note_view::PropsHead::Hidden
@@ -2287,6 +2766,7 @@ impl Workspace {
                                 && self.focus_note
                                 && self.renaming_title.is_none()
                                 && self.editing_prop.is_none()
+                                && self.prompt_bar.is_none()
                                 && !self.task_input_focused(window, cx)
                             {
                                 window.focus(&ed.focus_handle(cx), cx);
@@ -2296,6 +2776,14 @@ impl Workspace {
                                 && let Some((_, line)) = self.jump.take_if(|(at, _)| at == path)
                             {
                                 ed.update(cx, |e, cx| e.go_to_line(line, cx));
+                            }
+                            if self
+                                .pending_caret
+                                .get(&id)
+                                .is_some_and(|(at, _)| at == path)
+                                && let Some((_, caret)) = self.pending_caret.remove(&id)
+                            {
+                                self.place_caret(&ed, path, &caret, cx);
                             }
                             if v.focused {
                                 self.after_note_drawn(ed.clone(), path.clone(), window, cx);
@@ -2320,6 +2808,11 @@ impl Workspace {
         });
         let notice = if v.focused { self.notice(cx) } else { None };
         let strip = f.split.then(|| self.strip(Some(v), f, cx));
+        let prompt = if v.focused {
+            self.prompt_line(p, page.text_x, cx)
+        } else {
+            None
+        };
         v_flex()
             .size_full()
             .overflow_hidden()
@@ -2335,6 +2828,7 @@ impl Workspace {
             .when_some(notice, |d, (text, error)| {
                 d.child(self.notice_banner(text, error, p, page.text_x))
             })
+            .children(prompt)
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
     }
@@ -2368,7 +2862,7 @@ impl Workspace {
             StartAction::NewNote => window.dispatch_action(Box::new(NewNote), cx),
             StartAction::Find => window.dispatch_action(Box::new(OpenFinder), cx),
             StartAction::Today => {
-                me.update(cx, |w, cx| w.open_today(cx)).ok();
+                me.update(cx, |w, cx| w.open_daily_note(window, cx)).ok();
             }
             StartAction::Open(path) => {
                 me.update(cx, |w, cx| w.open_note(path, cx)).ok();

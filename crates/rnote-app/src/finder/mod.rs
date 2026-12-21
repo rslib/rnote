@@ -90,6 +90,10 @@ pub enum FinderEvent {
     },
     /// Run the command at this index of the list given to `Finder::new`.
     Run(usize),
+    /// The template file at this vault path was picked in a `Finder::templates` box.
+    PickTemplate {
+        path: String,
+    },
     Dismiss,
     /// The keyboard went elsewhere, as when a shortcut closed the tab under the finder.
     /// The finder closes and leaves the focus where it went.
@@ -118,7 +122,17 @@ struct Preview {
     body: Option<Result<String, String>>,
 }
 
+/// What the box lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    /// Notes, text in notes and commands.
+    All,
+    /// The files of the templates folder, and nothing else.
+    Templates,
+}
+
 pub struct Finder {
+    mode: Mode,
     input: Entity<InputState>,
     paths: Arc<Paths>,
     commands: Vec<Command>,
@@ -158,7 +172,32 @@ impl Finder {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Finder {
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find notes and commands"));
+        Finder::build(Mode::All, paths, commands, call, window, cx)
+    }
+
+    /// A box over the template files `paths`; Return gives `FinderEvent::PickTemplate`.
+    pub fn templates(
+        paths: Arc<Paths>,
+        call: EngineCall,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Finder {
+        Finder::build(Mode::Templates, paths, Vec::new(), call, window, cx)
+    }
+
+    fn build(
+        mode: Mode,
+        paths: Arc<Paths>,
+        commands: Vec<Command>,
+        call: EngineCall,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Finder {
+        let placeholder = match mode {
+            Mode::All => "Find notes and commands",
+            Mode::Templates => "Insert template",
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
         let sub = cx.subscribe(&input, |this, input, ev: &InputEvent, cx| {
             if let InputEvent::Change = ev {
                 let q = input.read(cx).value().to_string();
@@ -170,6 +209,7 @@ impl Finder {
             cx.emit(FinderEvent::FocusLost);
         });
         let mut f = Finder {
+            mode,
             input,
             paths,
             commands,
@@ -210,7 +250,10 @@ impl Finder {
         self.search_task = None;
         self.hits.clear();
         let names: Vec<&str> = self.commands.iter().map(|c| c.name.as_ref()).collect();
-        if let Some(rest) = query.strip_prefix('>') {
+        if self.mode == Mode::Templates {
+            self.cmds.clear();
+            (self.notes, self.note_total) = self.ranker.notes(&self.paths, &query, NOTE_LIMIT);
+        } else if let Some(rest) = query.strip_prefix('>') {
             self.notes.clear();
             self.note_total = 0;
             self.cmds = self.ranker.names(&names, rest);
@@ -343,7 +386,10 @@ impl Finder {
             Some(Row::Command(i)) => cx.emit(FinderEvent::Run(*i)),
             Some(_) => {
                 if let Some((path, line)) = self.target() {
-                    cx.emit(FinderEvent::Open { path, line, split });
+                    cx.emit(match self.mode {
+                        Mode::All => FinderEvent::Open { path, line, split },
+                        Mode::Templates => FinderEvent::PickTemplate { path },
+                    });
                 }
             }
             None => {}
@@ -371,7 +417,9 @@ impl Finder {
     }
 
     fn on_insert_link(&mut self, _: &InsertLink, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some((path, _)) = self.target() {
+        if self.mode == Mode::All
+            && let Some((path, _)) = self.target()
+        {
             cx.emit(FinderEvent::InsertLink { path });
         }
     }
@@ -457,6 +505,7 @@ impl Finder {
         let mut last_group = None;
         for (ix, row) in rows.into_iter().enumerate() {
             let group = match row {
+                Row::Note(_) if self.mode == Mode::Templates => "Templates",
                 Row::Note(_) => "Notes",
                 Row::Text(_) => "Text",
                 Row::Command(_) => "Commands",
