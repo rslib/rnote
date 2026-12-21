@@ -792,7 +792,68 @@ fn a_board_with_a_conflict_is_a_draft_that_does_not_save_alone(cx: &mut TestAppC
     assert!(view.read_with(cx, |b, _| b.has_conflict()));
     assert!(d.ws.read_with(cx, |w, cx| w.has_drafts(cx)));
     assert!(!d.ws.read_with(cx, |w, cx| w.saving(cx)));
-    assert_eq!(view.read_with(cx, |b, _| b.shape_count()), 1);
+    assert_eq!(view.read_with(cx, |b, _| b.node_count()), 1);
+}
+
+#[gpui_kit::test]
+fn a_board_reads_the_notes_and_boards_its_nodes_name(cx: &mut TestAppContext) {
+    let board = r##"{"nodes":[
+        {"id":"n","type":"note","path":"B.md","subpath":"#Part","x":0,"y":0,"w":200,"h":100},
+        {"id":"b","type":"board","path":"sub.rboard","x":300,"y":0,"w":200,"h":100},
+        {"id":"q","type":"block","lang":"query","source":"from: B","x":0,"y":200,"w":300,"h":150}]}"##;
+    let d = dir_vault(
+        &[
+            ("arch.rboard", board),
+            ("sub.rboard", &empty_board()),
+            ("B.md", B),
+        ],
+        cx,
+    );
+    let view = open_board(&d, cx);
+    draw(d.w, cx);
+    assert!(view.read_with(cx, |b, _| b.context_is_wired()));
+    let lines = view.read_with(cx, |b, _| b.drawn_note_lines("B.md", Some("#Part")));
+    assert!(
+        lines.is_some_and(|l| !l.is_empty()),
+        "the note's lines under its heading"
+    );
+}
+
+#[gpui_kit::test]
+fn a_board_node_opens_a_note_at_its_subpath_and_a_nested_board(cx: &mut TestAppContext) {
+    let d = dir_vault(
+        &[
+            ("arch.rboard", &empty_board()),
+            ("sub.rboard", &empty_board()),
+            ("B.md", B),
+        ],
+        cx,
+    );
+    let view = open_board(&d, cx);
+    view.update(cx, |_, cx| {
+        cx.emit(crate::board_view::BoardViewEvent::OpenNote(
+            "B.md#Part".into(),
+        ))
+    });
+    draw(d.w, cx);
+    assert_eq!(
+        d.ws.read_with(cx, |w, _| w.current().map(str::to_string))
+            .as_deref(),
+        Some("B.md")
+    );
+    let b = editor(&d, 0, "B.md", cx);
+    assert_eq!(caret(&b, cx), B.find("## Part").unwrap());
+    view.update(cx, |_, cx| {
+        cx.emit(crate::board_view::BoardViewEvent::OpenNote(
+            "sub.rboard".into(),
+        ))
+    });
+    draw(d.w, cx);
+    assert_eq!(
+        d.ws.read_with(cx, |w, _| w.current().map(str::to_string))
+            .as_deref(),
+        Some("sub.rboard")
+    );
 }
 
 #[gpui_kit::test]
@@ -815,7 +876,7 @@ fn a_rename_keeps_the_unsaved_edits_of_a_board(cx: &mut TestAppContext) {
     assert!(d.ws.read_with(cx, |w, _| {
         !w.boards.contains_key(&(0, "arch.rboard".to_string()))
     }));
-    assert_eq!(view.read_with(cx, |b, _| b.shape_count()), 1);
+    assert_eq!(view.read_with(cx, |b, _| b.node_count()), 1);
     assert!(d.ws.read_with(cx, |w, cx| w.has_drafts(cx)));
 }
 

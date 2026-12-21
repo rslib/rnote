@@ -4,7 +4,9 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{DeserializeOwned, Error as DeError};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Current `.rboard` schema version.
 pub const BOARD_VERSION: u32 = 1;
@@ -27,8 +29,6 @@ pub struct Board {
     #[serde(default)]
     pub edges: Vec<BoardEdge>,
     #[serde(default)]
-    pub shapes: Vec<BoardShape>,
-    #[serde(default)]
     pub strokes: Vec<BoardStroke>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, serde_json::Value>,
@@ -40,35 +40,41 @@ impl Default for Board {
             version: BOARD_VERSION,
             nodes: Vec::new(),
             edges: Vec::new(),
-            shapes: Vec::new(),
             strokes: Vec::new(),
             extra: BTreeMap::new(),
         }
     }
 }
 
-/// A spatial card on a board.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// A spatial item on a board.
+#[derive(Debug, Clone, PartialEq)]
 pub struct BoardNode {
     pub id: String,
     pub x: f32,
     pub y: f32,
     pub w: f32,
     pub h: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
-    #[serde(flatten)]
+    pub parent: Option<String>,
     pub kind: BoardNodeKind,
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// Payload and variant of a [`BoardNode`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum BoardNodeKind {
     Text {
         text: String,
     },
     Note {
+        path: String,
+        subpath: Option<String>,
+    },
+    Block {
+        lang: String,
+        source: String,
+    },
+    Board {
         path: String,
     },
     File {
@@ -78,24 +84,280 @@ pub enum BoardNodeKind {
         url: String,
     },
     Group {
-        #[serde(default)]
         label: String,
+    },
+    Shape {
+        shape: ShapeKind,
+        label: Option<String>,
+    },
+    Unknown {
+        node_type: String,
+        fields: BTreeMap<String, serde_json::Value>,
     },
 }
 
+fn is_reserved_node_key(key: &str, kind: &BoardNodeKind) -> bool {
+    if matches!(
+        key,
+        "id" | "x" | "y" | "w" | "h" | "color" | "parent" | "type"
+    ) {
+        return true;
+    }
+    match kind {
+        BoardNodeKind::Text { .. } => key == "text",
+        BoardNodeKind::Note { .. } => matches!(key, "path" | "subpath"),
+        BoardNodeKind::Block { .. } => matches!(key, "lang" | "source"),
+        BoardNodeKind::Board { .. } | BoardNodeKind::File { .. } => key == "path",
+        BoardNodeKind::Link { .. } => key == "url",
+        BoardNodeKind::Group { .. } => key == "label",
+        BoardNodeKind::Shape { .. } => matches!(key, "shape" | "label"),
+        BoardNodeKind::Unknown { .. } => false,
+    }
+}
+
+fn serialize_kind_entries<M: SerializeMap>(
+    map: &mut M,
+    kind: &BoardNodeKind,
+) -> Result<(), M::Error> {
+    match kind {
+        BoardNodeKind::Text { text } => {
+            map.serialize_entry("type", "text")?;
+            map.serialize_entry("text", text)?;
+        }
+        BoardNodeKind::Note { path, subpath } => {
+            map.serialize_entry("type", "note")?;
+            map.serialize_entry("path", path)?;
+            if let Some(subpath) = subpath {
+                map.serialize_entry("subpath", subpath)?;
+            }
+        }
+        BoardNodeKind::Block { lang, source } => {
+            map.serialize_entry("type", "block")?;
+            map.serialize_entry("lang", lang)?;
+            map.serialize_entry("source", source)?;
+        }
+        BoardNodeKind::Board { path } => {
+            map.serialize_entry("type", "board")?;
+            map.serialize_entry("path", path)?;
+        }
+        BoardNodeKind::File { path } => {
+            map.serialize_entry("type", "file")?;
+            map.serialize_entry("path", path)?;
+        }
+        BoardNodeKind::Link { url } => {
+            map.serialize_entry("type", "link")?;
+            map.serialize_entry("url", url)?;
+        }
+        BoardNodeKind::Group { label } => {
+            map.serialize_entry("type", "group")?;
+            map.serialize_entry("label", label)?;
+        }
+        BoardNodeKind::Shape { shape, label } => {
+            map.serialize_entry("type", "shape")?;
+            map.serialize_entry("shape", shape)?;
+            if let Some(label) = label {
+                map.serialize_entry("label", label)?;
+            }
+        }
+        BoardNodeKind::Unknown { node_type, fields } => {
+            map.serialize_entry("type", node_type)?;
+            for (k, v) in fields {
+                if !is_reserved_node_key(k, kind) {
+                    map.serialize_entry(k, v)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn take_required<T: DeserializeOwned, E: DeError>(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &'static str,
+) -> Result<T, E> {
+    let val = map.remove(key).ok_or_else(|| E::missing_field(key))?;
+    serde_json::from_value(val).map_err(E::custom)
+}
+
+fn take_optional<T: DeserializeOwned, E: DeError>(
+    map: &mut serde_json::Map<String, serde_json::Value>,
+    key: &'static str,
+) -> Result<Option<T>, E> {
+    match map.remove(key) {
+        Some(val) => serde_json::from_value(val).map_err(E::custom),
+        None => Ok(None),
+    }
+}
+
+fn deserialize_kind_from_map<E: DeError>(
+    node_type: String,
+    map: &mut serde_json::Map<String, serde_json::Value>,
+) -> Result<BoardNodeKind, E> {
+    Ok(match node_type.as_str() {
+        "text" => BoardNodeKind::Text {
+            text: take_required(map, "text")?,
+        },
+        "note" => BoardNodeKind::Note {
+            path: take_required(map, "path")?,
+            subpath: take_optional(map, "subpath")?,
+        },
+        "block" => BoardNodeKind::Block {
+            lang: take_required(map, "lang")?,
+            source: take_required(map, "source")?,
+        },
+        "board" => BoardNodeKind::Board {
+            path: take_required(map, "path")?,
+        },
+        "file" => BoardNodeKind::File {
+            path: take_required(map, "path")?,
+        },
+        "link" => BoardNodeKind::Link {
+            url: take_required(map, "url")?,
+        },
+        "group" => BoardNodeKind::Group {
+            label: take_optional::<String, E>(map, "label")?.unwrap_or_default(),
+        },
+        "shape" => BoardNodeKind::Shape {
+            shape: take_required(map, "shape")?,
+            label: take_optional(map, "label")?,
+        },
+        _ => {
+            let fields = std::mem::take(map).into_iter().collect();
+            BoardNodeKind::Unknown { node_type, fields }
+        }
+    })
+}
+
+impl Serialize for BoardNodeKind {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        serialize_kind_entries(&mut map, self)?;
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for BoardNodeKind {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let node_type: String = take_required(&mut map, "type")?;
+        deserialize_kind_from_map(node_type, &mut map)
+    }
+}
+
+impl Serialize for BoardNode {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(None)?;
+        map.serialize_entry("id", &self.id)?;
+        map.serialize_entry("x", &self.x)?;
+        map.serialize_entry("y", &self.y)?;
+        map.serialize_entry("w", &self.w)?;
+        map.serialize_entry("h", &self.h)?;
+        if let Some(color) = &self.color {
+            map.serialize_entry("color", color)?;
+        }
+        if let Some(parent) = &self.parent {
+            map.serialize_entry("parent", parent)?;
+        }
+        serialize_kind_entries(&mut map, &self.kind)?;
+        for (k, v) in &self.extra {
+            if !is_reserved_node_key(k, &self.kind)
+                && !matches!(&self.kind, BoardNodeKind::Unknown { fields, .. } if fields.contains_key(k))
+            {
+                map.serialize_entry(k, v)?;
+            }
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for BoardNode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let mut map = serde_json::Map::<String, serde_json::Value>::deserialize(deserializer)?;
+        let id = take_required(&mut map, "id")?;
+        let x = take_required(&mut map, "x")?;
+        let y = take_required(&mut map, "y")?;
+        let w = take_required(&mut map, "w")?;
+        let h = take_required(&mut map, "h")?;
+        let color = take_optional(&mut map, "color")?;
+        let parent = take_optional(&mut map, "parent")?;
+        let node_type: String = take_required(&mut map, "type")?;
+        let kind = deserialize_kind_from_map(node_type, &mut map)?;
+        let extra = map.into_iter().collect();
+        Ok(Self {
+            id,
+            x,
+            y,
+            w,
+            h,
+            color,
+            parent,
+            kind,
+            extra,
+        })
+    }
+}
+
+/// Anchor side on a node for an edge endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeSide {
+    Top,
+    Right,
+    Bottom,
+    Left,
+}
+
+/// Routing style of a [`BoardEdge`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeRoute {
+    #[default]
+    Straight,
+    Elbow,
+    Curved,
+}
+
+fn is_default_edge_route(route: &EdgeRoute) -> bool {
+    *route == EdgeRoute::Straight
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+fn is_true(value: &bool) -> bool {
+    *value
+}
+
 /// A directed connection between two board nodes.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BoardEdge {
     pub id: String,
     pub from: String,
     pub to: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_side: Option<EdgeSide>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to_side: Option<EdgeSide>,
+    #[serde(default, skip_serializing_if = "is_default_edge_route")]
+    pub route: EdgeRoute,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub from_arrow: bool,
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub to_arrow: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
-/// Kind of vector [`BoardShape`].
+/// Kind of vector shape in [`BoardNodeKind::Shape`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ShapeKind {
@@ -105,21 +367,6 @@ pub enum ShapeKind {
     Arrow,
     Line,
     Text,
-}
-
-/// A vector shape or label placed on a board.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct BoardShape {
-    pub id: String,
-    pub kind: ShapeKind,
-    pub x: f32,
-    pub y: f32,
-    pub w: f32,
-    pub h: f32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color: Option<String>,
 }
 
 /// A freehand stroke on a board, in board coordinates.
@@ -155,12 +402,6 @@ fn validate_board(board: &Board) -> Result<(), String> {
         check_finite(node.y, "node.y")?;
         check_finite(node.w, "node.w")?;
         check_finite(node.h, "node.h")?;
-    }
-    for shape in &board.shapes {
-        check_finite(shape.x, "shape.x")?;
-        check_finite(shape.y, "shape.y")?;
-        check_finite(shape.w, "shape.w")?;
-        check_finite(shape.h, "shape.h")?;
     }
     for stroke in &board.strokes {
         check_finite(stroke.width, "stroke.width")?;
@@ -222,14 +463,11 @@ impl Bounds {
     }
 }
 
-/// Returns `(min_x, min_y, max_x, max_y)` across all nodes, shapes, and stroke points.
+/// Returns `(min_x, min_y, max_x, max_y)` across all nodes and stroke points.
 pub fn board_bounds(board: &Board) -> Option<(f32, f32, f32, f32)> {
     let mut acc = Bounds::default();
     for node in &board.nodes {
         acc.include_rect(node.x, node.y, node.w, node.h);
-    }
-    for shape in &board.shapes {
-        acc.include_rect(shape.x, shape.y, shape.w, shape.h);
     }
     for stroke in &board.strokes {
         for &[px, py] in &stroke.points {
@@ -267,6 +505,8 @@ enum JsonCanvasNodeKind {
     },
     File {
         file: String,
+        #[serde(default)]
+        subpath: Option<String>,
     },
     Link {
         url: String,
@@ -284,6 +524,14 @@ struct JsonCanvasEdge {
     from_node: String,
     to_node: String,
     #[serde(default)]
+    from_side: Option<EdgeSide>,
+    #[serde(default)]
+    to_side: Option<EdgeSide>,
+    #[serde(default)]
+    from_end: Option<String>,
+    #[serde(default)]
+    to_end: Option<String>,
+    #[serde(default)]
     label: Option<String>,
     #[serde(default)]
     color: Option<String>,
@@ -300,9 +548,14 @@ pub fn import_json_canvas(src: &str) -> Result<Board, String> {
         .map(|node| {
             let kind = match node.kind {
                 JsonCanvasNodeKind::Text { text } => BoardNodeKind::Text { text },
-                JsonCanvasNodeKind::File { file } => {
+                JsonCanvasNodeKind::File { file, subpath } => {
                     if crate::resolve::strip_md(&file).len() < file.len() {
-                        BoardNodeKind::Note { path: file }
+                        BoardNodeKind::Note {
+                            path: file,
+                            subpath,
+                        }
+                    } else if is_board_path(&file) {
+                        BoardNodeKind::Board { path: file }
                     } else {
                         BoardNodeKind::File { path: file }
                     }
@@ -317,7 +570,9 @@ pub fn import_json_canvas(src: &str) -> Result<Board, String> {
                 w: node.width,
                 h: node.height,
                 color: node.color,
+                parent: None,
                 kind,
+                extra: BTreeMap::new(),
             }
         })
         .collect();
@@ -329,8 +584,14 @@ pub fn import_json_canvas(src: &str) -> Result<Board, String> {
             id: edge.id,
             from: edge.from_node,
             to: edge.to_node,
+            from_side: edge.from_side,
+            to_side: edge.to_side,
+            route: EdgeRoute::Straight,
+            from_arrow: edge.from_end.as_deref() == Some("arrow"),
+            to_arrow: edge.to_end.as_deref() != Some("none"),
             label: edge.label,
             color: edge.color,
+            extra: BTreeMap::new(),
         })
         .collect();
 
@@ -338,7 +599,6 @@ pub fn import_json_canvas(src: &str) -> Result<Board, String> {
         version: BOARD_VERSION,
         nodes,
         edges,
-        shapes: Vec::new(),
         strokes: Vec::new(),
         extra: BTreeMap::new(),
     };
@@ -462,7 +722,7 @@ fn extract_excalidraw_file(src: &str) -> Result<ExcalidrawFile, String> {
 /// Imports plain `.excalidraw` JSON or uncompressed `.excalidraw.md` into a [`Board`].
 pub fn import_excalidraw(src: &str) -> Result<Board, String> {
     let file = extract_excalidraw_file(src)?;
-    let mut shapes = Vec::new();
+    let mut nodes = Vec::new();
     let mut strokes = Vec::new();
 
     for (idx, elem) in file.elements.into_iter().enumerate() {
@@ -512,25 +772,28 @@ pub fn import_excalidraw(src: &str) -> Result<Board, String> {
                 (elem.x, elem.y, elem.width, elem.height)
             };
 
-        shapes.push(BoardShape {
+        nodes.push(BoardNode {
             id,
-            kind: shape_kind,
             x,
             y,
             w,
             h,
-            label: (shape_kind == ShapeKind::Text)
-                .then_some(elem.text)
-                .flatten(),
             color,
+            parent: None,
+            kind: BoardNodeKind::Shape {
+                shape: shape_kind,
+                label: (shape_kind == ShapeKind::Text)
+                    .then_some(elem.text)
+                    .flatten(),
+            },
+            extra: BTreeMap::new(),
         });
     }
 
     let board = Board {
         version: BOARD_VERSION,
-        nodes: Vec::new(),
+        nodes,
         edges: Vec::new(),
-        shapes,
         strokes,
         extra: BTreeMap::new(),
     };
@@ -553,7 +816,7 @@ mod tests {
 
     #[test]
     fn round_trip_preserves_extra_fields_and_trailing_newline() {
-        let raw = r#"{
+        let raw = r##"{
   "version": 1,
   "nodes": [
     {
@@ -562,26 +825,34 @@ mod tests {
       "y": 20.0,
       "w": 200.0,
       "h": 120.0,
+      "parent": "g1",
       "type": "note",
-      "path": "Design/Arch.md"
+      "path": "Design/Arch.md",
+      "subpath": "#Overview",
+      "nodeExtra": 42
+    },
+    {
+      "id": "s1",
+      "x": 0.0,
+      "y": 0.0,
+      "w": 50.0,
+      "h": 40.0,
+      "type": "shape",
+      "shape": "rect"
     }
   ],
   "edges": [
     {
       "id": "e1",
       "from": "n1",
-      "to": "n2",
-      "label": "links"
-    }
-  ],
-  "shapes": [
-    {
-      "id": "s1",
-      "kind": "rect",
-      "x": 0.0,
-      "y": 0.0,
-      "w": 50.0,
-      "h": 40.0
+      "to": "s1",
+      "from_side": "right",
+      "to_side": "left",
+      "route": "elbow",
+      "from_arrow": true,
+      "to_arrow": false,
+      "label": "links",
+      "edgeExtra": "keep"
     }
   ],
   "strokes": [
@@ -592,10 +863,19 @@ mod tests {
   ],
   "viewport": { "x": 12, "y": 34, "zoom": 1.5 },
   "customTag": "keep-me"
-}"#;
+}"##;
         let board = parse_board(raw).expect("valid board should parse");
         assert_eq!(board.version, BOARD_VERSION);
-        assert_eq!(board.nodes.len(), 1);
+        assert_eq!(board.nodes.len(), 2);
+        assert_eq!(board.nodes[0].parent.as_deref(), Some("g1"));
+        assert_eq!(
+            board.nodes[0].extra.get("nodeExtra"),
+            Some(&serde_json::json!(42))
+        );
+        assert_eq!(
+            board.edges[0].extra.get("edgeExtra"),
+            Some(&serde_json::json!("keep"))
+        );
         assert_eq!(board.strokes[0].width, 2.0);
         assert!(board.extra.contains_key("viewport"));
         assert_eq!(
@@ -606,6 +886,150 @@ mod tests {
         let serialized = serialize_board(&board).expect("board should serialize");
         assert!(serialized.ends_with('\n'));
         let reparsed = parse_board(&serialized).expect("serialized board should reparse");
+        assert_eq!(board, reparsed);
+    }
+
+    #[test]
+    fn round_trips_all_nine_node_kinds_and_unknown_types() {
+        let raw = r##"{
+  "version": 1,
+  "nodes": [
+    { "id": "t1", "x": 0, "y": 0, "w": 100, "h": 50, "type": "text", "text": "hello", "pin": true },
+    { "id": "n1", "x": 10, "y": 10, "w": 100, "h": 50, "parent": "g1", "type": "note", "path": "A.md", "subpath": "#^blk" },
+    { "id": "b1", "x": 20, "y": 20, "w": 200, "h": 150, "type": "block", "lang": "mermaid", "source": "flowchart TD; A-->B;" },
+    { "id": "bd1", "x": 30, "y": 30, "w": 180, "h": 120, "type": "board", "path": "Sub/Child.rboard" },
+    { "id": "f1", "x": 40, "y": 40, "w": 120, "h": 90, "type": "file", "path": "img.png" },
+    { "id": "l1", "x": 50, "y": 50, "w": 140, "h": 60, "type": "link", "url": "https://example.org" },
+    { "id": "g1", "x": -10, "y": -10, "w": 400, "h": 300, "type": "group", "label": "Group A" },
+    { "id": "s1", "x": 60, "y": 60, "w": 80, "h": 80, "type": "shape", "shape": "diamond", "label": "Branch" },
+    { "id": "u1", "x": 70, "y": 70, "w": 90, "h": 40, "color": "3", "parent": "g1", "type": "future_plugin", "payload": { "nested": [1, 2] }, "flag": false }
+  ]
+}"##;
+        let board = parse_board(raw).expect("all 9 node kinds should parse");
+        assert_eq!(board.nodes.len(), 9);
+        assert_eq!(
+            board.nodes[0].kind,
+            BoardNodeKind::Text {
+                text: "hello".into()
+            }
+        );
+        assert_eq!(
+            board.nodes[0].extra.get("pin"),
+            Some(&serde_json::json!(true))
+        );
+        assert_eq!(
+            board.nodes[1].kind,
+            BoardNodeKind::Note {
+                path: "A.md".into(),
+                subpath: Some("#^blk".into()),
+            }
+        );
+        assert_eq!(board.nodes[1].parent.as_deref(), Some("g1"));
+        assert_eq!(
+            board.nodes[2].kind,
+            BoardNodeKind::Block {
+                lang: "mermaid".into(),
+                source: "flowchart TD; A-->B;".into(),
+            }
+        );
+        assert_eq!(
+            board.nodes[3].kind,
+            BoardNodeKind::Board {
+                path: "Sub/Child.rboard".into(),
+            }
+        );
+        assert_eq!(
+            board.nodes[4].kind,
+            BoardNodeKind::File {
+                path: "img.png".into(),
+            }
+        );
+        assert_eq!(
+            board.nodes[5].kind,
+            BoardNodeKind::Link {
+                url: "https://example.org".into(),
+            }
+        );
+        assert_eq!(
+            board.nodes[6].kind,
+            BoardNodeKind::Group {
+                label: "Group A".into(),
+            }
+        );
+        assert_eq!(
+            board.nodes[7].kind,
+            BoardNodeKind::Shape {
+                shape: ShapeKind::Diamond,
+                label: Some("Branch".into()),
+            }
+        );
+        assert_eq!(
+            board.nodes[8].kind,
+            BoardNodeKind::Unknown {
+                node_type: "future_plugin".into(),
+                fields: BTreeMap::from([
+                    ("flag".into(), serde_json::json!(false)),
+                    ("payload".into(), serde_json::json!({ "nested": [1, 2] })),
+                ]),
+            }
+        );
+        assert_eq!(board.nodes[8].color.as_deref(), Some("3"));
+        assert_eq!(board.nodes[8].parent.as_deref(), Some("g1"));
+        assert!(board.nodes[8].extra.is_empty());
+
+        let serialized = serialize_board(&board).expect("board should serialize");
+        assert!(!serialized.contains("\"parent\": null"));
+        let reparsed = parse_board(&serialized).expect("reparsed board should match");
+        assert_eq!(board, reparsed);
+    }
+
+    #[test]
+    fn board_edge_supports_sides_routes_arrows_and_defaults() {
+        let raw = r##"{
+  "version": 1,
+  "edges": [
+    { "id": "e_min", "from": "a", "to": "b" },
+    {
+      "id": "e_full",
+      "from": "b",
+      "to": "c",
+      "from_side": "bottom",
+      "to_side": "top",
+      "route": "curved",
+      "from_arrow": true,
+      "to_arrow": false,
+      "label": "flow",
+      "color": "#00aa00",
+      "weight": 2
+    }
+  ]
+}"##;
+        let board = parse_board(raw).expect("edges should parse");
+        let e_min = &board.edges[0];
+        assert_eq!(e_min.from_side, None);
+        assert_eq!(e_min.to_side, None);
+        assert_eq!(e_min.route, EdgeRoute::Straight);
+        assert!(!e_min.from_arrow);
+        assert!(e_min.to_arrow);
+
+        let e_full = &board.edges[1];
+        assert_eq!(e_full.from_side, Some(EdgeSide::Bottom));
+        assert_eq!(e_full.to_side, Some(EdgeSide::Top));
+        assert_eq!(e_full.route, EdgeRoute::Curved);
+        assert!(e_full.from_arrow);
+        assert!(!e_full.to_arrow);
+        assert_eq!(e_full.label.as_deref(), Some("flow"));
+        assert_eq!(e_full.color.as_deref(), Some("#00aa00"));
+        assert_eq!(e_full.extra.get("weight"), Some(&serde_json::json!(2)));
+
+        let serialized = serialize_board(&board).expect("serialize should succeed");
+        let val: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        let min_obj = val["edges"][0].as_object().unwrap();
+        assert!(!min_obj.contains_key("route"));
+        assert!(!min_obj.contains_key("from_arrow"));
+        assert!(!min_obj.contains_key("to_arrow"));
+
+        let reparsed = parse_board(&serialized).unwrap();
         assert_eq!(board, reparsed);
     }
 
@@ -626,7 +1050,7 @@ mod tests {
 
         let inf_shape = r#"{
   "version": 1,
-  "shapes": [{ "id": "s1", "kind": "rect", "x": 0, "y": 0, "w": -1e40, "h": 10 }]
+  "nodes": [{ "id": "s1", "x": 0, "y": 0, "w": -1e40, "h": 10, "type": "shape", "shape": "rect" }]
 }"#;
         assert!(parse_board(inf_shape).is_err());
 
@@ -636,6 +1060,12 @@ mod tests {
 }"#;
         assert!(parse_board(inf_stroke).is_err());
 
+        let missing_block_source = r#"{
+  "version": 1,
+  "nodes": [{ "id": "b1", "x": 0, "y": 0, "w": 10, "h": 10, "type": "block", "lang": "typst" }]
+}"#;
+        assert!(parse_board(missing_block_source).is_err());
+
         let mut nan_board = Board::default();
         nan_board.nodes.push(BoardNode {
             id: "n1".into(),
@@ -644,37 +1074,47 @@ mod tests {
             w: 10.0,
             h: 10.0,
             color: None,
+            parent: None,
             kind: BoardNodeKind::Text { text: "bad".into() },
+            extra: BTreeMap::new(),
         });
         assert!(serialize_board(&nan_board).is_err());
     }
 
     #[test]
-    fn board_bounds_covers_nodes_shapes_and_strokes() {
+    fn board_bounds_covers_nodes_negative_shapes_and_strokes() {
         assert_eq!(board_bounds(&Board::default()), None);
 
         let board = Board {
             version: BOARD_VERSION,
-            nodes: vec![BoardNode {
-                id: "n1".into(),
-                x: 10.0,
-                y: 20.0,
-                w: 100.0,
-                h: 50.0,
-                color: None,
-                kind: BoardNodeKind::Text { text: "hi".into() },
-            }],
+            nodes: vec![
+                BoardNode {
+                    id: "n1".into(),
+                    x: 10.0,
+                    y: 20.0,
+                    w: 100.0,
+                    h: 50.0,
+                    color: None,
+                    parent: None,
+                    kind: BoardNodeKind::Text { text: "hi".into() },
+                    extra: BTreeMap::new(),
+                },
+                BoardNode {
+                    id: "s1".into(),
+                    x: 0.0,
+                    y: 40.0,
+                    w: -30.0,
+                    h: 80.0,
+                    color: None,
+                    parent: None,
+                    kind: BoardNodeKind::Shape {
+                        shape: ShapeKind::Arrow,
+                        label: None,
+                    },
+                    extra: BTreeMap::new(),
+                },
+            ],
             edges: Vec::new(),
-            shapes: vec![BoardShape {
-                id: "s1".into(),
-                kind: ShapeKind::Rect,
-                x: -30.0,
-                y: 40.0,
-                w: 20.0,
-                h: 80.0,
-                label: None,
-                color: None,
-            }],
             strokes: vec![BoardStroke {
                 id: "st1".into(),
                 points: vec![[5.0, -15.0], [150.0, 60.0]],
@@ -692,18 +1132,20 @@ mod tests {
         let canvas = r##"{
   "nodes": [
     { "id": "t1", "type": "text", "x": 0, "y": 0, "width": 120, "height": 60, "text": "Hello", "color": "1" },
-    { "id": "f1", "type": "file", "x": 200, "y": 0, "width": 300, "height": 200, "file": "Notes/Spec.md" },
+    { "id": "f1", "type": "file", "x": 200, "y": 0, "width": 300, "height": 200, "file": "Notes/Spec.md", "subpath": "#Goals" },
     { "id": "f2", "type": "file", "x": 200, "y": 250, "width": 300, "height": 200, "file": "Papers/paper.pdf" },
+    { "id": "f3", "type": "file", "x": 200, "y": 500, "width": 300, "height": 200, "file": "Boards/Sub.rboard" },
     { "id": "l1", "type": "link", "x": 550, "y": 0, "width": 200, "height": 80, "url": "https://example.com" },
     { "id": "g1", "type": "group", "x": -20, "y": -20, "width": 800, "height": 500, "label": "Cluster" }
   ],
   "edges": [
-    { "id": "e1", "fromNode": "t1", "toNode": "f1", "label": "reads", "color": "#ff0000" }
+    { "id": "e1", "fromNode": "t1", "toNode": "f1", "fromSide": "right", "toSide": "left", "fromEnd": "arrow", "toEnd": "none", "label": "reads", "color": "#ff0000" },
+    { "id": "e2", "fromNode": "f1", "toNode": "f2" }
   ]
 }"##;
         let board = import_json_canvas(canvas).expect("canvas should import");
         assert_eq!(board.version, BOARD_VERSION);
-        assert_eq!(board.nodes.len(), 5);
+        assert_eq!(board.nodes.len(), 6);
         assert_eq!(
             board.nodes[0].kind,
             BoardNodeKind::Text {
@@ -716,7 +1158,8 @@ mod tests {
         assert_eq!(
             board.nodes[1].kind,
             BoardNodeKind::Note {
-                path: "Notes/Spec.md".into()
+                path: "Notes/Spec.md".into(),
+                subpath: Some("#Goals".into()),
             }
         );
         assert_eq!(
@@ -727,22 +1170,37 @@ mod tests {
         );
         assert_eq!(
             board.nodes[3].kind,
+            BoardNodeKind::Board {
+                path: "Boards/Sub.rboard".into()
+            }
+        );
+        assert_eq!(
+            board.nodes[4].kind,
             BoardNodeKind::Link {
                 url: "https://example.com".into()
             }
         );
         assert_eq!(
-            board.nodes[4].kind,
+            board.nodes[5].kind,
             BoardNodeKind::Group {
                 label: "Cluster".into()
             }
         );
 
-        assert_eq!(board.edges.len(), 1);
+        assert_eq!(board.edges.len(), 2);
         assert_eq!(board.edges[0].from, "t1");
         assert_eq!(board.edges[0].to, "f1");
+        assert_eq!(board.edges[0].from_side, Some(EdgeSide::Right));
+        assert_eq!(board.edges[0].to_side, Some(EdgeSide::Left));
+        assert!(board.edges[0].from_arrow);
+        assert!(!board.edges[0].to_arrow);
         assert_eq!(board.edges[0].label.as_deref(), Some("reads"));
         assert_eq!(board.edges[0].color.as_deref(), Some("#ff0000"));
+
+        assert_eq!(board.edges[1].from_side, None);
+        assert_eq!(board.edges[1].to_side, None);
+        assert!(!board.edges[1].from_arrow);
+        assert!(board.edges[1].to_arrow);
     }
 
     #[test]
@@ -762,15 +1220,50 @@ mod tests {
   ]
 }"##;
         let board = import_excalidraw(json).expect("excalidraw json should import");
-        assert_eq!(board.shapes.len(), 6);
-        assert_eq!(board.shapes[0].kind, ShapeKind::Rect);
-        assert_eq!(board.shapes[0].color.as_deref(), Some("#1e1e1e"));
-        assert_eq!(board.shapes[1].kind, ShapeKind::Ellipse);
-        assert_eq!(board.shapes[2].kind, ShapeKind::Diamond);
-        assert_eq!(board.shapes[3].kind, ShapeKind::Arrow);
-        assert_eq!(board.shapes[4].kind, ShapeKind::Line);
-        assert_eq!(board.shapes[5].kind, ShapeKind::Text);
-        assert_eq!(board.shapes[5].label.as_deref(), Some("Title"));
+        assert_eq!(board.nodes.len(), 6);
+        assert_eq!(
+            board.nodes[0].kind,
+            BoardNodeKind::Shape {
+                shape: ShapeKind::Rect,
+                label: None,
+            }
+        );
+        assert_eq!(board.nodes[0].color.as_deref(), Some("#1e1e1e"));
+        assert_eq!(
+            board.nodes[1].kind,
+            BoardNodeKind::Shape {
+                shape: ShapeKind::Ellipse,
+                label: None,
+            }
+        );
+        assert_eq!(
+            board.nodes[2].kind,
+            BoardNodeKind::Shape {
+                shape: ShapeKind::Diamond,
+                label: None,
+            }
+        );
+        assert_eq!(
+            board.nodes[3].kind,
+            BoardNodeKind::Shape {
+                shape: ShapeKind::Arrow,
+                label: None,
+            }
+        );
+        assert_eq!(
+            board.nodes[4].kind,
+            BoardNodeKind::Shape {
+                shape: ShapeKind::Line,
+                label: None,
+            }
+        );
+        assert_eq!(
+            board.nodes[5].kind,
+            BoardNodeKind::Shape {
+                shape: ShapeKind::Text,
+                label: Some("Title".into()),
+            }
+        );
 
         assert_eq!(board.strokes.len(), 1);
         assert_eq!(board.strokes[0].id, "fd1");
@@ -809,8 +1302,14 @@ Note ^abc
 ```
 "#;
         let board = import_excalidraw(md).expect("uncompressed excalidraw.md should import");
-        assert_eq!(board.shapes.len(), 1);
-        assert_eq!(board.shapes[0].kind, ShapeKind::Rect);
+        assert_eq!(board.nodes.len(), 1);
+        assert_eq!(
+            board.nodes[0].kind,
+            BoardNodeKind::Shape {
+                shape: ShapeKind::Rect,
+                label: None,
+            }
+        );
         assert_eq!(board.strokes.len(), 1);
         assert_eq!(board.strokes[0].points, vec![[6.0, 7.0], [8.0, 9.0]]);
 
@@ -845,11 +1344,18 @@ N4IgLgngDgpiBcIYA8DGBzAXgSwM4HsAHCAYwE8BXAOwDoAmgFwFMATKgYQCcBLAgOwC2qAMwAaJAA50
             ]
         }"#;
         let board = import_excalidraw(json).unwrap();
-        assert_eq!(board.shapes.len(), 1);
-        assert_eq!(board.shapes[0].x, 200.0);
-        assert_eq!(board.shapes[0].y, 150.0);
-        assert_eq!(board.shapes[0].w, -120.0);
-        assert_eq!(board.shapes[0].h, -60.0);
+        assert_eq!(board.nodes.len(), 1);
+        assert_eq!(
+            board.nodes[0].kind,
+            BoardNodeKind::Shape {
+                shape: ShapeKind::Arrow,
+                label: None,
+            }
+        );
+        assert_eq!(board.nodes[0].x, 200.0);
+        assert_eq!(board.nodes[0].y, 150.0);
+        assert_eq!(board.nodes[0].w, -120.0);
+        assert_eq!(board.nodes[0].h, -60.0);
 
         let huge = r#"{ "version": 1, "nodes": [{ "id": "n1", "type": "text", "text": "x", "x": 1e12, "y": 0, "w": 10, "h": 10 }] }"#;
         assert!(parse_board(huge).is_err());

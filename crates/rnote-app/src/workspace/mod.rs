@@ -29,7 +29,7 @@ use gpui_kit::{
 };
 
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
-use crate::board_view::{BoardView, BoardViewEvent};
+use crate::board_view::{BoardContext, BoardView, BoardViewEvent};
 use crate::editor::bench::bench_key;
 use crate::editor::{
     EditorEvent, EditorStyle, EditorView, MarginKind, MarginMark, PeekNote, QueryData,
@@ -1722,11 +1722,20 @@ impl Workspace {
     /// complete `[[Note#`: it asks the vault to load each embedded note, and the answer
     /// reads any note of the vault, from the loaded ones first, else from disk.
     fn embed_peek(&self, text: &str, cx: &mut Context<Self>) -> PeekNote {
-        let targets: Vec<&str> = text
+        let targets = text
             .lines()
-            .filter_map(|l| l.trim().strip_prefix("![[")?.strip_suffix("]]"))
-            .take(EMBEDS_MAX)
-            .collect();
+            .filter_map(|l| l.trim().strip_prefix("![[")?.strip_suffix("]]"));
+        self.peek_targets(targets, cx)
+    }
+
+    /// The reader of `embed_peek` for any link targets: a board's note and board nodes
+    /// name them by path.
+    fn peek_targets<'a>(
+        &self,
+        targets: impl Iterator<Item = &'a str>,
+        cx: &mut Context<Self>,
+    ) -> PeekNote {
+        let targets: Vec<&str> = targets.take(EMBEDS_MAX).collect();
         let mut wanted: HashSet<String> = self.eds.open.keys().map(|k| k.1.clone()).collect();
         for target in targets {
             let name = target.split(['|', '#']).next().unwrap_or("").trim();
@@ -2056,9 +2065,9 @@ impl Workspace {
             return;
         };
         match ev {
-            BoardViewEvent::OpenNote(path) => {
+            BoardViewEvent::OpenNote(target) => {
                 self.focus_pane(key.0, cx);
-                self.open_from_list(path, false, cx);
+                self.open_link_target(target, false, cx);
             }
             BoardViewEvent::Error(msg) => {
                 let msg = format!("{}: {msg}", key.1);
@@ -2180,6 +2189,21 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let view = self.board_view(&(v.id, path.to_string()), body, cx);
+        let wanted = view.read(cx).referenced_paths();
+        let peek = self.peek_targets(wanted.iter().map(String::as_str), cx);
+        let query = self.query_provider(cx);
+        let (vault_root, vault_rev) = {
+            let v = self.vault.read(cx);
+            (Some(PathBuf::from(&v.path)), v.tree_rev + v.content_rev())
+        };
+        let ctx = BoardContext {
+            vault_root,
+            path: path.to_string(),
+            peek: Some(peek),
+            query: Some(query),
+            vault_rev,
+        };
+        view.update(cx, |b, _| b.set_context(ctx));
         if v.focused
             && (self.focus_note || self.focus.is_focused(window))
             && self.renaming_title.is_none()

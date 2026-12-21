@@ -3,8 +3,8 @@
 //! and weight. Code fences draw in mono with syntax colors and the front matter as typed.
 
 pub mod bench;
-mod blocks;
-mod custom_blocks;
+pub(crate) mod blocks;
+pub(crate) mod custom_blocks;
 mod find;
 mod layout;
 mod markdown_edit;
@@ -3730,7 +3730,7 @@ fn subpath_text(heading: &str) -> String {
 }
 
 /// What two headings must share to match in a link, without regard to case.
-fn subpath_key(heading: &str) -> String {
+pub(crate) fn subpath_key(heading: &str) -> String {
     subpath_text(heading).to_lowercase()
 }
 

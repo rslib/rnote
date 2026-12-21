@@ -1,21 +1,30 @@
-//! The `.rboard` pane: a pan and zoom canvas of cards, shapes and pen strokes on flat
+//! The `.rboard` pane: a pan and zoom canvas of nodes, edges and pen strokes on flat
 //! paper, and the miniature that `![[name.rboard]]` shows in a note.
 
-use std::time::Duration;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
+use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Bounds, ContentMask, Context, CursorStyle, EventEmitter, FocusHandle,
+    AnyElement, App, Bounds, ContentMask, Context, CursorStyle, Entity, EventEmitter, FocusHandle,
     Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, ScrollEvent, Stateful, Task, Window, canvas, div, point, px,
-    transparent_black,
+    PathBuilder, Pixels, Point, ScrollEvent, SharedString, Stateful, Subscription, Task, Window,
+    canvas, div, img, point, px, transparent_black,
 };
 use rnote_core::{
-    Board, BoardEdge, BoardNode, BoardNodeKind, BoardShape, BoardStroke, ShapeKind, board_bounds,
-    import_excalidraw, import_json_canvas, parse_board,
+    Board, BoardEdge, BoardNode, BoardNodeKind, BoardStroke, EdgeRoute, EdgeSide, ShapeKind,
+    board_bounds, import_excalidraw, import_json_canvas, parse_board,
 };
 
+use crate::editor::blocks::resolve_vault_image;
+use crate::editor::custom_blocks::{
+    self, BlockCache, BlockContext, BlockRegistry, BlockStyle, EditSource, OpenRow,
+};
+use crate::editor::{EditorStyle, PeekNote, QueryData, QueryProvider};
 use crate::fonts::UI;
 use crate::paths::Paths;
 use crate::style::{MEDIUM, SMALL_PX, UI_PX};
@@ -38,7 +47,10 @@ const CLICK_SLOP: f32 = 4.0;
 const HIT_SLOP_PX: f32 = 6.0;
 const NODE_SIZE: (f32, f32) = (180.0, 90.0);
 const SHAPE_SIZE: (f32, f32) = (140.0, 90.0);
-const ARROW_SIZE: (f32, f32) = (140.0, 0.0);
+const BLOCK_SIZE: (f32, f32) = (360.0, 220.0);
+/// The source of a block that the Block tool makes.
+const BLOCK_STARTER: &str = "flowchart LR\n  A[Start] --> B[End]";
+const BLOCK_LANG: &str = "mermaid";
 const NODE_PAD: f32 = 8.0;
 const NODE_TEXT_PX: f32 = 14.0;
 const NODE_BORDER: f32 = 1.0;
@@ -47,33 +59,49 @@ const GROUP_HEADER: f32 = 24.0;
 const ARROW_HEAD: f32 = 12.0;
 const ARROW_SPREAD: f32 = 0.45;
 const ELLIPSE_STEPS: usize = 48;
+/// The points a curved edge is sampled into, besides its first.
+const CURVE_STEPS: usize = 20;
+const CURVE_MIN_REACH: f32 = 24.0;
+const CURVE_REACH: f32 = 0.4;
 const STROKE_MIN_PX: f32 = 1.0;
 const MINI_PAD: f32 = 12.0;
 const MINI_SCALE_MAX: f32 = 1.5;
 /// Text smaller than this (in px) is not drawn.
 const TEXT_MIN_PX: f32 = 5.0;
-/// The side (in px) of the corner handle that resizes the selected card or shape.
+/// A block draws its content from this zoom up.
+const BLOCK_MIN_ZOOM: f32 = 0.5;
+/// The side (in px) of the corner handle that resizes the selected node.
 const HANDLE_PX: f32 = 8.0;
 const NODE_MIN: (f32, f32) = (40.0, 24.0);
 const SHAPE_MIN: (f32, f32) = (16.0, 16.0);
+/// The lines of a note a Note node reads.
+const NOTE_LINES: usize = 12;
+/// The lines of source an unknown block language previews.
+const CODE_LINES: usize = 40;
+/// Two presses this close in time and place on a block make a double click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoardTool {
     Select,
     Text,
+    Block,
     Rect,
     Ellipse,
-    Arrow,
+    Diamond,
+    Edge,
     Pen,
 }
 
 impl BoardTool {
-    const ALL: [BoardTool; 6] = [
+    const ALL: [BoardTool; 8] = [
         BoardTool::Select,
         BoardTool::Text,
+        BoardTool::Block,
         BoardTool::Rect,
         BoardTool::Ellipse,
-        BoardTool::Arrow,
+        BoardTool::Diamond,
+        BoardTool::Edge,
         BoardTool::Pen,
     ];
 
@@ -81,10 +109,34 @@ impl BoardTool {
         match self {
             BoardTool::Select => "Select",
             BoardTool::Text => "Text",
+            BoardTool::Block => "Block",
             BoardTool::Rect => "Rect",
             BoardTool::Ellipse => "Ellipse",
-            BoardTool::Arrow => "Arrow",
+            BoardTool::Diamond => "Diamond",
+            BoardTool::Edge => "Edge",
             BoardTool::Pen => "Pen",
+        }
+    }
+
+    fn id(self) -> &'static str {
+        match self {
+            BoardTool::Select => "tool-select",
+            BoardTool::Text => "tool-text",
+            BoardTool::Block => "tool-block",
+            BoardTool::Rect => "tool-rect",
+            BoardTool::Ellipse => "tool-ellipse",
+            BoardTool::Diamond => "tool-diamond",
+            BoardTool::Edge => "tool-edge",
+            BoardTool::Pen => "tool-pen",
+        }
+    }
+
+    fn shape(self) -> Option<ShapeKind> {
+        match self {
+            BoardTool::Rect => Some(ShapeKind::Rect),
+            BoardTool::Ellipse => Some(ShapeKind::Ellipse),
+            BoardTool::Diamond => Some(ShapeKind::Diamond),
+            _ => None,
         }
     }
 }
@@ -92,7 +144,7 @@ impl BoardTool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoardSel {
     Node(String),
-    Shape(String),
+    Edge(String),
     Stroke(String),
 }
 
@@ -100,10 +152,26 @@ pub enum BoardSel {
 pub enum BoardViewEvent {
     /// The serialized board to write.
     Save(String),
-    /// A note card was opened: its vault path.
+    /// A note, a nested board or a table row was opened: a vault path, with `#subpath`
+    /// when the node names a heading or block.
     OpenNote(String),
     /// The board could not be saved, and why.
     Error(String),
+}
+
+/// What a board reads besides its own file: the vault, to draw the notes, boards, images
+/// and `query` blocks its nodes show.
+#[derive(Clone, Default)]
+pub struct BoardContext {
+    pub vault_root: Option<PathBuf>,
+    /// The vault path of the board, which images resolve against.
+    pub path: String,
+    /// Gives the text of the note or board that a vault path names, when it is loaded.
+    pub peek: Option<PeekNote>,
+    pub query: Option<QueryProvider>,
+    /// Changes whenever the vault's files or loaded notes change: the views redraw the
+    /// notes and boards they show only when it moves.
+    pub vault_rev: u64,
 }
 
 enum Drag {
@@ -116,10 +184,16 @@ enum Drag {
         start: [f32; 2],
         origin: [f32; 2],
         moved: bool,
+        /// The nodes that move with a group, fixed when the drag starts.
+        with: HashSet<String>,
     },
     Draw {
         tool: BoardTool,
         start: [f32; 2],
+        cur: [f32; 2],
+    },
+    Connect {
+        from: String,
         cur: [f32; 2],
     },
     Pen {
@@ -129,6 +203,18 @@ enum Drag {
         sel: BoardSel,
         moved: bool,
     },
+}
+
+/// The one inline field over a node: the text of a Text node, the label of a Shape or the
+/// source of a Block.
+struct Edit {
+    node: String,
+    state: Entity<TextareaState>,
+    /// A Shape label has one line: Enter keeps it.
+    single_line: bool,
+    /// The field changed since it opened.
+    dirty: bool,
+    _blur: Subscription,
 }
 
 pub fn clamp_zoom(zoom: f32) -> f32 {
@@ -175,13 +261,29 @@ fn seg_dist(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     ((p[0] - qx).powi(2) + (p[1] - qy).powi(2)).sqrt()
 }
 
+fn shape_of(n: &BoardNode) -> Option<ShapeKind> {
+    match n.kind {
+        BoardNodeKind::Shape { shape, .. } => Some(shape),
+        _ => None,
+    }
+}
+
+fn is_group(n: &BoardNode) -> bool {
+    matches!(n.kind, BoardNodeKind::Group { .. })
+}
+
+fn is_line(shape: ShapeKind) -> bool {
+    matches!(shape, ShapeKind::Line | ShapeKind::Arrow)
+}
+
 /// The topmost item at a world point, with the slop of a line at zoom 1.
 #[cfg(test)]
 pub fn hit_test(board: &Board, x: f32, y: f32) -> Option<BoardSel> {
     hit_test_slop(board, x, y, HIT_SLOP_PX)
 }
 
-/// The topmost item at a world point; a line counts as hit within `slop` world units.
+/// The topmost item at a world point: a stroke, else a node, else an edge, else the
+/// border of a group. A line counts as hit within `slop` world units.
 fn hit_test_slop(board: &Board, x: f32, y: f32, slop: f32) -> Option<BoardSel> {
     let p = [x, y];
     for s in board.strokes.iter().rev() {
@@ -195,31 +297,17 @@ fn hit_test_slop(board: &Board, x: f32, y: f32, slop: f32) -> Option<BoardSel> {
             return Some(BoardSel::Stroke(s.id.clone()));
         }
     }
-    let inside = |n: &BoardNode| {
-        let (x0, y0, x1, y1) = norm(n.x, n.y, n.w, n.h);
-        x >= x0 && x <= x1 && y >= y0 && y <= y1
-    };
-    for n in board
-        .nodes
-        .iter()
-        .rev()
-        .filter(|n| !matches!(n.kind, BoardNodeKind::Group { .. }))
-    {
-        if inside(n) {
-            return Some(BoardSel::Node(n.id.clone()));
+    if let Some(n) = top_node(board, p, slop) {
+        return Some(BoardSel::Node(n.id.clone()));
+    }
+    for e in board.edges.iter().rev() {
+        let near = edge_geometry(board, e, ARROW_HEAD)
+            .is_some_and(|g| g.route.windows(2).any(|w| seg_dist(p, w[0], w[1]) <= slop));
+        if near {
+            return Some(BoardSel::Edge(e.id.clone()));
         }
     }
-    for s in board.shapes.iter().rev() {
-        if shape_hit(s, p, slop) {
-            return Some(BoardSel::Shape(s.id.clone()));
-        }
-    }
-    for n in board
-        .nodes
-        .iter()
-        .rev()
-        .filter(|n| matches!(n.kind, BoardNodeKind::Group { .. }))
-    {
+    for n in board.nodes.iter().rev().filter(|n| is_group(n)) {
         let (x0, y0, x1, y1) = norm(n.x, n.y, n.w, n.h);
         let in_outer = x >= x0 - slop && x <= x1 + slop && y >= y0 - slop && y <= y1 + slop;
         let in_inner = x > x0 + slop && x < x1 - slop && y > y0 + GROUP_HEADER && y < y1 - slop;
@@ -230,11 +318,36 @@ fn hit_test_slop(board: &Board, x: f32, y: f32, slop: f32) -> Option<BoardSel> {
     None
 }
 
-fn shape_hit(s: &BoardShape, p: [f32; 2], slop: f32) -> bool {
-    let (x0, y0, x1, y1) = norm(s.x, s.y, s.w, s.h);
-    match s.kind {
+/// The topmost node that is not a group at a point, in paint order: shapes paint under
+/// cards, so a card wins over a shape and a later node over an earlier one.
+fn top_node(board: &Board, p: [f32; 2], slop: f32) -> Option<&BoardNode> {
+    let cards = board
+        .nodes
+        .iter()
+        .rev()
+        .filter(|n| !is_group(n) && shape_of(n).is_none());
+    let shapes = board.nodes.iter().rev().filter(|n| shape_of(n).is_some());
+    cards.chain(shapes).find(|n| node_hit(n, p, slop))
+}
+
+/// The topmost node that holds the point, a group included: where an edge may end.
+fn node_at(board: &Board, p: [f32; 2], slop: f32) -> Option<&BoardNode> {
+    top_node(board, p, slop).or_else(|| {
+        board.nodes.iter().rev().filter(|n| is_group(n)).find(|n| {
+            let (x0, y0, x1, y1) = norm(n.x, n.y, n.w, n.h);
+            p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1
+        })
+    })
+}
+
+fn node_hit(n: &BoardNode, p: [f32; 2], slop: f32) -> bool {
+    let (x0, y0, x1, y1) = norm(n.x, n.y, n.w, n.h);
+    let Some(shape) = shape_of(n) else {
+        return p[0] >= x0 && p[0] <= x1 && p[1] >= y0 && p[1] <= y1;
+    };
+    match shape {
         ShapeKind::Line | ShapeKind::Arrow => {
-            seg_dist(p, [s.x, s.y], [s.x + s.w, s.y + s.h]) <= slop
+            seg_dist(p, [n.x, n.y], [n.x + n.w, n.y + n.h]) <= slop
         }
         ShapeKind::Ellipse => {
             let (rx, ry) = ((x1 - x0) / 2.0 + slop, (y1 - y0) / 2.0 + slop);
@@ -303,36 +416,170 @@ pub fn arrow_head(from: [f32; 2], to: [f32; 2], len: f32) -> Vec<[f32; 2]> {
     vec![barb(ARROW_SPREAD), to, barb(-ARROW_SPREAD)]
 }
 
-/// Where the line from the center of `n` toward `toward` leaves the card.
-fn edge_point(n: &BoardNode, toward: [f32; 2]) -> [f32; 2] {
+const fn side_dir(side: EdgeSide) -> [f32; 2] {
+    match side {
+        EdgeSide::Top => [0.0, -1.0],
+        EdgeSide::Right => [1.0, 0.0],
+        EdgeSide::Bottom => [0.0, 1.0],
+        EdgeSide::Left => [-1.0, 0.0],
+    }
+}
+
+fn node_center(n: &BoardNode) -> [f32; 2] {
+    [n.x + n.w / 2.0, n.y + n.h / 2.0]
+}
+
+/// The midpoint of one side of a node.
+fn side_point(n: &BoardNode, side: EdgeSide) -> [f32; 2] {
     let (x0, y0, x1, y1) = norm(n.x, n.y, n.w, n.h);
     let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
-    let (dx, dy) = (toward[0] - cx, toward[1] - cy);
-    let (hw, hh) = ((x1 - x0) / 2.0, (y1 - y0) / 2.0);
-    if dx == 0.0 && dy == 0.0 {
-        return [cx, cy];
+    match side {
+        EdgeSide::Top => [cx, y0],
+        EdgeSide::Right => [x1, cy],
+        EdgeSide::Bottom => [cx, y1],
+        EdgeSide::Left => [x0, cy],
     }
-    let tx = if dx == 0.0 { f32::MAX } else { hw / dx.abs() };
-    let ty = if dy == 0.0 { f32::MAX } else { hh / dy.abs() };
-    let t = tx.min(ty).min(1.0);
-    [cx + dx * t, cy + dy * t]
 }
 
-/// The segment of an edge, from card edge to card edge, when both cards exist.
-fn edge_line(board: &Board, e: &BoardEdge) -> Option<([f32; 2], [f32; 2])> {
+/// The side of a node centered at `from` that faces `to`.
+fn facing_side(from: [f32; 2], to: [f32; 2]) -> EdgeSide {
+    let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+    if dx.abs() >= dy.abs() {
+        if dx >= 0.0 {
+            EdgeSide::Right
+        } else {
+            EdgeSide::Left
+        }
+    } else if dy >= 0.0 {
+        EdgeSide::Bottom
+    } else {
+        EdgeSide::Top
+    }
+}
+
+fn is_horizontal(side: EdgeSide) -> bool {
+    matches!(side, EdgeSide::Left | EdgeSide::Right)
+}
+
+fn bezier(p: [[f32; 2]; 4], t: f32) -> [f32; 2] {
+    let u = 1.0 - t;
+    let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+    [
+        a * p[0][0] + b * p[1][0] + c * p[2][0] + d * p[3][0],
+        a * p[0][1] + b * p[1][1] + c * p[2][1] + d * p[3][1],
+    ]
+}
+
+/// The line of an edge between two points leaving `sa` and entering `sb`, and the points
+/// the first and last barbs lean from: the next point along the line, or for a curve its
+/// control point, so a head follows the true tangent.
+fn route_points(
+    route: EdgeRoute,
+    a: [f32; 2],
+    sa: EdgeSide,
+    b: [f32; 2],
+    sb: EdgeSide,
+) -> (Vec<[f32; 2]>, [f32; 2], [f32; 2]) {
+    match route {
+        EdgeRoute::Straight => (vec![a, b], b, a),
+        EdgeRoute::Elbow => {
+            let mut pts = match (is_horizontal(sa), is_horizontal(sb)) {
+                (true, true) => {
+                    let mx = (a[0] + b[0]) / 2.0;
+                    vec![a, [mx, a[1]], [mx, b[1]], b]
+                }
+                (false, false) => {
+                    let my = (a[1] + b[1]) / 2.0;
+                    vec![a, [a[0], my], [b[0], my], b]
+                }
+                (true, false) => vec![a, [b[0], a[1]], b],
+                (false, true) => vec![a, [a[0], b[1]], b],
+            };
+            pts.dedup();
+            let first = pts.get(1).copied().unwrap_or(b);
+            let last = pts.len().checked_sub(2).map_or(a, |i| pts[i]);
+            (pts, first, last)
+        }
+        EdgeRoute::Curved => {
+            let dist = ((b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2)).sqrt();
+            let reach = (dist * CURVE_REACH).max(CURVE_MIN_REACH);
+            let (da, db) = (side_dir(sa), side_dir(sb));
+            let c1 = [a[0] + da[0] * reach, a[1] + da[1] * reach];
+            let c2 = [b[0] + db[0] * reach, b[1] + db[1] * reach];
+            let pts = (0..=CURVE_STEPS)
+                .map(|i| bezier([a, c1, c2, b], i as f32 / CURVE_STEPS as f32))
+                .collect();
+            (pts, c1, c2)
+        }
+    }
+}
+
+/// The point halfway along a polyline by length.
+fn polyline_mid(pts: &[[f32; 2]]) -> [f32; 2] {
+    let len = |w: &[[f32; 2]]| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt();
+    let total: f32 = pts.windows(2).map(len).sum();
+    let mut left = total / 2.0;
+    for w in pts.windows(2) {
+        let l = len(w);
+        if l >= left && l > 0.0 {
+            let t = left / l;
+            return [
+                w[0][0] + (w[1][0] - w[0][0]) * t,
+                w[0][1] + (w[1][1] - w[0][1]) * t,
+            ];
+        }
+        left -= l;
+    }
+    pts.first().copied().unwrap_or([0.0, 0.0])
+}
+
+/// The drawn form of an edge in board coordinates.
+pub struct EdgeGeometry {
+    pub route: Vec<[f32; 2]>,
+    pub heads: Vec<Vec<[f32; 2]>>,
+    pub mid: [f32; 2],
+}
+
+/// The route, arrow heads and label spot of an edge, when both its nodes exist.
+pub fn edge_geometry(board: &Board, e: &BoardEdge, head: f32) -> Option<EdgeGeometry> {
     let from = board.nodes.iter().find(|n| n.id == e.from)?;
     let to = board.nodes.iter().find(|n| n.id == e.to)?;
-    let center = |n: &BoardNode| [n.x + n.w / 2.0, n.y + n.h / 2.0];
-    Some((edge_point(from, center(to)), edge_point(to, center(from))))
+    let (cf, ct) = (node_center(from), node_center(to));
+    let sa = e.from_side.unwrap_or_else(|| facing_side(cf, ct));
+    let sb = e.to_side.unwrap_or_else(|| facing_side(ct, cf));
+    let (a, b) = (side_point(from, sa), side_point(to, sb));
+    let (route, start_from, end_from) = route_points(e.route, a, sa, b, sb);
+    let mut heads = Vec::new();
+    if e.to_arrow {
+        let h = arrow_head(end_from, b, head);
+        if !h.is_empty() {
+            heads.push(h);
+        }
+    }
+    if e.from_arrow {
+        let h = arrow_head(start_from, a, head);
+        if !h.is_empty() {
+            heads.push(h);
+        }
+    }
+    let mid = polyline_mid(&route);
+    Some(EdgeGeometry { route, heads, mid })
 }
 
-fn used_ids(board: &Board) -> std::collections::HashSet<&str> {
+fn next_route(route: EdgeRoute) -> EdgeRoute {
+    match route {
+        EdgeRoute::Straight => EdgeRoute::Elbow,
+        EdgeRoute::Elbow => EdgeRoute::Curved,
+        EdgeRoute::Curved => EdgeRoute::Straight,
+    }
+}
+
+fn used_ids(board: &Board) -> HashSet<&str> {
     board
         .nodes
         .iter()
         .map(|n| n.id.as_str())
         .chain(board.edges.iter().map(|e| e.id.as_str()))
-        .chain(board.shapes.iter().map(|s| s.id.as_str()))
         .chain(board.strokes.iter().map(|s| s.id.as_str()))
         .collect()
 }
@@ -345,35 +592,66 @@ fn next_id(board: &Board, prefix: &str) -> String {
         .unwrap_or_default()
 }
 
-pub fn add_text_node(board: &mut Board, x: f32, y: f32, w: f32, h: f32) -> String {
-    let id = next_id(board, "node");
+fn push_node(board: &mut Board, prefix: &str, rect: [f32; 4], kind: BoardNodeKind) -> String {
+    let id = next_id(board, prefix);
     board.nodes.push(BoardNode {
         id: id.clone(),
-        x,
-        y,
-        w,
-        h,
+        x: rect[0],
+        y: rect[1],
+        w: rect[2],
+        h: rect[3],
         color: None,
-        kind: BoardNodeKind::Text {
-            text: String::new(),
-        },
+        parent: None,
+        kind,
+        extra: Default::default(),
     });
     id
 }
 
+pub fn add_text_node(board: &mut Board, x: f32, y: f32, w: f32, h: f32) -> String {
+    let kind = BoardNodeKind::Text {
+        text: String::new(),
+    };
+    push_node(board, "node", [x, y, w, h], kind)
+}
+
+pub fn add_block_node(board: &mut Board, x: f32, y: f32, w: f32, h: f32) -> String {
+    let kind = BoardNodeKind::Block {
+        lang: BLOCK_LANG.into(),
+        source: BLOCK_STARTER.into(),
+    };
+    push_node(board, "block", [x, y, w, h], kind)
+}
+
 pub fn add_shape(board: &mut Board, kind: ShapeKind, x: f32, y: f32, w: f32, h: f32) -> String {
-    let id = next_id(board, "shape");
-    board.shapes.push(BoardShape {
+    let kind = BoardNodeKind::Shape {
+        shape: kind,
+        label: None,
+    };
+    push_node(board, "shape", [x, y, w, h], kind)
+}
+
+/// Adds an edge between two different nodes that exist.
+pub fn add_edge(board: &mut Board, from: &str, to: &str) -> Option<String> {
+    let exists = |id: &str| board.nodes.iter().any(|n| n.id == id);
+    if from == to || !exists(from) || !exists(to) {
+        return None;
+    }
+    let id = next_id(board, "edge");
+    board.edges.push(BoardEdge {
         id: id.clone(),
-        kind,
-        x,
-        y,
-        w,
-        h,
+        from: from.into(),
+        to: to.into(),
+        from_side: None,
+        to_side: None,
+        route: EdgeRoute::Straight,
+        from_arrow: false,
+        to_arrow: true,
         label: None,
         color: None,
+        extra: Default::default(),
     });
-    id
+    Some(id)
 }
 
 /// Adds a pen stroke of at least two points.
@@ -394,11 +672,7 @@ pub fn add_stroke(board: &mut Board, points: Vec<[f32; 2]>) -> Option<String> {
 pub fn item_origin(board: &Board, sel: &BoardSel) -> Option<[f32; 2]> {
     match sel {
         BoardSel::Node(id) => board.nodes.iter().find(|n| n.id == *id).map(|n| [n.x, n.y]),
-        BoardSel::Shape(id) => board
-            .shapes
-            .iter()
-            .find(|s| s.id == *id)
-            .map(|s| [s.x, s.y]),
+        BoardSel::Edge(_) => None,
         BoardSel::Stroke(id) => board
             .strokes
             .iter()
@@ -407,44 +681,127 @@ pub fn item_origin(board: &Board, sel: &BoardSel) -> Option<[f32; 2]> {
     }
 }
 
-/// Moves a card or shape so its corner is at `to`, a stroke by the shift of its first point.
-pub fn set_item_origin(board: &mut Board, sel: &BoardSel, to: [f32; 2]) -> bool {
-    match sel {
-        BoardSel::Node(id) => board.nodes.iter_mut().find(|n| n.id == *id).map(|n| {
-            n.x = to[0];
-            n.y = to[1];
-        }),
-        BoardSel::Shape(id) => board.shapes.iter_mut().find(|s| s.id == *id).map(|s| {
-            s.x = to[0];
-            s.y = to[1];
-        }),
-        BoardSel::Stroke(id) => board.strokes.iter_mut().find(|s| s.id == *id).map(|s| {
-            let Some(first) = s.points.first().copied() else {
-                return;
-            };
-            let (dx, dy) = (to[0] - first[0], to[1] - first[1]);
-            for p in &mut s.points {
-                p[0] += dx;
-                p[1] += dy;
-            }
-        }),
+/// True when the parent chain of `node` reaches `ancestor`; a loop in the chain ends it.
+fn descends_from(board: &Board, node: &BoardNode, ancestor: &str) -> bool {
+    let mut seen = HashSet::new();
+    let mut cur = node.parent.as_deref();
+    while let Some(id) = cur {
+        if id == ancestor {
+            return true;
+        }
+        if !seen.insert(id) {
+            return false;
+        }
+        cur = board
+            .nodes
+            .iter()
+            .find(|n| n.id == id)
+            .and_then(|n| n.parent.as_deref());
     }
-    .is_some()
+    false
 }
 
-/// Removes an item; removing a card also removes the edges that touch it.
+/// The ids of the nodes inside a group, at any depth: those that name it as an ancestor.
+fn group_children(board: &Board, id: &str) -> HashSet<String> {
+    board
+        .nodes
+        .iter()
+        .filter(|n| n.id != id && descends_from(board, n, id))
+        .map(|n| n.id.clone())
+        .collect()
+}
+
+/// The ids of the nodes that dragging a group moves: its children at any depth, and the
+/// nodes whose center lies in its box, which an imported canvas does not name as children.
+/// A group that lies whole inside the box counts as inside.
+fn group_members(board: &Board, id: &str) -> HashSet<String> {
+    let mut members = group_children(board, id);
+    let Some(g) = board.nodes.iter().find(|n| n.id == id) else {
+        return members;
+    };
+    let (gx0, gy0, gx1, gy1) = norm(g.x, g.y, g.w, g.h);
+    for n in board.nodes.iter().filter(|n| n.id != id) {
+        let (x0, y0, x1, y1) = norm(n.x, n.y, n.w, n.h);
+        let inside = if is_group(n) {
+            x0 >= gx0 && y0 >= gy0 && x1 <= gx1 && y1 <= gy1
+        } else {
+            let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+            cx >= gx0 && cx <= gx1 && cy >= gy0 && cy <= gy1
+        };
+        if inside && members.insert(n.id.clone()) {
+            members.extend(group_children(board, &n.id));
+        }
+    }
+    members
+}
+
+/// Moves a node so its corner is at `to`, and the nodes of `with` by the same shift.
+fn move_node(board: &mut Board, id: &str, to: [f32; 2], with: &HashSet<String>) -> bool {
+    let Some(n) = board.nodes.iter().find(|n| n.id == id) else {
+        return false;
+    };
+    let (dx, dy) = (to[0] - n.x, to[1] - n.y);
+    for n in board
+        .nodes
+        .iter_mut()
+        .filter(|n| n.id == id || with.contains(&n.id))
+    {
+        n.x += dx;
+        n.y += dy;
+    }
+    true
+}
+
+/// Moves a node so its corner is at `to`, a stroke by the shift of its first point. A
+/// group takes the nodes inside it, at any depth, along.
+pub fn set_item_origin(board: &mut Board, sel: &BoardSel, to: [f32; 2]) -> bool {
+    match sel {
+        BoardSel::Node(id) => {
+            let with = if board.nodes.iter().any(|n| n.id == *id && is_group(n)) {
+                group_children(board, id)
+            } else {
+                HashSet::new()
+            };
+            move_node(board, id, to, &with)
+        }
+        BoardSel::Edge(_) => false,
+        BoardSel::Stroke(id) => board
+            .strokes
+            .iter_mut()
+            .find(|s| s.id == *id)
+            .map(|s| {
+                let Some(first) = s.points.first().copied() else {
+                    return;
+                };
+                let (dx, dy) = (to[0] - first[0], to[1] - first[1]);
+                for p in &mut s.points {
+                    p[0] += dx;
+                    p[1] += dy;
+                }
+            })
+            .is_some(),
+    }
+}
+
+/// Removes an item; removing a node also removes the edges that touch it and frees the
+/// nodes that named it as their parent.
 pub fn delete_item(board: &mut Board, sel: &BoardSel) -> bool {
     match sel {
         BoardSel::Node(id) => {
             let before = board.nodes.len();
             board.nodes.retain(|n| n.id != *id);
             board.edges.retain(|e| e.from != *id && e.to != *id);
+            for n in &mut board.nodes {
+                if n.parent.as_deref() == Some(id.as_str()) {
+                    n.parent = None;
+                }
+            }
             board.nodes.len() != before
         }
-        BoardSel::Shape(id) => {
-            let before = board.shapes.len();
-            board.shapes.retain(|s| s.id != *id);
-            board.shapes.len() != before
+        BoardSel::Edge(id) => {
+            let before = board.edges.len();
+            board.edges.retain(|e| e.id != *id);
+            board.edges.len() != before
         }
         BoardSel::Stroke(id) => {
             let before = board.strokes.len();
@@ -454,76 +811,102 @@ pub fn delete_item(board: &mut Board, sel: &BoardSel) -> bool {
     }
 }
 
-fn is_boxy(kind: ShapeKind) -> bool {
-    matches!(
-        kind,
-        ShapeKind::Rect | ShapeKind::Ellipse | ShapeKind::Diamond
-    )
-}
-
-/// The box of a card or of a rect, ellipse or diamond: the items with a resize handle.
-fn resizable_box(board: &Board, sel: &BoardSel) -> Option<(f32, f32, f32, f32)> {
-    match sel {
-        BoardSel::Node(id) => board
-            .nodes
-            .iter()
-            .find(|n| n.id == *id)
-            .map(|n| norm(n.x, n.y, n.w, n.h)),
-        BoardSel::Shape(id) => board
-            .shapes
-            .iter()
-            .find(|s| s.id == *id && is_boxy(s.kind))
-            .map(|s| norm(s.x, s.y, s.w, s.h)),
-        BoardSel::Stroke(_) => None,
-    }
-}
-
-/// Sets the size of a card or of a rect, ellipse or diamond, keeping its top-left corner.
-/// A card is at least 40 x 24 and a shape at least 16 x 16.
-pub fn resize_item(board: &mut Board, sel: &BoardSel, w: f32, h: f32) -> bool {
-    let fit = |min: (f32, f32), x: &mut f32, y: &mut f32, bw: &mut f32, bh: &mut f32| {
-        if *bw < 0.0 {
-            *x += *bw;
-        }
-        if *bh < 0.0 {
-            *y += *bh;
-        }
-        *bw = w.max(min.0);
-        *bh = h.max(min.1);
+/// The corner of a selected node that resizes it, in board coordinates: the bottom-right
+/// of its box, or the far end of a line or arrow.
+fn handle_point(board: &Board, sel: &BoardSel) -> Option<[f32; 2]> {
+    let BoardSel::Node(id) = sel else {
+        return None;
     };
-    match sel {
-        BoardSel::Node(id) => board.nodes.iter_mut().find(|n| n.id == *id).map(|n| {
-            fit(NODE_MIN, &mut n.x, &mut n.y, &mut n.w, &mut n.h);
-        }),
-        BoardSel::Shape(id) => board
-            .shapes
-            .iter_mut()
-            .find(|s| s.id == *id && is_boxy(s.kind))
-            .map(|s| {
-                fit(SHAPE_MIN, &mut s.x, &mut s.y, &mut s.w, &mut s.h);
-            }),
-        BoardSel::Stroke(_) => None,
+    let n = board.nodes.iter().find(|n| n.id == *id)?;
+    if shape_of(n).is_some_and(is_line) {
+        return Some([n.x + n.w, n.y + n.h]);
     }
-    .is_some()
+    let (_, _, x1, y1) = norm(n.x, n.y, n.w, n.h);
+    Some([x1, y1])
+}
+
+/// The corner that stays put while the handle moves.
+fn handle_anchor(board: &Board, sel: &BoardSel) -> Option<[f32; 2]> {
+    let BoardSel::Node(id) = sel else {
+        return None;
+    };
+    let n = board.nodes.iter().find(|n| n.id == *id)?;
+    if shape_of(n).is_some_and(is_line) {
+        return Some([n.x, n.y]);
+    }
+    let (x0, y0, ..) = norm(n.x, n.y, n.w, n.h);
+    Some([x0, y0])
+}
+
+/// Sets the size of a node, keeping its top-left corner; a line or arrow keeps its start
+/// and sets its far end. A node is at least 40 x 24 and a shape at least 16 x 16.
+pub fn resize_item(board: &mut Board, sel: &BoardSel, w: f32, h: f32) -> bool {
+    let BoardSel::Node(id) = sel else {
+        return false;
+    };
+    let Some(n) = board.nodes.iter_mut().find(|n| n.id == *id) else {
+        return false;
+    };
+    let min = match shape_of(n) {
+        Some(s) if is_line(s) => {
+            n.w = w;
+            n.h = h;
+            return true;
+        }
+        Some(_) => SHAPE_MIN,
+        None => NODE_MIN,
+    };
+    if n.w < 0.0 {
+        n.x += n.w;
+    }
+    if n.h < 0.0 {
+        n.y += n.h;
+    }
+    n.w = w.max(min.0);
+    n.h = h.max(min.1);
+    true
 }
 
 fn sel_exists(board: &Board, sel: &BoardSel) -> bool {
     match sel {
         BoardSel::Node(id) => board.nodes.iter().any(|n| n.id == *id),
-        BoardSel::Shape(id) => board.shapes.iter().any(|s| s.id == *id),
+        BoardSel::Edge(id) => board.edges.iter().any(|e| e.id == *id),
         BoardSel::Stroke(id) => board.strokes.iter().any(|s| s.id == *id),
     }
 }
 
-fn node_text_mut<'a>(board: &'a mut Board, id: &str) -> Option<&'a mut String> {
-    board
-        .nodes
-        .iter_mut()
-        .find(|n| n.id == id)
-        .and_then(|n| match &mut n.kind {
-            BoardNodeKind::Text { text } => Some(text),
-            _ => None,
-        })
+/// The text a node edits inline, or `None` for a node with nothing to type.
+fn edit_text(n: &BoardNode) -> Option<String> {
+    match &n.kind {
+        BoardNodeKind::Text { text } => Some(text.clone()),
+        BoardNodeKind::Shape { shape, .. } if is_line(*shape) => None,
+        BoardNodeKind::Shape { label, .. } => Some(label.clone().unwrap_or_default()),
+        BoardNodeKind::Block { source, .. } => Some(source.clone()),
+        _ => None,
+    }
+}
+
+/// Writes inline-edited `value` into a node; true when the node changed.
+fn set_edit_text(n: &mut BoardNode, value: &str) -> bool {
+    match &mut n.kind {
+        BoardNodeKind::Text { text } if text != value => {
+            *text = value.to_string();
+            true
+        }
+        BoardNodeKind::Shape { label, .. } => {
+            let new = (!value.is_empty()).then(|| value.to_string());
+            if *label == new {
+                return false;
+            }
+            *label = new;
+            true
+        }
+        BoardNodeKind::Block { source, .. } if source != value => {
+            *source = value.to_string();
+            true
+        }
+        _ => false,
+    }
 }
 
 fn preset_color(c: &str) -> Option<Color> {
@@ -546,6 +929,84 @@ fn item_color(c: &Option<String>, default: Hsla) -> Hsla {
 fn stem(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
     name.rsplit_once('.').map_or(name, |(s, _)| s)
+}
+
+/// A heading's level and text, when `line` is one.
+fn heading_of(line: &str) -> Option<(usize, &str)> {
+    let hashes = line.bytes().take_while(|&b| b == b'#').count();
+    let rest = line[hashes..].strip_prefix(' ')?;
+    (1..=6)
+        .contains(&hashes)
+        .then(|| (hashes, rest.trim().trim_end_matches('#').trim()))
+}
+
+fn block_lines(lines: &[&str], id: &str) -> Option<Vec<String>> {
+    let marker = format!("^{id}");
+    let marked = |l: &str| {
+        let t = l.trim_end();
+        t.strip_suffix(marker.as_str())
+            .is_some_and(|head| head.is_empty() || head.ends_with(' '))
+    };
+    let at = lines.iter().position(|l| marked(l))?;
+    let mut start = at;
+    while start > 0 && !lines[start - 1].trim().is_empty() {
+        start -= 1;
+    }
+    let out = lines[start..=at]
+        .iter()
+        .map(|l| {
+            let t = l.trim_end();
+            t.strip_suffix(marker.as_str()).unwrap_or(t).trim_end()
+        })
+        .filter(|l| !l.trim().is_empty())
+        .map(String::from)
+        .collect();
+    Some(out)
+}
+
+fn heading_lines(lines: &[&str], heading: &str) -> Option<Vec<String>> {
+    let key = crate::editor::subpath_key(heading);
+    let (at, level) = lines.iter().enumerate().find_map(|(i, l)| {
+        let (level, text) = heading_of(l)?;
+        (crate::editor::subpath_key(text) == key).then_some((i, level))
+    })?;
+    let out = lines[at + 1..]
+        .iter()
+        .take_while(|l| heading_of(l).is_none_or(|(lv, _)| lv > level))
+        .filter(|l| !l.trim().is_empty())
+        .take(NOTE_LINES)
+        .map(|l| l.trim_end().to_string())
+        .collect();
+    Some(out)
+}
+
+/// The lines a Note node shows from `text`: the block with a `#^id` subpath, the lines under
+/// a `#Heading`, else the first lines.
+fn note_excerpt(text: &str, subpath: Option<&str>) -> Vec<String> {
+    let body = rnote_core::strip_front_matter(text);
+    let lines: Vec<&str> = body.lines().collect();
+    let picked = subpath.and_then(|s| match s.strip_prefix("#^") {
+        Some(id) => block_lines(&lines, id),
+        None => heading_lines(&lines, s.strip_prefix('#')?),
+    });
+    let mut out = picked.unwrap_or_else(|| {
+        lines
+            .iter()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| l.trim_end().to_string())
+            .collect()
+    });
+    out.truncate(NOTE_LINES);
+    out
+}
+
+/// The target a double click on a Note node opens: its path and `#subpath`.
+fn note_target(path: &str, subpath: Option<&str>) -> String {
+    match subpath {
+        Some(s) if s.starts_with('#') => format!("{path}{s}"),
+        Some(s) if !s.is_empty() => format!("{path}#{s}"),
+        _ => path.to_string(),
+    }
 }
 
 /// The first free `Untitled.rboard`, `Untitled 2.rboard`, ... in the vault root.
@@ -638,8 +1099,13 @@ fn paint_world_polylines(
     }
 }
 
-/// Paints a crisp miniature of `board` that fits `bounds`: card outlines, edges, shapes
-/// and strokes in hairlines, with no text.
+/// The outline polylines of a node: the shape of a Shape node, else its box.
+fn node_outline(n: &BoardNode) -> Vec<Vec<[f32; 2]>> {
+    shape_polylines(shape_of(n).unwrap_or(ShapeKind::Rect), n.x, n.y, n.w, n.h)
+}
+
+/// Paints a crisp miniature of `board` that fits `bounds`: node outlines, edges and
+/// strokes in hairlines, with no text.
 pub fn paint_miniature(board: &Board, bounds: Bounds<Pixels>, p: Palette, window: &mut Window) {
     let Some((x0, y0, x1, y1)) = board_bounds(board) else {
         return;
@@ -660,18 +1126,14 @@ pub fn paint_miniature(board: &Board, bounds: Bounds<Pixels>, p: Palette, window
     let muted = fill(p.muted);
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         for e in &board.edges {
-            if let Some((a, b)) = edge_line(board, e) {
-                let lines = [vec![a, b], arrow_head(a, b, ARROW_HEAD / zoom.max(0.5))];
-                paint_world_polylines(window, o, pan, zoom, &lines, 1.0, muted);
+            if let Some(g) = edge_geometry(board, e, ARROW_HEAD / zoom.max(0.5)) {
+                paint_world_polylines(window, o, pan, zoom, &[g.route], 1.0, muted);
+                paint_world_polylines(window, o, pan, zoom, &g.heads, 1.0, muted);
             }
         }
         for n in &board.nodes {
-            let lines = shape_polylines(ShapeKind::Rect, n.x, n.y, n.w, n.h);
-            paint_world_polylines(window, o, pan, zoom, &lines, 1.0, ink);
-        }
-        for s in &board.shapes {
-            let lines = shape_polylines(s.kind, s.x, s.y, s.w, s.h);
-            paint_world_polylines(window, o, pan, zoom, &lines, 1.0, item_color(&s.color, ink));
+            let color = item_color(&n.color, ink);
+            paint_world_polylines(window, o, pan, zoom, &node_outline(n), 1.0, color);
         }
         for s in &board.strokes {
             let lines = [s.points.clone()];
@@ -680,6 +1142,33 @@ pub fn paint_miniature(board: &Board, bounds: Bounds<Pixels>, p: Palette, window
         }
     });
 }
+
+/// Counts presses that arrive close together, for a press that a block's element takes
+/// and forwards without a click count.
+#[derive(Default)]
+struct Presses {
+    last: Option<(Instant, Point<Pixels>, usize)>,
+}
+
+impl Presses {
+    fn next(&mut self, at: Point<Pixels>) -> usize {
+        let now = Instant::now();
+        let count = match self.last {
+            Some((t, p, n))
+                if now.duration_since(t) <= DOUBLE_CLICK
+                    && (p.x - at.x).abs().as_f32() + (p.y - at.y).abs().as_f32() <= CLICK_SLOP =>
+            {
+                n + 1
+            }
+            _ => 1,
+        };
+        self.last = Some((now, at, count));
+        count
+    }
+}
+
+/// A Note node's path and subpath.
+type ExcerptKey = (String, Option<String>);
 
 pub struct BoardView {
     board: Board,
@@ -690,8 +1179,8 @@ pub struct BoardView {
     tool: BoardTool,
     selected: Option<BoardSel>,
     drag: Option<Drag>,
-    /// The text card that takes typing.
-    editing: Option<String>,
+    /// The inline field over a node.
+    edit: Option<Edit>,
     focus: FocusHandle,
     origin: Point<Pixels>,
     viewport: [f32; 2],
@@ -710,6 +1199,17 @@ pub struct BoardView {
     conflict: Option<(String, String)>,
     /// A save cannot go on its own: the board failed to serialize or the file is gone.
     stopped: bool,
+    ctx: BoardContext,
+    registry: BlockRegistry,
+    block_cache: BlockCache,
+    /// The lines each Note node shows, by path and subpath; `None` when the note is not
+    /// loaded. Cleared when the context is set.
+    excerpts: HashMap<ExcerptKey, Option<Rc<Vec<String>>>>,
+    /// The boards that Board nodes show, one level deep: they do not nest further.
+    nested: HashMap<String, Option<Rc<Board>>>,
+    images: HashMap<String, Option<PathBuf>>,
+    mono: SharedString,
+    presses: Presses,
 }
 
 impl EventEmitter<BoardViewEvent> for BoardView {}
@@ -734,7 +1234,7 @@ impl BoardView {
             tool: BoardTool::Select,
             selected: None,
             drag: None,
-            editing: None,
+            edit: None,
             focus: cx.focus_handle(),
             origin: point(px(0.0), px(0.0)),
             viewport: [0.0, 0.0],
@@ -746,7 +1246,45 @@ impl BoardView {
             save_task: None,
             conflict: None,
             stopped: false,
+            ctx: BoardContext::default(),
+            registry: BlockRegistry::builtin(),
+            block_cache: BlockCache::default(),
+            excerpts: HashMap::new(),
+            nested: HashMap::new(),
+            images: HashMap::new(),
+            mono: EditorStyle::default_light().mono_family,
+            presses: Presses::default(),
         }
+    }
+
+    /// Tells the view where its vault is and how to read the notes, boards, images and
+    /// `query` blocks of its nodes. The next frame draws them.
+    pub fn set_context(&mut self, ctx: BoardContext) {
+        let moved = self.ctx.vault_root != ctx.vault_root || self.ctx.path != ctx.path;
+        if moved {
+            self.images.clear();
+        }
+        if moved || self.ctx.vault_rev != ctx.vault_rev {
+            self.excerpts.clear();
+            self.nested.clear();
+        }
+        self.ctx = ctx;
+    }
+
+    /// The vault paths of the notes and boards that this board's nodes show, once each.
+    pub fn referenced_paths(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
+        self.board
+            .nodes
+            .iter()
+            .filter_map(|n| match &n.kind {
+                BoardNodeKind::Note { path, .. } | BoardNodeKind::Board { path } => {
+                    Some(path.clone())
+                }
+                _ => None,
+            })
+            .filter(|p| seen.insert(p.clone()))
+            .collect()
     }
 
     pub fn base(&self) -> &str {
@@ -758,19 +1296,28 @@ impl BoardView {
         self.board.nodes.len()
     }
 
+    /// True when the workspace gave the view its vault root, note reader and query source.
+    #[cfg(test)]
+    pub fn context_is_wired(&self) -> bool {
+        self.ctx.vault_root.is_some() && self.ctx.peek.is_some() && self.ctx.query.is_some()
+    }
+
+    /// The lines that a Note node of `path` and `subpath` drew in the last frame.
+    #[cfg(test)]
+    pub fn drawn_note_lines(&self, path: &str, subpath: Option<&str>) -> Option<Vec<String>> {
+        let key = (path.to_string(), subpath.map(String::from));
+        self.excerpts.get(&key)?.as_deref().cloned()
+    }
+
     /// Draws a rect, as a user's edit does.
     #[cfg(test)]
     pub fn edit_for_test(&mut self, cx: &mut Context<Self>) {
         self.finish_draw(BoardTool::Rect, [0.0, 0.0], [50.0, 50.0], cx);
     }
 
-    #[cfg(test)]
-    pub fn shape_count(&self) -> usize {
-        self.board.shapes.len()
-    }
-
+    /// True while an edit is unsaved, or the inline field holds text not yet in the board.
     pub fn is_dirty(&self) -> bool {
-        self.pending || self.inflight
+        self.pending || self.inflight || self.edit.as_ref().is_some_and(|e| e.dirty)
     }
 
     /// True while an edit can still reach the disk without the user.
@@ -793,7 +1340,7 @@ impl BoardView {
             self.base = hash.to_string();
             return;
         }
-        if self.is_dirty() {
+        if self.is_dirty() || self.has_conflict() {
             self.hold(text, hash, cx);
             return;
         }
@@ -815,7 +1362,7 @@ impl BoardView {
                 {
                     self.selected = None;
                 }
-                self.editing = None;
+                self.edit = None;
             }
             Err(e) => self.error = Some(e),
         }
@@ -919,13 +1466,19 @@ impl BoardView {
     fn schedule_save(&mut self, wait: Duration, cx: &mut Context<Self>) {
         self.save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(wait).await;
-            let _ = this.update(cx, |this, cx| this.flush(cx));
+            let _ = this.update(cx, |this, cx| this.write(cx));
         }));
     }
 
-    /// Sends the board to save, unless a save waits for its answer or the user must
-    /// pick between the edits and the disk first.
+    /// Closes the inline field into the board, then saves at once.
     pub fn flush(&mut self, cx: &mut Context<Self>) {
+        self.commit_edit(cx);
+        self.write(cx);
+    }
+
+    /// Sends the board to save, unless a save waits for its answer or the user must
+    /// pick between the edits and the disk first. An open field stays open.
+    fn write(&mut self, cx: &mut Context<Self>) {
         if !self.pending || self.inflight || self.error.is_some() || self.conflict.is_some() {
             return;
         }
@@ -956,13 +1509,13 @@ impl BoardView {
         screen_to_world(self.pan, self.zoom, self.local(p))
     }
 
-    /// The bottom-right corner of the selected card or shape, in canvas px.
+    /// The resize handle of the selected node, in canvas px.
     fn handle_corner(&self) -> Option<[f32; 2]> {
-        let (_, _, x1, y1) = resizable_box(&self.board, self.selected.as_ref()?)?;
-        Some(world_to_screen(self.pan, self.zoom, [x1, y1]))
+        let c = handle_point(&self.board, self.selected.as_ref()?)?;
+        Some(world_to_screen(self.pan, self.zoom, c))
     }
 
-    /// The selected item when the canvas point `local` is on its resize handle.
+    /// The selected node when the canvas point `local` is on its resize handle.
     fn handle_hit(&self, local: [f32; 2]) -> Option<BoardSel> {
         let c = self.handle_corner()?;
         let reach = HANDLE_PX / 2.0 + 2.0;
@@ -1013,16 +1566,131 @@ impl BoardView {
         if let Some(sel) = self.selected.take()
             && delete_item(&mut self.board, &sel)
         {
-            self.editing = None;
+            self.edit = None;
             self.mark_dirty(cx);
         }
         cx.notify();
     }
 
     fn set_tool(&mut self, tool: BoardTool, cx: &mut Context<Self>) {
+        self.commit_edit(cx);
         self.tool = tool;
-        self.editing = None;
         cx.notify();
+    }
+
+    /// Cycles the route of the selected edge: straight, elbow, curved.
+    fn cycle_edge_route(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(BoardSel::Edge(id)) = &self.selected else {
+            return false;
+        };
+        let Some(e) = self.board.edges.iter_mut().find(|e| e.id == *id) else {
+            return false;
+        };
+        e.route = next_route(e.route);
+        self.mark_dirty(cx);
+        true
+    }
+
+    /// Opens the inline field over a node that has text to edit.
+    fn begin_edit(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(n) = self.board.nodes.iter().find(|n| n.id == id) else {
+            return false;
+        };
+        let Some(text) = edit_text(n) else {
+            return false;
+        };
+        let single_line = matches!(n.kind, BoardNodeKind::Shape { .. });
+        self.commit_edit(cx);
+        let state = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .default_value(text)
+                .submit_on_enter(single_line)
+        });
+        state.update(cx, |s, cx| s.focus(window, cx));
+        // The press that opened the field still focuses the board after this: focus the
+        // field again once the press is done.
+        let later = state.clone();
+        window.defer(cx, move |window, cx| {
+            later.update(cx, |s, cx| s.focus(window, cx));
+        });
+        let blur = cx.subscribe_in(
+            &state,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    let sync = this.edit.as_mut().map(|e| {
+                        e.dirty = true;
+                        (e.node.clone(), e.state.read(cx).value().to_string())
+                    });
+                    if let Some((node_id, value)) = sync {
+                        let changed = this
+                            .board
+                            .nodes
+                            .iter_mut()
+                            .find(|n| n.id == node_id)
+                            .is_some_and(|n| set_edit_text(n, &value));
+                        if changed {
+                            this.mark_dirty(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }
+                }
+                InputEvent::Blur => {
+                    this.commit_edit(cx);
+                }
+                InputEvent::PressEnter { shift: false, .. }
+                    if this.edit.as_ref().is_some_and(|e| e.single_line) =>
+                {
+                    this.commit_edit(cx);
+                    window.focus(&this.focus, cx);
+                }
+                _ => {}
+            },
+        );
+        self.selected = Some(BoardSel::Node(id.to_string()));
+        self.edit = Some(Edit {
+            node: id.to_string(),
+            state,
+            single_line,
+            dirty: false,
+            _blur: blur,
+        });
+        cx.notify();
+        true
+    }
+
+    /// Writes the inline field into its node and closes it.
+    fn commit_edit(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(edit) = self.edit.take() else {
+            return false;
+        };
+        let value = edit.state.read(cx).value().to_string();
+        let changed = self
+            .board
+            .nodes
+            .iter_mut()
+            .find(|n| n.id == edit.node)
+            .is_some_and(|n| set_edit_text(n, &value));
+        if changed {
+            self.mark_dirty(cx);
+        }
+        cx.notify();
+        true
+    }
+
+    /// A press on a block's element, which takes the press from the canvas: the board
+    /// handles it as if the canvas had.
+    fn press_block(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let position = window.mouse_position();
+        let ev = MouseDownEvent {
+            position,
+            modifiers: window.modifiers(),
+            button: MouseButton::Left,
+            click_count: self.presses.next(position),
+            first_mouse: false,
+        };
+        self.on_mouse_down(&ev, window, cx);
     }
 
     fn on_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1030,9 +1698,7 @@ impl BoardView {
         if self.error.is_some() {
             return;
         }
-        if self.editing.take().is_some() {
-            self.mark_dirty(cx);
-        }
+        self.commit_edit(cx);
         let at = self.world_at(e.position);
         let slop = HIT_SLOP_PX / self.zoom;
         if self.tool == BoardTool::Select
@@ -1048,32 +1714,54 @@ impl BoardView {
                 self.selected = hit.clone();
                 match hit {
                     Some(sel) => {
-                        let open = e.modifiers.platform || e.click_count >= 2;
+                        let double = e.click_count >= 2;
+                        let open = e.modifiers.platform || double;
                         if let BoardSel::Node(id) = &sel
-                            && let Some(n) = self.board.nodes.iter().find(|n| n.id == *id)
+                            && let Some(kind) = self
+                                .board
+                                .nodes
+                                .iter()
+                                .find(|n| n.id == *id)
+                                .map(|n| n.kind.clone())
                         {
-                            match &n.kind {
-                                BoardNodeKind::Note { path } if open => {
-                                    cx.emit(BoardViewEvent::OpenNote(path.clone()));
-                                    self.drag = None;
-                                    cx.notify();
-                                    return;
+                            let target = match &kind {
+                                BoardNodeKind::Note { path, subpath } if open => {
+                                    Some(note_target(path, subpath.as_deref()))
                                 }
-                                BoardNodeKind::Text { .. } if e.click_count >= 2 => {
-                                    self.editing = Some(id.clone());
-                                    self.drag = None;
-                                    cx.notify();
-                                    return;
-                                }
-                                _ => {}
+                                BoardNodeKind::Board { path } if open => Some(path.clone()),
+                                _ => None,
+                            };
+                            if let Some(target) = target {
+                                cx.emit(BoardViewEvent::OpenNote(target));
+                                self.drag = None;
+                                cx.notify();
+                                return;
+                            }
+                            if double && self.begin_edit(id, window, cx) {
+                                self.drag = None;
+                                return;
                             }
                         }
-                        let origin = item_origin(&self.board, &sel).unwrap_or(at);
-                        self.drag = Some(Drag::Move {
-                            sel,
-                            start: at,
-                            origin,
-                            moved: false,
+                        self.drag = item_origin(&self.board, &sel).map(|origin| {
+                            let with = match &sel {
+                                BoardSel::Node(id)
+                                    if self
+                                        .board
+                                        .nodes
+                                        .iter()
+                                        .any(|n| n.id == *id && is_group(n)) =>
+                                {
+                                    group_members(&self.board, id)
+                                }
+                                _ => HashSet::new(),
+                            };
+                            Drag::Move {
+                                sel,
+                                start: at,
+                                origin,
+                                moved: false,
+                                with,
+                            }
                         });
                     }
                     None => {
@@ -1085,6 +1773,13 @@ impl BoardView {
                 }
             }
             BoardTool::Pen => self.drag = Some(Drag::Pen { points: vec![at] }),
+            BoardTool::Edge => {
+                self.selected = None;
+                self.drag = node_at(&self.board, at, slop).map(|n| Drag::Connect {
+                    from: n.id.clone(),
+                    cur: at,
+                });
+            }
             tool => {
                 self.selected = None;
                 self.drag = Some(Drag::Draw {
@@ -1114,19 +1809,25 @@ impl BoardView {
                 start,
                 origin,
                 moved,
+                with,
             }) => {
                 let to = [origin[0] + at[0] - start[0], origin[1] + at[1] - start[1]];
-                *moved |= (at[0] - start[0]).abs() * zoom + (at[1] - start[1]).abs() * zoom > 1.0;
-                if *moved {
-                    set_item_origin(&mut self.board, sel, to);
+                let crossed =
+                    (at[0] - start[0]).abs() * zoom + (at[1] - start[1]).abs() * zoom > 1.0;
+                if *moved || crossed {
+                    let done = match sel {
+                        BoardSel::Node(id) => move_node(&mut self.board, id, to, with),
+                        _ => set_item_origin(&mut self.board, sel, to),
+                    };
+                    *moved |= done;
                 }
             }
             Some(Drag::Resize { sel, moved }) => {
-                if let Some((x0, y0, ..)) = resizable_box(&self.board, sel) {
+                if let Some([x0, y0]) = handle_anchor(&self.board, sel) {
                     *moved |= resize_item(&mut self.board, sel, at[0] - x0, at[1] - y0);
                 }
             }
-            Some(Drag::Draw { cur, .. }) => *cur = at,
+            Some(Drag::Draw { cur, .. } | Drag::Connect { cur, .. }) => *cur = at,
             Some(Drag::Pen { points }) => {
                 let far = points.last().is_none_or(|l| {
                     ((at[0] - l[0]).powi(2) + (at[1] - l[1]).powi(2)).sqrt() * zoom >= PEN_GAP
@@ -1140,18 +1841,13 @@ impl BoardView {
         cx.notify();
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         let Some(drag) = self.drag.take() else {
             return;
         };
         match drag {
             Drag::Pan { .. } => {}
-            Drag::Move { moved, .. } => {
-                if moved {
-                    self.mark_dirty(cx);
-                }
-            }
-            Drag::Resize { moved, .. } => {
+            Drag::Move { moved, .. } | Drag::Resize { moved, .. } => {
                 if moved {
                     self.mark_dirty(cx);
                 }
@@ -1163,55 +1859,62 @@ impl BoardView {
                 }
             }
             Drag::Draw { tool, start, cur } => {
-                self.finish_draw(tool, start, cur, cx);
+                if let Some(BoardSel::Node(id)) = self.finish_draw(tool, start, cur, cx)
+                    && tool == BoardTool::Text
+                {
+                    self.begin_edit(&id, window, cx);
+                }
+            }
+            Drag::Connect { from, .. } => {
+                let to = node_at(
+                    &self.board,
+                    self.world_at(e.position),
+                    HIT_SLOP_PX / self.zoom,
+                )
+                .map(|n| n.id.clone());
+                if let Some(to) = to
+                    && let Some(id) = add_edge(&mut self.board, &from, &to)
+                {
+                    self.selected = Some(BoardSel::Edge(id));
+                    self.tool = BoardTool::Select;
+                    self.mark_dirty(cx);
+                }
             }
         }
         cx.notify();
     }
 
+    /// Adds what a drag of `tool` from `start` to `cur` draws, and selects it.
     fn finish_draw(
         &mut self,
         tool: BoardTool,
         start: [f32; 2],
         cur: [f32; 2],
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<BoardSel> {
         let (dx, dy) = (cur[0] - start[0], cur[1] - start[1]);
         let click = (dx.abs() + dy.abs()) * self.zoom < CLICK_SLOP;
-        let arrow = tool == BoardTool::Arrow;
         let (x, y, w, h) = if click {
             let (w, h) = match tool {
                 BoardTool::Text => NODE_SIZE,
-                BoardTool::Arrow => ARROW_SIZE,
+                BoardTool::Block => BLOCK_SIZE,
                 _ => SHAPE_SIZE,
             };
             (start[0], start[1], w, h)
-        } else if arrow {
-            (start[0], start[1], dx, dy)
         } else {
             let (x0, y0, x1, y1) = norm(start[0], start[1], dx, dy);
             (x0, y0, x1 - x0, y1 - y0)
         };
-        let sel = match tool {
-            BoardTool::Text => {
-                let id = add_text_node(&mut self.board, x, y, w, h);
-                self.editing = Some(id.clone());
-                BoardSel::Node(id)
-            }
-            BoardTool::Rect => {
-                BoardSel::Shape(add_shape(&mut self.board, ShapeKind::Rect, x, y, w, h))
-            }
-            BoardTool::Ellipse => {
-                BoardSel::Shape(add_shape(&mut self.board, ShapeKind::Ellipse, x, y, w, h))
-            }
-            BoardTool::Arrow => {
-                BoardSel::Shape(add_shape(&mut self.board, ShapeKind::Arrow, x, y, w, h))
-            }
-            BoardTool::Select | BoardTool::Pen => return,
+        let id = match tool {
+            BoardTool::Text => add_text_node(&mut self.board, x, y, w, h),
+            BoardTool::Block => add_block_node(&mut self.board, x, y, w, h),
+            _ => add_shape(&mut self.board, tool.shape()?, x, y, w, h),
         };
-        self.selected = Some(sel);
+        let sel = BoardSel::Node(id);
+        self.selected = Some(sel.clone());
         self.tool = BoardTool::Select;
         self.mark_dirty(cx);
+        Some(sel)
     }
 
     fn on_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -1226,34 +1929,18 @@ impl BoardView {
         cx.notify();
     }
 
-    fn on_key(&mut self, e: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
         let m = &k.modifiers;
-        if let Some(id) = self.editing.clone() {
-            let typed = !m.platform && !m.control;
+        if let Some(edit) = &self.edit {
             let done = match k.key.as_str() {
-                "escape" => {
-                    self.editing = None;
-                    true
-                }
-                "backspace" if !m.platform && !m.control && !m.alt => {
-                    node_text_mut(&mut self.board, &id).is_some_and(|t| t.pop().is_some())
-                }
-                "enter" => node_text_mut(&mut self.board, &id).is_some_and(|t| {
-                    t.push('\n');
-                    true
-                }),
-                _ if typed => match &k.key_char {
-                    Some(c) => node_text_mut(&mut self.board, &id).is_some_and(|t| {
-                        t.push_str(c);
-                        true
-                    }),
-                    None => false,
-                },
+                "escape" => true,
+                "enter" => edit.single_line && !m.shift,
                 _ => false,
             };
             if done {
-                self.mark_dirty(cx);
+                self.commit_edit(cx);
+                window.focus(&self.focus, cx);
                 cx.stop_propagation();
             }
             return;
@@ -1268,6 +1955,7 @@ impl BoardView {
                 self.tool = BoardTool::Select;
                 cx.notify();
             }
+            ("r", _) if self.cycle_edge_route(cx) => {}
             (_, Some("+" | "=")) => self.zoom_by(ZOOM_STEP, cx),
             (_, Some("-")) => self.zoom_by(1.0 / ZOOM_STEP, cx),
             (_, Some("0")) => self.fit(cx),
@@ -1316,17 +2004,9 @@ impl BoardView {
             .border_b_1()
             .border_color(fill(p.hairline))
             .text_size(px(UI_PX));
-        for (i, tool) in BoardTool::ALL.into_iter().enumerate() {
-            let id = [
-                "tool-select",
-                "tool-text",
-                "tool-rect",
-                "tool-ellipse",
-                "tool-arrow",
-                "tool-pen",
-            ][i];
+        for tool in BoardTool::ALL {
             row = row.child(
-                self.button(id, tool.label().to_string(), self.tool == tool, p)
+                self.button(tool.id(), tool.label().to_string(), self.tool == tool, p)
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -1361,6 +2041,22 @@ impl BoardView {
                     cx.stop_propagation();
                 }),
             ));
+        if let Some(BoardSel::Edge(id)) = &self.selected
+            && let Some(e) = self.board.edges.iter().find(|e| e.id == *id)
+        {
+            let label = match e.route {
+                EdgeRoute::Straight => "Straight",
+                EdgeRoute::Elbow => "Elbow",
+                EdgeRoute::Curved => "Curved",
+            };
+            row = row.child(self.button("route", label.into(), false, p).on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.cycle_edge_route(cx);
+                    cx.stop_propagation();
+                }),
+            ));
+        }
         if self.selected.is_some() {
             row = row.child(div().flex_1()).child(
                 self.button("delete", "Delete".into(), false, p)
@@ -1384,69 +2080,260 @@ impl BoardView {
             || (b[0] >= 0.0 && a[0] <= self.viewport[0] && b[1] >= 0.0 && a[1] <= self.viewport[1])
     }
 
-    fn node_el(&self, n: &BoardNode, p: Palette) -> AnyElement {
+    /// The notes' lines for a Note node, read once per context.
+    fn excerpt(&mut self, path: &str, subpath: Option<&str>) -> Option<Rc<Vec<String>>> {
+        let key = (path.to_string(), subpath.map(String::from));
+        if let Some(hit) = self.excerpts.get(&key) {
+            return hit.clone();
+        }
+        let lines = self
+            .ctx
+            .peek
+            .as_ref()
+            .and_then(|peek| peek(path))
+            .map(|text| Rc::new(note_excerpt(&text, subpath)));
+        self.excerpts.insert(key, lines.clone());
+        lines
+    }
+
+    /// The board a Board node shows. It reads one level: its own Board nodes stay boxes.
+    fn nested_board(&mut self, path: &str) -> Option<Rc<Board>> {
+        if let Some(hit) = self.nested.get(path) {
+            return hit.clone();
+        }
+        let board = self
+            .ctx
+            .peek
+            .as_ref()
+            .and_then(|peek| peek(path))
+            .and_then(|text| parse_board(&text).ok())
+            .map(Rc::new);
+        self.nested.insert(path.to_string(), board.clone());
+        board
+    }
+
+    /// The image file a File node shows, when it is an image in the vault.
+    fn image_path(&mut self, path: &str) -> Option<PathBuf> {
+        if let Some(hit) = self.images.get(path) {
+            return hit.clone();
+        }
+        let abs = self
+            .ctx
+            .vault_root
+            .as_deref()
+            .and_then(|root| resolve_vault_image(root, &self.ctx.path, path));
+        self.images.insert(path.to_string(), abs.clone());
+        abs
+    }
+
+    fn query_data(&self, lang: &str) -> QueryData {
+        match (&self.ctx.query, self.registry.uses_vault(lang)) {
+            (Some(q), true) => q(),
+            _ => QueryData {
+                rev: 0,
+                notes: Rc::default(),
+                truncated: None,
+            },
+        }
+    }
+
+    fn muted_small(&self, p: Palette, z: f32) -> gpui_kit::Div {
+        div()
+            .text_size(px(SMALL_PX * z))
+            .text_color(fill(p.muted))
+            .truncate()
+    }
+
+    fn note_el(&mut self, path: &str, subpath: Option<&str>, z: f32, p: Palette) -> gpui_kit::Div {
+        let mut col = v_flex().gap(px(2.0 * z)).child(
+            div()
+                .font_weight(MEDIUM)
+                .truncate()
+                .child(stem(path).to_string()),
+        );
+        if let Some(sub) = subpath.filter(|s| !s.is_empty()) {
+            col = col.child(self.muted_small(p, z).child(sub.to_string()));
+        }
+        let found = self.excerpt(path, subpath);
+        let missing = self.ctx.peek.is_some() && found.is_none();
+        if missing {
+            return col.child(self.muted_small(p, z).child("Note not found"));
+        }
+        for line in found.iter().flat_map(|l| l.iter()) {
+            col = col.child(
+                div()
+                    .text_size(px(SMALL_PX * z))
+                    .text_color(tint(p.ink, 0.7))
+                    .truncate()
+                    .child(line.clone()),
+            );
+        }
+        col
+    }
+
+    fn board_el(&mut self, path: &str, z: f32, p: Palette) -> gpui_kit::Div {
+        let head = div()
+            .font_weight(MEDIUM)
+            .truncate()
+            .child(stem(path).to_string());
+        let body = match self.nested_board(path) {
+            Some(board) => div().flex_1().relative().child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, _| paint_miniature(&board, bounds, p, window),
+                )
+                .absolute()
+                .size_full(),
+            ),
+            None if self.ctx.peek.is_some() => div()
+                .flex_1()
+                .child(self.muted_small(p, z).child("Board not found")),
+            None => div().flex_1(),
+        };
+        v_flex()
+            .size_full()
+            .gap(px(2.0 * z))
+            .child(head)
+            .child(body)
+    }
+
+    fn file_el(&mut self, path: &str, z: f32, p: Palette) -> gpui_kit::Div {
+        if let Some(abs) = self.image_path(path) {
+            return div().size_full().child(img(abs).w_full().h_full());
+        }
+        let name = path.rsplit('/').next().unwrap_or(path).to_string();
+        v_flex()
+            .gap(px(2.0 * z))
+            .child(div().font_weight(MEDIUM).truncate().child(name))
+            .child(self.muted_small(p, z).child(path.to_string()))
+    }
+
+    fn code_el(&self, lang: &str, source: &str, z: f32, p: Palette) -> gpui_kit::Div {
+        v_flex()
+            .size_full()
+            .gap(px(2.0 * z))
+            .child(self.muted_small(p, z).child(lang.to_string()))
+            .child(
+                v_flex()
+                    .font_family(self.mono.clone())
+                    .text_size(px(SMALL_PX * z))
+                    .children(source.lines().take(CODE_LINES).map(|l| {
+                        div().whitespace_nowrap().child(if l.is_empty() {
+                            " ".to_string()
+                        } else {
+                            l.to_string()
+                        })
+                    })),
+            )
+    }
+
+    fn block_el(
+        &mut self,
+        (index, w): (usize, f32),
+        lang: &str,
+        source: &str,
+        z: f32,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if z < BLOCK_MIN_ZOOM {
+            return self
+                .muted_small(p, z)
+                .child(lang.to_string())
+                .into_any_element();
+        }
+        let data = self.query_data(lang);
+        let ctx = BlockContext {
+            notes: &data.notes,
+            rev: data.rev,
+            truncated: data.truncated,
+        };
+        let Some(block) = self.block_cache.get(&self.registry, lang, source, &ctx) else {
+            return self.code_el(lang, source, z, p).into_any_element();
+        };
+        let st = BlockStyle {
+            id: index,
+            width: px(w.max(1.0)),
+            ui: UI.into(),
+            mono: self.mono.clone(),
+            p,
+        };
+        let (opener, editor) = (cx.entity(), cx.entity());
+        let open: OpenRow = Rc::new(move |target, _, cx| {
+            opener.update(cx, |_, cx| cx.emit(BoardViewEvent::OpenNote(target)));
+        });
+        let edit: EditSource = Rc::new(move |window, cx| {
+            editor.update(cx, |this, cx| this.press_block(window, cx));
+        });
+        custom_blocks::element(&block, &st, open, edit)
+    }
+
+    fn node_el(
+        &mut self,
+        n: &BoardNode,
+        index: usize,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let z = self.zoom;
         let s = world_to_screen(self.pan, z, [n.x.min(n.x + n.w), n.y.min(n.y + n.h)]);
+        let (w, h) = (n.w.abs() * z, n.h.abs() * z);
         let selected = self.selected == Some(BoardSel::Node(n.id.clone()));
-        let editing = self.editing.as_deref() == Some(n.id.as_str());
-        let base = item_color(&n.color, fill(p.hairline));
+        let editing = self.edit.as_ref().is_some_and(|e| e.node == n.id);
         let font = NODE_TEXT_PX * z;
-        let show_text = font >= TEXT_MIN_PX;
-        let group = matches!(n.kind, BoardNodeKind::Group { .. });
+        let show_text = font >= TEXT_MIN_PX && !editing;
+        let shape = shape_of(n);
         let mut el = div()
             .absolute()
             .left(px(s[0]))
             .top(px(s[1]))
-            .w(px(n.w.abs() * z))
-            .h(px(n.h.abs() * z))
+            .w(px(w))
+            .h(px(h))
             .overflow_hidden()
-            .p(px(NODE_PAD * z))
-            .border(px(if selected { SELECT_BORDER } else { NODE_BORDER }))
-            .border_color(if selected { fill(p.ink) } else { base })
             .text_size(px(font))
             .text_color(fill(p.ink));
-        if !group {
-            el = el.bg(fill(p.paper));
-        }
+        el = match shape {
+            Some(_) => el
+                .flex()
+                .items_center()
+                .justify_center()
+                .px(px(NODE_PAD * z)),
+            None => {
+                let base = item_color(&n.color, fill(p.hairline));
+                let el = el
+                    .p(px(NODE_PAD * z))
+                    .border(px(if selected { SELECT_BORDER } else { NODE_BORDER }))
+                    .border_color(if selected { fill(p.ink) } else { base });
+                if is_group(n) {
+                    el
+                } else {
+                    el.bg(fill(p.paper))
+                }
+            }
+        };
         if !show_text {
             return el.into_any_element();
         }
         match &n.kind {
             BoardNodeKind::Text { text } => {
-                let empty = text.is_empty() && !editing;
-                el = el.whitespace_normal().child(if empty {
-                    "Text".to_string()
+                el = if text.is_empty() {
+                    el.text_color(tint(p.ink, 0.3)).child("Text".to_string())
                 } else {
-                    text.clone()
-                });
-                if empty {
-                    el = el.text_color(tint(p.ink, 0.3));
-                }
-                if editing {
-                    el = el.child(div().w(px(1.0)).h(px(font)).bg(fill(p.rule)));
-                }
+                    el.whitespace_normal().child(text.clone())
+                };
             }
-            BoardNodeKind::Note { path } => {
+            BoardNodeKind::Note { path, subpath } => {
+                el = el.child(self.note_el(path, subpath.as_deref(), z, p));
+            }
+            BoardNodeKind::Block { lang, source } => {
+                let inner = (w - 2.0 * NODE_BORDER).max(1.0);
                 el = el
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0 * z))
-                    .child(
-                        div()
-                            .font_weight(MEDIUM)
-                            .truncate()
-                            .child(stem(path).to_string()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(SMALL_PX * z))
-                            .text_color(fill(p.muted))
-                            .truncate()
-                            .child(path.clone()),
-                    );
+                    .p(px(0.0))
+                    .child(self.block_el((index, inner), lang, source, z, p, cx));
             }
+            BoardNodeKind::Board { path } => el = el.child(self.board_el(path, z, p)),
             BoardNodeKind::File { path } => {
-                el = el.text_color(fill(p.muted)).truncate().child(path.clone());
+                el = el.child(self.file_el(path, z, p));
             }
             BoardNodeKind::Link { url } => {
                 el = el
@@ -1457,13 +2344,67 @@ impl BoardView {
             }
             BoardNodeKind::Group { label } => {
                 el = el
-                    .p(px(NODE_PAD * z))
                     .text_size(px(SMALL_PX * z))
                     .text_color(fill(p.muted))
                     .child(label.clone());
             }
+            BoardNodeKind::Shape { shape, label } => {
+                let boxy = !is_line(*shape);
+                match label {
+                    Some(label) if boxy => el = el.child(label.clone()),
+                    None if *shape == ShapeKind::Text => {
+                        el = el.text_color(tint(p.ink, 0.3)).child("Text".to_string());
+                    }
+                    _ => {}
+                }
+            }
+            BoardNodeKind::Unknown { node_type, .. } => {
+                el = el
+                    .text_size(px(SMALL_PX * z))
+                    .text_color(fill(p.muted))
+                    .truncate()
+                    .child(format!("[{node_type}]"));
+            }
         }
         el.into_any_element()
+    }
+
+    /// The field over the node being edited.
+    fn edit_el(&self, p: Palette) -> Option<AnyElement> {
+        let e = self.edit.as_ref()?;
+        let n = self.board.nodes.iter().find(|n| n.id == e.node)?;
+        let z = self.zoom;
+        let s = world_to_screen(self.pan, z, [n.x.min(n.x + n.w), n.y.min(n.y + n.h)]);
+        let code = matches!(n.kind, BoardNodeKind::Block { .. });
+        let font = if code { SMALL_PX } else { NODE_TEXT_PX } * z;
+        let mut field = div()
+            .absolute()
+            .left(px(s[0]))
+            .top(px(s[1]))
+            .w(px(n.w.abs() * z))
+            .h(px(n.h.abs() * z))
+            .overflow_hidden()
+            .bg(fill(p.paper))
+            .border(px(SELECT_BORDER))
+            .border_color(fill(p.ink))
+            .p(px(NODE_PAD * z))
+            .text_size(px(font))
+            .text_color(fill(p.ink))
+            // A click in the field must not move the board.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+        if code {
+            field = field.font_family(self.mono.clone());
+        }
+        Some(
+            field
+                .child(
+                    Textarea::new(&e.state)
+                        .appearance(false)
+                        .bordered(false)
+                        .h_full(),
+                )
+                .into_any_element(),
+        )
     }
 
     fn label_el(&self, text: &str, center: [f32; 2], p: Palette) -> AnyElement {
@@ -1488,26 +2429,22 @@ impl BoardView {
         }
         let mut out = Vec::new();
         for e in &self.board.edges {
-            if let (Some(label), Some((a, b))) = (&e.label, edge_line(&self.board, e)) {
-                out.push(self.label_el(label, [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0], p));
-            }
-        }
-        for s in &self.board.shapes {
-            if let Some(label) = &s.label {
-                let c = [s.x + s.w / 2.0, s.y + s.h / 2.0];
-                out.push(self.label_el(label, c, p));
+            if let (Some(label), Some(g)) = (&e.label, edge_geometry(&self.board, e, ARROW_HEAD)) {
+                out.push(self.label_el(label, g.mid, p));
             }
         }
         out
     }
 
+    /// The board-space box drawn around a selected shape or stroke.
     fn selection_box(&self) -> Option<[f32; 4]> {
         let (x0, y0, x1, y1) = match self.selected.as_ref()? {
-            BoardSel::Node(_) => return None,
-            BoardSel::Shape(id) => {
-                let s = self.board.shapes.iter().find(|s| s.id == *id)?;
-                norm(s.x, s.y, s.w, s.h)
+            BoardSel::Node(id) => {
+                let n = self.board.nodes.iter().find(|n| n.id == *id)?;
+                shape_of(n)?;
+                norm(n.x, n.y, n.w, n.h)
             }
+            BoardSel::Edge(_) => return None,
             BoardSel::Stroke(id) => {
                 let s = self.board.strokes.iter().find(|s| s.id == *id)?;
                 let first = *s.points.first()?;
@@ -1563,8 +2500,11 @@ impl BoardView {
         )
     }
 
-    /// The square at the bottom-right corner of the selected card or shape.
+    /// The square at the resize handle of the selected node.
     fn handle_el(&self, p: Palette) -> Option<AnyElement> {
+        if self.edit.is_some() {
+            return None;
+        }
         let c = self.handle_corner()?;
         Some(
             div()
@@ -1615,13 +2555,17 @@ impl Render for BoardView {
         } else {
             CursorStyle::Crosshair
         };
-        let nodes: Vec<AnyElement> = self
-            .board
-            .nodes
-            .iter()
-            .filter(|n| self.visible(n.x, n.y, n.w, n.h))
-            .map(|n| self.node_el(n, p))
+        let shown: Vec<usize> = (0..self.board.nodes.len())
+            .filter(|&i| {
+                let n = &self.board.nodes[i];
+                self.visible(n.x, n.y, n.w, n.h)
+            })
             .collect();
+        let mut nodes: Vec<AnyElement> = Vec::with_capacity(shown.len());
+        for i in shown {
+            let n = self.board.nodes[i].clone();
+            nodes.push(self.node_el(&n, i, p, cx));
+        }
         let area = div()
             .id("board-canvas")
             .relative()
@@ -1664,7 +2608,8 @@ impl Render for BoardView {
                 )
                 .absolute()
                 .size_full(),
-            );
+            )
+            .children(self.edit_el(p));
         root.child(area)
     }
 }
@@ -1675,36 +2620,52 @@ impl BoardView {
         let hair = fill(p.hairline);
         let muted = fill(p.muted);
         for e in &self.board.edges {
-            let Some((a, b)) = edge_line(&self.board, e) else {
+            let Some(g) = edge_geometry(&self.board, e, ARROW_HEAD) else {
                 continue;
             };
-            let color = item_color(&e.color, muted);
-            let lines = [vec![a, b], arrow_head(a, b, ARROW_HEAD)];
-            paint_world_polylines(window, o, pan, z, &lines, 1.5, color);
+            let selected = self.selected == Some(BoardSel::Edge(e.id.clone()));
+            let (color, width) = if selected {
+                (fill(p.ink), 2.0)
+            } else {
+                (item_color(&e.color, muted), 1.5)
+            };
+            paint_world_polylines(window, o, pan, z, &[g.route], width, color);
+            paint_world_polylines(window, o, pan, z, &g.heads, width, color);
         }
-        for s in &self.board.shapes {
-            let selected = self.selected == Some(BoardSel::Shape(s.id.clone()));
+        for n in &self.board.nodes {
+            let Some(shape) = shape_of(n) else {
+                continue;
+            };
+            let selected = self.selected == Some(BoardSel::Node(n.id.clone()));
             let color = if selected {
                 fill(p.ink)
             } else {
-                item_color(&s.color, fill(p.ink))
+                item_color(&n.color, fill(p.ink))
             };
-            let lines = shape_polylines(s.kind, s.x, s.y, s.w, s.h);
-            if s.kind == ShapeKind::Text && s.label.is_none() {
+            let lines = shape_polylines(shape, n.x, n.y, n.w, n.h);
+            let unlabeled_text = matches!(&n.kind, BoardNodeKind::Shape { label: None, .. })
+                && shape == ShapeKind::Text;
+            if unlabeled_text {
                 paint_world_polylines(window, o, pan, z, &lines, 1.0, hair);
-            } else if s.kind != ShapeKind::Text {
+            } else if shape != ShapeKind::Text {
                 paint_world_polylines(window, o, pan, z, &lines, 1.5, color);
             }
         }
-        if let Some(Drag::Draw { tool, start, cur }) = &self.drag {
-            let (dx, dy) = (cur[0] - start[0], cur[1] - start[1]);
-            let kind = match tool {
-                BoardTool::Ellipse => ShapeKind::Ellipse,
-                BoardTool::Arrow => ShapeKind::Arrow,
-                _ => ShapeKind::Rect,
-            };
-            let lines = shape_polylines(kind, start[0], start[1], dx, dy);
-            paint_world_polylines(window, o, pan, z, &lines, 1.0, muted);
+        match &self.drag {
+            Some(Drag::Draw { tool, start, cur }) => {
+                let kind = tool.shape().unwrap_or(ShapeKind::Rect);
+                let (dx, dy) = (cur[0] - start[0], cur[1] - start[1]);
+                let lines = shape_polylines(kind, start[0], start[1], dx, dy);
+                paint_world_polylines(window, o, pan, z, &lines, 1.0, muted);
+            }
+            Some(Drag::Connect { from, cur }) => {
+                if let Some(n) = self.board.nodes.iter().find(|n| n.id == *from) {
+                    let a = node_center(n);
+                    let lines = [vec![a, *cur], arrow_head(a, *cur, ARROW_HEAD)];
+                    paint_world_polylines(window, o, pan, z, &lines, 1.0, muted);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1768,6 +2729,10 @@ mod tests {
         cx.run_until_parked();
     }
 
+    fn shape_node(id: &str, x: f32, y: f32, w: f32, h: f32) -> String {
+        format!(r#"{{"id":"{id}","type":"shape","shape":"rect","x":{x},"y":{y},"w":{w},"h":{h}}}"#)
+    }
+
     #[gpui_kit::test]
     fn a_draw_adds_the_item_and_one_debounced_save_follows(cx: &mut TestAppContext) {
         let (view, log) = view_of("{}", cx);
@@ -1783,14 +2748,21 @@ mod tests {
             panic!("a save")
         };
         let board = parse_board(text).unwrap();
-        assert_eq!(board.shapes.len(), 2);
+        assert_eq!(board.nodes.len(), 2);
         assert_eq!(
-            (board.shapes[0].x, board.shapes[0].w, board.shapes[0].h),
+            (board.nodes[0].x, board.nodes[0].w, board.nodes[0].h),
             (10.0, 100.0, 50.0)
         );
         assert_eq!(
-            board.shapes[1].w, SHAPE_SIZE.0,
+            board.nodes[1].w, SHAPE_SIZE.0,
             "a click makes the default size"
+        );
+        assert_eq!(
+            board.nodes[1].kind,
+            BoardNodeKind::Shape {
+                shape: ShapeKind::Ellipse,
+                label: None
+            }
         );
         assert_eq!(view.read_with(cx, |v, _| v.tool), BoardTool::Select);
     }
@@ -1819,7 +2791,9 @@ mod tests {
         assert!(!view.read_with(cx, |v, _| v.is_dirty()));
     }
 
-    const THEIRS: &str = r#"{"shapes":[{"id":"t","kind":"rect","x":0,"y":0,"w":5,"h":5}]}"#;
+    fn theirs() -> String {
+        format!(r#"{{"nodes":[{}]}}"#, shape_node("t", 0.0, 0.0, 5.0, 5.0))
+    }
 
     fn conflicted(
         cx: &mut TestAppContext,
@@ -1830,7 +2804,7 @@ mod tests {
         });
         settle(cx);
         assert_eq!(log.borrow().len(), 1);
-        view.update(cx, |v, cx| v.conflict(THEIRS, "h9", cx));
+        view.update(cx, |v, cx| v.conflict(&theirs(), "h9", cx));
         (view, log)
     }
 
@@ -1863,8 +2837,8 @@ mod tests {
         let BoardViewEvent::Save(text) = log.borrow()[1].clone() else {
             panic!("a save")
         };
-        assert_eq!(parse_board(&text).unwrap().shapes.len(), 1);
-        assert_eq!(parse_board(&text).unwrap().shapes[0].w, 50.0);
+        assert_eq!(parse_board(&text).unwrap().nodes.len(), 1);
+        assert_eq!(parse_board(&text).unwrap().nodes[0].w, 50.0);
     }
 
     #[gpui_kit::test]
@@ -1874,7 +2848,7 @@ mod tests {
         settle(cx);
         assert!(view.read_with(cx, |v, _| !v.has_conflict() && !v.is_dirty()));
         assert_eq!(view.read_with(cx, |v, _| v.base().to_string()), "h9");
-        assert_eq!(view.read_with(cx, |v, _| v.board.shapes[0].id.clone()), "t");
+        assert_eq!(view.read_with(cx, |v, _| v.board.nodes[0].id.clone()), "t");
         assert_eq!(log.borrow().len(), 1, "nothing saves after a reload");
     }
 
@@ -1884,10 +2858,10 @@ mod tests {
         view.update(cx, |v, cx| {
             v.finish_draw(BoardTool::Rect, [0.0, 0.0], [50.0, 50.0], cx)
         });
-        view.update(cx, |v, cx| v.disk_changed(THEIRS, "h1", cx));
+        view.update(cx, |v, cx| v.disk_changed(&theirs(), "h1", cx));
         assert!(view.read_with(cx, |v, _| v.has_conflict()));
         assert_eq!(view.read_with(cx, |v, _| v.base().to_string()), "h0");
-        assert_eq!(view.read_with(cx, |v, _| v.board.shapes[0].w), 50.0);
+        assert_eq!(view.read_with(cx, |v, _| v.board.nodes[0].w), 50.0);
     }
 
     #[gpui_kit::test]
@@ -1895,7 +2869,7 @@ mod tests {
         let (view, log) = view_of("{}", cx);
         view.update(cx, |v, cx| {
             v.finish_draw(BoardTool::Rect, [0.0, 0.0], [50.0, 50.0], cx);
-            v.board.shapes[0].w = f32::NAN;
+            v.board.nodes[0].w = f32::NAN;
             v.flush(cx);
         });
         assert!(matches!(
@@ -1913,27 +2887,34 @@ mod tests {
         assert_eq!((b.nodes[0].w, b.nodes[0].h), (200.0, 120.0));
         assert!(resize_item(&mut b, &node, 1.0, 1.0));
         assert_eq!((b.nodes[0].w, b.nodes[0].h), NODE_MIN);
-        let shape = BoardSel::Shape("shape-1".into());
+        let shape = BoardSel::Node("shape-1".into());
         assert!(resize_item(&mut b, &shape, 1.0, 300.0));
         assert_eq!(
-            (b.shapes[0].x, b.shapes[0].w, b.shapes[0].h),
+            (b.nodes[1].x, b.nodes[1].w, b.nodes[1].h),
             (200.0, SHAPE_MIN.0, 300.0)
         );
-        assert!(resize_item(
-            &mut b,
-            &BoardSel::Shape("shape-2".into()),
-            50.0,
-            50.0
-        ));
+        let arrow = BoardSel::Node("shape-3".into());
+        assert!(resize_item(&mut b, &arrow, 50.0, -50.0));
+        assert_eq!(
+            (b.nodes[3].x, b.nodes[3].w, b.nodes[3].h),
+            (0.0, 50.0, -50.0),
+            "a line keeps its start and sets its far end"
+        );
         assert!(!resize_item(
             &mut b,
-            &BoardSel::Shape("shape-3".into()),
+            &BoardSel::Node("none".into()),
             50.0,
             50.0
         ));
         assert!(!resize_item(
             &mut b,
             &BoardSel::Stroke("x".into()),
+            50.0,
+            50.0
+        ));
+        assert!(!resize_item(
+            &mut b,
+            &BoardSel::Edge("x".into()),
             50.0,
             50.0
         ));
@@ -1970,22 +2951,16 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn a_modified_backspace_does_not_edit_a_text_card(cx: &mut TestAppContext) {
-        let (view, cx, _) = open(CARD, cx);
-        view.update(cx, |v, _| v.editing = Some("n".into()));
-        cx.simulate_keystrokes("cmd-backspace");
-        cx.simulate_keystrokes("alt-backspace");
-        assert_eq!(
-            board_of(&view, cx).nodes[0].kind,
-            BoardNodeKind::Text { text: "a".into() }
+    fn any_selected_node_has_the_corner_handle(cx: &mut TestAppContext) {
+        let json = format!(
+            r#"{{"nodes":[{},{{"id":"n","type":"note","path":"A.md","x":300,"y":100,"w":100,"h":50}}]}}"#,
+            shape_node("s", 100.0, 100.0, 100.0, 50.0)
         );
-        cx.simulate_keystrokes("backspace");
-        assert_eq!(
-            board_of(&view, cx).nodes[0].kind,
-            BoardNodeKind::Text {
-                text: String::new()
-            }
-        );
+        let (view, cx, _) = open(&json, cx);
+        drag(&view, (350.0, 120.0), &[], cx);
+        drag(&view, (400.0, 150.0), &[(430.0, 170.0)], cx);
+        let n = board_of(&view, cx).nodes[1].clone();
+        assert_eq!((n.w, n.h), (130.0, 70.0));
     }
 
     #[gpui_kit::test]
@@ -2006,17 +2981,17 @@ mod tests {
     #[gpui_kit::test]
     fn a_clean_board_follows_the_disk_and_a_dirty_one_keeps_its_edits(cx: &mut TestAppContext) {
         let (view, _) = view_of("{}", cx);
-        let one = r#"{"shapes":[{"id":"s","kind":"rect","x":0,"y":0,"w":5,"h":5}]}"#;
-        view.update(cx, |v, cx| v.disk_changed(one, "h1", cx));
-        assert_eq!(view.read_with(cx, |v, _| v.board.shapes.len()), 1);
+        let one = theirs();
+        view.update(cx, |v, cx| v.disk_changed(&one, "h1", cx));
+        assert_eq!(view.read_with(cx, |v, _| v.board.nodes.len()), 1);
         view.update(cx, |v, cx| {
-            v.selected = Some(BoardSel::Shape("s".into()));
+            v.selected = Some(BoardSel::Node("t".into()));
             v.delete_selected(cx);
         });
-        assert!(view.read_with(cx, |v, _| v.board.shapes.is_empty()));
-        view.update(cx, |v, cx| v.disk_changed(one, "h2", cx));
+        assert!(view.read_with(cx, |v, _| v.board.nodes.is_empty()));
+        view.update(cx, |v, cx| v.disk_changed(&one, "h2", cx));
         assert!(
-            view.read_with(cx, |v, _| v.board.shapes.is_empty()),
+            view.read_with(cx, |v, _| v.board.nodes.is_empty()),
             "an unsaved edit is not replaced"
         );
         assert_eq!(view.read_with(cx, |v, _| v.base().to_string()), "h2");
@@ -2029,6 +3004,7 @@ mod tests {
         cx: &'a mut TestAppContext,
     ) -> (Entity<BoardView>, &'a mut VisualTestContext, Log) {
         let json = json.to_string();
+        cx.update(gpui_kit::init);
         let (view, cx) = cx.add_window_view(|_, cx| BoardView::new(&json, "h0", cx));
         let log = Log::default();
         let sink = log.clone();
@@ -2060,6 +3036,20 @@ mod tests {
         point(o.x + px(x), o.y + px(y))
     }
 
+    fn press(view: &Entity<BoardView>, pos: (f32, f32), clicks: usize, cx: &mut VisualTestContext) {
+        let p = at(view, pos.0, pos.1, cx);
+        cx.simulate_mouse_move(p, None, Modifiers::default());
+        draw(cx);
+        cx.simulate_event(MouseDownEvent {
+            position: p,
+            modifiers: Modifiers::default(),
+            button: MouseButton::Left,
+            click_count: clicks,
+            first_mouse: false,
+        });
+        cx.simulate_mouse_up(p, MouseButton::Left, Modifiers::default());
+    }
+
     fn drag(
         view: &Entity<BoardView>,
         from: (f32, f32),
@@ -2087,14 +3077,18 @@ mod tests {
         cx.update(|_, cx| view.read(cx).board.clone())
     }
 
+    fn editing(view: &Entity<BoardView>, cx: &mut VisualTestContext) -> bool {
+        cx.update(|_, cx| view.read(cx).edit.is_some())
+    }
+
     #[gpui_kit::test]
     fn dragging_with_a_shape_tool_draws_it_and_saves(cx: &mut TestAppContext) {
         let (view, cx, log) = open("{}", cx);
         view.update(cx, |v, cx| v.set_tool(BoardTool::Rect, cx));
         drag(&view, (100.0, 100.0), &[(150.0, 120.0), (200.0, 160.0)], cx);
         let b = board_of(&view, cx);
-        assert_eq!(b.shapes.len(), 1);
-        let s = &b.shapes[0];
+        assert_eq!(b.nodes.len(), 1);
+        let s = &b.nodes[0];
         assert_eq!((s.x, s.y, s.w, s.h), (100.0, 100.0, 100.0, 60.0));
         assert_eq!(view.read_with(cx, |v, _| v.tool), BoardTool::Select);
         settle(cx);
@@ -2102,13 +3096,38 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn the_arrow_tool_keeps_its_direction(cx: &mut TestAppContext) {
+    fn the_diamond_tool_draws_a_diamond(cx: &mut TestAppContext) {
         let (view, cx, _) = open("{}", cx);
-        view.update(cx, |v, cx| v.set_tool(BoardTool::Arrow, cx));
+        view.update(cx, |v, cx| v.set_tool(BoardTool::Diamond, cx));
         drag(&view, (200.0, 200.0), &[(120.0, 150.0)], cx);
-        let s = board_of(&view, cx).shapes[0].clone();
-        assert_eq!(s.kind, ShapeKind::Arrow);
-        assert_eq!((s.w, s.h), (-80.0, -50.0));
+        let s = board_of(&view, cx).nodes[0].clone();
+        assert_eq!(
+            s.kind,
+            BoardNodeKind::Shape {
+                shape: ShapeKind::Diamond,
+                label: None
+            }
+        );
+        assert_eq!((s.x, s.y, s.w, s.h), (120.0, 150.0, 80.0, 50.0));
+    }
+
+    #[gpui_kit::test]
+    fn the_block_tool_makes_a_mermaid_block_with_a_starter(cx: &mut TestAppContext) {
+        let (view, cx, _) = open("{}", cx);
+        view.update(cx, |v, cx| v.set_tool(BoardTool::Block, cx));
+        drag(&view, (50.0, 50.0), &[], cx);
+        let n = board_of(&view, cx).nodes[0].clone();
+        assert_eq!((n.w, n.h), BLOCK_SIZE);
+        assert_eq!(
+            n.kind,
+            BoardNodeKind::Block {
+                lang: "mermaid".into(),
+                source: "flowchart LR\n  A[Start] --> B[End]".into()
+            }
+        );
+        assert!(!editing(&view, cx), "a block waits for a double click");
+        draw(cx);
+        assert_eq!(view.read_with(cx, |v, _| v.block_cache.len()), 1);
     }
 
     #[gpui_kit::test]
@@ -2117,7 +3136,11 @@ mod tests {
         view.update(cx, |v, cx| v.set_tool(BoardTool::Text, cx));
         drag(&view, (50.0, 50.0), &[], cx);
         assert_eq!(board_of(&view, cx).nodes.len(), 1);
-        cx.simulate_keystrokes("h i");
+        assert!(editing(&view, cx));
+        draw(cx);
+        cx.simulate_input("hi");
+        cx.simulate_keystrokes("escape");
+        assert!(!editing(&view, cx));
         settle(cx);
         let b = board_of(&view, cx);
         assert_eq!(b.nodes[0].kind, BoardNodeKind::Text { text: "hi".into() });
@@ -2249,6 +3272,23 @@ mod tests {
         assert_eq!(*log.borrow(), [BoardViewEvent::OpenNote("A.md".into())]);
     }
 
+    #[gpui_kit::test]
+    fn a_double_click_opens_a_note_at_its_subpath_and_a_nested_board(cx: &mut TestAppContext) {
+        let json = r##"{"nodes":[
+            {"id":"n","type":"note","path":"A.md","subpath":"#Goals","x":100,"y":100,"w":100,"h":50},
+            {"id":"b","type":"board","path":"Sub/Child.rboard","x":300,"y":100,"w":100,"h":50}]}"##;
+        let (view, cx, log) = open(json, cx);
+        press(&view, (150.0, 120.0), 2, cx);
+        press(&view, (350.0, 120.0), 2, cx);
+        assert_eq!(
+            *log.borrow(),
+            [
+                BoardViewEvent::OpenNote("A.md#Goals".into()),
+                BoardViewEvent::OpenNote("Sub/Child.rboard".into())
+            ]
+        );
+    }
+
     fn board() -> Board {
         let mut b = Board::default();
         add_text_node(&mut b, 0.0, 0.0, 100.0, 50.0);
@@ -2256,6 +3296,36 @@ mod tests {
         add_shape(&mut b, ShapeKind::Ellipse, 400.0, 0.0, 100.0, 100.0);
         add_shape(&mut b, ShapeKind::Arrow, 0.0, 300.0, 200.0, 0.0);
         b
+    }
+
+    fn edge(id: &str, from: &str, to: &str) -> BoardEdge {
+        BoardEdge {
+            id: id.into(),
+            from: from.into(),
+            to: to.into(),
+            from_side: None,
+            to_side: None,
+            route: EdgeRoute::Straight,
+            from_arrow: false,
+            to_arrow: true,
+            label: None,
+            color: None,
+            extra: Default::default(),
+        }
+    }
+
+    fn group(id: &str, parent: Option<&str>, x: f32, y: f32, w: f32, h: f32) -> BoardNode {
+        BoardNode {
+            id: id.into(),
+            x,
+            y,
+            w,
+            h,
+            color: None,
+            parent: parent.map(String::from),
+            kind: BoardNodeKind::Group { label: id.into() },
+            extra: Default::default(),
+        }
     }
 
     #[test]
@@ -2275,7 +3345,7 @@ mod tests {
     }
 
     #[test]
-    fn hit_test_picks_cards_shapes_and_lines() {
+    fn hit_test_picks_nodes_edges_and_strokes() {
         let mut b = board();
         assert_eq!(
             hit_test(&b, 50.0, 25.0),
@@ -2283,25 +3353,31 @@ mod tests {
         );
         assert_eq!(
             hit_test(&b, 250.0, 50.0),
-            Some(BoardSel::Shape("shape-1".into()))
+            Some(BoardSel::Node("shape-1".into()))
         );
         assert_eq!(
             hit_test(&b, 450.0, 50.0),
-            Some(BoardSel::Shape("shape-2".into()))
+            Some(BoardSel::Node("shape-2".into()))
         );
         // The corner of the ellipse's box is outside the ellipse.
         assert_eq!(hit_test(&b, 402.0, 2.0), None);
         assert_eq!(
             hit_test(&b, 100.0, 302.0),
-            Some(BoardSel::Shape("shape-3".into()))
+            Some(BoardSel::Node("shape-3".into()))
         );
         assert_eq!(hit_test(&b, 100.0, 200.0), None);
+        b.edges.push(edge("e", "shape-1", "shape-2"));
+        assert_eq!(
+            hit_test(&b, 350.0, 51.0),
+            Some(BoardSel::Edge("e".into())),
+            "the edge between the two shapes"
+        );
         let id = add_stroke(&mut b, vec![[0.0, 500.0], [100.0, 500.0]]).unwrap();
         assert_eq!(hit_test(&b, 50.0, 501.0), Some(BoardSel::Stroke(id)));
     }
 
     #[test]
-    fn hit_test_takes_the_card_over_the_shape_under_it() {
+    fn hit_test_takes_the_top_node() {
         let mut b = Board::default();
         add_shape(&mut b, ShapeKind::Rect, 0.0, 0.0, 100.0, 100.0);
         add_text_node(&mut b, 10.0, 10.0, 50.0, 50.0);
@@ -2311,22 +3387,14 @@ mod tests {
         );
         assert_eq!(
             hit_test(&b, 90.0, 90.0),
-            Some(BoardSel::Shape("shape-1".into()))
+            Some(BoardSel::Node("shape-1".into()))
         );
     }
 
     #[test]
     fn groups_hit_on_their_border_only() {
         let mut b = Board::default();
-        b.nodes.push(BoardNode {
-            id: "g".into(),
-            x: 0.0,
-            y: 0.0,
-            w: 400.0,
-            h: 400.0,
-            color: None,
-            kind: BoardNodeKind::Group { label: "G".into() },
-        });
+        b.nodes.push(group("g", None, 0.0, 0.0, 400.0, 400.0));
         assert_eq!(hit_test(&b, 200.0, 200.0), None);
         assert_eq!(hit_test(&b, 200.0, 10.0), Some(BoardSel::Node("g".into())));
         assert_eq!(hit_test(&b, 1.0, 200.0), Some(BoardSel::Node("g".into())));
@@ -2370,14 +3438,24 @@ mod tests {
     }
 
     #[test]
-    fn move_changes_the_origin_of_cards_shapes_and_strokes() {
+    fn add_edge_needs_two_different_nodes() {
+        let mut b = board();
+        assert_eq!(add_edge(&mut b, "node-1", "node-1"), None);
+        assert_eq!(add_edge(&mut b, "node-1", "none"), None);
+        let id = add_edge(&mut b, "shape-1", "node-1").unwrap();
+        assert_eq!(b.edges[0].id, id);
+        assert!(b.edges[0].to_arrow && !b.edges[0].from_arrow);
+    }
+
+    #[test]
+    fn move_changes_the_origin_of_nodes_and_strokes() {
         let mut b = board();
         let node = BoardSel::Node("node-1".into());
         assert!(set_item_origin(&mut b, &node, [10.0, 20.0]));
         assert_eq!(item_origin(&b, &node), Some([10.0, 20.0]));
-        let shape = BoardSel::Shape("shape-1".into());
+        let shape = BoardSel::Node("shape-1".into());
         assert!(set_item_origin(&mut b, &shape, [5.0, 6.0]));
-        assert_eq!((b.shapes[0].x, b.shapes[0].y), (5.0, 6.0));
+        assert_eq!((b.nodes[1].x, b.nodes[1].y), (5.0, 6.0));
         let id = add_stroke(&mut b, vec![[0.0, 0.0], [10.0, 10.0]]).unwrap();
         assert!(set_item_origin(
             &mut b,
@@ -2390,42 +3468,210 @@ mod tests {
             &BoardSel::Node("none".into()),
             [0.0, 0.0]
         ));
+        assert!(!set_item_origin(
+            &mut b,
+            &BoardSel::Edge("e".into()),
+            [0.0, 0.0]
+        ));
     }
 
     #[test]
-    fn delete_removes_an_item_and_the_edges_of_a_card() {
+    fn moving_a_group_moves_the_nodes_inside_it_at_any_depth() {
+        let mut b = Board::default();
+        b.nodes.push(group("outer", None, 0.0, 0.0, 400.0, 400.0));
+        b.nodes
+            .push(group("inner", Some("outer"), 20.0, 20.0, 200.0, 200.0));
+        let leaf = add_text_node(&mut b, 40.0, 40.0, 50.0, 50.0);
+        b.nodes.last_mut().unwrap().parent = Some("inner".into());
+        let loose = add_text_node(&mut b, 500.0, 500.0, 50.0, 50.0);
+        assert!(set_item_origin(
+            &mut b,
+            &BoardSel::Node("outer".into()),
+            [100.0, 50.0]
+        ));
+        let pos = |id: &str| {
+            let n = b.nodes.iter().find(|n| n.id == id).unwrap();
+            (n.x, n.y)
+        };
+        assert_eq!(pos("outer"), (100.0, 50.0));
+        assert_eq!(pos("inner"), (120.0, 70.0));
+        assert_eq!(pos(&leaf), (140.0, 90.0));
+        assert_eq!(pos(&loose), (500.0, 500.0), "a node outside stays");
+    }
+
+    #[test]
+    fn moving_a_group_in_a_parent_cycle_ends() {
+        let mut b = Board::default();
+        b.nodes.push(group("a", Some("b"), 0.0, 0.0, 100.0, 100.0));
+        b.nodes.push(group("b", Some("a"), 10.0, 10.0, 50.0, 50.0));
+        b.nodes
+            .push(group("c", Some("c"), 300.0, 300.0, 50.0, 50.0));
+        assert!(set_item_origin(
+            &mut b,
+            &BoardSel::Node("a".into()),
+            [5.0, 5.0]
+        ));
+        assert_eq!((b.nodes[0].x, b.nodes[1].x), (5.0, 15.0));
+        assert_eq!(b.nodes[2].x, 300.0);
+        assert!(set_item_origin(
+            &mut b,
+            &BoardSel::Node("c".into()),
+            [0.0, 0.0]
+        ));
+        assert_eq!(b.nodes[2].x, 0.0);
+    }
+
+    #[gpui_kit::test]
+    fn dragging_a_group_on_the_board_moves_its_children(cx: &mut TestAppContext) {
+        let json = r#"{"nodes":[
+            {"id":"g","type":"group","label":"G","x":0,"y":0,"w":400,"h":300},
+            {"id":"c","type":"text","text":"in","x":100,"y":100,"w":50,"h":40,"parent":"g"}]}"#;
+        let (view, cx, log) = open(json, cx);
+        drag(&view, (200.0, 2.0), &[(230.0, 22.0), (240.0, 32.0)], cx);
+        let b = board_of(&view, cx);
+        assert_eq!((b.nodes[0].x, b.nodes[0].y), (40.0, 30.0));
+        assert_eq!((b.nodes[1].x, b.nodes[1].y), (140.0, 130.0));
+        settle(cx);
+        assert_eq!(log.borrow().len(), 1);
+    }
+
+    #[test]
+    fn delete_removes_an_item_the_edges_of_a_node_and_the_parent_of_its_children() {
         let mut b = board();
         add_text_node(&mut b, 300.0, 300.0, 10.0, 10.0);
-        b.edges.push(BoardEdge {
-            id: "e".into(),
-            from: "node-1".into(),
-            to: "node-2".into(),
-            label: None,
-            color: None,
-        });
+        b.edges.push(edge("e", "node-1", "node-2"));
+        b.edges.push(edge("e2", "shape-1", "shape-2"));
+        b.nodes[4].parent = Some("node-1".into());
         assert!(delete_item(&mut b, &BoardSel::Node("node-1".into())));
+        assert_eq!(b.edges.len(), 1);
+        assert_eq!(b.nodes.len(), 4);
+        assert_eq!(b.nodes[3].parent, None);
+        assert!(delete_item(&mut b, &BoardSel::Edge("e2".into())));
         assert!(b.edges.is_empty());
-        assert_eq!(b.nodes.len(), 1);
-        assert!(delete_item(&mut b, &BoardSel::Shape("shape-1".into())));
-        assert_eq!(b.shapes.len(), 2);
-        assert!(!delete_item(&mut b, &BoardSel::Shape("shape-1".into())));
+        assert!(delete_item(&mut b, &BoardSel::Node("shape-1".into())));
+        assert_eq!(b.nodes.len(), 3);
+        assert!(!delete_item(&mut b, &BoardSel::Node("shape-1".into())));
     }
 
     #[test]
-    fn edges_run_from_card_edge_to_card_edge() {
+    fn straight_edges_run_from_the_facing_sides() {
         let mut b = Board::default();
         add_text_node(&mut b, 0.0, 0.0, 100.0, 100.0);
         add_text_node(&mut b, 300.0, 0.0, 100.0, 100.0);
-        let e = BoardEdge {
-            id: "e".into(),
-            from: "node-1".into(),
-            to: "node-2".into(),
-            label: None,
-            color: None,
-        };
-        let (a, c) = edge_line(&b, &e).unwrap();
-        assert_eq!(a, [100.0, 50.0]);
-        assert_eq!(c, [300.0, 50.0]);
+        let g = edge_geometry(&b, &edge("e", "node-1", "node-2"), ARROW_HEAD).unwrap();
+        assert_eq!(g.route, vec![[100.0, 50.0], [300.0, 50.0]]);
+        assert_eq!(g.mid, [200.0, 50.0]);
+        let mut below = Board::default();
+        add_text_node(&mut below, 0.0, 0.0, 100.0, 100.0);
+        add_text_node(&mut below, 10.0, 300.0, 100.0, 100.0);
+        let g = edge_geometry(&below, &edge("e", "node-1", "node-2"), ARROW_HEAD).unwrap();
+        assert_eq!(g.route, vec![[50.0, 100.0], [60.0, 300.0]]);
+    }
+
+    #[test]
+    fn explicit_sides_pick_the_anchor_points() {
+        let mut b = Board::default();
+        add_text_node(&mut b, 0.0, 0.0, 100.0, 100.0);
+        add_text_node(&mut b, 300.0, 200.0, 100.0, 100.0);
+        let mut e = edge("e", "node-1", "node-2");
+        e.from_side = Some(EdgeSide::Bottom);
+        e.to_side = Some(EdgeSide::Left);
+        let g = edge_geometry(&b, &e, ARROW_HEAD).unwrap();
+        assert_eq!(g.route, vec![[50.0, 100.0], [300.0, 250.0]]);
+    }
+
+    #[test]
+    fn elbow_edges_are_orthogonal_and_leave_by_their_sides() {
+        let mut b = Board::default();
+        add_text_node(&mut b, 0.0, 0.0, 100.0, 100.0);
+        add_text_node(&mut b, 300.0, 200.0, 100.0, 100.0);
+        let mut e = edge("e", "node-1", "node-2");
+        e.route = EdgeRoute::Elbow;
+        e.from_side = Some(EdgeSide::Right);
+        e.to_side = Some(EdgeSide::Left);
+        let g = edge_geometry(&b, &e, ARROW_HEAD).unwrap();
+        assert_eq!(
+            g.route,
+            vec![[100.0, 50.0], [200.0, 50.0], [200.0, 250.0], [300.0, 250.0]]
+        );
+        e.from_side = Some(EdgeSide::Bottom);
+        e.to_side = Some(EdgeSide::Top);
+        let g = edge_geometry(&b, &e, ARROW_HEAD).unwrap();
+        assert_eq!(
+            g.route,
+            vec![[50.0, 100.0], [50.0, 150.0], [350.0, 150.0], [350.0, 200.0]]
+        );
+        for w in g.route.windows(2) {
+            assert!(w[0][0] == w[1][0] || w[0][1] == w[1][1], "axis aligned");
+        }
+        e.from_side = Some(EdgeSide::Right);
+        e.to_side = Some(EdgeSide::Top);
+        let g = edge_geometry(&b, &e, ARROW_HEAD).unwrap();
+        assert_eq!(g.route, vec![[100.0, 50.0], [350.0, 50.0], [350.0, 200.0]]);
+    }
+
+    #[test]
+    fn curved_edges_sample_a_smooth_curve_that_leaves_along_its_sides() {
+        let mut b = Board::default();
+        add_text_node(&mut b, 0.0, 0.0, 100.0, 100.0);
+        add_text_node(&mut b, 400.0, 300.0, 100.0, 100.0);
+        let mut e = edge("e", "node-1", "node-2");
+        e.route = EdgeRoute::Curved;
+        e.from_side = Some(EdgeSide::Right);
+        e.to_side = Some(EdgeSide::Left);
+        let g = edge_geometry(&b, &e, ARROW_HEAD).unwrap();
+        assert_eq!(g.route.len(), CURVE_STEPS + 1);
+        assert_eq!(g.route[0], [100.0, 50.0]);
+        assert_eq!(*g.route.last().unwrap(), [400.0, 350.0]);
+        assert!(g.route[1][0] > 100.0 && (g.route[1][1] - 50.0).abs() < 25.0);
+        let n = g.route.len();
+        assert!(g.route[n - 2][0] < 400.0, "it arrives from the left");
+        let tip = g.heads[0][1];
+        assert_eq!(tip, [400.0, 350.0]);
+        assert!(g.heads[0][0][0] < 400.0 && g.heads[0][2][0] < 400.0);
+    }
+
+    #[test]
+    fn arrow_heads_follow_the_arrow_flags_and_the_end_tangent() {
+        let mut b = Board::default();
+        add_text_node(&mut b, 0.0, 0.0, 100.0, 100.0);
+        add_text_node(&mut b, 300.0, 0.0, 100.0, 100.0);
+        let mut e = edge("e", "node-1", "node-2");
+        let g = edge_geometry(&b, &e, 10.0).unwrap();
+        assert_eq!(g.heads.len(), 1);
+        assert_eq!(g.heads[0][1], [300.0, 50.0]);
+        assert!(g.heads[0][0][0] < 300.0 && g.heads[0][2][0] < 300.0);
+        e.to_arrow = false;
+        assert!(edge_geometry(&b, &e, 10.0).unwrap().heads.is_empty());
+        e.from_arrow = true;
+        let g = edge_geometry(&b, &e, 10.0).unwrap();
+        assert_eq!(g.heads[0][1], [100.0, 50.0]);
+        assert!(g.heads[0][0][0] > 100.0);
+        let mut low = Board::default();
+        add_text_node(&mut low, 0.0, 0.0, 100.0, 100.0);
+        add_text_node(&mut low, 300.0, 200.0, 100.0, 100.0);
+        let mut e = edge("e", "node-1", "node-2");
+        e.route = EdgeRoute::Elbow;
+        e.to_side = Some(EdgeSide::Top);
+        let g = edge_geometry(&low, &e, 10.0).unwrap();
+        let tip = g.heads.iter().find(|h| h[1] == [350.0, 200.0]).unwrap();
+        assert!(
+            tip[0][1] < 200.0 && tip[2][1] < 200.0,
+            "it points down into the top side"
+        );
+    }
+
+    #[test]
+    fn an_edge_with_a_missing_node_has_no_geometry() {
+        let b = board();
+        assert!(edge_geometry(&b, &edge("e", "node-1", "gone"), ARROW_HEAD).is_none());
+    }
+
+    #[test]
+    fn routes_cycle_straight_elbow_curved() {
+        assert_eq!(next_route(EdgeRoute::Straight), EdgeRoute::Elbow);
+        assert_eq!(next_route(EdgeRoute::Elbow), EdgeRoute::Curved);
+        assert_eq!(next_route(EdgeRoute::Curved), EdgeRoute::Straight);
     }
 
     #[test]
@@ -2439,6 +3685,531 @@ mod tests {
             1
         );
         assert!(arrow_head([0.0, 0.0], [0.0, 0.0], 10.0).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn the_edge_tool_joins_a_shape_to_a_note_and_r_cycles_the_route(cx: &mut TestAppContext) {
+        let json = format!(
+            r#"{{"nodes":[{},{{"id":"n","type":"note","path":"A.md","x":300,"y":0,"w":100,"h":60}}]}}"#,
+            shape_node("s", 0.0, 0.0, 100.0, 60.0)
+        );
+        let (view, cx, log) = open(&json, cx);
+        view.update(cx, |v, cx| v.set_tool(BoardTool::Edge, cx));
+        drag(&view, (50.0, 30.0), &[(200.0, 30.0), (350.0, 30.0)], cx);
+        let b = board_of(&view, cx);
+        assert_eq!(b.edges.len(), 1);
+        assert_eq!(
+            (b.edges[0].from.as_str(), b.edges[0].to.as_str()),
+            ("s", "n")
+        );
+        assert_eq!(b.edges[0].route, EdgeRoute::Straight);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selected.clone()),
+            Some(BoardSel::Edge(b.edges[0].id.clone()))
+        );
+        assert_eq!(view.read_with(cx, |v, _| v.tool), BoardTool::Select);
+
+        cx.simulate_keystrokes("r");
+        assert_eq!(board_of(&view, cx).edges[0].route, EdgeRoute::Elbow);
+        cx.simulate_keystrokes("r");
+        assert_eq!(board_of(&view, cx).edges[0].route, EdgeRoute::Curved);
+        cx.simulate_keystrokes("r");
+        assert_eq!(board_of(&view, cx).edges[0].route, EdgeRoute::Straight);
+        cx.simulate_keystrokes("r");
+        settle(cx);
+        let BoardViewEvent::Save(text) = log.borrow().last().cloned().unwrap() else {
+            panic!("a save")
+        };
+        assert_eq!(parse_board(&text).unwrap().edges[0].route, EdgeRoute::Elbow);
+
+        cx.simulate_keystrokes("delete");
+        assert!(board_of(&view, cx).edges.is_empty());
+        assert_eq!(board_of(&view, cx).nodes.len(), 2);
+    }
+
+    #[gpui_kit::test]
+    fn an_edge_needs_a_node_at_both_ends(cx: &mut TestAppContext) {
+        let json = format!(
+            r#"{{"nodes":[{}]}}"#,
+            shape_node("s", 0.0, 0.0, 100.0, 60.0)
+        );
+        let (view, cx, _) = open(&json, cx);
+        view.update(cx, |v, cx| v.set_tool(BoardTool::Edge, cx));
+        drag(&view, (50.0, 30.0), &[(500.0, 400.0)], cx);
+        assert!(board_of(&view, cx).edges.is_empty());
+        view.update(cx, |v, cx| v.set_tool(BoardTool::Edge, cx));
+        drag(&view, (500.0, 400.0), &[(50.0, 30.0)], cx);
+        assert!(board_of(&view, cx).edges.is_empty());
+        view.update(cx, |v, cx| v.set_tool(BoardTool::Edge, cx));
+        drag(&view, (50.0, 30.0), &[(60.0, 40.0)], cx);
+        assert!(board_of(&view, cx).edges.is_empty(), "not to itself");
+    }
+
+    #[gpui_kit::test]
+    fn a_click_on_an_edge_selects_it(cx: &mut TestAppContext) {
+        let json = format!(
+            r#"{{"nodes":[{},{}],"edges":[{{"id":"e","from":"a","to":"b"}}]}}"#,
+            shape_node("a", 0.0, 0.0, 100.0, 60.0),
+            shape_node("b", 300.0, 0.0, 100.0, 60.0)
+        );
+        let (view, cx, _) = open(&json, cx);
+        press(&view, (200.0, 30.0), 1, cx);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selected.clone()),
+            Some(BoardSel::Edge("e".into()))
+        );
+    }
+
+    #[test]
+    fn note_excerpts_pick_a_heading_a_block_or_the_top() {
+        let note = "---\ntitle: x\n---\n# Top\nintro\n\n## Goals\nship it\nship more\n\n### Sub\ndeep\n\n## Other\nelse\n\nA quote ^abc\n\nline one\nline two ^blk\n";
+        assert_eq!(
+            note_excerpt(note, Some("#Goals")),
+            ["ship it", "ship more", "### Sub", "deep"]
+        );
+        assert_eq!(
+            note_excerpt(note, Some("#goals ")),
+            ["ship it", "ship more", "### Sub", "deep"]
+        );
+        assert_eq!(note_excerpt(note, Some("#^abc")), ["A quote"]);
+        assert_eq!(note_excerpt(note, Some("#^blk")), ["line one", "line two"]);
+        assert_eq!(note_excerpt(note, None)[0], "# Top");
+        assert_eq!(note_excerpt(note, Some("#Missing"))[0], "# Top");
+        assert_eq!(note_excerpt(note, Some("#^none"))[0], "# Top");
+        assert!(note_excerpt(note, None).len() <= NOTE_LINES);
+        assert_eq!(note_target("A.md", Some("#Goals")), "A.md#Goals");
+        assert_eq!(note_target("A.md", Some("^b")), "A.md#^b");
+        assert_eq!(note_target("A.md", None), "A.md");
+    }
+
+    const ALL_KINDS: &str = r##"{"version":1,"nodes":[
+        {"id":"t","type":"text","text":"hello","x":0,"y":0,"w":120,"h":60},
+        {"id":"n","type":"note","path":"Notes/Spec.md","subpath":"#Goals","x":200,"y":0,"w":240,"h":120},
+        {"id":"m","type":"block","lang":"mermaid","source":"flowchart LR\n  A --> B","x":0,"y":150,"w":300,"h":200},
+        {"id":"q","type":"block","lang":"query","source":"from: Notes","x":320,"y":150,"w":300,"h":200},
+        {"id":"r","type":"block","lang":"rust","source":"fn main() {}","x":640,"y":150,"w":200,"h":100},
+        {"id":"b","type":"board","path":"Sub/Child.rboard","x":0,"y":400,"w":200,"h":150},
+        {"id":"f","type":"file","path":"img/pic.png","x":220,"y":400,"w":120,"h":90},
+        {"id":"l","type":"link","url":"https://example.org","x":360,"y":400,"w":140,"h":40},
+        {"id":"g","type":"group","label":"Group","x":-20,"y":-20,"w":900,"h":600},
+        {"id":"s","type":"shape","shape":"diamond","label":"Branch","x":520,"y":0,"w":120,"h":100},
+        {"id":"u","type":"future_plugin","x":660,"y":0,"w":90,"h":40,"payload":{"nested":[1,2]},"flag":false}],
+        "edges":[{"id":"e","from":"t","to":"n","route":"curved","label":"reads"}]}"##;
+
+    fn set_ctx(view: &Entity<BoardView>, ctx: BoardContext, cx: &mut VisualTestContext) {
+        view.update(cx, |v, cx| {
+            v.set_context(ctx);
+            cx.notify();
+        });
+        draw(cx);
+    }
+
+    fn vault_context() -> BoardContext {
+        let peek: PeekNote = Rc::new(|path| match path {
+            "Notes/Spec.md" => Some("# Spec\nintro\n\n## Goals\nship it\n".to_string()),
+            "Sub/Child.rboard" => Some(
+                r#"{"nodes":[{"id":"a","type":"text","text":"x","x":0,"y":0,"w":50,"h":50}]}"#
+                    .to_string(),
+            ),
+            _ => None,
+        });
+        let query: QueryProvider = Rc::new(|| QueryData {
+            rev: 1,
+            notes: Rc::new(vec![rnote_core::QueryNote {
+                path: "Notes/Spec.md".into(),
+                title: "Spec".into(),
+                props: Vec::new(),
+                tags: Vec::new(),
+            }]),
+            truncated: None,
+        });
+        BoardContext {
+            vault_root: None,
+            path: "arch.rboard".into(),
+            peek: Some(peek),
+            query: Some(query),
+            vault_rev: 0,
+        }
+    }
+
+    #[gpui_kit::test]
+    fn every_kind_of_node_renders_and_unknown_nodes_survive_a_save(cx: &mut TestAppContext) {
+        let (view, cx, log) = open(ALL_KINDS, cx);
+        set_ctx(&view, vault_context(), cx);
+        draw(cx);
+        draw(cx);
+        view.update(cx, |v, _| {
+            assert!(v.block_cache.len() >= 2, "mermaid and query rendered");
+            assert_eq!(
+                v.excerpts[&("Notes/Spec.md".to_string(), Some("#Goals".to_string()))]
+                    .as_deref()
+                    .map(|l| l.as_slice()),
+                Some(["ship it".to_string()].as_slice())
+            );
+            assert!(v.nested["Sub/Child.rboard"].is_some());
+        });
+        view.update(cx, |v, _| v.zoom = 0.3);
+        draw(cx);
+        view.update(cx, |v, _| v.zoom = 3.0);
+        draw(cx);
+        view.update(cx, |v, _| v.zoom = 1.0);
+        set_ctx(&view, BoardContext::default(), cx);
+        view.update(cx, |v, cx| {
+            v.finish_draw(BoardTool::Rect, [900.0, 900.0], [950.0, 950.0], cx);
+        });
+        settle(cx);
+        let BoardViewEvent::Save(text) = log.borrow().last().cloned().unwrap() else {
+            panic!("a save")
+        };
+        let saved = parse_board(&text).unwrap();
+        let unknown = saved.nodes.iter().find(|n| n.id == "u").unwrap();
+        assert_eq!(
+            unknown.kind,
+            BoardNodeKind::Unknown {
+                node_type: "future_plugin".into(),
+                fields: [
+                    ("flag".to_string(), serde_json::json!(false)),
+                    ("payload".to_string(), serde_json::json!({"nested": [1, 2]})),
+                ]
+                .into()
+            }
+        );
+        assert_eq!(saved.nodes.len(), 12);
+        assert_eq!(saved.edges[0].label.as_deref(), Some("reads"));
+    }
+
+    #[gpui_kit::test]
+    fn a_note_node_without_its_note_says_so(cx: &mut TestAppContext) {
+        let json =
+            r#"{"nodes":[{"id":"n","type":"note","path":"Gone.md","x":0,"y":0,"w":200,"h":100}]}"#;
+        let (view, cx, _) = open(json, cx);
+        set_ctx(&view, vault_context(), cx);
+        draw(cx);
+        view.update(cx, |v, _| {
+            assert_eq!(v.excerpts[&("Gone.md".to_string(), None)], None);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_file_node_shows_a_vault_image(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("rnote-board-img-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("img")).unwrap();
+        std::fs::write(dir.join("img/pic.png"), b"not really a png").unwrap();
+        let json = r#"{"nodes":[
+            {"id":"f","type":"file","path":"img/pic.png","x":0,"y":0,"w":120,"h":90},
+            {"id":"d","type":"file","path":"docs/a.pdf","x":200,"y":0,"w":120,"h":90}]}"#;
+        let (view, cx, _) = open(json, cx);
+        let mut ctx = vault_context();
+        ctx.vault_root = Some(dir.clone());
+        set_ctx(&view, ctx, cx);
+        draw(cx);
+        view.update(cx, |v, _| {
+            assert!(v.images["img/pic.png"].is_some());
+            assert!(v.images["docs/a.pdf"].is_none());
+        });
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[gpui_kit::test]
+    fn a_nested_board_shows_one_level(cx: &mut TestAppContext) {
+        let json = r#"{"nodes":[{"id":"b","type":"board","path":"Sub/Child.rboard","x":0,"y":0,"w":200,"h":150}]}"#;
+        let (view, cx, _) = open(json, cx);
+        set_ctx(&view, vault_context(), cx);
+        draw(cx);
+        view.update(cx, |v, _| {
+            assert_eq!(v.nested.len(), 1);
+            assert_eq!(v.referenced_paths(), ["Sub/Child.rboard"]);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_press_on_a_mermaid_block_selects_it_and_a_double_press_edits_its_source(
+        cx: &mut TestAppContext,
+    ) {
+        let json = r#"{"nodes":[{"id":"m","type":"block","lang":"mermaid","source":"flowchart LR\n  A --> B","x":0,"y":0,"w":300,"h":200}]}"#;
+        let (view, cx, _) = open(json, cx);
+        draw(cx);
+        press(&view, (150.0, 100.0), 1, cx);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selected.clone()),
+            Some(BoardSel::Node("m".into()))
+        );
+        press(&view, (150.0, 100.0), 1, cx);
+        assert!(editing(&view, cx), "two quick presses edit the source");
+    }
+
+    #[gpui_kit::test]
+    fn a_double_click_on_text_edits_inline_and_escape_commits(cx: &mut TestAppContext) {
+        let (view, cx, log) = open(CARD, cx);
+        press(&view, (150.0, 120.0), 2, cx);
+        assert!(editing(&view, cx));
+        draw(cx);
+        cx.simulate_input("bc");
+        draw(cx);
+        cx.simulate_keystrokes("escape");
+        assert!(!editing(&view, cx), "escape unmounts the field");
+        let BoardNodeKind::Text { text } = board_of(&view, cx).nodes[0].kind.clone() else {
+            panic!("a text node")
+        };
+        assert!(text.contains('a') && text.contains("bc"), "{text:?}");
+        settle(cx);
+        assert_eq!(log.borrow().len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn shortcuts_do_not_fire_while_a_field_is_open(cx: &mut TestAppContext) {
+        let (view, cx, _) = open(CARD, cx);
+        press(&view, (150.0, 120.0), 2, cx);
+        draw(cx);
+        let zoom = view.read_with(cx, |v, _| v.zoom);
+        cx.simulate_input("r+-0");
+        cx.simulate_keystrokes("backspace");
+        assert!(editing(&view, cx));
+        assert_eq!(view.read_with(cx, |v, _| v.zoom), zoom);
+        assert_eq!(
+            board_of(&view, cx).nodes.len(),
+            1,
+            "delete did not remove the node"
+        );
+        cx.simulate_keystrokes("delete");
+        assert_eq!(board_of(&view, cx).nodes.len(), 1);
+        cx.simulate_keystrokes("escape");
+        let BoardNodeKind::Text { text } = board_of(&view, cx).nodes[0].kind.clone() else {
+            panic!("a text node")
+        };
+        assert!(text.contains("r+-"), "{text:?}");
+    }
+
+    #[gpui_kit::test]
+    fn a_click_outside_commits_the_field(cx: &mut TestAppContext) {
+        let (view, cx, _) = open(CARD, cx);
+        press(&view, (150.0, 120.0), 2, cx);
+        draw(cx);
+        cx.simulate_input("zz");
+        press(&view, (600.0, 400.0), 1, cx);
+        assert!(!editing(&view, cx));
+        let BoardNodeKind::Text { text } = board_of(&view, cx).nodes[0].kind.clone() else {
+            panic!("a text node")
+        };
+        assert!(text.contains("zz"), "{text:?}");
+    }
+
+    #[gpui_kit::test]
+    fn typing_in_an_inline_field_makes_the_board_dirty(cx: &mut TestAppContext) {
+        let (view, cx, _) = open(CARD, cx);
+        press(&view, (150.0, 120.0), 2, cx);
+        draw(cx);
+        assert!(editing(&view, cx));
+        assert!(
+            !view.read_with(cx, |v, _| v.is_dirty()),
+            "nothing typed yet"
+        );
+        cx.simulate_input("X");
+        draw(cx);
+        assert!(view.read_with(cx, |v, _| v.is_dirty()));
+        cx.simulate_keystrokes("escape");
+        settle(cx);
+        view.update(cx, |v, cx| v.saved("h1".into(), cx));
+        assert!(!view.read_with(cx, |v, _| v.is_dirty()));
+    }
+
+    #[gpui_kit::test]
+    fn a_disk_change_while_typing_is_a_conflict_and_keeps_the_field(cx: &mut TestAppContext) {
+        let (view, cx, _) = open(CARD, cx);
+        press(&view, (150.0, 120.0), 2, cx);
+        draw(cx);
+        cx.simulate_input("X");
+        draw(cx);
+        let typed = view.read_with(cx, |v, cx| {
+            v.edit.as_ref().unwrap().state.read(cx).value().to_string()
+        });
+        assert!(typed.contains('X'), "{typed:?}");
+        view.update(cx, |v, cx| v.disk_changed(&theirs(), "h1", cx));
+        assert!(view.read_with(cx, |v, _| v.has_conflict()));
+        assert!(editing(&view, cx), "the field stays open");
+        let after = view.read_with(cx, |v, cx| {
+            v.edit.as_ref().unwrap().state.read(cx).value().to_string()
+        });
+        assert_eq!(after, typed);
+        assert_eq!(
+            board_of(&view, cx).nodes[0].id,
+            "n",
+            "the disk text is not adopted"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_flush_commits_an_open_field_and_saves_what_was_typed(cx: &mut TestAppContext) {
+        let (view, cx, log) = open(CARD, cx);
+        press(&view, (150.0, 120.0), 2, cx);
+        draw(cx);
+        cx.simulate_input("XY");
+        draw(cx);
+        assert!(log.borrow().is_empty());
+        view.update(cx, |v, cx| v.flush(cx));
+        assert!(!editing(&view, cx));
+        let saved = log.borrow().clone();
+        let [BoardViewEvent::Save(text)] = saved.as_slice() else {
+            panic!("one save, got {saved:?}")
+        };
+        let BoardNodeKind::Text { text } = parse_board(text).unwrap().nodes[0].kind.clone() else {
+            panic!("a text node")
+        };
+        assert!(text.contains("XY"), "{text:?}");
+    }
+
+    #[gpui_kit::test]
+    fn the_save_pause_does_not_close_a_field_being_typed_in(cx: &mut TestAppContext) {
+        let (view, cx, log) = open("{}", cx);
+        view.update(cx, |v, cx| v.set_tool(BoardTool::Text, cx));
+        drag(&view, (50.0, 50.0), &[], cx);
+        draw(cx);
+        assert!(editing(&view, cx));
+        settle(cx);
+        assert!(editing(&view, cx), "the timer leaves the field open");
+        assert_eq!(log.borrow().len(), 1, "the new card is saved");
+    }
+
+    #[gpui_kit::test]
+    fn dragging_a_group_moves_nodes_inside_its_box_with_or_without_a_parent(
+        cx: &mut TestAppContext,
+    ) {
+        let json = r#"{"nodes":[
+            {"id":"g","type":"group","label":"G","x":0,"y":0,"w":400,"h":300},
+            {"id":"in","type":"text","text":"in","x":100,"y":100,"w":50,"h":40},
+            {"id":"kid","type":"text","text":"kid","x":420,"y":100,"w":50,"h":40,"parent":"g"},
+            {"id":"out","type":"text","text":"out","x":600,"y":500,"w":50,"h":40}]}"#;
+        let (view, cx, _) = open(json, cx);
+        drag(&view, (200.0, 2.0), &[(230.0, 22.0), (240.0, 32.0)], cx);
+        let b = board_of(&view, cx);
+        let pos = |id: &str| {
+            let n = b.nodes.iter().find(|n| n.id == id).unwrap();
+            (n.x, n.y)
+        };
+        assert_eq!(pos("g"), (40.0, 30.0));
+        assert_eq!(pos("in"), (140.0, 130.0), "inside the box, no parent");
+        assert_eq!(pos("kid"), (460.0, 130.0), "a named child");
+        assert_eq!(pos("out"), (600.0, 500.0));
+    }
+
+    #[test]
+    fn group_members_hold_children_nodes_by_center_and_whole_groups() {
+        let mut b = Board::default();
+        b.nodes.push(group("g", None, 0.0, 0.0, 400.0, 300.0));
+        b.nodes.push(group("inner", None, 10.0, 10.0, 100.0, 100.0));
+        b.nodes.push(group("big", None, -50.0, -50.0, 900.0, 900.0));
+        for (id, parent, x) in [
+            ("a", Some("inner"), 500.0),
+            ("b", None, 300.0),
+            ("c", None, 390.0),
+        ] {
+            let mut n = group(id, parent, x, 100.0, 50.0, 40.0);
+            n.kind = BoardNodeKind::Text { text: id.into() };
+            b.nodes.push(n);
+        }
+        let mut members: Vec<String> = group_members(&b, "g").into_iter().collect();
+        members.sort();
+        assert_eq!(
+            members,
+            ["a", "b", "inner"],
+            "c has its center outside, big is not inside"
+        );
+    }
+
+    #[test]
+    fn a_card_inside_a_later_shape_is_hit_before_the_shape() {
+        let mut b = Board::default();
+        add_text_node(&mut b, 50.0, 50.0, 100.0, 60.0);
+        let shape = add_shape(&mut b, ShapeKind::Rect, 0.0, 0.0, 300.0, 200.0);
+        assert_eq!(
+            hit_test(&b, 80.0, 80.0),
+            Some(BoardSel::Node("node-1".into())),
+            "the card paints over the shape"
+        );
+        assert_eq!(
+            hit_test(&b, 250.0, 150.0),
+            Some(BoardSel::Node(shape.clone()))
+        );
+        assert_eq!(
+            node_at(&b, [80.0, 80.0], 0.0).map(|n| n.id.as_str()),
+            Some("node-1")
+        );
+        assert_eq!(
+            node_at(&b, [250.0, 150.0], 0.0).map(|n| n.id.as_str()),
+            Some(shape.as_str())
+        );
+    }
+
+    #[gpui_kit::test]
+    fn dragging_an_edge_does_not_make_the_board_dirty(cx: &mut TestAppContext) {
+        let json = format!(
+            r#"{{"nodes":[{},{}],"edges":[{{"id":"e","from":"a","to":"b"}}]}}"#,
+            shape_node("a", 0.0, 0.0, 100.0, 60.0),
+            shape_node("b", 300.0, 0.0, 100.0, 60.0)
+        );
+        let (view, cx, log) = open(&json, cx);
+        drag(&view, (200.0, 30.0), &[(210.0, 60.0), (220.0, 90.0)], cx);
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selected.clone()),
+            Some(BoardSel::Edge("e".into()))
+        );
+        assert!(!view.read_with(cx, |v, _| v.is_dirty()));
+        settle(cx);
+        assert!(log.borrow().is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_double_click_on_a_line_or_an_arrow_opens_no_label_field(cx: &mut TestAppContext) {
+        let json = r#"{"nodes":[
+            {"id":"l","type":"shape","shape":"line","x":0,"y":100,"w":200,"h":0},
+            {"id":"r","type":"shape","shape":"arrow","x":0,"y":300,"w":200,"h":0}]}"#;
+        let (view, cx, _) = open(json, cx);
+        press(&view, (100.0, 100.0), 2, cx);
+        assert!(!editing(&view, cx));
+        press(&view, (100.0, 300.0), 2, cx);
+        assert!(!editing(&view, cx));
+        assert_eq!(
+            view.read_with(cx, |v, _| v.selected.clone()),
+            Some(BoardSel::Node("r".into()))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn the_note_and_board_caches_clear_only_when_the_vault_changes(cx: &mut TestAppContext) {
+        let json = r#"{"nodes":[{"id":"b","type":"board","path":"Sub/Child.rboard","x":0,"y":0,"w":200,"h":150}]}"#;
+        let (view, cx, _) = open(json, cx);
+        set_ctx(&view, vault_context(), cx);
+        view.update(cx, |v, _| {
+            assert_eq!(v.nested.len(), 1);
+            v.nested.insert("marker".into(), None);
+        });
+        set_ctx(&view, vault_context(), cx);
+        view.read_with(cx, |v, _| assert!(v.nested.contains_key("marker")));
+        let moved = BoardContext {
+            vault_rev: 1,
+            ..vault_context()
+        };
+        set_ctx(&view, moved, cx);
+        view.read_with(cx, |v, _| assert!(!v.nested.contains_key("marker")));
+    }
+
+    #[gpui_kit::test]
+    fn a_shape_label_is_one_line_and_enter_keeps_it(cx: &mut TestAppContext) {
+        let json = format!(
+            r#"{{"nodes":[{}]}}"#,
+            shape_node("s", 100.0, 100.0, 100.0, 60.0)
+        );
+        let (view, cx, _) = open(&json, cx);
+        press(&view, (150.0, 130.0), 2, cx);
+        assert!(editing(&view, cx));
+        draw(cx);
+        cx.simulate_input("Yes");
+        cx.simulate_keystrokes("enter");
+        assert!(!editing(&view, cx));
+        let BoardNodeKind::Shape { label, .. } = board_of(&view, cx).nodes[0].kind.clone() else {
+            panic!("a shape")
+        };
+        assert_eq!(label.as_deref(), Some("Yes"));
     }
 
     #[test]

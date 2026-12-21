@@ -240,13 +240,18 @@ Snapshots are fetched from the engine's snapshot store on demand when not alread
 
 ## In a board
 
-A board is a `.rboard` file: cards, shapes and pen strokes on an endless page.
+A board is a `.rboard` file: nodes, edges and pen strokes on an endless page.
+A node is a text card, a note, a block, another board, a file, a link, a group or a shape (Rect, Ellipse, Diamond, Arrow, Line).
+A note node shows the lines of its note, or only the lines under its `#Heading` or the block with its `^id`.
+A block node draws a `mermaid`, `query`, `base` or `typst` block like a note does, and shows any other language as code.
+A board node shows a small picture of another board, and a file node shows an image from the vault.
+An edge joins any two nodes, for example a shape and a note, or a block and another board.
 Cmd+K lists "New Board", which makes `Untitled.rboard` in the vault root and opens it, and "Import Canvas or Excalidraw", which asks for a `.canvas`, `.excalidraw` or `.excalidraw.md` file and makes a board of it.
 Put `![[name.rboard]]` on its own line in a note to show a small picture of the board there.
 A click on the picture opens the board; Cmd+click opens it in a split.
 
-The bar over the board has the tools Select, Text, Rect, Ellipse, Arrow and Pen, then Fit, zoom out, the zoom and zoom in.
-Delete shows when an item is picked.
+The bar over the board has the tools Select, Text, Block, Rect, Ellipse, Diamond, Edge and Pen, then Fit, zoom out, the zoom and zoom in.
+Route and Delete show when an item is picked.
 A board saves 0.4 seconds after the last change.
 
 | Key or mouse | Action |
@@ -257,13 +262,20 @@ A board saves 0.4 seconds after the last change.
 | + or - | Zoom in or out |
 | 0 | Fit the whole board in the pane |
 | Click on an item | Pick it (the Select tool) |
-| Drag a picked card or shape | Move it |
-| Backspace or Delete | Remove the picked item, and the edges of a card |
-| Double-click on a text card | Type in it; Escape stops |
-| Double-click or Cmd+click on a note card | Open the note |
-| Drag with Text, Rect, Ellipse or Arrow | Make a card or shape of that size (a click makes the default size) |
+| Drag a picked node | Move it; a group takes the nodes inside it along |
+| Drag the square at the corner of a picked node | Resize it |
+| Backspace or Delete | Remove the picked node, edge or stroke, and the edges of a node |
+| Double-click on a text card, a shape or a block | Type in it (the text, the label or the source); Escape or a click outside keeps it; Enter keeps a shape label |
+| Double-click or Cmd+click on a note node | Open the note, at its heading or block |
+| Double-click or Cmd+click on a board node | Open the board |
+| Click on a row of a `query` block | Open that note |
+| Drag with Text, Block, Rect, Ellipse or Diamond | Make a node of that size (a click makes the default size; a new block starts as a small `mermaid` diagram) |
+| Drag with Edge from a node to another node | Join them with an edge |
+| R, with an edge picked | Change its route: Straight, Elbow, Curved |
 | Drag with Pen | Draw a stroke; it saves when you let go |
 | Escape | Drop the pick and go back to Select |
+
+Shortcut keys (Delete, R, +, - and 0) type text while a text card, a shape or a block is open for typing.
 
 ## What's next
 
