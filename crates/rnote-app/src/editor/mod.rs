@@ -4,6 +4,7 @@
 
 pub mod bench;
 mod blocks;
+mod custom_blocks;
 mod find;
 mod layout;
 mod markdown_edit;
@@ -40,6 +41,7 @@ use crate::style::{
 };
 use crate::theme::{self, Look, Palette};
 use blocks::{CalloutKind, EmbedKind};
+use custom_blocks::{BlockCache, BlockContext, BlockRegistry, BlockStyle, RenderedBlock};
 use find::Find;
 use layout::{LaidLine, LineCache, LinkTarget, Show, TaskBox};
 use markdown_edit::{EnterAction, Trigger, TriggerKind};
@@ -243,6 +245,13 @@ enum Overlay {
     },
     /// An embedded image or note, from `y` to the end of its room.
     Embed { y: Pixels, block: EmbedBlock },
+    /// The rendered block of the fence that opens on line `fence_start`, from `y` to the
+    /// end of its room.
+    CustomBlock {
+        y: Pixels,
+        block: RenderedBlock,
+        fence_start: usize,
+    },
 }
 
 /// What the editor needs to draw embedded images and notes.
@@ -251,6 +260,18 @@ struct EmbedContext {
     root: Option<PathBuf>,
     note_path: String,
     peek: Option<PeekNote>,
+}
+
+/// Gives the vault's notes for `query` blocks and a number that changes whenever they do.
+pub type QueryProvider = Rc<dyn Fn() -> QueryData>;
+
+/// The notes that `query` blocks read.
+pub struct QueryData {
+    /// Changes whenever `notes` do.
+    pub rev: u64,
+    pub notes: Rc<Vec<rnote_core::QueryNote>>,
+    /// The vault's note count when `notes` holds only the part that was read.
+    pub truncated: Option<usize>,
 }
 
 /// Gives the text of the note that a link target names, when it is loaded.
@@ -370,6 +391,9 @@ pub struct EditorView {
     embed_boards: HashMap<String, Option<Rc<Board>>>,
     hide_front_matter: bool,
     source_mode: bool,
+    blocks: BlockRegistry,
+    block_cache: BlockCache,
+    query: Option<QueryProvider>,
     _subs: Vec<Subscription>,
 }
 
@@ -478,6 +502,9 @@ impl EditorView {
             embed_boards: HashMap::new(),
             hide_front_matter: false,
             source_mode: false,
+            blocks: BlockRegistry::builtin(),
+            block_cache: BlockCache::default(),
+            query: None,
             find_origin: 0,
             _subs: subs,
         }
@@ -690,6 +717,11 @@ impl EditorView {
         };
         self.embed_notes.clear();
         self.embed_boards.clear();
+    }
+
+    /// Sets where `query` blocks read the vault's notes. The next frame draws them.
+    pub fn set_query_provider(&mut self, provider: Option<QueryProvider>) {
+        self.query = provider;
     }
 
     /// A new head height; a view at the top of the old head stays at the top, so a new
@@ -1250,6 +1282,22 @@ impl EditorView {
         Some(l.laid.wrapped.font_size())
     }
 
+    /// The path and cells of each row of the first table block in view.
+    #[cfg(test)]
+    pub fn query_table_in_view(&self) -> Option<Vec<(String, Vec<String>)>> {
+        self.frame.overlays.iter().find_map(|o| match o {
+            Overlay::CustomBlock {
+                block: RenderedBlock::Table { rows, .. },
+                ..
+            } => Some(
+                rows.iter()
+                    .map(|r| (r.path.clone(), r.cells.clone()))
+                    .collect(),
+            ),
+            _ => None,
+        })
+    }
+
     /// False in the off half of a blink.
     #[cfg(test)]
     pub fn caret_visible(&self) -> bool {
@@ -1318,7 +1366,14 @@ impl EditorView {
     fn show_of(&mut self, ix: usize, text: &str, line: Range<usize>) -> Show {
         if let Some(r) = self.verbatim_range(ix) {
             return match self.code_fence(&r) {
-                Some(lang) => Show::Code(lang),
+                Some(lang) => {
+                    let extra = if ix + 1 == r.end {
+                        self.custom_block(&r, lang.as_deref()).map_or(0, |(_, h)| h)
+                    } else {
+                        0
+                    };
+                    Show::Code(lang, extra)
+                }
                 None => Show::Verbatim,
             };
         }
@@ -1340,6 +1395,53 @@ impl EditorView {
             Some(h) => Show::Embed(h),
             None => Show::Preview,
         }
+    }
+
+    /// The rendered block of the closed fence `r` whose language `lang` a renderer handles,
+    /// and the px of room it needs under the closing fence. `None` in source mode and while
+    /// the caret or a selection touches the fence, which then shows its source.
+    fn custom_block(
+        &mut self,
+        r: &Range<usize>,
+        lang: Option<&str>,
+    ) -> Option<(RenderedBlock, u32)> {
+        let lang = lang?;
+        if self.source_mode || r.end == usize::MAX || r.end - r.start < 2 {
+            return None;
+        }
+        if !self.blocks.matches(lang) {
+            return None;
+        }
+        let close = r.end - 1;
+        let close_text = self.line_text(close);
+        if !layout::is_fence_line(&close_text) {
+            return None;
+        }
+        let buf = self.editor.buffer();
+        let (open_at, close_at) = (buf.line_to_byte(r.start), buf.line_to_byte(close));
+        if self.reveals(open_at..close_at + close_text.len()) {
+            return None;
+        }
+        let buf = self.editor.buffer();
+        let from = buf.line_to_byte(r.start + 1);
+        let source = buf.rope().byte_slice(from..close_at).to_string();
+        let source = source.trim_end_matches(['\n', '\r']);
+        let data = match (&self.query, self.blocks.uses_vault(lang)) {
+            (Some(q), true) => q(),
+            _ => QueryData {
+                rev: 0,
+                notes: Rc::default(),
+                truncated: None,
+            },
+        };
+        let ctx = BlockContext {
+            notes: &data.notes,
+            rev: data.rev,
+            truncated: data.truncated,
+        };
+        let block = self.block_cache.get(&self.blocks, lang, source, &ctx)?;
+        let extra = (custom_blocks::rendered_height(&block) + EMBED_GAP) as u32;
+        Some((block, extra))
     }
 
     /// The lines of the code fence or front matter that holds line `ix`.
@@ -1722,6 +1824,17 @@ impl EditorView {
                         y: l.y + l.laid.pad_top,
                         row_h: l.laid.row_h,
                         lang,
+                    });
+                }
+                if l.ix + 1 == r.end
+                    && l.laid.extra > px(0.0)
+                    && let Some(lang) = self.code_fence(&r)
+                    && let Some((block, _)) = self.custom_block(&r, lang.as_deref())
+                {
+                    out.push(Overlay::CustomBlock {
+                        y: l.y + l.laid.height() - l.laid.extra,
+                        block,
+                        fence_start: r.start,
                     });
                 }
                 continue;
@@ -3411,6 +3524,31 @@ fn build_overlays(
                     let at = point(o.x + end.x + px(FOLD_DOTS_GAP), o.y + end.y);
                     place(dots.into_any_element(), at, line, false);
                 }
+            }
+            Overlay::CustomBlock {
+                y,
+                block: b,
+                fence_start,
+            } => {
+                let (v_open, v_edit) = (view.clone(), view.clone());
+                let open: custom_blocks::OpenRow = Rc::new(move |target, split, cx| {
+                    v_open.update(cx, |_, cx| cx.emit(EditorEvent::OpenLink { target, split }));
+                });
+                let edit: custom_blocks::EditSource = Rc::new(move |window, cx| {
+                    v_edit.update(cx, |this, cx| {
+                        window.focus(&this.focus, cx);
+                        this.go_to_line(fence_start + 1, cx);
+                    });
+                });
+                let st = BlockStyle {
+                    id: n,
+                    width: text_w,
+                    ui: style.ui_family.clone(),
+                    mono: style.mono_family.clone(),
+                    p,
+                };
+                let el = custom_blocks::element(&b, &st, open, edit);
+                place(el, point(o.x, o.y + y), block, false);
             }
             Overlay::Embed { y, block: b } => {
                 let at = point(o.x, o.y + y);

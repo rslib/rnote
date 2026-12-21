@@ -15,6 +15,7 @@ use rnote_core::{PropNode, PropScalar, PropStep, Resolution};
 use crate::engine::{
     Engine, EngineError, Feed, HistoryRow, NoteText as Read, Opened, Renamed, Watch, Written,
 };
+use crate::graph_view::is_graph_tab;
 use crate::history_view;
 use crate::note_view::{self, Backlink};
 use crate::paths::{NoteList, Paths};
@@ -511,6 +512,8 @@ pub struct Vault {
     pub fresh: bool,
     /// Counts changes of `files` and of the folded folders, so the tree knows when to rebuild.
     pub tree_rev: u64,
+    /// Counts changes of the loaded notes' text, so a view that reads them knows to read again.
+    content_rev: u64,
     /// Fold state and the last note; `layout` is the main window's, as saved.
     pub state: VaultState,
     pub notes: HashMap<String, NoteBody>,
@@ -623,6 +626,7 @@ impl Vault {
             files,
             fresh: false,
             tree_rev: 0,
+            content_rev: 0,
             state,
             notes: HashMap::new(),
             notice: None,
@@ -666,7 +670,7 @@ impl Vault {
         };
         for p in v.state.layout.paths() {
             let p = history_view::note_path_of(p).unwrap_or(p);
-            if !crate::tasks_view::is_tasks_tab(p) {
+            if !crate::tasks_view::is_tasks_tab(p) && !is_graph_tab(p) {
                 v.notes.insert(p.to_string(), NoteBody::Loading);
             }
         }
@@ -1387,15 +1391,19 @@ impl Vault {
 
     /// `load_note`; with `to_editors` the text also goes to `disk` for open editors.
     pub fn read_note(&mut self, path: &str, to_editors: bool, cx: &mut Context<Self>) {
+        if is_graph_tab(path) {
+            return;
+        }
         if crate::tasks_view::is_tasks_tab(path) {
             self.refresh_tasks(cx);
             return;
         }
         // A history tab needs the note's text for its diffs.
         let path = history_view::note_path_of(path).unwrap_or(path);
-        self.notes
-            .entry(path.to_string())
-            .or_insert(NoteBody::Loading);
+        if !self.notes.contains_key(path) {
+            self.notes.insert(path.to_string(), NoteBody::Loading);
+            self.content_rev += 1;
+        }
         // `watch_events` reads every waiting note once the baseline is known.
         if self.name.is_none() || !self.start.lets_read() {
             return;
@@ -1445,6 +1453,7 @@ impl Vault {
         };
         if let Some(slot) = self.notes.get_mut(path) {
             *slot = body;
+            self.content_rev += 1;
             cx.notify();
         }
     }
@@ -1481,12 +1490,16 @@ impl Vault {
             };
             if !shown.contains(&p) && !self.peeked.contains(&p) {
                 self.notes.remove(&p);
+                self.content_rev += 1;
             }
         }
     }
 
     /// A window opened `path`: it is the last note, and it loads.
     pub fn opened(&mut self, path: &str, cx: &mut Context<Self>) {
+        if is_graph_tab(path) {
+            return;
+        }
         if crate::tasks_view::is_tasks_tab(path) {
             self.refresh_tasks(cx);
             return;
@@ -1514,6 +1527,17 @@ impl Vault {
         self.texts.keep(&hash, &text);
         self.notes
             .insert(path.to_string(), NoteBody::Text(text, hash));
+        self.content_rev += 1;
+    }
+
+    /// How many times the loaded notes' text changed.
+    pub fn content_rev(&self) -> u64 {
+        self.content_rev
+    }
+
+    /// True when `path` is exactly a file of the vault.
+    pub fn has_note(&self, path: &str) -> bool {
+        self.files.contains(path)
     }
 
     /// The note a wiki link `target` goes to, as the engine resolves it.
@@ -1600,6 +1624,7 @@ impl Vault {
                     let hash = w.hash.unwrap_or_default();
                     v.notes
                         .insert(path.clone(), NoteBody::Text(text.into(), hash.into()));
+                    v.content_rev += 1;
                     v.refresh_tree(cx);
                     Some(path)
                 }
@@ -1692,6 +1717,7 @@ impl Vault {
         // A move of a note that is not loaded over a card's note leaves that entry.
         if let Some(b) = self.notes.remove(from) {
             self.notes.insert(to.to_string(), b);
+            self.content_rev += 1;
             self.peeked.retain(|p| p != to);
             for p in self.peeked.iter_mut().filter(|p| *p == from) {
                 *p = to.to_string();
@@ -1722,6 +1748,7 @@ impl Vault {
     pub fn show_lossy(&mut self, path: &str, text: String, cx: &mut Context<Self>) {
         if let Some(slot) = self.notes.get_mut(path) {
             *slot = NoteBody::Lossy(text.into());
+            self.content_rev += 1;
         }
         cx.notify();
     }
@@ -1783,6 +1810,7 @@ impl Vault {
         cx.emit(VaultEvent::Path(PathChange::Deleted(path.to_string())));
         self.reads.forget(path);
         self.notes.remove(path);
+        self.content_rev += 1;
         self.peeked.retain(|p| p != path);
         self.writers.remove(path);
         self.agent_edits.retain(|e| e.path != path);
@@ -2123,7 +2151,7 @@ impl Vault {
     /// stale. The reply notifies the vault.
     pub fn backlinks(&mut self, path: &str, cx: &mut Context<Self>) -> Vec<Backlink> {
         // The right panel asks for the focused tab, which may be no file.
-        if history_view::is_history_tab(path) {
+        if history_view::is_history_tab(path) || is_graph_tab(path) {
             return Vec::new();
         }
         let b = self.backlinks.entry(path.to_string()).or_default();

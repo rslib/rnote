@@ -11,6 +11,7 @@ use rnote_client::proto::{ChangeRecord, Event, Presence, Suggestion};
 use super::windows::{draw, setup_at, window_at};
 use super::*;
 use crate::editor::{MarginKind, MarginMark};
+use crate::graph_view::GRAPH_PATH;
 use crate::shell::Shell;
 use crate::vault::text_hash;
 
@@ -851,4 +852,292 @@ fn editing_a_board_in_a_preview_tab_keeps_the_tab(cx: &mut TestAppContext) {
     assert!(d.ws.read_with(cx, |w, _| w.is_preview(0, "arch.rboard")));
     view.update(cx, |b, cx| b.edit_for_test(cx));
     assert!(!d.ws.read_with(cx, |w, _| w.is_preview(0, "arch.rboard")));
+}
+
+#[gpui_kit::test]
+fn the_graph_tab_reads_links_from_disk_opens_a_clicked_node_and_filters(cx: &mut TestAppContext) {
+    let notes = [("A.md", "see [[B#Part]] and [[gone]]"), ("Sub/B.md", "")];
+    let d = dir_vault(&notes, cx);
+    std::fs::create_dir(d.root.join("Sub")).unwrap();
+    for (path, text) in notes {
+        std::fs::write(d.root.join(path), text).unwrap();
+    }
+    d.vault.update(cx, |v, _| v.notes.clear());
+    d.ws.update(cx, |w, cx| w.open_note(GRAPH_PATH, cx));
+    let graph = |cx: &mut TestAppContext| {
+        draw(d.w, cx);
+        cx.run_until_parked();
+        draw(d.w, cx);
+        d.ws.read_with(cx, |w, cx| {
+            let view = &w.graphs.values().next().expect("a graph view").view;
+            let g = view.read(cx).graph();
+            let paths: Vec<String> = g.nodes.iter().map(|n| n.path.clone()).collect();
+            (paths, g.edges.len(), view.read(cx).zoom())
+        })
+    };
+    let current =
+        |cx: &mut TestAppContext| d.ws.read_with(cx, |w, _| w.current().map(str::to_string));
+    let (paths, edges, zoom) = graph(cx);
+    assert_eq!(paths, ["A.md", "Sub/B.md"]);
+    assert_eq!(edges, 1);
+
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    vcx.simulate_input("-");
+    assert!(graph(cx).2 < zoom, "the graph has the keyboard");
+
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    let at = vcx.debug_bounds("graph-node-1").expect("a node").center();
+    let away = at + gpui_kit::point(gpui_kit::px(30.), gpui_kit::px(0.));
+    let left = gpui_kit::MouseButton::Left;
+    vcx.simulate_mouse_down(at, left, gpui_kit::Modifiers::none());
+    vcx.simulate_mouse_move(away, left, gpui_kit::Modifiers::none());
+    vcx.simulate_mouse_up(away, left, gpui_kit::Modifiers::none());
+    graph(cx);
+    assert_eq!(current(cx).as_deref(), Some(GRAPH_PATH), "a drag pans");
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    let moved = vcx.debug_bounds("graph-node-1").expect("a node").center();
+    assert_eq!(moved, away, "the node moved with the drag");
+    vcx.simulate_click(moved, gpui_kit::Modifiers::none());
+    vcx.run_until_parked();
+    assert_eq!(current(cx).as_deref(), Some("Sub/B.md"));
+
+    d.ws.update(cx, |w, cx| w.open_note(GRAPH_PATH, cx));
+    graph(cx);
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    let at = vcx
+        .debug_bounds("graph-filter")
+        .expect("the filter")
+        .center();
+    vcx.simulate_click(at, gpui_kit::Modifiers::none());
+    graph(cx);
+    VisualTestContext::from_window(d.w.into(), cx).simulate_input("sub/");
+    assert_eq!(graph(cx).0, ["Sub/B.md"]);
+}
+
+const INDEX: &str = "# Index\n\n```query\nprop:status=open\ncolumns: title, status\n```\n";
+
+fn table(ed: &Entity<EditorView>, cx: &mut TestAppContext) -> Vec<(String, Vec<String>)> {
+    ed.read_with(cx, |e, _| e.query_table_in_view().unwrap_or_default())
+}
+
+const SELF_INDEX: &str = "# Index\n\n```query\ntag:work\ncolumns: title\n```\n\nbody #work\n";
+
+fn frame_without_parking(d: &Dir, cx: &mut TestAppContext) {
+    cx.update_window(d.w.into(), |_, window, cx| window.draw(cx).clear(cx))
+        .unwrap();
+}
+
+fn paths(rows: &[(String, Vec<String>)]) -> Vec<&str> {
+    rows.iter().map(|r| r.0.as_str()).collect()
+}
+
+#[gpui_kit::test]
+fn a_query_block_shows_the_loaded_notes_first_and_the_disk_notes_after_the_background_scan(
+    cx: &mut TestAppContext,
+) {
+    let open = "---\nstatus: open\n---\n# One\n";
+    let d = dir_vault(&[("Index.md", INDEX), ("One.md", open)], cx);
+    std::fs::write(d.root.join("Disk.md"), "---\nstatus: open\n---\n# Disk\n").unwrap();
+    d.vault.update(cx, |v, _| {
+        v.files = Arc::new(["Disk.md", "Index.md", "One.md"].iter().collect());
+        v.tree_rev += 1;
+    });
+    d.ws.update(cx, |w, cx| w.open_note("Index.md", cx));
+    frame_without_parking(&d, cx);
+    let ed = editor(&d, 0, "Index.md", cx);
+    assert_eq!(
+        paths(&table(&ed, cx)),
+        ["One.md"],
+        "the first frame reads no file"
+    );
+    draw(d.w, cx);
+    draw(d.w, cx);
+    assert_eq!(paths(&table(&ed, cx)), ["Disk.md", "One.md"]);
+}
+
+#[gpui_kit::test]
+fn a_loaded_note_that_changes_without_a_tree_change_refreshes_the_query_block(
+    cx: &mut TestAppContext,
+) {
+    let open = "---\nstatus: open\n---\n# One\n";
+    let done = "---\nstatus: done\n---\n# Two\n";
+    let d = dir_vault(
+        &[("Index.md", INDEX), ("One.md", open), ("Two.md", done)],
+        cx,
+    );
+    d.ws.update(cx, |w, cx| w.open_note("Index.md", cx));
+    draw(d.w, cx);
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "Index.md", cx);
+    assert_eq!(paths(&table(&ed, cx)), ["One.md"]);
+    d.vault.update(cx, |v, cx| {
+        v.took_save("Two.md", "---\nstatus: open\n---\n# Two\n".into());
+        cx.notify();
+    });
+    draw(d.w, cx);
+    draw(d.w, cx);
+    assert_eq!(paths(&table(&ed, cx)), ["One.md", "Two.md"]);
+}
+
+#[gpui_kit::test]
+fn the_unsaved_text_of_an_open_note_shows_in_the_query_table(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("Index.md", SELF_INDEX)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("Index.md", cx));
+    draw(d.w, cx);
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "Index.md", cx);
+    assert_eq!(paths(&table(&ed, cx)), ["Index.md"]);
+    let at = SELF_INDEX.find("#work").unwrap() + "#work".len();
+    ed.update(cx, |e, cx| e.insert_at(at, "x", cx));
+    draw(d.w, cx);
+    draw(d.w, cx);
+    assert!(table(&ed, cx).is_empty(), "the draft no longer matches");
+
+    d.vault.read_with(cx, |v, _| {
+        assert!(matches!(
+            v.notes.get("Index.md"),
+            Some(NoteBody::Text(t, _)) if **t == *SELF_INDEX
+        ));
+    });
+}
+
+#[gpui_kit::test]
+fn the_graph_follows_a_loaded_note_that_changes_without_a_tree_change(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", ""), ("B.md", "")], cx);
+    d.ws.update(cx, |w, cx| w.open_note(GRAPH_PATH, cx));
+    let edges = |cx: &mut TestAppContext| {
+        draw(d.w, cx);
+        draw(d.w, cx);
+        d.ws.read_with(cx, |w, cx| {
+            w.graphs
+                .values()
+                .next()
+                .unwrap()
+                .view
+                .read(cx)
+                .graph()
+                .edges
+                .len()
+        })
+    };
+    assert_eq!(edges(cx), 0);
+    d.vault.update(cx, |v, cx| {
+        v.took_save("A.md", "see [[B]]".into());
+        cx.notify();
+    });
+    assert_eq!(edges(cx), 1);
+}
+
+#[gpui_kit::test]
+fn a_link_that_names_a_vault_path_with_a_hash_opens_that_note(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("C# tips.md", "# tips\n"), ("Index.md", "# Index\n")], cx);
+    d.ws.update(cx, |w, cx| w.open_note("Index.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "Index.md", cx);
+    emit(&ed, link("C# tips.md", false), cx);
+    draw(d.w, cx);
+    d.ws.read_with(cx, |w, _| {
+        assert_eq!(w.layout.focused_pane().tabs, ["Index.md", "C# tips.md"]);
+    });
+}
+
+#[test]
+fn the_query_scan_stops_at_its_cap_and_counts_the_notes_it_left_unread() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let names = ["a.md", "b.md", "c.md", "d.md", "e.md"];
+    for n in names {
+        std::fs::write(root.join(n), "---\nstatus: open\n---\n").unwrap();
+    }
+    let files: crate::paths::Paths = names.iter().chain(&["pic.png"]).collect();
+    let loaded: HashMap<String, SharedString> = [(
+        "e.md".to_string(),
+        SharedString::from("---\nstatus: done\n---\n"),
+    )]
+    .into();
+    let (notes, truncated) = scan_query_notes(&root, &files, &loaded, 2);
+    let got: Vec<&str> = notes.iter().map(|n| n.path.as_str()).collect();
+    assert_eq!(
+        got,
+        ["a.md", "b.md", "e.md"],
+        "two from disk and the loaded one"
+    );
+    assert_eq!(truncated, Some(5));
+    assert_eq!(notes[2].props[0].1, "done", "loaded text wins over disk");
+    let (all, truncated) = scan_query_notes(&root, &files, &loaded, 10);
+    assert_eq!((all.len(), truncated), (5, None));
+}
+
+#[gpui_kit::test]
+fn a_query_block_lists_the_vault_notes_and_a_row_click_opens_the_note(cx: &mut TestAppContext) {
+    let one = "---\nstatus: open\n---\n# One\n";
+    let two = "---\nstatus: done\n---\n# Two\n";
+    let d = dir_vault(
+        &[
+            ("Index.md", INDEX),
+            ("Tasks/One.md", one),
+            ("Tasks/Two.md", two),
+        ],
+        cx,
+    );
+    std::fs::create_dir_all(d.root.join("Tasks")).unwrap();
+    std::fs::write(
+        d.root.join("Tasks/Disk.md"),
+        "---\nstatus: open\n---\n# Disk\n",
+    )
+    .unwrap();
+    d.vault.update(cx, |v, _| {
+        v.files = Arc::new(
+            ["Index.md", "Tasks/Disk.md", "Tasks/One.md", "Tasks/Two.md"]
+                .iter()
+                .collect(),
+        );
+        v.tree_rev += 1;
+    });
+    d.ws.update(cx, |w, cx| w.open_note("Index.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "Index.md", cx);
+    let rows = table(&ed, cx);
+    let paths: Vec<&str> = rows.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["Tasks/Disk.md", "Tasks/One.md"],
+        "loaded and disk notes"
+    );
+    assert_eq!(rows[1].1, ["One", "open"]);
+
+    d.vault.update(cx, |v, _| {
+        std::fs::write(
+            v.path.clone() + "/Tasks/New.md",
+            "---\nstatus: open\n---\n# New\n",
+        )
+        .unwrap();
+        v.files = Arc::new(
+            [
+                "Index.md",
+                "Tasks/Disk.md",
+                "Tasks/New.md",
+                "Tasks/One.md",
+                "Tasks/Two.md",
+            ]
+            .iter()
+            .collect(),
+        );
+        v.tree_rev += 1;
+    });
+    ed.update(cx, |_, cx| cx.notify());
+    draw(d.w, cx);
+    assert_eq!(
+        table(&ed, cx).len(),
+        3,
+        "a vault change builds the notes again"
+    );
+
+    let target = table(&ed, cx)[1].0.clone();
+    assert_eq!(target, "Tasks/New.md");
+    emit(&ed, link(&target, false), cx);
+    draw(d.w, cx);
+    d.ws.read_with(cx, |w, _| {
+        assert_eq!(w.layout.focused_pane().tabs, ["Index.md", "Tasks/New.md"]);
+    });
 }

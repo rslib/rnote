@@ -8,6 +8,7 @@ use gpui_kit::{
 };
 
 use super::bench::bench_key;
+use super::custom_blocks::RenderedBlock;
 use super::layout::LaidLine;
 use super::*;
 
@@ -3469,7 +3470,7 @@ fn a_code_line_draws_mono_with_syntax_colors_and_a_fence_line_muted() {
     use layout::Show;
     let s = EditorStyle::default_light();
     let line = "let n = 42; // hi";
-    let b = styled_as(line, None, Show::Code(Some("rust".into())));
+    let b = styled_as(line, None, Show::Code(Some("rust".into()), 0));
     assert_eq!(b.len(), line.len());
     assert!(b.iter().all(|x| x.2.family == s.mono_family));
     let at = |needle: &str| line.find(needle).expect("needle in line");
@@ -3478,13 +3479,13 @@ fn a_code_line_draws_mono_with_syntax_colors_and_a_fence_line_muted() {
     assert_eq!(b[at("// hi")].0, s.code_comment);
     assert_eq!(b[at("n =")].0, s.ink);
 
-    let plain = styled_as(line, None, Show::Code(None));
+    let plain = styled_as(line, None, Show::Code(None, 0));
     assert!(
         plain
             .iter()
             .all(|x| x.0 == s.ink && x.2.family == s.mono_family)
     );
-    let fence = styled_as("```rust", None, Show::Code(Some("rust".into())));
+    let fence = styled_as("```rust", None, Show::Code(Some("rust".into()), 0));
     assert!(
         fence
             .iter()
@@ -3510,7 +3511,7 @@ fn changing_the_fence_language_shapes_its_lines_again(cx: &mut TestAppContext) {
         "the fence and its code line shape again"
     );
     let lang = cx.update(|_, cx| view.update(cx, |v, _| v.show_of(2, "let a = 1;", 0..10)));
-    assert_eq!(lang, layout::Show::Code(Some("py".into())));
+    assert_eq!(lang, layout::Show::Code(Some("py".into()), 0));
 }
 
 #[gpui_kit::test]
@@ -3522,7 +3523,7 @@ fn the_front_matter_stays_plain_and_a_fence_is_code(cx: &mut TestAppContext) {
         })
     });
     assert_eq!(shows.0, layout::Show::Verbatim);
-    assert_eq!(shows.1, layout::Show::Code(None));
+    assert_eq!(shows.1, layout::Show::Code(None, 0));
 }
 
 #[gpui_kit::test]
@@ -4188,7 +4189,7 @@ fn source_mode_shows_raw_marks_and_front_matter(cx: &mut TestAppContext) {
             assert_eq!(show(v, 3), Show::Marks);
             assert_eq!(show(v, 5), Show::Marks);
             assert_eq!(show(v, 8), Show::Math { raw: true });
-            assert_eq!(show(v, 12), Show::Code(Some("rust".into())));
+            assert_eq!(show(v, 12), Show::Code(Some("rust".into()), 0));
             assert_eq!(show(v, 15), Show::Marks);
             v.set_source_mode(false, cx);
             assert_eq!(v.first_visible_line(), 3);
@@ -4539,4 +4540,294 @@ fn a_press_off_the_badge_emits_no_margin_event(cx: &mut TestAppContext) {
             .iter()
             .any(|e| matches!(e, EditorEvent::ClickMarginMark { .. }))
     );
+}
+
+const MERMAID_NOTE: &str = "x\n```mermaid\nflowchart TD\n  A[Start] --> B[End]\n```\ny";
+
+fn custom_blocks(
+    view: &Entity<EditorView>,
+    cx: &mut VisualTestContext,
+) -> Vec<(Pixels, RenderedBlock, usize)> {
+    overlays(view, cx)
+        .into_iter()
+        .filter_map(|o| match o {
+            Overlay::CustomBlock {
+                y,
+                block,
+                fence_start,
+            } => Some((y, block, fence_start)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn provide_notes(
+    view: &Entity<EditorView>,
+    notes: Vec<rnote_core::QueryNote>,
+    rev: u64,
+    cx: &mut VisualTestContext,
+) {
+    let notes = Rc::new(notes);
+    let provider: QueryProvider = Rc::new(move || QueryData {
+        rev,
+        notes: notes.clone(),
+        truncated: None,
+    });
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_query_provider(Some(provider));
+            cx.notify();
+        })
+    });
+    draw(cx);
+}
+
+fn query_note(path: &str, status: &str) -> rnote_core::QueryNote {
+    rnote_core::QueryNote {
+        path: path.into(),
+        title: path.trim_end_matches(".md").into(),
+        props: vec![("status".into(), status.into())],
+        tags: vec![],
+    }
+}
+
+#[gpui_kit::test]
+fn a_mermaid_fence_off_the_caret_draws_its_diagram_under_the_closing_fence(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = open(cx, MERMAID_NOTE);
+    let blocks = custom_blocks(&view, cx);
+    assert_eq!(blocks.len(), 1);
+    let (y, block, fence_start) = &blocks[0];
+    let RenderedBlock::Mermaid(layout) = block else {
+        panic!("a diagram, got {block:?}");
+    };
+    assert_eq!(layout.nodes.len(), 2);
+    assert_eq!(*fence_start, 1);
+    let close = laid_of(&view, 4, cx);
+    let want = custom_blocks::rendered_height(block) + EMBED_GAP;
+    assert_eq!(close.extra, px(want));
+    assert_eq!(
+        laid_of(&view, 3, cx).extra,
+        px(0.0),
+        "only the closing fence"
+    );
+    let line_y = cx.update(|_, cx| {
+        view.read(cx)
+            .frame
+            .lines
+            .iter()
+            .find(|l| l.ix == 4)
+            .map(|l| l.y)
+            .unwrap()
+    });
+    assert_eq!(*y, line_y + close.height() - close.extra);
+}
+
+#[gpui_kit::test]
+fn the_caret_in_a_custom_fence_shows_its_source_with_no_room_reserved(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, MERMAID_NOTE);
+    let below = |cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            view.read(cx)
+                .frame
+                .lines
+                .iter()
+                .find(|l| l.ix == 5)
+                .map(|l| l.y)
+                .unwrap()
+        })
+    };
+    let with_block = below(cx);
+    let inside = MERMAID_NOTE.find("A[Start]").unwrap();
+    select(&view, inside, inside, cx);
+    draw(cx);
+    assert!(custom_blocks(&view, cx).is_empty());
+    assert_eq!(laid_of(&view, 4, cx).extra, px(0.0));
+    assert!(below(cx) < with_block, "the text under the fence moves up");
+
+    let end = MERMAID_NOTE.find("```\ny").unwrap() + 3;
+    select(&view, end, end, cx);
+    draw(cx);
+    assert!(
+        custom_blocks(&view, cx).is_empty(),
+        "a caret at the fence end"
+    );
+
+    select(&view, 0, 0, cx);
+    draw(cx);
+    assert_eq!(custom_blocks(&view, cx).len(), 1);
+    assert_eq!(below(cx), with_block, "no jump after the caret leaves");
+
+    select(&view, 0, inside, cx);
+    draw(cx);
+    assert!(
+        custom_blocks(&view, cx).is_empty(),
+        "a selection into the fence"
+    );
+}
+
+#[gpui_kit::test]
+fn source_mode_draws_no_custom_block(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, MERMAID_NOTE);
+    assert_eq!(custom_blocks(&view, cx).len(), 1);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.set_source_mode(true, cx)));
+    draw(cx);
+    assert!(custom_blocks(&view, cx).is_empty());
+    assert_eq!(laid_of(&view, 4, cx).extra, px(0.0));
+    cx.update(|_, cx| view.update(cx, |v, cx| v.set_source_mode(false, cx)));
+    draw(cx);
+    assert_eq!(custom_blocks(&view, cx).len(), 1);
+}
+
+#[gpui_kit::test]
+fn a_fence_of_another_language_or_with_no_close_draws_no_block(cx: &mut TestAppContext) {
+    let (view, cx) = open(
+        cx,
+        "x\n```rust\nfn a() {}\n```\ny\n```mermaid\nflowchart TD\n  A --> B",
+    );
+    assert!(custom_blocks(&view, cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_bad_diagram_draws_an_error_line(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "x\n```mermaid\nnot a diagram\n```\ny");
+    let blocks = custom_blocks(&view, cx);
+    assert!(matches!(blocks[0].1, RenderedBlock::Error(_)));
+    assert_eq!(laid_of(&view, 3, cx).extra, px(36.0 + EMBED_GAP));
+}
+
+#[gpui_kit::test]
+fn a_typst_fence_draws_a_clean_preview(cx: &mut TestAppContext) {
+    let (view, cx) = open(
+        cx,
+        "x\n```typst\n#set page(width: 8cm)\n= Hi\nA $\\pi$ b\n```\ny",
+    );
+    let blocks = custom_blocks(&view, cx);
+    let RenderedBlock::Typst {
+        preview_lines,
+        hint,
+        ..
+    } = &blocks[0].1
+    else {
+        panic!("a preview");
+    };
+    assert_eq!(preview_lines, &["Hi", "A \u{3c0} b"]);
+    assert!(hint.is_some());
+}
+
+#[gpui_kit::test]
+fn a_query_fence_lists_the_vault_notes_and_a_row_click_opens_the_note(cx: &mut TestAppContext) {
+    let (view, cx) = open(
+        cx,
+        "x\n```query\nprop:status=open\ncolumns: title, status\n```\ny",
+    );
+    let log = events(&view, cx);
+    let notes = vec![query_note("Work/A.md", "open"), query_note("B.md", "done")];
+    provide_notes(&view, notes, 1, cx);
+    let (y, block, _) = custom_blocks(&view, cx).remove(0);
+    let RenderedBlock::Table {
+        columns,
+        rows,
+        total,
+        ..
+    } = &block
+    else {
+        panic!("a table");
+    };
+    assert_eq!(columns, &["title", "status"]);
+    assert_eq!((rows.len(), *total), (1, 1));
+    assert_eq!(rows[0].cells, ["Work/A", "open"]);
+
+    let o = cx.update(|_, cx| view.read(cx).frame.bounds.origin);
+    let row = point(o.x + px(40.0), o.y + y + px(HEAD_ROW + 4.0));
+    press(cx, row, Modifiers::default(), 1);
+    assert!(log.borrow().contains(&EditorEvent::OpenLink {
+        target: "Work/A.md".into(),
+        split: false
+    }));
+    log.borrow_mut().clear();
+    press(cx, row, Modifiers::command(), 1);
+    assert!(log.borrow().contains(&EditorEvent::OpenLink {
+        target: "Work/A.md".into(),
+        split: true
+    }));
+}
+
+const HEAD_ROW: f32 = 26.0;
+
+#[gpui_kit::test]
+fn a_query_fence_with_no_match_draws_an_empty_table_and_follows_the_vault_rev(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx) = open(cx, "x\n```base\nprop:status=open\n```\ny");
+    let first = |cx: &mut VisualTestContext| match custom_blocks(&view, cx).remove(0).1 {
+        RenderedBlock::Table { rows, .. } => rows.len(),
+        other => panic!("a table, got {other:?}"),
+    };
+    assert_eq!(first(cx), 0, "no provider, no notes");
+    provide_notes(&view, vec![query_note("A.md", "open")], 1, cx);
+    assert_eq!(first(cx), 1);
+    provide_notes(
+        &view,
+        vec![query_note("A.md", "open"), query_note("C.md", "open")],
+        2,
+        cx,
+    );
+    assert_eq!(first(cx), 2, "a new vault rev renders the block again");
+}
+
+#[gpui_kit::test]
+fn a_click_on_a_diagram_puts_the_caret_in_its_source(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, MERMAID_NOTE);
+    let (y, ..) = custom_blocks(&view, cx).remove(0);
+    let o = cx.update(|_, cx| view.read(cx).frame.bounds.origin);
+    press(
+        cx,
+        point(o.x + px(40.0), o.y + y + px(20.0)),
+        Modifiers::default(),
+        1,
+    );
+    draw(cx);
+    assert_eq!(line_of(&view, cx), 2, "the first source line");
+    assert!(custom_blocks(&view, cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_click_on_a_rendered_block_in_an_unfocused_editor_focuses_it_and_reveals_the_fence(
+    cx: &mut TestAppContext,
+) {
+    let notes = [
+        ("a diagram", MERMAID_NOTE),
+        ("a typst preview", "x\n```typst\n= Title\nbody\n```\ny"),
+        ("an error", "x\n```mermaid\nnonsense\n```\ny"),
+    ];
+    for (what, note) in notes {
+        let (view, cx) = open(cx, note);
+        cx.update(|window, cx| window.blur(cx));
+        draw(cx);
+        assert!(!editor_focused(&view, cx), "{what}: starts unfocused");
+        let (y, ..) = custom_blocks(&view, cx).remove(0);
+        let o = cx.update(|_, cx| view.read(cx).frame.bounds.origin);
+        press(
+            cx,
+            point(o.x + px(40.0), o.y + y + px(10.0)),
+            Modifiers::default(),
+            1,
+        );
+        draw(cx);
+        assert!(editor_focused(&view, cx), "{what}: the click focuses");
+        assert_eq!(line_of(&view, cx), 2, "{what}: the caret enters the fence");
+        assert!(
+            custom_blocks(&view, cx).is_empty(),
+            "{what}: the fence shows"
+        );
+    }
+}
+
+fn line_of(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> usize {
+    cx.update(|_, cx| {
+        let v = view.read(cx);
+        v.editor.buffer().byte_to_line(v.head())
+    })
 }

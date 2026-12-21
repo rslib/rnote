@@ -4,8 +4,10 @@
 pub mod board;
 pub mod config;
 mod hash;
+pub mod mermaid;
 mod parse;
 mod props;
+pub mod query_block;
 mod resolve;
 mod scan;
 mod task;
@@ -22,6 +24,10 @@ pub use config::{
     eval_template_vars, format_date, load_vault_config, load_vault_rules, strip_typescript,
 };
 pub use hash::{Hash, hash, hash_reader};
+pub use mermaid::{
+    DiagramEdge, DiagramNode, EdgeStyle, Lifeline, MAX_DIAGRAM_EDGES, MAX_DIAGRAM_NODES,
+    MermaidLayout, NodeShape, layout_mermaid,
+};
 pub use parse::{
     Block, BlockKind, Heading, Link, Note, PropValue, Property, Subpath, parse, parse_front_matter,
     strip_front_matter,
@@ -29,6 +35,10 @@ pub use parse::{
 pub use props::{
     PropNode, PropScalar, PropStep, add_map_entry, emit_yaml_map, parse_front_matter_tree,
     push_list_item, remove_prop_at, scalar_from_input, set_prop_at,
+};
+pub use query_block::{
+    QueryFilter, QueryNote, QueryRow, QuerySpec, evaluate_query, evaluate_query_counted,
+    parse_query_spec,
 };
 pub use resolve::{Resolution, link_key, link_matches, name_key, note_key, pick, strip_md};
 pub use scan::split_alias;

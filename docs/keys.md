@@ -17,12 +17,13 @@ The code that binds them is `crates/rnote-app/src/actions.rs`, the editor's `on_
 | Cmd+Shift+S | Hide or show the sidebar |
 | Cmd+Shift+E | Show the raw Markdown of the note, or the rendered note again |
 | Cmd+Shift+F | Search the vault: open the sidebar's Search tab with the keyboard in its field |
-| Cmd+Option+\ | Show or hide the right panel (Outline, Links, Tags) |
+| Cmd+Option+\ | Show or hide the right panel (Outline, Links, Tags, Graph) |
 | Cmd+Option+1 | Give the keyboard to the sidebar |
 | Cmd+Option+2 | Give the keyboard to the note |
 | Cmd+Option+3 | Show the right panel and give it the keyboard |
 | Cmd+Option+T | Open today's daily note, made from the daily template when it is not there |
 | Cmd+Option+J | Apply the oldest pending agent suggestion of the note |
+| Cmd+Option+G | Open Graph View: the notes of the vault and their links, in a tab |
 | Cmd+N | Make a new note, `Untitled.md` |
 | Cmd+O | Open a vault folder |
 | Cmd+W | Close the tab |
@@ -97,12 +98,27 @@ Find ignores case unless the query has a capital letter.
 
 | Type | Opens |
 |---|---|
-| `/` at line start or after a space | Slash menu for headings, lists, code, tables, callouts, math, dividers and embeds |
+| `/` at line start or after a space | Slash menu for headings, lists, code, tables, callouts, math, dividers, embeds, `/mermaid`, `/query` and `/typst` blocks |
 | `[[` | Note link picker (when notes match) |
 | `#` | Tag picker (when tags match) |
 | `> [!` | Callout kind picker (`note`, `tip`, `warning`, `info`, `danger`) |
 
 While a popup is open, `Up`, `Down`, `Tab` and `Shift+Tab` move the pick, `Return` inserts it and `Escape` closes the popup.
+
+### Custom blocks
+
+A fence tagged `mermaid`, `query` (or `base`) or `typst` draws as a block under its closing fence.
+While the caret or a selection touches the fence, or in source mode (Cmd+Shift+E), the fence shows its source and the block hides.
+Move the caret out of the fence to see the block again.
+
+| Block | Draws | Click |
+|---|---|---|
+| `/mermaid` | A flowchart or sequence diagram, scaled to the page width | Puts the caret in the source |
+| `/query` | A table of the vault's notes, from `prop:key=value`, `tag:`, `path:` and `columns:`, `sort:`, `limit:` lines, up to 10 rows | Click on a row opens the note, Cmd+click in a split |
+| `/typst` | A text preview of the source with `$...$` math as symbols, up to 24 lines | Puts the caret in the source |
+
+A diagram or query that does not parse shows a one-line error.
+A query with no match shows "No matching notes".
 
 ## Mouse in a note
 
@@ -189,6 +205,25 @@ To open only the newest vault with its last note, add `startup = "last_note"` to
 | Double click on a row | Open the note in a tab that stays |
 | Cmd+click on a row | Open the note in a split to the right |
 | Click on Diff | Open the note's history with that change selected |
+
+## In the graph
+
+"Open Graph View" in Cmd+K or the View menu opens the graph as a tab.
+The Graph tab of the right panel shows the note and up to 10 notes one link away, and a click on one of them opens it.
+
+| Key or click | Action |
+|---|---|
+| Click on a node | Open the note |
+| Pointer on a node | Show its links and its full path |
+| Drag or scroll | Move the graph |
+| Cmd+scroll | Zoom at the pointer |
+| + or = | Zoom in |
+| - | Zoom out |
+| 0 or a click on Reset view | Show the whole graph |
+
+The filter field keeps the notes whose path holds the typed text.
+The graph draws at most 300 notes, the most linked ones first.
+It reads the first 64 KiB of at most 5,000 notes that are not open, so a larger vault shows only some of its links.
 
 ## In a note's history
 

@@ -32,8 +32,10 @@ use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::board_view::{BoardView, BoardViewEvent};
 use crate::editor::bench::bench_key;
 use crate::editor::{
-    EditorEvent, EditorStyle, EditorView, MarginKind, MarginMark, PeekNote, author_letters,
+    EditorEvent, EditorStyle, EditorView, MarginKind, MarginMark, PeekNote, QueryData,
+    QueryProvider, author_letters,
 };
+use crate::graph_view::{GraphView, GraphViewEvent, is_graph_tab};
 use crate::history_view::{self, DiffKind, DiffLine, line_diff};
 use crate::note_view::{
     self, AddKind, PropEditView, PropIntent, PropsHead, PropsStrip, StartAction, TitleHead,
@@ -53,6 +55,9 @@ use crate::vault::{NOTICE_FOR, NoteBody, PathChange, Save, Vault, VaultEvent};
 const EMBEDS_MAX: usize = 32;
 /// The most bytes of a note that the editor gets for an embed or a `[[Note#` completion.
 const PEEK_READ: usize = 256 * 1024;
+/// The most notes a `query` block reads from disk, and the bytes it reads of each.
+const QUERY_SCAN_NOTES: usize = 5_000;
+const QUERY_HEAD: usize = 32 * 1024;
 /// How long after the last keystroke the typing counts as stopped.
 const TYPING_IDLE: Duration = Duration::from_secs(2);
 /// The most changed lines a suggestion strip previews, and characters of one.
@@ -206,6 +211,8 @@ pub struct Workspace {
     /// The note paths and tags that the editors complete from, with the vault data they
     /// came from, so they are built again only when that changes.
     completions: Option<Completions>,
+    /// What the `query` blocks of every editor read, shared so they scan the vault once.
+    query: QueryState,
     /// The maps and lists of each note's strip that the user folded.
     collapsed_props: HashMap<String, HashSet<Vec<rnote_core::PropStep>>>,
     /// The pane area of the last frame; none before the first.
@@ -215,6 +222,8 @@ pub struct Workspace {
     eds: Editors<Entity<EditorView>>,
     /// The board view of each `.rboard` tab that has been shown.
     boards: HashMap<EdKey, BoardEntry>,
+    /// The graph view of each pane whose `@graph` tab has been shown.
+    graphs: HashMap<PaneId, GraphEntry>,
     /// A note and 0-based line to put the caret on when its editor next shows focused.
     jump: Option<(String, usize)>,
     /// Where to put the caret of a note when its editor first shows in a pane.
@@ -285,7 +294,7 @@ struct AttachAt {
 }
 
 /// True for a path that holds a note, as opposed to an image or a PDF.
-fn is_note_path(path: &str) -> bool {
+pub(crate) fn is_note_path(path: &str) -> bool {
     path.rsplit_once('.')
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("md"))
 }
@@ -295,6 +304,12 @@ struct BoardEntry {
     view: Entity<BoardView>,
     _sub: Subscription,
     _obs: Subscription,
+}
+
+/// The view of one graph tab, and its hold on the view's events.
+struct GraphEntry {
+    view: Entity<GraphView>,
+    _sub: Subscription,
 }
 
 /// A caret place that waits for an editor to show.
@@ -311,6 +326,121 @@ struct Completions {
     tasks: Arc<rnote_client::proto::TasksReply>,
     notes: Rc<[String]>,
     tags: Rc<[String]>,
+}
+
+/// The vault data that `query` blocks read. The notes come from a scan on the background
+/// executor, so a frame never reads a file; open editors' live text goes over them.
+#[derive(Default)]
+struct QueryState {
+    /// The tree, recent-change, and content revisions the newest scan was started for.
+    key: Option<(u64, Option<i64>, u64)>,
+    /// Which scan is newest, so the reply of an older one is dropped.
+    scan_gen: u64,
+    scan: Option<Task<()>>,
+    /// The notes of the last scan, sorted by path; before the first scan ends, the
+    /// loaded notes.
+    base: Rc<Vec<rnote_core::QueryNote>>,
+    /// The vault's note count when the scan stopped at its cap.
+    truncated: Option<usize>,
+    /// The notes of the open editors, with the `edit_gen` each was read at.
+    live: HashMap<EdKey, (u64, rnote_core::QueryNote)>,
+    /// What the open editors' notes looked like when `diffs` was made; none to read again.
+    stamp: Option<u64>,
+    /// The live notes that differ from `base`.
+    diffs: Vec<rnote_core::QueryNote>,
+    /// `base` with `diffs` over it, and the number that changes with it.
+    merged: Rc<Vec<rnote_core::QueryNote>>,
+    rev: u64,
+}
+
+/// The first `max_bytes` of the note `rel` of the vault `root`, or `None` when it cannot be
+/// read, is not a regular file, is a symlink, or lies outside the vault once links resolve.
+pub(crate) fn read_vault_head(
+    root: &std::path::Path,
+    rel: &str,
+    max_bytes: usize,
+) -> Option<String> {
+    use std::io::Read as _;
+    let cand = root.join(rel);
+    if std::fs::symlink_metadata(&cand)
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    let canon_root = std::fs::canonicalize(root).ok()?;
+    let canon = std::fs::canonicalize(&cand).ok()?;
+    // A pipe would block the read for good.
+    if !canon.starts_with(&canon_root) || !std::fs::metadata(&canon).ok()?.is_file() {
+        return None;
+    }
+    let mut buf = Vec::new();
+    std::fs::File::open(&canon)
+        .ok()?
+        .take(max_bytes as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// The query row data of the note at `path` with text `text`: its front matter as strings
+/// and its tags.
+fn query_note(path: &str, text: &str) -> rnote_core::QueryNote {
+    use rnote_core::PropValue;
+    let note = rnote_core::parse(text);
+    let props = note
+        .properties
+        .into_iter()
+        .map(|p| {
+            let value = match p.value {
+                PropValue::Text(s) | PropValue::Number(s) => s,
+                PropValue::Bool(b) => b.to_string(),
+                PropValue::List(items) => items.join(", "),
+                PropValue::Null => String::new(),
+            };
+            (p.key, value)
+        })
+        .collect();
+    rnote_core::QueryNote {
+        path: path.to_string(),
+        title: sidebar::tree::title(path).to_string(),
+        props,
+        tags: note.tags,
+    }
+}
+
+/// Each note of `files`, sorted by path: from its loaded text, else from the head of its
+/// file for at most `cap` files. The second value is the count of notes when the cap left
+/// some unread.
+fn scan_query_notes(
+    root: &std::path::Path,
+    files: &crate::paths::Paths,
+    loaded: &HashMap<String, SharedString>,
+    cap: usize,
+) -> (Vec<rnote_core::QueryNote>, Option<usize>) {
+    let (mut from_disk, mut unread, mut total) = (0, 0, 0);
+    let mut out = Vec::new();
+    for path in files.iter().filter(|p| is_note_path(p)) {
+        total += 1;
+        let text = match loaded.get(path) {
+            Some(t) => t.to_string(),
+            None if from_disk < cap => {
+                from_disk += 1;
+                match read_vault_head(root, path, QUERY_HEAD) {
+                    Some(t) => t,
+                    None => continue,
+                }
+            }
+            None => {
+                unread += 1;
+                continue;
+            }
+        };
+        out.push(query_note(path, &text));
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    (out, (unread > 0).then_some(total))
 }
 
 /// A tab under a drag: a drop outside the window moves it to a new window.
@@ -382,8 +512,10 @@ impl Workspace {
             sidebar_hidden: false,
             eds: Editors::default(),
             boards: HashMap::new(),
+            graphs: HashMap::new(),
             jump: None,
             pending_caret: HashMap::new(),
+            query: QueryState::default(),
             smoke_edit: false,
             held: Vec::new(),
             moving: HashSet::new(),
@@ -1202,6 +1334,10 @@ impl Workspace {
     /// and puts the caret on its heading or block. A link of only a heading or block
     /// moves the caret in the focused note.
     fn open_link(&mut self, target: &str, split: bool, cx: &mut Context<Self>) {
+        if self.vault.read(cx).has_note(target) {
+            self.open_from_list(target, split, cx);
+            return;
+        }
         let (note, sub) = match vault_files::split_link(target) {
             LinkJump::Here(sub) => {
                 if let (Some(view), Some(path)) = (self.focused_editor(), self.layout.current()) {
@@ -1337,7 +1473,7 @@ impl Workspace {
         let note = self
             .layout
             .current()
-            .filter(|p| !history_view::is_history_tab(p));
+            .filter(|p| !history_view::is_history_tab(p) && !is_graph_tab(p));
         if let Some(p) = note.map(str::to_string) {
             self.vault.update(cx, |v, _| v.state.last_note = Some(p));
         }
@@ -1437,6 +1573,149 @@ impl Workspace {
         self.completions
             .as_ref()
             .map_or_else(Default::default, |c| (c.notes.clone(), c.tags.clone()))
+    }
+
+    /// Where the `query` blocks of the editors read the vault's notes. A change of the file
+    /// list or of a loaded note starts a scan off the UI thread; until it ends the blocks
+    /// read the notes of the last scan, with the text of the open editors over them.
+    fn query_provider(&mut self, cx: &mut Context<Self>) -> QueryProvider {
+        let v = self.vault.read(cx);
+        let key = (v.tree_rev, v.recent.first().map(|r| r.id), v.content_rev());
+        if self.query.key != Some(key) {
+            self.query.key = Some(key);
+            self.start_query_scan(cx);
+        }
+        self.overlay_open_editors(cx);
+        let q = &self.query;
+        let (rev, notes, truncated) = (q.rev, q.merged.clone(), q.truncated);
+        Rc::new(move || QueryData {
+            rev,
+            notes: notes.clone(),
+            truncated,
+        })
+    }
+
+    /// Reads the notes of the vault on the background executor. The loaded notes are
+    /// copied first, so the scan sees one moment of the vault.
+    fn start_query_scan(&mut self, cx: &mut Context<Self>) {
+        let v = self.vault.read(cx);
+        let (root, files) = (PathBuf::from(&v.path), v.files.clone());
+        let loaded: HashMap<String, SharedString> = v
+            .notes
+            .iter()
+            .filter_map(|(path, body)| match body {
+                NoteBody::Text(t, _) => Some((path.clone(), t.clone())),
+                _ => None,
+            })
+            .collect();
+        if self.query.scan_gen == 0 {
+            let mut first: Vec<_> = loaded
+                .iter()
+                .filter(|(p, _)| is_note_path(p))
+                .take(32)
+                .map(|(p, t)| query_note(p, t))
+                .collect();
+            first.sort_by(|a, b| a.path.cmp(&b.path));
+            self.set_query_base(first, None);
+        }
+        self.query.scan_gen += 1;
+        let scan_gen = self.query.scan_gen;
+        let read = cx
+            .background_executor()
+            .spawn(async move { scan_query_notes(&root, &files, &loaded, QUERY_SCAN_NOTES) });
+        self.query.scan = Some(cx.spawn(async move |this, cx| {
+            let (notes, truncated) = read.await;
+            this.update(cx, |this, cx| {
+                if this.query.scan_gen != scan_gen {
+                    return;
+                }
+                this.query.scan = None;
+                this.set_query_base(notes, truncated);
+                this.overlay_open_editors(cx);
+                for ed in this.eds.open.values() {
+                    ed.view.update(cx, |_, cx| cx.notify());
+                }
+                cx.notify();
+            })
+            .ok();
+        }));
+    }
+
+    fn set_query_base(&mut self, notes: Vec<rnote_core::QueryNote>, truncated: Option<usize>) {
+        let q = &mut self.query;
+        q.base = Rc::new(notes);
+        q.truncated = truncated;
+        q.stamp = None;
+        q.diffs.clear();
+        q.merged = q.base.clone();
+        q.rev += 1;
+    }
+
+    /// Puts the notes of the open editors over the scanned notes, so an edit that is not
+    /// saved yet shows in the tables. An editor is read again only after it changed.
+    fn overlay_open_editors(&mut self, cx: &App) -> bool {
+        let v = self.vault.read(cx);
+        let mut stamp = 0u64;
+        let mut open = Vec::new();
+        for ed in self.eds.open.values() {
+            let path = &ed.key.1;
+            if ed.orphan || ed.gone.is_some() || !is_note_path(path) || !v.has_note(path) {
+                continue;
+            }
+            let gen_ = ed.view.read(cx).edit_gen();
+            let mut h = DefaultHasher::new();
+            (&ed.key, gen_).hash(&mut h);
+            stamp = stamp.wrapping_add(h.finish());
+            open.push((ed.key.clone(), gen_, ed.view.clone()));
+        }
+        if self.query.stamp == Some(stamp) {
+            return false;
+        }
+        let q = &mut self.query;
+        q.stamp = Some(stamp);
+        q.live.retain(|k, _| open.iter().any(|(o, ..)| o == k));
+        let mut diffs = Vec::new();
+        for (key, gen_, view) in &open {
+            let fresh = match q.live.get(key) {
+                Some((g, _)) => g != gen_,
+                None => true,
+            };
+            if fresh {
+                let note = query_note(&key.1, &view.read(cx).text());
+                q.live.insert(key.clone(), (*gen_, note));
+            }
+            let note = &q.live[key].1;
+            let in_base = q
+                .base
+                .binary_search_by(|n| n.path.as_str().cmp(&note.path))
+                .ok()
+                .map(|i| &q.base[i]);
+            if in_base != Some(note)
+                && !diffs
+                    .iter()
+                    .any(|d: &rnote_core::QueryNote| d.path == note.path)
+            {
+                diffs.push(note.clone());
+            }
+        }
+        if diffs == q.diffs {
+            return false;
+        }
+        q.merged = if diffs.is_empty() {
+            q.base.clone()
+        } else {
+            let mut all: Vec<_> = q
+                .base
+                .iter()
+                .filter(|n| !diffs.iter().any(|d| d.path == n.path))
+                .cloned()
+                .collect();
+            all.extend(diffs.iter().cloned());
+            Rc::new(all)
+        };
+        q.diffs = diffs;
+        q.rev += 1;
+        true
     }
 
     /// What an editor of the note `text` needs to draw its `![[note]]` embeds and to
@@ -1547,6 +1826,9 @@ impl Workspace {
                 return;
             };
             this.report_typing(&view, cx);
+            if this.overlay_open_editors(cx) {
+                cx.notify();
+            }
             let e = view.read(cx);
             let (late, stuck) = (e.is_save_late(cx), e.needs_attention());
             if e.is_dirty() && this.is_preview(key.0, &key.1) {
@@ -1904,6 +2186,46 @@ impl Workspace {
             && self.editing_prop.is_none()
             && self.prompt_bar.is_none()
             && !self.task_input_focused(window, cx)
+        {
+            window.focus(&view.focus_handle(cx), cx);
+            self.focus_note = false;
+        }
+        view.into_any_element()
+    }
+
+    /// The pane body of the `@graph` tab.
+    fn graph_pane(
+        &mut self,
+        v: &PaneView,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = v.id;
+        let view = match self.graphs.get(&id) {
+            Some(entry) => entry.view.clone(),
+            None => {
+                let view = cx.new(|cx| GraphView::new(self.vault.clone(), window, cx));
+                let sub = cx.subscribe(&view, move |this, _, ev: &GraphViewEvent, cx| {
+                    let GraphViewEvent::OpenNote(path) = ev;
+                    this.focus_pane(id, cx);
+                    this.open_note(path, cx);
+                });
+                self.graphs.insert(
+                    id,
+                    GraphEntry {
+                        view: view.clone(),
+                        _sub: sub,
+                    },
+                );
+                view
+            }
+        };
+        if v.focused
+            && (self.focus_note || self.focus.is_focused(window))
+            && self.renaming_title.is_none()
+            && self.editing_prop.is_none()
+            && self.prompt_bar.is_none()
+            && !view.read(cx).filter_focused(window, cx)
         {
             window.focus(&view.focus_handle(cx), cx);
             self.focus_note = false;
@@ -2691,6 +3013,8 @@ impl Workspace {
             let v = b.view.read(cx);
             open.contains(k) || v.is_dirty() || v.is_saving()
         });
+        self.graphs
+            .retain(|pane, _| open.iter().any(|(p, path)| p == pane && is_graph_tab(path)));
     }
 
     /// The tabs of pane `v`, as plain text; the open one has the underline.
@@ -2709,6 +3033,7 @@ impl Workspace {
             .map(|(i, path)| {
                 let name = history_view::tab_label(path).unwrap_or_else(|| {
                     crate::tasks_view::tab_label(path)
+                        .or_else(|| crate::graph_view::tab_label(path))
                         .unwrap_or_else(|| sidebar::tree::title(path))
                         .to_string()
                 });
@@ -3320,7 +3645,9 @@ impl Workspace {
             self.pending_caret.remove(&id);
         }
         let page = Page::new(v.width, BODY_PX, f.split);
-        let body = if let Some(kind) = v
+        let body = if v.tabs.get(v.active).is_some_and(|p| is_graph_tab(p)) {
+            self.graph_pane(v, window, cx)
+        } else if let Some(kind) = v
             .tabs
             .get(v.active)
             .and_then(|p| crate::tasks_view::TasksKind::parse(p))
@@ -3375,7 +3702,11 @@ impl Workspace {
                             let ed =
                                 self.editor(&key, (text, hash), &style, page.text_w, window, cx);
                             let (notes, tags) = self.completion_lists(cx);
-                            ed.update(cx, |e, _| e.set_completions(notes, tags));
+                            let query = self.query_provider(cx);
+                            ed.update(cx, |e, _| {
+                                e.set_completions(notes, tags);
+                                e.set_query_provider(Some(query));
+                            });
                             self.sync_collab(&ed, path, cx);
                             let root = std::path::PathBuf::from(&self.vault.read(cx).path);
                             let peek = self.embed_peek(text, cx);
@@ -4036,8 +4367,57 @@ fn link_target(path: &str, resolve: impl Fn(&str) -> Option<String>) -> Option<S
 #[cfg(test)]
 mod tests {
     use super::{
-        NoteBody, Route, Save, Way, clamp_shown, jump_is_stale, link_target, route, ways_out,
+        NoteBody, Route, Save, Way, clamp_shown, jump_is_stale, link_target, read_vault_head,
+        route, ways_out,
     };
+
+    #[test]
+    fn a_head_read_stops_at_the_cap_and_skips_what_is_not_a_plain_file_in_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vault");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("sub/A.md"), "abcdef").unwrap();
+        assert_eq!(
+            read_vault_head(&root, "sub/A.md", 4).as_deref(),
+            Some("abcd")
+        );
+        assert_eq!(
+            read_vault_head(&root, "sub/A.md", 100).as_deref(),
+            Some("abcdef")
+        );
+        assert_eq!(read_vault_head(&root, "sub", 100), None, "a folder");
+        assert_eq!(read_vault_head(&root, "Gone.md", 100), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_head_read_refuses_a_symlink_that_leads_out_of_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vault");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.md"), "secret").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.md"), root.join("link.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("dir")).unwrap();
+        std::fs::write(root.join("real.md"), "real").unwrap();
+        std::os::unix::fs::symlink(root.join("real.md"), root.join("inner.md")).unwrap();
+        assert_eq!(read_vault_head(&root, "link.md", 100), None, "a file link");
+        assert_eq!(
+            read_vault_head(&root, "dir/secret.md", 100),
+            None,
+            "a folder link"
+        );
+        assert_eq!(
+            read_vault_head(&root, "inner.md", 100),
+            None,
+            "any file link"
+        );
+        assert_eq!(
+            read_vault_head(&root, "real.md", 100).as_deref(),
+            Some("real")
+        );
+    }
 
     #[test]
     fn a_jump_holds_only_while_its_note_is_the_one_shown() {

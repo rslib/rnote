@@ -15,12 +15,13 @@ use gpui_kit::{
 use crate::actions::{
     self, ApplyHeldEdit, CloseTab, FocusDown, FocusEditor, FocusLeft, FocusRight, FocusRightPanel,
     FocusSidebar, FocusUp, GoBack, GoForward, ImportBoard, InsertTemplate, MoveTabToWindow,
-    NewBoard, NewNote, OpenDailyNote, OpenFinder, OpenHistory, OpenRecent, OpenSearch, OpenTasks,
-    OpenThemeFile, OpenVault, OpenVaultConfig, SelectTab, SplitDown, SplitRight, ToggleRightPanel,
-    ToggleSidebar, ToggleSourceMode,
+    NewBoard, NewNote, OpenDailyNote, OpenFinder, OpenGraph, OpenHistory, OpenRecent, OpenSearch,
+    OpenTasks, OpenThemeFile, OpenVault, OpenVaultConfig, SelectTab, SplitDown, SplitRight,
+    ToggleRightPanel, ToggleSidebar, ToggleSourceMode,
 };
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::{UI, tabular};
+use crate::graph_view::GRAPH_PATH;
 use crate::panel::{PANEL_W, RightPanel, RightPanelEvent};
 use crate::sidebar::Sidebar;
 use crate::smoke;
@@ -1255,6 +1256,7 @@ pub(crate) fn commands(has_tab: bool) -> Vec<Command> {
         Box::new(OpenDailyNote),
     ));
     list.push(c("Search in Vault", "Cmd+Shift+F", Box::new(OpenSearch)));
+    list.push(c("Open Graph View", "Cmd+Option+G", Box::new(OpenGraph)));
     list.push(c(
         "Toggle Right Panel",
         "Cmd+Option+\\",
@@ -1407,6 +1409,11 @@ impl Render for Shell {
                 this.with_workspace(cx, |w, cx| {
                     w.open_note(crate::tasks_view::TasksKind::Today.path(), cx);
                 });
+                this.restore_focus(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenGraph, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| w.open_note(GRAPH_PATH, cx));
                 this.restore_focus(window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenHistory, window, cx| {
@@ -1786,6 +1793,57 @@ mod tests {
         for n in ["New Board", "Import Canvas or Excalidraw"] {
             assert!(names.iter().any(|x| x == n), "{n} is missing");
         }
+    }
+
+    #[test]
+    fn cmd_k_lists_open_graph_view() {
+        let list = commands(false);
+        let graph = list.iter().find(|c| c.name == "Open Graph View");
+        assert_eq!(
+            graph.map(|c| c.key_hint.to_string()).as_deref(),
+            Some("Cmd+Option+G")
+        );
+    }
+
+    #[gpui_kit::test]
+    fn open_graph_view_shows_the_tab_and_never_reads_its_path(cx: &mut TestAppContext) {
+        let (win, ws) = window_at(1280.0, cx);
+        dispatch(win, crate::actions::OpenGraph, cx);
+        assert_eq!(
+            ws.read_with(cx, |w, _| w.current().map(str::to_string))
+                .as_deref(),
+            Some("@graph")
+        );
+        let vault = win
+            .read_with(cx, |s, _| s.open.as_ref().unwrap().vault.clone())
+            .unwrap();
+        vault.update(cx, |v, cx| {
+            assert!(!v.notes.contains_key("@graph"));
+            assert_ne!(v.state.last_note.as_deref(), Some("@graph"));
+            assert!(v.backlinks("@graph", cx).is_empty());
+        });
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        assert!(vcx.debug_bounds("graph-canvas").is_some(), "the pane draws");
+    }
+
+    #[gpui_kit::test]
+    fn the_local_graph_links_to_the_full_graph(cx: &mut TestAppContext) {
+        let (win, ws) = window_at(1280.0, cx);
+        dispatch(win, crate::actions::ToggleRightPanel, cx);
+        right_panel(win, cx).update(cx, |p, cx| p.set_tab(crate::panel::PanelTab::Graph, cx));
+        draw(win, cx);
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        let at = vcx
+            .debug_bounds("open-full-graph")
+            .expect("the link")
+            .center();
+        vcx.simulate_click(at, Modifiers::none());
+        vcx.run_until_parked();
+        assert_eq!(
+            ws.read_with(cx, |w, _| w.current().map(str::to_string))
+                .as_deref(),
+            Some("@graph")
+        );
     }
 
     #[test]

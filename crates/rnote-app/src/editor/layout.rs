@@ -477,8 +477,9 @@ pub enum Show {
     Marks,
     /// The line is in the front matter: no mark is styled.
     Verbatim,
-    /// The line is in a code fence, fence lines included, with the fence's language tag.
-    Code(Option<SharedString>),
+    /// The line is in a code fence, fence lines included, with the fence's language tag and
+    /// the px of room under it for a rendered custom block (0 for none).
+    Code(Option<SharedString>, u32),
     /// The line is in a `$$` block; `raw` when it holds the caret.
     Math { raw: bool },
     /// As `Preview`, with this many px of room under the rows for an embedded image or note.
@@ -497,7 +498,7 @@ impl Show {
 
     fn extra(&self) -> Pixels {
         match self {
-            Show::Embed(h) => px(*h as f32),
+            Show::Embed(h) | Show::Code(_, h) => px(*h as f32),
             _ => px(0.0),
         }
     }
@@ -756,7 +757,7 @@ pub fn runs(
         set(&mut attr, 0..text.len(), &|a| a.muted = true);
     }
     match show {
-        Show::Code(lang) => {
+        Show::Code(lang, _) => {
             set(&mut attr, 0..text.len(), &|a| a.mono = true);
             if is_fence_line(text) {
                 set(&mut attr, 0..text.len(), &|a| a.muted = true);

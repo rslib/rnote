@@ -1,18 +1,20 @@
-//! The right panel: Outline, Links and Tags for the active note and vault.
+//! The right panel: Outline, Links, Tags and the local Graph for the active note and vault.
 
 use std::collections::HashSet;
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Entity, EntityId, EventEmitter, FocusHandle, Focusable,
-    Subscription, Window, WindowControlArea, div, px,
+    AnyElement, App, ClickEvent, ContentMask, Context, CursorStyle, Entity, EntityId, EventEmitter,
+    FocusHandle, Focusable, Subscription, Window, WindowControlArea, canvas, div, point, px,
 };
 use rnote_client::proto::Op;
 use serde::Deserialize;
 
+use crate::actions::OpenGraph;
 use crate::engine::EngineError;
 use crate::fonts::UI;
+use crate::graph_view::{LOCAL_RADIUS, dot, label, local_graph, paint_edge};
 use crate::style::{HEADER_H, MEDIUM, SMALL_PX, UI_LINE, UI_PX, UNDERLINE};
 use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::{EngineHandle, NoteBody, Vault};
@@ -23,6 +25,13 @@ const PAD_X: f32 = 16.0;
 const TAB_GAP: f32 = 16.0;
 const INDENT_STEP: f32 = 12.0;
 const ROW_HOVER: f32 = 0.04;
+const GRAPH_H: f32 = 220.0;
+/// The graph's width: the panel less its padding and its left hairline.
+const GRAPH_W: f32 = PANEL_W - 2.0 * PAD_X - 1.0;
+/// The most neighbors the local graph shows; more would cover each other's labels.
+const GRAPH_SHOWN: usize = 10;
+const GRAPH_LABEL_W: f32 = 64.0;
+const GRAPH_EDGE: f32 = 0.25;
 
 /// Events emitted by [`RightPanel`] for the shell to route to the sidebar or workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +48,7 @@ pub enum PanelTab {
     Outline,
     Links,
     Tags,
+    Graph,
 }
 
 /// One heading entry shown in the Outline tab.
@@ -121,8 +131,12 @@ pub struct RightPanel {
     last_recent_id: Option<i64>,
     parsed: Option<Parsed>,
     editor_sub: Option<(EntityId, Subscription)>,
+    resolved: Option<Resolved>,
     _obs: Vec<Subscription>,
 }
+
+/// The files the outgoing links go to, with the tree revision and links they came from.
+type Resolved = (u64, Vec<OutgoingLink>, Vec<String>);
 
 /// The outline and outgoing links of one note state, keyed by path, editor entity, and edit stamp.
 type Parsed = (
@@ -176,6 +190,7 @@ impl RightPanel {
             last_recent_id,
             parsed: None,
             editor_sub: None,
+            resolved: None,
             _obs: vec![vault_sub, ws_sub],
         };
         panel.watch_editor(cx);
@@ -201,6 +216,24 @@ impl RightPanel {
         cx.notify();
     }
 
+    /// The files the outgoing links of the parsed note go to, resolved again only
+    /// when its links or the tree changed.
+    fn resolved_outgoing(&mut self, cx: &App) -> Vec<String> {
+        let links = self.parsed.as_ref().map_or(&[][..], |(.., l)| l.as_slice());
+        let v = self.vault.read(cx);
+        match &self.resolved {
+            Some((rev, from, to)) if *rev == v.tree_rev && from == links => to.clone(),
+            _ => {
+                let to: Vec<String> = links
+                    .iter()
+                    .filter_map(|l| v.resolve_link(l.target.split('#').next()?))
+                    .collect();
+                self.resolved = Some((v.tree_rev, links.to_vec(), to.clone()));
+                to
+            }
+        }
+    }
+
     fn active_path(&self, cx: &App) -> Option<String> {
         self.workspace
             .read(cx)
@@ -208,6 +241,7 @@ impl RightPanel {
             .filter(|p| {
                 !crate::tasks_view::is_tasks_tab(p)
                     && !crate::history_view::is_history_tab(p)
+                    && !crate::graph_view::is_graph_tab(p)
                     && !rnote_core::is_board_path(p)
             })
             .map(str::to_string)
@@ -425,6 +459,119 @@ impl RightPanel {
             .into_any_element()
     }
 
+    fn render_graph(
+        &mut self,
+        path: Option<&str>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let graph = match path {
+            Some(path) => self.local_canvas(path, p, cx),
+            None => empty_state("No note.", p),
+        };
+        v_flex()
+            .w_full()
+            .child(graph)
+            .child(
+                div()
+                    .id("open-full-graph")
+                    .debug_selector(|| "open-full-graph".into())
+                    .pt(px(8.0))
+                    .cursor(CursorStyle::PointingHand)
+                    .text_color(fill(p.muted))
+                    .hover(move |d| d.text_color(fill(p.ink)))
+                    .child("Open full graph")
+                    .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenGraph), cx)),
+            )
+            .into_any_element()
+    }
+
+    /// The note at `path` and the notes one link away from it.
+    fn local_canvas(&mut self, path: &str, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let mut back: Vec<String> = self
+            .vault
+            .update(cx, |v, cx| v.backlinks(path, cx))
+            .into_iter()
+            .map(|b| b.path)
+            .collect();
+        let mut out = self.resolved_outgoing(cx);
+        let mut graph = local_graph(path, &back, &out);
+        let more = graph.nodes.len().saturating_sub(GRAPH_SHOWN + 1);
+        if more > 0 {
+            let shown: HashSet<&str> = graph.nodes[..=GRAPH_SHOWN]
+                .iter()
+                .map(|n| n.path.as_str())
+                .collect();
+            back.retain(|b| shown.contains(b.as_str()));
+            out.retain(|o| shown.contains(o.as_str()));
+            graph = local_graph(path, &back, &out);
+        }
+        // An ellipse that leaves room for the labels at its sides and foot.
+        let reach = [(GRAPH_W - GRAPH_LABEL_W) / 2.0, GRAPH_H / 2.0 - 24.0];
+        let at: Vec<[f32; 2]> = graph
+            .nodes
+            .iter()
+            .map(|n| {
+                [
+                    GRAPH_W / 2.0 + n.x / LOCAL_RADIUS * reach[0],
+                    GRAPH_H / 2.0 + n.y / LOCAL_RADIUS * reach[1],
+                ]
+            })
+            .collect();
+        let lines: Vec<([f32; 2], [f32; 2])> =
+            graph.edges.iter().map(|e| (at[e.from], at[e.to])).collect();
+        let mut nodes = Vec::with_capacity(2 * graph.nodes.len());
+        for (i, (n, at)) in graph.nodes.into_iter().zip(at).enumerate() {
+            let color = if i == 0 { fill(p.ink) } else { fill(p.muted) };
+            let node = dot(("local-node", i), at, n.degree, color);
+            nodes.push(if i == 0 {
+                node.cursor(CursorStyle::Arrow).into_any_element()
+            } else {
+                node.on_click(cx.listener(move |_, _, _, cx| {
+                    cx.emit(RightPanelEvent::OpenLink(n.path.clone()));
+                }))
+                .into_any_element()
+            });
+            nodes.push(label(n.label, at, GRAPH_LABEL_W, color).into_any_element());
+        }
+        let line_color = tint(p.ink, GRAPH_EDGE);
+        v_flex()
+            .w_full()
+            .child(
+                div()
+                    .relative()
+                    .w(px(GRAPH_W))
+                    .h(px(GRAPH_H))
+                    .overflow_hidden()
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, (), window, _| {
+                                let o = bounds.origin;
+                                let to = |a: [f32; 2]| o + point(px(a[0]), px(a[1]));
+                                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                                    for (a, b) in &lines {
+                                        paint_edge(window, to(*a), to(*b), line_color);
+                                    }
+                                });
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .children(nodes),
+            )
+            .when(more > 0, |d| {
+                d.child(
+                    div()
+                        .text_size(px(SMALL_PX))
+                        .text_color(fill(p.muted))
+                        .child(format!("{more} more in Links")),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_tags(&mut self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         self.refresh_tags(cx);
         let tags = self.collect_tags(cx);
@@ -497,6 +644,7 @@ impl Render for RightPanel {
             PanelTab::Outline => self.render_outline(p, cx),
             PanelTab::Links => self.render_links(path.as_deref(), p, cx),
             PanelTab::Tags => self.render_tags(p, cx),
+            PanelTab::Graph => self.render_graph(path.as_deref(), p, cx),
         };
         v_flex()
             .id("right-panel")
@@ -524,7 +672,8 @@ impl Render for RightPanel {
                     .window_control_area(WindowControlArea::Drag)
                     .child(self.tab_button("Outline", PanelTab::Outline, p, cx))
                     .child(self.tab_button("Links", PanelTab::Links, p, cx))
-                    .child(self.tab_button("Tags", PanelTab::Tags, p, cx)),
+                    .child(self.tab_button("Tags", PanelTab::Tags, p, cx))
+                    .child(self.tab_button("Graph", PanelTab::Graph, p, cx)),
             )
             .child(
                 v_flex()
@@ -921,6 +1070,15 @@ Also [[Other#^block]] and [[#Local]] and [[Note#Heading|Ignored dup]].
         vcx.simulate_click(at, Modifiers::none());
         vcx.run_until_parked();
 
+        panel.update(vcx, |p, cx| p.set_tab(PanelTab::Graph, cx));
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        let at = vcx
+            .debug_bounds("local-node-1")
+            .expect("the linked note")
+            .center();
+        vcx.simulate_click(at, Modifiers::none());
+        vcx.run_until_parked();
+
         panel.update(vcx, |p, cx| p.set_tab(PanelTab::Tags, cx));
         vcx.update(|window, cx| window.draw(cx).clear(cx));
         let at = vcx.debug_bounds("panel-tag-0").expect("tag item").center();
@@ -933,6 +1091,7 @@ Also [[Other#^block]] and [[#Local]] and [[Note#Heading|Ignored dup]].
                 RightPanelEvent::JumpToLine(0),
                 RightPanelEvent::JumpToLine(4),
                 RightPanelEvent::OpenLink("Other#Part".into()),
+                RightPanelEvent::OpenLink("Other.md".into()),
                 RightPanelEvent::SearchTag("rust".into()),
             ]
         );

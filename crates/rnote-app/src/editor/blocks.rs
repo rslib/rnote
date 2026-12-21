@@ -955,6 +955,24 @@ pub fn slash_items(query: &str, today: &str) -> Vec<SlashItem> {
             caret_back: 4,
         },
         SlashItem {
+            name: "mermaid",
+            label: "Mermaid diagram",
+            insert: "```mermaid\nflowchart TD\n    A[Start] --> B[End]\n```".to_string(),
+            caret_back: 0,
+        },
+        SlashItem {
+            name: "query",
+            label: "Query table",
+            insert: "```query\ncolumns: title, status\n```".to_string(),
+            caret_back: 0,
+        },
+        SlashItem {
+            name: "typst",
+            label: "Typst block",
+            insert: "```typst\n\n```".to_string(),
+            caret_back: 4,
+        },
+        SlashItem {
             name: "table",
             label: "Table",
             insert: "| Col 1 | Col 2 |\n| --- | --- |\n|  |  |".to_string(),
@@ -1575,7 +1593,22 @@ mod tests {
     #[test]
     fn slash_commands_and_math_helpers() {
         let all = slash_items("", "2026-12-16");
-        assert_eq!(all.len(), 14);
+        assert_eq!(all.len(), 17);
+        let mermaid = all.iter().find(|i| i.name == "mermaid").unwrap();
+        assert_eq!(mermaid.label, "Mermaid diagram");
+        assert_eq!(
+            mermaid.insert,
+            "```mermaid\nflowchart TD\n    A[Start] --> B[End]\n```"
+        );
+        assert_eq!(mermaid.caret_back, 0);
+        let query = all.iter().find(|i| i.name == "query").unwrap();
+        assert_eq!(query.label, "Query table");
+        assert_eq!(query.insert, "```query\ncolumns: title, status\n```");
+        let typst = all.iter().find(|i| i.name == "typst").unwrap();
+        assert_eq!(typst.label, "Typst block");
+        assert_eq!(typst.insert, "```typst\n\n```");
+        assert_eq!(typst.caret_back, 4);
+        assert_eq!(slash_items("merm", "")[0].name, "mermaid");
         let embed = all.iter().find(|i| i.name == "embed").unwrap();
         assert_eq!(embed.insert, "![[]]");
         assert_eq!(embed.caret_back, 2);

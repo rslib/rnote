@@ -10,6 +10,7 @@ mod editor;
 mod engine;
 mod finder;
 mod fonts;
+mod graph_view;
 mod history_view;
 mod note_view;
 mod panel;
