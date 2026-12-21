@@ -900,6 +900,7 @@ const DUPLICATE_SHIFT: f32 = 24.0;
 const CORNER_RADIUS: f32 = 10.0;
 /// The share of its color that a solid fill shows.
 const SOLID_FILL_ALPHA: f32 = 0.18;
+const HATCH_FILL_ALPHA: f32 = 0.35;
 const HATCH_PX: f32 = 1.0;
 /// The colors of the Stroke and Fill swatches in the style strip.
 const SWATCHES: [&str; 6] = [
@@ -1478,7 +1479,8 @@ fn hatch_el(n: &BoardNode, color: Hsla, z: f32) -> AnyElement {
         move |bounds, (), window, _| {
             let pan = [-x0 * z, -y0 * z];
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                paint_world_polylines(window, bounds.origin, pan, z, &lines, HATCH_PX, color);
+                let hatch_color = faded(color, Some(HATCH_FILL_ALPHA));
+                paint_world_polylines(window, bounds.origin, pan, z, &lines, HATCH_PX, hatch_color);
             });
         },
     )
@@ -3227,7 +3229,22 @@ impl BoardView {
             BoardNodeKind::Shape { shape, label } => {
                 let boxy = !is_line(*shape);
                 match label {
-                    Some(label) if boxy => el = el.child(label.clone()),
+                    Some(label) if boxy => {
+                        let hatched =
+                            n.style.fill.is_some() && n.style.fill_style != FillStyle::Solid;
+                        if hatched {
+                            el = el.child(
+                                div()
+                                    .px(px(6.0 * z))
+                                    .py(px(2.0 * z))
+                                    .rounded(px(3.0 * z))
+                                    .bg(tint(p.paper, 0.88))
+                                    .child(label.clone()),
+                            );
+                        } else {
+                            el = el.child(label.clone());
+                        }
+                    }
                     None if *shape == ShapeKind::Text => {
                         el = el.text_color(tint(p.ink, 0.3)).child("Text".to_string());
                     }
@@ -3527,7 +3544,8 @@ impl BoardView {
                     paint_filled(window, o, pan, z, &lines[0], tint);
                 } else {
                     let hatch = hatch_lines(n);
-                    paint_world_polylines(window, o, pan, z, &hatch, HATCH_PX, c);
+                    let hatch_color = faded(c, Some(HATCH_FILL_ALPHA));
+                    paint_world_polylines(window, o, pan, z, &hatch, HATCH_PX, hatch_color);
                 }
             }
             let unlabeled_text = matches!(&n.kind, BoardNodeKind::Shape { label: None, .. })
