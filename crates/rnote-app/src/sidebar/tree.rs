@@ -35,7 +35,8 @@ pub fn is_note(path: &str) -> bool {
 }
 
 fn stem(name: &str) -> &str {
-    rnote_core::strip_md(name)
+    let s = rnote_core::strip_md(name);
+    if s.is_empty() { name } else { s }
 }
 
 fn parent(path: &str) -> &str {
@@ -186,16 +187,32 @@ pub fn renamed_path(from: &str, name: &str) -> Option<String> {
     })
 }
 
-/// The first note in tree order, for a vault that has no last note.
-pub fn first_note(paths: &Paths) -> Option<&str> {
-    let mut dir = "";
-    loop {
-        let e = children(paths, dir).into_iter().next()?;
-        if e.count.is_none() {
-            return Some(e.path);
+/// The first openable file in tree order, for a vault that has no last note. Skips
+/// `hidden` (such as `attachments`), prefers Markdown notes, then `.rboard` boards.
+pub fn first_note<'a>(paths: &'a Paths, hidden: &str) -> Option<&'a str> {
+    first_matching(paths, hidden, "", is_note)
+        .or_else(|| first_matching(paths, hidden, "", rnote_core::is_board_path))
+}
+
+fn first_matching<'a>(
+    paths: &'a Paths,
+    hidden: &str,
+    dir: &str,
+    pred: impl Fn(&str) -> bool + Copy,
+) -> Option<&'a str> {
+    for e in children(paths, dir) {
+        if !hidden.is_empty() && e.path == hidden {
+            continue;
         }
-        dir = e.path;
+        if e.count.is_none() {
+            if pred(e.path) {
+                return Some(e.path);
+            }
+        } else if let Some(found) = first_matching(paths, hidden, e.path, pred) {
+            return Some(found);
+        }
     }
+    None
 }
 
 #[cfg(test)]
@@ -328,9 +345,35 @@ mod tests {
 
     #[test]
     fn first_note_follows_tree_order() {
-        assert_eq!(first_note(&p(&["b.md", "z/a.md", "a.md"])), Some("z/a.md"));
-        assert_eq!(first_note(&p(&["b.md", "A.md"])), Some("A.md"));
-        assert_eq!(first_note(&p(&[])), None);
+        assert_eq!(
+            first_note(&p(&["b.md", "z/a.md", "a.md"]), ""),
+            Some("z/a.md")
+        );
+        assert_eq!(first_note(&p(&["b.md", "A.md"]), ""), Some("A.md"));
+        assert_eq!(
+            first_note(&p(&["a.png", "b.rboard", "z.md"]), ""),
+            Some("z.md"),
+            "prefers markdown notes over boards and other files"
+        );
+        assert_eq!(
+            first_note(&p(&["a.png", "b.rboard"]), ""),
+            Some("b.rboard"),
+            "falls back to board when no markdown note exists"
+        );
+        assert_eq!(
+            first_note(&p(&["attachments/a.md", "b.md"]), "attachments"),
+            Some("b.md"),
+            "skips hidden attachments folder"
+        );
+        assert_eq!(first_note(&p(&["a.png"]), ""), None);
+        assert_eq!(first_note(&p(&[]), ""), None);
+    }
+
+    #[test]
+    fn non_markdown_files_keep_their_extension_in_the_tree() {
+        let files = p(&["Design.md", "Arch.rboard", "notes.typ", "attachments/a.png"]);
+        let r = rows(&files, &BTreeSet::new(), "attachments");
+        assert_eq!(names(&r), ["Arch.rboard", "Design", "notes.typ"]);
     }
 
     #[test]

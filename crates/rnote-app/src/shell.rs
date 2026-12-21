@@ -1065,7 +1065,11 @@ impl Shell {
             window.focus(&f.focus_handle(cx), cx);
             return;
         }
-        let paths = o.vault.read(cx).files.clone();
+        let v = o.vault.read(cx);
+        let hidden = rnote_core::load_vault_config(std::path::Path::new(&v.path))
+            .unwrap_or_default()
+            .attachments_dir;
+        let paths = std::sync::Arc::new(v.files.without_folder(hidden.trim_matches('/')));
         let call = self.engine_call(cx);
         let commands = commands(o.workspace.read(cx).current().is_some());
         let finder = cx.new(|cx| Finder::new(paths, commands, call, window, cx));

@@ -8,13 +8,12 @@ use nucleo::{Config, Matcher, Utf32Str};
 
 use crate::paths::Paths;
 
-/// The name of a note: its file name without the extension.
+/// The name of a file as the finder shows it: strips `.md` on Markdown notes and keeps
+/// the extension on other files (such as `.rboard` or `.typ`).
 pub fn stem(path: &str) -> &str {
     let name = path.rsplit('/').next().unwrap_or(path);
-    match name.rfind('.') {
-        Some(dot) if dot > 0 => &name[..dot],
-        _ => name,
-    }
+    let s = rnote_core::strip_md(name);
+    if s.is_empty() { name } else { s }
 }
 
 /// The folder of a note as the finder shows it, such as "Projects / DFTracer".

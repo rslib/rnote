@@ -581,6 +581,40 @@ pub struct Vault {
 }
 
 /// The file of `files` that a wiki link `target` goes to, as the engine resolves it.
+/// True for known binary file extensions that should not be read into the text editor.
+pub(crate) fn is_binary_path(path: &str) -> bool {
+    let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "tiff"
+            | "ico"
+            | "pdf"
+            | "mp4"
+            | "mov"
+            | "mkv"
+            | "avi"
+            | "mp3"
+            | "wav"
+            | "flac"
+            | "ogg"
+            | "zip"
+            | "tar"
+            | "gz"
+            | "7z"
+            | "rar"
+            | "dmg"
+            | "exe"
+            | "wasm"
+            | "bin"
+    )
+}
+
 pub fn resolve_in(files: &Paths, target: &str) -> Option<String> {
     let key = rnote_core::link_key(target);
     if key.is_empty() {
@@ -860,8 +894,13 @@ impl Vault {
             .state
             .last_note
             .clone()
-            .filter(|p| self.files.contains(p));
-        last.or_else(|| tree::first_note(&self.files).map(str::to_string))
+            .filter(|p| self.files.contains(p) && !is_binary_path(p));
+        last.or_else(|| {
+            let hidden = rnote_core::load_vault_config(std::path::Path::new(&self.path))
+                .unwrap_or_default()
+                .attachments_dir;
+            tree::first_note(&self.files, hidden.trim_matches('/')).map(str::to_string)
+        })
     }
 
     /// Lists the vault. Before the replay baseline is known it waits: a move between
@@ -1391,7 +1430,7 @@ impl Vault {
 
     /// `load_note`; with `to_editors` the text also goes to `disk` for open editors.
     pub fn read_note(&mut self, path: &str, to_editors: bool, cx: &mut Context<Self>) {
-        if is_graph_tab(path) {
+        if is_graph_tab(path) || is_binary_path(path) {
             return;
         }
         if crate::tasks_view::is_tasks_tab(path) {
@@ -1497,7 +1536,7 @@ impl Vault {
 
     /// A window opened `path`: it is the last note, and it loads.
     pub fn opened(&mut self, path: &str, cx: &mut Context<Self>) {
-        if is_graph_tab(path) {
+        if is_graph_tab(path) || is_binary_path(path) {
             return;
         }
         if crate::tasks_view::is_tasks_tab(path) {

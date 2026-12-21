@@ -1552,7 +1552,12 @@ impl Workspace {
             .as_ref()
             .is_none_or(|c| !Arc::ptr_eq(&c.files, &v.files) || !Arc::ptr_eq(&c.tasks, &v.tasks));
         if fresh {
-            let notes: Rc<[String]> = v.files.iter().map(str::to_string).collect();
+            let notes: Rc<[String]> = v
+                .files
+                .iter()
+                .filter(|p| is_note_path(p) || rnote_core::is_board_path(p))
+                .map(str::to_string)
+                .collect();
             let mut tags: Vec<String> = v
                 .tasks
                 .notes
@@ -3509,6 +3514,41 @@ impl Workspace {
     }
 
     /// The history tab of note `note` in pane `v`.
+    /// Placeholder or image preview for a binary file opened from the sidebar or finder.
+    fn binary_page(&self, path: &str, f: &Frame, cx: &App) -> AnyElement {
+        let c = f.p;
+        let root = PathBuf::from(&self.vault.read(cx).path);
+        let body = if let Some(abs) = crate::editor::blocks::resolve_vault_image(&root, "", path) {
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .p(px(24.0))
+                .child(gpui::img(abs).max_w_full().max_h_full())
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_1()
+                .items_center()
+                .justify_center()
+                .text_color(fill(c.muted))
+                .text_size(px(13.0))
+                .child(format!(
+                    "{path} is a binary file and cannot be edited here."
+                ))
+                .into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .size_full()
+            .bg(fill(c.paper))
+            .child(body)
+            .into_any_element()
+    }
+
     fn history_page(
         &mut self,
         v: &PaneView,
@@ -3706,6 +3746,11 @@ impl Workspace {
             .and_then(|t| history_view::note_path_of(t))
         {
             self.history_page(v, note, f, cx)
+        } else if let Some(path) = v.tabs.get(v.active).filter(|p| {
+            crate::vault::is_binary_path(p)
+                || (matches!(v.body, Some(NoteBody::Lossy(_))) && !is_note_path(p))
+        }) {
+            self.binary_page(path, f, cx)
         } else {
             match (&v.body, v.tabs.get(v.active)) {
                 (Some(NoteBody::Text(text, hash)), Some(path))

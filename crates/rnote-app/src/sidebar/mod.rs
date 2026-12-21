@@ -348,7 +348,7 @@ impl Sidebar {
                 window.prompt(
                     PromptLevel::Warning,
                     &format!("Delete {}?", row.name),
-                    Some("History keeps a copy, so you can bring it back."),
+                    Some("History keeps a copy of text files under 10 MB."),
                     &["Delete", "Cancel"],
                     cx,
                 )

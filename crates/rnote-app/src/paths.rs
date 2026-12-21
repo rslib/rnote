@@ -116,6 +116,17 @@ impl Paths {
         Paths { text, ends }
     }
 
+    /// A copy with every path under `folder` removed (returns a clone when `folder` is empty).
+    pub fn without_folder(&self, folder: &str) -> Paths {
+        if folder.is_empty() {
+            return self.clone();
+        }
+        let prefix = format!("{folder}/");
+        self.iter()
+            .filter(|p| *p != folder && !p.starts_with(&prefix))
+            .collect()
+    }
+
     /// A copy without `path`, or `None` when the list does not hold it.
     pub fn with_removed(&self, path: &str) -> Option<Paths> {
         let i = self.find(path)?;
@@ -263,7 +274,8 @@ impl<'de> Visitor<'de> for Row<'_> {
         if !found {
             return Err(serde::de::Error::missing_field("path"));
         }
-        if !crate::sidebar::tree::is_note(&self.0[self.0.len() - 1]) {
+        let last = &self.0[self.0.len() - 1];
+        if last.is_empty() || last.split('/').any(|s| s.starts_with('.')) {
             self.0.pop();
         }
         Ok(())
@@ -354,17 +366,28 @@ mod tests {
     }
 
     #[test]
-    fn list_reply_keeps_only_notes() {
-        let json = r#"[{"path":"a.md","size":3,"mtime_ns":1},{"path":"img/x.png","size":9,"mtime_ns":2},{"size":1,"path":"Dir/b.md","extra":{"k":[1]}}]"#;
-        let got: NoteList = serde_json::from_str(json).unwrap();
-        assert_eq!(got.0, p(&["a.md", "Dir/b.md"]));
-        assert!(serde_json::from_str::<NoteList>(r#"[{"size":1}]"#).is_err());
-        let json = r#"[{"path":"README.MD"},{"path":".md"},{"path":"d/.md"}]"#;
-        let got: NoteList = serde_json::from_str(json).unwrap();
+    fn without_folder_skips_exact_folder_only() {
+        let ps = p(&[
+            "attachments/a.png",
+            "attachments/sub/b.png",
+            "attachments2/keep.md",
+            "Design.md",
+        ]);
         assert_eq!(
-            got.0,
-            p(&["README.MD"]),
-            "the engine's rule: any case, a name"
+            ps.without_folder("attachments"),
+            p(&["attachments2/keep.md", "Design.md"])
         );
+        assert_eq!(ps.without_folder(""), ps);
+    }
+
+    #[test]
+    fn list_reply_keeps_all_vault_files() {
+        let json = r#"[{"path":"a.md","size":3,"mtime_ns":1},{"path":"Arch.rboard","size":42,"mtime_ns":2},{"path":"img/x.png","size":9,"mtime_ns":3},{"size":1,"path":"Dir/b.md","extra":{"k":[1]}}]"#;
+        let got: NoteList = serde_json::from_str(json).unwrap();
+        assert_eq!(got.0, p(&["a.md", "Arch.rboard", "img/x.png", "Dir/b.md"]));
+        assert!(serde_json::from_str::<NoteList>(r#"[{"size":1}]"#).is_err());
+        let json = r#"[{"path":"README.MD"},{"path":""},{"path":".env"},{"path":"d/.md"},{"path":"notes.typ"}]"#;
+        let got: NoteList = serde_json::from_str(json).unwrap();
+        assert_eq!(got.0, p(&["README.MD", "notes.typ"]));
     }
 }
