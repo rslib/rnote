@@ -6753,6 +6753,7 @@ dependencies = [
  "rayon",
  "rnote-client",
  "rnote-core",
+ "rnote-pdf",
  "rusqlite",
  "serde",
  "serde_json",

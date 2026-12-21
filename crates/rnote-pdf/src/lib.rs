@@ -484,6 +484,75 @@ fn get_or_open_doc<'a>(
     Ok((mtime_ns, &last.doc))
 }
 
+/// Extracts plain text for each non-empty page of an in-memory PDF, stopping early
+/// if `stop` is set. Opens the document directly from `bytes` so callers avoid path
+/// races and drop all MuPDF state as soon as this returns.
+pub fn extract_pages_from_bytes(
+    bytes: &[u8],
+    max_pages: usize,
+    max_page_bytes: usize,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<(Vec<(usize, String)>, bool), String> {
+    let doc = Document::from_bytes(bytes, "application/pdf")
+        .map_err(|e| format!("failed to open PDF from bytes: {e}"))?;
+    let count = doc
+        .page_count()
+        .map_err(|e| format!("failed to count PDF pages: {e}"))?;
+    if count <= 0 {
+        return Err("PDF has no pages".to_string());
+    }
+    let page_limit = (count as usize).min(max_pages);
+    let mut pages = Vec::new();
+    let mut had_error = false;
+    for page_num in 1..=page_limit {
+        if stop.load(std::sync::atomic::Ordering::Acquire) {
+            return Err("stopped".to_string());
+        }
+        match doc
+            .load_page((page_num - 1) as i32)
+            .and_then(|p| p.to_text_page(TextPageFlags::empty()))
+        {
+            Ok(tp) => {
+                let mut text = String::new();
+                for block in tp.blocks() {
+                    if block.r#type() != TextBlockType::Text {
+                        continue;
+                    }
+                    let mut wrote_block = false;
+                    for line in block.lines() {
+                        let mut wrote_line = false;
+                        for tc in line.chars() {
+                            if let Some(ch) = tc.char() {
+                                text.push(ch);
+                                wrote_line = true;
+                            }
+                        }
+                        if wrote_line {
+                            text.push('\n');
+                            wrote_block = true;
+                        }
+                    }
+                    if wrote_block && !text.ends_with("\n\n") {
+                        text.push('\n');
+                    }
+                    if text.len() >= max_page_bytes {
+                        break;
+                    }
+                }
+                if text.trim().is_empty() {
+                    continue;
+                }
+                if text.len() > max_page_bytes {
+                    text.truncate(text.floor_char_boundary(max_page_bytes));
+                }
+                pages.push((page_num, text));
+            }
+            Err(_) => had_error = true,
+        }
+    }
+    Ok((pages, had_error))
+}
+
 fn load_page_1based(doc: &Document, page: usize) -> Result<mupdf::Page, String> {
     if page == 0 {
         return Err("page number must be >= 1".to_string());

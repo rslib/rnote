@@ -51,6 +51,8 @@ struct Slot {
     gate: Arc<tokio::sync::RwLock<()>>,
     /// Set by `close`; new work is refused and the hash pass stops early.
     stop: Arc<AtomicBool>,
+    /// Coalesces triggers for the vault's background PDF text indexer.
+    pdf_notify: Arc<Notify>,
     /// Turns true at `close`, which ends each `subscribe` stream of the vault.
     closed: watch::Sender<bool>,
 }
@@ -71,6 +73,7 @@ impl Slot {
     /// work in flight, so no second writer can overlap this one.
     async fn close(&self) {
         self.stop.store(true, Ordering::Release);
+        self.pdf_notify.notify_one();
         self.closed.send_replace(true);
         self.watcher.lock().unwrap().take();
         drop(self.gate.write().await);
@@ -176,6 +179,7 @@ impl Engine {
             watcher: Mutex::new(Some(w)),
             gate: Arc::new(tokio::sync::RwLock::new(())),
             stop: Arc::new(AtomicBool::new(false)),
+            pdf_notify: Arc::new(Notify::new()),
             closed: watch::Sender::new(false),
         });
         self.vaults
@@ -191,7 +195,31 @@ impl Engine {
                 s.state.send_replace(State::Failed(e.to_string()));
             }
         });
+        tokio::spawn(self.clone().run_pdf_indexer(slot.clone()));
         Ok(slot)
+    }
+
+    async fn run_pdf_indexer(self: Arc<Self>, s: Arc<Slot>) {
+        loop {
+            s.pdf_notify.notified().await;
+            if s.stop.load(Ordering::Acquire) || self.stopping.load(Ordering::Acquire) {
+                return;
+            }
+            let Ok(guard) = s.enter(&self.stopping).await else {
+                return;
+            };
+            let v = s.vault.clone();
+            let stop = s.stop.clone();
+            let r = blocking(move || {
+                let _guard = guard;
+                v.index_pending_pdfs(&stop)
+            })
+            .await;
+            if let Err(e) = r {
+                eprintln!("rnote-engine: pdf index: {e}");
+            }
+            self.worked.notify_one();
+        }
     }
 
     async fn run_start(
@@ -208,6 +236,7 @@ impl Engine {
         })
         .await?;
         s.state.send_replace(State::Ready);
+        s.pdf_notify.notify_one();
         let v = s.vault.clone();
         let pool = self.hash_pool.clone();
         let stop = s.stop.clone();
@@ -247,14 +276,17 @@ impl Engine {
                         if rescan {
                             // Lost events may hide an edit that kept size and mtime.
                             v.pass_quick()?;
-                            v.pass_hash(&pool, &stop).map(drop)
+                            v.pass_hash(&pool, &stop)?;
+                            Ok(true)
                         } else {
                             observe_paths(&v, &all)
                         }
                     })
                     .await;
-                    if let Err(e) = r {
-                        eprintln!("rnote-engine: watch: {e}");
+                    match r {
+                        Ok(true) => s.pdf_notify.notify_one(),
+                        Ok(false) => {}
+                        Err(e) => eprintln!("rnote-engine: watch: {e}"),
                     }
                     self.worked.notify_one();
                 }
@@ -615,7 +647,7 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
 /// Takes in file events. A folder event covers every file under it, and any
 /// event also covers the indexed files under that path, so a folder that is gone
 /// or became a file leaves no rows behind.
-fn observe_paths(v: &Vault, paths: &BTreeSet<PathBuf>) -> Result<()> {
+fn observe_paths(v: &Vault, paths: &BTreeSet<PathBuf>) -> Result<bool> {
     let mut todo = BTreeSet::new();
     for abs in paths {
         let Ok(rel) = abs.strip_prefix(&v.root) else {
@@ -638,10 +670,14 @@ fn observe_paths(v: &Vault, paths: &BTreeSet<PathBuf>) -> Result<()> {
         }
         todo.extend(v.index.list(rel)?.into_iter().map(|r| r.path));
     }
+    let mut saw_pdf = false;
     for rel in &todo {
+        if rnote_pdf::is_pdf_path(rel) {
+            saw_pdf = true;
+        }
         v.observe(rel)?;
     }
-    Ok(())
+    Ok(saw_pdf)
 }
 
 /// The longest request line; a whole-note write must fit.

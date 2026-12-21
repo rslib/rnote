@@ -23,7 +23,7 @@ pub const PAUSE: Duration = Duration::from_millis(120);
 pub const MAX_MATCHES: usize = 200;
 /// A snippet longer than this many characters is cut.
 const SNIPPET_CHARS: usize = 160;
-/// The width of the line number column, in characters.
+/// The least width of the line or page number column, in px.
 const NUMBER_W: f32 = 28.0;
 
 pub const PLACEHOLDER: &str = "Search vault (tag:, prop:, path:)";
@@ -33,7 +33,20 @@ pub const PLACEHOLDER: &str = "Search vault (tag:, prop:, path:)";
 pub struct Line {
     /// 1-based, when the engine gives one.
     pub line: Option<usize>,
+    /// The page of a match in a PDF (1-based).
+    pub page: Option<usize>,
     pub text: String,
+}
+
+impl Line {
+    /// What the left column shows: the page of a PDF match, else the line number.
+    pub fn label(&self) -> String {
+        match (self.page, self.line) {
+            (Some(n), _) => format!("p. {n}"),
+            (None, Some(n)) => n.to_string(),
+            (None, None) => String::new(),
+        }
+    }
 }
 
 /// All matches in one note.
@@ -158,9 +171,10 @@ pub fn group(hits: &[Hit]) -> Vec<Group> {
             }
         };
         let text = hit.snippet.as_deref().map(snippet).unwrap_or_default();
-        if hit.line.is_some() || !text.is_empty() {
+        if hit.line.is_some() || hit.page.is_some() || !text.is_empty() {
             groups[at].lines.push(Line {
                 line: hit.line,
+                page: hit.page,
                 text,
             });
         }
@@ -296,14 +310,16 @@ impl Sidebar {
         input.update(cx, |i, cx| i.focus(window, cx));
     }
 
-    /// Opens `path`, at `line` (1-based) when given.
-    pub(super) fn open_hit(&mut self, path: &str, line: Option<usize>, cx: &mut Context<Self>) {
-        self.workspace.update(cx, |w, cx| {
-            if let Some(line) = line {
-                w.jump_to(path.to_string(), line.saturating_sub(1), cx);
-            }
-            w.open_note(path, cx);
-        });
+    /// Opens `path`, at `line` or PDF `page` (both 1-based) when given.
+    pub(super) fn open_hit(
+        &mut self,
+        path: &str,
+        line: Option<usize>,
+        page: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace
+            .update(cx, |w, cx| w.open_hit(path, line, page, false, cx));
     }
 
     /// The tab body: the field over a summary line over the matches.
@@ -345,14 +361,15 @@ impl Sidebar {
                     )
                 })
                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    this.open_hit(&path, None, cx);
+                    this.open_hit(&path, None, None, cx);
                 }));
             let mut col = v_flex().child(head);
             for l in g.lines {
-                let (path, line) = (g.path.clone(), l.line);
+                let (path, line, page) = (g.path.clone(), l.line, l.page);
                 col = col.child(
                     h_flex()
                         .id(("search-line", at))
+                        .debug_selector(move || format!("search-line-{at}"))
                         .px(px(SIDEBAR_PAD_X))
                         .py(px(2.0))
                         .gap(px(6.0))
@@ -362,10 +379,11 @@ impl Sidebar {
                         .child(
                             div()
                                 .flex_none()
-                                .w(px(NUMBER_W))
+                                .min_w(px(NUMBER_W))
+                                .whitespace_nowrap()
                                 .text_size(px(SMALL_PX))
                                 .text_color(fill(p.muted))
-                                .child(line.map(|n| n.to_string()).unwrap_or_default()),
+                                .child(l.label()),
                         )
                         .child(
                             div()
@@ -376,7 +394,7 @@ impl Sidebar {
                                 .child(l.text),
                         )
                         .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                            this.open_hit(&path, line, cx);
+                            this.open_hit(&path, line, page, cx);
                         })),
                 );
                 at += 1;
@@ -433,6 +451,7 @@ mod tests {
         Hit {
             path: path.into(),
             line: Some(line),
+            page: None,
             snippet: Some(text.into()),
         }
     }
@@ -454,10 +473,12 @@ mod tests {
             vec![
                 Line {
                     line: Some(3),
+                    page: None,
                     text: "one".into()
                 },
                 Line {
                     line: Some(9),
+                    page: None,
                     text: "three".into()
                 }
             ]
@@ -470,10 +491,26 @@ mod tests {
         let g = group(&[Hit {
             path: "n.md".into(),
             line: None,
+            page: None,
             snippet: None,
         }]);
         assert_eq!(g.len(), 1);
         assert!(g[0].lines.is_empty());
+    }
+
+    #[test]
+    fn a_pdf_hit_keeps_its_page_and_shows_it_where_a_line_number_goes() {
+        let pdf = Hit {
+            path: "papers/foo.pdf".into(),
+            line: None,
+            page: Some(2),
+            snippet: None,
+        };
+        let g = group(&[pdf, hit("a.md", 7, "x")]);
+        assert_eq!(g[0].title, "foo.pdf");
+        assert_eq!(g[0].lines.len(), 1, "a page alone is a match to list");
+        assert_eq!(g[0].lines[0].label(), "p. 2");
+        assert_eq!(g[1].lines[0].label(), "7");
     }
 
     #[test]

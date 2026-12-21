@@ -16,6 +16,7 @@ type Answer = oneshot::Sender<Result<Value, EngineError>>;
 #[derive(Default)]
 struct Fake {
     notes: HashMap<String, String>,
+    reads: RefCell<Vec<String>>,
     searches: RefCell<Vec<(String, Option<Answer>)>>,
 }
 
@@ -36,6 +37,7 @@ impl Fake {
                 })
             }
             Op::Read { path } => {
+                fake.reads.borrow_mut().push(path.clone());
                 let text = fake.notes.get(&path).cloned().unwrap_or_default();
                 Box::pin(async move { Ok(json!({ "text": text, "hash": "h" })) })
             }
@@ -189,6 +191,7 @@ fn keys_move_across_groups_and_emit(cx: &mut TestAppContext) {
         Some(FinderEvent::Open {
             path: "Daily/Weekly sync.md".into(),
             line: Some(3),
+            page: None,
             split: false
         })
     );
@@ -198,6 +201,7 @@ fn keys_move_across_groups_and_emit(cx: &mut TestAppContext) {
         Some(FinderEvent::Open {
             path: "Daily/Weekly sync.md".into(),
             line: Some(3),
+            page: None,
             split: true
         }),
         "down at the last row stays there"
@@ -215,6 +219,7 @@ fn keys_move_across_groups_and_emit(cx: &mut TestAppContext) {
         Some(FinderEvent::Open {
             path: "z/plan.md".into(),
             line: None,
+            page: None,
             split: false
         })
     );
@@ -278,6 +283,7 @@ fn a_stale_search_reply_is_dropped(cx: &mut TestAppContext) {
         vec![Hit {
             path: "new.md".into(),
             line: Some(1),
+            page: None,
             snippet: Some("sy".into())
         }]
     );
@@ -371,4 +377,79 @@ fn a_template_box_lists_files_only_and_picks_one(cx: &mut TestAppContext) {
             path: "templates/paper.tex".into()
         })
     );
+}
+
+#[test]
+fn a_hit_of_a_pdf_names_its_page_and_a_hit_of_a_note_its_line() {
+    let hits: Vec<Hit> = serde_json::from_value(json!([
+        { "path": "papers/foo.pdf", "line": null, "page": 2, "snippet": "a plan" },
+        { "path": "z/plan.md", "line": 3, "snippet": "the plan" },
+        { "path": "z/plan.md", "line": null, "snippet": null }
+    ]))
+    .unwrap();
+    assert_eq!(
+        hits.iter().map(|h| (h.line, h.page)).collect::<Vec<_>>(),
+        [(None, Some(2)), (Some(3), None), (None, None)]
+    );
+    assert_eq!(
+        hits.iter().map(place).collect::<Vec<_>>(),
+        ["foo.pdf, p. 2", "plan, line 3", "plan"]
+    );
+}
+
+#[gpui_kit::test]
+fn a_pdf_hit_previews_its_page_without_reading_the_file_and_opens_there(cx: &mut TestAppContext) {
+    let fake = Rc::new(Fake::default());
+    let (view, cx) = open(cx, &fake);
+    let log = events(&view, cx);
+    cx.simulate_input("plan");
+    wait(cx, SEARCH_PAUSE);
+    let reads = fake.reads.borrow().len();
+    fake.answer(
+        0,
+        json!([
+            { "path": "papers/foo.pdf", "line": null, "page": 2, "snippet": "a plan" },
+            { "path": "papers/foo.pdf", "line": null, "page": 5, "snippet": "plan b" }
+        ]),
+    );
+    draw(cx);
+    cx.simulate_keystrokes("down");
+    draw(cx);
+    assert!(cx.debug_bounds("finder-pdf-page-2").is_some());
+    cx.simulate_keystrokes("down");
+    draw(cx);
+    assert!(cx.debug_bounds("finder-pdf-page-5").is_some());
+    assert_eq!(fake.reads.borrow().len(), reads, "{:?}", fake.reads);
+
+    cx.simulate_keystrokes("enter");
+    assert_eq!(
+        last(&log),
+        Some(FinderEvent::Open {
+            path: "papers/foo.pdf".into(),
+            line: None,
+            page: Some(5),
+            split: false
+        })
+    );
+}
+
+#[gpui_kit::test]
+fn a_pdf_found_by_its_name_is_not_read_for_a_preview(cx: &mut TestAppContext) {
+    let fake = Rc::new(Fake::default());
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Look {
+            config: ThemeConfig::default(),
+            dark_window: false,
+            palette: Palette::LIGHT,
+        });
+    });
+    let call = fake.call();
+    let paths = Arc::new(["papers/foo.pdf"].iter().collect());
+    let (view, cx) =
+        cx.add_window_view(|window, cx| Finder::new(paths, Vec::new(), call, window, cx));
+    draw(cx);
+    assert!(fake.reads.borrow().is_empty(), "{:?}", fake.reads);
+    let shown = view.read_with(cx, |f, _| f.preview.as_ref().map(|p| p.path.clone()));
+    assert_eq!(shown.as_deref(), Some("papers/foo.pdf"));
 }

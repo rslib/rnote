@@ -20,12 +20,13 @@ use crate::vault::{FileMeta, LARGE_FILE, is_note};
 const READERS: usize = 3;
 
 /// Bump on any schema change; an index with another version is dropped and built again.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 const DROP: &str = "
 DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS links; DROP TABLE IF EXISTS tags;
 DROP TABLE IF EXISTS properties; DROP TABLE IF EXISTS task_items; DROP TABLE IF EXISTS headings;
 DROP TABLE IF EXISTS block_ids; DROP TABLE IF EXISTS fts;
+DROP TABLE IF EXISTS pdf_files; DROP TABLE IF EXISTS pdf_pages; DROP TABLE IF EXISTS pdf_fts;
 ";
 
 const SCHEMA: &str = "
@@ -86,6 +87,23 @@ CREATE TABLE IF NOT EXISTS block_ids(
 ) WITHOUT ROWID;
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
     title, body, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2'
+);
+CREATE TABLE IF NOT EXISTS pdf_files(
+    file INTEGER PRIMARY KEY,
+    size INTEGER NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    status TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pdf_pages(
+    id INTEGER PRIMARY KEY,
+    file INTEGER NOT NULL,
+    page INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    UNIQUE(file, page)
+);
+CREATE INDEX IF NOT EXISTS pdf_pages_file ON pdf_pages(file);
+CREATE VIRTUAL TABLE IF NOT EXISTS pdf_fts USING fts5(
+    text, content='pdf_pages', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
 );
 ";
 
@@ -449,6 +467,74 @@ impl Index {
     pub fn optimize(&self) -> Result<()> {
         let w = self.writer.lock().unwrap();
         w.execute("INSERT INTO fts(fts) VALUES('optimize')", [])?;
+        w.execute("INSERT INTO pdf_fts(pdf_fts) VALUES('optimize')", [])?;
+        Ok(())
+    }
+
+    /// Indexed `.pdf` files whose `(size, mtime_ns)` does not match `pdf_files`.
+    pub fn pdfs_needing_index(&self) -> Result<Vec<FileRow>> {
+        self.read(|c| {
+            let mut st = c.prepare(
+                "SELECT f.id, f.path, f.size, f.mtime_ns, f.hash
+                 FROM files f
+                 LEFT JOIN pdf_files pf ON pf.file = f.id
+                 WHERE lower(substr(f.path, -4)) = '.pdf'
+                   AND (pf.file IS NULL OR pf.size != f.size OR pf.mtime_ns != f.mtime_ns)
+                 ORDER BY f.path",
+            )?;
+            let rows = st.query_map([], row_of)?;
+            let mut out = Vec::new();
+            for r in rows {
+                let r = r?;
+                if rnote_pdf::is_pdf_path(&r.path) {
+                    out.push(r);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Atomically replaces a PDF's status, pages, and full-text rows.
+    /// Does nothing if `(file_id, path, size, mtime_ns)` no longer matches `files`.
+    pub fn put_pdf_pages(
+        &self,
+        file_id: u32,
+        path: &str,
+        size: u64,
+        mtime_ns: i64,
+        status: &str,
+        pages: &[(usize, String)],
+    ) -> Result<()> {
+        let mut w = self.writer.lock().unwrap();
+        let tx = w.transaction()?;
+        let exists: Option<u32> = tx
+            .query_row(
+                "SELECT id FROM files WHERE id = ?1 AND path = ?2 AND size = ?3 AND mtime_ns = ?4",
+                params![file_id, path, size as i64, mtime_ns],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Ok(());
+        }
+        clear_pdf(&tx, file_id)?;
+        tx.execute(
+            "INSERT INTO pdf_files(file, size, mtime_ns, status) VALUES (?1, ?2, ?3, ?4)",
+            params![file_id, size as i64, mtime_ns, status],
+        )?;
+        {
+            let mut ins_page = tx.prepare_cached(
+                "INSERT INTO pdf_pages(file, page, text) VALUES (?1, ?2, ?3) RETURNING id",
+            )?;
+            let mut ins_fts =
+                tx.prepare_cached("INSERT INTO pdf_fts(rowid, text) VALUES (?1, ?2)")?;
+            for (page, text) in pages {
+                let row_id: i64 =
+                    ins_page.query_row(params![file_id, *page as i64, text], |r| r.get(0))?;
+                ins_fts.execute(params![row_id, text])?;
+            }
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -465,6 +551,7 @@ impl Index {
                 continue;
             };
             clear_note(&tx, id)?;
+            clear_pdf(&tx, id)?;
             tx.execute("DELETE FROM files WHERE id = ?1", [id])?;
             names.insert(rnote_core::name_key(&rnote_core::note_key(p)).to_string());
         }
@@ -762,6 +849,18 @@ fn clear_note(tx: &Connection, id: u32) -> rusqlite::Result<()> {
     ] {
         tx.execute(sql, [id])?;
     }
+    Ok(())
+}
+
+fn clear_pdf(tx: &Connection, id: u32) -> rusqlite::Result<()> {
+    // Remove tokens from the external-content FTS index before deleting backing rows.
+    tx.execute(
+        "INSERT INTO pdf_fts(pdf_fts, rowid, text)
+         SELECT 'delete', id, text FROM pdf_pages WHERE file = ?1",
+        [id],
+    )?;
+    tx.execute("DELETE FROM pdf_pages WHERE file = ?1", [id])?;
+    tx.execute("DELETE FROM pdf_files WHERE file = ?1", [id])?;
     Ok(())
 }
 

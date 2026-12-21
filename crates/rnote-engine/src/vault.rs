@@ -1,9 +1,21 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
+
+use crate::Result;
+use crate::fsutil::open_in_vault;
+use crate::index::FileRow;
+use crate::write::Vault;
 
 /// Notes over this size are indexed by name and links only, get no snapshots and no live preview.
 pub const LARGE_FILE: u64 = 10 * 1024 * 1024;
+/// PDFs over this size are skipped for full-text extraction.
+pub const MAX_PDF_BYTES: u64 = 100 * 1024 * 1024;
+/// Maximum pages extracted from one PDF.
+pub const MAX_PDF_PAGES: usize = 2_000;
+/// Maximum UTF-8 bytes stored per extracted PDF page.
+pub const MAX_PDF_PAGE_BYTES: usize = 64 * 1024;
 
 /// Prefix of the temp file each write renames over its target.
 pub const TMP_PREFIX: &str = ".rnote-tmp-";
@@ -131,6 +143,97 @@ pub fn walk(root: &Path) -> Vec<Entry> {
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     out
+}
+
+impl Vault {
+    /// Extracts text for every `.pdf` file whose `(size, mtime_ns)` changed or has not
+    /// been indexed yet. Stops cleanly between files and pages when `stop` is set.
+    pub fn index_pending_pdfs(&self, stop: &AtomicBool) -> Result<usize> {
+        let pending = self.index.pdfs_needing_index()?;
+        let mut done = 0;
+        for row in pending {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            if self.index_pdf_row(&row, stop)? {
+                done += 1;
+            }
+        }
+        Ok(done)
+    }
+
+    fn index_pdf_row(&self, row: &FileRow, stop: &AtomicBool) -> Result<bool> {
+        use std::io::Read;
+
+        let Ok(file) = open_in_vault(&self.root, &row.path) else {
+            return Ok(false);
+        };
+        let meta = FileMeta::of(&file.metadata()?);
+        if meta.size != row.size || meta.mtime_ns != row.mtime_ns {
+            return Ok(false);
+        }
+        if meta.size == 0 {
+            self.index.put_pdf_pages(
+                row.id,
+                &row.path,
+                meta.size,
+                meta.mtime_ns,
+                "no-text",
+                &[],
+            )?;
+            return Ok(true);
+        }
+        if meta.size > MAX_PDF_BYTES {
+            self.index
+                .put_pdf_pages(row.id, &row.path, meta.size, meta.mtime_ns, "error", &[])?;
+            return Ok(true);
+        }
+
+        let mut bytes = Vec::with_capacity(meta.size.min(MAX_PDF_BYTES) as usize);
+        if file
+            .take(MAX_PDF_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return Ok(false);
+        }
+        if bytes.len() as u64 > MAX_PDF_BYTES {
+            self.index
+                .put_pdf_pages(row.id, &row.path, meta.size, meta.mtime_ns, "error", &[])?;
+            return Ok(true);
+        }
+
+        let (pages, had_error) = match rnote_pdf::extract_pages_from_bytes(
+            &bytes,
+            MAX_PDF_PAGES,
+            MAX_PDF_PAGE_BYTES,
+            stop,
+        ) {
+            Ok(res) => res,
+            Err(e) if e == "stopped" => return Ok(false),
+            Err(_) => {
+                self.index.put_pdf_pages(
+                    row.id,
+                    &row.path,
+                    meta.size,
+                    meta.mtime_ns,
+                    "error",
+                    &[],
+                )?;
+                return Ok(true);
+            }
+        };
+        let status = if !pages.is_empty() {
+            "ok"
+        } else if had_error {
+            "error"
+        } else {
+            "no-text"
+        };
+        self.index
+            .put_pdf_pages(row.id, &row.path, meta.size, meta.mtime_ns, status, &pages)?;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]

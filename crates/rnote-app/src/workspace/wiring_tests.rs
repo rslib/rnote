@@ -1328,6 +1328,32 @@ fn until_pdf_opens(d: &Dir, view: &Entity<crate::pdf_view::PdfView>, cx: &mut Te
 }
 
 #[gpui_kit::test]
+fn a_pdf_search_hit_opens_the_pdf_at_its_page(cx: &mut TestAppContext) {
+    let d = pdf_vault(cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+
+    d.ws.update(cx, |w, cx| w.open_hit("doc.pdf", None, Some(2), false, cx));
+    draw(d.w, cx);
+    assert_eq!(
+        d.ws.read_with(cx, |w, _| w.current().map(str::to_string))
+            .as_deref(),
+        Some("doc.pdf")
+    );
+    let view = pdf_view(&d, cx);
+    until_pdf_opens(&d, &view, cx);
+    assert_eq!(view.read_with(cx, |v, _| v.current_page()), 2);
+
+    d.ws.update(cx, |w, cx| w.open_hit("doc.pdf", None, Some(1), false, cx));
+    draw(d.w, cx);
+    assert_eq!(
+        view.read_with(cx, |v, _| v.current_page()),
+        1,
+        "already open"
+    );
+}
+
+#[gpui_kit::test]
 fn a_pdf_page_link_opens_the_pdf_tab_and_jumps_to_the_page(cx: &mut TestAppContext) {
     let d = pdf_vault(cx);
     d.ws.update(cx, |w, cx| w.open_note("A.md", cx));

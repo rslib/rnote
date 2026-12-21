@@ -1486,6 +1486,25 @@ impl Workspace {
         self.open_note(path, cx);
     }
 
+    /// Opens a search hit: a note at `line`, or a PDF at `page` (both 1-based), in a
+    /// new pane with `split`.
+    pub fn open_hit(
+        &mut self,
+        path: &str,
+        line: Option<usize>,
+        page: Option<usize>,
+        split: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(line) = line {
+            self.jump_to(path.to_string(), line.saturating_sub(1), cx);
+        }
+        self.open_from_list(path, split, cx);
+        if let Some(page) = page {
+            self.jump_active_pdf_page(page, cx);
+        }
+    }
+
     /// Splits the focused pane: side by side or stacked, whichever keeps each pane
     /// at least 480 by 280 px. With no room it shows a notice and returns false.
     pub fn split(&mut self, axis: Axis, cx: &mut Context<Self>) -> bool {
@@ -2567,6 +2586,14 @@ impl Workspace {
                 .map(|e| e.view.read(cx).outline().to_vec())
                 .unwrap_or_default(),
         )
+    }
+
+    /// The PDF view of the focused pane, when its tab is a PDF that has one.
+    #[cfg(test)]
+    pub(crate) fn active_pdf(&self) -> Option<Entity<PdfView>> {
+        let path = self.layout.current()?.to_string();
+        let key = (self.layout.focused, path);
+        self.pdfs.get(&key).map(|e| e.view.clone())
     }
 
     /// Scrolls the PDF of the focused pane to `page` (1-based).

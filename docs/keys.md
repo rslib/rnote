@@ -6,7 +6,7 @@ page-type: reference
 
 Every key and click that the rnote app binds, as of piece 2.
 The keys are the macOS ones.
-The code that binds them is `crates/rnote-app/src/actions.rs`, the editor's `on_key` and `handle_key` in `crates/rnote-app/src/editor/mod.rs` and `crates/rnote-app/src/finder/mod.rs`.
+The code that binds them is `crates/rnote-app/src/actions.rs`, the editor's `on_key` and `handle_key` in `crates/rnote-app/src/editor/mod.rs`, `crates/rnote-app/src/finder/mod.rs` and `crates/rnote-app/src/pdf_view.rs`.
 
 ## Anywhere in the window
 
@@ -326,9 +326,18 @@ Only the pages near the current one render, so a long file stays fast.
 | - | Zoom out |
 | 0 | Zoom to 100% |
 | Cmd+scroll | Zoom |
+| Cmd+F | Open find in the PDF, at the top right of the pages |
+| Return in the find field | Go to the next match |
+| Shift+Return in the find field | Go to the previous match |
+| Escape | Close find and clear its marks |
 | Click on Prev or Next | Show the previous or next page |
 | Click on Fit | Fit the widest page to the pane |
 | Click on Paper, Tint or Invert | Show the pages as printed, in dark tones that keep colors, or inverted |
+
+Find ignores case, marks each match on its page and starts at the first match from the current page on.
+Next and Previous wrap around the whole file, and the count shows `1000+` when there are more matches than it lists.
+While the find field has the keyboard, the page and zoom keys above act on the field, so +, - and 0 type text.
+A match in a PDF that Cmd+K or the Search tab lists shows its page as `p. 3`, and it opens the PDF at that page.
 
 The zoom goes from 50% to 300%.
 A light theme starts on Paper and a dark theme on Tint, until you click one of the three.

@@ -6,6 +6,7 @@
 //! whole note, and the line check below uses the same rule, so every line match
 //! is also an FTS candidate.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
 
@@ -45,6 +46,9 @@ pub struct Hit {
     pub path: String,
     /// 1-based line of the first match, when the query has words.
     pub line: Option<usize>,
+    /// 1-based page of the match for a PDF hit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page: Option<usize>,
     pub snippet: Option<String>,
 }
 
@@ -163,6 +167,8 @@ pub fn parse_query(q: &str) -> Query {
 
 /// The most matches a query ranks by relevance; a query with more comes back in path order.
 const RANK_MAX: i64 = 5000;
+/// Maximum matching pages returned for one PDF file.
+const MAX_PDF_HITS_PER_FILE: usize = 3;
 
 /// An FTS5 phrase for one word or phrase that matches where a word starts.
 fn fts_term(t: &str) -> String {
@@ -246,8 +252,11 @@ pub(crate) fn run(
         .map(|(t, _)| fts_term(t))
         .collect();
     if !negative.is_empty() {
+        let neg = negative.join(" OR ");
         filters += " AND f.id NOT IN (SELECT rowid FROM fts WHERE fts MATCH ?)";
-        fargs.push(Value::Text(negative.join(" OR ")));
+        fargs.push(Value::Text(neg.clone()));
+        filters += " AND f.id NOT IN (SELECT p.file FROM pdf_pages p WHERE p.id IN (SELECT rowid FROM pdf_fts WHERE pdf_fts MATCH ?))";
+        fargs.push(Value::Text(neg));
     }
 
     let mut args: Vec<Value> = Vec::new();
@@ -301,6 +310,7 @@ pub(crate) fn run(
             hits.push(Hit {
                 path: path.to_string(),
                 line: None,
+                page: None,
                 snippet: None,
             });
             continue;
@@ -309,11 +319,206 @@ pub(crate) fn run(
             hits.push(Hit {
                 path: path.to_string(),
                 line,
+                page: None,
                 snippet,
             });
         }
     }
+    let note_only_filters = q.tags.iter().any(|(_, neg)| !neg)
+        || q.props.iter().any(|(_, _, neg)| !neg)
+        || q.lines.iter().any(|(_, neg)| !neg);
+    if hits.len() < limit && !words.is_empty() && !note_only_filters {
+        run_pdf(c, q, &words, &negative, limit, keep, &mut hits)?;
+    }
     Ok(hits)
+}
+
+fn run_pdf(
+    c: &Connection,
+    q: &Query,
+    words: &[String],
+    negative: &[String],
+    limit: usize,
+    keep: Option<&dyn Fn(&str) -> bool>,
+    hits: &mut Vec<Hit>,
+) -> Result<()> {
+    let neg_lines: Vec<Vec<String>> = q
+        .lines
+        .iter()
+        .filter(|(_, neg)| *neg)
+        .map(|(g, _)| g.iter().map(|w| fold(w)).collect())
+        .collect();
+    let mut filters = String::new();
+    let mut args = vec![Value::Text(
+        words
+            .iter()
+            .map(|t| fts_term(t))
+            .collect::<Vec<_>>()
+            .join(" AND "),
+    )];
+    for (col, list) in [("f.path_fold", &q.paths), ("f.name_fold", &q.files)] {
+        for (v, neg) in list {
+            let cmp = if *neg { "=" } else { ">" };
+            filters += &format!(" AND instr({col}, ?) {cmp} 0");
+            args.push(Value::Text(v.clone()));
+        }
+    }
+    let neg_terms: Vec<String> = q
+        .terms
+        .iter()
+        .filter(|(_, neg)| *neg)
+        .map(|(t, _)| fold(t))
+        .collect();
+    if !negative.is_empty() {
+        filters += " AND f.id NOT IN (SELECT p.file FROM pdf_pages p WHERE p.id IN (SELECT rowid FROM pdf_fts WHERE pdf_fts MATCH ?))";
+        args.push(Value::Text(negative.join(" OR ")));
+    }
+    let sql = format!(
+        "SELECT f.id, f.path, p.page, p.text
+         FROM (SELECT rowid AS rid, rank FROM pdf_fts WHERE pdf_fts MATCH ?) m
+         JOIN pdf_pages p ON p.id = m.rid
+         JOIN files f ON f.id = p.file
+         WHERE 1{filters}
+         ORDER BY m.rank, f.path, p.page"
+    );
+    let mut st = c.prepare(&sql)?;
+    let mut rows = st.query(rusqlite::params_from_iter(args))?;
+    let mut per_file: HashMap<String, usize> = HashMap::new();
+    let mut excluded_files: HashMap<i64, bool> = HashMap::new();
+    let mut pages_st = if neg_lines.is_empty() {
+        None
+    } else {
+        Some(c.prepare_cached("SELECT text FROM pdf_pages WHERE file = ?1")?)
+    };
+    while hits.len() < limit
+        && let Some(r) = rows.next()?
+    {
+        let file_id = r.get::<_, i64>(0)?;
+        let path = r.get_ref(1)?.as_str().map_err(rusqlite::Error::from)?;
+        if keep.is_some_and(|k| !k(path)) {
+            continue;
+        }
+        if !neg_terms.is_empty() {
+            let name = path.rsplit('/').next().unwrap_or(path);
+            let stem = name
+                .strip_suffix(".pdf")
+                .or_else(|| name.strip_suffix(".PDF"))
+                .unwrap_or(name);
+            let folded_stem = fold(stem);
+            if neg_terms.iter().any(|t| word_start_match(&folded_stem, t)) {
+                continue;
+            }
+        }
+        let count = per_file.get(path).copied().unwrap_or(0);
+        if count >= MAX_PDF_HITS_PER_FILE {
+            continue;
+        }
+        if let Some(pst) = pages_st.as_mut() {
+            let excluded = if let Some(&cached) = excluded_files.get(&file_id) {
+                cached
+            } else {
+                let mut prows = pst.query([file_id])?;
+                let mut hit_neg = false;
+                while let Some(pr) = prows.next()? {
+                    let pt = pr.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
+                    if pt.lines().any(|line| {
+                        let folded = fold(line);
+                        neg_lines
+                            .iter()
+                            .any(|g| g.iter().all(|w| word_start_match(&folded, w)))
+                    }) {
+                        hit_neg = true;
+                        break;
+                    }
+                }
+                excluded_files.insert(file_id, hit_neg);
+                hit_neg
+            };
+            if excluded {
+                continue;
+            }
+        }
+        let page = r.get::<_, i64>(2)? as usize;
+        let text = r.get_ref(3)?.as_str().map_err(rusqlite::Error::from)?;
+        let Some(snippet) = pdf_snippet(text, words) else {
+            continue;
+        };
+        per_file.insert(path.to_string(), count + 1);
+        hits.push(Hit {
+            path: path.to_string(),
+            line: None,
+            page: Some(page),
+            snippet: Some(snippet),
+        });
+    }
+    Ok(())
+}
+
+fn pdf_snippet(text: &str, words: &[String]) -> Option<String> {
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let folded = fold(trimmed);
+        if words.iter().all(|w| word_start_match(&folded, w)) {
+            if trimmed.len() <= 160 {
+                return Some(trimmed.to_string());
+            }
+            let target = words
+                .iter()
+                .filter_map(|w| first_word_start_char(&folded, w))
+                .min()
+                .unwrap_or(0);
+            let start_char = target.saturating_sub(40);
+            let start_byte = trimmed
+                .char_indices()
+                .nth(start_char)
+                .map_or(0, |(idx, _)| idx);
+            let rest = &trimmed[start_byte..];
+            return Some(rest[..rest.floor_char_boundary(160)].to_string());
+        }
+    }
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let folded = fold(&flat);
+    if !words.iter().all(|w| word_start_match(&folded, w)) {
+        return None;
+    }
+    let target = words
+        .iter()
+        .filter_map(|w| first_word_start_char(&folded, w))
+        .min()
+        .unwrap_or(0);
+    let start_char = target.saturating_sub(40);
+    let mut byte_start = flat
+        .char_indices()
+        .nth(start_char)
+        .map_or(0, |(idx, _)| idx);
+    if start_char > 0
+        && let Some(space) = flat[byte_start..].find(' ')
+    {
+        let next = byte_start + space + 1;
+        let target_byte = flat
+            .char_indices()
+            .nth(target)
+            .map_or(byte_start, |(i, _)| i);
+        if next <= target_byte {
+            byte_start = next;
+        }
+    }
+    let slice = &flat[byte_start..];
+    Some(slice[..slice.floor_char_boundary(160)].trim().to_string())
+}
+
+fn first_word_start_char(hay: &str, needle: &str) -> Option<usize> {
+    hay.match_indices(needle)
+        .find(|(i, _)| {
+            hay[..*i]
+                .chars()
+                .next_back()
+                .is_none_or(|c| !c.is_alphanumeric())
+        })
+        .map(|(i, _)| hay[..i].chars().count())
 }
 
 /// Lowercase for matching. Final sigma becomes sigma, since a query word may end

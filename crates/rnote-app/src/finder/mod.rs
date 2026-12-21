@@ -15,9 +15,9 @@ use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, M
 use gpui_kit::component::{Icon, IconName};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Action, AnyElement, App, BoxShadow, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
-    Focusable, HighlightStyle, KeyBinding, ScrollHandle, SharedString, StyledText, Subscription,
-    Task, Window, div, hsla, point, px,
+    Action, AnyElement, App, BoxShadow, ClickEvent, Context, Div, Entity, EventEmitter,
+    FocusHandle, Focusable, HighlightStyle, KeyBinding, ScrollHandle, SharedString, StyledText,
+    Subscription, Task, Window, div, hsla, point, px,
 };
 use rnote_client::proto::Op;
 use serde::Deserialize;
@@ -79,10 +79,12 @@ pub struct Command {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FinderEvent {
-    /// Open the note; `line` (1-based) is set for a text hit.
+    /// Open the file; `line` (1-based) is set for a text hit in a note.
     Open {
         path: String,
         line: Option<usize>,
+        /// Set for a text hit in a PDF (1-based).
+        page: Option<usize>,
         split: bool,
     },
     InsertLink {
@@ -105,6 +107,9 @@ pub enum FinderEvent {
 pub struct Hit {
     pub path: String,
     pub line: Option<usize>,
+    /// The page of a hit in a PDF (1-based).
+    #[serde(default)]
+    pub page: Option<usize>,
     pub snippet: Option<String>,
 }
 
@@ -328,11 +333,14 @@ impl Finder {
         self.after_select(cx);
     }
 
-    /// The selected note and line, for a note or text row.
-    fn target(&self) -> Option<(String, Option<usize>)> {
+    /// The selected file, line and page, for a note or text row.
+    fn target(&self) -> Option<(String, Option<usize>, Option<usize>)> {
         match self.rows().get(self.selected)? {
-            Row::Note(i) => Some((self.paths[*i].to_string(), None)),
-            Row::Text(i) => Some((self.hits[*i].path.clone(), self.hits[*i].line)),
+            Row::Note(i) => Some((self.paths[*i].to_string(), None, None)),
+            Row::Text(i) => {
+                let h = &self.hits[*i];
+                Some((h.path.clone(), h.line, h.page))
+            }
             Row::Command(_) => None,
         }
     }
@@ -346,7 +354,16 @@ impl Finder {
                 self.preview = None;
                 self.preview_task = None;
             }
-            Some((path, line)) => {
+            // A PDF's bytes are not text, so its preview reads nothing.
+            Some((path, ..)) if rnote_pdf::is_pdf_path(&path) => {
+                self.preview_task = None;
+                self.preview = Some(Preview {
+                    path,
+                    line: None,
+                    body: None,
+                });
+            }
+            Some((path, line, _)) => {
                 if let Some(p) = self.preview.as_mut().filter(|p| p.path == path) {
                     p.line = line;
                 } else {
@@ -385,9 +402,14 @@ impl Finder {
         match self.rows().get(self.selected) {
             Some(Row::Command(i)) => cx.emit(FinderEvent::Run(*i)),
             Some(_) => {
-                if let Some((path, line)) = self.target() {
+                if let Some((path, line, page)) = self.target() {
                     cx.emit(match self.mode {
-                        Mode::All => FinderEvent::Open { path, line, split },
+                        Mode::All => FinderEvent::Open {
+                            path,
+                            line,
+                            page,
+                            split,
+                        },
                         Mode::Templates => FinderEvent::PickTemplate { path },
                     });
                 }
@@ -418,7 +440,7 @@ impl Finder {
 
     fn on_insert_link(&mut self, _: &InsertLink, _: &mut Window, cx: &mut Context<Self>) {
         if self.mode == Mode::All
-            && let Some((path, _)) = self.target()
+            && let Some((path, ..)) = self.target()
         {
             cx.emit(FinderEvent::InsertLink { path });
         }
@@ -444,11 +466,11 @@ impl Finder {
             Row::Text(i) => {
                 let h = &self.hits[i];
                 let snippet = h.snippet.clone().unwrap_or_default();
-                let sub = match h.line {
-                    Some(n) => format!("{}, line {n}", stem(&h.path)),
-                    None => stem(&h.path).to_string(),
-                };
-                (highlighted(snippet, words, p).into_any_element(), sub, None)
+                (
+                    highlighted(snippet, words, p).into_any_element(),
+                    place(h),
+                    None,
+                )
             }
             Row::Command(i) => {
                 let c = &self.commands[i];
@@ -554,6 +576,9 @@ impl Finder {
             return pane;
         };
         let words = words(&self.query);
+        if rnote_pdf::is_pdf_path(&pv.path) {
+            return self.render_pdf_preview(pane, &pv.path, &words, p);
+        }
         let (head, body) = match &pv.body {
             None => (folder(&pv.path), None),
             Some(Err(e)) => (format!("Cannot read the note: {e}"), None),
@@ -570,33 +595,75 @@ impl Finder {
                 (head, Some(excerpt(text, pv.line)))
             }
         };
-        pane.child(
-            div()
-                .font_family(UI)
-                .text_size(px(SMALL_PX))
-                .text_color(fill(p.muted))
-                .mb(px(8.0))
-                .child(head),
-        )
-        .child(
-            div()
-                .font_family(UI)
-                .text_size(px(PREVIEW_TITLE_PX))
-                .text_color(fill(p.ink))
-                .mb(px(10.0))
-                .child(stem(&pv.path).to_string()),
-        )
-        .children(body.map(|paras| {
-            div()
-                .font_family(UI)
-                .text_size(px(PREVIEW_PX))
-                .line_height(gpui_kit::relative(1.6))
-                .text_color(fill(p.ink))
-                .flex()
-                .flex_col()
-                .gap(px(10.0))
-                .children(paras.into_iter().map(|t| highlighted(t, &words, p)))
-        }))
+        pane.child(preview_head(head, p))
+            .child(preview_title(&pv.path, p))
+            .children(body.map(|paras| {
+                div()
+                    .font_family(UI)
+                    .text_size(px(PREVIEW_PX))
+                    .line_height(gpui_kit::relative(1.6))
+                    .text_color(fill(p.ink))
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .children(paras.into_iter().map(|t| highlighted(t, &words, p)))
+            }))
+    }
+
+    /// The preview of a PDF: its name, and the page and text of a hit in it.
+    fn render_pdf_preview(&self, pane: Div, path: &str, words: &[String], p: &Palette) -> Div {
+        let hit = match self.rows().get(self.selected) {
+            Some(Row::Text(i)) => self.hits.get(*i),
+            _ => None,
+        };
+        pane.child(preview_head(folder(path), p))
+            .child(preview_title(path, p))
+            .children(hit.and_then(|h| h.page).map(|n| {
+                div()
+                    .debug_selector(move || format!("finder-pdf-page-{n}"))
+                    .font_family(UI)
+                    .text_size(px(SMALL_PX))
+                    .text_color(fill(p.muted))
+                    .mb(px(8.0))
+                    .child(format!("Page {n}"))
+            }))
+            .children(hit.and_then(|h| h.snippet.clone()).map(|text| {
+                div()
+                    .font_family(UI)
+                    .text_size(px(PREVIEW_PX))
+                    .line_height(gpui_kit::relative(1.6))
+                    .text_color(fill(p.ink))
+                    .child(highlighted(text, words, p))
+            }))
+    }
+}
+
+/// The small line above the preview's title.
+fn preview_head(text: String, p: &Palette) -> Div {
+    div()
+        .font_family(UI)
+        .text_size(px(SMALL_PX))
+        .text_color(fill(p.muted))
+        .mb(px(8.0))
+        .child(text)
+}
+
+fn preview_title(path: &str, p: &Palette) -> Div {
+    div()
+        .font_family(UI)
+        .text_size(px(PREVIEW_TITLE_PX))
+        .text_color(fill(p.ink))
+        .mb(px(10.0))
+        .child(stem(path).to_string())
+}
+
+/// Where a text hit is: the file, then its page or line.
+fn place(hit: &Hit) -> String {
+    let name = stem(&hit.path);
+    match (hit.page, hit.line) {
+        (Some(n), _) => format!("{name}, p. {n}"),
+        (None, Some(n)) => format!("{name}, line {n}"),
+        (None, None) => name.to_string(),
     }
 }
 

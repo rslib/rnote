@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -20,10 +20,11 @@ use gpui_kit::{
 };
 use rnote_pdf::{
     HighlightColor, HighlightKind, OutlineEntry, PageText, PdfHighlight, PdfMeta, PdfService,
-    RenderedPage, TintMode, next_highlight_id, scale_bucket, select_text_in_drag,
+    RenderedPage, SearchHit, TintMode, next_highlight_id, scale_bucket, select_text_in_drag,
     serialize_highlights, sidecar_path,
 };
 
+use crate::finder::SEARCH_PAUSE;
 use crate::fonts::UI;
 use crate::style::{RADIUS, SMALL_PX, UI_PX};
 use crate::theme::{Color, Look, Palette, fill, tint};
@@ -53,6 +54,14 @@ const PREVIEW_ALPHA: f32 = 0.6;
 const POPUP_W: f32 = 280.0;
 const POPUP_GAP: f32 = 6.0;
 const SWATCH: f32 = 18.0;
+/// The most matches one find lists, so a short query in a long file stays light.
+const MAX_FIND_HITS: usize = 1000;
+const FIND_INPUT_W: f32 = 180.0;
+/// Room for "999 / 999", so the buttons hold still while the count changes.
+const FIND_COUNT_W: f32 = 64.0;
+const FIND_PAD: f32 = 10.0;
+/// Where down the viewport a match lands that the top of its page does not show.
+const FIND_REVEAL: f32 = 0.5;
 const COLORS: [(&str, HighlightColor); 4] = [
     ("pdf-color-yellow", HighlightColor::Yellow),
     ("pdf-color-green", HighlightColor::Green),
@@ -115,6 +124,20 @@ struct Popup {
     target: PopupTarget,
     /// Made by the first frame, which has the window.
     input: Option<CommentInput>,
+}
+
+struct FindBar {
+    input: Entity<InputState>,
+    _events: Subscription,
+}
+
+/// Where the search for the find bar's query stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SearchStatus {
+    Idle,
+    Searching,
+    Done,
+    Failed,
 }
 
 fn swatch(color: HighlightColor) -> Color {
@@ -194,6 +217,12 @@ pub struct PdfView {
     page_bounds: Rc<RefCell<HashMap<usize, Bounds<Pixels>>>>,
     drag: Option<Drag>,
     popup: Option<Popup>,
+    find: Option<FindBar>,
+    search_hits: Vec<SearchHit>,
+    search_active: usize,
+    search_status: SearchStatus,
+    /// The reply of an older search no longer counts.
+    search_gen: u64,
 }
 
 impl EventEmitter<PdfViewEvent> for PdfView {}
@@ -289,6 +318,11 @@ impl PdfView {
             page_bounds: Rc::default(),
             drag: None,
             popup: None,
+            find: None,
+            search_hits: Vec::new(),
+            search_active: 0,
+            search_status: SearchStatus::Idle,
+            search_gen: 0,
         }
     }
 
@@ -317,6 +351,8 @@ impl PdfView {
         self.page_bounds.borrow_mut().clear();
         self.drag = None;
         self.popup = None;
+        self.find = None;
+        self.clear_search();
     }
 
     pub fn highlights(&self) -> &[PdfHighlight] {
@@ -890,6 +926,162 @@ impl PdfView {
         self.mode = mode;
     }
 
+    /// What the find bar shows after the query ("2 / 5"), or `None` while it is closed.
+    pub fn find_label(&self) -> Option<String> {
+        self.find.as_ref()?;
+        let n = self.search_hits.len();
+        Some(match self.search_status {
+            SearchStatus::Idle | SearchStatus::Searching => String::new(),
+            SearchStatus::Failed => "Search failed".to_string(),
+            SearchStatus::Done if n == 0 => "0 / 0".to_string(),
+            SearchStatus::Done => {
+                let more = if n >= MAX_FIND_HITS { "+" } else { "" };
+                format!("{} / {n}{more}", self.search_active + 1)
+            }
+        })
+    }
+
+    /// Opens the find bar, or goes back to its field, with the query selected.
+    fn open_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.error.is_some() {
+            return;
+        }
+        let input = match &self.find {
+            Some(find) => find.input.clone(),
+            None => {
+                let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in PDF..."));
+                let events = cx.subscribe(&input, |this, input, ev: &InputEvent, cx| match ev {
+                    InputEvent::Change => {
+                        let query = input.read(cx).value().to_string();
+                        this.find_typed(query, cx);
+                    }
+                    InputEvent::PressEnter { shift, .. } => this.step_match(!shift, cx),
+                    _ => {}
+                });
+                self.find = Some(FindBar {
+                    input: input.clone(),
+                    _events: events,
+                });
+                input
+            }
+        };
+        input.update(cx, |s, cx| {
+            s.select_all(window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn close_find(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find = None;
+        self.clear_search();
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn clear_search(&mut self) {
+        self.search_gen = self.search_gen.wrapping_add(1);
+        self.search_hits.clear();
+        self.search_active = 0;
+        self.search_status = SearchStatus::Idle;
+    }
+
+    /// Searches the file for `query` on a worker, after a pause in typing.
+    fn find_typed(&mut self, query: String, cx: &mut Context<Self>) {
+        self.clear_search();
+        cx.notify();
+        if query.trim().is_empty() {
+            return;
+        }
+        self.search_status = SearchStatus::Searching;
+        let generation = self.search_gen;
+        let service = self.service.clone();
+        let path = self.abs_path.clone();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(SEARCH_PAUSE).await;
+            let wanted = this.read_with(cx, |this, _| this.search_gen == generation);
+            if !wanted.unwrap_or(false) {
+                return;
+            }
+            let hits = cx
+                .background_executor()
+                .spawn(async move { service.search(&path, &query, MAX_FIND_HITS) })
+                .await;
+            this.update(cx, |this, cx| this.hits_ready(generation, hits, cx))
+                .ok();
+        })
+        .detach();
+    }
+
+    /// Takes the matches of search `generation` and shows the first one from the
+    /// current page on.
+    fn hits_ready(
+        &mut self,
+        generation: u64,
+        hits: Result<Vec<SearchHit>, String>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.search_gen {
+            return;
+        }
+        match hits {
+            Ok(mut hits) => {
+                let max_page = self.page_count();
+                if max_page > 0 {
+                    hits.retain(|h| h.page >= 1 && h.page <= max_page);
+                }
+                self.search_status = SearchStatus::Done;
+                self.search_active = hits
+                    .iter()
+                    .position(|h| h.page >= self.current_page)
+                    .unwrap_or(0);
+                self.search_hits = hits;
+                self.show_match(cx);
+            }
+            Err(_) => self.search_status = SearchStatus::Failed,
+        }
+        cx.notify();
+    }
+
+    /// Goes to the next or previous match, wrapping at the ends.
+    fn step_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let n = self.search_hits.len();
+        if n == 0 {
+            return;
+        }
+        let step = if forward { 1 } else { n - 1 };
+        self.search_active = (self.search_active + step) % n;
+        self.show_match(cx);
+    }
+
+    fn show_match(&mut self, cx: &mut Context<Self>) {
+        let Some(hit) = self.search_hits.get(self.search_active) else {
+            return;
+        };
+        let (page, top) = (hit.page, hit.rects.first().map_or(0.0, |r| r[1]));
+        self.jump_to_page(page, cx);
+        let view_h = self.scroll_handle.bounds().size.height.as_f32();
+        let Some(m) = &self.meta else {
+            return;
+        };
+        let Some(size) = page.checked_sub(1).and_then(|i| m.page_sizes.get(i)) else {
+            return;
+        };
+        let down = PAGE_GAP + top * size[1] * self.zoom;
+        if view_h > 0.0 && down > view_h * FIND_REVEAL {
+            let off = self.scroll_handle.offset();
+            self.scroll_handle
+                .set_offset(point(off.x, off.y - px(down - view_h * FIND_REVEAL)));
+            self.ensure_pages(cx);
+        }
+    }
+
+    fn find_focused(&self, window: &Window, cx: &App) -> bool {
+        self.find
+            .as_ref()
+            .is_some_and(|f| f.input.focus_handle(cx).is_focused(window))
+    }
+
     fn ensure_pages(&mut self, cx: &mut Context<Self>) {
         self.ensure_text(self.current_page, cx);
         for page in self.wanted_pages() {
@@ -985,15 +1177,22 @@ impl PdfView {
 
     fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let k = &e.keystroke;
-        if k.modifiers.platform || k.modifiers.control || k.modifiers.alt {
+        let m = k.modifiers;
+        if m.platform && !m.control && !m.alt && !m.shift && k.key == "f" {
+            self.open_find(window, cx);
+            cx.stop_propagation();
             return;
         }
-        // The comment field takes its own keys.
-        if self.comment_focused(window, cx) {
+        if m.platform || m.control || m.alt {
+            return;
+        }
+        // The comment field and the find field take their own keys.
+        if self.comment_focused(window, cx) || self.find_focused(window, cx) {
             return;
         }
         match k.key.as_str() {
             "escape" if self.popup.is_some() || self.drag.is_some() => self.dismiss(window, cx),
+            "escape" if self.find.is_some() => self.close_find(window, cx),
             "+" | "=" => self.set_zoom(self.zoom * ZOOM_STEP, cx),
             "-" => self.set_zoom(self.zoom / ZOOM_STEP, cx),
             "0" => self.set_zoom(1.0, cx),
@@ -1139,6 +1338,27 @@ impl PdfView {
     /// The highlights of `page` and the preview of a selection on it.
     fn marks(&self, page: usize, p: Palette) -> Vec<AnyElement> {
         let mut marks = Vec::new();
+        let mut matches = Vec::new();
+        for (idx, hit) in self.search_hits.iter().enumerate() {
+            if hit.page != page {
+                continue;
+            }
+            let active = idx == self.search_active;
+            for (i, &rect) in hit.rects.iter().enumerate() {
+                let el = rect_el(rect)
+                    .bg(tint(p.highlighter, PREVIEW_ALPHA))
+                    .when(active, |d| d.border(px(1.5)).border_color(fill(p.ink)));
+                matches.push(if i > 0 {
+                    el.into_any_element()
+                } else if active {
+                    el.debug_selector(|| "pdf-find-active".to_string())
+                        .into_any_element()
+                } else {
+                    el.debug_selector(move || format!("pdf-find-hit-{idx}"))
+                        .into_any_element()
+                });
+            }
+        }
         for hl in self.highlights.iter().filter(|h| h.page == page) {
             let color = swatch(hl.color);
             let active = self.active_highlight.as_deref() == Some(hl.id.as_str());
@@ -1181,6 +1401,8 @@ impl PdfView {
         {
             marks.extend(Self::preview(s.kind, &s.rects, p));
         }
+        // Over the highlights, so a match inside one stays visible.
+        marks.extend(matches);
         marks
     }
 
@@ -1320,8 +1542,69 @@ impl PdfView {
         Some(deferred(card).into_any_element())
     }
 
-    /// A button of the popover. The press stops there, so it neither moves the focus
-    /// nor reaches the page.
+    /// The find bar, over the top right of the pages.
+    fn find_el(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let find = self.find.as_ref()?;
+        let bar = h_flex()
+            .id("pdf-find")
+            .debug_selector(|| "pdf-find".to_string())
+            .absolute()
+            .top_0()
+            .right(px(TOOLBAR_GAP))
+            .h(px(TOOLBAR_H))
+            .px(px(FIND_PAD))
+            .gap(px(FIND_PAD))
+            .items_center()
+            .bg(fill(p.paper))
+            .border_b_1()
+            .border_l_1()
+            .border_r_1()
+            .border_color(fill(p.hairline))
+            .rounded_b(px(RADIUS))
+            .text_size(px(SMALL_PX))
+            .cursor(CursorStyle::Arrow)
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            // The field passes Enter on, and the platform would then type it.
+            .on_action(cx.listener(|_, _: &Enter, _, _| {}))
+            .on_action(cx.listener(|this, _: &Escape, window, cx| this.close_find(window, cx)))
+            .child(
+                div().w(px(FIND_INPUT_W)).child(
+                    Input::new(&find.input)
+                        .appearance(false)
+                        .bordered(false)
+                        .focus_bordered(false)
+                        .p_0()
+                        .text_size(px(SMALL_PX))
+                        .text_color(fill(p.ink)),
+                ),
+            )
+            .child(
+                div()
+                    .min_w(px(FIND_COUNT_W))
+                    .text_color(fill(p.muted))
+                    .children(self.find_label()),
+            )
+            .child(Self::pop_act(
+                action("pdf-find-prev", "Prev", p),
+                |this, _, cx| this.step_match(false, cx),
+                cx,
+            ))
+            .child(Self::pop_act(
+                action("pdf-find-next", "Next", p),
+                |this, _, cx| this.step_match(true, cx),
+                cx,
+            ))
+            .child(Self::pop_act(
+                action("pdf-find-close", "\u{d7}", p),
+                Self::close_find,
+                cx,
+            ));
+        Some(bar.into_any_element())
+    }
+
+    /// A button of the popover or the find bar. The press stops there, so it neither
+    /// moves the focus nor reaches the page.
     fn pop_act(
         button: Stateful<gpui_kit::Div>,
         f: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
@@ -1460,6 +1743,7 @@ impl Render for PdfView {
                     .child("Opening PDF..."),
             );
         }
+        let find = self.find_el(p, cx);
         if self.follow_scroll {
             let y = -self.scroll_handle.offset().y.as_f32();
             let page = page_at(
@@ -1474,14 +1758,21 @@ impl Render for PdfView {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::drag_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::drag_up))
             .child(
-                div()
-                    .id("pdf-scroll")
+                v_flex()
+                    .relative()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll_handle)
-                    .on_scroll(cx.listener(Self::on_scroll))
-                    .child(self.pages(p, cx)),
+                    .child(
+                        div()
+                            .id("pdf-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll_handle)
+                            .on_scroll(cx.listener(Self::on_scroll))
+                            .child(self.pages(p, cx)),
+                    )
+                    .children(find),
             )
     }
 }
@@ -1991,5 +2282,153 @@ mod tests {
             v.release_images(cx);
             assert!(v.page_texts.is_empty());
         });
+    }
+
+    fn find_label(view: &Entity<PdfView>, cx: &mut VisualTestContext) -> Option<String> {
+        view.read_with(cx, |v, _| v.find_label())
+    }
+
+    fn active_match(view: &Entity<PdfView>, cx: &mut VisualTestContext) -> (usize, usize) {
+        view.read_with(cx, |v, _| (v.search_active, v.current_page()))
+    }
+
+    /// Lets the pause after a typed key pass, then waits for the reply.
+    fn searched(view: &Entity<PdfView>, cx: &mut VisualTestContext) {
+        cx.run_until_parked();
+        cx.executor().advance_clock(SEARCH_PAUSE);
+        until(view, cx, |v| v.search_status != SearchStatus::Searching);
+        draw(cx);
+    }
+
+    fn view_focused(view: &Entity<PdfView>, cx: &mut VisualTestContext) -> bool {
+        cx.update(|window, cx| view.read(cx).focus.is_focused(window))
+    }
+
+    fn keys(keys: &str, cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes(keys);
+        draw(cx);
+    }
+
+    #[gpui_kit::test]
+    fn cmd_f_finds_in_the_pdf_and_steps_across_pages(cx: &mut TestAppContext) {
+        let (_dir, path) = pdf_on_disk();
+        let (view, _log, cx) = open_logged(path, cx);
+        assert_eq!(find_label(&view, cx), None);
+        assert!(cx.debug_bounds("pdf-find").is_none());
+
+        keys("cmd-f", cx);
+        assert!(cx.debug_bounds("pdf-find").is_some());
+        assert_eq!(find_label(&view, cx).as_deref(), Some(""));
+        assert!(!view_focused(&view, cx), "the find field has the keyboard");
+        cx.simulate_input("o");
+        searched(&view, cx);
+        assert_eq!(find_label(&view, cx).as_deref(), Some("1 / 2"));
+        assert_eq!(active_match(&view, cx), (0, 1));
+        assert!(cx.debug_bounds("pdf-find-active").is_some(), "marked");
+        assert!(cx.debug_bounds("pdf-find-hit-1").is_some(), "page 2 too");
+
+        keys("enter", cx);
+        assert_eq!(find_label(&view, cx).as_deref(), Some("2 / 2"));
+        assert_eq!(active_match(&view, cx), (1, 2));
+        keys("enter", cx);
+        assert_eq!(active_match(&view, cx), (0, 1), "wraps to the first");
+        keys("shift-enter", cx);
+        assert_eq!(active_match(&view, cx), (1, 2), "wraps to the last");
+        press("pdf-find-next", cx);
+        assert_eq!(active_match(&view, cx), (0, 1));
+        press("pdf-find-prev", cx);
+        assert_eq!(active_match(&view, cx), (1, 2));
+        keys("enter", cx);
+        assert_eq!(active_match(&view, cx), (0, 1), "a button keeps the field");
+
+        keys("escape", cx);
+        assert_eq!(find_label(&view, cx), None);
+        assert!(cx.debug_bounds("pdf-find").is_none());
+        assert!(cx.debug_bounds("pdf-find-active").is_none());
+        assert!(view.read_with(cx, |v, _| v.search_hits.is_empty()));
+        assert!(view_focused(&view, cx), "the pages have the keyboard again");
+    }
+
+    #[gpui_kit::test]
+    fn a_search_starts_at_the_page_in_view(cx: &mut TestAppContext) {
+        let (_dir, path) = pdf_on_disk();
+        let (view, _log, cx) = open_logged(path, cx);
+        view.update(cx, |v, cx| v.jump_to_page(2, cx));
+        keys("cmd-f", cx);
+        cx.simulate_input("o");
+        searched(&view, cx);
+        assert_eq!(find_label(&view, cx).as_deref(), Some("2 / 2"));
+        assert_eq!(active_match(&view, cx), (1, 2));
+    }
+
+    #[gpui_kit::test]
+    fn the_find_field_keeps_its_keys(cx: &mut TestAppContext) {
+        let (_dir, path) = pdf_on_disk();
+        let (view, _log, cx) = open_logged(path, cx);
+        keys("cmd-f", cx);
+        let zoom = view.read_with(cx, |v, _| v.zoom());
+        keys("= - - 0 + j k left right pagedown", cx);
+        assert_eq!(view.read_with(cx, |v, _| v.zoom()), zoom);
+        assert_eq!(view.read_with(cx, |v, _| v.current_page()), 1);
+    }
+
+    #[gpui_kit::test]
+    fn only_the_last_query_counts_and_no_match_says_so(cx: &mut TestAppContext) {
+        let (_dir, path) = pdf_on_disk();
+        let (view, _log, cx) = open_logged(path, cx);
+        keys("cmd-f", cx);
+        cx.simulate_input("o");
+        cx.simulate_input("qq");
+        searched(&view, cx);
+        assert_eq!(find_label(&view, cx).as_deref(), Some("0 / 0"));
+        keys("enter", cx);
+        assert_eq!(active_match(&view, cx), (0, 1));
+        keys("backspace backspace backspace", cx);
+        assert_eq!(find_label(&view, cx).as_deref(), Some(""));
+        searched(&view, cx);
+        assert_eq!(find_label(&view, cx).as_deref(), Some(""));
+    }
+
+    #[gpui_kit::test]
+    fn escape_from_the_pages_and_the_close_button_end_the_find(cx: &mut TestAppContext) {
+        let (_dir, path) = pdf_on_disk();
+        let (view, _log, cx) = open_logged(path, cx);
+        keys("cmd-f", cx);
+        cx.update(|window, cx| {
+            let pages = view.read(cx).focus.clone();
+            window.focus(&pages, cx);
+        });
+        keys("escape", cx);
+        assert_eq!(find_label(&view, cx), None);
+
+        keys("cmd-f", cx);
+        cx.simulate_input("o");
+        searched(&view, cx);
+        press("pdf-find-close", cx);
+        assert_eq!(find_label(&view, cx), None);
+        assert!(view_focused(&view, cx));
+
+        keys("cmd-f", cx);
+        cx.simulate_input("o");
+        view.update(cx, |v, cx| v.release_images(cx));
+        cx.executor().advance_clock(SEARCH_PAUSE);
+        cx.run_until_parked();
+        assert_eq!(find_label(&view, cx), None);
+        assert!(view.read_with(cx, |v, _| v.search_hits.is_empty()));
+    }
+
+    #[gpui_kit::test]
+    fn a_match_low_on_a_tall_page_is_scrolled_into_view(cx: &mut TestAppContext) {
+        let (_dir, path) = pdf_on_disk();
+        let (view, _log, cx) = open_logged(path, cx);
+        cx.simulate_resize(gpui_kit::size(px(800.0), px(200.0)));
+        view.update(cx, |v, cx| v.set_zoom(ZOOM_MAX, cx));
+        draw(cx);
+        keys("cmd-f", cx);
+        cx.simulate_input("o");
+        searched(&view, cx);
+        let at = cx.debug_bounds("pdf-find-active").expect("the match");
+        assert!(at.origin.y < px(200.0), "{at:?}");
+        assert!(at.origin.y > px(0.0), "{at:?}");
     }
 }

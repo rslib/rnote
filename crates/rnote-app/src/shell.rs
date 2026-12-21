@@ -1131,18 +1131,15 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match ev {
-            FinderEvent::Open { path, line, split } => {
+            FinderEvent::Open {
+                path,
+                line,
+                page,
+                split,
+            } => {
                 self.close_finder(window, cx);
-                let (path, line, split) = (path.clone(), *line, *split);
-                self.with_workspace(cx, |w, cx| {
-                    if let Some(line) = line {
-                        w.jump_to(path.clone(), line.saturating_sub(1), cx);
-                    }
-                    if split {
-                        w.split(Axis::Row, cx);
-                    }
-                    w.open_note(&path, cx);
-                });
+                let (path, line, page, split) = (path.clone(), *line, *page, *split);
+                self.with_workspace(cx, |w, cx| w.open_hit(&path, line, page, split, cx));
             }
             FinderEvent::InsertLink { path } => {
                 self.close_finder(window, cx);

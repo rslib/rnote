@@ -297,12 +297,52 @@ mod search_tab {
     #[gpui_kit::test]
     fn a_match_opens_its_note(cx: &mut TestAppContext) {
         let (_, ws, sidebar, cx) = setup(cx);
-        sidebar.update(cx, |s, cx| s.open_hit("Projects/b.md", Some(4), cx));
+        sidebar.update(cx, |s, cx| s.open_hit("Projects/b.md", Some(4), None, cx));
         assert_eq!(
             ws.read_with(cx, |w, _| w.current().map(str::to_string))
                 .as_deref(),
             Some("Projects/b.md")
         );
+    }
+
+    #[gpui_kit::test]
+    fn a_click_on_a_pdf_match_opens_the_pdf_at_its_page(cx: &mut TestAppContext) {
+        let (vault, ws, sidebar, cx) = setup(cx);
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("doc.pdf"),
+            crate::pdf_view::testing::sample_pdf(),
+        )
+        .unwrap();
+        cx.executor().allow_parking();
+        vault.update(cx, |v, _| {
+            v.path = dir.path().to_str().unwrap().into();
+            v.files = Arc::new(["doc.pdf"].iter().collect());
+        });
+        let fake = Rc::new(Fake::default());
+        cx.update(|window, cx| {
+            sidebar.update(cx, |s, cx| {
+                s.ensure_search(window, cx).call = Some(fake.call());
+                s.open_search(Some("two"), window, cx);
+            });
+        });
+        cx.run_until_parked();
+        fake.answer(
+            0,
+            json!([{ "path": "doc.pdf", "line": null, "page": 2, "snippet": "Two" }]),
+        );
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let row = cx.debug_bounds("search-line-0").expect("the match row");
+        cx.simulate_click(row.center(), gpui_kit::Modifiers::default());
+        cx.run_until_parked();
+        let pdf = ws.read_with(cx, |w, _| w.active_pdf()).expect("a PDF view");
+        assert_eq!(
+            ws.read_with(cx, |w, _| w.current().map(str::to_string))
+                .as_deref(),
+            Some("doc.pdf")
+        );
+        assert_eq!(pdf.read_with(cx, |v, _| v.current_page()), 2);
     }
 
     #[gpui_kit::test]
