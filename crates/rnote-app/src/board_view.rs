@@ -21,6 +21,7 @@ use rnote_core::{
     parse_board,
 };
 
+use crate::board_markdown;
 use crate::board_rough::{
     dash_polyline, hatch_polygon, hatch_rect, parse_color, rough_polyline, rounded_rect_polyline,
     seed_of,
@@ -78,7 +79,7 @@ const MINI_SCALE_MAX: f32 = 1.5;
 /// The widest line (in px) that a miniature draws.
 const MINI_WIDTH_MAX: f32 = 3.0;
 /// Text smaller than this (in px) is not drawn.
-const TEXT_MIN_PX: f32 = 5.0;
+pub(crate) const TEXT_MIN_PX: f32 = 5.0;
 /// A block draws its content from this zoom up.
 const BLOCK_MIN_ZOOM: f32 = 0.5;
 /// The side (in px) of the corner handle that resizes the selected node.
@@ -1284,6 +1285,11 @@ fn note_excerpt(text: &str, subpath: Option<&str>) -> Vec<String> {
     });
     out.truncate(NOTE_LINES);
     out
+}
+
+/// True when `line` is a `# Title` heading that repeats the card's `title`.
+fn is_title_line(line: &str, title: &str) -> bool {
+    heading_of(line).is_some_and(|(level, text)| level == 1 && text.eq_ignore_ascii_case(title))
 }
 
 /// The target a double click on a Note node opens: its path and `#subpath`.
@@ -3377,14 +3383,15 @@ impl BoardView {
         if missing {
             return col.child(self.muted_small(p, z).child("Note not found"));
         }
-        for line in found.iter().flat_map(|l| l.iter()) {
-            col = col.child(
-                div()
-                    .text_size(px(SMALL_PX * z))
-                    .text_color(tint(p.ink, 0.7))
-                    .truncate()
-                    .child(line.clone()),
-            );
+        if let Some(lines) = found {
+            let skip = usize::from(lines.first().is_some_and(|l| is_title_line(l, stem(path))));
+            col = col.child(board_markdown::render_markdown(
+                &lines[skip..].join("\n"),
+                SMALL_PX * z,
+                z,
+                p,
+                &self.mono,
+            ));
         }
         col
     }
@@ -3550,7 +3557,9 @@ impl BoardView {
                 el = if text.is_empty() {
                     el.text_color(tint(p.ink, 0.3)).child("Text".to_string())
                 } else {
-                    el.whitespace_normal().child(text.clone())
+                    el.child(board_markdown::render_markdown(
+                        text, font, z, p, &self.mono,
+                    ))
                 };
             }
             BoardNodeKind::Note { path, subpath } => {
@@ -5164,6 +5173,39 @@ mod tests {
         draw(cx);
         view.update(cx, |v, _| {
             assert_eq!(v.excerpts[&("Gone.md".to_string(), None)], None);
+        });
+    }
+
+    #[test]
+    fn a_note_card_drops_a_leading_title_that_repeats_its_header() {
+        assert!(is_title_line("# Spec", "spec"));
+        assert!(is_title_line("# Spec #", "Spec"));
+        assert!(!is_title_line("## Spec", "Spec"));
+        assert!(!is_title_line("# Other", "Spec"));
+        assert!(!is_title_line("Spec", "Spec"));
+    }
+
+    #[gpui_kit::test]
+    fn note_and_text_cards_render_markdown(cx: &mut TestAppContext) {
+        let json = r##"{"nodes":[
+            {"id":"t","type":"text","text":"# Plan\n- [x] **done** `code`\n1. [[Spec|the spec]]\n> quote\n---\n```\nlet x = 1;\n```\n~~old~~ ==new== caf\u00e9 **open","x":0,"y":0,"w":200,"h":160},
+            {"id":"n","type":"note","path":"Notes/Md.md","x":300,"y":0,"w":200,"h":160}]}"##;
+        let (view, cx, _) = open(json, cx);
+        let peek: PeekNote = Rc::new(|path| {
+            (path == "Notes/Md.md").then(|| "# Md\n# Title\n- **item**\n- [ ] todo\n".to_string())
+        });
+        let mut ctx = vault_context();
+        ctx.peek = Some(peek);
+        set_ctx(&view, ctx, cx);
+        for zoom in [1.0, 0.2, 0.4, 3.0] {
+            view.update(cx, |v, _| v.zoom = zoom);
+            draw(cx);
+        }
+        view.update(cx, |v, _| {
+            let lines = v.excerpts[&("Notes/Md.md".to_string(), None)]
+                .clone()
+                .unwrap();
+            assert_eq!(lines[1..], ["# Title", "- **item**", "- [ ] todo"]);
         });
     }
 

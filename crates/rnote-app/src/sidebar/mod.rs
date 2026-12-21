@@ -453,6 +453,20 @@ impl Sidebar {
                         ),
                 )
             })
+            .child(
+                Icon::new(if folder {
+                    if menu_open {
+                        IconName::FolderOpen
+                    } else {
+                        IconName::Folder
+                    }
+                } else {
+                    file_icon(&row.path)
+                })
+                .size(px(13.0))
+                .flex_none()
+                .text_color(fill(if is_open { p.ink } else { p.muted })),
+            )
             .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
             .when_some(
                 match row.kind {
@@ -1007,5 +1021,47 @@ impl Render for Sidebar {
                     .child(list),
             )
             .child(foot(&agents, down, p))
+    }
+}
+
+/// Monochrome sidebar icon for a vault file based on its extension.
+fn file_icon(path: &str) -> IconName {
+    if rnote_core::is_board_path(path) {
+        return IconName::LayoutDashboard;
+    }
+    if tree::is_note(path) {
+        return IconName::FileText;
+    }
+    let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
+    match ext.to_ascii_lowercase().as_str() {
+        "rs" | "c" | "cc" | "cpp" | "cxx" | "h" | "hpp" | "py" | "js" | "ts" | "jsx" | "tsx"
+        | "go" | "java" | "sh" | "zsh" | "bash" | "typ" | "tex" | "sql" => IconName::SquareTerminal,
+        "json" | "toml" | "yaml" | "yml" | "xml" | "ini" | "csv" | "tsv" => IconName::Settings2,
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" | "bmp" | "tiff" | "ico" => {
+            IconName::Palette
+        }
+        "pdf" | "epub" => IconName::BookOpen,
+        "html" | "htm" | "css" => IconName::Globe,
+        _ => IconName::File,
+    }
+}
+
+#[cfg(test)]
+mod icon_tests {
+    use super::*;
+
+    #[test]
+    fn maps_file_extensions_to_expected_icons() {
+        assert!(matches!(file_icon("Design.md"), IconName::FileText));
+        assert!(matches!(
+            file_icon("Arch.rboard"),
+            IconName::LayoutDashboard
+        ));
+        assert!(matches!(file_icon("main.cpp"), IconName::SquareTerminal));
+        assert!(matches!(file_icon("config.json"), IconName::Settings2));
+        assert!(matches!(file_icon("paper.pdf"), IconName::BookOpen));
+        assert!(matches!(file_icon("plot.png"), IconName::Palette));
+        assert!(matches!(file_icon("index.html"), IconName::Globe));
+        assert!(matches!(file_icon("README"), IconName::File));
     }
 }
