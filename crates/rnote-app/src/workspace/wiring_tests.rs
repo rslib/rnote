@@ -1393,3 +1393,134 @@ fn the_right_panel_lists_the_pdf_outline_and_a_click_jumps(cx: &mut TestAppConte
     vcx.simulate_click(row.center(), gpui_kit::Modifiers::default());
     assert_eq!(view.read_with(vcx, |v, _| v.current_page()), 2);
 }
+
+const DOC_NOTES: &str = "doc.pdf.highlights.md";
+
+fn doc_highlight(comment: &str) -> String {
+    rnote_pdf::serialize_highlights(
+        "doc.pdf",
+        &[rnote_pdf::PdfHighlight {
+            id: "hl-1".into(),
+            page: 2,
+            kind: rnote_pdf::HighlightKind::Area,
+            color: rnote_pdf::HighlightColor::Blue,
+            rects: vec![[0.2, 0.3, 0.4, 0.2]],
+            quote: String::new(),
+            comment: Some(comment.into()),
+        }],
+    )
+}
+
+fn noted_pdf_vault(cx: &mut TestAppContext) -> Dir {
+    let d = pdf_vault(cx);
+    std::fs::write(d.root.join(DOC_NOTES), doc_highlight("on disk")).unwrap();
+    d.vault.update(cx, |v, _| {
+        v.files = Arc::new(["A.md", "doc.pdf", DOC_NOTES].iter().collect());
+    });
+    d
+}
+
+fn comments(view: &Entity<crate::pdf_view::PdfView>, cx: &mut TestAppContext) -> Vec<String> {
+    view.read_with(cx, |v, _| {
+        v.highlights()
+            .iter()
+            .filter_map(|h| h.comment.clone())
+            .collect()
+    })
+}
+
+#[gpui_kit::test]
+fn a_highlight_link_opens_the_pdf_at_the_highlight(cx: &mut TestAppContext) {
+    let d = noted_pdf_vault(cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    d.ws.update(cx, |w, cx| w.open_link_target("doc.pdf#hl-1", false, cx));
+    draw(d.w, cx);
+    let view = pdf_view(&d, cx);
+    until_pdf_opens(&d, &view, cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.current_page(), 2);
+        assert_eq!(v.active_highlight(), Some("hl-1"));
+    });
+    assert_eq!(comments(&view, cx), ["on disk"]);
+}
+
+#[gpui_kit::test]
+fn a_changed_or_deleted_sidecar_updates_the_open_pdf(cx: &mut TestAppContext) {
+    let d = noted_pdf_vault(cx);
+    d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(d.w, cx);
+    let view = pdf_view(&d, cx);
+    assert_eq!(comments(&view, cx), ["on disk"]);
+
+    let new = doc_highlight("from an agent");
+    d.vault.update(cx, |v, cx| {
+        v.notes.insert(
+            DOC_NOTES.into(),
+            NoteBody::Text(new.clone().into(), text_hash(&new).into()),
+        );
+        cx.notify();
+    });
+    draw(d.w, cx);
+    assert_eq!(comments(&view, cx), ["from an agent"]);
+
+    d.vault.update(cx, |v, cx| {
+        v.notes.remove(DOC_NOTES);
+        v.files = Arc::new(["A.md", "doc.pdf"].iter().collect());
+        cx.notify();
+    });
+    draw(d.w, cx);
+    assert!(view.read_with(cx, |v, _| v.highlights().is_empty()));
+}
+
+#[gpui_kit::test]
+fn the_notes_of_a_pdf_open_beside_it(cx: &mut TestAppContext) {
+    let d = noted_pdf_vault(cx);
+    d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(d.w, cx);
+    let view = pdf_view(&d, cx);
+    until_pdf_opens(&d, &view, cx);
+    let ask = |cx: &mut TestAppContext| {
+        view.update(cx, |_, cx| {
+            cx.emit(crate::pdf_view::PdfViewEvent::OpenSidecar(DOC_NOTES.into()))
+        });
+        draw(d.w, cx);
+    };
+
+    ask(cx);
+    let beside = d.ws.read_with(cx, |w, _| {
+        assert_ne!(w.layout.focused, 0, "a split");
+        assert_eq!(w.layout.focused_pane().tabs, [DOC_NOTES]);
+        assert_eq!(w.layout.pane(0).unwrap().tabs, ["doc.pdf"]);
+        w.layout.focused
+    });
+    d.ws.update(cx, |w, cx| w.focus_pane(0, cx));
+    ask(cx);
+    d.ws.read_with(cx, |w, _| {
+        assert_eq!(w.layout.focused, beside, "the pane that has the notes");
+        assert_eq!(w.layout.rects().len(), 2);
+    });
+}
+
+#[gpui_kit::test]
+fn a_highlight_change_that_cannot_be_written_says_so(cx: &mut TestAppContext) {
+    let d = noted_pdf_vault(cx);
+    d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(d.w, cx);
+    let view = pdf_view(&d, cx);
+    until_pdf_opens(&d, &view, cx);
+    view.update(cx, |_, cx| {
+        cx.emit(crate::pdf_view::PdfViewEvent::SaveHighlights {
+            sidecar_path: DOC_NOTES.into(),
+            content: doc_highlight("changed"),
+        })
+    });
+    draw(d.w, cx);
+    let error = cx.read(|cx| d.vault.read(cx).error.clone());
+    assert_eq!(error.as_deref(), Some("Cannot save doc.pdf.highlights.md."));
+    assert_eq!(
+        std::fs::read_to_string(d.root.join(DOC_NOTES)).unwrap(),
+        doc_highlight("on disk"),
+        "the file is as it was"
+    );
+}

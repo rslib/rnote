@@ -333,6 +333,25 @@ Only the pages near the current one render, so a long file stays fast.
 The zoom goes from 50% to 300%.
 A light theme starts on Paper and a dark theme on Tint, until you click one of the three.
 
+### Highlights
+
+Drag over a page to highlight it.
+In Text mode the drag selects text, and in Area mode it draws a box around a figure or a region.
+A small card then offers four colors (Yellow, Green, Blue and Red) and an optional one-line comment.
+A color saves the highlight at once, and Save or Enter saves it in Yellow.
+A click elsewhere closes the card, which drops a new selection and keeps an edited comment of a highlight.
+
+| Key or click | Action |
+|---|---|
+| Click on Text or Area | Pick what a drag highlights |
+| Click on a highlight | Show its text and comment, to recolor it, edit the comment, copy its link or delete it |
+| Enter in the comment field | Save |
+| Escape or Cancel | Close the card without the typed comment |
+| Click on Notes | Open the highlights of the PDF as a note beside it; the number is how many there are |
+
+The highlights live in a Markdown note beside the PDF, `paper.pdf.highlights.md`, so you can search, edit, and add your own headings or notes in it without losing them when you add or change highlights.
+`[[paper.pdf#hl-1]]` opens the PDF at highlight `hl-1` and marks it; Copy link gives you this link.
+
 ## What's next
 
 - [Connect an AI agent to a vault](mcp.md)

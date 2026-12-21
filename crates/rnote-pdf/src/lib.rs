@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod highlights;
 pub mod tint;
 
 use std::path::{Path, PathBuf};
@@ -11,6 +12,10 @@ use mupdf::text_page::{SearchHitResponse, TextBlockType};
 use mupdf::{Colorspace, Device, Document, IRect, Matrix, Outline, Pixmap, Rect, TextPageFlags};
 
 pub use cache::{DEFAULT_CACHE_BYTES, PdfCacheKey, PdfPageCache};
+pub use highlights::{
+    HighlightColor, HighlightKind, PdfHighlight, merge_highlights_into_markdown, next_highlight_id,
+    parse_highlights, select_text_in_drag, serialize_highlights, sidecar_path,
+};
 pub use tint::{TintMode, apply_tint};
 
 const WORKER_COUNT: usize = 2;
