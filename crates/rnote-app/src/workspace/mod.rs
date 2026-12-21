@@ -30,8 +30,10 @@ use gpui_kit::{
 
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::editor::bench::bench_key;
-use crate::editor::{EditorEvent, EditorStyle, EditorView, PeekNote};
-use crate::history_view;
+use crate::editor::{
+    EditorEvent, EditorStyle, EditorView, MarginKind, MarginMark, PeekNote, author_letters,
+};
+use crate::history_view::{self, DiffKind, DiffLine, line_diff};
 use crate::note_view::{
     self, AddKind, PropEditView, PropIntent, PropsHead, PropsStrip, StartAction, TitleHead,
 };
@@ -50,6 +52,11 @@ use crate::vault::{NOTICE_FOR, NoteBody, PathChange, Save, Vault, VaultEvent};
 const EMBEDS_MAX: usize = 32;
 /// The most bytes of a note that the editor gets for an embed or a `[[Note#` completion.
 const PEEK_READ: usize = 256 * 1024;
+/// How long after the last keystroke the typing counts as stopped.
+const TYPING_IDLE: Duration = Duration::from_secs(2);
+/// The most changed lines a suggestion strip previews, and characters of one.
+const PREVIEW_LINES: usize = 4;
+const PREVIEW_CHARS: usize = 200;
 pub use editors::EdKey;
 use editors::{Ed, Editors};
 use history::History;
@@ -230,7 +237,20 @@ pub struct Workspace {
     history: History,
     /// The picked record and diff of each open history tab, by note path.
     diffs: HashMap<String, history_view::ViewState>,
+    /// What each editor shows of the agents' work, as last worked out.
+    collab: HashMap<EntityId, Collab>,
+    /// The editor and edit count whose caret the vault last got.
+    typed: Option<(EntityId, u64)>,
+    /// Clears that caret once the typing stops.
+    typing_idle: Option<Task<()>>,
     _subs: Vec<Subscription>,
+}
+
+struct Collab {
+    /// The note, the vault's margin revision and the editor's edit count it came from.
+    key: (String, (u64, u64), u64),
+    /// The first changed lines of the oldest suggestion.
+    preview: Vec<DiffLine>,
 }
 
 /// What a template is expanded into once its prompts are answered.
@@ -365,6 +385,9 @@ impl Workspace {
             prompt_bar: None,
             history,
             diffs: HashMap::new(),
+            collab: HashMap::new(),
+            typed: None,
+            typing_idle: None,
             _subs: vec![sub, events],
         }
     }
@@ -603,6 +626,17 @@ impl Workspace {
             Some(p) if history_view::is_history_tab(&p) => {}
             Some(p) if is_note_path(&p) => self.open_history(&p, None, cx),
             _ => self.set_notice("Open a note to see its history.".into(), cx),
+        }
+    }
+
+    /// Cmd+Option+J: applies the oldest pending suggestion of the focused note.
+    pub fn apply_held_suggestion(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.layout.current() else {
+            return;
+        };
+        let first = self.vault.read(cx).suggestions_for(path).first();
+        if let Some(id) = first.map(|s| s.id) {
+            self.vault.update(cx, |v, cx| v.accept_suggestion(id, cx));
         }
     }
 
@@ -1436,6 +1470,7 @@ impl Workspace {
             let Some(key) = this.eds.open_key(&view) else {
                 return;
             };
+            this.report_typing(&view, cx);
             let e = view.read(cx);
             let (late, stuck) = (e.is_save_late(cx), e.needs_attention());
             if e.is_dirty() && this.is_preview(key.0, &key.1) {
@@ -1460,6 +1495,145 @@ impl Workspace {
             Ed::new(key.clone(), view.clone(), vec![events, late]),
         );
         view
+    }
+
+    /// Tells the vault where the user types, and after `TYPING_IDLE` that they stopped.
+    fn report_typing(&mut self, view: &Entity<EditorView>, cx: &mut Context<Self>) {
+        let ed = view.read(cx);
+        let at = (view.entity_id(), ed.edit_gen());
+        // A text taken from disk counts as an edit too, but leaves no draft.
+        if self.typed == Some(at) || !ed.is_dirty() || self.focused_editor().as_ref() != Some(view)
+        {
+            return;
+        }
+        let line = ed.caret_line();
+        let Some(path) = self.current().map(str::to_string) else {
+            return;
+        };
+        self.typed = Some(at);
+        self.vault
+            .update(cx, |v, cx| v.report_caret(Some(path), Some(line), cx));
+        self.typing_idle = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(TYPING_IDLE).await;
+            this.update(cx, |w, cx| {
+                w.vault.update(cx, |v, cx| v.report_caret(None, None, cx));
+            })
+            .ok();
+        }));
+    }
+
+    /// When the vault or the text of `view` changed: works out its margin marks and
+    /// suggestion preview again, and sets the marks only when they differ.
+    fn sync_collab(&mut self, view: &Entity<EditorView>, path: &str, cx: &mut Context<Self>) {
+        let id = view.entity_id();
+        let key = (
+            path.to_string(),
+            self.vault.read(cx).margin_rev(),
+            view.read(cx).edit_gen(),
+        );
+        if self.collab.get(&id).is_some_and(|c| c.key == key) {
+            return;
+        }
+        let vault = self.vault.read(cx);
+        let missing: Vec<String> = vault
+            .unseen_edits(path)
+            .flat_map(|e| e.parent.iter().chain(&e.new))
+            .filter(|h| vault.text_of(h).is_none())
+            .cloned()
+            .collect();
+        for hash in &missing {
+            self.vault.update(cx, |v, cx| v.ensure_snapshot(hash, cx));
+        }
+        let ed = view.read(cx);
+        let (marks, preview) = collab_of(self.vault.read(cx), path, ed);
+        if marks != ed.margin_marks() {
+            view.update(cx, |e, cx| e.set_margin_marks(marks, cx));
+        }
+        self.collab.insert(id, Collab { key, preview });
+    }
+
+    /// The oldest pending suggestion of `path` in pane `pane`, over its page.
+    fn suggestion_strip(
+        &self,
+        pane: PaneId,
+        path: &str,
+        p: Palette,
+        (text_x, mono): (f32, SharedString),
+        cx: &App,
+    ) -> Option<AnyElement> {
+        let ed = self.eds.open.get(&(pane, path.to_string()))?;
+        let preview = &self.collab.get(&ed.view.entity_id())?.preview;
+        let pending = self.vault.read(cx).suggestions_for(path);
+        let s = pending.first()?;
+        let agent = s.agent.strip_prefix("agent:").unwrap_or(&s.agent);
+        let what = if s.held {
+            format!("{agent} edit held while typing")
+        } else {
+            format!("{agent} suggested an edit")
+        };
+        let link = |label: &'static str, decide: fn(&mut Vault, u64, &mut Context<Vault>)| {
+            let (vault, id) = (self.vault.clone(), s.id);
+            div()
+                .id((label, pane as usize))
+                .flex_none()
+                .underline()
+                .cursor_pointer()
+                .child(label)
+                .on_click(move |_, _, cx| vault.update(cx, |v, cx| decide(v, id, cx)))
+        };
+        let head = h_flex()
+            .w_full()
+            .gap(px(BANNER_GAP))
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .gap(px(BUTTON_GAP))
+                    .child(div().flex_none().text_color(fill(p.agent)).child(what))
+                    .children(s.reason.clone().map(|r| {
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(fill(p.muted))
+                            .child(r)
+                    })),
+            )
+            .when(pending.len() > 1, |d| {
+                d.child(div().flex_none().child(format!("1 of {}", pending.len())))
+            })
+            .child(link("Accept", Vault::accept_suggestion))
+            .child(link("Dismiss", Vault::reject_suggestion));
+        let lines = preview.iter().map(|l| {
+            let (mark, ink) = match l.kind {
+                DiffKind::Removed => ('-', p.muted),
+                _ => ('+', p.ink),
+            };
+            let text: String = l.text.chars().take(PREVIEW_CHARS).collect();
+            div()
+                .w_full()
+                .truncate()
+                .text_color(fill(ink))
+                .child(format!("{mark} {text}"))
+        });
+        let strip = v_flex()
+            .debug_selector(|| "suggestion-strip".into())
+            .w_full()
+            .flex_none()
+            .pl(px(text_x))
+            .pr(px(TAB_PAD))
+            .py(px(6.0))
+            .gap(px(2.0))
+            .border_b_1()
+            .border_color(fill(p.hairline))
+            .child(head)
+            .child(
+                v_flex()
+                    .w_full()
+                    .font_family(mono)
+                    .text_size(px(SMALL_PX))
+                    .children(lines),
+            );
+        Some(strip.into_any_element())
     }
 
     /// Where `view` is now, open or closing.
@@ -1546,6 +1720,11 @@ impl Workspace {
                 self.paste_image(view, bytes.clone(), ext.clone(), cx);
             }
             EditorEvent::DropFiles { paths } => self.drop_files(view, paths.clone(), cx),
+            EditorEvent::ClickMarginMark { change_id } => {
+                self.focus_pane(key.0, cx);
+                self.vault.update(cx, |v, cx| v.mark_seen(*change_id, cx));
+                self.open_history(&key.1, Some(*change_id), cx);
+            }
             EditorEvent::RereadWanted if self.ed_of(&view).is_some_and(|ed| ed.orphan) => {}
             EditorEvent::RereadWanted => {
                 let path = key.1.clone();
@@ -2893,6 +3072,7 @@ impl Workspace {
                                 self.editor(&key, (text, hash), &style, page.text_w, window, cx);
                             let (notes, tags) = self.completion_lists(cx);
                             ed.update(cx, |e, _| e.set_completions(notes, tags));
+                            self.sync_collab(&ed, path, cx);
                             let root = std::path::PathBuf::from(&self.vault.read(cx).path);
                             let peek = self.embed_peek(text, cx);
                             let note_path = path.clone();
@@ -3003,6 +3183,10 @@ impl Workspace {
         });
         let notice = if v.focused { self.notice(cx) } else { None };
         let strip = f.split.then(|| self.strip(Some(v), f, cx));
+        let suggestion = v.tabs.get(v.active).filter(|_| editable).and_then(|path| {
+            let at = (page.text_x, f.style.mono_family.clone());
+            self.suggestion_strip(id, path, p, at, cx)
+        });
         let prompt = if v.focused {
             self.prompt_line(p, page.text_x, cx)
         } else {
@@ -3024,6 +3208,7 @@ impl Workspace {
                 d.child(self.notice_banner(text, error, p, page.text_x))
             })
             .children(prompt)
+            .children(suggestion)
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
     }
@@ -3175,6 +3360,92 @@ fn writer_name(writer: Option<&str>) -> String {
     }
 }
 
+/// The margin marks of `path` over the text of `ed`, and the first changed lines of
+/// its oldest suggestion.
+fn collab_of(vault: &Vault, path: &str, ed: &EditorView) -> (Vec<MarginMark>, Vec<DiffLine>) {
+    let mark = |(line, end_line), name: &str, kind, change_id| {
+        let author = name.strip_prefix("agent:").unwrap_or(name);
+        MarginMark {
+            line,
+            end_line,
+            author: author.to_string(),
+            letters: author_letters(author),
+            kind,
+            change_id,
+        }
+    };
+    let mut marks: Vec<MarginMark> = vault
+        .presence_for(path)
+        .into_iter()
+        .map(|p| {
+            let at = p.line.unwrap_or(0);
+            mark((at, at), &p.agent, MarginKind::Presence, None)
+        })
+        .collect();
+    let pending = vault.suggestions_for(path);
+    let mut edits = vault.unseen_edits(path).peekable();
+    if pending.is_empty() && edits.peek().is_none() {
+        return (marks, Vec::new());
+    }
+    let text = ed.text();
+    for s in pending.iter().filter(|s| s.held) {
+        let at = changed_lines(&s.text, &text).map_or(0, |r| r.0);
+        marks.push(mark((at, at), &s.agent, MarginKind::Held, None));
+    }
+    for e in edits {
+        let before = match &e.parent {
+            Some(h) => vault.text_of(h),
+            None => (e.kind == "create").then(SharedString::default),
+        };
+        let after = e.new.as_deref().and_then(|h| vault.text_of(h));
+        let (Some(before), Some(after)) = (before, after) else {
+            continue;
+        };
+        let now =
+            changed_lines(&before, &after).and_then(|r| lines_now(&line_diff(&after, &text), r));
+        if let Some(lines) = now {
+            marks.push(mark(lines, &e.writer, MarginKind::Change, Some(e.id)));
+        }
+    }
+    let preview = pending.first().map_or_else(Vec::new, |s| {
+        line_diff(&text, &s.text)
+            .into_iter()
+            .filter(|l| l.kind != DiffKind::Context)
+            .take(PREVIEW_LINES)
+            .collect()
+    });
+    (marks, preview)
+}
+
+/// The 0-based first and last line of `after` that differ from `before`; lines that
+/// only went away count as the line that now stands there.
+fn changed_lines(before: &str, after: &str) -> Option<(usize, usize)> {
+    let mut at = 0;
+    let mut range: Option<(usize, usize)> = None;
+    for l in line_diff(before, after) {
+        if l.kind != DiffKind::Context {
+            range = Some((range.map_or(at, |r| r.0), at));
+        }
+        if l.kind != DiffKind::Removed {
+            at += 1;
+        }
+    }
+    let last = after.lines().count().saturating_sub(1);
+    range.map(|(a, b)| (a.min(last), b.min(last)))
+}
+
+/// Where lines `a..=b` of the old side of `diff` are on its new side; none once one of
+/// them changed or a line went in between them.
+fn lines_now(diff: &[DiffLine], (a, b): (usize, usize)) -> Option<(usize, usize)> {
+    let new: Vec<usize> = diff
+        .iter()
+        .filter(|l| l.old.is_some_and(|n| n > a && n <= b + 1))
+        .map_while(|l| l.new)
+        .collect();
+    let (first, last) = (*new.first()?, *new.last()?);
+    (new.len() == b - a + 1 && last - first == b - a).then_some((first - 1, last - 1))
+}
+
 /// The first line of `text` with text on it, or a mark for an empty side.
 fn one_line(text: &str) -> &str {
     text.lines()
@@ -3237,6 +3508,9 @@ impl Render for Workspace {
             .flat_map(|v| v.tabs.iter().map(move |t| (v.id, t.clone())))
             .collect();
         self.sweep(&open, cx);
+        let eds = &self.eds;
+        self.collab
+            .retain(|id, _| eds.open.values().any(|ed| ed.view.entity_id() == *id));
         self.props_cache
             .retain(|p, _| open.iter().any(|(_, path)| path == p));
         self.reconcile_title_rename(&panes, cx);

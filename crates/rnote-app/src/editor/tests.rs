@@ -4340,3 +4340,148 @@ fn wiki_completion_reads_headings_of_another_note_through_peek(cx: &mut TestAppC
     cx.simulate_input(" [[Nope#");
     assert!(labels(&view, cx).is_empty());
 }
+
+const MARGIN_TEXT: &str = "alpha\nbeta\ngamma\ndelta\nomega\n";
+
+fn margin_mark(line: usize, end_line: usize, kind: MarginKind, id: Option<i64>) -> MarginMark {
+    MarginMark {
+        line,
+        end_line,
+        author: "agent:claude-code".into(),
+        letters: "C".into(),
+        kind,
+        change_id: id,
+    }
+}
+
+fn set_marks(view: &Entity<EditorView>, marks: Vec<MarginMark>, cx: &mut VisualTestContext) {
+    cx.update(|_, cx| view.update(cx, |v, cx| v.set_margin_marks(marks, cx)));
+    draw(cx);
+}
+
+fn marks_of(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<MarginMark> {
+    cx.update(|_, cx| view.read(cx).margin_marks().to_vec())
+}
+
+#[gpui_kit::test]
+fn set_margin_marks_stores_marks(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, MARGIN_TEXT);
+    assert!(marks_of(&view, cx).is_empty());
+    let marks = vec![
+        margin_mark(1, 1, MarginKind::Change, Some(7)),
+        margin_mark(0, 0, MarginKind::Presence, None),
+        margin_mark(2, 2, MarginKind::Held, None),
+    ];
+    set_marks(&view, marks.clone(), cx);
+    assert_eq!(marks_of(&view, cx), marks);
+    set_marks(&view, Vec::new(), cx);
+    assert!(marks_of(&view, cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn editing_a_line_clears_only_the_change_marks_over_it(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, MARGIN_TEXT);
+    let other = margin_mark(3, 3, MarginKind::Change, Some(8));
+    let ring = margin_mark(1, 1, MarginKind::Presence, None);
+    let tick = margin_mark(1, 1, MarginKind::Held, None);
+    set_marks(
+        &view,
+        vec![
+            margin_mark(1, 1, MarginKind::Change, Some(7)),
+            other.clone(),
+            ring.clone(),
+            tick.clone(),
+        ],
+        cx,
+    );
+    select(&view, 8, 8, cx);
+    cx.simulate_input("x");
+    assert_eq!(marks_of(&view, cx), [other, ring, tick]);
+}
+
+#[gpui_kit::test]
+fn editing_the_last_line_of_a_multi_line_change_mark_clears_it(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, MARGIN_TEXT);
+    let keep = margin_mark(4, 4, MarginKind::Change, Some(2));
+    set_marks(
+        &view,
+        vec![margin_mark(1, 2, MarginKind::Change, Some(1)), keep.clone()],
+        cx,
+    );
+    // Line 2 starts at byte 11.
+    select(&view, 13, 13, cx);
+    cx.simulate_input("x");
+    assert_eq!(marks_of(&view, cx), [keep]);
+}
+
+#[gpui_kit::test]
+fn a_change_mark_survives_a_move_and_an_edit_elsewhere(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, MARGIN_TEXT);
+    let m = margin_mark(3, 3, MarginKind::Change, Some(5));
+    set_marks(&view, vec![m.clone()], cx);
+    select(&view, 2, 2, cx);
+    cx.simulate_input("x");
+    assert_eq!(marks_of(&view, cx), [m]);
+}
+
+#[test]
+fn author_letters_maps_agents_to_one_capital() {
+    assert_eq!(author_letters("agent:claude-code"), "C");
+    assert_eq!(author_letters("agent:codex"), "X");
+    assert_eq!(author_letters("agent:gemini"), "G");
+    assert_eq!(author_letters("outside"), "O");
+    assert_eq!(author_letters("Ray"), "R");
+    assert_eq!(author_letters("agent:"), "A");
+    assert_eq!(author_letters(""), "A");
+    assert_eq!(author_letters("agent:9"), "A");
+}
+
+#[gpui_kit::test]
+fn clicking_a_change_badge_emits_its_change_id(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, MARGIN_TEXT);
+    let log = events(&view, cx);
+    set_marks(
+        &view,
+        vec![
+            margin_mark(1, 2, MarginKind::Change, Some(7)),
+            margin_mark(4, 4, MarginKind::Presence, None),
+        ],
+        cx,
+    );
+    let badges = cx.update(|_, cx| view.read(cx).margin_badges());
+    assert_eq!(badges.len(), 1, "only a change mark has a badge");
+    let (b, id) = badges[0];
+    assert_eq!(id, 7);
+    press(
+        cx,
+        point(
+            b.origin.x + b.size.width / 2.0,
+            b.origin.y + b.size.height / 2.0,
+        ),
+        Modifiers::default(),
+        1,
+    );
+    assert_eq!(
+        *log.borrow(),
+        [EditorEvent::ClickMarginMark { change_id: 7 }]
+    );
+    assert_eq!(head(&view, cx), 0, "the click did not move the caret");
+}
+
+#[gpui_kit::test]
+fn a_press_off_the_badge_emits_no_margin_event(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, MARGIN_TEXT);
+    let log = events(&view, cx);
+    set_marks(
+        &view,
+        vec![margin_mark(1, 1, MarginKind::Change, Some(7))],
+        cx,
+    );
+    let at = spot(&view, 12, cx);
+    press(cx, at, Modifiers::default(), 1);
+    assert!(
+        !log.borrow()
+            .iter()
+            .any(|e| matches!(e, EditorEvent::ClickMarginMark { .. }))
+    );
+}

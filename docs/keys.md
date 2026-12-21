@@ -22,6 +22,7 @@ The code that binds them is `crates/rnote-app/src/actions.rs`, the editor's `on_
 | Cmd+Option+2 | Give the keyboard to the note |
 | Cmd+Option+3 | Show the right panel and give it the keyboard |
 | Cmd+Option+T | Open today's daily note, made from the daily template when it is not there |
+| Cmd+Option+J | Apply the oldest pending agent suggestion of the note |
 | Cmd+N | Make a new note, `Untitled.md` |
 | Cmd+O | Open a vault folder |
 | Cmd+W | Close the tab |
@@ -118,6 +119,8 @@ While a popup is open, `Up`, `Down`, `Tab` and `Shift+Tab` move the pick, `Retur
 | Click on a task checkbox | Toggle the checkbox |
 | Click on a note title | Rename the note inline |
 | Click on a fold button, fold dots, or note embed | Fold or unfold the heading, or open the embedded note |
+| Click on an agent's badge in the margin | Open the note's history at that change |
+| Click on Accept or Dismiss over the note | Apply or drop the agent's suggestion |
 
 A plain click on a link moves the caret, so you can edit the link text.
 In backlinks, the Files tree and Recent, the pointer on a note for 600 ms shows the start of the note.

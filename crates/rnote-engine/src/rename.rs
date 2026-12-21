@@ -195,6 +195,7 @@ impl Vault {
                 }
                 return Err(e);
             }
+            self.rename_suggestions(old, new);
             let mut r = Renamed {
                 group,
                 updated: Vec::new(),

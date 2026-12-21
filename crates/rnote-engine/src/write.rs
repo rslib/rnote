@@ -10,7 +10,10 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
+use rnote_client::proto::{Event, Suggestion};
 use rnote_core::Hash;
+
+use crate::collab::CollabState;
 
 use crate::fsutil::{self, open_in_vault, sync_dir};
 use crate::history::{History, Kind, NewRecord, Record, State, Writer};
@@ -89,6 +92,12 @@ pub struct Change {
     pub hash: Option<Hash>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteOutcome {
+    Applied(Change),
+    Suggested(Suggestion),
+}
+
 pub struct Vault {
     pub root: PathBuf,
     pub index: Index,
@@ -97,6 +106,8 @@ pub struct Vault {
     pub rules: Rules,
     pub store_cap: u64,
     writer: Mutex<()>,
+    pub collab: Mutex<CollabState>,
+    pub(crate) collab_events: tokio::sync::broadcast::Sender<Event>,
 }
 
 fn conflict(path: &str, why: &str) -> Error {
@@ -131,6 +142,8 @@ impl Vault {
             rules: Rules::new(root),
             store_cap: STORE_CAP,
             writer: Mutex::new(()),
+            collab: Mutex::new(CollabState::new()),
+            collab_events: tokio::sync::broadcast::channel(1024).0,
         })
     }
 
@@ -572,25 +585,150 @@ impl Vault {
         lossy: bool,
         who: &Who,
     ) -> Result<Change> {
-        who.check(&self.rules, rel, Action::Edit)?;
+        match self.write_inner(rel, base, text, lossy, who, false)? {
+            WriteOutcome::Applied(c) => Ok(c),
+            WriteOutcome::Suggested(_) => unreachable!(),
+        }
+    }
+
+    /// Whole-file write for daemon ops: queues a `Suggestion` when `Action::Edit`
+    /// is `ask` or when an active user caret overlaps the edited lines.
+    pub fn write_or_suggest(
+        &self,
+        rel: &str,
+        base: Hash,
+        text: &str,
+        lossy: bool,
+        who: &Who,
+    ) -> Result<WriteOutcome> {
+        self.write_inner(rel, base, text.as_bytes(), lossy, who, true)
+    }
+
+    fn edit_rule(&self, rel: &str, who: &Who, suggest: bool) -> Result<Rule> {
+        let rule = match who.writer {
+            Writer::Agent(_) => self.rules.rule(rel, Action::Edit)?,
+            _ => Rule::Allow,
+        };
+        match rule {
+            Rule::Deny => Err(Error::Denied(format!("edit {rel}").to_lowercase())),
+            Rule::Ask if !suggest => {
+                Err(Error::NeedsApproval(format!("edit {rel}").to_lowercase()))
+            }
+            Rule::Allow | Rule::Ask => Ok(rule),
+        }
+    }
+
+    fn maybe_suggest(
+        &self,
+        rel: &str,
+        cur: &Disk,
+        cur_text: &str,
+        new_text: &str,
+        rule: Rule,
+        who: &Who,
+    ) -> Result<Option<Suggestion>> {
+        let Writer::Agent(agent) = &who.writer else {
+            return Ok(None);
+        };
+        let held = match rule {
+            Rule::Ask => Some(false),
+            Rule::Allow => self
+                .lock_collab()
+                .caret_overlaps(rel, cur_text, new_text)
+                .then_some(true),
+            Rule::Deny => unreachable!(),
+        };
+        let Some(held) = held else {
+            return Ok(None);
+        };
+        self.snap(&cur.bytes)?;
+        Ok(Some(self.queue_suggestion(
+            rel,
+            cur.hash,
+            new_text,
+            agent,
+            who.reason.as_deref(),
+            held,
+        )?))
+    }
+
+    fn write_inner(
+        &self,
+        rel: &str,
+        base: Hash,
+        text: &[u8],
+        lossy: bool,
+        who: &Who,
+        suggest: bool,
+    ) -> Result<WriteOutcome> {
+        let rule = self.edit_rule(rel, who, suggest)?;
         text_only(rel)?;
+        self.full(rel)?;
         let id = {
             let _w = self.lock();
+            if suggest && matches!(who.writer, Writer::Agent(_)) {
+                let cur = self
+                    .read_exact(rel)?
+                    .ok_or_else(|| Error::NotFound(rel.to_string()))?;
+                if cur.hash != base {
+                    return Err(conflict(rel, "the note changed since it was read"));
+                }
+                if !lossy && std::str::from_utf8(&cur.bytes).is_err() {
+                    return Err(Error::Bad(format!(
+                        "{rel} is not valid UTF-8 and its read text was lossy; write with lossy to replace it"
+                    )));
+                }
+                let cur_text = String::from_utf8_lossy(&cur.bytes);
+                let new_text = std::str::from_utf8(text)
+                    .map_err(|_| Error::Bad(format!("{rel}: text is not valid UTF-8")))?;
+                if let Some(s) = self.maybe_suggest(rel, &cur, &cur_text, new_text, rule, who)? {
+                    return Ok(WriteOutcome::Suggested(s));
+                }
+            }
             self.do_write(rel, base, text, !lossy, None, who)?
         };
         self.after_write();
-        Ok(Change {
+        Ok(WriteOutcome::Applied(Change {
             record: id,
             hash: Some(rnote_core::hash(text)),
-        })
+        }))
     }
 
     /// Replaces `old`, which must occur once, with `new`. With a stale `base` it
     /// still applies when `old` occurs once now and lies outside every byte range
     /// that changed since `base`.
     pub fn edit(&self, rel: &str, base: Hash, old: &str, new: &str, who: &Who) -> Result<Change> {
-        who.check(&self.rules, rel, Action::Edit)?;
+        match self.edit_inner(rel, base, old, new, who, false)? {
+            WriteOutcome::Applied(c) => Ok(c),
+            WriteOutcome::Suggested(_) => unreachable!(),
+        }
+    }
+
+    /// Targeted edit for daemon ops: queues a `Suggestion` when `Action::Edit`
+    /// is `ask` or when an active user caret overlaps the edited lines.
+    pub fn edit_or_suggest(
+        &self,
+        rel: &str,
+        base: Hash,
+        old: &str,
+        new: &str,
+        who: &Who,
+    ) -> Result<WriteOutcome> {
+        self.edit_inner(rel, base, old, new, who, true)
+    }
+
+    fn edit_inner(
+        &self,
+        rel: &str,
+        base: Hash,
+        old: &str,
+        new: &str,
+        who: &Who,
+        suggest: bool,
+    ) -> Result<WriteOutcome> {
+        let rule = self.edit_rule(rel, who, suggest)?;
         text_only(rel)?;
+        self.full(rel)?;
         let (id, hash) = {
             let _w = self.lock();
             let cur = self
@@ -619,14 +757,17 @@ impl Vault {
             text.push_str(&cur_text[..at]);
             text.push_str(new);
             text.push_str(&cur_text[at + old.len()..]);
+            if suggest && let Some(s) = self.maybe_suggest(rel, &cur, cur_text, &text, rule, who)? {
+                return Ok(WriteOutcome::Suggested(s));
+            }
             let id = self.do_write(rel, cur.hash, text.as_bytes(), false, None, who)?;
             (id, rnote_core::hash(text.as_bytes()))
         };
         self.after_write();
-        Ok(Change {
+        Ok(WriteOutcome::Applied(Change {
             record: id,
             hash: Some(hash),
-        })
+        }))
     }
 
     pub fn create(&self, rel: &str, text: &[u8], who: &Who) -> Result<Change> {
@@ -648,7 +789,9 @@ impl Vault {
         who.check(&self.rules, rel, Action::Delete)?;
         let id = {
             let _w = self.lock();
-            self.do_delete(rel, base, None, who)?
+            let id = self.do_delete(rel, base, None, who)?;
+            self.clear_suggestions_for(&[rel]);
+            id
         };
         self.after_write();
         Ok(Change {
@@ -787,6 +930,11 @@ impl Vault {
             for r in recs.iter().rev() {
                 out.push(self.undo(r, group, &who)?);
             }
+            let paths: Vec<&str> = recs
+                .iter()
+                .flat_map(|r| std::iter::once(r.path.as_str()).chain(r.path2.as_deref()))
+                .collect();
+            self.clear_suggestions_for(&paths);
             out
         };
         self.after_write();
@@ -988,7 +1136,7 @@ impl Vault {
         })
     }
 
-    fn after_write(&self) {
+    pub(crate) fn after_write(&self) {
         // The write already landed; a failed prune runs again after the next write.
         let _ = self.prune();
     }
@@ -1006,7 +1154,8 @@ impl Vault {
             return Ok(0);
         }
         let _w = self.lock();
-        let journal = self.history.journal_hashes()?;
+        let mut journal = self.history.journal_hashes()?;
+        journal.extend(self.pending_base_hashes());
         let now = std::time::SystemTime::now();
         let mut total = 0u64;
         let mut freed = 0u64;
@@ -1121,4 +1270,104 @@ pub(crate) fn rebase(base: &str, cur: &str, old: &str) -> std::result::Result<us
         }
     }
     Ok(at)
+}
+
+fn line_hunks(base: &str, side: &str) -> Vec<(Range<usize>, String)> {
+    let diff = similar::TextDiff::from_lines(base, side);
+    let mut hunks: Vec<(Range<usize>, String)> = Vec::new();
+    for op in diff.ops() {
+        let (tag, o, n) = op.as_tag_tuple();
+        if tag == similar::DiffTag::Equal {
+            continue;
+        }
+        let mut text = String::new();
+        for idx in n {
+            if let Some(s) = diff.new_slice(idx) {
+                text.push_str(s);
+            }
+        }
+        if let Some(last) = hunks.last_mut()
+            && o.start <= last.0.end
+        {
+            last.0.end = last.0.end.max(o.end);
+            last.1.push_str(&text);
+            continue;
+        }
+        hunks.push((o, text));
+    }
+    hunks
+}
+
+fn hunk_precedes(a: &Range<usize>, b: &Range<usize>) -> bool {
+    a.end <= b.start && !(a.is_empty() && b.is_empty() && a.start == b.start)
+}
+
+fn push_old_lines(diff: &similar::TextDiff<'_, '_, str>, range: Range<usize>, out: &mut String) {
+    for idx in range {
+        if let Some(s) = diff.old_slice(idx) {
+            out.push_str(s);
+        }
+    }
+}
+
+pub(crate) fn merge_three_way(
+    base: &str,
+    cur: &str,
+    proposed: &str,
+) -> std::result::Result<String, String> {
+    if base == proposed {
+        return Ok(cur.to_string());
+    }
+    if base == cur {
+        return Ok(proposed.to_string());
+    }
+    let diff = similar::TextDiff::from_lines(base, cur);
+    let cur_hunks = line_hunks(base, cur);
+    let prop_hunks = line_hunks(base, proposed);
+
+    let mut out = String::with_capacity(cur.len().max(proposed.len()));
+    let mut pos = 0usize;
+    let mut ci = 0usize;
+    let mut pi = 0usize;
+    while ci < cur_hunks.len() || pi < prop_hunks.len() {
+        match (cur_hunks.get(ci), prop_hunks.get(pi)) {
+            (Some(c), Some(p)) if c.0 == p.0 && c.1 == p.1 => {
+                push_old_lines(&diff, pos..c.0.start, &mut out);
+                out.push_str(&c.1);
+                pos = c.0.end;
+                ci += 1;
+                pi += 1;
+            }
+            (Some(c), Some(p)) if hunk_precedes(&c.0, &p.0) => {
+                push_old_lines(&diff, pos..c.0.start, &mut out);
+                out.push_str(&c.1);
+                pos = c.0.end;
+                ci += 1;
+            }
+            (Some(c), Some(p)) if hunk_precedes(&p.0, &c.0) => {
+                push_old_lines(&diff, pos..p.0.start, &mut out);
+                out.push_str(&p.1);
+                pos = p.0.end;
+                pi += 1;
+            }
+            (Some(_), Some(_)) => {
+                return Err("the suggestion conflicts with newer edits to the note".into());
+            }
+            (Some(c), None) => {
+                push_old_lines(&diff, pos..c.0.start, &mut out);
+                out.push_str(&c.1);
+                pos = c.0.end;
+                ci += 1;
+            }
+            (None, Some(p)) => {
+                push_old_lines(&diff, pos..p.0.start, &mut out);
+                out.push_str(&p.1);
+                pos = p.0.end;
+                pi += 1;
+            }
+            (None, None) => unreachable!(),
+        }
+    }
+    push_old_lines(&diff, pos..diff.old_len(), &mut out);
+    Ok(out)
 }

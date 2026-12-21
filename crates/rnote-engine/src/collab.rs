@@ -1,0 +1,760 @@
+//! Collaboration state for a vault: pending suggestions, agent presence and
+//! the user's active caret for the typing guard.
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+use rnote_client::proto::{Event, Presence, Suggestion};
+use rnote_core::Hash;
+
+use crate::history::{Writer, now_ms};
+use crate::rules::Action;
+use crate::write::{Change, Vault, Who};
+use crate::{Error, Result};
+
+/// Presence entries older than this are pruned on read.
+pub const PRESENCE_TTL_MS: i64 = 5 * 60 * 1000;
+/// Active caret entries expire after this duration without updates.
+pub const CARET_TTL: Duration = Duration::from_secs(3);
+
+fn presence_key(p: &Presence) -> (&str, &str, &str, Option<usize>) {
+    (&p.agent, &p.path, &p.kind, p.line)
+}
+/// Maximum bytes allowed for one pending suggestion's text.
+pub const MAX_SUGGESTION_BYTES: usize = 1024 * 1024;
+/// Maximum pending suggestions kept per vault.
+pub const MAX_PENDING_SUGGESTIONS: usize = 64;
+/// Maximum total bytes across all pending suggestions in a vault.
+pub const MAX_TOTAL_SUGGESTION_BYTES: usize = 16 * 1024 * 1024;
+
+/// True when the changed line span between `old` and `new` overlaps `line` or its
+/// immediate neighbor lines (+/- 1).
+pub fn edits_overlap_line(old: &str, new: &str, line: usize) -> bool {
+    if old == new {
+        return false;
+    }
+    let old_lines: Vec<&str> = old.split('\n').collect();
+    let new_lines: Vec<&str> = new.split('\n').collect();
+    let min_len = old_lines.len().min(new_lines.len());
+    let mut prefix = 0;
+    while prefix < min_len && old_lines[prefix] == new_lines[prefix] {
+        prefix += 1;
+    }
+    let mut suffix = 0;
+    while suffix < min_len - prefix
+        && old_lines[old_lines.len() - 1 - suffix] == new_lines[new_lines.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    let old_end = (old_lines.len() - suffix).max(prefix + 1);
+    let guard_lo = line.saturating_sub(1);
+    let guard_hi = line.saturating_add(1);
+    prefix <= guard_hi && guard_lo < old_end
+}
+
+/// Fields needed to enqueue a new suggestion.
+#[derive(Debug, Clone)]
+pub struct NewSuggestion<'a> {
+    pub path: &'a str,
+    pub base: &'a str,
+    pub text: &'a str,
+    pub agent: &'a str,
+    pub reason: Option<&'a str>,
+    pub time_ms: i64,
+    pub held: bool,
+}
+
+/// In-memory collaboration state for one vault.
+#[derive(Debug)]
+pub struct CollabState {
+    pub suggestions: Vec<Suggestion>,
+    next_id: u64,
+    pub presence: HashMap<String, Presence>,
+    pub caret: Option<(String, usize, Instant)>,
+}
+
+impl Default for CollabState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl CollabState {
+    pub fn new() -> Self {
+        Self {
+            suggestions: Vec::new(),
+            next_id: 1,
+            presence: HashMap::new(),
+            caret: None,
+        }
+    }
+
+    pub fn push_suggestion(
+        &mut self,
+        new: NewSuggestion<'_>,
+    ) -> Result<(Suggestion, Vec<Suggestion>)> {
+        if new.text.len() > MAX_SUGGESTION_BYTES {
+            return Err(Error::Bad("suggestion exceeds 1 MiB".into()));
+        }
+        let mut replaced_count = 0usize;
+        let mut replaced_bytes = 0usize;
+        let mut total_bytes = 0usize;
+        for s in &self.suggestions {
+            total_bytes += s.text.len();
+            if s.agent == new.agent && s.path == new.path {
+                replaced_count += 1;
+                replaced_bytes += s.text.len();
+            }
+        }
+        let next_count = self.suggestions.len() - replaced_count + 1;
+        let next_bytes = total_bytes - replaced_bytes + new.text.len();
+        if next_count > MAX_PENDING_SUGGESTIONS || next_bytes > MAX_TOTAL_SUGGESTION_BYTES {
+            return Err(Error::Bad("too many pending suggestions".into()));
+        }
+        self.suggestions
+            .retain(|s| !(s.agent == new.agent && s.path == new.path));
+        let id = self.next_id;
+        self.next_id += 1;
+        let path = new.path.to_string();
+        let s = Suggestion {
+            id,
+            path: path.clone(),
+            base: new.base.to_string(),
+            text: new.text.to_string(),
+            agent: new.agent.to_string(),
+            reason: new.reason.map(str::to_string),
+            time_ms: new.time_ms,
+            held: new.held,
+        };
+        self.suggestions.push(s.clone());
+        let list = self.suggestions_for(Some(&path));
+        Ok((s, list))
+    }
+
+    pub fn restore_suggestion(&mut self, s: Suggestion) {
+        let pos = self.suggestions.partition_point(|x| x.id < s.id);
+        self.suggestions.insert(pos, s);
+    }
+
+    pub fn get_suggestion(&self, id: u64) -> Option<Suggestion> {
+        self.suggestions.iter().find(|s| s.id == id).cloned()
+    }
+
+    pub fn remove_suggestion(&mut self, id: u64) -> Option<(Suggestion, Vec<Suggestion>)> {
+        let pos = self.suggestions.iter().position(|s| s.id == id)?;
+        let removed = self.suggestions.remove(pos);
+        let list = self.suggestions_for(Some(&removed.path));
+        Some((removed, list))
+    }
+
+    pub fn rename_path(&mut self, from: &str, to: &str) -> Option<Vec<Suggestion>> {
+        if from == to {
+            return None;
+        }
+        let moved_agents: Vec<String> = self
+            .suggestions
+            .iter()
+            .filter(|s| s.path == from)
+            .map(|s| s.agent.clone())
+            .collect();
+        if moved_agents.is_empty() {
+            return None;
+        }
+        self.suggestions
+            .retain(|s| !(s.path == to && moved_agents.iter().any(|a| a == &s.agent)));
+        for s in &mut self.suggestions {
+            if s.path == from {
+                s.path = to.to_string();
+            }
+        }
+        Some(self.suggestions_for(Some(to)))
+    }
+
+    pub fn clear_path(&mut self, path: &str) -> bool {
+        let before = self.suggestions.len();
+        self.suggestions.retain(|s| s.path != path);
+        self.suggestions.len() != before
+    }
+
+    pub fn suggestions_for(&self, path: Option<&str>) -> Vec<Suggestion> {
+        self.suggestions
+            .iter()
+            .filter(|s| path.is_none_or(|p| s.path == p))
+            .cloned()
+            .collect()
+    }
+
+    pub fn record_presence_if_changed(
+        &mut self,
+        agent: &str,
+        path: &str,
+        kind: &str,
+        line: Option<usize>,
+        time_ms: i64,
+    ) -> Option<Vec<Presence>> {
+        let mut before: Vec<Presence> = self.presence.values().cloned().collect();
+        before.sort_by(|a, b| a.agent.cmp(&b.agent));
+        let after = self.record_presence(agent, path, kind, line, time_ms);
+        let changed = before.len() != after.len()
+            || before
+                .iter()
+                .zip(after.iter())
+                .any(|(a, b)| presence_key(a) != presence_key(b));
+        changed.then_some(after)
+    }
+
+    pub fn record_presence(
+        &mut self,
+        agent: &str,
+        path: &str,
+        kind: &str,
+        line: Option<usize>,
+        time_ms: i64,
+    ) -> Vec<Presence> {
+        self.presence.insert(
+            agent.to_string(),
+            Presence {
+                agent: agent.to_string(),
+                path: path.to_string(),
+                kind: kind.to_string(),
+                line,
+                time_ms,
+            },
+        );
+        self.active_presence(time_ms)
+    }
+
+    pub fn active_presence(&mut self, now: i64) -> Vec<Presence> {
+        let cutoff = now.saturating_sub(PRESENCE_TTL_MS);
+        self.presence.retain(|_, p| p.time_ms >= cutoff);
+        let mut out: Vec<Presence> = self.presence.values().cloned().collect();
+        out.sort_by(|a, b| a.agent.cmp(&b.agent));
+        out
+    }
+
+    pub fn set_caret(&mut self, path: Option<String>, line: Option<usize>) {
+        self.caret = match (path, line) {
+            (Some(p), Some(l)) => Some((p, l, Instant::now())),
+            _ => None,
+        };
+    }
+
+    pub fn caret_overlaps(&mut self, path: &str, old: &str, new: &str) -> bool {
+        self.caret_overlaps_at(path, old, new, Instant::now())
+    }
+
+    fn caret_overlaps_at(&mut self, path: &str, old: &str, new: &str, now: Instant) -> bool {
+        let Some((caret_path, caret_line, at)) = &self.caret else {
+            return false;
+        };
+        if now.saturating_duration_since(*at) > CARET_TTL {
+            self.caret = None;
+            return false;
+        }
+        caret_path == path && edits_overlap_line(old, new, *caret_line)
+    }
+}
+
+impl Vault {
+    pub(crate) fn lock_collab(&self) -> std::sync::MutexGuard<'_, CollabState> {
+        self.collab.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Subscribes to live suggestion and presence broadcasts for this vault.
+    pub fn collab_events(&self) -> tokio::sync::broadcast::Receiver<Event> {
+        self.collab_events.subscribe()
+    }
+
+    pub(crate) fn queue_suggestion(
+        &self,
+        path: &str,
+        base: Hash,
+        text: &str,
+        agent: &str,
+        reason: Option<&str>,
+        held: bool,
+    ) -> Result<Suggestion> {
+        let base_hex = base.to_string();
+        let mut c = self.lock_collab();
+        let (s, list) = c.push_suggestion(NewSuggestion {
+            path,
+            base: &base_hex,
+            text,
+            agent,
+            reason,
+            time_ms: now_ms(),
+            held,
+        })?;
+        let _ = self.collab_events.send(Event::Suggestions {
+            path: path.to_string(),
+            suggestions: list,
+        });
+        Ok(s)
+    }
+
+    pub(crate) fn rename_suggestions(&self, from: &str, to: &str) {
+        let mut c = self.lock_collab();
+        if let Some(updated) = c.rename_path(from, to) {
+            let _ = self.collab_events.send(Event::Suggestions {
+                path: from.to_string(),
+                suggestions: Vec::new(),
+            });
+            let _ = self.collab_events.send(Event::Suggestions {
+                path: to.to_string(),
+                suggestions: updated,
+            });
+        }
+    }
+
+    pub(crate) fn clear_suggestions_for(&self, paths: &[&str]) {
+        let mut seen = Vec::new();
+        let mut c = self.lock_collab();
+        for &p in paths {
+            if seen.contains(&p) {
+                continue;
+            }
+            seen.push(p);
+            if c.clear_path(p) {
+                let _ = self.collab_events.send(Event::Suggestions {
+                    path: p.to_string(),
+                    suggestions: Vec::new(),
+                });
+            }
+        }
+    }
+
+    pub(crate) fn pending_base_hashes(&self) -> std::collections::HashSet<Hash> {
+        self.lock_collab()
+            .suggestions
+            .iter()
+            .filter_map(|s| s.base.parse().ok())
+            .collect()
+    }
+
+    /// Pending suggestions, filtered by `path` and the caller's read rules.
+    pub fn suggestions(&self, path: Option<&str>, who: &Who) -> Result<Vec<Suggestion>> {
+        let filter = who.read_filter(&self.rules)?;
+        let mut list = self.lock_collab().suggestions_for(path);
+        if let Some(f) = filter {
+            list.retain(|s| f.rule(&s.path, Action::Read) == crate::rules::Rule::Allow);
+        }
+        Ok(list)
+    }
+
+    fn apply_suggestion(&self, s: &Suggestion) -> Result<(i64, Hash)> {
+        let base_hash: Hash = s
+            .base
+            .parse()
+            .map_err(|e: String| Error::Bad(format!("hash: {e}")))?;
+        let cur = self
+            .read_exact(&s.path)?
+            .ok_or_else(|| Error::NotFound(s.path.clone()))?;
+        let (expect, bytes) = if cur.hash == base_hash {
+            (base_hash, s.text.as_bytes().to_vec())
+        } else {
+            let base_bytes = match self.store.get(&base_hash) {
+                Ok(b) => b,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(Error::Conflict(format!(
+                        "{}: the note changed and the suggestion base is missing",
+                        s.path
+                    )));
+                }
+                Err(e) => return Err(e.into()),
+            };
+            let base_text = std::str::from_utf8(&base_bytes).map_err(|_| {
+                Error::Conflict(format!(
+                    "{}: the note is not valid UTF-8; cannot rebase suggestion",
+                    s.path
+                ))
+            })?;
+            let cur_text = std::str::from_utf8(&cur.bytes).map_err(|_| {
+                Error::Conflict(format!(
+                    "{}: the note is not valid UTF-8; cannot rebase suggestion",
+                    s.path
+                ))
+            })?;
+            let merged = crate::write::merge_three_way(base_text, cur_text, &s.text)
+                .map_err(|why| Error::Conflict(format!("{}: {why}", s.path)))?;
+            (cur.hash, merged.into_bytes())
+        };
+        let author = Who::agent(&s.agent, s.reason.as_deref());
+        let record = self.do_write(&s.path, expect, &bytes, false, None, &author)?;
+        Ok((record, rnote_core::hash(&bytes)))
+    }
+
+    /// App-only: applies a pending suggestion with the proposing agent's attribution.
+    pub fn accept_suggestion(&self, id: u64, who: &Who) -> Result<Change> {
+        if !matches!(who.writer, Writer::App) {
+            return Err(Error::Denied("accept_suggestion".into()));
+        }
+        let (record, hash) = {
+            let _w = self.lock();
+            let s = {
+                let mut c = self.lock_collab();
+                let (s, _) = c
+                    .remove_suggestion(id)
+                    .ok_or_else(|| Error::NotFound(format!("suggestion {id}")))?;
+                s
+            };
+            let (record, hash) = match self.apply_suggestion(&s) {
+                Ok(res) => res,
+                Err(e) => {
+                    self.lock_collab().restore_suggestion(s);
+                    return Err(e);
+                }
+            };
+            let c = self.lock_collab();
+            let remaining = c.suggestions_for(Some(&s.path));
+            let _ = self.collab_events.send(Event::Suggestions {
+                path: s.path,
+                suggestions: remaining,
+            });
+            (record, hash)
+        };
+        self.after_write();
+        Ok(Change {
+            record,
+            hash: Some(hash),
+        })
+    }
+
+    /// App-only: drops a pending suggestion without writing to disk.
+    pub fn reject_suggestion(&self, id: u64, who: &Who) -> Result<()> {
+        if !matches!(who.writer, Writer::App) {
+            return Err(Error::Denied("reject_suggestion".into()));
+        }
+        let _w = self.lock();
+        let mut c = self.lock_collab();
+        let (removed, remaining) = c
+            .remove_suggestion(id)
+            .ok_or_else(|| Error::NotFound(format!("suggestion {id}")))?;
+        let _ = self.collab_events.send(Event::Suggestions {
+            path: removed.path,
+            suggestions: remaining,
+        });
+        Ok(())
+    }
+
+    /// Records an agent's read or edit presence and broadcasts the active list.
+    pub fn record_presence(&self, agent: &str, path: &str, kind: &str, line: Option<usize>) {
+        let mut c = self.lock_collab();
+        if let Some(list) = c.record_presence_if_changed(agent, path, kind, line, now_ms()) {
+            let _ = self.collab_events.send(Event::Presence { presence: list });
+        }
+    }
+
+    /// Active agent presence entries, pruned and filtered by the caller's read rules.
+    pub fn presence(&self, who: &Who) -> Result<Vec<Presence>> {
+        let filter = who.read_filter(&self.rules)?;
+        let mut list = self.lock_collab().active_presence(now_ms());
+        if let Some(f) = filter {
+            list.retain(|p| f.rule(&p.path, Action::Read) == crate::rules::Rule::Allow);
+        }
+        Ok(list)
+    }
+
+    /// App-only: updates or clears the user's active caret position.
+    pub fn set_caret(&self, path: Option<String>, line: Option<usize>, who: &Who) -> Result<()> {
+        if !matches!(who.writer, Writer::App) {
+            return Err(Error::Denied("caret".into()));
+        }
+        self.lock_collab().set_caret(path, line);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edits_overlap_line_detects_changed_range_and_neighbors() {
+        let old = "l0\nl1\nl2\nl3\nl4\n";
+        let edit_l1 = "l0\nL1\nl2\nl3\nl4\n";
+        assert!(!edits_overlap_line(old, old, 1));
+        assert!(edits_overlap_line(old, edit_l1, 0));
+        assert!(edits_overlap_line(old, edit_l1, 1));
+        assert!(edits_overlap_line(old, edit_l1, 2));
+        assert!(!edits_overlap_line(old, edit_l1, 3));
+        assert!(!edits_overlap_line(old, edit_l1, 4));
+
+        // Pure insertion between line 2 and line 3 (at index 3).
+        let insert_l3 = "l0\nl1\nl2\nnew\nl3\nl4\n";
+        assert!(!edits_overlap_line(old, insert_l3, 1));
+        assert!(edits_overlap_line(old, insert_l3, 2));
+        assert!(edits_overlap_line(old, insert_l3, 3));
+        assert!(edits_overlap_line(old, insert_l3, 4));
+        assert!(!edits_overlap_line(old, insert_l3, 5));
+
+        // Deletion of line 3.
+        let delete_l3 = "l0\nl1\nl2\nl4\n";
+        assert!(!edits_overlap_line(old, delete_l3, 1));
+        assert!(edits_overlap_line(old, delete_l3, 2));
+        assert!(edits_overlap_line(old, delete_l3, 3));
+        assert!(edits_overlap_line(old, delete_l3, 4));
+        assert!(!edits_overlap_line(old, delete_l3, 5));
+    }
+
+    #[test]
+    fn suggestion_queue_assigns_ids_and_removes_by_id() {
+        let mut st = CollabState::new();
+        let (s1, list1) = st
+            .push_suggestion(NewSuggestion {
+                path: "a.md",
+                base: "h1",
+                text: "t1",
+                agent: "bot1",
+                reason: Some("r"),
+                time_ms: 100,
+                held: false,
+            })
+            .unwrap();
+        let (s2, list2) = st
+            .push_suggestion(NewSuggestion {
+                path: "a.md",
+                base: "h1",
+                text: "t2",
+                agent: "bot2",
+                reason: None,
+                time_ms: 101,
+                held: true,
+            })
+            .unwrap();
+        let (s3, _) = st
+            .push_suggestion(NewSuggestion {
+                path: "b.md",
+                base: "h2",
+                text: "t3",
+                agent: "bot1",
+                reason: None,
+                time_ms: 102,
+                held: false,
+            })
+            .unwrap();
+        assert_eq!(s1.id, 1);
+        assert_eq!(s2.id, 2);
+        assert_eq!(s3.id, 3);
+        assert_eq!(list1.len(), 1);
+        assert_eq!(list2.len(), 2);
+        assert_eq!(st.suggestions_for(None).len(), 3);
+        assert_eq!(st.suggestions_for(Some("b.md")).len(), 1);
+
+        let (removed, remaining) = st.remove_suggestion(s1.id).unwrap();
+        assert_eq!(removed.id, 1);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, 2);
+        assert!(st.remove_suggestion(999).is_none());
+    }
+
+    #[test]
+    fn same_agent_same_path_supersedes_and_caps_enforce_limits() {
+        let mut st = CollabState::new();
+        let oversized = "x".repeat(MAX_SUGGESTION_BYTES + 1);
+        assert!(matches!(
+            st.push_suggestion(NewSuggestion {
+                path: "a.md",
+                base: "h",
+                text: &oversized,
+                agent: "bot",
+                reason: None,
+                time_ms: 1,
+                held: false,
+            }),
+            Err(Error::Bad(_))
+        ));
+
+        let (s1, _) = st
+            .push_suggestion(NewSuggestion {
+                path: "a.md",
+                base: "h1",
+                text: "first",
+                agent: "bot",
+                reason: None,
+                time_ms: 1,
+                held: false,
+            })
+            .unwrap();
+        let (s2, list) = st
+            .push_suggestion(NewSuggestion {
+                path: "a.md",
+                base: "h2",
+                text: "second",
+                agent: "bot",
+                reason: None,
+                time_ms: 2,
+                held: false,
+            })
+            .unwrap();
+        assert_ne!(s1.id, s2.id);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].text, "second");
+
+        for i in 1..MAX_PENDING_SUGGESTIONS {
+            let path = format!("n{i}.md");
+            st.push_suggestion(NewSuggestion {
+                path: &path,
+                base: "h",
+                text: "ok",
+                agent: "bot",
+                reason: None,
+                time_ms: 3,
+                held: false,
+            })
+            .unwrap();
+        }
+        assert!(matches!(
+            st.push_suggestion(NewSuggestion {
+                path: "overflow.md",
+                base: "h",
+                text: "ok",
+                agent: "bot",
+                reason: None,
+                time_ms: 4,
+                held: false,
+            }),
+            Err(Error::Bad(msg)) if msg.contains("too many pending suggestions")
+        ));
+
+        // 16 MiB total bytes cap across 17 suggestions of 1 MiB each.
+        let mut st_bytes = CollabState::new();
+        let one_mib = "x".repeat(MAX_SUGGESTION_BYTES);
+        for i in 0..16 {
+            let path = format!("b{i}.md");
+            st_bytes
+                .push_suggestion(NewSuggestion {
+                    path: &path,
+                    base: "h",
+                    text: &one_mib,
+                    agent: "bot",
+                    reason: None,
+                    time_ms: 1,
+                    held: false,
+                })
+                .unwrap();
+        }
+        assert!(matches!(
+            st_bytes.push_suggestion(NewSuggestion {
+                path: "b16.md",
+                base: "h",
+                text: "a",
+                agent: "bot",
+                reason: None,
+                time_ms: 2,
+                held: false,
+            }),
+            Err(Error::Bad(msg)) if msg.contains("too many pending suggestions")
+        ));
+    }
+
+    #[test]
+    fn record_presence_ignores_time_only_churn_and_broadcasts_expiry() {
+        let mut st = CollabState::new();
+        let t0 = 1_000_000;
+        assert!(
+            st.record_presence_if_changed("a", "n.md", "read", None, t0)
+                .is_some()
+        );
+        assert!(
+            st.record_presence_if_changed("a", "n.md", "read", None, t0 + 100)
+                .is_none()
+        );
+        assert!(
+            st.record_presence_if_changed("a", "n.md", "edit", Some(2), t0 + 200)
+                .is_some()
+        );
+        assert!(
+            st.record_presence_if_changed("b", "m.md", "read", None, t0 + 250)
+                .is_some()
+        );
+        // Entry `a` expires after PRESENCE_TTL_MS without updates, so `b` updating triggers broadcast.
+        let pruned = st
+            .record_presence_if_changed("b", "m.md", "read", None, t0 + 200 + PRESENCE_TTL_MS + 1)
+            .unwrap();
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(pruned[0].agent, "b");
+    }
+
+    #[test]
+    fn rename_and_clear_path_update_suggestions() {
+        let mut st = CollabState::new();
+        st.push_suggestion(NewSuggestion {
+            path: "a.md",
+            base: "h",
+            text: "t",
+            agent: "bot",
+            reason: None,
+            time_ms: 1,
+            held: false,
+        })
+        .unwrap();
+        assert!(st.rename_path("missing.md", "x.md").is_none());
+        let moved = st.rename_path("a.md", "b.md").unwrap();
+        assert_eq!(moved.len(), 1);
+        assert_eq!(moved[0].path, "b.md");
+        assert!(st.suggestions_for(Some("a.md")).is_empty());
+
+        assert!(!st.clear_path("a.md"));
+        assert!(st.clear_path("b.md"));
+        assert!(st.suggestions_for(None).is_empty());
+    }
+
+    #[test]
+    fn presence_prunes_entries_older_than_five_minutes() {
+        let mut st = CollabState::new();
+        let t0 = 1_000_000;
+        st.record_presence("stale", "a.md", "read", None, t0);
+        st.record_presence("fresh", "b.md", "edit", Some(4), t0 + PRESENCE_TTL_MS);
+        let active = st.active_presence(t0 + PRESENCE_TTL_MS + 1);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].agent, "fresh");
+    }
+
+    #[test]
+    fn caret_expires_after_ttl() {
+        let mut st = CollabState::new();
+        let t0 = Instant::now();
+        st.caret = Some(("a.md".into(), 1, t0));
+        assert!(st.caret_overlaps_at(
+            "a.md",
+            "0\n1\n2\n",
+            "0\nX\n2\n",
+            t0 + Duration::from_secs(2)
+        ));
+        assert!(!st.caret_overlaps_at(
+            "a.md",
+            "0\n1\n2\n",
+            "0\nX\n2\n",
+            t0 + Duration::from_secs(4)
+        ));
+        assert!(st.caret.is_none());
+    }
+
+    #[test]
+    fn accept_missing_base_conflicts_and_reject_missing_id_does_not_broadcast() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("n.md"), "cur\n").unwrap();
+        let v = Vault::open(root.path(), data.path()).unwrap();
+        let mut rx = v.collab_events();
+
+        let missing_base = rnote_core::hash(b"missing base");
+        let s = v
+            .queue_suggestion("n.md", missing_base, "prop\n", "bot", None, false)
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Event::Suggestions { .. })));
+
+        assert!(matches!(
+            v.accept_suggestion(s.id, &Who::app()),
+            Err(Error::Conflict(_))
+        ));
+        assert_eq!(v.suggestions(None, &Who::app()).unwrap().len(), 1);
+        assert!(rx.try_recv().is_err());
+
+        assert!(matches!(
+            v.reject_suggestion(999, &Who::app()),
+            Err(Error::NotFound(_))
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+}

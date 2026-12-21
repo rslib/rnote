@@ -9,7 +9,7 @@ use gpui_kit::{
     App, AppContext, Context, Entity, EntityId, EventEmitter, Global, SharedString, Task,
     WeakEntity,
 };
-use rnote_client::proto::{ChangeRecord, ErrorKind, Event, Op, TasksReply};
+use rnote_client::proto::{ChangeRecord, ErrorKind, Event, Op, Presence, Suggestion, TasksReply};
 use rnote_core::{PropNode, PropScalar, PropStep, Resolution};
 
 use crate::engine::{
@@ -62,6 +62,9 @@ const HISTORY_CAP: usize = 50;
 const TEXTS_MAX: usize = 8 << 20;
 const TEXT_MAX: usize = 1 << 20;
 
+/// The most agent writes kept for the margin's change marks.
+const AGENT_EDITS_MAX: usize = 200;
+
 /// Note texts the app has read, by hash, oldest first, for the history's diffs:
 /// the engine names the texts of a change record by hash only.
 #[derive(Debug, Default)]
@@ -69,6 +72,7 @@ struct Texts {
     by_hash: HashMap<String, SharedString>,
     order: VecDeque<String>,
     bytes: usize,
+    kept: u64,
 }
 
 impl Texts {
@@ -76,6 +80,7 @@ impl Texts {
         if text.len() > TEXT_MAX || self.by_hash.contains_key(hash) {
             return;
         }
+        self.kept += 1;
         self.bytes += text.len();
         self.order.push_back(hash.to_string());
         self.by_hash
@@ -551,6 +556,22 @@ pub struct Vault {
     snaps_pending: HashSet<String>,
     snaps_missing: HashSet<String>,
     agents: Agents,
+    /// The agents' edits that wait for a decision, by note.
+    pub suggestions: HashMap<String, Vec<Suggestion>>,
+    /// Where each agent last read or wrote.
+    pub presence: Vec<Presence>,
+    /// Agent writes from the change stream, oldest first.
+    agent_edits: Vec<ChangeRecord>,
+    /// The change records whose margin marks are done with.
+    seen_changes: HashSet<i64>,
+    /// Counts changes of the four fields above.
+    collab_rev: u64,
+    /// Live events so far: a reply that one overtook is read again.
+    suggestion_events: u64,
+    presence_events: u64,
+    /// The carets `report_caret` took.
+    #[cfg(test)]
+    pub(crate) carets: Vec<(Option<String>, Option<usize>)>,
     reads: Reads,
     /// The notes that a link card read and no window has shown since, oldest first.
     peeked: VecDeque<String>,
@@ -631,6 +652,15 @@ impl Vault {
             snaps_pending: HashSet::new(),
             snaps_missing: HashSet::new(),
             agents: Agents::default(),
+            suggestions: HashMap::new(),
+            presence: Vec::new(),
+            agent_edits: Vec::new(),
+            seen_changes: HashSet::new(),
+            collab_rev: 0,
+            suggestion_events: 0,
+            presence_events: 0,
+            #[cfg(test)]
+            carets: Vec::new(),
             reads: Reads::default(),
             peeked: VecDeque::new(),
         };
@@ -1168,7 +1198,7 @@ impl Vault {
         }
     }
 
-    fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
+    pub(crate) fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
         // The stream sends `Lagged` each time it registers, the first time included.
         match ev {
             Event::Agents { agents } => {
@@ -1177,7 +1207,21 @@ impl Vault {
                 }
                 return;
             }
-            Event::Lagged => self.load_agents(cx),
+            Event::Suggestions { path, suggestions } => {
+                self.suggestion_events += 1;
+                self.set_suggestions(path, suggestions, cx);
+                return;
+            }
+            Event::Presence { presence } => {
+                self.presence_events += 1;
+                self.set_presence(presence, cx);
+                return;
+            }
+            Event::Lagged => {
+                self.load_agents(cx);
+                self.load_suggestions(cx);
+                self.load_presence(cx);
+            }
             Event::Change { .. } => {}
         }
         // A catch-up plays history first; live records wait so the cursor never passes
@@ -1186,14 +1230,14 @@ impl Vault {
             match ev {
                 Event::Lagged => *lagged = true,
                 Event::Change { record } => held.push(*record),
-                Event::Agents { .. } => {}
+                Event::Agents { .. } | Event::Suggestions { .. } | Event::Presence { .. } => {}
             }
             return;
         }
         match ev {
             Event::Lagged => self.catch_up(cx),
             Event::Change { record } => self.on_change(*record, false, cx),
-            Event::Agents { .. } => {}
+            Event::Agents { .. } | Event::Suggestions { .. } | Event::Presence { .. } => {}
         }
     }
 
@@ -1656,6 +1700,12 @@ impl Vault {
         if let Some(w) = self.writers.remove(from) {
             self.writers.insert(to.to_string(), w);
         }
+        for e in &mut self.agent_edits {
+            if let Some(n) = renamed(&e.path, from, to) {
+                e.path = n;
+                self.collab_rev += 1;
+            }
+        }
         if let Some(files) = self.files.with_renamed(from, to) {
             self.files = Arc::new(files);
             self.tree_rev += 1;
@@ -1735,6 +1785,8 @@ impl Vault {
         self.notes.remove(path);
         self.peeked.retain(|p| p != path);
         self.writers.remove(path);
+        self.agent_edits.retain(|e| e.path != path);
+        self.collab_rev += 1;
         if let Some(files) = self.files.with_removed(path) {
             self.files = Arc::new(files);
             self.tree_rev += 1;
@@ -1890,6 +1942,152 @@ impl Vault {
         &self.agents.list
     }
 
+    /// Reads every pending suggestion: the stream's events carry each change after.
+    fn load_suggestions(&mut self, cx: &mut Context<Self>) {
+        if self.name.is_none() {
+            return;
+        }
+        let seen = self.suggestion_events;
+        let list = self.call::<Vec<Suggestion>>(Op::Suggestions { path: None });
+        cx.spawn(async move |this, cx| {
+            let Ok(list) = list.await else { return };
+            this.update(cx, |v, cx| {
+                if v.suggestion_events != seen {
+                    v.load_suggestions(cx);
+                    return;
+                }
+                let mut by_path: HashMap<String, Vec<Suggestion>> = HashMap::new();
+                for s in list {
+                    by_path.entry(s.path.clone()).or_default().push(s);
+                }
+                if by_path != v.suggestions {
+                    v.suggestions = by_path;
+                    v.collab_rev += 1;
+                    cx.notify();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn load_presence(&mut self, cx: &mut Context<Self>) {
+        if self.name.is_none() {
+            return;
+        }
+        let seen = self.presence_events;
+        let list = self.call::<Vec<Presence>>(Op::Presence);
+        cx.spawn(async move |this, cx| {
+            let Ok(list) = list.await else { return };
+            this.update(cx, |v, cx| {
+                if v.presence_events != seen {
+                    v.load_presence(cx);
+                    return;
+                }
+                v.set_presence(list, cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn set_suggestions(&mut self, path: String, list: Vec<Suggestion>, cx: &mut Context<Self>) {
+        if list.is_empty() {
+            self.suggestions.remove(&path);
+        } else {
+            self.suggestions.insert(path, list);
+        }
+        self.collab_rev += 1;
+        cx.notify();
+    }
+
+    fn set_presence(&mut self, list: Vec<Presence>, cx: &mut Context<Self>) {
+        if list != self.presence {
+            self.presence = list;
+            self.collab_rev += 1;
+            cx.notify();
+        }
+    }
+
+    /// The pending suggestions of `path`, oldest first.
+    pub fn suggestions_for(&self, path: &str) -> &[Suggestion] {
+        self.suggestions.get(path).map_or(&[], Vec::as_slice)
+    }
+
+    /// The agents whose last read or write was of `path`.
+    pub fn presence_for(&self, path: &str) -> Vec<&Presence> {
+        self.presence.iter().filter(|p| p.path == path).collect()
+    }
+
+    /// The agent writes of `path` whose marks are not done with, oldest first.
+    pub fn unseen_edits<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a ChangeRecord> {
+        self.agent_edits
+            .iter()
+            .filter(move |e| e.path == path && !self.seen_changes.contains(&e.id))
+    }
+
+    /// Drops the margin mark of change `id` for good.
+    pub fn mark_seen(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.seen_changes.insert(id) {
+            self.collab_rev += 1;
+            cx.notify();
+        }
+    }
+
+    /// Changes when the marks or the suggestions of some note may have.
+    pub fn margin_rev(&self) -> (u64, u64) {
+        (self.collab_rev, self.texts.kept)
+    }
+
+    pub fn accept_suggestion(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.decide_suggestion(Op::AcceptSuggestion { id }, "apply", cx);
+    }
+
+    pub fn reject_suggestion(&mut self, id: u64, cx: &mut Context<Self>) {
+        self.decide_suggestion(Op::RejectSuggestion { id }, "dismiss", cx);
+    }
+
+    /// The stream brings the new suggestion list, and after an accept the change.
+    fn decide_suggestion(&mut self, op: Op, verb: &'static str, cx: &mut Context<Self>) {
+        self.error = None;
+        let call = self.call::<serde_json::Value>(op);
+        cx.spawn(async move |this, cx| {
+            let Err(e) = call.await else { return };
+            this.update(cx, |v, cx| {
+                v.fail(format!("Cannot {verb} the suggestion: {e}"), cx)
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Tells the engine where the user types, or with none that the typing stopped,
+    /// so it holds agent edits there. A failed report only loses the guard.
+    pub fn report_caret(
+        &mut self,
+        path: Option<String>,
+        line: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        self.carets.push((path.clone(), line));
+        if self.name.is_none() {
+            return;
+        }
+        let call = self.call::<serde_json::Value>(Op::Caret { path, line });
+        cx.background_executor()
+            .spawn(async move {
+                call.await.ok();
+            })
+            .detach();
+    }
+
+    /// Stands in for a note read that keeps a text for diffs.
+    #[cfg(test)]
+    pub(crate) fn keep_text(&mut self, hash: &str, text: &str) {
+        self.texts.keep(hash, text);
+    }
+
     /// The stream was live and has dropped: the engine stopped or restarts.
     pub fn engine_down(&self) -> bool {
         self.was_live && !self.live
@@ -1898,6 +2096,14 @@ impl Vault {
     /// Adds a change to Recent and marks the backlinks it can change as stale.
     fn note_change(&mut self, record: &ChangeRecord, cx: &mut Context<Self>) {
         recent::merge(&mut self.recent, recent::entry(record), recent::CAP);
+        if record.writer.starts_with("agent:") && matches!(record.kind.as_str(), "write" | "create")
+        {
+            if self.agent_edits.len() == AGENT_EDITS_MAX {
+                self.agent_edits.remove(0);
+            }
+            self.agent_edits.push(record.clone());
+            self.collab_rev += 1;
+        }
         for (path, h) in self.histories.iter_mut() {
             if record.path == *path || record.path2.as_deref() == Some(path.as_str()) {
                 h.fresh = false;

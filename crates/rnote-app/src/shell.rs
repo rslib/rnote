@@ -13,10 +13,10 @@ use gpui_kit::{
 };
 
 use crate::actions::{
-    self, CloseTab, FocusDown, FocusEditor, FocusLeft, FocusRight, FocusRightPanel, FocusSidebar,
-    FocusUp, GoBack, GoForward, InsertTemplate, MoveTabToWindow, NewNote, OpenDailyNote,
-    OpenFinder, OpenHistory, OpenRecent, OpenSearch, OpenTasks, OpenThemeFile, OpenVault,
-    OpenVaultConfig, SelectTab, SplitDown, SplitRight, ToggleRightPanel, ToggleSidebar,
+    self, ApplyHeldEdit, CloseTab, FocusDown, FocusEditor, FocusLeft, FocusRight, FocusRightPanel,
+    FocusSidebar, FocusUp, GoBack, GoForward, InsertTemplate, MoveTabToWindow, NewNote,
+    OpenDailyNote, OpenFinder, OpenHistory, OpenRecent, OpenSearch, OpenTasks, OpenThemeFile,
+    OpenVault, OpenVaultConfig, SelectTab, SplitDown, SplitRight, ToggleRightPanel, ToggleSidebar,
     ToggleSourceMode,
 };
 use crate::finder::{Command, Finder, FinderEvent};
@@ -1201,7 +1201,7 @@ impl Shell {
 
 /// The commands Cmd+K lists, with the keys `actions::bind_keys` gives them. Move tab
 /// to new window shows only when the focused pane has a tab.
-fn commands(has_tab: bool) -> Vec<Command> {
+pub(crate) fn commands(has_tab: bool) -> Vec<Command> {
     let c = |name: &'static str, key: &'static str, action: Box<dyn gpui_kit::Action>| Command {
         name: name.into(),
         key_hint: key.into(),
@@ -1235,6 +1235,11 @@ fn commands(has_tab: bool) -> Vec<Command> {
         Box::new(ToggleRightPanel),
     ));
     list.push(c("Open Note History", "", Box::new(OpenHistory)));
+    list.push(c(
+        "Apply Agent Suggestion",
+        "Cmd+Option+J",
+        Box::new(ApplyHeldEdit),
+    ));
     list.push(c("Insert Template", "", Box::new(InsertTemplate)));
     list.push(c("Open Vault Config", "", Box::new(OpenVaultConfig)));
     list.push(c("Open vault", "Cmd+O", Box::new(OpenVault)));
@@ -1376,6 +1381,11 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &OpenHistory, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.open_current_history(cx));
+                this.restore_focus(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ApplyHeldEdit, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| w.apply_held_suggestion(cx));
                 this.restore_focus(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {

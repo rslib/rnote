@@ -106,6 +106,50 @@ const FOLD_DOTS_GAP: f32 = 6.0;
 /// The gap between the language tag and `Copy` over a code block, in px.
 const CODE_TAG_GAP: f32 = 10.0;
 
+/// The bar and ring marks sit this far left of the text, and their widths, in px.
+const MARGIN_X: f32 = 12.0;
+const MARGIN_BAR_W: f32 = 3.0;
+const MARGIN_BADGE_D: f32 = 14.0;
+const MARGIN_BADGE_PX: f32 = 9.0;
+const MARGIN_RING_D: f32 = 10.0;
+const MARGIN_RING_BORDER: f32 = 1.5;
+const MARGIN_TICK_H: f32 = 8.0;
+
+/// What a mark in the left margin says about its lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MarginKind {
+    /// Another author changed the block: a bar and a badge with the author's letters.
+    Change,
+    /// An agent last read the block: a hollow ring.
+    Presence,
+    /// An edit waits for the typing to stop: a short tick.
+    Held,
+}
+
+/// One mark in the left margin, over the lines `line..=end_line`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarginMark {
+    pub line: usize,
+    pub end_line: usize,
+    pub author: String,
+    pub letters: String,
+    pub kind: MarginKind,
+    pub change_id: Option<i64>,
+}
+
+/// The letter that badges `name`: the first letter after `agent:` in capitals, or `A`.
+/// Codex takes `X`, as `C` is Claude Code's.
+pub fn author_letters(name: &str) -> String {
+    let name = name.strip_prefix("agent:").unwrap_or(name);
+    if name.eq_ignore_ascii_case("codex") {
+        return "X".into();
+    }
+    name.chars()
+        .find(char::is_ascii_alphabetic)
+        .map_or('A', |c| c.to_ascii_uppercase())
+        .to_string()
+}
+
 /// What the editor asks of its caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorEvent {
@@ -125,6 +169,8 @@ pub enum EditorEvent {
     PasteImage { bytes: Vec<u8>, ext: String },
     /// Files were dropped on the editor, or pasted from the file manager.
     DropFiles { paths: Vec<PathBuf> },
+    /// The badge of a change mark was clicked: open review at `change_id`.
+    ClickMarginMark { change_id: i64 },
 }
 
 /// One line of the completion popup.
@@ -146,6 +192,13 @@ struct CompletionState {
     line: usize,
     items: Vec<CompletionItem>,
     selected: usize,
+}
+
+/// A margin mark in view: its index, its bar, ring or tick, and its badge.
+struct MarginShape {
+    ix: usize,
+    mark: Bounds<Pixels>,
+    badge: Option<Bounds<Pixels>>,
 }
 
 struct FrameLine {
@@ -301,6 +354,8 @@ pub struct EditorView {
     folded_lines: usize,
     /// Each folded heading with its folded lines; None after a change.
     folds: Option<Vec<(usize, Range<usize>)>>,
+    /// The marks in the left margin; an edit clears the change marks over its lines.
+    margin_marks: Vec<MarginMark>,
     embed: EmbedContext,
     /// The image path of an embed line by the path in the text.
     embed_images: HashMap<String, Option<PathBuf>>,
@@ -409,6 +464,7 @@ impl EditorView {
             folded_headings: HashSet::new(),
             folded_lines: 0,
             folds: None,
+            margin_marks: Vec::new(),
             embed: EmbedContext::default(),
             embed_images: HashMap::new(),
             embed_notes: HashMap::new(),
@@ -707,6 +763,11 @@ impl EditorView {
             .iter()
             .next_back()
             .map_or(0, |s| s.head)
+    }
+
+    /// The 0-based line of the caret.
+    pub fn caret_line(&self) -> usize {
+        self.editor.buffer().byte_to_line(self.caret())
     }
 
     /// Increments on every buffer change.
@@ -1788,11 +1849,174 @@ impl EditorView {
         layout::link_at_byte(&text, &layout::marks(&text), o)
     }
 
+    /// Replaces the marks in the left margin.
+    pub fn set_margin_marks(&mut self, marks: Vec<MarginMark>, cx: &mut Context<Self>) {
+        self.margin_marks = marks;
+        cx.notify();
+    }
+
+    pub fn margin_marks(&self) -> &[MarginMark] {
+        &self.margin_marks
+    }
+
+    /// Where each margin mark is in view, in window coordinates.
+    fn margin_shapes(&self) -> Vec<MarginShape> {
+        let o = self.frame.bounds.origin;
+        let x = o.x - px(MARGIN_X);
+        let center = x + px(MARGIN_BAR_W) / 2.0;
+        let mut out = Vec::new();
+        for (ix, m) in self.margin_marks.iter().enumerate() {
+            let mut rows = self
+                .frame
+                .lines
+                .iter()
+                .filter(|l| (m.line..=m.end_line).contains(&l.ix));
+            let Some(first) = rows.next() else {
+                continue;
+            };
+            let last = rows.next_back().unwrap_or(first);
+            let top = o.y + first.y + first.laid.pad_top;
+            let bottom = o.y + last.y + last.laid.height();
+            let at_line = first.ix == m.line;
+            let mid = top + first.laid.row_h / 2.0;
+            let (badge, mark) = match m.kind {
+                MarginKind::Change => {
+                    let d = px(MARGIN_BADGE_D);
+                    let b = Bounds::new(point(center - d / 2.0, top), size(d, d));
+                    let bar = Bounds::new(point(x, top), size(px(MARGIN_BAR_W), bottom - top));
+                    (at_line.then_some(b), bar)
+                }
+                MarginKind::Presence if at_line => {
+                    let d = px(MARGIN_RING_D);
+                    (
+                        None,
+                        Bounds::new(point(center - d / 2.0, mid - d / 2.0), size(d, d)),
+                    )
+                }
+                MarginKind::Held if at_line => {
+                    let h = px(MARGIN_TICK_H);
+                    (
+                        None,
+                        Bounds::new(point(x, mid - h / 2.0), size(px(MARGIN_BAR_W), h)),
+                    )
+                }
+                _ => continue,
+            };
+            out.push(MarginShape { ix, mark, badge });
+        }
+        out
+    }
+
+    /// The badges of the change marks that name a change, with that change.
+    fn margin_badges(&self) -> Vec<(Bounds<Pixels>, i64)> {
+        self.margin_shapes()
+            .into_iter()
+            .filter_map(|s| Some((s.badge?, self.margin_marks[s.ix].change_id?)))
+            .collect()
+    }
+
+    fn paint_margin(&self, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        let shapes = self.margin_shapes();
+        if shapes.is_empty() {
+            return;
+        }
+        let p = Self::palette(cx);
+        let (agent, paper) = (theme::fill(p.agent), theme::fill(p.paper));
+        let gutter_mask = ContentMask {
+            bounds: gutter(bounds),
+        };
+        window.with_content_mask(Some(gutter_mask), |window| {
+            for s in &shapes {
+                let m = &self.margin_marks[s.ix];
+                match m.kind {
+                    MarginKind::Presence => window.paint_quad(quad(
+                        s.mark,
+                        s.mark.size.width / 2.0,
+                        transparent_black(),
+                        px(MARGIN_RING_BORDER),
+                        agent,
+                        BorderStyle::Solid,
+                    )),
+                    MarginKind::Change | MarginKind::Held => {
+                        window.paint_quad(fill(s.mark, agent));
+                    }
+                }
+                let Some(b) = s.badge else {
+                    continue;
+                };
+                window.paint_quad(fill(b, agent).corner_radii(b.size.width / 2.0));
+                let mut font = gpui_kit::font(self.style.ui_family.clone());
+                font.weight = gpui_kit::FontWeight::BOLD;
+                let run = gpui_kit::TextRun {
+                    len: m.letters.len(),
+                    font,
+                    color: paper,
+                    background_color: None,
+                    underline: None,
+                    strikethrough: None,
+                };
+                let line = window.text_system().shape_line(
+                    SharedString::from(m.letters.clone()),
+                    px(MARGIN_BADGE_PX),
+                    &[run],
+                    None,
+                );
+                let at = point(b.origin.x + (b.size.width - line.width) / 2.0, b.origin.y);
+                // A glyph that fails to raster leaves the badge empty; the click still works.
+                let _ = line.paint(at, b.size.height, TextAlign::Left, None, window, cx);
+            }
+        });
+        let badges = self.margin_badges();
+        if badges.is_empty() {
+            return;
+        }
+        let view = cx.entity();
+        window.on_mouse_event(move |e: &MouseDownEvent, phase, _, cx| {
+            if phase != gpui_kit::DispatchPhase::Capture || e.button != MouseButton::Left {
+                return;
+            }
+            if let Some((_, id)) = badges.iter().find(|(b, _)| b.contains(&e.position)) {
+                let change_id = *id;
+                view.update(cx, |_, cx| {
+                    cx.emit(EditorEvent::ClickMarginMark { change_id })
+                });
+                cx.stop_propagation();
+            }
+        });
+    }
+
+    /// Drops each change mark whose lines hold an edit of `edits`, as they are now.
+    fn clear_edited_marks(&mut self, edits: &[Replace]) {
+        if !self
+            .margin_marks
+            .iter()
+            .any(|m| m.kind == MarginKind::Change)
+        {
+            return;
+        }
+        let buf = self.editor.buffer();
+        let mut shift = 0isize;
+        let mut touched = Vec::with_capacity(edits.len());
+        for (r, new_len) in edits {
+            let start = r.start.saturating_add_signed(shift).min(buf.len());
+            let end = (start + new_len).min(buf.len());
+            touched.push(buf.byte_to_line(start)..=buf.byte_to_line(end));
+            shift += *new_len as isize - r.len() as isize;
+        }
+        self.margin_marks.retain(|m| {
+            m.kind != MarginKind::Change
+                || !touched
+                    .iter()
+                    .any(|t| m.line <= *t.end() && *t.start() <= m.end_line)
+        });
+    }
+
     /// `edits` are the replaces that the edit made, as `edit_with` gives them.
     fn after_edit(&mut self, edits: &[Replace], cx: &mut Context<Self>) {
         self.text_changed();
         self.upstream = false;
         self.map_marks(edits);
+        self.clear_edited_marks(edits);
         self.clamp_selections();
         self.reveal_caret();
         self.refresh_completion(true);
@@ -3036,6 +3260,7 @@ impl EditorView {
                 }
             }
         });
+        self.paint_margin(bounds, window, cx);
         window.handle_input(
             &self.focus,
             ElementInputHandler::new(bounds, cx.entity()),
@@ -3654,7 +3879,11 @@ impl Render for EditorView {
                             view.update(cx, |this, _| {
                                 this.set_head_h(head_h);
                                 this.layout(bounds, window);
-                                let boxes: Vec<_> = this.task_rects().map(|(b, ..)| b).collect();
+                                let boxes: Vec<_> = this
+                                    .task_rects()
+                                    .map(|(b, ..)| b)
+                                    .chain(this.margin_badges().into_iter().map(|(b, _)| b))
+                                    .collect();
                                 (
                                     this.frame.head_y,
                                     this.frame.foot_y,

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// Raised when an `Op` or its reply changes in a way an older engine cannot serve.
 /// A client restarts an engine that reports a lower number in its `status` reply.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// The part of the `status` reply that a client reads. An engine from before the
 /// check sends no `protocol`, which reads as 0.
@@ -124,6 +124,30 @@ pub enum Op {
     /// The agents with an open connection, sorted. A `subscribe` stream then
     /// sends `Event::Agents` on each change of this list.
     Agents,
+    /// Lists pending suggestions, optionally filtered to one note path.
+    Suggestions {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+    },
+    /// App-only: applies a pending suggestion with agent attribution.
+    AcceptSuggestion {
+        #[serde(rename = "suggestion")]
+        id: u64,
+    },
+    /// App-only: drops a pending suggestion.
+    RejectSuggestion {
+        #[serde(rename = "suggestion")]
+        id: u64,
+    },
+    /// Lists active agent presence entries.
+    Presence,
+    /// App-only: reports or clears the user's active caret position for the typing guard.
+    Caret {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        line: Option<usize>,
+    },
 }
 
 /// One line of a `subscribe` stream.
@@ -137,6 +161,38 @@ pub enum Event {
     /// The list that `agents` returns changed. Sent once per burst of changes,
     /// with the list as it is after the burst.
     Agents { agents: Vec<String> },
+    /// Pending suggestions for `path` changed.
+    Suggestions {
+        path: String,
+        suggestions: Vec<Suggestion>,
+    },
+    /// Active agent presence list changed.
+    Presence { presence: Vec<Presence> },
+}
+
+/// A queued agent edit awaiting user approval or delayed by the typing guard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Suggestion {
+    pub id: u64,
+    pub path: String,
+    pub base: String,
+    pub text: String,
+    pub agent: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub time_ms: i64,
+    pub held: bool,
+}
+
+/// The most recent note an agent read or edited.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Presence {
+    pub agent: String,
+    pub path: String,
+    pub kind: String,
+    #[serde(default)]
+    pub line: Option<usize>,
+    pub time_ms: i64,
 }
 
 /// A change record as the engine sends it.
@@ -266,5 +322,14 @@ mod tests {
                 limit: 50
             }
         );
+        let acc = Request {
+            id: 9,
+            vault: Some("Notes".into()),
+            agent: None,
+            op: Op::AcceptSuggestion { id: 42 },
+        };
+        let acc_back: Request =
+            serde_json::from_str(&serde_json::to_string(&acc).unwrap()).unwrap();
+        assert_eq!(acc_back, acc);
     }
 }

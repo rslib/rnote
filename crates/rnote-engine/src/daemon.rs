@@ -20,7 +20,7 @@ use tokio::sync::{Notify, OwnedRwLockReadGuard, mpsc, watch};
 use crate::history::{Record, Writer};
 use crate::proto::{ErrorBody, Event, Op, Request};
 use crate::registry::{self, Entry, Registry};
-use crate::write::{Vault, Who};
+use crate::write::{Vault, Who, WriteOutcome};
 use crate::{Error, Result, vault};
 
 /// Threads for the hash pass, kept low so the pass never slows a reply.
@@ -381,6 +381,19 @@ fn put<T: serde::Serialize>(out: &mut Vec<u8>, v: T) -> Result<()> {
     serde_json::to_writer(out, &v).map_err(|e| Error::Io(io::Error::other(e)))
 }
 
+fn put_write_outcome(out: &mut Vec<u8>, outcome: WriteOutcome) -> Result<()> {
+    match outcome {
+        WriteOutcome::Applied(change) => put(out, change),
+        WriteOutcome::Suggested(suggestion) => {
+            if suggestion.held {
+                put(out, json!({ "suggestion": suggestion, "held": true }))
+            } else {
+                put(out, json!({ "suggestion": suggestion }))
+            }
+        }
+    }
+}
+
 fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result<()> {
     use crate::rules::{Action, Rule};
     let w = who(&agent, None);
@@ -409,6 +422,9 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
         }
         Op::Read { path } => {
             let (bytes, hash) = v.read(&path, &w)?;
+            if let Some(a) = &agent {
+                v.record_presence(a, &path, "read", None);
+            }
             #[derive(serde::Serialize)]
             struct Text<'a> {
                 path: &'a str,
@@ -441,7 +457,11 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             put(out, v.index.search_where(&v.root, &query, limit, keep)?)
         }
         Op::Create { path, text, reason } => {
-            put(out, v.create(&path, text.as_bytes(), &who(&agent, reason))?)
+            let change = v.create(&path, text.as_bytes(), &who(&agent, reason))?;
+            if let Some(a) = &agent {
+                v.record_presence(a, &path, "edit", None);
+            }
+            put(out, change)
         }
         Op::Write {
             path,
@@ -450,21 +470,17 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             reason,
             lossy,
         } => {
-            let write = if lossy {
-                Vault::write_lossy
-            } else {
-                Vault::write
-            };
-            put(
-                out,
-                write(
-                    v,
-                    &path,
-                    parse_hash(&base)?,
-                    text.as_bytes(),
-                    &who(&agent, reason),
-                )?,
-            )
+            let outcome = v.write_or_suggest(
+                &path,
+                parse_hash(&base)?,
+                &text,
+                lossy,
+                &who(&agent, reason),
+            )?;
+            if let Some(a) = &agent {
+                v.record_presence(a, &path, "edit", None);
+            }
+            put_write_outcome(out, outcome)
         }
         Op::Edit {
             path,
@@ -472,10 +488,14 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             old,
             new,
             reason,
-        } => put(
-            out,
-            v.edit(&path, parse_hash(&base)?, &old, &new, &who(&agent, reason))?,
-        ),
+        } => {
+            let outcome =
+                v.edit_or_suggest(&path, parse_hash(&base)?, &old, &new, &who(&agent, reason))?;
+            if let Some(a) = &agent {
+                v.record_presence(a, &path, "edit", None);
+            }
+            put_write_outcome(out, outcome)
+        }
         Op::Rename { from, to, reason } => {
             let mut r = v.rename(&from, &to, &who(&agent, reason))?;
             if let Some(f) = &filter {
@@ -572,6 +592,17 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
                 text: v.snapshot(&hash, &w)?,
             },
         ),
+        Op::Suggestions { path } => put(out, v.suggestions(path.as_deref(), &w)?),
+        Op::AcceptSuggestion { id } => put(out, v.accept_suggestion(id, &w)?),
+        Op::RejectSuggestion { id } => {
+            v.reject_suggestion(id, &w)?;
+            put(out, json!({}))
+        }
+        Op::Presence => put(out, v.presence(&w)?),
+        Op::Caret { path, line } => {
+            v.set_caret(path, line, &w)?;
+            put(out, json!({}))
+        }
         Op::OpenVault { .. }
         | Op::Status
         | Op::Shutdown
@@ -674,6 +705,7 @@ struct Stream {
     slot: Arc<Slot>,
     agent: Option<String>,
     rx: tokio::sync::broadcast::Receiver<i64>,
+    collab: tokio::sync::broadcast::Receiver<Event>,
     closed: watch::Receiver<bool>,
     agents: watch::Receiver<Vec<String>>,
 }
@@ -682,11 +714,35 @@ impl Stream {
     fn new(slot: Arc<Slot>, agent: Option<String>, engine: &Engine) -> Stream {
         Stream {
             rx: slot.vault.history.events(),
+            collab: slot.vault.collab_events(),
             closed: slot.closed.subscribe(),
             agents: engine.watch_agents(),
             slot,
             agent,
         }
+    }
+}
+
+fn filter_collab_event(v: &Vault, who: &Who, ev: Event) -> Option<Event> {
+    use crate::rules::{Action, Rule};
+    if matches!(who.writer, Writer::App) {
+        return Some(ev);
+    }
+    let filter = who.read_filter(&v.rules).ok()?;
+    match ev {
+        Event::Suggestions { path, suggestions } => {
+            let allowed = filter
+                .as_ref()
+                .is_none_or(|f| f.rule(&path, Action::Read) == Rule::Allow);
+            allowed.then_some(Event::Suggestions { path, suggestions })
+        }
+        Event::Presence { mut presence } => {
+            if let Some(f) = filter {
+                presence.retain(|p| f.rule(&p.path, Action::Read) == Rule::Allow);
+            }
+            Some(Event::Presence { presence })
+        }
+        other => Some(other),
     }
 }
 
@@ -722,6 +778,7 @@ async fn stream_events(
         slot: s,
         agent,
         mut rx,
+        mut collab,
         mut closed,
         mut agents,
     } = st;
@@ -743,6 +800,19 @@ async fn stream_events(
                     if line.is_empty() {
                         continue;
                     }
+                }
+                Err(RecvError::Lagged(_)) => line.extend_from_slice(b"{\"event\":\"lagged\"}\n"),
+                Err(RecvError::Closed) => break,
+            },
+            r = collab.recv() => match r {
+                Ok(ev) => {
+                    let Some(ev) = filter_collab_event(&s.vault, &who, ev) else {
+                        continue;
+                    };
+                    if serde_json::to_writer(&mut line, &ev).is_err() {
+                        continue;
+                    }
+                    line.push(b'\n');
                 }
                 Err(RecvError::Lagged(_)) => line.extend_from_slice(b"{\"event\":\"lagged\"}\n"),
                 Err(RecvError::Closed) => break,
@@ -969,5 +1039,34 @@ mod tests {
             "a change before the stream starts still wakes it"
         );
         assert_eq!(*rx.borrow_and_update(), ["a"]);
+    }
+
+    #[test]
+    fn filter_collab_event_fails_closed_when_rules_invalid() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join(".rnote")).unwrap();
+        std::fs::write(root.path().join(".rnote/rules.toml"), "[default\n").unwrap();
+        let v = Vault::open(root.path(), data.path()).unwrap();
+
+        let presence_ev = Event::Presence {
+            presence: vec![rnote_client::proto::Presence {
+                agent: "other".into(),
+                path: "secret.md".into(),
+                kind: "read".into(),
+                line: None,
+                time_ms: 1,
+            }],
+        };
+        let suggestions_ev = Event::Suggestions {
+            path: "secret.md".into(),
+            suggestions: vec![],
+        };
+
+        let bot = Who::agent("bot", None);
+        assert!(filter_collab_event(&v, &bot, presence_ev.clone()).is_none());
+        assert!(filter_collab_event(&v, &bot, suggestions_ev.clone()).is_none());
+        assert!(filter_collab_event(&v, &Who::app(), presence_ev).is_some());
+        assert!(filter_collab_event(&v, &Who::app(), suggestions_ev).is_some());
     }
 }

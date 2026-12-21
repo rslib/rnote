@@ -480,7 +480,7 @@ async fn next_change(s: &mut Subscription, secs: u64) -> ChangeRecord {
         match ev {
             Event::Change { record } => return *record,
             Event::Lagged => panic!("the stream lagged"),
-            Event::Agents { .. } => {}
+            Event::Agents { .. } | Event::Suggestions { .. } | Event::Presence { .. } => {}
         }
     }
 }
@@ -745,4 +745,792 @@ async fn a_stale_engine_that_does_not_stop_fails_without_a_second_start() {
         .expect("a stale engine that stays must fail");
     assert!(err.to_string().contains("did not stop"), "{err}");
     stale.abort();
+}
+
+#[tokio::test]
+async fn ask_rule_queues_suggestions_for_app_accept_and_reject() {
+    let d = Dirs::new();
+    let root = d.vault.path();
+    std::fs::create_dir(root.join("Drafts")).unwrap();
+    std::fs::write(root.join("Drafts/note.md"), "one\n").unwrap();
+    std::fs::create_dir(root.join("Secret")).unwrap();
+    std::fs::write(root.join("Secret/s.md"), "secret\n").unwrap();
+    std::fs::create_dir(root.join(".rnote")).unwrap();
+    std::fs::write(
+        root.join(".rnote/rules.toml"),
+        "[folders.Drafts]\nedit = \"ask\"\n[folders.Secret]\nread = \"deny\"\nedit = \"ask\"\n",
+    )
+    .unwrap();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    let mut sub = Client::connect_to(&e.sock)
+        .await
+        .unwrap()
+        .subscribe(&name, None)
+        .await
+        .unwrap();
+
+    let read = call(
+        &mut c,
+        vault,
+        Some("bot"),
+        Op::Read {
+            path: "Drafts/note.md".into(),
+        },
+    )
+    .await;
+    let base = read["hash"].as_str().unwrap().to_string();
+
+    // Stale hash still conflicts even under Rule::Ask.
+    let stale = c
+        .call_as::<Value>(
+            vault,
+            Some("bot"),
+            &Op::Write {
+                path: "Drafts/note.md".into(),
+                base: "0".repeat(64),
+                text: "stale\n".into(),
+                reason: None,
+                lossy: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        stale,
+        CallError::Engine(b) if b.kind == ErrorKind::Conflict
+    ));
+
+    // Valid base under Rule::Ask queues a suggestion instead of writing.
+    let queued = call(
+        &mut c,
+        vault,
+        Some("bot"),
+        Op::Write {
+            path: "Drafts/note.md".into(),
+            base: base.clone(),
+            text: "proposed\n".into(),
+            reason: Some("polish".into()),
+            lossy: false,
+        },
+    )
+    .await;
+    let sid = queued["suggestion"]["id"].as_u64().unwrap();
+    assert_eq!(queued["suggestion"]["held"], false);
+    assert_eq!(queued["suggestion"]["agent"], "bot");
+    assert_eq!(
+        std::fs::read_to_string(root.join("Drafts/note.md")).unwrap(),
+        "one\n"
+    );
+
+    // Wait for Suggestions event on subscribe stream.
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), sub.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Event::Suggestions { path, suggestions } = ev {
+            assert_eq!(path, "Drafts/note.md");
+            assert_eq!(suggestions.len(), 1);
+            assert_eq!(suggestions[0].id, sid);
+            break;
+        }
+    }
+
+    // Secret suggestion (queued as app? No, read is denied to agent) is hidden from agent Suggestions.
+    let secret_read = call(
+        &mut c,
+        vault,
+        None,
+        Op::Read {
+            path: "Secret/s.md".into(),
+        },
+    )
+    .await;
+    let secret_base = secret_read["hash"].as_str().unwrap().to_string();
+    let _ = call(
+        &mut c,
+        vault,
+        Some("bot"),
+        Op::Write {
+            path: "Secret/s.md".into(),
+            base: secret_base,
+            text: "s2\n".into(),
+            reason: None,
+            lossy: false,
+        },
+    )
+    .await;
+    let agent_list = call(&mut c, vault, Some("bot"), Op::Suggestions { path: None }).await;
+    assert_eq!(agent_list.as_array().unwrap().len(), 1);
+    assert_eq!(agent_list[0]["path"], "Drafts/note.md");
+
+    // Agents are denied AcceptSuggestion and RejectSuggestion.
+    let err = c
+        .call_as::<Value>(vault, Some("bot"), &Op::AcceptSuggestion { id: sid })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CallError::Engine(b) if b.kind == ErrorKind::Denied),
+        "unexpected error: {err:?}"
+    );
+    let err = c
+        .call_as::<Value>(vault, Some("bot"), &Op::RejectSuggestion { id: sid })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CallError::Engine(b) if b.kind == ErrorKind::Denied),
+        "unexpected error: {err:?}"
+    );
+
+    // App accepts suggestion -> writes file with agent attribution and clears queue.
+    let accepted = call(&mut c, vault, None, Op::AcceptSuggestion { id: sid }).await;
+    assert!(accepted["record"].is_i64());
+    assert_eq!(
+        std::fs::read_to_string(root.join("Drafts/note.md")).unwrap(),
+        "proposed\n"
+    );
+    let hist = call(
+        &mut c,
+        vault,
+        None,
+        Op::History {
+            path: Some("Drafts/note.md".into()),
+            limit: 5,
+            after: None,
+        },
+    )
+    .await;
+    assert_eq!(hist[0]["writer"], "agent:bot");
+    assert_eq!(hist[0]["reason"], "polish");
+
+    // Queue another via Op::Edit under Rule::Ask and reject it.
+    let new_base = accepted["hash"].as_str().unwrap().to_string();
+    let queued2 = call(
+        &mut c,
+        vault,
+        Some("bot"),
+        Op::Edit {
+            path: "Drafts/note.md".into(),
+            base: new_base,
+            old: "proposed".into(),
+            new: "rejected".into(),
+            reason: None,
+        },
+    )
+    .await;
+    let sid2 = queued2["suggestion"]["id"].as_u64().unwrap();
+    call(&mut c, vault, None, Op::RejectSuggestion { id: sid2 }).await;
+    assert_eq!(
+        std::fs::read_to_string(root.join("Drafts/note.md")).unwrap(),
+        "proposed\n"
+    );
+    let list = call(
+        &mut c,
+        vault,
+        None,
+        Op::Suggestions {
+            path: Some("Drafts/note.md".into()),
+        },
+    )
+    .await;
+    assert!(list.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn caret_holds_overlapping_agent_edits_and_allows_disjoint_ones() {
+    let d = Dirs::new();
+    let root = d.vault.path();
+    std::fs::write(root.join("doc.md"), "l0\nl1\nl2\nl3\nl4\nl5\n").unwrap();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+
+    // Agents cannot call Op::Caret.
+    let err = c
+        .call_as::<Value>(
+            vault,
+            Some("bot"),
+            &Op::Caret {
+                path: Some("doc.md".into()),
+                line: Some(1),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        CallError::Engine(b) if b.kind == ErrorKind::Denied
+    ));
+
+    // Set user caret on line 1 of doc.md.
+    call(
+        &mut c,
+        vault,
+        None,
+        Op::Caret {
+            path: Some("doc.md".into()),
+            line: Some(1),
+        },
+    )
+    .await;
+
+    let read = call(
+        &mut c,
+        vault,
+        Some("bot"),
+        Op::Read {
+            path: "doc.md".into(),
+        },
+    )
+    .await;
+    let base = read["hash"].as_str().unwrap().to_string();
+
+    // Agent edit overlapping line 1 is held as a suggestion.
+    let held = call(
+        &mut c,
+        vault,
+        Some("bot"),
+        Op::Write {
+            path: "doc.md".into(),
+            base: base.clone(),
+            text: "l0\nEDIT\nl2\nl3\nl4\nl5\n".into(),
+            reason: None,
+            lossy: false,
+        },
+    )
+    .await;
+    assert_eq!(held["held"], true);
+    assert_eq!(held["suggestion"]["held"], true);
+    assert_eq!(
+        std::fs::read_to_string(root.join("doc.md")).unwrap(),
+        "l0\nl1\nl2\nl3\nl4\nl5\n"
+    );
+
+    // Non-overlapping edit on line 5 applies immediately.
+    let applied = call(
+        &mut c,
+        vault,
+        Some("bot"),
+        Op::Write {
+            path: "doc.md".into(),
+            base,
+            text: "l0\nl1\nl2\nl3\nl4\nFIVE\n".into(),
+            reason: None,
+            lossy: false,
+        },
+    )
+    .await;
+    assert!(applied["record"].is_i64());
+    assert_eq!(
+        std::fs::read_to_string(root.join("doc.md")).unwrap(),
+        "l0\nl1\nl2\nl3\nl4\nFIVE\n"
+    );
+}
+
+#[tokio::test]
+async fn agent_read_and_write_record_presence_with_read_filtering() {
+    let d = Dirs::new();
+    let root = d.vault.path();
+    std::fs::create_dir(root.join("Secret")).unwrap();
+    std::fs::write(root.join("Secret/s.md"), "hidden\n").unwrap();
+    std::fs::create_dir(root.join(".rnote")).unwrap();
+    std::fs::write(
+        root.join(".rnote/rules.toml"),
+        "[folders.Secret]\nread = \"deny\"\n",
+    )
+    .unwrap();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    let mut sub = Client::connect_to(&e.sock)
+        .await
+        .unwrap()
+        .subscribe(&name, None)
+        .await
+        .unwrap();
+
+    call(
+        &mut c,
+        vault,
+        Some("reader"),
+        Op::Read {
+            path: "a.md".into(),
+        },
+    )
+    .await;
+
+    loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), sub.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Event::Presence { presence } = ev {
+            assert_eq!(presence.len(), 1);
+            assert_eq!(presence[0].agent, "reader");
+            assert_eq!(presence[0].path, "a.md");
+            assert_eq!(presence[0].kind, "read");
+            break;
+        }
+    }
+
+    call(
+        &mut c,
+        vault,
+        Some("writer"),
+        Op::Create {
+            path: "Secret/new.md".into(),
+            text: "x\n".into(),
+            reason: None,
+        },
+    )
+    .await;
+
+    // App sees both agents; agent caller sees only public presence.
+    let app_presence = call(&mut c, vault, None, Op::Presence).await;
+    assert_eq!(app_presence.as_array().unwrap().len(), 2);
+
+    let agent_presence = call(&mut c, vault, Some("reader"), Op::Presence).await;
+    let arr = agent_presence.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["agent"], "reader");
+    assert_eq!(arr[0]["path"], "a.md");
+}
+
+#[tokio::test]
+async fn accept_suggestion_rebases_cleanly_and_conflicts_on_overlap() {
+    let d = Dirs::new();
+    let root = d.vault.path();
+    std::fs::write(root.join("doc.md"), "l0\nl1\nl2\nl3\nl4\nl5\n").unwrap();
+    std::fs::create_dir(root.join("Drafts")).unwrap();
+    std::fs::write(root.join("Drafts/multi.md"), "l0\nl1\nl2\nl3\nl4\nl5\n").unwrap();
+    std::fs::create_dir(root.join(".rnote")).unwrap();
+    std::fs::write(
+        root.join(".rnote/rules.toml"),
+        "[folders.Drafts]\nedit = \"ask\"\n",
+    )
+    .unwrap();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+
+    // Held edit on line 5 after user edits line 0.
+    call(
+        &mut c,
+        vault,
+        None,
+        Op::Caret {
+            path: Some("doc.md".into()),
+            line: Some(5),
+        },
+    )
+    .await;
+    let read_doc = call(
+        &mut c,
+        vault,
+        Some("bot"),
+        Op::Read {
+            path: "doc.md".into(),
+        },
+    )
+    .await;
+    let doc_base = read_doc["hash"].as_str().unwrap().to_string();
+    let held = call(
+        &mut c,
+        vault,
+        Some("bot"),
+        Op::Edit {
+            path: "doc.md".into(),
+            base: doc_base.clone(),
+            old: "l5".into(),
+            new: "FIVE".into(),
+            reason: None,
+        },
+    )
+    .await;
+    let held_id = held["suggestion"]["id"].as_u64().unwrap();
+
+    call(
+        &mut c,
+        vault,
+        None,
+        Op::Edit {
+            path: "doc.md".into(),
+            base: doc_base,
+            old: "l0".into(),
+            new: "USER".into(),
+            reason: None,
+        },
+    )
+    .await;
+
+    call(&mut c, vault, None, Op::AcceptSuggestion { id: held_id }).await;
+    assert_eq!(
+        std::fs::read_to_string(root.join("doc.md")).unwrap(),
+        "USER\nl1\nl2\nl3\nl4\nFIVE\n"
+    );
+
+    // Accepting two non-overlapping suggestions on the same note rebases the second.
+    let read_multi = call(
+        &mut c,
+        vault,
+        Some("bot1"),
+        Op::Read {
+            path: "Drafts/multi.md".into(),
+        },
+    )
+    .await;
+    let multi_base = read_multi["hash"].as_str().unwrap().to_string();
+    let s1 = call(
+        &mut c,
+        vault,
+        Some("bot1"),
+        Op::Edit {
+            path: "Drafts/multi.md".into(),
+            base: multi_base.clone(),
+            old: "l1".into(),
+            new: "ONE".into(),
+            reason: None,
+        },
+    )
+    .await["suggestion"]["id"]
+        .as_u64()
+        .unwrap();
+    let s2 = call(
+        &mut c,
+        vault,
+        Some("bot2"),
+        Op::Edit {
+            path: "Drafts/multi.md".into(),
+            base: multi_base,
+            old: "l4".into(),
+            new: "FOUR".into(),
+            reason: None,
+        },
+    )
+    .await["suggestion"]["id"]
+        .as_u64()
+        .unwrap();
+
+    let acc1 = call(&mut c, vault, None, Op::AcceptSuggestion { id: s1 }).await;
+    let after1_hash = acc1["hash"].as_str().unwrap().to_string();
+    call(&mut c, vault, None, Op::AcceptSuggestion { id: s2 }).await;
+    assert_eq!(
+        std::fs::read_to_string(root.join("Drafts/multi.md")).unwrap(),
+        "l0\nONE\nl2\nl3\nFOUR\nl5\n"
+    );
+
+    // Overlapping edit conflicts and keeps the suggestion queued.
+    let s3 = call(
+        &mut c,
+        vault,
+        Some("bot1"),
+        Op::Edit {
+            path: "Drafts/multi.md".into(),
+            base: after1_hash,
+            old: "l2".into(),
+            new: "BOT_TWO".into(),
+            reason: None,
+        },
+    )
+    .await["suggestion"]["id"]
+        .as_u64()
+        .unwrap();
+    let cur_read = call(
+        &mut c,
+        vault,
+        None,
+        Op::Read {
+            path: "Drafts/multi.md".into(),
+        },
+    )
+    .await;
+    call(
+        &mut c,
+        vault,
+        None,
+        Op::Edit {
+            path: "Drafts/multi.md".into(),
+            base: cur_read["hash"].as_str().unwrap().to_string(),
+            old: "l2".into(),
+            new: "APP_TWO".into(),
+            reason: None,
+        },
+    )
+    .await;
+    let err = c
+        .call_as::<Value>(vault, None, &Op::AcceptSuggestion { id: s3 })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CallError::Engine(b) if b.kind == ErrorKind::Conflict),
+        "expected Conflict, got {err:?}"
+    );
+    let pending = call(
+        &mut c,
+        vault,
+        None,
+        Op::Suggestions {
+            path: Some("Drafts/multi.md".into()),
+        },
+    )
+    .await;
+    assert_eq!(pending.as_array().unwrap().len(), 1);
+    assert_eq!(pending[0]["id"], s3);
+}
+
+#[tokio::test]
+async fn same_agent_supersedes_and_cap_rejects_excess() {
+    let d = Dirs::new();
+    let root = d.vault.path();
+    std::fs::create_dir(root.join("Drafts")).unwrap();
+    std::fs::write(root.join("Drafts/note.md"), "init\n").unwrap();
+    std::fs::create_dir(root.join(".rnote")).unwrap();
+    std::fs::write(
+        root.join(".rnote/rules.toml"),
+        "[folders.Drafts]\nedit = \"ask\"\n",
+    )
+    .unwrap();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+
+    let base = call(
+        &mut c,
+        vault,
+        Some("a0"),
+        Op::Read {
+            path: "Drafts/note.md".into(),
+        },
+    )
+    .await["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    for i in 0..64 {
+        let agent = format!("a{i}");
+        call(
+            &mut c,
+            vault,
+            Some(&agent),
+            Op::Write {
+                path: "Drafts/note.md".into(),
+                base: base.clone(),
+                text: format!("v{i}\n"),
+                reason: None,
+                lossy: false,
+            },
+        )
+        .await;
+    }
+
+    // Same agent supersedes its own pending suggestion even at the 64 cap.
+    call(
+        &mut c,
+        vault,
+        Some("a0"),
+        Op::Write {
+            path: "Drafts/note.md".into(),
+            base: base.clone(),
+            text: "v0_new\n".into(),
+            reason: None,
+            lossy: false,
+        },
+    )
+    .await;
+    let list = call(
+        &mut c,
+        vault,
+        None,
+        Op::Suggestions {
+            path: Some("Drafts/note.md".into()),
+        },
+    )
+    .await;
+    assert_eq!(list.as_array().unwrap().len(), 64);
+
+    // 65th distinct (agent, path) fails with ErrorKind::Bad.
+    let err = c
+        .call_as::<Value>(
+            vault,
+            Some("a64"),
+            &Op::Write {
+                path: "Drafts/note.md".into(),
+                base,
+                text: "overflow\n".into(),
+                reason: None,
+                lossy: false,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CallError::Engine(b) if b.kind == ErrorKind::Bad),
+        "expected Bad, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn rename_delete_and_rollback_update_or_clear_suggestions() {
+    let d = Dirs::new();
+    let root = d.vault.path();
+    std::fs::create_dir(root.join("Drafts")).unwrap();
+    std::fs::write(root.join("Drafts/x.md"), "one\n").unwrap();
+    std::fs::write(root.join("Drafts/r.md"), "r1\n").unwrap();
+    std::fs::create_dir(root.join(".rnote")).unwrap();
+    std::fs::write(
+        root.join(".rnote/rules.toml"),
+        "[folders.Drafts]\nedit = \"ask\"\nrename = \"allow\"\ndelete = \"allow\"\n",
+    )
+    .unwrap();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    let mut sub = Client::connect_to(&e.sock)
+        .await
+        .unwrap()
+        .subscribe(&name, None)
+        .await
+        .unwrap();
+
+    let next_suggestions =
+        async |sub: &mut Subscription| -> (String, Vec<rnote_engine::proto::Suggestion>) {
+            loop {
+                let ev = tokio::time::timeout(Duration::from_secs(5), sub.next())
+                    .await
+                    .expect("no suggestions event")
+                    .unwrap()
+                    .unwrap();
+                if let Event::Suggestions { path, suggestions } = ev {
+                    return (path, suggestions);
+                }
+            }
+        };
+
+    let base_x = call(
+        &mut c,
+        vault,
+        Some("bot"),
+        Op::Read {
+            path: "Drafts/x.md".into(),
+        },
+    )
+    .await["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    call(
+        &mut c,
+        vault,
+        Some("bot"),
+        Op::Write {
+            path: "Drafts/x.md".into(),
+            base: base_x,
+            text: "two\n".into(),
+            reason: None,
+            lossy: false,
+        },
+    )
+    .await;
+    let (p, s) = next_suggestions(&mut sub).await;
+    assert_eq!(p, "Drafts/x.md");
+    assert_eq!(s.len(), 1);
+
+    // Rename moves the pending suggestion and broadcasts empty on old + updated on new.
+    call(
+        &mut c,
+        vault,
+        Some("bot"),
+        Op::Rename {
+            from: "Drafts/x.md".into(),
+            to: "Drafts/y.md".into(),
+            reason: None,
+        },
+    )
+    .await;
+    let (p1, s1) = next_suggestions(&mut sub).await;
+    let (p2, s2) = next_suggestions(&mut sub).await;
+    assert_eq!(p1, "Drafts/x.md");
+    assert!(s1.is_empty());
+    assert_eq!(p2, "Drafts/y.md");
+    assert_eq!(s2.len(), 1);
+    assert_eq!(s2[0].path, "Drafts/y.md");
+
+    // Delete clears the pending suggestion and broadcasts empty.
+    call(
+        &mut c,
+        vault,
+        Some("bot"),
+        Op::Delete {
+            path: "Drafts/y.md".into(),
+            base: None,
+            reason: None,
+        },
+    )
+    .await;
+    let (p3, s3) = next_suggestions(&mut sub).await;
+    assert_eq!(p3, "Drafts/y.md");
+    assert!(s3.is_empty());
+
+    // Rollback clears pending suggestions on the affected path and broadcasts empty.
+    let base_r1 = call(
+        &mut c,
+        vault,
+        None,
+        Op::Read {
+            path: "Drafts/r.md".into(),
+        },
+    )
+    .await["hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let app_write = call(
+        &mut c,
+        vault,
+        None,
+        Op::Write {
+            path: "Drafts/r.md".into(),
+            base: base_r1,
+            text: "r2\n".into(),
+            reason: None,
+            lossy: false,
+        },
+    )
+    .await;
+    let change_id = app_write["record"].as_i64().unwrap();
+    let base_r2 = app_write["hash"].as_str().unwrap().to_string();
+    call(
+        &mut c,
+        vault,
+        Some("bot"),
+        Op::Write {
+            path: "Drafts/r.md".into(),
+            base: base_r2,
+            text: "r3\n".into(),
+            reason: None,
+            lossy: false,
+        },
+    )
+    .await;
+    let (p4, s4) = next_suggestions(&mut sub).await;
+    assert_eq!(p4, "Drafts/r.md");
+    assert_eq!(s4.len(), 1);
+
+    call(&mut c, vault, None, Op::Rollback { change: change_id }).await;
+    let (p5, s5) = next_suggestions(&mut sub).await;
+    assert_eq!(p5, "Drafts/r.md");
+    assert!(s5.is_empty());
+    let rem = call(&mut c, vault, None, Op::Suggestions { path: None }).await;
+    assert!(rem.as_array().unwrap().is_empty());
 }

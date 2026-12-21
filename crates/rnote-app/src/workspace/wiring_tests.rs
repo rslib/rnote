@@ -3,11 +3,14 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use gpui_kit::{Entity, TestAppContext, WindowHandle};
+use gpui_kit::{Entity, TestAppContext, VisualTestContext, WindowHandle};
+use rnote_client::proto::{ChangeRecord, Event, Presence, Suggestion};
 
 use super::windows::{draw, setup_at, window_at};
 use super::*;
+use crate::editor::{MarginKind, MarginMark};
 use crate::shell::Shell;
 use crate::vault::text_hash;
 
@@ -517,4 +520,202 @@ fn open_link_target_opens_a_note_with_its_subpath(cx: &mut TestAppContext) {
     );
     let b = editor(&d, 0, "B.md", cx);
     assert_eq!(caret(&b, cx), B.find("## Part").unwrap());
+}
+
+const OLD: &str = "# A\n\none\ntwo\n";
+const NEW: &str = "# A\n\nONE\ntwo\n";
+
+/// A window with `A.md` open as `NEW`, after the stream sent `agent:claude`'s
+/// change 7 from `OLD`.
+fn changed_by_an_agent(cx: &mut TestAppContext) -> (Dir, Entity<EditorView>) {
+    let d = dir_vault(&[("A.md", NEW)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    d.vault.update(cx, |v, cx| {
+        v.keep_text(&text_hash(OLD), OLD);
+        v.keep_text(&text_hash(NEW), NEW);
+        let record = ChangeRecord {
+            id: 7,
+            group: None,
+            kind: "write".into(),
+            path: "A.md".into(),
+            path2: None,
+            parent: Some(text_hash(OLD)),
+            new: Some(text_hash(NEW)),
+            writer: "agent:claude".into(),
+            reason: None,
+            time_ms: 0,
+            state: "done".into(),
+            seq: Some(7),
+        };
+        v.on_change(record, false, cx);
+    });
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    (d, ed)
+}
+
+fn marks(ed: &Entity<EditorView>, cx: &mut TestAppContext) -> Vec<MarginMark> {
+    ed.read_with(cx, |e, _| e.margin_marks().to_vec())
+}
+
+fn mark(line: usize, author: &str, letters: &str, kind: MarginKind) -> MarginMark {
+    MarginMark {
+        line,
+        end_line: line,
+        author: author.into(),
+        letters: letters.into(),
+        kind,
+        change_id: (kind == MarginKind::Change).then_some(7),
+    }
+}
+
+fn event(d: &Dir, ev: Event, cx: &mut TestAppContext) {
+    d.vault.update(cx, |v, cx| v.on_event(ev, cx));
+    draw(d.w, cx);
+}
+
+fn presence(line: usize) -> Event {
+    Event::Presence {
+        presence: vec![Presence {
+            agent: "codex".into(),
+            path: "A.md".into(),
+            kind: "read".into(),
+            line: Some(line),
+            time_ms: 0,
+        }],
+    }
+}
+
+fn suggestions(path: &str, list: &[(u64, bool, &str)]) -> Event {
+    Event::Suggestions {
+        path: path.into(),
+        suggestions: list
+            .iter()
+            .map(|&(id, held, text)| Suggestion {
+                id,
+                path: path.into(),
+                base: text_hash(NEW),
+                text: text.into(),
+                agent: "claude".into(),
+                reason: Some("tidy".into()),
+                time_ms: 0,
+                held,
+            })
+            .collect(),
+    }
+}
+
+fn strip_shows(d: &Dir, cx: &mut TestAppContext) -> bool {
+    VisualTestContext::from_window(d.w.into(), cx)
+        .debug_bounds("suggestion-strip")
+        .is_some()
+}
+
+#[gpui_kit::test]
+fn a_change_badge_opens_the_history_at_its_change_and_marks_it_seen(cx: &mut TestAppContext) {
+    let (d, ed) = changed_by_an_agent(cx);
+    let change = mark(2, "claude", "C", MarginKind::Change);
+    assert_eq!(marks(&ed, cx), [change]);
+
+    emit(&ed, EditorEvent::ClickMarginMark { change_id: 7 }, cx);
+    d.ws.read_with(cx, |w, _| {
+        assert_eq!(w.current(), Some("@history/A.md"));
+        assert_eq!(w.history_pick("A.md"), Some(7));
+    });
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    assert_eq!(marks(&ed, cx), []);
+}
+
+#[gpui_kit::test]
+fn a_block_that_the_user_edits_loses_its_change_mark_for_good(cx: &mut TestAppContext) {
+    let (d, ed) = changed_by_an_agent(cx);
+    ed.update(cx, |e, cx| {
+        e.go_to_line(2, cx);
+        e.insert("x", cx);
+    });
+    draw(d.w, cx);
+    assert_eq!(marks(&ed, cx), []);
+    event(&d, presence(0), cx);
+    assert_eq!(
+        marks(&ed, cx),
+        [mark(0, "codex", "X", MarginKind::Presence)]
+    );
+}
+
+#[gpui_kit::test]
+fn a_change_mark_follows_its_block_when_lines_go_in_above(cx: &mut TestAppContext) {
+    let (d, ed) = changed_by_an_agent(cx);
+    ed.update(cx, |e, cx| e.insert("new\n\n", cx));
+    draw(d.w, cx);
+    assert_eq!(marks(&ed, cx), [mark(4, "claude", "C", MarginKind::Change)]);
+}
+
+#[gpui_kit::test]
+fn suggestions_and_presence_mark_the_margin_only_when_they_change_it(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", NEW), ("B.md", B)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    assert!(!strip_shows(&d, cx));
+
+    let proposed = "# A\n\nONE\nTWO\n";
+    event(&d, presence(2), cx);
+    event(&d, suggestions("A.md", &[(1, true, proposed)]), cx);
+    let ring = mark(2, "codex", "X", MarginKind::Presence);
+    let tick = mark(3, "claude", "C", MarginKind::Held);
+    assert_eq!(marks(&ed, cx), [ring.clone(), tick]);
+    assert!(strip_shows(&d, cx));
+
+    let at = |cx: &mut TestAppContext| ed.read_with(cx, |e, _| e.margin_marks().as_ptr());
+    let before = at(cx);
+    event(&d, suggestions("B.md", &[(2, true, "x")]), cx);
+    assert_eq!(at(cx), before, "the same marks are not set again");
+
+    event(&d, suggestions("A.md", &[(3, false, proposed)]), cx);
+    assert_eq!(
+        marks(&ed, cx),
+        std::slice::from_ref(&ring),
+        "no tick unless held"
+    );
+    assert!(strip_shows(&d, cx));
+
+    event(&d, suggestions("A.md", &[]), cx);
+    assert_eq!(marks(&ed, cx), [ring]);
+    assert!(!strip_shows(&d, cx));
+}
+
+#[gpui_kit::test]
+fn typing_reports_the_caret_until_it_stops_and_a_disk_change_does_not(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", OLD)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    let carets = |cx: &mut TestAppContext| d.vault.read_with(cx, |v, _| v.carets.clone());
+
+    ed.update(cx, |e, cx| e.disk_changed(NEW.into(), text_hash(NEW), cx));
+    cx.run_until_parked();
+    assert_eq!(carets(cx), []);
+
+    ed.update(cx, |e, cx| {
+        e.go_to_line(2, cx);
+        e.insert("x", cx);
+    });
+    cx.run_until_parked();
+    let at = (Some("A.md".to_string()), Some(2));
+    assert_eq!(carets(cx), std::slice::from_ref(&at));
+    cx.executor().advance_clock(Duration::from_millis(1900));
+    cx.run_until_parked();
+    assert_eq!(carets(cx), std::slice::from_ref(&at));
+    cx.executor().advance_clock(Duration::from_millis(100));
+    cx.run_until_parked();
+    assert_eq!(carets(cx), [at, (None, None)]);
+}
+
+#[test]
+fn cmd_k_lists_apply_agent_suggestion() {
+    let list = crate::shell::commands(false);
+    let found = list.iter().find(|c| c.name == "Apply Agent Suggestion");
+    assert_eq!(found.map(|c| c.key_hint.as_ref()), Some("Cmd+Option+J"));
 }
