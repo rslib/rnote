@@ -4052,6 +4052,61 @@ fn a_note_embed_shows_its_first_lines_and_a_click_opens_the_note(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn a_board_embed_shows_a_miniature_and_a_click_opens_the_board(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "x\n![[arch.rboard]]\n![[bad.rboard]]\nafter");
+    let log = events(&view, cx);
+    let json = r#"{"nodes":[{"id":"a","type":"text","text":"hi","x":0,"y":0,"w":100,"h":50}]}"#;
+    let peek: PeekNote = Rc::new(move |t| match t {
+        "arch.rboard" => Some(json.to_string()),
+        "bad.rboard" => Some("not json".to_string()),
+        _ => None,
+    });
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_embed_context(None, "n.md".into(), Some(peek));
+            cx.notify();
+        })
+    });
+    draw(cx);
+    assert_eq!(
+        laid_of(&view, 1, cx).extra,
+        px(EMBED_BOARD_H + EMBED_GAP),
+        "a board takes its miniature's room"
+    );
+    assert_eq!(
+        laid_of(&view, 2, cx).extra,
+        px(0.0),
+        "a board that does not parse draws no room"
+    );
+    let (y, board) = overlays(&view, cx)
+        .into_iter()
+        .find_map(|o| match o {
+            Overlay::Embed {
+                y,
+                block: EmbedBlock::Board { target, board },
+            } => {
+                assert_eq!(target, "arch.rboard");
+                Some((y, board))
+            }
+            _ => None,
+        })
+        .expect("a board overlay");
+    assert_eq!(board.nodes.len(), 1);
+
+    let o = cx.update(|_, cx| view.read(cx).frame.bounds.origin);
+    press(
+        cx,
+        point(o.x + px(40.0), o.y + y + px(5.0)),
+        Modifiers::default(),
+        1,
+    );
+    assert!(log.borrow().contains(&EditorEvent::OpenLink {
+        target: "arch.rboard".into(),
+        split: false
+    }));
+}
+
+#[gpui_kit::test]
 fn tab_cycles_completion_inside_gpui_kit_root(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);

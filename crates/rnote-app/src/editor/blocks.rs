@@ -21,8 +21,17 @@ pub struct CodeSpan {
 /// Standalone embed parsed from a single line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EmbedKind {
-    Image { alt: String, path: String },
-    Note { target: String },
+    Image {
+        alt: String,
+        path: String,
+    },
+    Note {
+        target: String,
+    },
+    /// A `![[name.rboard]]` embed: a miniature of the board.
+    Board {
+        target: String,
+    },
 }
 
 /// Callout block category parsed from a `> [!kind]` header.
@@ -693,6 +702,10 @@ pub fn parse_standalone_embed(line: &str) -> Option<EmbedKind> {
                 alt: String::new(),
                 path: file.to_string(),
             }
+        } else if rnote_core::is_board_path(file) {
+            EmbedKind::Board {
+                target: inner.to_string(),
+            }
         } else {
             EmbedKind::Note {
                 target: inner.to_string(),
@@ -1361,6 +1374,28 @@ mod tests {
         let utf8_row = "| caf\u{e9} | \u{65e5}\u{672c} |";
         let c2 = next_table_cell(utf8_row, 2, false).unwrap();
         assert_eq!(&utf8_row[c2..c2 + 3], "\u{65e5}");
+    }
+
+    #[test]
+    fn board_embed_is_parsed_by_extension() {
+        assert_eq!(
+            parse_standalone_embed("![[arch.rboard]]"),
+            Some(EmbedKind::Board {
+                target: "arch.rboard".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_standalone_embed("![[docs/ARCH.RBOARD|x]]"),
+            Some(EmbedKind::Board {
+                target: "docs/ARCH.RBOARD|x".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_standalone_embed("![[arch.rboard.md]]"),
+            Some(EmbedKind::Note {
+                target: "arch.rboard.md".to_string(),
+            })
+        );
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! Vault model shared by the engine, the MCP server and the app: content
 //! hashes, the note parser and link resolution.
 
+pub mod board;
 pub mod config;
 mod hash;
 mod parse;
@@ -9,6 +10,12 @@ mod resolve;
 mod scan;
 mod task;
 pub mod template;
+
+pub use board::{
+    BOARD_VERSION, Board, BoardEdge, BoardNode, BoardNodeKind, BoardShape, BoardStroke, ShapeKind,
+    board_bounds, import_excalidraw, import_json_canvas, is_board_path, parse_board,
+    serialize_board,
+};
 
 pub use config::{
     ConfigError, RuleDecision, RuleSetConfig, VaultConfig, VaultRulesConfig, eval_template_var,

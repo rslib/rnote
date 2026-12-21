@@ -10,6 +10,8 @@ gpui_kit::actions!(
         Quit,
         OpenThemeFile,
         NewNote,
+        NewBoard,
+        ImportBoard,
         OpenVault,
         CloseTab,
         SplitRight,
@@ -128,6 +130,8 @@ pub fn set_menus(state: &AppState, cx: &mut App) {
         ]),
         Menu::new("File").items([
             MenuItem::action("New Note", NewNote),
+            MenuItem::action("New Board", NewBoard),
+            MenuItem::action("Import Canvas or Excalidraw", ImportBoard),
             MenuItem::action("Open Daily Note", OpenDailyNote),
             MenuItem::action("Insert Template", InsertTemplate),
             MenuItem::action("Open Vault...", OpenVault),

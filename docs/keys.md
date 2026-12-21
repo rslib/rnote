@@ -203,6 +203,33 @@ It lists the last 50 changes of the note, newest first.
 
 Snapshots are fetched from the engine's snapshot store on demand when not already cached in the app.
 
+## In a board
+
+A board is a `.rboard` file: cards, shapes and pen strokes on an endless page.
+Cmd+K lists "New Board", which makes `Untitled.rboard` in the vault root and opens it, and "Import Canvas or Excalidraw", which asks for a `.canvas`, `.excalidraw` or `.excalidraw.md` file and makes a board of it.
+Put `![[name.rboard]]` on its own line in a note to show a small picture of the board there.
+A click on the picture opens the board; Cmd+click opens it in a split.
+
+The bar over the board has the tools Select, Text, Rect, Ellipse, Arrow and Pen, then Fit, zoom out, the zoom and zoom in.
+Delete shows when an item is picked.
+A board saves 0.4 seconds after the last change.
+
+| Key or mouse | Action |
+|---|---|
+| Drag the background | Pan |
+| Scroll | Pan |
+| Cmd+scroll | Zoom at the pointer, from 25% to 300% |
+| + or - | Zoom in or out |
+| 0 | Fit the whole board in the pane |
+| Click on an item | Pick it (the Select tool) |
+| Drag a picked card or shape | Move it |
+| Backspace or Delete | Remove the picked item, and the edges of a card |
+| Double-click on a text card | Type in it; Escape stops |
+| Double-click or Cmd+click on a note card | Open the note |
+| Drag with Text, Rect, Ellipse or Arrow | Make a card or shape of that size (a click makes the default size) |
+| Drag with Pen | Draw a stroke; it saves when you let go |
+| Escape | Drop the pick and go back to Select |
+
 ## What's next
 
 - [Connect an AI agent to a vault](mcp.md)

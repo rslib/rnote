@@ -27,6 +27,7 @@ use gpui_kit::{
     ScrollEvent, SharedString, Subscription, Task, TextAlign, UTF16Selection, Window, canvas, div,
     fill, img, point, px, quad, size, transparent_black,
 };
+use rnote_core::Board;
 use rnote_editor::motion::{self, Motion};
 use rnote_editor::{
     Buffer, Conflict, Editor, Merged, Pick, Replace, Selection, Selections, changed_range, merge3,
@@ -98,6 +99,9 @@ const EMBED_NOTE_LINES: usize = 5;
 const EMBED_NOTE_ROW: f32 = 20.0;
 const EMBED_NOTE_INSET: f32 = 10.0;
 const EMBED_NOTE_BAR: f32 = 2.0;
+/// The height of an embedded board's miniature, and the inset of its label, in px.
+const EMBED_BOARD_H: f32 = 180.0;
+const EMBED_BOARD_LABEL: f32 = 8.0;
 /// The width of the fold button left of a heading, and the gap to the text, in px.
 const FOLD_W: f32 = 16.0;
 const FOLD_GAP: f32 = 4.0;
@@ -216,6 +220,7 @@ struct FrameLine {
 enum EmbedBlock {
     Image(PathBuf),
     Note { target: String, lines: Rc<[String]> },
+    Board { target: String, board: Rc<Board> },
 }
 
 /// A control or block drawn over the text, placed from the frame.
@@ -361,6 +366,8 @@ pub struct EditorView {
     embed_images: HashMap<String, Option<PathBuf>>,
     /// The first lines of an embedded note by its target.
     embed_notes: HashMap<String, Option<Rc<[String]>>>,
+    /// The parsed board of a `![[name.rboard]]` embed by its target.
+    embed_boards: HashMap<String, Option<Rc<Board>>>,
     hide_front_matter: bool,
     source_mode: bool,
     _subs: Vec<Subscription>,
@@ -468,6 +475,7 @@ impl EditorView {
             embed: EmbedContext::default(),
             embed_images: HashMap::new(),
             embed_notes: HashMap::new(),
+            embed_boards: HashMap::new(),
             hide_front_matter: false,
             source_mode: false,
             find_origin: 0,
@@ -681,6 +689,7 @@ impl EditorView {
             peek: peek_note,
         };
         self.embed_notes.clear();
+        self.embed_boards.clear();
     }
 
     /// A new head height; a view at the top of the old head stays at the top, so a new
@@ -1385,6 +1394,18 @@ impl EditorView {
                     .clone()?;
                 Some(EmbedBlock::Note { target, lines })
             }
+            EmbedKind::Board { target } => {
+                let peek = self.embed.peek.as_ref()?;
+                let board = self
+                    .embed_boards
+                    .entry(target.clone())
+                    .or_insert_with(|| {
+                        let text = peek(&target)?;
+                        rnote_core::parse_board(&text).ok().map(Rc::new)
+                    })
+                    .clone()?;
+                Some(EmbedBlock::Board { target, board })
+            }
         }
     }
 
@@ -1393,6 +1414,7 @@ impl EditorView {
         let h = match self.embed_block(text)? {
             EmbedBlock::Image(_) => EMBED_IMAGE_H,
             EmbedBlock::Note { lines, .. } => lines.len() as f32 * EMBED_NOTE_ROW,
+            EmbedBlock::Board { .. } => EMBED_BOARD_H,
         };
         Some((h + EMBED_GAP) as u32)
     }
@@ -3431,6 +3453,49 @@ fn build_overlays(
                                     .truncate()
                                     .child(l.clone())
                             }));
+                        place(el.into_any_element(), at, block, false);
+                    }
+                    EmbedBlock::Board { target, board } => {
+                        let v = view.clone();
+                        let name = target.split(['|', '#']).next().unwrap_or("").to_string();
+                        let el = div()
+                            .id(("rnote-embed-board", n))
+                            .relative()
+                            .w(text_w)
+                            .h(px(EMBED_BOARD_H))
+                            .border_1()
+                            .border_color(theme::fill(p.hairline))
+                            .cursor(CursorStyle::PointingHand)
+                            .on_mouse_down(MouseButton::Left, move |e, _, cx| {
+                                let target = target.clone();
+                                let split = e.modifiers.platform;
+                                v.update(cx, |_, cx| {
+                                    cx.emit(EditorEvent::OpenLink { target, split })
+                                });
+                                cx.stop_propagation();
+                            })
+                            .child(
+                                canvas(
+                                    |_, _, _| (),
+                                    move |bounds, (), window, _| {
+                                        crate::board_view::paint_miniature(
+                                            &board, bounds, p, window,
+                                        );
+                                    },
+                                )
+                                .absolute()
+                                .size_full(),
+                            )
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(EMBED_BOARD_LABEL))
+                                    .left(px(EMBED_BOARD_LABEL))
+                                    .font_family(style.ui_family.clone())
+                                    .text_size(px(SMALL_PX))
+                                    .text_color(theme::fill(p.muted))
+                                    .child(name),
+                            );
                         place(el.into_any_element(), at, block, false);
                     }
                 }

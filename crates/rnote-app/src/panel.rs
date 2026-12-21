@@ -206,7 +206,9 @@ impl RightPanel {
             .read(cx)
             .current()
             .filter(|p| {
-                !crate::tasks_view::is_tasks_tab(p) && !crate::history_view::is_history_tab(p)
+                !crate::tasks_view::is_tasks_tab(p)
+                    && !crate::history_view::is_history_tab(p)
+                    && !rnote_core::is_board_path(p)
             })
             .map(str::to_string)
     }

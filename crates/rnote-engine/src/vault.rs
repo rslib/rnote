@@ -57,7 +57,10 @@ pub fn is_note(rel: &str) -> bool {
 /// Files that get snapshots, when under `LARGE_FILE`.
 pub fn is_text(rel: &str) -> bool {
     let ext = rel.rsplit_once('.').map_or("", |(_, e)| e);
-    is_note(rel) || ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("canvas")
+    is_note(rel)
+        || ext.eq_ignore_ascii_case("txt")
+        || ext.eq_ignore_ascii_case("canvas")
+        || ext.eq_ignore_ascii_case("rboard")
 }
 
 /// Joins a vault path to the vault root. The path must be in the form the index
@@ -166,5 +169,12 @@ mod tests {
         assert!(join(r, "a/./b.md").is_none());
         assert!(join(r, "a/").is_none());
         assert_eq!(join(r, "a/b.md").unwrap(), Path::new("/v/a/b.md"));
+    }
+
+    #[test]
+    fn rboard_is_text() {
+        assert!(is_text("arch.rboard"));
+        assert!(is_text("folder/ARCH.RBOARD"));
+        assert!(!is_text("image.png"));
     }
 }

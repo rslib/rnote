@@ -6612,6 +6612,7 @@ dependencies = [
  "rquickjs",
  "saphyr",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

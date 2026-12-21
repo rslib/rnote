@@ -14,10 +14,10 @@ use gpui_kit::{
 
 use crate::actions::{
     self, ApplyHeldEdit, CloseTab, FocusDown, FocusEditor, FocusLeft, FocusRight, FocusRightPanel,
-    FocusSidebar, FocusUp, GoBack, GoForward, InsertTemplate, MoveTabToWindow, NewNote,
-    OpenDailyNote, OpenFinder, OpenHistory, OpenRecent, OpenSearch, OpenTasks, OpenThemeFile,
-    OpenVault, OpenVaultConfig, SelectTab, SplitDown, SplitRight, ToggleRightPanel, ToggleSidebar,
-    ToggleSourceMode,
+    FocusSidebar, FocusUp, GoBack, GoForward, ImportBoard, InsertTemplate, MoveTabToWindow,
+    NewBoard, NewNote, OpenDailyNote, OpenFinder, OpenHistory, OpenRecent, OpenSearch, OpenTasks,
+    OpenThemeFile, OpenVault, OpenVaultConfig, SelectTab, SplitDown, SplitRight, ToggleRightPanel,
+    ToggleSidebar, ToggleSourceMode,
 };
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::{UI, tabular};
@@ -1191,6 +1191,30 @@ impl Shell {
         .detach();
     }
 
+    fn on_import_board(&mut self, _: &ImportBoard, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_finder(window, cx);
+        if self.open.is_none() {
+            return;
+        }
+        let picked = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import".into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = picked.await
+                && let Some(file) = paths.into_iter().next()
+            {
+                this.update(cx, |this, cx| {
+                    this.with_workspace(cx, |w, cx| w.import_board(file, cx))
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     fn on_open_recent(&mut self, a: &OpenRecent, window: &mut Window, cx: &mut Context<Self>) {
         self.close_finder(window, cx);
         if let Some(p) = cx.global::<Saved>().app.recent.get(a.0).cloned() {
@@ -1209,6 +1233,8 @@ pub(crate) fn commands(has_tab: bool) -> Vec<Command> {
     };
     let mut list = vec![
         c("New note", "Cmd+N", Box::new(NewNote)),
+        c("New Board", "", Box::new(NewBoard)),
+        c("Import Canvas or Excalidraw", "", Box::new(ImportBoard)),
         c("Split right", "Cmd+\\", Box::new(SplitRight)),
         c("Split down", "Cmd+Shift+\\", Box::new(SplitDown)),
         c("Close tab", "Cmd+W", Box::new(CloseTab)),
@@ -1295,6 +1321,11 @@ impl Render for Shell {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.new_note(cx));
             }))
+            .on_action(cx.listener(|this, _: &NewBoard, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| w.new_board(cx));
+            }))
+            .on_action(cx.listener(Self::on_import_board))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.close_tab(cx));
@@ -1747,6 +1778,14 @@ mod tests {
         };
         assert_eq!(key("Search in Vault").as_deref(), Some("Cmd+Shift+F"));
         assert_eq!(key("Toggle Right Panel").as_deref(), Some("Cmd+Option+\\"));
+    }
+
+    #[test]
+    fn cmd_k_lists_the_board_commands() {
+        let names: Vec<String> = commands(false).iter().map(|c| c.name.to_string()).collect();
+        for n in ["New Board", "Import Canvas or Excalidraw"] {
+            assert!(names.iter().any(|x| x == n), "{n} is missing");
+        }
     }
 
     #[test]

@@ -29,6 +29,7 @@ use gpui_kit::{
 };
 
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
+use crate::board_view::{BoardView, BoardViewEvent};
 use crate::editor::bench::bench_key;
 use crate::editor::{
     EditorEvent, EditorStyle, EditorView, MarginKind, MarginMark, PeekNote, author_letters,
@@ -212,6 +213,8 @@ pub struct Workspace {
     /// The user hid the sidebar on a window wide enough to keep it beside the page.
     sidebar_hidden: bool,
     eds: Editors<Entity<EditorView>>,
+    /// The board view of each `.rboard` tab that has been shown.
+    boards: HashMap<EdKey, BoardEntry>,
     /// A note and 0-based line to put the caret on when its editor next shows focused.
     jump: Option<(String, usize)>,
     /// Where to put the caret of a note when its editor first shows in a pane.
@@ -285,6 +288,13 @@ struct AttachAt {
 fn is_note_path(path: &str) -> bool {
     path.rsplit_once('.')
         .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("md"))
+}
+
+/// The view of one board tab, and its hold on the view's events.
+struct BoardEntry {
+    view: Entity<BoardView>,
+    _sub: Subscription,
+    _obs: Subscription,
 }
 
 /// A caret place that waits for an editor to show.
@@ -371,6 +381,7 @@ impl Workspace {
             area: None,
             sidebar_hidden: false,
             eds: Editors::default(),
+            boards: HashMap::new(),
             jump: None,
             pending_caret: HashMap::new(),
             smoke_edit: false,
@@ -570,6 +581,31 @@ impl Workspace {
                 for view in self.eds.follow(vec![change.clone()]) {
                     view.update(cx, |e, cx| e.resume(cx));
                 }
+                match change {
+                    PathChange::Moved(from, to) => {
+                        self.rekey_boards(from, to);
+                        let dir = format!("{to}/");
+                        let moved: Vec<_> = self
+                            .boards
+                            .iter()
+                            .filter(|(k, _)| k.1 == *to || k.1.starts_with(&dir))
+                            .map(|(_, b)| b.view.clone())
+                            .collect();
+                        for view in moved {
+                            view.update(cx, |b, cx| b.resume(cx));
+                        }
+                    }
+                    PathChange::Deleted(gone) => {
+                        let dir = format!("{gone}/");
+                        self.boards.retain(|k, b| {
+                            if k.1 != *gone && !k.1.starts_with(&dir) {
+                                return true;
+                            }
+                            let v = b.view.read(cx);
+                            v.is_dirty() || v.has_conflict()
+                        });
+                    }
+                }
                 if self.is_main(cx) {
                     self.layout_changed(cx);
                 } else {
@@ -579,6 +615,33 @@ impl Workspace {
             VaultEvent::Disk { path, text, hash } => self.follow_disk(path, text, hash, cx),
             VaultEvent::FirstTree => self.open_first(cx),
         }
+    }
+
+    /// Board views of `from`, or of a file under the folder `from`, follow it to `to`, with
+    /// their unsaved edits.
+    fn rekey_boards(&mut self, from: &str, to: &str) {
+        let dir = format!("{from}/");
+        let moved: Vec<EdKey> = self
+            .boards
+            .keys()
+            .filter(|k| k.1 == from || k.1.starts_with(&dir))
+            .cloned()
+            .collect();
+        for k in moved {
+            let Some(entry) = self.boards.remove(&k) else {
+                continue;
+            };
+            let path = format!("{to}{}", &k.1[from.len()..]);
+            self.boards.insert((k.0, path), entry);
+        }
+    }
+
+    /// The key of the tab that shows `view`.
+    fn board_key(&self, view: &Entity<BoardView>) -> Option<EdKey> {
+        self.boards
+            .iter()
+            .find(|(_, b)| b.view == *view)
+            .map(|(k, _)| k.clone())
     }
 
     /// Opens the vault's first note when this window has no tab.
@@ -1320,12 +1383,19 @@ impl Workspace {
         if let Some(ed) = self.eds.open.get(key) {
             ed.view.update(cx, |e, cx| e.flush(cx));
         }
+        if let Some(b) = self.boards.get(key) {
+            b.view.update(cx, |b, cx| b.flush(cx));
+        }
     }
 
     /// Whether tab `key` has edits not on disk, and whether they can still reach it
     /// without the user. None when the tab closed or took another path.
     pub fn tab_state(&self, key: &EdKey, cx: &App) -> Option<(bool, bool)> {
         self.move_target(Some(key.clone()))?;
+        if let Some(b) = self.boards.get(key) {
+            let b = b.view.read(cx);
+            return Some((b.is_dirty(), b.is_saving()));
+        }
         Some(self.eds.open.get(key).map_or((false, false), |ed| {
             (ed.view.read(cx).is_dirty(), saves_alone(ed, cx))
         }))
@@ -1382,7 +1452,7 @@ impl Workspace {
         for target in targets {
             let name = target.split(['|', '#']).next().unwrap_or("").trim();
             if let Some(path) = self.vault.read(cx).resolve_link(name)
-                && is_note_path(&path)
+                && (is_note_path(&path) || rnote_core::is_board_path(&path))
             {
                 self.vault.update(cx, |v, cx| v.peek_note(&path, cx));
                 wanted.insert(path);
@@ -1399,7 +1469,9 @@ impl Workspace {
         let (files, root) = (vault.files.clone(), PathBuf::from(&vault.path));
         Rc::new(move |target| {
             let name = target.split(['|', '#']).next().unwrap_or("").trim();
-            let path = crate::vault::resolve_in(&files, name).filter(|p| is_note_path(p))?;
+            let path = crate::vault::resolve_in(&files, name)
+                .filter(|p| is_note_path(p) || rnote_core::is_board_path(p))?;
+            let board = rnote_core::is_board_path(&path);
             let body = match loaded.get(&path) {
                 Some(b) => b.to_string(),
                 None => {
@@ -1411,6 +1483,10 @@ impl Workspace {
                     vault_files::read_in_vault(&root, &path).ok()?
                 }
             };
+            // A board is JSON, so a cut one never parses.
+            if board && body.len() > PEEK_READ {
+                return None;
+            }
             let mut end = body.len().min(PEEK_READ);
             while !body.is_char_boundary(end) {
                 end -= 1;
@@ -1677,6 +1753,207 @@ impl Workspace {
         for view in views {
             view.update(cx, |e, cx| e.disk_changed(text.into(), hash.into(), cx));
         }
+        let boards: Vec<Entity<BoardView>> = self
+            .boards
+            .iter()
+            .filter(|(k, _)| k.1 == path)
+            .map(|(_, b)| b.view.clone())
+            .collect();
+        for view in boards {
+            view.update(cx, |b, cx| b.disk_changed(text, hash, cx));
+        }
+    }
+
+    fn on_board_event(
+        &mut self,
+        view: Entity<BoardView>,
+        ev: &BoardViewEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(key) = self.board_key(&view) else {
+            return;
+        };
+        match ev {
+            BoardViewEvent::OpenNote(path) => {
+                self.focus_pane(key.0, cx);
+                self.open_from_list(path, false, cx);
+            }
+            BoardViewEvent::Error(msg) => {
+                let msg = format!("{}: {msg}", key.1);
+                self.vault.update(cx, |v, cx| v.fail(msg, cx));
+            }
+            BoardViewEvent::Save(text) => {
+                let path = key.1.clone();
+                if self.vault.read(cx).holds_saves(&path) {
+                    view.update(cx, |b, cx| b.save_failed(true, cx));
+                    return;
+                }
+                let base = view.read(cx).base().to_string();
+                let save = self.vault.read(cx).save(&path, text.clone(), base);
+                cx.spawn(async move |this, cx| {
+                    let r = save.await;
+                    this.update(cx, |ws, cx| ws.on_board_saved(view, &path, r, cx))
+                        .ok();
+                })
+                .detach();
+            }
+        }
+    }
+
+    fn on_board_saved(
+        &mut self,
+        view: Entity<BoardView>,
+        path: &str,
+        r: Save,
+        cx: &mut Context<Self>,
+    ) {
+        match r {
+            Save::Saved(hash) => view.update(cx, |b, cx| b.saved(hash, cx)),
+            Save::Conflict(text, hash) => view.update(cx, |b, cx| b.conflict(&text, &hash, cx)),
+            Save::Failed => {
+                view.update(cx, |b, cx| b.save_failed(true, cx));
+                self.vault
+                    .update(cx, |v, cx| v.fail(format!("Cannot save {path}."), cx));
+            }
+            Save::Gone => {
+                view.update(cx, |b, cx| b.save_failed(false, cx));
+                self.set_notice(format!("{path} moved or was deleted."), cx);
+            }
+            Save::Lossy(_) => {
+                view.update(cx, |b, cx| b.save_failed(false, cx));
+                self.set_notice(
+                    format!("{path} is not valid UTF-8, so it is not saved."),
+                    cx,
+                );
+            }
+        }
+    }
+
+    /// The board view of `key`, made from the loaded text the first time it shows.
+    fn board_view(
+        &mut self,
+        key: &EdKey,
+        (text, hash): (&str, &str),
+        cx: &mut Context<Self>,
+    ) -> Entity<BoardView> {
+        if let Some(b) = self.boards.get(key) {
+            return b.view.clone();
+        }
+        let orphan = self
+            .boards
+            .iter()
+            .find(|(k, b)| {
+                k.1 == key.1 && !self.layout.pane(k.0).is_some_and(|p| p.tabs.contains(&k.1)) && {
+                    let v = b.view.read(cx);
+                    v.is_dirty() || v.has_conflict()
+                }
+            })
+            .map(|(k, _)| k.clone());
+        if let Some(old_key) = orphan
+            && let Some(entry) = self.boards.remove(&old_key)
+        {
+            let view = entry.view.clone();
+            self.boards.insert(key.clone(), entry);
+            return view;
+        }
+        let view = cx.new(|cx| BoardView::new(text, hash, cx));
+        let sub = cx.subscribe(&view, |this, view, ev, cx| {
+            this.on_board_event(view, ev, cx)
+        });
+        let obs = cx.observe(&view, |this, view, cx| {
+            let Some(key) = this.board_key(&view) else {
+                return;
+            };
+            if view.read(cx).is_dirty() {
+                if this.is_preview(key.0, &key.1) {
+                    this.keep_tab(key.0, &key.1, cx);
+                }
+            } else if !this
+                .layout
+                .pane(key.0)
+                .is_some_and(|p| p.tabs.contains(&key.1))
+            {
+                // A closed board finished saving: the next frame drops its view.
+                cx.notify();
+            }
+        });
+        self.boards.insert(
+            key.clone(),
+            BoardEntry {
+                view: view.clone(),
+                _sub: sub,
+                _obs: obs,
+            },
+        );
+        view
+    }
+
+    /// The pane body of a `.rboard` tab: the board fills the pane.
+    fn board_pane(
+        &mut self,
+        v: &PaneView,
+        path: &str,
+        body: (&str, &str),
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let view = self.board_view(&(v.id, path.to_string()), body, cx);
+        if v.focused
+            && (self.focus_note || self.focus.is_focused(window))
+            && self.renaming_title.is_none()
+            && self.editing_prop.is_none()
+            && self.prompt_bar.is_none()
+            && !self.task_input_focused(window, cx)
+        {
+            window.focus(&view.focus_handle(cx), cx);
+            self.focus_note = false;
+        }
+        view.into_any_element()
+    }
+
+    /// Makes an empty board in the vault root and opens it.
+    pub fn new_board(&mut self, cx: &mut Context<Self>) {
+        let path = crate::board_view::untitled_board(&self.vault.read(cx).files);
+        let text = rnote_core::serialize_board(&rnote_core::Board::default()).unwrap_or_default();
+        let made = self.vault.update(cx, |v, cx| v.create(path, text, cx));
+        self.open_made(made, cx);
+    }
+
+    /// Reads a `.canvas`, `.excalidraw` or `.excalidraw.md` file, makes a board of it
+    /// in the vault root and opens it.
+    pub fn import_board(&mut self, file: PathBuf, cx: &mut Context<Self>) {
+        let name = file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let read = cx
+            .background_executor()
+            .spawn(async move { std::fs::read_to_string(&file) });
+        cx.spawn(async move |this, cx| {
+            let src = read.await;
+            this.update(cx, |w, cx| w.finish_import(name, src, cx)).ok();
+        })
+        .detach();
+    }
+
+    fn finish_import(
+        &mut self,
+        name: String,
+        src: std::io::Result<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let board = match src {
+            Ok(src) => crate::board_view::import_board(&name, &src),
+            Err(e) => Err(format!("cannot read the file: {e}")),
+        };
+        match board.and_then(|b| rnote_core::serialize_board(&b)) {
+            Ok(text) => {
+                let path = crate::board_view::import_board_path(&self.vault.read(cx).files, &name);
+                let made = self.vault.update(cx, |v, cx| v.create(path, text, cx));
+                self.open_made(made, cx);
+            }
+            Err(e) => self.set_notice(format!("Cannot import {name}: {e}"), cx),
+        }
     }
 
     fn on_editor_event(
@@ -1914,6 +2191,9 @@ impl Workspace {
         for ed in self.eds.open.values().chain(&self.eds.retiring) {
             ed.view.update(cx, |e, cx| e.flush(cx));
         }
+        for b in self.boards.values() {
+            b.view.update(cx, |b, cx| b.flush(cx));
+        }
     }
 
     /// True while some edit is not on disk.
@@ -1923,6 +2203,7 @@ impl Workspace {
             .values()
             .chain(&self.eds.retiring)
             .any(|ed| ed.view.read(cx).is_dirty())
+            || self.boards.values().any(|b| b.view.read(cx).is_dirty())
     }
 
     /// True while some edit can still reach the disk without the user.
@@ -1932,12 +2213,14 @@ impl Workspace {
             .values()
             .chain(&self.eds.retiring)
             .any(|ed| saves_alone(ed, cx))
+            || self.boards.values().any(|b| b.view.read(cx).is_saving())
     }
 
     /// Every editor's unsaved edits.
     pub fn drafts(&self, cx: &App) -> Vec<Draft> {
         let vault = self.vault.read(cx).title();
-        self.eds
+        let notes = self
+            .eds
             .open
             .values()
             .chain(&self.eds.retiring)
@@ -1949,8 +2232,20 @@ impl Workspace {
                     id: (ed.view.entity_id(), h.finish()),
                     name: format!("{} ({vault})", ed.key.1),
                 }
-            })
-            .collect()
+            });
+        let boards = self
+            .boards
+            .iter()
+            .filter(|(_, b)| b.view.read(cx).is_dirty())
+            .map(|(k, b)| {
+                let mut h = DefaultHasher::new();
+                b.view.read(cx).text().hash(&mut h);
+                Draft {
+                    id: (b.view.entity_id(), h.finish()),
+                    name: format!("{} ({vault})", k.1),
+                }
+            });
+        notes.chain(boards).collect()
     }
 
     /// Scrolls the focused note so its last `keep` lines are at the top of the view,
@@ -2392,6 +2687,10 @@ impl Workspace {
         }
         // A draft that waits on a conflict stays until its tab opens again.
         self.eds.retiring.retain(|ed| ed.view.read(cx).is_dirty());
+        self.boards.retain(|k, b| {
+            let v = b.view.read(cx);
+            open.contains(k) || v.is_dirty() || v.is_saving()
+        });
     }
 
     /// The tabs of pane `v`, as plain text; the open one has the underline.
@@ -3058,6 +3357,11 @@ impl Workspace {
             self.history_page(v, note, f, cx)
         } else {
             match (&v.body, v.tabs.get(v.active)) {
+                (Some(NoteBody::Text(text, hash)), Some(path))
+                    if rnote_core::is_board_path(path) =>
+                {
+                    self.board_pane(v, path, (text, hash), window, cx)
+                }
                 (Some(b), Some(path)) => {
                     let editor = match b {
                         NoteBody::Text(text, hash) => {
@@ -3172,7 +3476,11 @@ impl Workspace {
                 _ => self.start_page(page, p, cx),
             }
         };
-        let editable = matches!(v.body, Some(NoteBody::Text(..)));
+        let on_board = v
+            .tabs
+            .get(v.active)
+            .is_some_and(|p| rnote_core::is_board_path(p));
+        let editable = matches!(v.body, Some(NoteBody::Text(..))) && !on_board;
         let stuck = v.tabs.get(v.active).map(|t| (id, t.clone())).filter(|k| {
             editable
                 && self

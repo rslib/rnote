@@ -719,3 +719,136 @@ fn cmd_k_lists_apply_agent_suggestion() {
     let found = list.iter().find(|c| c.name == "Apply Agent Suggestion");
     assert_eq!(found.map(|c| c.key_hint.as_ref()), Some("Cmd+Option+J"));
 }
+
+#[gpui_kit::test]
+fn a_board_tab_shows_a_board_view_and_follows_the_disk(cx: &mut TestAppContext) {
+    let empty = rnote_core::serialize_board(&rnote_core::Board::default()).unwrap();
+    let d = dir_vault(&[("arch.rboard", &empty)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("arch.rboard", cx));
+    draw(d.w, cx);
+    let key = (0, "arch.rboard".to_string());
+    let (boards, editors) =
+        d.ws.read_with(cx, |w, _| (w.boards.len(), w.eds.open.len()));
+    assert_eq!((boards, editors), (1, 0), "a board has no text editor");
+
+    let one = r#"{"nodes":[{"id":"a","type":"text","text":"x","x":0,"y":0,"w":10,"h":10}]}"#;
+    d.ws.update(cx, |w, cx| w.follow_disk("arch.rboard", one, "h2", cx));
+    let view = d.ws.read_with(cx, |w, _| w.boards[&key].view.clone());
+    assert_eq!(view.read_with(cx, |b, _| b.base().to_string()), "h2");
+    assert_eq!(view.read_with(cx, |b, _| b.node_count()), 1);
+
+    d.vault.update(cx, |_, cx| {
+        cx.emit(VaultEvent::Path(PathChange::Deleted("arch.rboard".into())))
+    });
+    assert_eq!(d.ws.read_with(cx, |w, _| w.boards.len()), 0);
+}
+
+fn open_board(d: &Dir, cx: &mut TestAppContext) -> Entity<crate::board_view::BoardView> {
+    d.ws.update(cx, |w, cx| w.open_note("arch.rboard", cx));
+    draw(d.w, cx);
+    d.ws.read_with(cx, |w, _| {
+        w.boards[&(0, "arch.rboard".to_string())].view.clone()
+    })
+}
+
+fn empty_board() -> String {
+    rnote_core::serialize_board(&rnote_core::Board::default()).unwrap()
+}
+
+#[gpui_kit::test]
+fn a_dirty_board_counts_as_a_draft_and_flush_all_sends_it(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("arch.rboard", &empty_board())], cx);
+    let view = open_board(&d, cx);
+    assert!(!d.ws.read_with(cx, |w, cx| w.has_drafts(cx)));
+    view.update(cx, |b, cx| b.edit_for_test(cx));
+    assert!(d.ws.read_with(cx, |w, cx| w.has_drafts(cx)));
+    assert!(d.ws.read_with(cx, |w, cx| w.saving(cx)));
+    let names: Vec<String> = d.ws.read_with(cx, |w, cx| {
+        w.drafts(cx).into_iter().map(|x| x.name).collect()
+    });
+    assert_eq!(names.len(), 1);
+    assert!(names[0].starts_with("arch.rboard"));
+
+    d.ws.update(cx, |w, cx| w.flush_all(cx));
+    assert!(
+        view.read_with(cx, |b, _| b.is_dirty()),
+        "the save is sent and waits for its answer"
+    );
+    assert!(d.ws.read_with(cx, |w, cx| w.has_drafts(cx)));
+    assert_eq!(
+        d.ws.read_with(cx, |w, cx| w.tab_state(&(0, "arch.rboard".into()), cx)),
+        Some((true, true))
+    );
+}
+
+#[gpui_kit::test]
+fn a_board_with_a_conflict_is_a_draft_that_does_not_save_alone(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("arch.rboard", &empty_board())], cx);
+    let view = open_board(&d, cx);
+    view.update(cx, |b, cx| b.edit_for_test(cx));
+    let theirs = r#"{"nodes":[{"id":"a","type":"text","text":"x","x":0,"y":0,"w":10,"h":10}]}"#;
+    d.ws.update(cx, |w, cx| w.follow_disk("arch.rboard", theirs, "h2", cx));
+    assert!(view.read_with(cx, |b, _| b.has_conflict()));
+    assert!(d.ws.read_with(cx, |w, cx| w.has_drafts(cx)));
+    assert!(!d.ws.read_with(cx, |w, cx| w.saving(cx)));
+    assert_eq!(view.read_with(cx, |b, _| b.shape_count()), 1);
+}
+
+#[gpui_kit::test]
+fn a_rename_keeps_the_unsaved_edits_of_a_board(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("arch.rboard", &empty_board())], cx);
+    let view = open_board(&d, cx);
+    view.update(cx, |b, cx| b.edit_for_test(cx));
+    d.vault.update(cx, |_, cx| {
+        cx.emit(VaultEvent::Path(PathChange::Moved(
+            "arch.rboard".into(),
+            "plan.rboard".into(),
+        )))
+    });
+    let kept = d.ws.read_with(cx, |w, _| {
+        w.boards
+            .get(&(0, "plan.rboard".to_string()))
+            .map(|b| b.view.clone())
+    });
+    assert_eq!(kept, Some(view.clone()));
+    assert!(d.ws.read_with(cx, |w, _| {
+        !w.boards.contains_key(&(0, "arch.rboard".to_string()))
+    }));
+    assert_eq!(view.read_with(cx, |b, _| b.shape_count()), 1);
+    assert!(d.ws.read_with(cx, |w, cx| w.has_drafts(cx)));
+}
+
+#[gpui_kit::test]
+fn a_closed_clean_board_is_swept_and_a_dirty_one_stays(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("arch.rboard", &empty_board()), ("A.md", A)], cx);
+    let view = open_board(&d, cx);
+    view.update(cx, |b, cx| b.edit_for_test(cx));
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    d.ws.update(cx, |w, cx| {
+        w.layout.close(0, "arch.rboard");
+        w.layout_changed(cx);
+    });
+    draw(d.w, cx);
+    assert_eq!(
+        d.ws.read_with(cx, |w, _| w.boards.len()),
+        1,
+        "unsaved edits keep the view"
+    );
+    view.update(cx, |b, cx| b.flush(cx));
+    view.update(cx, |b, cx| b.saved("h9".into(), cx));
+    draw(d.w, cx);
+    assert_eq!(d.ws.read_with(cx, |w, _| w.boards.len()), 0);
+}
+
+#[gpui_kit::test]
+fn editing_a_board_in_a_preview_tab_keeps_the_tab(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("arch.rboard", &empty_board())], cx);
+    d.ws.update(cx, |w, cx| w.preview_note("arch.rboard", cx));
+    draw(d.w, cx);
+    let view = d.ws.read_with(cx, |w, _| {
+        w.boards[&(0, "arch.rboard".to_string())].view.clone()
+    });
+    assert!(d.ws.read_with(cx, |w, _| w.is_preview(0, "arch.rboard")));
+    view.update(cx, |b, cx| b.edit_for_test(cx));
+    assert!(!d.ws.read_with(cx, |w, _| w.is_preview(0, "arch.rboard")));
+}

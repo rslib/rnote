@@ -5,6 +5,7 @@ extern crate gpui_kit as gpui;
 
 mod actions;
 mod bench;
+mod board_view;
 mod editor;
 mod engine;
 mod finder;
