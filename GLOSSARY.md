@@ -72,9 +72,17 @@ The Markdown note next to a PDF that holds all of its PDF highlights and their c
 The PDF itself never changes.
 _Avoid_: Annotation file, sidecar
 
-**Drawing**:
-A hand-placed sketch of shapes, arrows, text and freehand lines, saved as an `.excalidraw.md` file in a vault.
-_Avoid_: Canvas, whiteboard, sketch
+**Daily note**:
+A note for one calendar day, saved in the vault's daily folder (default `daily/YYYY-MM-DD.md`) and created from the daily template when configured.
+
+**Template**:
+Any text file in the vault's templates folder (default `templates/`) whose `{{...}}` placeholders expand when inserted or used to create a new file.
+_Avoid_: Snippet
+
+**Board**:
+A 2D visual workspace saved as an `.rboard` JSON file in a vault that combines embedded notes, PDFs, links, text cards, arrows, shapes and freehand drawings.
+A board can be embedded inline inside a note with `![[name.rboard]]`.
+_Avoid_: Excalidraw, whiteboard, sketch
 
 **Typst block**:
 A code block marked `typst` in a note that rnote renders as a typeset layout.
