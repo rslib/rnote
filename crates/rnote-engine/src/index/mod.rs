@@ -20,7 +20,7 @@ use crate::vault::{FileMeta, LARGE_FILE, is_note};
 const READERS: usize = 3;
 
 /// Bump on any schema change; an index with another version is dropped and built again.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 1;
 
 const DROP: &str = "
 DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS links; DROP TABLE IF EXISTS tags;
