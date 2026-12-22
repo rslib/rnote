@@ -279,6 +279,7 @@ pub struct Workspace {
     /// The width the shell gives to a right panel beside the panes, in px.
     right_inset: f32,
     /// The height the shell gives to the drawer and status bar under the panes, in px.
+    left_inset: f32,
     bottom_inset: f32,
     surfaces: Surfaces,
     /// Active inline title rename, if any.
@@ -786,6 +787,7 @@ impl Workspace {
             layout,
             focus_note: true,
             right_inset: 0.0,
+            left_inset: 0.0,
             bottom_inset: 0.0,
             surfaces: Surfaces::default(),
             renaming_title: None,
@@ -978,6 +980,15 @@ impl Workspace {
     pub fn set_right_inset(&mut self, w: f32, cx: &mut Context<Self>) {
         if self.right_inset != w {
             self.right_inset = w;
+            self.drop_peek(cx);
+            cx.notify();
+        }
+    }
+
+    /// Takes `w` px off the left of the window, for the far-left vault rail.
+    pub fn set_left_inset(&mut self, w: f32, cx: &mut Context<Self>) {
+        if self.left_inset != w {
+            self.left_inset = w;
             self.drop_peek(cx);
             cx.notify();
         }
@@ -6101,7 +6112,7 @@ impl Render for Workspace {
         let look = cx.global::<Look>();
         let p = look.palette;
         let style = note_view::editor_style(look);
-        let window_w = window.viewport_size().width.as_f32();
+        let window_w = (window.viewport_size().width.as_f32() - self.left_inset).max(0.0);
         let view_h = window.viewport_size().height;
         let docked = sidebar_beside(window_w, self.sidebar_hidden);
         let avail = (window_w - if docked { SIDEBAR_W } else { 0.0 } - self.right_inset).max(0.0);

@@ -1,15 +1,19 @@
 //! The window's root view: the sidebar and the panes of one vault, and the
 //! window-wide actions.
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, AnyWindowHandle, App, AsyncApp, Bounds, Context, DisplayId, Entity, EntityId,
-    FocusHandle, Focusable, Global, ModifiersChangedEvent, MouseButton, NavigationDirection,
-    PathPromptOptions, Pixels, Point, Size, Subscription, Task, TitlebarOptions, WeakEntity,
-    Window, WindowBounds, WindowControlArea, WindowKind, WindowOptions, div, point, px, size,
+    FocusHandle, Focusable, FontWeight, Global, ModifiersChangedEvent, MouseButton,
+    NavigationDirection, PathPromptOptions, Pixels, Point, Size, Subscription, Task,
+    TitlebarOptions, WeakEntity, Window, WindowBounds, WindowControlArea, WindowKind,
+    WindowOptions, div, point, px, size,
 };
 
 use crate::actions::{
@@ -18,7 +22,7 @@ use crate::actions::{
     NewBoard, NewNote, OpenDailyNote, OpenExtPane, OpenFinder, OpenGraph, OpenHistory, OpenRecent,
     OpenSearch, OpenTasks, OpenVault, OpenVaultConfig, ReloadExtensions, RunExtCommand, SelectTab,
     SplitDown, SplitRight, ToggleBottomPanel, ToggleRightPanel, ToggleSidebar, ToggleSourceMode,
-    TrustVaultNetwork, UntrustVaultNetwork,
+    ToggleVaultRail, TrustVaultNetwork, UntrustVaultNetwork,
 };
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::{UI, tabular};
@@ -28,8 +32,8 @@ use crate::sidebar::Sidebar;
 use crate::smoke;
 use crate::state::{Saved, SavedWindow};
 use crate::style::{
-    BANNER_H, HEADER_H, MEDIUM, SIDEBAR_W, SMALL_PX, TAB_PAD, TRAFFIC_LIGHTS, UI_PX, UNDERLINE,
-    first_tab_point, sidebar_docked,
+    BANNER_H, HEADER_H, MEDIUM, RADIUS, SIDEBAR_W, SMALL_PX, TAB_PAD, TRAFFIC_LIGHTS, UI_PX,
+    UNDERLINE, first_tab_point, sidebar_docked,
 };
 use crate::theme::{self, Color, Look, Palette, fill, tint};
 use crate::vault::{self, EngineHandle, Vault};
@@ -39,6 +43,13 @@ use rnote_ext::{PaneSpec, PanelSide, StatusAlign};
 
 const DRAWER_H: f32 = 220.0;
 const STATUS_H: f32 = 24.0;
+const VAULT_RAIL_W: f32 = 36.0;
+const TRAFFIC_TOP: f32 = HEADER_H;
+const RAIL_BTN: f32 = 26.0;
+const RAIL_PAD_B: f32 = 8.0;
+const RAIL_GAP: f32 = 6.0;
+const RAIL_BAR_W: f32 = 2.0;
+const RAIL_BAR_INSET: f32 = 5.0;
 
 struct Open {
     vault: Entity<Vault>,
@@ -66,6 +77,8 @@ pub struct Shell {
     bottom_tab: Option<String>,
     /// The sidebar shows over the page on a narrow window.
     overlay: bool,
+    /// User override for the multi-vault rail; `None` auto-shows with 2+ vaults.
+    vault_rail_override: Option<bool>,
     /// The note open when the overlay opened: picking another one closes it.
     overlay_note: Option<String>,
     /// The window's place on its display, kept for the next start.
@@ -743,6 +756,7 @@ impl Shell {
             bottom_panel_open: false,
             bottom_tab: None,
             overlay: false,
+            vault_rail_override: None,
             overlay_note: None,
             bounds: window.bounds(),
             display: display_uuid(window, cx),
@@ -890,12 +904,149 @@ impl Shell {
         cx.notify();
     }
 
+    fn rail_vaults(&self, cx: &App) -> Vec<PathBuf> {
+        let mut seen = HashSet::new();
+        let mut vaults = Vec::new();
+        if let Some(saved) = cx.try_global::<Saved>() {
+            for p in &saved.app.recent {
+                if seen.insert(vault::folder_key(p)) {
+                    vaults.push(PathBuf::from(p));
+                }
+            }
+        }
+        if let Some(o) = &self.open {
+            let active = o.vault.read(cx).path.clone();
+            if seen.insert(vault::folder_key(&active)) {
+                vaults.push(PathBuf::from(active));
+            }
+        }
+        vaults
+    }
+
+    fn vault_rail_visible(&self, cx: &App) -> bool {
+        self.vault_rail_override
+            .unwrap_or_else(|| self.rail_vaults(cx).len() >= 2)
+    }
+
+    fn vault_rail_width(&self, cx: &App) -> f32 {
+        if self.vault_rail_visible(cx) {
+            VAULT_RAIL_W
+        } else {
+            0.0
+        }
+    }
+
+    fn vault_rail(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if !self.vault_rail_visible(cx) {
+            return None;
+        }
+        let active_key = self
+            .open
+            .as_ref()
+            .map(|o| vault::folder_key(&o.vault.read(cx).path));
+        let items = self
+            .rail_vaults(cx)
+            .into_iter()
+            .enumerate()
+            .map(|(i, path)| {
+                let raw = path.to_string_lossy().into_owned();
+                let is_active = active_key.as_deref() == Some(vault::folder_key(&raw).as_str());
+                let label = vault_monogram(&path);
+                let tip = raw.clone();
+                let btn = div()
+                    .id(("vault-rail-item", i))
+                    .debug_selector(move || format!("vault-rail-item-{i}"))
+                    .w(px(RAIL_BTN))
+                    .h(px(RAIL_BTN))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(RADIUS))
+                    .text_size(px(SMALL_PX))
+                    .cursor_pointer()
+                    .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                    .when(is_active, |d| {
+                        d.bg(fill(p.paper))
+                            .border_1()
+                            .border_color(fill(p.hairline))
+                            .text_color(fill(p.ink))
+                            .font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .when(!is_active, |d| {
+                        d.text_color(fill(p.muted))
+                            .hover(move |s| s.bg(fill(p.paper)).text_color(fill(p.ink)))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_vault(raw.clone(), None, window, cx);
+                            }))
+                    })
+                    .child(label);
+                h_flex()
+                    .relative()
+                    .w_full()
+                    .justify_center()
+                    .when(is_active, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px(RAIL_BAR_INSET))
+                                .bottom(px(RAIL_BAR_INSET))
+                                .w(px(RAIL_BAR_W))
+                                .bg(fill(p.ink)),
+                        )
+                    })
+                    .child(btn)
+            });
+        let add = div()
+            .id("vault-rail-add")
+            .debug_selector(|| "vault-rail-add".into())
+            .w(px(RAIL_BTN))
+            .h(px(RAIL_BTN))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(RADIUS))
+            .cursor_pointer()
+            .text_color(fill(p.muted))
+            .hover(move |s| s.bg(fill(p.paper)).text_color(fill(p.ink)))
+            .tooltip(|window, cx| Tooltip::new("Open vault").build(window, cx))
+            .on_click(|_, window, cx| {
+                window.dispatch_action(Box::new(OpenVault), cx);
+            })
+            .child("+");
+        Some(
+            v_flex()
+                .debug_selector(|| "vault-rail".into())
+                .w(px(VAULT_RAIL_W))
+                .h_full()
+                .flex_none()
+                .bg(fill(p.desk))
+                .border_r_1()
+                .border_color(fill(p.hair_side))
+                .pt(px(TRAFFIC_TOP))
+                .pb(px(RAIL_PAD_B))
+                .items_center()
+                .gap(px(RAIL_GAP))
+                .child(
+                    v_flex()
+                        .id("vault-rail-list")
+                        .w_full()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .items_center()
+                        .gap(px(RAIL_GAP))
+                        .children(items),
+                )
+                .child(add)
+                .into_any_element(),
+        )
+    }
+
     fn sync_panel_state(&self, window: &Window, cx: &mut Context<Self>) {
         if let Some(o) = &self.open {
-            let docked = sidebar_beside(
-                window.viewport_size().width.as_f32(),
-                o.workspace.read(cx).sidebar_hidden(),
-            );
+            let avail_w = window.viewport_size().width.as_f32() - self.vault_rail_width(cx);
+            let docked = sidebar_beside(avail_w, o.workspace.read(cx).sidebar_hidden());
             let sidebar_open = docked || self.overlay;
             let right_panel_open = self.right_panel_open;
             o.workspace.update(cx, |w, _| {
@@ -914,7 +1065,8 @@ impl Shell {
     /// Cmd+Shift+S or the sidebar button: hides or shows the sidebar beside the page on a
     /// wide window, opens or closes it over the page on a narrow one.
     fn toggle_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if sidebar_docked(window.viewport_size().width.as_f32()) {
+        let avail_w = window.viewport_size().width.as_f32() - self.vault_rail_width(cx);
+        if sidebar_docked(avail_w) {
             let hide = !self.sidebar_hidden(cx);
             self.with_workspace(cx, |w, cx| w.set_sidebar_hidden(hide, cx));
             if hide {
@@ -955,7 +1107,8 @@ impl Shell {
     /// narrow one.
     fn show_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let hidden = self.sidebar_hidden(cx);
-        if !sidebar_beside(window.viewport_size().width.as_f32(), hidden) && !self.overlay {
+        let avail_w = window.viewport_size().width.as_f32() - self.vault_rail_width(cx);
+        if !sidebar_beside(avail_w, hidden) && !self.overlay {
             self.toggle_sidebar(window, cx);
         }
     }
@@ -1049,7 +1202,8 @@ impl Shell {
                 }
             }
             WorkspaceEvent::SetSidebar(open) => {
-                let currently_open = if sidebar_docked(window.viewport_size().width.as_f32()) {
+                let avail_w = window.viewport_size().width.as_f32() - self.vault_rail_width(cx);
+                let currently_open = if sidebar_docked(avail_w) {
                     !self.sidebar_hidden(cx)
                 } else {
                     self.overlay
@@ -1443,6 +1597,7 @@ pub(crate) fn commands(has_tab: bool, ext: &[String]) -> Vec<Command> {
     ));
     list.push(c("Insert Template", "", Box::new(InsertTemplate)));
     list.push(c("Open vault", "Cmd+O", Box::new(OpenVault)));
+    list.push(c("Toggle Vault Rail", "", Box::new(ToggleVaultRail)));
     list.push(c("Open Config", "Cmd+,", Box::new(OpenVaultConfig)));
     list.push(c("Reload extensions", "", Box::new(ReloadExtensions)));
     list.push(c(
@@ -1478,19 +1633,48 @@ fn surface_commands(panes: &[PaneSpec], drawer: bool) -> Vec<Command> {
     toggle.into_iter().chain(open).collect()
 }
 
+fn vault_monogram(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let words: Vec<&str> = name
+        .split(['-', '_', ' '])
+        .filter(|w| !w.is_empty())
+        .collect();
+    let out: String = if words.len() >= 2 {
+        words
+            .iter()
+            .take(2)
+            .filter_map(|w| w.chars().next())
+            .flat_map(char::to_uppercase)
+            .collect()
+    } else {
+        words
+            .first()
+            .copied()
+            .unwrap_or_default()
+            .chars()
+            .take(2)
+            .flat_map(char::to_uppercase)
+            .collect()
+    };
+    if out.is_empty() { "V".into() } else { out }
+}
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.closing.retain(|w| w.read(cx).has_drafts(cx));
         let look = cx.global::<Look>();
         let p = look.palette;
-        let docked = sidebar_beside(
-            window.viewport_size().width.as_f32(),
-            self.sidebar_hidden(cx),
-        );
+        let rail = self.vault_rail(p, cx);
+        let rail_w = if rail.is_some() { VAULT_RAIL_W } else { 0.0 };
+        let avail_w = window.viewport_size().width.as_f32() - rail_w;
+        let docked = sidebar_beside(avail_w, self.sidebar_hidden(cx));
         if docked {
             self.overlay = false;
         }
-        let room = window.viewport_size().width.as_f32() - if docked { SIDEBAR_W } else { 0.0 };
+        let room = avail_w - if docked { SIDEBAR_W } else { 0.0 };
         let panel_beside = self.right_panel_open && room - PANEL_W >= PANE_MIN_W;
         let panel_over = self.right_panel_open && !panel_beside;
         let drawer = self.bottom_drawer(p, cx);
@@ -1498,8 +1682,10 @@ impl Render for Shell {
         if let Some(o) = &self.open {
             let below = drawer.as_ref().map_or(0.0, |_| DRAWER_H)
                 + status.as_ref().map_or(0.0, |_| STATUS_H);
-            o.workspace
-                .update(cx, |w, cx| w.set_bottom_inset(below, cx));
+            o.workspace.update(cx, |w, cx| {
+                w.set_left_inset(rail_w, cx);
+                w.set_bottom_inset(below, cx);
+            });
             let inset = if panel_beside { PANEL_W } else { 0.0 };
             let sidebar_open = docked || self.overlay;
             let right_panel_open = self.right_panel_open;
@@ -1644,6 +1830,12 @@ impl Render for Shell {
                 this.close_finder(window, cx);
                 this.toggle_sidebar(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleVaultRail, window, cx| {
+                this.close_finder(window, cx);
+                this.vault_rail_override = Some(!this.vault_rail_visible(cx));
+                this.sync_panel_state(window, cx);
+                cx.notify();
+            }))
             .on_action(cx.listener(|this, _: &ToggleSourceMode, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.toggle_source_mode(cx));
@@ -1728,7 +1920,7 @@ impl Render for Shell {
                 .into_any_element(),
             None => o.workspace.clone().into_any_element(),
         };
-        let row = h_flex().flex_1().w_full().min_h_0();
+        let row = h_flex().flex_1().w_full().min_h_0().children(rail);
         let mut overlay = None;
         let row = match &self.open {
             Some(o) if docked => row
@@ -1739,7 +1931,7 @@ impl Render for Shell {
                     div()
                         .absolute()
                         .top_0()
-                        .left_0()
+                        .left(px(rail_w))
                         .h_full()
                         .w(px(SIDEBAR_W))
                         .bg(fill(p.side))
@@ -1757,7 +1949,9 @@ impl Render for Shell {
             }
             None => row.child(
                 v_flex()
-                    .size_full()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
                     .child(
                         div()
                             .h(px(HEADER_H))
@@ -2882,6 +3076,49 @@ mod tests {
                 .as_deref(),
             Some("A.md"),
             "cmd-1 must switch back to tab 1"
+        );
+    }
+
+    #[test]
+    fn vault_monogram_formats_multi_word_and_single_word_names() {
+        assert_eq!(vault_monogram(std::path::Path::new("rnote-ext-demo")), "RE");
+        assert_eq!(vault_monogram(std::path::Path::new("notes")), "NO");
+        assert_eq!(vault_monogram(std::path::Path::new("")), "V");
+    }
+
+    #[gpui_kit::test]
+    fn vault_rail_auto_shows_with_two_vaults_and_toggles_via_action(cx: &mut TestAppContext) {
+        let (win, _ws) = window_at(1280.0, cx);
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        assert!(
+            vcx.debug_bounds("vault-rail").is_none(),
+            "hidden with 1 vault"
+        );
+
+        vcx.update(|window, cx| {
+            cx.global_mut::<Saved>().app.recent =
+                vec!["/vault".into(), "/tmp/rnote-ext-demo".into()];
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            vcx.debug_bounds("vault-rail").is_some(),
+            "visible with 2 vaults"
+        );
+
+        vcx.dispatch_action(crate::actions::ToggleVaultRail);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            vcx.debug_bounds("vault-rail").is_none(),
+            "ToggleVaultRail hides it"
+        );
+
+        vcx.dispatch_action(crate::actions::ToggleVaultRail);
+        vcx.run_until_parked();
+        vcx.update(|window, cx| window.draw(cx).clear(cx));
+        assert!(
+            vcx.debug_bounds("vault-rail").is_some(),
+            "ToggleVaultRail shows it again"
         );
     }
 }

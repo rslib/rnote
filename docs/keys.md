@@ -42,6 +42,7 @@ The code that binds them is `crates/rnote-app/src/actions.rs`, the editor's `on_
 | Cmd+Q | Quit after the open edits save |
 
 Cmd+K also lists "Open pane: <title>" for each `app.pane` of the extensions, and "Toggle Bottom Panel" when an extension has a bottom panel.
+Cmd+K also lists "Toggle Vault Rail" to show or hide the slim vault rail on the left (it shows automatically when 2 or more vaults exist).
 An extension keymap can bind `toggle-bottom-panel`.
 A pane with `onKey` gets the keys typed in it, except keys with Cmd.
 

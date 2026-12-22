@@ -36,6 +36,7 @@ gpui_kit::actions!(
         OpenHistory,
         ApplyHeldEdit,
         ToggleSidebar,
+        ToggleVaultRail,
         ToggleSourceMode,
         OpenDailyNote,
         InsertTemplate,
