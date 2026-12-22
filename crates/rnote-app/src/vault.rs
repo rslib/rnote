@@ -580,6 +580,21 @@ pub struct Vault {
     peeked: VecDeque<String>,
 }
 
+/// The Recent row of a change. Your own highlight saves have none, and an agent's, which
+/// Recent can undo, is named after its PDF.
+fn recent_entry(record: &ChangeRecord) -> Option<recent::Entry> {
+    let mut row = recent::entry(record)?;
+    if rnote_pdf::is_highlights_sidecar(&row.path) {
+        if !row.is_agent() {
+            return None;
+        }
+        let name = row.path.rsplit('/').next().unwrap_or(&row.path);
+        let name = name.strip_prefix('.').unwrap_or(name);
+        row.title = name.replace(".highlights.json", " highlights");
+    }
+    Some(row)
+}
+
 /// The file of `files` that a wiki link `target` goes to, as the engine resolves it.
 /// True for known binary file extensions that should not be read into the text editor.
 pub(crate) fn is_binary_path(path: &str) -> bool {
@@ -1304,6 +1319,14 @@ impl Vault {
         // Moves and deletes, the app's own included, take effect only here, in record
         // order: a reply could land after a later record and undo it.
         match record.kind.as_str() {
+            // The file list leaves out a sidecar, so no tree change tells its views.
+            "create" if rnote_pdf::is_highlights_sidecar(&record.path) => {
+                if !replay && self.notes.contains_key(&record.path) {
+                    self.read_note(&record.path, false, cx);
+                }
+                self.content_rev = self.content_rev.wrapping_add(1);
+                cx.notify();
+            }
             "create" => self.refresh_tree(cx),
             "delete" => {
                 self.forget(&record.path, cx);
@@ -1329,7 +1352,7 @@ impl Vault {
             }
             "write"
                 if rnote_pdf::is_pdf_path(&record.path)
-                    || record.path.ends_with(".pdf.highlights.md") =>
+                    || rnote_pdf::is_highlights_sidecar(&record.path) =>
             {
                 self.content_rev = self.content_rev.wrapping_add(1);
                 cx.notify();
@@ -1663,7 +1686,8 @@ impl Vault {
             let r = create.await;
             this.update(cx, |v, cx| match r {
                 Ok(w) => {
-                    if !v.files.contains(&path) {
+                    let listed = !rnote_pdf::is_highlights_sidecar(&path);
+                    if listed && !v.files.contains(&path) {
                         v.files = Arc::new(v.files.with_inserted(&path));
                         v.tree_rev += 1;
                     }
@@ -1984,7 +2008,7 @@ impl Vault {
             this.update(cx, |v, cx| {
                 recent::merge(
                     &mut v.recent,
-                    rows.iter().filter_map(recent::entry),
+                    rows.iter().filter_map(recent_entry),
                     recent::CAP,
                 );
                 cx.notify();
@@ -2169,7 +2193,7 @@ impl Vault {
 
     /// Adds a change to Recent and marks the backlinks it can change as stale.
     fn note_change(&mut self, record: &ChangeRecord, cx: &mut Context<Self>) {
-        recent::merge(&mut self.recent, recent::entry(record), recent::CAP);
+        recent::merge(&mut self.recent, recent_entry(record), recent::CAP);
         if record.writer.starts_with("agent:") && matches!(record.kind.as_str(), "write" | "create")
         {
             if self.agent_edits.len() == AGENT_EDITS_MAX {

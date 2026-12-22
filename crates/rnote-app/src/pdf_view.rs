@@ -1,6 +1,6 @@
 //! The `.pdf` pane: a toolbar over a continuous column of pages on flat paper. Pages
 //! near the current one render on the PDF service's workers, so a long file stays light.
-//! Highlights are drawn over the pages; the owner reads and writes their sidecar file.
+//! Highlights are drawn over the pages; the owner reads and writes their hidden sidecar.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -20,8 +20,8 @@ use gpui_kit::{
 };
 use rnote_pdf::{
     HighlightColor, HighlightKind, OutlineEntry, PageText, PdfHighlight, PdfMeta, PdfService,
-    RenderedPage, SearchHit, TintMode, next_highlight_id, scale_bucket, select_text_in_drag,
-    serialize_highlights, sidecar_path,
+    RenderedPage, SearchHit, TintMode, export_highlights_markdown, next_highlight_id, scale_bucket,
+    select_text_in_drag, serialize_highlights, sidecar_path,
 };
 
 use crate::finder::SEARCH_PAUSE;
@@ -60,8 +60,8 @@ const FIND_INPUT_W: f32 = 180.0;
 /// Room for "999 / 999", so the buttons hold still while the count changes.
 const FIND_COUNT_W: f32 = 64.0;
 const FIND_PAD: f32 = 10.0;
-/// Where down the viewport a match lands that the top of its page does not show.
-const FIND_REVEAL: f32 = 0.5;
+/// Where down the viewport a match or highlight lands that the top of its page does not show.
+const REVEAL: f32 = 0.5;
 const COLORS: [(&str, HighlightColor); 4] = [
     ("pdf-color-yellow", HighlightColor::Yellow),
     ("pdf-color-green", HighlightColor::Green),
@@ -79,8 +79,6 @@ pub enum PdfViewEvent {
         sidecar_path: String,
         content: String,
     },
-    /// Show the sidecar at this vault path.
-    OpenSidecar(String),
 }
 
 /// A press on a page that may become a highlight. Points are parts of the page.
@@ -140,7 +138,7 @@ enum SearchStatus {
     Failed,
 }
 
-fn swatch(color: HighlightColor) -> Color {
+pub(crate) fn swatch(color: HighlightColor) -> Color {
     Color::parse(color.hex()).unwrap_or(Palette::LIGHT.highlighter)
 }
 
@@ -399,14 +397,41 @@ impl PdfView {
     /// Scrolls to the page of highlight `id` and marks it. Before the highlights have
     /// loaded the jump waits for them.
     pub fn jump_to_highlight(&mut self, id: &str, cx: &mut Context<Self>) {
-        match self.highlights.iter().find(|h| h.id == id).map(|h| h.page) {
-            Some(page) => {
+        let found = self.highlights.iter().find(|h| h.id == id);
+        match found.map(|h| (h.page, h.rects.first().map_or(0.0, |r| r[1]))) {
+            Some((page, top)) => {
                 self.active_highlight = Some(id.to_string());
-                self.jump_to_page(page, cx);
+                self.reveal(page, top, cx);
             }
             None if !self.loaded => self.pending_highlight = Some(id.to_string()),
             None => {}
         }
+    }
+
+    /// The wiki link to highlight `id` of this file.
+    pub fn highlight_link(&self, id: &str) -> String {
+        format!("[[{}#{id}]]", self.rel_path)
+    }
+
+    /// The highlights as plain Markdown, for the clipboard.
+    pub fn highlights_markdown(&self) -> String {
+        export_highlights_markdown(&self.rel_path, &self.highlights)
+    }
+
+    /// Removes highlight `id` and saves. A typed comment of an open one is saved first.
+    pub fn delete_highlight(&mut self, id: &str, cx: &mut Context<Self>) {
+        if matches!(&self.popup, Some(p) if matches!(p.target, PopupTarget::Saved { .. })) {
+            self.close_popup(cx);
+        }
+        let Some(idx) = self.highlights.iter().position(|h| h.id == id) else {
+            return;
+        };
+        self.highlights.remove(idx);
+        if self.active_highlight.as_deref() == Some(id) {
+            self.active_highlight = None;
+        }
+        self.save(cx);
+        cx.notify();
     }
 
     pub fn outline(&self) -> &[OutlineEntry] {
@@ -904,19 +929,16 @@ impl PdfView {
         cx.notify();
     }
 
-    fn delete(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if idx < self.highlights.len() {
-            self.highlights.remove(idx);
-        }
+    fn delete(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.delete_highlight(id, cx);
         self.active_highlight = None;
         self.dismiss(window, cx);
-        self.save(cx);
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
         cx.emit(PdfViewEvent::SaveHighlights {
             sidecar_path: sidecar_path(&self.rel_path),
-            content: serialize_highlights(&self.rel_path, &self.highlights),
+            content: serialize_highlights(&self.highlights),
         });
     }
 
@@ -1059,6 +1081,11 @@ impl PdfView {
             return;
         };
         let (page, top) = (hit.page, hit.rects.first().map_or(0.0, |r| r[1]));
+        self.reveal(page, top, cx);
+    }
+
+    /// Goes to `page`, then scrolls down until the part `top` of it is in view.
+    fn reveal(&mut self, page: usize, top: f32, cx: &mut Context<Self>) {
         self.jump_to_page(page, cx);
         let view_h = self.scroll_handle.bounds().size.height.as_f32();
         let Some(m) = &self.meta else {
@@ -1068,10 +1095,10 @@ impl PdfView {
             return;
         };
         let down = PAGE_GAP + top * size[1] * self.zoom;
-        if view_h > 0.0 && down > view_h * FIND_REVEAL {
+        if view_h > 0.0 && down > view_h * REVEAL {
             let off = self.scroll_handle.offset();
             self.scroll_handle
-                .set_offset(point(off.x, off.y - px(down - view_h * FIND_REVEAL)));
+                .set_offset(point(off.x, off.y - px(down - view_h * REVEAL)));
             self.ensure_pages(cx);
         }
     }
@@ -1320,15 +1347,11 @@ impl PdfView {
                 cx,
             ));
         }
-        let notes = match self.highlights.len() {
-            0 => "Notes".to_string(),
-            n => format!("Notes ({n})"),
-        };
         row.child(self.act(
-            self.button("pdf-notes", notes, false, p),
+            self.button("pdf-copy-markdown", "Copy Markdown", false, p),
             |t, cx| {
                 t.close_popup(cx);
-                cx.emit(PdfViewEvent::OpenSidecar(sidecar_path(&t.rel_path)));
+                cx.write_to_clipboard(ClipboardItem::new_string(t.highlights_markdown()));
             },
             cx,
         ))
@@ -1440,7 +1463,7 @@ impl PdfView {
                     HighlightKind::Area if hl.quote.is_empty() => "Area highlight".to_string(),
                     _ => hl.quote.clone(),
                 };
-                (&hl.rects, Some(quote), Some((*idx, id.clone())))
+                (&hl.rects, Some(quote), Some(id.clone()))
             }
         };
         let left = rects.iter().map(|r| r[0]).fold(1.0_f32, f32::min);
@@ -1477,8 +1500,8 @@ impl PdfView {
                     Self::dismiss,
                     cx,
                 )),
-            Some((idx, id)) => {
-                let link = format!("[[{}#{id}]]", self.rel_path);
+            Some(id) => {
+                let link = self.highlight_link(&id);
                 actions
                     .child(Self::pop_act(
                         action("pdf-copy-link", "Copy link", p),
@@ -1489,7 +1512,7 @@ impl PdfView {
                     ))
                     .child(Self::pop_act(
                         action("pdf-delete", "Delete", p),
-                        move |this, window, cx| this.delete(idx, window, cx),
+                        move |this, window, cx| this.delete(&id, window, cx),
                         cx,
                     ))
             }
@@ -2077,7 +2100,7 @@ mod tests {
         else {
             panic!("no save: {:?}", log.borrow());
         };
-        assert_eq!(sidecar_path, "paper.pdf.highlights.md");
+        assert_eq!(sidecar_path, ".paper.pdf.highlights.json");
         let held = highlights(view, cx);
         let parsed = parse_highlights(&content);
         assert_eq!(parsed.len(), held.len(), "{content}");
@@ -2112,7 +2135,8 @@ mod tests {
 
         let held = highlights(&view, cx);
         assert_eq!(held.len(), 1);
-        assert_eq!(held[0].id, "hl-1");
+        let id = held[0].id.clone();
+        assert!(id.starts_with("hl-") && id.len() == 9, "{id}");
         assert_eq!(held[0].quote, "One");
         assert_eq!(held[0].kind, HighlightKind::Text);
         assert_eq!(held[0].color, HighlightColor::Yellow);
@@ -2122,12 +2146,10 @@ mod tests {
             x > 0.05 && y > 0.2 && x + w < 0.4 && y + h < 0.45,
             "{held:?}"
         );
-        assert!(saved(&view, &log, cx).contains("> One"));
+        assert!(saved(&view, &log, cx).contains("\"quote\": \"One\""));
         assert!(cx.debug_bounds("pdf-save").is_none(), "the popover closed");
-        assert!(
-            cx.debug_bounds("pdf-hl-hl-1").is_some(),
-            "drawn on the page"
-        );
+        let mark: &'static str = Box::leak(format!("pdf-hl-{id}").into_boxed_str());
+        assert!(cx.debug_bounds(mark).is_some(), "drawn on the page");
     }
 
     #[gpui_kit::test]
@@ -2248,11 +2270,33 @@ mod tests {
             assert_eq!(v.current_page(), 2);
             assert_eq!(v.active_highlight(), Some("hl-2"));
         });
-        press("pdf-notes", cx);
+        assert!(log.borrow().is_empty(), "a jump saves nothing");
+    }
+
+    #[gpui_kit::test]
+    fn copy_markdown_copies_clean_markdown_and_delete_by_id_saves(cx: &mut TestAppContext) {
+        let (_dir, path) = pdf_on_disk();
+        let (view, log, cx) = open_logged(path, cx);
+        view.update(cx, |v, cx| {
+            v.set_highlights(vec![area_on_page_1("hl-1")], cx)
+        });
+        draw(cx);
+        press("pdf-copy-markdown", cx);
+        let copied = cx
+            .update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+            .unwrap();
         assert_eq!(
-            log.borrow().last(),
-            Some(&PdfViewEvent::OpenSidecar("paper.pdf.highlights.md".into()))
+            copied,
+            "# paper\n\n> [Area highlight] \u{2014} [[paper.pdf#hl-1|p. 1]]\n\nfirst\n"
         );
+        assert!(!copied.contains("<!--"));
+        assert!(log.borrow().is_empty(), "a copy saves nothing");
+
+        view.update(cx, |v, cx| v.delete_highlight("hl-gone", cx));
+        assert!(log.borrow().is_empty());
+        view.update(cx, |v, cx| v.delete_highlight("hl-1", cx));
+        assert!(highlights(&view, cx).is_empty());
+        assert!(parse_highlights(&saved(&view, &log, cx)).is_empty());
     }
 
     #[gpui_kit::test]

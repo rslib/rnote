@@ -22,7 +22,7 @@ use rnote_core::{
     FillStyle, ShapeKind, StrokeStyle, board_bounds, import_excalidraw, import_json_canvas,
     parse_board,
 };
-use rnote_pdf::{PdfService, PdfTarget, TintMode, parse_highlights, parse_pdf_subpath};
+use rnote_pdf::{PdfService, PdfTarget, TintMode, parse_pdf_subpath};
 
 use crate::board_markdown;
 use crate::board_rough::{
@@ -39,7 +39,7 @@ use crate::paths::Paths;
 use crate::pdf_view::render_image;
 use crate::style::{MEDIUM, SMALL_PX, UI_PX};
 use crate::theme::{Color, Look, Palette, fill, tint};
-use crate::workspace::{read_vault_head, resolve_vault_pdf};
+use crate::workspace::{find_highlight, resolve_vault_pdf};
 
 pub const ZOOM_MIN: f32 = 0.25;
 pub const ZOOM_MAX: f32 = 3.0;
@@ -935,10 +935,9 @@ const FILE_SIZE: (f32, f32) = (280.0, 200.0);
 
 const PDF_THUMBS: usize = 32;
 const PDF_PAGE_SCALE: f32 = 1.5;
-const PDF_CROP_SCALE: f32 = 2.0;
+pub(crate) const PDF_CROP_SCALE: f32 = 2.0;
 /// The room kept around a highlight on its card, as a fraction of the page.
 const PDF_CROP_MARGIN: f32 = 0.04;
-const SIDECAR_MAX_BYTES: usize = 4 << 20;
 /// How far each of several dropped files sits from the one before, in board units.
 pub const DROP_STEP: f32 = 32.0;
 
@@ -1335,7 +1334,7 @@ fn pdf_caption(base: &str, sub: Option<&str>, missing: bool) -> String {
     format!("{name} \u{b7} {at}")
 }
 
-fn card_tint(cx: &App) -> TintMode {
+pub(crate) fn card_tint(cx: &App) -> TintMode {
     if cx.try_global::<Look>().is_some_and(Look::is_dark) {
         TintMode::Tint
     } else {
@@ -1344,7 +1343,7 @@ fn card_tint(cx: &App) -> TintMode {
 }
 
 /// The `[x, y, w, h]` that holds all of `rects` and the margin, inside the page.
-fn crop_around(rects: &[[f32; 4]]) -> Option<[f32; 4]> {
+pub(crate) fn crop_around(rects: &[[f32; 4]]) -> Option<[f32; 4]> {
     let [x0, y0, x1, y1] = rects
         .iter()
         .map(|&[x, y, w, h]| [x, y, x + w, y + h])
@@ -1377,8 +1376,7 @@ fn plan_shot(root: &Path, card: &str) -> Result<PdfShot, String> {
     match sub.and_then(parse_pdf_subpath) {
         Some(PdfTarget::Page(n)) => page = n,
         Some(PdfTarget::Highlight(id)) => {
-            let found = read_vault_head(root, &rnote_pdf::sidecar_path(base), SIDECAR_MAX_BYTES)
-                .and_then(|text| parse_highlights(&text).into_iter().find(|h| h.id == id))
+            let found = find_highlight(root, base, &id)
                 .and_then(|h| Some((h.page, crop_around(&h.rects)?)));
             match found {
                 Some((n, rect)) => (page, crop) = (n, Some(rect)),
@@ -6752,19 +6750,16 @@ mod tests {
         assert_eq!((shot.page, shot.crop, shot.missing), (1, None, true));
         let before = shown(thumb(&view, "paper.pdf#page=2", cx).0);
 
-        let side = rnote_pdf::serialize_highlights(
-            "paper.pdf",
-            &[rnote_pdf::PdfHighlight {
-                id: "hl-1".into(),
-                page: 2,
-                kind: rnote_pdf::HighlightKind::Area,
-                color: rnote_pdf::HighlightColor::Yellow,
-                rects: vec![[0.02, 0.2, 0.3, 0.1], [0.1, 0.35, 0.4, 0.05]],
-                quote: String::new(),
-                comment: None,
-            }],
-        );
-        std::fs::write(dir.path().join("paper.pdf.highlights.md"), side).unwrap();
+        let side = rnote_pdf::serialize_highlights(&[rnote_pdf::PdfHighlight {
+            id: "hl-1".into(),
+            page: 2,
+            kind: rnote_pdf::HighlightKind::Area,
+            color: rnote_pdf::HighlightColor::Yellow,
+            rects: vec![[0.02, 0.2, 0.3, 0.1], [0.1, 0.35, 0.4, 0.05]],
+            quote: String::new(),
+            comment: None,
+        }]);
+        std::fs::write(dir.path().join(".paper.pdf.highlights.json"), side).unwrap();
         let moved = BoardContext {
             vault_rev: 1,
             ..ctx.clone()

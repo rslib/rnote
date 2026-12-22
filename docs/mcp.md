@@ -90,15 +90,15 @@ Wait for the user to approve it before you send edits that depend on it.
 Five tools let an agent inspect, search and highlight `.pdf` files inside a vault.
 Each tool rejects empty, absolute, `.`/`..`, symlink and non-`.pdf` paths.
 Before reading a PDF from disk, the server checks that the engine's `list` shows it, so `read` rules hide restricted PDFs.
-Highlights live in the `<pdf>.highlights.md` sidecar note and go through the engine for read rules, conflicts, suggestions and history.
+Highlights live in the hidden `.<name>.pdf.highlights.json` sidecar next to the PDF and go through the engine for read rules, conflicts, suggestions and history.
 
 | Tool | What it does |
 |---|---|
 | `pdf_outline` | Returns `{ path, page_count, outline }` with `{ title, page, depth }` entries. |
 | `pdf_read_pages` | Reads 1-based `from_page..=to_page` (`to_page` defaults to `from_page`). Caps at 20 pages per call and 64 KiB of UTF-8 text per page. Returns `{ path, page_count, pages: [{ page, text }] }`. |
 | `pdf_search` | Searches for a non-empty `query` with `limit` (default 20, max 100). Returns `{ path, hits: [{ page, snippet, rects }] }`. |
-| `pdf_highlights` | Reads and parses `<pdf>.highlights.md`. Returns `{ path, sidecar_path, highlights: [{ id, page, kind, color, rects, quote, comment }] }`, or an empty list when no sidecar exists. |
-| `pdf_add_highlight` | Validates `page`, `kind` (`text` default or `area`), `color` (`yellow` default, `green`, `blue` or `red`) and normalized `[x, y, w, h]` `rects` in `0.0..=1.0`. Appends a highlight to `<pdf>.highlights.md` through the engine, keeping existing prose and returning `status: "pending_suggestion"` when a rule asks for approval. |
+| `pdf_highlights` | Reads and parses `.<name>.pdf.highlights.json`. Returns `{ path, sidecar_path, highlights: [{ id, page, kind, color, rects, quote, comment }] }`, or an empty list when no sidecar exists. |
+| `pdf_add_highlight` | Validates `page`, `kind` (`text` default or `area`), `color` (`yellow` default, `green`, `blue` or `red`) and normalized `[x, y, w, h]` `rects` in `0.0..=1.0`. Appends a highlight to `.<name>.pdf.highlights.json` through the engine and returns `status: "pending_suggestion"` when a rule asks for approval. |
 
 ## Other ways to do it
 

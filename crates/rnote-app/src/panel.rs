@@ -1,21 +1,24 @@
 //! The right panel: Outline, Links, Tags and the local Graph for the active note and vault.
+//! A PDF has its Outline and Highlights, and no Graph.
 
 use std::collections::HashSet;
 
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, ContentMask, Context, CursorStyle, Entity, EntityId, EventEmitter,
-    FocusHandle, Focusable, Subscription, Window, WindowControlArea, canvas, div, point, px,
+    AnyElement, App, ClickEvent, ClipboardItem, ContentMask, Context, CursorStyle, Entity,
+    EntityId, EventEmitter, FocusHandle, Focusable, Subscription, Window, WindowControlArea,
+    canvas, div, point, px, transparent_black,
 };
 use rnote_client::proto::Op;
-use rnote_pdf::OutlineEntry;
+use rnote_pdf::{HighlightColor, HighlightKind, OutlineEntry, PdfHighlight};
 use serde::Deserialize;
 
 use crate::actions::OpenGraph;
 use crate::engine::EngineError;
 use crate::fonts::UI;
 use crate::graph_view::{LOCAL_RADIUS, dot, label, local_graph, paint_edge};
+use crate::pdf_view::{PdfView, swatch};
 use crate::style::{HEADER_H, MEDIUM, SMALL_PX, UI_LINE, UI_PX, UNDERLINE};
 use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::{EngineHandle, NoteBody, Vault};
@@ -33,6 +36,17 @@ const GRAPH_W: f32 = PANEL_W - 2.0 * PAD_X - 1.0;
 const GRAPH_SHOWN: usize = 10;
 const GRAPH_LABEL_W: f32 = 64.0;
 const GRAPH_EDGE: f32 = 0.25;
+const HIGHLIGHT_BAR: f32 = 3.0;
+const HIGHLIGHT_DOT: f32 = 6.0;
+const HIGHLIGHT_GAP: f32 = 8.0;
+/// The color filters of the Highlights tab, with the ids of their buttons.
+const FILTERS: [(&str, &str, Option<HighlightColor>); 5] = [
+    ("hl-filter-all", "All", None),
+    ("hl-filter-yellow", "Yellow", Some(HighlightColor::Yellow)),
+    ("hl-filter-green", "Green", Some(HighlightColor::Green)),
+    ("hl-filter-blue", "Blue", Some(HighlightColor::Blue)),
+    ("hl-filter-red", "Red", Some(HighlightColor::Red)),
+];
 
 /// Events emitted by [`RightPanel`] for the shell to route to the sidebar or workspace.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +61,7 @@ pub enum RightPanelEvent {
 pub enum PanelTab {
     #[default]
     Outline,
+    Highlights,
     Links,
     Tags,
     Graph,
@@ -123,6 +138,8 @@ pub struct RightPanel {
     vault: Entity<Vault>,
     workspace: Entity<Workspace>,
     tab: PanelTab,
+    /// The one color the Highlights tab lists; `None` lists all.
+    color: Option<HighlightColor>,
     focus: FocusHandle,
     tags: Vec<String>,
     tags_stale: bool,
@@ -182,6 +199,7 @@ impl RightPanel {
             vault,
             workspace,
             tab: PanelTab::default(),
+            color: None,
             focus: cx.focus_handle(),
             tags: Vec::new(),
             tags_stale: true,
@@ -215,6 +233,16 @@ impl RightPanel {
             self.tags_stale = true;
         }
         cx.notify();
+    }
+
+    /// The tab to show: a PDF has no Graph and another tab has no Highlights, so each
+    /// shows the Outline there and comes back with its pane.
+    fn shown_tab(&self, pdf: bool) -> PanelTab {
+        match self.tab {
+            PanelTab::Highlights if !pdf => PanelTab::Outline,
+            PanelTab::Graph if pdf => PanelTab::Outline,
+            tab => tab,
+        }
     }
 
     /// The files the outgoing links of the parsed note go to, resolved again only
@@ -362,12 +390,14 @@ impl RightPanel {
         &self,
         label: &'static str,
         tab: PanelTab,
+        shown: PanelTab,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let active = self.tab == tab;
+        let active = shown == tab;
         div()
             .id(label)
+            .debug_selector(move || format!("panel-tab-{label}"))
             .h_full()
             .flex()
             .items_center()
@@ -425,6 +455,188 @@ impl RightPanel {
                         .into_any_element(),
                     None => row.into_any_element(),
                 }
+            }))
+            .into_any_element()
+    }
+
+    fn render_highlights(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+        let none = "No highlights yet. Drag on the PDF to highlight.";
+        let Some(view) = self.workspace.read(cx).active_pdf() else {
+            return empty_state(none, p);
+        };
+        let mut all: Vec<PdfHighlight> = view.read(cx).highlights().to_vec();
+        if all.is_empty() {
+            return empty_state(none, p);
+        }
+        // By page, then from the top of the page down.
+        let at = |h: &PdfHighlight| h.rects.first().map_or((0.0, 0.0), |r| (r[1], r[0]));
+        all.sort_by(|a, b| {
+            let ((ay, ax), (by, bx)) = (at(a), at(b));
+            a.page
+                .cmp(&b.page)
+                .then(ay.total_cmp(&by))
+                .then(ax.total_cmp(&bx))
+        });
+        let filters = h_flex()
+            .w_full()
+            .flex_wrap()
+            .gap(px(HIGHLIGHT_GAP))
+            .text_size(px(SMALL_PX))
+            .children(FILTERS.map(|(id, label, color)| self.filter(id, label, color, p, cx)));
+        let export = div()
+            .id("panel-highlights-export")
+            .debug_selector(|| "panel-highlights-export".into())
+            .py(px(HIGHLIGHT_GAP))
+            .border_b_1()
+            .border_color(fill(p.hairline))
+            .cursor_pointer()
+            .text_size(px(SMALL_PX))
+            .text_color(fill(p.muted))
+            .hover(move |d| d.text_color(fill(p.ink)))
+            .child("Copy Markdown")
+            .on_click(cx.listener({
+                let view = view.clone();
+                move |_, _, _, cx| {
+                    let markdown = view.read(cx).highlights_markdown();
+                    cx.write_to_clipboard(ClipboardItem::new_string(markdown));
+                }
+            }));
+        let color = self.color;
+        let rows: Vec<AnyElement> = all
+            .into_iter()
+            .filter(|h| color.is_none_or(|c| c == h.color))
+            .enumerate()
+            .map(|(i, h)| self.highlight_row(i, h, &view, p, cx))
+            .collect();
+        let empty = rows.is_empty().then(|| {
+            let name = color.map_or("", HighlightColor::name);
+            empty_state(format!("No {name} highlights."), p)
+        });
+        v_flex()
+            .w_full()
+            .child(filters)
+            .child(export)
+            .children(rows)
+            .children(empty)
+            .into_any_element()
+    }
+
+    fn filter(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        color: Option<HighlightColor>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let active = self.color == color;
+        h_flex()
+            .id(id)
+            .debug_selector(move || id.to_string())
+            .items_center()
+            .gap(px(4.0))
+            .cursor_pointer()
+            .border_b_1()
+            .border_color(if active {
+                fill(p.ink)
+            } else {
+                transparent_black()
+            })
+            .text_color(if active { fill(p.ink) } else { fill(p.muted) })
+            .hover(move |d| d.text_color(fill(p.ink)))
+            .children(color.map(|c| {
+                div()
+                    .flex_none()
+                    .size(px(HIGHLIGHT_DOT))
+                    .rounded_full()
+                    .bg(fill(swatch(c)))
+                    .border_1()
+                    .border_color(tint(p.ink, ROW_HOVER))
+            }))
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.color = color;
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    /// The quote, comment, page and actions of highlight `h`; a click jumps to it.
+    fn highlight_row(
+        &self,
+        i: usize,
+        h: PdfHighlight,
+        view: &Entity<PdfView>,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let area = h.kind == HighlightKind::Area && h.quote.is_empty();
+        let quote = if area {
+            "[Area highlight]".to_string()
+        } else {
+            h.quote
+        };
+        let action = |id: &'static str, label: &'static str| {
+            div()
+                .id((id, i))
+                .debug_selector(move || format!("{id}-{i}"))
+                .cursor_pointer()
+                .hover(move |d| d.text_color(fill(p.ink)))
+                .child(label)
+        };
+        let link = view.read(cx).highlight_link(&h.id);
+        let copy = action("panel-highlight-copy", "Copy").on_click(move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
+            cx.stop_propagation();
+        });
+        let (id, view) = (h.id.clone(), view.clone());
+        let delete = action("panel-highlight-delete", "Delete").on_click(move |_, _, cx| {
+            view.update(cx, |v, cx| v.delete_highlight(&id, cx));
+            cx.stop_propagation();
+        });
+        let body = v_flex()
+            .w_full()
+            .min_w_0()
+            .pl(px(HIGHLIGHT_GAP))
+            .border_l(px(HIGHLIGHT_BAR))
+            .border_color(fill(swatch(h.color)))
+            .child(
+                div()
+                    .line_clamp(3)
+                    .when(area, |d| d.text_color(fill(p.muted)))
+                    .child(quote),
+            )
+            .children(h.comment.map(|c| {
+                div()
+                    .italic()
+                    .line_clamp(3)
+                    .text_color(fill(p.muted))
+                    .child(c)
+            }))
+            .child(
+                h_flex()
+                    .w_full()
+                    .gap(px(HIGHLIGHT_GAP))
+                    .text_size(px(SMALL_PX))
+                    .text_color(fill(p.muted))
+                    .child(div().flex_1().child(format!("p. {}", h.page)))
+                    .child(copy)
+                    .child(delete),
+            );
+        let id = h.id;
+        div()
+            .id(("panel-highlight", i))
+            .debug_selector(move || format!("panel-highlight-{i}"))
+            .w_full()
+            .py(px(HIGHLIGHT_GAP))
+            .border_b_1()
+            .border_color(fill(p.hairline))
+            .cursor_pointer()
+            .hover(move |d| d.bg(tint(p.ink, ROW_HOVER)))
+            .child(body)
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.workspace
+                    .update(cx, |w, cx| w.jump_active_pdf_highlight(&id, cx));
             }))
             .into_any_element()
     }
@@ -688,11 +900,18 @@ impl Render for RightPanel {
         let p = cx.global::<Look>().palette;
         self.watch_editor(cx);
         let path = self.active_path(cx);
-        if self.tab != PanelTab::Tags {
+        let pdf = self
+            .workspace
+            .read(cx)
+            .current()
+            .is_some_and(rnote_pdf::is_pdf_path);
+        let tab = self.shown_tab(pdf);
+        if tab != PanelTab::Tags {
             self.refresh_parsed(cx);
         }
-        let body = match self.tab {
+        let body = match tab {
             PanelTab::Outline => self.render_outline(p, cx),
+            PanelTab::Highlights => self.render_highlights(p, cx),
             PanelTab::Links => self.render_links(path.as_deref(), p, cx),
             PanelTab::Tags => self.render_tags(p, cx),
             PanelTab::Graph => self.render_graph(path.as_deref(), p, cx),
@@ -721,10 +940,17 @@ impl Render for RightPanel {
                     .border_b_1()
                     .border_color(fill(p.hairline))
                     .window_control_area(WindowControlArea::Drag)
-                    .child(self.tab_button("Outline", PanelTab::Outline, p, cx))
-                    .child(self.tab_button("Links", PanelTab::Links, p, cx))
-                    .child(self.tab_button("Tags", PanelTab::Tags, p, cx))
-                    .child(self.tab_button("Graph", PanelTab::Graph, p, cx)),
+                    .child(self.tab_button("Outline", PanelTab::Outline, tab, p, cx))
+                    .children(
+                        pdf.then(|| {
+                            self.tab_button("Highlights", PanelTab::Highlights, tab, p, cx)
+                        }),
+                    )
+                    .child(self.tab_button("Links", PanelTab::Links, tab, p, cx))
+                    .child(self.tab_button("Tags", PanelTab::Tags, tab, p, cx))
+                    .children(
+                        (!pdf).then(|| self.tab_button("Graph", PanelTab::Graph, tab, p, cx)),
+                    ),
             )
             .child(
                 v_flex()

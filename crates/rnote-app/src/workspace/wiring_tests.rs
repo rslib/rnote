@@ -15,6 +15,7 @@ use super::windows::{draw, setup_at, window_at};
 use super::*;
 use crate::editor::{MarginKind, MarginMark};
 use crate::graph_view::GRAPH_PATH;
+use crate::panel::{PanelTab, RightPanel};
 use crate::shell::Shell;
 use crate::vault::text_hash;
 
@@ -1423,30 +1424,48 @@ fn the_right_panel_lists_the_pdf_outline_and_a_click_jumps(cx: &mut TestAppConte
     assert_eq!(view.read_with(vcx, |v, _| v.current_page()), 2);
 }
 
-const DOC_NOTES: &str = "doc.pdf.highlights.md";
+const DOC_SIDE: &str = ".doc.pdf.highlights.json";
 
-fn doc_highlight(comment: &str) -> String {
-    rnote_pdf::serialize_highlights(
-        "doc.pdf",
-        &[rnote_pdf::PdfHighlight {
-            id: "hl-1".into(),
-            page: 2,
-            kind: rnote_pdf::HighlightKind::Area,
-            color: rnote_pdf::HighlightColor::Blue,
-            rects: vec![[0.2, 0.3, 0.4, 0.2]],
-            quote: String::new(),
-            comment: Some(comment.into()),
-        }],
-    )
+fn highlight(id: &str, page: usize, comment: &str) -> rnote_pdf::PdfHighlight {
+    rnote_pdf::PdfHighlight {
+        id: id.into(),
+        page,
+        kind: rnote_pdf::HighlightKind::Area,
+        color: rnote_pdf::HighlightColor::Blue,
+        rects: vec![[0.2, 0.3, 0.4, 0.2]],
+        quote: String::new(),
+        comment: Some(comment.into()),
+    }
 }
 
+fn doc_highlight(comment: &str) -> String {
+    rnote_pdf::serialize_highlights(&[highlight("hl-1", 2, comment)])
+}
+
+/// The file list leaves out the sidecar, as the app's list does.
 fn noted_pdf_vault(cx: &mut TestAppContext) -> Dir {
     let d = pdf_vault(cx);
-    std::fs::write(d.root.join(DOC_NOTES), doc_highlight("on disk")).unwrap();
-    d.vault.update(cx, |v, _| {
-        v.files = Arc::new(["A.md", "doc.pdf", DOC_NOTES].iter().collect());
-    });
+    std::fs::write(d.root.join(DOC_SIDE), doc_highlight("on disk")).unwrap();
     d
+}
+
+fn record(d: &Dir, kind: &str, path: &str, writer: &str, seq: i64, cx: &mut TestAppContext) {
+    let record = ChangeRecord {
+        id: seq,
+        group: None,
+        kind: kind.into(),
+        path: path.into(),
+        path2: None,
+        parent: None,
+        new: None,
+        writer: writer.into(),
+        reason: None,
+        time_ms: seq,
+        state: "done".into(),
+        seq: Some(seq),
+    };
+    d.vault.update(cx, |v, cx| v.on_change(record, false, cx));
+    draw(d.w, cx);
 }
 
 fn comments(view: &Entity<crate::pdf_view::PdfView>, cx: &mut TestAppContext) -> Vec<String> {
@@ -1475,83 +1494,277 @@ fn a_highlight_link_opens_the_pdf_at_the_highlight(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_changed_or_deleted_sidecar_updates_the_open_pdf(cx: &mut TestAppContext) {
-    let d = noted_pdf_vault(cx);
+fn a_new_changed_or_deleted_sidecar_updates_the_open_pdf(cx: &mut TestAppContext) {
+    let d = pdf_vault(cx);
     d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
     draw(d.w, cx);
     let view = pdf_view(&d, cx);
-    assert_eq!(comments(&view, cx), ["on disk"]);
+    assert!(view.read_with(cx, |v, _| v.highlights().is_empty()));
 
-    let new = doc_highlight("from an agent");
+    std::fs::write(d.root.join(DOC_SIDE), doc_highlight("made by an agent")).unwrap();
+    record(&d, "create", DOC_SIDE, "agent:claude", 1, cx);
+    assert_eq!(comments(&view, cx), ["made by an agent"]);
+    assert!(
+        !d.vault.read_with(cx, |v, _| v.files.contains(DOC_SIDE)),
+        "the sidecar stays out of the file list"
+    );
+
+    let new = doc_highlight("changed by an agent");
     d.vault.update(cx, |v, cx| {
         v.notes.insert(
-            DOC_NOTES.into(),
+            DOC_SIDE.into(),
             NoteBody::Text(new.clone().into(), text_hash(&new).into()),
         );
         cx.notify();
     });
     draw(d.w, cx);
-    assert_eq!(comments(&view, cx), ["from an agent"]);
+    assert_eq!(comments(&view, cx), ["changed by an agent"]);
 
-    d.vault.update(cx, |v, cx| {
-        v.notes.remove(DOC_NOTES);
-        v.files = Arc::new(["A.md", "doc.pdf"].iter().collect());
-        cx.notify();
-    });
-    draw(d.w, cx);
+    std::fs::remove_file(d.root.join(DOC_SIDE)).unwrap();
+    record(&d, "delete", DOC_SIDE, "external", 2, cx);
     assert!(view.read_with(cx, |v, _| v.highlights().is_empty()));
 }
 
 #[gpui_kit::test]
-fn the_notes_of_a_pdf_open_beside_it(cx: &mut TestAppContext) {
+fn recent_leaves_out_your_highlight_saves_and_names_an_agents(cx: &mut TestAppContext) {
     let d = noted_pdf_vault(cx);
+    record(&d, "write", DOC_SIDE, "app", 1, cx);
+    assert!(d.vault.read_with(cx, |v, _| v.recent.is_empty()));
+    record(&d, "write", DOC_SIDE, "agent:claude", 2, cx);
+    let titles: Vec<String> = d.vault.read_with(cx, |v, _| {
+        v.recent.iter().map(|e| e.title.clone()).collect()
+    });
+    assert_eq!(titles, ["doc.pdf highlights"]);
+}
+
+/// Sends a save of one highlight from the view of the open PDF.
+fn save_changed(d: &Dir, cx: &mut TestAppContext) {
     d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
     draw(d.w, cx);
-    let view = pdf_view(&d, cx);
-    until_pdf_opens(&d, &view, cx);
-    let ask = |cx: &mut TestAppContext| {
-        view.update(cx, |_, cx| {
-            cx.emit(crate::pdf_view::PdfViewEvent::OpenSidecar(DOC_NOTES.into()))
-        });
-        draw(d.w, cx);
-    };
-
-    ask(cx);
-    let beside = d.ws.read_with(cx, |w, _| {
-        assert_ne!(w.layout.focused, 0, "a split");
-        assert_eq!(w.layout.focused_pane().tabs, [DOC_NOTES]);
-        assert_eq!(w.layout.pane(0).unwrap().tabs, ["doc.pdf"]);
-        w.layout.focused
+    let view = pdf_view(d, cx);
+    until_pdf_opens(d, &view, cx);
+    view.update(cx, |_, cx| {
+        cx.emit(crate::pdf_view::PdfViewEvent::SaveHighlights {
+            sidecar_path: DOC_SIDE.into(),
+            content: doc_highlight("changed"),
+        })
     });
-    d.ws.update(cx, |w, cx| w.focus_pane(0, cx));
-    ask(cx);
-    d.ws.read_with(cx, |w, _| {
-        assert_eq!(w.layout.focused, beside, "the pane that has the notes");
-        assert_eq!(w.layout.rects().len(), 2);
-    });
+    draw(d.w, cx);
 }
 
 #[gpui_kit::test]
 fn a_highlight_change_that_cannot_be_written_says_so(cx: &mut TestAppContext) {
     let d = noted_pdf_vault(cx);
+    save_changed(&d, cx);
+    let error = cx.read(|cx| d.vault.read(cx).error.clone());
+    assert_eq!(
+        error.as_deref(),
+        Some("Cannot save .doc.pdf.highlights.json.")
+    );
+    assert_eq!(
+        std::fs::read_to_string(d.root.join(DOC_SIDE)).unwrap(),
+        doc_highlight("on disk"),
+        "the file is as it was"
+    );
+}
+
+#[gpui_kit::test]
+fn a_sidecar_that_does_not_read_whole_is_not_written_over(cx: &mut TestAppContext) {
+    let d = pdf_vault(cx);
+    let newer = r#"{"version":2,"highlights":[]}"#;
+    std::fs::write(d.root.join(DOC_SIDE), newer).unwrap();
+    save_changed(&d, cx);
+    let error = cx.read(|cx| d.vault.read(cx).error.clone()).unwrap();
+    assert!(error.contains("cannot read"), "{error}");
+    assert_eq!(
+        std::fs::read_to_string(d.root.join(DOC_SIDE)).unwrap(),
+        newer
+    );
+}
+
+#[test]
+fn a_write_is_safe_only_over_a_blank_or_fully_read_sidecar() {
+    assert!(keeps_all_highlights(""));
+    assert!(keeps_all_highlights(&doc_highlight("x")));
+    for text in [
+        "{not json",
+        r#"{"version":2,"highlights":[]}"#,
+        r#"{"version":1,"highlights":[{"id":"hl-1"}]}"#,
+    ] {
+        assert!(!keeps_all_highlights(text), "{text}");
+    }
+}
+
+fn panel_window<'a>(
+    d: &Dir,
+    cx: &'a mut TestAppContext,
+) -> (Entity<RightPanel>, &'a mut VisualTestContext) {
+    let (vault, ws) = (d.vault.clone(), d.ws.clone());
+    cx.add_window_view(|_, cx| RightPanel::new(vault, ws, cx))
+}
+
+fn redraw(vcx: &mut VisualTestContext) {
+    vcx.run_until_parked();
+    vcx.update(|window, cx| window.draw(cx).clear(cx));
+}
+
+fn press(selector: &'static str, vcx: &mut VisualTestContext) {
+    let at = vcx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("no {selector}"));
+    vcx.simulate_click(at.center(), Modifiers::default());
+    redraw(vcx);
+}
+
+fn clipboard(vcx: &mut VisualTestContext) -> String {
+    vcx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()))
+        .unwrap_or_default()
+}
+
+#[gpui_kit::test]
+fn the_highlights_tab_lists_filters_jumps_copies_and_deletes(cx: &mut TestAppContext) {
+    let d = pdf_vault(cx);
+    let yellow = rnote_pdf::PdfHighlight {
+        kind: rnote_pdf::HighlightKind::Text,
+        color: rnote_pdf::HighlightColor::Yellow,
+        quote: "One".into(),
+        ..highlight("hl-a", 1, "on the first page")
+    };
+    let side = rnote_pdf::serialize_highlights(&[highlight("hl-b", 2, "second"), yellow]);
+    std::fs::write(d.root.join(DOC_SIDE), side).unwrap();
     d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
     draw(d.w, cx);
     let view = pdf_view(&d, cx);
     until_pdf_opens(&d, &view, cx);
-    view.update(cx, |_, cx| {
-        cx.emit(crate::pdf_view::PdfViewEvent::SaveHighlights {
-            sidecar_path: DOC_NOTES.into(),
-            content: doc_highlight("changed"),
-        })
-    });
-    draw(d.w, cx);
-    let error = cx.read(|cx| d.vault.read(cx).error.clone());
-    assert_eq!(error.as_deref(), Some("Cannot save doc.pdf.highlights.md."));
-    assert_eq!(
-        std::fs::read_to_string(d.root.join(DOC_NOTES)).unwrap(),
-        doc_highlight("on disk"),
-        "the file is as it was"
+
+    let (panel, vcx) = panel_window(&d, cx);
+    panel.update(vcx, |p, cx| p.set_tab(PanelTab::Highlights, cx));
+    redraw(vcx);
+    assert!(vcx.debug_bounds("panel-tab-Highlights").is_some());
+    assert!(
+        vcx.debug_bounds("panel-tab-Graph").is_none(),
+        "no graph of a PDF"
     );
+
+    // Page order, not the order in the file.
+    press("panel-highlight-copy-0", vcx);
+    assert_eq!(clipboard(vcx), "[[doc.pdf#hl-a]]");
+    assert_eq!(
+        view.read_with(vcx, |v, _| v.active_highlight().map(str::to_string)),
+        None,
+        "a row action does not jump"
+    );
+    press("panel-highlight-1", vcx);
+    view.read_with(vcx, |v, _| {
+        assert_eq!(v.current_page(), 2);
+        assert_eq!(v.active_highlight(), Some("hl-b"));
+    });
+
+    press("hl-filter-blue", vcx);
+    assert!(vcx.debug_bounds("panel-highlight-0").is_some());
+    assert!(vcx.debug_bounds("panel-highlight-1").is_none());
+    press("panel-highlight-copy-0", vcx);
+    assert_eq!(clipboard(vcx), "[[doc.pdf#hl-b]]");
+    press("hl-filter-red", vcx);
+    assert!(vcx.debug_bounds("panel-highlight-0").is_none());
+
+    press("panel-highlights-export", vcx);
+    let markdown = clipboard(vcx);
+    assert!(markdown.starts_with("# doc\n\n> One "), "{markdown}");
+    assert!(markdown.contains("[[doc.pdf#hl-b|p. 2]]"), "{markdown}");
+    assert!(!markdown.contains("<!--"), "{markdown}");
+
+    press("hl-filter-all", vcx);
+    press("panel-highlight-delete-0", vcx);
+    let left: Vec<String> = view.read_with(vcx, |v, _| {
+        v.highlights().iter().map(|h| h.id.clone()).collect()
+    });
+    assert_eq!(left, ["hl-b"]);
+    assert!(vcx.debug_bounds("panel-highlight-1").is_none());
+    // The delete goes to the vault, which has no engine here to write with.
+    let error = vcx.read(|cx| d.vault.read(cx).error.clone());
+    assert_eq!(
+        error.as_deref(),
+        Some("Cannot save .doc.pdf.highlights.json.")
+    );
+
+    press("panel-highlight-delete-0", vcx);
+    assert!(view.read_with(vcx, |v, _| v.highlights().is_empty()));
+    assert!(
+        vcx.debug_bounds("hl-filter-all").is_none(),
+        "the empty state"
+    );
+
+    d.ws.update(vcx, |w, cx| w.open_note("A.md", cx));
+    redraw(vcx);
+    assert!(vcx.debug_bounds("panel-tab-Highlights").is_none());
+    assert!(vcx.debug_bounds("panel-tab-Graph").is_some());
+}
+
+/// Draws the note `text` with its caret on the first line, off the embed under it.
+fn embed_note(d: &Dir, text: &str, cx: &mut TestAppContext) {
+    d.vault.update(cx, |v, _| {
+        v.notes.insert(
+            "A.md".into(),
+            NoteBody::Text(text.to_string().into(), text_hash(text).into()),
+        );
+    });
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+}
+
+#[gpui_kit::test]
+fn a_highlight_embed_shows_its_quote_and_its_link_opens_the_pdf(cx: &mut TestAppContext) {
+    let d = pdf_vault(cx);
+    let quote = rnote_pdf::PdfHighlight {
+        kind: rnote_pdf::HighlightKind::Text,
+        quote: "One".into(),
+        ..highlight("hl-1", 2, "why it matters")
+    };
+    std::fs::write(
+        d.root.join(DOC_SIDE),
+        rnote_pdf::serialize_highlights(&[quote]),
+    )
+    .unwrap();
+    embed_note(&d, "x\n\n![[doc.pdf#hl-1]]\n", cx);
+    until_drawn(&d, "embed-highlight-quote", cx);
+    let link = until_drawn(&d, "embed-highlight-link", cx);
+
+    VisualTestContext::from_window(d.w.into(), cx)
+        .simulate_click(link.center(), Modifiers::default());
+    draw(d.w, cx);
+    assert_eq!(
+        d.ws.read_with(cx, |w, _| w.current().map(str::to_string))
+            .as_deref(),
+        Some("doc.pdf")
+    );
+    let view = pdf_view(&d, cx);
+    until_pdf_opens(&d, &view, cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.current_page(), 2);
+        assert_eq!(v.active_highlight(), Some("hl-1"));
+    });
+}
+
+#[gpui_kit::test]
+fn a_highlight_embed_of_an_area_draws_the_figure(cx: &mut TestAppContext) {
+    let d = noted_pdf_vault(cx);
+    embed_note(&d, "x\n\n![[doc.pdf#hl-1]]\n", cx);
+    until_drawn(&d, "embed-highlight-figure", cx);
+    until_drawn(&d, "embed-highlight-link", cx);
+}
+
+#[gpui_kit::test]
+fn a_highlight_embed_that_names_nothing_says_so(cx: &mut TestAppContext) {
+    let d = noted_pdf_vault(cx);
+    for target in ["doc.pdf#hl-gone", "gone.pdf#hl-1"] {
+        embed_note(&d, &format!("x\n\n![[{target}]]\n"), cx);
+        until_drawn(&d, "embed-highlight-missing", cx);
+        let mut window = VisualTestContext::from_window(d.w.into(), cx);
+        assert!(window.debug_bounds("embed-highlight-link").is_none());
+        d.ws.update(cx, |w, cx| w.close_tab(cx));
+        draw(d.w, cx);
+    }
 }
 
 /// Draws until `selector` is on screen.

@@ -13,8 +13,9 @@ use mupdf::{Colorspace, Device, Document, IRect, Matrix, Outline, Pixmap, Rect, 
 
 pub use cache::{DEFAULT_CACHE_BYTES, PdfCacheKey, PdfPageCache};
 pub use highlights::{
-    HighlightColor, HighlightKind, PdfHighlight, merge_highlights_into_markdown, next_highlight_id,
-    parse_highlights, select_text_in_drag, serialize_highlights, sidecar_path,
+    HighlightColor, HighlightKind, PdfHighlight, export_highlights_markdown, is_highlights_sidecar,
+    next_highlight_id, parse_highlights, parse_highlights_strict, select_text_in_drag,
+    serialize_highlights, sidecar_path,
 };
 pub use tint::{TintMode, apply_tint};
 

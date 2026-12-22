@@ -8,6 +8,7 @@ pub(crate) mod custom_blocks;
 mod find;
 mod layout;
 mod markdown_edit;
+mod pdf_embed;
 mod style;
 #[cfg(test)]
 mod tests;
@@ -34,6 +35,7 @@ use rnote_editor::{
     Buffer, Conflict, Editor, Merged, Pick, Replace, Selection, Selections, changed_range, merge3,
     resolve,
 };
+use rnote_pdf::PdfService;
 
 use crate::style::{
     FIND_CURRENT, FIND_GAP, FIND_INSET, FIND_MATCH, FIND_PAD_X, FIND_PAD_Y, FIND_PX, FIND_W,
@@ -45,6 +47,8 @@ use custom_blocks::{BlockCache, BlockContext, BlockRegistry, BlockStyle, Rendere
 use find::Find;
 use layout::{LaidLine, LineCache, LinkTarget, Show, TaskBox};
 use markdown_edit::{EnterAction, Trigger, TriggerKind};
+use pdf_embed::Figures;
+pub use pdf_embed::{HighlightEmbed, PeekHighlight};
 pub use style::EditorStyle;
 
 /// Edits this long apart end a save pause.
@@ -221,8 +225,18 @@ struct FrameLine {
 #[derive(Debug, Clone)]
 enum EmbedBlock {
     Image(PathBuf),
-    Note { target: String, lines: Rc<[String]> },
-    Board { target: String, board: Rc<Board> },
+    Note {
+        target: String,
+        lines: Rc<[String]>,
+    },
+    Board {
+        target: String,
+        board: Rc<Board>,
+    },
+    /// `None` when the vault has no such PDF or highlight.
+    Highlight {
+        found: Option<Rc<HighlightEmbed>>,
+    },
 }
 
 /// A control or block drawn over the text, placed from the frame.
@@ -389,6 +403,11 @@ pub struct EditorView {
     embed_notes: HashMap<String, Option<Rc<[String]>>>,
     /// The parsed board of a `![[name.rboard]]` embed by its target.
     embed_boards: HashMap<String, Option<Rc<Board>>>,
+    /// What draws the figures of highlight embeds and finds the highlight of one.
+    pdf: Option<(PdfService, PeekHighlight)>,
+    /// The highlight of a `![[file.pdf#hl-x]]` embed by its target.
+    embed_highlights: HashMap<String, Option<Rc<HighlightEmbed>>>,
+    figures: Figures,
     hide_front_matter: bool,
     source_mode: bool,
     blocks: BlockRegistry,
@@ -438,6 +457,8 @@ impl EditorView {
         ];
         let editor = Editor::new(text);
         let base_text = editor.buffer().clone();
+        cx.on_release(|this: &mut Self, cx| this.figures.release(cx))
+            .detach();
         EditorView {
             editor,
             style,
@@ -500,6 +521,9 @@ impl EditorView {
             embed_images: HashMap::new(),
             embed_notes: HashMap::new(),
             embed_boards: HashMap::new(),
+            pdf: None,
+            embed_highlights: HashMap::new(),
+            figures: Figures::default(),
             hide_front_matter: false,
             source_mode: false,
             blocks: BlockRegistry::builtin(),
@@ -717,6 +741,13 @@ impl EditorView {
         };
         self.embed_notes.clear();
         self.embed_boards.clear();
+    }
+
+    /// Sets what `![[file.pdf#hl-x]]` lines draw from: the finder of the highlight a
+    /// target names and the service that renders an area. The next frame draws them.
+    pub fn set_pdf_embeds(&mut self, pdf: Option<(PdfService, PeekHighlight)>) {
+        self.pdf = pdf;
+        self.embed_highlights.clear();
     }
 
     /// Sets where `query` blocks read the vault's notes. The next frame draws them.
@@ -1508,6 +1539,15 @@ impl EditorView {
                     .clone()?;
                 Some(EmbedBlock::Board { target, board })
             }
+            EmbedKind::Highlight { target } => {
+                let (_, peek) = self.pdf.as_ref()?;
+                let found = self
+                    .embed_highlights
+                    .entry(target.clone())
+                    .or_insert_with(|| peek(&target).map(Rc::new))
+                    .clone();
+                Some(EmbedBlock::Highlight { found })
+            }
         }
     }
 
@@ -1517,6 +1557,7 @@ impl EditorView {
             EmbedBlock::Image(_) => EMBED_IMAGE_H,
             EmbedBlock::Note { lines, .. } => lines.len() as f32 * EMBED_NOTE_ROW,
             EmbedBlock::Board { .. } => EMBED_BOARD_H,
+            EmbedBlock::Highlight { found } => pdf_embed::height(found.as_deref(), self.laid_width),
         };
         Some((h + EMBED_GAP) as u32)
     }
@@ -3458,6 +3499,13 @@ fn build_overlays(
     };
     let mut out = Vec::new();
     for (n, ov) in overlays.into_iter().enumerate() {
+        let figure = match &ov {
+            Overlay::Embed {
+                block: EmbedBlock::Highlight { found: Some(found) },
+                ..
+            } => pdf_embed::figure_of(view, found, cx),
+            _ => None,
+        };
         let mut place = |mut el: AnyElement, at: Point<Pixels>, space, right: bool| {
             let sz = el.layout_as_root(space, window, cx);
             let x = if right {
@@ -3635,6 +3683,10 @@ fn build_overlays(
                                     .child(name),
                             );
                         place(el.into_any_element(), at, block, false);
+                    }
+                    EmbedBlock::Highlight { found } => {
+                        let el = pdf_embed::element(view, n, found, figure, text_w, style, p);
+                        place(el, at, block, false);
                     }
                 }
             }

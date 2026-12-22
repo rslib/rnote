@@ -73,6 +73,7 @@ pub fn is_text(rel: &str) -> bool {
         || ext.eq_ignore_ascii_case("txt")
         || ext.eq_ignore_ascii_case("canvas")
         || ext.eq_ignore_ascii_case("rboard")
+        || rnote_pdf::is_highlights_sidecar(rel)
 }
 
 /// Joins a vault path to the vault root. The path must be in the form the index
@@ -279,5 +280,16 @@ mod tests {
         assert!(is_text("arch.rboard"));
         assert!(is_text("folder/ARCH.RBOARD"));
         assert!(!is_text("image.png"));
+    }
+
+    #[test]
+    fn highlights_sidecar_is_text_not_note() {
+        let side = ".paper.pdf.highlights.json";
+        assert!(is_text(side));
+        assert!(is_text("papers/.paper.pdf.highlights.json"));
+        assert!(!is_note(side));
+        assert!(!is_ignored(side));
+        assert!(is_ignored(".obsidian/.paper.pdf.highlights.json"));
+        assert!(!is_text("paper.pdf.highlights.json"));
     }
 }

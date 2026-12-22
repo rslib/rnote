@@ -32,6 +32,10 @@ pub enum EmbedKind {
     Board {
         target: String,
     },
+    /// A `![[file.pdf#hl-x]]` embed: one highlight of the PDF.
+    Highlight {
+        target: String,
+    },
 }
 
 /// Callout block category parsed from a `> [!kind]` header.
@@ -706,6 +710,10 @@ pub fn parse_standalone_embed(line: &str) -> Option<EmbedKind> {
             EmbedKind::Board {
                 target: inner.to_string(),
             }
+        } else if names_highlight(inner) {
+            EmbedKind::Highlight {
+                target: inner.to_string(),
+            }
         } else {
             EmbedKind::Note {
                 target: inner.to_string(),
@@ -761,6 +769,18 @@ pub fn parse_standalone_embed(line: &str) -> Option<EmbedKind> {
     Some(EmbedKind::Image {
         alt,
         path: path.to_string(),
+    })
+}
+
+/// True for the inside of `![[...]]` that names a highlight of a PDF.
+fn names_highlight(inner: &str) -> bool {
+    let target = inner.split('|').next().unwrap_or("");
+    target.split_once('#').is_some_and(|(file, sub)| {
+        rnote_pdf::is_pdf_path(file.trim())
+            && matches!(
+                rnote_pdf::parse_pdf_subpath(sub),
+                Some(rnote_pdf::PdfTarget::Highlight(_))
+            )
     })
 }
 
@@ -1418,6 +1438,22 @@ mod tests {
 
     #[test]
     fn standalone_embeds_and_vault_image_resolution() {
+        for target in ["a/Paper.PDF#hl-1", "paper.pdf#^hl-1|x", "paper.pdf#hl=hl-1"] {
+            assert_eq!(
+                parse_standalone_embed(&format!("![[{target}]]")),
+                Some(EmbedKind::Highlight {
+                    target: target.into()
+                })
+            );
+        }
+        for target in ["paper.pdf", "paper.pdf#page=2", "note#hl-1"] {
+            assert_eq!(
+                parse_standalone_embed(&format!("![[{target}]]")),
+                Some(EmbedKind::Note {
+                    target: target.into()
+                })
+            );
+        }
         assert_eq!(
             parse_standalone_embed("  ![Diagram](assets/fig.png)  "),
             Some(EmbedKind::Image {

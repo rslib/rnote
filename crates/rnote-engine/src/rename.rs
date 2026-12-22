@@ -156,6 +156,30 @@ impl Vault {
         let out = {
             let _w = self.lock();
             self.refresh()?;
+            let sidecar_move = if rnote_pdf::is_pdf_path(old) && rnote_pdf::is_pdf_path(new) {
+                let old_side = rnote_pdf::sidecar_path(old);
+                if self.exists_exact(&old_side)? {
+                    let new_side = rnote_pdf::sidecar_path(new);
+                    who.check(&self.rules, &old_side, Action::Rename)?;
+                    who.check(&self.rules, &new_side, Action::Rename)?;
+                    self.full(&old_side)?;
+                    self.full(&new_side)?;
+                    let side_case_only =
+                        old_side != new_side && old_side.to_lowercase() == new_side.to_lowercase();
+                    if let Some(other) =
+                        self.clash(&new_side, side_case_only.then_some(old_side.as_str()))?
+                    {
+                        return Err(Error::Conflict(format!(
+                            "{new_side}: {other} already exists"
+                        )));
+                    }
+                    Some((old_side, new_side))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let mut stale = Vec::new();
             let mut updates = Vec::new();
             for u in self.link_updates(old, new)? {
@@ -196,6 +220,10 @@ impl Vault {
                 return Err(e);
             }
             self.rename_suggestions(old, new);
+            if let Some((old_side, new_side)) = &sidecar_move {
+                self.do_move(old_side, new_side, None, Some(group), who)?;
+                self.rename_suggestions(old_side, new_side);
+            }
             let mut r = Renamed {
                 group,
                 updated: Vec::new(),

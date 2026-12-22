@@ -371,3 +371,59 @@ fn filters_and_keep_predicate_apply_to_pdf_hits() {
         .unwrap();
     assert!(neg_cross.iter().all(|h| h.path != "papers/attn.pdf"));
 }
+
+#[test]
+fn highlights_sidecar_is_tracked_as_text_without_polluting_note_search_and_moves_with_pdf() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap().join("vault");
+    let data = d.path().join("data");
+    fs::create_dir_all(root.join("papers")).unwrap();
+    let pdf_rel = "papers/sample.pdf";
+    let side_rel = rnote_pdf::sidecar_path(pdf_rel);
+    assert_eq!(side_rel, "papers/.sample.pdf.highlights.json");
+
+    fs::write(root.join(pdf_rel), build_pdf(&["quantum sample"])).unwrap();
+    let v = Vault::open(&root, &data).unwrap();
+    v.pass_quick().unwrap();
+
+    let payload = r#"{"version":1,"highlights":[{"id":"hl-abcdef","page":1,"kind":"text","color":"yellow","rects":[[0.1,0.1,0.2,0.03]],"quote":"uniquesidecartoken"}]}"#;
+    let who = rnote_engine::Who::app();
+    v.create(&side_rel, payload.as_bytes(), &who).unwrap();
+
+    let (bytes, _) = v.read(&side_rel, &who).unwrap();
+    assert_eq!(bytes, payload.as_bytes());
+    assert!(
+        v.index
+            .search(&root, "uniquesidecartoken", 10)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(v.history(Some(&side_rel), 10, &who).unwrap().len(), 1);
+
+    let clash_pdf = "papers/clash.pdf";
+    let clash_side = rnote_pdf::sidecar_path(clash_pdf);
+    fs::write(root.join(&clash_side), b"existing").unwrap();
+    assert!(v.rename(pdf_rel, clash_pdf, &who).is_err());
+    assert!(root.join(pdf_rel).exists());
+    assert!(root.join(&side_rel).exists());
+    fs::remove_file(root.join(&clash_side)).unwrap();
+
+    let moved_pdf = "papers/renamed.pdf";
+    let moved_side = rnote_pdf::sidecar_path(moved_pdf);
+    assert_eq!(moved_side, "papers/.renamed.pdf.highlights.json");
+    v.rename(pdf_rel, moved_pdf, &who).unwrap();
+
+    assert!(!root.join(&side_rel).exists());
+    assert!(root.join(&moved_side).exists());
+    assert_eq!(fs::read_to_string(root.join(&moved_side)).unwrap(), payload);
+
+    let mv_rec = v
+        .history(Some(moved_pdf), 10, &who)
+        .unwrap()
+        .into_iter()
+        .find(|r| r.group.is_some())
+        .expect("rename record");
+    v.rollback(mv_rec.id, &who).unwrap();
+    assert!(root.join(&side_rel).exists());
+    assert!(!root.join(&moved_side).exists());
+}

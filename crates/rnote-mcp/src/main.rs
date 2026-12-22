@@ -1705,7 +1705,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Read highlights from a PDF's .highlights.md sidecar. Returns {path, sidecar_path, highlights: [{id, page, kind, color, rects, quote, comment}]}."
+        description = "Read highlights from a PDF's hidden .pdf.highlights.json sidecar. Returns {path, sidecar_path, highlights: [{id, page, kind, color, rects, quote, comment}]}."
     )]
     async fn pdf_highlights(
         &self,
@@ -1733,7 +1733,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Append a highlight to a PDF's .highlights.md sidecar through the engine. Validates page bounds, normalized rects, kind and color."
+        description = "Append a highlight to a PDF's hidden .pdf.highlights.json sidecar through the engine. Validates page bounds, normalized rects, kind and color."
     )]
     async fn pdf_add_highlight(
         &self,
@@ -1782,12 +1782,21 @@ impl Server {
             )));
         }
         let sidecar = rnote_pdf::sidecar_path(&a.path);
-        let (base, existing_md) = match self.read_note(&a.vault, &sidecar, &ctx).await {
+        let (base, existing_json) = match self.read_note(&a.vault, &sidecar, &ctx).await {
             Ok((h, text)) => (Some(h), text),
             Err(r) if result_text(&r).starts_with("not_found") => (None, String::new()),
             Err(r) => return *r,
         };
-        let mut highlights = rnote_pdf::parse_highlights(&existing_md);
+        let mut highlights = if base.is_none() {
+            Vec::new()
+        } else {
+            match rnote_pdf::parse_highlights_strict(&existing_json) {
+                Ok(h) => h,
+                Err(e) => {
+                    return tool_error(bad(format!("{sidecar}: {e}; refusing to overwrite")));
+                }
+            }
+        };
         let id = rnote_pdf::next_highlight_id(&highlights);
         let hl = PdfHighlight {
             id: id.clone(),
@@ -1799,7 +1808,7 @@ impl Server {
             comment: a.comment,
         };
         highlights.push(hl.clone());
-        let text = rnote_pdf::merge_highlights_into_markdown(&existing_md, &a.path, &highlights);
+        let text = rnote_pdf::serialize_highlights(&highlights);
         let op = match base {
             Some(base) => Op::Write {
                 path: sidecar.clone(),

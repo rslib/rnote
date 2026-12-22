@@ -17,7 +17,7 @@ The code that binds them is `crates/rnote-app/src/actions.rs`, the editor's `on_
 | Cmd+Shift+S | Hide or show the sidebar |
 | Cmd+Shift+E | Show the raw Markdown of the note, or the rendered note again |
 | Cmd+Shift+F | Search the vault: open the sidebar's Search tab with the keyboard in its field |
-| Cmd+Option+\ | Show or hide the right panel (Outline, Links, Tags, Graph) |
+| Cmd+Option+\ | Show or hide the right panel (Outline, Links, Tags, Graph; a PDF has Highlights and no Graph) |
 | Cmd+Option+1 | Give the keyboard to the sidebar |
 | Cmd+Option+2 | Give the keyboard to the note |
 | Cmd+Option+3 | Show the right panel and give it the keyboard |
@@ -356,10 +356,25 @@ A click elsewhere closes the card, which drops a new selection and keeps an edit
 | Click on a highlight | Show its text and comment, to recolor it, edit the comment, copy its link or delete it |
 | Enter in the comment field | Save |
 | Escape or Cancel | Close the card without the typed comment |
-| Click on Notes | Open the highlights of the PDF as a note beside it; the number is how many there are |
+| Click on Copy Markdown | Copy all highlights of the PDF as Markdown |
 
-The highlights live in a Markdown note beside the PDF, `paper.pdf.highlights.md`, so you can search, edit, and add your own headings or notes in it without losing them when you add or change highlights.
-`[[paper.pdf#hl-1]]` opens the PDF at highlight `hl-1` and marks it; Copy link gives you this link.
+The highlights live in a hidden JSON file beside the PDF, `.paper.pdf.highlights.json`, so the file tree and Cmd+K do not show it.
+The app does not save over a highlight file that it cannot read in full, and it says so.
+`[[paper.pdf#hl-3f9a1c]]` opens the PDF at highlight `hl-3f9a1c` and marks it; Copy link gives you this link.
+
+The Highlights tab of the right panel lists the highlights of the PDF in page order.
+
+| Click in the Highlights tab | Action |
+|---|---|
+| All, Yellow, Green, Blue or Red | Show only the highlights of that color |
+| A row | Scroll the PDF to that highlight and mark it |
+| Copy | Copy the link to the highlight |
+| Delete | Delete the highlight |
+| Copy Markdown | Copy all highlights of the PDF as Markdown |
+
+Put `![[paper.pdf#hl-3f9a1c]]` on its own line in a note to show the highlight there.
+A text highlight shows its quote and comment, and an area highlight shows its part of the page.
+A click on `paper.pdf · p. 3` below it opens the PDF at the highlight.
 
 ## What's next
 

@@ -1128,7 +1128,10 @@ async fn structured_pdf_tools_read_search_and_highlight() {
         .ok("pdf_highlights", json!({ "path": "papers/sample.pdf" }))
         .await;
     assert_eq!(empty_hl["path"], "papers/sample.pdf");
-    assert_eq!(empty_hl["sidecar_path"], "papers/sample.pdf.highlights.md");
+    assert_eq!(
+        empty_hl["sidecar_path"],
+        "papers/.sample.pdf.highlights.json"
+    );
     assert_eq!(empty_hl["highlights"], json!([]));
 
     let added = a
@@ -1146,11 +1149,22 @@ async fn structured_pdf_tools_read_search_and_highlight() {
             }),
         )
         .await;
-    assert_eq!(added["id"], "hl-1");
+    let id1 = added["id"].as_str().unwrap().to_string();
+    assert!(
+        id1.strip_prefix("hl-").is_some_and(|hex| hex.len() == 6
+            && hex
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))),
+        "unexpected id: {id1}"
+    );
     assert_eq!(added["path"], "papers/sample.pdf");
-    assert_eq!(added["sidecar_path"], "papers/sample.pdf.highlights.md");
+    assert_eq!(added["sidecar_path"], "papers/.sample.pdf.highlights.json");
     assert_eq!(added["page"], 1);
-    assert!(root.join("papers/sample.pdf.highlights.md").exists());
+    let sidecar_text = disk(&root, "papers/.sample.pdf.highlights.json");
+    assert!(!sidecar_text.contains("<!--"));
+    let sidecar_json: Value = serde_json::from_str(&sidecar_text).unwrap();
+    assert_eq!(sidecar_json["version"], 1);
+    assert_eq!(sidecar_json["highlights"].as_array().unwrap().len(), 1);
 
     let added2 = a
         .ok(
@@ -1164,19 +1178,21 @@ async fn structured_pdf_tools_read_search_and_highlight() {
             }),
         )
         .await;
-    assert_eq!(added2["id"], "hl-2");
+    let id2 = added2["id"].as_str().unwrap().to_string();
+    assert_ne!(id1, id2);
+    assert!(id2.starts_with("hl-") && id2.len() == 9, "{id2}");
 
     let hl = a
         .ok("pdf_highlights", json!({ "path": "papers/sample.pdf" }))
         .await;
     let hls = hl["highlights"].as_array().unwrap();
     assert_eq!(hls.len(), 2);
-    assert_eq!(hls[0]["id"], "hl-1");
+    assert_eq!(hls[0]["id"], id1);
     assert_eq!(hls[0]["kind"], "text");
     assert_eq!(hls[0]["color"], "green");
     assert_eq!(hls[0]["quote"], "alpha beta gamma");
     assert_eq!(hls[0]["comment"], "key point");
-    assert_eq!(hls[1]["id"], "hl-2");
+    assert_eq!(hls[1]["id"], id2);
     assert_eq!(hls[1]["kind"], "area");
     assert_eq!(hls[1]["color"], "yellow");
     assert_eq!(hls[1]["comment"], "figure box");

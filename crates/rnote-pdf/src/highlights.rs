@@ -1,6 +1,13 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::TextCharBox;
+use serde::{Deserialize, Serialize};
+
+use crate::{TextCharBox, is_pdf_path};
+
+const SIDECAR_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum HighlightKind {
@@ -83,16 +90,40 @@ pub struct PdfHighlight {
 }
 
 pub fn sidecar_path(pdf_rel_path: &str) -> String {
-    format!("{pdf_rel_path}.highlights.md")
+    match pdf_rel_path.rsplit_once('/') {
+        Some((dir, name)) => format!("{dir}/.{name}.highlights.json"),
+        None => format!(".{pdf_rel_path}.highlights.json"),
+    }
+}
+
+/// True when the filename starts with `.`, ends with `.pdf.highlights.json`
+/// (case-insensitive `.pdf`), and has at least one character before `.pdf`.
+pub fn is_highlights_sidecar(path: &str) -> bool {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let Some(rest) = name.strip_prefix('.') else {
+        return false;
+    };
+    let Some(pdf_name) = rest.strip_suffix(".highlights.json") else {
+        return false;
+    };
+    pdf_name.len() > 4 && is_pdf_path(pdf_name)
 }
 
 pub fn next_highlight_id(highlights: &[PdfHighlight]) -> String {
-    let max_n = highlights
-        .iter()
-        .filter_map(|h| h.id.strip_prefix("hl-")?.parse::<usize>().ok())
-        .max()
-        .unwrap_or(0);
-    format!("hl-{}", max_n + 1)
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(n);
+        h.write_u128(now);
+        let id = format!("hl-{:06x}", h.finish() & 0xff_ffff);
+        if !highlights.iter().any(|item| item.id == id) {
+            return id;
+        }
+    }
 }
 
 fn clamp01(v: f32) -> f32 {
@@ -103,463 +134,233 @@ fn clamp01(v: f32) -> f32 {
     }
 }
 
-fn sanitize_comment_token(s: &str) -> String {
-    let without_close = s.replace("-->", "");
-    without_close
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect()
-}
-
 fn clean_pdf_path(pdf_rel_path: &str) -> String {
     pdf_rel_path.replace("\r\n", "\n").replace(['\r', '\n'], "")
 }
 
-fn push_highlight_block(out: &mut String, pdf_clean: &str, hl: &PdfHighlight) {
-    let safe_id = sanitize_comment_token(&hl.id);
-    let display_id = if safe_id.is_empty() {
-        hl.id.trim().to_string()
-    } else {
-        safe_id
-    };
-
-    let quote_raw = if hl.kind == HighlightKind::Area && hl.quote.is_empty() {
-        "[Area highlight]".to_string()
-    } else {
-        hl.quote.replace("\r\n", "\n").replace('\r', "\n")
-    };
-
-    out.push_str(&format!("<!-- rnote-hl-start: id={display_id} -->\n"));
-
-    let quote_lines: Vec<&str> = quote_raw.split('\n').collect();
-    for (i, line) in quote_lines.iter().enumerate() {
-        if line.is_empty() {
-            out.push('>');
-        } else {
-            out.push_str("> ");
-            out.push_str(line);
-        }
-        if i + 1 == quote_lines.len() {
-            out.push_str(&format!(
-                " \u{2014} [[{pdf_clean}#page={page}|p. {page}]] ^{display_id}",
-                page = hl.page
-            ));
-        }
-        out.push('\n');
-    }
-
-    if let Some(comment) = &hl.comment {
-        let normalized = comment.replace("\r\n", "\n").replace('\r', "\n");
-        let trimmed = normalized.trim_matches('\n');
-        if !trimmed.is_empty() {
-            out.push_str(trimmed);
-            out.push('\n');
-        }
-    }
-
-    let rects_str: Vec<String> = hl
-        .rects
-        .iter()
-        .map(|r| {
-            format!(
-                "{:.4},{:.4},{:.4},{:.4}",
-                clamp01(r[0]),
-                clamp01(r[1]),
-                clamp01(r[2]),
-                clamp01(r[3])
-            )
-        })
-        .collect();
-
-    out.push_str(&format!(
-        "<!-- rnote-hl: id={display_id} page={page} kind={kind} color={color} rects={rects} -->\n",
-        page = hl.page,
-        kind = hl.kind.name(),
-        color = hl.color.name(),
-        rects = rects_str.join(";"),
-    ));
+#[derive(Serialize)]
+struct SidecarOut<'a> {
+    version: u32,
+    highlights: Vec<HighlightOut<'a>>,
 }
 
-pub fn serialize_highlights(pdf_rel_path: &str, highlights: &[PdfHighlight]) -> String {
-    let pdf_clean = clean_pdf_path(pdf_rel_path);
-    let mut out = format!("---\nhighlights-of: {pdf_clean}\n---\n");
-
-    for hl in highlights {
-        out.push('\n');
-        push_highlight_block(&mut out, &pdf_clean, hl);
-    }
-
-    out
+#[derive(Serialize)]
+struct HighlightOut<'a> {
+    id: &'a str,
+    page: usize,
+    kind: &'static str,
+    color: &'static str,
+    rects: Vec<[f32; 4]>,
+    quote: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    comment: Option<&'a str>,
 }
 
-struct MarkerMeta {
+#[derive(Deserialize)]
+struct SidecarIn {
+    version: u32,
+    highlights: Vec<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct HighlightIn {
     id: String,
     page: usize,
-    kind: HighlightKind,
-    color: HighlightColor,
+    kind: String,
+    color: String,
     rects: Vec<[f32; 4]>,
+    #[serde(default)]
+    quote: String,
+    #[serde(default)]
+    comment: Option<String>,
 }
 
-fn is_marker_candidate(line: &str) -> bool {
-    let trimmed = line.trim();
-    trimmed.starts_with("<!--") && trimmed.contains("rnote-hl:")
+/// Serializes highlights to pretty-printed version 1 JSON with a trailing newline.
+/// Rect coordinates are clamped to `0.0..=1.0` and empty comments are omitted.
+pub fn serialize_highlights(highlights: &[PdfHighlight]) -> String {
+    let out = SidecarOut {
+        version: SIDECAR_VERSION,
+        highlights: highlights
+            .iter()
+            .map(|hl| HighlightOut {
+                id: &hl.id,
+                page: hl.page,
+                kind: hl.kind.name(),
+                color: hl.color.name(),
+                rects: hl.rects.iter().map(|r| r.map(clamp01)).collect(),
+                quote: &hl.quote,
+                comment: hl.comment.as_deref().filter(|c| !c.is_empty()),
+            })
+            .collect(),
+    };
+    let mut json = serde_json::to_string_pretty(&out)
+        .unwrap_or_else(|_| "{\"version\":1,\"highlights\":[]}".to_string());
+    json.push('\n');
+    json
 }
 
-fn parse_rects(raw: &str) -> Option<Vec<[f32; 4]>> {
-    if raw.is_empty() {
-        return None;
-    }
-    let mut rects = Vec::new();
-    for part in raw.split(';') {
-        let mut nums = [0.0f32; 4];
-        let mut count = 0usize;
-        for (i, tok) in part.split(',').enumerate() {
-            if i >= 4 {
-                return None;
-            }
-            let val = tok.trim().parse::<f32>().ok()?;
-            if !val.is_finite() {
-                return None;
-            }
-            nums[i] = val.clamp(0.0, 1.0);
-            count += 1;
-        }
-        if count != 4 {
-            return None;
-        }
-        rects.push(nums);
-    }
-    (!rects.is_empty()).then_some(rects)
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictSidecarIn {
+    version: u32,
+    highlights: Vec<StrictHighlightIn>,
 }
 
-fn parse_marker_line(line: &str) -> Option<MarkerMeta> {
-    let trimmed = line.trim();
-    let inner = trimmed.strip_prefix("<!--")?.strip_suffix("-->")?.trim();
-    if inner.contains("-->") {
-        return None;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StrictHighlightIn {
+    id: String,
+    page: usize,
+    kind: String,
+    color: String,
+    rects: Vec<[f32; 4]>,
+    #[serde(default)]
+    quote: String,
+    #[serde(default)]
+    comment: Option<String>,
+}
+
+fn validate_entry(
+    id: String,
+    page: usize,
+    kind: &str,
+    color: &str,
+    rects: Vec<[f32; 4]>,
+    quote: String,
+    comment: Option<String>,
+) -> Result<PdfHighlight, String> {
+    if id.trim().is_empty() || page == 0 || rects.is_empty() {
+        return Err("highlight requires non-empty id, page >= 1 and non-empty rects".to_string());
     }
-    let body = inner.strip_prefix("rnote-hl:")?.trim();
-
-    let mut id: Option<String> = None;
-    let mut page: Option<usize> = None;
-    let mut kind = HighlightKind::Text;
-    let mut color = HighlightColor::Yellow;
-    let mut rects: Option<Vec<[f32; 4]>> = None;
-
-    for token in body.split_whitespace() {
-        let (key, val) = token.split_once('=')?;
-        match key {
-            "id" => {
-                if val.is_empty() {
-                    return None;
-                }
-                id = Some(val.to_string());
-            }
-            "page" => {
-                let p = val.parse::<usize>().ok()?;
-                if p == 0 {
-                    return None;
-                }
-                page = Some(p);
-            }
-            "kind" => {
-                kind = HighlightKind::parse(val)?;
-            }
-            "color" => {
-                color = HighlightColor::parse(val)?;
-            }
-            "rects" => {
-                rects = Some(parse_rects(val)?);
-            }
-            _ => {}
-        }
+    let kind = HighlightKind::parse(kind).ok_or_else(|| format!("unknown kind {kind:?}"))?;
+    let color = HighlightColor::parse(color).ok_or_else(|| format!("unknown color {color:?}"))?;
+    if rects.iter().any(|r| r.iter().any(|v| !v.is_finite())) {
+        return Err("highlight rect has non-finite coordinate".to_string());
     }
-
-    Some(MarkerMeta {
-        id: id?,
-        page: page?,
+    let rects = rects.into_iter().map(|r| r.map(clamp01)).collect();
+    Ok(PdfHighlight {
+        id,
+        page,
         kind,
         color,
-        rects: rects?,
+        rects,
+        quote,
+        comment: comment.filter(|c| !c.is_empty()),
     })
 }
 
-fn strip_quote_suffix(raw: &str, id: &str) -> String {
-    let mut s = raw.trim_end();
-
-    if let Some(caret_pos) = s.rfind(" ^") {
-        let after = &s[caret_pos + 2..];
-        let before = s[..caret_pos].trim_end();
-        if !after.is_empty()
-            && !after.contains(char::is_whitespace)
-            && (before.ends_with("]]") || after == id)
+/// Strictly parses version 1 highlight sidecar JSON for safe read-modify-write.
+/// Rejects empty text, malformed entries, out-of-range coordinates, unknown versions,
+/// and unknown top-level or entry fields so writers never silently drop or alter data.
+pub fn parse_highlights_strict(json: &str) -> Result<Vec<PdfHighlight>, String> {
+    if json.trim().is_empty() {
+        return Err("highlights file is empty".to_string());
+    }
+    let doc: StrictSidecarIn =
+        serde_json::from_str(json).map_err(|e| format!("invalid highlights JSON: {e}"))?;
+    if doc.version != SIDECAR_VERSION {
+        return Err(format!("unsupported highlights version {}", doc.version));
+    }
+    let mut out = Vec::with_capacity(doc.highlights.len());
+    for raw in doc.highlights {
+        if raw
+            .rects
+            .iter()
+            .any(|r| r.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)))
         {
-            s = before;
+            return Err("highlight rect coordinate out of 0.0..=1.0 range".to_string());
         }
+        out.push(validate_entry(
+            raw.id,
+            raw.page,
+            &raw.kind,
+            &raw.color,
+            raw.rects,
+            raw.quote,
+            raw.comment,
+        )?);
     }
-
-    if s.ends_with("]]")
-        && let Some(open_pos) = s.rfind("[[")
-        && !s[open_pos..].contains('\n')
-    {
-        let prefix = &s[..open_pos];
-        if let Some(stripped) = prefix.strip_suffix(" \u{2014} ") {
-            s = stripped;
-        } else if let Some(stripped) = prefix.strip_suffix("\u{2014} ") {
-            s = stripped;
-        } else if open_pos == 0 {
-            s = "";
-        }
-    }
-
-    s.to_string()
+    Ok(out)
 }
 
-fn is_blockquote_line(line: &str) -> bool {
-    line.trim_start().starts_with('>')
-}
-
-fn blockquote_content(line: &str) -> &str {
-    let after_ws = line.trim_start();
-    after_ws
-        .strip_prefix("> ")
-        .or_else(|| after_ws.strip_prefix('>'))
-        .unwrap_or(after_ws)
-}
-
-fn quote_suffix_split(line: &str) -> Option<(&str, &str)> {
-    let s = blockquote_content(line).trim_end();
-    let caret_pos = s.rfind(" ^")?;
-    let after = &s[caret_pos + 2..];
-    if after.is_empty() || after.contains(char::is_whitespace) {
-        return None;
-    }
-    Some((s[..caret_pos].trim_end(), after))
-}
-
-fn parse_start_marker_id(line: &str) -> Option<&str> {
-    let trimmed = line.trim();
-    let rest = trimmed.strip_prefix("<!--")?.strip_suffix("-->")?.trim();
-    let body = rest.strip_prefix("rnote-hl-start:")?.trim();
-    let id = body.strip_prefix("id=")?.trim();
-    if id.is_empty() || id.contains(char::is_whitespace) {
-        return None;
-    }
-    Some(id)
-}
-
-fn find_start_marker(slice: &[&str], id: &str) -> Option<usize> {
-    slice
-        .iter()
-        .rposition(|line| parse_start_marker_id(line) == Some(id))
-}
-
-fn find_blockquote_range(slice: &[&str], id: &str) -> Option<(usize, usize)> {
-    let search_start = find_start_marker(slice, id).map_or(0, |idx| idx + 1);
-    let sub = &slice[search_start..];
-
-    let bq_end_rel = sub
-        .iter()
-        .position(|line| {
-            is_blockquote_line(line)
-                && quote_suffix_split(line)
-                    .is_some_and(|(before, after)| before.ends_with("]]") && after == id)
-        })
-        .or_else(|| {
-            sub.iter().position(|line| {
-                is_blockquote_line(line)
-                    && quote_suffix_split(line).is_some_and(|(before, _)| before.ends_with("]]"))
-            })
-        })
-        .or_else(|| sub.iter().rposition(|line| is_blockquote_line(line)))?;
-
-    let bq_end_idx = search_start + bq_end_rel;
-    let mut bq_start_idx = bq_end_idx;
-    while bq_start_idx > search_start && is_blockquote_line(slice[bq_start_idx - 1]) {
-        bq_start_idx -= 1;
-    }
-
-    Some((bq_start_idx, bq_end_idx))
-}
-
-fn bare_comment_start(slice: &[&str]) -> usize {
-    let mut start = slice.len();
-    while start > 0 && !slice[start - 1].trim().is_empty() {
-        start -= 1;
-    }
-    start
-}
-
-fn frontmatter_end(lines: &[&str]) -> usize {
-    if lines.first().is_some_and(|l| l.trim() == "---")
-        && let Some(end_rel) = lines[1..].iter().position(|l| l.trim() == "---")
-    {
-        end_rel + 2
-    } else {
-        0
-    }
-}
-
-fn extract_quote_and_comment(
-    slice: &[&str],
-    kind: HighlightKind,
-    id: &str,
-) -> (String, Option<String>) {
-    let Some((bq_start_idx, bq_end_idx)) = find_blockquote_range(slice, id) else {
-        let comment_start = bare_comment_start(slice);
-        let comment = join_trimmed_lines(&slice[comment_start..]);
-        return (String::new(), comment);
+/// Parses version 1 highlight sidecar JSON, skipping malformed entries.
+/// Returns an empty list for empty, invalid or unsupported-version input.
+pub fn parse_highlights(json: &str) -> Vec<PdfHighlight> {
+    let Ok(doc) = serde_json::from_str::<SidecarIn>(json) else {
+        return Vec::new();
     };
-
-    let quote_lines: Vec<&str> = slice[bq_start_idx..=bq_end_idx]
-        .iter()
-        .map(|line| blockquote_content(line))
-        .collect();
-
-    let joined_quote = quote_lines.join("\n");
-    let mut quote = strip_quote_suffix(&joined_quote, id);
-    if kind == HighlightKind::Area && quote == "[Area highlight]" {
-        quote.clear();
+    if doc.version != SIDECAR_VERSION {
+        return Vec::new();
     }
 
-    let comment = join_trimmed_lines(&slice[bq_end_idx + 1..]);
-    (quote, comment)
-}
-
-fn join_trimmed_lines(lines: &[&str]) -> Option<String> {
-    let start = lines.iter().position(|l| !l.trim().is_empty())?;
-    let end = lines.iter().rposition(|l| !l.trim().is_empty())?;
-    Some(lines[start..=end].join("\n"))
-}
-
-pub fn parse_highlights(md: &str) -> Vec<PdfHighlight> {
-    let lines: Vec<&str> = md.lines().collect();
-    let mut region_start = frontmatter_end(&lines);
-
-    let mut out = Vec::new();
-    for (idx, line) in lines.iter().enumerate().skip(region_start) {
-        if !is_marker_candidate(line) {
-            continue;
-        }
-        let slice = &lines[region_start..idx];
-        region_start = idx + 1;
-
-        let Some(meta) = parse_marker_line(line) else {
+    let mut out = Vec::with_capacity(doc.highlights.len());
+    for entry in doc.highlights {
+        let Ok(raw) = serde_json::from_value::<HighlightIn>(entry) else {
             continue;
         };
-
-        let (quote, comment) = extract_quote_and_comment(slice, meta.kind, &meta.id);
-        out.push(PdfHighlight {
-            id: meta.id,
-            page: meta.page,
-            kind: meta.kind,
-            color: meta.color,
-            rects: meta.rects,
-            quote,
-            comment,
-        });
+        if let Ok(hl) = validate_entry(
+            raw.id,
+            raw.page,
+            &raw.kind,
+            &raw.color,
+            raw.rects,
+            raw.quote,
+            raw.comment,
+        ) {
+            out.push(hl);
+        }
     }
-
     out
 }
 
-struct HighlightSpan {
-    id: String,
-    start: usize,
-    end: usize,
-}
+/// Exports highlights as plain Markdown ordered by page, without HTML comments or coordinates.
+pub fn export_highlights_markdown(pdf_rel_path: &str, highlights: &[PdfHighlight]) -> String {
+    let pdf_clean = clean_pdf_path(pdf_rel_path);
+    let filename = pdf_clean.rsplit('/').next().unwrap_or(&pdf_clean);
+    let stem = filename.rsplit_once('.').map_or(filename, |(s, _)| s);
 
-/// Merge updated highlights into an existing sidecar Markdown document without dropping user prose.
-pub fn merge_highlights_into_markdown(
-    existing_md: &str,
-    pdf_rel_path: &str,
-    highlights: &[PdfHighlight],
-) -> String {
-    if existing_md.trim().is_empty() {
-        return serialize_highlights(pdf_rel_path, highlights);
-    }
+    let mut ordered: Vec<&PdfHighlight> = highlights.iter().collect();
+    ordered.sort_by_key(|h| h.page);
 
-    let lines: Vec<&str> = existing_md.lines().collect();
-    let mut region_start = frontmatter_end(&lines);
-    let mut spans = Vec::new();
-
-    for (idx, line) in lines.iter().enumerate().skip(region_start) {
-        if !is_marker_candidate(line) {
-            continue;
-        }
-        let prev_start = region_start;
-        let slice = &lines[prev_start..idx];
-        region_start = idx + 1;
-
-        let Some(meta) = parse_marker_line(line) else {
-            continue;
+    let mut out = format!("# {stem}\n");
+    for hl in ordered {
+        out.push('\n');
+        let quote_raw = if hl.kind == HighlightKind::Area && hl.quote.is_empty() {
+            "[Area highlight]".to_string()
+        } else {
+            hl.quote.replace("\r\n", "\n").replace('\r', "\n")
         };
 
-        let block_start_rel = find_start_marker(slice, &meta.id).unwrap_or_else(|| {
-            find_blockquote_range(slice, &meta.id)
-                .map_or_else(|| bare_comment_start(slice), |(bq_start, _)| bq_start)
-        });
+        let quote_lines: Vec<&str> = quote_raw.split('\n').collect();
+        for (i, line) in quote_lines.iter().enumerate() {
+            if line.is_empty() {
+                out.push('>');
+            } else {
+                out.push_str("> ");
+                out.push_str(line);
+            }
+            if i + 1 == quote_lines.len() {
+                out.push_str(&format!(
+                    " \u{2014} [[{pdf_clean}#{id}|p. {page}]]",
+                    id = hl.id,
+                    page = hl.page
+                ));
+            }
+            out.push('\n');
+        }
 
-        spans.push(HighlightSpan {
-            id: meta.id,
-            start: prev_start + block_start_rel,
-            end: idx,
-        });
-    }
-
-    if spans.is_empty() && highlights.is_empty() {
-        return existing_md.to_string();
-    }
-
-    let pdf_clean = clean_pdf_path(pdf_rel_path);
-    let mut by_id: HashMap<&str, VecDeque<usize>> = HashMap::new();
-    for (idx, hl) in highlights.iter().enumerate() {
-        by_id.entry(hl.id.as_str()).or_default().push_back(idx);
-    }
-    let mut emitted = vec![false; highlights.len()];
-
-    let mut out: Vec<String> = Vec::with_capacity(lines.len());
-    let mut cursor = 0usize;
-
-    for span in spans {
-        out.extend(lines[cursor..span.start].iter().map(|l| (*l).to_string()));
-        cursor = span.end + 1;
-
-        if let Some(hl_idx) = by_id
-            .get_mut(span.id.as_str())
-            .and_then(VecDeque::pop_front)
-        {
-            emitted[hl_idx] = true;
-            let mut block = String::new();
-            push_highlight_block(&mut block, &pdf_clean, &highlights[hl_idx]);
-            out.extend(block.lines().map(str::to_string));
-        } else {
-            let next_is_blank = cursor < lines.len() && lines[cursor].trim().is_empty();
-            let next_is_eof = cursor >= lines.len();
-            if (next_is_blank || next_is_eof) && out.last().is_some_and(|l| l.trim().is_empty()) {
-                out.pop();
+        if let Some(comment) = &hl.comment {
+            let normalized = comment.replace("\r\n", "\n").replace('\r', "\n");
+            let trimmed = normalized.trim_matches('\n');
+            if !trimmed.is_empty() {
+                out.push('\n');
+                out.push_str(trimmed);
+                out.push('\n');
             }
         }
     }
 
-    out.extend(lines[cursor..].iter().map(|l| (*l).to_string()));
-
-    for (idx, hl) in highlights.iter().enumerate() {
-        if !emitted[idx] {
-            if !out.is_empty() && !out.last().is_some_and(|l| l.trim().is_empty()) {
-                out.push(String::new());
-            }
-            let mut block = String::new();
-            push_highlight_block(&mut block, &pdf_clean, hl);
-            out.extend(block.lines().map(str::to_string));
-        }
-    }
-
-    let mut result = out.join("\n");
-    if !result.is_empty() {
-        result.push('\n');
-    }
-    result
+    out
 }
 
 fn is_space_or_control(ch: char) -> bool {
@@ -751,15 +552,32 @@ mod tests {
     }
 
     #[test]
-    fn sidecar_path_and_next_id_handle_gaps() {
-        assert_eq!(sidecar_path("paper.pdf"), "paper.pdf.highlights.md");
+    fn sidecar_path_and_predicate_handle_hidden_json_sidecars() {
+        assert_eq!(sidecar_path("paper.pdf"), ".paper.pdf.highlights.json");
         assert_eq!(
             sidecar_path("refs/2026/paper.pdf"),
-            "refs/2026/paper.pdf.highlights.md"
+            "refs/2026/.paper.pdf.highlights.json"
         );
 
-        assert_eq!(next_highlight_id(&[]), "hl-1");
+        assert!(is_highlights_sidecar(".paper.pdf.highlights.json"));
+        assert!(is_highlights_sidecar(
+            "refs/2026/.paper.pdf.highlights.json"
+        ));
+        assert!(is_highlights_sidecar(".PAPER.PDF.highlights.json"));
+        assert!(is_highlights_sidecar(".a.pdf.highlights.json"));
 
+        assert!(!is_highlights_sidecar(".pdf.highlights.json"));
+        assert!(!is_highlights_sidecar("..pdf.highlights.json"));
+        assert!(!is_highlights_sidecar("paper.pdf.highlights.json"));
+        assert!(!is_highlights_sidecar(".paper.pdf.highlights.md"));
+        assert!(!is_highlights_sidecar("paper.pdf"));
+        assert!(!is_highlights_sidecar(".obsidian"));
+        assert!(!is_highlights_sidecar(".rnote/rules.toml"));
+        assert!(!is_highlights_sidecar(".a.pdf.highlights.json/"));
+    }
+
+    #[test]
+    fn next_highlight_id_generates_unique_six_hex_ids() {
         let mk = |id: &str| PdfHighlight {
             id: id.to_string(),
             page: 1,
@@ -769,177 +587,29 @@ mod tests {
             quote: "q".to_string(),
             comment: None,
         };
-        assert_eq!(next_highlight_id(&[mk("hl-1"), mk("hl-3")]), "hl-4");
-        assert_eq!(
-            next_highlight_id(&[mk("hl-1"), mk("hl-2"), mk("custom")]),
-            "hl-3"
-        );
-        assert_eq!(next_highlight_id(&[mk("hl-2")]), "hl-3");
+        let is_valid = |id: &str| {
+            id.strip_prefix("hl-").is_some_and(|hex| {
+                hex.len() == 6
+                    && hex
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        };
+
+        let first = next_highlight_id(&[]);
+        let second = next_highlight_id(&[mk(&first)]);
+        let third = next_highlight_id(&[mk("hl-1"), mk("hl-2")]);
+        assert!(is_valid(&first), "invalid id: {first}");
+        assert!(is_valid(&second), "invalid id: {second}");
+        assert!(is_valid(&third), "invalid id: {third}");
+        assert_ne!(first, second);
     }
 
     #[test]
-    fn comment_starting_with_blockquote_marker_does_not_merge_into_quote() {
+    fn json_round_trip_clamps_rects_and_omits_empty_comment() {
         let items = vec![
             PdfHighlight {
-                id: "hl-1".to_string(),
-                page: 1,
-                kind: HighlightKind::Text,
-                color: HighlightColor::Yellow,
-                rects: vec![[0.1, 0.1, 0.2, 0.03]],
-                quote: "Original quote".to_string(),
-                comment: Some("> nested quote".to_string()),
-            },
-            PdfHighlight {
-                id: "hl-2".to_string(),
-                page: 2,
-                kind: HighlightKind::Text,
-                color: HighlightColor::Blue,
-                rects: vec![[0.1, 0.2, 0.3, 0.03]],
-                quote: "Line one\n\nLine two".to_string(),
-                comment: Some("> nested line one\n> nested line two".to_string()),
-            },
-        ];
-
-        let md = serialize_highlights("paper.pdf", &items);
-        let parsed = parse_highlights(&md);
-        assert_eq!(parsed, items);
-
-        let spaced_md = "\
----
-highlights-of: paper.pdf
----
-
-> Spaced quote \u{2014} [[paper.pdf#page=3|p. 3]] ^hl-3
-
-> nested after blank line
-<!-- rnote-hl: id=hl-3 page=3 kind=text color=green rects=0.1000,0.3000,0.2000,0.0300 -->
-";
-        let spaced = parse_highlights(spaced_md);
-        assert_eq!(spaced.len(), 1);
-        assert_eq!(spaced[0].quote, "Spaced quote");
-        assert_eq!(
-            spaced[0].comment.as_deref(),
-            Some("> nested after blank line")
-        );
-    }
-
-    #[test]
-    fn merge_highlights_preserves_user_prose_across_edits() {
-        let mk =
-            |id: &str, page: usize, color: HighlightColor, quote: &str, comment: Option<&str>| {
-                PdfHighlight {
-                    id: id.to_string(),
-                    page,
-                    kind: HighlightKind::Text,
-                    color,
-                    rects: vec![[0.1, 0.2, 0.3, 0.03]],
-                    quote: quote.to_string(),
-                    comment: comment.map(str::to_string),
-                }
-            };
-
-        let hl1 = mk(
-            "hl-1",
-            1,
-            HighlightColor::Yellow,
-            "First quote",
-            Some("Initial note"),
-        );
-        let hl2 = mk("hl-2", 2, HighlightColor::Green, "Second quote", None);
-
-        let fresh =
-            merge_highlights_into_markdown("   \n", "paper.pdf", std::slice::from_ref(&hl1));
-        assert_eq!(
-            fresh,
-            serialize_highlights("paper.pdf", std::slice::from_ref(&hl1))
-        );
-
-        let existing = "\
----
-highlights-of: paper.pdf
----
-
-# Reading Notes
-
-Intro paragraph that must stay.
-
-> First quote \u{2014} [[paper.pdf#page=1|p. 1]] ^hl-1
-Initial note
-<!-- rnote-hl: id=hl-1 page=1 kind=text color=yellow rects=0.1000,0.2000,0.3000,0.0300 -->
-
-## Middle Section
-
-User thoughts between highlights.
-
-> Second quote \u{2014} [[paper.pdf#page=2|p. 2]] ^hl-2
-<!-- rnote-hl: id=hl-2 page=2 kind=text color=green rects=0.1000,0.2000,0.3000,0.0300 -->
-
-# Wrap-up
-
-Final thoughts.
-";
-
-        let hl1_edited = mk(
-            "hl-1",
-            1,
-            HighlightColor::Red,
-            "First quote",
-            Some("Edited comment"),
-        );
-        let hl3_added = mk(
-            "hl-3",
-            5,
-            HighlightColor::Blue,
-            "Third quote",
-            Some("> nested note"),
-        );
-
-        let merged = merge_highlights_into_markdown(
-            existing,
-            "paper.pdf",
-            &[hl1_edited.clone(), hl2, hl3_added.clone()],
-        );
-        assert!(merged.contains("# Reading Notes"));
-        assert!(merged.contains("Intro paragraph that must stay."));
-        assert!(merged.contains("## Middle Section"));
-        assert!(merged.contains("User thoughts between highlights."));
-        assert!(merged.contains("# Wrap-up"));
-        assert!(merged.contains("Final thoughts."));
-        assert!(merged.contains("color=red"));
-        assert!(merged.contains("Edited comment"));
-        assert!(!merged.contains("Initial note"));
-        assert!(merged.contains("^hl-3"));
-        assert!(merged.contains("> nested note"));
-
-        let parsed = parse_highlights(&merged);
-        assert_eq!(parsed.len(), 3);
-        assert_eq!(parsed[0], hl1_edited);
-        assert_eq!(parsed[2], hl3_added);
-
-        let after_delete = merge_highlights_into_markdown(
-            &merged,
-            "paper.pdf",
-            &[hl1_edited.clone(), hl3_added.clone()],
-        );
-        assert!(after_delete.contains("# Reading Notes"));
-        assert!(after_delete.contains("Intro paragraph that must stay."));
-        assert!(after_delete.contains("## Middle Section"));
-        assert!(after_delete.contains("User thoughts between highlights."));
-        assert!(after_delete.contains("# Wrap-up"));
-        assert!(after_delete.contains("Final thoughts."));
-        assert!(!after_delete.contains("Second quote"));
-        assert!(!after_delete.contains("^hl-2"));
-        assert!(!after_delete.contains("\n\n\n"));
-
-        let parsed_after_delete = parse_highlights(&after_delete);
-        assert_eq!(parsed_after_delete, vec![hl1_edited, hl3_added]);
-    }
-
-    #[test]
-    fn round_trip_single_multiline_multirect_and_area_highlights() {
-        let items = vec![
-            PdfHighlight {
-                id: "hl-1".to_string(),
+                id: "hl-7f3a9c".to_string(),
                 page: 3,
                 kind: HighlightKind::Text,
                 color: HighlightColor::Yellow,
@@ -948,16 +618,84 @@ Final thoughts.
                 comment: Some("Single line note.".to_string()),
             },
             PdfHighlight {
-                id: "hl-2".to_string(),
+                id: "hl-112233".to_string(),
                 page: 4,
                 kind: HighlightKind::Text,
                 color: HighlightColor::Blue,
                 rects: vec![[0.1, 0.2, 0.75, 0.025], [0.1, 0.23, 0.4, 0.025]],
-                quote: "First line of quote\n\nSecond line of quote".to_string(),
-                comment: Some("First comment line.\n\nSecond comment line.".to_string()),
+                quote: "First line\n\nSecond line".to_string(),
+                comment: Some(String::new()),
             },
             PdfHighlight {
-                id: "hl-3".to_string(),
+                id: "hl-abcdef".to_string(),
+                page: 5,
+                kind: HighlightKind::Area,
+                color: HighlightColor::Green,
+                rects: vec![[1.2, -0.1, 0.3, 0.04]],
+                quote: String::new(),
+                comment: None,
+            },
+        ];
+
+        let json = serialize_highlights(&items);
+        assert!(json.ends_with('\n'));
+        assert!(!json.contains("<!--"));
+        let val: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(val["version"], 1);
+        assert_eq!(val["highlights"].as_array().unwrap().len(), 3);
+        assert_eq!(val["highlights"][0]["comment"], "Single line note.");
+        assert!(val["highlights"][1].get("comment").is_none());
+        assert!(val["highlights"][2].get("comment").is_none());
+
+        let parsed = parse_highlights(&json);
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0], items[0]);
+        assert_eq!(
+            parsed[1],
+            PdfHighlight {
+                comment: None,
+                ..items[1].clone()
+            }
+        );
+        assert_eq!(
+            parsed[2],
+            PdfHighlight {
+                rects: vec![[1.0, 0.0, 0.3, 0.04]],
+                ..items[2].clone()
+            }
+        );
+    }
+
+    #[test]
+    fn parse_highlights_skips_invalid_entries_and_bad_json() {
+        assert!(parse_highlights("").is_empty());
+        assert!(parse_highlights("{not json").is_empty());
+        assert!(parse_highlights(r#"{"version":2,"highlights":[]}"#).is_empty());
+
+        let mixed = r#"{
+  "version": 1,
+  "highlights": [
+    {"id": "", "page": 1, "kind": "text", "color": "yellow", "rects": [[0.1,0.1,0.2,0.03]], "quote": "a"},
+    {"id": "hl-000000", "page": 0, "kind": "text", "color": "yellow", "rects": [[0.1,0.1,0.2,0.03]], "quote": "b"},
+    {"id": "hl-000001", "page": 1, "kind": "text", "color": "yellow", "rects": [], "quote": "c"},
+    {"id": "hl-000002", "page": 1, "kind": "text", "color": "yellow", "rects": [[1e40,0.1,0.2,0.03]], "quote": "d"},
+    {"id": "hl-000003", "page": 1, "kind": "bogus", "color": "yellow", "rects": [[0.1,0.1,0.2,0.03]], "quote": "e"},
+    {"id": "hl-000004", "page": 1, "kind": "text", "color": "purple", "rects": [[0.1,0.1,0.2,0.03]], "quote": "f"},
+    {"id": "hl-000005", "page": 2, "kind": "text", "color": "blue", "rects": [[0.2,0.5,0.4,0.03]], "quote": "Valid", "unknownField": true}
+  ]
+}"#;
+        let parsed = parse_highlights(mixed);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].id, "hl-000005");
+        assert_eq!(parsed[0].page, 2);
+        assert_eq!(parsed[0].quote, "Valid");
+    }
+
+    #[test]
+    fn export_highlights_markdown_is_clean_and_ordered_by_page() {
+        let items = vec![
+            PdfHighlight {
+                id: "hl-bb2222".to_string(),
                 page: 5,
                 kind: HighlightKind::Area,
                 color: HighlightColor::Green,
@@ -966,87 +704,31 @@ Final thoughts.
                 comment: None,
             },
             PdfHighlight {
-                id: "hl-4".to_string(),
-                page: 7,
+                id: "hl-aa1111".to_string(),
+                page: 2,
                 kind: HighlightKind::Text,
-                color: HighlightColor::Red,
-                rects: vec![[1.2, -0.1, 0.3, 0.04]],
-                quote: "Clamped rect".to_string(),
-                comment: None,
+                color: HighlightColor::Yellow,
+                rects: vec![[0.1234, 0.4567, 0.5321, 0.0312]],
+                quote: "First quote".to_string(),
+                comment: Some("My comment".to_string()),
             },
         ];
 
-        let md = serialize_highlights("docs/paper.pdf", &items);
-        assert!(md.contains("highlights-of: docs/paper.pdf"));
-        assert!(md.contains("> Quoted text here \u{2014} [[docs/paper.pdf#page=3|p. 3]] ^hl-1"));
-        assert!(md.contains("> [Area highlight] \u{2014} [[docs/paper.pdf#page=5|p. 5]] ^hl-3"));
-        assert!(md.contains("rects=0.1000,0.2000,0.7500,0.0250;0.1000,0.2300,0.4000,0.0250"));
-        assert!(md.contains("rects=1.0000,0.0000,0.3000,0.0400"));
+        let md = export_highlights_markdown("papers/2026/sample.pdf", &items);
+        assert!(md.starts_with("# sample\n\n"));
+        assert!(!md.contains("<!--"));
+        assert!(!md.contains("-->"));
+        assert!(!md.contains("0.1234"));
+        assert!(!md.contains("0.4567"));
 
-        let parsed = parse_highlights(&md);
-        assert_eq!(parsed.len(), 4);
-        assert_eq!(parsed[0], items[0]);
-        assert_eq!(parsed[1], items[1]);
-        assert_eq!(parsed[2], items[2]);
-        assert_eq!(
-            parsed[3],
-            PdfHighlight {
-                rects: vec![[1.0, 0.0, 0.3, 0.04]],
-                ..items[3].clone()
-            }
+        let first_pos = md.find("hl-aa1111").unwrap();
+        let second_pos = md.find("hl-bb2222").unwrap();
+        assert!(first_pos < second_pos);
+        assert!(md.contains("> First quote \u{2014} [[papers/2026/sample.pdf#hl-aa1111|p. 2]]"));
+        assert!(md.contains("\nMy comment\n"));
+        assert!(
+            md.contains("> [Area highlight] \u{2014} [[papers/2026/sample.pdf#hl-bb2222|p. 5]]")
         );
-    }
-
-    #[test]
-    fn html_comment_never_contains_nested_close_marker() {
-        let items = vec![PdfHighlight {
-            id: "hl-->bad".to_string(),
-            page: 1,
-            kind: HighlightKind::Text,
-            color: HighlightColor::Yellow,
-            rects: vec![[0.1, 0.1, 0.2, 0.02]],
-            quote: "hello --> world".to_string(),
-            comment: Some("note --> end".to_string()),
-        }];
-        let md = serialize_highlights("paper.pdf", &items);
-        for line in md.lines() {
-            if let Some(rest) = line.trim().strip_prefix("<!--") {
-                let body = rest.strip_suffix("-->").expect("valid closing marker");
-                assert!(!body.contains("-->"), "marker body leaked '-->': {line}");
-            }
-        }
-    }
-
-    #[test]
-    fn malformed_markdown_skips_broken_entries_without_panicking() {
-        let md = "\
----
-highlights-of: paper.pdf
----
-
-Random user heading
-
-<!-- rnote-hl: broken -->
-<!-- rnote-hl: id= page=1 kind=text color=yellow rects=0.1,0.1,0.2,0.02 -->
-<!-- rnote-hl: id=hl-0 page=0 kind=text color=yellow rects=0.1,0.1,0.2,0.02 -->
-<!-- rnote-hl: id=hl-x page=2 kind=text color=yellow rects=0.1,0.2 -->
-<!-- rnote-hl: id=hl-nan page=2 kind=text color=yellow rects=NaN,0.1,0.2,0.02 -->
-<!-- rnote-hl: id=hl-unclosed page=2 kind=text color=yellow rects=0.1,0.1,0.2,0.02
-
-> Bad kind — [[paper.pdf#page=2|p. 2]] ^hl-1
-User note
-<!-- rnote-hl: id=hl-1 page=2 kind=green color=green rects=0.1000,0.2000,0.3000,0.0400 -->
-
-> Another valid quote — [[paper.pdf#page=4|p. 4]] ^hl-2
-<!-- rnote-hl: id=hl-2 page=4 kind=text color=blue rects=0.2000,0.5000,0.4000,0.0300 -->
-";
-
-        let parsed = parse_highlights(md);
-        assert_eq!(parsed.len(), 1);
-        assert_eq!(parsed[0].id, "hl-2");
-        assert_eq!(parsed[0].page, 4);
-        assert_eq!(parsed[0].quote, "Another valid quote");
-        assert_eq!(parsed[0].comment, None);
     }
 
     #[test]
@@ -1102,94 +784,30 @@ User note
     }
 
     #[test]
-    fn comment_with_blockquote_and_block_id_does_not_steal_quote_end() {
-        let items = vec![PdfHighlight {
-            id: "hl-1".to_string(),
-            page: 2,
-            kind: HighlightKind::Text,
-            color: HighlightColor::Yellow,
-            rects: vec![[0.1, 0.2, 0.3, 0.04]],
-            quote: "Real PDF quote".to_string(),
-            comment: Some("> note ^hl-1".to_string()),
-        }];
+    fn parse_highlights_strict_rejects_malformed_and_unknown_fields() {
+        assert!(parse_highlights_strict("").is_err());
 
-        let md = serialize_highlights("paper.pdf", &items);
-        let parsed = parse_highlights(&md);
-        assert_eq!(parsed, items);
-    }
-
-    #[test]
-    fn user_blockquote_directly_before_highlight_is_preserved_on_delete() {
-        let hl = PdfHighlight {
-            id: "hl-1".to_string(),
+        let valid = serialize_highlights(&[PdfHighlight {
+            id: "hl-a1b2c3".to_string(),
             page: 1,
             kind: HighlightKind::Text,
             color: HighlightColor::Yellow,
-            rects: vec![[0.1, 0.1, 0.2, 0.03]],
-            quote: "Highlight quote".to_string(),
-            comment: Some("My note".to_string()),
-        };
+            rects: vec![[0.1, 0.2, 0.3, 0.04]],
+            quote: "ok".to_string(),
+            comment: None,
+        }]);
+        assert_eq!(parse_highlights_strict(&valid).unwrap().len(), 1);
 
-        let mut block = String::new();
-        push_highlight_block(&mut block, "paper.pdf", &hl);
-        let existing =
-            format!("---\nhighlights-of: paper.pdf\n---\n\n> User own blockquote\n{block}");
+        let unknown_color = r#"{"version":1,"highlights":[{"id":"hl-1","page":1,"kind":"text","color":"purple","rects":[[0.1,0.1,0.2,0.03]],"quote":"q"}]}"#;
+        assert!(parse_highlights_strict(unknown_color).is_err());
 
-        let parsed = parse_highlights(&existing);
-        assert_eq!(parsed, vec![hl]);
+        let out_of_range = r#"{"version":1,"highlights":[{"id":"hl-1","page":1,"kind":"text","color":"yellow","rects":[[1.5,0.1,0.2,0.03]],"quote":"q"}]}"#;
+        assert!(parse_highlights_strict(out_of_range).is_err());
 
-        let after_delete = merge_highlights_into_markdown(&existing, "paper.pdf", &[]);
-        assert!(after_delete.contains("> User own blockquote"));
-        assert!(!after_delete.contains("Highlight quote"));
-        assert!(!after_delete.contains("rnote-hl"));
-    }
+        let unknown_top = r#"{"version":1,"extra":true,"highlights":[]}"#;
+        assert!(parse_highlights_strict(unknown_top).is_err());
 
-    #[test]
-    fn merge_preserves_duplicate_highlight_ids_and_notes() {
-        let existing = "\
----
-highlights-of: paper.pdf
----
-
-<!-- rnote-hl-start: id=hl-1 -->
-> Quote A \u{2014} [[paper.pdf#page=1|p. 1]] ^hl-1
-note A
-<!-- rnote-hl: id=hl-1 page=1 kind=text color=yellow rects=0.1000,0.1000,0.2000,0.0300 -->
-
-<!-- rnote-hl-start: id=hl-1 -->
-> Quote B \u{2014} [[paper.pdf#page=2|p. 2]] ^hl-1
-note B
-<!-- rnote-hl: id=hl-1 page=2 kind=text color=blue rects=0.2000,0.2000,0.2000,0.0300 -->
-";
-
-        let parsed = parse_highlights(existing);
-        assert_eq!(parsed.len(), 2);
-        assert_eq!(parsed[0].quote, "Quote A");
-        assert_eq!(parsed[0].comment.as_deref(), Some("note A"));
-        assert_eq!(parsed[1].quote, "Quote B");
-        assert_eq!(parsed[1].comment.as_deref(), Some("note B"));
-
-        let merged = merge_highlights_into_markdown(existing, "paper.pdf", &parsed);
-        let reparsed = parse_highlights(&merged);
-        assert_eq!(reparsed, parsed);
-    }
-
-    #[test]
-    fn orphan_start_marker_for_another_id_does_not_eat_user_prose() {
-        let existing = "\
----
-highlights-of: paper.pdf
----
-
-<!-- rnote-hl-start: id=hl-1 -->
-USER PROSE
-
-> Quote 2 \u{2014} [[paper.pdf#page=1|p. 1]] ^hl-2
-<!-- rnote-hl: id=hl-2 page=1 kind=text color=yellow rects=0.1000,0.1000,0.2000,0.0300 -->
-";
-
-        let after_delete = merge_highlights_into_markdown(existing, "paper.pdf", &[]);
-        assert!(after_delete.contains("USER PROSE"));
-        assert!(!after_delete.contains("Quote 2"));
+        let unknown_entry = r#"{"version":1,"highlights":[{"id":"hl-1","page":1,"kind":"text","color":"yellow","rects":[[0.1,0.1,0.2,0.03]],"quote":"q","plugin":1}]}"#;
+        assert!(parse_highlights_strict(unknown_entry).is_err());
     }
 }

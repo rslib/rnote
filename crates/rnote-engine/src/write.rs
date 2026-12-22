@@ -216,7 +216,7 @@ impl Vault {
 
     /// Another entry in the folder of `rel` with the same name when case is
     /// ignored, other than `except` (the source of a case-only move).
-    fn clash(&self, rel: &str, except: Option<&str>) -> Result<Option<String>> {
+    pub(crate) fn clash(&self, rel: &str, except: Option<&str>) -> Result<Option<String>> {
         let full = self.full_any(rel)?;
         let want = name_of(rel).to_lowercase();
         let skip = except.map(name_of);

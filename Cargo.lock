@@ -6787,6 +6787,8 @@ name = "rnote-pdf"
 version = "0.1.0"
 dependencies = [
  "mupdf",
+ "serde",
+ "serde_json",
  "tempfile",
 ]
 
