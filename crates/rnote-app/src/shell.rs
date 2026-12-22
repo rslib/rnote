@@ -16,8 +16,8 @@ use crate::actions::{
     self, ApplyHeldEdit, CloseTab, FocusDown, FocusEditor, FocusLeft, FocusRight, FocusRightPanel,
     FocusSidebar, FocusUp, GoBack, GoForward, ImportBoard, InsertTemplate, MoveTabToWindow,
     NewBoard, NewNote, OpenDailyNote, OpenFinder, OpenGraph, OpenHistory, OpenRecent, OpenSearch,
-    OpenTasks, OpenThemeFile, OpenVault, OpenVaultConfig, SelectTab, SplitDown, SplitRight,
-    ToggleRightPanel, ToggleSidebar, ToggleSourceMode,
+    OpenTasks, OpenThemeFile, OpenVault, OpenVaultConfig, ReloadExtensions, RunExtCommand,
+    SelectTab, SplitDown, SplitRight, ToggleRightPanel, ToggleSidebar, ToggleSourceMode,
 };
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::{UI, tabular};
@@ -1071,7 +1071,8 @@ impl Shell {
             .attachments_dir;
         let paths = std::sync::Arc::new(v.files.without_folder(hidden.trim_matches('/')));
         let call = self.engine_call(cx);
-        let commands = commands(o.workspace.read(cx).current().is_some());
+        let ws = o.workspace.read(cx);
+        let commands = commands(ws.current().is_some(), ws.ext_commands());
         let finder = cx.new(|cx| Finder::new(paths, commands, call, window, cx));
         self.show_finder(finder, window, cx);
     }
@@ -1227,7 +1228,7 @@ impl Shell {
 
 /// The commands Cmd+K lists, with the keys `actions::bind_keys` gives them. Move tab
 /// to new window shows only when the focused pane has a tab.
-pub(crate) fn commands(has_tab: bool) -> Vec<Command> {
+pub(crate) fn commands(has_tab: bool, ext: &[String]) -> Vec<Command> {
     let c = |name: &'static str, key: &'static str, action: Box<dyn gpui_kit::Action>| Command {
         name: name.into(),
         key_hint: key.into(),
@@ -1273,6 +1274,12 @@ pub(crate) fn commands(has_tab: bool) -> Vec<Command> {
     list.push(c("Open Vault Config", "", Box::new(OpenVaultConfig)));
     list.push(c("Open vault", "Cmd+O", Box::new(OpenVault)));
     list.push(c("Open theme file", "Cmd+,", Box::new(OpenThemeFile)));
+    list.push(c("Reload extensions", "", Box::new(ReloadExtensions)));
+    list.extend(ext.iter().map(|name| Command {
+        name: name.clone().into(),
+        key_hint: "".into(),
+        action: Box::new(RunExtCommand(name.clone())),
+    }));
     list
 }
 
@@ -1455,6 +1462,16 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &OpenVaultConfig, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.open_vault_config(cx));
+            }))
+            .on_action(cx.listener(|this, _: &ReloadExtensions, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| w.reload_extensions(cx));
+                this.restore_focus(window, cx);
+            }))
+            .on_action(cx.listener(|this, a: &RunExtCommand, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| w.run_ext_command(a.0.clone(), cx));
+                this.restore_focus(window, cx);
             }))
             .capture_key_down(
                 cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, window, cx| {
@@ -1754,7 +1771,7 @@ mod tests {
     #[test]
     fn cmd_k_lists_the_move_only_with_a_tab_to_move() {
         let names = |has_tab| -> Vec<String> {
-            commands(has_tab)
+            commands(has_tab, &[])
                 .iter()
                 .map(|c| c.name.to_string())
                 .collect()
@@ -1765,7 +1782,10 @@ mod tests {
 
     #[test]
     fn cmd_k_lists_source_mode_daily_note_template_and_vault_config() {
-        let names: Vec<String> = commands(false).iter().map(|c| c.name.to_string()).collect();
+        let names: Vec<String> = commands(false, &[])
+            .iter()
+            .map(|c| c.name.to_string())
+            .collect();
         for n in [
             "Toggle Source Mode",
             "Open Daily Note",
@@ -1778,7 +1798,7 @@ mod tests {
 
     #[test]
     fn cmd_k_lists_search_in_vault_and_toggle_right_panel() {
-        let list = commands(false);
+        let list = commands(false, &[]);
         let key = |n: &str| {
             list.iter()
                 .find(|c| c.name == n)
@@ -1790,7 +1810,10 @@ mod tests {
 
     #[test]
     fn cmd_k_lists_the_board_commands() {
-        let names: Vec<String> = commands(false).iter().map(|c| c.name.to_string()).collect();
+        let names: Vec<String> = commands(false, &[])
+            .iter()
+            .map(|c| c.name.to_string())
+            .collect();
         for n in ["New Board", "Import Canvas or Excalidraw"] {
             assert!(names.iter().any(|x| x == n), "{n} is missing");
         }
@@ -1798,7 +1821,7 @@ mod tests {
 
     #[test]
     fn cmd_k_lists_open_graph_view() {
-        let list = commands(false);
+        let list = commands(false, &[]);
         let graph = list.iter().find(|c| c.name == "Open Graph View");
         assert_eq!(
             graph.map(|c| c.key_hint.to_string()).as_deref(),
@@ -1849,7 +1872,10 @@ mod tests {
 
     #[test]
     fn cmd_k_lists_open_note_history() {
-        let names: Vec<String> = commands(false).iter().map(|c| c.name.to_string()).collect();
+        let names: Vec<String> = commands(false, &[])
+            .iter()
+            .map(|c| c.name.to_string())
+            .collect();
         assert!(names.iter().any(|n| n == "Open Note History"));
     }
 

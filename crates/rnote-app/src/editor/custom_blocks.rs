@@ -1,7 +1,8 @@
-//! Custom fenced blocks: renderers for `mermaid`, `query`/`base`, `typst` and the fences of
-//! `.rnote/config.ts`, a cache keyed by the hash of what a block renders from, and the flat
+//! Custom fenced blocks: renderers for `mermaid`, `query`/`base`, `typst` and the
+//! `app.block` fences of the extensions, a cache keyed by the hash of what a block renders from, and the flat
 //! elements that draw them.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -13,10 +14,10 @@ use gpui_kit::{
     Pixels, Point, SharedString, Window, canvas, div, img, point, px, quad, transparent_black,
 };
 use rnote_core::{
-    CustomBlockCtx, CustomBlockOutput, DiagramEdge, DiagramNode, EdgeStyle, MermaidLayout,
-    NodeShape, QueryNote, QueryRow, ShapeKind, eval_custom_block, evaluate_query_counted,
-    layout_mermaid, parse_query_spec,
+    CustomBlockOutput, DiagramEdge, DiagramNode, EdgeStyle, MermaidLayout, NodeShape, QueryNote,
+    QueryRow, ShapeKind, evaluate_query_counted, layout_mermaid, parse_query_spec,
 };
+use tokio::sync::mpsc::UnboundedSender;
 
 use super::blocks;
 use crate::board_view::{arrow_head, shape_polylines};
@@ -51,20 +52,76 @@ const CELL_PAD: f32 = 8.0;
 
 const TYPST_HINT: &str = "Install typst CLI for full SVG rendering";
 const TYPST_TEXT_HINT: &str = "Text preview";
+const LOADING: &str = "Loading...";
 
-/// The custom blocks of the vault's `.rnote/config.ts`.
+/// A block of `app.block` that waits to be evaluated.
+#[derive(Debug, Clone)]
+pub struct ScriptRequest {
+    pub key: rnote_core::Hash,
+    pub lang: String,
+    pub source: String,
+    pub note_path: String,
+}
+
+/// The `app.block` results of one config load, shared by the editors and boards. A miss
+/// shows as loading and asks for its evaluation once.
+#[derive(Debug, Clone)]
+pub struct Scripts {
+    cache: Rc<RefCell<BlockCache>>,
+    send: UnboundedSender<ScriptRequest>,
+}
+
+impl Scripts {
+    pub fn new(send: UnboundedSender<ScriptRequest>) -> Self {
+        Self {
+            cache: Rc::default(),
+            send,
+        }
+    }
+
+    fn get(&self, rev: u64, lang: &str, source: &str, note_path: &str) -> RenderedBlock {
+        let key = cache_key(lang, source, Some(rev), Some(note_path));
+        let mut cache = self.cache.borrow_mut();
+        if let Some(block) = cache.hit(&key) {
+            return block;
+        }
+        let request = ScriptRequest {
+            key,
+            lang: lang.to_string(),
+            source: source.to_string(),
+            note_path: note_path.to_string(),
+        };
+        let block = match self.send.send(request) {
+            Ok(()) => RenderedBlock::Loading,
+            Err(_) => RenderedBlock::Error("extensions stopped".into()),
+        };
+        cache.insert(key, block.clone());
+        block
+    }
+
+    /// Keeps the outcome of the request `key`.
+    pub fn finish(&self, key: rnote_core::Hash, result: Result<CustomBlockOutput, String>) {
+        let block = match result {
+            Ok(output) => RenderedBlock::Script(Rc::new(output)),
+            Err(e) => RenderedBlock::Error(e),
+        };
+        self.cache.borrow_mut().insert(key, block);
+    }
+}
+
+/// The blocks of the vault's extensions.
 #[derive(Debug, Clone, Default)]
 pub struct BlockConfig {
-    /// The source text; `None` when no config with a block is loaded.
-    pub config_ts: Option<Arc<str>>,
-    /// The lowercase names of its blocks.
+    /// `None` when no extension gives a block.
+    pub config_ts: Option<Scripts>,
+    /// The lowercase names of the blocks.
     pub config_blocks: Arc<[String]>,
-    /// Changes whenever the source does.
+    /// Changes with each load of the extensions.
     pub config_rev: u64,
 }
 
 /// What a renderer reads besides the block's source: the vault's notes, the note that holds
-/// the block and the vault's config.
+/// the block and the vault's extension blocks.
 #[derive(Default)]
 pub struct BlockContext<'a> {
     pub notes: &'a [QueryNote],
@@ -75,7 +132,7 @@ pub struct BlockContext<'a> {
     /// The vault path of the note or board that holds the block; empty when unknown.
     pub note_path: String,
     /// The fields of [`BlockConfig`].
-    pub config_ts: Option<Arc<str>>,
+    pub config_ts: Option<Scripts>,
     pub config_blocks: Arc<[String]>,
     pub config_rev: u64,
 }
@@ -97,8 +154,10 @@ pub enum RenderedBlock {
         hint: Option<String>,
         svg_path: Option<PathBuf>,
     },
-    /// What a function of `.rnote/config.ts` gave.
+    /// What an `app.block` gave.
     Script(Rc<CustomBlockOutput>),
+    /// An `app.block` that is still running.
+    Loading,
     Error(String),
 }
 
@@ -116,9 +175,8 @@ pub trait BlockRenderer: Send + Sync {
         false
     }
 
-    /// True when the result depends on the config and the note's path, so they are part of
-    /// the cache key.
-    fn uses_config(&self) -> bool {
+    /// True when the renderer holds its own results, so [`BlockCache`] must not.
+    fn keeps_own_cache(&self) -> bool {
         false
     }
 }
@@ -173,7 +231,7 @@ impl BlockRenderer for TypstRenderer {
     }
 }
 
-/// Runs the function of `.rnote/config.ts` that a fence names.
+/// Shows the `app.block` that a fence names.
 pub struct ScriptRenderer;
 
 impl BlockRenderer for ScriptRenderer {
@@ -183,24 +241,13 @@ impl BlockRenderer for ScriptRenderer {
     }
 
     fn render(&self, lang: &str, source: &str, ctx: &BlockContext) -> RenderedBlock {
-        let Some(config_ts) = ctx.config_ts.as_deref() else {
-            return RenderedBlock::Error(".rnote/config.ts is not loaded".into());
-        };
-        let script_ctx = CustomBlockCtx {
-            note_path: &ctx.note_path,
-            notes: ctx.notes,
-        };
-        match eval_custom_block(config_ts, lang, source, &script_ctx) {
-            Ok(output) => RenderedBlock::Script(Rc::new(output)),
-            Err(e) => RenderedBlock::Error(e.to_string()),
+        match &ctx.config_ts {
+            Some(scripts) => scripts.get(ctx.config_rev, lang, source, &ctx.note_path),
+            None => RenderedBlock::Error("extensions are not loaded".into()),
         }
     }
 
-    fn uses_vault(&self, _: &str) -> bool {
-        true
-    }
-
-    fn uses_config(&self) -> bool {
+    fn keeps_own_cache(&self) -> bool {
         true
     }
 }
@@ -285,7 +332,7 @@ impl BlockRegistry {
         Self { renderers }
     }
 
-    /// The `mermaid`, `query`/`base` and `typst` renderers, then the config's blocks.
+    /// The `mermaid`, `query`/`base` and `typst` renderers, then the extension blocks.
     pub fn builtin() -> Self {
         Self::new(vec![
             Box::new(MermaidRenderer),
@@ -314,7 +361,7 @@ impl BlockRegistry {
 
 /// Rendered blocks by the hash of their language, source and, as far as the block reads
 /// them, the vault revision, the config revision and the note's path.
-#[derive(Default)]
+#[derive(Debug, Default)]
 pub struct BlockCache {
     map: HashMap<rnote_core::Hash, (RenderedBlock, u64)>,
     tick: u64,
@@ -331,18 +378,29 @@ impl BlockCache {
         ctx: &BlockContext,
     ) -> Option<RenderedBlock> {
         let renderer = registry.find(lang, &ctx.config_blocks)?;
+        if renderer.keeps_own_cache() {
+            return Some(renderer.render(lang, source, ctx));
+        }
         let rev = renderer.uses_vault(lang).then_some(ctx.rev);
-        let config = renderer
-            .uses_config()
-            .then_some((ctx.config_rev, ctx.note_path.as_str()));
-        let key = cache_key(lang, source, rev, config);
-        self.tick += 1;
-        if let Some((block, used)) = self.map.get_mut(&key) {
-            *used = self.tick;
-            return Some(block.clone());
+        let key = cache_key(lang, source, rev, None);
+        if let Some(block) = self.hit(&key) {
+            return Some(block);
         }
         let block = renderer.render(lang, source, ctx);
+        self.insert(key, block.clone());
+        Some(block)
+    }
+
+    fn hit(&mut self, key: &rnote_core::Hash) -> Option<RenderedBlock> {
+        self.tick += 1;
+        let (block, used) = self.map.get_mut(key)?;
+        *used = self.tick;
+        Some(block.clone())
+    }
+
+    fn insert(&mut self, key: rnote_core::Hash, block: RenderedBlock) {
         if self.map.len() >= CACHE_CAP
+            && !self.map.contains_key(&key)
             && let Some(oldest) = self
                 .map
                 .iter()
@@ -351,8 +409,8 @@ impl BlockCache {
         {
             self.map.remove(&oldest);
         }
-        self.map.insert(key, (block.clone(), self.tick));
-        Some(block)
+        self.tick += 1;
+        self.map.insert(key, (block, self.tick));
     }
 
     #[cfg(test)]
@@ -365,7 +423,7 @@ fn cache_key(
     lang: &str,
     source: &str,
     rev: Option<u64>,
-    config: Option<(u64, &str)>,
+    note_path: Option<&str>,
 ) -> rnote_core::Hash {
     let mut buf = Vec::with_capacity(lang.len() + source.len() + 10);
     buf.extend_from_slice(lang.to_ascii_lowercase().as_bytes());
@@ -375,9 +433,8 @@ fn cache_key(
         buf.push(0);
         buf.extend_from_slice(&rev.to_le_bytes());
     }
-    if let Some((config_rev, note_path)) = config {
+    if let Some(note_path) = note_path {
         buf.push(0);
-        buf.extend_from_slice(&config_rev.to_le_bytes());
         buf.extend_from_slice(note_path.as_bytes());
     }
     rnote_core::hash(&buf)
@@ -413,7 +470,7 @@ pub fn rendered_height(block: &RenderedBlock) -> f32 {
             preview_lines.len().max(1) as f32 * TYPST_LINE_H + 2.0 * TYPST_PAD + hint_h
         }
         RenderedBlock::Script(output) => script_height(output),
-        RenderedBlock::Error(_) => ERROR_H,
+        RenderedBlock::Loading | RenderedBlock::Error(_) => ERROR_H,
     }
 }
 
@@ -517,6 +574,7 @@ pub fn element(
             svg_path,
         } => typst_el(frame, preview_lines, hint.as_deref(), svg_path.as_ref(), st),
         RenderedBlock::Script(output) => script_el(frame, output, st, open),
+        RenderedBlock::Loading => error_el(frame, LOADING, st),
         RenderedBlock::Error(msg) => error_el(frame, msg, st),
     }
 }
@@ -1053,47 +1111,6 @@ mod tests {
         }
     }
 
-    const CONFIG: &str = r#"export default {
-  blocks: {
-    summary: (source, ctx) => `${source} of ${ctx.notePath}: ${ctx.notes.length}`,
-    items: () => ({ kind: "list", items: ["one", "two"] }),
-    facts: () => ({ kind: "kv", items: [["open", 2]] }),
-    board: (source, ctx) => ({
-      kind: "table",
-      columns: ["title"],
-      rows: ctx.notes.map((n) => [n.title]).concat([["total"]]),
-      links: ctx.notes.map((n) => n.path).concat([null]),
-    }),
-    boom: () => { throw new Error("nope"); },
-    spin: () => { while (true) {} },
-    roll: () => String(Math.random()),
-  },
-};"#;
-
-    fn script_ctx(notes: &[QueryNote]) -> BlockContext<'_> {
-        let names = ["board", "boom", "facts", "items", "roll", "spin", "summary"];
-        BlockContext {
-            note_path: "Day.md".into(),
-            config_ts: Some(CONFIG.into()),
-            config_blocks: names.map(String::from).into(),
-            config_rev: 1,
-            ..ctx(notes, 1)
-        }
-    }
-
-    fn script(lang: &str, source: &str, ctx: &BlockContext) -> RenderedBlock {
-        BlockCache::default()
-            .get(&BlockRegistry::builtin(), lang, source, ctx)
-            .unwrap()
-    }
-
-    fn output(lang: &str, source: &str, ctx: &BlockContext) -> CustomBlockOutput {
-        match script(lang, source, ctx) {
-            RenderedBlock::Script(o) => (*o).clone(),
-            other => panic!("a script block, got {other:?}"),
-        }
-    }
-
     fn note(path: &str, status: &str) -> QueryNote {
         QueryNote {
             path: path.into(),
@@ -1131,7 +1148,7 @@ mod tests {
         assert!(r.uses_vault("query", &[]) && r.uses_vault("base", &[]));
         assert!(!r.uses_vault("mermaid", &[]) && !r.uses_vault("typst", &[]));
         let names = ["mermaid".to_string(), "summary".to_string()];
-        assert!(r.matches("Summary", &names) && r.uses_vault("summary", &names));
+        assert!(r.matches("Summary", &names) && !r.uses_vault("summary", &names));
         assert!(!r.matches("summary", &[]));
         assert!(!r.uses_vault("mermaid", &names), "a built-in wins");
         let mut c = BlockCache::default();
@@ -1342,68 +1359,36 @@ mod tests {
     }
 
     #[test]
-    fn a_config_block_gives_text_a_list_pairs_or_a_linked_table() {
-        let notes = [note("A.md", "open")];
-        let c = script_ctx(&notes);
-        assert_eq!(
-            output("Summary", "count", &c),
-            CustomBlockOutput::Text("count of Day.md: 1".into())
-        );
-        assert_eq!(
-            output("items", "", &c),
-            CustomBlockOutput::List(vec!["one".into(), "two".into()])
-        );
-        assert_eq!(
-            output("facts", "", &c),
-            CustomBlockOutput::Kv(vec![("open".into(), "2".into())])
-        );
-        assert_eq!(
-            output("board", "", &c),
-            CustomBlockOutput::Table {
-                columns: vec!["title".into()],
-                rows: vec![vec!["A".into()], vec!["total".into()]],
-                links: vec![Some("A.md".into()), None],
-            }
-        );
-    }
-
-    #[test]
-    fn a_config_block_that_throws_or_runs_too_long_is_an_error() {
-        let c = script_ctx(&[]);
-        for (lang, want) in [("boom", "nope"), ("spin", "spin")] {
-            let RenderedBlock::Error(msg) = script(lang, "", &c) else {
-                panic!("{lang} is an error");
-            };
-            assert!(msg.contains(want), "{msg}");
-        }
-        let unloaded = BlockContext {
-            config_ts: None,
-            ..script_ctx(&[])
-        };
-        assert!(matches!(
-            script("roll", "", &unloaded),
-            RenderedBlock::Error(_)
-        ));
-    }
-
-    #[test]
-    fn a_config_block_runs_again_only_when_what_it_reads_changes() {
+    fn a_script_block_loads_once_per_source_and_note_until_its_result_lands() {
+        let (send, mut requests) = tokio::sync::mpsc::unbounded_channel();
+        let scripts = Scripts::new(send);
         let r = BlockRegistry::builtin();
         let mut cache = BlockCache::default();
-        let mut roll = |edit: fn(&mut BlockContext)| {
-            let mut c = script_ctx(&[]);
-            edit(&mut c);
-            match cache.get(&r, "roll", "", &c).unwrap() {
-                RenderedBlock::Script(o) => (*o).clone(),
-                other => panic!("a script block, got {other:?}"),
-            }
+        let mut get = |source: &str, note: &str| {
+            let ctx = BlockContext {
+                note_path: note.into(),
+                config_ts: Some(scripts.clone()),
+                config_blocks: ["summary".to_string()].into(),
+                ..ctx(&[], 0)
+            };
+            cache.get(&r, "Summary", source, &ctx).unwrap()
         };
-        let first = roll(|_| {});
-        assert_eq!(roll(|_| {}), first, "a cache hit");
-        assert_ne!(roll(|c| c.config_rev = 2), first);
-        assert_ne!(roll(|c| c.rev = 2), first);
-        assert_ne!(roll(|c| c.note_path = "Other.md".into()), first);
-        assert_eq!(roll(|_| {}), first, "the first one is still held");
+        assert!(matches!(get("a", "Day.md"), RenderedBlock::Loading));
+        assert!(matches!(get("a", "Day.md"), RenderedBlock::Loading));
+        let first = requests.try_recv().unwrap();
+        assert_eq!(
+            (first.lang.as_str(), first.note_path.as_str()),
+            ("Summary", "Day.md")
+        );
+        assert!(requests.try_recv().is_err(), "one request");
+
+        scripts.finish(first.key, Ok(CustomBlockOutput::Text("ok".into())));
+        assert!(matches!(get("a", "Day.md"), RenderedBlock::Script(_)));
+        assert!(matches!(get("a", "Other.md"), RenderedBlock::Loading));
+        let other = requests.try_recv().unwrap();
+        scripts.finish(other.key, Err("nope".into()));
+        assert!(matches!(get("a", "Other.md"), RenderedBlock::Error(m) if m == "nope"));
+        assert!(requests.try_recv().is_err());
     }
 
     #[test]

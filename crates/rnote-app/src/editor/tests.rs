@@ -8,7 +8,7 @@ use gpui_kit::{
 };
 
 use super::bench::bench_key;
-use super::custom_blocks::RenderedBlock;
+use super::custom_blocks::{RenderedBlock, Scripts};
 use super::layout::LaidLine;
 use super::*;
 
@@ -4973,28 +4973,41 @@ fn a_change_mark_on_a_hidden_math_line_spans_the_drawn_equation(cx: &mut TestApp
 
 #[gpui_kit::test]
 fn a_config_fence_draws_its_output_until_the_caret_enters_it(cx: &mut TestAppContext) {
-    let config = r#"export default { blocks: {
-        summary: (source, ctx) => ({
-            kind: "table",
-            columns: [source],
-            rows: ctx.notes.map((n) => [n.title]),
-            links: ctx.notes.map((n) => n.path),
-        }),
-    } };"#;
     let (view, cx) = open(cx, "x\n```summary\nnotes\n```\ny");
     assert!(custom_blocks(&view, cx).is_empty(), "no config, plain code");
     let log = events(&view, cx);
-    provide_notes(&view, vec![query_note("Work/A.md", "open")], 1, cx);
+    let (send, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let scripts = Scripts::new(send);
+    let store = scripts.clone();
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.set_block_config(BlockConfig {
-                config_ts: Some(config.into()),
+                config_ts: Some(scripts),
                 config_blocks: ["summary".to_string()].into(),
                 config_rev: 1,
             });
             cx.notify();
         })
     });
+    draw(cx);
+    let (_, block, _) = custom_blocks(&view, cx).remove(0);
+    assert!(matches!(block, RenderedBlock::Loading), "{block:?}");
+    draw(cx);
+    let request = requests.try_recv().expect("one request");
+    assert_eq!(
+        (request.lang.as_str(), request.source.as_str()),
+        ("summary", "notes")
+    );
+    assert!(requests.try_recv().is_err(), "a redraw asks no more");
+    store.finish(
+        request.key,
+        Ok(rnote_core::CustomBlockOutput::Table {
+            columns: vec!["notes".into()],
+            rows: vec![vec!["Work/A".into()]],
+            links: vec![Some("Work/A.md".into())],
+        }),
+    );
+    cx.update(|_, cx| view.update(cx, |_, cx| cx.notify()));
     draw(cx);
     let (y, block, _) = custom_blocks(&view, cx).remove(0);
     let RenderedBlock::Script(output) = &block else {

@@ -84,10 +84,12 @@ declare module "rnote" {
   }
 
   export interface DailyNoteInput {
+    date: string;
     year: number;
     month: number;
     day: number;
     weekday?: string;
+    isWeekend: boolean;
   }
 
   export interface DailyNoteSpec {

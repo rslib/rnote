@@ -1,13 +1,11 @@
-#![allow(dead_code)]
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
 use reqwest::header::{
@@ -55,6 +53,7 @@ pub enum ExtUiCommand {
 pub struct ActiveNoteSlot(Arc<std::sync::RwLock<Option<String>>>);
 
 impl ActiveNoteSlot {
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
     }
@@ -77,17 +76,44 @@ pub trait VaultBackend: Send + Sync {
 }
 
 pub struct EngineVaultBackend {
-    engine: Arc<Engine>,
-    vault_name: String,
+    /// Weak, so the extension runtime's thread never drops the engine and its runtime.
+    engine: Weak<Engine>,
+    vault_name: Arc<OnceLock<String>>,
 }
 
 impl EngineVaultBackend {
-    pub fn new(engine: Arc<Engine>, vault_name: String) -> Self {
-        Self { engine, vault_name }
+    /// `vault_name` may be set later, once the engine has opened the vault.
+    pub fn new(engine: &Arc<Engine>, vault_name: Arc<OnceLock<String>>) -> Self {
+        Self {
+            engine: Arc::downgrade(engine),
+            vault_name,
+        }
+    }
+
+    /// Sends `op`; the reply's future holds no engine.
+    fn call<T>(&self, op: Op) -> impl Future<Output = Result<T, ExtError>> + use<T>
+    where
+        T: serde::de::DeserializeOwned + Send + 'static,
+    {
+        let sent = self.vault().and_then(|vault| {
+            let engine = self
+                .engine
+                .upgrade()
+                .ok_or_else(|| ExtError::Host("the engine is gone".into()))?;
+            Ok(engine.call::<T>(Some(&vault), op))
+        });
+        async move { sent?.await.map_err(map_engine_err) }
+    }
+
+    fn vault(&self) -> Result<String, ExtError> {
+        self.vault_name
+            .get()
+            .cloned()
+            .ok_or_else(|| ExtError::Host("the vault is not open yet".into()))
     }
 }
 
-fn validate_vault_path(path: &str) -> Result<(), ExtError> {
+pub(crate) fn validate_vault_path(path: &str) -> Result<(), ExtError> {
     if path.is_empty()
         || path.starts_with('/')
         || path.ends_with('/')
@@ -109,83 +135,54 @@ fn map_engine_err(err: EngineError) -> ExtError {
 
 impl VaultBackend for EngineVaultBackend {
     fn read(&self, path: String) -> HostFuture<'_, String> {
-        let engine = self.engine.clone();
-        let vault = self.vault_name.clone();
         Box::pin(async move {
             validate_vault_path(&path)?;
-            let note = engine
-                .call::<NoteText>(Some(&vault), Op::Read { path })
-                .await
-                .map_err(map_engine_err)?;
+            let note: NoteText = self.call(Op::Read { path }).await?;
             Ok(note.text)
         })
     }
 
     fn write(&self, path: String, text: String) -> HostFuture<'_, ()> {
-        let engine = self.engine.clone();
-        let vault = self.vault_name.clone();
         Box::pin(async move {
             validate_vault_path(&path)?;
-            let note = engine
-                .call::<NoteText>(Some(&vault), Op::Read { path: path.clone() })
-                .await
-                .map_err(map_engine_err)?;
-            let _ = engine
-                .call::<Written>(
-                    Some(&vault),
-                    Op::Write {
-                        path,
-                        base: note.hash,
-                        text,
-                        reason: Some("extension".into()),
-                        lossy: false,
-                    },
-                )
-                .await
-                .map_err(map_engine_err)?;
+            let note: NoteText = self.call(Op::Read { path: path.clone() }).await?;
+            let op = Op::Write {
+                path,
+                base: note.hash,
+                text,
+                reason: Some("extension".into()),
+                lossy: false,
+            };
+            let _: Written = self.call(op).await?;
             Ok(())
         })
     }
 
     fn create(&self, path: String, text: String) -> HostFuture<'_, ()> {
-        let engine = self.engine.clone();
-        let vault = self.vault_name.clone();
         Box::pin(async move {
             validate_vault_path(&path)?;
-            let _ = engine
-                .call::<Written>(
-                    Some(&vault),
-                    Op::Create {
-                        path,
-                        text,
-                        reason: Some("extension".into()),
-                    },
-                )
-                .await
-                .map_err(map_engine_err)?;
+            let op = Op::Create {
+                path,
+                text,
+                reason: Some("extension".into()),
+            };
+            let _: Written = self.call(op).await?;
             Ok(())
         })
     }
 
     fn list(&self, folder: Option<String>) -> HostFuture<'_, Vec<String>> {
-        let engine = self.engine.clone();
-        let vault = self.vault_name.clone();
         Box::pin(async move {
             let folder = folder.unwrap_or_default();
             if !folder.is_empty() {
                 validate_vault_path(&folder)?;
             }
-            let list = engine
-                .call::<NoteList>(Some(&vault), Op::List { folder })
-                .await
-                .map_err(map_engine_err)?;
+            let list: NoteList = self.call(Op::List { folder }).await?;
             Ok(list.0.iter().map(str::to_string).collect())
         })
     }
 
     fn query(&self, filter: Option<Value>) -> HostFuture<'_, Value> {
-        let engine = self.engine.clone();
-        let vault = self.vault_name.clone();
         Box::pin(async move {
             if let Some(obj) = filter.as_ref().and_then(Value::as_object)
                 && let Some(query) = obj.get("query").and_then(Value::as_str)
@@ -196,16 +193,8 @@ impl VaultBackend for EngineVaultBackend {
                     .and_then(|n| usize::try_from(n).ok())
                     .unwrap_or(DEFAULT_QUERY_LIMIT)
                     .min(MAX_QUERY_LIMIT);
-                return engine
-                    .call::<Value>(
-                        Some(&vault),
-                        Op::Search {
-                            query: query.to_string(),
-                            limit,
-                        },
-                    )
-                    .await
-                    .map_err(map_engine_err);
+                let query = query.to_string();
+                return self.call::<Value>(Op::Search { query, limit }).await;
             }
             let folder = filter
                 .as_ref()
@@ -217,10 +206,7 @@ impl VaultBackend for EngineVaultBackend {
             if !folder.is_empty() {
                 validate_vault_path(&folder)?;
             }
-            let list = engine
-                .call::<NoteList>(Some(&vault), Op::List { folder })
-                .await
-                .map_err(map_engine_err)?;
+            let list: NoteList = self.call(Op::List { folder }).await?;
             Ok(Value::Array(
                 list.0.iter().map(|p| json!({ "path": p })).collect(),
             ))
@@ -680,11 +666,14 @@ impl ExtStorage {
 }
 
 /// Persistent allow-list of canonical vault roots granted network access.
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct TrustStore {
     path: PathBuf,
 }
 
+// Vault trust is not wired yet.
+#[allow(dead_code)]
 impl TrustStore {
     pub fn new(path: PathBuf) -> Self {
         Self { path }

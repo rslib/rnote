@@ -15,7 +15,8 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
@@ -32,10 +33,15 @@ use gpui_kit::{
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::board_view::{BoardContext, BoardView, BoardViewEvent, DROP_STEP};
 use crate::editor::bench::bench_key;
-use crate::editor::custom_blocks::BlockConfig;
+use crate::editor::custom_blocks::{BlockConfig, ScriptRequest, Scripts};
 use crate::editor::{
     EditorEvent, EditorStyle, EditorView, HighlightEmbed, MarginKind, MarginMark, PeekHighlight,
     PeekNote, QueryData, QueryProvider, author_letters,
+};
+use crate::engine::Engine;
+use crate::ext::{
+    ActiveNoteSlot, AppExtHost, EngineVaultBackend, ExtRuntimeHandle, ExtStorage, ExtUiCommand,
+    validate_vault_path,
 };
 use crate::graph_view::{GraphView, GraphViewEvent, is_graph_tab};
 use crate::history_view::{self, DiffKind, DiffLine, line_diff};
@@ -53,7 +59,9 @@ use crate::style::{
     TAB_MAX_W, TAB_MIN_W, TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, UNDERLINE, sidebar_docked, toggle_x,
 };
 use crate::theme::{Look, Palette, fill, tint};
-use crate::vault::{NOTICE_FOR, NoteBody, PathChange, Save, Vault, VaultEvent, text_hash};
+use crate::vault::{
+    EngineHandle, NOTICE_FOR, NoteBody, PathChange, Save, Vault, VaultEvent, text_hash,
+};
 use rnote_pdf::{
     OutlineEntry, PdfHighlight, PdfService, PdfTarget, parse_highlights, sidecar_path,
 };
@@ -77,9 +85,18 @@ use editors::{Ed, Editors};
 use history::History;
 pub use history::Walk;
 use layout::{Axis, Dir, Layout, Node, PaneId, Rect};
+use rnote_core::config::is_extension_module_source;
 use rnote_core::{RenderedTemplate, TemplateContext, TemplatePrompt, VaultConfig};
 use rnote_editor::Pick;
+use rnote_ext::{DailyNoteSpec, ExtError, ExtManifest, ExtRuntime, ModuleSource};
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
 use vault_files::{LinkJump, Stamp};
+
+const EXT_CONFIG: &str = ".rnote/config.ts";
+const EXT_CONFIG_MAX_BYTES: usize = 1 << 20;
+const EXT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+const EXT_EVENT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// What one pane needs to draw, copied out of the vault.
 struct PaneView {
@@ -222,8 +239,10 @@ pub struct Workspace {
     completions: Option<Completions>,
     /// What the `query` blocks of every editor read, shared so they scan the vault once.
     query: QueryState,
-    /// The custom blocks of `.rnote/config.ts`, shared by the editors and boards.
-    block_config: BlockConfigState,
+    ext: ExtState,
+    ext_manifest: ExtManifest,
+    /// Counts the loads of the extensions that took.
+    ext_gen: u64,
     /// The maps and lists of each note's strip that the user folded.
     collapsed_props: HashMap<String, HashSet<Vec<rnote_core::PropStep>>>,
     /// The pane area of the last frame; none before the first.
@@ -380,33 +399,94 @@ struct QueryState {
     rev: u64,
 }
 
-/// The custom blocks of `.rnote/config.ts` as last loaded. The engine does not serve
-/// `.rnote`, so a change shows in the file's modified time and length.
+/// The window's extension runtime and what it registered.
 #[derive(Default)]
-struct BlockConfigState {
-    /// Those of the file the newest load is for; `None` with no file.
+struct ExtState {
+    /// Made with the first module to load.
+    handle: Option<Arc<ExtRuntimeHandle>>,
+    /// The modified time and length of the config file the newest load is for. The
+    /// engine does not serve `.rnote`, so this is how a change shows.
     stamp: Option<(Option<SystemTime>, u64)>,
-    /// A new load drops the one before it, and so its reply.
+    /// The newest load; it waits for the one before it.
     load: Option<Task<()>>,
-    config: BlockConfig,
+    active_note: ActiveNoteSlot,
+    vault_name: Arc<OnceLock<String>>,
+    /// Runs the UI commands of the runtime.
+    commands: Option<Task<()>>,
+    /// Runs the block requests of the current load.
+    requests: Option<Task<()>>,
+    blocks: BlockConfig,
+    /// The window appearance the theme function last ran for.
+    theme_dark: bool,
+    /// The window left its vault, so late answers of the runtime are dropped.
+    left: bool,
+    /// The number of the newest config read.
+    read_seq: u64,
+    /// The number of the newest theme run.
+    theme_seq: u64,
+    /// The ids of the highlights last seen in each sidecar.
+    highlights: HashMap<String, HashSet<String>>,
 }
 
-/// The custom blocks of `.rnote/config.ts` of the vault `root`, or what is wrong with it.
-fn load_block_config(root: &std::path::Path) -> Result<BlockConfig, String> {
-    let (cfg, source) =
-        rnote_core::load_vault_config_with_source(root).map_err(|e| e.to_string())?;
-    if cfg.block_names.is_empty() {
-        return Ok(BlockConfig::default());
+/// The text of the config of the vault `root`; `None` when it or `.rnote` is a symlink.
+fn read_ext_source(root: &std::path::Path) -> Option<String> {
+    let dir = std::fs::symlink_metadata(root.join(".rnote")).ok()?;
+    if dir.file_type().is_symlink() {
+        return None;
     }
-    let Some(source) = source else {
-        return Ok(BlockConfig::default());
-    };
-    let mut h = DefaultHasher::new();
-    source.hash(&mut h);
-    Ok(BlockConfig {
-        config_rev: h.finish(),
-        config_ts: Some(source.into()),
-        config_blocks: cfg.block_names.into(),
+    read_vault_head(root, EXT_CONFIG, EXT_CONFIG_MAX_BYTES + 1)
+}
+
+/// The modules of the config, or why a plain settings config does not load.
+fn config_modules(root: &std::path::Path) -> Result<Vec<ModuleSource>, String> {
+    match read_ext_source(root) {
+        Some(source) if is_extension_module_source(&source) => Ok(vec![ModuleSource {
+            name: "config.ts".into(),
+            source,
+            base_dir: Some(root.join(".rnote")),
+        }]),
+        _ => rnote_core::load_vault_config(root)
+            .map(|_| Vec::new())
+            .map_err(|e| e.to_string()),
+    }
+}
+
+/// Runs `f` on the extension runtime's own thread.
+fn on_ext_runtime<T, C, F>(
+    handle: &ExtRuntimeHandle,
+    f: C,
+) -> impl Future<Output = Result<T, ExtError>> + use<T, C, F>
+where
+    C: FnOnce(Arc<ExtRuntime>) -> F,
+    T: Send + 'static,
+    F: Future<Output = Result<T, ExtError>> + Send + 'static,
+{
+    let task = handle.tokio_handle().spawn(f(handle.runtime().clone()));
+    async move { task.await.map_err(|e| ExtError::Host(e.to_string()))? }
+}
+
+fn daily_input(at: &Stamp) -> Value {
+    const DAYS: [&str; 7] = [
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ];
+    // Sakamoto's day of the week, https://en.wikipedia.org/wiki/Determination_of_the_day_of_the_week
+    const SHIFT: [i32; 12] = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4];
+    let y = at.year - i32::from(at.month < 3);
+    let shift = SHIFT[(at.month as usize - 1) % 12];
+    let day = (y + y / 4 - y / 100 + y / 400 + shift + at.day as i32).rem_euclid(7) as usize;
+    json!({
+        "date": at.format("YYYY-MM-DD"),
+        "year": at.year,
+        "month": at.month,
+        "day": at.day,
+        "weekday": DAYS[day],
+        "isWeekend": day == 0 || day == 6,
     })
 }
 
@@ -584,7 +664,12 @@ impl Workspace {
             cx.notify();
         });
         let events = cx.subscribe(&vault, Self::on_vault_event);
-        cx.on_release(|this, cx| this.leave(cx)).detach();
+        let look = cx.observe_global::<Look>(Self::follow_appearance);
+        cx.on_release(|this, cx| {
+            this.leave(cx);
+            this.drop_ext_look(cx);
+        })
+        .detach();
         let me = cx.entity().downgrade();
         let layout = vault.update(cx, |v, _| {
             let main = v.main_window().is_none();
@@ -622,7 +707,9 @@ impl Workspace {
             jump: None,
             pending_caret: HashMap::new(),
             query: QueryState::default(),
-            block_config: BlockConfigState::default(),
+            ext: ExtState::default(),
+            ext_manifest: ExtManifest::default(),
+            ext_gen: 0,
             smoke_edit: false,
             held: Vec::new(),
             moving: HashSet::new(),
@@ -638,12 +725,16 @@ impl Workspace {
             collab: HashMap::new(),
             typed: None,
             typing_idle: None,
-            _subs: vec![sub, events],
+            _subs: vec![sub, events, look],
         }
     }
 
     /// Shows the vault again after `leave`, as its newest window.
     pub fn join(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.ext.left) {
+            // A load that ended while the window was away was dropped.
+            self.ext.stamp = None;
+        }
         let me = cx.entity().downgrade();
         // Away from the vault, its tabs' notes may have left the loaded notes.
         let tabs = self.tab_paths();
@@ -661,6 +752,10 @@ impl Workspace {
     /// No longer one of the vault's windows. When it was the main window, the oldest
     /// window left becomes main and saves its layout.
     pub fn leave(&mut self, cx: &mut App) {
+        self.ext.left = true;
+        self.ext_gen = self.ext_gen.wrapping_add(1);
+        self.ext.read_seq = self.ext.read_seq.wrapping_add(1);
+        self.ext.theme_seq = self.ext.theme_seq.wrapping_add(1);
         let id = self.id;
         let next = self.vault.update(cx, |v, _| v.leave(id));
         if let Some(next) = next.and_then(|n| n.upgrade()) {
@@ -791,6 +886,7 @@ impl Workspace {
     /// Saves the vault's state after a change of this window's layout; the layout
     /// itself only from the main window.
     fn layout_changed(&mut self, cx: &mut Context<Self>) {
+        self.note_active();
         // The editor under a card may leave the screen with no word of it.
         self.drop_peek(cx);
         self.history.track(&self.layout);
@@ -998,8 +1094,74 @@ impl Workspace {
     /// Cmd+Option+T and Today on the start page both come here. A template with
     /// prompts asks them first.
     pub fn open_daily_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (root, cfg) = self.vault_config(cx);
         let at = Stamp::now();
+        let Some(handle) = self
+            .ext
+            .handle
+            .as_ref()
+            .filter(|_| self.ext_manifest.has_daily_note)
+        else {
+            self.open_default_daily(at, window, cx);
+            return;
+        };
+        let input = daily_input(&at);
+        let gen_now = self.ext_gen;
+        let root_now = self.vault_root(cx);
+        let spec = on_ext_runtime(handle, |rt| async move { rt.eval_daily_note(input).await });
+        cx.spawn_in(window, async move |this, cx| {
+            let spec = spec.await;
+            this.update_in(cx, |w, window, cx| {
+                if !w.ext.left && w.ext_gen == gen_now && w.vault_root(cx) == root_now {
+                    w.open_ext_daily(spec, at, window, cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Opens what `app.dailyNote` chose; the default daily note when it chose nothing
+    /// or what it chose cannot be used.
+    fn open_ext_daily(
+        &mut self,
+        spec: Result<Option<DailyNoteSpec>, ExtError>,
+        at: Stamp,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let spec = spec.and_then(|spec| match spec {
+            Some(spec) if !is_note_path(&spec.path) => {
+                Err(ExtError::Output(format!("not a note path: {}", spec.path)))
+            }
+            Some(spec) => validate_vault_path(&spec.path).map(|()| Some(spec)),
+            None => Ok(None),
+        });
+        let spec = match spec {
+            Ok(Some(spec)) => spec,
+            other => {
+                if let Err(e) = other {
+                    self.set_notice(format!("app.dailyNote: {e}"), cx);
+                }
+                self.open_default_daily(at, window, cx);
+                return;
+            }
+        };
+        let path = vault_files::resolve_daily_case(self.vault.read(cx).files.iter(), &spec.path);
+        if self.vault.read(cx).files.contains(&path) {
+            self.open_note(&path, cx);
+            return;
+        }
+        let title = sidebar::tree::title(&path).to_string();
+        let folder = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let ctx = at.context(&title, folder);
+        let root = PathBuf::from(&self.vault.read(cx).path);
+        let src = spec.template.as_deref().unwrap_or("# {{title}}\n");
+        let rendered = vault_files::render(&root, src, &ctx);
+        self.create_daily(path, rendered, cx);
+    }
+
+    fn open_default_daily(&mut self, at: Stamp, window: &mut Window, cx: &mut Context<Self>) {
+        let (root, cfg) = self.vault_config(cx);
         let Some(raw_path) = vault_files::daily_path(&cfg, &at) else {
             self.set_notice(
                 "dailyFormat gives a path outside the daily folder.".into(),
@@ -1957,36 +2119,371 @@ impl Workspace {
         true
     }
 
-    /// The custom blocks of `.rnote/config.ts`. A changed file loads off the UI thread;
-    /// until that ends this gives the blocks of the last load.
-    fn block_config(&mut self, cx: &mut Context<Self>) -> BlockConfig {
-        let root = PathBuf::from(&self.vault.read(cx).path);
-        let stamp = std::fs::metadata(root.join(".rnote/config.ts"))
+    fn note_active(&self) {
+        let note = self.layout.current().filter(|p| is_note_path(p));
+        self.ext.active_note.set(note.map(str::to_string));
+    }
+
+    /// The names of the `app.command`s.
+    pub fn ext_commands(&self) -> &[String] {
+        &self.ext_manifest.commands
+    }
+
+    /// Loads the config again when the file changed. It is read off the UI thread.
+    fn sync_ext(&mut self, cx: &mut Context<Self>) {
+        let vault = self.vault.read(cx);
+        if let Some(name) = &vault.name {
+            let _ = self.ext.vault_name.set(name.clone());
+        }
+        let root = PathBuf::from(&vault.path);
+        let stamp = std::fs::metadata(root.join(EXT_CONFIG))
             .ok()
             .filter(std::fs::Metadata::is_file)
             .map(|m| (m.modified().ok(), m.len()));
-        if self.block_config.stamp != stamp {
-            self.block_config.stamp = stamp;
-            let read = cx
-                .background_executor()
-                .spawn(async move { load_block_config(&root) });
-            self.block_config.load = Some(cx.spawn(async move |this, cx| {
-                let loaded = read.await;
-                this.update(cx, |this, cx| {
-                    this.block_config.config = loaded.unwrap_or_else(|e| {
-                        let msg = format!(".rnote/config.ts: {e}");
-                        this.vault.update(cx, |v, cx| v.fail(msg, cx));
-                        BlockConfig::default()
-                    });
-                    for ed in this.eds.open.values() {
-                        ed.view.update(cx, |_, cx| cx.notify());
+        if self.ext.stamp == stamp {
+            return;
+        }
+        self.ext.stamp = stamp;
+        self.ext.read_seq += 1;
+        let seq = self.ext.read_seq;
+        let root_now = root.clone();
+        let read = cx
+            .background_executor()
+            .spawn(async move { config_modules(&root) });
+        cx.spawn(async move |this, cx| {
+            let modules = read.await;
+            this.update(cx, |w, cx| match modules {
+                _ if w.ext.left || w.ext.read_seq != seq || w.vault_root(cx) != root_now => {}
+                Ok(modules) if modules.is_empty() && w.ext.handle.is_none() => {}
+                Ok(modules) => w.load_ext_modules(modules, cx),
+                Err(e) => {
+                    let msg = format!("{EXT_CONFIG}: {e}");
+                    w.vault.update(cx, |v, cx| v.fail(msg, cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Loads the config again, its imports included.
+    pub fn reload_extensions(&mut self, cx: &mut Context<Self>) {
+        self.ext.stamp = None;
+        self.sync_ext(cx);
+        cx.notify();
+    }
+
+    /// Replaces the extensions with `modules`. A load that fails shows why and keeps
+    /// the ones before it.
+    pub fn load_ext_modules(&mut self, modules: Vec<ModuleSource>, cx: &mut Context<Self>) {
+        let before = self.ext.load.take();
+        self.ext.load = Some(cx.spawn(async move |this, cx| {
+            if let Some(before) = before {
+                before.await;
+            }
+            let Ok(made) = this.update(cx, |w, cx| w.ext_handle(cx)) else {
+                return;
+            };
+            let loaded =
+                match made.await {
+                    Ok(handle) => {
+                        let load = on_ext_runtime(&handle, |rt| async move {
+                            rt.reload_modules(&modules).await
+                        });
+                        load.await.map(|manifest| (handle, manifest))
                     }
-                    cx.notify();
+                    Err(e) => Err(e),
+                };
+            this.update(cx, |w, cx| match loaded {
+                _ if w.ext.left => {}
+                Ok((handle, manifest)) => w.take_manifest(handle, manifest, cx),
+                Err(e) => w.set_notice(format!("Extensions did not load: {e}"), cx),
+            })
+            .ok();
+        }));
+    }
+
+    /// The runtime of this window, made off the UI thread the first time.
+    fn ext_handle(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Arc<ExtRuntimeHandle>, ExtError>> {
+        if let Some(handle) = &self.ext.handle {
+            return Task::ready(Ok(handle.clone()));
+        }
+        let engine: Arc<Engine> = cx.global::<EngineHandle>().0.clone();
+        let root = PathBuf::from(&self.vault.read(cx).path);
+        let (send, mut commands) = mpsc::unbounded_channel();
+        let host = AppExtHost::new(
+            Arc::new(EngineVaultBackend::new(
+                &engine,
+                self.ext.vault_name.clone(),
+            )),
+            Arc::new(ExtStorage::new(root)),
+            // Off until a vault can be trusted.
+            Arc::new(AtomicBool::new(false)),
+            self.ext.active_note.clone(),
+            send,
+        );
+        let drain = cx.spawn(async move |this, cx| {
+            while let Some(command) = commands.recv().await {
+                if this
+                    .update(cx, |w, cx| w.on_ext_command(command, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.ext.commands = Some(drain);
+        let made = cx
+            .background_executor()
+            .spawn(async move { ExtRuntimeHandle::new(Arc::new(host)) });
+        cx.spawn(async move |this, cx| {
+            let handle = Arc::new(made.await?);
+            this.update(cx, |w, _| w.ext.handle = Some(handle.clone()))
+                .map_err(|e| ExtError::Host(e.to_string()))?;
+            Ok(handle)
+        })
+    }
+
+    fn on_ext_command(&mut self, command: ExtUiCommand, cx: &mut Context<Self>) {
+        match command {
+            ExtUiCommand::OpenNote(path) => match validate_vault_path(&path) {
+                Ok(()) => self.open_note(&path, cx),
+                Err(e) => self.set_notice(e.to_string(), cx),
+            },
+            ExtUiCommand::InsertText(text) => match self.focused_editor() {
+                Some(view) => view.update(cx, |e, cx| e.insert(&text, cx)),
+                None => self.set_notice("Open a note to insert text into.".into(), cx),
+            },
+            ExtUiCommand::Notice(msg) => self.set_notice(msg, cx),
+        }
+    }
+
+    fn take_manifest(
+        &mut self,
+        handle: Arc<ExtRuntimeHandle>,
+        manifest: ExtManifest,
+        cx: &mut Context<Self>,
+    ) {
+        let before = std::mem::replace(&mut self.ext_manifest, manifest);
+        self.ext_gen += 1;
+        let (send, mut requests) = mpsc::unbounded_channel();
+        let gen_now = self.ext_gen;
+        let names = self.ext_manifest.blocks.iter().map(|n| n.to_lowercase());
+        self.ext.blocks = BlockConfig {
+            config_ts: Some(Scripts::new(send)),
+            config_blocks: names.collect::<Vec<_>>().into(),
+            config_rev: gen_now,
+        };
+        let drain = cx.spawn(async move |this, cx| {
+            while let Some(request) = requests.recv().await {
+                if this
+                    .update(cx, |w, cx| w.run_block(gen_now, request, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.ext.requests = Some(drain);
+        self.redraw_blocks(cx);
+
+        if self.ext_manifest.has_theme {
+            self.run_theme(cx);
+        } else if before.has_theme {
+            let root = self.vault_root(cx);
+            crate::theme::clear_ext_patch_for(cx, &root);
+        }
+        if self.ext_manifest.has_keymap {
+            let keymap = on_ext_runtime(&handle, |rt| async move { rt.eval_keymap().await });
+            cx.spawn(async move |this, cx| {
+                let keymap = keymap.await;
+                this.update(cx, |w, cx| match keymap {
+                    _ if w.ext.left || w.ext_gen != gen_now => {}
+                    Ok(bindings) => {
+                        let root = w.vault_root(cx);
+                        crate::actions::apply_ext_keymap(cx, root, &bindings);
+                    }
+                    Err(e) => w.set_notice(format!("app.keymap: {e}"), cx),
                 })
                 .ok();
-            }));
+            })
+            .detach();
+        } else if before.has_keymap {
+            let root = self.vault_root(cx);
+            crate::actions::clear_ext_keymap_for(cx, &root);
         }
-        self.block_config.config.clone()
+    }
+
+    fn redraw_blocks(&mut self, cx: &mut Context<Self>) {
+        for ed in self.eds.open.values() {
+            ed.view.update(cx, |_, cx| cx.notify());
+        }
+        for board in self.boards.values() {
+            board.view.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
+    }
+
+    fn run_block(&mut self, gen_asked: u64, request: ScriptRequest, cx: &mut Context<Self>) {
+        let Some(handle) = self
+            .ext
+            .handle
+            .clone()
+            .filter(|_| gen_asked == self.ext_gen)
+        else {
+            return;
+        };
+        let ScriptRequest {
+            key,
+            lang,
+            source,
+            note_path,
+        } = request;
+        let eval = on_ext_runtime(&handle, |rt| async move {
+            rt.eval_block(&lang, &source, &note_path, EXT_EVENT_TIMEOUT)
+                .await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = eval.await.map_err(|e| e.to_string());
+            this.update(cx, |w, cx| {
+                if let Some(scripts) = &w.ext.blocks.config_ts
+                    && !w.ext.left
+                    && w.ext_gen == gen_asked
+                {
+                    scripts.finish(key, result);
+                    w.redraw_blocks(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn run_theme(&mut self, cx: &mut Context<Self>) {
+        let Some(handle) = self.ext.handle.clone() else {
+            return;
+        };
+        let (mode, palette) = crate::theme::ext_theme_input(cx);
+        self.ext.theme_dark = cx.global::<Look>().dark_window;
+        let gen_now = self.ext_gen;
+        self.ext.theme_seq += 1;
+        let seq = self.ext.theme_seq;
+        let theme = on_ext_runtime(&handle, move |rt| async move {
+            rt.eval_theme(mode, palette).await
+        });
+        cx.spawn(async move |this, cx| {
+            let theme = theme.await;
+            this.update(cx, |w, cx| match theme {
+                _ if w.ext.left || w.ext_gen != gen_now || w.ext.theme_seq != seq => {}
+                Ok(patch) => {
+                    let root = w.vault_root(cx);
+                    match patch.and_then(|p| p.as_object().cloned()) {
+                        Some(patch) => crate::theme::set_ext_patch(cx, root, patch),
+                        None => crate::theme::clear_ext_patch_for(cx, &root),
+                    }
+                }
+                Err(e) => w.set_notice(format!("app.theme: {e}"), cx),
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Runs the theme function again when the window turns light or dark.
+    fn follow_appearance(&mut self, cx: &mut Context<Self>) {
+        if !self.ext.left
+            && self.ext_manifest.has_theme
+            && self.ext.theme_dark != cx.global::<Look>().dark_window
+        {
+            self.run_theme(cx);
+        }
+    }
+
+    /// Takes the extension theme and keys off when the vault's last window closes.
+    fn drop_ext_look(&mut self, cx: &mut App) {
+        if self.vault.read(cx).windows().next().is_some() {
+            return;
+        }
+        let root = self.vault_root(cx);
+        crate::theme::clear_ext_patch_for(cx, &root);
+        crate::actions::clear_ext_keymap_for(cx, &root);
+    }
+
+    fn vault_root(&self, cx: &App) -> PathBuf {
+        PathBuf::from(&self.vault.read(cx).path)
+    }
+
+    pub fn run_ext_command(&mut self, name: String, cx: &mut Context<Self>) {
+        let Some(handle) = &self.ext.handle else {
+            self.set_notice(format!("No extension command {name}."), cx);
+            return;
+        };
+        self.note_active();
+        let note = self.ext.active_note.get().unwrap_or_default();
+        let command = name.clone();
+        let run = on_ext_runtime(handle, |rt| async move {
+            rt.run_command(&command, &note, EXT_COMMAND_TIMEOUT).await
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = run.await {
+                this.update(cx, |w, cx| w.set_notice(format!("{name}: {e}"), cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Runs the `app.on` listeners of `event`, when there are any.
+    fn emit_hook(&mut self, event: &'static str, payload: Value, cx: &mut Context<Self>) {
+        let listens = self.ext_manifest.hooks.iter().any(|h| h == event);
+        let Some(handle) = self.ext.handle.as_ref().filter(|_| listens) else {
+            return;
+        };
+        let run = on_ext_runtime(handle, move |rt| async move {
+            rt.emit_hook(event, payload, EXT_EVENT_TIMEOUT).await
+        });
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = run.await {
+                this.update(cx, |w, cx| w.set_notice(format!("{event}: {e}"), cx))
+                    .ok();
+            }
+        })
+        .detach();
+    }
+
+    /// Fires `pdf.highlighted` for each highlight of the sidecar text `content` that was
+    /// not there before; `before` is the sidecar's text when none was seen yet.
+    fn report_highlights(
+        &mut self,
+        pdf: &str,
+        side: &str,
+        before: Option<&str>,
+        content: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let entries = |text: &str| -> Vec<(String, Value)> {
+            let doc: Value = serde_json::from_str(text).unwrap_or_default();
+            let list = doc["highlights"].as_array().cloned().unwrap_or_default();
+            list.into_iter()
+                .filter_map(|h| Some((h["id"].as_str()?.to_string(), h)))
+                .collect()
+        };
+        let seen = self.ext.highlights.remove(side).unwrap_or_else(|| {
+            let old = before.map(entries).unwrap_or_default();
+            old.into_iter().map(|(id, _)| id).collect()
+        });
+        let now = entries(content);
+        let ids = now.iter().map(|(id, _)| id.clone()).collect();
+        self.ext.highlights.insert(side.to_string(), ids);
+        for (id, highlight) in now {
+            if !seen.contains(&id) {
+                let payload = json!({ "pdf": pdf, "highlight": highlight });
+                self.emit_hook("pdf.highlighted", payload, cx);
+            }
+        }
     }
 
     /// What an editor of the note `text` needs to draw its `![[note]]` embeds and to
@@ -2574,6 +3071,7 @@ impl Workspace {
                 self.vault.update(cx, |v, cx| v.fail(msg, cx));
                 return;
             }
+            self.report_highlights(&key.1, side, existing.as_deref(), content, cx);
             let base = self.pdfs.get(&key).and_then(|e| e.given.clone().flatten());
             self.write_sidecar(&key.1, side.clone(), content.clone(), base, cx);
         }
@@ -2828,7 +3326,7 @@ impl Workspace {
             query: Some(query),
             vault_rev,
             pdf: Some(self.pdf_service.clone()),
-            blocks: self.block_config(cx),
+            blocks: self.ext.blocks.clone(),
         };
         view.update(cx, |b, cx| b.set_context(ctx, cx));
         if v.focused
@@ -2994,7 +3492,10 @@ impl Workspace {
             None => (false, path.to_string()),
         };
         match route(r, orphan, now != path) {
-            Route::Saved(hash) => view.update(cx, |e, cx| e.saved(hash, cx)),
+            Route::Saved(hash) => {
+                view.update(cx, |e, cx| e.saved(hash, cx));
+                self.emit_hook("note.saved", json!({ "path": now }), cx);
+            }
             Route::Merge(text, hash) => view.update(cx, |e, cx| e.conflict(text, hash, cx)),
             Route::Retry => view.update(cx, |e, cx| e.save_failed(cx)),
             Route::Reread => {
@@ -4436,7 +4937,7 @@ impl Workspace {
                                 self.editor(&key, (text, hash), &style, page.text_w, window, cx);
                             let (notes, tags) = self.completion_lists(cx);
                             let query = self.query_provider(cx);
-                            let blocks = self.block_config(cx);
+                            let blocks = self.ext.blocks.clone();
                             ed.update(cx, |e, _| {
                                 e.set_completions(notes, tags);
                                 e.set_query_provider(Some(query));
@@ -4893,6 +5394,8 @@ fn one_line(text: &str) -> &str {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_ext(cx);
+        self.note_active();
         let look = cx.global::<Look>();
         let p = look.palette;
         let style = note_view::editor_style(look);

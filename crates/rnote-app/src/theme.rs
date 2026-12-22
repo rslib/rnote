@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use gpui_kit::{App, Global, Hsla, WindowAppearance, rgb};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::state::data_dir;
 
@@ -215,6 +216,89 @@ impl Look {
     pub fn is_dark(&self) -> bool {
         self.config.is_dark(self.dark_window)
     }
+
+    /// Lays `patch` over the theme file's palette: `#RRGGBB` colors by field name and
+    /// `mode`. Unknown keys and bad values change nothing.
+    pub fn apply_ext_patch(&mut self, patch: &Map<String, Value>) {
+        if let Some(mode) = patch.get("mode").and_then(|v| Mode::deserialize(v).ok()) {
+            self.config.mode = mode;
+        }
+        self.palette = self.config.palette(self.dark_window);
+        let colors = patch.iter().filter(|(_, v)| v.is_string());
+        let colors = Value::Object(colors.map(|(k, v)| (k.clone(), v.clone())).collect());
+        if let Ok(file) = serde_json::from_value::<PaletteFile>(colors) {
+            self.palette.apply(&file);
+        }
+    }
+
+    /// The theme file's palette again. A patched `mode` is the caller's to restore.
+    pub fn clear_ext_patch(&mut self) {
+        self.palette = self.config.palette(self.dark_window);
+    }
+}
+
+/// The patch in use and the theme file's mode, which the patch may override.
+struct ExtTheme {
+    patch: Map<String, Value>,
+    user_mode: Mode,
+    /// The vault whose patch is on.
+    owner: PathBuf,
+}
+
+impl Global for ExtTheme {}
+
+fn user_config(cx: &App) -> ThemeConfig {
+    let mut config = cx.global::<Look>().config;
+    if let Some(ext) = cx.try_global::<ExtTheme>() {
+        config.mode = ext.user_mode;
+    }
+    config
+}
+
+/// Puts the extension theme `patch` of the vault `owner` on screen.
+pub fn set_ext_patch(cx: &mut App, owner: PathBuf, patch: Map<String, Value>) {
+    let config = user_config(cx);
+    let look = cx.global_mut::<Look>();
+    look.config = config;
+    look.apply_ext_patch(&patch);
+    cx.set_global(ExtTheme {
+        patch,
+        user_mode: config.mode,
+        owner,
+    });
+    sync_components(cx);
+}
+
+/// Removes the patch on screen when it is the one of the vault `owner`.
+pub fn clear_ext_patch_for(cx: &mut App, owner: &Path) {
+    if cx.try_global::<ExtTheme>().is_none_or(|e| e.owner != owner) {
+        return;
+    }
+    let config = user_config(cx);
+    let look = cx.global_mut::<Look>();
+    look.config = config;
+    look.clear_ext_patch();
+    cx.remove_global::<ExtTheme>();
+    sync_components(cx);
+}
+
+/// The mode and palette of the theme file, as `app.theme` reads them.
+pub fn ext_theme_input(cx: &App) -> (&'static str, Value) {
+    let config = user_config(cx);
+    let dark_window = cx.global::<Look>().dark_window;
+    let mode = if config.is_dark(dark_window) {
+        "dark"
+    } else {
+        "light"
+    };
+    let palette = serde_json::to_value(config.palette(dark_window).to_file()).unwrap_or_default();
+    (mode, palette)
+}
+
+fn reapply_ext_patch(cx: &mut App) {
+    if let Some(patch) = cx.try_global::<ExtTheme>().map(|e| e.patch.clone()) {
+        cx.global_mut::<Look>().apply_ext_patch(&patch);
+    }
 }
 
 /// What a start with no vault folder named opens: the key `startup` of the theme file.
@@ -293,6 +377,7 @@ pub fn window_appearance_changed(appearance: WindowAppearance, cx: &mut App) {
     if look.dark_window != dark_window {
         look.dark_window = dark_window;
         look.palette = look.config.palette(dark_window);
+        reapply_ext_patch(cx);
         sync_components(cx);
     }
 }
@@ -309,6 +394,10 @@ fn reload(cx: &mut App) {
     let look = cx.global_mut::<Look>();
     look.palette = config.palette(look.dark_window);
     look.config = config;
+    if cx.has_global::<ExtTheme>() {
+        cx.global_mut::<ExtTheme>().user_mode = config.mode;
+        reapply_ext_patch(cx);
+    }
     sync_components(cx);
 }
 
@@ -328,7 +417,7 @@ pub fn tint(c: Color, a: f32) -> Hsla {
 fn sync_components(cx: &mut App) {
     let (p, dark) = {
         let look = cx.global::<Look>();
-        (look.palette, look.config.is_dark(look.dark_window))
+        (look.palette, look.is_dark())
     };
     gpui_kit::component::Theme::update(cx, |t| {
         t.mode = if dark {
@@ -397,7 +486,7 @@ pub fn watch(cx: &mut App) {
 /// Writes the theme file with the current values if it is missing, then opens it in the system editor.
 pub fn open_in_editor(cx: &mut App) {
     let path = file_path();
-    if let Err(e) = ensure_file(&path, &cx.global::<Look>().config) {
+    if let Err(e) = ensure_file(&path, &user_config(cx)) {
         eprintln!("rnote: cannot write {}: {e}", path.display());
         return;
     }
@@ -559,6 +648,27 @@ mod tests {
         let text = t.to_toml();
         assert!(text.contains("#FAF7F0"));
         assert_eq!(ThemeConfig::from_toml(&text).unwrap(), t);
+    }
+
+    #[test]
+    fn an_extension_patch_sets_good_colors_and_mode_and_clears() {
+        let mut look = Look {
+            config: ThemeConfig::default(),
+            dark_window: false,
+            palette: Palette::LIGHT,
+        };
+        let patch = serde_json::json!({
+            "mode": "dark", "paper": "#102030", "ink": "nope", "muted": 7, "unknown": "#000000"
+        });
+        look.apply_ext_patch(patch.as_object().unwrap());
+        let want = Palette {
+            paper: Color(0x102030),
+            ..Palette::DARK
+        };
+        assert_eq!((look.palette, look.is_dark()), (want, true));
+        look.config.mode = Mode::System;
+        look.clear_ext_patch();
+        assert_eq!(look.palette, Palette::LIGHT);
     }
 
     #[test]

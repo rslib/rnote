@@ -1,6 +1,9 @@
 //! Every action, its key and the menus.
 
-use gpui_kit::{Action, App, KeyBinding, Menu, MenuItem};
+use std::path::{Path, PathBuf};
+
+use gpui_kit::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, Menu, MenuItem};
+use rnote_ext::KeyBindingSpec;
 
 use crate::state::AppState;
 
@@ -46,6 +49,7 @@ gpui_kit::actions!(
         FocusSidebar,
         FocusEditor,
         FocusRightPanel,
+        ReloadExtensions,
     ]
 );
 
@@ -58,6 +62,11 @@ pub struct OpenRecent(pub usize);
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = rnote, no_json)]
 pub struct SelectTab(pub usize);
+
+/// Runs the `app.command` of this name.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = rnote, no_json)]
+pub struct RunExtCommand(pub String);
 
 /// The key context of the Files tree.
 pub const TREE: &str = "Tree";
@@ -115,6 +124,78 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(keys);
     crate::editor::bind_keys(cx);
     crate::finder::bind_keys(cx);
+}
+
+struct BaseKeys {
+    /// The bindings from before the first extension keymap, the component library's included.
+    base: Vec<KeyBinding>,
+    /// The vault whose keymap is on.
+    owner: Option<PathBuf>,
+}
+
+impl Global for BaseKeys {}
+
+/// Replaces the extension keymap with the `bindings` of the vault `owner`.
+pub fn apply_ext_keymap(cx: &mut App, owner: PathBuf, bindings: &[KeyBindingSpec]) {
+    if !cx.has_global::<BaseKeys>() {
+        let base = cx.key_bindings().borrow().bindings().cloned().collect();
+        cx.set_global(BaseKeys { base, owner: None });
+    }
+    cx.global_mut::<BaseKeys>().owner = Some(owner);
+    rebind(cx, bindings);
+}
+
+/// Restores the default keys when the keymap on is the one of the vault `owner`.
+pub fn clear_ext_keymap_for(cx: &mut App, owner: &Path) {
+    let owns = cx
+        .try_global::<BaseKeys>()
+        .is_some_and(|k| k.owner.as_deref() == Some(owner));
+    if owns {
+        cx.global_mut::<BaseKeys>().owner = None;
+        rebind(cx, &[]);
+    }
+}
+
+fn rebind(cx: &mut App, bindings: &[KeyBindingSpec]) {
+    let base = cx.global::<BaseKeys>().base.clone();
+    cx.clear_key_bindings();
+    cx.bind_keys(base);
+    let ext: Vec<KeyBinding> = bindings.iter().filter_map(|b| ext_binding(b, cx)).collect();
+    cx.bind_keys(ext);
+}
+
+/// `None` for a binding with no key, no command or one that does not parse.
+fn ext_binding(spec: &KeyBindingSpec, cx: &App) -> Option<KeyBinding> {
+    let key = spec.key.trim();
+    let command = spec.command.trim();
+    if key.is_empty() || command.is_empty() {
+        return None;
+    }
+    let when = match &spec.when {
+        Some(w) => Some(KeyBindingContextPredicate::parse(w).ok()?.into()),
+        None => None,
+    };
+    let action: Box<dyn Action> = match command {
+        "open-finder" => Box::new(OpenFinder),
+        "toggle-sidebar" => Box::new(ToggleSidebar),
+        "close-tab" => Box::new(CloseTab),
+        "open-daily-note" => Box::new(OpenDailyNote),
+        "split-right" => Box::new(SplitRight),
+        "split-down" => Box::new(SplitDown),
+        "toggle-source-mode" => Box::new(ToggleSourceMode),
+        "new-note" => Box::new(NewNote),
+        "open-search" => Box::new(OpenSearch),
+        "toggle-right-panel" => Box::new(ToggleRightPanel),
+        "reload-extensions" => Box::new(ReloadExtensions),
+        "open-tasks" => Box::new(OpenTasks),
+        "open-graph" => Box::new(OpenGraph),
+        "go-back" => Box::new(GoBack),
+        "go-forward" => Box::new(GoForward),
+        other => Box::new(RunExtCommand(
+            other.strip_prefix("ext:").unwrap_or(other).to_string(),
+        )),
+    };
+    KeyBinding::load(key, action, when, false, None, cx).ok()
 }
 
 /// Sets the menu bar. Call it again when the recent list changes.

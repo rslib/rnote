@@ -1359,6 +1359,21 @@ impl EditorView {
         blocks.collect()
     }
 
+    /// The `app.block` fences in view that still wait for their output.
+    #[cfg(test)]
+    pub fn loading_blocks_in_view(&self) -> usize {
+        let loading = |o: &&Overlay| {
+            matches!(
+                o,
+                Overlay::CustomBlock {
+                    block: RenderedBlock::Loading,
+                    ..
+                }
+            )
+        };
+        self.frame.overlays.iter().filter(loading).count()
+    }
+
     /// False in the off half of a blink.
     #[cfg(test)]
     pub fn caret_visible(&self) -> bool {

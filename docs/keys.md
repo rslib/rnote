@@ -120,25 +120,49 @@ Move the caret out of the fence to see the block again.
 A diagram or query that does not parse shows a one-line error.
 A query with no match shows "No matching notes".
 
-A fence can also name a function of `blocks: { ... }` in `.rnote/config.ts`, in a note or in a block node of a board.
-The function gets the fence's source and `{ notePath, notes }`.
+A fence can also name an `app.block` of `.rnote/config.ts`, in a note or in a block node of a board.
+The function gets the fence's source and `{ notePath }`, and reads notes through the `Vault` service.
 It returns a string or one of `{ kind: "text", text }`, `{ kind: "list", items }`, `{ kind: "kv", items: [[key, value]] }` and `{ kind: "table", columns, rows, links }`.
 
 ```ts
-export default {
-  blocks: {
-    open: (source, ctx) => ({
-      kind: "list",
-      items: ctx.notes.filter((n) => n.props.status === "open").map((n) => n.title),
+import { Effect } from "effect";
+import { defineConfig, Vault } from "rnote";
+
+export default defineConfig((app) => {
+  app.block("open", () =>
+    Effect.gen(function* () {
+      const vault = yield* Vault;
+      return { kind: "list", items: yield* vault.list("open") };
     }),
-  },
-};
+  );
+});
 ```
 
+The fence shows "Loading..." while the function runs.
+The result stays until the source changes or the extensions load again, so a change in the vault alone does not run the function again.
 Text, lists and key-value pairs show up to 24 rows and tables up to 10.
 A click on a table row with a link opens that note.
-A function that throws or runs for more than 150 ms shows a one-line error.
+A function that throws or runs for more than 2 s shows a one-line error.
 The names `mermaid`, `query`, `base` and `typst` are taken.
+
+### Extensions
+
+A `.rnote/config.ts` that calls `defineConfig` or `defineExtension` can also register these.
+The folder settings such as `dailyDir` then keep their defaults.
+
+| Call | Effect |
+|---|---|
+| `app.command(name, fn)` | Cmd+K lists `name` and runs it |
+| `app.keymap(fn)` | Binds each `{ key, command }`, where `command` is `ext:<name>` or a built-in such as `open-finder`, `new-note` or `reload-extensions` |
+| `app.theme(fn)` | Overrides palette colors by name with `#RRGGBB` and can set `mode` to `light`, `dark` or `system` |
+| `app.dailyNote(fn)` | Picks the path and the template text of today's note |
+| `app.on("note.saved", fn)` | Runs after a note saves |
+| `app.on("pdf.highlighted", fn)` | Runs after a new highlight |
+
+The app loads the file again when it changes.
+Cmd+K, Reload extensions also loads its imports again.
+A load that fails shows why and keeps what was loaded before.
+The `Http` service is off.
 
 ## Mouse in a note
 

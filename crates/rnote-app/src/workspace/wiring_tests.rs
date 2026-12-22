@@ -21,6 +21,7 @@ use crate::panel::{PanelTab, RightPanel};
 use crate::pdf_view::{PdfView, PdfViewEvent};
 use crate::shell::Shell;
 use crate::sidebar::Sidebar;
+use crate::theme::{Color, Look, Palette};
 use crate::vault::text_hash;
 
 struct Dir {
@@ -724,7 +725,7 @@ fn typing_reports_the_caret_until_it_stops_and_a_disk_change_does_not(cx: &mut T
 
 #[test]
 fn cmd_k_lists_apply_agent_suggestion() {
-    let list = crate::shell::commands(false);
+    let list = crate::shell::commands(false, &[]);
     let found = list.iter().find(|c| c.name == "Apply Agent Suggestion");
     assert_eq!(found.map(|c| c.key_hint.as_ref()), Some("Cmd+Option+J"));
 }
@@ -2070,14 +2071,15 @@ fn tab_close_button_and_middle_click_close_tabs(cx: &mut TestAppContext) {
 fn write_summary_config(root: &Path, head: &str) {
     std::fs::create_dir_all(root.join(".rnote")).unwrap();
     let config = format!(
-        r#"export default {{ blocks: {{
-            summary: (source, ctx) => ({{
+        r#"import {{ defineConfig }} from "rnote";
+        export default defineConfig((app) => {{
+            app.block("summary", (source, ctx) => ({{
                 kind: "table",
                 columns: ["{head}"],
                 rows: [[ctx.notePath]],
                 links: [source + ".md"],
-            }}),
-        }} }};"#
+            }}));
+        }});"#
     );
     std::fs::write(root.join(".rnote/config.ts"), config).unwrap();
 }
@@ -2107,13 +2109,15 @@ fn a_config_block_of_a_note_follows_the_config_file_and_its_row_opens_a_note(
     draw(d.w, cx);
     let ed = editor(&d, 0, "A.md", cx);
     let blocks = |cx: &mut TestAppContext| ed.read_with(cx, |e, _| e.script_blocks_in_view());
-    assert_eq!(blocks(cx), [summary("from", "A.md")]);
+    wait(&d, cx, "the block", |cx| {
+        blocks(cx) == [summary("from", "A.md")]
+    });
 
     write_summary_config(&d.root, "edited");
     d.ws.update(cx, |_, cx| cx.notify());
-    draw(d.w, cx);
-    draw(d.w, cx);
-    assert_eq!(blocks(cx), [summary("edited", "A.md")]);
+    wait(&d, cx, "the edited block", |cx| {
+        blocks(cx) == [summary("edited", "A.md")]
+    });
 
     click_first_row(&d, cx);
     assert_eq!(
@@ -2145,11 +2149,267 @@ fn a_config_block_node_of_a_board_draws_and_its_row_opens_a_note(cx: &mut TestAp
     let d = dir_vault(&[("B.md", B), ("arch.rboard", board)], cx);
     write_summary_config(&d.root, "from");
     d.ws.update(cx, |w, cx| w.open_note("arch.rboard", cx));
-    draw(d.w, cx);
-    draw(d.w, cx);
+    wait(&d, cx, "the block node's row", |cx| {
+        let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+        vcx.debug_bounds("block-row-0").is_some()
+    });
     click_first_row(&d, cx);
     assert_eq!(
         d.ws.read_with(cx, |w, _| w.layout.current().map(str::to_string)),
         Some("B.md".to_string())
     );
+}
+
+/// Draws frames until `done`: the extension runtime answers from its own thread.
+fn wait(
+    d: &Dir,
+    cx: &mut TestAppContext,
+    what: &str,
+    mut done: impl FnMut(&mut TestAppContext) -> bool,
+) {
+    cx.executor().allow_parking();
+    for _ in 0..1000 {
+        // A frame looks at the config file again.
+        d.ws.update(cx, |_, cx| cx.notify());
+        draw(d.w, cx);
+        cx.run_until_parked();
+        if done(cx) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    panic!("timed out waiting for {what}: {:?}", notice(d, cx));
+}
+
+fn write_ext_config(root: &Path, setup: &str) {
+    std::fs::create_dir_all(root.join(".rnote")).unwrap();
+    let config = format!(
+        r#"import {{ Effect }} from "effect";
+        import {{ defineConfig, Editor, Ui }} from "rnote";
+        export default defineConfig((app) => {{
+            {setup}
+        }});"#
+    );
+    std::fs::write(root.join(".rnote/config.ts"), config).unwrap();
+}
+
+/// A window on `notes` with the config `setup`, `A.md` open and the config loaded.
+fn ext_vault(notes: &[(&str, &str)], setup: &str, cx: &mut TestAppContext) -> Dir {
+    let d = dir_vault(notes, cx);
+    cx.update(crate::actions::bind_keys);
+    write_ext_config(&d.root, setup);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    wait(&d, cx, "the config", |cx| {
+        d.ws.read_with(cx, |w, _| w.ext_gen > 0)
+    });
+    d
+}
+
+const STAMP: &str = r#"app.command("stamp", function* () {
+    const ui = yield* Ui;
+    yield* ui.notice("stamped");
+    const editor = yield* Editor;
+    yield* editor.insert("X ");
+});"#;
+
+#[gpui_kit::test]
+fn an_async_config_block_shows_loading_then_its_output(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "x\n```slow\nbody\n```\ny")], cx);
+    write_ext_config(
+        &d.root,
+        r#"app.block("slow", (source) => Effect.gen(function* () {
+            yield* Effect.sleep("300 millis");
+            return "done " + source;
+        }));"#,
+    );
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    wait(&d, cx, "the loading block", |cx| {
+        ed.read_with(cx, |e, _| e.loading_blocks_in_view()) == 1
+    });
+    assert!(ed.read_with(cx, |e, _| e.script_blocks_in_view().is_empty()));
+    wait(&d, cx, "the output", |cx| {
+        ed.read_with(cx, |e, _| e.script_blocks_in_view())
+            == [rnote_core::CustomBlockOutput::Text("done body".into())]
+    });
+    assert_eq!(ed.read_with(cx, |e, _| e.loading_blocks_in_view()), 0);
+}
+
+#[gpui_kit::test]
+fn an_extension_command_shows_its_notice_and_inserts_at_the_caret(cx: &mut TestAppContext) {
+    let d = ext_vault(&[("A.md", "# A\n")], STAMP, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    cx.update_window(d.w.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(crate::actions::RunExtCommand("stamp".into())), cx);
+    })
+    .unwrap();
+    wait(&d, cx, "the insert", |cx| text(&ed, cx) == "X # A\n");
+    assert_eq!(notice(&d, cx).as_deref(), Some("stamped"));
+}
+
+#[gpui_kit::test]
+fn an_extension_theme_colors_the_palette_until_a_reload_drops_it(cx: &mut TestAppContext) {
+    let d = ext_vault(
+        &[("A.md", "# A\n")],
+        r##"app.theme(() => ({ paper: "#102030", ink: "nope" }));"##,
+        cx,
+    );
+    let palette = |cx: &mut TestAppContext| cx.read(|cx| cx.global::<Look>().palette);
+    wait(&d, cx, "the patch", |cx| {
+        palette(cx).paper == Color(0x102030)
+    });
+    assert_eq!(palette(cx).ink, Palette::LIGHT.ink);
+    write_ext_config(&d.root, "");
+    wait(&d, cx, "the base palette", |cx| {
+        palette(cx) == Palette::LIGHT
+    });
+}
+
+#[gpui_kit::test]
+fn an_extension_keymap_runs_a_command_and_skips_bad_keys(cx: &mut TestAppContext) {
+    let setup = format!(
+        r#"{STAMP}
+        app.keymap(() => [
+            {{ key: "cmd-a-b", command: "new-note" }},
+            {{ key: "", command: "open-finder" }},
+            {{ key: "cmd-alt-y", command: "ext:stamp" }},
+        ]);"#
+    );
+    let d = ext_vault(&[("A.md", "# A\n")], &setup, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    wait(&d, cx, "the binding", |cx| {
+        cx.update(|cx| {
+            let map = cx.key_bindings();
+            let map = map.borrow();
+            map.bindings().any(|b| {
+                b.action()
+                    .partial_eq(&crate::actions::RunExtCommand("stamp".into()))
+            })
+        })
+    });
+    cx.simulate_keystrokes(d.w.into(), "cmd-alt-y");
+    wait(&d, cx, "the insert", |cx| text(&ed, cx) == "X # A\n");
+
+    write_ext_config(&d.root, "");
+    wait(&d, cx, "the binding to go", |cx| {
+        cx.update(|cx| {
+            let map = cx.key_bindings();
+            let map = map.borrow();
+            !map.bindings().any(|b| {
+                b.action()
+                    .partial_eq(&crate::actions::RunExtCommand("stamp".into()))
+            })
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn an_extension_daily_note_picks_the_path(cx: &mut TestAppContext) {
+    let d = ext_vault(
+        &[("A.md", "# A\n"), ("journal/today.md", "# today\n")],
+        r#"app.dailyNote((input) => ({
+            path: input.date.length === 10 && typeof input.isWeekend === "boolean"
+                ? "journal/today.md" : "bad.md",
+        }));"#,
+        cx,
+    );
+    cx.update_window(d.w.into(), |_, window, cx| {
+        d.ws.update(cx, |w, cx| w.open_daily_note(window, cx));
+    })
+    .unwrap();
+    wait(&d, cx, "the daily note", |cx| {
+        d.ws.read_with(cx, |w, _| w.current() == Some("journal/today.md"))
+    });
+}
+
+#[gpui_kit::test]
+fn a_failed_reload_keeps_the_commands_and_says_why(cx: &mut TestAppContext) {
+    let d = ext_vault(&[("A.md", "# A\n")], STAMP, cx);
+    write_ext_config(&d.root, r#"throw new Error("boom in setup");"#);
+    wait(&d, cx, "the error", |cx| {
+        notice(&d, cx).is_some_and(|n| n.contains("boom in setup"))
+    });
+    assert_eq!(
+        d.ws.read_with(cx, |w, _| w.ext_commands().to_vec()),
+        ["stamp"]
+    );
+}
+
+#[gpui_kit::test]
+fn saves_and_new_highlights_run_their_hooks(cx: &mut TestAppContext) {
+    let d = ext_vault(
+        &[("A.md", "# A\n")],
+        r#"app.on("note.saved", function* (e) {
+            const ui = yield* Ui;
+            yield* ui.notice("saved " + e.path);
+        });
+        app.on("pdf.highlighted", function* (e) {
+            const ui = yield* Ui;
+            yield* ui.notice("marked " + e.pdf + " " + e.highlight.id);
+        });"#,
+        cx,
+    );
+    let ed = editor(&d, 0, "A.md", cx);
+    d.ws.update(cx, |w, cx| {
+        w.on_saved(ed.clone(), "A.md", Save::Saved("h".into()), cx)
+    });
+    wait(&d, cx, "note.saved", |cx| {
+        notice(&d, cx).as_deref() == Some("saved A.md")
+    });
+    let one = r#"{"version":1,"highlights":[{"id":"hl-1"}]}"#;
+    let two = r#"{"version":1,"highlights":[{"id":"hl-1"},{"id":"hl-2"}]}"#;
+    d.ws.update(cx, |w, cx| {
+        w.report_highlights("d.pdf", ".d.pdf.highlights.json", Some(one), two, cx)
+    });
+    wait(&d, cx, "pdf.highlighted", |cx| {
+        notice(&d, cx).as_deref() == Some("marked d.pdf hl-2")
+    });
+}
+
+#[gpui_kit::test]
+fn closing_a_vault_keeps_the_extension_look_of_another(cx: &mut TestAppContext) {
+    let setup = |paper: &str, command: &str| {
+        format!(
+            r#"app.theme(() => ({{ paper: "{paper}" }}));
+            app.keymap(() => [{{ key: "cmd-alt-y", command: "ext:{command}" }}]);"#
+        )
+    };
+    let paper = |cx: &mut TestAppContext| cx.read(|cx| cx.global::<Look>().palette.paper);
+    let bound = |command: &str, cx: &mut TestAppContext| {
+        let action = crate::actions::RunExtCommand(command.into());
+        cx.update(|cx| {
+            let map = cx.key_bindings();
+            let map = map.borrow();
+            map.bindings().any(|b| b.action().partial_eq(&action))
+        })
+    };
+    let a = ext_vault(&[("A.md", "# A\n")], &setup("#102030", "a"), cx);
+    wait(&a, cx, "the look of a", |cx| {
+        paper(cx) == Color(0x102030) && bound("a", cx)
+    });
+
+    let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+    write_ext_config(&root, &setup("#405060", "b"));
+    let (w, ws) = window_at(root.to_str().unwrap(), cx);
+    let vault = ws.read_with(cx, |w, _| w.vault().clone());
+    let b = Dir { vault, root, w, ws };
+    wait(&b, cx, "the look of b", |cx| {
+        paper(cx) == Color(0x405060) && bound("b", cx)
+    });
+
+    let close = |d: Dir, cx: &mut TestAppContext| {
+        d.w.update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        drop(d);
+        cx.update(|_| {});
+        cx.run_until_parked();
+    };
+    close(a, cx);
+    assert_eq!(paper(cx), Color(0x405060));
+    assert!(bound("b", cx));
+
+    close(b, cx);
+    assert_eq!(paper(cx), Palette::LIGHT.paper);
+    assert!(!bound("b", cx));
 }

@@ -1748,6 +1748,23 @@ fn read_config_src(vault_root: &Path) -> Result<Option<String>, ConfigError> {
         .map_err(|e| ConfigError(format!("failed reading {}: {e}", config_path.display())))
 }
 
+/// True for a config that registers through the `rnote` SDK, which only the extension
+/// runtime runs. Comments, strings and `import type` do not count.
+pub fn is_extension_module_source(src: &str) -> bool {
+    let js = strip_typescript(src);
+    let code: Vec<&str> = lex(&js)
+        .into_iter()
+        .filter(|t| !t.is_trivia())
+        .map(|t| t.text(&js))
+        .collect();
+    code.windows(2).any(|w| {
+        matches!(
+            (w[0], w[1]),
+            ("defineConfig" | "defineExtension", "(") | ("from", "\"rnote\"" | "'rnote'")
+        )
+    })
+}
+
 fn with_config_object<T>(
     vault_root: &Path,
     f: impl for<'js> FnOnce(rquickjs::Ctx<'js>, Object<'js>) -> Result<T, ConfigError>,
@@ -1755,6 +1772,9 @@ fn with_config_object<T>(
     let Some(src) = read_config_src(vault_root)? else {
         return Ok(None);
     };
+    if is_extension_module_source(&src) {
+        return Ok(None);
+    }
     with_config_src(&src, JS_TIMEOUT, f).map(Some)
 }
 
@@ -1766,6 +1786,9 @@ pub fn load_vault_config_with_source(
     let Some(src) = read_config_src(vault_root)? else {
         return Ok((VaultConfig::default(), None));
     };
+    if is_extension_module_source(&src) {
+        return Ok((VaultConfig::default(), Some(src)));
+    }
     let cfg = with_config_src(&src, JS_TIMEOUT, |ctx, obj| parse_vault_config(&ctx, &obj))?;
     Ok((cfg, Some(src)))
 }
@@ -1919,7 +1942,8 @@ fn parse_vault_rules<'js>(
 }
 
 /// Loads `config.rules` from `.rnote/config.ts` in `vault_root`, returning `None`
-/// when the file is missing or `config.rules` is `undefined` or `null`.
+/// when the file is missing, is an extension module or has `config.rules` `undefined`
+/// or `null`.
 pub fn load_vault_rules(vault_root: &Path) -> Result<Option<VaultRulesConfig>, ConfigError> {
     Ok(with_config_object(vault_root, |ctx, obj| parse_vault_rules(&ctx, &obj))?.flatten())
 }
@@ -2894,6 +2918,35 @@ export default {
         ] {
             let v = TempVault::new(&[(".rnote/config.ts", bad)]);
             assert!(load_vault_config(&v.root).is_err(), "expected err: {bad}");
+        }
+    }
+
+    #[test]
+    fn extension_modules_are_not_run_by_the_sync_loaders() {
+        let src =
+            "import { defineConfig } from \"rnote\";\nexport default defineConfig((app) => {});";
+        let vault = TempVault::new(&[(".rnote/config.ts", src)]);
+        assert_eq!(load_vault_rules(&vault.root).unwrap(), None);
+        assert_eq!(
+            load_vault_config(&vault.root).unwrap(),
+            VaultConfig::default()
+        );
+        let names = ["x".to_string()];
+        let vars = eval_template_vars(&vault.root, &names, &sample_ctx()).unwrap();
+        assert!(vars.is_empty());
+
+        for extension in [
+            "import { defineConfig as d } from 'rnote';",
+            "export default defineExtension<Settings>((app) => {});",
+        ] {
+            assert!(is_extension_module_source(extension), "{extension}");
+        }
+        for plain in [
+            "import type { VaultConfig } from \"rnote\";\nexport default {};",
+            "// defineConfig( from \"rnote\"\nexport default {};",
+            "export default { dailyDir: \"defineConfig(\" };",
+        ] {
+            assert!(!is_extension_module_source(plain), "{plain}");
         }
     }
 

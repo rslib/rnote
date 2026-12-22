@@ -373,6 +373,23 @@ export default {
     }
 
     #[test]
+    fn an_extension_config_leaves_the_rules_to_rules_toml() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir(d.path().join(".rnote")).unwrap();
+        std::fs::write(
+            d.path().join(".rnote/config.ts"),
+            "import { defineConfig } from \"rnote\";\nexport default defineConfig((app) => {});",
+        )
+        .unwrap();
+        let r = Rules::new(d.path());
+        assert_eq!(r.view().unwrap().rule("a.md", Action::Delete), Rule::Ask);
+
+        let toml_path = d.path().join(".rnote/rules.toml");
+        std::fs::write(&toml_path, "[default]\ndelete = \"deny\"\n").unwrap();
+        assert_eq!(r.view().unwrap().rule("a.md", Action::Delete), Rule::Deny);
+    }
+
+    #[test]
     fn config_ts_invalid_rules_returns_error_bad() {
         for bad in [
             r#"export default { rules: { default: { edit: "nope" } } };"#,
