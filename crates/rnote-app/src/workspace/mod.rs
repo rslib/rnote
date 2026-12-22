@@ -41,8 +41,8 @@ use crate::editor::{
 use crate::engine::Engine;
 use crate::ext::{
     ActiveNoteSlot, AppExtHost, EngineVaultBackend, ExtRuntimeHandle, ExtStorage, ExtUiCommand,
-    ExtWatcher, TrustStore, default_config_dir, discover_extensions, ensure_vault_ext_types,
-    validate_vault_path,
+    ExtWatcher, TrustStore, WorkspaceStateSlot, default_config_dir, discover_extensions,
+    ensure_vault_ext_types, validate_vault_path,
 };
 use crate::graph_view::{GraphView, GraphViewEvent, is_graph_tab};
 use crate::history_view::{self, DiffKind, DiffLine, line_diff};
@@ -89,7 +89,7 @@ use layout::{Axis, Dir, Layout, Node, PaneId, Rect};
 use rnote_core::config::is_extension_module_source;
 use rnote_core::{RenderedTemplate, TemplateContext, TemplatePrompt, VaultConfig};
 use rnote_editor::Pick;
-use rnote_ext::{DailyNoteSpec, ExtError, ExtManifest, ExtRuntime, ModuleSource};
+use rnote_ext::{DailyNoteSpec, ExtError, ExtManifest, ExtRuntime, ModuleSource, WorkspaceAction};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use vault_files::{LinkJump, Stamp};
@@ -192,6 +192,10 @@ pub struct Draft {
 pub enum WorkspaceEvent {
     /// Show this folder in the sidebar's tree.
     RevealFolder(String),
+    /// Show, hide, or toggle the sidebar.
+    SetSidebar(Option<bool>),
+    /// Show, hide, or toggle the right panel.
+    SetRightPanel(Option<bool>),
 }
 
 /// Active inline title rename in a pane header.
@@ -418,6 +422,9 @@ struct ExtState {
     /// The newest load; it waits for the one before it.
     load: Option<Task<()>>,
     active_note: ActiveNoteSlot,
+    workspace_state: WorkspaceStateSlot,
+    sidebar_open: bool,
+    right_panel_open: bool,
     vault_name: Arc<OnceLock<String>>,
     /// Runs the UI commands of the runtime.
     commands: Option<Task<()>>,
@@ -716,6 +723,7 @@ impl Workspace {
             global_dir,
             trust_store,
             network_enabled: Arc::new(AtomicBool::new(initial_trust)),
+            sidebar_open: true,
             vault_name: vault_name_slot,
             ..ExtState::default()
         };
@@ -764,6 +772,7 @@ impl Workspace {
             typing_idle: None,
             _subs: vec![sub, events, look],
         };
+        ws.sync_workspace_state();
         ws.start_ext_watch(cx);
         ws.refresh_extensions(false, cx);
         ws
@@ -925,15 +934,52 @@ impl Workspace {
 
     pub fn set_sidebar_hidden(&mut self, hidden: bool, cx: &mut Context<Self>) {
         self.sidebar_hidden = hidden;
+        self.ext.sidebar_open = !hidden;
+        self.sync_workspace_state();
         // The sidebar can take the room of a pane, and the editor under a card with it.
         self.drop_peek(cx);
         cx.notify();
+    }
+
+    pub(crate) fn set_panel_state(&mut self, sidebar_open: bool, right_panel_open: bool) {
+        if self.ext.sidebar_open != sidebar_open || self.ext.right_panel_open != right_panel_open {
+            self.ext.sidebar_open = sidebar_open;
+            self.ext.right_panel_open = right_panel_open;
+            self.sync_workspace_state();
+        }
+    }
+
+    fn sync_workspace_state(&self) {
+        let panes: Vec<Value> = self
+            .layout
+            .panes
+            .iter()
+            .map(|p| {
+                json!({
+                    "id": p.id,
+                    "tabs": p.tabs,
+                    "active": p.active,
+                    "focused": p.id == self.layout.focused,
+                })
+            })
+            .collect();
+        self.ext.workspace_state.set(json!({
+            "panes": panes,
+            "sidebarOpen": self.ext.sidebar_open,
+            "rightPanelOpen": self.ext.right_panel_open,
+        }));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn workspace_state_snapshot(&self) -> Value {
+        self.ext.workspace_state.get()
     }
 
     /// Saves the vault's state after a change of this window's layout; the layout
     /// itself only from the main window.
     fn layout_changed(&mut self, cx: &mut Context<Self>) {
         self.note_active();
+        self.sync_workspace_state();
         // The editor under a card may leave the screen with no word of it.
         self.drop_peek(cx);
         self.history.track(&self.layout);
@@ -991,6 +1037,7 @@ impl Workspace {
                 if self.is_main(cx) {
                     self.layout_changed(cx);
                 } else {
+                    self.sync_workspace_state();
                     cx.notify();
                 }
             }
@@ -2431,6 +2478,7 @@ impl Workspace {
             Arc::new(ExtStorage::new(root)),
             self.ext.network_enabled.clone(),
             self.ext.active_note.clone(),
+            self.ext.workspace_state.clone(),
             send,
         );
         let drain = cx.spawn(async move |this, cx| {
@@ -2466,6 +2514,9 @@ impl Workspace {
     }
 
     fn on_ext_command(&mut self, command: ExtUiCommand, cx: &mut Context<Self>) {
+        if self.ext.left {
+            return;
+        }
         match command {
             ExtUiCommand::OpenNote(path) => match validate_vault_path(&path) {
                 Ok(()) => self.open_note(&path, cx),
@@ -2476,6 +2527,82 @@ impl Workspace {
                 None => self.set_notice("Open a note to insert text into.".into(), cx),
             },
             ExtUiCommand::Notice(msg) => self.set_notice(msg, cx),
+            ExtUiCommand::Workspace(action) => match action {
+                WorkspaceAction::OpenTab { path, split } => {
+                    if let Err(e) = validate_vault_path(&path) {
+                        self.set_notice(e.to_string(), cx);
+                        return;
+                    }
+                    match split.as_deref() {
+                        Some("right") => {
+                            let before = self.layout.panes.len();
+                            self.split(Axis::Row, cx);
+                            if self.layout.panes.len() == before {
+                                self.set_notice("Not enough room to split right.".into(), cx);
+                                return;
+                            }
+                        }
+                        Some("down") => {
+                            let before = self.layout.panes.len();
+                            self.split(Axis::Column, cx);
+                            if self.layout.panes.len() == before {
+                                self.set_notice("Not enough room to split down.".into(), cx);
+                                return;
+                            }
+                        }
+                        None => {}
+                        Some(other) => {
+                            self.set_notice(format!("Invalid split direction \"{other}\"."), cx);
+                            return;
+                        }
+                    }
+                    self.open_note(&path, cx);
+                }
+                WorkspaceAction::CloseTab { path } => match path {
+                    Some(path) => match validate_vault_path(&path) {
+                        Ok(()) => {
+                            let pane = self.layout.focused;
+                            self.close_tab_in(pane, &path, cx);
+                        }
+                        Err(e) => self.set_notice(e.to_string(), cx),
+                    },
+                    None => self.close_tab(cx),
+                },
+                WorkspaceAction::Split { direction } => match direction.as_str() {
+                    "right" => {
+                        self.split(Axis::Row, cx);
+                    }
+                    "down" => {
+                        self.split(Axis::Column, cx);
+                    }
+                    other => self.set_notice(format!("Invalid split direction \"{other}\"."), cx),
+                },
+                WorkspaceAction::FocusPane { direction } => match direction.as_str() {
+                    "left" => self.move_focus(Dir::Left, cx),
+                    "right" => self.move_focus(Dir::Right, cx),
+                    "up" => self.move_focus(Dir::Up, cx),
+                    "down" => self.move_focus(Dir::Down, cx),
+                    other => self.set_notice(format!("Invalid focus direction \"{other}\"."), cx),
+                },
+                WorkspaceAction::ToggleSidebar { open } => {
+                    cx.emit(WorkspaceEvent::SetSidebar(open));
+                }
+                WorkspaceAction::ToggleRightPanel { open } => {
+                    cx.emit(WorkspaceEvent::SetRightPanel(open));
+                }
+                WorkspaceAction::OpenPane { id, split } => {
+                    if let Err(e) =
+                        crate::ext::validate_workspace_action(&WorkspaceAction::OpenPane {
+                            id: id.clone(),
+                            split,
+                        })
+                    {
+                        self.set_notice(e.to_string(), cx);
+                        return;
+                    }
+                    self.set_notice(format!("Custom pane \"{id}\" is not registered."), cx);
+                }
+            },
         }
     }
 

@@ -95,6 +95,39 @@ pub struct RuleInput {
     pub agent: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum WorkspaceAction {
+    OpenTab {
+        path: String,
+        #[serde(default)]
+        split: Option<String>,
+    },
+    CloseTab {
+        #[serde(default)]
+        path: Option<String>,
+    },
+    Split {
+        direction: String,
+    },
+    FocusPane {
+        direction: String,
+    },
+    ToggleSidebar {
+        #[serde(default)]
+        open: Option<bool>,
+    },
+    ToggleRightPanel {
+        #[serde(default)]
+        open: Option<bool>,
+    },
+    OpenPane {
+        id: String,
+        #[serde(default)]
+        split: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExtManifest {
@@ -151,6 +184,18 @@ pub trait ExtHost: Send + Sync {
     fn storage_get(&self, key: String) -> HostFuture<'_, Option<Value>>;
     fn storage_set(&self, key: String, value: Value) -> HostFuture<'_, ()>;
     fn storage_delete(&self, key: String) -> HostFuture<'_, ()>;
+    fn workspace_state(&self) -> HostFuture<'_, Value> {
+        Box::pin(async {
+            Ok(serde_json::json!({
+                "panes": [],
+                "sidebarOpen": false,
+                "rightPanelOpen": false,
+            }))
+        })
+    }
+    fn workspace_dispatch(&self, _action: WorkspaceAction) -> HostFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Safe default host that denies network and write operations.
@@ -211,6 +256,20 @@ impl ExtHost for NoopHost {
     }
 
     fn storage_delete(&self, _key: String) -> HostFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn workspace_state(&self) -> HostFuture<'_, Value> {
+        Box::pin(async {
+            Ok(serde_json::json!({
+                "panes": [],
+                "sidebarOpen": false,
+                "rightPanelOpen": false,
+            }))
+        })
+    }
+
+    fn workspace_dispatch(&self, _action: WorkspaceAction) -> HostFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
 }

@@ -2584,3 +2584,115 @@ fn watcher_event_reloads_edited_imported_helper_file(cx: &mut TestAppContext) {
         notice(&d, cx)
     );
 }
+
+#[gpui_kit::test]
+fn ext_command_controls_workspace_layout_and_reads_state(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let d = dir_vault(&[("a.md", "# A\n"), ("b.md", "# B\n")], cx);
+    cx.simulate_window_resize(d.w.into(), gpui_kit::size(px(1280.0), px(820.0)));
+    std::fs::create_dir_all(d.root.join(".rnote")).unwrap();
+    std::fs::write(
+        d.root.join(".rnote/config.ts"),
+        r#"import { defineConfig, Workspace, Storage } from "rnote";
+        export default defineConfig((app) => {
+            app.command("read-state", function* () {
+                const ws = yield* Workspace;
+                const storage = yield* Storage;
+                yield* storage.set("snapshot", yield* ws.state());
+            });
+            app.command("open-split", function* () {
+                const ws = yield* Workspace;
+                const storage = yield* Storage;
+                yield* storage.set("before", yield* ws.state());
+                yield* ws.openTab("b.md", { split: "right" });
+            });
+            app.command("focus-left", function* () {
+                const ws = yield* Workspace;
+                yield* ws.focusPane("left");
+            });
+            app.command("close-active", function* () {
+                const ws = yield* Workspace;
+                yield* ws.closeTab();
+            });
+            app.command("toggle-panels", function* () {
+                const ws = yield* Workspace;
+                yield* ws.toggleSidebar(false);
+                yield* ws.toggleRightPanel(true);
+            });
+            app.command("open-missing-pane", function* () {
+                const ws = yield* Workspace;
+                yield* ws.openPane("outline");
+            });
+        });"#,
+    )
+    .unwrap();
+    d.ws.update(cx, |w, cx| {
+        w.open_note("a.md", cx);
+        w.reload_extensions(cx);
+    });
+    wait(&d, cx, "workspace commands loaded", |cx| {
+        d.ws.read_with(cx, |w, _| w.ext_commands().contains(&"open-split".into()))
+    });
+
+    d.ws.update(cx, |w, cx| w.run_ext_command("open-split".into(), cx));
+    wait(&d, cx, "split opened b.md", |cx| {
+        d.ws.read_with(cx, |w, _| {
+            w.layout.panes.len() == 2 && w.layout.current() == Some("b.md")
+        })
+    });
+    let state_file = d.root.join(".rnote/ext-state.json");
+    let before: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(before["before"]["panes"].as_array().unwrap().len(), 1);
+    assert_eq!(before["before"]["panes"][0]["tabs"], json!(["a.md"]));
+    assert_eq!(before["before"]["panes"][0]["focused"], true);
+    assert_eq!(before["before"]["sidebarOpen"], true);
+    assert_eq!(before["before"]["rightPanelOpen"], false);
+
+    d.ws.update(cx, |w, cx| w.run_ext_command("focus-left".into(), cx));
+    wait(&d, cx, "focused left pane", |cx| {
+        d.ws.read_with(cx, |w, _| w.layout.current() == Some("a.md"))
+    });
+
+    d.ws.update(cx, |w, cx| w.run_ext_command("close-active".into(), cx));
+    wait(&d, cx, "closed tab and collapsed split", |cx| {
+        d.ws.read_with(cx, |w, _| {
+            w.layout.panes.len() == 1 && w.layout.current() == Some("b.md")
+        })
+    });
+
+    d.ws.update(cx, |w, cx| w.run_ext_command("toggle-panels".into(), cx));
+    wait(&d, cx, "sidebar hidden and right panel opened", |cx| {
+        let sidebar_hidden = d.ws.read_with(cx, |w, _| w.sidebar_hidden());
+        let right_open = d.ws.read_with(cx, |w, _| {
+            w.workspace_state_snapshot()["rightPanelOpen"] == true
+        });
+        sidebar_hidden && right_open
+    });
+
+    d.ws.update(cx, |w, cx| w.run_ext_command("read-state".into(), cx));
+    wait(&d, cx, "updated snapshot saved", |cx| {
+        let _ = cx;
+        let Ok(raw) = std::fs::read_to_string(&state_file) else {
+            return false;
+        };
+        let Ok(v): Result<Value, _> = serde_json::from_str(&raw) else {
+            return false;
+        };
+        v.get("snapshot").is_some()
+    });
+    let after: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(after["snapshot"]["panes"].as_array().unwrap().len(), 1);
+    assert_eq!(after["snapshot"]["panes"][0]["tabs"], json!(["b.md"]));
+    assert_eq!(after["snapshot"]["panes"][0]["focused"], true);
+    assert_eq!(after["snapshot"]["sidebarOpen"], false);
+    assert_eq!(after["snapshot"]["rightPanelOpen"], true);
+
+    d.ws.update(cx, |w, cx| {
+        w.run_ext_command("open-missing-pane".into(), cx)
+    });
+    wait(&d, cx, "missing custom pane notice", |cx| {
+        notice(&d, cx).as_deref() == Some("Custom pane \"outline\" is not registered.")
+    });
+}

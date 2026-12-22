@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 
 use crate::host::{
     DailyNoteSpec, ExtError, ExtHost, ExtManifest, HttpRequest, KeyBindingSpec, LogEntry, LogLevel,
-    RuleInput, ThemeInput,
+    RuleInput, ThemeInput, WorkspaceAction,
 };
 use crate::ts::strip_typescript_module;
 
@@ -1100,6 +1100,32 @@ fn install_host_bridge<'js>(
             let h = h.clone();
             wrap_host_result(&ctx, &ac, async move { h.storage_delete(key).await })
         });
+    }
+    {
+        let h = host.clone();
+        let ac = active_call.clone();
+        bind_host!("workspaceState", move |ctx: Ctx<'js>| {
+            let h = h.clone();
+            wrap_host_result(&ctx, &ac, async move { h.workspace_state().await })
+        });
+    }
+    {
+        let h = host.clone();
+        let ac = active_call.clone();
+        bind_host!(
+            "workspaceDispatch",
+            move |ctx: Ctx<'js>, action: Value<'js>| {
+                let json = js_to_json(&ctx, action).map_err(|e| js_err_from_ext(&ctx, e))?;
+                let parsed: WorkspaceAction = serde_json::from_value(json).map_err(|e| {
+                    js_err_from_ext(
+                        &ctx,
+                        ExtError::Host(format!("invalid workspace action: {e}")),
+                    )
+                })?;
+                let h = h.clone();
+                wrap_host_result(&ctx, &ac, async move { h.workspace_dispatch(parsed).await })
+            }
+        );
     }
 
     ctx.globals()

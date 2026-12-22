@@ -37,6 +37,7 @@ export const Editor = Context.GenericTag("rnote/Editor");
 export const Http = Context.GenericTag("rnote/Http");
 export const Ui = Context.GenericTag("rnote/Ui");
 export const Storage = Context.GenericTag("rnote/Storage");
+export const Workspace = Context.GenericTag("rnote/Workspace");
 
 const liveVault = {
   read: (path) => callNative("Vault", (p) => nativeBridge().vaultRead(p), path),
@@ -107,12 +108,91 @@ const liveStorage = {
     callNative("Storage", (k) => nativeBridge().storageDelete(k), key),
 };
 
+const liveWorkspace = {
+  state: () => callNative("Workspace", () => nativeBridge().workspaceState()),
+  openTab: (path, opts) =>
+    callNative(
+      "Workspace",
+      (p, o) =>
+        nativeBridge().workspaceDispatch({
+          type: "openTab",
+          path: p,
+          split: o && o.split !== undefined ? o.split : null,
+        }),
+      path,
+      opts,
+    ),
+  closeTab: (path) =>
+    callNative(
+      "Workspace",
+      (p) =>
+        nativeBridge().workspaceDispatch({
+          type: "closeTab",
+          path: p === undefined ? null : p,
+        }),
+      path,
+    ),
+  split: (direction) =>
+    callNative(
+      "Workspace",
+      (d) =>
+        nativeBridge().workspaceDispatch({
+          type: "split",
+          direction: d,
+        }),
+      direction,
+    ),
+  focusPane: (direction) =>
+    callNative(
+      "Workspace",
+      (d) =>
+        nativeBridge().workspaceDispatch({
+          type: "focusPane",
+          direction: d,
+        }),
+      direction,
+    ),
+  toggleSidebar: (open) =>
+    callNative(
+      "Workspace",
+      (o) =>
+        nativeBridge().workspaceDispatch({
+          type: "toggleSidebar",
+          open: o === undefined ? null : o,
+        }),
+      open,
+    ),
+  toggleRightPanel: (open) =>
+    callNative(
+      "Workspace",
+      (o) =>
+        nativeBridge().workspaceDispatch({
+          type: "toggleRightPanel",
+          open: o === undefined ? null : o,
+        }),
+      open,
+    ),
+  openPane: (id, opts) =>
+    callNative(
+      "Workspace",
+      (i, o) =>
+        nativeBridge().workspaceDispatch({
+          type: "openPane",
+          id: i,
+          split: o && o.split !== undefined ? o.split : null,
+        }),
+      id,
+      opts,
+    ),
+};
+
 const liveLayer = Layer.mergeAll(
   Layer.succeed(Vault, liveVault),
   Layer.succeed(Editor, liveEditor),
   Layer.succeed(Http, liveHttp),
   Layer.succeed(Ui, liveUi),
   Layer.succeed(Storage, liveStorage),
+  Layer.succeed(Workspace, liveWorkspace),
 );
 
 export function toEffect(fn, ...args) {

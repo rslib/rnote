@@ -17,6 +17,7 @@ use rnote_client::proto::{ErrorKind, Op};
 use rnote_core::config::is_extension_module_source;
 use rnote_ext::{
     ExtError, ExtHost, ExtRuntime, HostFuture, HttpRequest, HttpResponse, ModuleSource,
+    WorkspaceAction,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -28,6 +29,7 @@ use crate::paths::NoteList;
 
 pub const MAX_NOTICE_BYTES: usize = 1024;
 pub const MAX_INSERT_BYTES: usize = 256 * 1024;
+pub const MAX_PANE_ID_BYTES: usize = 128;
 pub const MAX_QUERY_LIMIT: usize = 200;
 const DEFAULT_QUERY_LIMIT: usize = 50;
 pub const MAX_STORAGE_KEY_BYTES: usize = 256;
@@ -73,6 +75,7 @@ pub enum ExtUiCommand {
     OpenNote(String),
     InsertText(String),
     Notice(String),
+    Workspace(WorkspaceAction),
 }
 
 /// Thread-safe handle to the currently active note path in the UI.
@@ -90,6 +93,35 @@ impl ActiveNoteSlot {
     }
 
     pub fn get(&self) -> Option<String> {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+/// Thread-safe handle to the current workspace pane and panel snapshot in the UI.
+#[derive(Debug, Clone)]
+pub struct WorkspaceStateSlot(Arc<std::sync::RwLock<Value>>);
+
+impl Default for WorkspaceStateSlot {
+    fn default() -> Self {
+        Self(Arc::new(std::sync::RwLock::new(json!({
+            "panes": [],
+            "sidebarOpen": false,
+            "rightPanelOpen": false,
+        }))))
+    }
+}
+
+impl WorkspaceStateSlot {
+    #[cfg(test)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&self, state: Value) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = state;
+    }
+
+    pub fn get(&self) -> Value {
         self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
@@ -1911,6 +1943,68 @@ impl HttpPolicy {
     }
 }
 
+fn validate_split_direction(dir: &str) -> Result<(), ExtError> {
+    if matches!(dir, "right" | "down") {
+        Ok(())
+    } else {
+        Err(ExtError::Host(format!(
+            "invalid split direction \"{dir}\": expected \"right\" or \"down\""
+        )))
+    }
+}
+
+fn validate_focus_direction(dir: &str) -> Result<(), ExtError> {
+    if matches!(dir, "left" | "right" | "up" | "down") {
+        Ok(())
+    } else {
+        Err(ExtError::Host(format!(
+            "invalid focus direction \"{dir}\": expected \"left\", \"right\", \"up\", or \"down\""
+        )))
+    }
+}
+
+fn validate_pane_id(id: &str) -> Result<(), ExtError> {
+    if id.is_empty()
+        || id.len() > MAX_PANE_ID_BYTES
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(ExtError::Host(format!(
+            "invalid pane id \"{id}\": expected 1..={MAX_PANE_ID_BYTES} ASCII alphanumeric, '-', or '_' bytes"
+        )));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_workspace_action(action: &WorkspaceAction) -> Result<(), ExtError> {
+    match action {
+        WorkspaceAction::OpenTab { path, split } => {
+            validate_vault_path(path)?;
+            if let Some(dir) = split.as_deref() {
+                validate_split_direction(dir)?;
+            }
+            Ok(())
+        }
+        WorkspaceAction::CloseTab { path } => {
+            if let Some(path) = path.as_deref() {
+                validate_vault_path(path)?;
+            }
+            Ok(())
+        }
+        WorkspaceAction::Split { direction } => validate_split_direction(direction),
+        WorkspaceAction::FocusPane { direction } => validate_focus_direction(direction),
+        WorkspaceAction::ToggleSidebar { .. } | WorkspaceAction::ToggleRightPanel { .. } => Ok(()),
+        WorkspaceAction::OpenPane { id, split } => {
+            validate_pane_id(id)?;
+            if let Some(dir) = split.as_deref() {
+                validate_split_direction(dir)?;
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Host implementation connecting QuickJS extensions to the engine, storage, HTTP, and UI.
 pub struct AppExtHost {
     vault: Arc<dyn VaultBackend>,
@@ -1918,6 +2012,7 @@ pub struct AppExtHost {
     network_enabled: Arc<AtomicBool>,
     allow_private_ips: bool,
     active_note: ActiveNoteSlot,
+    workspace_state: WorkspaceStateSlot,
     ui_tx: mpsc::UnboundedSender<ExtUiCommand>,
 }
 
@@ -1927,6 +2022,7 @@ impl AppExtHost {
         storage: Arc<ExtStorage>,
         network_enabled: Arc<AtomicBool>,
         active_note: ActiveNoteSlot,
+        workspace_state: WorkspaceStateSlot,
         ui_tx: mpsc::UnboundedSender<ExtUiCommand>,
     ) -> Self {
         Self {
@@ -1935,6 +2031,7 @@ impl AppExtHost {
             network_enabled,
             allow_private_ips: false,
             active_note,
+            workspace_state,
             ui_tx,
         }
     }
@@ -2037,6 +2134,18 @@ impl ExtHost for AppExtHost {
     fn storage_delete(&self, key: String) -> HostFuture<'_, ()> {
         let storage = self.storage.clone();
         Box::pin(async move { storage.delete(key).await })
+    }
+
+    fn workspace_state(&self) -> HostFuture<'_, Value> {
+        let state = self.workspace_state.get();
+        Box::pin(async move { Ok(state) })
+    }
+
+    fn workspace_dispatch(&self, action: WorkspaceAction) -> HostFuture<'_, ()> {
+        Box::pin(async move {
+            validate_workspace_action(&action)?;
+            self.send_ui(ExtUiCommand::Workspace(action))
+        })
     }
 }
 
@@ -2311,6 +2420,7 @@ mod tests {
             Arc::new(ExtStorage::new(dir.path().to_path_buf())),
             Arc::new(AtomicBool::new(false)),
             ActiveNoteSlot::new(),
+            WorkspaceStateSlot::new(),
             ui_tx,
         ));
         let handle = ExtRuntimeHandle::new(host.clone()).unwrap();
@@ -2414,6 +2524,7 @@ mod tests {
                 Arc::new(ExtStorage::new(dir.path().to_path_buf())),
                 Arc::new(AtomicBool::new(true)),
                 ActiveNoteSlot::new(),
+                WorkspaceStateSlot::new(),
                 ui_tx,
             )
             .with_allow_private_ips(true),
@@ -2523,6 +2634,7 @@ export default defineConfig((app) => {{
             Arc::new(ExtStorage::new(dir.path().to_path_buf())),
             Arc::new(AtomicBool::new(false)),
             active.clone(),
+            WorkspaceStateSlot::new(),
             ui_tx,
         ));
         let rt = ExtRuntime::new(host).await.unwrap();
@@ -2809,6 +2921,7 @@ export default defineExtension({
             Arc::new(ExtStorage::new(vault.path().to_path_buf())),
             Arc::new(AtomicBool::new(false)),
             ActiveNoteSlot::new(),
+            WorkspaceStateSlot::new(),
             ui_tx,
         ));
         let rt = ExtRuntime::new(host).await.unwrap();
@@ -2839,5 +2952,78 @@ export default defineExtension({
             fired.is_ok_and(|ev| ev.is_some()),
             "creating global_dir must trigger watcher"
         );
+    }
+
+    #[tokio::test]
+    async fn workspace_dispatch_validates_inputs_and_reads_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let slot = WorkspaceStateSlot::new();
+        let snapshot = json!({
+            "panes": [{ "id": 0, "tabs": ["a.md"], "active": 0, "focused": true }],
+            "sidebarOpen": true,
+            "rightPanelOpen": false,
+        });
+        slot.set(snapshot.clone());
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let host = AppExtHost::new(
+            Arc::new(StubVault),
+            Arc::new(ExtStorage::new(dir.path().to_path_buf())),
+            Arc::new(AtomicBool::new(false)),
+            ActiveNoteSlot::new(),
+            slot,
+            ui_tx,
+        );
+
+        assert_eq!(host.workspace_state().await.unwrap(), snapshot);
+
+        let bad_actions = vec![
+            WorkspaceAction::OpenTab {
+                path: "../escape.md".into(),
+                split: None,
+            },
+            WorkspaceAction::OpenTab {
+                path: "a.md".into(),
+                split: Some("left".into()),
+            },
+            WorkspaceAction::CloseTab {
+                path: Some("/abs.md".into()),
+            },
+            WorkspaceAction::Split {
+                direction: "left".into(),
+            },
+            WorkspaceAction::FocusPane {
+                direction: "diag".into(),
+            },
+            WorkspaceAction::OpenPane {
+                id: "".into(),
+                split: None,
+            },
+            WorkspaceAction::OpenPane {
+                id: "a".repeat(MAX_PANE_ID_BYTES + 1),
+                split: None,
+            },
+            WorkspaceAction::OpenPane {
+                id: "bad/id".into(),
+                split: None,
+            },
+            WorkspaceAction::OpenPane {
+                id: "ok_id-1".into(),
+                split: Some("up".into()),
+            },
+        ];
+        for bad in bad_actions {
+            assert!(
+                host.workspace_dispatch(bad.clone()).await.is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        assert!(ui_rx.try_recv().is_err());
+
+        let valid = WorkspaceAction::OpenPane {
+            id: "outline_1-a".into(),
+            split: Some("right".into()),
+        };
+        host.workspace_dispatch(valid.clone()).await.unwrap();
+        assert_eq!(ui_rx.try_recv().ok(), Some(ExtUiCommand::Workspace(valid)));
     }
 }

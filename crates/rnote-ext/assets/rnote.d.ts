@@ -14,7 +14,8 @@ declare module "rnote" {
     | EditorService
     | HttpService
     | UiService
-    | StorageService;
+    | StorageService
+    | WorkspaceService;
 
   export interface HttpRequestOptions {
     method?: string;
@@ -64,11 +65,48 @@ declare module "rnote" {
     delete(key: string): Effect.Effect<void, Error>;
   }
 
+  export interface WorkspacePaneState {
+    id: number;
+    tabs: string[];
+    active: number;
+    focused: boolean;
+  }
+
+  export interface WorkspaceState {
+    panes: WorkspacePaneState[];
+    sidebarOpen: boolean;
+    rightPanelOpen: boolean;
+  }
+
+  export interface WorkspaceSplitOptions {
+    split?: "right" | "down";
+  }
+
+  export interface WorkspaceService {
+    state(): Effect.Effect<WorkspaceState, Error>;
+    openTab(
+      path: string,
+      opts?: WorkspaceSplitOptions,
+    ): Effect.Effect<void, Error>;
+    closeTab(path?: string): Effect.Effect<void, Error>;
+    split(direction: "right" | "down"): Effect.Effect<void, Error>;
+    focusPane(
+      direction: "left" | "right" | "up" | "down",
+    ): Effect.Effect<void, Error>;
+    toggleSidebar(open?: boolean): Effect.Effect<void, Error>;
+    toggleRightPanel(open?: boolean): Effect.Effect<void, Error>;
+    openPane(
+      id: string,
+      opts?: WorkspaceSplitOptions,
+    ): Effect.Effect<void, Error>;
+  }
+
   export const Vault: Context.Tag<VaultService, VaultService>;
   export const Editor: Context.Tag<EditorService, EditorService>;
   export const Http: Context.Tag<HttpService, HttpService>;
   export const Ui: Context.Tag<UiService, UiService>;
   export const Storage: Context.Tag<StorageService, StorageService>;
+  export const Workspace: Context.Tag<WorkspaceService, WorkspaceService>;
 
   export interface ThemeInput {
     mode: "light" | "dark" | string;

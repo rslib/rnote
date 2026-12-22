@@ -873,7 +873,22 @@ impl Shell {
             right_panel,
             _subs: vec![title, note, reveal, panel_events],
         });
+        self.sync_panel_state(window, cx);
         cx.notify();
+    }
+
+    fn sync_panel_state(&self, window: &Window, cx: &mut Context<Self>) {
+        if let Some(o) = &self.open {
+            let docked = sidebar_beside(
+                window.viewport_size().width.as_f32(),
+                o.workspace.read(cx).sidebar_hidden(),
+            );
+            let sidebar_open = docked || self.overlay;
+            let right_panel_open = self.right_panel_open;
+            o.workspace.update(cx, |w, _| {
+                w.set_panel_state(sidebar_open, right_panel_open);
+            });
+        }
     }
 
     /// True when the user hid the sidebar of this window on a wide window.
@@ -892,6 +907,7 @@ impl Shell {
             if hide {
                 self.restore_focus(window, cx);
             }
+            self.sync_panel_state(window, cx);
             cx.notify();
             return;
         }
@@ -904,6 +920,7 @@ impl Shell {
         if !self.overlay {
             self.restore_focus(window, cx);
         }
+        self.sync_panel_state(window, cx);
         cx.notify();
     }
 
@@ -999,6 +1016,7 @@ impl Shell {
             return;
         };
         self.right_panel_open = true;
+        self.sync_panel_state(window, cx);
         window.focus(&o.right_panel.read(cx).focus_handle(cx), cx);
         cx.notify();
     }
@@ -1010,10 +1028,39 @@ impl Shell {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let WorkspaceEvent::RevealFolder(folder) = ev;
-        self.show_sidebar(window, cx);
-        if let Some(o) = &self.open {
-            o.sidebar.update(cx, |s, cx| s.reveal(folder, window, cx));
+        match ev {
+            WorkspaceEvent::RevealFolder(folder) => {
+                self.show_sidebar(window, cx);
+                if let Some(o) = &self.open {
+                    o.sidebar.update(cx, |s, cx| s.reveal(folder, window, cx));
+                }
+            }
+            WorkspaceEvent::SetSidebar(open) => {
+                let currently_open = if sidebar_docked(window.viewport_size().width.as_f32()) {
+                    !self.sidebar_hidden(cx)
+                } else {
+                    self.overlay
+                };
+                let target = open.unwrap_or(!currently_open);
+                if target != currently_open {
+                    self.toggle_sidebar(window, cx);
+                } else {
+                    self.sync_panel_state(window, cx);
+                }
+            }
+            WorkspaceEvent::SetRightPanel(open) => {
+                let target = open.unwrap_or(!self.right_panel_open);
+                if self.right_panel_open != target {
+                    self.right_panel_open = target;
+                    if !self.right_panel_open {
+                        self.restore_focus(window, cx);
+                    }
+                    self.sync_panel_state(window, cx);
+                    cx.notify();
+                } else {
+                    self.sync_panel_state(window, cx);
+                }
+            }
         }
     }
 
@@ -1288,9 +1335,14 @@ impl Render for Shell {
         let panel_over = self.right_panel_open && !panel_beside;
         if let Some(o) = &self.open {
             let inset = if panel_beside { PANEL_W } else { 0.0 };
-            if o.workspace.read(cx).right_inset() != inset {
-                o.workspace.update(cx, |w, cx| w.set_right_inset(inset, cx));
-            }
+            let sidebar_open = docked || self.overlay;
+            let right_panel_open = self.right_panel_open;
+            o.workspace.update(cx, |w, cx| {
+                w.set_panel_state(sidebar_open, right_panel_open);
+                if w.right_inset() != inset {
+                    w.set_right_inset(inset, cx);
+                }
+            });
         }
         if !self.marked {
             self.marked = true;
@@ -1442,6 +1494,7 @@ impl Render for Shell {
                 if !this.right_panel_open {
                     this.restore_focus(window, cx);
                 }
+                this.sync_panel_state(window, cx);
                 cx.notify();
             }))
             .on_action(cx.listener(Self::on_focus_sidebar))
@@ -1483,6 +1536,7 @@ impl Render for Shell {
                     } else {
                         return;
                     }
+                    this.sync_panel_state(window, cx);
                     this.restore_focus(window, cx);
                     cx.stop_propagation();
                     cx.notify();

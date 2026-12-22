@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use rnote_ext::{
     CustomBlockOutput, DailyNoteSpec, ExtError, ExtHost, ExtRuntime, HostFuture, HttpRequest,
-    HttpResponse, KeyBindingSpec, ModuleSource, NoopHost, RNOTE_DTS, RuleDecision,
+    HttpResponse, KeyBindingSpec, ModuleSource, NoopHost, RNOTE_DTS, RuleDecision, WorkspaceAction,
     strip_typescript_module,
 };
 use serde_json::{Value, json};
@@ -18,6 +18,8 @@ struct MockHost {
     notices: Mutex<Vec<String>>,
     notes: Mutex<BTreeMap<String, String>>,
     storage: Mutex<BTreeMap<String, Value>>,
+    workspace_snapshot: Mutex<Value>,
+    workspace_actions: Mutex<Vec<WorkspaceAction>>,
 }
 
 impl ExtHost for MockHost {
@@ -103,6 +105,16 @@ impl ExtHost for MockHost {
 
     fn storage_delete(&self, key: String) -> HostFuture<'_, ()> {
         self.storage.lock().unwrap().remove(&key);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn workspace_state(&self) -> HostFuture<'_, Value> {
+        let state = self.workspace_snapshot.lock().unwrap().clone();
+        Box::pin(async move { Ok(state) })
+    }
+
+    fn workspace_dispatch(&self, action: WorkspaceAction) -> HostFuture<'_, ()> {
+        self.workspace_actions.lock().unwrap().push(action);
         Box::pin(async { Ok(()) })
     }
 }
@@ -1085,4 +1097,74 @@ export default defineConfig((app) => {
         0,
         "timed-out vault.write must not land later"
     );
+}
+
+#[tokio::test]
+async fn workspace_service_reads_state_and_dispatches_actions() {
+    let host = Arc::new(MockHost::default());
+    let initial = json!({
+        "panes": [{ "id": 0, "tabs": ["a.md"], "active": 0, "focused": true }],
+        "sidebarOpen": true,
+        "rightPanelOpen": false,
+    });
+    *host.workspace_snapshot.lock().unwrap() = initial.clone();
+
+    let rt = ExtRuntime::new(host.clone()).await.unwrap();
+    let cfg = r#"
+import { defineConfig, Workspace, Storage } from "rnote";
+
+export default defineConfig((app) => {
+  app.command("arrange", function* () {
+    const ws = yield* Workspace;
+    const storage = yield* Storage;
+    const state = yield* ws.state();
+    yield* storage.set("state", state);
+    yield* ws.openTab("b.md", { split: "right" });
+    yield* ws.split("down");
+    yield* ws.focusPane("left");
+    yield* ws.closeTab("a.md");
+    yield* ws.closeTab();
+    yield* ws.toggleSidebar(false);
+    yield* ws.toggleSidebar();
+    yield* ws.toggleRightPanel(true);
+    yield* ws.toggleRightPanel();
+    yield* ws.openPane("outline", { split: "down" });
+  });
+});
+"#;
+    rt.reload_from_source(cfg, None).await.unwrap();
+    rt.run_command("arrange", "a.md", Duration::from_secs(2))
+        .await
+        .unwrap();
+
+    assert_eq!(host.storage.lock().unwrap().get("state"), Some(&initial));
+    assert_eq!(
+        *host.workspace_actions.lock().unwrap(),
+        vec![
+            WorkspaceAction::OpenTab {
+                path: "b.md".into(),
+                split: Some("right".into()),
+            },
+            WorkspaceAction::Split {
+                direction: "down".into(),
+            },
+            WorkspaceAction::FocusPane {
+                direction: "left".into(),
+            },
+            WorkspaceAction::CloseTab {
+                path: Some("a.md".into()),
+            },
+            WorkspaceAction::CloseTab { path: None },
+            WorkspaceAction::ToggleSidebar { open: Some(false) },
+            WorkspaceAction::ToggleSidebar { open: None },
+            WorkspaceAction::ToggleRightPanel { open: Some(true) },
+            WorkspaceAction::ToggleRightPanel { open: None },
+            WorkspaceAction::OpenPane {
+                id: "outline".into(),
+                split: Some("down".into()),
+            },
+        ]
+    );
+    assert!(RNOTE_DTS.contains("export interface WorkspaceService"));
+    assert!(RNOTE_DTS.contains("export const Workspace:"));
 }
