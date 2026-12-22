@@ -451,7 +451,13 @@ pub fn render_with(
 }
 
 /// The first text of `.rnote/config.ts`.
-pub const CONFIG_STARTER: &str = "export default {\n  dailyDir: \"daily\",\n  dailyFormat: \"YYYY-MM-DD\",\n  dailyTemplate: null,\n  templatesDir: \"templates\",\n  attachmentsDir: \"attachments\",\n  vars: {},\n};\n";
+pub const CONFIG_STARTER: &str = r#"import { Effect } from "effect";
+import { defineConfig } from "rnote";
+
+export default defineConfig((app) => {
+  app.block("hello", (source) => Effect.succeed(`Hello, ${source || "rnote"}`));
+});
+"#;
 
 /// Makes `.rnote/config.ts` with `CONFIG_STARTER` when it is not there. Gives its path.
 pub fn ensure_config(root: &Path) -> io::Result<PathBuf> {

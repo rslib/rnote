@@ -524,7 +524,7 @@ pub struct BlockStyle {
 
 /// Called with a row's note path and whether the click asked for a split.
 pub type OpenRow = Rc<dyn Fn(String, bool, &mut App)>;
-/// Called when a click on a diagram, a preview or an error asks to edit the source.
+/// Called when a click on a block, other than on a linked row, asks to edit the source.
 pub type EditSource = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// The element of `block`: flat, with hairline borders.
@@ -536,24 +536,13 @@ pub fn element(
 ) -> AnyElement {
     let h = px(rendered_height(block));
     let frame = div().id(("rnote-custom-block", st.id)).w(st.width).h(h);
-    let is_table = match block {
-        RenderedBlock::Table { .. } => true,
-        RenderedBlock::Script(o) => matches!(**o, CustomBlockOutput::Table { .. }),
-        _ => false,
-    };
-    let frame = match is_table {
-        true => frame,
-        false => {
-            let edit = edit.clone();
-            frame.cursor(CursorStyle::IBeam).on_mouse_down(
-                MouseButton::Left,
-                move |_, window, cx| {
-                    edit(window, cx);
-                    cx.stop_propagation();
-                },
-            )
-        }
-    };
+    let frame =
+        frame
+            .cursor(CursorStyle::IBeam)
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                edit(window, cx);
+                cx.stop_propagation();
+            });
     match block {
         RenderedBlock::Mermaid(l) => mermaid_el(frame, l.clone(), st, h),
         RenderedBlock::Table {

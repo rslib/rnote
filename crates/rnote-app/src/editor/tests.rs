@@ -3470,7 +3470,7 @@ fn a_code_line_draws_mono_with_syntax_colors_and_a_fence_line_muted() {
     use layout::Show;
     let s = EditorStyle::default_light();
     let line = "let n = 42; // hi";
-    let b = styled_as(line, None, Show::Code(Some("rust".into()), 0));
+    let b = styled_as(line, None, Show::Code(Some("rust".into())));
     assert_eq!(b.len(), line.len());
     assert!(b.iter().all(|x| x.2.family == s.mono_family));
     let at = |needle: &str| line.find(needle).expect("needle in line");
@@ -3479,13 +3479,13 @@ fn a_code_line_draws_mono_with_syntax_colors_and_a_fence_line_muted() {
     assert_eq!(b[at("// hi")].0, s.code_comment);
     assert_eq!(b[at("n =")].0, s.ink);
 
-    let plain = styled_as(line, None, Show::Code(None, 0));
+    let plain = styled_as(line, None, Show::Code(None));
     assert!(
         plain
             .iter()
             .all(|x| x.0 == s.ink && x.2.family == s.mono_family)
     );
-    let fence = styled_as("```rust", None, Show::Code(Some("rust".into()), 0));
+    let fence = styled_as("```rust", None, Show::Code(Some("rust".into())));
     assert!(
         fence
             .iter()
@@ -3511,7 +3511,7 @@ fn changing_the_fence_language_shapes_its_lines_again(cx: &mut TestAppContext) {
         "the fence and its code line shape again"
     );
     let lang = cx.update(|_, cx| view.update(cx, |v, _| v.show_of(2, "let a = 1;", 0..10)));
-    assert_eq!(lang, layout::Show::Code(Some("py".into()), 0));
+    assert_eq!(lang, layout::Show::Code(Some("py".into())));
 }
 
 #[gpui_kit::test]
@@ -3523,7 +3523,7 @@ fn the_front_matter_stays_plain_and_a_fence_is_code(cx: &mut TestAppContext) {
         })
     });
     assert_eq!(shows.0, layout::Show::Verbatim);
-    assert_eq!(shows.1, layout::Show::Code(None, 0));
+    assert_eq!(shows.1, layout::Show::Code(None));
 }
 
 #[gpui_kit::test]
@@ -4185,7 +4185,7 @@ fn source_mode_shows_raw_marks_and_front_matter(cx: &mut TestAppContext) {
             assert_eq!(show(v, 3), Show::Marks);
             assert_eq!(show(v, 5), Show::Marks);
             assert_eq!(show(v, 8), Show::Math { raw: true });
-            assert_eq!(show(v, 12), Show::Code(Some("rust".into()), 0));
+            assert_eq!(show(v, 12), Show::Code(Some("rust".into())));
             assert_eq!(show(v, 15), Show::Marks);
             v.set_source_mode(false, cx);
             assert_eq!(v.first_visible_line(), 3);
@@ -4665,6 +4665,55 @@ fn the_caret_in_a_custom_fence_shows_its_source_with_no_room_reserved(cx: &mut T
 }
 
 #[gpui_kit::test]
+fn a_rendered_custom_block_hides_its_fence_until_the_caret_enters_it(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, MERMAID_NOTE);
+    let show = |ix: usize, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            view.update(cx, |v, _| {
+                let t = v.line_text(ix);
+                let s = v.editor.buffer().line_to_byte(ix);
+                v.show_of(ix, &t, s..s + t.len())
+            })
+        })
+    };
+    let line_y = |ix: usize, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| {
+            let lines = &view.read(cx).frame.lines;
+            lines.iter().find(|l| l.ix == ix).map(|l| l.y).unwrap()
+        })
+    };
+    for ix in 1..4 {
+        assert_eq!(show(ix, cx), Show::CustomBlock(0), "line {ix}");
+        assert_eq!(laid_of(&view, ix, cx).height(), px(0.0), "line {ix}");
+    }
+    assert!(matches!(show(4, cx), Show::CustomBlock(h) if h > 0));
+    let (y, ..) = custom_blocks(&view, cx).remove(0);
+    assert!(
+        (y - line_y(1, cx)).abs() < px(0.01),
+        "the block takes the place of the fence"
+    );
+    let tags = |cx: &mut VisualTestContext| {
+        let all = overlays(&view, cx);
+        all.iter()
+            .filter(|o| matches!(o, Overlay::Code { .. }))
+            .count()
+    };
+    assert_eq!(tags(cx), 0, "no code tag over the block");
+
+    let inside = MERMAID_NOTE.find("A[Start]").unwrap();
+    select(&view, inside, inside, cx);
+    draw(cx);
+    for ix in 1..5 {
+        assert_eq!(
+            show(ix, cx),
+            Show::Code(Some("mermaid".into())),
+            "line {ix}"
+        );
+        assert!(laid_of(&view, ix, cx).height() > px(0.0), "line {ix}");
+    }
+}
+
+#[gpui_kit::test]
 fn source_mode_draws_no_custom_block(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, MERMAID_NOTE);
     assert_eq!(custom_blocks(&view, cx).len(), 1);
@@ -5030,7 +5079,9 @@ fn a_config_fence_draws_its_output_until_the_caret_enters_it(cx: &mut TestAppCon
         split: false
     }));
 
-    cx.update(|_, cx| view.update(cx, |v, cx| v.go_to_line(2, cx)));
+    let head = point(o.x + px(40.0), o.y + y + px(HEAD_ROW / 2.0));
+    press(cx, head, Modifiers::default(), 1);
     draw(cx);
+    assert_eq!(line_of(&view, cx), 2, "a click off the rows edits");
     assert!(custom_blocks(&view, cx).is_empty(), "the source shows");
 }

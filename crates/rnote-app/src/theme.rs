@@ -1,14 +1,11 @@
-//! Colors: a light and a dark palette, a user TOML file that overrides any color, and
-//! the pick between light and dark from the window appearance.
+//! Colors: a light and a dark palette, the patch of a vault's extension theme, and the
+//! pick between light and dark from the window appearance.
 
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use gpui_kit::{App, Global, Hsla, WindowAppearance, rgb};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-
-use crate::state::data_dir;
 
 /// An opaque color, `0xRRGGBB`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +65,7 @@ macro_rules! palette {
             $(#[doc = $doc] pub $field: Color,)*
         }
 
-        /// A palette as it is in the theme file: each color is optional.
+        /// A palette by field name: each color is optional.
         #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(default)]
         struct PaletteFile {
@@ -135,20 +132,12 @@ impl Palette {
     }
 }
 
-/// The theme file: the mode and both palettes with the user's changes applied.
+/// The mode and both palettes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemeConfig {
     pub mode: Mode,
     pub light: Palette,
     pub dark: Palette,
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-struct ThemeFile {
-    mode: Mode,
-    light: PaletteFile,
-    dark: PaletteFile,
 }
 
 impl Default for ThemeConfig {
@@ -162,29 +151,6 @@ impl Default for ThemeConfig {
 }
 
 impl ThemeConfig {
-    /// Reads theme file text. A color that does not parse keeps its default; text
-    /// that is not TOML is an error, so the caller keeps the theme it has.
-    pub fn from_toml(text: &str) -> Result<ThemeConfig, String> {
-        let f: ThemeFile = toml::from_str(text).map_err(|e| e.to_string())?;
-        let mut t = ThemeConfig {
-            mode: f.mode,
-            ..ThemeConfig::default()
-        };
-        t.light.apply(&f.light);
-        t.dark.apply(&f.dark);
-        Ok(t)
-    }
-
-    /// The file text with every current value, for the user to edit.
-    pub fn to_toml(self) -> String {
-        let f = ThemeFile {
-            mode: self.mode,
-            light: self.light.to_file(),
-            dark: self.dark.to_file(),
-        };
-        toml::to_string_pretty(&f).unwrap_or_default()
-    }
-
     /// Whether the dark palette is in use; `dark_window` is the window appearance.
     pub fn is_dark(&self, dark_window: bool) -> bool {
         match self.mode {
@@ -203,7 +169,7 @@ impl ThemeConfig {
     }
 }
 
-/// The theme in use, as a global: the file's config and the palette it picked.
+/// The theme in use, as a global: the config and the palette it picked.
 pub struct Look {
     pub config: ThemeConfig,
     pub dark_window: bool,
@@ -217,7 +183,7 @@ impl Look {
         self.config.is_dark(self.dark_window)
     }
 
-    /// Lays `patch` over the theme file's palette: `#RRGGBB` colors by field name and
+    /// Lays `patch` over the config's palette: `#RRGGBB` colors by field name and
     /// `mode`. Unknown keys and bad values change nothing.
     pub fn apply_ext_patch(&mut self, patch: &Map<String, Value>) {
         if let Some(mode) = patch.get("mode").and_then(|v| Mode::deserialize(v).ok()) {
@@ -231,13 +197,13 @@ impl Look {
         }
     }
 
-    /// The theme file's palette again. A patched `mode` is the caller's to restore.
+    /// The config's palette again. A patched `mode` is the caller's to restore.
     pub fn clear_ext_patch(&mut self) {
         self.palette = self.config.palette(self.dark_window);
     }
 }
 
-/// The patch in use and the theme file's mode, which the patch may override.
+/// The patch in use and the mode from before it, which the patch may override.
 struct ExtTheme {
     patch: Map<String, Value>,
     user_mode: Mode,
@@ -282,7 +248,7 @@ pub fn clear_ext_patch_for(cx: &mut App, owner: &Path) {
     sync_components(cx);
 }
 
-/// The mode and palette of the theme file, as `app.theme` reads them.
+/// The mode and palette without the patch, as `app.theme` reads them.
 pub fn ext_theme_input(cx: &App) -> (&'static str, Value) {
     let config = user_config(cx);
     let dark_window = cx.global::<Look>().dark_window;
@@ -301,66 +267,13 @@ fn reapply_ext_patch(cx: &mut App) {
     }
 }
 
-/// What a start with no vault folder named opens: the key `startup` of the theme file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Startup {
-    /// `"restore"`: every window of the last session.
-    #[default]
-    Restore,
-    /// `"last_note"`: one window on the newest vault with its last note.
-    LastNote,
-}
-
-/// The `startup` key of theme file text. A missing or unknown value is `Restore`, and
-/// it never fails the colors, which read on their own.
-pub fn startup_from(text: &str) -> Startup {
-    let table: toml::Table = toml::from_str(text).unwrap_or_default();
-    match table.get("startup").and_then(|v| v.as_str()) {
-        Some("last_note") => Startup::LastNote,
-        _ => Startup::Restore,
-    }
-}
-
-/// The startup setting of the theme file in the data folder.
-pub fn startup() -> Startup {
-    std::fs::read_to_string(file_path()).map_or(Startup::Restore, |t| startup_from(&t))
-}
-
-/// The theme file in the data folder.
-pub fn file_path() -> PathBuf {
-    data_dir().join("theme.toml")
-}
-
-/// The theme file at `path`: the defaults when there is none, an error when it cannot be read.
-fn read_config_at(path: &Path) -> Result<ThemeConfig, String> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => ThemeConfig::from_toml(&text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(ThemeConfig::default()),
-        Err(e) => Err(e.to_string()),
-    }
-}
-
-/// Writes the file with `config` if it is missing; a file that is there stays as it is.
-fn ensure_file(path: &Path, config: &ThemeConfig) -> std::io::Result<()> {
-    if path.exists() {
-        return Ok(());
-    }
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)?;
-    }
-    std::fs::write(path, config.to_toml())
-}
-
 fn is_dark(a: WindowAppearance) -> bool {
     matches!(a, WindowAppearance::Dark | WindowAppearance::VibrantDark)
 }
 
 /// Sets the theme global before the first window exists.
 pub fn install(cx: &mut App) {
-    let config = read_config_at(&file_path()).unwrap_or_else(|e| {
-        eprintln!("rnote: theme file: {e}");
-        ThemeConfig::default()
-    });
+    let config = ThemeConfig::default();
     let dark_window = is_dark(cx.window_appearance());
     cx.set_global(Look {
         palette: config.palette(dark_window),
@@ -380,25 +293,6 @@ pub fn window_appearance_changed(appearance: WindowAppearance, cx: &mut App) {
         reapply_ext_patch(cx);
         sync_components(cx);
     }
-}
-
-fn reload(cx: &mut App) {
-    // A half-saved file keeps the theme on screen until the next save.
-    let config = match read_config_at(&file_path()) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("rnote: theme file: {e}");
-            return;
-        }
-    };
-    let look = cx.global_mut::<Look>();
-    look.palette = config.palette(look.dark_window);
-    look.config = config;
-    if cx.has_global::<ExtTheme>() {
-        cx.global_mut::<ExtTheme>().user_mode = config.mode;
-        reapply_ext_patch(cx);
-    }
-    sync_components(cx);
 }
 
 /// The color as GPUI draws it.
@@ -446,53 +340,6 @@ fn sync_components(cx: &mut App) {
     cx.refresh_windows();
 }
 
-/// Starts watching the theme file; a save reloads the colors.
-pub fn watch(cx: &mut App) {
-    use notify::{RecursiveMode, Watcher};
-    let dir = data_dir();
-    let _ = std::fs::create_dir_all(&dir);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-    let name = file_path().file_name().map(|n| n.to_owned());
-    let watcher = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
-        if let Ok(ev) = ev
-            && ev.paths.iter().any(|p| p.file_name() == name.as_deref())
-        {
-            let _ = tx.send(());
-        }
-    })
-    .and_then(|mut w| w.watch(&dir, RecursiveMode::NonRecursive).map(|()| w));
-    let watcher = match watcher {
-        Ok(w) => w,
-        Err(e) => {
-            eprintln!("rnote: cannot watch the theme file: {e}");
-            return;
-        }
-    };
-    cx.spawn(async move |cx| {
-        // The watcher stops when it drops, so this task owns it.
-        let _watcher = watcher;
-        while rx.recv().await.is_some() {
-            // An editor saves in several steps; wait for them to settle.
-            cx.background_executor()
-                .timer(Duration::from_millis(80))
-                .await;
-            while rx.try_recv().is_ok() {}
-            cx.update(reload);
-        }
-    })
-    .detach();
-}
-
-/// Writes the theme file with the current values if it is missing, then opens it in the system editor.
-pub fn open_in_editor(cx: &mut App) {
-    let path = file_path();
-    if let Err(e) = ensure_file(&path, &user_config(cx)) {
-        eprintln!("rnote: cannot write {}: {e}", path.display());
-        return;
-    }
-    open_path_in_editor(&path);
-}
-
 /// Opens `path` in the system's text editor.
 pub fn open_path_in_editor(path: &Path) {
     let (cmd, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
@@ -508,48 +355,6 @@ pub fn open_path_in_editor(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn ensure_file_writes_current_values_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join("sub/theme.toml");
-        let mut t = ThemeConfig::default();
-        t.dark.rule = Color(0x112233);
-        ensure_file(&f, &t).unwrap();
-        assert_eq!(
-            ThemeConfig::from_toml(&std::fs::read_to_string(&f).unwrap()).unwrap(),
-            t
-        );
-        std::fs::write(&f, "mode = \"dark\"\n").unwrap();
-        ensure_file(&f, &t).unwrap();
-        assert_eq!(std::fs::read_to_string(&f).unwrap(), "mode = \"dark\"\n");
-    }
-
-    #[test]
-    fn a_missing_file_is_the_defaults_and_a_broken_one_is_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let f = dir.path().join("theme.toml");
-        assert_eq!(read_config_at(&f).unwrap(), ThemeConfig::default());
-        std::fs::write(&f, "[light").unwrap();
-        assert!(read_config_at(&f).is_err());
-    }
-
-    #[test]
-    fn startup_reads_its_key_alone_and_defaults_to_restore() {
-        assert_eq!(startup_from(""), Startup::Restore);
-        assert_eq!(startup_from("startup = \"last_note\"\n"), Startup::LastNote);
-        assert_eq!(startup_from("startup = \"restore\"\n"), Startup::Restore);
-        assert_eq!(startup_from("startup = \"typo\"\n"), Startup::Restore);
-        assert_eq!(startup_from("startup = 3\n"), Startup::Restore);
-        let text = "startup = \"last_note\"\n[light]\npaper = \"#E8E9EC\"\n";
-        assert_eq!(startup_from(text), Startup::LastNote);
-        let colors = ThemeConfig::from_toml(text).unwrap();
-        assert_eq!(
-            colors.light.paper,
-            Color(0xE8E9EC),
-            "the key leaves the colors as they are"
-        );
-    }
 
     #[test]
     fn colors_parse_and_print() {
@@ -587,13 +392,6 @@ mod tests {
         assert_eq!(d.ink, over(DARK_INK, 0x1E1E20, 85));
     }
 
-    /// The looks were removed; a file from that time still reads, and its look is ignored.
-    #[test]
-    fn an_old_file_with_a_look_reads_as_the_defaults() {
-        let t = ThemeConfig::from_toml("look = \"desk\"\n[light]\nback = \"#E8E9EC\"\n").unwrap();
-        assert_eq!(t, ThemeConfig::default());
-    }
-
     /// `rgba(26,28,31,.35)` and `rgba(232,230,227,.45)` from the mockup, laid over paper.
     #[test]
     fn link_line_is_ink_over_paper() {
@@ -607,47 +405,6 @@ mod tests {
         let (l, d) = (Palette::LIGHT, Palette::DARK);
         assert_eq!(l.link_line, over(l.ink.0, l.paper.0, 0.35));
         assert_eq!(d.link_line, over(d.ink.0, d.paper.0, 0.45));
-    }
-
-    #[test]
-    fn an_empty_file_is_the_defaults() {
-        assert_eq!(ThemeConfig::from_toml("").unwrap(), ThemeConfig::default());
-    }
-
-    #[test]
-    fn the_file_overrides_single_colors() {
-        let t = ThemeConfig::from_toml(
-            "mode = \"dark\"\n[light]\npaper = \"#FAF7F0\"\n[dark]\nrule = \"#00FF00\"\n",
-        )
-        .unwrap();
-        assert_eq!(t.mode, Mode::Dark);
-        assert_eq!(t.light.paper, Color(0xFAF7F0));
-        assert_eq!(t.light.ink, Palette::LIGHT.ink);
-        assert_eq!(t.dark.rule, Color(0x00FF00));
-        assert_eq!(
-            t.palette(false),
-            t.dark,
-            "an explicit mode ignores the window"
-        );
-    }
-
-    #[test]
-    fn a_bad_color_keeps_the_default_and_bad_toml_is_an_error() {
-        let t = ThemeConfig::from_toml("[light]\nink = \"nope\"\npaper = 5\n");
-        assert!(t.is_err(), "a wrong type is an error");
-        let t = ThemeConfig::from_toml("[light]\nink = \"nope\"\n").unwrap();
-        assert_eq!(t.light.ink, Palette::LIGHT.ink);
-        assert!(ThemeConfig::from_toml("[light\n").is_err());
-    }
-
-    #[test]
-    fn the_written_file_reads_back_the_same() {
-        let mut t = ThemeConfig::default();
-        t.light.paper = Color(0xFAF7F0);
-        t.mode = Mode::Light;
-        let text = t.to_toml();
-        assert!(text.contains("#FAF7F0"));
-        assert_eq!(ThemeConfig::from_toml(&text).unwrap(), t);
     }
 
     #[test]

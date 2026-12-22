@@ -1442,14 +1442,16 @@ impl EditorView {
     fn show_of(&mut self, ix: usize, text: &str, line: Range<usize>) -> Show {
         if let Some(r) = self.verbatim_range(ix) {
             return match self.code_fence(&r) {
-                Some(lang) => {
-                    let extra = if ix + 1 == r.end {
+                Some(lang) if self.block_close(&r, lang.as_deref()).is_some() => {
+                    // Only the last line renders: the others would copy the source each.
+                    let room = if ix + 1 == r.end {
                         self.custom_block(&r, lang.as_deref()).map_or(0, |(_, h)| h)
                     } else {
                         0
                     };
-                    Show::Code(lang, extra)
+                    Show::CustomBlock(room)
                 }
+                Some(lang) => Show::Code(lang),
                 None => Show::Verbatim,
             };
         }
@@ -1476,20 +1478,15 @@ impl EditorView {
         }
     }
 
-    /// The rendered block of the closed fence `r` whose language `lang` a renderer handles,
-    /// and the px of room it needs under the closing fence. `None` in source mode and while
-    /// the caret or a selection touches the fence, which then shows its source.
-    fn custom_block(
-        &mut self,
-        r: &Range<usize>,
-        lang: Option<&str>,
-    ) -> Option<(RenderedBlock, u32)> {
+    /// The byte where the closing line of the fence `r` starts, when a renderer handles
+    /// `lang` and draws in place of the source. `None` in source mode and while the caret
+    /// or a selection touches the fence.
+    fn block_close(&self, r: &Range<usize>, lang: Option<&str>) -> Option<usize> {
         let lang = lang?;
         if self.source_mode || r.end == usize::MAX || r.end - r.start < 2 {
             return None;
         }
-        let config_blocks = &self.block_config.config_blocks;
-        if !self.blocks.matches(lang, config_blocks) {
+        if !self.blocks.matches(lang, &self.block_config.config_blocks) {
             return None;
         }
         let close = r.end - 1;
@@ -1499,9 +1496,19 @@ impl EditorView {
         }
         let buf = self.editor.buffer();
         let (open_at, close_at) = (buf.line_to_byte(r.start), buf.line_to_byte(close));
-        if self.reveals(open_at..close_at + close_text.len()) {
-            return None;
-        }
+        (!self.reveals(open_at..close_at + close_text.len())).then_some(close_at)
+    }
+
+    /// The rendered block of the fence `r` and the px of room it takes, when
+    /// [`Self::block_close`] gives its closing line.
+    fn custom_block(
+        &mut self,
+        r: &Range<usize>,
+        lang: Option<&str>,
+    ) -> Option<(RenderedBlock, u32)> {
+        let close_at = self.block_close(r, lang)?;
+        let lang = lang?;
+        let config_blocks = &self.block_config.config_blocks;
         let buf = self.editor.buffer();
         let from = buf.line_to_byte(r.start + 1);
         let source = buf.rope().byte_slice(from..close_at).to_string();
@@ -1954,6 +1961,7 @@ impl EditorView {
                 if r.start == l.ix
                     && !self.reveals(l.start..l.start + text.len())
                     && let Some(lang) = self.code_fence(&r)
+                    && self.block_close(&r, lang.as_deref()).is_none()
                 {
                     out.push(Overlay::Code {
                         fence: l.ix,

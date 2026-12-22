@@ -38,7 +38,7 @@ use std::time::Instant;
 
 use gpui_kit::{Bounds, px, size};
 
-use crate::actions::{OpenThemeFile, Quit};
+use crate::actions::Quit;
 use crate::engine::Engine;
 use crate::state::Saved;
 use crate::vault::EngineHandle;
@@ -188,10 +188,8 @@ fn main() -> ExitCode {
             cx.set_global(saved);
             cx.set_global(EngineHandle(engine.clone()));
             theme::install(cx);
-            theme::watch(cx);
             actions::bind_keys(cx);
             cx.on_action(|_: &Quit, cx| shell::quit(cx));
-            cx.on_action(|_: &OpenThemeFile, cx| theme::open_in_editor(cx));
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -223,18 +221,7 @@ fn main() -> ExitCode {
             }
             let fresh = Bounds::centered(None, size(px(w), px(h)), cx);
             let screens = shell::screens(cx);
-            let startup = if args.scripted() {
-                theme::Startup::Restore
-            } else {
-                theme::startup()
-            };
-            let plan = shell::plan_start(
-                args.vault.clone(),
-                startup,
-                cx.global::<Saved>(),
-                &screens,
-                fresh,
-            );
+            let plan = shell::plan_start(args.vault.clone(), cx.global::<Saved>(), &screens, fresh);
             shell::open_planned(plan, cx).detach();
         });
     ExitCode::SUCCESS

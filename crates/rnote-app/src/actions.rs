@@ -11,7 +11,6 @@ gpui_kit::actions!(
     rnote,
     [
         Quit,
-        OpenThemeFile,
         NewNote,
         NewBoard,
         ImportBoard,
@@ -88,7 +87,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-alt-1", FocusSidebar, None),
         KeyBinding::new("cmd-alt-2", FocusEditor, None),
         KeyBinding::new("cmd-alt-3", FocusRightPanel, None),
-        KeyBinding::new("cmd-,", OpenThemeFile, None),
+        KeyBinding::new("cmd-,", OpenVaultConfig, None),
         KeyBinding::new("cmd-n", NewNote, None),
         KeyBinding::new("cmd-o", OpenVault, None),
         KeyBinding::new("cmd-w", CloseTab, None),
@@ -208,8 +207,7 @@ pub fn set_menus(state: &AppState, cx: &mut App) {
     });
     cx.set_menus([
         Menu::new("rnote").items([
-            MenuItem::action("Open Theme File", OpenThemeFile),
-            MenuItem::action("Open Vault Config", OpenVaultConfig),
+            MenuItem::action("Open Config", OpenVaultConfig),
             MenuItem::separator(),
             MenuItem::action("Quit rnote", Quit),
         ]),

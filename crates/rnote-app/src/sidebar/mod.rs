@@ -22,7 +22,7 @@ use gpui_kit::{
 };
 
 use crate::actions::{
-    OpenThemeFile, OpenVault, TREE, TreeDelete, TreeDown, TreeLeft, TreeRename, TreeRight,
+    OpenVault, OpenVaultConfig, TREE, TreeDelete, TreeDown, TreeLeft, TreeRename, TreeRight,
     TreeToggle, TreeUndo, TreeUp,
 };
 use crate::fonts::UI;
@@ -810,7 +810,7 @@ fn foot(agents: &[String], down: bool, p: Palette) -> AnyElement {
             "settings",
             IconName::Settings,
             p,
-            |window, cx| window.dispatch_action(Box::new(OpenThemeFile), cx),
+            |window, cx| window.dispatch_action(Box::new(OpenVaultConfig), cx),
         ))
         .into_any_element()
 }

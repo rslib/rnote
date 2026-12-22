@@ -38,7 +38,7 @@ The code that binds them is `crates/rnote-app/src/actions.rs`, the editor's `on_
 | Cmd+9 | Show the last tab of the pane |
 | Cmd+[ or the mouse back button | Show the note the pane showed before |
 | Cmd+] or the mouse forward button | Show the note the pane showed after |
-| Cmd+, | Open the theme file |
+| Cmd+, | Open `.rnote/config.ts` in the system editor, made first when it is not there |
 | Cmd+Q | Quit after the open edits save |
 
 Each pane keeps its own list for Cmd+[ and Cmd+], up to 50 notes back.
@@ -107,8 +107,9 @@ While a popup is open, `Up`, `Down`, `Tab` and `Shift+Tab` move the pick, `Retur
 
 ### Custom blocks
 
-A fence tagged `mermaid`, `query` (or `base`) or `typst` draws as a block under its closing fence.
+A fence tagged `mermaid`, `query` (or `base`) or `typst` draws as a block in place of the fence.
 While the caret or a selection touches the fence, or in source mode (Cmd+Shift+E), the fence shows its source and the block hides.
+A click on a block, other than on a row that opens a note, puts the caret in the source.
 Move the caret out of the fence to see the block again.
 
 | Block | Draws | Click |
@@ -225,7 +226,6 @@ A window whose vault folder is gone stays closed.
 Each window opens on the display it was on; when that display is gone, it opens on the main display.
 When a window cannot open, the first window that opens says so.
 `rnote <folder>` opens only that vault.
-To open only the newest vault with its last note, add `startup = "last_note"` to the theme file (Cmd+,).
 
 ## In the Files tree
 

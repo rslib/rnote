@@ -16,9 +16,9 @@ use crate::actions::{
     self, ApplyHeldEdit, CloseTab, FocusDown, FocusEditor, FocusLeft, FocusRight, FocusRightPanel,
     FocusSidebar, FocusUp, GoBack, GoForward, ImportBoard, InsertTemplate, MoveTabToWindow,
     NewBoard, NewNote, OpenDailyNote, OpenFinder, OpenGraph, OpenHistory, OpenRecent, OpenSearch,
-    OpenTasks, OpenThemeFile, OpenVault, OpenVaultConfig, ReloadExtensions, RunExtCommand,
-    SelectTab, SplitDown, SplitRight, ToggleRightPanel, ToggleSidebar, ToggleSourceMode,
-    TrustVaultNetwork, UntrustVaultNetwork,
+    OpenTasks, OpenVault, OpenVaultConfig, ReloadExtensions, RunExtCommand, SelectTab, SplitDown,
+    SplitRight, ToggleRightPanel, ToggleSidebar, ToggleSourceMode, TrustVaultNetwork,
+    UntrustVaultNetwork,
 };
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::{UI, tabular};
@@ -28,7 +28,6 @@ use crate::sidebar::Sidebar;
 use crate::smoke;
 use crate::state::{Saved, SavedWindow};
 use crate::style::{HEADER_H, SIDEBAR_W, TRAFFIC_LIGHTS, UI_PX, first_tab_point, sidebar_docked};
-use crate::theme::Startup;
 use crate::theme::{self, Color, Look, fill, tint};
 use crate::vault::{self, EngineHandle, Vault};
 use crate::workspace::layout::{Axis, Dir, Layout, PANE_MIN_W};
@@ -355,23 +354,15 @@ const MIN_W: f32 = 640.0;
 const MIN_H: f32 = 400.0;
 
 /// The windows a start opens. A vault folder named on the command line opens alone.
-/// Else `Restore` opens the saved windows whose folders still exist, and `LastNote`
-/// opens the newest vault with only its last note. A saved window opens on its own
-/// display of `screens` when that is there, else on the first one, and moves to fit
-/// on it; with nothing to restore, the newest vault opens at `fresh`.
+/// Else the saved windows whose folders still exist open. A saved window opens on its
+/// own display of `screens` when that is there, else on the first one, and moves to
+/// fit on it; with nothing to restore, the newest vault opens at `fresh`.
 pub fn plan_start(
     asked: Option<String>,
-    startup: Startup,
     saved: &Saved,
     screens: &[Screen],
     fresh: Bounds<Pixels>,
 ) -> Vec<Opening> {
-    let newest = |restore| Opening {
-        vault: saved.app.recent.iter().find_map(|p| vault::real_path(p)),
-        bounds: fresh,
-        display: None,
-        restore,
-    };
     if let Some(p) = asked {
         return vec![Opening {
             vault: Some(vault::folder_key(&p)),
@@ -381,44 +372,31 @@ pub fn plan_start(
         }];
     }
     let main = screens.first().map_or(fresh, |s| s.bounds);
-    match startup {
-        Startup::Restore => {
-            let back: Vec<Opening> = saved
-                .app
-                .windows
+    let back: Vec<Opening> = saved
+        .app
+        .windows
+        .iter()
+        .filter_map(|w| {
+            let own = screens
                 .iter()
-                .filter_map(|w| {
-                    let own = screens
-                        .iter()
-                        .find(|s| s.uuid.is_some() && s.uuid == w.display);
-                    Some(Opening {
-                        vault: Some(vault::real_path(&w.vault)?),
-                        bounds: fit(w.bounds, own.map_or(main, |s| s.bounds)),
-                        display: own.map(|s| s.id),
-                        restore: Some((w.layout.clone(), w.sidebar_hidden)),
-                    })
-                })
-                .collect();
-            if back.is_empty() {
-                vec![newest(None)]
-            } else {
-                back
-            }
-        }
-        Startup::LastNote => {
-            let mut first = newest(None);
-            let last = first
-                .vault
-                .as_ref()
-                .and_then(|v| saved.app.vaults.get(v))
-                .and_then(|s| s.last_note.clone());
-            let mut layout = Layout::default();
-            if let Some(n) = last {
-                layout.open(&n);
-            }
-            first.restore = Some((layout, false));
-            vec![first]
-        }
+                .find(|s| s.uuid.is_some() && s.uuid == w.display);
+            Some(Opening {
+                vault: Some(vault::real_path(&w.vault)?),
+                bounds: fit(w.bounds, own.map_or(main, |s| s.bounds)),
+                display: own.map(|s| s.id),
+                restore: Some((w.layout.clone(), w.sidebar_hidden)),
+            })
+        })
+        .collect();
+    if back.is_empty() {
+        vec![Opening {
+            vault: saved.app.recent.iter().find_map(|p| vault::real_path(p)),
+            bounds: fresh,
+            display: None,
+            restore: None,
+        }]
+    } else {
+        back
     }
 }
 
@@ -1272,9 +1250,8 @@ pub(crate) fn commands(has_tab: bool, ext: &[String]) -> Vec<Command> {
         Box::new(ApplyHeldEdit),
     ));
     list.push(c("Insert Template", "", Box::new(InsertTemplate)));
-    list.push(c("Open Vault Config", "", Box::new(OpenVaultConfig)));
     list.push(c("Open vault", "Cmd+O", Box::new(OpenVault)));
-    list.push(c("Open theme file", "Cmd+,", Box::new(OpenThemeFile)));
+    list.push(c("Open Config", "Cmd+,", Box::new(OpenVaultConfig)));
     list.push(c("Reload extensions", "", Box::new(ReloadExtensions)));
     list.push(c(
         "Trust vault for network (Http)",
@@ -1802,7 +1779,7 @@ mod tests {
     }
 
     #[test]
-    fn cmd_k_lists_source_mode_daily_note_template_and_vault_config() {
+    fn cmd_k_lists_source_mode_daily_note_template_and_config() {
         let names: Vec<String> = commands(false, &[])
             .iter()
             .map(|c| c.name.to_string())
@@ -1811,7 +1788,7 @@ mod tests {
             "Toggle Source Mode",
             "Open Daily Note",
             "Insert Template",
-            "Open Vault Config",
+            "Open Config",
         ] {
             assert!(names.iter().any(|x| x == n), "{n} is missing");
         }
@@ -2344,7 +2321,7 @@ mod tests {
             ("/no/such/vault", [0., 0., 900., 700.]),
             ("two", [1300., 850., 3000., 200.]),
         ]);
-        let plan = plan_start(None, Startup::Restore, &saved, &display, fresh);
+        let plan = plan_start(None, &saved, &display, fresh);
         assert_eq!(plan.len(), 2, "the window on a gone folder stays closed");
         assert_eq!(plan[0].vault.as_deref(), Some(&*one));
         assert_eq!(plan[0].bounds, b(100., 50., 900., 700.));
@@ -2358,7 +2335,7 @@ mod tests {
             "cut to the display and moved onto it"
         );
         // A folder named on the command line opens alone, as before.
-        let asked = plan_start(Some(one.clone()), Startup::Restore, &saved, &display, fresh);
+        let asked = plan_start(Some(one.clone()), &saved, &display, fresh);
         assert_eq!(
             asked,
             [Opening {
@@ -2383,7 +2360,7 @@ mod tests {
             screen(Some("main"), 1, b(0., 0., 1440., 900.)),
             screen(Some("side"), 2, b(0., 0., 2560., 1440.)),
         ];
-        let plan = plan_start(None, Startup::Restore, &saved, &screens, fresh);
+        let plan = plan_start(None, &saved, &screens, fresh);
         assert_eq!(plan[0].display, Some(2));
         assert_eq!(
             plan[0].bounds,
@@ -2395,11 +2372,11 @@ mod tests {
     }
 
     #[test]
-    fn a_start_plan_with_nothing_saved_or_last_note_names_the_newest_vault_once() {
+    fn a_start_plan_with_nothing_saved_names_the_newest_vault_once() {
         let display = [screen(None, 1, b(0., 0., 1440., 900.))];
         let fresh = b(80., 40., 1280., 820.);
-        let (_dir, mut saved, _one, two) = saved_with(&[]);
-        let plan = plan_start(None, Startup::Restore, &saved, &display, fresh);
+        let (_dir, saved, _one, two) = saved_with(&[]);
+        let plan = plan_start(None, &saved, &display, fresh);
         assert_eq!(
             plan,
             [Opening {
@@ -2409,12 +2386,6 @@ mod tests {
                 restore: None
             }]
         );
-        saved.app.vault_mut(&two).last_note = Some("B.md".into());
-        let plan = plan_start(None, Startup::LastNote, &saved, &display, fresh);
-        assert_eq!(plan.len(), 1);
-        let (layout, hidden) = plan[0].restore.clone().unwrap();
-        assert_eq!(layout.paths(), ["B.md"], "only the last note");
-        assert!(!hidden);
     }
 
     #[gpui_kit::test]

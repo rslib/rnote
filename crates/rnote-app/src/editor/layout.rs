@@ -477,9 +477,11 @@ pub enum Show {
     Marks,
     /// The line is in the front matter: no mark is styled.
     Verbatim,
-    /// The line is in a code fence, fence lines included, with the fence's language tag and
-    /// the px of room under it for a rendered custom block (0 for none).
-    Code(Option<SharedString>, u32),
+    /// The line is in a code fence, fence lines included, with the fence's language tag.
+    Code(Option<SharedString>),
+    /// The line of a fence whose custom block is drawn: no text and no row, with this many
+    /// px of room for the block on the fence's last line.
+    CustomBlock(u32),
     /// The line of a `$$` block shows its source; `raw` when the block is open for editing.
     Math { raw: bool },
     /// The line of a `$$` block whose equation is drawn: no text and no row, with this many
@@ -501,7 +503,7 @@ impl Show {
 
     fn extra(&self) -> Pixels {
         match self {
-            Show::Embed(h) | Show::Code(_, h) | Show::MathBlock(h) => px(*h as f32),
+            Show::Embed(h) | Show::MathBlock(h) | Show::CustomBlock(h) => px(*h as f32),
             _ => px(0.0),
         }
     }
@@ -760,7 +762,7 @@ pub fn runs(
         set(&mut attr, 0..text.len(), &|a| a.muted = true);
     }
     match show {
-        Show::Code(lang, _) => {
+        Show::Code(lang) => {
             set(&mut attr, 0..text.len(), &|a| a.mono = true);
             if is_fence_line(text) {
                 set(&mut attr, 0..text.len(), &|a| a.muted = true);
@@ -1129,7 +1131,7 @@ impl LaidLine {
         style: &EditorStyle,
         window: &Window,
     ) -> LaidLine {
-        if let Show::MathBlock(_) = show {
+        if let Show::MathBlock(_) | Show::CustomBlock(_) = show {
             return LaidLine {
                 row_h: px(0.0),
                 extra: show.extra(),
