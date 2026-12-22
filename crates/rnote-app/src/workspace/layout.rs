@@ -427,6 +427,74 @@ impl Layout {
         false
     }
 
+    /// Closes every tab in pane `id` except `path`.
+    pub fn close_others(&mut self, id: PaneId, path: &str) {
+        let Some(p) = self.pane_mut(id) else {
+            return;
+        };
+        if !p.tabs.iter().any(|t| t == path) {
+            return;
+        }
+        p.tabs.retain(|t| t == path);
+        if p.preview.as_deref() != Some(path) {
+            p.preview = None;
+        }
+        p.active = 0;
+    }
+
+    /// Closes every tab to the left of `path` in pane `id`.
+    pub fn close_left(&mut self, id: PaneId, path: &str) {
+        let Some(p) = self.pane_mut(id) else {
+            return;
+        };
+        let Some(i) = p.tabs.iter().position(|t| t == path) else {
+            return;
+        };
+        if i == 0 {
+            return;
+        }
+        p.tabs.drain(0..i);
+        if p.preview
+            .as_deref()
+            .is_some_and(|pr| !p.tabs.iter().any(|t| t == pr))
+        {
+            p.preview = None;
+        }
+        p.active = p.active.saturating_sub(i);
+    }
+
+    /// Closes every tab to the right of `path` in pane `id`.
+    pub fn close_right(&mut self, id: PaneId, path: &str) {
+        let Some(p) = self.pane_mut(id) else {
+            return;
+        };
+        let Some(i) = p.tabs.iter().position(|t| t == path) else {
+            return;
+        };
+        if i + 1 >= p.tabs.len() {
+            return;
+        }
+        p.tabs.truncate(i + 1);
+        if p.preview
+            .as_deref()
+            .is_some_and(|pr| !p.tabs.iter().any(|t| t == pr))
+        {
+            p.preview = None;
+        }
+        p.active = p.active.min(i);
+    }
+
+    /// Closes every tab in pane `id`, closing the pane too when it is not the last.
+    pub fn close_all(&mut self, id: PaneId) -> bool {
+        let Some(p) = self.pane_mut(id) else {
+            return false;
+        };
+        p.tabs.clear();
+        p.preview = None;
+        p.active = 0;
+        self.close_pane(id)
+    }
+
     fn close_pane(&mut self, id: PaneId) -> bool {
         if self.panes.len() < 2 {
             return false;
@@ -910,6 +978,41 @@ mod tests {
         l.rename_path("b.md", "c.md");
         assert_eq!(l.focused_pane().tabs, ["c.md"]);
         assert_eq!(l.current(), Some("c.md"));
+        assert!(l.is_valid());
+    }
+
+    #[test]
+    fn close_others_left_right_and_all() {
+        let mut l = Layout::default();
+        for name in ["a.md", "b.md", "c.md", "d.md"] {
+            l.open(name);
+        }
+        let id = l.focused;
+        l.focus_tab(id, 2);
+
+        l.close_left(id, "b.md");
+        assert_eq!(l.focused_pane().tabs, ["b.md", "c.md", "d.md"]);
+        assert_eq!(l.current(), Some("c.md"));
+
+        l.close_right(id, "c.md");
+        assert_eq!(l.focused_pane().tabs, ["b.md", "c.md"]);
+        assert_eq!(l.current(), Some("c.md"));
+
+        l.open("e.md");
+        l.close_others(id, "c.md");
+        assert_eq!(l.focused_pane().tabs, ["c.md"]);
+        assert_eq!(l.current(), Some("c.md"));
+
+        assert!(!l.close_all(id));
+        assert!(l.focused_pane().tabs.is_empty());
+        assert!(l.is_valid());
+
+        l.open("a.md");
+        l.split(Axis::Column);
+        let split_id = l.focused;
+        l.open("b.md");
+        assert!(l.close_all(split_id));
+        assert_eq!(l.panes.len(), 1);
         assert!(l.is_valid());
     }
 }

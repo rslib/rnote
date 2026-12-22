@@ -1572,6 +1572,30 @@ impl Workspace {
         self.remember_current(cx);
     }
 
+    pub fn close_others_in(&mut self, pane: PaneId, path: &str, cx: &mut Context<Self>) {
+        self.focus_note = true;
+        self.layout.close_others(pane, path);
+        self.remember_current(cx);
+    }
+
+    pub fn close_left_in(&mut self, pane: PaneId, path: &str, cx: &mut Context<Self>) {
+        self.focus_note = true;
+        self.layout.close_left(pane, path);
+        self.remember_current(cx);
+    }
+
+    pub fn close_right_in(&mut self, pane: PaneId, path: &str, cx: &mut Context<Self>) {
+        self.focus_note = true;
+        self.layout.close_right(pane, path);
+        self.remember_current(cx);
+    }
+
+    pub fn close_all_in(&mut self, pane: PaneId, cx: &mut Context<Self>) {
+        self.focus_note = true;
+        self.layout.close_all(pane);
+        self.remember_current(cx);
+    }
+
     /// Tab `key` went to another window: it leaves this one by the rules of `close_tab`.
     pub fn moved_out(&mut self, key: &EdKey, cx: &mut Context<Self>) {
         self.focus_note = true;
@@ -4593,15 +4617,76 @@ fn tab_menu(
     me: WeakEntity<Workspace>,
     key: EdKey,
 ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
-    move |menu, _, _| {
-        let (me, key) = (me.clone(), key.clone());
+    move |menu, _, cx| {
+        let (has_others, has_left, has_right) = me
+            .upgrade()
+            .and_then(|w| {
+                let pane = w.read(cx).layout.panes.iter().find(|p| p.id == key.0)?;
+                let idx = pane.tabs.iter().position(|t| t == &key.1)?;
+                Some((pane.tabs.len() > 1, idx > 0, idx + 1 < pane.tabs.len()))
+            })
+            .unwrap_or((false, false, false));
+
+        let close_me = me.clone();
+        let close_key = key.clone();
+        let others_me = me.clone();
+        let others_key = key.clone();
+        let left_me = me.clone();
+        let left_key = key.clone();
+        let right_me = me.clone();
+        let right_key = key.clone();
+        let all_me = me.clone();
+        let all_pane = key.0;
+        let move_me = me.clone();
+        let move_key = key.clone();
+
         menu.item(
             PopupMenuItem::new("Move tab to new window").on_click(move |_, window, cx| {
-                if let Some(me) = me.upgrade() {
-                    crate::shell::move_tab_to_window(me, Some(key.clone()), window, cx);
+                if let Some(me) = move_me.upgrade() {
+                    crate::shell::move_tab_to_window(me, Some(move_key.clone()), window, cx);
                 }
             }),
         )
+        .separator()
+        .item(PopupMenuItem::new("Close").on_click(move |_, _, cx| {
+            if let Some(me) = close_me.upgrade() {
+                me.update(cx, |w, cx| w.close_tab_in(close_key.0, &close_key.1, cx));
+            }
+        }))
+        .item(
+            PopupMenuItem::new("Close others")
+                .disabled(!has_others)
+                .on_click(move |_, _, cx| {
+                    if let Some(me) = others_me.upgrade() {
+                        me.update(cx, |w, cx| {
+                            w.close_others_in(others_key.0, &others_key.1, cx)
+                        });
+                    }
+                }),
+        )
+        .item(
+            PopupMenuItem::new("Close to the left")
+                .disabled(!has_left)
+                .on_click(move |_, _, cx| {
+                    if let Some(me) = left_me.upgrade() {
+                        me.update(cx, |w, cx| w.close_left_in(left_key.0, &left_key.1, cx));
+                    }
+                }),
+        )
+        .item(
+            PopupMenuItem::new("Close to the right")
+                .disabled(!has_right)
+                .on_click(move |_, _, cx| {
+                    if let Some(me) = right_me.upgrade() {
+                        me.update(cx, |w, cx| w.close_right_in(right_key.0, &right_key.1, cx));
+                    }
+                }),
+        )
+        .item(PopupMenuItem::new("Close all").on_click(move |_, _, cx| {
+            if let Some(me) = all_me.upgrade() {
+                me.update(cx, |w, cx| w.close_all_in(all_pane, cx));
+            }
+        }))
     }
 }
 
