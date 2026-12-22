@@ -1994,7 +1994,9 @@ pub(crate) fn validate_workspace_action(action: &WorkspaceAction) -> Result<(), 
         }
         WorkspaceAction::Split { direction } => validate_split_direction(direction),
         WorkspaceAction::FocusPane { direction } => validate_focus_direction(direction),
-        WorkspaceAction::ToggleSidebar { .. } | WorkspaceAction::ToggleRightPanel { .. } => Ok(()),
+        WorkspaceAction::ToggleSidebar { .. }
+        | WorkspaceAction::ToggleRightPanel { .. }
+        | WorkspaceAction::ToggleBottomPanel { .. } => Ok(()),
         WorkspaceAction::OpenPane { id, split } => {
             validate_pane_id(id)?;
             if let Some(dir) = split.as_deref() {

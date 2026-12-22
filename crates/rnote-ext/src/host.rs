@@ -121,10 +121,180 @@ pub enum WorkspaceAction {
         #[serde(default)]
         open: Option<bool>,
     },
+    ToggleBottomPanel {
+        #[serde(default)]
+        open: Option<bool>,
+    },
     OpenPane {
         id: String,
         #[serde(default)]
         split: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SurfaceKind {
+    Panel,
+    Pane,
+    Status,
+}
+
+impl SurfaceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Panel => "panel",
+            Self::Pane => "pane",
+            Self::Status => "status",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PanelSide {
+    Left,
+    Right,
+    Bottom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StatusAlign {
+    Left,
+    Right,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PanelSpec {
+    pub id: String,
+    pub title: String,
+    pub side: PanelSide,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PaneSpec {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub has_key: bool,
+    #[serde(default)]
+    pub tick_ms: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StatusSpec {
+    pub id: String,
+    pub align: StatusAlign,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum CanvasShape {
+    Rect {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        #[serde(default)]
+        fill: Option<String>,
+        #[serde(default)]
+        stroke: Option<String>,
+        #[serde(default, rename = "strokeWidth")]
+        stroke_width: Option<f32>,
+    },
+    Line {
+        x1: f32,
+        y1: f32,
+        x2: f32,
+        y2: f32,
+        #[serde(default)]
+        stroke: Option<String>,
+        #[serde(default, rename = "strokeWidth")]
+        stroke_width: Option<f32>,
+    },
+    Circle {
+        cx: f32,
+        cy: f32,
+        r: f32,
+        #[serde(default)]
+        fill: Option<String>,
+        #[serde(default)]
+        stroke: Option<String>,
+        #[serde(default, rename = "strokeWidth")]
+        stroke_width: Option<f32>,
+    },
+    Text {
+        x: f32,
+        y: f32,
+        text: String,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        size: Option<f32>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum UiNode {
+    Text {
+        text: String,
+        #[serde(default)]
+        muted: bool,
+        #[serde(default)]
+        bold: bool,
+        #[serde(default)]
+        mono: bool,
+    },
+    Badge {
+        text: String,
+        #[serde(default)]
+        tone: Option<String>,
+    },
+    Divider,
+    Button {
+        label: String,
+        action: String,
+        #[serde(default)]
+        payload: Option<Value>,
+    },
+    Link {
+        label: String,
+        path: String,
+    },
+    Kv {
+        entries: Vec<(String, String)>,
+    },
+    List {
+        items: Vec<String>,
+    },
+    Table {
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+        #[serde(default)]
+        links: Vec<Option<String>>,
+    },
+    Row {
+        #[serde(default)]
+        gap: f32,
+        #[serde(default)]
+        children: Vec<UiNode>,
+    },
+    Col {
+        #[serde(default)]
+        gap: f32,
+        #[serde(default)]
+        children: Vec<UiNode>,
+    },
+    Canvas {
+        width: u32,
+        height: u32,
+        #[serde(default)]
+        shapes: Vec<CanvasShape>,
+        #[serde(default)]
+        rgba: Option<Vec<u8>>,
     },
 }
 
@@ -141,6 +311,12 @@ pub struct ExtManifest {
     pub vars: Vec<String>,
     #[serde(default)]
     pub hooks: Vec<String>,
+    #[serde(default)]
+    pub panels: Vec<PanelSpec>,
+    #[serde(default)]
+    pub panes: Vec<PaneSpec>,
+    #[serde(default)]
+    pub statuses: Vec<StatusSpec>,
     #[serde(default)]
     pub has_theme: bool,
     #[serde(default)]

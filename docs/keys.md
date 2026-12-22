@@ -41,6 +41,10 @@ The code that binds them is `crates/rnote-app/src/actions.rs`, the editor's `on_
 | Cmd+, | Open `.rnote/config.ts` in the system editor, made first when it is not there |
 | Cmd+Q | Quit after the open edits save |
 
+Cmd+K also lists "Open pane: <title>" for each `app.pane` of the extensions, and "Toggle Bottom Panel" when an extension has a bottom panel.
+An extension keymap can bind `toggle-bottom-panel`.
+A pane with `onKey` gets the keys typed in it, except keys with Cmd.
+
 Each pane keeps its own list for Cmd+[ and Cmd+], up to 50 notes back.
 A note whose tab closed opens again as a preview tab, and a note that no longer exists is skipped.
 The list starts empty at each start.

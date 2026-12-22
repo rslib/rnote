@@ -45,6 +45,7 @@ gpui_kit::actions!(
         GoForward,
         OpenSearch,
         ToggleRightPanel,
+        ToggleBottomPanel,
         FocusSidebar,
         FocusEditor,
         FocusRightPanel,
@@ -68,6 +69,11 @@ pub struct SelectTab(pub usize);
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = rnote, no_json)]
 pub struct RunExtCommand(pub String);
+
+/// Opens the `app.pane` of this id.
+#[derive(Clone, PartialEq, Action)]
+#[action(namespace = rnote, no_json)]
+pub struct OpenExtPane(pub String);
 
 /// The key context of the Files tree.
 pub const TREE: &str = "Tree";
@@ -187,6 +193,7 @@ fn ext_binding(spec: &KeyBindingSpec, cx: &App) -> Option<KeyBinding> {
         "new-note" => Box::new(NewNote),
         "open-search" => Box::new(OpenSearch),
         "toggle-right-panel" => Box::new(ToggleRightPanel),
+        "toggle-bottom-panel" => Box::new(ToggleBottomPanel),
         "reload-extensions" => Box::new(ReloadExtensions),
         "open-tasks" => Box::new(OpenTasks),
         "open-graph" => Box::new(OpenGraph),

@@ -11,16 +11,16 @@ use rnote_core::{CustomBlockOutput, RuleDecision};
 use rquickjs::function::Opt;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{
-    AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Filter, Function, Module, Object, Promise,
-    Value,
+    ArrayBuffer, AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Filter, Function, Module, Object,
+    Promise, TypedArray, Value,
 };
 use serde::de::DeserializeOwned;
 use serde_json::Value as JsonValue;
 use tokio::sync::oneshot;
 
 use crate::host::{
-    DailyNoteSpec, ExtError, ExtHost, ExtManifest, HttpRequest, KeyBindingSpec, LogEntry, LogLevel,
-    RuleInput, ThemeInput, WorkspaceAction,
+    CanvasShape, DailyNoteSpec, ExtError, ExtHost, ExtManifest, HttpRequest, KeyBindingSpec,
+    LogEntry, LogLevel, RuleInput, SurfaceKind, ThemeInput, UiNode, WorkspaceAction,
 };
 use crate::ts::strip_typescript_module;
 
@@ -53,6 +53,11 @@ const MAX_BLOCK_TABLE_COLS: usize = 16;
 const MAX_BLOCK_TABLE_ROWS: usize = 200;
 const MAX_BLOCK_TABLE_CELL_BYTES: usize = 256;
 const MAX_BLOCK_TABLE_LINK_BYTES: usize = 512;
+
+const MAX_UI_DEPTH: usize = 12;
+const MAX_UI_NODES: usize = 512;
+const MAX_CANVAS_SHAPES: usize = 2048;
+const MAX_CANVAS_DIM: u32 = 512;
 
 const MAX_ERROR_CAUSE_DEPTH: usize = 64;
 
@@ -1200,6 +1205,214 @@ fn expect_plain_object<'js>(val: Value<'js>, what: &str) -> Result<Object<'js>, 
         .ok_or_else(|| ExtError::Output(format!("{what} must be a string or object")))
 }
 
+fn parse_string_list<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    what: &str,
+) -> Result<Vec<String>, ExtError> {
+    let items_val: Value = obj
+        .get("items")
+        .catch(ctx)
+        .map_err(|e| format_js_error(ctx, e))?;
+    let arr = items_val
+        .into_array()
+        .ok_or_else(|| ExtError::Output(format!("{what} list output requires items array")))?;
+    let count = js_array_len(
+        ctx,
+        arr.as_object(),
+        MAX_BLOCK_LIST_ITEMS,
+        &format!("{what}.items"),
+    )?;
+    let mut items = Vec::with_capacity(count);
+    for i in 0..count {
+        let item_val: Value = arr.get(i).catch(ctx).map_err(|e| format_js_error(ctx, e))?;
+        let s = js_scalar_string(item_val, &format!("{what}.items[{i}]"))?;
+        items.push(truncate_utf8(s, MAX_BLOCK_LIST_ITEM_BYTES));
+    }
+    Ok(items)
+}
+
+fn parse_kv_pair_array<'js>(
+    ctx: &Ctx<'js>,
+    val: Value<'js>,
+    what: &str,
+) -> Result<Vec<(String, String)>, ExtError> {
+    let arr = val
+        .into_array()
+        .ok_or_else(|| ExtError::Output(format!("{what} must be an array")))?;
+    let count = js_array_len(ctx, arr.as_object(), MAX_BLOCK_KV_PAIRS, what)?;
+    let mut pairs = Vec::with_capacity(count);
+    for i in 0..count {
+        let pair_val: Value = arr.get(i).catch(ctx).map_err(|e| format_js_error(ctx, e))?;
+        let pair = pair_val
+            .into_array()
+            .ok_or_else(|| ExtError::Output(format!("{what}[{i}] must be a [key, value] array")))?;
+        let pair_obj = pair.as_object();
+        if js_array_len(ctx, pair_obj, 3, &format!("{what}[{i}]"))? != 2 {
+            return Err(ExtError::Output(format!(
+                "{what}[{i}] must have 2 elements"
+            )));
+        }
+        let k_val: Value = pair_obj
+            .get(0)
+            .catch(ctx)
+            .map_err(|e| format_js_error(ctx, e))?;
+        let v_val: Value = pair_obj
+            .get(1)
+            .catch(ctx)
+            .map_err(|e| format_js_error(ctx, e))?;
+        let k = js_scalar_string(k_val, &format!("{what}[{i}][0]"))?;
+        let v = js_scalar_string(v_val, &format!("{what}[{i}][1]"))?;
+        pairs.push((
+            truncate_utf8(k, MAX_BLOCK_KV_KEY_BYTES),
+            truncate_utf8(v, MAX_BLOCK_KV_VALUE_BYTES),
+        ));
+    }
+    Ok(pairs)
+}
+
+fn parse_kv_record<'js>(
+    ctx: &Ctx<'js>,
+    val: Value<'js>,
+    what: &str,
+) -> Result<Vec<(String, String)>, ExtError> {
+    let entries = expect_plain_object(val, what)?;
+    let keys: Vec<String> = entries
+        .own_keys::<String>(Filter::new().string())
+        .take(MAX_BLOCK_KV_PAIRS)
+        .collect::<Result<Vec<_>, _>>()
+        .catch(ctx)
+        .map_err(|e| format_js_error(ctx, e))?;
+    let mut pairs = Vec::with_capacity(keys.len());
+    for key in keys {
+        let v_val: Value = entries
+            .get(key.as_str())
+            .catch(ctx)
+            .map_err(|e| format_js_error(ctx, e))?;
+        let v = js_scalar_string(v_val, &format!("{what}[\"{key}\"]"))?;
+        pairs.push((
+            truncate_utf8(key, MAX_BLOCK_KV_KEY_BYTES),
+            truncate_utf8(v, MAX_BLOCK_KV_VALUE_BYTES),
+        ));
+    }
+    Ok(pairs)
+}
+
+struct ParsedTable {
+    columns: Vec<String>,
+    rows: Vec<Vec<String>>,
+    links: Vec<Option<String>>,
+}
+
+fn parse_table<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    what: &str,
+) -> Result<ParsedTable, ExtError> {
+    let cols_val: Value = obj
+        .get("columns")
+        .catch(ctx)
+        .map_err(|e| format_js_error(ctx, e))?;
+    let cols_arr = cols_val
+        .into_array()
+        .ok_or_else(|| ExtError::Output(format!("{what} table output requires columns array")))?;
+    let col_count = js_array_len(
+        ctx,
+        cols_arr.as_object(),
+        MAX_BLOCK_TABLE_COLS,
+        &format!("{what}.columns"),
+    )?;
+    let mut columns = Vec::with_capacity(col_count);
+    for i in 0..col_count {
+        let c_val: Value = cols_arr
+            .get(i)
+            .catch(ctx)
+            .map_err(|e| format_js_error(ctx, e))?;
+        let s = js_scalar_string(c_val, &format!("{what}.columns[{i}]"))?;
+        columns.push(truncate_utf8(s, MAX_BLOCK_TABLE_CELL_BYTES));
+    }
+
+    let rows_val: Value = obj
+        .get("rows")
+        .catch(ctx)
+        .map_err(|e| format_js_error(ctx, e))?;
+    let rows_arr = rows_val
+        .into_array()
+        .ok_or_else(|| ExtError::Output(format!("{what} table output requires rows array")))?;
+    let row_count = js_array_len(
+        ctx,
+        rows_arr.as_object(),
+        MAX_BLOCK_TABLE_ROWS,
+        &format!("{what}.rows"),
+    )?;
+    let mut rows = Vec::with_capacity(row_count);
+    for r in 0..row_count {
+        let row_val: Value = rows_arr
+            .get(r)
+            .catch(ctx)
+            .map_err(|e| format_js_error(ctx, e))?;
+        let row_arr = row_val
+            .into_array()
+            .ok_or_else(|| ExtError::Output(format!("{what}.rows[{r}] must be an array")))?;
+        let present = js_array_len(
+            ctx,
+            row_arr.as_object(),
+            col_count,
+            &format!("{what}.rows[{r}]"),
+        )?;
+        let mut cells = Vec::with_capacity(col_count);
+        for c in 0..present {
+            let cell_val: Value = row_arr
+                .get(c)
+                .catch(ctx)
+                .map_err(|e| format_js_error(ctx, e))?;
+            let s = js_scalar_string(cell_val, &format!("{what}.rows[{r}][{c}]"))?;
+            cells.push(truncate_utf8(s, MAX_BLOCK_TABLE_CELL_BYTES));
+        }
+        cells.resize(col_count, String::new());
+        rows.push(cells);
+    }
+
+    let links_val: Value = obj
+        .get("links")
+        .catch(ctx)
+        .map_err(|e| format_js_error(ctx, e))?;
+    let mut links = Vec::with_capacity(row_count);
+    if !links_val.is_undefined() && !links_val.is_null() {
+        let links_arr = links_val
+            .into_array()
+            .ok_or_else(|| ExtError::Output(format!("{what}.links must be an array")))?;
+        let present = js_array_len(
+            ctx,
+            links_arr.as_object(),
+            row_count,
+            &format!("{what}.links"),
+        )?;
+        for r in 0..present {
+            let l_val: Value = links_arr
+                .get(r)
+                .catch(ctx)
+                .map_err(|e| format_js_error(ctx, e))?;
+            if l_val.is_null() || l_val.is_undefined() {
+                links.push(None);
+            } else if let Some(s) = l_val.as_string() {
+                let s = s.to_string().map_err(|e| ExtError::Output(e.to_string()))?;
+                links.push(Some(truncate_utf8(s, MAX_BLOCK_TABLE_LINK_BYTES)));
+            } else {
+                return Err(ExtError::Output(format!(
+                    "{what}.links[{r}] must be a string or null"
+                )));
+            }
+        }
+    }
+    links.resize(row_count, None);
+    Ok(ParsedTable {
+        columns,
+        rows,
+        links,
+    })
+}
+
 fn parse_block_output<'js>(
     ctx: &Ctx<'js>,
     name: &str,
@@ -1212,14 +1425,15 @@ fn parse_block_output<'js>(
             MAX_BLOCK_TEXT_BYTES,
         )));
     }
-    let obj = expect_plain_object(val, &format!("blocks[{name}]"))?;
+    let what = format!("blocks[{name}]");
+    let obj = expect_plain_object(val, &what)?;
     let kind_val: Value = obj
         .get("kind")
         .catch(ctx)
         .map_err(|e| format_js_error(ctx, e))?;
     let kind = kind_val
         .as_string()
-        .ok_or_else(|| ExtError::Output(format!("blocks[{name}] return object missing kind")))?
+        .ok_or_else(|| ExtError::Output(format!("{what} return object missing kind")))?
         .to_string()
         .map_err(|e| ExtError::Output(e.to_string()))?;
     match kind.as_str() {
@@ -1231,7 +1445,7 @@ fn parse_block_output<'js>(
             let text = text_val
                 .as_string()
                 .ok_or_else(|| {
-                    ExtError::Output(format!("blocks[{name}] text output requires text string"))
+                    ExtError::Output(format!("{what} text output requires text string"))
                 })?
                 .to_string()
                 .map_err(|e| ExtError::Output(e.to_string()))?;
@@ -1240,215 +1454,471 @@ fn parse_block_output<'js>(
                 MAX_BLOCK_TEXT_BYTES,
             )))
         }
-        "list" => {
-            let items_val: Value = obj
-                .get("items")
-                .catch(ctx)
-                .map_err(|e| format_js_error(ctx, e))?;
-            let arr = items_val.into_array().ok_or_else(|| {
-                ExtError::Output(format!("blocks[{name}] list output requires items array"))
-            })?;
-            let arr_obj = arr.as_object();
-            let count = js_array_len(
-                ctx,
-                arr_obj,
-                MAX_BLOCK_LIST_ITEMS,
-                &format!("blocks[{name}].items"),
-            )?;
-            let mut items = Vec::with_capacity(count);
-            for i in 0..count {
-                let item_val: Value = arr.get(i).catch(ctx).map_err(|e| format_js_error(ctx, e))?;
-                let s = js_scalar_string(item_val, &format!("blocks[{name}].items[{i}]"))?;
-                items.push(truncate_utf8(s, MAX_BLOCK_LIST_ITEM_BYTES));
-            }
-            Ok(CustomBlockOutput::List(items))
-        }
+        "list" => Ok(CustomBlockOutput::List(parse_string_list(
+            ctx, &obj, &what,
+        )?)),
         "kv" => {
             let items_val: Value = obj
                 .get("items")
                 .catch(ctx)
                 .map_err(|e| format_js_error(ctx, e))?;
             if !items_val.is_undefined() && !items_val.is_null() {
-                let arr = items_val.into_array().ok_or_else(|| {
-                    ExtError::Output(format!("blocks[{name}].items must be an array"))
-                })?;
-                let arr_obj = arr.as_object();
-                let count = js_array_len(
+                return Ok(CustomBlockOutput::Kv(parse_kv_pair_array(
                     ctx,
-                    arr_obj,
-                    MAX_BLOCK_KV_PAIRS,
-                    &format!("blocks[{name}].items"),
-                )?;
-                let mut pairs = Vec::with_capacity(count);
-                for i in 0..count {
-                    let pair_val: Value =
-                        arr.get(i).catch(ctx).map_err(|e| format_js_error(ctx, e))?;
-                    let pair = pair_val.into_array().ok_or_else(|| {
-                        ExtError::Output(format!(
-                            "blocks[{name}].items[{i}] must be a [key, value] array"
-                        ))
-                    })?;
-                    let pair_obj = pair.as_object();
-                    if js_array_len(ctx, pair_obj, 3, &format!("blocks[{name}].items[{i}]"))? != 2 {
-                        return Err(ExtError::Output(format!(
-                            "blocks[{name}].items[{i}] must have 2 elements"
-                        )));
-                    }
-                    let k_val: Value = pair_obj
-                        .get(0)
-                        .catch(ctx)
-                        .map_err(|e| format_js_error(ctx, e))?;
-                    let v_val: Value = pair_obj
-                        .get(1)
-                        .catch(ctx)
-                        .map_err(|e| format_js_error(ctx, e))?;
-                    let k = js_scalar_string(k_val, &format!("blocks[{name}].items[{i}][0]"))?;
-                    let v = js_scalar_string(v_val, &format!("blocks[{name}].items[{i}][1]"))?;
-                    pairs.push((
-                        truncate_utf8(k, MAX_BLOCK_KV_KEY_BYTES),
-                        truncate_utf8(v, MAX_BLOCK_KV_VALUE_BYTES),
-                    ));
-                }
-                return Ok(CustomBlockOutput::Kv(pairs));
+                    items_val,
+                    &format!("{what}.items"),
+                )?));
             }
             let entries_val: Value = obj
                 .get("entries")
                 .catch(ctx)
                 .map_err(|e| format_js_error(ctx, e))?;
             if !entries_val.is_undefined() && !entries_val.is_null() {
-                let entries = expect_plain_object(entries_val, &format!("blocks[{name}].entries"))?;
-                let keys: Vec<String> = entries
-                    .own_keys::<String>(Filter::new().string())
-                    .take(MAX_BLOCK_KV_PAIRS)
-                    .collect::<Result<Vec<_>, _>>()
-                    .catch(ctx)
-                    .map_err(|e| format_js_error(ctx, e))?;
-                let mut pairs = Vec::with_capacity(keys.len());
-                for key in keys {
-                    let v_val: Value = entries
-                        .get(key.as_str())
-                        .catch(ctx)
-                        .map_err(|e| format_js_error(ctx, e))?;
-                    let v = js_scalar_string(v_val, &format!("blocks[{name}].entries[\"{key}\"]"))?;
-                    pairs.push((
-                        truncate_utf8(key, MAX_BLOCK_KV_KEY_BYTES),
-                        truncate_utf8(v, MAX_BLOCK_KV_VALUE_BYTES),
-                    ));
-                }
-                return Ok(CustomBlockOutput::Kv(pairs));
+                return Ok(CustomBlockOutput::Kv(parse_kv_record(
+                    ctx,
+                    entries_val,
+                    &format!("{what}.entries"),
+                )?));
             }
             Err(ExtError::Output(format!(
-                "blocks[{name}] kv output requires items or entries"
+                "{what} kv output requires items or entries"
             )))
         }
         "table" => {
-            let cols_val: Value = obj
-                .get("columns")
-                .catch(ctx)
-                .map_err(|e| format_js_error(ctx, e))?;
-            let cols_arr = cols_val.into_array().ok_or_else(|| {
-                ExtError::Output(format!(
-                    "blocks[{name}] table output requires columns array"
-                ))
-            })?;
-            let cols_obj = cols_arr.as_object();
-            let col_count = js_array_len(
-                ctx,
-                cols_obj,
-                MAX_BLOCK_TABLE_COLS,
-                &format!("blocks[{name}].columns"),
-            )?;
-            let mut columns = Vec::with_capacity(col_count);
-            for i in 0..col_count {
-                let c_val: Value = cols_arr
-                    .get(i)
-                    .catch(ctx)
-                    .map_err(|e| format_js_error(ctx, e))?;
-                let s = js_scalar_string(c_val, &format!("blocks[{name}].columns[{i}]"))?;
-                columns.push(truncate_utf8(s, MAX_BLOCK_TABLE_CELL_BYTES));
-            }
-
-            let rows_val: Value = obj
-                .get("rows")
-                .catch(ctx)
-                .map_err(|e| format_js_error(ctx, e))?;
-            let rows_arr = rows_val.into_array().ok_or_else(|| {
-                ExtError::Output(format!("blocks[{name}] table output requires rows array"))
-            })?;
-            let rows_obj = rows_arr.as_object();
-            let row_count = js_array_len(
-                ctx,
-                rows_obj,
-                MAX_BLOCK_TABLE_ROWS,
-                &format!("blocks[{name}].rows"),
-            )?;
-            let mut rows = Vec::with_capacity(row_count);
-            for r in 0..row_count {
-                let row_val: Value = rows_arr
-                    .get(r)
-                    .catch(ctx)
-                    .map_err(|e| format_js_error(ctx, e))?;
-                let row_arr = row_val.into_array().ok_or_else(|| {
-                    ExtError::Output(format!("blocks[{name}].rows[{r}] must be an array"))
-                })?;
-                let row_obj = row_arr.as_object();
-                let present = js_array_len(
-                    ctx,
-                    row_obj,
-                    col_count,
-                    &format!("blocks[{name}].rows[{r}]"),
-                )?;
-                let mut cells = Vec::with_capacity(col_count);
-                for c in 0..present {
-                    let cell_val: Value = row_arr
-                        .get(c)
-                        .catch(ctx)
-                        .map_err(|e| format_js_error(ctx, e))?;
-                    let s = js_scalar_string(cell_val, &format!("blocks[{name}].rows[{r}][{c}]"))?;
-                    cells.push(truncate_utf8(s, MAX_BLOCK_TABLE_CELL_BYTES));
-                }
-                cells.resize(col_count, String::new());
-                rows.push(cells);
-            }
-
-            let links_val: Value = obj
-                .get("links")
-                .catch(ctx)
-                .map_err(|e| format_js_error(ctx, e))?;
-            let mut links = Vec::with_capacity(row_count);
-            if !links_val.is_undefined() && !links_val.is_null() {
-                let links_arr = links_val.into_array().ok_or_else(|| {
-                    ExtError::Output(format!("blocks[{name}].links must be an array"))
-                })?;
-                let links_obj = links_arr.as_object();
-                let present =
-                    js_array_len(ctx, links_obj, row_count, &format!("blocks[{name}].links"))?;
-                for r in 0..present {
-                    let l_val: Value = links_arr
-                        .get(r)
-                        .catch(ctx)
-                        .map_err(|e| format_js_error(ctx, e))?;
-                    if l_val.is_null() || l_val.is_undefined() {
-                        links.push(None);
-                    } else if let Some(s) = l_val.as_string() {
-                        let s = s.to_string().map_err(|e| ExtError::Output(e.to_string()))?;
-                        links.push(Some(truncate_utf8(s, MAX_BLOCK_TABLE_LINK_BYTES)));
-                    } else {
-                        return Err(ExtError::Output(format!(
-                            "blocks[{name}].links[{r}] must be a string or null"
-                        )));
-                    }
-                }
-            }
-            links.resize(row_count, None);
+            let table = parse_table(ctx, &obj, &what)?;
             Ok(CustomBlockOutput::Table {
-                columns,
-                rows,
-                links,
+                columns: table.columns,
+                rows: table.rows,
+                links: table.links,
             })
         }
         other => Err(ExtError::Output(format!(
-            "blocks[{name}] returned unsupported kind \"{other}\""
+            "{what} returned unsupported kind \"{other}\""
+        ))),
+    }
+}
+
+fn js_req_string<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    field: &str,
+    max_bytes: usize,
+    what: &str,
+) -> Result<String, ExtError> {
+    let val: Value = obj
+        .get(field)
+        .catch(ctx)
+        .map_err(|e| format_js_error(ctx, e))?;
+    let s = val
+        .as_string()
+        .ok_or_else(|| ExtError::Output(format!("{what}.{field} must be a string")))?
+        .to_string()
+        .map_err(|e| ExtError::Output(e.to_string()))?;
+    Ok(truncate_utf8(s, max_bytes))
+}
+
+fn js_opt_string<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    field: &str,
+    max_bytes: usize,
+    what: &str,
+) -> Result<Option<String>, ExtError> {
+    let val: Value = obj
+        .get(field)
+        .catch(ctx)
+        .map_err(|e| format_js_error(ctx, e))?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+    let s = val
+        .as_string()
+        .ok_or_else(|| ExtError::Output(format!("{what}.{field} must be a string")))?
+        .to_string()
+        .map_err(|e| ExtError::Output(e.to_string()))?;
+    Ok(Some(truncate_utf8(s, max_bytes)))
+}
+
+fn js_opt_bool<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    field: &str,
+    what: &str,
+) -> Result<bool, ExtError> {
+    let val: Value = obj
+        .get(field)
+        .catch(ctx)
+        .map_err(|e| format_js_error(ctx, e))?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(false);
+    }
+    val.as_bool()
+        .ok_or_else(|| ExtError::Output(format!("{what}.{field} must be a boolean")))
+}
+
+fn js_finite_f32<'js>(val: Value<'js>, what: &str) -> Result<f32, ExtError> {
+    if let Some(n) = val.as_int() {
+        return Ok(n as f32);
+    }
+    if let Some(f) = val.as_float() {
+        if f.is_finite() {
+            let out = f as f32;
+            if out.is_finite() {
+                return Ok(out);
+            }
+        }
+        return Err(ExtError::Output(format!("{what} must be a finite number")));
+    }
+    Err(ExtError::Output(format!("{what} must be a number")))
+}
+
+fn js_req_f32<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    field: &str,
+    non_negative: bool,
+    what: &str,
+) -> Result<f32, ExtError> {
+    let val: Value = obj
+        .get(field)
+        .catch(ctx)
+        .map_err(|e| format_js_error(ctx, e))?;
+    let v = js_finite_f32(val, &format!("{what}.{field}"))?;
+    if non_negative && v < 0.0 {
+        return Err(ExtError::Output(format!(
+            "{what}.{field} must be non-negative"
+        )));
+    }
+    Ok(v)
+}
+
+fn js_opt_f32<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    field: &str,
+    non_negative: bool,
+    what: &str,
+) -> Result<Option<f32>, ExtError> {
+    let val: Value = obj
+        .get(field)
+        .catch(ctx)
+        .map_err(|e| format_js_error(ctx, e))?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+    let v = js_finite_f32(val, &format!("{what}.{field}"))?;
+    if non_negative && v < 0.0 {
+        return Err(ExtError::Output(format!(
+            "{what}.{field} must be non-negative"
+        )));
+    }
+    Ok(Some(v))
+}
+
+fn js_canvas_dim<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    field: &str,
+    what: &str,
+) -> Result<u32, ExtError> {
+    let val: Value = obj
+        .get(field)
+        .catch(ctx)
+        .map_err(|e| format_js_error(ctx, e))?;
+    let dim = if let Some(n) = val.as_int() {
+        if n < 0 {
+            return Err(ExtError::Output(format!(
+                "{what}.{field} must be non-negative"
+            )));
+        }
+        n as u32
+    } else if let Some(f) = val.as_float() {
+        if !f.is_finite() || f < 0.0 || f.fract() != 0.0 || f > u32::MAX as f64 {
+            return Err(ExtError::Output(format!(
+                "{what}.{field} must be a non-negative integer"
+            )));
+        }
+        f as u32
+    } else {
+        return Err(ExtError::Output(format!("{what}.{field} must be a number")));
+    };
+    if dim > MAX_CANVAS_DIM {
+        return Err(ExtError::Output(format!(
+            "{what}.{field} exceeds maximum {MAX_CANVAS_DIM}: {dim}"
+        )));
+    }
+    Ok(dim)
+}
+
+fn parse_canvas_shape<'js>(
+    ctx: &Ctx<'js>,
+    val: Value<'js>,
+    what: &str,
+) -> Result<CanvasShape, ExtError> {
+    let obj = expect_plain_object(val, what)?;
+    let kind = js_req_string(ctx, &obj, "kind", 32, what)?;
+    match kind.as_str() {
+        "rect" => Ok(CanvasShape::Rect {
+            x: js_req_f32(ctx, &obj, "x", false, what)?,
+            y: js_req_f32(ctx, &obj, "y", false, what)?,
+            w: js_req_f32(ctx, &obj, "w", true, what)?,
+            h: js_req_f32(ctx, &obj, "h", true, what)?,
+            fill: js_opt_string(ctx, &obj, "fill", 64, what)?,
+            stroke: js_opt_string(ctx, &obj, "stroke", 64, what)?,
+            stroke_width: js_opt_f32(ctx, &obj, "strokeWidth", true, what)?,
+        }),
+        "line" => Ok(CanvasShape::Line {
+            x1: js_req_f32(ctx, &obj, "x1", false, what)?,
+            y1: js_req_f32(ctx, &obj, "y1", false, what)?,
+            x2: js_req_f32(ctx, &obj, "x2", false, what)?,
+            y2: js_req_f32(ctx, &obj, "y2", false, what)?,
+            stroke: js_opt_string(ctx, &obj, "stroke", 64, what)?,
+            stroke_width: js_opt_f32(ctx, &obj, "strokeWidth", true, what)?,
+        }),
+        "circle" => Ok(CanvasShape::Circle {
+            cx: js_req_f32(ctx, &obj, "cx", false, what)?,
+            cy: js_req_f32(ctx, &obj, "cy", false, what)?,
+            r: js_req_f32(ctx, &obj, "r", true, what)?,
+            fill: js_opt_string(ctx, &obj, "fill", 64, what)?,
+            stroke: js_opt_string(ctx, &obj, "stroke", 64, what)?,
+            stroke_width: js_opt_f32(ctx, &obj, "strokeWidth", true, what)?,
+        }),
+        "text" => Ok(CanvasShape::Text {
+            x: js_req_f32(ctx, &obj, "x", false, what)?,
+            y: js_req_f32(ctx, &obj, "y", false, what)?,
+            text: js_req_string(ctx, &obj, "text", MAX_BLOCK_LIST_ITEM_BYTES, what)?,
+            color: js_opt_string(ctx, &obj, "color", 64, what)?,
+            size: js_opt_f32(ctx, &obj, "size", true, what)?,
+        }),
+        other => Err(ExtError::Output(format!(
+            "{what} has unsupported shape kind \"{other}\""
+        ))),
+    }
+}
+
+fn parse_canvas_rgba<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    width: u32,
+    height: u32,
+    what: &str,
+) -> Result<Option<Vec<u8>>, ExtError> {
+    let val: Value = obj
+        .get("rgba")
+        .catch(ctx)
+        .map_err(|e| format_js_error(ctx, e))?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| ExtError::Output(format!("{what}.rgba buffer size overflow")))?;
+    let bytes = if let Ok(ta) = TypedArray::<u8>::from_value(val.clone()) {
+        // Safe: no JS runs while the slice is borrowed.
+        let slice = unsafe { ta.as_bytes() }
+            .ok_or_else(|| ExtError::Output(format!("{what}.rgba Uint8Array is detached")))?;
+        if slice.len() != expected {
+            return Err(ExtError::Output(format!(
+                "{what}.rgba length mismatch: expected {expected}, got {}",
+                slice.len()
+            )));
+        }
+        slice.to_vec()
+    } else if let Some(ab) = ArrayBuffer::from_value(val) {
+        // Safe: no JS runs while the slice is borrowed.
+        let slice = unsafe { ab.as_bytes() }
+            .ok_or_else(|| ExtError::Output(format!("{what}.rgba ArrayBuffer is detached")))?;
+        if slice.len() != expected {
+            return Err(ExtError::Output(format!(
+                "{what}.rgba length mismatch: expected {expected}, got {}",
+                slice.len()
+            )));
+        }
+        slice.to_vec()
+    } else {
+        return Err(ExtError::Output(format!(
+            "{what}.rgba must be a Uint8Array or ArrayBuffer"
+        )));
+    };
+    Ok(Some(bytes))
+}
+
+fn parse_ui_node<'js>(
+    ctx: &Ctx<'js>,
+    what: &str,
+    val: Value<'js>,
+    depth: usize,
+    node_count: &mut usize,
+) -> Result<UiNode, ExtError> {
+    if depth > MAX_UI_DEPTH {
+        return Err(ExtError::Output(format!(
+            "{what} exceeds maximum depth {MAX_UI_DEPTH}"
+        )));
+    }
+    *node_count += 1;
+    if *node_count > MAX_UI_NODES {
+        return Err(ExtError::Output(format!(
+            "{what} exceeds maximum node count {MAX_UI_NODES}"
+        )));
+    }
+    if let Some(s) = val.as_string() {
+        let text = s.to_string().map_err(|e| ExtError::Output(e.to_string()))?;
+        return Ok(UiNode::Text {
+            text: truncate_utf8(text, MAX_BLOCK_TEXT_BYTES),
+            muted: false,
+            bold: false,
+            mono: false,
+        });
+    }
+    let obj = expect_plain_object(val, what)?;
+    let kind = js_req_string(ctx, &obj, "kind", 32, what)?;
+    match kind.as_str() {
+        "text" => Ok(UiNode::Text {
+            text: js_req_string(ctx, &obj, "text", MAX_BLOCK_TEXT_BYTES, what)?,
+            muted: js_opt_bool(ctx, &obj, "muted", what)?,
+            bold: js_opt_bool(ctx, &obj, "bold", what)?,
+            mono: js_opt_bool(ctx, &obj, "mono", what)?,
+        }),
+        "badge" => Ok(UiNode::Badge {
+            text: js_req_string(ctx, &obj, "text", MAX_BLOCK_LIST_ITEM_BYTES, what)?,
+            tone: js_opt_string(ctx, &obj, "tone", 32, what)?,
+        }),
+        "divider" => Ok(UiNode::Divider),
+        "button" => {
+            let payload_val: Value = obj
+                .get("payload")
+                .catch(ctx)
+                .map_err(|e| format_js_error(ctx, e))?;
+            let payload = if payload_val.is_undefined() || payload_val.is_null() {
+                None
+            } else {
+                Some(js_to_json(ctx, payload_val)?)
+            };
+            Ok(UiNode::Button {
+                label: js_req_string(ctx, &obj, "label", MAX_BLOCK_LIST_ITEM_BYTES, what)?,
+                action: js_req_string(ctx, &obj, "action", MAX_BLOCK_KV_KEY_BYTES, what)?,
+                payload,
+            })
+        }
+        "link" => Ok(UiNode::Link {
+            label: js_req_string(ctx, &obj, "label", MAX_BLOCK_LIST_ITEM_BYTES, what)?,
+            path: js_req_string(ctx, &obj, "path", MAX_BLOCK_TABLE_LINK_BYTES, what)?,
+        }),
+        "kv" => {
+            let entries_val: Value = obj
+                .get("entries")
+                .catch(ctx)
+                .map_err(|e| format_js_error(ctx, e))?;
+            if entries_val.is_array() {
+                return Ok(UiNode::Kv {
+                    entries: parse_kv_pair_array(ctx, entries_val, &format!("{what}.entries"))?,
+                });
+            }
+            if !entries_val.is_undefined() && !entries_val.is_null() {
+                return Ok(UiNode::Kv {
+                    entries: parse_kv_record(ctx, entries_val, &format!("{what}.entries"))?,
+                });
+            }
+            Err(ExtError::Output(format!("{what} kv node requires entries")))
+        }
+        "list" => Ok(UiNode::List {
+            items: parse_string_list(ctx, &obj, what)?,
+        }),
+        "table" => {
+            let table = parse_table(ctx, &obj, what)?;
+            Ok(UiNode::Table {
+                columns: table.columns,
+                rows: table.rows,
+                links: table.links,
+            })
+        }
+        "row" | "col" => {
+            let gap = js_opt_f32(ctx, &obj, "gap", true, what)?.unwrap_or(0.0);
+            let children_val: Value = obj
+                .get("children")
+                .catch(ctx)
+                .map_err(|e| format_js_error(ctx, e))?;
+            let mut children = Vec::new();
+            if !children_val.is_undefined() && !children_val.is_null() {
+                let arr = children_val
+                    .into_array()
+                    .ok_or_else(|| ExtError::Output(format!("{what}.children must be an array")))?;
+                let count = js_array_len(
+                    ctx,
+                    arr.as_object(),
+                    MAX_UI_NODES + 1,
+                    &format!("{what}.children"),
+                )?;
+                if count > MAX_UI_NODES {
+                    return Err(ExtError::Output(format!(
+                        "{what} exceeds maximum node count {MAX_UI_NODES}"
+                    )));
+                }
+                children.reserve(count);
+                for i in 0..count {
+                    let child_val: Value =
+                        arr.get(i).catch(ctx).map_err(|e| format_js_error(ctx, e))?;
+                    let child_what = format!("{what}.children[{i}]");
+                    children.push(parse_ui_node(
+                        ctx,
+                        &child_what,
+                        child_val,
+                        depth + 1,
+                        node_count,
+                    )?);
+                }
+            }
+            if kind == "row" {
+                Ok(UiNode::Row { gap, children })
+            } else {
+                Ok(UiNode::Col { gap, children })
+            }
+        }
+        "canvas" => {
+            let width = js_canvas_dim(ctx, &obj, "width", what)?;
+            let height = js_canvas_dim(ctx, &obj, "height", what)?;
+            let shapes_val: Value = obj
+                .get("shapes")
+                .catch(ctx)
+                .map_err(|e| format_js_error(ctx, e))?;
+            let mut shapes = Vec::new();
+            if !shapes_val.is_undefined() && !shapes_val.is_null() {
+                let arr = shapes_val
+                    .into_array()
+                    .ok_or_else(|| ExtError::Output(format!("{what}.shapes must be an array")))?;
+                let count = js_array_len(
+                    ctx,
+                    arr.as_object(),
+                    MAX_CANVAS_SHAPES + 1,
+                    &format!("{what}.shapes"),
+                )?;
+                if count > MAX_CANVAS_SHAPES {
+                    return Err(ExtError::Output(format!(
+                        "{what}.shapes exceeds maximum {MAX_CANVAS_SHAPES}"
+                    )));
+                }
+                shapes.reserve(count);
+                for i in 0..count {
+                    let shape_val: Value =
+                        arr.get(i).catch(ctx).map_err(|e| format_js_error(ctx, e))?;
+                    shapes.push(parse_canvas_shape(
+                        ctx,
+                        shape_val,
+                        &format!("{what}.shapes[{i}]"),
+                    )?);
+                }
+            }
+            let rgba = parse_canvas_rgba(ctx, &obj, width, height, what)?;
+            Ok(UiNode::Canvas {
+                width,
+                height,
+                shapes,
+                rgba,
+            })
+        }
+        other => Err(ExtError::Output(format!(
+            "{what} returned unsupported kind \"{other}\""
         ))),
     }
 }
@@ -1993,5 +2463,113 @@ impl ExtRuntime {
             "deny" => Ok(Some(RuleDecision::Deny)),
             other => Err(ExtError::Output(format!("invalid rule decision: {other}"))),
         }
+    }
+
+    pub async fn render_surface(
+        &self,
+        kind: SurfaceKind,
+        id: &str,
+        ctx: JsonValue,
+        timeout: Duration,
+    ) -> Result<UiNode, ExtError> {
+        let generation = self.active_generation().await;
+        let kind_str = kind.as_str().to_string();
+        let id_owned = id.to_string();
+        let timeout_ms = timeout.as_millis() as f64;
+        let fut = generation
+            .context
+            .async_with(async move |js_ctx| -> Result<UiNode, ExtError> {
+                let api = host_api(&js_ctx)?;
+                let func: Function = api
+                    .get("renderSurface")
+                    .catch(&js_ctx)
+                    .map_err(|e| format_js_error(&js_ctx, e))?;
+                let ctx_js = json_to_js(&js_ctx, &ctx)?;
+                let promise: Promise = func
+                    .call((kind_str.clone(), id_owned.clone(), ctx_js, timeout_ms))
+                    .catch(&js_ctx)
+                    .map_err(|e| format_js_error(&js_ctx, e))?;
+                let val: Value = promise
+                    .into_future()
+                    .await
+                    .catch(&js_ctx)
+                    .map_err(|e| format_js_error(&js_ctx, e))?;
+                let mut node_count = 0usize;
+                let what = format!("surfaces[{kind_str}:{id_owned}]");
+                parse_ui_node(&js_ctx, &what, val, 1, &mut node_count)
+            });
+        run_with_deadline(&generation, "renderSurface", timeout, fut).await
+    }
+
+    pub async fn dispatch_surface_action(
+        &self,
+        kind: SurfaceKind,
+        id: &str,
+        action: &str,
+        payload: JsonValue,
+        timeout: Duration,
+    ) -> Result<(), ExtError> {
+        let generation = self.active_generation().await;
+        let kind_str = kind.as_str().to_string();
+        let id_owned = id.to_string();
+        let action_owned = action.to_string();
+        let timeout_ms = timeout.as_millis() as f64;
+        let fut = generation
+            .context
+            .async_with(async move |js_ctx| -> Result<(), ExtError> {
+                let api = host_api(&js_ctx)?;
+                let func: Function = api
+                    .get("dispatchSurfaceAction")
+                    .catch(&js_ctx)
+                    .map_err(|e| format_js_error(&js_ctx, e))?;
+                let payload_js = json_to_js(&js_ctx, &payload)?;
+                let promise: Promise = func
+                    .call((kind_str, id_owned, action_owned, payload_js, timeout_ms))
+                    .catch(&js_ctx)
+                    .map_err(|e| format_js_error(&js_ctx, e))?;
+                let _: Value = promise
+                    .into_future()
+                    .await
+                    .catch(&js_ctx)
+                    .map_err(|e| format_js_error(&js_ctx, e))?;
+                Ok(())
+            });
+        run_with_deadline(&generation, "dispatchSurfaceAction", timeout, fut).await
+    }
+
+    pub async fn dispatch_surface_key(
+        &self,
+        id: &str,
+        key: &str,
+        timeout: Duration,
+    ) -> Result<(), ExtError> {
+        let generation = self.active_generation().await;
+        let timeout_ms = timeout.as_millis() as f64;
+        let _ = call_host_async(
+            &generation,
+            "dispatchSurfaceKey",
+            (id.to_string(), key.to_string(), timeout_ms),
+            timeout,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn tick_surface(
+        &self,
+        id: &str,
+        dt_ms: f64,
+        timeout: Duration,
+    ) -> Result<(), ExtError> {
+        let generation = self.active_generation().await;
+        let timeout_ms = timeout.as_millis() as f64;
+        let _ = call_host_async(
+            &generation,
+            "tickSurface",
+            (id.to_string(), dt_ms, timeout_ms),
+            timeout,
+        )
+        .await?;
+        Ok(())
     }
 }

@@ -95,6 +95,7 @@ declare module "rnote" {
     ): Effect.Effect<void, Error>;
     toggleSidebar(open?: boolean): Effect.Effect<void, Error>;
     toggleRightPanel(open?: boolean): Effect.Effect<void, Error>;
+    toggleBottomPanel(open?: boolean): Effect.Effect<void, Error>;
     openPane(
       id: string,
       opts?: WorkspaceSplitOptions,
@@ -164,6 +165,118 @@ declare module "rnote" {
     notePath: string;
   }
 
+  export type PanelSide = "left" | "right" | "bottom";
+  export type StatusAlign = "left" | "right";
+
+  export interface PanelSpec {
+    id: string;
+    title: string;
+    side: PanelSide;
+  }
+
+  export interface PaneSpec {
+    id: string;
+    title: string;
+    hasKey: boolean;
+    tickMs: number | null;
+  }
+
+  export interface StatusSpec {
+    id: string;
+    align: StatusAlign;
+  }
+
+  export type CanvasShape =
+    | {
+        kind: "rect";
+        x: number;
+        y: number;
+        w: number;
+        h: number;
+        fill?: string;
+        stroke?: string;
+        strokeWidth?: number;
+      }
+    | {
+        kind: "line";
+        x1: number;
+        y1: number;
+        x2: number;
+        y2: number;
+        stroke?: string;
+        strokeWidth?: number;
+      }
+    | {
+        kind: "circle";
+        cx: number;
+        cy: number;
+        r: number;
+        fill?: string;
+        stroke?: string;
+        strokeWidth?: number;
+      }
+    | {
+        kind: "text";
+        x: number;
+        y: number;
+        text: string;
+        color?: string;
+        size?: number;
+      };
+
+  export type UiNode =
+    | string
+    | {
+        kind: "text";
+        text: string;
+        muted?: boolean;
+        bold?: boolean;
+        mono?: boolean;
+      }
+    | { kind: "badge"; text: string; tone?: string }
+    | { kind: "divider" }
+    | { kind: "button"; label: string; action: string; payload?: unknown }
+    | { kind: "link"; label: string; path: string }
+    | { kind: "kv"; entries: Array<[string, string]> | Record<string, string> }
+    | { kind: "list"; items: string[] }
+    | {
+        kind: "table";
+        columns: string[];
+        rows: string[][];
+        links?: Array<string | null>;
+      }
+    | { kind: "row"; gap?: number; children?: UiNode[] }
+    | { kind: "col"; gap?: number; children?: UiNode[] }
+    | {
+        kind: "canvas";
+        width: number;
+        height: number;
+        shapes?: CanvasShape[];
+        rgba?: Uint8Array | ArrayBuffer;
+      };
+
+  export interface PanelOptions {
+    title: string;
+    side?: PanelSide;
+    render: Handler<[ctx: unknown], UiNode>;
+    onAction?: Handler<[action: string, payload: unknown], void>;
+  }
+
+  export interface PaneOptions {
+    title: string;
+    render: Handler<[ctx: unknown], UiNode>;
+    onAction?: Handler<[action: string, payload: unknown], void>;
+    onKey?: Handler<[key: string], void>;
+    onTick?: Handler<[dtMs: number], void>;
+    tickMs?: number;
+  }
+
+  export interface StatusOptions {
+    align?: StatusAlign;
+    render: Handler<[ctx: unknown], UiNode>;
+    onAction?: Handler<[action: string, payload: unknown], void>;
+  }
+
   export interface RnoteApp {
     theme(handler: Handler<[input: ThemeInput], ThemePatch | null | void>): void;
     keymap(handler: Handler<[], KeyBindingSpec[]>): void;
@@ -188,6 +301,9 @@ declare module "rnote" {
       event: string,
       handler: Handler<[payload: unknown], unknown>,
     ): void;
+    panel(id: string, spec: PanelOptions): void;
+    pane(id: string, spec: PaneOptions): void;
+    status(id: string, spec: StatusOptions): void;
   }
 
   export interface PluginDescriptor {

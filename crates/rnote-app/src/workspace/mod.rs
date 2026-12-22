@@ -14,6 +14,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -44,6 +45,9 @@ use crate::ext::{
     ExtWatcher, TrustStore, WorkspaceStateSlot, default_config_dir, discover_extensions,
     ensure_vault_ext_types, validate_vault_path,
 };
+use crate::ext_surface::{
+    ExtSurfaceEvent, ExtSurfaceView, ext_pane_id, ext_pane_path, is_ext_pane_tab,
+};
 use crate::graph_view::{GraphView, GraphViewEvent, is_graph_tab};
 use crate::history_view::{self, DiffKind, DiffLine, line_diff};
 use crate::note_view::{
@@ -56,13 +60,15 @@ use crate::sidebar;
 use crate::smoke;
 use crate::style::{
     BANNER_GAP, BANNER_H, BODY_PX, BUTTON_GAP, FOCUS_DOT, HEADER_H, HINT, LATE_DOT, LATE_DOT_GAP,
-    MEDIUM, Page, RADIUS, SEARCH_FILL, SEARCH_H, SIDEBAR_W, SMALL_PX, TAB_GAP, TAB_LINE_UNFOCUSED,
-    TAB_MAX_W, TAB_MIN_W, TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, UNDERLINE, sidebar_docked, toggle_x,
+    MEDIUM, PAGE_TOP, Page, RADIUS, SEARCH_FILL, SEARCH_H, SIDEBAR_W, SMALL_PX, TAB_GAP,
+    TAB_LINE_UNFOCUSED, TAB_MAX_W, TAB_MIN_W, TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, UNDERLINE,
+    sidebar_docked, toggle_x,
 };
 use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::{
     EngineHandle, NOTICE_FOR, NoteBody, PathChange, Save, Vault, VaultEvent, text_hash,
 };
+use rnote_ext::{PaneSpec, PanelSide, PanelSpec, StatusSpec, SurfaceKind};
 use rnote_pdf::{
     OutlineEntry, PdfHighlight, PdfService, PdfTarget, parse_highlights, sidecar_path,
 };
@@ -196,6 +202,49 @@ pub enum WorkspaceEvent {
     SetSidebar(Option<bool>),
     /// Show, hide, or toggle the right panel.
     SetRightPanel(Option<bool>),
+    /// Show, hide, or toggle the bottom drawer.
+    SetBottomPanel(Option<bool>),
+}
+
+/// The view of one extension surface, with its events and, for a pane, its tick.
+struct Surface {
+    view: Entity<ExtSurfaceView>,
+    _sub: Subscription,
+    _tick: Option<Task<()>>,
+}
+
+/// The views of what the extensions registered.
+#[derive(Default)]
+struct Surfaces {
+    /// The `ext_gen` the views were made for.
+    built: u64,
+    /// The active note and workspace state of the last render.
+    shown: Option<(Option<String>, Value)>,
+    panes: HashMap<EdKey, Surface>,
+    panels: Vec<(PanelSpec, Surface)>,
+    statuses: Vec<(StatusSpec, Surface)>,
+}
+
+impl Surfaces {
+    fn views(&self) -> impl Iterator<Item = &Entity<ExtSurfaceView>> {
+        let panels = self.panels.iter().map(|(_, s)| &s.view);
+        let statuses = self.statuses.iter().map(|(_, s)| &s.view);
+        self.panes
+            .values()
+            .map(|s| &s.view)
+            .chain(panels)
+            .chain(statuses)
+    }
+
+    fn release(&mut self, cx: &mut App) {
+        for view in self.views() {
+            view.update(cx, |v, cx| v.release_images(cx));
+        }
+        self.panes.clear();
+        self.panels.clear();
+        self.statuses.clear();
+        self.shown = None;
+    }
 }
 
 /// Active inline title rename in a pane header.
@@ -229,6 +278,9 @@ pub struct Workspace {
     pub focus_note: bool,
     /// The width the shell gives to a right panel beside the panes, in px.
     right_inset: f32,
+    /// The height the shell gives to the drawer and status bar under the panes, in px.
+    bottom_inset: f32,
+    surfaces: Surfaces,
     /// Active inline title rename, if any.
     renaming_title: Option<TitleRename>,
     /// Active inline property edit, if any.
@@ -734,6 +786,8 @@ impl Workspace {
             layout,
             focus_note: true,
             right_inset: 0.0,
+            bottom_inset: 0.0,
+            surfaces: Surfaces::default(),
             renaming_title: None,
             editing_prop: None,
             raw_yaml: HashSet::new(),
@@ -795,7 +849,7 @@ impl Workspace {
         self.vault.update(cx, |v, cx| {
             v.join(me);
             for p in tabs {
-                if !v.notes.contains_key(&p) {
+                if !is_ext_pane_tab(&p) && !v.notes.contains_key(&p) {
                     v.read_note(&p, true, cx);
                 }
             }
@@ -809,6 +863,7 @@ impl Workspace {
         self.ext.left = true;
         self.ext.watcher = None;
         self.ext_gen = self.ext_gen.wrapping_add(1);
+        self.surfaces.release(cx);
         self.ext.read_seq = self.ext.read_seq.wrapping_add(1);
         self.ext.load_seq = self.ext.load_seq.wrapping_add(1);
         self.ext.theme_seq = self.ext.theme_seq.wrapping_add(1);
@@ -884,7 +939,7 @@ impl Workspace {
             .map(str::to_string)
             .collect();
         self.vault.update(cx, |v, cx| {
-            for p in &paths {
+            for p in paths.iter().filter(|p| !is_ext_pane_tab(p)) {
                 v.load_note(p, cx);
             }
         });
@@ -923,6 +978,15 @@ impl Workspace {
     pub fn set_right_inset(&mut self, w: f32, cx: &mut Context<Self>) {
         if self.right_inset != w {
             self.right_inset = w;
+            self.drop_peek(cx);
+            cx.notify();
+        }
+    }
+
+    /// Takes `h` px off the bottom of the pane area, for what shows under the panes.
+    pub fn set_bottom_inset(&mut self, h: f32, cx: &mut Context<Self>) {
+        if self.bottom_inset != h {
+            self.bottom_inset = h;
             self.drop_peek(cx);
             cx.notify();
         }
@@ -1122,7 +1186,9 @@ impl Workspace {
         self.focus_note = true;
         self.layout.open(path);
         self.layout.keep(self.layout.focused, path);
-        self.vault.update(cx, |v, cx| v.opened(path, cx));
+        if !is_ext_pane_tab(path) {
+            self.vault.update(cx, |v, cx| v.opened(path, cx));
+        }
         self.layout_changed(cx);
     }
 
@@ -1960,10 +2026,9 @@ impl Workspace {
     }
 
     fn remember_current(&mut self, cx: &mut Context<Self>) {
-        let note = self
-            .layout
-            .current()
-            .filter(|p| !history_view::is_history_tab(p) && !is_graph_tab(p));
+        let note = self.layout.current().filter(|p| {
+            !history_view::is_history_tab(p) && !is_graph_tab(p) && !is_ext_pane_tab(p)
+        });
         if let Some(p) = note.map(str::to_string) {
             self.vault.update(cx, |v, _| v.state.last_note = Some(p));
         }
@@ -2214,7 +2279,10 @@ impl Workspace {
     }
 
     fn note_active(&self) {
-        let note = self.layout.current().filter(|p| is_note_path(p));
+        let note = self
+            .layout
+            .current()
+            .filter(|p| is_note_path(p) && !is_ext_pane_tab(p));
         self.ext.active_note.set(note.map(str::to_string));
     }
 
@@ -2533,30 +2601,9 @@ impl Workspace {
                         self.set_notice(e.to_string(), cx);
                         return;
                     }
-                    match split.as_deref() {
-                        Some("right") => {
-                            let before = self.layout.panes.len();
-                            self.split(Axis::Row, cx);
-                            if self.layout.panes.len() == before {
-                                self.set_notice("Not enough room to split right.".into(), cx);
-                                return;
-                            }
-                        }
-                        Some("down") => {
-                            let before = self.layout.panes.len();
-                            self.split(Axis::Column, cx);
-                            if self.layout.panes.len() == before {
-                                self.set_notice("Not enough room to split down.".into(), cx);
-                                return;
-                            }
-                        }
-                        None => {}
-                        Some(other) => {
-                            self.set_notice(format!("Invalid split direction \"{other}\"."), cx);
-                            return;
-                        }
+                    if self.split_to(split.as_deref(), cx) {
+                        self.open_note(&path, cx);
                     }
-                    self.open_note(&path, cx);
                 }
                 WorkspaceAction::CloseTab { path } => match path {
                     Some(path) => match validate_vault_path(&path) {
@@ -2590,20 +2637,320 @@ impl Workspace {
                 WorkspaceAction::ToggleRightPanel { open } => {
                     cx.emit(WorkspaceEvent::SetRightPanel(open));
                 }
+                WorkspaceAction::ToggleBottomPanel { open } => {
+                    cx.emit(WorkspaceEvent::SetBottomPanel(open));
+                }
                 WorkspaceAction::OpenPane { id, split } => {
-                    if let Err(e) =
-                        crate::ext::validate_workspace_action(&WorkspaceAction::OpenPane {
-                            id: id.clone(),
-                            split,
-                        })
-                    {
-                        self.set_notice(e.to_string(), cx);
-                        return;
-                    }
-                    self.set_notice(format!("Custom pane \"{id}\" is not registered."), cx);
+                    self.open_ext_pane(&id, split, cx);
                 }
             },
         }
+    }
+
+    /// Splits for `split`; false, with a notice, when nothing may open.
+    fn split_to(&mut self, split: Option<&str>, cx: &mut Context<Self>) -> bool {
+        let (axis, way) = match split {
+            None => return true,
+            Some("right") => (Axis::Row, "right"),
+            Some("down") => (Axis::Column, "down"),
+            Some(other) => {
+                self.set_notice(format!("Invalid split direction \"{other}\"."), cx);
+                return false;
+            }
+        };
+        let before = self.layout.panes.len();
+        self.split(axis, cx);
+        let done = self.layout.panes.len() > before;
+        if !done {
+            self.set_notice(format!("Not enough room to split {way}."), cx);
+        }
+        done
+    }
+
+    /// Opens the `app.pane` `id` in a tab, in a new pane with `split`.
+    pub fn open_ext_pane(&mut self, id: &str, split: Option<String>, cx: &mut Context<Self>) {
+        let action = WorkspaceAction::OpenPane {
+            id: id.to_string(),
+            split: split.clone(),
+        };
+        if let Err(e) = crate::ext::validate_workspace_action(&action) {
+            self.set_notice(e.to_string(), cx);
+        } else if !self.ext_manifest.panes.iter().any(|p| p.id == id) {
+            self.set_notice(format!("Custom pane \"{id}\" is not registered."), cx);
+        } else if self.split_to(split.as_deref(), cx) {
+            self.open_note(&ext_pane_path(id), cx);
+        }
+    }
+
+    pub fn ext_pane_specs(&self) -> &[PaneSpec] {
+        &self.ext_manifest.panes
+    }
+
+    fn ext_pane_title(&self, path: &str) -> Option<String> {
+        let id = ext_pane_id(path)?;
+        let spec = self.ext_manifest.panes.iter().find(|p| p.id == id);
+        Some(spec.map_or(id, |p| p.title.as_str()).to_string())
+    }
+
+    /// The `app.panel`s of `side`, with their views.
+    pub fn ext_panels(&self, side: PanelSide) -> Vec<(PanelSpec, Entity<ExtSurfaceView>)> {
+        self.surfaces
+            .panels
+            .iter()
+            .filter(|(spec, _)| spec.side == side)
+            .map(|(spec, s)| (spec.clone(), s.view.clone()))
+            .collect()
+    }
+
+    /// The `app.status` items, with their views.
+    pub fn ext_statuses(&self) -> Vec<(StatusSpec, Entity<ExtSurfaceView>)> {
+        self.surfaces
+            .statuses
+            .iter()
+            .map(|(spec, s)| (spec.clone(), s.view.clone()))
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ext_pane_views(&self) -> impl Iterator<Item = &Entity<ExtSurfaceView>> {
+        self.surfaces.panes.values().map(|s| &s.view)
+    }
+
+    fn surface(
+        &mut self,
+        kind: SurfaceKind,
+        id: &str,
+        title: &str,
+        tick: Option<Task<()>>,
+        cx: &mut Context<Self>,
+    ) -> Surface {
+        let (id, title) = (id.to_string(), title.to_string());
+        let view = cx.new(|cx| ExtSurfaceView::new(kind, id, title, cx));
+        let _sub = cx.subscribe(&view, Self::on_surface_event);
+        Surface {
+            view,
+            _sub,
+            _tick: tick,
+        }
+    }
+
+    /// Makes the views of what the extensions registered and of each open pane tab, and
+    /// renders them when the extensions, the active note or the panes changed.
+    fn sync_surfaces(&mut self, open: &HashSet<EdKey>, cx: &mut Context<Self>) {
+        if self.ext.left {
+            return;
+        }
+        let mut stale = false;
+        if self.surfaces.built != self.ext_gen {
+            self.surfaces.release(cx);
+            self.surfaces.built = self.ext_gen;
+            for spec in self.ext_manifest.panels.clone() {
+                let s = self.surface(SurfaceKind::Panel, &spec.id, &spec.title, None, cx);
+                self.surfaces.panels.push((spec, s));
+            }
+            for spec in self.ext_manifest.statuses.clone() {
+                let s = self.surface(SurfaceKind::Status, &spec.id, &spec.id, None, cx);
+                self.surfaces.statuses.push((spec, s));
+            }
+        }
+        for key in open {
+            let Some(id) = ext_pane_id(&key.1) else {
+                continue;
+            };
+            if self.surfaces.panes.contains_key(key) {
+                continue;
+            }
+            let Some(spec) = self.ext_manifest.panes.iter().find(|p| p.id == id).cloned() else {
+                continue;
+            };
+            let tick = spec.tick_ms.map(|ms| self.tick_pane(key.clone(), ms, cx));
+            let s = self.surface(SurfaceKind::Pane, &spec.id, &spec.title, tick, cx);
+            self.surfaces.panes.insert(key.clone(), s);
+            stale = true;
+        }
+        let shown = (self.ext.active_note.get(), self.ext.workspace_state.get());
+        if stale || self.surfaces.shown.as_ref() != Some(&shown) {
+            self.surfaces.shown = Some(shown);
+            self.render_surfaces(cx);
+        }
+    }
+
+    fn render_surfaces(&self, cx: &mut Context<Self>) {
+        for view in self.surfaces.views() {
+            self.render_surface(view, cx);
+        }
+    }
+
+    fn render_surface(&self, view: &Entity<ExtSurfaceView>, cx: &mut Context<Self>) {
+        let Some(handle) = self.ext.handle.as_ref().filter(|_| !self.ext.left) else {
+            return;
+        };
+        let (kind, id, asked) =
+            view.update(cx, |v, _| (v.kind(), v.id().to_string(), v.ask_render()));
+        let ctx = json!({ "notePath": self.ext.active_note.get().unwrap_or_default() });
+        let run = on_ext_runtime(handle, move |rt| async move {
+            rt.render_surface(kind, &id, ctx, EXT_EVENT_TIMEOUT).await
+        });
+        let view = view.downgrade();
+        let gen_now = self.ext_gen;
+        cx.spawn(async move |this, cx| {
+            let node = run.await.map_err(|e| e.to_string());
+            this.update(cx, |w, cx| {
+                if !w.ext.left && w.ext_gen == gen_now {
+                    view.update(cx, |v, cx| v.take_render(asked, node, cx)).ok();
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Runs the tick of pane tab `key` every `ms` while the tab is the one its pane shows.
+    fn tick_pane(&self, key: EdKey, ms: u32, cx: &mut Context<Self>) -> Task<()> {
+        let gen_now = self.ext_gen;
+        let ms = ms.clamp(16, 60_000);
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(ms.into()))
+                    .await;
+                let Ok(Some(run)) = this.update(cx, |w, _| {
+                    let handle = w.ext.handle.as_ref()?;
+                    if w.ext.left || w.ext_gen != gen_now {
+                        return None;
+                    }
+                    let shown = w
+                        .layout
+                        .pane(key.0)
+                        .is_some_and(|p| p.tabs.get(p.active) == Some(&key.1));
+                    let id = ext_pane_id(&key.1).filter(|_| shown).map(str::to_string);
+                    Some(id.map(|id| {
+                        on_ext_runtime(handle, move |rt| async move {
+                            rt.tick_surface(&id, ms.into(), EXT_EVENT_TIMEOUT).await
+                        })
+                    }))
+                }) else {
+                    break;
+                };
+                let Some(run) = run else {
+                    continue;
+                };
+                let done = run.await;
+                let go_on = this.update(cx, |w, cx| {
+                    if w.ext.left || w.ext_gen != gen_now {
+                        return false;
+                    }
+                    if let Err(e) = &done {
+                        w.set_notice(format!("{}: {e}", key.1), cx);
+                    } else if let Some(s) = w.surfaces.panes.get(&key) {
+                        w.render_surface(&s.view, cx);
+                    }
+                    done.is_ok()
+                });
+                if !matches!(go_on, Ok(true)) {
+                    break;
+                }
+            }
+        })
+    }
+
+    fn on_surface_event(
+        &mut self,
+        view: Entity<ExtSurfaceView>,
+        ev: &ExtSurfaceEvent,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ext.left {
+            return;
+        }
+        let (kind, id) = {
+            let v = view.read(cx);
+            (v.kind(), v.id().to_string())
+        };
+        let Some(handle) = &self.ext.handle else {
+            return;
+        };
+        let what = id.clone();
+        let run: Pin<Box<dyn Future<Output = Result<(), ExtError>>>> = match ev {
+            ExtSurfaceEvent::OpenNote { path, split } => {
+                match validate_vault_path(path) {
+                    Ok(()) => self.open_from_list(path, *split, cx),
+                    Err(e) => self.set_notice(e.to_string(), cx),
+                }
+                return;
+            }
+            ExtSurfaceEvent::Action { action, payload } => {
+                let (action, payload) = (action.clone(), payload.clone());
+                Box::pin(on_ext_runtime(handle, move |rt| async move {
+                    rt.dispatch_surface_action(kind, &id, &action, payload, EXT_COMMAND_TIMEOUT)
+                        .await
+                }))
+            }
+            ExtSurfaceEvent::Key(key) => {
+                let takes = kind == SurfaceKind::Pane
+                    && self
+                        .ext_manifest
+                        .panes
+                        .iter()
+                        .any(|p| p.id == id && p.has_key);
+                if !takes {
+                    return;
+                }
+                let key = key.clone();
+                Box::pin(on_ext_runtime(handle, move |rt| async move {
+                    rt.dispatch_surface_key(&id, &key, EXT_EVENT_TIMEOUT).await
+                }))
+            }
+        };
+        let gen_now = self.ext_gen;
+        cx.spawn(async move |this, cx| {
+            let done = run.await;
+            this.update(cx, |w, cx| {
+                if w.ext.left || w.ext_gen != gen_now {
+                    return;
+                }
+                if let Err(e) = done {
+                    w.set_notice(format!("{what}: {e}"), cx);
+                }
+                // The surfaces share the state of their extension.
+                w.render_surfaces(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn ext_pane(
+        &mut self,
+        v: &PaneView,
+        path: &str,
+        p: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let Some(s) = self.surfaces.panes.get(&(v.id, path.to_string())) else {
+            let id = ext_pane_id(path).unwrap_or(path);
+            return div()
+                .size_full()
+                .flex()
+                .justify_center()
+                .pt(px(PAGE_TOP))
+                .text_color(fill(p.muted))
+                .child(format!("Custom pane \"{id}\" is not registered."))
+                .into_any_element();
+        };
+        let view = s.view.clone();
+        if v.focused && (self.focus_note || self.focus.is_focused(window)) {
+            window.focus(&view.focus_handle(cx), cx);
+            self.focus_note = false;
+        }
+        div()
+            .id(("ext-pane", v.id as usize))
+            .size_full()
+            .overflow_scroll()
+            .p(px(TAB_PAD))
+            .child(view)
+            .into_any_element()
     }
 
     fn take_manifest(
@@ -4520,6 +4867,13 @@ impl Workspace {
         }
         self.graphs
             .retain(|pane, _| open.iter().any(|(p, path)| p == pane && is_graph_tab(path)));
+        self.surfaces.panes.retain(|key, surface| {
+            let keep = open.contains(key);
+            if !keep {
+                surface.view.update(cx, |v, cx| v.release_images(cx));
+            }
+            keep
+        });
     }
 
     /// The tabs of pane `v`, as plain text; the open one has the underline.
@@ -4536,11 +4890,13 @@ impl Workspace {
             .iter()
             .enumerate()
             .map(|(i, path)| {
-                let name = history_view::tab_label(path).unwrap_or_else(|| {
-                    crate::tasks_view::tab_label(path)
-                        .or_else(|| crate::graph_view::tab_label(path))
-                        .unwrap_or_else(|| sidebar::tree::title(path))
-                        .to_string()
+                let name = self.ext_pane_title(path).unwrap_or_else(|| {
+                    history_view::tab_label(path).unwrap_or_else(|| {
+                        crate::tasks_view::tab_label(path)
+                            .or_else(|| crate::graph_view::tab_label(path))
+                            .unwrap_or_else(|| sidebar::tree::title(path))
+                            .to_string()
+                    })
                 });
                 let dragged = DraggedTab {
                     key: (id, path.clone()),
@@ -5217,7 +5573,9 @@ impl Workspace {
             self.pending_caret.remove(&id);
         }
         let page = Page::new(v.width, BODY_PX, f.split);
-        let body = if v.tabs.get(v.active).is_some_and(|p| is_graph_tab(p)) {
+        let body = if let Some(path) = v.tabs.get(v.active).filter(|p| is_ext_pane_tab(p)) {
+            self.ext_pane(v, path, p, window, cx)
+        } else if v.tabs.get(v.active).is_some_and(|p| is_graph_tab(p)) {
             self.graph_pane(v, window, cx)
         } else if let Some(kind) = v
             .tabs
@@ -5749,12 +6107,15 @@ impl Render for Workspace {
         let avail = (window_w - if docked { SIDEBAR_W } else { 0.0 } - self.right_inset).max(0.0);
         self.area = Some(PaneArea {
             w: avail,
-            h: window.viewport_size().height.as_f32(),
+            h: window.viewport_size().height.as_f32() - self.bottom_inset,
         });
         let (root, panes) = {
             let v = self.vault.read(cx);
             let l = &self.layout;
-            let root = l.view(avail, window.viewport_size().height.as_f32());
+            let root = l.view(
+                avail,
+                window.viewport_size().height.as_f32() - self.bottom_inset,
+            );
             let rects: Vec<(PaneId, Rect)> = layout::rects_of(&root);
             let panes: Vec<PaneView> = l
                 .panes
@@ -5792,6 +6153,7 @@ impl Render for Workspace {
             .flat_map(|v| v.tabs.iter().map(move |t| (v.id, t.clone())))
             .collect();
         self.sweep(&open, cx);
+        self.sync_surfaces(&open, cx);
         let eds = &self.eds;
         self.collab
             .retain(|id, _| eds.open.values().any(|ed| ed.view.entity_id() == *id));

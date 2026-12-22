@@ -8,10 +8,11 @@ use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, ContentMask, Context, CursorStyle, Entity,
-    EntityId, EventEmitter, FocusHandle, Focusable, Subscription, Window, WindowControlArea,
-    canvas, div, point, px, transparent_black,
+    EntityId, EventEmitter, FocusHandle, Focusable, SharedString, Subscription, Window,
+    WindowControlArea, canvas, div, point, px, transparent_black,
 };
 use rnote_client::proto::Op;
+use rnote_ext::{PanelSide, PanelSpec};
 use rnote_pdf::{HighlightColor, HighlightKind, OutlineEntry, PdfHighlight};
 use serde::Deserialize;
 
@@ -158,6 +159,8 @@ pub struct RightPanel {
     vault: Entity<Vault>,
     workspace: Entity<Workspace>,
     tab: PanelTab,
+    /// The `app.panel` shown in place of `tab`.
+    ext_tab: Option<String>,
     /// The one color the Highlights tab lists; `None` lists all.
     color: Option<HighlightColor>,
     note: Option<CommentEdit>,
@@ -227,6 +230,7 @@ impl RightPanel {
             vault,
             workspace,
             tab: PanelTab::default(),
+            ext_tab: None,
             color: None,
             note: None,
             focus: cx.focus_handle(),
@@ -261,6 +265,7 @@ impl RightPanel {
             self.commit_note(cx);
         }
         self.tab = tab;
+        self.ext_tab = None;
         if tab == PanelTab::Tags {
             self.tags_stale = true;
         }
@@ -303,6 +308,7 @@ impl RightPanel {
                 !crate::tasks_view::is_tasks_tab(p)
                     && !crate::history_view::is_history_tab(p)
                     && !crate::graph_view::is_graph_tab(p)
+                    && !crate::ext_surface::is_ext_pane_tab(p)
                     && !rnote_core::is_board_path(p)
                     && !rnote_pdf::is_pdf_path(p)
             })
@@ -422,11 +428,11 @@ impl RightPanel {
         &self,
         label: &'static str,
         tab: PanelTab,
-        shown: PanelTab,
+        shown: Option<PanelTab>,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let active = shown == tab;
+        let active = shown == Some(tab);
         div()
             .id(label)
             .debug_selector(move || format!("panel-tab-{label}"))
@@ -443,6 +449,38 @@ impl RightPanel {
             .when(!active, |d| d.hover(|h| h.text_color(fill(p.ink))))
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
+    }
+
+    fn ext_tab_button(
+        &self,
+        spec: &PanelSpec,
+        active: bool,
+        p: Palette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = spec.id.clone();
+        let name = spec.id.clone();
+        div()
+            .id(SharedString::from(format!("panel-ext-{name}")))
+            .debug_selector(move || format!("panel-ext-{name}"))
+            .h_full()
+            .flex()
+            .flex_none()
+            .items_center()
+            .cursor_pointer()
+            .text_color(if active { fill(p.ink) } else { fill(p.muted) })
+            .when(active, |d| {
+                d.font_weight(MEDIUM)
+                    .border_b(px(UNDERLINE))
+                    .border_color(fill(p.ink))
+            })
+            .when(!active, |d| d.hover(|h| h.text_color(fill(p.ink))))
+            .child(spec.title.clone())
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.commit_note(cx);
+                this.ext_tab = Some(id.clone());
+                cx.notify();
+            }))
     }
 
     fn render_pdf_outline(
@@ -1098,6 +1136,11 @@ impl Render for RightPanel {
             .current()
             .is_some_and(rnote_pdf::is_pdf_path);
         let tab = self.shown_tab(pdf);
+        let ext = self.workspace.read(cx).ext_panels(PanelSide::Right);
+        let picked = ext
+            .iter()
+            .find(|(s, _)| Some(&s.id) == self.ext_tab.as_ref())
+            .map(|(s, view)| (s.id.clone(), view.clone()));
         if tab != PanelTab::Tags {
             self.refresh_parsed(cx);
         }
@@ -1108,6 +1151,19 @@ impl Render for RightPanel {
             PanelTab::Tags => self.render_tags(p, cx),
             PanelTab::Graph => self.render_graph(path.as_deref(), p, cx),
         };
+        let body = match &picked {
+            Some((_, view)) => view.clone().into_any_element(),
+            None => body,
+        };
+        // With an extension panel shown, no built-in tab has the underline.
+        let mark = picked.is_none().then_some(tab);
+        let ext_tabs: Vec<_> = ext
+            .iter()
+            .map(|(spec, _)| {
+                let active = picked.as_ref().is_some_and(|(id, _)| *id == spec.id);
+                self.ext_tab_button(spec, active, p, cx)
+            })
+            .collect();
         v_flex()
             .id("right-panel")
             .track_focus(&self.focus)
@@ -1123,6 +1179,8 @@ impl Render for RightPanel {
             .text_color(fill(p.ink))
             .child(
                 h_flex()
+                    .id("right-panel-tabs")
+                    .overflow_x_scroll()
                     .h(px(HEADER_H))
                     .w_full()
                     .flex_none()
@@ -1132,17 +1190,18 @@ impl Render for RightPanel {
                     .border_b_1()
                     .border_color(fill(p.hairline))
                     .window_control_area(WindowControlArea::Drag)
-                    .child(self.tab_button("Outline", PanelTab::Outline, tab, p, cx))
+                    .child(self.tab_button("Outline", PanelTab::Outline, mark, p, cx))
                     .children(
                         pdf.then(|| {
-                            self.tab_button("Highlights", PanelTab::Highlights, tab, p, cx)
+                            self.tab_button("Highlights", PanelTab::Highlights, mark, p, cx)
                         }),
                     )
-                    .child(self.tab_button("Links", PanelTab::Links, tab, p, cx))
-                    .child(self.tab_button("Tags", PanelTab::Tags, tab, p, cx))
+                    .child(self.tab_button("Links", PanelTab::Links, mark, p, cx))
+                    .child(self.tab_button("Tags", PanelTab::Tags, mark, p, cx))
                     .children(
-                        (!pdf).then(|| self.tab_button("Graph", PanelTab::Graph, tab, p, cx)),
-                    ),
+                        (!pdf).then(|| self.tab_button("Graph", PanelTab::Graph, mark, p, cx)),
+                    )
+                    .children(ext_tabs),
             )
             .child(
                 v_flex()

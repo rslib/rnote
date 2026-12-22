@@ -172,6 +172,16 @@ const liveWorkspace = {
         }),
       open,
     ),
+  toggleBottomPanel: (open) =>
+    callNative(
+      "Workspace",
+      (o) =>
+        nativeBridge().workspaceDispatch({
+          type: "toggleBottomPanel",
+          open: o === undefined ? null : o,
+        }),
+      open,
+    ),
   openPane: (id, opts) =>
     callNative(
       "Workspace",
@@ -252,8 +262,30 @@ function createRegistry() {
     slashes: new Map(),
     vars: new Map(),
     hooks: new Map(),
+    panels: new Map(),
+    panes: new Map(),
+    statuses: new Map(),
     extensions: [],
   };
+}
+
+const VALID_PANEL_SIDES = new Set(["left", "right", "bottom"]);
+const VALID_STATUS_ALIGNS = new Set(["left", "right"]);
+const MIN_PANE_TICK_MS = 16;
+const MAX_PANE_TICK_MS = 60000;
+
+function ensureSpecObject(what, spec) {
+  if (!spec || typeof spec !== "object") {
+    throw new TypeError(`${what} spec must be an object`);
+  }
+}
+
+function ensureOptionalFn(what, handler) {
+  if (handler !== undefined && handler !== null) {
+    ensureFn(what, handler);
+    return handler;
+  }
+  return null;
 }
 
 function ensureFn(what, handler) {
@@ -326,6 +358,68 @@ function createApp(reg) {
       }
       list.push(handler);
     },
+    panel(id, spec) {
+      const key = ensureName("panel", id);
+      ensureSpecObject(`panel(${key})`, spec);
+      const title = ensureName(`panel(${key}) title`, spec.title);
+      const side = spec.side === undefined ? "right" : spec.side;
+      if (!VALID_PANEL_SIDES.has(side)) {
+        throw new TypeError(
+          `panel(${key}) side must be "left", "right", or "bottom"`,
+        );
+      }
+      ensureFn(`panel(${key}).render`, spec.render);
+      const onAction = ensureOptionalFn(
+        `panel(${key}).onAction`,
+        spec.onAction,
+      );
+      reg.panels.set(key, { id: key, title, side, render: spec.render, onAction });
+    },
+    pane(id, spec) {
+      const key = ensureName("pane", id);
+      ensureSpecObject(`pane(${key})`, spec);
+      const title = ensureName(`pane(${key}) title`, spec.title);
+      ensureFn(`pane(${key}).render`, spec.render);
+      const onAction = ensureOptionalFn(
+        `pane(${key}).onAction`,
+        spec.onAction,
+      );
+      const onKey = ensureOptionalFn(`pane(${key}).onKey`, spec.onKey);
+      const onTick = ensureOptionalFn(`pane(${key}).onTick`, spec.onTick);
+      let tickMs = null;
+      if (spec.tickMs !== undefined && spec.tickMs !== null) {
+        if (typeof spec.tickMs !== "number" || !Number.isFinite(spec.tickMs)) {
+          throw new TypeError(`pane(${key}).tickMs must be a finite number`);
+        }
+        tickMs = Math.min(
+          MAX_PANE_TICK_MS,
+          Math.max(MIN_PANE_TICK_MS, Math.round(spec.tickMs)),
+        );
+      }
+      reg.panes.set(key, {
+        id: key,
+        title,
+        render: spec.render,
+        onAction,
+        onKey,
+        onTick,
+        tickMs,
+      });
+    },
+    status(id, spec) {
+      const key = ensureName("status", id);
+      ensureSpecObject(`status(${key})`, spec);
+      const align = spec.align === undefined ? "right" : spec.align;
+      if (!VALID_STATUS_ALIGNS.has(align)) {
+        throw new TypeError(`status(${key}) align must be "left" or "right"`);
+      }
+      ensureFn(`status(${key}).render`, spec.render);
+      const onAction = ensureOptionalFn(
+        `status(${key}).onAction`,
+        spec.onAction,
+      );
+      reg.statuses.set(key, { id: key, align, render: spec.render, onAction });
+    },
   };
 }
 
@@ -336,6 +430,21 @@ function buildManifest(reg) {
     slashes: Array.from(reg.slashes.keys()),
     vars: Array.from(reg.vars.keys()),
     hooks: Array.from(reg.hooks.keys()),
+    panels: Array.from(reg.panels.values(), (p) => ({
+      id: p.id,
+      title: p.title,
+      side: p.side,
+    })),
+    panes: Array.from(reg.panes.values(), (p) => ({
+      id: p.id,
+      title: p.title,
+      hasKey: p.onKey !== null,
+      tickMs: p.tickMs,
+    })),
+    statuses: Array.from(reg.statuses.values(), (s) => ({
+      id: s.id,
+      align: s.align,
+    })),
     hasTheme: reg.theme !== null,
     hasKeymap: reg.keymap !== null,
     hasDailyNote: reg.dailyNote !== null,
@@ -360,6 +469,13 @@ function requireBlock(reg, name) {
   const exact = reg.blocks.get(name);
   if (exact) return exact;
   return reg.blocksLower.get(String(name).toLowerCase()) || null;
+}
+
+function requireSurface(reg, kind, id) {
+  if (kind === "panel") return reg.panels.get(id) || null;
+  if (kind === "pane") return reg.panes.get(id) || null;
+  if (kind === "status") return reg.statuses.get(id) || null;
+  return null;
 }
 
 globalThis.__rnote_host_api = {
@@ -509,5 +625,44 @@ globalThis.__rnote_host_api = {
     return runEffect(toEffect(handler, input), timeoutMs).then((res) =>
       res === undefined ? null : res,
     );
+  },
+  renderSurface(kind, id, ctx, timeoutMs) {
+    const spec = requireSurface(activeRegistry, kind, id);
+    if (!spec) {
+      return Promise.reject(new Error(`unknown ${kind} surface "${id}"`));
+    }
+    return runEffect(toEffect(spec.render, ctx), timeoutMs);
+  },
+  dispatchSurfaceAction(kind, id, action, payload, timeoutMs) {
+    const spec = requireSurface(activeRegistry, kind, id);
+    if (!spec) {
+      return Promise.reject(new Error(`unknown ${kind} surface "${id}"`));
+    }
+    if (!spec.onAction) {
+      return Promise.resolve(null);
+    }
+    return runEffect(toEffect(spec.onAction, action, payload), timeoutMs).then(
+      () => null,
+    );
+  },
+  dispatchSurfaceKey(id, key, timeoutMs) {
+    const spec = activeRegistry.panes.get(id);
+    if (!spec) {
+      return Promise.reject(new Error(`unknown pane surface "${id}"`));
+    }
+    if (!spec.onKey) {
+      return Promise.resolve(null);
+    }
+    return runEffect(toEffect(spec.onKey, key), timeoutMs).then(() => null);
+  },
+  tickSurface(id, dtMs, timeoutMs) {
+    const spec = activeRegistry.panes.get(id);
+    if (!spec) {
+      return Promise.reject(new Error(`unknown pane surface "${id}"`));
+    }
+    if (!spec.onTick) {
+      return Promise.resolve(null);
+    }
+    return runEffect(toEffect(spec.onTick, dtMs), timeoutMs).then(() => null);
   },
 };

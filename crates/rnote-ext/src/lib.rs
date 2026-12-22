@@ -5,8 +5,9 @@ mod runtime;
 mod ts;
 
 pub use host::{
-    DailyNoteSpec, ExtError, ExtHost, ExtManifest, HostFuture, HttpRequest, HttpResponse,
-    KeyBindingSpec, LogEntry, LogLevel, NoopHost, RuleInput, ThemeInput, ThemePatch,
+    CanvasShape, DailyNoteSpec, ExtError, ExtHost, ExtManifest, HostFuture, HttpRequest,
+    HttpResponse, KeyBindingSpec, LogEntry, LogLevel, NoopHost, PaneSpec, PanelSide, PanelSpec,
+    RuleInput, StatusAlign, StatusSpec, SurfaceKind, ThemeInput, ThemePatch, UiNode,
     WorkspaceAction,
 };
 pub use rnote_core::{CustomBlockOutput, RuleDecision};

@@ -6,6 +6,7 @@ pub mod search;
 mod tests;
 pub mod tree;
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
@@ -37,7 +38,10 @@ use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::{Vault, VaultEvent, followed};
 use crate::workspace::Workspace;
 use recent::Item;
+use rnote_ext::PanelSide;
 use tree::{Row, RowKind};
+
+const EXT_SECTION_H: f32 = 240.0;
 
 /// Which list the sidebar shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,6 +71,8 @@ pub struct Sidebar {
     view: View,
     /// Recent hides your own edits.
     agents_only: bool,
+    /// The left `app.panel`s the user folded.
+    folded: HashSet<String>,
     /// Made when the Search tab first shows: its field needs a window.
     search: Option<search::Search>,
     _subs: Vec<Subscription>,
@@ -105,6 +111,7 @@ impl Sidebar {
             scroll: UniformListScrollHandle::new(),
             view: View::Files,
             agents_only: false,
+            folded: HashSet::new(),
             search: None,
             _subs: vec![events, vault_sub, panes],
         }
@@ -869,6 +876,63 @@ fn tab(
         }))
 }
 
+impl Sidebar {
+    /// The left `app.panel`s, each a section that folds.
+    fn ext_sections(&self, p: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let panels = self.workspace.read(cx).ext_panels(PanelSide::Left);
+        panels
+            .into_iter()
+            .enumerate()
+            .map(|(i, (spec, view))| {
+                let open = !self.folded.contains(&spec.id);
+                let id = spec.id;
+                v_flex()
+                    .flex_none()
+                    .border_t_1()
+                    .border_color(fill(p.hairline))
+                    .child(
+                        h_flex()
+                            .id(("ext-section", i))
+                            .px(px(SIDEBAR_PAD_X))
+                            .py(px(4.0))
+                            .gap(px(4.0))
+                            .items_center()
+                            .cursor_pointer()
+                            .text_size(px(SMALL_PX))
+                            .text_color(fill(p.muted))
+                            .child(
+                                Icon::new(if open {
+                                    IconName::ChevronDown
+                                } else {
+                                    IconName::ChevronRight
+                                })
+                                .size(px(TRIANGLE_PX)),
+                            )
+                            .child(spec.title)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.folded.remove(&id) {
+                                    this.folded.insert(id.clone());
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .when(open, |d| {
+                        d.child(
+                            div()
+                                .id(("ext-section-body", i))
+                                .max_h(px(EXT_SECTION_H))
+                                .overflow_y_scroll()
+                                .px(px(SIDEBAR_PAD_X))
+                                .pb(px(8.0))
+                                .child(view),
+                        )
+                    })
+                    .into_any_element()
+            })
+            .collect()
+    }
+}
+
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_rows(cx);
@@ -1020,6 +1084,7 @@ impl Render for Sidebar {
                     )
                     .child(list),
             )
+            .children(self.ext_sections(p, cx))
             .child(foot(&agents, down, p))
     }
 }

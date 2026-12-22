@@ -6,19 +6,19 @@ use std::time::{Duration, Instant};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyWindowHandle, App, AsyncApp, Bounds, Context, DisplayId, Entity, EntityId, FocusHandle,
-    Focusable, Global, ModifiersChangedEvent, MouseButton, NavigationDirection, PathPromptOptions,
-    Pixels, Point, Size, Subscription, Task, TitlebarOptions, WeakEntity, Window, WindowBounds,
-    WindowControlArea, WindowKind, WindowOptions, div, point, px, size,
+    AnyElement, AnyWindowHandle, App, AsyncApp, Bounds, Context, DisplayId, Entity, EntityId,
+    FocusHandle, Focusable, Global, ModifiersChangedEvent, MouseButton, NavigationDirection,
+    PathPromptOptions, Pixels, Point, Size, Subscription, Task, TitlebarOptions, WeakEntity,
+    Window, WindowBounds, WindowControlArea, WindowKind, WindowOptions, div, point, px, size,
 };
 
 use crate::actions::{
     self, ApplyHeldEdit, CloseTab, FocusDown, FocusEditor, FocusLeft, FocusRight, FocusRightPanel,
     FocusSidebar, FocusUp, GoBack, GoForward, ImportBoard, InsertTemplate, MoveTabToWindow,
-    NewBoard, NewNote, OpenDailyNote, OpenFinder, OpenGraph, OpenHistory, OpenRecent, OpenSearch,
-    OpenTasks, OpenVault, OpenVaultConfig, ReloadExtensions, RunExtCommand, SelectTab, SplitDown,
-    SplitRight, ToggleRightPanel, ToggleSidebar, ToggleSourceMode, TrustVaultNetwork,
-    UntrustVaultNetwork,
+    NewBoard, NewNote, OpenDailyNote, OpenExtPane, OpenFinder, OpenGraph, OpenHistory, OpenRecent,
+    OpenSearch, OpenTasks, OpenVault, OpenVaultConfig, ReloadExtensions, RunExtCommand, SelectTab,
+    SplitDown, SplitRight, ToggleBottomPanel, ToggleRightPanel, ToggleSidebar, ToggleSourceMode,
+    TrustVaultNetwork, UntrustVaultNetwork,
 };
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::{UI, tabular};
@@ -27,11 +27,18 @@ use crate::panel::{PANEL_W, RightPanel, RightPanelEvent};
 use crate::sidebar::Sidebar;
 use crate::smoke;
 use crate::state::{Saved, SavedWindow};
-use crate::style::{HEADER_H, SIDEBAR_W, TRAFFIC_LIGHTS, UI_PX, first_tab_point, sidebar_docked};
-use crate::theme::{self, Color, Look, fill, tint};
+use crate::style::{
+    BANNER_H, HEADER_H, MEDIUM, SIDEBAR_W, SMALL_PX, TAB_PAD, TRAFFIC_LIGHTS, UI_PX, UNDERLINE,
+    first_tab_point, sidebar_docked,
+};
+use crate::theme::{self, Color, Look, Palette, fill, tint};
 use crate::vault::{self, EngineHandle, Vault};
 use crate::workspace::layout::{Axis, Dir, Layout, PANE_MIN_W};
 use crate::workspace::{Draft, EdKey, Walk, Workspace, WorkspaceEvent, sidebar_beside};
+use rnote_ext::{PaneSpec, PanelSide, StatusAlign};
+
+const DRAWER_H: f32 = 220.0;
+const STATUS_H: f32 = 24.0;
 
 struct Open {
     vault: Entity<Vault>,
@@ -53,6 +60,10 @@ pub struct Shell {
     marked: bool,
     /// The right panel shows beside the panes: closed until Cmd+Option+\ or Cmd+Option+3.
     right_panel_open: bool,
+    /// The drawer of the bottom panels shows under the panes.
+    bottom_panel_open: bool,
+    /// The bottom panel picked in the drawer; with none, the first.
+    bottom_tab: Option<String>,
     /// The sidebar shows over the page on a narrow window.
     overlay: bool,
     /// The note open when the overlay opened: picking another one closes it.
@@ -729,6 +740,8 @@ impl Shell {
             focus: cx.focus_handle(),
             marked: false,
             right_panel_open: false,
+            bottom_panel_open: false,
+            bottom_tab: None,
             overlay: false,
             overlay_note: None,
             bounds: window.bounds(),
@@ -1048,6 +1061,10 @@ impl Shell {
                     self.sync_panel_state(window, cx);
                 }
             }
+            WorkspaceEvent::SetBottomPanel(open) => {
+                let target = open.unwrap_or(!self.bottom_panel_open);
+                self.set_bottom_panel(target, window, cx);
+            }
             WorkspaceEvent::SetRightPanel(open) => {
                 let target = open.unwrap_or(!self.right_panel_open);
                 if self.right_panel_open != target {
@@ -1062,6 +1079,130 @@ impl Shell {
                 }
             }
         }
+    }
+
+    fn set_bottom_panel(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.bottom_panel_open != open {
+            self.bottom_panel_open = open;
+            if !open {
+                self.restore_focus(window, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    /// The drawer under the panes, when it is open and has a panel.
+    fn bottom_drawer(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let o = self.open.as_ref().filter(|_| self.bottom_panel_open)?;
+        let panels = o.workspace.read(cx).ext_panels(PanelSide::Bottom);
+        let shown = panels
+            .iter()
+            .position(|(s, _)| Some(&s.id) == self.bottom_tab.as_ref())
+            .unwrap_or(0);
+        let view = panels.get(shown)?.1.clone();
+        let tabs = panels.iter().enumerate().map(|(i, (spec, _))| {
+            let id = spec.id.clone();
+            div()
+                .id(("drawer-tab", i))
+                .h_full()
+                .flex()
+                .items_center()
+                .cursor_pointer()
+                .text_color(if i == shown {
+                    fill(p.ink)
+                } else {
+                    fill(p.muted)
+                })
+                .when(i == shown, |d| {
+                    d.font_weight(MEDIUM)
+                        .border_b(px(UNDERLINE))
+                        .border_color(fill(p.ink))
+                })
+                .child(spec.title.clone())
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.bottom_tab = Some(id.clone());
+                    cx.notify();
+                }))
+        });
+        let close = div()
+            .id("drawer-close")
+            .debug_selector(|| "drawer-close".into())
+            .cursor_pointer()
+            .text_color(fill(p.muted))
+            .hover(move |s| s.text_color(fill(p.ink)))
+            .on_click(cx.listener(|this, _, window, cx| this.set_bottom_panel(false, window, cx)))
+            .child("\u{d7}");
+        Some(
+            v_flex()
+                .debug_selector(|| "bottom-drawer".into())
+                .w_full()
+                .h(px(DRAWER_H))
+                .flex_none()
+                .bg(fill(p.paper))
+                .border_t_1()
+                .border_color(fill(p.hairline))
+                .child(
+                    h_flex()
+                        .h(px(BANNER_H))
+                        .flex_none()
+                        .px(px(TAB_PAD))
+                        .gap(px(TAB_PAD))
+                        .items_stretch()
+                        .child(
+                            h_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .gap(px(TAB_PAD))
+                                .items_stretch()
+                                .children(tabs),
+                        )
+                        .child(h_flex().flex_none().items_center().child(close)),
+                )
+                .child(
+                    div()
+                        .id("drawer-body")
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_scroll()
+                        .px(px(TAB_PAD))
+                        .py(px(8.0))
+                        .child(view),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// The bar of the `app.status` items; none when there are none.
+    fn status_bar(&self, p: Palette, cx: &App) -> Option<AnyElement> {
+        let items = self.workspace()?.read(cx).ext_statuses();
+        if items.is_empty() {
+            return None;
+        }
+        let side = |align: StatusAlign| {
+            h_flex().gap(px(TAB_PAD)).items_center().children(
+                items
+                    .iter()
+                    .filter(move |(s, _)| s.align == align)
+                    .map(|i| i.1.clone()),
+            )
+        };
+        Some(
+            h_flex()
+                .debug_selector(|| "status-bar".into())
+                .w_full()
+                .h(px(STATUS_H))
+                .flex_none()
+                .overflow_hidden()
+                .px(px(TAB_PAD))
+                .justify_between()
+                .border_t_1()
+                .border_color(fill(p.hairline))
+                .bg(fill(p.paper))
+                .text_size(px(SMALL_PX))
+                .child(side(StatusAlign::Left))
+                .child(side(StatusAlign::Right))
+                .into_any_element(),
+        )
     }
 
     fn with_workspace(
@@ -1098,7 +1239,11 @@ impl Shell {
         let paths = std::sync::Arc::new(v.files.without_folder(hidden.trim_matches('/')));
         let call = self.engine_call(cx);
         let ws = o.workspace.read(cx);
-        let commands = commands(ws.current().is_some(), ws.ext_commands());
+        let mut commands = commands(ws.current().is_some(), ws.ext_commands());
+        commands.extend(surface_commands(
+            ws.ext_pane_specs(),
+            !ws.ext_panels(PanelSide::Bottom).is_empty(),
+        ));
         let finder = cx.new(|cx| Finder::new(paths, commands, call, window, cx));
         self.show_finder(finder, window, cx);
     }
@@ -1318,6 +1463,21 @@ pub(crate) fn commands(has_tab: bool, ext: &[String]) -> Vec<Command> {
     list
 }
 
+/// The Cmd+K entries of the extension panes and of the bottom drawer.
+fn surface_commands(panes: &[PaneSpec], drawer: bool) -> Vec<Command> {
+    let toggle = drawer.then(|| Command {
+        name: "Toggle Bottom Panel".into(),
+        key_hint: "".into(),
+        action: Box::new(ToggleBottomPanel),
+    });
+    let open = panes.iter().map(|p| Command {
+        name: format!("Open pane: {}", p.title).into(),
+        key_hint: "".into(),
+        action: Box::new(OpenExtPane(p.id.clone())),
+    });
+    toggle.into_iter().chain(open).collect()
+}
+
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.closing.retain(|w| w.read(cx).has_drafts(cx));
@@ -1333,7 +1493,13 @@ impl Render for Shell {
         let room = window.viewport_size().width.as_f32() - if docked { SIDEBAR_W } else { 0.0 };
         let panel_beside = self.right_panel_open && room - PANEL_W >= PANE_MIN_W;
         let panel_over = self.right_panel_open && !panel_beside;
+        let drawer = self.bottom_drawer(p, cx);
+        let status = self.status_bar(p, cx);
         if let Some(o) = &self.open {
+            let below = drawer.as_ref().map_or(0.0, |_| DRAWER_H)
+                + status.as_ref().map_or(0.0, |_| STATUS_H);
+            o.workspace
+                .update(cx, |w, cx| w.set_bottom_inset(below, cx));
             let inset = if panel_beside { PANEL_W } else { 0.0 };
             let sidebar_open = docked || self.overlay;
             let right_panel_open = self.right_panel_open;
@@ -1348,7 +1514,7 @@ impl Render for Shell {
             self.marked = true;
             window.on_next_frame(|_, cx| smoke::mark(cx, "window"));
         }
-        let root = h_flex()
+        let root = v_flex()
             .key_context("Shell")
             .track_focus(&self.focus)
             // Cmd goes up to the focused editor alone; the card may be over another pane.
@@ -1497,6 +1663,15 @@ impl Render for Shell {
                 this.sync_panel_state(window, cx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &ToggleBottomPanel, window, cx| {
+                this.close_finder(window, cx);
+                let open = !this.bottom_panel_open;
+                this.set_bottom_panel(open, window, cx);
+            }))
+            .on_action(cx.listener(|this, a: &OpenExtPane, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| w.open_ext_pane(&a.0, None, cx));
+            }))
             .on_action(cx.listener(Self::on_focus_sidebar))
             .on_action(cx.listener(Self::on_focus_editor))
             .on_action(cx.listener(Self::on_focus_right_panel))
@@ -1543,12 +1718,24 @@ impl Render for Shell {
                 }),
             )
             .relative();
-        let root = match &self.open {
-            Some(o) if docked => root
+        let main = |o: &Open| match drawer {
+            Some(drawer) => v_flex()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .child(div().flex().flex_1().min_h_0().child(o.workspace.clone()))
+                .child(drawer)
+                .into_any_element(),
+            None => o.workspace.clone().into_any_element(),
+        };
+        let row = h_flex().flex_1().w_full().min_h_0();
+        let mut overlay = None;
+        let row = match &self.open {
+            Some(o) if docked => row
                 .child(div().h_full().flex_none().child(o.sidebar.clone()))
-                .child(o.workspace.clone()),
-            Some(o) => root.child(o.workspace.clone()).when(self.overlay, |d| {
-                d.child(
+                .child(main(o)),
+            Some(o) => {
+                overlay = self.overlay.then(|| {
                     div()
                         .absolute()
                         .top_0()
@@ -1564,10 +1751,11 @@ impl Render for Shell {
                             spread_radius: px(0.0),
                             inset: false,
                         }])
-                        .child(o.sidebar.clone()),
-                )
-            }),
-            None => root.child(
+                        .child(o.sidebar.clone())
+                });
+                row.child(main(o))
+            }
+            None => row.child(
                 v_flex()
                     .size_full()
                     .child(
@@ -1580,8 +1768,12 @@ impl Render for Shell {
                     .child(crate::note_view::welcome(p)),
             ),
         };
+        let row = match &self.open {
+            Some(o) if panel_beside => row.child(o.right_panel.clone()),
+            _ => row,
+        };
+        let root = root.child(row).children(status).children(overlay);
         let root = match &self.open {
-            Some(o) if panel_beside => root.child(o.right_panel.clone()),
             Some(o) if panel_over => root.child(
                 div()
                     .absolute()

@@ -4,9 +4,10 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rnote_ext::{
-    CustomBlockOutput, DailyNoteSpec, ExtError, ExtHost, ExtRuntime, HostFuture, HttpRequest,
-    HttpResponse, KeyBindingSpec, ModuleSource, NoopHost, RNOTE_DTS, RuleDecision, WorkspaceAction,
-    strip_typescript_module,
+    CanvasShape, CustomBlockOutput, DailyNoteSpec, ExtError, ExtHost, ExtRuntime, HostFuture,
+    HttpRequest, HttpResponse, KeyBindingSpec, ModuleSource, NoopHost, PaneSpec, PanelSide,
+    PanelSpec, RNOTE_DTS, RuleDecision, StatusAlign, StatusSpec, SurfaceKind, UiNode,
+    WorkspaceAction, strip_typescript_module,
 };
 use serde_json::{Value, json};
 
@@ -1167,4 +1168,449 @@ export default defineConfig((app) => {
     );
     assert!(RNOTE_DTS.contains("export interface WorkspaceService"));
     assert!(RNOTE_DTS.contains("export const Workspace:"));
+}
+
+#[tokio::test]
+async fn surfaces_register_in_manifest_with_metadata() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let cfg = r#"
+import { defineConfig } from "rnote";
+
+export default defineConfig((app) => {
+  app.panel("stats", {
+    title: "Stats",
+    side: "bottom",
+    render: () => ({ kind: "text", text: "ok" }),
+  });
+  app.panel("default_side", {
+    title: "Default Side",
+    render: () => ({ kind: "divider" }),
+  });
+  app.pane("game", {
+    title: "Game",
+    tickMs: 5,
+    onKey: () => {},
+    onTick: () => {},
+    render: () => ({ kind: "text", text: "frame" }),
+  });
+  app.pane("slow_pane", {
+    title: "Slow",
+    tickMs: 999999,
+    render: () => ({ kind: "text", text: "slow" }),
+  });
+  app.status("clock", {
+    align: "left",
+    render: () => ({ kind: "badge", text: "12:00" }),
+  });
+  app.status("default_align", {
+    render: () => ({ kind: "badge", text: "ok" }),
+  });
+});
+"#;
+    let m = rt.reload_from_source(cfg, None).await.unwrap();
+    assert_eq!(
+        m.panels,
+        vec![
+            PanelSpec {
+                id: "stats".into(),
+                title: "Stats".into(),
+                side: PanelSide::Bottom,
+            },
+            PanelSpec {
+                id: "default_side".into(),
+                title: "Default Side".into(),
+                side: PanelSide::Right,
+            },
+        ]
+    );
+    assert_eq!(
+        m.panes,
+        vec![
+            PaneSpec {
+                id: "game".into(),
+                title: "Game".into(),
+                has_key: true,
+                tick_ms: Some(16),
+            },
+            PaneSpec {
+                id: "slow_pane".into(),
+                title: "Slow".into(),
+                has_key: false,
+                tick_ms: Some(60_000),
+            },
+        ]
+    );
+    assert_eq!(
+        m.statuses,
+        vec![
+            StatusSpec {
+                id: "clock".into(),
+                align: StatusAlign::Left,
+            },
+            StatusSpec {
+                id: "default_align".into(),
+                align: StatusAlign::Right,
+            },
+        ]
+    );
+    assert!(RNOTE_DTS.contains("toggleBottomPanel"));
+    assert!(RNOTE_DTS.contains("export type UiNode"));
+    assert!(RNOTE_DTS.contains("export type CanvasShape"));
+}
+
+#[tokio::test]
+async fn surfaces_render_ui_tree_canvas_and_handle_interactions() {
+    let host = Arc::new(MockHost::default());
+    let rt = ExtRuntime::new(host.clone()).await.unwrap();
+    let cfg = r##"
+import { defineConfig, Workspace } from "rnote";
+
+export default defineConfig((app) => {
+  let count = 0;
+  let lastKey = "";
+  let elapsed = 0;
+
+  app.panel("counter", {
+    title: "Counter",
+    side: "bottom",
+    onAction: function* (action, payload: { delta?: number } | null) {
+      if (action === "inc") {
+        count += payload && payload.delta ? payload.delta : 1;
+      } else if (action === "toggle") {
+        const ws = yield* Workspace;
+        yield* ws.toggleBottomPanel(false);
+      }
+    },
+    render: (ctx: { notePath: string }) => ({
+      kind: "col",
+      gap: 4,
+      children: [
+        {
+          kind: "row",
+          gap: 8,
+          children: [
+            { kind: "text", text: `${ctx.notePath}:${count}`, bold: true, muted: false, mono: true },
+            { kind: "badge", text: "live", tone: "accent" },
+            { kind: "button", label: "+2", action: "inc", payload: { delta: 2 } },
+          ],
+        },
+        { kind: "divider" },
+        { kind: "link", label: "Open", path: "notes/a.md" },
+        { kind: "kv", entries: [["count", String(count)]] },
+        { kind: "list", items: ["one", "two"] },
+        {
+          kind: "table",
+          columns: ["k", "v"],
+          rows: [["count", String(count)]],
+          links: ["notes/a.md"],
+        },
+      ],
+    }),
+  });
+
+  app.pane("canvas_demo", {
+    title: "Canvas",
+    tickMs: 16,
+    onKey: (key: string) => {
+      lastKey = key;
+      if (key === "space") count += 10;
+    },
+    onTick: (dtMs: number) => {
+      elapsed += dtMs;
+    },
+    render: () => {
+      const pixels = new Uint8Array([
+        255, 0, 0, 255,   0, 255, 0, 255,
+        0, 0, 255, 255,   255, 255, 255, 255,
+      ]);
+      return {
+        kind: "canvas",
+        width: 2,
+        height: 2,
+        shapes: [
+          { kind: "rect", x: 0, y: 0, w: 2, h: 2, fill: "#112233", stroke: "#ffffff", strokeWidth: 1 },
+          { kind: "line", x1: 0, y1: 0, x2: 2, y2: 2, stroke: "#ff0000", strokeWidth: 0.5 },
+          { kind: "circle", cx: 1, cy: 1, r: 1, fill: "#00ff00" },
+          { kind: "text", x: 0, y: 1, text: `${lastKey}:${Math.round(elapsed)}:${count}`, color: "#ffffff", size: 12 },
+        ],
+        rgba: pixels,
+      };
+    },
+  });
+
+  app.status("badge", {
+    align: "right",
+    onAction: (action: string) => {
+      if (action === "reset") count = 0;
+    },
+    render: () => ({ kind: "text", text: `c=${count}` }),
+  });
+});
+"##;
+    rt.reload_from_source(cfg, None).await.unwrap();
+
+    let node = rt
+        .render_surface(
+            SurfaceKind::Panel,
+            "counter",
+            json!({ "notePath": "n.md" }),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        node,
+        UiNode::Col {
+            gap: 4.0,
+            children: vec![
+                UiNode::Row {
+                    gap: 8.0,
+                    children: vec![
+                        UiNode::Text {
+                            text: "n.md:0".into(),
+                            muted: false,
+                            bold: true,
+                            mono: true,
+                        },
+                        UiNode::Badge {
+                            text: "live".into(),
+                            tone: Some("accent".into()),
+                        },
+                        UiNode::Button {
+                            label: "+2".into(),
+                            action: "inc".into(),
+                            payload: Some(json!({ "delta": 2 })),
+                        },
+                    ],
+                },
+                UiNode::Divider,
+                UiNode::Link {
+                    label: "Open".into(),
+                    path: "notes/a.md".into(),
+                },
+                UiNode::Kv {
+                    entries: vec![("count".into(), "0".into())],
+                },
+                UiNode::List {
+                    items: vec!["one".into(), "two".into()],
+                },
+                UiNode::Table {
+                    columns: vec!["k".into(), "v".into()],
+                    rows: vec![vec!["count".into(), "0".into()]],
+                    links: vec![Some("notes/a.md".into())],
+                },
+            ],
+        }
+    );
+
+    rt.dispatch_surface_action(
+        SurfaceKind::Panel,
+        "counter",
+        "inc",
+        json!({ "delta": 2 }),
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    rt.dispatch_surface_action(
+        SurfaceKind::Panel,
+        "counter",
+        "toggle",
+        Value::Null,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        *host.workspace_actions.lock().unwrap(),
+        vec![WorkspaceAction::ToggleBottomPanel { open: Some(false) }]
+    );
+
+    rt.dispatch_surface_key("canvas_demo", "space", Duration::from_secs(2))
+        .await
+        .unwrap();
+    rt.tick_surface("canvas_demo", 16.0, Duration::from_secs(2))
+        .await
+        .unwrap();
+
+    let canvas = rt
+        .render_surface(
+            SurfaceKind::Pane,
+            "canvas_demo",
+            Value::Null,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        canvas,
+        UiNode::Canvas {
+            width: 2,
+            height: 2,
+            shapes: vec![
+                CanvasShape::Rect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 2.0,
+                    h: 2.0,
+                    fill: Some("#112233".into()),
+                    stroke: Some("#ffffff".into()),
+                    stroke_width: Some(1.0),
+                },
+                CanvasShape::Line {
+                    x1: 0.0,
+                    y1: 0.0,
+                    x2: 2.0,
+                    y2: 2.0,
+                    stroke: Some("#ff0000".into()),
+                    stroke_width: Some(0.5),
+                },
+                CanvasShape::Circle {
+                    cx: 1.0,
+                    cy: 1.0,
+                    r: 1.0,
+                    fill: Some("#00ff00".into()),
+                    stroke: None,
+                    stroke_width: None,
+                },
+                CanvasShape::Text {
+                    x: 0.0,
+                    y: 1.0,
+                    text: "space:16:12".into(),
+                    color: Some("#ffffff".into()),
+                    size: Some(12.0),
+                },
+            ],
+            rgba: Some(vec![
+                255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+            ]),
+        }
+    );
+
+    let status_before = rt
+        .render_surface(
+            SurfaceKind::Status,
+            "badge",
+            Value::Null,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        status_before,
+        UiNode::Text {
+            text: "c=12".into(),
+            muted: false,
+            bold: false,
+            mono: false,
+        }
+    );
+    rt.dispatch_surface_action(
+        SurfaceKind::Status,
+        "badge",
+        "reset",
+        Value::Null,
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+    let status_after = rt
+        .render_surface(
+            SurfaceKind::Status,
+            "badge",
+            Value::Null,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        status_after,
+        UiNode::Text {
+            text: "c=0".into(),
+            muted: false,
+            bold: false,
+            mono: false,
+        }
+    );
+}
+
+#[tokio::test]
+async fn surface_parser_enforces_canvas_depth_and_float_bounds() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let cfg = r#"
+import { defineConfig } from "rnote";
+
+export default defineConfig((app) => {
+  app.pane("too_big", {
+    title: "Big",
+    render: () => ({ kind: "canvas", width: 513, height: 10, shapes: [] }),
+  });
+  app.pane("bad_rgba", {
+    title: "Bad RGBA",
+    render: () => ({ kind: "canvas", width: 2, height: 2, shapes: [], rgba: new Uint8Array(8) }),
+  });
+  app.pane("ab_rgba", {
+    title: "ArrayBuffer RGBA",
+    render: () => {
+      const buf = new ArrayBuffer(4);
+      new Uint8Array(buf).set([1, 2, 3, 4]);
+      return { kind: "canvas", width: 1, height: 1, shapes: [], rgba: buf };
+    },
+  });
+  app.pane("nan_shape", {
+    title: "NaN",
+    render: () => ({
+      kind: "canvas",
+      width: 4,
+      height: 4,
+      shapes: [{ kind: "rect", x: NaN, y: 0, w: 1, h: 1 }],
+    }),
+  });
+  app.pane("neg_dim", {
+    title: "Neg",
+    render: () => ({ kind: "canvas", width: -4, height: 4, shapes: [] }),
+  });
+  app.pane("deep", {
+    title: "Deep",
+    render: () => {
+      let node = { kind: "text", text: "leaf" };
+      for (let i = 0; i < 12; i++) {
+        node = { kind: "col", gap: 0, children: [node] };
+      }
+      return node;
+    },
+  });
+});
+"#;
+    rt.reload_from_source(cfg, None).await.unwrap();
+
+    for id in ["too_big", "bad_rgba", "nan_shape", "neg_dim", "deep"] {
+        let err = rt
+            .render_surface(SurfaceKind::Pane, id, Value::Null, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ExtError::Output(_)),
+            "expected ExtError::Output for {id}, got: {err:?}"
+        );
+    }
+
+    let ok_ab = rt
+        .render_surface(
+            SurfaceKind::Pane,
+            "ab_rgba",
+            Value::Null,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ok_ab,
+        UiNode::Canvas {
+            width: 1,
+            height: 1,
+            shapes: vec![],
+            rgba: Some(vec![1, 2, 3, 4]),
+        }
+    );
 }

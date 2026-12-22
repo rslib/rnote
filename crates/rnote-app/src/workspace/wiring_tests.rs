@@ -12,6 +12,7 @@ use gpui_kit::{
     VisualTestContext, WindowHandle,
 };
 use rnote_client::proto::{ChangeRecord, Event, Presence, Suggestion};
+use rnote_ext::{PanelSide, StatusAlign};
 
 use super::windows::{draw, setup_at, window_at};
 use super::*;
@@ -2695,4 +2696,171 @@ fn ext_command_controls_workspace_layout_and_reads_state(cx: &mut TestAppContext
     wait(&d, cx, "missing custom pane notice", |cx| {
         notice(&d, cx).as_deref() == Some("Custom pane \"outline\" is not registered.")
     });
+}
+
+fn surface_vault(config: &str, cx: &mut TestAppContext) -> Dir {
+    cx.executor().allow_parking();
+    let d = dir_vault(&[("A.md", "# A\n")], cx);
+    std::fs::create_dir_all(d.root.join(".rnote")).unwrap();
+    std::fs::write(d.root.join(".rnote/config.ts"), config).unwrap();
+    d.ws.update(cx, |w, cx| w.reload_extensions(cx));
+    d
+}
+
+fn pane_text(d: &Dir, cx: &mut TestAppContext) -> Option<String> {
+    cx.read(|cx| {
+        let view = d.ws.read(cx).ext_pane_views().next()?;
+        match view.read(cx).node()? {
+            rnote_ext::UiNode::Col { children, .. } => match children.first()? {
+                rnote_ext::UiNode::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            },
+            _ => None,
+        }
+    })
+}
+
+#[gpui_kit::test]
+fn extension_pane_opens_renders_and_handles_button_action(cx: &mut TestAppContext) {
+    let d = surface_vault(
+        r#"import { defineConfig, Workspace } from "rnote";
+        export default defineConfig((app) => {
+            let count = 0;
+            app.pane("counter", {
+                title: "Counter",
+                onAction: (action: string) => {
+                    if (action === "inc") count += 1;
+                },
+                render: () => ({
+                    kind: "col",
+                    children: [
+                        { kind: "text", text: `Count: ${count}` },
+                        { kind: "button", label: "Add", action: "inc" },
+                    ],
+                }),
+            });
+            app.command("open", function* () {
+                const ws = yield* Workspace;
+                yield* ws.openPane("counter");
+            });
+        });"#,
+        cx,
+    );
+    wait(&d, cx, "the command", |cx| {
+        d.ws.read_with(cx, |w, _| w.ext_commands() == ["open"])
+    });
+    d.ws.update(cx, |w, cx| w.run_ext_command("open".into(), cx));
+    wait(&d, cx, "the first render", |cx| {
+        pane_text(&d, cx).as_deref() == Some("Count: 0")
+    });
+    assert_eq!(
+        d.ws.read_with(cx, |w, _| w.current().map(str::to_string))
+            .as_deref(),
+        Some("ext-pane:counter")
+    );
+    assert!(cx.read(|cx| !d.vault.read(cx).notes.contains_key("ext-pane:counter")));
+
+    let view =
+        d.ws.read_with(cx, |w, _| w.ext_pane_views().next().unwrap().clone());
+    view.update(cx, |_, cx| {
+        cx.emit(crate::ext_surface::ExtSurfaceEvent::Action {
+            action: "inc".into(),
+            payload: serde_json::Value::Null,
+        })
+    });
+    wait(&d, cx, "the second render", |cx| {
+        pane_text(&d, cx).as_deref() == Some("Count: 1")
+    });
+
+    d.ws.update(cx, |w, cx| w.close_tab(cx));
+    draw(d.w, cx);
+    assert_eq!(d.ws.read_with(cx, |w, _| w.ext_pane_views().count()), 0);
+}
+
+#[gpui_kit::test]
+fn extension_panel_and_status_manifest_register_for_sides_and_align(cx: &mut TestAppContext) {
+    let d = surface_vault(
+        r#"import { defineConfig } from "rnote";
+        export default defineConfig((app) => {
+            for (const side of ["left", "right", "bottom"] as const) {
+                app.panel(side, {
+                    title: side,
+                    side,
+                    render: () => ({ kind: "text", text: side }),
+                });
+            }
+            app.status("l", { align: "left", render: () => ({ kind: "text", text: "l" }) });
+            app.status("r", { render: () => ({ kind: "badge", text: "r" }) });
+        });"#,
+        cx,
+    );
+    wait(&d, cx, "the docked surfaces", |cx| {
+        d.ws.read_with(cx, |w, cx| {
+            let shown =
+                |v: &Entity<crate::ext_surface::ExtSurfaceView>| v.read(cx).node().is_some();
+            w.ext_statuses().len() == 2
+                && w.ext_statuses().iter().all(|(_, v)| shown(v))
+                && [PanelSide::Left, PanelSide::Right, PanelSide::Bottom]
+                    .into_iter()
+                    .all(|side| {
+                        let at = w.ext_panels(side);
+                        at.len() == 1 && shown(&at[0].1)
+                    })
+        })
+    });
+    d.ws.read_with(cx, |w, _| {
+        assert_eq!(w.ext_statuses()[0].0.align, StatusAlign::Left);
+        assert_eq!(w.ext_statuses()[1].0.align, StatusAlign::Right);
+    });
+
+    cx.update_window(d.w.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(crate::actions::ToggleBottomPanel), cx);
+        window.dispatch_action(Box::new(crate::actions::ToggleRightPanel), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    draw(d.w, cx);
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    for part in ["bottom-drawer", "status-bar", "panel-ext-right"] {
+        assert!(vcx.debug_bounds(part).is_some(), "{part} shows");
+    }
+    let close = vcx.debug_bounds("drawer-close").unwrap().center();
+    vcx.simulate_click(close, Modifiers::default());
+    draw(d.w, cx);
+    assert!(vcx.debug_bounds("bottom-drawer").is_none());
+}
+
+#[gpui_kit::test]
+fn an_extension_pane_with_a_tick_renders_again_on_each_tick(cx: &mut TestAppContext) {
+    let d = surface_vault(
+        r#"import { defineConfig } from "rnote";
+        export default defineConfig((app) => {
+            let ticks = 0;
+            app.pane("clock", {
+                title: "Clock",
+                tickMs: 50,
+                onTick: () => {
+                    ticks += 1;
+                },
+                render: () => ({
+                    kind: "col",
+                    children: [{ kind: "text", text: ticks > 0 ? "ticked" : "new" }],
+                }),
+            });
+        });"#,
+        cx,
+    );
+    wait(&d, cx, "the manifest", |cx| {
+        d.ws.read_with(cx, |w, _| !w.ext_pane_specs().is_empty())
+    });
+    d.ws.update(cx, |w, cx| w.open_ext_pane("clock", None, cx));
+    wait(&d, cx, "a tick", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        pane_text(&d, cx).as_deref() == Some("ticked")
+    });
+    d.ws.update(cx, |w, cx| w.open_ext_pane("nope", None, cx));
+    assert_eq!(
+        notice(&d, cx).as_deref(),
+        Some("Custom pane \"nope\" is not registered.")
+    );
 }
