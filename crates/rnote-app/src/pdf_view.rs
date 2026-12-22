@@ -434,6 +434,29 @@ impl PdfView {
         cx.notify();
     }
 
+    /// Sets the comment of highlight `id` and saves when that changes it. An open
+    /// popover on it closes, so its field does not write the old text back.
+    pub fn set_highlight_comment(
+        &mut self,
+        id: &str,
+        comment: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if matches!(&self.popup, Some(Popup { target: PopupTarget::Saved { id: open, .. }, .. }) if open == id)
+        {
+            self.close_popup(cx);
+        }
+        let Some(hl) = self.highlights.iter_mut().find(|h| h.id == id) else {
+            return;
+        };
+        if hl.comment == comment {
+            return;
+        }
+        hl.comment = comment;
+        self.save(cx);
+        cx.notify();
+    }
+
     pub fn outline(&self) -> &[OutlineEntry] {
         self.meta.as_ref().map_or(&[], |m| &m.outline)
     }
@@ -2232,6 +2255,37 @@ mod tests {
         press("pdf-delete", cx);
         assert!(highlights(&view, cx).is_empty());
         assert!(parse_highlights(&saved(&view, &log, cx)).is_empty());
+    }
+
+    #[gpui_kit::test]
+    fn a_comment_set_from_outside_saves_once_and_closes_its_popover(cx: &mut TestAppContext) {
+        let (_dir, path) = pdf_on_disk();
+        let (view, log, cx) = open_logged(path, cx);
+        view.update(cx, |v, cx| {
+            v.set_highlights(vec![area_on_page_1("hl-1")], cx)
+        });
+        draw(cx);
+        let at = on_page(0.4, 0.6, cx);
+        cx.simulate_click(at, Modifiers::default());
+        draw(cx);
+        assert!(cx.debug_bounds("pdf-comment").is_some());
+
+        view.update(cx, |v, cx| {
+            v.set_highlight_comment("hl-1", Some("from the panel".into()), cx)
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("pdf-comment").is_none(), "no stale field");
+        let held = highlights(&view, cx);
+        assert_eq!(held[0].comment.as_deref(), Some("from the panel"));
+        saved(&view, &log, cx);
+
+        let count = log.borrow().len();
+        view.update(cx, |v, cx| {
+            v.set_highlight_comment("hl-1", Some("from the panel".into()), cx);
+            v.set_highlight_comment("hl-gone", Some("nothing".into()), cx);
+        });
+        draw(cx);
+        assert_eq!(log.borrow().len(), count);
     }
 
     #[gpui_kit::test]

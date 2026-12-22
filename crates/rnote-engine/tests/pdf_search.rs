@@ -427,3 +427,56 @@ fn highlights_sidecar_is_tracked_as_text_without_polluting_note_search_and_moves
     assert!(root.join(&side_rel).exists());
     assert!(!root.join(&moved_side).exists());
 }
+
+#[test]
+fn deleting_a_pdf_also_deletes_its_sidecar_and_rollback_restores_both() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap().join("vault");
+    let data = d.path().join("data");
+    fs::create_dir_all(root.join("papers")).unwrap();
+    let pdf_rel = "papers/sample.pdf";
+    let side_rel = rnote_pdf::sidecar_path(pdf_rel);
+    let pdf_bytes = build_pdf(&["quantum sample"]);
+    let payload = r#"{"version":1,"highlights":[{"id":"hl-abcdef","page":1,"kind":"text","color":"yellow","rects":[[0.1,0.1,0.2,0.03]],"quote":"quantum"}]}"#;
+    let who = rnote_engine::Who::app();
+
+    fs::write(root.join(pdf_rel), &pdf_bytes).unwrap();
+    let v = Vault::open(&root, &data).unwrap();
+    v.pass_quick().unwrap();
+    v.create(&side_rel, payload.as_bytes(), &who).unwrap();
+    assert!(root.join(pdf_rel).exists());
+    assert!(root.join(&side_rel).exists());
+
+    let del = v.delete(pdf_rel, None, &who).unwrap();
+    assert!(!root.join(pdf_rel).exists());
+    assert!(!root.join(&side_rel).exists());
+    assert!(v.index.file(pdf_rel).unwrap().is_none());
+    assert!(v.index.file(&side_rel).unwrap().is_none());
+
+    let pdf_rec = v
+        .history
+        .get(del.record)
+        .unwrap()
+        .expect("pdf delete record");
+    let group = pdf_rec.group.expect("grouped delete");
+    let side_rec = v
+        .history(Some(&side_rel), 10, &who)
+        .unwrap()
+        .into_iter()
+        .next()
+        .expect("sidecar delete record");
+    assert_eq!(side_rec.group, Some(group));
+
+    v.rollback(del.record, &who).unwrap();
+    assert_eq!(fs::read(root.join(pdf_rel)).unwrap(), pdf_bytes);
+    assert_eq!(fs::read_to_string(root.join(&side_rel)).unwrap(), payload);
+    assert!(v.index.file(pdf_rel).unwrap().is_some());
+    assert!(v.index.file(&side_rel).unwrap().is_some());
+
+    let bare_pdf = "papers/bare.pdf";
+    fs::write(root.join(bare_pdf), build_pdf(&["no sidecar"])).unwrap();
+    v.observe(bare_pdf).unwrap();
+    let bare_del = v.delete(bare_pdf, None, &who).unwrap();
+    assert!(!root.join(bare_pdf).exists());
+    assert_eq!(v.history.get(bare_del.record).unwrap().unwrap().group, None);
+}

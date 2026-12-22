@@ -3,6 +3,7 @@
 
 use std::collections::HashSet;
 
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -54,6 +55,25 @@ pub enum RightPanelEvent {
     SearchTag(String),
     JumpToLine(usize),
     OpenLink(String),
+}
+
+/// An edit made in [`RightPanel`], which the workspace applies to the target PDF view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelEvent {
+    EditHighlightComment {
+        view: Entity<PdfView>,
+        id: String,
+        comment: Option<String>,
+    },
+}
+
+/// The open comment field of one highlight of one PDF view.
+struct CommentEdit {
+    view: Entity<PdfView>,
+    id: String,
+    input: Entity<InputState>,
+    initial: String,
+    _events: Subscription,
 }
 
 /// Active tab of [`RightPanel`].
@@ -140,6 +160,7 @@ pub struct RightPanel {
     tab: PanelTab,
     /// The one color the Highlights tab lists; `None` lists all.
     color: Option<HighlightColor>,
+    note: Option<CommentEdit>,
     focus: FocusHandle,
     tags: Vec<String>,
     tags_stale: bool,
@@ -172,6 +193,7 @@ impl Focusable for RightPanel {
 }
 
 impl EventEmitter<RightPanelEvent> for RightPanel {}
+impl EventEmitter<PanelEvent> for RightPanel {}
 
 impl RightPanel {
     /// Creates a panel observing `vault` and `workspace` for changes.
@@ -187,8 +209,14 @@ impl RightPanel {
             }
             cx.notify();
         });
+        let panel_entity = cx.entity();
+        workspace.update(cx, |_, cx| {
+            cx.subscribe(&panel_entity, Workspace::on_panel_event)
+                .detach();
+        });
         let ws_sub = cx.observe(&workspace, |this, _, cx| {
             this.watch_editor(cx);
+            this.drop_stale_note(cx);
             cx.notify();
         });
         let (last_tree_rev, last_recent_id) = {
@@ -200,6 +228,7 @@ impl RightPanel {
             workspace,
             tab: PanelTab::default(),
             color: None,
+            note: None,
             focus: cx.focus_handle(),
             tags: Vec::new(),
             tags_stale: true,
@@ -228,6 +257,9 @@ impl RightPanel {
 
     /// Switches the active tab and schedules a redraw.
     pub fn set_tab(&mut self, tab: PanelTab, cx: &mut Context<Self>) {
+        if tab != PanelTab::Highlights {
+            self.commit_note(cx);
+        }
         self.tab = tab;
         if tab == PanelTab::Tags {
             self.tags_stale = true;
@@ -459,6 +491,115 @@ impl RightPanel {
             .into_any_element()
     }
 
+    /// Opens the comment field of highlight `id` of `view`, after the one now open commits.
+    fn edit_note(
+        &mut self,
+        view: Entity<PdfView>,
+        id: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(note) = &self.note
+            && note.view == view
+            && note.id == id
+        {
+            window.focus(&note.input.focus_handle(cx), cx);
+            return;
+        }
+        self.commit_note(cx);
+        let Some(comment) = view
+            .read(cx)
+            .highlights()
+            .iter()
+            .find(|h| h.id == id)
+            .map(|h| h.comment.clone().unwrap_or_default())
+        else {
+            return;
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Add comment..."));
+        input.update(cx, |s, cx| s.set_value(comment, window, cx));
+        let initial = input.read(cx).value().to_string();
+        let events = cx.subscribe_in(
+            &input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => this.close_note(true, window, cx),
+                InputEvent::Blur => this.commit_note(cx),
+                _ => {}
+            },
+        );
+        window.focus(&input.focus_handle(cx), cx);
+        self.note = Some(CommentEdit {
+            view,
+            id,
+            input,
+            initial,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    /// Enter or Escape: the field goes, with or without its text, and the PDF takes
+    /// the keyboard.
+    fn close_note(&mut self, keep: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(view) = self.note.as_ref().map(|n| n.view.clone()) else {
+            return;
+        };
+        if keep {
+            self.commit_note(cx);
+        }
+        self.note = None;
+        window.focus(&view.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    /// Closes the comment field and sends the text that the user changed.
+    fn commit_note(&mut self, cx: &mut Context<Self>) {
+        let Some(note) = self.note.take() else {
+            return;
+        };
+        cx.notify();
+        if !note
+            .view
+            .read(cx)
+            .highlights()
+            .iter()
+            .any(|h| h.id == note.id)
+        {
+            return;
+        }
+        let value = note.input.read(cx).value();
+        // An untouched field must not write over a comment that changed since it opened.
+        if value.as_ref() == note.initial {
+            return;
+        }
+        let value = value.trim();
+        cx.emit(PanelEvent::EditHighlightComment {
+            view: note.view,
+            id: note.id,
+            comment: (!value.is_empty()).then(|| value.to_string()),
+        });
+    }
+
+    /// Commits the comment field when its PDF loses focus, or drops it unsaved if its
+    /// highlight was deleted.
+    fn drop_stale_note(&mut self, cx: &mut Context<Self>) {
+        let Some(note) = self.note.as_ref() else {
+            return;
+        };
+        if !note
+            .view
+            .read(cx)
+            .highlights()
+            .iter()
+            .any(|h| h.id == note.id)
+        {
+            self.note = None;
+        } else if self.workspace.read(cx).active_pdf().as_ref() != Some(&note.view) {
+            self.commit_note(cx);
+        }
+    }
+
     fn render_highlights(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
         let none = "No highlights yet. Drag on the PDF to highlight.";
         let Some(view) = self.workspace.read(cx).active_pdf() else {
@@ -555,6 +696,8 @@ impl RightPanel {
             }))
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
+                // The filter can hide the row whose field is open.
+                this.commit_note(cx);
                 this.color = color;
                 cx.notify();
             }))
@@ -589,6 +732,60 @@ impl RightPanel {
             cx.write_to_clipboard(ClipboardItem::new_string(link.clone()));
             cx.stop_propagation();
         });
+        let editor = self
+            .note
+            .as_ref()
+            .filter(|n| n.view == *view && n.id == h.id)
+            .map(|n| n.input.clone());
+        let edit = || {
+            let (view, id) = (view.clone(), h.id.clone());
+            cx.listener(move |this, _: &ClickEvent, window, cx| {
+                this.edit_note(view.clone(), id.clone(), window, cx);
+            })
+        };
+        let label = match h.comment {
+            Some(_) => "Edit",
+            None => "Note",
+        };
+        let open = edit();
+        let note = action("panel-highlight-note", label).on_click(move |ev, window, cx| {
+            open(ev, window, cx);
+            cx.stop_propagation();
+        });
+        let comment = match editor {
+            Some(input) => Some(
+                div()
+                    .id(("panel-highlight-field", i))
+                    .debug_selector(move || format!("panel-highlight-field-{i}"))
+                    .w_full()
+                    .border_b_1()
+                    .border_color(fill(p.hairline))
+                    // A click in the field must not jump to the highlight.
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_action(cx.listener(|this, _: &Escape, window, cx| {
+                        this.close_note(false, window, cx)
+                    }))
+                    .child(
+                        Input::new(&input)
+                            .appearance(false)
+                            .bordered(false)
+                            .focus_bordered(false)
+                            .p_0()
+                            .text_color(fill(p.ink)),
+                    ),
+            ),
+            None => h.comment.map(|c| {
+                div()
+                    .id(("panel-highlight-comment", i))
+                    .debug_selector(move || format!("panel-highlight-comment-{i}"))
+                    .italic()
+                    .line_clamp(3)
+                    .text_color(fill(p.muted))
+                    .child(c)
+                    // No stop: the row then jumps to the highlight being noted.
+                    .on_click(edit())
+            }),
+        };
         let (id, view) = (h.id.clone(), view.clone());
         let delete = action("panel-highlight-delete", "Delete").on_click(move |_, _, cx| {
             view.update(cx, |v, cx| v.delete_highlight(&id, cx));
@@ -606,13 +803,7 @@ impl RightPanel {
                     .when(area, |d| d.text_color(fill(p.muted)))
                     .child(quote),
             )
-            .children(h.comment.map(|c| {
-                div()
-                    .italic()
-                    .line_clamp(3)
-                    .text_color(fill(p.muted))
-                    .child(c)
-            }))
+            .children(comment)
             .child(
                 h_flex()
                     .w_full()
@@ -620,6 +811,7 @@ impl RightPanel {
                     .text_size(px(SMALL_PX))
                     .text_color(fill(p.muted))
                     .child(div().flex_1().child(format!("p. {}", h.page)))
+                    .child(note)
                     .child(copy)
                     .child(delete),
             );

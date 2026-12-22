@@ -454,7 +454,10 @@ impl Vault {
             self.history.drop_record(id)?;
             return Err(conflict(rel, "the note changed during the delete"));
         }
-        fs::remove_file(&full)?;
+        if let Err(e) = fs::remove_file(&full) {
+            let _ = self.history.drop_record(id);
+            return Err(e.into());
+        }
         sync_dir(parent(&full))?;
         self.finish(id, State::Done, || self.index.remove(&[rel.to_string()]))?;
         Ok(id)
@@ -785,14 +788,44 @@ impl Vault {
     }
 
     /// Deletes a file; with `base`, only while it still hashes to it.
+    /// A PDF delete also removes its hidden highlights sidecar in the same group.
     pub fn delete(&self, rel: &str, base: Option<Hash>, who: &Who) -> Result<Change> {
         who.check(&self.rules, rel, Action::Delete)?;
-        let id = {
+        let (id, rollback_err) = {
             let _w = self.lock();
-            let id = self.do_delete(rel, base, None, who)?;
+            let sidecar = if rnote_pdf::is_pdf_path(rel) {
+                let s = rnote_pdf::sidecar_path(rel);
+                if self.exists_exact(&s)? {
+                    who.check(&self.rules, &s, Action::Delete)?;
+                    self.full(&s)?;
+                    // Verify the sidecar can be opened safely without symlinks before deleting the PDF.
+                    open_in_vault(&self.root, &s)?;
+                    Some(s)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let group = sidecar
+                .is_some()
+                .then(|| self.history.new_group())
+                .transpose()?;
+            let id = self.do_delete(rel, base, group, who)?;
             self.clear_suggestions_for(&[rel]);
-            id
+            let mut rollback_err = None;
+            if let Some(s) = &sidecar {
+                match self.do_delete(s, None, group, who) {
+                    Ok(_) => self.clear_suggestions_for(&[s]),
+                    Err(e) => rollback_err = Some(e),
+                }
+            }
+            (id, rollback_err)
         };
+        if let Some(err) = rollback_err {
+            self.rollback(id, &Who::app())?;
+            return Err(err);
+        }
         self.after_write();
         Ok(Change {
             record: id,

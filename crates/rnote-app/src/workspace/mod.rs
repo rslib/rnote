@@ -10,6 +10,7 @@ pub(crate) mod windows;
 #[cfg(test)]
 mod wiring_tests;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
@@ -40,6 +41,7 @@ use crate::history_view::{self, DiffKind, DiffLine, line_diff};
 use crate::note_view::{
     self, AddKind, PropEditView, PropIntent, PropsHead, PropsStrip, StartAction, TitleHead,
 };
+use crate::panel::{PanelEvent, RightPanel};
 use crate::pdf_view::{PdfView, PdfViewEvent};
 use crate::peek::{EDITOR_PEEK, Peek, card_place, peeker};
 use crate::sidebar;
@@ -434,6 +436,17 @@ pub(crate) fn read_vault_head(
 pub(crate) fn find_highlight(root: &std::path::Path, pdf: &str, id: &str) -> Option<PdfHighlight> {
     let text = read_vault_head(root, &sidecar_path(pdf), SIDECAR_MAX_BYTES)?;
     parse_highlights(&text).into_iter().find(|h| h.id == id)
+}
+
+/// The file that opening `path` shows: a highlights sidecar stands for its PDF.
+fn shown_path(path: &str) -> Cow<'_, str> {
+    if !rnote_pdf::is_highlights_sidecar(path) {
+        return path.into();
+    }
+    let (dir, name) = path.split_at(path.rfind('/').map_or(0, |i| i + 1));
+    let pdf = name.strip_prefix('.').unwrap_or(name);
+    let pdf = pdf.strip_suffix(".highlights.json").unwrap_or(pdf);
+    format!("{dir}{pdf}").into()
 }
 
 /// True when a write over the sidecar `text` loses no highlight or unknown field.
@@ -879,8 +892,9 @@ impl Workspace {
         }
     }
 
-    /// Opens `path` in the focused pane.
+    /// Opens `path` in the focused pane; a highlights sidecar opens its PDF.
     pub fn open_note(&mut self, path: &str, cx: &mut Context<Self>) {
+        let path = &shown_path(path);
         self.focus_note = true;
         self.layout.open(path);
         self.layout.keep(self.layout.focused, path);
@@ -891,6 +905,7 @@ impl Workspace {
     /// A single click on a note in a list: opens it as the preview tab, which the next
     /// single click replaces. `open_note` keeps it.
     pub fn preview_note(&mut self, path: &str, cx: &mut Context<Self>) {
+        let path = &shown_path(path);
         self.focus_note = true;
         self.layout.open_preview(path);
         self.vault.update(cx, |v, cx| v.opened(path, cx));
@@ -2483,7 +2498,10 @@ impl Workspace {
                 Some(NoteBody::Text(t, _)) => Some(t.to_string()),
                 _ => vault_files::read_in_vault(std::path::Path::new(&vault.path), side).ok(),
             };
-            if existing.is_some_and(|t| !keeps_all_highlights(&t)) {
+            if existing
+                .as_deref()
+                .is_some_and(|t| !keeps_all_highlights(t))
+            {
                 let msg = format!(
                     "{side} has highlights that rnote cannot read, so the change was not saved."
                 );
@@ -2641,6 +2659,17 @@ impl Workspace {
         let key = (self.layout.focused, path.to_string());
         let view = self.pdf_view(&key, cx);
         view.update(cx, |v, cx| v.jump_to_page(page, cx));
+    }
+
+    /// Applies an edit made in the right panel to its target PDF view.
+    pub(crate) fn on_panel_event(
+        &mut self,
+        _: Entity<RightPanel>,
+        ev: &PanelEvent,
+        cx: &mut Context<Self>,
+    ) {
+        let PanelEvent::EditHighlightComment { view, id, comment } = ev;
+        view.update(cx, |v, cx| v.set_highlight_comment(id, comment.clone(), cx));
     }
 
     /// Scrolls the PDF of the focused pane to highlight `id` and marks it.

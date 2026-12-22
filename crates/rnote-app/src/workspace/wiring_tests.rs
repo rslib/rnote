@@ -1,12 +1,14 @@
 //! Links to headings and blocks, source mode, attachments, daily notes and templates,
 //! on a vault folder that is real, so the files they write can be read back.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui_kit::{
-    Bounds, Entity, Modifiers, MouseButton, MouseDownEvent, Pixels, TestAppContext,
+    Bounds, Entity, Focusable, Modifiers, MouseButton, MouseDownEvent, Pixels, TestAppContext,
     VisualTestContext, WindowHandle,
 };
 use rnote_client::proto::{ChangeRecord, Event, Presence, Suggestion};
@@ -16,7 +18,9 @@ use super::*;
 use crate::editor::{MarginKind, MarginMark};
 use crate::graph_view::GRAPH_PATH;
 use crate::panel::{PanelTab, RightPanel};
+use crate::pdf_view::{PdfView, PdfViewEvent};
 use crate::shell::Shell;
+use crate::sidebar::Sidebar;
 use crate::vault::text_hash;
 
 struct Dir {
@@ -1699,6 +1703,200 @@ fn the_highlights_tab_lists_filters_jumps_copies_and_deletes(cx: &mut TestAppCon
     redraw(vcx);
     assert!(vcx.debug_bounds("panel-tab-Highlights").is_none());
     assert!(vcx.debug_bounds("panel-tab-Graph").is_some());
+}
+
+type Saves = Rc<RefCell<Vec<String>>>;
+
+/// The Highlights tab of the open `doc.pdf`, with each sidecar its view asks to save.
+fn highlights_tab<'a>(
+    d: &Dir,
+    cx: &'a mut TestAppContext,
+) -> (
+    Entity<PdfView>,
+    Saves,
+    Entity<RightPanel>,
+    &'a mut VisualTestContext,
+) {
+    d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(d.w, cx);
+    let view = pdf_view(d, cx);
+    until_pdf_opens(d, &view, cx);
+    let saves = Saves::default();
+    let log = saves.clone();
+    cx.update(|cx| {
+        cx.subscribe(&view, move |_, ev: &PdfViewEvent, _| {
+            let PdfViewEvent::SaveHighlights { content, .. } = ev;
+            log.borrow_mut().push(content.clone());
+        })
+        .detach();
+    });
+    let (panel, vcx) = panel_window(d, cx);
+    // A blur reaches its listeners only in an active window.
+    vcx.update(|window, _| window.activate_window());
+    panel.update(vcx, |p, cx| p.set_tab(PanelTab::Highlights, cx));
+    redraw(vcx);
+    (view, saves, panel, vcx)
+}
+
+fn comment_of(view: &Entity<PdfView>, vcx: &mut VisualTestContext) -> Option<String> {
+    view.read_with(vcx, |v, _| v.highlights()[0].comment.clone())
+}
+
+fn saved_comment(saves: &Saves) -> Option<String> {
+    let content = saves.borrow().last().cloned().expect("a save");
+    rnote_pdf::parse_highlights(&content)[0].comment.clone()
+}
+
+fn type_over(text: &str, vcx: &mut VisualTestContext) {
+    vcx.simulate_keystrokes("cmd-a backspace");
+    vcx.simulate_input(text);
+    redraw(vcx);
+}
+
+fn keys(keys: &str, vcx: &mut VisualTestContext) {
+    vcx.simulate_keystrokes(keys);
+    redraw(vcx);
+}
+
+fn editing(vcx: &mut VisualTestContext) -> bool {
+    vcx.debug_bounds("panel-highlight-field-0").is_some()
+}
+
+#[gpui_kit::test]
+fn a_highlight_comment_edits_inline_in_the_panel_and_saves(cx: &mut TestAppContext) {
+    let d = noted_pdf_vault(cx);
+    let (view, saves, _panel, vcx) = highlights_tab(&d, cx);
+
+    press("panel-highlight-note-0", vcx);
+    assert!(editing(vcx));
+    assert!(vcx.debug_bounds("panel-highlight-comment-0").is_none());
+    press("panel-highlight-field-0", vcx);
+    assert!(editing(vcx), "a click in the field keeps it");
+    assert_eq!(
+        view.read_with(vcx, |v, _| v.active_highlight().map(str::to_string)),
+        None,
+        "the action and the field do not jump"
+    );
+    vcx.simulate_input(" and more");
+    keys("enter", vcx);
+    assert!(!editing(vcx));
+    assert_eq!(comment_of(&view, vcx).as_deref(), Some("on disk and more"));
+    assert_eq!(saved_comment(&saves).as_deref(), Some("on disk and more"));
+
+    press("panel-highlight-comment-0", vcx);
+    assert_eq!(
+        view.read_with(vcx, |v, _| v.active_highlight().map(str::to_string))
+            .as_deref(),
+        Some("hl-1"),
+        "a click on the comment jumps too"
+    );
+    type_over("  spaced out  ", vcx);
+    keys("enter", vcx);
+    assert_eq!(saved_comment(&saves).as_deref(), Some("spaced out"));
+
+    press("panel-highlight-note-0", vcx);
+    type_over("   ", vcx);
+    keys("enter", vcx);
+    assert_eq!(comment_of(&view, vcx), None);
+    assert_eq!(saved_comment(&saves), None);
+    assert!(vcx.debug_bounds("panel-highlight-comment-0").is_none());
+
+    // Without a comment the action still opens the field, and a blur keeps the text.
+    press("panel-highlight-note-0", vcx);
+    type_over("kept on blur", vcx);
+    let elsewhere = view.read_with(vcx, |v, cx| v.focus_handle(cx));
+    vcx.update(|window, cx| window.focus(&elsewhere, cx));
+    redraw(vcx);
+    assert!(!editing(vcx));
+    assert_eq!(saved_comment(&saves).as_deref(), Some("kept on blur"));
+
+    let count = saves.borrow().len();
+    press("panel-highlight-note-0", vcx);
+    keys("enter", vcx);
+    assert_eq!(
+        saves.borrow().len(),
+        count,
+        "an unchanged comment saves nothing"
+    );
+}
+
+#[gpui_kit::test]
+fn escape_in_the_inline_comment_field_saves_nothing(cx: &mut TestAppContext) {
+    let d = noted_pdf_vault(cx);
+    let (view, saves, _panel, vcx) = highlights_tab(&d, cx);
+    press("panel-highlight-note-0", vcx);
+    type_over("thrown away", vcx);
+    keys("escape", vcx);
+    assert!(!editing(vcx));
+    assert_eq!(comment_of(&view, vcx).as_deref(), Some("on disk"));
+    assert!(saves.borrow().is_empty());
+}
+
+#[gpui_kit::test]
+fn the_inline_comment_field_closes_with_its_highlight_or_its_pdf(cx: &mut TestAppContext) {
+    let d = noted_pdf_vault(cx);
+    std::fs::copy(d.root.join("doc.pdf"), d.root.join("other.pdf")).unwrap();
+    let (view, saves, panel, vcx) = highlights_tab(&d, cx);
+
+    press("panel-highlight-note-0", vcx);
+    type_over("for doc only", vcx);
+    d.ws.update(vcx, |w, cx| w.open_note("other.pdf", cx));
+    redraw(vcx);
+    d.ws.update(vcx, |w, cx| w.open_note("doc.pdf", cx));
+    redraw(vcx);
+    assert!(!editing(vcx));
+    assert_eq!(comment_of(&view, vcx).as_deref(), Some("for doc only"));
+    assert_eq!(saved_comment(&saves).as_deref(), Some("for doc only"));
+    saves.borrow_mut().clear();
+
+    press("panel-highlight-note-0", vcx);
+    type_over("for a gone highlight", vcx);
+    view.update(vcx, |v, cx| v.set_highlights(Vec::new(), cx));
+    redraw(vcx);
+    view.update(vcx, |v, cx| {
+        v.set_highlights(vec![highlight("hl-1", 2, "back")], cx)
+    });
+    redraw(vcx);
+    assert!(!editing(vcx));
+    assert_eq!(comment_of(&view, vcx).as_deref(), Some("back"));
+    assert!(saves.borrow().is_empty());
+
+    // Leaving the tab hides the field, so it commits.
+    press("panel-highlight-note-0", vcx);
+    type_over("committed", vcx);
+    panel.update(vcx, |p, cx| p.set_tab(PanelTab::Outline, cx));
+    redraw(vcx);
+    assert_eq!(saved_comment(&saves).as_deref(), Some("committed"));
+}
+
+#[gpui_kit::test]
+fn a_recent_row_of_a_highlight_sidecar_opens_its_pdf(cx: &mut TestAppContext) {
+    let d = noted_pdf_vault(cx);
+    record(&d, "write", DOC_SIDE, "agent:claude", 7, cx);
+    let (vault, ws) = (d.vault.clone(), d.ws.clone());
+    let (sidebar, vcx) = cx.add_window_view(|_, cx| Sidebar::new(vault, ws, cx));
+    sidebar.update(vcx, |s, cx| s.show_recent(cx));
+    redraw(vcx);
+    let diff = vcx.debug_bounds("diff-7").expect("the Diff link");
+    // The row's title line, over the Diff link.
+    vcx.simulate_click(
+        gpui_kit::point(diff.center().x, diff.top() - gpui_kit::px(8.0)),
+        Modifiers::default(),
+    );
+    redraw(vcx);
+    let tabs = |vcx: &mut VisualTestContext| {
+        d.ws.read_with(vcx, |w, _| w.layout.focused_pane().tabs.clone())
+    };
+    assert_eq!(tabs(vcx), ["doc.pdf"]);
+
+    d.ws.update(vcx, |w, cx| w.open_note("A.md", cx));
+    d.ws.update(vcx, |w, cx| w.open_from_list(DOC_SIDE, false, cx));
+    assert_eq!(
+        d.ws.read_with(vcx, |w, _| w.current().map(str::to_string))
+            .as_deref(),
+        Some("doc.pdf")
+    );
+    assert_eq!(tabs(vcx), ["A.md", "doc.pdf"]);
 }
 
 /// Draws the note `text` with its caret on the first line, off the embed under it.
