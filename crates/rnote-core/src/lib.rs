@@ -4,6 +4,7 @@
 pub mod board;
 pub mod config;
 mod hash;
+pub mod math;
 pub mod mermaid;
 mod parse;
 mod props;
@@ -25,6 +26,9 @@ pub use config::{
     eval_template_vars, format_date, load_vault_config, load_vault_rules, strip_typescript,
 };
 pub use hash::{Hash, hash, hash_reader};
+pub use math::{
+    AccentKind, MathExpr, MathNode, MathStyle, MatrixKind, format_inline_math, parse_math,
+};
 pub use mermaid::{
     DiagramEdge, DiagramNode, EdgeStyle, Lifeline, MAX_DIAGRAM_EDGES, MAX_DIAGRAM_NODES,
     MermaidLayout, NodeShape, layout_mermaid,

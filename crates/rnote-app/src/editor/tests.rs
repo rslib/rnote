@@ -3809,15 +3809,10 @@ fn inline_math_hides_its_dollars_and_sets_the_inside_in_italic_mono() {
 }
 
 #[gpui_kit::test]
-fn display_math_shows_symbols_off_the_caret_line_and_a_block_sets_mono(cx: &mut TestAppContext) {
+fn display_math_hides_its_source_off_the_caret_and_raw_lines_set_mono(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "x\n$$\\alpha + \\beta$$\n$$\ny = \\pi\n$$\nz");
-    assert_eq!(shown(&view, 1, cx), "\u{3b1} + \u{3b2}");
-    for ix in [2, 3, 4] {
-        assert_eq!(
-            shown(&view, ix, cx),
-            ["$$", "y = \\pi", "$$"][ix - 2],
-            "a block line keeps its text"
-        );
+    for ix in [1, 2, 3, 4] {
+        assert_eq!(shown(&view, ix, cx), "", "line {ix} draws as an equation");
     }
     let s = EditorStyle::default_light();
     let inside = styled_as("y = \\pi", None, layout::Show::Math { raw: false });
@@ -3838,6 +3833,7 @@ fn display_math_shows_symbols_off_the_caret_line_and_a_block_sets_mono(cx: &mut 
         "$$\\alpha + \\beta$$",
         "the caret line shows the source"
     );
+    assert_eq!(shown(&view, 3, cx), "", "the other block stays drawn");
 }
 
 fn go_to(view: &Entity<EditorView>, line: usize, cx: &mut VisualTestContext) {
@@ -4194,7 +4190,8 @@ fn source_mode_shows_raw_marks_and_front_matter(cx: &mut TestAppContext) {
             v.set_source_mode(false, cx);
             assert_eq!(v.first_visible_line(), 3);
             assert_eq!(show(v, 5), Show::Preview);
-            assert_eq!(show(v, 8), Show::Math { raw: false });
+            assert_eq!(show(v, 8), Show::MathBlock(0));
+            assert!(matches!(show(v, 9), Show::MathBlock(h) if h > 0));
         })
     });
 }
@@ -4830,4 +4827,146 @@ fn line_of(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> usize {
         let v = view.read(cx);
         v.editor.buffer().byte_to_line(v.head())
     })
+}
+
+const MATH_NOTE: &str = "x\n$$\n\\frac{a}{b} + \\sqrt{x}\n$$\ny";
+
+/// The room a rendered block of `latex` reserves in the default style.
+fn math_room(latex: &str) -> Pixels {
+    let size = EditorStyle::default_light().body_size.as_f32();
+    px(math_render::math_block_height(&rnote_core::parse_math(latex), size).ceil())
+}
+
+#[gpui_kit::test]
+fn a_math_block_off_the_caret_draws_the_equation_in_place_of_its_source(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, MATH_NOTE);
+    let block = cx.debug_bounds("math-block").expect("a rendered equation");
+    let want = math_room("\\frac{a}{b} + \\sqrt{x}");
+    assert_eq!(block.size.height, want);
+    for ix in [1, 2] {
+        assert_eq!(laid_of(&view, ix, cx).height(), px(0.0), "line {ix} hides");
+    }
+    let last = laid_of(&view, 3, cx);
+    assert_eq!((last.height(), shown(&view, 3, cx).as_str()), (want, ""));
+}
+
+#[gpui_kit::test]
+fn the_caret_or_source_mode_shows_the_latex_of_a_math_block(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, MATH_NOTE);
+    let source = ["$$", "\\frac{a}{b} + \\sqrt{x}", "$$"];
+    let shows_source = |cx: &mut VisualTestContext| {
+        assert!(cx.debug_bounds("math-block").is_none());
+        for ix in 1..4 {
+            assert_eq!(shown(&view, ix, cx), source[ix - 1]);
+            assert!(laid_of(&view, ix, cx).height() > px(0.0));
+        }
+    };
+    for line in [1, 2, 3] {
+        go_to(&view, line, cx);
+        shows_source(cx);
+    }
+    go_to(&view, 0, cx);
+    assert!(cx.debug_bounds("math-block").is_some());
+    cx.update(|_, cx| view.update(cx, |v, cx| v.set_source_mode(true, cx)));
+    draw(cx);
+    shows_source(cx);
+}
+
+#[gpui_kit::test]
+fn arrow_keys_walk_into_a_math_block_and_out_of_it(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, MATH_NOTE);
+    for want in [1, 2, 3, 4] {
+        cx.simulate_keystrokes("down");
+        draw(cx);
+        assert_eq!(line_of(&view, cx), want);
+        assert_eq!(cx.debug_bounds("math-block").is_some(), want == 4);
+    }
+}
+
+#[gpui_kit::test]
+fn a_click_on_an_equation_puts_the_caret_in_its_latex(cx: &mut TestAppContext) {
+    let notes = [
+        ("a fenced block", MATH_NOTE, MATH_NOTE.find("\\frac")),
+        ("a single line", "x\n  $$a+b$$\ny", Some("x\n  $$".len())),
+    ];
+    for (what, note, caret) in notes {
+        let (view, cx) = open(cx, note);
+        cx.update(|window, cx| window.blur(cx));
+        draw(cx);
+        let block = cx.debug_bounds("math-block").expect(what);
+        press(cx, block.center(), Modifiers::default(), 1);
+        draw(cx);
+        assert!(editor_focused(&view, cx), "{what}: the click focuses");
+        assert_eq!(Some(head(&view, cx)), caret, "{what}");
+        assert!(cx.debug_bounds("math-block").is_none(), "{what}: source");
+    }
+}
+
+#[gpui_kit::test]
+fn a_math_block_with_nothing_to_draw_keeps_its_source(cx: &mut TestAppContext) {
+    for note in ["x\n$$\n\n$$\ny", "x\n$$\n  \n$$\ny", "x\n$$\nz\ny"] {
+        let (view, cx) = open(cx, note);
+        assert!(cx.debug_bounds("math-block").is_none(), "{note:?}");
+        assert_eq!(shown(&view, 1, cx), "$$", "{note:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn every_equation_draws_at_its_estimated_height(cx: &mut TestAppContext) {
+    let deep = "\\frac{1}{".repeat(20) + "x" + &"}".repeat(20);
+    let sources = [
+        "x",
+        "-x_i^2 + \\mathbb{R} \\le \\mathbf{y} \\quad \\mathtt{z} \\! q'",
+        "\\frac{\\frac{a}{b}}{\\sqrt[3]{x^{\\frac{1}{2}}}} + \\binom{n}{k}",
+        "\\sum_{i=1}^{n} i^2 = \\int_0^\\infty e^{-x} \\, dx + \\lim_{x \\to 0} \\sin x",
+        "\\left( \\begin{matrix} 1 & 0 \\\\ 0 & \\frac{1}{2} \\end{matrix} \\right)",
+        "\\begin{bmatrix} a \\\\ b \\end{bmatrix} \\begin{Bmatrix} c \\end{Bmatrix} \
+         \\begin{vmatrix} d \\\\ e \\end{vmatrix} \\begin{Vmatrix} f \\\\ g \\end{Vmatrix}",
+        "f(x) = \\begin{cases} 1 & x > 0 \\\\ 0 & \\text{else} \\end{cases}",
+        "\\begin{aligned} a &= b \\\\ c + d &= e \\end{aligned}",
+        "\\hat{x} \\bar{y} \\vec{v} \\tilde{n} \\dot{a} \\ddot{a} \\overline{AB} \\underline{CD}",
+        "\\left\\langle \\frac{a}{b} \\right\\rangle \\left\\lfloor \\frac{c}{d} \\right\\rceil",
+        "\\left. \\frac{df}{dx} \\right|_{0} \\unknown { } \\frac{}{}",
+        deep.as_str(),
+    ];
+    for source in sources {
+        let (_, cx) = open(cx, &format!("x\n$$\n{source}\n$$\ny"));
+        let room = math_room(source);
+        let block = cx.debug_bounds("math-block").expect(source);
+        assert_eq!(block.size.height, room, "{source}");
+        let eq = cx.debug_bounds("math-equation").expect(source);
+        let want = room - px(2.0 * math_render::MATH_PAD);
+        assert_eq!(eq.size.height, want, "{source}: drawn and estimated");
+    }
+}
+
+#[gpui_kit::test]
+fn a_wide_equation_starts_at_the_left_so_it_can_scroll(cx: &mut TestAppContext) {
+    let wide = "a + ".repeat(80);
+    let (_, cx) = open(cx, &format!("x\n$$\n{wide}\n$$\ny"));
+    let block = cx.debug_bounds("math-block").expect("a block");
+    let eq = cx.debug_bounds("math-equation").expect("an equation");
+    assert!(eq.size.width > block.size.width);
+    assert_eq!(eq.origin.x, block.origin.x);
+
+    let (_, cx) = open(cx, "x\n$$\na\n$$\ny");
+    let block = cx.debug_bounds("math-block").expect("a block");
+    let eq = cx.debug_bounds("math-equation").expect("an equation");
+    assert!(
+        (eq.center().x - block.center().x).abs() <= px(1.0),
+        "centered"
+    );
+}
+
+#[gpui_kit::test]
+fn a_change_mark_on_a_hidden_math_line_spans_the_drawn_equation(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, MATH_NOTE);
+    set_marks(
+        &view,
+        vec![margin_mark(2, 2, MarginKind::Change, Some(1))],
+        cx,
+    );
+    let block = cx.debug_bounds("math-block").expect("a block");
+    let bar = cx.update(|_, cx| view.read(cx).margin_shapes()[0].mark);
+    assert_eq!(bar.size.height, block.size.height);
 }

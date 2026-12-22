@@ -480,8 +480,11 @@ pub enum Show {
     /// The line is in a code fence, fence lines included, with the fence's language tag and
     /// the px of room under it for a rendered custom block (0 for none).
     Code(Option<SharedString>, u32),
-    /// The line is in a `$$` block; `raw` when it holds the caret.
+    /// The line of a `$$` block shows its source; `raw` when the block is open for editing.
     Math { raw: bool },
+    /// The line of a `$$` block whose equation is drawn: no text and no row, with this many
+    /// px of room for the equation on the block's last line.
+    MathBlock(u32),
     /// As `Preview`, with this many px of room under the rows for an embedded image or note.
     Embed(u32),
 }
@@ -498,7 +501,7 @@ impl Show {
 
     fn extra(&self) -> Pixels {
         match self {
-            Show::Embed(h) | Show::Code(_, h) => px(*h as f32),
+            Show::Embed(h) | Show::Code(_, h) | Show::MathBlock(h) => px(*h as f32),
             _ => px(0.0),
         }
     }
@@ -799,9 +802,6 @@ pub fn runs(
             Some((marker, titled, head))
         })
         .flatten();
-    let display_math = (show.previews() && !rule && m.kind == LineKind::Body)
-        .then(|| display_math(text))
-        .flatten();
     // On the caret line a task mark shows muted; a bullet or quote mark shows as typed.
     let lead = (!rule && parsed && m.kind == LineKind::Body)
         .then(|| lead(text))
@@ -823,7 +823,7 @@ pub fn runs(
             a.accent = Some(kind);
         });
     }
-    if parsed && !rule && display_math.is_none() {
+    if parsed && !rule {
         inline_marks(text, &mut attr);
     }
     let task = lead
@@ -846,22 +846,13 @@ pub fn runs(
         muted: true,
         ..Attr::default()
     };
-    let sign: Option<(Range<usize>, String, Attr)> = match (&callout, &display_math) {
-        (Some((marker, false, head)), _) => Some((
+    let sign: Option<(Range<usize>, String, Attr)> = match &callout {
+        Some((marker, false, head)) => Some((
             marker.clone(),
             head.label.clone(),
             Attr {
                 strong: true,
                 accent: Some(head.kind),
-                ..Attr::default()
-            },
-        )),
-        (_, Some((r, pretty))) => Some((
-            r.clone(),
-            pretty.clone(),
-            Attr {
-                em: true,
-                mono: true,
                 ..Attr::default()
             },
         )),
@@ -908,16 +899,15 @@ fn callout_marker(text: &str) -> Option<(Range<usize>, bool)> {
     Some((start..end, end < text.trim_end().len()))
 }
 
-/// The span of a line that is only `$$...$$` and what it shows: the math with its commands
-/// set as symbols.
-fn display_math(text: &str) -> Option<(Range<usize>, String)> {
+/// The LaTeX inside a line that is only `$$...$$`.
+pub fn display_math(text: &str) -> Option<Range<usize>> {
     let t = text.trim();
     let inner = t.strip_prefix("$$")?.strip_suffix("$$")?;
     if inner.trim().is_empty() || inner.contains("$$") {
         return None;
     }
-    let start = text.len() - text.trim_start().len();
-    Some((start..start + t.len(), blocks::pretty_math(inner.trim())))
+    let start = text.len() - text.trim_start().len() + 2;
+    Some(start..start + inner.len())
 }
 
 fn runs_of(attr: &[Attr], base: &Font, style: &EditorStyle) -> Vec<TextRun> {
@@ -1109,6 +1099,25 @@ pub struct LaidLine {
 }
 
 impl LaidLine {
+    /// A line with no text: one empty body row.
+    fn blank(style: &EditorStyle) -> LaidLine {
+        LaidLine {
+            wrapped: WrappedLine::default(),
+            starts: vec![0],
+            row_h: style.body_line_height(),
+            pad_top: px(0.0),
+            caret_h: style.caret_height(style.body_size),
+            quote: false,
+            task: None,
+            callout: None,
+            extra: px(0.0),
+            len: 0,
+            shown_starts: vec![0],
+            to_disp: Vec::new(),
+            to_src: Vec::new(),
+        }
+    }
+
     /// Styles and wraps `text` at `width`; `first` when it is the note's first line.
     /// `show` says how the marks draw. An empty line is not shaped.
     pub fn shape(
@@ -1120,23 +1129,17 @@ impl LaidLine {
         style: &EditorStyle,
         window: &Window,
     ) -> LaidLine {
+        if let Show::MathBlock(_) = show {
+            return LaidLine {
+                row_h: px(0.0),
+                extra: show.extra(),
+                len: text.len(),
+                ..LaidLine::blank(style)
+            };
+        }
         let m = line_marks(text, show);
         if m.kind == LineKind::Blank {
-            return LaidLine {
-                wrapped: WrappedLine::default(),
-                starts: vec![0],
-                row_h: style.body_line_height(),
-                pad_top: px(0.0),
-                caret_h: style.caret_height(style.body_size),
-                quote: false,
-                task: None,
-                callout: None,
-                extra: px(0.0),
-                len: 0,
-                shown_starts: vec![0],
-                to_disp: Vec::new(),
-                to_src: Vec::new(),
-            };
+            return LaidLine::blank(style);
         }
         let st = runs(text, first, &m, marked, show, style);
         let pad_top = space_above(text, first, &m, style);

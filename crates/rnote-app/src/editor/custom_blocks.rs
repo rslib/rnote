@@ -729,7 +729,13 @@ fn paint_node(
     }
 }
 
-fn stroke(window: &mut Window, origin: Point<Pixels>, pts: &[[f32; 2]], width: f32, color: Hsla) {
+pub(super) fn stroke(
+    window: &mut Window,
+    origin: Point<Pixels>,
+    pts: &[[f32; 2]],
+    width: f32,
+    color: Hsla,
+) {
     let Some((first, rest)) = pts.split_first() else {
         return;
     };

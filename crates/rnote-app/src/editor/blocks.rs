@@ -1110,138 +1110,9 @@ fn overlaps(range: Range<usize>, spans: &[Range<usize>]) -> bool {
         .any(|s| s.start < range.end && range.start < s.end)
 }
 
-/// Substitutes common LaTeX commands with readable Unicode symbols.
+/// The math of `latex` as one line of readable Unicode.
 pub fn pretty_math(latex: &str) -> String {
-    let mut out = String::with_capacity(latex.len());
-    let mut i = 0;
-
-    while i < latex.len() {
-        let rest = &latex[i..];
-        if let Some(after_slash) = rest.strip_prefix('\\') {
-            let cmd_len = after_slash
-                .bytes()
-                .take_while(u8::is_ascii_alphabetic)
-                .count();
-            if cmd_len > 0 {
-                let cmd = &after_slash[..cmd_len];
-                if let Some(sym) = latex_symbol(cmd) {
-                    out.push_str(sym);
-                } else {
-                    out.push('\\');
-                    out.push_str(cmd);
-                }
-                i += 1 + cmd_len;
-                continue;
-            }
-            out.push('\\');
-            i += 1;
-            continue;
-        }
-        let ch = rest.chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-
-    out
-}
-
-fn latex_symbol(cmd: &str) -> Option<&'static str> {
-    match cmd {
-        "alpha" => Some("\u{03b1}"),
-        "beta" => Some("\u{03b2}"),
-        "gamma" => Some("\u{03b3}"),
-        "delta" => Some("\u{03b4}"),
-        "epsilon" | "varepsilon" => Some("\u{03b5}"),
-        "zeta" => Some("\u{03b6}"),
-        "eta" => Some("\u{03b7}"),
-        "theta" => Some("\u{03b8}"),
-        "vartheta" => Some("\u{03d1}"),
-        "iota" => Some("\u{03b9}"),
-        "kappa" => Some("\u{03ba}"),
-        "lambda" => Some("\u{03bb}"),
-        "mu" => Some("\u{03bc}"),
-        "nu" => Some("\u{03bd}"),
-        "xi" => Some("\u{03be}"),
-        "omicron" => Some("\u{03bf}"),
-        "pi" => Some("\u{03c0}"),
-        "varpi" => Some("\u{03d6}"),
-        "rho" => Some("\u{03c1}"),
-        "varrho" => Some("\u{03f1}"),
-        "sigma" => Some("\u{03c3}"),
-        "varsigma" => Some("\u{03c2}"),
-        "tau" => Some("\u{03c4}"),
-        "upsilon" => Some("\u{03c5}"),
-        "phi" | "varphi" => Some("\u{03c6}"),
-        "chi" => Some("\u{03c7}"),
-        "psi" => Some("\u{03c8}"),
-        "omega" => Some("\u{03c9}"),
-        "Alpha" => Some("\u{0391}"),
-        "Beta" => Some("\u{0392}"),
-        "Gamma" => Some("\u{0393}"),
-        "Delta" => Some("\u{0394}"),
-        "Epsilon" => Some("\u{0395}"),
-        "Zeta" => Some("\u{0396}"),
-        "Eta" => Some("\u{0397}"),
-        "Theta" => Some("\u{0398}"),
-        "Iota" => Some("\u{0399}"),
-        "Kappa" => Some("\u{039a}"),
-        "Lambda" => Some("\u{039b}"),
-        "Mu" => Some("\u{039c}"),
-        "Nu" => Some("\u{039d}"),
-        "Xi" => Some("\u{039e}"),
-        "Omicron" => Some("\u{039f}"),
-        "Pi" => Some("\u{03a0}"),
-        "Rho" => Some("\u{03a1}"),
-        "Sigma" => Some("\u{03a3}"),
-        "Tau" => Some("\u{03a4}"),
-        "Upsilon" => Some("\u{03a5}"),
-        "Phi" => Some("\u{03a6}"),
-        "Chi" => Some("\u{03a7}"),
-        "Psi" => Some("\u{03a8}"),
-        "Omega" => Some("\u{03a9}"),
-        "sum" => Some("\u{2211}"),
-        "prod" => Some("\u{220f}"),
-        "int" => Some("\u{222b}"),
-        "partial" => Some("\u{2202}"),
-        "nabla" => Some("\u{2207}"),
-        "infty" => Some("\u{221e}"),
-        "pm" => Some("\u{00b1}"),
-        "mp" => Some("\u{2213}"),
-        "times" => Some("\u{00d7}"),
-        "cdot" => Some("\u{00b7}"),
-        "div" => Some("\u{00f7}"),
-        "le" | "leq" => Some("\u{2264}"),
-        "ge" | "geq" => Some("\u{2265}"),
-        "ne" | "neq" => Some("\u{2260}"),
-        "approx" => Some("\u{2248}"),
-        "equiv" => Some("\u{2261}"),
-        "to" | "rightarrow" => Some("\u{2192}"),
-        "leftarrow" => Some("\u{2190}"),
-        "Rightarrow" => Some("\u{21d2}"),
-        "Leftarrow" => Some("\u{21d0}"),
-        "leftrightarrow" => Some("\u{2194}"),
-        "Leftrightarrow" | "iff" => Some("\u{21d4}"),
-        "mapsto" => Some("\u{21a6}"),
-        "in" => Some("\u{2208}"),
-        "notin" => Some("\u{2209}"),
-        "subset" => Some("\u{2282}"),
-        "subseteq" => Some("\u{2286}"),
-        "supset" => Some("\u{2283}"),
-        "supseteq" => Some("\u{2287}"),
-        "cup" => Some("\u{222a}"),
-        "cap" => Some("\u{2229}"),
-        "forall" => Some("\u{2200}"),
-        "exists" => Some("\u{2203}"),
-        "emptyset" | "varnothing" => Some("\u{2205}"),
-        "sqrt" => Some("\u{221a}"),
-        "dots" | "ldots" => Some("\u{2026}"),
-        "cdots" => Some("\u{22ef}"),
-        "neg" | "lnot" => Some("\u{00ac}"),
-        "land" | "wedge" => Some("\u{2227}"),
-        "lor" | "vee" => Some("\u{2228}"),
-        "propto" => Some("\u{221d}"),
-        _ => None,
-    }
+    rnote_core::format_inline_math(latex)
 }
 
 #[cfg(test)]
@@ -1689,15 +1560,15 @@ mod tests {
         );
         assert_eq!(
             pretty_math("\\forall x \\in A \\Rightarrow \\exists y \\notin B"),
-            "\u{2200} x \u{2208} A \u{21d2} \u{2203} y \u{2209} B"
+            "\u{2200}x \u{2208} A \u{21d2} \u{2203}y \u{2209} B"
         );
         assert_eq!(
             pretty_math(
                 "\\sum \\prod \\int \\partial \\nabla \\pm \\mp \\times \\cdot \\div \\ge \\ne \\approx \\equiv \\to \\leftarrow \\iff \\subset \\subseteq \\cup \\cap \\emptyset \\sqrt \\dots \\ldots \\Alpha \\Omega"
             ),
-            "\u{2211} \u{220f} \u{222b} \u{2202} \u{2207} \u{00b1} \u{2213} \u{00d7} \u{00b7} \u{00f7} \u{2265} \u{2260} \u{2248} \u{2261} \u{2192} \u{2190} \u{21d4} \u{2282} \u{2286} \u{222a} \u{2229} \u{2205} \u{221a} \u{2026} \u{2026} \u{0391} \u{03a9}"
+            "\u{2211}\u{220f}\u{222b}\u{2202}\u{2207} \u{00b1}\u{2213}\u{00d7}\u{00b7}\u{00f7}\u{2265}\u{2260}\u{2248}\u{2261}\u{2192}\u{2190}\u{21d4}\u{2282}\u{2286}\u{222a}\u{2229} \u{2205}\u{221a}\u{2026}\u{2026}\u{0391}\u{03a9}"
         );
-        assert_eq!(pretty_math("caf\u{e9} \\"), "caf\u{e9} \\");
+        assert_eq!(pretty_math("caf\u{e9} \\"), "caf\u{e9}\\");
     }
 
     #[test]

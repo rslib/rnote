@@ -8,6 +8,7 @@ pub(crate) mod custom_blocks;
 mod find;
 mod layout;
 mod markdown_edit;
+pub(crate) mod math_render;
 mod pdf_embed;
 mod style;
 #[cfg(test)]
@@ -265,6 +266,13 @@ enum Overlay {
         y: Pixels,
         block: RenderedBlock,
         fence_start: usize,
+    },
+    /// The equation of a `$$` block, from `y` to the end of its room. A click puts the
+    /// caret on byte `edit_at`, in its source.
+    Math {
+        y: Pixels,
+        latex: String,
+        edit_at: usize,
     },
 }
 
@@ -1408,18 +1416,21 @@ impl EditorView {
                 None => Show::Verbatim,
             };
         }
-        if self.source_mode {
-            return if self.in_math(ix) {
-                Show::Math { raw: true }
+        if let Some(r) = self.math_range(ix, text) {
+            return if self.draws_math(&r) {
+                let room = if ix + 1 == r.end {
+                    self.math_room(&r)
+                } else {
+                    0
+                };
+                Show::MathBlock(room)
             } else {
-                Show::Marks
+                // Only a block with nothing to draw shows its source while it is closed.
+                let raw = self.source_mode || self.reveals(self.lines_bytes(&r));
+                Show::Math { raw }
             };
         }
-        let raw = self.reveals(line);
-        if self.in_math(ix) {
-            return Show::Math { raw };
-        }
-        if raw {
+        if self.source_mode || self.reveals(line) {
             return Show::Marks;
         }
         match self.embed_extra(text) {
@@ -1498,11 +1509,53 @@ impl EditorView {
             .then(|| blocks::fence_language(&first).map(SharedString::from))
     }
 
-    fn in_math(&self, ix: usize) -> bool {
-        self.math.as_deref().is_some_and(|m| {
+    /// The lines of the display math that holds line `ix`, whose text is `text`: a `$$`
+    /// block, or the line alone when it is only `$$...$$`.
+    fn math_range(&self, ix: usize, text: &str) -> Option<Range<usize>> {
+        let block = self.math.as_deref().and_then(|m| {
             let i = m.partition_point(|r| r.end <= ix);
-            m.get(i).is_some_and(|r| r.start <= ix)
-        })
+            m.get(i).filter(|r| r.start <= ix).cloned()
+        });
+        block.or_else(|| layout::display_math(text).map(|_| ix..ix + 1))
+    }
+
+    /// The bytes of the lines `r`, without the last line break.
+    fn lines_bytes(&self, r: &Range<usize>) -> Range<usize> {
+        let buf = self.editor.buffer();
+        let last = r.end - 1;
+        buf.line_to_byte(r.start)..buf.line_to_byte(last) + self.line_text(last).len()
+    }
+
+    /// True when the math of the lines `r` draws as an equation: not in source mode, with no
+    /// caret or selection on it and with something between its delimiters.
+    fn draws_math(&self, r: &Range<usize>) -> bool {
+        if self.source_mode || self.reveals(self.lines_bytes(r)) {
+            return false;
+        }
+        let buf = self.editor.buffer();
+        r.len() == 1
+            || (r.start + 1..r.end - 1)
+                .any(|ix| !buf.rope().line(ix).chars().all(char::is_whitespace))
+    }
+
+    /// The LaTeX of the math on the lines `r` and the byte where it starts.
+    fn math_source(&self, r: &Range<usize>) -> (String, usize) {
+        let buf = self.editor.buffer();
+        if r.len() == 1 {
+            let text = self.line_text(r.start);
+            let inner = layout::display_math(&text).unwrap_or_default();
+            let at = buf.line_to_byte(r.start) + inner.start;
+            return (text[inner].to_string(), at);
+        }
+        let from = buf.line_to_byte(r.start + 1);
+        let to = buf.line_to_byte(r.end - 1);
+        (buf.rope().byte_slice(from..to).to_string(), from)
+    }
+
+    /// The px of room that the equation of the lines `r` takes.
+    fn math_room(&self, r: &Range<usize>) -> u32 {
+        let expr = rnote_core::parse_math(&self.math_source(r).0);
+        math_render::math_block_height(&expr, self.style.body_size.as_f32()) as u32
     }
 
     /// What `text` embeds when it is only an image or note embed that can be drawn.
@@ -1880,6 +1933,19 @@ impl EditorView {
                 }
                 continue;
             }
+            if let Some(r) = self.math_range(l.ix, &text)
+                && self.draws_math(&r)
+            {
+                if l.laid.extra > px(0.0) {
+                    let (latex, edit_at) = self.math_source(&r);
+                    out.push(Overlay::Math {
+                        y: l.y + l.laid.height() - l.laid.extra,
+                        latex,
+                        edit_at,
+                    });
+                }
+                continue;
+            }
             if l.laid.extra > px(0.0)
                 && let Some(block) = self.embed_block(&text)
             {
@@ -2051,8 +2117,16 @@ impl EditorView {
                 continue;
             };
             let last = rows.next_back().unwrap_or(first);
+            // A drawn equation keeps its room on its block's last line, so a mark on an
+            // earlier line reaches down to it.
+            let end = self
+                .frame
+                .lines
+                .iter()
+                .find(|l| l.ix >= last.ix && l.laid.height() > px(0.0))
+                .unwrap_or(last);
             let top = o.y + first.y + first.laid.pad_top;
-            let bottom = o.y + last.y + last.laid.height();
+            let bottom = o.y + end.y + end.laid.height();
             let at_line = first.ix == m.line;
             let mid = top + first.laid.row_h / 2.0;
             let (badge, mark) = match m.kind {
@@ -3597,6 +3671,23 @@ fn build_overlays(
                 };
                 let el = custom_blocks::element(&b, &st, open, edit);
                 place(el, point(o.x, o.y + y), block, false);
+            }
+            Overlay::Math { y, latex, edit_at } => {
+                let v = view.clone();
+                let el = div()
+                    .id(("rnote-math", n))
+                    .debug_selector(|| "math-block".into())
+                    .w(text_w)
+                    .cursor(CursorStyle::IBeam)
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        v.update(cx, |this, cx| {
+                            window.focus(&this.focus, cx);
+                            this.go_to_byte(this.snap(edit_at), cx);
+                        });
+                        cx.stop_propagation();
+                    })
+                    .child(math_render::render_math_block(&latex, style));
+                place(el.into_any_element(), point(o.x, o.y + y), block, false);
             }
             Overlay::Embed { y, block: b } => {
                 let at = point(o.x, o.y + y);
