@@ -10,6 +10,7 @@ mod board_rough;
 mod board_view;
 mod editor;
 mod engine;
+mod ext;
 mod finder;
 mod fonts;
 mod graph_view;
