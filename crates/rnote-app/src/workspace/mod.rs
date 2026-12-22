@@ -1565,6 +1565,13 @@ impl Workspace {
         self.remember_current(cx);
     }
 
+    /// Closes tab `path` of pane `pane` by the rules of `close_tab`.
+    pub fn close_tab_in(&mut self, pane: PaneId, path: &str, cx: &mut Context<Self>) {
+        self.focus_note = true;
+        self.layout.close(pane, path);
+        self.remember_current(cx);
+    }
+
     /// Tab `key` went to another window: it leaves this one by the rules of `close_tab`.
     pub fn moved_out(&mut self, key: &EdKey, cx: &mut Context<Self>) {
         self.focus_note = true;
@@ -3578,7 +3585,10 @@ impl Workspace {
                 let active = i == v.active;
                 let preview = v.preview.as_deref() == Some(path.as_str());
                 let keep = path.clone();
+                let close_path = path.clone();
+                let mid_path = path.clone();
                 let late = self.eds.late.contains(&(id, path.clone()));
+                let group_name = gpui_kit::SharedString::from(format!("tab-{id}-{i}"));
                 let line = if v.focused || lone {
                     fill(p.ink)
                 } else {
@@ -3586,6 +3596,7 @@ impl Workspace {
                 };
                 div()
                     .id(("tab", id as usize * 1000 + i))
+                    .group(group_name.clone())
                     .flex()
                     .flex_shrink(1.0)
                     .min_w(px(TAB_MIN_W))
@@ -3600,6 +3611,7 @@ impl Workspace {
                     })
                     .child(
                         div()
+                            .debug_selector(move || format!("tab-title-{id}-{i}"))
                             .min_w_0()
                             .truncate()
                             .when(preview, |d| d.italic())
@@ -3615,6 +3627,33 @@ impl Workspace {
                                 .bg(fill(p.muted)),
                         )
                     })
+                    .child(
+                        div()
+                            .id(("tab-close", id as usize * 1000 + i))
+                            .debug_selector(move || format!("tab-close-{id}-{i}"))
+                            .flex_none()
+                            .ml(px(4.0))
+                            .px(px(2.0))
+                            .cursor_pointer()
+                            .text_size(px(SMALL_PX))
+                            .text_color(fill(p.muted))
+                            .opacity(if active { 0.55 } else { 0.0 })
+                            .group_hover(group_name, |s| s.opacity(1.0))
+                            .hover(move |s| s.text_color(fill(p.ink)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.close_tab_in(id, &close_path, cx);
+                            }))
+                            .child("×"),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.close_tab_in(id, &mid_path, cx);
+                        }),
+                    )
                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                         this.focus_tab(id, i, cx);
                         if ev.click_count() == 2 {

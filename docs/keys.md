@@ -26,7 +26,7 @@ The code that binds them is `crates/rnote-app/src/actions.rs`, the editor's `on_
 | Cmd+Option+G | Open Graph View: the notes of the vault and their links, in a tab |
 | Cmd+N | Make a new note, `Untitled.md` |
 | Cmd+O | Open a vault folder |
-| Cmd+W | Close the tab |
+| Cmd+W | Close the tab (also click `×` on a tab or middle-click a tab) |
 | Cmd+\ | Split the pane to the right |
 | Cmd+Shift+\ | Split the pane down |
 | Escape | Close the sidebar when it shows over the note |

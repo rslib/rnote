@@ -1827,3 +1827,43 @@ fn a_pdf_card_on_a_board_draws_and_a_double_click_opens_its_page(cx: &mut TestAp
         "a dropped board releases its thumbnails"
     );
 }
+
+#[gpui_kit::test]
+fn tab_close_button_and_middle_click_close_tabs(cx: &mut TestAppContext) {
+    let d = dir_vault(
+        &[("a.md", "alpha"), ("b.md", "beta"), ("c.md", "gamma")],
+        cx,
+    );
+    d.ws.update(cx, |w, cx| {
+        w.layout.open("a.md");
+        w.layout.open("b.md");
+        w.layout.open("c.md");
+        w.layout_changed(cx);
+    });
+    draw(d.w, cx);
+
+    let mut window = VisualTestContext::from_window(d.w.into(), cx);
+    // Click the close button on inactive tab 1 ("b.md").
+    let close_b = window.debug_bounds("tab-close-0-1").expect("tab-close-0-1");
+    window.simulate_click(close_b.center(), Modifiers::default());
+    draw(d.w, cx);
+    assert_eq!(
+        d.ws.read_with(cx, |w, _| w.layout.focused_pane().tabs.clone()),
+        vec!["a.md".to_string(), "c.md".to_string()]
+    );
+
+    // Middle-click tab 0 ("a.md") to close it too.
+    let tab_a = window.debug_bounds("tab-title-0-0").expect("tab-title-0-0");
+    window.simulate_event(MouseDownEvent {
+        position: tab_a.center(),
+        modifiers: Modifiers::default(),
+        button: MouseButton::Middle,
+        click_count: 1,
+        first_mouse: false,
+    });
+    draw(d.w, cx);
+    assert_eq!(
+        d.ws.read_with(cx, |w, _| w.layout.focused_pane().tabs.clone()),
+        vec!["c.md".to_string()]
+    );
+}
