@@ -5,7 +5,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use rnote_engine::client::{CallError, Client, Subscription};
-use rnote_engine::proto::{ChangeRecord, ErrorKind, Event, Op, PROTOCOL_VERSION};
+use rnote_engine::proto::{ChangeRecord, ErrorKind, Event, Op, PROTOCOL_VERSION, UiAction};
 use serde_json::Value;
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -480,7 +480,10 @@ async fn next_change(s: &mut Subscription, secs: u64) -> ChangeRecord {
         match ev {
             Event::Change { record } => return *record,
             Event::Lagged => panic!("the stream lagged"),
-            Event::Agents { .. } | Event::Suggestions { .. } | Event::Presence { .. } => {}
+            Event::Agents { .. }
+            | Event::Suggestions { .. }
+            | Event::Presence { .. }
+            | Event::UiCommand { .. } => {}
         }
     }
 }
@@ -1533,4 +1536,212 @@ async fn rename_delete_and_rollback_update_or_clear_suggestions() {
     assert!(s5.is_empty());
     let rem = call(&mut c, vault, None, Op::Suggestions { path: None }).await;
     assert!(rem.as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ui_command_broadcasts_and_enforces_rules_and_validation() {
+    let d = Dirs::new();
+    let root = d.vault.path();
+    std::fs::create_dir(root.join("Secret")).unwrap();
+    std::fs::write(root.join("Secret/s.md"), "hidden\n").unwrap();
+    std::fs::create_dir(root.join(".rnote")).unwrap();
+    std::fs::write(
+        root.join(".rnote/rules.toml"),
+        "[folders.Secret]\nread = \"deny\"\n",
+    )
+    .unwrap();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    let mut sub = Client::connect_to(&e.sock)
+        .await
+        .unwrap()
+        .subscribe(&name, None)
+        .await
+        .unwrap();
+
+    let next_ui = async |sub: &mut Subscription| -> UiAction {
+        loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), sub.next())
+                .await
+                .expect("no ui_command event")
+                .unwrap()
+                .unwrap();
+            match ev {
+                Event::UiCommand { action } => return action,
+                Event::Agents { .. } => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        }
+    };
+
+    let action = UiAction::OpenPane {
+        id: "terminal".into(),
+        split: Some("right".into()),
+    };
+    let reply = call(
+        &mut c,
+        vault,
+        Some("bot"),
+        Op::UiCommand {
+            action: action.clone(),
+        },
+    )
+    .await;
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["delivered"], 1);
+    assert_eq!(next_ui(&mut sub).await, action);
+
+    let err = c
+        .call_as::<Value>(
+            vault,
+            Some("bot"),
+            &Op::UiCommand {
+                action: UiAction::OpenTab {
+                    path: "Secret/s.md".into(),
+                    split: None,
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, CallError::Engine(b) if b.kind == ErrorKind::Denied),
+        "expected Denied, got {err:?}"
+    );
+    let end = Instant::now() + Duration::from_millis(150);
+    while let Ok(ev) = tokio::time::timeout_at(end.into(), sub.next()).await {
+        let ev = ev.unwrap().unwrap();
+        assert!(
+            !matches!(ev, Event::UiCommand { .. }),
+            "denied OpenTab delivered an event: {ev:?}"
+        );
+    }
+
+    let invalid = [
+        UiAction::OpenTab {
+            path: "../secret.md".into(),
+            split: None,
+        },
+        UiAction::OpenTab {
+            path: "/a.md".into(),
+            split: None,
+        },
+        UiAction::OpenTab {
+            path: "a.md/".into(),
+            split: None,
+        },
+        UiAction::OpenTab {
+            path: "a\\b.md".into(),
+            split: None,
+        },
+        UiAction::OpenTab {
+            path: "a/./b.md".into(),
+            split: None,
+        },
+        UiAction::OpenTab {
+            path: "".into(),
+            split: None,
+        },
+        UiAction::OpenTab {
+            path: "a.md".into(),
+            split: Some("left".into()),
+        },
+        UiAction::CloseTab {
+            path: Some("../a.md".into()),
+        },
+        UiAction::Split {
+            direction: "left".into(),
+        },
+        UiAction::FocusPane {
+            direction: "diag".into(),
+        },
+        UiAction::OpenPane {
+            id: "".into(),
+            split: None,
+        },
+        UiAction::OpenPane {
+            id: "bad id".into(),
+            split: None,
+        },
+        UiAction::OpenPane {
+            id: "a".repeat(129),
+            split: None,
+        },
+        UiAction::OpenPane {
+            id: "ok-1".into(),
+            split: Some("up".into()),
+        },
+        UiAction::RunCommand { name: "".into() },
+        UiAction::RunCommand {
+            name: "cmd\n".into(),
+        },
+        UiAction::RunCommand {
+            name: "c".repeat(129),
+        },
+        UiAction::Notice { message: "".into() },
+        UiAction::Notice {
+            message: "x".repeat(1025),
+        },
+        UiAction::Notice {
+            message: "a\0b".into(),
+        },
+        UiAction::OpenTab {
+            path: "@history/Secret/s.md".into(),
+            split: None,
+        },
+        UiAction::OpenTab {
+            path: "ext-pane:gpu-canvas".into(),
+            split: None,
+        },
+    ];
+    for action in invalid {
+        let err = c
+            .call_as::<Value>(
+                vault,
+                Some("bot"),
+                &Op::UiCommand {
+                    action: action.clone(),
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, CallError::Engine(b) if b.kind == ErrorKind::Bad),
+            "{action:?}: expected Bad, got {err:?}"
+        );
+    }
+
+    let denied_cmd = c
+        .call_as::<Value>(
+            vault,
+            Some("bot"),
+            &Op::UiCommand {
+                action: UiAction::RunCommand {
+                    name: "vault-stats".into(),
+                },
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&denied_cmd, CallError::Engine(b) if b.kind == ErrorKind::Denied),
+        "agent RunCommand: expected Denied, got {denied_cmd:?}"
+    );
+
+    let ok_open = call(
+        &mut c,
+        vault,
+        Some("bot"),
+        Op::UiCommand {
+            action: UiAction::OpenTab {
+                path: "a.md".into(),
+                split: Some("down".into()),
+            },
+        },
+    )
+    .await;
+    assert_eq!(ok_open["ok"], true);
+    assert_eq!(ok_open["delivered"], 1);
 }

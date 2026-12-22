@@ -21,7 +21,7 @@ use rmcp::service::RequestContext;
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router,
 };
-use rnote_client::proto::{Op, TasksReply};
+use rnote_client::proto::{Op, TasksReply, UiAction};
 use rnote_client::{CallError, Client};
 use rnote_core::{
     Board, BoardEdge, BoardLayoutMode, BoardNode, BoardNodeKind, PropNode, PropScalar, PropStep,
@@ -919,6 +919,64 @@ struct RollbackArgs {
     vault: Option<String>,
     /// The change record ID from `history`.
     change: i64,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct WorkspaceControlArgs {
+    vault: Option<String>,
+    /// open_tab, close_tab, split, focus_pane, toggle_sidebar, toggle_right_panel,
+    /// toggle_bottom_panel, open_pane, reload_extensions, run_command or notice.
+    action: String,
+    /// Vault-relative note path for `open_tab` or `close_tab`.
+    path: Option<String>,
+    /// Split direction for `open_tab` or `open_pane`: right or down.
+    split: Option<String>,
+    /// Direction for `split` (right, down) or `focus_pane` (left, right, up, down).
+    direction: Option<String>,
+    /// Explicit open/closed state for panel toggle actions; omit to toggle.
+    open: Option<bool>,
+    /// Pane ID for `open_pane`.
+    id: Option<String>,
+    /// Command name for `run_command`.
+    name: Option<String>,
+    /// Notice text for `notice`.
+    message: Option<String>,
+}
+
+fn parse_ui_action(a: WorkspaceControlArgs) -> Result<UiAction, String> {
+    let need = |v: Option<String>, field: &str| {
+        v.ok_or_else(|| bad(format!("{} requires {field}", a.action)))
+    };
+    match a.action.as_str() {
+        "open_tab" => Ok(UiAction::OpenTab {
+            path: need(a.path, "path")?,
+            split: a.split,
+        }),
+        "close_tab" => Ok(UiAction::CloseTab { path: a.path }),
+        "split" => Ok(UiAction::Split {
+            direction: need(a.direction, "direction")?,
+        }),
+        "focus_pane" => Ok(UiAction::FocusPane {
+            direction: need(a.direction, "direction")?,
+        }),
+        "toggle_sidebar" => Ok(UiAction::ToggleSidebar { open: a.open }),
+        "toggle_right_panel" => Ok(UiAction::ToggleRightPanel { open: a.open }),
+        "toggle_bottom_panel" => Ok(UiAction::ToggleBottomPanel { open: a.open }),
+        "open_pane" => Ok(UiAction::OpenPane {
+            id: need(a.id, "id")?,
+            split: a.split,
+        }),
+        "reload_extensions" => Ok(UiAction::ReloadExtensions),
+        "run_command" => Ok(UiAction::RunCommand {
+            name: need(a.name, "name")?,
+        }),
+        "notice" => Ok(UiAction::Notice {
+            message: need(a.message, "message")?,
+        }),
+        other => Err(bad(format!(
+            "unknown action {other:?}; use open_tab, close_tab, split, focus_pane, toggle_sidebar, toggle_right_panel, toggle_bottom_panel, open_pane, reload_extensions, run_command or notice"
+        ))),
+    }
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1837,6 +1895,22 @@ impl Server {
     ) -> CallToolResult {
         self.run(a.vault, Op::Rollback { change: a.change }, &ctx)
             .await
+    }
+
+    #[tool(
+        description = "Send a live UI command to subscribed app windows on the vault. action is open_tab, close_tab, split, focus_pane, toggle_sidebar, toggle_right_panel, toggle_bottom_panel, open_pane, reload_extensions, run_command or notice. Returns {ok, delivered}."
+    )]
+    async fn workspace_control(
+        &self,
+        Parameters(a): Parameters<WorkspaceControlArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let vault = a.vault.clone();
+        let action = match parse_ui_action(a) {
+            Ok(action) => action,
+            Err(e) => return tool_error(e),
+        };
+        self.run(vault, Op::UiCommand { action }, &ctx).await
     }
 }
 

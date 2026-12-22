@@ -18,7 +18,7 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, OwnedRwLockReadGuard, mpsc, watch};
 
 use crate::history::{Record, Writer};
-use crate::proto::{ErrorBody, Event, Op, Request};
+use crate::proto::{ErrorBody, Event, Op, Request, UiAction};
 use crate::registry::{self, Entry, Registry};
 use crate::write::{Vault, Who, WriteOutcome};
 use crate::{Error, Result, vault};
@@ -426,6 +426,89 @@ fn put_write_outcome(out: &mut Vec<u8>, outcome: WriteOutcome) -> Result<()> {
     }
 }
 
+fn validate_ui_path(root: &Path, path: &str) -> Result<()> {
+    if path.contains('\\')
+        || path.chars().any(char::is_control)
+        || path.starts_with('@')
+        || path.starts_with("ext-pane:")
+        || rnote_pdf::is_highlights_sidecar(path)
+        || vault::join(root, path).is_none()
+    {
+        return Err(Error::Bad(format!("invalid path: {path:?}")));
+    }
+    Ok(())
+}
+
+fn validate_split(split: Option<&str>) -> Result<()> {
+    match split {
+        None | Some("right" | "down") => Ok(()),
+        Some(other) => Err(Error::Bad(format!(
+            "invalid split direction {other:?}; use right or down"
+        ))),
+    }
+}
+
+fn validate_ui_action(v: &Vault, w: &Who, action: &UiAction) -> Result<()> {
+    use crate::rules::Action;
+    match action {
+        UiAction::OpenTab { path, split } => {
+            validate_ui_path(&v.root, path)?;
+            validate_split(split.as_deref())?;
+            w.check(&v.rules, path, Action::Read)?;
+        }
+        UiAction::CloseTab { path } => {
+            if let Some(p) = path {
+                validate_ui_path(&v.root, p)?;
+            }
+        }
+        UiAction::Split { direction } => match direction.as_str() {
+            "right" | "down" => {}
+            other => {
+                return Err(Error::Bad(format!(
+                    "invalid split direction {other:?}; use right or down"
+                )));
+            }
+        },
+        UiAction::FocusPane { direction } => match direction.as_str() {
+            "left" | "right" | "up" | "down" => {}
+            other => {
+                return Err(Error::Bad(format!(
+                    "invalid focus direction {other:?}; use left, right, up or down"
+                )));
+            }
+        },
+        UiAction::ToggleSidebar { .. }
+        | UiAction::ToggleRightPanel { .. }
+        | UiAction::ToggleBottomPanel { .. }
+        | UiAction::ReloadExtensions => {}
+        UiAction::OpenPane { id, split } => {
+            let valid_id = !id.is_empty()
+                && id.len() <= 128
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            if !valid_id {
+                return Err(Error::Bad(format!("invalid pane id: {id:?}")));
+            }
+            validate_split(split.as_deref())?;
+        }
+        UiAction::RunCommand { name } => {
+            if name.is_empty() || name.chars().count() > 128 || name.chars().any(char::is_control) {
+                return Err(Error::Bad(format!("invalid command name: {name:?}")));
+            }
+            if matches!(w.writer, Writer::Agent(_)) {
+                return Err(Error::Denied("agents cannot run extension commands".into()));
+            }
+        }
+        UiAction::Notice { message } => {
+            if message.is_empty() || message.len() > 1024 || message.chars().any(char::is_control) {
+                return Err(Error::Bad("invalid notice message".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result<()> {
     use crate::rules::{Action, Rule};
     let w = who(&agent, None);
@@ -635,6 +718,14 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             v.set_caret(path, line, &w)?;
             put(out, json!({}))
         }
+        Op::UiCommand { action } => {
+            validate_ui_action(v, &w, &action)?;
+            let delivered = v
+                .collab_events
+                .send(Event::UiCommand { action })
+                .unwrap_or(0);
+            put(out, json!({ "ok": true, "delivered": delivered }))
+        }
         Op::OpenVault { .. }
         | Op::Status
         | Op::Shutdown
@@ -777,6 +868,19 @@ fn filter_collab_event(v: &Vault, who: &Who, ev: Event) -> Option<Event> {
                 presence.retain(|p| f.rule(&p.path, Action::Read) == Rule::Allow);
             }
             Some(Event::Presence { presence })
+        }
+        Event::UiCommand { action } => {
+            let path = match &action {
+                UiAction::OpenTab { path, .. } => Some(path.as_str()),
+                UiAction::CloseTab { path } => path.as_deref(),
+                _ => None,
+            };
+            let allowed = path.is_none_or(|p| {
+                filter
+                    .as_ref()
+                    .is_none_or(|f| f.rule(p, Action::Read) == Rule::Allow)
+            });
+            allowed.then_some(Event::UiCommand { action })
         }
         other => Some(other),
     }

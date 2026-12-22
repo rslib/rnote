@@ -68,6 +68,7 @@ use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::{
     EngineHandle, NOTICE_FOR, NoteBody, PathChange, Save, Vault, VaultEvent, text_hash,
 };
+use rnote_client::proto::UiAction;
 use rnote_ext::{PaneSpec, PanelSide, PanelSpec, StatusSpec, SurfaceKind};
 use rnote_pdf::{
     OutlineEntry, PdfHighlight, PdfService, PdfTarget, parse_highlights, sidecar_path,
@@ -1118,7 +1119,44 @@ impl Workspace {
             }
             VaultEvent::Disk { path, text, hash } => self.follow_disk(path, text, hash, cx),
             VaultEvent::FirstTree => self.open_first(cx),
+            VaultEvent::UiCommand(action) => {
+                if !self.ext.left && self.is_main(cx) {
+                    self.on_ui_action(action.clone(), cx);
+                }
+            }
         }
+    }
+
+    fn on_ui_action(&mut self, action: UiAction, cx: &mut Context<Self>) {
+        let action = match action {
+            UiAction::OpenTab { path, split } => WorkspaceAction::OpenTab { path, split },
+            UiAction::CloseTab { path } => WorkspaceAction::CloseTab { path },
+            UiAction::Split { direction } => WorkspaceAction::Split { direction },
+            UiAction::FocusPane { direction } => WorkspaceAction::FocusPane { direction },
+            UiAction::ToggleSidebar { open } => WorkspaceAction::ToggleSidebar { open },
+            UiAction::ToggleRightPanel { open } => WorkspaceAction::ToggleRightPanel { open },
+            UiAction::ToggleBottomPanel { open } => WorkspaceAction::ToggleBottomPanel { open },
+            UiAction::OpenPane { id, split } => WorkspaceAction::OpenPane { id, split },
+            UiAction::ReloadExtensions => return self.refresh_extensions(true, cx),
+            UiAction::RunCommand { name } => {
+                return if name.is_empty()
+                    || name.chars().count() > 128
+                    || name.chars().any(char::is_control)
+                {
+                    self.set_notice("Invalid command name.".into(), cx)
+                } else {
+                    self.run_ext_command(name, cx)
+                };
+            }
+            UiAction::Notice { message } => {
+                return if message.is_empty() || message.len() > 1024 || message.contains('\0') {
+                    self.set_notice("Invalid notice message.".into(), cx)
+                } else {
+                    self.set_notice(message, cx)
+                };
+            }
+        };
+        self.on_ext_command(ExtUiCommand::Workspace(action), cx);
     }
 
     /// Board views of `from`, or of a file under the folder `from`, follow it to `to`, with
@@ -2610,6 +2648,13 @@ impl Workspace {
                 WorkspaceAction::OpenTab { path, split } => {
                     if let Err(e) = validate_vault_path(&path) {
                         self.set_notice(e.to_string(), cx);
+                        return;
+                    }
+                    if path.starts_with('@')
+                        || path.starts_with(crate::ext_surface::EXT_PANE_PREFIX)
+                        || rnote_pdf::is_highlights_sidecar(&path)
+                    {
+                        self.set_notice(format!("Invalid note path \"{path}\"."), cx);
                         return;
                     }
                     if self.split_to(split.as_deref(), cx) {

@@ -38,6 +38,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui_kit::{Bounds, px, size};
+use rnote_client::Client;
+use rnote_client::proto::{Op, PROTOCOL_VERSION, UiAction};
 
 use crate::actions::Quit;
 use crate::engine::Engine;
@@ -59,7 +61,7 @@ pub fn write_heap_profile() {
     drop(HEAP.lock().map(|mut h| h.take()));
 }
 
-const USAGE: &str = "usage: rnote [--smoke | --smoke-edit | --smoke-restore | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|moved|start>] [<vault folder>]";
+const USAGE: &str = "usage: rnote [--smoke | --smoke-edit | --smoke-restore | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|moved|start>] [<vault folder>]\n       rnote ctl <vault> <open <path> [--split right|down] | close [path] | split <right|down> | focus <left|right|up|down> | sidebar [on|off|toggle] | right-panel [on|off|toggle] | drawer [on|off|toggle] | pane <id> [--split right|down] | reload | run <command> | notice <message...>>";
 
 struct Args {
     smoke: bool,
@@ -142,9 +144,153 @@ fn parse_args() -> Result<Args, String> {
     Ok(out)
 }
 
+#[derive(Debug)]
+struct CtlArgs {
+    /// The name or the folder of an open vault.
+    vault: String,
+    action: UiAction,
+}
+
+/// The arguments after `ctl`.
+fn parse_ctl_args(mut args: impl Iterator<Item = String>) -> Result<CtlArgs, String> {
+    let (Some(vault), Some(command)) = (args.next(), args.next()) else {
+        return Err(USAGE.to_string());
+    };
+    let rest: Vec<String> = args.collect();
+    let words: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let plain = |w: &str| -> Result<String, String> {
+        if w.starts_with('-') {
+            Err(format!("unknown flag {w}\n{USAGE}"))
+        } else {
+            Ok(w.to_string())
+        }
+    };
+    let side = |w: &str| match w {
+        "right" | "down" => Ok(w.to_string()),
+        _ => Err(format!("split {w}: use right or down\n{USAGE}")),
+    };
+    let open = |w: &[&str]| match w {
+        [] | ["toggle"] => Ok(None),
+        ["on"] => Ok(Some(true)),
+        ["off"] => Ok(Some(false)),
+        _ => Err(format!("use on, off or toggle\n{USAGE}")),
+    };
+    let action = match (command.as_str(), words.as_slice()) {
+        ("open", [path]) => UiAction::OpenTab {
+            path: plain(path)?,
+            split: None,
+        },
+        ("open", [path, "--split", to]) => UiAction::OpenTab {
+            path: plain(path)?,
+            split: Some(side(to)?),
+        },
+        ("close", []) => UiAction::CloseTab { path: None },
+        ("close", [path]) => UiAction::CloseTab {
+            path: Some(plain(path)?),
+        },
+        ("split", [to]) => UiAction::Split {
+            direction: side(to)?,
+        },
+        ("focus", [to @ ("left" | "right" | "up" | "down")]) => UiAction::FocusPane {
+            direction: to.to_string(),
+        },
+        ("sidebar", w) => UiAction::ToggleSidebar { open: open(w)? },
+        ("right-panel", w) => UiAction::ToggleRightPanel { open: open(w)? },
+        ("drawer", w) => UiAction::ToggleBottomPanel { open: open(w)? },
+        ("pane", [id]) => UiAction::OpenPane {
+            id: plain(id)?,
+            split: None,
+        },
+        ("pane", [id, "--split", to]) => UiAction::OpenPane {
+            id: plain(id)?,
+            split: Some(side(to)?),
+        },
+        ("reload", []) => UiAction::ReloadExtensions,
+        ("run", [name]) => UiAction::RunCommand { name: plain(name)? },
+        ("notice", [_, ..]) => UiAction::Notice {
+            message: words.join(" "),
+        },
+        _ => return Err(USAGE.to_string()),
+    };
+    Ok(CtlArgs { vault, action })
+}
+
+#[derive(serde::Deserialize)]
+struct OpenVaults {
+    #[serde(default)]
+    protocol: u32,
+    vaults: Vec<OpenVault>,
+}
+
+#[derive(serde::Deserialize)]
+struct OpenVault {
+    name: String,
+    path: PathBuf,
+}
+
+/// Sends `args` to the engine that runs; it never starts one.
+async fn send_ctl(args: CtlArgs) -> Result<String, String> {
+    let mut client = Client::connect()
+        .await
+        .map_err(|e| format!("rnote is not running: {e}"))?;
+    let status: OpenVaults = client
+        .call_as(None, None, &Op::Status)
+        .await
+        .map_err(|e| e.to_string())?;
+    if status.protocol < PROTOCOL_VERSION {
+        return Err("the running engine is too old; restart rnote".into());
+    }
+    let folder = std::fs::canonicalize(&args.vault).ok();
+    let found = status
+        .vaults
+        .iter()
+        .find(|v| v.name == args.vault)
+        .or_else(|| {
+            let folder = folder.as_ref()?;
+            status.vaults.iter().find(|v| v.path == *folder)
+        })
+        .ok_or_else(|| format!("no open vault {}", args.vault))?;
+    let op = Op::UiCommand {
+        action: args.action,
+    };
+    client
+        .call(Some(&found.name), None, &op)
+        .await
+        .map(str::to_string)
+        .map_err(|e| e.to_string())
+}
+
+fn ctl(args: impl Iterator<Item = String>) -> ExitCode {
+    let args = match parse_ctl_args(args) {
+        Ok(a) => a,
+        Err(m) => {
+            eprintln!("{m}");
+            return ExitCode::from(2);
+        }
+    };
+    let sent = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start the runtime: {e}"))
+        .and_then(|rt| rt.block_on(send_ctl(args)));
+    match sent {
+        Ok(reply) => {
+            println!("{reply}");
+            ExitCode::SUCCESS
+        }
+        Err(m) => {
+            eprintln!("rnote: {m}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     rnote_client::no_large_cache("rnote");
+    if std::env::args().nth(1).as_deref() == Some("ctl") {
+        return ctl(std::env::args().skip(2));
+    }
     let start = Instant::now();
     #[cfg(feature = "dhat")]
     if let Ok(mut h) = HEAP.lock() {
@@ -226,4 +372,136 @@ fn main() -> ExitCode {
             shell::open_planned(plan, cx).detach();
         });
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(line: &[&str]) -> Result<CtlArgs, String> {
+        parse_ctl_args(line.iter().map(|a| a.to_string()))
+    }
+
+    fn action(line: &[&str]) -> UiAction {
+        let mut args = vec!["v"];
+        args.extend_from_slice(line);
+        let parsed = parse(&args).unwrap();
+        assert_eq!(parsed.vault, "v");
+        parsed.action
+    }
+
+    #[test]
+    fn ctl_parses_every_subcommand() {
+        let s = |v: &str| v.to_string();
+        let cases: [(&[&str], UiAction); 16] = [
+            (
+                &["open", "A.md"],
+                UiAction::OpenTab {
+                    path: s("A.md"),
+                    split: None,
+                },
+            ),
+            (
+                &["open", "A.md", "--split", "right"],
+                UiAction::OpenTab {
+                    path: s("A.md"),
+                    split: Some(s("right")),
+                },
+            ),
+            (&["close"], UiAction::CloseTab { path: None }),
+            (
+                &["close", "A.md"],
+                UiAction::CloseTab {
+                    path: Some(s("A.md")),
+                },
+            ),
+            (
+                &["split", "down"],
+                UiAction::Split {
+                    direction: s("down"),
+                },
+            ),
+            (
+                &["focus", "left"],
+                UiAction::FocusPane {
+                    direction: s("left"),
+                },
+            ),
+            (
+                &["sidebar", "off"],
+                UiAction::ToggleSidebar { open: Some(false) },
+            ),
+            (&["sidebar"], UiAction::ToggleSidebar { open: None }),
+            (
+                &["right-panel", "toggle"],
+                UiAction::ToggleRightPanel { open: None },
+            ),
+            (
+                &["drawer", "on"],
+                UiAction::ToggleBottomPanel { open: Some(true) },
+            ),
+            (
+                &["pane", "gpu-canvas"],
+                UiAction::OpenPane {
+                    id: s("gpu-canvas"),
+                    split: None,
+                },
+            ),
+            (
+                &["pane", "gpu-canvas", "--split", "right"],
+                UiAction::OpenPane {
+                    id: s("gpu-canvas"),
+                    split: Some(s("right")),
+                },
+            ),
+            (&["reload"], UiAction::ReloadExtensions),
+            (
+                &["run", "vault-stats"],
+                UiAction::RunCommand {
+                    name: s("vault-stats"),
+                },
+            ),
+            (
+                &["notice", "hello", "world"],
+                UiAction::Notice {
+                    message: s("hello world"),
+                },
+            ),
+            (
+                &["notice", "--", "-h"],
+                UiAction::Notice {
+                    message: s("-- -h"),
+                },
+            ),
+        ];
+        for (line, want) in cases {
+            assert_eq!(action(line), want, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn ctl_rejects_bad_lines() {
+        let bad: [&[&str]; 17] = [
+            &[],
+            &["v"],
+            &["v", "explode"],
+            &["v", "open"],
+            &["v", "open", "A.md", "--split"],
+            &["v", "open", "A.md", "--split", "left"],
+            &["v", "open", "A.md", "--wat"],
+            &["v", "open", "--split"],
+            &["v", "close", "A.md", "B.md"],
+            &["v", "close", "--all"],
+            &["v", "split"],
+            &["v", "split", "left"],
+            &["v", "focus", "back"],
+            &["v", "sidebar", "maybe"],
+            &["v", "reload", "now"],
+            &["v", "run"],
+            &["v", "notice"],
+        ];
+        for line in bad {
+            assert!(parse(line).is_err(), "{line:?}");
+        }
+    }
 }

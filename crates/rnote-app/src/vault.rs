@@ -9,7 +9,9 @@ use gpui_kit::{
     App, AppContext, Context, Entity, EntityId, EventEmitter, Global, SharedString, Task,
     WeakEntity,
 };
-use rnote_client::proto::{ChangeRecord, ErrorKind, Event, Op, Presence, Suggestion, TasksReply};
+use rnote_client::proto::{
+    ChangeRecord, ErrorKind, Event, Op, Presence, Suggestion, TasksReply, UiAction,
+};
 use rnote_core::{PropNode, PropScalar, PropStep, Resolution};
 
 use crate::engine::{
@@ -190,6 +192,8 @@ pub enum VaultEvent {
     },
     /// The first tree came from the engine: a main window with no tab opens a note.
     FirstTree,
+    /// `rnote ctl` or an agent asks the main window to act.
+    UiCommand(UiAction),
 }
 
 /// True when the app may rename or delete: the stream is live, no catch-up runs and
@@ -1275,6 +1279,10 @@ impl Vault {
                 self.set_presence(presence, cx);
                 return;
             }
+            Event::UiCommand { action } => {
+                cx.emit(VaultEvent::UiCommand(action));
+                return;
+            }
             Event::Lagged => {
                 self.load_agents(cx);
                 self.load_suggestions(cx);
@@ -1288,14 +1296,20 @@ impl Vault {
             match ev {
                 Event::Lagged => *lagged = true,
                 Event::Change { record } => held.push(*record),
-                Event::Agents { .. } | Event::Suggestions { .. } | Event::Presence { .. } => {}
+                Event::Agents { .. }
+                | Event::Suggestions { .. }
+                | Event::Presence { .. }
+                | Event::UiCommand { .. } => {}
             }
             return;
         }
         match ev {
             Event::Lagged => self.catch_up(cx),
             Event::Change { record } => self.on_change(*record, false, cx),
-            Event::Agents { .. } | Event::Suggestions { .. } | Event::Presence { .. } => {}
+            Event::Agents { .. }
+            | Event::Suggestions { .. }
+            | Event::Presence { .. }
+            | Event::UiCommand { .. } => {}
         }
     }
 

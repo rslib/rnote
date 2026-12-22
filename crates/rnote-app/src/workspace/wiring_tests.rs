@@ -11,7 +11,7 @@ use gpui_kit::{
     Bounds, Entity, Focusable, Modifiers, MouseButton, MouseDownEvent, Pixels, TestAppContext,
     VisualTestContext, WindowHandle,
 };
-use rnote_client::proto::{ChangeRecord, Event, Presence, Suggestion};
+use rnote_client::proto::{ChangeRecord, Event, Presence, Suggestion, UiAction};
 use rnote_ext::{PanelSide, StatusAlign};
 
 use super::windows::{draw, setup_at, window_at};
@@ -2863,4 +2863,132 @@ fn an_extension_pane_with_a_tick_renders_again_on_each_tick(cx: &mut TestAppCont
         notice(&d, cx).as_deref(),
         Some("Custom pane \"nope\" is not registered.")
     );
+}
+
+#[gpui_kit::test]
+fn ui_command_from_engine_drives_workspace_layout_and_ext_commands(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let d = dir_vault(&[("A.md", "# A\n"), ("B.md", "# B\n")], cx);
+    cx.simulate_window_resize(d.w.into(), gpui_kit::size(px(1280.0), px(820.0)));
+    std::fs::create_dir_all(d.root.join(".rnote")).unwrap();
+    let helper = d.root.join(".rnote/helper.ts");
+    std::fs::write(&helper, r#"export const name: string = "hello";"#).unwrap();
+    std::fs::write(
+        d.root.join(".rnote/config.ts"),
+        r#"import { defineConfig, Ui } from "rnote";
+        import { name } from "./helper";
+        export default defineConfig((app) => {
+            app.pane("counter", { title: "Counter", render: () => "hi" });
+            app.command(name, function* () {
+                const ui = yield* Ui;
+                yield* ui.notice("hello ran");
+            });
+        });"#,
+    )
+    .unwrap();
+    d.ws.update(cx, |w, cx| {
+        w.ext.watcher = None;
+        w.open_note("A.md", cx);
+    });
+    let path = d.root.to_str().unwrap().to_string();
+    let (_w2, ws2) = window_at(&path, cx);
+    wait(&d, cx, "second window loaded extensions", |cx| {
+        ws2.read_with(cx, |w, _| w.ext_commands() == ["hello"])
+    });
+    let other = ws2.read_with(cx, |w, _| w.layout.clone());
+    let send = |action: UiAction, cx: &mut TestAppContext| {
+        event(&d, Event::UiCommand { action }, cx);
+        cx.run_until_parked();
+    };
+
+    wait(&d, cx, "main window loaded extensions", |cx| {
+        d.ws.read_with(cx, |w, _| w.ext_commands() == ["hello"])
+    });
+    std::fs::write(&helper, r#"export const name: string = "hello2";"#).unwrap();
+    for _ in 0..20 {
+        draw(d.w, cx);
+    }
+    assert!(d.ws.read_with(cx, |w, _| w.ext_commands() == ["hello"]));
+    send(UiAction::ReloadExtensions, cx);
+    wait(&d, cx, "extensions reloaded", |cx| {
+        d.ws.read_with(cx, |w, _| w.ext_commands() == ["hello2"])
+    });
+
+    send(
+        UiAction::OpenTab {
+            path: "B.md".into(),
+            split: Some("right".into()),
+        },
+        cx,
+    );
+    d.ws.read_with(cx, |w, _| {
+        assert_eq!(w.layout.panes.len(), 2);
+        assert_eq!(w.layout.current(), Some("B.md"));
+    });
+
+    send(
+        UiAction::OpenPane {
+            id: "counter".into(),
+            split: None,
+        },
+        cx,
+    );
+    assert_eq!(
+        d.ws.read_with(cx, |w, _| w.layout.current().map(str::to_string)),
+        Some(ext_pane_path("counter"))
+    );
+
+    send(
+        UiAction::RunCommand {
+            name: "hello2".into(),
+        },
+        cx,
+    );
+    wait(&d, cx, "command ran", |cx| {
+        notice(&d, cx).as_deref() == Some("hello ran")
+    });
+
+    send(
+        UiAction::Notice {
+            message: "from ctl".into(),
+        },
+        cx,
+    );
+    assert_eq!(notice(&d, cx).as_deref(), Some("from ctl"));
+
+    for (bad, want) in [
+        (
+            UiAction::Notice {
+                message: "a\0b".into(),
+            },
+            "Invalid notice message.",
+        ),
+        (
+            UiAction::Notice {
+                message: "x".repeat(1025),
+            },
+            "Invalid notice message.",
+        ),
+        (
+            UiAction::RunCommand {
+                name: "a\nb".into(),
+            },
+            "Invalid command name.",
+        ),
+        (
+            UiAction::RunCommand {
+                name: "x".repeat(129),
+            },
+            "Invalid command name.",
+        ),
+    ] {
+        send(bad, cx);
+        assert_eq!(notice(&d, cx).as_deref(), Some(want));
+    }
+
+    ws2.read_with(cx, |w, cx| {
+        assert_eq!(w.layout.panes.len(), other.panes.len());
+        assert_eq!(w.layout.paths(), other.paths());
+        assert_eq!(w.notice(cx), None);
+    });
 }

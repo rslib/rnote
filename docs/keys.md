@@ -8,6 +8,20 @@ Every key and click that the rnote app binds, as of piece 2.
 The keys are the macOS ones.
 The code that binds them is `crates/rnote-app/src/actions.rs`, the editor's `on_key` and `handle_key` in `crates/rnote-app/src/editor/mod.rs`, `crates/rnote-app/src/finder/mod.rs` and `crates/rnote-app/src/pdf_view.rs`.
 
+## From a terminal
+
+`rnote ctl <vault> <subcommand>` drives the main window of an open vault and prints the engine's reply as JSON.
+It does not start rnote.
+`<vault>` is the name or the folder of an open vault.
+
+```sh
+rnote ctl notes open Daily/today.md --split right
+rnote ctl notes drawer toggle
+```
+
+The subcommands are `open <path> [--split right|down]`, `close [path]`, `split <right|down>`, `focus <left|right|up|down>`, `sidebar`, `right-panel` and `drawer` (each `on`, `off` or `toggle`), `pane <id> [--split right|down]`, `reload`, `run <command>` and `notice <message...>`.
+To open a vault folder named `ctl`, run `rnote ./ctl`.
+
 ## Anywhere in the window
 
 | Key | Action |

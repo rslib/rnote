@@ -9,7 +9,7 @@ use rmcp::model::{CallToolRequestParams, CallToolResult};
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
 use rnote_client::Client;
-use rnote_client::proto::Op;
+use rnote_client::proto::{Event, Op, UiAction};
 use serde_json::{Value, json};
 
 /// Builds `rnote-engine` next to `rnote-mcp`, where `rnote-mcp` looks for it.
@@ -1280,6 +1280,123 @@ async fn structured_pdf_tools_read_search_and_highlight() {
                 "rects": [[0.1, 0.1, 0.2, 0.2]]
             }),
         )
+        .await;
+    assert!(e.starts_with("bad"), "{e}");
+
+    a.mcp.cancel().await.unwrap();
+    let mut c = Client::connect_to(&run.path().join("engine.sock"))
+        .await
+        .unwrap();
+    c.call(None, None, &Op::Shutdown).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn workspace_control_forwards_ui_commands_and_denies_restricted_open_tab() {
+    let engine = engine_exe();
+    let data = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    std::fs::write(root.join("a.md"), "# A\n").unwrap();
+    std::fs::create_dir_all(root.join("secret")).unwrap();
+    std::fs::write(root.join("secret/hidden.md"), "secret\n").unwrap();
+    std::fs::create_dir_all(root.join(".rnote")).unwrap();
+    std::fs::write(
+        root.join(".rnote/rules.toml"),
+        "[folders.\"secret\"]\nread = \"deny\"\n",
+    )
+    .unwrap();
+    let _stop = StopEngine(run.path().to_path_buf());
+    let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
+        c.args(["--agent", "e2e", "--vault"])
+            .arg(&root)
+            .env("RNOTE_ENGINE", &engine)
+            .env("RNOTE_DATA_DIR", data.path())
+            .env("RNOTE_RUNTIME_DIR", run.path());
+    });
+    let a = Agent {
+        mcp: ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap(),
+    };
+
+    let tools: Vec<String> = a
+        .mcp
+        .list_all_tools()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(
+        tools.iter().any(|n| n == "workspace_control"),
+        "workspace_control missing from {tools:?}"
+    );
+
+    // Ensure the engine is started and the vault is open before subscribing.
+    a.ok("list", json!({})).await;
+    let mut c = Client::connect_to(&run.path().join("engine.sock"))
+        .await
+        .unwrap();
+    let status: Value = c.call_as(None, None, &Op::Status).await.unwrap();
+    let vault_name = status["vaults"][0]["name"].as_str().unwrap().to_string();
+    let mut sub = c.subscribe(&vault_name, None).await.unwrap();
+
+    for (args, expected) in [
+        (
+            json!({ "action": "open_pane", "id": "terminal", "split": "right" }),
+            UiAction::OpenPane {
+                id: "terminal".into(),
+                split: Some("right".into()),
+            },
+        ),
+        (
+            json!({ "action": "toggle_bottom_panel", "open": true }),
+            UiAction::ToggleBottomPanel { open: Some(true) },
+        ),
+        (
+            json!({ "action": "reload_extensions" }),
+            UiAction::ReloadExtensions,
+        ),
+    ] {
+        let r = a.ok("workspace_control", args).await;
+        assert_eq!(r["ok"], true);
+        assert_eq!(r["delivered"], 1);
+        let got = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), sub.next())
+                .await
+                .expect("no ui_command event")
+                .unwrap()
+                .unwrap();
+            match ev {
+                Event::UiCommand { action } => break action,
+                Event::Agents { .. } => {}
+                other => panic!("unexpected event: {other:?}"),
+            }
+        };
+        assert_eq!(got, expected);
+    }
+
+    let e = a
+        .err(
+            "workspace_control",
+            json!({ "action": "open_tab", "path": "secret/hidden.md" }),
+        )
+        .await;
+    assert!(e.starts_with("denied"), "{e}");
+    let end = Instant::now() + Duration::from_millis(150);
+    while let Ok(ev) = tokio::time::timeout_at(end.into(), sub.next()).await {
+        let ev = ev.unwrap().unwrap();
+        assert!(
+            !matches!(ev, Event::UiCommand { .. }),
+            "denied open_tab delivered an event: {ev:?}"
+        );
+    }
+
+    let e = a
+        .err("workspace_control", json!({ "action": "open_tab" }))
+        .await;
+    assert!(e.starts_with("bad"), "{e}");
+    let e = a
+        .err("workspace_control", json!({ "action": "fly_to_moon" }))
         .await;
     assert!(e.starts_with("bad"), "{e}");
 

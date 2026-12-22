@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 /// Raised when an `Op` or its reply changes in a way an older engine cannot serve.
 /// A client restarts an engine that reports a lower number in its `status` reply.
-pub const PROTOCOL_VERSION: u32 = 4;
+pub const PROTOCOL_VERSION: u32 = 5;
 
 /// The part of the `status` reply that a client reads. An engine from before the
 /// check sends no `protocol`, which reads as 0.
@@ -148,6 +148,54 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         line: Option<usize>,
     },
+    /// Broadcasts a UI command to subscribed app windows on this vault.
+    UiCommand {
+        action: UiAction,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub enum UiAction {
+    OpenTab {
+        path: String,
+        #[serde(default)]
+        split: Option<String>,
+    },
+    CloseTab {
+        #[serde(default)]
+        path: Option<String>,
+    },
+    Split {
+        direction: String,
+    },
+    FocusPane {
+        direction: String,
+    },
+    ToggleSidebar {
+        #[serde(default)]
+        open: Option<bool>,
+    },
+    ToggleRightPanel {
+        #[serde(default)]
+        open: Option<bool>,
+    },
+    ToggleBottomPanel {
+        #[serde(default)]
+        open: Option<bool>,
+    },
+    OpenPane {
+        id: String,
+        #[serde(default)]
+        split: Option<String>,
+    },
+    ReloadExtensions,
+    RunCommand {
+        name: String,
+    },
+    Notice {
+        message: String,
+    },
 }
 
 /// One line of a `subscribe` stream.
@@ -168,6 +216,8 @@ pub enum Event {
     },
     /// Active agent presence list changed.
     Presence { presence: Vec<Presence> },
+    /// A UI command broadcast to subscribed app windows on this vault.
+    UiCommand { action: UiAction },
 }
 
 /// A queued agent edit awaiting user approval or delayed by the typing guard.
