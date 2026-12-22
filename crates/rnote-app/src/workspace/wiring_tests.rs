@@ -2065,3 +2065,91 @@ fn tab_close_button_and_middle_click_close_tabs(cx: &mut TestAppContext) {
         vec!["c.md".to_string()]
     );
 }
+
+/// Writes a config whose `summary` block is a one-row table that links to `<source>.md`.
+fn write_summary_config(root: &Path, head: &str) {
+    std::fs::create_dir_all(root.join(".rnote")).unwrap();
+    let config = format!(
+        r#"export default {{ blocks: {{
+            summary: (source, ctx) => ({{
+                kind: "table",
+                columns: ["{head}"],
+                rows: [[ctx.notePath]],
+                links: [source + ".md"],
+            }}),
+        }} }};"#
+    );
+    std::fs::write(root.join(".rnote/config.ts"), config).unwrap();
+}
+
+fn summary(head: &str, note: &str) -> rnote_core::CustomBlockOutput {
+    rnote_core::CustomBlockOutput::Table {
+        columns: vec![head.into()],
+        rows: vec![vec![note.into()]],
+        links: vec![Some("B.md".into())],
+    }
+}
+
+fn click_first_row(d: &Dir, cx: &mut TestAppContext) {
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    let row = vcx.debug_bounds("block-row-0").expect("a linked row");
+    vcx.simulate_click(row.center(), Modifiers::default());
+}
+
+#[gpui_kit::test]
+fn a_config_block_of_a_note_follows_the_config_file_and_its_row_opens_a_note(
+    cx: &mut TestAppContext,
+) {
+    let d = dir_vault(&[("A.md", "x\n```summary\nB\n```\ny"), ("B.md", B)], cx);
+    write_summary_config(&d.root, "from");
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    let blocks = |cx: &mut TestAppContext| ed.read_with(cx, |e, _| e.script_blocks_in_view());
+    assert_eq!(blocks(cx), [summary("from", "A.md")]);
+
+    write_summary_config(&d.root, "edited");
+    d.ws.update(cx, |_, cx| cx.notify());
+    draw(d.w, cx);
+    draw(d.w, cx);
+    assert_eq!(blocks(cx), [summary("edited", "A.md")]);
+
+    click_first_row(&d, cx);
+    assert_eq!(
+        d.ws.read_with(cx, |w, _| w.layout.current().map(str::to_string)),
+        Some("B.md".to_string())
+    );
+}
+
+#[gpui_kit::test]
+fn a_config_that_does_not_load_shows_its_error_and_leaves_the_fence_as_code(
+    cx: &mut TestAppContext,
+) {
+    let d = dir_vault(&[("A.md", "x\n```summary\nB\n```\ny")], cx);
+    std::fs::create_dir_all(d.root.join(".rnote")).unwrap();
+    std::fs::write(d.root.join(".rnote/config.ts"), "export default {\n").unwrap();
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    assert!(ed.read_with(cx, |e, _| e.script_blocks_in_view().is_empty()));
+    let error = cx.read(|cx| d.vault.read(cx).error.clone()).unwrap();
+    assert!(error.starts_with(".rnote/config.ts:"), "{error}");
+}
+
+#[gpui_kit::test]
+fn a_config_block_node_of_a_board_draws_and_its_row_opens_a_note(cx: &mut TestAppContext) {
+    let board = r#"{ "version": 1, "nodes": [{ "id": "b1", "x": 40, "y": 80, "w": 320,
+        "h": 160, "type": "block", "lang": "summary", "source": "B" }] }"#;
+    let d = dir_vault(&[("B.md", B), ("arch.rboard", board)], cx);
+    write_summary_config(&d.root, "from");
+    d.ws.update(cx, |w, cx| w.open_note("arch.rboard", cx));
+    draw(d.w, cx);
+    draw(d.w, cx);
+    click_first_row(&d, cx);
+    assert_eq!(
+        d.ws.read_with(cx, |w, _| w.layout.current().map(str::to_string)),
+        Some("B.md".to_string())
+    );
+}

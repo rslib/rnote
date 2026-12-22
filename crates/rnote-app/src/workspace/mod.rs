@@ -16,7 +16,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
@@ -32,6 +32,7 @@ use gpui_kit::{
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::board_view::{BoardContext, BoardView, BoardViewEvent, DROP_STEP};
 use crate::editor::bench::bench_key;
+use crate::editor::custom_blocks::BlockConfig;
 use crate::editor::{
     EditorEvent, EditorStyle, EditorView, HighlightEmbed, MarginKind, MarginMark, PeekHighlight,
     PeekNote, QueryData, QueryProvider, author_letters,
@@ -221,6 +222,8 @@ pub struct Workspace {
     completions: Option<Completions>,
     /// What the `query` blocks of every editor read, shared so they scan the vault once.
     query: QueryState,
+    /// The custom blocks of `.rnote/config.ts`, shared by the editors and boards.
+    block_config: BlockConfigState,
     /// The maps and lists of each note's strip that the user folded.
     collapsed_props: HashMap<String, HashSet<Vec<rnote_core::PropStep>>>,
     /// The pane area of the last frame; none before the first.
@@ -375,6 +378,36 @@ struct QueryState {
     /// `base` with `diffs` over it, and the number that changes with it.
     merged: Rc<Vec<rnote_core::QueryNote>>,
     rev: u64,
+}
+
+/// The custom blocks of `.rnote/config.ts` as last loaded. The engine does not serve
+/// `.rnote`, so a change shows in the file's modified time and length.
+#[derive(Default)]
+struct BlockConfigState {
+    /// Those of the file the newest load is for; `None` with no file.
+    stamp: Option<(Option<SystemTime>, u64)>,
+    /// A new load drops the one before it, and so its reply.
+    load: Option<Task<()>>,
+    config: BlockConfig,
+}
+
+/// The custom blocks of `.rnote/config.ts` of the vault `root`, or what is wrong with it.
+fn load_block_config(root: &std::path::Path) -> Result<BlockConfig, String> {
+    let (cfg, source) =
+        rnote_core::load_vault_config_with_source(root).map_err(|e| e.to_string())?;
+    if cfg.block_names.is_empty() {
+        return Ok(BlockConfig::default());
+    }
+    let Some(source) = source else {
+        return Ok(BlockConfig::default());
+    };
+    let mut h = DefaultHasher::new();
+    source.hash(&mut h);
+    Ok(BlockConfig {
+        config_rev: h.finish(),
+        config_ts: Some(source.into()),
+        config_blocks: cfg.block_names.into(),
+    })
 }
 
 /// Resolves a vault-relative PDF path, rejecting symlinks and escapes outside `root`.
@@ -589,6 +622,7 @@ impl Workspace {
             jump: None,
             pending_caret: HashMap::new(),
             query: QueryState::default(),
+            block_config: BlockConfigState::default(),
             smoke_edit: false,
             held: Vec::new(),
             moving: HashSet::new(),
@@ -1923,6 +1957,38 @@ impl Workspace {
         true
     }
 
+    /// The custom blocks of `.rnote/config.ts`. A changed file loads off the UI thread;
+    /// until that ends this gives the blocks of the last load.
+    fn block_config(&mut self, cx: &mut Context<Self>) -> BlockConfig {
+        let root = PathBuf::from(&self.vault.read(cx).path);
+        let stamp = std::fs::metadata(root.join(".rnote/config.ts"))
+            .ok()
+            .filter(std::fs::Metadata::is_file)
+            .map(|m| (m.modified().ok(), m.len()));
+        if self.block_config.stamp != stamp {
+            self.block_config.stamp = stamp;
+            let read = cx
+                .background_executor()
+                .spawn(async move { load_block_config(&root) });
+            self.block_config.load = Some(cx.spawn(async move |this, cx| {
+                let loaded = read.await;
+                this.update(cx, |this, cx| {
+                    this.block_config.config = loaded.unwrap_or_else(|e| {
+                        let msg = format!(".rnote/config.ts: {e}");
+                        this.vault.update(cx, |v, cx| v.fail(msg, cx));
+                        BlockConfig::default()
+                    });
+                    for ed in this.eds.open.values() {
+                        ed.view.update(cx, |_, cx| cx.notify());
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
+        self.block_config.config.clone()
+    }
+
     /// What an editor of the note `text` needs to draw its `![[note]]` embeds and to
     /// complete `[[Note#`: it asks the vault to load each embedded note, and the answer
     /// reads any note of the vault, from the loaded ones first, else from disk.
@@ -2762,6 +2828,7 @@ impl Workspace {
             query: Some(query),
             vault_rev,
             pdf: Some(self.pdf_service.clone()),
+            blocks: self.block_config(cx),
         };
         view.update(cx, |b, cx| b.set_context(ctx, cx));
         if v.focused
@@ -4369,9 +4436,11 @@ impl Workspace {
                                 self.editor(&key, (text, hash), &style, page.text_w, window, cx);
                             let (notes, tags) = self.completion_lists(cx);
                             let query = self.query_provider(cx);
+                            let blocks = self.block_config(cx);
                             ed.update(cx, |e, _| {
                                 e.set_completions(notes, tags);
                                 e.set_query_provider(Some(query));
+                                e.set_block_config(blocks);
                             });
                             self.sync_collab(&ed, path, cx);
                             let root = std::path::PathBuf::from(&self.vault.read(cx).path);

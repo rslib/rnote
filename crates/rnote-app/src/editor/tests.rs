@@ -4970,3 +4970,54 @@ fn a_change_mark_on_a_hidden_math_line_spans_the_drawn_equation(cx: &mut TestApp
     let bar = cx.update(|_, cx| view.read(cx).margin_shapes()[0].mark);
     assert_eq!(bar.size.height, block.size.height);
 }
+
+#[gpui_kit::test]
+fn a_config_fence_draws_its_output_until_the_caret_enters_it(cx: &mut TestAppContext) {
+    let config = r#"export default { blocks: {
+        summary: (source, ctx) => ({
+            kind: "table",
+            columns: [source],
+            rows: ctx.notes.map((n) => [n.title]),
+            links: ctx.notes.map((n) => n.path),
+        }),
+    } };"#;
+    let (view, cx) = open(cx, "x\n```summary\nnotes\n```\ny");
+    assert!(custom_blocks(&view, cx).is_empty(), "no config, plain code");
+    let log = events(&view, cx);
+    provide_notes(&view, vec![query_note("Work/A.md", "open")], 1, cx);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_block_config(BlockConfig {
+                config_ts: Some(config.into()),
+                config_blocks: ["summary".to_string()].into(),
+                config_rev: 1,
+            });
+            cx.notify();
+        })
+    });
+    draw(cx);
+    let (y, block, _) = custom_blocks(&view, cx).remove(0);
+    let RenderedBlock::Script(output) = &block else {
+        panic!("a script block, got {block:?}");
+    };
+    assert_eq!(
+        **output,
+        rnote_core::CustomBlockOutput::Table {
+            columns: vec!["notes".into()],
+            rows: vec![vec!["Work/A".into()]],
+            links: vec![Some("Work/A.md".into())],
+        }
+    );
+
+    let o = cx.update(|_, cx| view.read(cx).frame.bounds.origin);
+    let row = point(o.x + px(40.0), o.y + y + px(HEAD_ROW + 4.0));
+    press(cx, row, Modifiers::default(), 1);
+    assert!(log.borrow().contains(&EditorEvent::OpenLink {
+        target: "Work/A.md".into(),
+        split: false
+    }));
+
+    cx.update(|_, cx| view.update(cx, |v, cx| v.go_to_line(2, cx)));
+    draw(cx);
+    assert!(custom_blocks(&view, cx).is_empty(), "the source shows");
+}

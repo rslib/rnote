@@ -44,7 +44,9 @@ use crate::style::{
 };
 use crate::theme::{self, Look, Palette};
 use blocks::{CalloutKind, EmbedKind};
-use custom_blocks::{BlockCache, BlockContext, BlockRegistry, BlockStyle, RenderedBlock};
+use custom_blocks::{
+    BlockCache, BlockConfig, BlockContext, BlockRegistry, BlockStyle, RenderedBlock,
+};
 use find::Find;
 use layout::{LaidLine, LineCache, LinkTarget, Show, TaskBox};
 use markdown_edit::{EnterAction, Trigger, TriggerKind};
@@ -421,6 +423,7 @@ pub struct EditorView {
     blocks: BlockRegistry,
     block_cache: BlockCache,
     query: Option<QueryProvider>,
+    block_config: BlockConfig,
     _subs: Vec<Subscription>,
 }
 
@@ -537,6 +540,7 @@ impl EditorView {
             blocks: BlockRegistry::builtin(),
             block_cache: BlockCache::default(),
             query: None,
+            block_config: BlockConfig::default(),
             find_origin: 0,
             _subs: subs,
         }
@@ -761,6 +765,11 @@ impl EditorView {
     /// Sets where `query` blocks read the vault's notes. The next frame draws them.
     pub fn set_query_provider(&mut self, provider: Option<QueryProvider>) {
         self.query = provider;
+    }
+
+    /// Sets the blocks of the vault's config. The next frame draws them.
+    pub fn set_block_config(&mut self, config: BlockConfig) {
+        self.block_config = config;
     }
 
     /// A new head height; a view at the top of the old head stays at the top, so a new
@@ -1337,6 +1346,19 @@ impl EditorView {
         })
     }
 
+    /// The output of each config block in view.
+    #[cfg(test)]
+    pub fn script_blocks_in_view(&self) -> Vec<rnote_core::CustomBlockOutput> {
+        let blocks = self.frame.overlays.iter().filter_map(|o| match o {
+            Overlay::CustomBlock {
+                block: RenderedBlock::Script(output),
+                ..
+            } => Some((**output).clone()),
+            _ => None,
+        });
+        blocks.collect()
+    }
+
     /// False in the off half of a blink.
     #[cfg(test)]
     pub fn caret_visible(&self) -> bool {
@@ -1451,7 +1473,8 @@ impl EditorView {
         if self.source_mode || r.end == usize::MAX || r.end - r.start < 2 {
             return None;
         }
-        if !self.blocks.matches(lang) {
+        let config_blocks = &self.block_config.config_blocks;
+        if !self.blocks.matches(lang, config_blocks) {
             return None;
         }
         let close = r.end - 1;
@@ -1468,7 +1491,7 @@ impl EditorView {
         let from = buf.line_to_byte(r.start + 1);
         let source = buf.rope().byte_slice(from..close_at).to_string();
         let source = source.trim_end_matches(['\n', '\r']);
-        let data = match (&self.query, self.blocks.uses_vault(lang)) {
+        let data = match (&self.query, self.blocks.uses_vault(lang, config_blocks)) {
             (Some(q), true) => q(),
             _ => QueryData {
                 rev: 0,
@@ -1480,6 +1503,10 @@ impl EditorView {
             notes: &data.notes,
             rev: data.rev,
             truncated: data.truncated,
+            note_path: self.embed.note_path.clone(),
+            config_ts: self.block_config.config_ts.clone(),
+            config_blocks: self.block_config.config_blocks.clone(),
+            config_rev: self.block_config.config_rev,
         };
         let block = self.block_cache.get(&self.blocks, lang, source, &ctx)?;
         let extra = (custom_blocks::rendered_height(&block) + EMBED_GAP) as u32;

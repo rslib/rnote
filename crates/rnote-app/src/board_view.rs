@@ -31,7 +31,7 @@ use crate::board_rough::{
 };
 use crate::editor::blocks::resolve_vault_image;
 use crate::editor::custom_blocks::{
-    self, BlockCache, BlockContext, BlockRegistry, BlockStyle, EditSource, OpenRow,
+    self, BlockCache, BlockConfig, BlockContext, BlockRegistry, BlockStyle, EditSource, OpenRow,
 };
 use crate::editor::{EditorStyle, PeekNote, QueryData, QueryProvider};
 use crate::fonts::UI;
@@ -202,6 +202,8 @@ pub struct BoardContext {
     pub vault_rev: u64,
     /// Draws the thumbnails of the PDF cards; with none they show the file name.
     pub pdf: Option<PdfService>,
+    /// The blocks of the vault's config that block nodes can name.
+    pub blocks: BlockConfig,
 }
 
 enum Drag {
@@ -3650,7 +3652,11 @@ impl BoardView {
     }
 
     fn query_data(&self, lang: &str) -> QueryData {
-        match (&self.ctx.query, self.registry.uses_vault(lang)) {
+        let config_blocks = &self.ctx.blocks.config_blocks;
+        match (
+            &self.ctx.query,
+            self.registry.uses_vault(lang, config_blocks),
+        ) {
             (Some(q), true) => q(),
             _ => QueryData {
                 rev: 0,
@@ -3798,6 +3804,10 @@ impl BoardView {
             notes: &data.notes,
             rev: data.rev,
             truncated: data.truncated,
+            note_path: self.ctx.path.clone(),
+            config_ts: self.ctx.blocks.config_ts.clone(),
+            config_blocks: self.ctx.blocks.config_blocks.clone(),
+            config_rev: self.ctx.blocks.config_rev,
         };
         let Some(block) = self.block_cache.get(&self.registry, lang, source, &ctx) else {
             return self.code_el(lang, source, z, p).into_any_element();
@@ -5437,6 +5447,7 @@ mod tests {
             truncated: None,
         });
         BoardContext {
+            blocks: Default::default(),
             vault_root: None,
             path: "arch.rboard".into(),
             peek: Some(peek),

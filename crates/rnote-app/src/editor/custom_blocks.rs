@@ -1,10 +1,11 @@
-//! Custom fenced blocks: renderers for `mermaid`, `query`/`base` and `typst` fences, a cache
-//! keyed by the hash of what a block renders from, and the flat elements that draw them.
+//! Custom fenced blocks: renderers for `mermaid`, `query`/`base`, `typst` and the fences of
+//! `.rnote/config.ts`, a cache keyed by the hash of what a block renders from, and the flat
+//! elements that draw them.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -12,8 +13,9 @@ use gpui_kit::{
     Pixels, Point, SharedString, Window, canvas, div, img, point, px, quad, transparent_black,
 };
 use rnote_core::{
-    DiagramEdge, DiagramNode, EdgeStyle, MermaidLayout, NodeShape, QueryNote, QueryRow, ShapeKind,
-    evaluate_query_counted, layout_mermaid, parse_query_spec,
+    CustomBlockCtx, CustomBlockOutput, DiagramEdge, DiagramNode, EdgeStyle, MermaidLayout,
+    NodeShape, QueryNote, QueryRow, ShapeKind, eval_custom_block, evaluate_query_counted,
+    layout_mermaid, parse_query_spec,
 };
 
 use super::blocks;
@@ -35,6 +37,10 @@ const TYPST_LINE_H: f32 = 18.0;
 const TYPST_PAD: f32 = 12.0;
 const TYPST_HINT_H: f32 = 18.0;
 const TYPST_MAX_LINES: usize = 24;
+/// The most lines, list items or pairs a config block draws.
+const SCRIPT_MAX_ROWS: usize = 24;
+/// The chars a line of a text block holds before it wraps; they fit the default column.
+const WRAP_COLS: usize = 88;
 const ERROR_H: f32 = 36.0;
 const DASH_ON: f32 = 4.0;
 const DASH_OFF: f32 = 3.0;
@@ -46,13 +52,32 @@ const CELL_PAD: f32 = 8.0;
 const TYPST_HINT: &str = "Install typst CLI for full SVG rendering";
 const TYPST_TEXT_HINT: &str = "Text preview";
 
-/// What a renderer reads besides the block's source: the vault's notes and a number that
-/// changes whenever they do.
+/// The custom blocks of the vault's `.rnote/config.ts`.
+#[derive(Debug, Clone, Default)]
+pub struct BlockConfig {
+    /// The source text; `None` when no config with a block is loaded.
+    pub config_ts: Option<Arc<str>>,
+    /// The lowercase names of its blocks.
+    pub config_blocks: Arc<[String]>,
+    /// Changes whenever the source does.
+    pub config_rev: u64,
+}
+
+/// What a renderer reads besides the block's source: the vault's notes, the note that holds
+/// the block and the vault's config.
+#[derive(Default)]
 pub struct BlockContext<'a> {
     pub notes: &'a [QueryNote],
+    /// Changes whenever `notes` do.
     pub rev: u64,
     /// The vault's note count when the notes above are only the part that was read.
     pub truncated: Option<usize>,
+    /// The vault path of the note or board that holds the block; empty when unknown.
+    pub note_path: String,
+    /// The fields of [`BlockConfig`].
+    pub config_ts: Option<Arc<str>>,
+    pub config_blocks: Arc<[String]>,
+    pub config_rev: u64,
 }
 
 /// A block after rendering, ready to draw.
@@ -72,14 +97,17 @@ pub enum RenderedBlock {
         hint: Option<String>,
         svg_path: Option<PathBuf>,
     },
+    /// What a function of `.rnote/config.ts` gave.
+    Script(Rc<CustomBlockOutput>),
     Error(String),
 }
 
 /// Turns the source of one fenced block into a [`RenderedBlock`].
 pub trait BlockRenderer: Send + Sync {
-    fn lang_matches(&self, lang: &str) -> bool;
+    /// `config_blocks` are the names in [`BlockContext::config_blocks`].
+    fn lang_matches(&self, lang: &str, config_blocks: &[String]) -> bool;
 
-    /// Must not block: it runs on the render thread.
+    /// Runs on the render thread: it must not do I/O and must end soon.
     fn render(&self, lang: &str, source: &str, ctx: &BlockContext) -> RenderedBlock;
 
     /// True when the result depends on the vault's notes, so `BlockContext::rev` is part
@@ -87,12 +115,18 @@ pub trait BlockRenderer: Send + Sync {
     fn uses_vault(&self, _lang: &str) -> bool {
         false
     }
+
+    /// True when the result depends on the config and the note's path, so they are part of
+    /// the cache key.
+    fn uses_config(&self) -> bool {
+        false
+    }
 }
 
 pub struct MermaidRenderer;
 
 impl BlockRenderer for MermaidRenderer {
-    fn lang_matches(&self, lang: &str) -> bool {
+    fn lang_matches(&self, lang: &str, _: &[String]) -> bool {
         lang.eq_ignore_ascii_case("mermaid")
     }
 
@@ -107,7 +141,7 @@ impl BlockRenderer for MermaidRenderer {
 pub struct QueryRenderer;
 
 impl BlockRenderer for QueryRenderer {
-    fn lang_matches(&self, lang: &str) -> bool {
+    fn lang_matches(&self, lang: &str, _: &[String]) -> bool {
         lang.eq_ignore_ascii_case("query") || lang.eq_ignore_ascii_case("base")
     }
 
@@ -130,12 +164,44 @@ impl BlockRenderer for QueryRenderer {
 pub struct TypstRenderer;
 
 impl BlockRenderer for TypstRenderer {
-    fn lang_matches(&self, lang: &str) -> bool {
+    fn lang_matches(&self, lang: &str, _: &[String]) -> bool {
         lang.eq_ignore_ascii_case("typst")
     }
 
     fn render(&self, _: &str, source: &str, _: &BlockContext) -> RenderedBlock {
         typst_block(source, typst_on_path())
+    }
+}
+
+/// Runs the function of `.rnote/config.ts` that a fence names.
+pub struct ScriptRenderer;
+
+impl BlockRenderer for ScriptRenderer {
+    fn lang_matches(&self, lang: &str, config_blocks: &[String]) -> bool {
+        let lang = lang.to_lowercase();
+        config_blocks.contains(&lang)
+    }
+
+    fn render(&self, lang: &str, source: &str, ctx: &BlockContext) -> RenderedBlock {
+        let Some(config_ts) = ctx.config_ts.as_deref() else {
+            return RenderedBlock::Error(".rnote/config.ts is not loaded".into());
+        };
+        let script_ctx = CustomBlockCtx {
+            note_path: &ctx.note_path,
+            notes: ctx.notes,
+        };
+        match eval_custom_block(config_ts, lang, source, &script_ctx) {
+            Ok(output) => RenderedBlock::Script(Rc::new(output)),
+            Err(e) => RenderedBlock::Error(e.to_string()),
+        }
+    }
+
+    fn uses_vault(&self, _: &str) -> bool {
+        true
+    }
+
+    fn uses_config(&self) -> bool {
+        true
     }
 }
 
@@ -219,33 +285,35 @@ impl BlockRegistry {
         Self { renderers }
     }
 
-    /// The `mermaid`, `query`/`base` and `typst` renderers.
+    /// The `mermaid`, `query`/`base` and `typst` renderers, then the config's blocks.
     pub fn builtin() -> Self {
         Self::new(vec![
             Box::new(MermaidRenderer),
             Box::new(QueryRenderer),
             Box::new(TypstRenderer),
+            Box::new(ScriptRenderer),
         ])
     }
 
-    fn find(&self, lang: &str) -> Option<&dyn BlockRenderer> {
+    fn find(&self, lang: &str, config_blocks: &[String]) -> Option<&dyn BlockRenderer> {
         self.renderers
             .iter()
-            .find(|r| r.lang_matches(lang))
+            .find(|r| r.lang_matches(lang, config_blocks))
             .map(|r| &**r)
     }
 
-    pub fn matches(&self, lang: &str) -> bool {
-        self.find(lang).is_some()
+    pub fn matches(&self, lang: &str, config_blocks: &[String]) -> bool {
+        self.find(lang, config_blocks).is_some()
     }
 
-    pub fn uses_vault(&self, lang: &str) -> bool {
-        self.find(lang).is_some_and(|r| r.uses_vault(lang))
+    pub fn uses_vault(&self, lang: &str, config_blocks: &[String]) -> bool {
+        self.find(lang, config_blocks)
+            .is_some_and(|r| r.uses_vault(lang))
     }
 }
 
-/// Rendered blocks by the hash of their language, source and, for a block that reads the
-/// vault, the vault revision.
+/// Rendered blocks by the hash of their language, source and, as far as the block reads
+/// them, the vault revision, the config revision and the note's path.
 #[derive(Default)]
 pub struct BlockCache {
     map: HashMap<rnote_core::Hash, (RenderedBlock, u64)>,
@@ -262,9 +330,12 @@ impl BlockCache {
         source: &str,
         ctx: &BlockContext,
     ) -> Option<RenderedBlock> {
-        let renderer = registry.find(lang)?;
+        let renderer = registry.find(lang, &ctx.config_blocks)?;
         let rev = renderer.uses_vault(lang).then_some(ctx.rev);
-        let key = cache_key(lang, source, rev);
+        let config = renderer
+            .uses_config()
+            .then_some((ctx.config_rev, ctx.note_path.as_str()));
+        let key = cache_key(lang, source, rev, config);
         self.tick += 1;
         if let Some((block, used)) = self.map.get_mut(&key) {
             *used = self.tick;
@@ -290,7 +361,12 @@ impl BlockCache {
     }
 }
 
-fn cache_key(lang: &str, source: &str, rev: Option<u64>) -> rnote_core::Hash {
+fn cache_key(
+    lang: &str,
+    source: &str,
+    rev: Option<u64>,
+    config: Option<(u64, &str)>,
+) -> rnote_core::Hash {
     let mut buf = Vec::with_capacity(lang.len() + source.len() + 10);
     buf.extend_from_slice(lang.to_ascii_lowercase().as_bytes());
     buf.push(0);
@@ -299,11 +375,16 @@ fn cache_key(lang: &str, source: &str, rev: Option<u64>) -> rnote_core::Hash {
         buf.push(0);
         buf.extend_from_slice(&rev.to_le_bytes());
     }
+    if let Some((config_rev, note_path)) = config {
+        buf.push(0);
+        buf.extend_from_slice(&config_rev.to_le_bytes());
+        buf.extend_from_slice(note_path.as_bytes());
+    }
     rnote_core::hash(&buf)
 }
 
 /// The px a block takes: a diagram between 80 and 360, a table of at most ten rows and
-/// the rest by line count.
+/// the rest by line, item or pair count.
 pub fn rendered_height(block: &RenderedBlock) -> f32 {
     match block {
         RenderedBlock::Mermaid(l) => {
@@ -331,8 +412,48 @@ pub fn rendered_height(block: &RenderedBlock) -> f32 {
             let hint_h = if hint.is_some() { TYPST_HINT_H } else { 0.0 };
             preview_lines.len().max(1) as f32 * TYPST_LINE_H + 2.0 * TYPST_PAD + hint_h
         }
+        RenderedBlock::Script(output) => script_height(output),
         RenderedBlock::Error(_) => ERROR_H,
     }
+}
+
+fn script_height(output: &CustomBlockOutput) -> f32 {
+    let foot_h = |cut: bool| if cut { FOOT_H } else { 0.0 };
+    let rows_h =
+        |n: usize| n.clamp(1, SCRIPT_MAX_ROWS) as f32 * ROW_H + foot_h(n > SCRIPT_MAX_ROWS);
+    match output {
+        CustomBlockOutput::Text(text) => {
+            let (rows, cut) = text_rows(text);
+            rows.len().max(1) as f32 * TYPST_LINE_H + 2.0 * TYPST_PAD + foot_h(cut)
+        }
+        CustomBlockOutput::List(items) => rows_h(items.len()),
+        CustomBlockOutput::Kv(pairs) => rows_h(pairs.len()),
+        CustomBlockOutput::Table { rows, .. } => {
+            let shown = rows.len().clamp(1, TABLE_ROWS);
+            HEAD_H + shown as f32 * ROW_H + foot_h(rows.len() > TABLE_ROWS)
+        }
+    }
+}
+
+/// The lines of `text` as a block shows them, each of at most `WRAP_COLS` chars and cut at a
+/// space where there is one. True when lines past `SCRIPT_MAX_ROWS` are left out.
+fn text_rows(text: &str) -> (Vec<&str>, bool) {
+    let mut rows = Vec::new();
+    for mut line in text.trim_end().lines() {
+        loop {
+            if rows.len() == SCRIPT_MAX_ROWS {
+                return (rows, true);
+            }
+            let Some((end, _)) = line.char_indices().nth(WRAP_COLS) else {
+                rows.push(line);
+                break;
+            };
+            let cut = line[..end].rfind(' ').filter(|&i| i > 0).unwrap_or(end);
+            rows.push(&line[..cut]);
+            line = line[cut..].trim_start_matches(' ');
+        }
+    }
+    (rows, false)
 }
 
 /// The fonts and colors a block draws with, and the size of its element.
@@ -358,9 +479,14 @@ pub fn element(
 ) -> AnyElement {
     let h = px(rendered_height(block));
     let frame = div().id(("rnote-custom-block", st.id)).w(st.width).h(h);
-    let frame = match block {
-        RenderedBlock::Table { .. } => frame,
-        _ => {
+    let is_table = match block {
+        RenderedBlock::Table { .. } => true,
+        RenderedBlock::Script(o) => matches!(**o, CustomBlockOutput::Table { .. }),
+        _ => false,
+    };
+    let frame = match is_table {
+        true => frame,
+        false => {
             let edit = edit.clone();
             frame.cursor(CursorStyle::IBeam).on_mouse_down(
                 MouseButton::Left,
@@ -380,15 +506,151 @@ pub fn element(
             truncated_vault,
         } => {
             let foot = table_foot(rows.len(), *total, *truncated_vault);
-            table_el(frame, columns, rows, foot, st, open)
+            let rows = rows
+                .iter()
+                .map(|r| (Some(r.path.as_str()), r.cells.as_slice()));
+            table_el(frame, columns, rows, "No matching notes", foot, st, open)
         }
         RenderedBlock::Typst {
             preview_lines,
             hint,
             svg_path,
         } => typst_el(frame, preview_lines, hint.as_deref(), svg_path.as_ref(), st),
+        RenderedBlock::Script(output) => script_el(frame, output, st, open),
         RenderedBlock::Error(msg) => error_el(frame, msg, st),
     }
+}
+
+fn script_el(
+    frame: gpui_kit::Stateful<gpui_kit::Div>,
+    output: &CustomBlockOutput,
+    st: &BlockStyle,
+    open: OpenRow,
+) -> AnyElement {
+    match output {
+        CustomBlockOutput::Text(text) => text_el(frame, text, st),
+        CustomBlockOutput::List(items) => {
+            let rows = items.iter().take(SCRIPT_MAX_ROWS).map(|item| {
+                cell_row()
+                    .gap(px(CELL_PAD))
+                    .child(small(st).child("\u{2022}"))
+                    .child(value_cell(st, item))
+                    .into_any_element()
+            });
+            rows_el(frame, rows.collect(), items.len(), "No items", st)
+        }
+        CustomBlockOutput::Kv(pairs) => {
+            let rows = pairs.iter().take(SCRIPT_MAX_ROWS).enumerate();
+            let rows = rows.map(|(i, (key, value))| {
+                cell_row()
+                    .gap(px(CELL_PAD))
+                    .when(i > 0, |d| d.border_t_1().border_color(fill(st.p.hairline)))
+                    .child(
+                        small(st)
+                            .w(st.width / 3.0)
+                            .flex_none()
+                            .truncate()
+                            .child(one_line(key)),
+                    )
+                    .child(value_cell(st, value))
+                    .into_any_element()
+            });
+            rows_el(frame, rows.collect(), pairs.len(), "No entries", st)
+        }
+        CustomBlockOutput::Table {
+            columns,
+            rows,
+            links,
+        } => {
+            let foot = table_foot(rows.len(), rows.len(), None);
+            let rows = rows.iter().enumerate().map(|(i, cells)| {
+                let link = links.get(i).and_then(|l| l.as_deref());
+                (link, cells.as_slice())
+            });
+            table_el(frame, columns, rows, "No rows", foot, st, open)
+        }
+    }
+}
+
+fn cell_row() -> gpui_kit::Div {
+    div().h(px(ROW_H)).flex().items_center().px(px(CELL_PAD))
+}
+
+fn value_cell(st: &BlockStyle, text: &str) -> gpui_kit::Div {
+    div()
+        .flex_1()
+        .min_w(px(0.0))
+        .truncate()
+        .font_family(st.ui.clone())
+        .text_size(px(SMALL_PX))
+        .text_color(fill(st.p.ink))
+        .child(one_line(text))
+}
+
+/// `text` without line breaks, which would grow a row past its height.
+fn one_line(text: &str) -> String {
+    text.replace(['\n', '\r'], " ")
+}
+
+/// A list or key-value block of `total` entries, of which `rows` are drawn.
+fn rows_el(
+    frame: gpui_kit::Stateful<gpui_kit::Div>,
+    rows: Vec<AnyElement>,
+    total: usize,
+    empty: &'static str,
+    st: &BlockStyle,
+) -> AnyElement {
+    let shown = rows.len();
+    frame
+        .border_t_1()
+        .border_b_1()
+        .border_color(fill(st.p.hairline))
+        .children(rows)
+        .when(total == 0, |d| d.child(empty_row(st, empty)))
+        .children((shown < total).then(|| foot_row(st, format!("Showing {shown} of {total}"))))
+        .into_any_element()
+}
+
+fn text_el(frame: gpui_kit::Stateful<gpui_kit::Div>, text: &str, st: &BlockStyle) -> AnyElement {
+    let (rows, cut) = text_rows(text);
+    let body = rows.iter().map(|l| {
+        div()
+            .h(px(TYPST_LINE_H))
+            .whitespace_nowrap()
+            .truncate()
+            .child(l.to_string())
+    });
+    frame
+        .border_l_2()
+        .border_color(fill(st.p.hairline))
+        .pl(px(CELL_PAD + 2.0))
+        .py(px(TYPST_PAD))
+        .font_family(st.ui.clone())
+        .text_size(px(SMALL_PX))
+        .text_color(fill(st.p.ink))
+        .children(body)
+        .when(rows.is_empty(), |d| d.child(div().h(px(TYPST_LINE_H))))
+        .children(cut.then(|| foot_row(st, format!("Showing {SCRIPT_MAX_ROWS} lines"))))
+        .into_any_element()
+}
+
+fn empty_row(st: &BlockStyle, text: &'static str) -> gpui_kit::Div {
+    small(st)
+        .h(px(ROW_H))
+        .flex()
+        .items_center()
+        .px(px(CELL_PAD))
+        .child(text)
+}
+
+fn foot_row(st: &BlockStyle, text: String) -> gpui_kit::Div {
+    small(st)
+        .h(px(FOOT_H))
+        .flex()
+        .items_center()
+        .px(px(CELL_PAD))
+        .truncate()
+        .child(text)
 }
 
 fn small(st: &BlockStyle) -> gpui_kit::Div {
@@ -454,10 +716,12 @@ fn typst_el(
         .into_any_element()
 }
 
-fn table_el(
+/// A hairline table; a click on a row with a note path opens that note.
+fn table_el<'a>(
     frame: gpui_kit::Stateful<gpui_kit::Div>,
     columns: &[String],
-    rows: &[QueryRow],
+    rows: impl Iterator<Item = (Option<&'a str>, &'a [String])>,
+    empty: &'static str,
     foot: Option<String>,
     st: &BlockStyle,
     open: OpenRow,
@@ -473,64 +737,45 @@ fn table_el(
                 .flex_1()
                 .min_w(px(0.0))
                 .truncate()
-                .child(c.to_uppercase())
+                .child(one_line(&c.to_uppercase()))
         }));
-    let body = if rows.is_empty() {
-        vec![
-            small(st)
-                .h(px(ROW_H))
-                .flex()
-                .items_center()
-                .px(px(CELL_PAD))
-                .child("No matching notes")
-                .into_any_element(),
-        ]
-    } else {
-        rows.iter()
-            .take(TABLE_ROWS)
-            .enumerate()
-            .map(|(i, row)| {
-                let (open, path) = (open.clone(), row.path.clone());
-                div()
-                    .id(("rnote-query-row", st.id * TABLE_ROWS + i))
-                    .h(px(ROW_H))
-                    .flex()
-                    .items_center()
-                    .px(px(CELL_PAD))
-                    .font_family(st.ui.clone())
-                    .text_size(px(SMALL_PX))
-                    .text_color(fill(p.ink))
-                    .cursor(CursorStyle::PointingHand)
-                    .hover(move |d| d.bg(tint(p.ink, 0.04)))
-                    .on_mouse_down(MouseButton::Left, move |e, _, cx| {
-                        open(path.clone(), e.modifiers.platform, cx);
-                        cx.stop_propagation();
-                    })
-                    .children(
-                        row.cells
-                            .iter()
-                            .map(|c| div().flex_1().min_w(px(0.0)).truncate().child(c.clone())),
-                    )
-                    .into_any_element()
-            })
-            .collect()
-    };
-    let foot = foot.map(|text| {
-        small(st)
-            .h(px(FOOT_H))
-            .flex()
-            .items_center()
-            .px(px(CELL_PAD))
-            .truncate()
-            .child(text)
-    });
+    let mut body: Vec<AnyElement> = rows
+        .take(TABLE_ROWS)
+        .enumerate()
+        .map(|(i, (path, cells))| {
+            cell_row()
+                .id(("rnote-query-row", st.id * TABLE_ROWS + i))
+                .debug_selector(move || format!("block-row-{i}"))
+                .font_family(st.ui.clone())
+                .text_size(px(SMALL_PX))
+                .text_color(fill(p.ink))
+                .when_some(path.map(str::to_string), |d, path| {
+                    let open = open.clone();
+                    d.cursor(CursorStyle::PointingHand)
+                        .hover(move |d| d.bg(tint(p.ink, 0.04)))
+                        .on_mouse_down(MouseButton::Left, move |e, _, cx| {
+                            open(path.clone(), e.modifiers.platform, cx);
+                            cx.stop_propagation();
+                        })
+                })
+                .children(
+                    cells
+                        .iter()
+                        .map(|c| div().flex_1().min_w(px(0.0)).truncate().child(one_line(c))),
+                )
+                .into_any_element()
+        })
+        .collect();
+    if body.is_empty() {
+        body.push(empty_row(st, empty).into_any_element());
+    }
     frame
         .border_t_1()
         .border_b_1()
         .border_color(fill(p.hairline))
         .child(head)
         .children(body)
-        .children(foot)
+        .children(foot.map(|text| foot_row(st, text)))
         .into_any_element()
 }
 
@@ -804,7 +1049,48 @@ mod tests {
         BlockContext {
             notes,
             rev,
-            truncated: None,
+            ..BlockContext::default()
+        }
+    }
+
+    const CONFIG: &str = r#"export default {
+  blocks: {
+    summary: (source, ctx) => `${source} of ${ctx.notePath}: ${ctx.notes.length}`,
+    items: () => ({ kind: "list", items: ["one", "two"] }),
+    facts: () => ({ kind: "kv", items: [["open", 2]] }),
+    board: (source, ctx) => ({
+      kind: "table",
+      columns: ["title"],
+      rows: ctx.notes.map((n) => [n.title]).concat([["total"]]),
+      links: ctx.notes.map((n) => n.path).concat([null]),
+    }),
+    boom: () => { throw new Error("nope"); },
+    spin: () => { while (true) {} },
+    roll: () => String(Math.random()),
+  },
+};"#;
+
+    fn script_ctx(notes: &[QueryNote]) -> BlockContext<'_> {
+        let names = ["board", "boom", "facts", "items", "roll", "spin", "summary"];
+        BlockContext {
+            note_path: "Day.md".into(),
+            config_ts: Some(CONFIG.into()),
+            config_blocks: names.map(String::from).into(),
+            config_rev: 1,
+            ..ctx(notes, 1)
+        }
+    }
+
+    fn script(lang: &str, source: &str, ctx: &BlockContext) -> RenderedBlock {
+        BlockCache::default()
+            .get(&BlockRegistry::builtin(), lang, source, ctx)
+            .unwrap()
+    }
+
+    fn output(lang: &str, source: &str, ctx: &BlockContext) -> CustomBlockOutput {
+        match script(lang, source, ctx) {
+            RenderedBlock::Script(o) => (*o).clone(),
+            other => panic!("a script block, got {other:?}"),
         }
     }
 
@@ -820,7 +1106,7 @@ mod tests {
     struct Counting(Arc<AtomicUsize>, bool);
 
     impl BlockRenderer for Counting {
-        fn lang_matches(&self, lang: &str) -> bool {
+        fn lang_matches(&self, lang: &str, _: &[String]) -> bool {
             lang == "count"
         }
 
@@ -838,12 +1124,16 @@ mod tests {
     fn the_registry_sends_each_language_to_its_renderer() {
         let r = BlockRegistry::builtin();
         for lang in ["mermaid", "Mermaid", "query", "base", "typst"] {
-            assert!(r.matches(lang), "{lang}");
+            assert!(r.matches(lang, &[]), "{lang}");
         }
-        assert!(!r.matches("rust"));
-        assert!(!r.matches(""));
-        assert!(r.uses_vault("query") && r.uses_vault("base"));
-        assert!(!r.uses_vault("mermaid") && !r.uses_vault("typst"));
+        assert!(!r.matches("rust", &[]));
+        assert!(!r.matches("", &[]));
+        assert!(r.uses_vault("query", &[]) && r.uses_vault("base", &[]));
+        assert!(!r.uses_vault("mermaid", &[]) && !r.uses_vault("typst", &[]));
+        let names = ["mermaid".to_string(), "summary".to_string()];
+        assert!(r.matches("Summary", &names) && r.uses_vault("summary", &names));
+        assert!(!r.matches("summary", &[]));
+        assert!(!r.uses_vault("mermaid", &names), "a built-in wins");
         let mut c = BlockCache::default();
         assert!(c.get(&r, "rust", "fn x() {}", &ctx(&[], 0)).is_none());
     }
@@ -902,9 +1192,8 @@ mod tests {
         let mut c = BlockCache::default();
         let src = "prop:status=open\nlimit: 2";
         let cut = BlockContext {
-            notes: &notes,
-            rev: 1,
             truncated: Some(9000),
+            ..ctx(&notes, 1)
         };
         let RenderedBlock::Table {
             rows,
@@ -1050,6 +1339,107 @@ mod tests {
             2.0 * TYPST_LINE_H + 2.0 * TYPST_PAD + TYPST_HINT_H
         );
         assert_eq!(rendered_height(&RenderedBlock::Error("x".into())), ERROR_H);
+    }
+
+    #[test]
+    fn a_config_block_gives_text_a_list_pairs_or_a_linked_table() {
+        let notes = [note("A.md", "open")];
+        let c = script_ctx(&notes);
+        assert_eq!(
+            output("Summary", "count", &c),
+            CustomBlockOutput::Text("count of Day.md: 1".into())
+        );
+        assert_eq!(
+            output("items", "", &c),
+            CustomBlockOutput::List(vec!["one".into(), "two".into()])
+        );
+        assert_eq!(
+            output("facts", "", &c),
+            CustomBlockOutput::Kv(vec![("open".into(), "2".into())])
+        );
+        assert_eq!(
+            output("board", "", &c),
+            CustomBlockOutput::Table {
+                columns: vec!["title".into()],
+                rows: vec![vec!["A".into()], vec!["total".into()]],
+                links: vec![Some("A.md".into()), None],
+            }
+        );
+    }
+
+    #[test]
+    fn a_config_block_that_throws_or_runs_too_long_is_an_error() {
+        let c = script_ctx(&[]);
+        for (lang, want) in [("boom", "nope"), ("spin", "spin")] {
+            let RenderedBlock::Error(msg) = script(lang, "", &c) else {
+                panic!("{lang} is an error");
+            };
+            assert!(msg.contains(want), "{msg}");
+        }
+        let unloaded = BlockContext {
+            config_ts: None,
+            ..script_ctx(&[])
+        };
+        assert!(matches!(
+            script("roll", "", &unloaded),
+            RenderedBlock::Error(_)
+        ));
+    }
+
+    #[test]
+    fn a_config_block_runs_again_only_when_what_it_reads_changes() {
+        let r = BlockRegistry::builtin();
+        let mut cache = BlockCache::default();
+        let mut roll = |edit: fn(&mut BlockContext)| {
+            let mut c = script_ctx(&[]);
+            edit(&mut c);
+            match cache.get(&r, "roll", "", &c).unwrap() {
+                RenderedBlock::Script(o) => (*o).clone(),
+                other => panic!("a script block, got {other:?}"),
+            }
+        };
+        let first = roll(|_| {});
+        assert_eq!(roll(|_| {}), first, "a cache hit");
+        assert_ne!(roll(|c| c.config_rev = 2), first);
+        assert_ne!(roll(|c| c.rev = 2), first);
+        assert_ne!(roll(|c| c.note_path = "Other.md".into()), first);
+        assert_eq!(roll(|_| {}), first, "the first one is still held");
+    }
+
+    #[test]
+    fn a_config_block_takes_one_row_per_line_item_or_pair_up_to_a_cap() {
+        let height = |o: CustomBlockOutput| rendered_height(&RenderedBlock::Script(Rc::new(o)));
+        let text = |s: String| height(CustomBlockOutput::Text(s));
+        let lines = |n: f32| n * TYPST_LINE_H + 2.0 * TYPST_PAD;
+        assert_eq!(text(String::new()), lines(1.0));
+        assert_eq!(text("a\nb\n".into()), lines(2.0));
+        assert_eq!(text("word ".repeat(30)), lines(2.0), "a long line wraps");
+        assert_eq!(text("a\n".repeat(40)), lines(24.0) + FOOT_H);
+        let list = |n: usize| height(CustomBlockOutput::List(vec!["x".into(); n]));
+        assert_eq!(list(0), ROW_H);
+        assert_eq!(list(3), 3.0 * ROW_H);
+        assert_eq!(list(30), 24.0 * ROW_H + FOOT_H);
+        let kv = |n: usize| height(CustomBlockOutput::Kv(vec![("k".into(), "v".into()); n]));
+        assert_eq!(kv(2), 2.0 * ROW_H);
+        assert_eq!(kv(30), 24.0 * ROW_H + FOOT_H);
+        let table = |n: usize| {
+            height(CustomBlockOutput::Table {
+                columns: vec!["c".into()],
+                rows: vec![vec!["x".into()]; n],
+                links: vec![None; n],
+            })
+        };
+        assert_eq!(table(0), HEAD_H + ROW_H);
+        assert_eq!(table(30), HEAD_H + TABLE_ROWS as f32 * ROW_H + FOOT_H);
+    }
+
+    #[test]
+    fn a_long_word_wraps_by_chars() {
+        let word = "\u{e9}".repeat(WRAP_COLS + 1);
+        let (rows, cut) = text_rows(&word);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[1], "\u{e9}");
+        assert!(!cut);
     }
 
     #[test]

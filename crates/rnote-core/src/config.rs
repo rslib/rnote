@@ -16,9 +16,22 @@ use crate::template::TemplateContext;
 const JS_MEMORY_LIMIT: usize = 4 * 1024 * 1024;
 const JS_STACK_LIMIT: usize = 256 * 1024;
 const JS_TIMEOUT: Duration = Duration::from_millis(100);
+const CUSTOM_BLOCK_JS_TIMEOUT: Duration = Duration::from_millis(150);
 const MAX_CONFIG_BYTES: usize = 256 * 1024;
 const MAX_NESTING_DEPTH: usize = 64;
 const DEFAULT_EXPORT_GLOBAL: &str = "__rnote_default";
+const RESERVED_BLOCK_NAMES: &[&str] = &["mermaid", "query", "base", "typst"];
+const MAX_CUSTOM_BLOCK_NOTES: usize = 2_000;
+const MAX_BLOCK_TEXT_BYTES: usize = 32 * 1024;
+const MAX_BLOCK_LIST_ITEMS: usize = 200;
+const MAX_BLOCK_LIST_ITEM_BYTES: usize = 512;
+const MAX_BLOCK_KV_PAIRS: usize = 100;
+const MAX_BLOCK_KV_KEY_BYTES: usize = 128;
+const MAX_BLOCK_KV_VALUE_BYTES: usize = 512;
+const MAX_BLOCK_TABLE_COLS: usize = 16;
+const MAX_BLOCK_TABLE_ROWS: usize = 200;
+const MAX_BLOCK_TABLE_CELL_BYTES: usize = 256;
+const MAX_BLOCK_TABLE_LINK_BYTES: usize = 512;
 
 /// Per-vault folder and daily-note settings loaded from `.rnote/config.ts`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,6 +41,7 @@ pub struct VaultConfig {
     pub daily_template: Option<String>,
     pub templates_dir: String,
     pub attachments_dir: String,
+    pub block_names: Vec<String>,
 }
 
 impl Default for VaultConfig {
@@ -38,8 +52,29 @@ impl Default for VaultConfig {
             daily_template: None,
             templates_dir: "templates".into(),
             attachments_dir: "attachments".into(),
+            block_names: Vec::new(),
         }
     }
+}
+
+/// Structured output returned by a programmable custom block in `.rnote/config.ts`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CustomBlockOutput {
+    Text(String),
+    List(Vec<String>),
+    Kv(Vec<(String, String)>),
+    Table {
+        columns: Vec<String>,
+        rows: Vec<Vec<String>>,
+        links: Vec<Option<String>>,
+    },
+}
+
+/// Vault context passed to a programmable custom block function.
+#[derive(Debug, Clone, Copy)]
+pub struct CustomBlockCtx<'a> {
+    pub note_path: &'a str,
+    pub notes: &'a [crate::QueryNote],
 }
 
 /// Error returned while reading, stripping or evaluating `.rnote/config.ts`.
@@ -1520,7 +1555,55 @@ fn read_string_field(
     Ok(Some(s))
 }
 
-fn parse_vault_config(obj: &Object<'_>) -> Result<VaultConfig, ConfigError> {
+fn is_reserved_block_name(lower: &str) -> bool {
+    RESERVED_BLOCK_NAMES.contains(&lower)
+}
+
+fn parse_block_names<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    obj: &Object<'js>,
+) -> Result<Vec<String>, ConfigError> {
+    let blocks_val: Value = obj
+        .get("blocks")
+        .catch(ctx)
+        .map_err(|e| ConfigError(format!("failed reading config.blocks: {e}")))?;
+    if blocks_val.is_undefined() || blocks_val.is_null() {
+        return Ok(Vec::new());
+    }
+    let blocks_obj = expect_plain_object(blocks_val, "config.blocks")?;
+    let keys: Vec<String> = blocks_obj
+        .own_keys::<String>(Filter::new().string())
+        .collect::<Result<Vec<_>, _>>()
+        .catch(ctx)
+        .map_err(|e| ConfigError(format!("failed reading config.blocks keys: {e}")))?;
+    let mut names = Vec::with_capacity(keys.len());
+    for key in keys {
+        let entry: Value = blocks_obj
+            .get(key.as_str())
+            .catch(ctx)
+            .map_err(|e| ConfigError(format!("failed reading config.blocks[\"{key}\"]: {e}")))?;
+        if !entry.is_function() {
+            return Err(ConfigError(format!(
+                "config.blocks[\"{key}\"] must be a function"
+            )));
+        }
+        let lower = key.to_lowercase();
+        if is_reserved_block_name(&lower) {
+            return Err(ConfigError(format!(
+                "config.blocks[\"{key}\"] cannot shadow built-in block \"{lower}\""
+            )));
+        }
+        names.push(lower);
+    }
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
+fn parse_vault_config<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    obj: &Object<'js>,
+) -> Result<VaultConfig, ConfigError> {
     let mut cfg = VaultConfig::default();
     if let Some(v) = read_string_field(obj, "dailyDir", false)? {
         cfg.daily_dir = normalize_rel_path("dailyDir", &v)?;
@@ -1537,14 +1620,98 @@ fn parse_vault_config(obj: &Object<'_>) -> Result<VaultConfig, ConfigError> {
     if let Some(v) = read_string_field(obj, "attachmentsDir", false)? {
         cfg.attachments_dir = normalize_rel_path("attachmentsDir", &v)?;
     }
+    cfg.block_names = parse_block_names(ctx, obj)?;
     Ok(cfg)
 }
 
-fn with_config_object<T>(
-    vault_root: &Path,
+fn with_config_src<T>(
+    src: &str,
+    timeout: Duration,
     f: impl for<'js> FnOnce(rquickjs::Ctx<'js>, Object<'js>) -> Result<T, ConfigError>,
-) -> Result<Option<T>, ConfigError> {
-    let config_path = vault_root.join(".rnote/config.ts");
+) -> Result<T, ConfigError> {
+    if src.len() > MAX_CONFIG_BYTES {
+        return Err(ConfigError(format!(
+            "config.ts exceeds {MAX_CONFIG_BYTES} byte limit"
+        )));
+    }
+    let rt = Runtime::new().map_err(|e| ConfigError(format!("quickjs init failed: {e}")))?;
+    rt.set_memory_limit(JS_MEMORY_LIMIT);
+    rt.set_max_stack_size(JS_STACK_LIMIT);
+    let deadline = Instant::now() + timeout;
+    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+
+    let context =
+        Context::full(&rt).map_err(|e| ConfigError(format!("quickjs context failed: {e}")))?;
+    let js = strip_typescript(src);
+
+    context.with(|ctx| {
+        ctx.globals()
+            .set(DEFAULT_EXPORT_GLOBAL, Value::new_undefined(ctx.clone()))
+            .map_err(|e| ConfigError(format!("quickjs global setup failed: {e}")))?;
+        let last: Value = ctx
+            .eval(js.as_bytes())
+            .catch(&ctx)
+            .map_err(|e| ConfigError(format!("config.ts execution failed: {e}")))?;
+        let exported: Value = ctx
+            .globals()
+            .get(DEFAULT_EXPORT_GLOBAL)
+            .map_err(|e| ConfigError(format!("config.ts export read failed: {e}")))?;
+        let target = if !exported.is_undefined() {
+            exported
+        } else if last.is_object() {
+            last
+        } else {
+            return Err(ConfigError(
+                "config.ts must export a default config object".into(),
+            ));
+        };
+        if target.is_array() {
+            return Err(ConfigError(
+                "config.ts default export must be a plain object".into(),
+            ));
+        }
+        let obj = target
+            .into_object()
+            .ok_or_else(|| ConfigError("config.ts default export must be an object".into()))?;
+        f(ctx, obj)
+    })
+}
+
+fn read_config_src(vault_root: &Path) -> Result<Option<String>, ConfigError> {
+    let rnote_dir = vault_root.join(".rnote");
+    match std::fs::symlink_metadata(&rnote_dir) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(ConfigError(format!(
+                "refusing symlinked config directory {}",
+                rnote_dir.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(ConfigError(format!(
+                "failed reading {}: {e}",
+                rnote_dir.display()
+            )));
+        }
+        Ok(_) => {}
+    }
+    let config_path = rnote_dir.join("config.ts");
+    match std::fs::symlink_metadata(&config_path) {
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(ConfigError(format!(
+                "refusing symlinked config file {}",
+                config_path.display()
+            )));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(ConfigError(format!(
+                "failed reading {}: {e}",
+                config_path.display()
+            )));
+        }
+        Ok(_) => {}
+    }
     let mut file = match std::fs::File::open(&config_path) {
         Ok(f) => f,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -1576,58 +1743,36 @@ fn with_config_object<T>(
             MAX_CONFIG_BYTES
         )));
     }
-    let src = String::from_utf8(buf)
-        .map_err(|e| ConfigError(format!("failed reading {}: {e}", config_path.display())))?;
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| ConfigError(format!("failed reading {}: {e}", config_path.display())))
+}
 
-    let rt = Runtime::new().map_err(|e| ConfigError(format!("quickjs init failed: {e}")))?;
-    rt.set_memory_limit(JS_MEMORY_LIMIT);
-    rt.set_max_stack_size(JS_STACK_LIMIT);
-    let deadline = Instant::now() + JS_TIMEOUT;
-    rt.set_interrupt_handler(Some(Box::new(move || Instant::now() >= deadline)));
+fn with_config_object<T>(
+    vault_root: &Path,
+    f: impl for<'js> FnOnce(rquickjs::Ctx<'js>, Object<'js>) -> Result<T, ConfigError>,
+) -> Result<Option<T>, ConfigError> {
+    let Some(src) = read_config_src(vault_root)? else {
+        return Ok(None);
+    };
+    with_config_src(&src, JS_TIMEOUT, f).map(Some)
+}
 
-    let context =
-        Context::full(&rt).map_err(|e| ConfigError(format!("quickjs context failed: {e}")))?;
-    let js = strip_typescript(&src);
-
-    context.with(|ctx| {
-        ctx.globals()
-            .set(DEFAULT_EXPORT_GLOBAL, Value::new_undefined(ctx.clone()))
-            .map_err(|e| ConfigError(format!("quickjs global setup failed: {e}")))?;
-        let last: Value = ctx
-            .eval(js.as_bytes())
-            .catch(&ctx)
-            .map_err(|e| ConfigError(format!("config.ts execution failed: {e}")))?;
-        let exported: Value = ctx
-            .globals()
-            .get(DEFAULT_EXPORT_GLOBAL)
-            .map_err(|e| ConfigError(format!("config.ts export read failed: {e}")))?;
-        let target = if !exported.is_undefined() {
-            exported
-        } else if last.is_object() {
-            last
-        } else {
-            return Err(ConfigError(
-                "config.ts must export a default config object".into(),
-            ));
-        };
-        if target.is_array() {
-            return Err(ConfigError(
-                "config.ts default export must be a plain object".into(),
-            ));
-        }
-        let obj = target
-            .into_object()
-            .ok_or_else(|| ConfigError("config.ts default export must be an object".into()))?;
-        f(ctx, obj).map(Some)
-    })
+/// Loads `.rnote/config.ts` from `vault_root`, returning both the parsed config and
+/// the exact source text read (or defaults and `None` when absent).
+pub fn load_vault_config_with_source(
+    vault_root: &Path,
+) -> Result<(VaultConfig, Option<String>), ConfigError> {
+    let Some(src) = read_config_src(vault_root)? else {
+        return Ok((VaultConfig::default(), None));
+    };
+    let cfg = with_config_src(&src, JS_TIMEOUT, |ctx, obj| parse_vault_config(&ctx, &obj))?;
+    Ok((cfg, Some(src)))
 }
 
 /// Loads `.rnote/config.ts` from `vault_root`, returning defaults when absent.
 pub fn load_vault_config(vault_root: &Path) -> Result<VaultConfig, ConfigError> {
-    match with_config_object(vault_root, |_, obj| parse_vault_config(&obj))? {
-        Some(cfg) => Ok(cfg),
-        None => Ok(VaultConfig::default()),
-    }
+    Ok(load_vault_config_with_source(vault_root)?.0)
 }
 
 fn expect_plain_object<'js>(val: Value<'js>, what: &str) -> Result<Object<'js>, ConfigError> {
@@ -1854,7 +1999,7 @@ pub fn eval_template_vars(
         return Ok(HashMap::new());
     }
     let result = with_config_object(vault_root, |js_ctx, obj| {
-        let _ = parse_vault_config(&obj)?;
+        let _ = parse_vault_config(&js_ctx, &obj)?;
         let vars_val: Value = obj
             .get("vars")
             .catch(&js_ctx)
@@ -1921,6 +2066,390 @@ pub fn eval_template_vars(
         Ok(out)
     })?;
     Ok(result.unwrap_or_default())
+}
+
+fn truncate_utf8(mut s: String, max_bytes: usize) -> String {
+    if s.len() > max_bytes {
+        s.truncate(s.floor_char_boundary(max_bytes));
+    }
+    s
+}
+
+fn js_scalar_string<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    val: Value<'js>,
+    what: &str,
+) -> Result<String, ConfigError> {
+    if val.is_null() || val.is_undefined() {
+        return Ok(String::new());
+    }
+    if let Some(s) = val.as_string() {
+        return s
+            .to_string()
+            .map_err(|e| ConfigError(format!("{what} string conversion failed: {e}")));
+    }
+    if val.is_number() || val.is_bool() {
+        let Coerced(s) = Coerced::<String>::from_js(ctx, val)
+            .catch(ctx)
+            .map_err(|e| ConfigError(format!("{what} string conversion failed: {e}")))?;
+        return Ok(s);
+    }
+    Err(ConfigError(format!(
+        "{what} must be a string, number, boolean, or null"
+    )))
+}
+
+fn build_js_block_ctx<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    block_ctx: &CustomBlockCtx<'_>,
+) -> Result<Object<'js>, ConfigError> {
+    let js_ctx = Object::new(ctx.clone())
+        .map_err(|e| ConfigError(format!("js block context object failed: {e}")))?;
+    let notes_arr = rquickjs::Array::new(ctx.clone())
+        .map_err(|e| ConfigError(format!("js block notes array failed: {e}")))?;
+    for (idx, note) in block_ctx
+        .notes
+        .iter()
+        .take(MAX_CUSTOM_BLOCK_NOTES)
+        .enumerate()
+    {
+        let note_obj = Object::new(ctx.clone())
+            .map_err(|e| ConfigError(format!("js note object failed: {e}")))?;
+        let tags_arr = rquickjs::Array::new(ctx.clone())
+            .map_err(|e| ConfigError(format!("js note tags array failed: {e}")))?;
+        for (ti, tag) in note.tags.iter().enumerate() {
+            tags_arr
+                .set(ti, tag.as_str())
+                .map_err(|e| ConfigError(format!("js note tag set failed: {e}")))?;
+        }
+        let props_obj = Object::new(ctx.clone())
+            .map_err(|e| ConfigError(format!("js note props object failed: {e}")))?;
+        for (k, v) in &note.props {
+            if k == "__proto__" {
+                continue;
+            }
+            props_obj
+                .set(k.as_str(), v.as_str())
+                .map_err(|e| ConfigError(format!("js note prop set failed: {e}")))?;
+        }
+        note_obj
+            .set("path", note.path.as_str())
+            .and_then(|_| note_obj.set("title", note.title.as_str()))
+            .and_then(|_| note_obj.set("tags", tags_arr))
+            .and_then(|_| note_obj.set("props", props_obj))
+            .map_err(|e| ConfigError(format!("js note populate failed: {e}")))?;
+        notes_arr
+            .set(idx, note_obj)
+            .map_err(|e| ConfigError(format!("js note push failed: {e}")))?;
+    }
+    js_ctx
+        .set("notePath", block_ctx.note_path)
+        .and_then(|_| js_ctx.set("notes", notes_arr))
+        .map_err(|e| ConfigError(format!("js block context populate failed: {e}")))?;
+    Ok(js_ctx)
+}
+
+fn js_array_len<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    arr: &rquickjs::Array<'js>,
+    what: &str,
+) -> Result<usize, ConfigError> {
+    let len_val: Value = arr
+        .as_object()
+        .get("length")
+        .catch(ctx)
+        .map_err(|e| ConfigError(format!("{what} length read failed: {e}")))?;
+    if let Some(n) = len_val.as_int() {
+        return Ok(n.max(0) as usize);
+    }
+    if let Some(f) = len_val.as_float()
+        && f.is_finite()
+        && f >= 0.0
+    {
+        return Ok(f.min(usize::MAX as f64) as usize);
+    }
+    Err(ConfigError(format!("{what} has invalid array length")))
+}
+
+fn parse_custom_block_output<'js>(
+    ctx: &rquickjs::Ctx<'js>,
+    name: &str,
+    val: Value<'js>,
+) -> Result<CustomBlockOutput, ConfigError> {
+    if is_promise_or_thenable(ctx, &val)? {
+        return Err(ConfigError(format!(
+            "blocks[{name}]: async blocks are not supported"
+        )));
+    }
+    if let Some(s) = val.as_string() {
+        let text = s
+            .to_string()
+            .map_err(|e| ConfigError(format!("blocks[{name}] string failed: {e}")))?;
+        return Ok(CustomBlockOutput::Text(truncate_utf8(
+            text,
+            MAX_BLOCK_TEXT_BYTES,
+        )));
+    }
+    let obj = expect_plain_object(val, &format!("blocks[{name}] return value"))?;
+    let kind = read_string_field(&obj, "kind", false)?
+        .ok_or_else(|| ConfigError(format!("blocks[{name}] return object missing kind")))?;
+    match kind.as_str() {
+        "text" => {
+            let text = read_string_field(&obj, "text", false)?.ok_or_else(|| {
+                ConfigError(format!("blocks[{name}] text output requires text string"))
+            })?;
+            Ok(CustomBlockOutput::Text(truncate_utf8(
+                text,
+                MAX_BLOCK_TEXT_BYTES,
+            )))
+        }
+        "list" => {
+            let items_val: Value = obj
+                .get("items")
+                .catch(ctx)
+                .map_err(|e| ConfigError(format!("blocks[{name}].items read failed: {e}")))?;
+            let arr = items_val.into_array().ok_or_else(|| {
+                ConfigError(format!("blocks[{name}] list output requires items array"))
+            })?;
+            let count = js_array_len(ctx, &arr, &format!("blocks[{name}].items"))?
+                .min(MAX_BLOCK_LIST_ITEMS);
+            let mut items = Vec::with_capacity(count);
+            for i in 0..count {
+                let item_val: Value = arr.get(i).catch(ctx).map_err(|e| {
+                    ConfigError(format!("blocks[{name}].items[{i}] read failed: {e}"))
+                })?;
+                let s = js_scalar_string(ctx, item_val, &format!("blocks[{name}].items[{i}]"))?;
+                items.push(truncate_utf8(s, MAX_BLOCK_LIST_ITEM_BYTES));
+            }
+            Ok(CustomBlockOutput::List(items))
+        }
+        "kv" => {
+            let items_val: Value = obj
+                .get("items")
+                .catch(ctx)
+                .map_err(|e| ConfigError(format!("blocks[{name}].items read failed: {e}")))?;
+            if !items_val.is_undefined() && !items_val.is_null() {
+                let arr = items_val
+                    .into_array()
+                    .ok_or_else(|| ConfigError(format!("blocks[{name}].items must be an array")))?;
+                let count = js_array_len(ctx, &arr, &format!("blocks[{name}].items"))?
+                    .min(MAX_BLOCK_KV_PAIRS);
+                let mut pairs = Vec::with_capacity(count);
+                for i in 0..count {
+                    let pair_val: Value = arr.get(i).catch(ctx).map_err(|e| {
+                        ConfigError(format!("blocks[{name}].items[{i}] read failed: {e}"))
+                    })?;
+                    let pair = pair_val.into_array().ok_or_else(|| {
+                        ConfigError(format!(
+                            "blocks[{name}].items[{i}] must be a [key, value] array"
+                        ))
+                    })?;
+                    if js_array_len(ctx, &pair, &format!("blocks[{name}].items[{i}]"))? != 2 {
+                        return Err(ConfigError(format!(
+                            "blocks[{name}].items[{i}] must have 2 elements"
+                        )));
+                    }
+                    let k_val: Value = pair.get(0).catch(ctx).map_err(|e| {
+                        ConfigError(format!("blocks[{name}].items[{i}][0] read failed: {e}"))
+                    })?;
+                    let v_val: Value = pair.get(1).catch(ctx).map_err(|e| {
+                        ConfigError(format!("blocks[{name}].items[{i}][1] read failed: {e}"))
+                    })?;
+                    let k = js_scalar_string(ctx, k_val, &format!("blocks[{name}].items[{i}][0]"))?;
+                    let v = js_scalar_string(ctx, v_val, &format!("blocks[{name}].items[{i}][1]"))?;
+                    pairs.push((
+                        truncate_utf8(k, MAX_BLOCK_KV_KEY_BYTES),
+                        truncate_utf8(v, MAX_BLOCK_KV_VALUE_BYTES),
+                    ));
+                }
+                return Ok(CustomBlockOutput::Kv(pairs));
+            }
+            let entries_val: Value = obj
+                .get("entries")
+                .catch(ctx)
+                .map_err(|e| ConfigError(format!("blocks[{name}].entries read failed: {e}")))?;
+            if !entries_val.is_undefined() && !entries_val.is_null() {
+                let entries = expect_plain_object(entries_val, &format!("blocks[{name}].entries"))?;
+                let keys: Vec<String> = entries
+                    .own_keys::<String>(Filter::new().string())
+                    .take(MAX_BLOCK_KV_PAIRS)
+                    .collect::<Result<Vec<_>, _>>()
+                    .catch(ctx)
+                    .map_err(|e| {
+                        ConfigError(format!("blocks[{name}].entries keys read failed: {e}"))
+                    })?;
+                let mut pairs = Vec::with_capacity(keys.len());
+                for key in keys {
+                    let v_val: Value = entries.get(key.as_str()).catch(ctx).map_err(|e| {
+                        ConfigError(format!(
+                            "blocks[{name}].entries[\"{key}\"] read failed: {e}"
+                        ))
+                    })?;
+                    let v = js_scalar_string(
+                        ctx,
+                        v_val,
+                        &format!("blocks[{name}].entries[\"{key}\"]"),
+                    )?;
+                    pairs.push((
+                        truncate_utf8(key, MAX_BLOCK_KV_KEY_BYTES),
+                        truncate_utf8(v, MAX_BLOCK_KV_VALUE_BYTES),
+                    ));
+                }
+                return Ok(CustomBlockOutput::Kv(pairs));
+            }
+            Err(ConfigError(format!(
+                "blocks[{name}] kv output requires items or entries"
+            )))
+        }
+        "table" => {
+            let cols_val: Value = obj
+                .get("columns")
+                .catch(ctx)
+                .map_err(|e| ConfigError(format!("blocks[{name}].columns read failed: {e}")))?;
+            let cols_arr = cols_val.into_array().ok_or_else(|| {
+                ConfigError(format!(
+                    "blocks[{name}] table output requires columns array"
+                ))
+            })?;
+            let col_count = js_array_len(ctx, &cols_arr, &format!("blocks[{name}].columns"))?
+                .min(MAX_BLOCK_TABLE_COLS);
+            let mut columns = Vec::with_capacity(col_count);
+            for i in 0..col_count {
+                let c_val: Value = cols_arr.get(i).catch(ctx).map_err(|e| {
+                    ConfigError(format!("blocks[{name}].columns[{i}] read failed: {e}"))
+                })?;
+                let c = js_scalar_string(ctx, c_val, &format!("blocks[{name}].columns[{i}]"))?;
+                columns.push(truncate_utf8(c, MAX_BLOCK_TABLE_CELL_BYTES));
+            }
+
+            let rows_val: Value = obj
+                .get("rows")
+                .catch(ctx)
+                .map_err(|e| ConfigError(format!("blocks[{name}].rows read failed: {e}")))?;
+            let rows_arr = rows_val.into_array().ok_or_else(|| {
+                ConfigError(format!("blocks[{name}] table output requires rows array"))
+            })?;
+            let row_count = js_array_len(ctx, &rows_arr, &format!("blocks[{name}].rows"))?
+                .min(MAX_BLOCK_TABLE_ROWS);
+            let mut rows = Vec::with_capacity(row_count);
+            for r in 0..row_count {
+                let row_val: Value = rows_arr.get(r).catch(ctx).map_err(|e| {
+                    ConfigError(format!("blocks[{name}].rows[{r}] read failed: {e}"))
+                })?;
+                let row_arr = row_val.into_array().ok_or_else(|| {
+                    ConfigError(format!("blocks[{name}].rows[{r}] must be an array"))
+                })?;
+                let mut cells = Vec::with_capacity(col_count);
+                let present = js_array_len(ctx, &row_arr, &format!("blocks[{name}].rows[{r}]"))?
+                    .min(col_count);
+                for c in 0..present {
+                    let cell_val: Value = row_arr.get(c).catch(ctx).map_err(|e| {
+                        ConfigError(format!("blocks[{name}].rows[{r}][{c}] read failed: {e}"))
+                    })?;
+                    let cell =
+                        js_scalar_string(ctx, cell_val, &format!("blocks[{name}].rows[{r}][{c}]"))?;
+                    cells.push(truncate_utf8(cell, MAX_BLOCK_TABLE_CELL_BYTES));
+                }
+                cells.resize(col_count, String::new());
+                rows.push(cells);
+            }
+
+            let links_val: Value = obj
+                .get("links")
+                .catch(ctx)
+                .map_err(|e| ConfigError(format!("blocks[{name}].links read failed: {e}")))?;
+            let mut links = Vec::with_capacity(row_count);
+            if !links_val.is_undefined() && !links_val.is_null() {
+                let links_arr = links_val
+                    .into_array()
+                    .ok_or_else(|| ConfigError(format!("blocks[{name}].links must be an array")))?;
+                let present =
+                    js_array_len(ctx, &links_arr, &format!("blocks[{name}].links"))?.min(row_count);
+                for r in 0..present {
+                    let l_val: Value = links_arr.get(r).catch(ctx).map_err(|e| {
+                        ConfigError(format!("blocks[{name}].links[{r}] read failed: {e}"))
+                    })?;
+                    if l_val.is_null() || l_val.is_undefined() {
+                        links.push(None);
+                    } else {
+                        let s = l_val
+                            .into_string()
+                            .ok_or_else(|| {
+                                ConfigError(format!(
+                                    "blocks[{name}].links[{r}] must be a string or null"
+                                ))
+                            })?
+                            .to_string()
+                            .map_err(|e| {
+                                ConfigError(format!(
+                                    "blocks[{name}].links[{r}] string conversion failed: {e}"
+                                ))
+                            })?;
+                        links.push(Some(truncate_utf8(s, MAX_BLOCK_TABLE_LINK_BYTES)));
+                    }
+                }
+            }
+            links.resize(row_count, None);
+
+            Ok(CustomBlockOutput::Table {
+                columns,
+                rows,
+                links,
+            })
+        }
+        other => Err(ConfigError(format!(
+            "blocks[{name}] returned unsupported kind \"{other}\""
+        ))),
+    }
+}
+
+/// Evaluates `config.blocks[name](source, ctx)` from `config_ts` in a
+/// sandboxed QuickJS runtime with a 150 ms timeout and capped output sizes.
+pub fn eval_custom_block(
+    config_ts: &str,
+    name: &str,
+    source: &str,
+    ctx: &CustomBlockCtx<'_>,
+) -> Result<CustomBlockOutput, ConfigError> {
+    let target_lower = name.to_lowercase();
+    if is_reserved_block_name(&target_lower) {
+        return Err(ConfigError(format!(
+            "cannot evaluate reserved built-in block \"{target_lower}\""
+        )));
+    }
+    with_config_src(config_ts, CUSTOM_BLOCK_JS_TIMEOUT, |js_ctx, obj| {
+        let _ = parse_block_names(&js_ctx, &obj)?;
+        let blocks_val: Value = obj
+            .get("blocks")
+            .catch(&js_ctx)
+            .map_err(|e| ConfigError(format!("failed reading config.blocks: {e}")))?;
+        if blocks_val.is_undefined() || blocks_val.is_null() {
+            return Err(ConfigError(format!("unknown custom block \"{name}\"")));
+        }
+        let blocks_obj = expect_plain_object(blocks_val, "config.blocks")?;
+        let own_keys: Vec<String> = blocks_obj
+            .own_keys::<String>(Filter::new().string())
+            .collect::<Result<Vec<_>, _>>()
+            .catch(&js_ctx)
+            .map_err(|e| ConfigError(format!("failed reading config.blocks keys: {e}")))?;
+        let key = own_keys
+            .iter()
+            .find(|k| k.as_str() == name)
+            .or_else(|| own_keys.iter().find(|k| k.to_lowercase() == target_lower))
+            .ok_or_else(|| ConfigError(format!("unknown custom block \"{name}\"")))?;
+        let entry: Value = blocks_obj
+            .get(key.as_str())
+            .catch(&js_ctx)
+            .map_err(|e| ConfigError(format!("failed reading config.blocks[\"{key}\"]: {e}")))?;
+        let func = entry
+            .into_function()
+            .ok_or_else(|| ConfigError(format!("config.blocks[\"{key}\"] must be a function")))?;
+        let js_block_ctx = build_js_block_ctx(&js_ctx, ctx)?;
+        let ret: Value = Function::call(&func, (source, js_block_ctx))
+            .catch(&js_ctx)
+            .map_err(|e| ConfigError(format!("blocks[{name}] call failed: {e}")))?;
+        parse_custom_block_output(&js_ctx, name, ret)
+    })
 }
 
 #[cfg(test)]
@@ -2063,6 +2592,7 @@ export default {
                 daily_template: Some("templates/daily.md".into()),
                 templates_dir: "templates".into(),
                 attachments_dir: "assets".into(),
+                block_names: Vec::new(),
             }
         );
     }
@@ -2486,5 +3016,264 @@ export default {
                 "expected error for {bad}"
             );
         }
+    }
+
+    fn sample_query_notes() -> Vec<crate::QueryNote> {
+        vec![
+            crate::QueryNote {
+                path: "projects/alpha.md".into(),
+                title: "Alpha".into(),
+                props: vec![
+                    ("status".into(), "active".into()),
+                    ("priority".into(), "1".into()),
+                ],
+                tags: vec!["proj".into(), "rust".into()],
+            },
+            crate::QueryNote {
+                path: "daily/2026-12-21.md".into(),
+                title: "Today".into(),
+                props: vec![("status".into(), "open".into())],
+                tags: vec!["daily".into()],
+            },
+        ]
+    }
+
+    #[test]
+    fn load_vault_config_discovers_block_names_and_rejects_invalid_entries() {
+        let missing = TempVault::new(&[(".rnote/config.ts", "export default {};")]);
+        assert!(
+            load_vault_config(&missing.root)
+                .unwrap()
+                .block_names
+                .is_empty()
+        );
+
+        let valid = TempVault::new(&[(
+            ".rnote/config.ts",
+            r#"
+export default {
+  blocks: {
+    Summary: () => "ok",
+    stats: (src: string) => src,
+    SUMMARY: () => "dup",
+  },
+};
+"#,
+        )]);
+        assert_eq!(
+            load_vault_config(&valid.root).unwrap().block_names,
+            vec!["stats".to_string(), "summary".to_string()]
+        );
+
+        for bad in [
+            r#"export default { blocks: "nope" };"#,
+            r#"export default { blocks: [] };"#,
+            r#"export default { blocks: () => ({}) };"#,
+            r#"export default { blocks: { ok: 123 } };"#,
+            r#"export default { blocks: { ok: "text" } };"#,
+            r#"export default { blocks: { mermaid: () => "x" } };"#,
+            r#"export default { blocks: { QUERY: () => "x" } };"#,
+            r#"export default { blocks: { base: () => "x" } };"#,
+            r#"export default { blocks: { typst: () => "x" } };"#,
+        ] {
+            let v = TempVault::new(&[(".rnote/config.ts", bad)]);
+            assert!(
+                load_vault_config(&v.root).is_err(),
+                "expected error for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn eval_custom_block_supports_text_list_kv_and_table_outputs() {
+        let ts = r#"
+export default {
+  blocks: {
+    Echo: (src: string, ctx) => `${ctx.notePath}: ${src} (${ctx.notes.length})`,
+    textobj: (src: string) => ({ kind: "text", text: `wrapped:${src}` }),
+    tags: (_src: string, ctx) => ({
+      kind: "list",
+      items: ctx.notes.map((n) => `${n.title}: ${n.tags.join(",")}`),
+    }),
+    kvitems: (_src: string, ctx) => ({
+      kind: "kv",
+      items: [
+        ["note", ctx.notePath],
+        ["count", ctx.notes.length],
+      ],
+    }),
+    kventries: (_src: string, ctx) => ({
+      kind: "kv",
+      entries: {
+        first: ctx.notes[0].title,
+        status: ctx.notes[0].props.status,
+      },
+    }),
+    tbl: (_src: string, ctx) => ({
+      kind: "table",
+      columns: ["Title", "Status", "Extra"],
+      rows: [
+        [ctx.notes[0].title, ctx.notes[0].props.status],
+        [ctx.notes[1].title, ctx.notes[1].props.status, "x", "dropped"],
+      ],
+      links: [ctx.notes[0].path],
+    }),
+  },
+};
+"#;
+        let notes = sample_query_notes();
+        let ctx = CustomBlockCtx {
+            note_path: "index.md",
+            notes: &notes,
+        };
+
+        assert_eq!(
+            eval_custom_block(ts, "echo", "hello", &ctx).unwrap(),
+            CustomBlockOutput::Text("index.md: hello (2)".into())
+        );
+        assert_eq!(
+            eval_custom_block(ts, "textobj", "hi", &ctx).unwrap(),
+            CustomBlockOutput::Text("wrapped:hi".into())
+        );
+        assert_eq!(
+            eval_custom_block(ts, "tags", "", &ctx).unwrap(),
+            CustomBlockOutput::List(vec!["Alpha: proj,rust".into(), "Today: daily".into()])
+        );
+        assert_eq!(
+            eval_custom_block(ts, "kvitems", "", &ctx).unwrap(),
+            CustomBlockOutput::Kv(vec![
+                ("note".into(), "index.md".into()),
+                ("count".into(), "2".into()),
+            ])
+        );
+        assert_eq!(
+            eval_custom_block(ts, "kventries", "", &ctx).unwrap(),
+            CustomBlockOutput::Kv(vec![
+                ("first".into(), "Alpha".into()),
+                ("status".into(), "active".into()),
+            ])
+        );
+        assert_eq!(
+            eval_custom_block(ts, "tbl", "", &ctx).unwrap(),
+            CustomBlockOutput::Table {
+                columns: vec!["Title".into(), "Status".into(), "Extra".into()],
+                rows: vec![
+                    vec!["Alpha".into(), "active".into(), "".into()],
+                    vec!["Today".into(), "open".into(), "x".into()],
+                ],
+                links: vec![Some("projects/alpha.md".into()), None],
+            }
+        );
+    }
+
+    #[test]
+    fn eval_custom_block_enforces_timeout_caps_and_error_cases() {
+        let notes = sample_query_notes();
+        let ctx = CustomBlockCtx {
+            note_path: "a.md",
+            notes: &notes,
+        };
+
+        let loop_ts = "export default { blocks: { spin: () => { while (true) {} } } };";
+        assert!(eval_custom_block(loop_ts, "spin", "", &ctx).is_err());
+
+        let caps_ts = r#"
+export default {
+  blocks: {
+    bigtext: () => "é".repeat(20000),
+    biglist: () => ({
+      kind: "list",
+      items: Array.from({ length: 500 }, (_, i) => `${i}:` + "é".repeat(400)),
+    }),
+    bigkv: () => ({
+      kind: "kv",
+      items: Array.from({ length: 150 }, (_, i) => [`k${i}:` + "x".repeat(200), "v".repeat(600)]),
+    }),
+    bigtbl: () => ({
+      kind: "table",
+      columns: Array.from({ length: 20 }, (_, i) => `c${i}`),
+      rows: Array.from({ length: 250 }, () => Array.from({ length: 20 }, () => "z".repeat(400))),
+      links: Array.from({ length: 250 }, (_, i) => `n${i}.md`),
+    }),
+  },
+};
+"#;
+        match eval_custom_block(caps_ts, "bigtext", "", &ctx).unwrap() {
+            CustomBlockOutput::Text(s) => assert!(s.len() <= 32 * 1024 && s.len() > 30 * 1024),
+            other => panic!("expected Text, got {other:?}"),
+        }
+        match eval_custom_block(caps_ts, "biglist", "", &ctx).unwrap() {
+            CustomBlockOutput::List(items) => {
+                assert_eq!(items.len(), 200);
+                assert!(items.iter().all(|s| s.len() <= 512));
+            }
+            other => panic!("expected List, got {other:?}"),
+        }
+        match eval_custom_block(caps_ts, "bigkv", "", &ctx).unwrap() {
+            CustomBlockOutput::Kv(pairs) => {
+                assert_eq!(pairs.len(), 100);
+                assert!(pairs.iter().all(|(k, v)| k.len() <= 128 && v.len() <= 512));
+            }
+            other => panic!("expected Kv, got {other:?}"),
+        }
+        match eval_custom_block(caps_ts, "bigtbl", "", &ctx).unwrap() {
+            CustomBlockOutput::Table {
+                columns,
+                rows,
+                links,
+            } => {
+                assert_eq!(columns.len(), 16);
+                assert_eq!(rows.len(), 200);
+                assert_eq!(links.len(), 200);
+                assert!(
+                    rows.iter()
+                        .all(|r| r.len() == 16 && r.iter().all(|c| c.len() <= 256))
+                );
+            }
+            other => panic!("expected Table, got {other:?}"),
+        }
+
+        let err_ts = r#"
+export default {
+  blocks: {
+    boom: () => { throw new Error("kaboom"); },
+    badnum: () => 42,
+    badkind: () => ({ kind: "chart" }),
+    badlist: () => ({ kind: "list", items: "nope" }),
+    badkv: () => ({ kind: "kv" }),
+    badtext: () => ({ kind: "text", text: 123 }),
+    badasync: async () => "later",
+  },
+};
+"#;
+        for name in [
+            "missing", "toString", "boom", "badnum", "badkind", "badlist", "badkv", "badtext",
+            "badasync",
+        ] {
+            assert!(
+                eval_custom_block(err_ts, name, "", &ctx).is_err(),
+                "expected error for block {name}"
+            );
+        }
+
+        assert!(eval_custom_block("export default { broken( }", "x", "", &ctx).is_err());
+
+        let reserved_ts = "export default { blocks: { mermaid: () => 'x' } };";
+        assert!(eval_custom_block(reserved_ts, "mermaid", "", &ctx).is_err());
+
+        let huge_arr_ts = r#"
+export default {
+  blocks: {
+    hugelist: () => ({ kind: "list", items: new Array(3000000000) }),
+    hugetable: () => ({ kind: "table", columns: new Array(4294967295), rows: [] }),
+  },
+};
+"#;
+        let out_list = eval_custom_block(huge_arr_ts, "hugelist", "", &ctx).unwrap();
+        assert!(matches!(out_list, CustomBlockOutput::List(v) if v.len() == MAX_BLOCK_LIST_ITEMS));
+        let out_table = eval_custom_block(huge_arr_ts, "hugetable", "", &ctx).unwrap();
+        assert!(
+            matches!(out_table, CustomBlockOutput::Table { columns, .. } if columns.len() == MAX_BLOCK_TABLE_COLS)
+        );
     }
 }

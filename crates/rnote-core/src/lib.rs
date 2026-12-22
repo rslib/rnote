@@ -22,8 +22,9 @@ pub use board::{
 };
 
 pub use config::{
-    ConfigError, RuleDecision, RuleSetConfig, VaultConfig, VaultRulesConfig, eval_template_var,
-    eval_template_vars, format_date, load_vault_config, load_vault_rules, strip_typescript,
+    ConfigError, CustomBlockCtx, CustomBlockOutput, RuleDecision, RuleSetConfig, VaultConfig,
+    VaultRulesConfig, eval_custom_block, eval_template_var, eval_template_vars, format_date,
+    load_vault_config, load_vault_config_with_source, load_vault_rules, strip_typescript,
 };
 pub use hash::{Hash, hash, hash_reader};
 pub use math::{

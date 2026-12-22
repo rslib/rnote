@@ -120,6 +120,26 @@ Move the caret out of the fence to see the block again.
 A diagram or query that does not parse shows a one-line error.
 A query with no match shows "No matching notes".
 
+A fence can also name a function of `blocks: { ... }` in `.rnote/config.ts`, in a note or in a block node of a board.
+The function gets the fence's source and `{ notePath, notes }`.
+It returns a string or one of `{ kind: "text", text }`, `{ kind: "list", items }`, `{ kind: "kv", items: [[key, value]] }` and `{ kind: "table", columns, rows, links }`.
+
+```ts
+export default {
+  blocks: {
+    open: (source, ctx) => ({
+      kind: "list",
+      items: ctx.notes.filter((n) => n.props.status === "open").map((n) => n.title),
+    }),
+  },
+};
+```
+
+Text, lists and key-value pairs show up to 24 rows and tables up to 10.
+A click on a table row with a link opens that note.
+A function that throws or runs for more than 150 ms shows a one-line error.
+The names `mermaid`, `query`, `base` and `typst` are taken.
+
 ## Mouse in a note
 
 | Click | Action |
@@ -243,7 +263,7 @@ Snapshots are fetched from the engine's snapshot store on demand when not alread
 A board is a `.rboard` file: nodes, edges and pen strokes on an endless page.
 A node is a text card, a note, a block, another board, a file, a link, a group or a shape (Rect, Ellipse, Diamond, Arrow, Line).
 A note node shows the lines of its note, or only the lines under its `#Heading` or the block with its `^id`.
-A block node draws a `mermaid`, `query`, `base` or `typst` block like a note does, and shows any other language as code.
+A block node draws a `mermaid`, `query`, `base`, `typst` or config block like a note does, and shows any other language as code.
 A board node shows a small picture of another board, and a file node shows an image from the vault.
 An edge joins any two nodes, for example a shape and a note, or a block and another board.
 Cmd+K lists "New Board", which makes `Untitled.rboard` in the vault root and opens it, and "Import Canvas or Excalidraw", which asks for a `.canvas`, `.excalidraw` or `.excalidraw.md` file and makes a board of it.
