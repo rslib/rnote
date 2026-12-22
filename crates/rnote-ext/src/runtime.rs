@@ -1,0 +1,1971 @@
+use std::collections::{HashMap, VecDeque};
+use std::io::Read;
+#[cfg(unix)]
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use rnote_core::{CustomBlockOutput, RuleDecision};
+use rquickjs::function::Opt;
+use rquickjs::loader::{ImportAttributes, Loader, Resolver};
+use rquickjs::{
+    AsyncContext, AsyncRuntime, CatchResultExt, Ctx, Filter, Function, Module, Object, Promise,
+    Value,
+};
+use serde::de::DeserializeOwned;
+use serde_json::Value as JsonValue;
+use tokio::sync::oneshot;
+
+use crate::host::{
+    DailyNoteSpec, ExtError, ExtHost, ExtManifest, HttpRequest, KeyBindingSpec, LogEntry, LogLevel,
+    RuleInput, ThemeInput,
+};
+use crate::ts::strip_typescript_module;
+
+pub const EFFECT_BUNDLE: &str = include_str!("../assets/effect.mjs");
+pub const RNOTE_SDK: &str = include_str!("../assets/rnote.mjs");
+pub const RNOTE_DTS: &str = include_str!("../assets/rnote.d.ts");
+
+const JS_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
+const JS_STACK_LIMIT: usize = 512 * 1024;
+const MAX_MODULE_BYTES: usize = 1024 * 1024;
+const MAX_LOGS: usize = 500;
+const MAX_LOG_ENTRY_BYTES: usize = 8 * 1024;
+const MAX_LOG_BUFFER_BYTES: usize = 512 * 1024;
+const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(2);
+const RELOAD_TIMEOUT: Duration = Duration::from_secs(5);
+const TIMEOUT_GRACE: Duration = Duration::from_millis(250);
+
+const VIRTUAL_EFFECT: &str = "effect";
+const VIRTUAL_RNOTE: &str = "rnote";
+const MOD_PREFIX: &str = "rnote-mod:/";
+const ENTRY_NAME: &str = "__entry__.ts";
+
+const MAX_BLOCK_TEXT_BYTES: usize = 32 * 1024;
+const MAX_BLOCK_LIST_ITEMS: usize = 200;
+const MAX_BLOCK_LIST_ITEM_BYTES: usize = 512;
+const MAX_BLOCK_KV_PAIRS: usize = 100;
+const MAX_BLOCK_KV_KEY_BYTES: usize = 128;
+const MAX_BLOCK_KV_VALUE_BYTES: usize = 512;
+const MAX_BLOCK_TABLE_COLS: usize = 16;
+const MAX_BLOCK_TABLE_ROWS: usize = 200;
+const MAX_BLOCK_TABLE_CELL_BYTES: usize = 256;
+const MAX_BLOCK_TABLE_LINK_BYTES: usize = 512;
+
+const MAX_ERROR_CAUSE_DEPTH: usize = 64;
+
+type TimerMap = Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>;
+
+struct LogState {
+    entries: VecDeque<LogEntry>,
+    total_bytes: usize,
+}
+
+type LogBuffer = Arc<Mutex<LogState>>;
+
+/// Source unit passed to [`ExtRuntime::reload_modules`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleSource {
+    pub name: String,
+    pub source: String,
+    pub base_dir: Option<PathBuf>,
+}
+
+fn now_monotonic_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let epoch = EPOCH.get_or_init(Instant::now);
+    (epoch.elapsed().as_millis() as u64).saturating_add(1)
+}
+
+struct CallCancel {
+    tx: tokio::sync::watch::Sender<bool>,
+}
+
+impl Default for CallCancel {
+    fn default() -> Self {
+        let (tx, _rx) = tokio::sync::watch::channel(false);
+        Self { tx }
+    }
+}
+
+impl CallCancel {
+    fn cancel(&self) {
+        let _ = self.tx.send(true);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        *self.tx.borrow()
+    }
+
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.tx.subscribe()
+    }
+}
+
+type ActiveCallCancel = Arc<Mutex<Arc<CallCancel>>>;
+
+struct CancelGuard(Arc<CallCancel>);
+
+impl Drop for CancelGuard {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
+struct DeadlineState {
+    deadline_ms: Arc<AtomicU64>,
+    interrupted: Arc<AtomicBool>,
+    active: Mutex<(u64, Vec<(u64, u64)>)>,
+}
+
+impl DeadlineState {
+    fn new() -> Self {
+        Self {
+            deadline_ms: Arc::new(AtomicU64::new(0)),
+            interrupted: Arc::new(AtomicBool::new(false)),
+            active: Mutex::new((0, Vec::new())),
+        }
+    }
+
+    fn arm(&self, timeout: Duration) -> DeadlineGuard<'_> {
+        let target_ms = now_monotonic_ms()
+            .saturating_add(timeout.as_millis() as u64)
+            .max(1);
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        let id = active.0.wrapping_add(1);
+        active.0 = id;
+        let was_empty = active.1.is_empty();
+        active.1.push((id, target_ms));
+        let earliest = active.1.iter().map(|(_, ms)| *ms).min().unwrap_or(0);
+        if was_empty {
+            self.interrupted.store(false, Ordering::Release);
+        }
+        self.deadline_ms.store(earliest, Ordering::Release);
+        DeadlineGuard {
+            state: self,
+            id,
+            target_ms,
+        }
+    }
+}
+
+struct DeadlineGuard<'a> {
+    state: &'a DeadlineState,
+    id: u64,
+    target_ms: u64,
+}
+
+impl DeadlineGuard<'_> {
+    fn was_interrupted(&self) -> bool {
+        self.state.interrupted.load(Ordering::Acquire) && now_monotonic_ms() >= self.target_ms
+    }
+}
+
+impl Drop for DeadlineGuard<'_> {
+    fn drop(&mut self) {
+        let mut active = self.state.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.1.retain(|(id, _)| *id != self.id);
+        let earliest = active.1.iter().map(|(_, ms)| *ms).min().unwrap_or(0);
+        self.state.deadline_ms.store(earliest, Ordering::Release);
+        if earliest == 0 {
+            self.state.interrupted.store(false, Ordering::Release);
+        }
+    }
+}
+
+struct Generation {
+    // Keep runtime alive for the context lifetime.
+    _runtime: AsyncRuntime,
+    context: AsyncContext,
+    manifest: ExtManifest,
+    timers: TimerMap,
+    cancelled: Arc<AtomicBool>,
+    deadlines: Arc<DeadlineState>,
+    call_lock: tokio::sync::Mutex<()>,
+    active_call: ActiveCallCancel,
+}
+
+impl Drop for Generation {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.deadlines.deadline_ms.store(0, Ordering::Release);
+        self.active_call
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cancel();
+        let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, tx) in timers.drain() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Generation {
+    async fn new(
+        host: Arc<dyn ExtHost>,
+        logs: LogBuffer,
+        roots: HashMap<String, PathBuf>,
+        start: Instant,
+    ) -> Result<Self, ExtError> {
+        let runtime = AsyncRuntime::new().map_err(|e| ExtError::Js(e.to_string()))?;
+        runtime.set_memory_limit(JS_MEMORY_LIMIT).await;
+        runtime.set_max_stack_size(JS_STACK_LIMIT).await;
+
+        let deadlines = Arc::new(DeadlineState::new());
+        {
+            let deadline_ms = deadlines.deadline_ms.clone();
+            let interrupted = deadlines.interrupted.clone();
+            runtime
+                .set_interrupt_handler(Some(Box::new(move || {
+                    let deadline = deadline_ms.load(Ordering::Relaxed);
+                    if deadline != 0 && now_monotonic_ms() >= deadline {
+                        interrupted.store(true, Ordering::Release);
+                        return true;
+                    }
+                    false
+                })))
+                .await;
+        }
+
+        runtime.set_loader(ModResolver, ModLoader { roots }).await;
+
+        let context = AsyncContext::full(&runtime)
+            .await
+            .map_err(|e| ExtError::Js(e.to_string()))?;
+        let timers: TimerMap = Arc::new(Mutex::new(HashMap::new()));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let active_call: ActiveCallCancel = Arc::new(Mutex::new(Arc::new(CallCancel::default())));
+
+        let timers_for_js = timers.clone();
+        let cancelled_for_js = cancelled.clone();
+        let active_call_for_js = active_call.clone();
+        let boot_guard = deadlines.arm(RELOAD_TIMEOUT);
+        let boot_res = tokio::time::timeout(
+            RELOAD_TIMEOUT + TIMEOUT_GRACE,
+            context.async_with(async move |ctx| -> Result<(), ExtError> {
+                install_polyfills(&ctx, timers_for_js, cancelled_for_js, logs, start)?;
+                install_host_bridge(&ctx, host, active_call_for_js)?;
+                let (_module, promise) =
+                    Module::declare(ctx.clone(), "rnote-boot.mjs", r#"import "rnote";"#)
+                        .catch(&ctx)
+                        .map_err(|e| format_js_error(&ctx, e))?
+                        .eval()
+                        .catch(&ctx)
+                        .map_err(|e| format_js_error(&ctx, e))?;
+                let _: Value = promise
+                    .into_future()
+                    .await
+                    .catch(&ctx)
+                    .map_err(|e| format_js_error(&ctx, e))?;
+                Ok(())
+            }),
+        )
+        .await;
+        let boot_interrupted = boot_guard.was_interrupted();
+        drop(boot_guard);
+
+        match boot_res {
+            Ok(Ok(())) => {}
+            Ok(Err(_)) if boot_interrupted => {
+                return Err(ExtError::Timeout("runtime boot timed out".into()));
+            }
+            Ok(Err(e)) => return Err(e),
+            Err(_) => return Err(ExtError::Timeout("runtime boot timed out".into())),
+        }
+
+        Ok(Self {
+            _runtime: runtime,
+            context,
+            manifest: ExtManifest::default(),
+            timers,
+            cancelled,
+            deadlines,
+            call_lock: tokio::sync::Mutex::new(()),
+            active_call,
+        })
+    }
+}
+
+struct ModResolver;
+
+impl Resolver for ModResolver {
+    fn resolve<'js>(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<String> {
+        if name == VIRTUAL_EFFECT || name == VIRTUAL_RNOTE {
+            return Ok(name.to_string());
+        }
+        if name.starts_with("./") || name.starts_with("../") {
+            let rest = base
+                .strip_prefix(MOD_PREFIX)
+                .ok_or_else(|| rquickjs::Error::new_resolving(base, name))?;
+            let (root_id, rel_base) = rest
+                .split_once('/')
+                .ok_or_else(|| rquickjs::Error::new_resolving(base, name))?;
+            let base_dir = match rel_base.rsplit_once('/') {
+                Some((dir, _)) => dir,
+                None => "",
+            };
+            let mut segments: Vec<&str> = if base_dir.is_empty() {
+                Vec::new()
+            } else {
+                base_dir.split('/').collect()
+            };
+            for part in name.split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        return Err(rquickjs::Error::new_resolving_message(
+                            base,
+                            name,
+                            "parent directory imports ('..') are not allowed",
+                        ));
+                    }
+                    seg => segments.push(seg),
+                }
+            }
+            if segments.is_empty() {
+                return Err(rquickjs::Error::new_resolving_message(
+                    base,
+                    name,
+                    "empty relative import path",
+                ));
+            }
+            Ok(format!("{MOD_PREFIX}{root_id}/{}", segments.join("/")))
+        } else {
+            Err(rquickjs::Error::new_resolving_message(
+                base,
+                name,
+                "only 'effect', 'rnote' and relative './' imports are allowed",
+            ))
+        }
+    }
+}
+
+struct ModLoader {
+    roots: HashMap<String, PathBuf>,
+}
+
+impl Loader for ModLoader {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
+        if name == VIRTUAL_EFFECT {
+            return Module::declare(ctx.clone(), name, EFFECT_BUNDLE);
+        }
+        if name == VIRTUAL_RNOTE {
+            return Module::declare(ctx.clone(), name, RNOTE_SDK);
+        }
+        let rest = name
+            .strip_prefix(MOD_PREFIX)
+            .ok_or_else(|| rquickjs::Error::new_loading(name))?;
+        let (root_id, rel) = rest
+            .split_once('/')
+            .ok_or_else(|| rquickjs::Error::new_loading(name))?;
+        let base_dir = self.roots.get(root_id).ok_or_else(|| {
+            rquickjs::Error::new_loading_message(
+                name,
+                "relative imports require a vault config directory",
+            )
+        })?;
+        let (target, file) = open_safe_module_file(base_dir, rel)
+            .map_err(|e| rquickjs::Error::new_loading_message(name, e.to_string()))?;
+        let source = read_module_handle(file, &target)
+            .map_err(|e| rquickjs::Error::new_loading_message(name, e.to_string()))?;
+        let is_ts = matches!(
+            target.extension().and_then(|s| s.to_str()),
+            Some("ts" | "mts" | "tsx")
+        );
+        let code = if is_ts {
+            strip_typescript_module(&source)
+        } else {
+            source
+        };
+        Module::declare(ctx.clone(), name, code)
+    }
+}
+
+fn read_module_handle(file: std::fs::File, label: &Path) -> Result<String, ExtError> {
+    let mut bytes = Vec::new();
+    file.take((MAX_MODULE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ExtError::Io(format!("failed to read {}: {e}", label.display())))?;
+    if bytes.len() > MAX_MODULE_BYTES {
+        return Err(ExtError::Io(format!(
+            "module exceeds maximum size limit ({MAX_MODULE_BYTES} bytes): {}",
+            label.display()
+        )));
+    }
+    String::from_utf8(bytes).map_err(|e| ExtError::Io(format!("module is not valid UTF-8: {e}")))
+}
+
+fn read_module_file(path: &Path) -> Result<String, ExtError> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| ExtError::Io(format!("failed to open {}: {e}", path.display())))?;
+    read_module_handle(file, path)
+}
+
+fn is_js_module_name(name: &str) -> bool {
+    matches!(
+        Path::new(name).extension().and_then(|s| s.to_str()),
+        Some("js" | "mjs")
+    )
+}
+
+#[cfg(unix)]
+fn openat_nofollow(dir: &OwnedFd, name: &[u8], flags: libc::c_int) -> std::io::Result<OwnedFd> {
+    let mut buf = [0u8; 256];
+    if name.len() >= buf.len() || name.contains(&0) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "bad file name",
+        ));
+    }
+    buf[..name.len()].copy_from_slice(name);
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            buf.as_ptr().cast(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+fn open_safe_module_file(base_dir: &Path, rel: &str) -> Result<(PathBuf, std::fs::File), ExtError> {
+    if rel.contains('\0') {
+        return Err(ExtError::Security(
+            "module path contains a null byte".into(),
+        ));
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute()
+        || rel_path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err(ExtError::Security(format!(
+            "disallowed module import path: {rel}"
+        )));
+    }
+
+    let has_module_ext = matches!(
+        rel_path.extension().and_then(|s| s.to_str()),
+        Some("ts" | "mts" | "tsx" | "mjs" | "js")
+    );
+    let mut candidates = vec![rel_path.to_path_buf()];
+    if !has_module_ext {
+        for ext in ["ts", "mts", "mjs", "js"] {
+            let mut name = rel_path.as_os_str().to_os_string();
+            name.push(".");
+            name.push(ext);
+            candidates.push(PathBuf::from(name));
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let root_file = std::fs::File::open(base_dir)
+            .map_err(|e| ExtError::Io(format!("invalid base directory: {e}")))?;
+        let root_fd = OwnedFd::from(root_file);
+
+        for candidate in candidates {
+            let parts: Vec<&std::ffi::OsStr> = candidate
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(p) => Some(p),
+                    _ => None,
+                })
+                .collect();
+            if parts.is_empty() {
+                continue;
+            }
+            let mut cur_dir: Option<OwnedFd> = None;
+            let mut missing = false;
+            for (idx, part) in parts.iter().enumerate() {
+                let dir_ref = cur_dir.as_ref().unwrap_or(&root_fd);
+                let is_last = idx + 1 == parts.len();
+                let flags = if is_last {
+                    libc::O_RDONLY | libc::O_NONBLOCK
+                } else {
+                    libc::O_RDONLY | libc::O_DIRECTORY
+                };
+                match openat_nofollow(dir_ref, part.as_bytes(), flags) {
+                    Ok(fd) => {
+                        if is_last {
+                            let file = std::fs::File::from(fd);
+                            let meta = file
+                                .metadata()
+                                .map_err(|e| ExtError::Io(format!("failed to stat {rel}: {e}")))?;
+                            if meta.is_file() {
+                                return Ok((candidate, file));
+                            }
+                            missing = true;
+                            break;
+                        }
+                        cur_dir = Some(fd);
+                    }
+                    Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                        return Err(ExtError::Security(format!(
+                            "symlinked module imports are not allowed: {rel}"
+                        )));
+                    }
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::NotFound
+                            || err.raw_os_error() == Some(libc::ENOTDIR) =>
+                    {
+                        missing = true;
+                        break;
+                    }
+                    Err(err) => {
+                        return Err(ExtError::Io(format!("failed to open {rel}: {err}")));
+                    }
+                }
+            }
+            if missing {
+                continue;
+            }
+        }
+        Err(ExtError::NotFound(format!("module not found: {rel}")))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let canonical_base = base_dir
+            .canonicalize()
+            .map_err(|e| ExtError::Io(format!("invalid base directory: {e}")))?;
+        for candidate in candidates {
+            let mut cursor = canonical_base.clone();
+            let mut exists = true;
+            for comp in candidate.components() {
+                cursor.push(comp);
+                match std::fs::symlink_metadata(&cursor) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(ExtError::Security(format!(
+                                "symlinked module imports are not allowed: {rel}"
+                            )));
+                        }
+                    }
+                    Err(_) => {
+                        exists = false;
+                        break;
+                    }
+                }
+            }
+            if !exists || !cursor.is_file() {
+                continue;
+            }
+            let canonical = cursor
+                .canonicalize()
+                .map_err(|e| ExtError::Io(format!("failed to resolve {rel}: {e}")))?;
+            if !canonical.starts_with(&canonical_base) {
+                return Err(ExtError::Security(format!(
+                    "module import escapes base directory: {rel}"
+                )));
+            }
+            let file = std::fs::File::open(&canonical).map_err(|e| {
+                ExtError::Io(format!("failed to open {}: {e}", canonical.display()))
+            })?;
+            return Ok((canonical, file));
+        }
+        Err(ExtError::NotFound(format!("module not found: {rel}")))
+    }
+}
+
+fn symbol_for<'js>(ctx: &Ctx<'js>, key: &str) -> Option<Value<'js>> {
+    let symbol_ctor: Object<'js> = ctx.globals().get("Symbol").ok()?;
+    let for_fn: Function<'js> = symbol_ctor.get("for").ok()?;
+    for_fn.call((key,)).ok()
+}
+
+enum ErrorKind {
+    Timeout,
+    Host,
+    Js,
+}
+
+fn classify_js_exception<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> ErrorKind {
+    let Some(timeout_sym) = symbol_for(ctx, "effect/Cause/errors/Timeout") else {
+        return ErrorKind::Js;
+    };
+    let cause_sym = symbol_for(ctx, "effect/Runtime/FiberFailure/Cause");
+
+    let mut stack = vec![val.clone()];
+    let mut steps = 0usize;
+    while let Some(cur) = stack.pop() {
+        if steps >= MAX_ERROR_CAUSE_DEPTH {
+            break;
+        }
+        steps += 1;
+        let Some(obj) = cur.as_object() else {
+            continue;
+        };
+        if obj.contains_key(timeout_sym.clone()).unwrap_or(false) {
+            return ErrorKind::Timeout;
+        }
+        if let Ok(Some(tag)) = obj.get::<_, Option<String>>("_tag") {
+            match tag.as_str() {
+                "HostError" => return ErrorKind::Host,
+                "TimeoutException" => return ErrorKind::Timeout,
+                "Fail" => {
+                    if let Ok(err) = obj.get::<_, Value>("error") {
+                        stack.push(err);
+                    }
+                    continue;
+                }
+                "Sequential" | "Parallel" => {
+                    if let Ok(left) = obj.get::<_, Value>("left") {
+                        stack.push(left);
+                    }
+                    if let Ok(right) = obj.get::<_, Value>("right") {
+                        stack.push(right);
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(ref sym) = cause_sym
+            && let Ok(cause) = obj.get::<_, Value>(sym.clone())
+            && !cause.is_undefined()
+            && !cause.is_null()
+        {
+            stack.push(cause);
+        }
+    }
+    ErrorKind::Js
+}
+
+fn format_js_error<'js>(ctx: &Ctx<'js>, err: rquickjs::CaughtError<'js>) -> ExtError {
+    let text = err.to_string();
+    if let rquickjs::CaughtError::Exception(val) = err {
+        return match classify_js_exception(ctx, &val) {
+            ErrorKind::Timeout => ExtError::Timeout(text),
+            ErrorKind::Host => ExtError::Host(text),
+            ErrorKind::Js => ExtError::Js(text),
+        };
+    }
+    ExtError::Js(text)
+}
+
+fn json_to_js<'js>(ctx: &Ctx<'js>, val: &JsonValue) -> Result<Value<'js>, ExtError> {
+    let raw = serde_json::to_string(val).map_err(|e| ExtError::Output(e.to_string()))?;
+    ctx.json_parse(raw)
+        .catch(ctx)
+        .map_err(|e| format_js_error(ctx, e))
+}
+
+fn js_to_json<'js>(ctx: &Ctx<'js>, val: Value<'js>) -> Result<JsonValue, ExtError> {
+    if val.is_undefined() || val.is_null() {
+        return Ok(JsonValue::Null);
+    }
+    match ctx.json_stringify(val).catch(ctx) {
+        Ok(Some(s)) => {
+            let text = s.to_string().map_err(|e| ExtError::Output(e.to_string()))?;
+            serde_json::from_str(&text).map_err(|e| ExtError::Output(e.to_string()))
+        }
+        Ok(None) => Ok(JsonValue::Null),
+        Err(e) => Err(format_js_error(ctx, e)),
+    }
+}
+
+fn js_err_from_ext(ctx: &Ctx<'_>, err: ExtError) -> rquickjs::Error {
+    let msg = err.to_string();
+    match rquickjs::Exception::from_message(ctx.clone(), &msg) {
+        Ok(exc) => ctx.throw(exc.into()),
+        Err(e) => e,
+    }
+}
+
+fn wrap_host_result<'js, T, F>(
+    ctx: &Ctx<'js>,
+    active_call: &ActiveCallCancel,
+    fut: F,
+) -> rquickjs::Result<Promise<'js>>
+where
+    F: std::future::Future<Output = Result<T, ExtError>> + Send + 'js,
+    T: serde::Serialize + Send + 'static,
+{
+    let ctx_clone = ctx.clone();
+    let cancel = active_call
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let mut rx = cancel.subscribe();
+    Promise::wrap_future(ctx, async move {
+        if *rx.borrow_and_update() {
+            return Err(js_err_from_ext(
+                &ctx_clone,
+                ExtError::Timeout("call cancelled".into()),
+            ));
+        }
+        let outcome = tokio::select! {
+            biased;
+            _ = rx.wait_for(|&c| c) => Err(ExtError::Timeout("call cancelled".into())),
+            res = fut => {
+                if cancel.is_cancelled() {
+                    Err(ExtError::Timeout("call cancelled".into()))
+                } else {
+                    res
+                }
+            }
+        };
+        match outcome {
+            Ok(v) => {
+                let json = serde_json::to_value(v)
+                    .map_err(|e| js_err_from_ext(&ctx_clone, ExtError::Output(e.to_string())))?;
+                json_to_js(&ctx_clone, &json).map_err(|e| js_err_from_ext(&ctx_clone, e))
+            }
+            Err(e) => Err(js_err_from_ext(&ctx_clone, e)),
+        }
+    })
+}
+
+fn install_polyfills<'js>(
+    ctx: &Ctx<'js>,
+    timers: TimerMap,
+    cancelled: Arc<AtomicBool>,
+    logs: LogBuffer,
+    start: Instant,
+) -> Result<(), ExtError> {
+    let globals = ctx.globals();
+    let native = Object::new(ctx.clone()).map_err(|e| ExtError::Js(e.to_string()))?;
+
+    {
+        let timers = timers.clone();
+        let cancelled = cancelled.clone();
+        native
+            .set(
+                "setTimeout",
+                Function::new(ctx.clone(), move |ctx: Ctx<'js>, id: f64, delay_ms: f64| {
+                    let id_u64 = id.max(0.0) as u64;
+                    let delay = Duration::from_millis(delay_ms.max(0.0) as u64);
+                    let timers_done = timers.clone();
+                    let cancelled_done = cancelled.clone();
+                    let (tx, rx) = oneshot::channel();
+                    let already_cancelled = cancelled.load(Ordering::SeqCst);
+                    if !already_cancelled {
+                        timers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(id_u64, tx);
+                    }
+                    Promise::wrap_future(&ctx, async move {
+                        if already_cancelled {
+                            return false;
+                        }
+                        tokio::select! {
+                            () = tokio::time::sleep(delay) => {
+                                timers_done
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .remove(&id_u64);
+                                !cancelled_done.load(Ordering::SeqCst)
+                            }
+                            _ = rx => false,
+                        }
+                    })
+                })
+                .map_err(|e| ExtError::Js(e.to_string()))?,
+            )
+            .map_err(|e| ExtError::Js(e.to_string()))?;
+    }
+
+    {
+        let timers = timers.clone();
+        native
+            .set(
+                "clearTimeout",
+                Function::new(ctx.clone(), move |id: f64| {
+                    let id_u64 = id.max(0.0) as u64;
+                    if let Some(tx) = timers
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&id_u64)
+                    {
+                        let _ = tx.send(());
+                    }
+                })
+                .map_err(|e| ExtError::Js(e.to_string()))?,
+            )
+            .map_err(|e| ExtError::Js(e.to_string()))?;
+    }
+
+    native
+        .set(
+            "nowMs",
+            Function::new(ctx.clone(), move || start.elapsed().as_secs_f64() * 1000.0)
+                .map_err(|e| ExtError::Js(e.to_string()))?,
+        )
+        .map_err(|e| ExtError::Js(e.to_string()))?;
+
+    {
+        let logs = logs.clone();
+        native
+            .set(
+                "log",
+                Function::new(ctx.clone(), move |level: String, message: String| {
+                    let level = match level.as_str() {
+                        "warn" => LogLevel::Warn,
+                        "error" => LogLevel::Error,
+                        _ => LogLevel::Log,
+                    };
+                    let message = truncate_utf8(message, MAX_LOG_ENTRY_BYTES);
+                    let entry_bytes = message.len();
+                    let mut state = logs.lock().unwrap_or_else(|e| e.into_inner());
+                    while !state.entries.is_empty()
+                        && (state.entries.len() >= MAX_LOGS
+                            || state.total_bytes.saturating_add(entry_bytes) > MAX_LOG_BUFFER_BYTES)
+                    {
+                        if let Some(old) = state.entries.pop_front() {
+                            state.total_bytes = state.total_bytes.saturating_sub(old.message.len());
+                        }
+                    }
+                    state.total_bytes = state.total_bytes.saturating_add(entry_bytes);
+                    state.entries.push_back(LogEntry { level, message });
+                })
+                .map_err(|e| ExtError::Js(e.to_string()))?,
+            )
+            .map_err(|e| ExtError::Js(e.to_string()))?;
+    }
+
+    globals
+        .set("__rnote_polyfills", native)
+        .map_err(|e| ExtError::Js(e.to_string()))?;
+
+    ctx.eval::<(), _>(
+        r#"
+(() => {
+  const p = globalThis.__rnote_polyfills;
+  const timers = new Map();
+  let nextId = 1;
+  globalThis.setTimeout = (cb, ms, ...args) => {
+    if (typeof cb !== "function") {
+      throw new TypeError("setTimeout callback must be a function");
+    }
+    const id = nextId++;
+    const delay = Number.isFinite(Number(ms)) ? Math.max(0, Number(ms)) : 0;
+    timers.set(id, () => cb(...args));
+    p.setTimeout(id, delay).then((fired) => {
+      const fn = timers.get(id);
+      if (!fn) return;
+      timers.delete(id);
+      if (fired) fn();
+    });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    if (id == null) return;
+    const num = Number(id);
+    if (timers.delete(num)) {
+      p.clearTimeout(num);
+    }
+  };
+  globalThis.queueMicrotask = (cb) => {
+    if (typeof cb !== "function") {
+      throw new TypeError("queueMicrotask callback must be a function");
+    }
+    Promise.resolve().then(cb);
+  };
+  if (typeof globalThis.performance !== "object" || globalThis.performance === null) {
+    globalThis.performance = { now: () => p.nowMs() };
+  } else if (typeof globalThis.performance.now !== "function") {
+    globalThis.performance.now = () => p.nowMs();
+  }
+  if (typeof globalThis.URL !== "function") {
+    globalThis.URL = class URL {
+      constructor(input, base) {
+        this.href = base !== undefined ? `${base}${input}` : String(input);
+      }
+      toString() {
+        return this.href;
+      }
+    };
+  }
+  const fmt = (args) =>
+    args
+      .map((a) => {
+        if (typeof a === "string") return a;
+        if (a instanceof Error) return a.stack || a.message;
+        try {
+          return JSON.stringify(a);
+        } catch (_) {
+          return String(a);
+        }
+      })
+      .join(" ");
+  globalThis.console = {
+    log: (...args) => p.log("log", fmt(args)),
+    warn: (...args) => p.log("warn", fmt(args)),
+    error: (...args) => p.log("error", fmt(args)),
+  };
+})();
+"#,
+    )
+    .catch(ctx)
+    .map_err(|e| format_js_error(ctx, e))?;
+
+    Ok(())
+}
+
+fn install_host_bridge<'js>(
+    ctx: &Ctx<'js>,
+    host: Arc<dyn ExtHost>,
+    active_call: ActiveCallCancel,
+) -> Result<(), ExtError> {
+    let bridge = Object::new(ctx.clone()).map_err(|e| ExtError::Js(e.to_string()))?;
+
+    macro_rules! bind_host {
+        ($name:literal, $f:expr) => {
+            bridge
+                .set(
+                    $name,
+                    Function::new(ctx.clone(), $f).map_err(|e| ExtError::Js(e.to_string()))?,
+                )
+                .map_err(|e| ExtError::Js(e.to_string()))?;
+        };
+    }
+
+    {
+        let h = host.clone();
+        let ac = active_call.clone();
+        bind_host!("vaultRead", move |ctx: Ctx<'js>, path: String| {
+            let h = h.clone();
+            wrap_host_result(&ctx, &ac, async move { h.vault_read(path).await })
+        });
+    }
+    {
+        let h = host.clone();
+        let ac = active_call.clone();
+        bind_host!(
+            "vaultWrite",
+            move |ctx: Ctx<'js>, path: String, text: String| {
+                let h = h.clone();
+                wrap_host_result(&ctx, &ac, async move { h.vault_write(path, text).await })
+            }
+        );
+    }
+    {
+        let h = host.clone();
+        let ac = active_call.clone();
+        bind_host!(
+            "vaultCreate",
+            move |ctx: Ctx<'js>, path: String, text: String| {
+                let h = h.clone();
+                wrap_host_result(&ctx, &ac, async move { h.vault_create(path, text).await })
+            }
+        );
+    }
+    {
+        let h = host.clone();
+        let ac = active_call.clone();
+        bind_host!(
+            "vaultQuery",
+            move |ctx: Ctx<'js>, filter: Opt<Value<'js>>| {
+                let parsed = match filter.0 {
+                    Some(v) if !v.is_null() && !v.is_undefined() => {
+                        Some(js_to_json(&ctx, v).map_err(|e| js_err_from_ext(&ctx, e))?)
+                    }
+                    _ => None,
+                };
+                let h = h.clone();
+                wrap_host_result(&ctx, &ac, async move { h.vault_query(parsed).await })
+            }
+        );
+    }
+    {
+        let h = host.clone();
+        let ac = active_call.clone();
+        bind_host!(
+            "vaultList",
+            move |ctx: Ctx<'js>, folder: Opt<Option<String>>| {
+                let folder = folder.0.flatten();
+                let h = h.clone();
+                wrap_host_result(&ctx, &ac, async move { h.vault_list(folder).await })
+            }
+        );
+    }
+    {
+        let h = host.clone();
+        let ac = active_call.clone();
+        bind_host!("editorOpen", move |ctx: Ctx<'js>, path: String| {
+            let h = h.clone();
+            wrap_host_result(&ctx, &ac, async move { h.editor_open(path).await })
+        });
+    }
+    {
+        let h = host.clone();
+        let ac = active_call.clone();
+        bind_host!("editorInsert", move |ctx: Ctx<'js>, text: String| {
+            let h = h.clone();
+            wrap_host_result(&ctx, &ac, async move { h.editor_insert(text).await })
+        });
+    }
+    {
+        let h = host.clone();
+        let ac = active_call.clone();
+        bind_host!("editorActiveNote", move |ctx: Ctx<'js>| {
+            let h = h.clone();
+            wrap_host_result(&ctx, &ac, async move { h.editor_active_note().await })
+        });
+    }
+    {
+        let h = host.clone();
+        let ac = active_call.clone();
+        bind_host!(
+            "httpRequest",
+            move |ctx: Ctx<'js>, url: String, opts: Opt<Value<'js>>| {
+                let mut req = HttpRequest {
+                    url,
+                    method: "GET".into(),
+                    headers: std::collections::BTreeMap::new(),
+                    body: None,
+                    timeout_ms: None,
+                };
+                if let Some(val) = opts.0
+                    && !val.is_null()
+                    && !val.is_undefined()
+                {
+                    let json = js_to_json(&ctx, val).map_err(|e| js_err_from_ext(&ctx, e))?;
+                    if let Some(obj) = json.as_object() {
+                        if let Some(m) = obj.get("method").and_then(JsonValue::as_str) {
+                            req.method = m.to_string();
+                        }
+                        if let Some(b) = obj.get("body").and_then(JsonValue::as_str) {
+                            req.body = Some(b.to_string());
+                        }
+                        if let Some(t) = obj.get("timeoutMs").and_then(JsonValue::as_u64) {
+                            req.timeout_ms = Some(t);
+                        }
+                        if let Some(headers) = obj.get("headers").and_then(JsonValue::as_object) {
+                            for (k, v) in headers {
+                                if let Some(s) = v.as_str() {
+                                    req.headers.insert(k.clone(), s.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                let h = h.clone();
+                wrap_host_result(&ctx, &ac, async move { h.http_request(req).await })
+            }
+        );
+    }
+    {
+        let h = host.clone();
+        let ac = active_call.clone();
+        bind_host!("uiNotice", move |ctx: Ctx<'js>, message: String| {
+            let h = h.clone();
+            wrap_host_result(&ctx, &ac, async move { h.ui_notice(message).await })
+        });
+    }
+    {
+        let h = host.clone();
+        let ac = active_call.clone();
+        bind_host!("storageGet", move |ctx: Ctx<'js>, key: String| {
+            let h = h.clone();
+            wrap_host_result(&ctx, &ac, async move { h.storage_get(key).await })
+        });
+    }
+    {
+        let h = host.clone();
+        let ac = active_call.clone();
+        bind_host!(
+            "storageSet",
+            move |ctx: Ctx<'js>, key: String, value: Value<'js>| {
+                let json = js_to_json(&ctx, value).map_err(|e| js_err_from_ext(&ctx, e))?;
+                let h = h.clone();
+                wrap_host_result(&ctx, &ac, async move { h.storage_set(key, json).await })
+            }
+        );
+    }
+    {
+        let h = host.clone();
+        let ac = active_call.clone();
+        bind_host!("storageDelete", move |ctx: Ctx<'js>, key: String| {
+            let h = h.clone();
+            wrap_host_result(&ctx, &ac, async move { h.storage_delete(key).await })
+        });
+    }
+
+    ctx.globals()
+        .set("__rnote_native", bridge)
+        .map_err(|e| ExtError::Js(e.to_string()))?;
+
+    Ok(())
+}
+
+fn truncate_utf8(mut s: String, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s.truncate(end);
+    s
+}
+
+// Avoid rquickjs Array::len(), which panics when length > i32::MAX.
+fn js_array_len<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    cap: usize,
+    what: &str,
+) -> Result<usize, ExtError> {
+    let len_val: Value = obj
+        .get("length")
+        .catch(ctx)
+        .map_err(|e| format_js_error(ctx, e))?;
+    if let Some(n) = len_val.as_int() {
+        if n < 0 {
+            return Err(ExtError::Output(format!("{what} has negative length")));
+        }
+        return Ok((n as usize).min(cap));
+    }
+    if let Some(f) = len_val.as_float()
+        && f.is_finite()
+        && f >= 0.0
+    {
+        return Ok(f.min(cap as f64) as usize);
+    }
+    Err(ExtError::Output(format!("{what} has invalid array length")))
+}
+
+fn js_scalar_string<'js>(val: Value<'js>, what: &str) -> Result<String, ExtError> {
+    if val.is_null() || val.is_undefined() {
+        return Ok(String::new());
+    }
+    if let Some(s) = val.as_string() {
+        return s.to_string().map_err(|e| ExtError::Output(e.to_string()));
+    }
+    if let Some(b) = val.as_bool() {
+        return Ok(b.to_string());
+    }
+    if let Some(n) = val.as_int() {
+        return Ok(n.to_string());
+    }
+    if let Some(f) = val.as_float() {
+        return Ok(f.to_string());
+    }
+    Err(ExtError::Output(format!("{what} must be a scalar value")))
+}
+
+fn expect_plain_object<'js>(val: Value<'js>, what: &str) -> Result<Object<'js>, ExtError> {
+    if val.is_array() {
+        return Err(ExtError::Output(format!("{what} must be a plain object")));
+    }
+    val.into_object()
+        .ok_or_else(|| ExtError::Output(format!("{what} must be a string or object")))
+}
+
+fn parse_block_output<'js>(
+    ctx: &Ctx<'js>,
+    name: &str,
+    val: Value<'js>,
+) -> Result<CustomBlockOutput, ExtError> {
+    if let Some(s) = val.as_string() {
+        let text = s.to_string().map_err(|e| ExtError::Output(e.to_string()))?;
+        return Ok(CustomBlockOutput::Text(truncate_utf8(
+            text,
+            MAX_BLOCK_TEXT_BYTES,
+        )));
+    }
+    let obj = expect_plain_object(val, &format!("blocks[{name}]"))?;
+    let kind_val: Value = obj
+        .get("kind")
+        .catch(ctx)
+        .map_err(|e| format_js_error(ctx, e))?;
+    let kind = kind_val
+        .as_string()
+        .ok_or_else(|| ExtError::Output(format!("blocks[{name}] return object missing kind")))?
+        .to_string()
+        .map_err(|e| ExtError::Output(e.to_string()))?;
+    match kind.as_str() {
+        "text" => {
+            let text_val: Value = obj
+                .get("text")
+                .catch(ctx)
+                .map_err(|e| format_js_error(ctx, e))?;
+            let text = text_val
+                .as_string()
+                .ok_or_else(|| {
+                    ExtError::Output(format!("blocks[{name}] text output requires text string"))
+                })?
+                .to_string()
+                .map_err(|e| ExtError::Output(e.to_string()))?;
+            Ok(CustomBlockOutput::Text(truncate_utf8(
+                text,
+                MAX_BLOCK_TEXT_BYTES,
+            )))
+        }
+        "list" => {
+            let items_val: Value = obj
+                .get("items")
+                .catch(ctx)
+                .map_err(|e| format_js_error(ctx, e))?;
+            let arr = items_val.into_array().ok_or_else(|| {
+                ExtError::Output(format!("blocks[{name}] list output requires items array"))
+            })?;
+            let arr_obj = arr.as_object();
+            let count = js_array_len(
+                ctx,
+                arr_obj,
+                MAX_BLOCK_LIST_ITEMS,
+                &format!("blocks[{name}].items"),
+            )?;
+            let mut items = Vec::with_capacity(count);
+            for i in 0..count {
+                let item_val: Value = arr.get(i).catch(ctx).map_err(|e| format_js_error(ctx, e))?;
+                let s = js_scalar_string(item_val, &format!("blocks[{name}].items[{i}]"))?;
+                items.push(truncate_utf8(s, MAX_BLOCK_LIST_ITEM_BYTES));
+            }
+            Ok(CustomBlockOutput::List(items))
+        }
+        "kv" => {
+            let items_val: Value = obj
+                .get("items")
+                .catch(ctx)
+                .map_err(|e| format_js_error(ctx, e))?;
+            if !items_val.is_undefined() && !items_val.is_null() {
+                let arr = items_val.into_array().ok_or_else(|| {
+                    ExtError::Output(format!("blocks[{name}].items must be an array"))
+                })?;
+                let arr_obj = arr.as_object();
+                let count = js_array_len(
+                    ctx,
+                    arr_obj,
+                    MAX_BLOCK_KV_PAIRS,
+                    &format!("blocks[{name}].items"),
+                )?;
+                let mut pairs = Vec::with_capacity(count);
+                for i in 0..count {
+                    let pair_val: Value =
+                        arr.get(i).catch(ctx).map_err(|e| format_js_error(ctx, e))?;
+                    let pair = pair_val.into_array().ok_or_else(|| {
+                        ExtError::Output(format!(
+                            "blocks[{name}].items[{i}] must be a [key, value] array"
+                        ))
+                    })?;
+                    let pair_obj = pair.as_object();
+                    if js_array_len(ctx, pair_obj, 3, &format!("blocks[{name}].items[{i}]"))? != 2 {
+                        return Err(ExtError::Output(format!(
+                            "blocks[{name}].items[{i}] must have 2 elements"
+                        )));
+                    }
+                    let k_val: Value = pair_obj
+                        .get(0)
+                        .catch(ctx)
+                        .map_err(|e| format_js_error(ctx, e))?;
+                    let v_val: Value = pair_obj
+                        .get(1)
+                        .catch(ctx)
+                        .map_err(|e| format_js_error(ctx, e))?;
+                    let k = js_scalar_string(k_val, &format!("blocks[{name}].items[{i}][0]"))?;
+                    let v = js_scalar_string(v_val, &format!("blocks[{name}].items[{i}][1]"))?;
+                    pairs.push((
+                        truncate_utf8(k, MAX_BLOCK_KV_KEY_BYTES),
+                        truncate_utf8(v, MAX_BLOCK_KV_VALUE_BYTES),
+                    ));
+                }
+                return Ok(CustomBlockOutput::Kv(pairs));
+            }
+            let entries_val: Value = obj
+                .get("entries")
+                .catch(ctx)
+                .map_err(|e| format_js_error(ctx, e))?;
+            if !entries_val.is_undefined() && !entries_val.is_null() {
+                let entries = expect_plain_object(entries_val, &format!("blocks[{name}].entries"))?;
+                let keys: Vec<String> = entries
+                    .own_keys::<String>(Filter::new().string())
+                    .take(MAX_BLOCK_KV_PAIRS)
+                    .collect::<Result<Vec<_>, _>>()
+                    .catch(ctx)
+                    .map_err(|e| format_js_error(ctx, e))?;
+                let mut pairs = Vec::with_capacity(keys.len());
+                for key in keys {
+                    let v_val: Value = entries
+                        .get(key.as_str())
+                        .catch(ctx)
+                        .map_err(|e| format_js_error(ctx, e))?;
+                    let v = js_scalar_string(v_val, &format!("blocks[{name}].entries[\"{key}\"]"))?;
+                    pairs.push((
+                        truncate_utf8(key, MAX_BLOCK_KV_KEY_BYTES),
+                        truncate_utf8(v, MAX_BLOCK_KV_VALUE_BYTES),
+                    ));
+                }
+                return Ok(CustomBlockOutput::Kv(pairs));
+            }
+            Err(ExtError::Output(format!(
+                "blocks[{name}] kv output requires items or entries"
+            )))
+        }
+        "table" => {
+            let cols_val: Value = obj
+                .get("columns")
+                .catch(ctx)
+                .map_err(|e| format_js_error(ctx, e))?;
+            let cols_arr = cols_val.into_array().ok_or_else(|| {
+                ExtError::Output(format!(
+                    "blocks[{name}] table output requires columns array"
+                ))
+            })?;
+            let cols_obj = cols_arr.as_object();
+            let col_count = js_array_len(
+                ctx,
+                cols_obj,
+                MAX_BLOCK_TABLE_COLS,
+                &format!("blocks[{name}].columns"),
+            )?;
+            let mut columns = Vec::with_capacity(col_count);
+            for i in 0..col_count {
+                let c_val: Value = cols_arr
+                    .get(i)
+                    .catch(ctx)
+                    .map_err(|e| format_js_error(ctx, e))?;
+                let s = js_scalar_string(c_val, &format!("blocks[{name}].columns[{i}]"))?;
+                columns.push(truncate_utf8(s, MAX_BLOCK_TABLE_CELL_BYTES));
+            }
+
+            let rows_val: Value = obj
+                .get("rows")
+                .catch(ctx)
+                .map_err(|e| format_js_error(ctx, e))?;
+            let rows_arr = rows_val.into_array().ok_or_else(|| {
+                ExtError::Output(format!("blocks[{name}] table output requires rows array"))
+            })?;
+            let rows_obj = rows_arr.as_object();
+            let row_count = js_array_len(
+                ctx,
+                rows_obj,
+                MAX_BLOCK_TABLE_ROWS,
+                &format!("blocks[{name}].rows"),
+            )?;
+            let mut rows = Vec::with_capacity(row_count);
+            for r in 0..row_count {
+                let row_val: Value = rows_arr
+                    .get(r)
+                    .catch(ctx)
+                    .map_err(|e| format_js_error(ctx, e))?;
+                let row_arr = row_val.into_array().ok_or_else(|| {
+                    ExtError::Output(format!("blocks[{name}].rows[{r}] must be an array"))
+                })?;
+                let row_obj = row_arr.as_object();
+                let present = js_array_len(
+                    ctx,
+                    row_obj,
+                    col_count,
+                    &format!("blocks[{name}].rows[{r}]"),
+                )?;
+                let mut cells = Vec::with_capacity(col_count);
+                for c in 0..present {
+                    let cell_val: Value = row_arr
+                        .get(c)
+                        .catch(ctx)
+                        .map_err(|e| format_js_error(ctx, e))?;
+                    let s = js_scalar_string(cell_val, &format!("blocks[{name}].rows[{r}][{c}]"))?;
+                    cells.push(truncate_utf8(s, MAX_BLOCK_TABLE_CELL_BYTES));
+                }
+                cells.resize(col_count, String::new());
+                rows.push(cells);
+            }
+
+            let links_val: Value = obj
+                .get("links")
+                .catch(ctx)
+                .map_err(|e| format_js_error(ctx, e))?;
+            let mut links = Vec::with_capacity(row_count);
+            if !links_val.is_undefined() && !links_val.is_null() {
+                let links_arr = links_val.into_array().ok_or_else(|| {
+                    ExtError::Output(format!("blocks[{name}].links must be an array"))
+                })?;
+                let links_obj = links_arr.as_object();
+                let present =
+                    js_array_len(ctx, links_obj, row_count, &format!("blocks[{name}].links"))?;
+                for r in 0..present {
+                    let l_val: Value = links_arr
+                        .get(r)
+                        .catch(ctx)
+                        .map_err(|e| format_js_error(ctx, e))?;
+                    if l_val.is_null() || l_val.is_undefined() {
+                        links.push(None);
+                    } else if let Some(s) = l_val.as_string() {
+                        let s = s.to_string().map_err(|e| ExtError::Output(e.to_string()))?;
+                        links.push(Some(truncate_utf8(s, MAX_BLOCK_TABLE_LINK_BYTES)));
+                    } else {
+                        return Err(ExtError::Output(format!(
+                            "blocks[{name}].links[{r}] must be a string or null"
+                        )));
+                    }
+                }
+            }
+            links.resize(row_count, None);
+            Ok(CustomBlockOutput::Table {
+                columns,
+                rows,
+                links,
+            })
+        }
+        other => Err(ExtError::Output(format!(
+            "blocks[{name}] returned unsupported kind \"{other}\""
+        ))),
+    }
+}
+
+fn parse_optional_typed<T: DeserializeOwned>(
+    val: JsonValue,
+    what: &str,
+) -> Result<Option<T>, ExtError> {
+    if val.is_null() {
+        return Ok(None);
+    }
+    serde_json::from_value(val)
+        .map(Some)
+        .map_err(|e| ExtError::Output(format!("{what} returned invalid value: {e}")))
+}
+
+fn host_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>, ExtError> {
+    ctx.globals()
+        .get("__rnote_host_api")
+        .catch(ctx)
+        .map_err(|e| format_js_error(ctx, e))
+}
+
+async fn run_with_deadline<T, F>(
+    generation: &Arc<Generation>,
+    method: &str,
+    timeout: Duration,
+    fut: F,
+) -> Result<T, ExtError>
+where
+    F: std::future::Future<Output = Result<T, ExtError>>,
+{
+    let _call_guard = generation.call_lock.lock().await;
+    let call_cancel = Arc::new(CallCancel::default());
+    {
+        let mut slot = generation
+            .active_call
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = call_cancel.clone();
+    }
+    let _cancel_guard = CancelGuard(call_cancel);
+    let guard = generation.deadlines.arm(timeout);
+    let res = tokio::time::timeout(timeout + TIMEOUT_GRACE, fut).await;
+    let interrupted = guard.was_interrupted();
+    drop(guard);
+    match res {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(err)) => {
+            if interrupted {
+                Err(ExtError::Timeout(format!(
+                    "{method} timed out after {} ms",
+                    timeout.as_millis()
+                )))
+            } else {
+                Err(err)
+            }
+        }
+        Err(_) => Err(ExtError::Timeout(format!(
+            "{method} timed out after {} ms",
+            timeout.as_millis()
+        ))),
+    }
+}
+
+async fn call_host_async<A>(
+    generation: &Arc<Generation>,
+    method: &str,
+    args: A,
+    timeout: Duration,
+) -> Result<JsonValue, ExtError>
+where
+    A: for<'js> rquickjs::function::IntoArgs<'js> + Send + 'static,
+{
+    let method_name = method.to_string();
+    let fut = generation
+        .context
+        .async_with(async move |ctx| -> Result<JsonValue, ExtError> {
+            let api = host_api(&ctx)?;
+            let func: Function = api
+                .get(method_name.as_str())
+                .catch(&ctx)
+                .map_err(|e| format_js_error(&ctx, e))?;
+            let promise: Promise = func
+                .call(args)
+                .catch(&ctx)
+                .map_err(|e| format_js_error(&ctx, e))?;
+            let val: Value = promise
+                .into_future()
+                .await
+                .catch(&ctx)
+                .map_err(|e| format_js_error(&ctx, e))?;
+            js_to_json(&ctx, val)
+        });
+    run_with_deadline(generation, method, timeout, fut).await
+}
+
+async fn call_host_json_arg(
+    generation: &Arc<Generation>,
+    method: &str,
+    payload: JsonValue,
+    timeout: Duration,
+) -> Result<JsonValue, ExtError> {
+    let method_name = method.to_string();
+    let timeout_ms = timeout.as_millis() as f64;
+    let fut = generation
+        .context
+        .async_with(async move |ctx| -> Result<JsonValue, ExtError> {
+            let api = host_api(&ctx)?;
+            let func: Function = api
+                .get(method_name.as_str())
+                .catch(&ctx)
+                .map_err(|e| format_js_error(&ctx, e))?;
+            let input_js = json_to_js(&ctx, &payload)?;
+            let promise: Promise = func
+                .call((input_js, timeout_ms))
+                .catch(&ctx)
+                .map_err(|e| format_js_error(&ctx, e))?;
+            let val: Value = promise
+                .into_future()
+                .await
+                .catch(&ctx)
+                .map_err(|e| format_js_error(&ctx, e))?;
+            js_to_json(&ctx, val)
+        });
+    run_with_deadline(generation, method, timeout, fut).await
+}
+
+/// Async QuickJS runtime with embedded Effect-TS and the `rnote` SDK.
+pub struct ExtRuntime {
+    host: Arc<dyn ExtHost>,
+    logs: LogBuffer,
+    current: Arc<tokio::sync::RwLock<Arc<Generation>>>,
+    reload_lock: tokio::sync::Mutex<()>,
+    manifest: Mutex<ExtManifest>,
+    start: Instant,
+}
+
+impl ExtRuntime {
+    pub async fn new(host: Arc<dyn ExtHost>) -> Result<Self, ExtError> {
+        let logs: LogBuffer = Arc::new(Mutex::new(LogState {
+            entries: VecDeque::new(),
+            total_bytes: 0,
+        }));
+        let start = Instant::now();
+        let initial = Generation::new(host.clone(), logs.clone(), HashMap::new(), start).await?;
+        Ok(Self {
+            host,
+            logs,
+            current: Arc::new(tokio::sync::RwLock::new(Arc::new(initial))),
+            reload_lock: tokio::sync::Mutex::new(()),
+            manifest: Mutex::new(ExtManifest::default()),
+            start,
+        })
+    }
+
+    /// Evaluates modules in a fresh isolated generation and swaps it in only on success.
+    pub async fn reload_modules(&self, modules: &[ModuleSource]) -> Result<ExtManifest, ExtError> {
+        let mut roots = HashMap::new();
+        let mut prepared = Vec::with_capacity(modules.len());
+        for (idx, module) in modules.iter().enumerate() {
+            if module.source.len() > MAX_MODULE_BYTES {
+                return Err(ExtError::Io(format!(
+                    "module exceeds maximum size limit ({MAX_MODULE_BYTES} bytes): {}",
+                    module.name
+                )));
+            }
+            let root_id = idx.to_string();
+            if let Some(dir) = &module.base_dir {
+                roots.insert(root_id.clone(), dir.clone());
+            }
+            let name = if module.name.trim().is_empty() {
+                ENTRY_NAME.to_string()
+            } else {
+                module.name.trim_start_matches('/').to_string()
+            };
+            let code = if is_js_module_name(&name) {
+                module.source.clone()
+            } else {
+                strip_typescript_module(&module.source)
+            };
+            prepared.push((format!("{MOD_PREFIX}{root_id}/{name}"), code));
+        }
+
+        let _reload_guard = self.reload_lock.lock().await;
+        let mut next_gen =
+            Generation::new(self.host.clone(), self.logs.clone(), roots, self.start).await?;
+
+        let guard = next_gen.deadlines.arm(RELOAD_TIMEOUT);
+        let stage_res = tokio::time::timeout(
+            RELOAD_TIMEOUT + TIMEOUT_GRACE,
+            next_gen
+                .context
+                .async_with(async move |ctx| -> Result<ExtManifest, ExtError> {
+                    let api = host_api(&ctx)?;
+                    let begin: Function = api
+                        .get("beginStaging")
+                        .catch(&ctx)
+                        .map_err(|e| format_js_error(&ctx, e))?;
+                    let _: () = begin
+                        .call(())
+                        .catch(&ctx)
+                        .map_err(|e| format_js_error(&ctx, e))?;
+
+                    let stage: Function = api
+                        .get("stageModule")
+                        .catch(&ctx)
+                        .map_err(|e| format_js_error(&ctx, e))?;
+                    for (mod_name, js_source) in prepared {
+                        let declared = Module::declare(ctx.clone(), mod_name.as_bytes(), js_source)
+                            .catch(&ctx)
+                            .map_err(|e| format_js_error(&ctx, e))?;
+                        let (module, promise) = declared
+                            .eval()
+                            .catch(&ctx)
+                            .map_err(|e| format_js_error(&ctx, e))?;
+                        let _: Value = promise
+                            .into_future()
+                            .await
+                            .catch(&ctx)
+                            .map_err(|e| format_js_error(&ctx, e))?;
+                        let default_export: Value = module
+                            .get("default")
+                            .catch(&ctx)
+                            .map_err(|e| format_js_error(&ctx, e))?;
+                        let _: Value = stage
+                            .call((default_export,))
+                            .catch(&ctx)
+                            .map_err(|e| format_js_error(&ctx, e))?;
+                    }
+
+                    let commit: Function = api
+                        .get("commitStaging")
+                        .catch(&ctx)
+                        .map_err(|e| format_js_error(&ctx, e))?;
+                    let manifest_val: Value = commit
+                        .call(())
+                        .catch(&ctx)
+                        .map_err(|e| format_js_error(&ctx, e))?;
+                    let manifest_json = js_to_json(&ctx, manifest_val)?;
+                    serde_json::from_value(manifest_json)
+                        .map_err(|e| ExtError::Output(format!("invalid manifest: {e}")))
+                }),
+        )
+        .await;
+        let interrupted = guard.was_interrupted();
+        drop(guard);
+
+        let manifest = match stage_res {
+            Ok(Ok(manifest)) => manifest,
+            Ok(Err(_)) if interrupted => {
+                return Err(ExtError::Timeout(format!(
+                    "reload timed out after {} ms",
+                    RELOAD_TIMEOUT.as_millis()
+                )));
+            }
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                return Err(ExtError::Timeout(format!(
+                    "reload timed out after {} ms",
+                    RELOAD_TIMEOUT.as_millis()
+                )));
+            }
+        };
+
+        next_gen.manifest = manifest.clone();
+        *self.current.write().await = Arc::new(next_gen);
+        *self.manifest.lock().unwrap_or_else(|e| e.into_inner()) = manifest.clone();
+        Ok(manifest)
+    }
+
+    pub async fn reload_from_source(
+        &self,
+        source: &str,
+        base_dir: Option<&Path>,
+    ) -> Result<ExtManifest, ExtError> {
+        let module = ModuleSource {
+            name: ENTRY_NAME.to_string(),
+            source: source.to_string(),
+            base_dir: base_dir.map(Path::to_path_buf),
+        };
+        self.reload_modules(&[module]).await
+    }
+
+    pub async fn reload_file(&self, path: &Path) -> Result<ExtManifest, ExtError> {
+        let source = read_module_file(path)?;
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(ENTRY_NAME)
+            .to_string();
+        let module = ModuleSource {
+            name,
+            source,
+            base_dir: path.parent().map(Path::to_path_buf),
+        };
+        self.reload_modules(&[module]).await
+    }
+
+    pub async fn reload_config(
+        &self,
+        source: &str,
+        base_dir: Option<&Path>,
+    ) -> Result<ExtManifest, ExtError> {
+        self.reload_from_source(source, base_dir).await
+    }
+
+    pub fn manifest(&self) -> ExtManifest {
+        self.manifest
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub fn logs(&self) -> Vec<LogEntry> {
+        self.logs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    async fn active_generation(&self) -> Arc<Generation> {
+        self.current.read().await.clone()
+    }
+
+    pub async fn eval_block(
+        &self,
+        name: &str,
+        source: &str,
+        note_path: &str,
+        timeout: Duration,
+    ) -> Result<CustomBlockOutput, ExtError> {
+        let generation = self.active_generation().await;
+        let name_owned = name.to_string();
+        let source_owned = source.to_string();
+        let note_owned = note_path.to_string();
+        let timeout_ms = timeout.as_millis() as f64;
+        let fut = generation.context.async_with(
+            async move |ctx| -> Result<CustomBlockOutput, ExtError> {
+                let api = host_api(&ctx)?;
+                let func: Function = api
+                    .get("runBlock")
+                    .catch(&ctx)
+                    .map_err(|e| format_js_error(&ctx, e))?;
+                let promise: Promise = func
+                    .call((name_owned.clone(), source_owned, note_owned, timeout_ms))
+                    .catch(&ctx)
+                    .map_err(|e| format_js_error(&ctx, e))?;
+                let val: Value = promise
+                    .into_future()
+                    .await
+                    .catch(&ctx)
+                    .map_err(|e| format_js_error(&ctx, e))?;
+                parse_block_output(&ctx, &name_owned, val)
+            },
+        );
+        run_with_deadline(&generation, "runBlock", timeout, fut).await
+    }
+
+    pub async fn run_command(
+        &self,
+        name: &str,
+        note_path: &str,
+        timeout: Duration,
+    ) -> Result<(), ExtError> {
+        let generation = self.active_generation().await;
+        let timeout_ms = timeout.as_millis() as f64;
+        let _ = call_host_async(
+            &generation,
+            "runCommand",
+            (name.to_string(), note_path.to_string(), timeout_ms),
+            timeout,
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn run_slash(&self, name: &str, note_path: &str) -> Result<Option<String>, ExtError> {
+        let generation = self.active_generation().await;
+        let timeout_ms = DEFAULT_HOOK_TIMEOUT.as_millis() as f64;
+        let json = call_host_async(
+            &generation,
+            "runSlash",
+            (name.to_string(), note_path.to_string(), timeout_ms),
+            DEFAULT_HOOK_TIMEOUT,
+        )
+        .await?;
+        parse_optional_typed(json, "slash")
+    }
+
+    pub async fn run_var(&self, name: &str, ctx: JsonValue) -> Result<Option<String>, ExtError> {
+        let generation = self.active_generation().await;
+        let name_owned = name.to_string();
+        let timeout_ms = DEFAULT_HOOK_TIMEOUT.as_millis() as f64;
+        let fut =
+            generation
+                .context
+                .async_with(async move |js_ctx| -> Result<JsonValue, ExtError> {
+                    let api = host_api(&js_ctx)?;
+                    let func: Function = api
+                        .get("runVar")
+                        .catch(&js_ctx)
+                        .map_err(|e| format_js_error(&js_ctx, e))?;
+                    let ctx_js = json_to_js(&js_ctx, &ctx)?;
+                    let promise: Promise = func
+                        .call((name_owned, ctx_js, timeout_ms))
+                        .catch(&js_ctx)
+                        .map_err(|e| format_js_error(&js_ctx, e))?;
+                    let val: Value = promise
+                        .into_future()
+                        .await
+                        .catch(&js_ctx)
+                        .map_err(|e| format_js_error(&js_ctx, e))?;
+                    js_to_json(&js_ctx, val)
+                });
+        let json = run_with_deadline(&generation, "runVar", DEFAULT_HOOK_TIMEOUT, fut).await?;
+        parse_optional_typed(json, "var")
+    }
+
+    pub async fn emit_hook(
+        &self,
+        event: &str,
+        payload: JsonValue,
+        timeout: Duration,
+    ) -> Result<Option<JsonValue>, ExtError> {
+        let generation = self.active_generation().await;
+        let event_owned = event.to_string();
+        let timeout_ms = timeout.as_millis() as f64;
+        let fut = generation
+            .context
+            .async_with(async move |ctx| -> Result<JsonValue, ExtError> {
+                let api = host_api(&ctx)?;
+                let func: Function = api
+                    .get("runHook")
+                    .catch(&ctx)
+                    .map_err(|e| format_js_error(&ctx, e))?;
+                let payload_js = json_to_js(&ctx, &payload)?;
+                let promise: Promise = func
+                    .call((event_owned, payload_js, timeout_ms))
+                    .catch(&ctx)
+                    .map_err(|e| format_js_error(&ctx, e))?;
+                let val: Value = promise
+                    .into_future()
+                    .await
+                    .catch(&ctx)
+                    .map_err(|e| format_js_error(&ctx, e))?;
+                js_to_json(&ctx, val)
+            });
+        let json = run_with_deadline(&generation, "runHook", timeout, fut).await?;
+        if json.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(json))
+        }
+    }
+
+    pub async fn eval_theme(
+        &self,
+        mode: &str,
+        palette_json: JsonValue,
+    ) -> Result<Option<JsonValue>, ExtError> {
+        let generation = self.active_generation().await;
+        let input = serde_json::to_value(ThemeInput {
+            mode: mode.to_string(),
+            palette: palette_json,
+        })
+        .map_err(|e| ExtError::Output(e.to_string()))?;
+        let json = call_host_json_arg(&generation, "runTheme", input, DEFAULT_HOOK_TIMEOUT).await?;
+        if json.is_null() {
+            Ok(None)
+        } else {
+            Ok(Some(json))
+        }
+    }
+
+    pub async fn eval_keymap(&self) -> Result<Vec<KeyBindingSpec>, ExtError> {
+        let generation = self.active_generation().await;
+        let timeout_ms = DEFAULT_HOOK_TIMEOUT.as_millis() as f64;
+        let json = call_host_async(
+            &generation,
+            "runKeymap",
+            (timeout_ms,),
+            DEFAULT_HOOK_TIMEOUT,
+        )
+        .await?;
+        if json.is_null() {
+            return Ok(Vec::new());
+        }
+        serde_json::from_value(json)
+            .map_err(|e| ExtError::Output(format!("keymap returned invalid value: {e}")))
+    }
+
+    pub async fn eval_daily_note(
+        &self,
+        date_json: JsonValue,
+    ) -> Result<Option<DailyNoteSpec>, ExtError> {
+        let generation = self.active_generation().await;
+        let json = call_host_json_arg(&generation, "runDailyNote", date_json, DEFAULT_HOOK_TIMEOUT)
+            .await?;
+        parse_optional_typed(json, "dailyNote")
+    }
+
+    pub async fn eval_attachments_dir(&self, note_path: &str) -> Result<Option<String>, ExtError> {
+        let generation = self.active_generation().await;
+        let timeout_ms = DEFAULT_HOOK_TIMEOUT.as_millis() as f64;
+        let json = call_host_async(
+            &generation,
+            "runAttachmentsDir",
+            (note_path.to_string(), timeout_ms),
+            DEFAULT_HOOK_TIMEOUT,
+        )
+        .await?;
+        parse_optional_typed(json, "attachmentsDir")
+    }
+
+    pub async fn eval_rule(
+        &self,
+        action: &str,
+        path: &str,
+        agent: Option<&str>,
+    ) -> Result<Option<RuleDecision>, ExtError> {
+        let generation = self.active_generation().await;
+        let input = serde_json::to_value(RuleInput {
+            action: action.to_string(),
+            path: path.to_string(),
+            agent: agent.map(str::to_string),
+        })
+        .map_err(|e| ExtError::Output(e.to_string()))?;
+        let json = call_host_json_arg(&generation, "runRule", input, DEFAULT_HOOK_TIMEOUT).await?;
+        if json.is_null() {
+            return Ok(None);
+        }
+        let s = json.as_str().ok_or_else(|| {
+            ExtError::Output("rule must return 'allow', 'ask', 'deny' or null".into())
+        })?;
+        match s {
+            "allow" => Ok(Some(RuleDecision::Allow)),
+            "ask" => Ok(Some(RuleDecision::Ask)),
+            "deny" => Ok(Some(RuleDecision::Deny)),
+            other => Err(ExtError::Output(format!("invalid rule decision: {other}"))),
+        }
+    }
+}

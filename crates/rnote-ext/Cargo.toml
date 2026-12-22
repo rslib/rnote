@@ -1,0 +1,17 @@
+[package]
+name = "rnote-ext"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+libc = "0.2.192"
+rnote-core = { version = "0.1.0", path = "../rnote-core" }
+rquickjs = { version = "0.14", features = ["futures", "loader", "array-buffer", "parallel"] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"

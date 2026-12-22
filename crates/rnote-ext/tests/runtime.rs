@@ -1,0 +1,1088 @@
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use rnote_ext::{
+    CustomBlockOutput, DailyNoteSpec, ExtError, ExtHost, ExtRuntime, HostFuture, HttpRequest,
+    HttpResponse, KeyBindingSpec, ModuleSource, NoopHost, RNOTE_DTS, RuleDecision,
+    strip_typescript_module,
+};
+use serde_json::{Value, json};
+
+#[derive(Default)]
+struct MockHost {
+    http_calls: AtomicUsize,
+    fail_http_before: usize,
+    http_body: String,
+    notices: Mutex<Vec<String>>,
+    notes: Mutex<BTreeMap<String, String>>,
+    storage: Mutex<BTreeMap<String, Value>>,
+}
+
+impl ExtHost for MockHost {
+    fn vault_read(&self, path: String) -> HostFuture<'_, String> {
+        let res = self
+            .notes
+            .lock()
+            .unwrap()
+            .get(&path)
+            .cloned()
+            .ok_or_else(|| ExtError::NotFound(format!("missing {path}")));
+        Box::pin(async move { res })
+    }
+
+    fn vault_write(&self, path: String, text: String) -> HostFuture<'_, ()> {
+        self.notes.lock().unwrap().insert(path, text);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn vault_create(&self, path: String, text: String) -> HostFuture<'_, ()> {
+        self.notes.lock().unwrap().insert(path, text);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn vault_query(&self, _filter: Option<Value>) -> HostFuture<'_, Value> {
+        let list: Vec<Value> = self
+            .notes
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|p| json!({ "path": p }))
+            .collect();
+        Box::pin(async move { Ok(Value::Array(list)) })
+    }
+
+    fn vault_list(&self, _folder: Option<String>) -> HostFuture<'_, Vec<String>> {
+        let list = self.notes.lock().unwrap().keys().cloned().collect();
+        Box::pin(async move { Ok(list) })
+    }
+
+    fn editor_open(&self, _path: String) -> HostFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn editor_insert(&self, _text: String) -> HostFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+
+    fn editor_active_note(&self) -> HostFuture<'_, Option<String>> {
+        Box::pin(async { Ok(Some("notes/index.md".into())) })
+    }
+
+    fn http_request(&self, _req: HttpRequest) -> HostFuture<'_, HttpResponse> {
+        let n = self.http_calls.fetch_add(1, Ordering::SeqCst);
+        let fail_before = self.fail_http_before;
+        let body = self.http_body.clone();
+        Box::pin(async move {
+            if n < fail_before {
+                return Err(ExtError::Host(format!("transient failure #{n}")));
+            }
+            Ok(HttpResponse {
+                status: 200,
+                headers: BTreeMap::new(),
+                body,
+            })
+        })
+    }
+
+    fn ui_notice(&self, message: String) -> HostFuture<'_, ()> {
+        self.notices.lock().unwrap().push(message);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn storage_get(&self, key: String) -> HostFuture<'_, Option<Value>> {
+        let v = self.storage.lock().unwrap().get(&key).cloned();
+        Box::pin(async move { Ok(v) })
+    }
+
+    fn storage_set(&self, key: String, value: Value) -> HostFuture<'_, ()> {
+        self.storage.lock().unwrap().insert(key, value);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn storage_delete(&self, key: String) -> HostFuture<'_, ()> {
+        self.storage.lock().unwrap().remove(&key);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[test]
+fn strip_ts_module_preserves_imports_exports_and_generators() {
+    let src = r#"
+import type { Foo } from "rnote";
+import { Effect, type Schedule } from "effect";
+import { defineConfig, Http } from "rnote";
+
+export interface Paper { title: string; year: number; }
+export type Tag = string | number;
+
+export function formatTitle<T extends string>(t: T): string {
+  return `${t as string}!`;
+}
+
+export async function* gen(x: number): AsyncGenerator<number> {
+  // comment with : type and as string
+  yield x + 1;
+}
+
+export default defineConfig((app) => {
+  app.block("arxiv", function* (source: string) {
+    const http = yield* Http;
+    const raw: string = source.trim();
+    return { kind: "text", text: `${raw}` };
+  });
+});
+"#;
+    let js = strip_typescript_module(src);
+    assert!(js.contains("import { Effect"), "got:\n{js}");
+    assert!(!js.contains("type Schedule"), "got:\n{js}");
+    assert!(!js.contains("import type"), "got:\n{js}");
+    assert!(!js.contains("export interface"), "got:\n{js}");
+    assert!(!js.contains("export type Tag"), "got:\n{js}");
+    assert!(js.contains("export function formatTitle("), "got:\n{js}");
+    assert!(js.contains("export async function* gen("), "got:\n{js}");
+    assert!(js.contains("export default defineConfig("), "got:\n{js}");
+    assert!(js.contains("function* (source)"), "got:\n{js}");
+    assert!(
+        js.contains("comment with : type and as string"),
+        "got:\n{js}"
+    );
+}
+
+#[tokio::test]
+async fn loads_effect_and_rnote_sdk_and_exports_dts() {
+    assert!(RNOTE_DTS.contains("declare module \"rnote\""));
+    assert!(RNOTE_DTS.contains("export type Handler"));
+    let host = Arc::new(MockHost::default());
+    host.notes
+        .lock()
+        .unwrap()
+        .insert("hello.md".into(), "world".into());
+    let rt = ExtRuntime::new(host.clone()).await.unwrap();
+    let cfg = r#"
+import { Effect, Schedule } from "effect";
+import { defineConfig, Http, Vault, Ui } from "rnote";
+
+export default defineConfig((app) => {
+  app.block("greet", function* () {
+    const vault = yield* Vault;
+    const ui = yield* Ui;
+    const text = yield* vault.read("hello.md");
+    yield* ui.notice(`read ${text}`);
+    console.log("greet ran", text);
+    return `hello ${text}`;
+  });
+});
+"#;
+    let manifest = rt.reload_config(cfg, None).await.unwrap();
+    assert_eq!(manifest.blocks, vec!["greet"]);
+    let out = rt
+        .eval_block("greet", "", "index.md", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(out, CustomBlockOutput::Text("hello world".into()));
+    assert_eq!(*host.notices.lock().unwrap(), vec!["read world"]);
+    assert!(rt.logs().iter().any(|l| l.message.contains("greet ran")));
+}
+
+#[tokio::test]
+async fn generator_block_retries_http_with_schedule() {
+    let host = Arc::new(MockHost {
+        fail_http_before: 2,
+        http_body: r#"{"title":"Attention Is All You Need","year":2017}"#.into(),
+        ..Default::default()
+    });
+    let rt = ExtRuntime::new(host.clone()).await.unwrap();
+    let cfg = r#"
+import { Effect, Schedule } from "effect";
+import { defineConfig, Http } from "rnote";
+
+export default defineConfig((app) => {
+  app.block("arxiv", function* (source: string) {
+    const http = yield* Http;
+    const id: string = source.trim();
+    const data = yield* http
+      .json(`https://example.test/arxiv/${id}`)
+      .pipe(Effect.retry(Schedule.recurs(2)));
+    return {
+      kind: "kv",
+      items: [
+        ["id", id],
+        ["title", data.title],
+        ["year", String(data.year)],
+      ],
+    };
+  });
+});
+"#;
+    rt.reload_config(cfg, None).await.unwrap();
+    let out = rt
+        .eval_block("arxiv", "1706.03762\n", "papers.md", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(host.http_calls.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        out,
+        CustomBlockOutput::Kv(vec![
+            ("id".into(), "1706.03762".into()),
+            ("title".into(), "Attention Is All You Need".into()),
+            ("year".into(), "2017".into()),
+        ])
+    );
+}
+
+#[tokio::test]
+async fn effect_sleep_and_timeout_cancellation() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let cfg = r#"
+import { Effect } from "effect";
+import { defineConfig } from "rnote";
+
+export default defineConfig((app) => {
+  app.block("sleep_ok", function* () {
+    const start = performance.now();
+    yield* Effect.sleep("20 millis");
+    const elapsed = Math.round(performance.now() - start);
+    return `slept:${elapsed >= 15}`;
+  });
+  app.block("sleep_timeout", function* () {
+    yield* Effect.sleep("5 seconds").pipe(Effect.timeout("40 millis"));
+    return "unreachable";
+  });
+});
+"#;
+    rt.reload_config(cfg, None).await.unwrap();
+    let ok = rt
+        .eval_block("sleep_ok", "", "a.md", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(ok, CustomBlockOutput::Text("slept:true".into()));
+
+    let start = Instant::now();
+    let err = rt
+        .eval_block("sleep_timeout", "", "a.md", Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "timeout took too long: {elapsed:?}"
+    );
+    assert!(
+        err.to_string().to_lowercase().contains("timeout"),
+        "expected timeout error, got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn all_app_hooks_execute_and_return_typed_values() {
+    let host = Arc::new(MockHost::default());
+    let rt = ExtRuntime::new(host.clone()).await.unwrap();
+    let cfg = r##"
+import { defineConfig, Ui } from "rnote";
+
+export default defineConfig((app) => {
+  app.theme((input) => ({
+    accent: input.mode === "dark" ? "#ff9900" : "#0055ff",
+  }));
+  app.keymap(() => [
+    { key: "cmd-k", command: "hello", when: "editor" },
+  ]);
+  app.dailyNote((d) => ({
+    path: `daily/${d.year}-${String(d.month).padStart(2, "0")}-${String(d.day).padStart(2, "0")}.md`,
+    template: "templates/daily.md",
+  }));
+  app.attachmentsDir((notePath) => `assets/${notePath.replace(/\.md$/, "")}`);
+  app.rule((input) => (input.path.startsWith("private/") ? "deny" : "allow"));
+  app.command("hello", function* (ctx) {
+    const ui = yield* Ui;
+    yield* ui.notice(`hi from ${ctx.notePath}`);
+  });
+  app.slash("sig", () => "signature");
+  app.var("greeting", () => "howdy");
+  app.on("note.before_save", (payload: { text: string }) => ({
+    text: payload.text.trimEnd(),
+  }));
+});
+"##;
+    let m = rt.reload_config(cfg, None).await.unwrap();
+    assert!(m.has_theme);
+    assert!(m.has_keymap);
+    assert!(m.has_daily_note);
+    assert!(m.has_attachments_dir);
+    assert!(m.has_rule);
+    assert_eq!(m.commands, vec!["hello"]);
+    assert_eq!(m.slashes, vec!["sig"]);
+    assert_eq!(m.vars, vec!["greeting"]);
+    assert_eq!(m.hooks, vec!["note.before_save"]);
+
+    let theme = rt
+        .eval_theme("dark", json!({ "bg": "#111" }))
+        .await
+        .unwrap();
+    assert_eq!(theme, Some(json!({ "accent": "#ff9900" })));
+
+    let keys = rt.eval_keymap().await.unwrap();
+    assert_eq!(
+        keys,
+        vec![KeyBindingSpec {
+            key: "cmd-k".into(),
+            command: "hello".into(),
+            when: Some("editor".into()),
+        }]
+    );
+
+    let daily = rt
+        .eval_daily_note(json!({ "year": 2026, "month": 3, "day": 7 }))
+        .await
+        .unwrap();
+    assert_eq!(
+        daily,
+        Some(DailyNoteSpec {
+            path: "daily/2026-03-07.md".into(),
+            template: Some("templates/daily.md".into()),
+        })
+    );
+
+    let attach = rt.eval_attachments_dir("notes/foo.md").await.unwrap();
+    assert_eq!(attach, Some("assets/notes/foo".into()));
+
+    assert_eq!(
+        rt.eval_rule("read", "private/secret.md", Some("agent"))
+            .await
+            .unwrap(),
+        Some(RuleDecision::Deny)
+    );
+    assert_eq!(
+        rt.eval_rule("read", "public/a.md", None).await.unwrap(),
+        Some(RuleDecision::Allow)
+    );
+
+    rt.run_command("hello", "notes/a.md", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(*host.notices.lock().unwrap(), vec!["hi from notes/a.md"]);
+
+    let hook_out = rt
+        .emit_hook(
+            "note.before_save",
+            json!({ "text": "hello   \n" }),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(hook_out, Some(json!({ "text": "hello" })));
+}
+
+#[tokio::test]
+async fn denied_http_returns_typed_error_and_runtime_stays_healthy() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let cfg = r#"
+import { defineConfig, Http } from "rnote";
+
+export default defineConfig((app) => {
+  app.block("net", function* () {
+    const http = yield* Http;
+    const res = yield* http.request("https://example.test");
+    return res.body;
+  });
+  app.block("ok", () => "still alive");
+});
+"#;
+    rt.reload_config(cfg, None).await.unwrap();
+    let err = rt
+        .eval_block("net", "", "a.md", Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("denied: network access disabled for this vault"),
+        "unexpected error: {err}"
+    );
+    let ok = rt
+        .eval_block("ok", "", "a.md", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(ok, CustomBlockOutput::Text("still alive".into()));
+}
+
+#[tokio::test]
+async fn stage_then_swap_preserves_previous_config_on_error() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let good = r##"
+import { defineConfig } from "rnote";
+
+export default defineConfig((app) => {
+  app.theme(() => ({ accent: "#123456" }));
+  app.command("ping", () => {});
+  app.block("good", () => "v1");
+});
+"##;
+    rt.reload_config(good, None).await.unwrap();
+
+    let broken = r#"
+import { defineConfig } from "rnote";
+
+export default defineConfig((app) => {
+  app.block("mermaid", () => "illegal override");
+});
+"#;
+    let err = rt.reload_config(broken, None).await.unwrap_err();
+    assert!(err.to_string().contains("mermaid"), "unexpected: {err}");
+
+    let syntax_err = r#"export default defineConfig((app) => { syntax error here"#;
+    assert!(rt.reload_config(syntax_err, None).await.is_err());
+
+    let m = rt.manifest();
+    assert_eq!(m.blocks, vec!["good"]);
+    assert_eq!(m.commands, vec!["ping"]);
+    assert!(m.has_theme);
+
+    let out = rt
+        .eval_block("good", "", "a.md", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(out, CustomBlockOutput::Text("v1".into()));
+    assert_eq!(
+        rt.eval_theme("light", json!({})).await.unwrap(),
+        Some(json!({ "accent": "#123456" }))
+    );
+}
+
+#[tokio::test]
+async fn relative_imports_work_while_escapes_and_symlinks_are_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let helper_path = dir.path().join("helper.ts");
+    let escape_path = outside.path().join("secret.ts");
+    std::fs::write(
+        &helper_path,
+        "export function shout(s: string): string { return s.toUpperCase(); }\n",
+    )
+    .unwrap();
+    std::fs::write(&escape_path, "export const secret = 'nope';\n").unwrap();
+
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let ok_cfg = r#"
+import { defineConfig } from "rnote";
+import { shout } from "./helper.ts";
+
+export default defineConfig((app) => {
+  app.block("up", (src: string) => shout(src));
+});
+"#;
+    rt.reload_config(ok_cfg, Some(dir.path())).await.unwrap();
+    let out = rt
+        .eval_block("up", "hello", "a.md", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(out, CustomBlockOutput::Text("HELLO".into()));
+
+    let escape_cfg = r#"
+import { defineConfig } from "rnote";
+import { secret } from "../escape.ts";
+export default defineConfig((app) => {
+  app.block("x", () => secret);
+});
+"#;
+    assert!(
+        rt.reload_config(escape_cfg, Some(dir.path()))
+            .await
+            .is_err()
+    );
+
+    #[cfg(unix)]
+    {
+        let link_path = dir.path().join("linked.ts");
+        std::os::unix::fs::symlink(&escape_path, &link_path).unwrap();
+        let sym_cfg = r#"
+import { defineConfig } from "rnote";
+import { secret } from "./linked.ts";
+export default defineConfig((app) => {
+  app.block("x", () => secret);
+});
+"#;
+        assert!(rt.reload_config(sym_cfg, Some(dir.path())).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn infinite_loop_in_block_and_setup_returns_timeout() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let cfg = r#"
+import { defineConfig } from "rnote";
+
+export default defineConfig((app) => {
+  app.block("spin", () => {
+    while (true) {}
+  });
+});
+"#;
+    rt.reload_from_source(cfg, None).await.unwrap();
+
+    let start = Instant::now();
+    let err = rt
+        .eval_block("spin", "", "a.md", Duration::from_millis(120))
+        .await
+        .unwrap_err();
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "block spin took too long: {:?}",
+        start.elapsed()
+    );
+    assert!(
+        matches!(err, ExtError::Timeout(_)),
+        "expected Timeout, got: {err:?}"
+    );
+
+    let spin_setup = r#"
+import { defineConfig } from "rnote";
+
+export default defineConfig((_app) => {
+  while (true) {}
+});
+"#;
+    let start = Instant::now();
+    let err = rt.reload_from_source(spin_setup, None).await.unwrap_err();
+    assert!(
+        start.elapsed() < Duration::from_secs(8),
+        "setup spin took too long: {:?}",
+        start.elapsed()
+    );
+    assert!(
+        matches!(err, ExtError::Timeout(_)),
+        "expected Timeout from setup loop, got: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn rejects_async_and_generator_setup_preserving_active_generation() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let good = r#"
+import { defineConfig } from "rnote";
+
+export default defineConfig((app) => {
+  app.block("ok", () => "still-good");
+});
+"#;
+    rt.reload_from_source(good, None).await.unwrap();
+
+    let async_setup = r#"
+import { defineConfig } from "rnote";
+
+export default defineConfig(async (app) => {
+  app.block("ok", () => "bad-async");
+});
+"#;
+    assert!(rt.reload_from_source(async_setup, None).await.is_err());
+
+    let gen_setup = r#"
+import { defineConfig } from "rnote";
+
+export default defineConfig(function* (app) {
+  app.block("ok", () => "bad-gen");
+});
+"#;
+    assert!(rt.reload_from_source(gen_setup, None).await.is_err());
+
+    let effect_setup = r#"
+import { Effect } from "effect";
+import { defineConfig } from "rnote";
+
+export default defineConfig((app) => {
+  app.block("ok", () => "bad-effect");
+  return Effect.succeed(undefined);
+});
+"#;
+    assert!(rt.reload_from_source(effect_setup, None).await.is_err());
+
+    let out = rt
+        .eval_block("ok", "", "a.md", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(out, CustomBlockOutput::Text("still-good".into()));
+}
+
+#[tokio::test]
+async fn failed_reload_cannot_pollute_host_api_or_leave_timers() {
+    let host = Arc::new(MockHost::default());
+    let rt = ExtRuntime::new(host.clone()).await.unwrap();
+    let good = r#"
+import { defineConfig } from "rnote";
+
+export default defineConfig((app) => {
+  app.block("ping", () => "pong-v1");
+});
+"#;
+    rt.reload_from_source(good, None).await.unwrap();
+
+    let poisoned = r#"
+import { defineConfig } from "rnote";
+
+export default defineConfig((app) => {
+  globalThis.__rnote_host_api.runBlock = () => Promise.resolve("poisoned");
+  setTimeout(() => {
+    globalThis.__rnote_native.uiNotice("stale-timer-fired");
+    console.error("stale-timer-fired");
+  }, 40);
+  throw new Error("boom during setup");
+});
+"#;
+    assert!(rt.reload_from_source(poisoned, None).await.is_err());
+
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    let out = rt
+        .eval_block("ping", "", "a.md", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(out, CustomBlockOutput::Text("pong-v1".into()));
+    assert!(
+        host.notices.lock().unwrap().is_empty(),
+        "stale timer called host: {:?}",
+        host.notices.lock().unwrap()
+    );
+    assert!(
+        !rt.logs()
+            .iter()
+            .any(|l| l.message.contains("stale-timer-fired")),
+        "stale timer logged: {:?}",
+        rt.logs()
+    );
+}
+
+#[tokio::test]
+async fn repeated_reloads_of_large_module_do_not_oom() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let pad = "a".repeat(100 * 1024);
+    for i in 0..50 {
+        let cfg = format!(
+            r#"
+import {{ defineConfig }} from "rnote";
+const PAYLOAD = "{pad}";
+export default defineConfig((app) => {{
+  app.block("size", () => `${{{i}}}:${{PAYLOAD.length}}`);
+}});
+"#
+        );
+        rt.reload_from_source(&cfg, None).await.unwrap();
+    }
+    let out = rt
+        .eval_block("size", "", "a.md", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(out, CustomBlockOutput::Text("49:102400".into()));
+}
+
+#[tokio::test]
+async fn log_buffer_truncates_entries_and_caps_total_bytes() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let cfg = r#"
+import { defineConfig } from "rnote";
+
+export default defineConfig((app) => {
+  app.block("spam", () => {
+    const big = "é".repeat(10_000);
+    for (let i = 0; i < 120; i++) {
+      console.log(big);
+    }
+    return "done";
+  });
+});
+"#;
+    rt.reload_from_source(cfg, None).await.unwrap();
+    rt.eval_block("spam", "", "a.md", Duration::from_secs(2))
+        .await
+        .unwrap();
+
+    let logs = rt.logs();
+    assert!(!logs.is_empty());
+    let total: usize = logs.iter().map(|e| e.message.len()).sum();
+    for entry in &logs {
+        assert!(
+            entry.message.len() <= 8 * 1024,
+            "entry exceeded 8 KiB: {}",
+            entry.message.len()
+        );
+    }
+    assert!(
+        total <= 512 * 1024,
+        "total log bytes exceeded 512 KiB: {total}"
+    );
+}
+
+#[tokio::test]
+async fn ts_aliases_export_type_from_and_dotted_relative_imports_work() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("helper.ts"),
+        "export type Foo = { n: number };\nexport const answer = 42;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("theme.dark.ts"),
+        "export const bg = '#101010';\n",
+    )
+    .unwrap();
+
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let cfg = r#"
+import { Effect as E } from "effect";
+import { defineConfig } from "rnote";
+import { answer as ans } from "./helper";
+import { bg } from "./theme.dark";
+export { ans as exportedAnswer };
+export type { Foo } from "./helper";
+
+export default defineConfig((app) => {
+  app.block("check", () => E.succeed(`${ans}:${bg}`));
+});
+"#;
+    let stripped = strip_typescript_module(cfg);
+    assert!(stripped.contains("Effect as E"), "got:\n{stripped}");
+    assert!(
+        stripped.contains("ans as exportedAnswer"),
+        "got:\n{stripped}"
+    );
+    assert!(!stripped.contains("export type"), "got:\n{stripped}");
+    assert!(
+        !stripped.contains("from \"./helper\";\n\nexport default"),
+        "got:\n{stripped}"
+    );
+
+    rt.reload_from_source(cfg, Some(dir.path())).await.unwrap();
+    let out = rt
+        .eval_block("check", "", "a.md", Duration::from_secs(2))
+        .await
+        .unwrap();
+    assert_eq!(out, CustomBlockOutput::Text("42:#101010".into()));
+}
+
+#[tokio::test]
+async fn multi_module_reload_coexists_and_runs_slash_and_var() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let m1 = ModuleSource {
+        name: "first.ts".into(),
+        source: r#"
+import { defineExtension } from "rnote";
+
+export default defineExtension({
+  id: "first",
+  setup(app) {
+    app.block("a", () => "from-first");
+    app.slash("hi", (ctx) => `hello ${ctx.notePath}`);
+    app.var("who", (ctx) => `user:${ctx.notePath}`);
+    app.on("note.save", (p: { log: string[] }) => ({ log: [...p.log, "first"] }));
+  },
+});
+"#
+        .into(),
+        base_dir: None,
+    };
+    let m2 = ModuleSource {
+        name: "second.ts".into(),
+        source: r#"
+import { defineExtension } from "rnote";
+
+export default defineExtension({
+  id: "second",
+  setup(app) {
+    app.block("b", () => "from-second");
+    app.on("note.save", (p: { log: string[] }) => ({ log: [...p.log, "second"] }));
+  },
+});
+"#
+        .into(),
+        base_dir: None,
+    };
+
+    let manifest = rt.reload_modules(&[m1, m2]).await.unwrap();
+    assert_eq!(manifest.blocks, vec!["a", "b"]);
+    assert_eq!(manifest.slashes, vec!["hi"]);
+    assert_eq!(manifest.vars, vec!["who"]);
+    assert_eq!(manifest.extensions, vec!["first", "second"]);
+
+    assert_eq!(
+        rt.eval_block("a", "", "n.md", Duration::from_secs(2))
+            .await
+            .unwrap(),
+        CustomBlockOutput::Text("from-first".into())
+    );
+    assert_eq!(
+        rt.eval_block("b", "", "n.md", Duration::from_secs(2))
+            .await
+            .unwrap(),
+        CustomBlockOutput::Text("from-second".into())
+    );
+    assert_eq!(
+        rt.run_slash("hi", "notes/x.md").await.unwrap(),
+        Some("hello notes/x.md".into())
+    );
+    assert_eq!(rt.run_slash("missing", "notes/x.md").await.unwrap(), None);
+    assert_eq!(
+        rt.run_var("who", json!({ "notePath": "notes/x.md" }))
+            .await
+            .unwrap(),
+        Some("user:notes/x.md".into())
+    );
+    assert_eq!(
+        rt.emit_hook("note.save", json!({ "log": [] }), Duration::from_secs(2))
+            .await
+            .unwrap(),
+        Some(json!({ "log": ["first", "second"] }))
+    );
+}
+
+#[tokio::test]
+async fn user_error_containing_timed_out_is_not_classified_as_timeout() {
+    struct TimeoutMsgHost;
+    impl ExtHost for TimeoutMsgHost {
+        fn vault_read(&self, _: String) -> HostFuture<'_, String> {
+            Box::pin(async { Err(ExtError::Host("vault backend timed out".into())) })
+        }
+        fn vault_write(&self, _: String, _: String) -> HostFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn vault_create(&self, _: String, _: String) -> HostFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn vault_query(&self, _: Option<Value>) -> HostFuture<'_, Value> {
+            Box::pin(async { Ok(Value::Array(Vec::new())) })
+        }
+        fn vault_list(&self, _: Option<String>) -> HostFuture<'_, Vec<String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn editor_open(&self, _: String) -> HostFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn editor_insert(&self, _: String) -> HostFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn editor_active_note(&self) -> HostFuture<'_, Option<String>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn http_request(&self, _: HttpRequest) -> HostFuture<'_, HttpResponse> {
+            Box::pin(async { Err(ExtError::Host("remote host timed out".into())) })
+        }
+        fn ui_notice(&self, _: String) -> HostFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn storage_get(&self, _: String) -> HostFuture<'_, Option<Value>> {
+            Box::pin(async { Ok(None) })
+        }
+        fn storage_set(&self, _: String, _: Value) -> HostFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn storage_delete(&self, _: String) -> HostFuture<'_, ()> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+
+    let rt = ExtRuntime::new(Arc::new(TimeoutMsgHost)).await.unwrap();
+    let cfg = r#"
+import { defineConfig, Http } from "rnote";
+
+export default defineConfig((app) => {
+  app.block("user_err", () => {
+    throw new Error("upstream service timed out while reading cache");
+  });
+  app.block("host_err", function* () {
+    const http = yield* Http;
+    return (yield* http.request("https://example.test")).body;
+  });
+});
+"#;
+    rt.reload_from_source(cfg, None).await.unwrap();
+
+    let err = rt
+        .eval_block("user_err", "", "a.md", Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ExtError::Js(_)),
+        "expected ExtError::Js, got: {err:?}"
+    );
+
+    let err = rt
+        .eval_block("host_err", "", "a.md", Duration::from_secs(2))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ExtError::Host(_)),
+        "expected ExtError::Host, got: {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn sparse_huge_array_length_is_safely_clamped_or_rejected() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let cfg = r#"
+import { defineConfig } from "rnote";
+
+export default defineConfig((app) => {
+  app.block("bad_len", () => {
+    const arr = [];
+    arr.length = 0xffffffff;
+    return { kind: "list", items: arr };
+  });
+  app.block("neg_len", () => {
+    return { kind: "list", items: { length: -5 } };
+  });
+});
+"#;
+    rt.reload_from_source(cfg, None).await.unwrap();
+
+    let res = rt
+        .eval_block("bad_len", "", "a.md", Duration::from_secs(1))
+        .await;
+    match res {
+        Ok(CustomBlockOutput::List(items)) => assert!(items.len() <= 200),
+        Err(ExtError::Js(_) | ExtError::Output(_)) => {}
+        other => panic!("unexpected result for bad_len: {other:?}"),
+    }
+
+    let err = rt
+        .eval_block("neg_len", "", "a.md", Duration::from_secs(1))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ExtError::Output(_)),
+        "expected Output error, got: {err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn overlapping_calls_with_different_timeouts_do_not_clobber_each_other() {
+    let rt = Arc::new(ExtRuntime::new(Arc::new(NoopHost)).await.unwrap());
+    let cfg = r#"
+import { Effect } from "effect";
+import { defineConfig } from "rnote";
+
+export default defineConfig((app) => {
+  app.block("slow_ok", function* () {
+    yield* Effect.sleep("120 millis");
+    const end = performance.now() + 80;
+    while (performance.now() < end) {}
+    return { kind: "text", text: "done" };
+  });
+  app.block("short_spin", () => {
+    const end = performance.now() + 250;
+    while (performance.now() < end) {}
+    return { kind: "text", text: "never" };
+  });
+});
+"#;
+    rt.reload_from_source(cfg, None).await.unwrap();
+
+    let rt_a = rt.clone();
+    let rt_b = rt.clone();
+    let (res_a, res_b) = tokio::join!(
+        rt_a.eval_block("slow_ok", "", "a.md", Duration::from_secs(2)),
+        async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            rt_b.eval_block("short_spin", "", "a.md", Duration::from_millis(80))
+                .await
+        }
+    );
+
+    assert_eq!(res_a.unwrap(), CustomBlockOutput::Text("done".into()));
+    assert!(
+        matches!(res_b, Err(ExtError::Timeout(_))),
+        "expected shorter call to time out cleanly, got: {res_b:?}"
+    );
+}
+
+struct SlowWriteHost {
+    writes: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ExtHost for SlowWriteHost {
+    fn vault_read(&self, _path: String) -> HostFuture<'_, String> {
+        Box::pin(async { Ok(String::new()) })
+    }
+    fn vault_write(&self, _path: String, _text: String) -> HostFuture<'_, ()> {
+        let writes = self.writes.clone();
+        Box::pin(async move {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        })
+    }
+    fn vault_create(&self, _path: String, _text: String) -> HostFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn vault_query(&self, _filter: Option<serde_json::Value>) -> HostFuture<'_, serde_json::Value> {
+        Box::pin(async { Ok(serde_json::json!([])) })
+    }
+    fn vault_list(&self, _folder: Option<String>) -> HostFuture<'_, Vec<String>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    fn editor_open(&self, _path: String) -> HostFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn editor_insert(&self, _text: String) -> HostFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn editor_active_note(&self) -> HostFuture<'_, Option<String>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn http_request(&self, _req: HttpRequest) -> HostFuture<'_, HttpResponse> {
+        Box::pin(async { Err(ExtError::Host("denied".into())) })
+    }
+    fn ui_notice(&self, _message: String) -> HostFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn storage_get(&self, _key: String) -> HostFuture<'_, Option<serde_json::Value>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn storage_set(&self, _key: String, _value: serde_json::Value) -> HostFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+    fn storage_delete(&self, _key: String) -> HostFuture<'_, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timed_out_host_write_does_not_land_later() {
+    let writes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let host = Arc::new(SlowWriteHost {
+        writes: writes.clone(),
+    });
+    let rt = ExtRuntime::new(host).await.unwrap();
+    let cfg = r#"
+import { defineConfig, Vault } from "rnote";
+
+export default defineConfig((app) => {
+  app.block("slow_write", function* () {
+    const vault = yield* Vault;
+    yield* vault.write("a.md", "late");
+    return { kind: "text", text: "wrote" };
+  });
+  app.block("ok", () => ({ kind: "text", text: "ok" }));
+});
+"#;
+    rt.reload_from_source(cfg, None).await.unwrap();
+
+    let err = rt
+        .eval_block("slow_write", "", "a.md", Duration::from_millis(80))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ExtError::Timeout(_)),
+        "expected Timeout, got: {err:?}"
+    );
+
+    tokio::time::sleep(Duration::from_millis(550)).await;
+    let ok = rt
+        .eval_block("ok", "", "a.md", Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(ok, CustomBlockOutput::Text("ok".into()));
+    assert_eq!(
+        writes.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "timed-out vault.write must not land later"
+    );
+}
