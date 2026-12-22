@@ -733,12 +733,16 @@ impl Rows<'_> {
             let mut box_el = v_flex().w_full().gap(px(4.0));
             if depth < MAX_DEPTH {
                 box_el = box_el
-                    .ml(px(4.0))
                     .pl(px(NEST_PAD))
                     .border_l_1()
                     .border_color(fill(p.hairline));
+                v_flex()
+                    .w_full()
+                    .pl(px(4.0))
+                    .child(box_el.children(rows).child(tail))
+            } else {
+                box_el.children(rows).child(tail)
             }
-            box_el.children(rows).child(tail)
         });
         v_flex()
             .w_full()
