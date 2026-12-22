@@ -234,6 +234,7 @@ fn a_pasted_image_lands_in_the_attachments_folder_and_embeds(cx: &mut TestAppCon
 fn the_config_picks_the_attachments_folder_and_a_broken_one_shows_its_error(
     cx: &mut TestAppContext,
 ) {
+    cx.executor().allow_parking();
     let d = dir_vault(&[("A.md", "# A\n")], cx);
     std::fs::create_dir(d.root.join(".rnote")).unwrap();
     std::fs::write(
@@ -402,6 +403,7 @@ fn escape_drops_a_template_that_waits_for_answers(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_daily_template_asks_its_prompts_before_the_note_is_made(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
     let d = dir_vault(&[("A.md", "# A\n")], cx);
     std::fs::create_dir_all(d.root.join("templates")).unwrap();
     std::fs::create_dir_all(d.root.join(".rnote")).unwrap();
@@ -2102,6 +2104,7 @@ fn click_first_row(d: &Dir, cx: &mut TestAppContext) {
 fn a_config_block_of_a_note_follows_the_config_file_and_its_row_opens_a_note(
     cx: &mut TestAppContext,
 ) {
+    cx.executor().allow_parking();
     let d = dir_vault(&[("A.md", "x\n```summary\nB\n```\ny"), ("B.md", B)], cx);
     write_summary_config(&d.root, "from");
     d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
@@ -2130,12 +2133,14 @@ fn a_config_block_of_a_note_follows_the_config_file_and_its_row_opens_a_note(
 fn a_config_that_does_not_load_shows_its_error_and_leaves_the_fence_as_code(
     cx: &mut TestAppContext,
 ) {
+    cx.executor().allow_parking();
     let d = dir_vault(&[("A.md", "x\n```summary\nB\n```\ny")], cx);
     std::fs::create_dir_all(d.root.join(".rnote")).unwrap();
     std::fs::write(d.root.join(".rnote/config.ts"), "export default {\n").unwrap();
     d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
-    draw(d.w, cx);
-    draw(d.w, cx);
+    wait(&d, cx, "the config error", |cx| {
+        cx.read(|cx| d.vault.read(cx).error.is_some())
+    });
     let ed = editor(&d, 0, "A.md", cx);
     assert!(ed.read_with(cx, |e, _| e.script_blocks_in_view().is_empty()));
     let error = cx.read(|cx| d.vault.read(cx).error.clone()).unwrap();
@@ -2144,6 +2149,7 @@ fn a_config_that_does_not_load_shows_its_error_and_leaves_the_fence_as_code(
 
 #[gpui_kit::test]
 fn a_config_block_node_of_a_board_draws_and_its_row_opens_a_note(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
     let board = r#"{ "version": 1, "nodes": [{ "id": "b1", "x": 40, "y": 80, "w": 320,
         "h": 160, "type": "block", "lang": "summary", "source": "B" }] }"#;
     let d = dir_vault(&[("B.md", B), ("arch.rboard", board)], cx);
@@ -2195,6 +2201,7 @@ fn write_ext_config(root: &Path, setup: &str) {
 
 /// A window on `notes` with the config `setup`, `A.md` open and the config loaded.
 fn ext_vault(notes: &[(&str, &str)], setup: &str, cx: &mut TestAppContext) -> Dir {
+    cx.executor().allow_parking();
     let d = dir_vault(notes, cx);
     cx.update(crate::actions::bind_keys);
     write_ext_config(&d.root, setup);
@@ -2214,6 +2221,7 @@ const STAMP: &str = r#"app.command("stamp", function* () {
 
 #[gpui_kit::test]
 fn an_async_config_block_shows_loading_then_its_output(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
     let d = dir_vault(&[("A.md", "x\n```slow\nbody\n```\ny")], cx);
     write_ext_config(
         &d.root,
@@ -2412,4 +2420,167 @@ fn closing_a_vault_keeps_the_extension_look_of_another(cx: &mut TestAppContext) 
     close(b, cx);
     assert_eq!(paper(cx), Palette::LIGHT.paper);
     assert!(!bound("b", cx));
+}
+
+#[gpui_kit::test]
+fn plain_vault_starts_lazily_without_spawning_ext_runtime(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let d = dir_vault(&[("A.md", "# A\n")], cx);
+    draw(d.w, cx);
+    cx.run_until_parked();
+    assert!(!d.ws.read_with(cx, |w, _| w.has_ext_runtime()));
+
+    let ext_dir = d.root.join(".rnote/extensions");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::write(
+        ext_dir.join("hello.ts"),
+        r#"import { defineExtension, Ui } from "rnote";
+        export default defineExtension({
+            id: "hello",
+            setup: (app) => {
+                app.command("hello", function* () {
+                    const ui = yield* Ui;
+                    yield* ui.notice("hi");
+                });
+            },
+        });"#,
+    )
+    .unwrap();
+    d.ws.update(cx, |w, cx| w.reload_extensions(cx));
+    wait(&d, cx, "lazy runtime start", |cx| {
+        d.ws.read_with(cx, |w, _| {
+            w.has_ext_runtime() && w.ext_commands() == ["hello"]
+        })
+    });
+    assert!(d.root.join(".rnote/rnote.d.ts").is_file());
+    assert!(d.root.join(".rnote/tsconfig.json").is_file());
+
+    std::fs::remove_file(ext_dir.join("hello.ts")).unwrap();
+    d.ws.update(cx, |w, cx| w.reload_extensions(cx));
+    wait(&d, cx, "runtime drop when empty", |cx| {
+        d.ws.read_with(cx, |w, _| {
+            !w.has_ext_runtime() && w.ext_commands().is_empty()
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn vault_network_trust_toggles_http_access(cx: &mut TestAppContext) {
+    let trust_dir = tempfile::tempdir().unwrap();
+    let trust_path = trust_dir.path().join("trusted-vaults.json");
+    let d = dir_vault(&[("A.md", "# A\n")], cx);
+    d.ws.update(cx, |w, cx| {
+        w.set_trust_store(Some(crate::ext::TrustStore::new(trust_path.clone())), cx);
+    });
+    assert!(!d.ws.read_with(cx, |w, _| w.vault_network_trusted()));
+
+    cx.update_window(d.w.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(crate::actions::TrustVaultNetwork), cx);
+    })
+    .unwrap();
+    assert!(d.ws.read_with(cx, |w, _| w.vault_network_trusted()));
+    assert!(crate::ext::TrustStore::new(trust_path.clone()).is_trusted(&d.root));
+    assert!(
+        notice(&d, cx).is_some_and(|n| n.contains("enabled")),
+        "got: {:?}",
+        notice(&d, cx)
+    );
+
+    cx.update_window(d.w.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(crate::actions::UntrustVaultNetwork), cx);
+    })
+    .unwrap();
+    assert!(!d.ws.read_with(cx, |w, _| w.vault_network_trusted()));
+    assert!(!crate::ext::TrustStore::new(trust_path).is_trusted(&d.root));
+    assert!(
+        notice(&d, cx).is_some_and(|n| n.contains("disabled")),
+        "got: {:?}",
+        notice(&d, cx)
+    );
+}
+
+#[gpui_kit::test]
+fn revoking_network_trust_disables_all_windows_of_the_vault(cx: &mut TestAppContext) {
+    let trust_dir = tempfile::tempdir().unwrap();
+    let trust_path = trust_dir.path().join("trusted-vaults.json");
+    let store = crate::ext::TrustStore::new(trust_path);
+    let d1 = dir_vault(&[("A.md", "# A\n")], cx);
+    let path = d1.root.to_str().unwrap().to_string();
+    let (_w2, ws2) = window_at(&path, cx);
+    d1.ws
+        .update(cx, |w, cx| w.set_trust_store(Some(store.clone()), cx));
+    ws2.update(cx, |w, cx| w.set_trust_store(Some(store), cx));
+    assert!(!d1.ws.read_with(cx, |w, _| w.vault_network_trusted()));
+    assert!(!ws2.read_with(cx, |w, _| w.vault_network_trusted()));
+
+    cx.update_window(d1.w.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(crate::actions::TrustVaultNetwork), cx);
+    })
+    .unwrap();
+    assert!(d1.ws.read_with(cx, |w, _| w.vault_network_trusted()));
+    assert!(ws2.read_with(cx, |w, _| w.vault_network_trusted()));
+
+    cx.update_window(d1.w.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(crate::actions::UntrustVaultNetwork), cx);
+    })
+    .unwrap();
+    assert!(!d1.ws.read_with(cx, |w, _| w.vault_network_trusted()));
+    assert!(!ws2.read_with(cx, |w, _| w.vault_network_trusted()));
+}
+
+#[gpui_kit::test]
+fn watcher_event_reloads_edited_imported_helper_file(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let d = dir_vault(&[("A.md", "x\n```greet\nworld\n```\ny")], cx);
+    let rnote = d.root.join(".rnote");
+    std::fs::create_dir_all(&rnote).unwrap();
+    std::fs::write(
+        rnote.join("helper.ts"),
+        r#"export function greeting(name: string): string { return "v1 " + name; }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        rnote.join("config.ts"),
+        r#"import { defineConfig } from "rnote";
+        import { greeting } from "./helper";
+        export default defineConfig((app) => {
+            app.block("greet", (source) => greeting(source.trim()));
+        });"#,
+    )
+    .unwrap();
+    d.ws.update(cx, |w, cx| {
+        w.open_note("A.md", cx);
+        w.start_ext_watch(cx);
+        w.reload_extensions(cx);
+    });
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    wait(&d, cx, "v1 helper block", |cx| {
+        ed.read_with(cx, |e, _| e.script_blocks_in_view())
+            == [rnote_core::CustomBlockOutput::Text("v1 world".into())]
+    });
+
+    std::fs::write(
+        rnote.join("helper.ts"),
+        r#"export function greeting(name: string): string { return "v2 " + name; }"#,
+    )
+    .unwrap();
+    let mut updated = false;
+    for _ in 0..300 {
+        draw(d.w, cx);
+        cx.run_until_parked();
+        if ed.read_with(cx, |e, _| e.script_blocks_in_view())
+            == [rnote_core::CustomBlockOutput::Text("v2 world".into())]
+        {
+            updated = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        updated,
+        "watcher event did not reload edited helper.ts: {:?}, notice={:?}",
+        ed.read_with(cx, |e, _| e.script_blocks_in_view()),
+        notice(&d, cx)
+    );
 }

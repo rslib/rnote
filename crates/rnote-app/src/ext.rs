@@ -14,7 +14,11 @@ use reqwest::header::{
 };
 use reqwest::{Method, Url};
 use rnote_client::proto::{ErrorKind, Op};
-use rnote_ext::{ExtError, ExtHost, ExtRuntime, HostFuture, HttpRequest, HttpResponse};
+use rnote_core::config::is_extension_module_source;
+use rnote_ext::{
+    ExtError, ExtHost, ExtRuntime, HostFuture, HttpRequest, HttpResponse, ModuleSource,
+};
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{Mutex, mpsc};
@@ -37,8 +41,31 @@ pub const MAX_HTTP_TIMEOUT: Duration = Duration::from_secs(15);
 pub const MAX_HTTP_REDIRECTS: usize = 3;
 
 const RNOTE_DIR: &str = ".rnote";
+const EXTENSIONS_DIR: &str = "extensions";
+const EXT_CONFIG_FILE: &str = "config.ts";
+const MANIFEST_FILE: &str = "manifest.json";
+const RNOTE_DTS_FILE: &str = "rnote.d.ts";
+const TSCONFIG_FILE: &str = "tsconfig.json";
 const EXT_STATE_FILE: &str = "ext-state.json";
 const EXT_STATE_LOCK_FILE: &str = "ext-state.json.lock";
+pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
+pub const MAX_MODULE_BYTES: usize = 1024 * 1024;
+const EXT_SCRIPT_EXTS: &[&str] = &["ts", "mts", "mjs", "js"];
+const EXT_WATCH_COALESCE: Duration = Duration::from_millis(60);
+const DEFAULT_TSCONFIG_JSON: &str = r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "noEmit": true,
+    "strict": true,
+    "paths": {
+      "rnote": ["./rnote.d.ts"]
+    }
+  },
+  "include": ["./**/*.ts", "./**/*.mts"]
+}
+"#;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -342,7 +369,11 @@ fn open_rnote_dir_nofollow(
 ) -> Result<Option<std::os::fd::OwnedFd>, ExtError> {
     use std::os::fd::OwnedFd;
 
-    let root_file = File::open(vault_root).map_err(|e| ExtError::Io(e.to_string()))?;
+    let root_file = match File::open(vault_root) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
+        Err(err) => return Err(ExtError::Io(err.to_string())),
+    };
     let root_fd = OwnedFd::from(root_file);
     if create {
         let rnote_path = vault_root.join(RNOTE_DIR);
@@ -407,11 +438,12 @@ fn read_file_capped_in_dir(
     dir: &std::os::fd::OwnedFd,
     name: &str,
     display_name: &str,
+    max_bytes: usize,
 ) -> Result<Option<Vec<u8>>, ExtError> {
     let fd = match openat_nofollow(dir, name, libc::O_RDONLY | libc::O_NONBLOCK, 0) {
         Ok(fd) => fd,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
             return Err(ExtError::Security(format!(
                 "refusing symlink {display_name}"
             )));
@@ -425,21 +457,734 @@ fn read_file_capped_in_dir(
             "{display_name} is not a regular file"
         )));
     }
-    if meta.len() > MAX_STORAGE_BYTES as u64 {
+    if meta.len() > max_bytes as u64 {
         return Err(ExtError::Host(format!(
-            "{display_name} exceeds {MAX_STORAGE_BYTES} bytes"
+            "{display_name} exceeds {max_bytes} bytes"
         )));
     }
     let mut buf = Vec::new();
-    file.take((MAX_STORAGE_BYTES + 1) as u64)
+    file.take((max_bytes + 1) as u64)
         .read_to_end(&mut buf)
         .map_err(|e| ExtError::Io(e.to_string()))?;
-    if buf.len() > MAX_STORAGE_BYTES {
+    if buf.len() > max_bytes {
         return Err(ExtError::Host(format!(
-            "{display_name} exceeds {MAX_STORAGE_BYTES} bytes"
+            "{display_name} exceeds {max_bytes} bytes"
         )));
     }
     Ok(Some(buf))
+}
+
+#[cfg(unix)]
+fn read_nested_file_capped_in_dir(
+    dir: &std::os::fd::OwnedFd,
+    rel_path: &str,
+    display_name: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ExtError> {
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    let Some((last, parents)) = parts.split_last() else {
+        return Err(ExtError::Security(format!("invalid path: {rel_path}")));
+    };
+    let mut current: Option<std::os::fd::OwnedFd> = None;
+    for part in parents {
+        let base = current.as_ref().unwrap_or(dir);
+        let next = match openat_nofollow(base, part, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+                return Err(ExtError::Security(format!(
+                    "refusing symlink or non-directory in {display_name}"
+                )));
+            }
+            Err(err) => return Err(ExtError::Io(err.to_string())),
+        };
+        current = Some(next);
+    }
+    let base = current.as_ref().unwrap_or(dir);
+    read_file_capped_in_dir(base, last, display_name, max_bytes)
+}
+
+fn read_regular_file_capped(
+    path: &Path,
+    display_name: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ExtError> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(ExtError::Io(err.to_string())),
+    };
+    let meta = file.metadata().map_err(|e| ExtError::Io(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(ExtError::Security(format!(
+            "{display_name} is not a regular file"
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(ExtError::Host(format!(
+            "{display_name} exceeds {max_bytes} bytes"
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| ExtError::Io(e.to_string()))?;
+    if buf.len() > max_bytes {
+        return Err(ExtError::Host(format!(
+            "{display_name} exceeds {max_bytes} bytes"
+        )));
+    }
+    Ok(Some(buf))
+}
+
+pub fn default_config_dir() -> Option<PathBuf> {
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    let base = match xdg {
+        Some(p) => p,
+        None => {
+            let home = std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())?;
+            home.join(".config")
+        }
+    };
+    Some(base.join("rnote"))
+}
+
+/// Extension modules discovered across global and vault directories in override order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveredExtensions {
+    pub modules: Vec<ModuleSource>,
+    pub fingerprint: u64,
+    pub has_vault_ext: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExtManifestFile {
+    entry: Option<String>,
+    enabled: Option<bool>,
+}
+
+fn is_ext_script_name(name: &str) -> bool {
+    if name.starts_with('.') {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.ends_with(".d.ts") || lower.ends_with(".d.mts") {
+        return false;
+    }
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            EXT_SCRIPT_EXTS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
+}
+
+fn sorted_dir_names(dir: &Path) -> Result<Vec<String>, ExtError> {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(ExtError::Io(err.to_string())),
+    };
+    let mut names = Vec::new();
+    for entry in rd {
+        let entry = entry.map_err(|e| ExtError::Io(e.to_string()))?;
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        names.push(name);
+    }
+    names.sort();
+    Ok(names)
+}
+
+fn parse_manifest(bytes: &[u8], display: &str) -> Result<ExtManifestFile, ExtError> {
+    serde_json::from_slice(bytes).map_err(|e| ExtError::Io(format!("invalid {display}: {e}")))
+}
+
+fn decode_utf8(bytes: Vec<u8>, display: &str) -> Result<String, ExtError> {
+    String::from_utf8(bytes).map_err(|e| ExtError::Io(format!("invalid UTF-8 in {display}: {e}")))
+}
+
+fn resolve_manifest_entry(
+    manifest: Option<ExtManifestFile>,
+) -> Result<(bool, Option<String>), ExtError> {
+    let Some(manifest) = manifest else {
+        return Ok((true, None));
+    };
+    if manifest.enabled == Some(false) {
+        return Ok((false, None));
+    }
+    if let Some(entry) = manifest.entry {
+        validate_vault_path(&entry)?;
+        return Ok((true, Some(entry)));
+    }
+    Ok((true, None))
+}
+
+fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x100000001b3);
+    }
+}
+
+fn fingerprint_modules(modules: &[ModuleSource]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    fnv1a_update(&mut hash, &(modules.len() as u64).to_le_bytes());
+    for m in modules {
+        fnv1a_update(&mut hash, &(m.name.len() as u64).to_le_bytes());
+        fnv1a_update(&mut hash, m.name.as_bytes());
+        let base = m
+            .base_dir
+            .as_ref()
+            .map(|p| p.as_os_str().as_encoded_bytes())
+            .unwrap_or_default();
+        fnv1a_update(&mut hash, &(base.len() as u64).to_le_bytes());
+        fnv1a_update(&mut hash, base);
+        fnv1a_update(&mut hash, &(m.source.len() as u64).to_le_bytes());
+        fnv1a_update(&mut hash, m.source.as_bytes());
+    }
+    hash
+}
+
+fn discover_global_dir(global_dir: &Path, out: &mut Vec<ModuleSource>) -> Result<(), ExtError> {
+    let ext_dir = global_dir.join(EXTENSIONS_DIR);
+    for name in sorted_dir_names(&ext_dir)? {
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = ext_dir.join(&name);
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_file() {
+            if !is_ext_script_name(&name) {
+                continue;
+            }
+            let display = format!("global:{EXTENSIONS_DIR}/{name}");
+            if let Some(bytes) = read_regular_file_capped(&path, &display, MAX_MODULE_BYTES)? {
+                out.push(ModuleSource {
+                    name,
+                    source: decode_utf8(bytes, &display)?,
+                    base_dir: Some(ext_dir.clone()),
+                });
+            }
+        } else if meta.is_dir() {
+            let manifest_path = path.join(MANIFEST_FILE);
+            let manifest_display = format!("global:{EXTENSIONS_DIR}/{name}/{MANIFEST_FILE}");
+            let manifest =
+                read_regular_file_capped(&manifest_path, &manifest_display, MAX_MANIFEST_BYTES)?
+                    .map(|b| parse_manifest(&b, &manifest_display))
+                    .transpose()?;
+            let (enabled, explicit_entry) = resolve_manifest_entry(manifest)?;
+            if !enabled {
+                continue;
+            }
+            let candidates: Vec<&str> = match explicit_entry.as_deref() {
+                Some(entry) => vec![entry],
+                None => vec!["index.ts", "index.js"],
+            };
+            for entry in candidates {
+                let entry_path = path.join(entry);
+                let display = format!("global:{EXTENSIONS_DIR}/{name}/{entry}");
+                if let Some(bytes) =
+                    read_regular_file_capped(&entry_path, &display, MAX_MODULE_BYTES)?
+                {
+                    out.push(ModuleSource {
+                        name: entry.to_string(),
+                        source: decode_utf8(bytes, &display)?,
+                        base_dir: Some(path),
+                    });
+                    break;
+                }
+            }
+        }
+    }
+
+    let config_path = global_dir.join(EXT_CONFIG_FILE);
+    let config_display = format!("global:{EXT_CONFIG_FILE}");
+    if let Some(bytes) = read_regular_file_capped(&config_path, &config_display, MAX_MODULE_BYTES)?
+    {
+        let source = decode_utf8(bytes, &config_display)?;
+        if is_extension_module_source(&source) {
+            out.push(ModuleSource {
+                name: EXT_CONFIG_FILE.into(),
+                source,
+                base_dir: Some(global_dir.to_path_buf()),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn discover_vault_dir(vault_root: &Path, out: &mut Vec<ModuleSource>) -> Result<bool, ExtError> {
+    let Some(rnote_fd) = open_rnote_dir_nofollow(vault_root, false)? else {
+        return Ok(false);
+    };
+    let rnote_path = vault_root.join(RNOTE_DIR);
+    let mut found = false;
+
+    let ext_fd = match openat_nofollow(
+        &rnote_fd,
+        EXTENSIONS_DIR,
+        libc::O_RDONLY | libc::O_DIRECTORY,
+        0,
+    ) {
+        Ok(fd) => Some(fd),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            return Err(ExtError::Security(format!(
+                "refusing non-directory or symlink {RNOTE_DIR}/{EXTENSIONS_DIR}"
+            )));
+        }
+        Err(err) => return Err(ExtError::Io(err.to_string())),
+    };
+
+    if let Some(ext_fd) = ext_fd {
+        let ext_dir = rnote_path.join(EXTENSIONS_DIR);
+        for name in sorted_dir_names(&ext_dir)? {
+            if name.starts_with('.') {
+                continue;
+            }
+            if is_symlink_in_dir(&ext_fd, &name).map_err(|e| ExtError::Io(e.to_string()))? {
+                return Err(ExtError::Security(format!(
+                    "refusing symlink {RNOTE_DIR}/{EXTENSIONS_DIR}/{name}"
+                )));
+            }
+            let entry_path = ext_dir.join(&name);
+            let meta = match fs::symlink_metadata(&entry_path) {
+                Ok(m) => m,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(ExtError::Io(err.to_string())),
+            };
+            if meta.is_file() {
+                if !is_ext_script_name(&name) {
+                    continue;
+                }
+                let display = format!("{RNOTE_DIR}/{EXTENSIONS_DIR}/{name}");
+                if let Some(bytes) =
+                    read_file_capped_in_dir(&ext_fd, &name, &display, MAX_MODULE_BYTES)?
+                {
+                    out.push(ModuleSource {
+                        name,
+                        source: decode_utf8(bytes, &display)?,
+                        base_dir: Some(ext_dir.clone()),
+                    });
+                    found = true;
+                }
+            } else if meta.is_dir() {
+                let plugin_fd = match openat_nofollow(
+                    &ext_fd,
+                    &name,
+                    libc::O_RDONLY | libc::O_DIRECTORY,
+                    0,
+                ) {
+                    Ok(fd) => fd,
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                    Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+                        return Err(ExtError::Security(format!(
+                            "refusing symlink or non-directory {RNOTE_DIR}/{EXTENSIONS_DIR}/{name}"
+                        )));
+                    }
+                    Err(err) => return Err(ExtError::Io(err.to_string())),
+                };
+                let manifest_display =
+                    format!("{RNOTE_DIR}/{EXTENSIONS_DIR}/{name}/{MANIFEST_FILE}");
+                let manifest = read_file_capped_in_dir(
+                    &plugin_fd,
+                    MANIFEST_FILE,
+                    &manifest_display,
+                    MAX_MANIFEST_BYTES,
+                )?
+                .map(|b| parse_manifest(&b, &manifest_display))
+                .transpose()?;
+                let (enabled, explicit_entry) = resolve_manifest_entry(manifest)?;
+                if !enabled {
+                    continue;
+                }
+                let candidates: Vec<&str> = match explicit_entry.as_deref() {
+                    Some(entry) => vec![entry],
+                    None => vec!["index.ts", "index.js"],
+                };
+                for entry in candidates {
+                    let display = format!("{RNOTE_DIR}/{EXTENSIONS_DIR}/{name}/{entry}");
+                    let bytes = if entry.contains('/') {
+                        read_nested_file_capped_in_dir(
+                            &plugin_fd,
+                            entry,
+                            &display,
+                            MAX_MODULE_BYTES,
+                        )?
+                    } else {
+                        read_file_capped_in_dir(&plugin_fd, entry, &display, MAX_MODULE_BYTES)?
+                    };
+                    if let Some(bytes) = bytes {
+                        out.push(ModuleSource {
+                            name: entry.to_string(),
+                            source: decode_utf8(bytes, &display)?,
+                            base_dir: Some(entry_path),
+                        });
+                        found = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    let config_display = format!("{RNOTE_DIR}/{EXT_CONFIG_FILE}");
+    if let Some(bytes) = read_file_capped_in_dir(
+        &rnote_fd,
+        EXT_CONFIG_FILE,
+        &config_display,
+        MAX_MODULE_BYTES,
+    )? {
+        let source = decode_utf8(bytes, &config_display)?;
+        if is_extension_module_source(&source) {
+            out.push(ModuleSource {
+                name: EXT_CONFIG_FILE.into(),
+                source,
+                base_dir: Some(rnote_path),
+            });
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
+#[cfg(not(unix))]
+fn discover_vault_dir(vault_root: &Path, out: &mut Vec<ModuleSource>) -> Result<bool, ExtError> {
+    let rnote_path = vault_root.join(RNOTE_DIR);
+    let ext_dir = rnote_path.join(EXTENSIONS_DIR);
+    let mut found = false;
+    for name in sorted_dir_names(&ext_dir)? {
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = ext_dir.join(&name);
+        let Ok(meta) = fs::metadata(&path) else {
+            continue;
+        };
+        if meta.is_file() {
+            if !is_ext_script_name(&name) {
+                continue;
+            }
+            let display = format!("{RNOTE_DIR}/{EXTENSIONS_DIR}/{name}");
+            if let Some(bytes) = read_regular_file_capped(&path, &display, MAX_MODULE_BYTES)? {
+                out.push(ModuleSource {
+                    name,
+                    source: decode_utf8(bytes, &display)?,
+                    base_dir: Some(ext_dir.clone()),
+                });
+                found = true;
+            }
+        } else if meta.is_dir() {
+            let manifest_display = format!("{RNOTE_DIR}/{EXTENSIONS_DIR}/{name}/{MANIFEST_FILE}");
+            let manifest = read_regular_file_capped(
+                &path.join(MANIFEST_FILE),
+                &manifest_display,
+                MAX_MANIFEST_BYTES,
+            )?
+            .map(|b| parse_manifest(&b, &manifest_display))
+            .transpose()?;
+            let (enabled, explicit_entry) = resolve_manifest_entry(manifest)?;
+            if !enabled {
+                continue;
+            }
+            let candidates: Vec<&str> = match explicit_entry.as_deref() {
+                Some(entry) => vec![entry],
+                None => vec!["index.ts", "index.js"],
+            };
+            for entry in candidates {
+                let display = format!("{RNOTE_DIR}/{EXTENSIONS_DIR}/{name}/{entry}");
+                if let Some(bytes) =
+                    read_regular_file_capped(&path.join(entry), &display, MAX_MODULE_BYTES)?
+                {
+                    out.push(ModuleSource {
+                        name: entry.to_string(),
+                        source: decode_utf8(bytes, &display)?,
+                        base_dir: Some(path),
+                    });
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    let config_display = format!("{RNOTE_DIR}/{EXT_CONFIG_FILE}");
+    if let Some(bytes) = read_regular_file_capped(
+        &rnote_path.join(EXT_CONFIG_FILE),
+        &config_display,
+        MAX_MODULE_BYTES,
+    )? {
+        let source = decode_utf8(bytes, &config_display)?;
+        if is_extension_module_source(&source) {
+            out.push(ModuleSource {
+                name: EXT_CONFIG_FILE.into(),
+                source,
+                base_dir: Some(rnote_path),
+            });
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
+/// Discovers global and vault extension modules in override order.
+///
+/// Later entries override earlier ones: global extensions, global `config.ts`,
+/// vault `.rnote/extensions`, then vault `.rnote/config.ts`. Vault symlinks are refused.
+pub fn discover_extensions(
+    vault_root: &Path,
+    global_dir: Option<&Path>,
+) -> Result<DiscoveredExtensions, ExtError> {
+    let mut modules = Vec::new();
+    if let Some(global_dir) = global_dir {
+        discover_global_dir(global_dir, &mut modules)?;
+    }
+    let has_vault_ext = discover_vault_dir(vault_root, &mut modules)?;
+    let fingerprint = fingerprint_modules(&modules);
+    Ok(DiscoveredExtensions {
+        modules,
+        fingerprint,
+        has_vault_ext,
+    })
+}
+
+/// Ensures `.rnote/rnote.d.ts` matches the bundled types and creates `.rnote/tsconfig.json` if missing.
+pub fn ensure_vault_ext_types(vault_root: &Path) -> Result<(), ExtError> {
+    let dts_bytes = rnote_ext::RNOTE_DTS.as_bytes();
+    #[cfg(unix)]
+    {
+        let dir_fd = open_rnote_dir_nofollow(vault_root, true)?
+            .ok_or_else(|| ExtError::Io(format!("cannot open {RNOTE_DIR}")))?;
+        let existing_dts = read_file_capped_in_dir(
+            &dir_fd,
+            RNOTE_DTS_FILE,
+            &format!("{RNOTE_DIR}/{RNOTE_DTS_FILE}"),
+            MAX_MODULE_BYTES,
+        )?;
+        if existing_dts.as_deref() != Some(dts_bytes) {
+            write_file_atomic_in_dir(&dir_fd, RNOTE_DTS_FILE, "rnote-dts", dts_bytes)?;
+        }
+        if is_symlink_in_dir(&dir_fd, TSCONFIG_FILE).map_err(|e| ExtError::Io(e.to_string()))? {
+            return Err(ExtError::Security(format!(
+                "refusing symlink {RNOTE_DIR}/{TSCONFIG_FILE}"
+            )));
+        }
+        let tsconfig_exists =
+            match openat_nofollow(&dir_fd, TSCONFIG_FILE, libc::O_RDONLY | libc::O_NONBLOCK, 0) {
+                Ok(_) => true,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => false,
+                Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                    return Err(ExtError::Security(format!(
+                        "refusing symlink {RNOTE_DIR}/{TSCONFIG_FILE}"
+                    )));
+                }
+                Err(err) => return Err(ExtError::Io(err.to_string())),
+            };
+        if !tsconfig_exists {
+            write_file_atomic_in_dir(
+                &dir_fd,
+                TSCONFIG_FILE,
+                "tsconfig",
+                DEFAULT_TSCONFIG_JSON.as_bytes(),
+            )?;
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let dir = vault_root.join(RNOTE_DIR);
+        fs::create_dir_all(&dir).map_err(|e| ExtError::Io(e.to_string()))?;
+        let dts_path = dir.join(RNOTE_DTS_FILE);
+        if fs::read(&dts_path).ok().as_deref() != Some(dts_bytes) {
+            fs::write(&dts_path, dts_bytes).map_err(|e| ExtError::Io(e.to_string()))?;
+        }
+        let tsconfig_path = dir.join(TSCONFIG_FILE);
+        if !tsconfig_path.exists() {
+            fs::write(&tsconfig_path, DEFAULT_TSCONFIG_JSON.as_bytes())
+                .map_err(|e| ExtError::Io(e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+fn is_ignored_watch_name(name: &str) -> bool {
+    matches!(
+        name,
+        RNOTE_DTS_FILE | TSCONFIG_FILE | EXT_STATE_FILE | "trusted-vaults.json"
+    ) || name.ends_with(".lock")
+        || name.ends_with(".tmp")
+}
+
+fn is_relevant_ext_path(
+    path: &Path,
+    rnote_root: &Path,
+    global_root: Option<&Path>,
+    watching_rnote: bool,
+    watching_global: bool,
+) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    if is_ignored_watch_name(name) {
+        return false;
+    }
+    if path == rnote_root {
+        return !watching_rnote;
+    }
+    if let Some(g) = global_root
+        && path == g
+    {
+        return !watching_global;
+    }
+    let in_rnote = path.starts_with(rnote_root);
+    let in_global = global_root.is_some_and(|g| path.starts_with(g));
+    if !in_rnote && !in_global {
+        return false;
+    }
+    if name == MANIFEST_FILE || name == EXTENSIONS_DIR {
+        return true;
+    }
+    if is_ext_script_name(name) {
+        return true;
+    }
+    if let Some(parent) = path.parent() {
+        let rnote_ext = rnote_root.join(EXTENSIONS_DIR);
+        let global_ext = global_root.map(|g| g.join(EXTENSIONS_DIR));
+        if parent == rnote_ext || global_ext.as_deref() == Some(parent) {
+            return !name.starts_with('.');
+        }
+    }
+    false
+}
+
+/// Kernel push watcher for vault and global extension files with burst coalescing.
+pub struct ExtWatcher {
+    _watcher: notify::RecommendedWatcher,
+    watching_rnote: bool,
+    watching_global: bool,
+}
+
+impl ExtWatcher {
+    pub fn start(
+        vault_root: &Path,
+        global_dir: Option<&Path>,
+    ) -> Result<(Self, mpsc::Receiver<()>), ExtError> {
+        use notify::{RecursiveMode, Watcher};
+
+        let rnote_dir = vault_root.join(RNOTE_DIR);
+        let watching_rnote = fs::symlink_metadata(&rnote_dir)
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        let watching_global =
+            global_dir.is_some_and(|g| fs::metadata(g).map(|m| m.is_dir()).unwrap_or(false));
+        let rnote_root = fs::canonicalize(vault_root)
+            .unwrap_or_else(|_| vault_root.to_path_buf())
+            .join(RNOTE_DIR);
+        let global_root = global_dir.map(|g| {
+            fs::canonicalize(g).unwrap_or_else(|_| {
+                if let (Some(parent), Some(name)) = (g.parent(), g.file_name())
+                    && let Ok(canon_parent) = fs::canonicalize(parent)
+                {
+                    return canon_parent.join(name);
+                }
+                g.to_path_buf()
+            })
+        });
+
+        let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (tx, rx) = mpsc::channel::<()>(1);
+        let filter_rnote = rnote_root.clone();
+        let filter_global = global_root.clone();
+        let mut watcher = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
+            let Ok(ev) = ev else {
+                return;
+            };
+            if ev.kind.is_access() {
+                return;
+            }
+            if ev.paths.iter().any(|p| {
+                is_relevant_ext_path(
+                    p,
+                    &filter_rnote,
+                    filter_global.as_deref(),
+                    watching_rnote,
+                    watching_global,
+                )
+            }) {
+                let _ = raw_tx.try_send(());
+            }
+        })
+        .map_err(|e| ExtError::Io(e.to_string()))?;
+
+        if watching_rnote {
+            watcher
+                .watch(&rnote_dir, RecursiveMode::Recursive)
+                .map_err(|e| ExtError::Io(e.to_string()))?;
+        } else {
+            watcher
+                .watch(vault_root, RecursiveMode::NonRecursive)
+                .map_err(|e| ExtError::Io(e.to_string()))?;
+        }
+        if let Some(g) = global_dir {
+            if watching_global {
+                let _ = watcher.watch(g, RecursiveMode::Recursive);
+            } else if let Some(ancestor) = g
+                .ancestors()
+                .skip(1)
+                .find(|p| !p.as_os_str().is_empty() && p.is_dir())
+            {
+                let _ = watcher.watch(ancestor, RecursiveMode::NonRecursive);
+            }
+        }
+
+        // Wait in the OS without polling when idle; coalesce bursts after an event arrives.
+        std::thread::Builder::new()
+            .name("rnote-ext-watch".into())
+            .spawn(move || {
+                while raw_rx.recv().is_ok() {
+                    let deadline = Instant::now() + EXT_WATCH_COALESCE;
+                    while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                        match raw_rx.recv_timeout(remaining) {
+                            Ok(()) => {}
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                        }
+                    }
+                    while raw_rx.try_recv().is_ok() {}
+                    if tx.try_send(()).is_err() && tx.is_closed() {
+                        return;
+                    }
+                }
+            })
+            .map_err(|e| ExtError::Io(e.to_string()))?;
+
+        Ok((
+            Self {
+                _watcher: watcher,
+                watching_rnote,
+                watching_global,
+            },
+            rx,
+        ))
+    }
+
+    pub fn watching_rnote(&self) -> bool {
+        self.watching_rnote
+    }
+
+    pub fn watching_global(&self) -> bool {
+        self.watching_global
+    }
 }
 
 fn json_depth_exceeds(value: &Value, max_depth: usize) -> bool {
@@ -516,6 +1261,7 @@ fn read_storage_in_dir(dir_fd: &std::os::fd::OwnedFd) -> Result<Map<String, Valu
         dir_fd,
         EXT_STATE_FILE,
         &format!("{RNOTE_DIR}/{EXT_STATE_FILE}"),
+        MAX_STORAGE_BYTES,
     )? {
         Some(bytes) => parse_storage_map(&bytes),
         None => Ok(Map::new()),
@@ -666,35 +1412,18 @@ impl ExtStorage {
 }
 
 /// Persistent allow-list of canonical vault roots granted network access.
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct TrustStore {
     path: PathBuf,
 }
 
-// Vault trust is not wired yet.
-#[allow(dead_code)]
 impl TrustStore {
     pub fn new(path: PathBuf) -> Self {
         Self { path }
     }
 
     pub fn default_path() -> Option<PathBuf> {
-        let xdg = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute());
-        let base = match xdg {
-            Some(p) => p,
-            None => {
-                let home = std::env::var_os("HOME")
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_absolute())?;
-                home.join(".config")
-            }
-        };
-        Some(base.join("rnote").join("trusted-vaults.json"))
+        default_config_dir().map(|dir| dir.join("trusted-vaults.json"))
     }
 
     #[cfg(unix)]
@@ -704,7 +1433,8 @@ impl TrustStore {
         name: &str,
     ) -> Result<BTreeSet<String>, ExtError> {
         let display = self.path.display().to_string();
-        let Some(bytes) = read_file_capped_in_dir(dir_fd, name, &display)? else {
+        let Some(bytes) = read_file_capped_in_dir(dir_fd, name, &display, MAX_STORAGE_BYTES)?
+        else {
             return Ok(BTreeSet::new());
         };
         let list: Vec<String> = serde_json::from_slice(&bytes)
@@ -1215,6 +1945,15 @@ impl AppExtHost {
         self
     }
 
+    #[cfg(test)]
+    pub fn network_enabled(&self) -> Arc<AtomicBool> {
+        self.network_enabled.clone()
+    }
+
+    pub fn set_http_enabled(&self, enabled: bool) {
+        self.network_enabled.store(enabled, Ordering::Release);
+    }
+
     fn send_ui(&self, cmd: ExtUiCommand) -> Result<(), ExtError> {
         self.ui_tx
             .send(cmd)
@@ -1305,20 +2044,23 @@ impl ExtHost for AppExtHost {
 pub struct ExtRuntimeHandle {
     runtime: Option<Arc<ExtRuntime>>,
     rt: Option<Runtime>,
+    host: Arc<AppExtHost>,
 }
 
 impl ExtRuntimeHandle {
-    pub fn new(host: Arc<dyn ExtHost>) -> Result<Self, ExtError> {
+    pub fn new(host: Arc<AppExtHost>) -> Result<Self, ExtError> {
+        let rt_host: Arc<dyn ExtHost> = host.clone();
         let build = move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(1)
                 .enable_all()
                 .build()
                 .map_err(|e| ExtError::Io(e.to_string()))?;
-            let runtime = rt.block_on(ExtRuntime::new(host))?;
+            let runtime = rt.block_on(ExtRuntime::new(rt_host))?;
             Ok(Self {
                 runtime: Some(Arc::new(runtime)),
                 rt: Some(rt),
+                host,
             })
         };
         if Handle::try_current().is_ok() {
@@ -1339,6 +2081,10 @@ impl ExtRuntimeHandle {
             .as_ref()
             .expect("tokio runtime lives until Drop")
             .handle()
+    }
+
+    pub fn set_http_enabled(&self, enabled: bool) {
+        self.host.set_http_enabled(enabled);
     }
 }
 
@@ -1567,7 +2313,11 @@ mod tests {
             ActiveNoteSlot::new(),
             ui_tx,
         ));
-        let handle = ExtRuntimeHandle::new(host).unwrap();
+        let handle = ExtRuntimeHandle::new(host.clone()).unwrap();
+        host.set_http_enabled(true);
+        assert!(host.network_enabled().load(Ordering::Acquire));
+        handle.set_http_enabled(false);
+        assert!(!host.network_enabled().load(Ordering::Acquire));
         drop(handle);
     }
 
@@ -1816,5 +2566,278 @@ export default defineConfig((app) => {
         let disk = std::fs::read_to_string(dir.path().join(".rnote/ext-state.json")).unwrap();
         let parsed: Value = serde_json::from_str(&disk).unwrap();
         assert_eq!(parsed, json!({ "last": "Daily/2026-12-21.md" }));
+    }
+
+    #[test]
+    fn discovers_global_and_vault_single_file_and_folder_plugins_in_order() {
+        let global = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+
+        fs::create_dir_all(global.path().join("extensions/g-plug")).unwrap();
+        fs::write(
+            global.path().join("extensions/a-global.ts"),
+            "export const from = 'g-single';\n",
+        )
+        .unwrap();
+        fs::write(
+            global.path().join("extensions/g-plug/manifest.json"),
+            r#"{"id":"g-plug","name":"Global Plug","version":"1.0.0","entry":"main.js"}"#,
+        )
+        .unwrap();
+        fs::write(
+            global.path().join("extensions/g-plug/main.js"),
+            "export const from = 'g-plug';\n",
+        )
+        .unwrap();
+        fs::write(
+            global.path().join("config.ts"),
+            r#"import { defineConfig } from "rnote"; export default defineConfig(() => {});"#,
+        )
+        .unwrap();
+
+        let vext = vault.path().join(".rnote/extensions");
+        fs::create_dir_all(vext.join("b-plug/sub")).unwrap();
+        fs::create_dir_all(vext.join("c-off")).unwrap();
+        fs::create_dir_all(vext.join("d-default")).unwrap();
+        fs::write(
+            vext.join("a-vault.mjs"),
+            "export const from = 'v-single';\n",
+        )
+        .unwrap();
+        fs::write(vext.join("README.md"), "ignored").unwrap();
+        fs::write(
+            vext.join("b-plug/manifest.json"),
+            r#"{"id":"b-plug","entry":"sub/entry.ts","enabled":true}"#,
+        )
+        .unwrap();
+        fs::write(
+            vext.join("b-plug/sub/entry.ts"),
+            "export const from = 'v-plug';\n",
+        )
+        .unwrap();
+        fs::write(
+            vext.join("c-off/manifest.json"),
+            r#"{"id":"c-off","entry":"index.ts","enabled":false}"#,
+        )
+        .unwrap();
+        fs::write(vext.join("c-off/index.ts"), "should not load").unwrap();
+        fs::write(
+            vext.join("d-default/index.js"),
+            "export const from = 'v-default';\n",
+        )
+        .unwrap();
+        fs::write(
+            vault.path().join(".rnote/config.ts"),
+            r#"import { defineExtension } from "rnote"; export default defineExtension(() => {});"#,
+        )
+        .unwrap();
+
+        let first = discover_extensions(vault.path(), Some(global.path())).unwrap();
+        let second = discover_extensions(vault.path(), Some(global.path())).unwrap();
+        assert!(first.has_vault_ext);
+        assert_eq!(first.fingerprint, second.fingerprint);
+        let names: Vec<&str> = first.modules.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "a-global.ts",
+                "main.js",
+                "config.ts",
+                "a-vault.mjs",
+                "sub/entry.ts",
+                "index.js",
+                "config.ts",
+            ]
+        );
+        assert_eq!(first.modules[3].base_dir.as_deref(), Some(vext.as_path()));
+        assert_eq!(
+            first.modules[4].base_dir.as_deref(),
+            Some(vext.join("b-plug").as_path())
+        );
+
+        let plain_vault = tempfile::tempdir().unwrap();
+        fs::create_dir_all(plain_vault.path().join(".rnote")).unwrap();
+        fs::write(
+            plain_vault.path().join(".rnote/config.ts"),
+            r#"export default { dailyDir: "Daily" };"#,
+        )
+        .unwrap();
+        let plain = discover_extensions(plain_vault.path(), None).unwrap();
+        assert!(!plain.has_vault_ext);
+        assert!(plain.modules.is_empty());
+
+        fs::write(vext.join("a-vault.mjs"), "export const from = 'changed';\n").unwrap();
+        let changed = discover_extensions(vault.path(), Some(global.path())).unwrap();
+        assert_ne!(changed.fingerprint, first.fingerprint);
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            let secret = outside.path().join("evil.ts");
+            fs::write(&secret, "export const x = 1;").unwrap();
+
+            let sym_entry_vault = tempfile::tempdir().unwrap();
+            fs::create_dir_all(sym_entry_vault.path().join(".rnote/extensions")).unwrap();
+            std::os::unix::fs::symlink(
+                &secret,
+                sym_entry_vault.path().join(".rnote/extensions/evil.ts"),
+            )
+            .unwrap();
+            assert!(matches!(
+                discover_extensions(sym_entry_vault.path(), None),
+                Err(ExtError::Security(_))
+            ));
+
+            let sym_dir_vault = tempfile::tempdir().unwrap();
+            fs::create_dir_all(sym_dir_vault.path().join(".rnote/extensions")).unwrap();
+            std::os::unix::fs::symlink(
+                outside.path(),
+                sym_dir_vault.path().join(".rnote/extensions/plug"),
+            )
+            .unwrap();
+            assert!(matches!(
+                discover_extensions(sym_dir_vault.path(), None),
+                Err(ExtError::Security(_))
+            ));
+
+            let sym_rnote_vault = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), sym_rnote_vault.path().join(".rnote"))
+                .unwrap();
+            assert!(matches!(
+                discover_extensions(sym_rnote_vault.path(), None),
+                Err(ExtError::Security(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn ensure_vault_ext_types_writes_dts_and_preserves_user_tsconfig() {
+        let vault = tempfile::tempdir().unwrap();
+        ensure_vault_ext_types(vault.path()).unwrap();
+
+        let dts_path = vault.path().join(".rnote/rnote.d.ts");
+        let tsconfig_path = vault.path().join(".rnote/tsconfig.json");
+        assert_eq!(fs::read_to_string(&dts_path).unwrap(), rnote_ext::RNOTE_DTS);
+        let tsconfig: Value =
+            serde_json::from_str(&fs::read_to_string(&tsconfig_path).unwrap()).unwrap();
+        assert_eq!(
+            tsconfig["compilerOptions"]["paths"]["rnote"],
+            json!(["./rnote.d.ts"])
+        );
+        assert_eq!(tsconfig["compilerOptions"]["target"], json!("ES2022"));
+        assert_eq!(tsconfig["compilerOptions"]["module"], json!("ESNext"));
+        assert_eq!(
+            tsconfig["compilerOptions"]["moduleResolution"],
+            json!("Bundler")
+        );
+        assert_eq!(tsconfig["compilerOptions"]["noEmit"], json!(true));
+        assert_eq!(tsconfig["compilerOptions"]["strict"], json!(true));
+
+        let custom_tsconfig = r#"{"compilerOptions":{"strict":false}}"#;
+        fs::write(&dts_path, "stale").unwrap();
+        fs::write(&tsconfig_path, custom_tsconfig).unwrap();
+        ensure_vault_ext_types(vault.path()).unwrap();
+        assert_eq!(fs::read_to_string(&dts_path).unwrap(), rnote_ext::RNOTE_DTS);
+        assert_eq!(fs::read_to_string(&tsconfig_path).unwrap(), custom_tsconfig);
+    }
+
+    #[tokio::test]
+    async fn ext_watcher_pushes_event_on_config_change_and_ignores_state_files() {
+        let vault = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(vault.path()).unwrap();
+        let rnote = root.join(".rnote");
+        fs::create_dir_all(&rnote).unwrap();
+        let (_watcher, mut rx) = ExtWatcher::start(&root, None).unwrap();
+
+        fs::write(rnote.join("ext-state.json"), "{}").unwrap();
+        fs::write(rnote.join("rnote.d.ts"), "// dts").unwrap();
+        fs::write(rnote.join("tsconfig.json"), "{}").unwrap();
+        fs::write(rnote.join("ext-state.json.lock"), "").unwrap();
+        let ignored = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await;
+        assert!(ignored.is_err(), "state files must not trigger watcher");
+
+        fs::write(rnote.join("config.ts"), "export const v = 1;").unwrap();
+        let fired = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+        assert!(fired.is_ok_and(|ev| ev.is_some()), "config.ts must trigger");
+    }
+
+    #[tokio::test]
+    async fn folder_plugin_can_import_relative_helper_and_skips_dts_files() {
+        let vault = tempfile::tempdir().unwrap();
+        let ext_dir = vault.path().join(".rnote/extensions");
+        let plug_dir = ext_dir.join("plug");
+        fs::create_dir_all(&plug_dir).unwrap();
+        fs::write(
+            ext_dir.join("types.d.ts"),
+            "export declare const bad: string;\n",
+        )
+        .unwrap();
+        fs::write(
+            ext_dir.join("types.d.mts"),
+            "export declare const alsoBad: string;\n",
+        )
+        .unwrap();
+        fs::write(
+            plug_dir.join("helper.ts"),
+            "export const msg = (s: string) => `from-helper:${s}`;\n",
+        )
+        .unwrap();
+        fs::write(
+            plug_dir.join("index.ts"),
+            r#"import { defineExtension, Ui } from "rnote";
+import { msg } from "./helper";
+export default defineExtension({
+  id: "plug",
+  setup: (app) => {
+    app.command("greet", function* () {
+      const ui = yield* Ui;
+      yield* ui.notice(msg("ok"));
+    });
+  },
+});
+"#,
+        )
+        .unwrap();
+
+        let discovered = discover_extensions(vault.path(), None).unwrap();
+        let names: Vec<&str> = discovered.modules.iter().map(|m| m.name.as_str()).collect();
+        assert_eq!(names, vec!["index.ts"]);
+
+        let (ui_tx, mut ui_rx) = mpsc::unbounded_channel();
+        let host = Arc::new(AppExtHost::new(
+            Arc::new(StubVault),
+            Arc::new(ExtStorage::new(vault.path().to_path_buf())),
+            Arc::new(AtomicBool::new(false)),
+            ActiveNoteSlot::new(),
+            ui_tx,
+        ));
+        let rt = ExtRuntime::new(host).await.unwrap();
+        rt.reload_modules(&discovered.modules).await.unwrap();
+        rt.run_command("greet", "a.md", Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            ui_rx.try_recv().ok(),
+            Some(ExtUiCommand::Notice("from-helper:ok".into()))
+        );
+    }
+
+    #[tokio::test]
+    async fn ext_watcher_watches_absent_global_parent_and_fires_on_create() {
+        let vault = tempfile::tempdir().unwrap();
+        let vault_root = fs::canonicalize(vault.path()).unwrap();
+        let config_home = tempfile::tempdir().unwrap();
+        let config_root = fs::canonicalize(config_home.path()).unwrap();
+        let global_dir = config_root.join("rnote");
+
+        let (watcher, mut rx) = ExtWatcher::start(&vault_root, Some(&global_dir)).unwrap();
+        assert!(!watcher.watching_global());
+
+        fs::create_dir(&global_dir).unwrap();
+        let fired = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+        assert!(
+            fired.is_ok_and(|ev| ev.is_some()),
+            "creating global_dir must trigger watcher"
+        );
     }
 }

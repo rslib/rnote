@@ -15,9 +15,9 @@ use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
@@ -41,6 +41,7 @@ use crate::editor::{
 use crate::engine::Engine;
 use crate::ext::{
     ActiveNoteSlot, AppExtHost, EngineVaultBackend, ExtRuntimeHandle, ExtStorage, ExtUiCommand,
+    ExtWatcher, TrustStore, default_config_dir, discover_extensions, ensure_vault_ext_types,
     validate_vault_path,
 };
 use crate::graph_view::{GraphView, GraphViewEvent, is_graph_tab};
@@ -404,9 +405,16 @@ struct QueryState {
 struct ExtState {
     /// Made with the first module to load.
     handle: Option<Arc<ExtRuntimeHandle>>,
-    /// The modified time and length of the config file the newest load is for. The
-    /// engine does not serve `.rnote`, so this is how a change shows.
-    stamp: Option<(Option<SystemTime>, u64)>,
+    /// Content fingerprint of the newest discovered extension set.
+    fingerprint: Option<u64>,
+    /// Global extension directory (`None` in tests by default).
+    global_dir: Option<PathBuf>,
+    /// Persistent trust store for vault network access (`None` in tests by default).
+    trust_store: Option<TrustStore>,
+    /// Shared flag read by `AppExtHost` for `Http` requests.
+    network_enabled: Arc<AtomicBool>,
+    /// Owns the push watcher task while the window is attached.
+    watcher: Option<Task<()>>,
     /// The newest load; it waits for the one before it.
     load: Option<Task<()>>,
     active_note: ActiveNoteSlot,
@@ -422,6 +430,8 @@ struct ExtState {
     left: bool,
     /// The number of the newest config read.
     read_seq: u64,
+    /// The number of the newest extension load or clear.
+    load_seq: u64,
     /// The number of the newest theme run.
     theme_seq: u64,
     /// The ids of the highlights last seen in each sidecar.
@@ -437,18 +447,14 @@ fn read_ext_source(root: &std::path::Path) -> Option<String> {
     read_vault_head(root, EXT_CONFIG, EXT_CONFIG_MAX_BYTES + 1)
 }
 
-/// The modules of the config, or why a plain settings config does not load.
-fn config_modules(root: &std::path::Path) -> Result<Vec<ModuleSource>, String> {
-    match read_ext_source(root) {
-        Some(source) if is_extension_module_source(&source) => Ok(vec![ModuleSource {
-            name: "config.ts".into(),
-            source,
-            base_dir: Some(root.join(".rnote")),
-        }]),
-        _ => rnote_core::load_vault_config(root)
-            .map(|_| Vec::new())
-            .map_err(|e| e.to_string()),
+fn plain_config_error(root: &std::path::Path) -> Option<String> {
+    let source = read_ext_source(root)?;
+    if is_extension_module_source(&source) {
+        return None;
     }
+    rnote_core::load_vault_config(root)
+        .err()
+        .map(|e| e.to_string())
 }
 
 /// Runs `f` on the extension runtime's own thread.
@@ -659,7 +665,10 @@ impl Workspace {
     /// A window on `vault`. The first window of a vault is its main window and starts
     /// from the saved layout; another starts with one empty pane.
     pub fn new(vault: Entity<Vault>, cx: &mut Context<Self>) -> Workspace {
-        let sub = cx.observe(&vault, |this, _, cx| {
+        let sub = cx.observe(&vault, |this, vault, cx| {
+            if let Some(name) = &vault.read(cx).name {
+                let _ = this.ext.vault_name.set(name.clone());
+            }
             this.release_held(cx);
             cx.notify();
         });
@@ -682,7 +691,35 @@ impl Workspace {
         });
         let mut history = History::default();
         history.track(&layout);
-        Workspace {
+        let (root_path, vault_name) = {
+            let v = vault.read(cx);
+            (PathBuf::from(&v.path), v.name.clone())
+        };
+        let global_dir = if cfg!(test) {
+            None
+        } else {
+            default_config_dir()
+        };
+        let trust_store = if cfg!(test) {
+            None
+        } else {
+            TrustStore::default_path().map(TrustStore::new)
+        };
+        let initial_trust = trust_store
+            .as_ref()
+            .is_some_and(|s| s.is_trusted(&root_path));
+        let vault_name_slot = Arc::new(OnceLock::new());
+        if let Some(name) = vault_name {
+            let _ = vault_name_slot.set(name);
+        }
+        let ext = ExtState {
+            global_dir,
+            trust_store,
+            network_enabled: Arc::new(AtomicBool::new(initial_trust)),
+            vault_name: vault_name_slot,
+            ..ExtState::default()
+        };
+        let mut ws = Workspace {
             vault,
             id: cx.entity_id(),
             focus: cx.focus_handle(),
@@ -707,7 +744,7 @@ impl Workspace {
             jump: None,
             pending_caret: HashMap::new(),
             query: QueryState::default(),
-            ext: ExtState::default(),
+            ext,
             ext_manifest: ExtManifest::default(),
             ext_gen: 0,
             smoke_edit: false,
@@ -726,14 +763,22 @@ impl Workspace {
             typed: None,
             typing_idle: None,
             _subs: vec![sub, events, look],
-        }
+        };
+        ws.start_ext_watch(cx);
+        ws.refresh_extensions(false, cx);
+        ws
     }
 
     /// Shows the vault again after `leave`, as its newest window.
     pub fn join(&mut self, cx: &mut Context<Self>) {
+        if let Some(store) = &self.ext.trust_store {
+            let trusted = store.is_trusted(&self.vault_root(cx));
+            self.set_network_enabled(trusted);
+        }
         if std::mem::take(&mut self.ext.left) {
-            // A load that ended while the window was away was dropped.
-            self.ext.stamp = None;
+            self.ext.fingerprint = None;
+            self.start_ext_watch(cx);
+            self.refresh_extensions(true, cx);
         }
         let me = cx.entity().downgrade();
         // Away from the vault, its tabs' notes may have left the loaded notes.
@@ -753,8 +798,10 @@ impl Workspace {
     /// window left becomes main and saves its layout.
     pub fn leave(&mut self, cx: &mut App) {
         self.ext.left = true;
+        self.ext.watcher = None;
         self.ext_gen = self.ext_gen.wrapping_add(1);
         self.ext.read_seq = self.ext.read_seq.wrapping_add(1);
+        self.ext.load_seq = self.ext.load_seq.wrapping_add(1);
         self.ext.theme_seq = self.ext.theme_seq.wrapping_add(1);
         let id = self.id;
         let next = self.vault.update(cx, |v, _| v.leave(id));
@@ -2129,36 +2176,189 @@ impl Workspace {
         &self.ext_manifest.commands
     }
 
-    /// Loads the config again when the file changed. It is read off the UI thread.
-    fn sync_ext(&mut self, cx: &mut Context<Self>) {
+    /// True once an extension runtime has been spawned for this window.
+    #[cfg(test)]
+    pub fn has_ext_runtime(&self) -> bool {
+        self.ext.handle.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn vault_network_trusted(&self) -> bool {
+        self.ext.network_enabled.load(Ordering::Acquire)
+    }
+
+    fn set_network_enabled(&mut self, enabled: bool) {
+        self.ext.network_enabled.store(enabled, Ordering::Release);
+        if let Some(handle) = &self.ext.handle {
+            handle.set_http_enabled(enabled);
+        }
+    }
+
+    fn set_vault_network_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.set_network_enabled(enabled);
+        let others: Vec<Entity<Workspace>> = self
+            .vault
+            .read(cx)
+            .windows()
+            .filter(|w| w.entity_id() != self.id)
+            .collect();
+        for other in others {
+            other.update(cx, |w, _| w.set_network_enabled(enabled));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_trust_store(&mut self, store: Option<TrustStore>, cx: &mut Context<Self>) {
+        let root = self.vault_root(cx);
+        let trusted = store.as_ref().is_some_and(|s| s.is_trusted(&root));
+        self.ext.trust_store = store;
+        self.set_network_enabled(trusted);
+    }
+
+    /// Grants network (`Http`) access to this vault immediately and persists it.
+    pub fn trust_vault_network(&mut self, cx: &mut Context<Self>) {
+        let root = self.vault_root(cx);
+        let msg = if let Some(store) = &self.ext.trust_store {
+            if let Err(e) = store.trust(&root) {
+                self.set_notice(format!("Could not trust vault: {e}"), cx);
+                return;
+            }
+            "Network access (Http) enabled for this vault."
+        } else {
+            "Network access (Http) enabled for this session only (no trust store path)."
+        };
+        self.set_vault_network_enabled(true, cx);
+        self.set_notice(msg.into(), cx);
+    }
+
+    /// Revokes network (`Http`) access for this vault immediately and persists it.
+    pub fn untrust_vault_network(&mut self, cx: &mut Context<Self>) {
+        let root = self.vault_root(cx);
+        self.set_vault_network_enabled(false, cx);
+        if let Some(store) = &self.ext.trust_store
+            && let Err(e) = store.untrust(&root)
+        {
+            self.set_notice(
+                format!(
+                    "Network access (Http) disabled for this session, but saving the change failed: {e}"
+                ),
+                cx,
+            );
+            return;
+        }
+        self.set_notice("Network access (Http) disabled for this vault.".into(), cx);
+    }
+
+    fn start_ext_watch(&mut self, cx: &mut Context<Self>) {
+        let root = self.vault_root(cx);
+        let global_dir = self.ext.global_dir.clone();
+        let (watcher, mut rx) = match ExtWatcher::start(&root, global_dir.as_deref()) {
+            Ok(started) => started,
+            Err(e) => {
+                eprintln!("rnote: cannot watch extensions: {e}");
+                return;
+            }
+        };
+        let watching_rnote = watcher.watching_rnote();
+        let watching_global = watcher.watching_global();
+        self.ext.watcher = Some(cx.spawn(async move |this, cx| {
+            let _watcher = watcher;
+            while rx.recv().await.is_some() {
+                let keep_going = this
+                    .update(cx, |w, cx| {
+                        if w.ext.left {
+                            return false;
+                        }
+                        let rnote_appeared = !watching_rnote
+                            && std::fs::symlink_metadata(w.vault_root(cx).join(".rnote"))
+                                .map(|m| m.is_dir())
+                                .unwrap_or(false);
+                        let global_appeared = !watching_global
+                            && w.ext.global_dir.as_ref().is_some_and(|g| {
+                                std::fs::metadata(g).map(|m| m.is_dir()).unwrap_or(false)
+                            });
+                        let needs_rearm = rnote_appeared || global_appeared;
+                        if needs_rearm {
+                            w.start_ext_watch(cx);
+                        }
+                        w.refresh_extensions(true, cx);
+                        !needs_rearm
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn clear_ext_runtime(&mut self, root: &std::path::Path, cx: &mut Context<Self>) {
+        let had_any = self.ext.handle.is_some()
+            || self.ext.load.is_some()
+            || self.ext.blocks.config_ts.is_some()
+            || self.ext_manifest != ExtManifest::default();
+        self.ext.load = None;
+        self.ext.handle = None;
+        self.ext.commands = None;
+        self.ext.requests = None;
+        self.ext.blocks = BlockConfig::default();
+        self.ext_manifest = ExtManifest::default();
+        self.ext.load_seq = self.ext.load_seq.wrapping_add(1);
+        if !had_any {
+            return;
+        }
+        self.ext_gen = self.ext_gen.wrapping_add(1);
+        crate::theme::clear_ext_patch_for(cx, root);
+        crate::actions::clear_ext_keymap_for(cx, root);
+        self.redraw_blocks(cx);
+    }
+
+    /// Discovers extensions in the background and reloads only on change or when forced.
+    fn refresh_extensions(&mut self, force: bool, cx: &mut Context<Self>) {
         let vault = self.vault.read(cx);
         if let Some(name) = &vault.name {
             let _ = self.ext.vault_name.set(name.clone());
         }
         let root = PathBuf::from(&vault.path);
-        let stamp = std::fs::metadata(root.join(EXT_CONFIG))
-            .ok()
-            .filter(std::fs::Metadata::is_file)
-            .map(|m| (m.modified().ok(), m.len()));
-        if self.ext.stamp == stamp {
-            return;
-        }
-        self.ext.stamp = stamp;
-        self.ext.read_seq += 1;
+        let global_dir = self.ext.global_dir.clone();
+        self.ext.read_seq = self.ext.read_seq.wrapping_add(1);
         let seq = self.ext.read_seq;
         let root_now = root.clone();
-        let read = cx
-            .background_executor()
-            .spawn(async move { config_modules(&root) });
+        let read = cx.background_executor().spawn(async move {
+            let discovered = discover_extensions(&root, global_dir.as_deref());
+            let types_err = match &discovered {
+                Ok(d) if d.has_vault_ext => ensure_vault_ext_types(&root).err(),
+                _ => None,
+            };
+            let config_err = plain_config_error(&root);
+            (discovered, types_err, config_err)
+        });
         cx.spawn(async move |this, cx| {
-            let modules = read.await;
-            this.update(cx, |w, cx| match modules {
-                _ if w.ext.left || w.ext.read_seq != seq || w.vault_root(cx) != root_now => {}
-                Ok(modules) if modules.is_empty() && w.ext.handle.is_none() => {}
-                Ok(modules) => w.load_ext_modules(modules, cx),
-                Err(e) => {
-                    let msg = format!("{EXT_CONFIG}: {e}");
+            let (discovered, types_err, config_err) = read.await;
+            this.update(cx, |w, cx| {
+                if w.ext.left || w.ext.read_seq != seq || w.vault_root(cx) != root_now {
+                    return;
+                }
+                if let Some(err) = config_err {
+                    let msg = format!("{EXT_CONFIG}: {err}");
                     w.vault.update(cx, |v, cx| v.fail(msg, cx));
+                }
+                if let Some(err) = types_err {
+                    w.set_notice(format!("Could not update extension types: {err}"), cx);
+                }
+                match discovered {
+                    Err(e) => w.set_notice(format!("Extensions did not load: {e}"), cx),
+                    Ok(discovered) => {
+                        if !force && w.ext.fingerprint == Some(discovered.fingerprint) {
+                            return;
+                        }
+                        w.ext.fingerprint = Some(discovered.fingerprint);
+                        if discovered.modules.is_empty() {
+                            w.clear_ext_runtime(&root_now, cx);
+                        } else {
+                            w.load_ext_modules(discovered.modules, cx);
+                        }
+                    }
                 }
             })
             .ok();
@@ -2166,22 +2366,30 @@ impl Workspace {
         .detach();
     }
 
-    /// Loads the config again, its imports included.
+    /// Loads the extensions again, their imports included.
     pub fn reload_extensions(&mut self, cx: &mut Context<Self>) {
-        self.ext.stamp = None;
-        self.sync_ext(cx);
+        self.ext.fingerprint = None;
+        self.refresh_extensions(true, cx);
         cx.notify();
     }
 
     /// Replaces the extensions with `modules`. A load that fails shows why and keeps
     /// the ones before it.
     pub fn load_ext_modules(&mut self, modules: Vec<ModuleSource>, cx: &mut Context<Self>) {
+        self.ext.load_seq = self.ext.load_seq.wrapping_add(1);
+        let load_seq = self.ext.load_seq;
         let before = self.ext.load.take();
         self.ext.load = Some(cx.spawn(async move |this, cx| {
             if let Some(before) = before {
                 before.await;
             }
-            let Ok(made) = this.update(cx, |w, cx| w.ext_handle(cx)) else {
+            let Ok(Some(made)) = this.update(cx, |w, cx| {
+                if w.ext.left || w.ext.load_seq != load_seq {
+                    None
+                } else {
+                    Some(w.ext_handle(load_seq, cx))
+                }
+            }) else {
                 return;
             };
             let loaded =
@@ -2195,7 +2403,7 @@ impl Workspace {
                     Err(e) => Err(e),
                 };
             this.update(cx, |w, cx| match loaded {
-                _ if w.ext.left => {}
+                _ if w.ext.left || w.ext.load_seq != load_seq => {}
                 Ok((handle, manifest)) => w.take_manifest(handle, manifest, cx),
                 Err(e) => w.set_notice(format!("Extensions did not load: {e}"), cx),
             })
@@ -2206,6 +2414,7 @@ impl Workspace {
     /// The runtime of this window, made off the UI thread the first time.
     fn ext_handle(
         &mut self,
+        load_seq: u64,
         cx: &mut Context<Self>,
     ) -> Task<Result<Arc<ExtRuntimeHandle>, ExtError>> {
         if let Some(handle) = &self.ext.handle {
@@ -2220,8 +2429,7 @@ impl Workspace {
                 self.ext.vault_name.clone(),
             )),
             Arc::new(ExtStorage::new(root)),
-            // Off until a vault can be trusted.
-            Arc::new(AtomicBool::new(false)),
+            self.ext.network_enabled.clone(),
             self.ext.active_note.clone(),
             send,
         );
@@ -2241,8 +2449,18 @@ impl Workspace {
             .spawn(async move { ExtRuntimeHandle::new(Arc::new(host)) });
         cx.spawn(async move |this, cx| {
             let handle = Arc::new(made.await?);
-            this.update(cx, |w, _| w.ext.handle = Some(handle.clone()))
+            let stored = this
+                .update(cx, |w, _| {
+                    if w.ext.left || w.ext.load_seq != load_seq {
+                        return false;
+                    }
+                    w.ext.handle = Some(handle.clone());
+                    true
+                })
                 .map_err(|e| ExtError::Host(e.to_string()))?;
+            if !stored {
+                return Err(ExtError::Host("extension load superseded".into()));
+            }
             Ok(handle)
         })
     }
@@ -5394,7 +5612,6 @@ fn one_line(text: &str) -> &str {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_ext(cx);
         self.note_active();
         let look = cx.global::<Look>();
         let p = look.palette;

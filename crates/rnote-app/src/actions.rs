@@ -50,6 +50,8 @@ gpui_kit::actions!(
         FocusEditor,
         FocusRightPanel,
         ReloadExtensions,
+        TrustVaultNetwork,
+        UntrustVaultNetwork,
     ]
 );
 

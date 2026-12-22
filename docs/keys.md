@@ -159,10 +159,13 @@ The folder settings such as `dailyDir` then keep their defaults.
 | `app.on("note.saved", fn)` | Runs after a note saves |
 | `app.on("pdf.highlighted", fn)` | Runs after a new highlight |
 
-The app loads the file again when it changes.
-Cmd+K, Reload extensions also loads its imports again.
+The app loads extensions from `~/.config/rnote/extensions/`, `~/.config/rnote/config.ts`, `.rnote/extensions/`, and `.rnote/config.ts` in that order (later entries override earlier ones).
+Each `extensions/` folder accepts single scripts (`.ts`, `.mts`, `.mjs`, `.js`) and plugin folders with an optional `manifest.json` (`id`, `name`, `version`, `entry`, `enabled`).
+When a vault has extensions, the app writes `.rnote/rnote.d.ts` and creates `.rnote/tsconfig.json` if missing without overwriting your edits.
+The app watches those folders and reloads automatically on file changes when content changes.
+Cmd+K, Reload extensions forces a full reload including imports.
 A load that fails shows why and keeps what was loaded before.
-The `Http` service is off.
+The `Http` service is off by default; use Cmd+K, "Trust vault for network (Http)" or "Revoke vault network trust" to toggle it per vault.
 
 ## Mouse in a note
 

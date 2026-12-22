@@ -18,6 +18,7 @@ use crate::actions::{
     NewBoard, NewNote, OpenDailyNote, OpenFinder, OpenGraph, OpenHistory, OpenRecent, OpenSearch,
     OpenTasks, OpenThemeFile, OpenVault, OpenVaultConfig, ReloadExtensions, RunExtCommand,
     SelectTab, SplitDown, SplitRight, ToggleRightPanel, ToggleSidebar, ToggleSourceMode,
+    TrustVaultNetwork, UntrustVaultNetwork,
 };
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::{UI, tabular};
@@ -1275,6 +1276,16 @@ pub(crate) fn commands(has_tab: bool, ext: &[String]) -> Vec<Command> {
     list.push(c("Open vault", "Cmd+O", Box::new(OpenVault)));
     list.push(c("Open theme file", "Cmd+,", Box::new(OpenThemeFile)));
     list.push(c("Reload extensions", "", Box::new(ReloadExtensions)));
+    list.push(c(
+        "Trust vault for network (Http)",
+        "",
+        Box::new(TrustVaultNetwork),
+    ));
+    list.push(c(
+        "Revoke vault network trust",
+        "",
+        Box::new(UntrustVaultNetwork),
+    ));
     list.extend(ext.iter().map(|name| Command {
         name: name.clone().into(),
         key_hint: "".into(),
@@ -1466,6 +1477,16 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &ReloadExtensions, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.reload_extensions(cx));
+                this.restore_focus(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &TrustVaultNetwork, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| w.trust_vault_network(cx));
+                this.restore_focus(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &UntrustVaultNetwork, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| w.untrust_vault_network(cx));
                 this.restore_focus(window, cx);
             }))
             .on_action(cx.listener(|this, a: &RunExtCommand, window, cx| {
