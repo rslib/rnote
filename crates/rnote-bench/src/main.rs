@@ -79,20 +79,28 @@ fn build_bins(app: bool) -> (PathBuf, PathBuf) {
         .parent()
         .unwrap()
         .to_path_buf();
-    let mut c = Command::new(option_env!("CARGO").unwrap_or("cargo"));
-    c.args(["build", "-q", "-p", "rnote-engine", "--bin", "rnote-engine"]);
-    c.args(["-p", "rnote-mcp", "--bin", "rnote-mcp"]);
+    build(&dir, &["rnote-engine", "rnote-mcp"], &[]);
     if app {
-        c.args(["-p", "rnote-app", "--bin", "rnote"]);
+        // On its own, because one cargo call would give the app's features to all three.
+        build(&dir, &["rnote-app"], &["--bin", "rnote"]);
     }
+    (dir.join("rnote-engine"), dir.join("rnote-mcp"))
+}
+
+fn build(dir: &Path, packages: &[&str], args: &[&str]) {
+    let mut c = Command::new(option_env!("CARGO").unwrap_or("cargo"));
+    c.args(["build", "-q"]);
+    for p in packages {
+        c.args(["-p", p]);
+    }
+    c.args(args);
     if dir.ends_with("release") {
         c.arg("--release");
     }
     assert!(
         c.status().unwrap().success(),
-        "building the binaries failed"
+        "building {packages:?} failed"
     );
-    (dir.join("rnote-engine"), dir.join("rnote-mcp"))
 }
 
 /// CPU time (user plus system) of process `pid`, in ns.
