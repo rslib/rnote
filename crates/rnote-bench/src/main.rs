@@ -128,17 +128,15 @@ fn rss(pid: u32) -> u64 {
 
 #[cfg(target_os = "linux")]
 fn cpu_ns(pid: u32) -> u64 {
-    // schedstat counts ns on CPU per thread; /proc/<pid>/stat has only 10 ms ticks.
-    let mut ns = 0;
-    for t in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
-        let s = std::fs::read_to_string(t.unwrap().path().join("schedstat")).unwrap_or_default();
-        ns += s
-            .split_whitespace()
-            .next()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
-    }
-    ns
+    // The process clock keeps the time of threads that ended, which a sum over
+    // /proc/<pid>/task loses. /proc/<pid>/stat has only 10 ms ticks.
+    let mut clock: libc::clockid_t = 0;
+    let rc = unsafe { libc::clock_getcpuclockid(pid as i32, &mut clock) };
+    assert_eq!(rc, 0, "clock_getcpuclockid {pid}");
+    let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::clock_gettime(clock, &mut t) };
+    assert_eq!(rc, 0, "clock_gettime {pid}");
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
 #[cfg(target_os = "linux")]
