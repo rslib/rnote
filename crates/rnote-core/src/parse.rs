@@ -40,6 +40,18 @@ pub enum PropValue {
     Null,
 }
 
+impl PropValue {
+    /// The value as one string: a list joined with `, ` and nothing for `Null`.
+    pub fn to_text(&self) -> String {
+        match self {
+            PropValue::Text(s) | PropValue::Number(s) => s.clone(),
+            PropValue::Bool(b) => b.to_string(),
+            PropValue::List(items) => items.join(", "),
+            PropValue::Null => String::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
     /// The note part as written, such as `Folder/Note` or `paper.pdf`; empty for `[[#heading]]`.
@@ -362,12 +374,7 @@ fn yaml_scalar_string(v: &Yaml) -> Option<String> {
 }
 
 fn yaml_value_string(v: &Yaml) -> String {
-    match yaml_prop_value(v) {
-        PropValue::Text(s) | PropValue::Number(s) => s,
-        PropValue::Bool(b) => if b { "true" } else { "false" }.to_string(),
-        PropValue::List(l) => l.join(", "),
-        PropValue::Null => String::new(),
-    }
+    yaml_prop_value(v).to_text()
 }
 
 fn yaml_prop_value(v: &Yaml) -> PropValue {

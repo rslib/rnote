@@ -2,7 +2,10 @@
 
 use std::cmp::Ordering;
 
-const DEFAULT_LIMIT: usize = 50;
+use crate::parse::parse_front_matter;
+use crate::props::{PropNode, PropScalar, parse_front_matter_tree, scalar_from_input};
+use crate::task::{TaskPriority, TaskStatus};
+
 const MIN_LIMIT: usize = 1;
 const MAX_LIMIT: usize = 500;
 const DEFAULT_COLUMNS: [&str; 4] = ["title", "status", "priority", "deadline"];
@@ -49,7 +52,7 @@ pub fn parse_query_spec(src: &str) -> QuerySpec {
         filters: Vec::new(),
         columns: DEFAULT_COLUMNS.iter().map(|s| (*s).to_string()).collect(),
         sort_by: None,
-        limit: DEFAULT_LIMIT,
+        limit: MAX_LIMIT,
     };
 
     for raw in src.lines() {
@@ -98,25 +101,29 @@ pub fn evaluate_query(spec: &QuerySpec, notes: &[QueryNote]) -> Vec<QueryRow> {
 
 /// Like [`evaluate_query`], with the count of notes that matched before `spec.limit` cut them.
 pub fn evaluate_query_counted(spec: &QuerySpec, notes: &[QueryNote]) -> (Vec<QueryRow>, usize) {
-    let mut matched: Vec<&QueryNote> = notes
-        .iter()
-        .filter(|note| spec.filters.iter().all(|f| matches_filter(note, f)))
-        .collect();
-
     let (sort_col, ascending) = spec
         .sort_by
         .as_ref()
         .map_or(("title", true), |(col, asc)| (col.as_str(), *asc));
+    let mut matched: Vec<(Option<SortKey>, &QueryNote)> = notes
+        .iter()
+        .filter(|note| spec.filters.iter().all(|f| matches_filter(note, f)))
+        .map(|note| {
+            (
+                SortKey::new(sort_col, &note_column_value(note, sort_col)),
+                note,
+            )
+        })
+        .collect();
 
-    matched.sort_by(|a, b| {
-        let av = note_column_value(a, sort_col).to_lowercase();
-        let bv = note_column_value(b, sort_col).to_lowercase();
-        let ord = if ascending { av.cmp(&bv) } else { bv.cmp(&av) };
-        if ord == Ordering::Equal {
-            a.path.cmp(&b.path)
-        } else {
-            ord
-        }
+    matched.sort_by(|(ak, a), (bk, b)| {
+        let ord = match (ak, bk) {
+            (Some(ak), Some(bk)) if ascending => ak.cmp(bk),
+            (Some(ak), Some(bk)) => bk.cmp(ak),
+            // Notes without a value go last in both directions.
+            _ => bk.is_some().cmp(&ak.is_some()),
+        };
+        ord.then_with(|| a.path.cmp(&b.path))
     });
 
     let total = matched.len();
@@ -124,7 +131,7 @@ pub fn evaluate_query_counted(spec: &QuerySpec, notes: &[QueryNote]) -> (Vec<Que
 
     let rows = matched
         .into_iter()
-        .map(|note| QueryRow {
+        .map(|(_, note)| QueryRow {
             path: note.path.clone(),
             cells: spec
                 .columns
@@ -134,6 +141,188 @@ pub fn evaluate_query_counted(spec: &QuerySpec, notes: &[QueryNote]) -> (Vec<Que
         })
         .collect();
     (rows, total)
+}
+
+/// `source` with its table sorted by `column`: the last `sort:` line changes, or a new one goes
+/// at the end, with a line break after it when `source` ends with one. `None` when no `sort:` line can name the column.
+pub fn set_query_sort(source: &str, column: &str, ascending: bool) -> Option<String> {
+    let quote = if column.contains('"') { '\'' } else { '"' };
+    let plain = !column.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\''));
+    let name = if plain {
+        column.to_string()
+    } else {
+        format!("{quote}{column}{quote}")
+    };
+    let line = format!("sort: {name}{}", if ascending { "" } else { " desc" });
+    let nl = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut at = 0;
+    let mut old = None;
+    for raw in source.split_inclusive('\n') {
+        let text = raw.trim();
+        if let Some(rest) = strip_directive(text, "sort:") {
+            let start = at + raw.len() - raw.trim_start().len();
+            // What follows a `#` is a note of the user and stays.
+            let (_, tail) = crate::task::split_yaml_comment(rest);
+            let note = tail.find(" #").map_or(0, |i| tail.len() - i);
+            old = Some(start..start + text.len() - note);
+        }
+        at += raw.len();
+    }
+    let mut out = source.to_string();
+    match old {
+        Some(range) => out.replace_range(range, &line),
+        None => {
+            if !out.is_empty() && !out.ends_with('\n') {
+                out.push_str(nl);
+            }
+            out.push_str(&line);
+            if source.ends_with('\n') {
+                out.push_str(nl);
+            }
+        }
+    }
+    (parse_query_spec(&out).sort_by == Some((column.to_string(), ascending))).then_some(out)
+}
+
+/// True when a cell of `column` shows a property, which [`cell_edit`] can change.
+pub fn is_property_column(column: &str) -> bool {
+    !["title", "path", "tags"]
+        .iter()
+        .any(|c| column.eq_ignore_ascii_case(c))
+}
+
+/// Why a cell edit writes nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellRefusal {
+    /// The property no longer reads what the cell showed.
+    Changed,
+    /// The value does not fit in one line of text, such as a map or a list of lists.
+    Complex,
+}
+
+/// The property to set, or to remove when the node is `None`.
+pub type CellEdit = (String, Option<PropNode>);
+
+/// What typing `typed` over a cell of `column` that showed `was` does to the note `text`.
+/// Empty text removes the property. A list takes its items with commas between them, and
+/// text that only looks like a number stays text. `Ok(None)` when nothing changes.
+pub fn cell_edit(
+    text: &str,
+    column: &str,
+    was: &str,
+    typed: &str,
+) -> Result<Option<CellEdit>, CellRefusal> {
+    let typed = typed.trim();
+    if typed == was.trim() {
+        return Ok(None);
+    }
+    let shown = parse_front_matter(text)
+        .into_iter()
+        .find(|p| p.key.eq_ignore_ascii_case(column))
+        .map(|p| p.value.to_text());
+    if shown.as_deref().unwrap_or_default() != was {
+        return Err(CellRefusal::Changed);
+    }
+    let old = parse_front_matter_tree(text)
+        .into_iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(column));
+    let Some((key, old)) = old else {
+        return Ok(Some((
+            column.to_string(),
+            Some(PropNode::Scalar(scalar_from_input(typed))),
+        )));
+    };
+    let new = match &old {
+        PropNode::Map(_) => return Err(CellRefusal::Complex),
+        PropNode::Scalar(PropScalar::Text(t)) if t.trim_end().contains(['\n', '\r']) => {
+            return Err(CellRefusal::Complex);
+        }
+        PropNode::Scalar(old) => PropNode::Scalar(scalar_like(typed, Some(old))),
+        PropNode::List(items) => {
+            let mut kept = Vec::with_capacity(items.len());
+            for item in items {
+                let PropNode::Scalar(scalar) = item else {
+                    return Err(CellRefusal::Complex);
+                };
+                let shown = scalar.to_text();
+                if shown.trim().is_empty() || shown.contains([',', '\n', '\r']) {
+                    return Err(CellRefusal::Complex);
+                }
+                kept.push((shown.trim().to_string(), scalar));
+            }
+            let parts = typed.split(',').map(str::trim).filter(|s| !s.is_empty());
+            let like = kept.first().map(|(_, s)| *s);
+            // Each old item is used once, so `1` and `"1"` both keep their type.
+            let new = parts.map(|part| {
+                let same = kept.iter().position(|(shown, _)| shown == part);
+                PropNode::Scalar(match same {
+                    Some(i) => kept.remove(i).1.clone(),
+                    None => scalar_like(part, like),
+                })
+            });
+            PropNode::List(new.collect())
+        }
+    };
+    let empty = typed.is_empty() || matches!(&new, PropNode::List(items) if items.is_empty());
+    Ok(Some((key, (!empty).then_some(new))))
+}
+
+/// `typed` as a scalar, kept as text when the value it replaces was quoted text such as `"01"`.
+fn scalar_like(typed: &str, old: Option<&PropScalar>) -> PropScalar {
+    match old {
+        Some(PropScalar::Text(t)) if !matches!(scalar_from_input(t), PropScalar::Text(_)) => {
+            PropScalar::Text(typed.to_string())
+        }
+        _ => scalar_from_input(typed),
+    }
+}
+
+/// What a value sorts by: a task word by its rank, then a number by its size, then text.
+#[derive(Debug, PartialEq)]
+enum SortKey {
+    Rank(u8),
+    Number(f64),
+    Text(String),
+}
+
+impl SortKey {
+    /// `None` for an empty value.
+    fn new(column: &str, value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.is_empty() {
+            return None;
+        }
+        let rank = if column.eq_ignore_ascii_case("priority") {
+            TaskPriority::parse(value).map(|p| p as u8)
+        } else if column.eq_ignore_ascii_case("status") {
+            TaskStatus::parse(value).map(|s| s as u8)
+        } else {
+            None
+        };
+        let number = || value.parse::<f64>().ok().filter(|n| n.is_finite());
+        Some(match rank {
+            Some(rank) => Self::Rank(rank),
+            None => number().map_or_else(|| Self::Text(value.to_lowercase()), Self::Number),
+        })
+    }
+
+    fn cmp(&self, other: &Self) -> Ordering {
+        let kind = |k: &Self| match k {
+            Self::Rank(_) => 0,
+            Self::Number(_) => 1,
+            Self::Text(_) => 2,
+        };
+        match (self, other) {
+            (Self::Rank(a), Self::Rank(b)) => a.cmp(b),
+            (Self::Number(a), Self::Number(b)) => a.total_cmp(b),
+            (Self::Text(a), Self::Text(b)) => a.cmp(b),
+            _ => kind(self).cmp(&kind(other)),
+        }
+    }
 }
 
 fn strip_directive<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
@@ -385,7 +574,7 @@ mod tests {
             spec.columns,
             vec!["title", "status", "priority", "deadline"]
         );
-        assert_eq!(spec.limit, 50);
+        assert_eq!(spec.limit, 500);
         assert_eq!(spec.sort_by, None);
         assert_eq!(
             spec.filters,
@@ -487,6 +676,144 @@ limit: 9999
         assert_eq!(rows, evaluate_query(&spec, &notes));
         let none = parse_query_spec("tag:nothing");
         assert_eq!(evaluate_query_counted(&none, &notes), (vec![], 0));
+    }
+
+    fn order(column: &str, values: &[&str], src: &str) -> Vec<String> {
+        let notes: Vec<_> = values
+            .iter()
+            .map(|v| QueryNote {
+                path: format!("{v}.md"),
+                title: (*v).into(),
+                props: vec![(column.into(), v.trim_end_matches('_').into())],
+                tags: vec![],
+            })
+            .collect();
+        let rows = evaluate_query(&parse_query_spec(src), &notes);
+        rows.into_iter().map(|r| r.cells[0].clone()).collect()
+    }
+
+    #[test]
+    fn sorts_numbers_by_size_task_words_by_rank_and_empty_values_last() {
+        let years = ["10", "9", "_", "-1.5", "n/a"];
+        assert_eq!(
+            order("n", &years, "sort: n"),
+            ["-1.5", "9", "10", "n/a", "_"]
+        );
+        assert_eq!(
+            order("n", &years, "sort: n desc"),
+            ["n/a", "10", "9", "-1.5", "_"]
+        );
+        let words = ["low", "urgent", "medium", "_", "high"];
+        assert_eq!(
+            order("priority", &words, "sort: priority"),
+            ["urgent", "high", "medium", "low", "_"]
+        );
+        let words = ["done", "todo", "open", "in-progress", "backlog"];
+        assert_eq!(
+            order("status", &words, "sort: status"),
+            ["backlog", "todo", "in-progress", "done", "open"]
+        );
+    }
+
+    #[test]
+    fn a_new_sort_replaces_the_last_sort_line_or_goes_at_the_end() {
+        let set = |src, col, asc| set_query_sort(src, col, asc).unwrap();
+        assert_eq!(set("", "year", true), "sort: year");
+        assert_eq!(set("tag:a", "year", false), "tag:a\nsort: year desc");
+        assert_eq!(set("tag:a\n", "year", true), "tag:a\nsort: year\n");
+        assert_eq!(
+            set(
+                "sort: x\r\n  SORT: title desc\r\nlimit: 5",
+                "due date",
+                true
+            ),
+            "sort: x\r\n  sort: \"due date\"\r\nlimit: 5"
+        );
+        assert_eq!(set("a\r\nb\r\n", "x", true), "a\r\nb\r\nsort: x\r\n");
+        assert_eq!(set("a\r\nb", "x", true), "a\r\nb\r\nsort: x");
+        assert_eq!(
+            set("sort: title desc # mine", "year", true),
+            "sort: year # mine"
+        );
+        assert_eq!(
+            set("sort: \"a # b\" # mine", "year", false),
+            "sort: year desc # mine"
+        );
+        assert_eq!(
+            set("sort: title # don't \"lose\" it", "year", true),
+            "sort: year # don't \"lose\" it"
+        );
+        assert_eq!(set("sort: 'a'' # b' # c", "x", true), "sort: x # c");
+        assert_eq!(set("", "a\"b c", true), "sort: 'a\"b c'");
+        assert_eq!(set_query_sort("", "a\"b' c", true), None);
+        assert_eq!(set_query_sort("", "a \\b", true), None);
+    }
+
+    #[test]
+    fn a_cell_edit_keeps_the_type_and_the_key_of_the_property() {
+        let text =
+            "---\nStatus: open\ncode: \"01\"\nyear: 2024\nnote:\nlabels: [ui, \"7\", 8]\n---\nx\n";
+        let edit = |col: &str, was: &str, typed: &str| cell_edit(text, col, was, typed);
+        let one = |s| Some(PropNode::Scalar(s));
+        let t = |s: &str| PropScalar::Text(s.into());
+        let n = |s: &str| PropScalar::Number(s.into());
+        assert_eq!(edit("status", "open", " open "), Ok(None));
+        assert_eq!(
+            edit("status", "open", "done"),
+            Ok(Some(("Status".into(), one(t("done")))))
+        );
+        assert_eq!(
+            edit("code", "01", "02"),
+            Ok(Some(("code".into(), one(t("02")))))
+        );
+        assert_eq!(
+            edit("year", "2024", "2025"),
+            Ok(Some(("year".into(), one(n("2025")))))
+        );
+        assert_eq!(edit("year", "2024", ""), Ok(Some(("year".into(), None))));
+        assert_eq!(
+            edit("note", "", "a, b"),
+            Ok(Some(("note".into(), one(t("a, b")))))
+        );
+        assert_eq!(
+            edit("effort", "", "2h"),
+            Ok(Some(("effort".into(), one(t("2h")))))
+        );
+        let list = [t("ui"), t("7"), n("8"), t("new")].map(PropNode::Scalar);
+        assert_eq!(
+            edit("labels", "ui, 7, 8", "ui, 7,, 8, new"),
+            Ok(Some(("labels".into(), Some(PropNode::List(list.into())))))
+        );
+        assert_eq!(
+            edit("labels", "ui, 7, 8", " , "),
+            Ok(Some(("labels".into(), None)))
+        );
+        let twins = "---\nx: [1, \"1\", old]\n---\n";
+        let list = [n("1"), t("1"), t("new")].map(PropNode::Scalar);
+        assert_eq!(
+            cell_edit(twins, "x", "1, 1, old", "1, 1, new"),
+            Ok(Some(("x".into(), Some(PropNode::List(list.into())))))
+        );
+        assert_eq!(edit("year", "2023", "2025"), Err(CellRefusal::Changed));
+        assert_eq!(edit("effort", "1h", "2h"), Err(CellRefusal::Changed));
+    }
+
+    #[test]
+    fn a_cell_edit_refuses_what_one_line_of_text_would_damage() {
+        let text = "---\nauthors:\n  - \"Smith, Ann\"\n  - Bo\nmeta:\n  k: v\ndeep: [[a], b]\nlong: |\n  one\n  two\n---\n";
+        for (col, _) in parse_front_matter_tree(text) {
+            let was = parse_front_matter(text)
+                .into_iter()
+                .find(|p| p.key == col)
+                .map(|p| p.value.to_text())
+                .unwrap();
+            assert_eq!(
+                cell_edit(text, &col, &was, "x"),
+                Err(CellRefusal::Complex),
+                "{col}"
+            );
+        }
+        assert!(is_property_column("status") && !is_property_column("Tags"));
     }
 
     trait RowExt {

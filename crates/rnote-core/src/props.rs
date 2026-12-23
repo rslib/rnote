@@ -16,6 +16,17 @@ pub enum PropScalar {
     Null,
 }
 
+impl PropScalar {
+    /// The value without quotes; nothing for `Null`.
+    pub fn to_text(&self) -> String {
+        match self {
+            PropScalar::Text(s) | PropScalar::Number(s) => s.clone(),
+            PropScalar::Bool(b) => b.to_string(),
+            PropScalar::Null => String::new(),
+        }
+    }
+}
+
 /// Recursive front matter value node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PropNode {

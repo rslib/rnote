@@ -48,8 +48,8 @@ pub use props::{
     push_list_item, remove_prop_at, scalar_from_input, set_prop_at,
 };
 pub use query_block::{
-    QueryFilter, QueryNote, QueryRow, QuerySpec, evaluate_query, evaluate_query_counted,
-    parse_query_spec,
+    CellEdit, CellRefusal, QueryFilter, QueryNote, QueryRow, QuerySpec, cell_edit, evaluate_query,
+    evaluate_query_counted, is_property_column, parse_query_spec, set_query_sort,
 };
 pub use resolve::{Resolution, link_key, link_matches, name_key, note_key, pick, strip_md};
 pub use scan::split_alias;
