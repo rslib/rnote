@@ -338,6 +338,7 @@ impl<'a> FrontMatterDoc<'a> {
 
     /// Re-emits only `root_key` and splices it into `self.body`, keeping all
     /// unrelated top-level keys, comments, anchors, quotes, and numbers verbatim.
+    /// A comment on the first line of `root_key` stays too.
     fn render_spliced(self, root_key: &str) -> String {
         let bom = if self.has_bom { "\u{feff}" } else { "" };
         if self.entries.is_empty() {
@@ -352,7 +353,12 @@ impl<'a> FrontMatterDoc<'a> {
 
         let new_body = match (found, updated) {
             (Some((_, span)), Some((_, val))) => {
-                let emitted = emit_yaml_map_nl(&[(root_key.to_string(), val.clone())], self.nl);
+                let mut emitted = emit_yaml_map_nl(&[(root_key.to_string(), val.clone())], self.nl);
+                if let Some(comment) = first_line_comment(&self.body[span.clone()])
+                    && let Some(end) = emitted.find(self.nl)
+                {
+                    emitted.insert_str(end, &format!(" {comment}"));
+                }
                 format!(
                     "{}{}{}",
                     &self.body[..span.start],
@@ -384,6 +390,16 @@ impl<'a> FrontMatterDoc<'a> {
             self.nl, self.closing_nl, self.rest
         )
     }
+}
+
+/// The `# comment` after the value on the first line of an entry.
+fn first_line_comment(entry: &str) -> Option<&str> {
+    let line = entry.lines().next()?;
+    // A `#` inside quotes leaves text before it that does not parse.
+    line.match_indices([' ', '\t'])
+        .map(|(i, _)| line.split_at(i + 1))
+        .find(|(before, rest)| rest.starts_with('#') && Yaml::load_from_str(before).is_ok())
+        .map(|(_, comment)| comment.trim_end())
 }
 
 fn top_level_entry_spans(body: &str) -> Vec<(String, std::ops::Range<usize>)> {
@@ -1108,6 +1124,27 @@ Body
         let mid = "---\na: 1\n\n# about b\nb: 2\n---\nBody\n";
         let mid_edited = set_prop_at(mid, &[PropStep::Key("a".into())], p_text("x"));
         assert_eq!(mid_edited, "---\na: x\n\n# about b\nb: 2\n---\nBody\n");
+
+        // A comment on the edited line stays, and a `#` inside a value is not one.
+        for (old, new) in [
+            ("a: 1 # why", "a: x # why"),
+            ("a: \"b # c\" # don't", "a: x # don't"),
+            ("a: # why\n  - b", "a: x # why"),
+            ("a: [b, c] # why", "a: x # why"),
+            ("a: 'it''s # b' # why", "a: x # why"),
+            ("a: [\"b # c\"] # why", "a: x # why"),
+            ("a: 1\t# why", "a: x # why"),
+            ("a: [\"b # c\"]", "a: x"),
+            ("a: \"b # c\"", "a: x"),
+            ("a: b#c", "a: x"),
+        ] {
+            let edited = set_prop_at(
+                &format!("---\r\n{old}\r\nz: 1\r\n---\r\n"),
+                &[PropStep::Key("a".into())],
+                p_text("x"),
+            );
+            assert_eq!(edited, format!("---\r\n{new}\r\nz: 1\r\n---\r\n"));
+        }
 
         // Editing an anchored key falls back safely so aliases elsewhere remain valid YAML.
         let anchored = "---\na: &x 1\nb: *x\n---\nBody\n";
