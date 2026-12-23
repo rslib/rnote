@@ -155,10 +155,16 @@ async fn an_agent_works_a_vault_over_mcp() {
     ] {
         assert!(tools.iter().any(|n| n == t), "missing tool {t}");
     }
-    assert!(!sock.exists(), "the engine ran before the first call");
+    let start = Instant::now();
+    while !sock.exists() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "initialize did not start the engine"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 
     let list = a.ok("list", json!({})).await;
-    assert!(sock.exists(), "the first call did not start the engine");
     assert_eq!(paths(&list, "path"), ["a.md", "b.md"]);
 
     a.ok(
