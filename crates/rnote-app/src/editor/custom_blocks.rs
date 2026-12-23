@@ -4,18 +4,22 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
 
+use gpui_kit::component::input::{Enter, Escape, IndentInline, Input, InputState, OutdentInline};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, BorderStyle, Bounds, ContentMask, CursorStyle, Hsla, MouseButton, PathBuilder,
-    Pixels, Point, SharedString, Window, canvas, div, img, point, px, quad, transparent_black,
+    AnyElement, App, BorderStyle, Bounds, ContentMask, CursorStyle, Entity, Hsla, MouseButton,
+    MouseDownEvent, PathBuilder, Pixels, Point, SharedString, Window, canvas, div, img, point, px,
+    quad, transparent_black,
 };
 use rnote_core::{
     CustomBlockOutput, DiagramEdge, DiagramNode, EdgeStyle, MermaidLayout, NodeShape, QueryNote,
-    QueryRow, ShapeKind, evaluate_query_counted, layout_mermaid, parse_query_spec,
+    QueryRow, ShapeKind, evaluate_query_counted, is_property_column, layout_mermaid,
+    parse_query_spec,
 };
 use rnote_pdf::{HighlightColor, HighlightKind};
 use tokio::sync::mpsc::UnboundedSender;
@@ -35,6 +39,8 @@ const MERMAID_PAD: f32 = 12.0;
 const HEAD_H: f32 = 26.0;
 const ROW_H: f32 = 24.0;
 const FOOT_H: f32 = 24.0;
+/// The hairline over a table's head.
+const TABLE_LINE: f32 = 1.0;
 /// The most table rows a block draws.
 const TABLE_ROWS: usize = 10;
 const TYPST_LINE_H: f32 = 18.0;
@@ -174,7 +180,11 @@ pub enum RenderedBlock {
     Mermaid(Rc<MermaidLayout>),
     Table {
         columns: Vec<String>,
-        rows: Vec<QueryRow>,
+        rows: Rc<[QueryRow]>,
+        /// The column the rows go by, and `true` for ascending.
+        sort: (String, bool),
+        /// Shows all the rows and not only the first ten.
+        expanded: bool,
         /// The notes that matched, before the block's limit cut them.
         total: usize,
         /// The vault's note count when it is too big to have been read whole.
@@ -244,7 +254,9 @@ impl BlockRenderer for QueryRenderer {
             total,
             truncated_vault: ctx.truncated,
             columns: spec.columns,
-            rows,
+            rows: rows.into(),
+            sort: spec.sort_by.unwrap_or_else(|| ("title".into(), true)),
+            expanded: false,
         }
     }
 
@@ -549,7 +561,18 @@ fn cache_key(
     rnote_core::hash(&buf)
 }
 
-/// The px a block takes: a diagram between 80 and 360, a table of at most ten rows and
+/// How many of `rows` rows a table draws.
+pub fn shown_rows(rows: usize, expanded: bool) -> usize {
+    if expanded { rows } else { rows.min(TABLE_ROWS) }
+}
+
+/// Where row `row` of a table is, in px from the top of its block.
+pub fn row_span(row: usize) -> Range<f32> {
+    let top = TABLE_LINE + HEAD_H + row as f32 * ROW_H;
+    top..top + ROW_H
+}
+
+/// The px a block takes: a diagram between 80 and 360, a table of ten rows or all and
 /// the rest by line, item or pair count.
 pub fn rendered_height(block: &RenderedBlock) -> f32 {
     match block {
@@ -560,15 +583,16 @@ pub fn rendered_height(block: &RenderedBlock) -> f32 {
             rows,
             total,
             truncated_vault,
+            expanded,
             ..
         } => {
-            let shown = rows.len().clamp(1, TABLE_ROWS);
-            let foot = if table_foot(rows.len(), *total, *truncated_vault).is_some() {
+            let shown = shown_rows(rows.len(), *expanded).max(1);
+            let foot = if table_foot(rows.len(), *total, *truncated_vault, *expanded).is_some() {
                 FOOT_H
             } else {
                 0.0
             };
-            HEAD_H + shown as f32 * ROW_H + foot
+            2.0 * TABLE_LINE + HEAD_H + shown as f32 * ROW_H + foot
         }
         RenderedBlock::Typst {
             preview_lines,
@@ -647,10 +671,46 @@ pub type OpenRow = Rc<dyn Fn(String, bool, &mut App)>;
 /// Called when a click on a block, other than on a linked row, asks to edit the source.
 pub type EditSource = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// The element of `block`: flat, with hairline borders.
+/// What the user does in a query table. A `column` counts from 0 in the table's columns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TableAction {
+    /// A click on a column head.
+    Sort { column: usize },
+    /// A click on the footer.
+    ToggleRows,
+    /// A click on a property cell of the note at `path`.
+    Edit { path: String, column: usize },
+    /// Writes the open cell and closes it, then opens another one for a `step`.
+    Commit { step: CellStep },
+    /// Closes the open cell and writes nothing.
+    Cancel,
+}
+
+/// Which cell opens after one is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CellStep {
+    None,
+    Next,
+    Previous,
+}
+
+pub type TableAct = Rc<dyn Fn(TableAction, &mut Window, &mut App)>;
+
+/// What makes a query table editable.
+pub struct TableUi {
+    pub act: TableAct,
+    /// The note path and column of the open cell, with its field.
+    pub editing: Option<(String, usize, Entity<InputState>)>,
+    /// The part of the block in view, in px from its top. Rows outside it are not drawn.
+    pub view: Range<f32>,
+}
+
+/// The element of `block`: flat, with hairline borders. A query table without a `table`
+/// is read-only, and a click on its row opens the note.
 pub fn element(
     block: &RenderedBlock,
     st: &BlockStyle,
+    table: Option<TableUi>,
     open: OpenRow,
     edit: EditSource,
 ) -> AnyElement {
@@ -670,8 +730,15 @@ pub fn element(
             rows,
             total,
             truncated_vault,
+            sort,
+            expanded,
         } => {
-            let foot = table_foot(rows.len(), *total, *truncated_vault);
+            let foot = table_foot(rows.len(), *total, *truncated_vault, *expanded);
+            if let Some(ui) = table {
+                let shown = &rows[..shown_rows(rows.len(), *expanded)];
+                let foot = foot.map(|text| (text, rows.len() > TABLE_ROWS, *expanded));
+                return query_table_el(frame, columns, shown, sort, foot, st, ui, open);
+            }
             let rows = rows
                 .iter()
                 .map(|r| (Some(r.path.as_str()), r.cells.as_slice()));
@@ -785,7 +852,7 @@ fn script_el(
             rows,
             links,
         } => {
-            let foot = table_foot(rows.len(), rows.len(), None);
+            let foot = table_foot(rows.len(), rows.len(), None, false);
             let rows = rows.iter().enumerate().map(|(i, cells)| {
                 let link = links.get(i).and_then(|l| l.as_deref());
                 (link, cells.as_slice())
@@ -1002,12 +1069,187 @@ fn table_el<'a>(
         .into_any_element()
 }
 
+/// A query table whose cells edit the properties of the notes. `foot` is its text, whether
+/// it can show more or fewer rows, and whether it shows them all.
+#[allow(clippy::too_many_arguments)]
+fn query_table_el(
+    frame: gpui_kit::Stateful<gpui_kit::Div>,
+    columns: &[String],
+    rows: &[QueryRow],
+    sort: &(String, bool),
+    foot: Option<(String, bool, bool)>,
+    st: &BlockStyle,
+    ui: TableUi,
+    open: OpenRow,
+) -> AnyElement {
+    let p = st.p;
+    let slot = || {
+        div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .flex()
+            .items_center()
+            .pr(px(CELL_PAD))
+    };
+    let run = |action: TableAction| {
+        let act = ui.act.clone();
+        move |_: &MouseDownEvent, window: &mut Window, cx: &mut App| {
+            act(action.clone(), window, cx);
+            cx.stop_propagation();
+        }
+    };
+    let heads = columns.iter().enumerate().map(|(column, name)| {
+        let arrow = match sort {
+            (by, up) if by.eq_ignore_ascii_case(name) => {
+                if *up {
+                    " \u{2191}"
+                } else {
+                    " \u{2193}"
+                }
+            }
+            _ => "",
+        };
+        slot()
+            .debug_selector(move || format!("block-head-{column}"))
+            .cursor(CursorStyle::PointingHand)
+            .hover(move |d| d.text_color(fill(p.ink)))
+            .on_mouse_down(MouseButton::Left, run(TableAction::Sort { column }))
+            .child(
+                div()
+                    .truncate()
+                    .child(format!("{}{arrow}", one_line(&name.to_uppercase()))),
+            )
+    });
+    let head = small(st)
+        .h(px(HEAD_H))
+        .flex()
+        .items_center()
+        .px(px(CELL_PAD))
+        .children(heads);
+
+    let row_at = |y: f32| ((y - TABLE_LINE - HEAD_H) / ROW_H).max(0.0) as usize;
+    let last = (row_at(ui.view.end) + 1).min(rows.len());
+    let first = row_at(ui.view.start).min(last);
+    let body = rows[first..last].iter().enumerate().map(|(i, row)| {
+        let i = first + i;
+        let cells = row.cells.iter().enumerate().map(|(column, text)| {
+            let cell = slot().debug_selector(move || format!("block-cell-{i}-{column}"));
+            if let Some((path, at, input)) = &ui.editing
+                && *at == column
+                && *path == row.path
+            {
+                return cell_input(cell, input, ui.act.clone(), p);
+            }
+            let (open, path) = (open.clone(), row.path.clone());
+            let act = ui.act.clone();
+            let edits = is_property_column(&columns[column]);
+            cell.cursor(if edits {
+                CursorStyle::IBeam
+            } else {
+                CursorStyle::PointingHand
+            })
+            .hover(move |d| d.bg(tint(p.ink, 0.04)))
+            .on_mouse_down(MouseButton::Left, move |e, window, cx| {
+                let path = path.clone();
+                if edits && !e.modifiers.platform {
+                    act(TableAction::Edit { path, column }, window, cx);
+                } else {
+                    open(path, e.modifiers.platform, cx);
+                }
+                cx.stop_propagation();
+            })
+            .child(div().truncate().child(one_line(text)))
+            .into_any_element()
+        });
+        cell_row()
+            .debug_selector(move || format!("block-row-{i}"))
+            .children(cells)
+    });
+    let space = |rows: usize| div().flex_none().h(px(rows as f32 * ROW_H));
+    let foot = foot.map(|(text, toggles, expanded)| {
+        if !toggles {
+            return foot_row(st, text);
+        }
+        let more = if expanded { "Show less" } else { "Show all" };
+        foot_row(st, format!("{text} \u{b7} {more}"))
+            .debug_selector(|| "block-foot".into())
+            .cursor(CursorStyle::PointingHand)
+            .hover(move |d| d.text_color(fill(p.ink)))
+            .on_mouse_down(MouseButton::Left, run(TableAction::ToggleRows))
+    });
+    frame
+        .border_t_1()
+        .border_b_1()
+        .border_color(fill(p.hairline))
+        .font_family(st.ui.clone())
+        .text_size(px(SMALL_PX))
+        .text_color(fill(p.ink))
+        .child(head)
+        .child(space(first))
+        .children(body)
+        .child(space(rows.len() - last))
+        .when(rows.is_empty(), |d| {
+            d.child(empty_row(st, "No matching notes"))
+        })
+        .children(foot)
+        .into_any_element()
+}
+
+/// The open cell: a field that Return, Tab and Shift+Tab write and Escape drops.
+fn cell_input(
+    cell: gpui_kit::Div,
+    input: &Entity<InputState>,
+    act: TableAct,
+    p: Palette,
+) -> AnyElement {
+    let on = |action: TableAction| {
+        let act = act.clone();
+        move |window: &mut Window, cx: &mut App| {
+            act(action.clone(), window, cx);
+            cx.stop_propagation();
+        }
+    };
+    let enter = on(TableAction::Commit {
+        step: CellStep::None,
+    });
+    let next = on(TableAction::Commit {
+        step: CellStep::Next,
+    });
+    let previous = on(TableAction::Commit {
+        step: CellStep::Previous,
+    });
+    let cancel = on(TableAction::Cancel);
+    cell.bg(tint(p.ink, 0.08))
+        .capture_action(move |_: &Enter, window, cx| enter(window, cx))
+        .capture_action(move |_: &IndentInline, window, cx| next(window, cx))
+        .capture_action(move |_: &OutdentInline, window, cx| previous(window, cx))
+        .capture_action(move |_: &Escape, window, cx| cancel(window, cx))
+        // A click in the field must not reach the block, which would show its source.
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .child(
+            Input::new(input)
+                .appearance(false)
+                .bordered(false)
+                .focus_bordered(false)
+                .p_0()
+                .text_size(px(SMALL_PX))
+                .text_color(fill(p.ink)),
+        )
+        .into_any_element()
+}
+
 /// The footer line of a table that shows `rows_len` rows of `total` matches, or `None`
 /// when it shows them all from a vault that was read whole.
-fn table_foot(rows_len: usize, total: usize, truncated_vault: Option<usize>) -> Option<String> {
-    let shown = rows_len.min(TABLE_ROWS);
+fn table_foot(
+    rows_len: usize,
+    total: usize,
+    truncated_vault: Option<usize>,
+    expanded: bool,
+) -> Option<String> {
+    let shown = shown_rows(rows_len, expanded);
     let mut parts = Vec::new();
-    if shown < total {
+    if shown < total || shown > TABLE_ROWS {
         parts.push(format!("Showing {shown} of {total}"));
     }
     if let Some(n) = truncated_vault {
@@ -1352,6 +1594,7 @@ mod tests {
             rows,
             total,
             truncated_vault,
+            ..
         } = c.get(&r, "query", src, &ctx(&notes, 1)).unwrap()
         else {
             panic!("a table");
@@ -1388,12 +1631,12 @@ mod tests {
         };
         assert_eq!((rows.len(), total, truncated_vault), (2, 3, Some(9000)));
         assert_eq!(
-            table_foot(rows.len(), total, truncated_vault).as_deref(),
+            table_foot(rows.len(), total, truncated_vault, false).as_deref(),
             Some("Showing 2 of 3 \u{b7} Only part of the vault's 9000 notes was read")
         );
-        assert_eq!(table_foot(3, 3, None), None);
+        assert_eq!(table_foot(3, 3, None, false), None);
         assert_eq!(
-            table_foot(30, 30, None).as_deref(),
+            table_foot(30, 30, None, false).as_deref(),
             Some("Showing 10 of 30")
         );
     }
@@ -1492,11 +1735,13 @@ mod tests {
 
         let empty = RenderedBlock::Table {
             columns: vec!["title".into()],
-            rows: vec![],
+            rows: Rc::from([]),
             total: 0,
             truncated_vault: None,
+            sort: ("title".into(), true),
+            expanded: false,
         };
-        assert_eq!(rendered_height(&empty), HEAD_H + ROW_H);
+        assert_eq!(rendered_height(&empty), 2.0 * TABLE_LINE + HEAD_H + ROW_H);
         let row = |i: usize| QueryRow {
             path: format!("{i}.md"),
             cells: vec![i.to_string()],
@@ -1506,10 +1751,12 @@ mod tests {
             rows: (0..30).map(row).collect(),
             total: 30,
             truncated_vault: None,
+            sort: ("title".into(), true),
+            expanded: false,
         };
         assert_eq!(
             rendered_height(&many),
-            HEAD_H + TABLE_ROWS as f32 * ROW_H + FOOT_H
+            2.0 * TABLE_LINE + HEAD_H + TABLE_ROWS as f32 * ROW_H + FOOT_H
         );
         let typst = RenderedBlock::Typst {
             preview_lines: vec!["a".into(), "b".into()],

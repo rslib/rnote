@@ -3827,7 +3827,7 @@ impl BoardView {
         let edit: EditSource = Rc::new(move |window, cx| {
             editor.update(cx, |this, cx| this.press_block(window, cx));
         });
-        custom_blocks::element(&block, &st, open, edit)
+        custom_blocks::element(&block, &st, None, open, edit)
     }
 
     fn node_el(

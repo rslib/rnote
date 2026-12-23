@@ -69,7 +69,7 @@ use crate::style::{
 };
 use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::{
-    EngineHandle, NOTICE_FOR, NoteBody, PathChange, Save, Vault, VaultEvent, text_hash,
+    EngineHandle, NOTICE_FOR, NoteBody, PathChange, PropOp, Save, Vault, VaultEvent, text_hash,
 };
 use rnote_client::proto::UiAction;
 use rnote_ext::{PaneSpec, PanelSide, PanelSpec, StatusSpec, SurfaceKind};
@@ -650,20 +650,11 @@ fn keeps_all_highlights(text: &str) -> bool {
 /// The query row data of the note at `path` with text `text`: its front matter as strings
 /// and its tags.
 fn query_note(path: &str, text: &str) -> rnote_core::QueryNote {
-    use rnote_core::PropValue;
     let note = rnote_core::parse(text);
     let props = note
         .properties
         .into_iter()
-        .map(|p| {
-            let value = match p.value {
-                PropValue::Text(s) | PropValue::Number(s) => s,
-                PropValue::Bool(b) => b.to_string(),
-                PropValue::List(items) => items.join(", "),
-                PropValue::Null => String::new(),
-            };
-            (p.key, value)
-        })
+        .map(|p| (p.key, p.value.to_text()))
         .collect();
     rnote_core::QueryNote {
         path: path.to_string(),
@@ -4536,6 +4527,19 @@ impl Workspace {
                 self.focus_pane(key.0, cx);
                 self.open_citation(paper, *split, cx);
             }
+            EditorEvent::SetCell {
+                path,
+                column,
+                was,
+                typed,
+            } => {
+                let op = PropOp::Cell {
+                    column: column.clone(),
+                    was: was.clone(),
+                    typed: typed.clone(),
+                };
+                self.set_cell(path, op, cx);
+            }
             EditorEvent::PasteImage { bytes, ext } => {
                 self.paste_image(view, bytes.clone(), ext.clone(), cx);
             }
@@ -5665,6 +5669,25 @@ impl Workspace {
                 self.vault
                     .update(cx, |v, cx| v.edit_front_matter(path, op, cx));
             }
+        }
+    }
+
+    /// Writes a table cell to the note at `path`. An open note goes through its editor, so
+    /// an unsaved edit survives and undo works.
+    fn set_cell(&mut self, path: &str, op: PropOp, cx: &mut Context<Self>) {
+        let Some(view) = self.editor_of_note(path, cx) else {
+            self.vault
+                .update(cx, |v, cx| v.edit_front_matter(path, op, cx));
+            return;
+        };
+        if view.read(cx).needs_attention() {
+            self.set_notice(format!("Settle the conflict in {path} first."), cx);
+            return;
+        }
+        let text = view.read(cx).text();
+        match op.try_apply(&text, &crate::tasks_view::today_ymd()) {
+            Ok(new) => view.update(cx, |e, cx| e.set_text_in_place(&new, cx)),
+            Err(why) => self.set_notice(why.into(), cx),
         }
     }
 

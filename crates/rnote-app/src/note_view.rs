@@ -459,14 +459,6 @@ fn path_id(prefix: &str, path: &[PropStep]) -> SharedString {
     id.into()
 }
 
-fn scalar_text(s: &PropScalar) -> String {
-    match s {
-        PropScalar::Text(t) | PropScalar::Number(t) => t.clone(),
-        PropScalar::Bool(b) => b.to_string(),
-        PropScalar::Null => String::new(),
-    }
-}
-
 /// The rows of the properties strip: one per node, nested maps and lists indented
 /// under a left hairline.
 struct Rows<'a> {
@@ -578,7 +570,7 @@ impl Rows<'_> {
                 .into_any_element()
         } else {
             let act = self.strip.act.clone();
-            let current = scalar_text(s);
+            let current = s.to_text();
             let (text, color) = if matches!(s, PropScalar::Null) {
                 ("\u{2014}".to_string(), p.muted)
             } else {
@@ -624,9 +616,9 @@ impl Rows<'_> {
             let text = match item {
                 PropNode::Scalar(PropScalar::Null) => "\u{2014}".to_string(),
                 PropNode::Scalar(s) if tags => {
-                    format!("#{}", scalar_text(s).trim_start_matches('#'))
+                    format!("#{}", s.to_text().trim_start_matches('#'))
                 }
-                PropNode::Scalar(s) => scalar_text(s),
+                PropNode::Scalar(s) => s.to_text(),
                 _ => String::new(),
             };
             let (color, rm) = (if tags { p.muted } else { p.ink }, self.remove(&at));

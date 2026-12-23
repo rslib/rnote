@@ -138,7 +138,11 @@ impl Workspace {
     }
 
     /// The editor that holds the newest text of `path`, when one is open.
-    fn editor_of_note(&self, path: &str, cx: &Context<Self>) -> Option<Entity<EditorView>> {
+    pub(super) fn editor_of_note(
+        &self,
+        path: &str,
+        cx: &Context<Self>,
+    ) -> Option<Entity<EditorView>> {
         self.eds
             .open
             .values()

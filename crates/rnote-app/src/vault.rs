@@ -12,7 +12,7 @@ use gpui_kit::{
 use rnote_client::proto::{
     ChangeRecord, ErrorKind, Event, Op, Presence, Suggestion, TasksReply, UiAction,
 };
-use rnote_core::{PropNode, PropScalar, PropStep, Resolution, is_bib_path};
+use rnote_core::{CellRefusal, PropNode, PropScalar, PropStep, Resolution, is_bib_path};
 
 use crate::engine::{
     Engine, EngineError, Feed, HistoryRow, NoteText as Read, Opened, Renamed, Watch, Written,
@@ -438,13 +438,47 @@ pub enum PropOp {
     Remove(Vec<PropStep>),
     PushItem(Vec<PropStep>, PropNode),
     AddEntry(Vec<PropStep>, String, PropNode),
+    /// `typed` over a table cell of `column` that showed `was`.
+    Cell {
+        column: String,
+        was: String,
+        typed: String,
+    },
 }
 
 impl PropOp {
-    /// `text` after the edit, or `text` itself when the edit changes nothing. A
-    /// task `status` goes through the task rules so `repeat` and `closed` stay in step.
+    /// `text` after the edit, or `text` itself when the edit changes nothing. The error
+    /// says why a cell edit would lose something.
+    pub fn try_apply(&self, text: &str, today: &str) -> Result<String, &'static str> {
+        let PropOp::Cell { column, was, typed } = self else {
+            return Ok(self.apply(text, today));
+        };
+        let edit = rnote_core::cell_edit(text, column, was, typed).map_err(|e| match e {
+            CellRefusal::Changed => "The note changed since the table showed it",
+            CellRefusal::Complex => "Open the note to edit this property",
+        })?;
+        let Some((key, node)) = edit else {
+            return Ok(text.to_string());
+        };
+        let path = vec![PropStep::Key(key)];
+        let op = match node {
+            Some(node) => PropOp::Set(path, node),
+            None => PropOp::Remove(path),
+        };
+        let updated = op.apply(text, today);
+        if updated == text {
+            return Err("Cannot edit the front matter of this note");
+        }
+        Ok(updated)
+    }
+
+    /// [`Self::try_apply`] that leaves `text` as it is on an error. A task `status` goes
+    /// through the task rules so `repeat` and `closed` stay in step.
     pub fn apply(&self, text: &str, today: &str) -> String {
         match self {
+            PropOp::Cell { .. } => self
+                .try_apply(text, today)
+                .unwrap_or_else(|_| text.to_string()),
             PropOp::Set(path, node) => {
                 if let ([PropStep::Key(key)], PropNode::Scalar(PropScalar::Text(s))) =
                     (path.as_slice(), node)
@@ -1071,7 +1105,13 @@ impl Vault {
                 let _ = this.update(cx, |v, cx| v.fail("Cannot edit read-only note".into(), cx));
                 return;
             }
-            let updated = op.apply(&note.text, &crate::tasks_view::today_ymd());
+            let updated = match op.try_apply(&note.text, &crate::tasks_view::today_ymd()) {
+                Ok(updated) => updated,
+                Err(why) => {
+                    let _ = this.update(cx, |v, cx| v.fail(why.into(), cx));
+                    return;
+                }
+            };
             if updated == note.text {
                 return;
             }
@@ -2619,6 +2659,32 @@ mod tests {
         assert!(!gone.contains("k: v"), "{gone}");
         let same = PropOp::Remove(vec![key("nope")]).apply(text, today);
         assert_eq!(same, text, "a missing path changes nothing");
+    }
+
+    #[test]
+    fn a_cell_op_follows_the_task_rules_and_says_why_it_refuses() {
+        let cell = |column: &str, was: &str, typed: &str| PropOp::Cell {
+            column: column.into(),
+            was: was.into(),
+            typed: typed.into(),
+        };
+        let today = "2026-12-16";
+        let text = "---\nstatus: todo # now\nyear: 2024\n---\nbody\n";
+        let done = cell("status", "todo", "done")
+            .try_apply(text, today)
+            .unwrap();
+        assert_eq!(
+            done,
+            "---\nstatus: done # now\nyear: 2024\nclosed: 2026-12-16\n---\nbody\n"
+        );
+        let gone = cell("year", "2024", "").try_apply(text, today).unwrap();
+        assert_eq!(gone, "---\nstatus: todo # now\n---\nbody\n");
+        let new = cell("status", "", "todo").try_apply("body\n", today);
+        assert_eq!(new.unwrap(), "---\nstatus: todo\n---\nbody\n");
+        assert!(cell("year", "1999", "2").try_apply(text, today).is_err());
+        assert_eq!(cell("year", "1999", "2").apply(text, today), text);
+        let broken = "---\na: [\n---\nbody\n";
+        assert!(cell("year", "", "2").try_apply(broken, today).is_err());
     }
 
     fn rec(seq: Option<i64>) -> ChangeRecord {
