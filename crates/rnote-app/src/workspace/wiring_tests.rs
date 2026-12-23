@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gpui_kit::{
@@ -3171,8 +3172,11 @@ fn extension_var_and_attachments_dir_resolve_from_runtime(cx: &mut TestAppContex
 }
 
 /// An engine that reads and writes the files of `root` and names `pdf` as the PDF of every
-/// paper. A read of a path with `raced` in it changes the file after it.
-fn fake_engine(d: &Dir, pdf: Option<PathBuf>, cx: &mut TestAppContext) {
+/// paper. A read of a path with `raced` in it changes the file after it. Gives the count of
+/// the calls that it refused as unknown, such as `backlinks`.
+fn fake_engine(d: &Dir, pdf: Option<PathBuf>, cx: &mut TestAppContext) -> Arc<AtomicUsize> {
+    let refused = Arc::new(AtomicUsize::new(0));
+    let count = refused.clone();
     use std::io::{BufRead, Write};
     let dir = tempfile::tempdir().unwrap().keep();
     let sock = dir.join("s");
@@ -3209,7 +3213,10 @@ fn fake_engine(d: &Dir, pdf: Option<PathBuf>, cx: &mut TestAppContext) {
                 }
                 "write" => fail("conflict"),
                 "paper_pdf" => Ok(json!({"path": pdf})),
-                _ => fail("bad"),
+                _ => {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    fail("bad")
+                }
             };
             let mut reply = match reply {
                 Ok(ok) => json!({"id": req["id"], "ok": ok}),
@@ -3225,6 +3232,7 @@ fn fake_engine(d: &Dir, pdf: Option<PathBuf>, cx: &mut TestAppContext) {
     let engine = Arc::new(crate::engine::Engine::connected_to(&sock));
     d.vault.update(cx, |v, _| v.use_engine(engine));
     cx.executor().allow_parking();
+    refused
 }
 
 fn paper_row(key: &str, note: Option<&str>) -> PaperRow {
@@ -3262,6 +3270,25 @@ fn shown_a(d: &Dir, cx: &mut TestAppContext) -> Entity<EditorView> {
     d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
     draw(d.w, cx);
     editor(d, 0, "A.md", cx)
+}
+
+#[gpui_kit::test]
+fn a_failed_backlinks_read_does_not_draw_for_ever(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "# A\n")], cx);
+    let refused = fake_engine(&d, None, cx);
+    let draws = Rc::new(std::cell::Cell::new(0));
+    let count = draws.clone();
+    let _watch = cx.update(|cx| cx.observe(&d.vault, move |_, _| count.set(count.get() + 1)));
+    shown_a(&d, cx);
+    for _ in 0..60 {
+        // A bounded number of steps, since the loop would never park.
+        for _ in 0..50 {
+            cx.executor().tick();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(refused.load(Ordering::SeqCst) > 0, "no read failed");
+    assert!(draws.get() < 10, "{} notifies", draws.get());
 }
 
 #[gpui_kit::test]

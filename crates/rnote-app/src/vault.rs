@@ -2264,7 +2264,7 @@ impl Vault {
     }
 
     /// The notes that link to `path`, as last read; reads them again when they are
-    /// stale. The reply notifies the vault.
+    /// stale. New rows notify the vault.
     pub fn backlinks(&mut self, path: &str, cx: &mut Context<Self>) -> Vec<Backlink> {
         // The right panel asks for the focused tab, which may be no file.
         if history_view::is_history_tab(path) || is_graph_tab(path) {
@@ -2316,10 +2316,14 @@ impl Vault {
                 if let Some(b) = v.backlinks.get_mut(&path) {
                     b.loading = false;
                     match found {
-                        Some(rows) => b.rows = rows,
+                        Some(rows) => {
+                            b.rows = rows;
+                            cx.notify();
+                        }
+                        // The next frame asks again. A notify would make that frame now,
+                        // and again after each failure, for as long as the engine is down.
                         None => b.fresh = false,
                     }
-                    cx.notify();
                 }
             })
             .ok();
