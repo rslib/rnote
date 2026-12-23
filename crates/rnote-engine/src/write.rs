@@ -106,6 +106,7 @@ pub struct Vault {
     pub rules: Rules,
     pub store_cap: u64,
     writer: Mutex<()>,
+    pub(crate) bibs: crate::bib::BibCache,
     pub collab: Mutex<CollabState>,
     pub(crate) collab_events: tokio::sync::broadcast::Sender<Event>,
 }
@@ -142,6 +143,7 @@ impl Vault {
             rules: Rules::new(root),
             store_cap: STORE_CAP,
             writer: Mutex::new(()),
+            bibs: Default::default(),
             collab: Mutex::new(CollabState::new()),
             collab_events: tokio::sync::broadcast::channel(1024).0,
         })
@@ -1005,6 +1007,10 @@ impl Vault {
         };
         for r in recs.iter().rev() {
             let stale = || conflict(&r.path, &format!("changed since change {}", r.id));
+            if r.kind != Kind::Move && r.new.is_none() && r.parent.is_none() {
+                let msg = format!("change {} of {} kept no text to go back to", r.id, r.path);
+                return Err(Error::Bad(msg));
+            }
             match r.kind {
                 Kind::Write | Kind::Create => {
                     if at(&mut state, &r.path)? != r.new {
@@ -1070,6 +1076,22 @@ impl Vault {
         self.observe_locked(rel)
     }
 
+    /// Records an outside change of a file that gets no snapshots, so clients hear of it.
+    fn record_bare(&self, kind: Kind, rel: &str) -> Result<i64> {
+        let id = self.history.record_quiet(&NewRecord {
+            group: None,
+            kind,
+            path: rel,
+            path2: None,
+            parent: None,
+            new: None,
+            writer: &Writer::Outside,
+            reason: None,
+        })?;
+        self.history.publish()?;
+        Ok(id)
+    }
+
     /// The index may lag a change that history holds, when its update failed, so
     /// the text last known on disk comes from history first and the index second.
     pub(crate) fn observe_locked(&self, rel: &str) -> Result<Option<i64>> {
@@ -1086,8 +1108,12 @@ impl Vault {
             _ => {
                 let before = if text { known()? } else { None };
                 let Some(before) = before else {
-                    if row.is_some() {
-                        self.index.remove(&[rel.to_string()])?;
+                    if row.is_none() {
+                        return Ok(None);
+                    }
+                    self.index.remove(&[rel.to_string()])?;
+                    if rnote_core::is_bib_path(rel) {
+                        return self.record_bare(Kind::Delete, rel).map(Some);
                     }
                     return Ok(None);
                 };
@@ -1122,19 +1148,8 @@ impl Vault {
                     Kind::Create
                 };
                 self.index.apply(vec![Update::attachment(rel, meta)])?;
-                if rnote_pdf::is_pdf_path(rel) {
-                    let id = self.history.record_quiet(&NewRecord {
-                        group: None,
-                        kind,
-                        path: rel,
-                        path2: None,
-                        parent: None,
-                        new: None,
-                        writer: &outside,
-                        reason: None,
-                    })?;
-                    self.history.publish()?;
-                    return Ok(Some(id));
+                if rnote_pdf::is_pdf_path(rel) || rnote_core::is_bib_path(rel) {
+                    return self.record_bare(kind, rel).map(Some);
                 }
             }
             return Ok(None);

@@ -522,6 +522,45 @@ async fn a_subscriber_gets_one_event_per_write() {
 }
 
 #[tokio::test]
+async fn a_bib_change_reaches_a_subscriber_and_the_papers() {
+    let d = Dirs::new();
+    let bib = d.vault.path().join("lib.bib");
+    std::fs::write(&bib, "@book{one, title = {One}}\n").unwrap();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    let mut s = Client::connect_to(&e.sock)
+        .await
+        .unwrap()
+        .subscribe(&name, None)
+        .await
+        .unwrap();
+    let keys = |v: &Value| paths(&v["papers"], "key");
+    assert_eq!(keys(&call(&mut c, vault, None, Op::Papers).await), ["one"]);
+
+    std::fs::write(
+        &bib,
+        "@book{one, title = {One}}\n@book{two, title = {Two}}\n",
+    )
+    .unwrap();
+    let r = next_change(&mut s, 10).await;
+    assert_eq!((r.kind.as_str(), r.path.as_str()), ("write", "lib.bib"));
+    assert_eq!(
+        keys(&call(&mut c, vault, None, Op::Papers).await),
+        ["one", "two"]
+    );
+
+    std::fs::remove_file(&bib).unwrap();
+    let r = next_change(&mut s, 10).await;
+    assert_eq!((r.kind.as_str(), r.path.as_str()), ("delete", "lib.bib"));
+    let undo = Op::Rollback { change: r.id };
+    let refused = c.call_as::<Value>(vault, None, &undo).await.unwrap_err();
+    assert!(refused.to_string().contains("kept no text"), "{refused}");
+    assert!(keys(&call(&mut c, vault, None, Op::Papers).await).is_empty());
+}
+
+#[tokio::test]
 async fn history_after_returns_only_newer_changes() {
     let d = Dirs::new();
     let e = d.start();

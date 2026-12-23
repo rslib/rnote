@@ -683,8 +683,43 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
                 Seq(tags.iter().map(|(tag, count)| Tag { tag, count: *count })),
             )
         }
-        Op::Papers | Op::CitedBy { .. } | Op::PaperPdf { .. } => {
-            Err(Error::Bad("not supported yet".into()))
+        Op::Papers => {
+            w.check(&v.rules, "", Action::Search)?;
+            let reads = |p: &str| {
+                filter
+                    .as_ref()
+                    .is_none_or(|f| f.rule(p, Action::Read) == Rule::Allow)
+            };
+            let finds = |p: &str| {
+                reads(p)
+                    && filter
+                        .as_ref()
+                        .is_none_or(|f| f.rule(p, Action::Search) == Rule::Allow)
+            };
+            put(out, v.papers(&finds, &reads)?)
+        }
+        Op::CitedBy { key } => {
+            w.check(&v.rules, "", Action::Search)?;
+            let mut rows = v.index.cited_by(&key)?;
+            if let Some(f) = &filter {
+                rows.retain(|r| {
+                    f.rule(&r.src, Action::Search) == Rule::Allow
+                        && f.rule(&r.src, Action::Read) == Rule::Allow
+                });
+            }
+            put(out, rows)
+        }
+        Op::PaperPdf { key } => {
+            if matches!(w.writer, Writer::Agent(_)) {
+                return Err(Error::Denied("only the app can find a paper's PDF".into()));
+            }
+            let path = v.paper_pdf(&key)?;
+            put(
+                out,
+                rnote_client::proto::PaperPdfReply {
+                    path: path.map(|p| p.to_string_lossy().into_owned()),
+                },
+            )
         }
         Op::Tasks => {
             let keep = filter
