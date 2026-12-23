@@ -447,8 +447,9 @@ struct QueryState {
     base: Rc<Vec<rnote_core::QueryNote>>,
     /// The vault's note count when the scan stopped at its cap.
     truncated: Option<usize>,
-    /// The notes of the open editors, with the `edit_gen` each was read at.
-    live: HashMap<EdKey, (u64, rnote_core::QueryNote)>,
+    /// The notes of the open editors, with the editor and `edit_gen` each was read at. A
+    /// note that was replaced has the same key in a new editor.
+    live: HashMap<EdKey, (EntityId, u64, rnote_core::QueryNote)>,
     /// The read of changed open editors. One runs at a time, so fast typing starts no pile.
     live_read: Option<Task<()>>,
     /// What the open editors' notes looked like when `diffs` was made; none to read again.
@@ -2497,7 +2498,7 @@ impl Workspace {
             }
             let gen_ = ed.view.read(cx).edit_gen();
             let mut h = DefaultHasher::new();
-            (&ed.key, gen_).hash(&mut h);
+            (&ed.key, ed.view.entity_id(), gen_).hash(&mut h);
             stamp = stamp.wrapping_add(h.finish());
             open.push((ed.key.clone(), gen_, ed.view.clone()));
         }
@@ -2508,7 +2509,11 @@ impl Workspace {
         q.live.retain(|k, _| open.iter().any(|(o, ..)| o == k));
         let changed: Vec<_> = open
             .iter()
-            .filter(|(key, gen_, _)| q.live.get(key).is_none_or(|(g, _)| g != gen_))
+            .filter(|(key, gen_, view)| {
+                q.live
+                    .get(key)
+                    .is_none_or(|(id, g, _)| *id != view.entity_id() || g != gen_)
+            })
             .cloned()
             .collect();
         q.stamp = changed.is_empty().then_some(stamp);
@@ -2518,7 +2523,7 @@ impl Workspace {
         let q = &mut self.query;
         let mut diffs = Vec::new();
         for (key, ..) in &open {
-            let Some((_, note)) = q.live.get(key) else {
+            let Some((_, _, note)) = q.live.get(key) else {
                 continue;
             };
             let in_base = q
@@ -2578,11 +2583,7 @@ impl Workspace {
             this.update(cx, |this, cx| {
                 this.query.live_read = None;
                 for (key, gen_, id, note) in notes {
-                    // The note may be closed and open again in a new editor.
-                    let same = this.eds.open.get(&key).map(|ed| ed.view.entity_id()) == Some(id);
-                    if same {
-                        this.query.live.insert(key, (gen_, note));
-                    }
+                    this.query.live.insert(key, (id, gen_, note));
                 }
                 if this.overlay_open_editors(cx) {
                     this.redraw_query_blocks(cx);

@@ -1183,6 +1183,28 @@ fn the_unsaved_text_of_an_open_note_shows_in_the_query_table(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn a_note_replaced_at_its_path_is_read_again_for_the_query_table(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("Index.md", SELF_INDEX)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("Index.md", cx));
+    draw(d.w, cx);
+    draw(d.w, cx);
+    let old = editor(&d, 0, "Index.md", cx);
+    assert_eq!(paths(&table(&old, cx)), ["Index.md"]);
+    d.ws.update(cx, |w, cx| {
+        w.eds.follow(vec![PathChange::Deleted("Index.md".into())]);
+        w.vault.update(cx, |v, _| {
+            v.took_save("Index.md", SELF_INDEX.replace("#work", "none"));
+        });
+        cx.notify();
+    });
+    draw(d.w, cx);
+    draw(d.w, cx);
+    let new = editor(&d, 0, "Index.md", cx);
+    assert_ne!(old, new);
+    assert!(table(&new, cx).is_empty(), "the new note has no tag");
+}
+
+#[gpui_kit::test]
 fn the_graph_follows_a_loaded_note_that_changes_without_a_tree_change(cx: &mut TestAppContext) {
     let d = dir_vault(&[("A.md", ""), ("B.md", "")], cx);
     d.ws.update(cx, |w, cx| w.open_note(GRAPH_PATH, cx));
