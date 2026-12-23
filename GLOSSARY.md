@@ -27,10 +27,27 @@ _Avoid_: Transclusion
 
 **Backlink**:
 A wiki link seen from the note it points to.
+A citation of a paper is also a backlink of its paper note.
 
 **Callout**:
 A block quote with a type marker, such as `> [!note]`, that shows as a styled box.
 _Avoid_: Admonition
+
+## Papers
+
+**Paper**:
+One entry of a `.bib` file in a vault, found by its citation key.
+rnote reads these files and never changes them.
+_Avoid_: Reference, bib entry
+
+**Citation**:
+A mark in a note that names one or more papers by key in the Pandoc form, such as `[@smith2024, p. 3]`.
+_Avoid_: Reference, cite
+
+**Paper note**:
+The note whose `citekey` property is the key of a paper.
+It holds the paper's title, authors, year and DOI beside your own text.
+_Avoid_: Literature note, reference note
 
 ## Tasks
 
