@@ -420,10 +420,7 @@ impl Store {
 
     /// Releases SQLite's page cache in `pack.db` when idle.
     pub fn shrink_memory(&self) {
-        self.pack
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .shrink();
+        self.pack.lock().unwrap_or_else(|e| e.into_inner()).shrink();
     }
 
     /// Reclaims deleted space from `pack.db` back to the filesystem in bounded
@@ -460,11 +457,7 @@ impl Store {
     /// Checks and syncs the copy of `h` when there is one. Returns false when it is
     /// missing or was damaged (and is now removed).
     pub fn make_durable(&self, h: &Hash) -> io::Result<bool> {
-        let packed = self
-            .pack
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(h)?;
+        let packed = self.pack.lock().unwrap_or_else(|e| e.into_inner()).get(h)?;
         if let Some(packed) = packed {
             return match self.decompress_checked(&packed, h) {
                 Ok(_) => {
@@ -599,11 +592,7 @@ impl Store {
     /// The text with hash `h`, checked against `h`. A damaged copy is removed, so
     /// the next `put` of the same text writes it again.
     pub fn get(&self, h: &Hash) -> io::Result<Vec<u8>> {
-        let packed = self
-            .pack
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(h)?;
+        let packed = self.pack.lock().unwrap_or_else(|e| e.into_inner()).get(h)?;
         if let Some(packed) = packed {
             let r = self.decompress_checked(&packed, h);
             if r.as_ref()
@@ -662,12 +651,7 @@ impl Store {
 
     /// The stored size of `h` and its age, when present.
     pub fn stat(&self, h: &Hash) -> Option<(u64, SystemTime)> {
-        if let Ok(Some(s)) = self
-            .pack
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stat(h)
-        {
+        if let Ok(Some(s)) = self.pack.lock().unwrap_or_else(|e| e.into_inner()).stat(h) {
             return Some(s);
         }
         let m = fs::metadata(self.path(h)).ok()?;
