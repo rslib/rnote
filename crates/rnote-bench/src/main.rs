@@ -4,7 +4,7 @@
 //! With `--app` it also runs the app in its bench mode on macOS: start time, memory,
 //! idle CPU, key to drawn frame and an agent edit of the open note.
 //!
-//! `cargo run --release -p rnote-bench -- --notes 100000 [--idle-secs 10] [--clients 32] [--app]`
+//! `cargo run --release -p rnote-bench -- --notes 100000 [--idle-secs 10] [--clients 32] [--app] [--slow-machine]`
 
 mod app;
 
@@ -19,8 +19,10 @@ use rnote_engine::client::Client;
 use rnote_engine::proto::Op;
 use serde_json::{Value, json};
 
-const USAGE: &str =
-    "usage: rnote-bench [--notes N] [--idle-secs S] [--clients C] [--dir PATH] [--app]";
+const USAGE: &str = "usage: rnote-bench [--notes N] [--idle-secs S] [--clients C] [--dir PATH] [--app] [--slow-machine]";
+
+/// How much looser `--slow-machine` makes the start and search limits.
+const SLOW_MACHINE: f64 = 10.0;
 
 /// The note the app bench opens and types into, at the vault root.
 const LONG_NOTE: &str = "long.md";
@@ -34,6 +36,19 @@ struct Args {
     /// skips the generator and the first open. A temp folder when not given.
     dir: Option<PathBuf>,
     app: bool,
+    /// For shared CI runners: only a very large slowdown of a start or a search is a miss.
+    slow_machine: bool,
+}
+
+impl Args {
+    /// The limit of a start or search time whose target is `ms`.
+    fn time_limit(&self, ms: f64) -> f64 {
+        if self.slow_machine {
+            ms * SLOW_MACHINE
+        } else {
+            ms
+        }
+    }
 }
 
 fn args() -> Result<Args, String> {
@@ -43,6 +58,7 @@ fn args() -> Result<Args, String> {
         clients: 32,
         dir: None,
         app: false,
+        slow_machine: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -57,6 +73,7 @@ fn args() -> Result<Args, String> {
             "--clients" => a.clients = num()? as usize,
             "--dir" => a.dir = Some(it.next().ok_or(USAGE)?.into()),
             "--app" => a.app = true,
+            "--slow-machine" => a.slow_machine = true,
             _ => return Err(USAGE.into()),
         }
     }
@@ -331,7 +348,7 @@ async fn run(a: &Args, env: std::sync::Arc<Env>) -> Vec<Check> {
     checks.push(Check {
         name: "start with a saved index",
         value: t.elapsed().as_secs_f64() * 1000.0,
-        limit: 1000.0,
+        limit: a.time_limit(1000.0),
         unit: "ms",
     });
 
@@ -373,7 +390,7 @@ async fn run(a: &Args, env: std::sync::Arc<Env>) -> Vec<Check> {
     checks.push(Check {
         name: "search p95",
         value: pct(&times, 0.95),
-        limit: 50.0,
+        limit: a.time_limit(50.0),
         unit: "ms",
     });
 
