@@ -8,7 +8,7 @@ use gpui_kit::{
     Bounds, Font, FontStyle, Pixels, Point, SharedString, StrikethroughStyle, TextRun,
     UnderlineStyle, Window, WrappedLine, font, point, px, size,
 };
-use rnote_core::Link;
+use rnote_core::{Citation, Link};
 use rnote_editor::Buffer;
 
 use super::blocks::{self, CalloutKind, TokenKind};
@@ -29,6 +29,7 @@ pub struct LineMarks {
     /// The end of the leading `#` marks and the space after them.
     pub heading_marks: usize,
     pub wiki_links: Vec<Link>,
+    pub citations: Vec<Citation>,
     /// `[label](url)` links and bare `http://` and `https://` URLs, by position.
     pub urls: Vec<MdLink>,
 }
@@ -47,10 +48,13 @@ pub struct MdLink {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkTarget {
     Wiki(String),
+    /// The key of a citation.
+    Cite(String),
     External(String),
 }
 
-/// The link under byte `at` of `text`: a wiki link first, then an external one.
+/// The link under byte `at` of `text`: a wiki link first, then a citation, then an
+/// external one.
 pub fn link_at_byte(text: &str, m: &LineMarks, at: usize) -> Option<LinkTarget> {
     if at >= text.len() {
         return None;
@@ -64,6 +68,12 @@ pub fn link_at_byte(text: &str, m: &LineMarks, at: usize) -> Option<LinkTarget> 
                 Some(rnote_core::Subpath::Block(id)) => format!("{}#^{id}", l.target),
                 None => l.target.clone(),
             })
+        })
+        .or_else(|| {
+            m.citations
+                .iter()
+                .find(|c| c.range.contains(&at))
+                .map(|c| LinkTarget::Cite(c.key.clone()))
         })
         .or_else(|| {
             m.urls
@@ -103,6 +113,7 @@ pub fn marks(text: &str) -> LineMarks {
         kind: level.map_or(LineKind::Body, LineKind::Heading),
         heading_marks,
         wiki_links,
+        citations: note.citations,
         urls,
     }
 }
@@ -528,6 +539,7 @@ fn plain(text: &str) -> LineMarks {
         },
         heading_marks: 0,
         wiki_links: Vec::new(),
+        citations: Vec::new(),
         urls: Vec::new(),
     }
 }
@@ -749,6 +761,27 @@ pub fn runs(
                 a.link = false;
             });
             set(&mut attr, open..at + 1, &|a| a.hide = true);
+        }
+    }
+    // The brackets stay, or the keys would read as words of the sentence. A group comes
+    // once per citation in it, so all groups go before the citations.
+    for c in &m.citations {
+        set(&mut attr, c.group.clone(), &|a| {
+            a.shut = true;
+            a.muted = true;
+        });
+    }
+    for c in &m.citations {
+        let key = c.key_range.clone();
+        set(&mut attr, c.range.clone(), &|a| {
+            a.muted = false;
+            a.link = true;
+        });
+        let braced = text[..key.start].ends_with('{');
+        let open = key.start - if braced { 2 } else { 1 };
+        set(&mut attr, open..key.start, &hidden);
+        if braced {
+            set(&mut attr, key.end..key.end + 1, &hidden);
         }
     }
     for u in &m.urls {
@@ -1585,5 +1618,61 @@ mod tests {
         assert_eq!(link_at_byte(text, &m, at("Note#^")), wiki("Note#^id"));
         assert_eq!(link_at_byte(text, &m, at("#Local")), wiki("#Local"));
         assert_eq!(link_at_byte(text, &m, at("^blk")), wiki("^blk"));
+    }
+
+    #[test]
+    fn live_preview_hides_the_at_of_a_citation_and_keeps_its_brackets() {
+        let s = EditorStyle::default_light();
+        let text = "As [see @smith2024, p. 3; -@{a--b}] says.";
+        let m = marks(text);
+        let shown = runs(text, false, &m, None, &Show::Preview, &s);
+        assert_eq!(
+            shown.shown.expect("marks hide").text,
+            "As [see smith2024, p. 3; -a--b] says."
+        );
+        let linked: usize = shown
+            .runs
+            .iter()
+            .filter(|r| r.underline.and_then(|u| u.color) == Some(s.link_line))
+            .map(|r| r.len)
+            .sum();
+        assert_eq!(linked, "see smith2024, p. 3".len() + "-a--b".len());
+        let muted: usize = shown
+            .runs
+            .iter()
+            .filter(|r| r.color == s.muted)
+            .map(|r| r.len)
+            .sum();
+        assert_eq!(
+            muted,
+            "[; ]".len(),
+            "only the brackets and what splits the keys"
+        );
+        let raw = runs(text, false, &m, None, &Show::Marks, &s);
+        assert!(raw.shown.is_none(), "the caret line shows the source");
+    }
+
+    #[test]
+    fn an_emphasis_mark_inside_a_key_stays_part_of_the_key() {
+        let s = EditorStyle::default_light();
+        let text = "[@_a_] *b*";
+        let shown = runs(text, false, &marks(text), None, &Show::Preview, &s);
+        assert_eq!(shown.shown.expect("marks hide").text, "[_a_] b");
+    }
+
+    #[test]
+    fn link_at_byte_finds_the_citation_under_it() {
+        let text = "[@a, p. 1; @b] [[c]]";
+        let m = marks(text);
+        let at = |needle: &str| text.find(needle).expect("needle in text");
+        let cite = |k: &str| Some(LinkTarget::Cite(k.into()));
+        assert_eq!(link_at_byte(text, &m, at("a,")), cite("a"));
+        assert_eq!(link_at_byte(text, &m, at("p. 1")), cite("a"));
+        assert_eq!(link_at_byte(text, &m, at("b]")), cite("b"));
+        assert_eq!(
+            link_at_byte(text, &m, at("c]")),
+            Some(LinkTarget::Wiki("c".into()))
+        );
+        assert_eq!(link_at_byte(text, &m, at(" [[")), None);
     }
 }

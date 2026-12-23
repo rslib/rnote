@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io;
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Component, Path, PathBuf};
 
 use rnote_core::{RenderedTemplate, TemplateContext, VaultConfig};
@@ -255,6 +256,54 @@ pub fn store_pasted(
         return Err(e);
     }
     Ok(made.vault_path)
+}
+
+/// Copies the PDF `source`, from anywhere, to the vault path `target`, or to a free name
+/// like it, and gives that path. A file at `target` with the same bytes is used as it is.
+pub fn store_pdf(root: &Path, target: &str, source: &Path) -> io::Result<String> {
+    let not_pdf = || io::Error::new(io::ErrorKind::InvalidData, "the file is not a PDF");
+    // The open of a pipe would block for good, so look first.
+    if !std::fs::metadata(source)?.is_file() {
+        return Err(not_pdf());
+    }
+    let mut from = File::open(source)?;
+    let mut head = [0; 5];
+    if !from.metadata()?.is_file() || from.read_exact(&mut head).is_err() || head != *b"%PDF-" {
+        return Err(not_pdf());
+    }
+    if !through_symlink(root, target) && same_file(&root.join(target), &mut from).unwrap_or(false) {
+        return Ok(target.to_string());
+    }
+    from.seek(SeekFrom::Start(0))?;
+    let (dir, name) = target.rsplit_once('/').unwrap_or(("", target));
+    let mut made = create_unique(root, dir, name)?;
+    if let Err(e) = io::copy(&mut from, &mut made.file) {
+        drop(made.file);
+        std::fs::remove_file(&made.disk).ok();
+        return Err(e);
+    }
+    Ok(made.vault_path)
+}
+
+/// True when `a` is a plain file with the bytes of `b`.
+fn same_file(a: &Path, b: &mut File) -> io::Result<bool> {
+    let meta = a.symlink_metadata()?;
+    if !meta.is_file() || meta.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut a = File::open(a)?;
+    b.seek(SeekFrom::Start(0))?;
+    let (mut x, mut y) = (vec![0; 64 << 10], vec![0; 64 << 10]);
+    loop {
+        let n = a.read(&mut x)?;
+        if n == 0 {
+            return Ok(true);
+        }
+        b.read_exact(&mut y[..n])?;
+        if x[..n] != y[..n] {
+            return Ok(false);
+        }
+    }
 }
 
 /// The embed text of each file dropped on a note and the files that failed. A file

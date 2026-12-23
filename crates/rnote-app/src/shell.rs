@@ -17,12 +17,13 @@ use gpui_kit::{
 };
 
 use crate::actions::{
-    self, ApplyHeldEdit, CloseTab, FocusDown, FocusEditor, FocusLeft, FocusRight, FocusRightPanel,
-    FocusSidebar, FocusUp, GoBack, GoForward, ImportBoard, InsertTemplate, MoveTabToWindow,
-    NewBoard, NewNote, OpenDailyNote, OpenExtPane, OpenFinder, OpenGraph, OpenHistory, OpenRecent,
-    OpenSearch, OpenTasks, OpenVault, OpenVaultConfig, ReloadExtensions, RunExtCommand, SelectTab,
-    SplitDown, SplitRight, ToggleBottomPanel, ToggleRightPanel, ToggleSidebar, ToggleSourceMode,
-    ToggleVaultRail, TrustVaultNetwork, UntrustVaultNetwork,
+    self, ApplyHeldEdit, CloseTab, CopyPaperPdf, FocusDown, FocusEditor, FocusLeft, FocusRight,
+    FocusRightPanel, FocusSidebar, FocusUp, GoBack, GoForward, ImportBoard, InsertTemplate,
+    MoveTabToWindow, NewBoard, NewNote, OpenDailyNote, OpenExtPane, OpenFinder, OpenGraph,
+    OpenHistory, OpenRecent, OpenSearch, OpenTasks, OpenVault, OpenVaultConfig, RefreshPaperNotes,
+    ReloadExtensions, RunExtCommand, SelectTab, SplitDown, SplitRight, ToggleBottomPanel,
+    ToggleRightPanel, ToggleSidebar, ToggleSourceMode, ToggleVaultRail, TrustVaultNetwork,
+    UntrustVaultNetwork,
 };
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::{UI, tabular};
@@ -1596,6 +1597,12 @@ pub(crate) fn commands(has_tab: bool, ext: &[String]) -> Vec<Command> {
         Box::new(ApplyHeldEdit),
     ));
     list.push(c("Insert Template", "", Box::new(InsertTemplate)));
+    list.push(c("Refresh paper notes", "", Box::new(RefreshPaperNotes)));
+    list.push(c(
+        "Copy paper's PDF into the vault",
+        "",
+        Box::new(CopyPaperPdf),
+    ));
     list.push(c("Open vault", "Cmd+O", Box::new(OpenVault)));
     list.push(c("Toggle Vault Rail", "", Box::new(ToggleVaultRail)));
     list.push(c("Open Config", "Cmd+,", Box::new(OpenVaultConfig)));
@@ -1870,6 +1877,16 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &OpenVaultConfig, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.open_vault_config(cx));
+            }))
+            .on_action(cx.listener(|this, _: &RefreshPaperNotes, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| w.refresh_paper_notes(cx));
+                this.restore_focus(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopyPaperPdf, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| w.copy_paper_pdf(cx));
+                this.restore_focus(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ReloadExtensions, window, cx| {
                 this.close_finder(window, cx);

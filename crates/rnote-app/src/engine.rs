@@ -113,6 +113,15 @@ impl Engine {
         })
     }
 
+    /// An engine on the socket `sock`, which a test answers.
+    #[cfg(test)]
+    pub fn connected_to(sock: &std::path::Path) -> Engine {
+        let engine = Engine::new().unwrap();
+        let client = engine.rt.block_on(Client::connect_to(sock)).unwrap();
+        *engine.client.blocking_lock() = Some(client);
+        engine
+    }
+
     /// Sends `op` and parses its result. The request starts at once; the future
     /// can be awaited on any executor. A request that never left is sent again
     /// on a new connection, so an engine that restarted does not fail the call.

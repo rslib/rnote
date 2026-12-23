@@ -152,6 +152,50 @@ pub enum Op {
     UiCommand {
         action: UiAction,
     },
+    /// Every paper of the vault's `.bib` files, as a [`PapersReply`].
+    Papers,
+    /// Links that cite the paper `key`, in the shape that `backlinks` gives.
+    CitedBy {
+        key: String,
+    },
+    /// App-only: the PDF outside the vault that the `.bib` entry of `key` names, as a
+    /// [`PaperPdfReply`].
+    PaperPdf {
+        key: String,
+    },
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PapersReply {
+    /// Sorted by key. A key that two entries share comes once, from the first entry.
+    pub papers: Vec<PaperRow>,
+    pub problems: Vec<BibProblem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaperRow {
+    #[serde(flatten)]
+    pub paper: rnote_core::Paper,
+    /// The `.bib` file that holds the entry, as a vault path.
+    pub bib: String,
+    /// The note whose `citekey` property is this key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// An entry that was left out, or a whole file when `line` is 0.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BibProblem {
+    pub bib: String,
+    /// Counted from 1.
+    pub line: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaperPdfReply {
+    /// An absolute path; none when the entry names no PDF that exists.
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

@@ -2,6 +2,7 @@
 //! hashes, the note parser and link resolution.
 
 pub mod board;
+mod cite;
 pub mod config;
 mod hash;
 pub mod math;
@@ -21,6 +22,10 @@ pub use board::{
     serialize_board,
 };
 
+pub use cite::{
+    Citation, Paper, add_pdf_link, cite_ref, is_bib_path, is_plain_cite_key, paper_file_stem,
+    paper_note, refresh_paper_note,
+};
 pub use config::{
     ConfigError, CustomBlockCtx, CustomBlockOutput, RuleDecision, RuleSetConfig, VaultConfig,
     VaultRulesConfig, eval_custom_block, eval_template_var, eval_template_vars, format_date,

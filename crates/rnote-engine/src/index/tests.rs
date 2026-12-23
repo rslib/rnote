@@ -432,3 +432,55 @@ fn readers_stay_capped_and_recover_from_a_failed_open() {
     assert_eq!(g.index.readers.lock().unwrap().open, 0);
     assert_eq!(g.index.files().unwrap().len(), 1);
 }
+
+#[test]
+fn citations_are_backlinks_of_the_note_with_their_key() {
+    let f = Fixture::new(&[
+        (
+            "papers/a.md",
+            "---\ncitekey: Smith2024\n---\nI cite [@smith2024].\n",
+        ),
+        ("n.md", "x [@Smith2024, p. 2] and [[papers/a]]\n"),
+        ("m.md", "`[@Smith2024]` and [@other]\n"),
+    ]);
+    assert_eq!(f.back("papers/a.md"), ["n.md", "n.md"]);
+    let cited: Vec<String> = f
+        .index
+        .cited_by("SMITH2024")
+        .unwrap()
+        .into_iter()
+        .map(|r| r.src)
+        .collect();
+    assert_eq!(cited, ["n.md", "papers/a.md"]);
+    assert_eq!(
+        f.index.citekey_notes().unwrap(),
+        [("smith2024".to_string(), "papers/a.md".to_string())]
+    );
+    f.write("n.md", "nothing\n");
+    assert!(f.back("papers/a.md").is_empty());
+}
+
+#[test]
+fn an_index_from_before_citations_is_built_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("index.db");
+    let meta = FileMeta {
+        size: 5,
+        mtime_ns: 1,
+    };
+    let index = Index::open(&db).unwrap();
+    index
+        .apply(vec![Update::prepare("a.md", meta, b"[@k]\n")])
+        .unwrap();
+    drop(index);
+    let index = Index::open(&db).unwrap();
+    assert_eq!(index.cited_by("k").unwrap().len(), 1, "a reopen keeps it");
+    drop(index);
+    Connection::open(&db)
+        .unwrap()
+        .execute_batch("DROP TABLE cites")
+        .unwrap();
+    let index = Index::open(&db).unwrap();
+    assert!(index.file("a.md").unwrap().is_none());
+    assert!(index.cited_by("k").unwrap().is_empty());
+}

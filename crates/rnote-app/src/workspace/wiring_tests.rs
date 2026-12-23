@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use gpui_kit::{
@@ -24,6 +25,7 @@ use crate::shell::Shell;
 use crate::sidebar::Sidebar;
 use crate::theme::{Color, Look, Palette};
 use crate::vault::text_hash;
+use rnote_client::proto::{BibProblem, PaperRow, PapersReply};
 
 struct Dir {
     vault: Entity<Vault>,
@@ -3167,4 +3169,351 @@ fn extension_var_and_attachments_dir_resolve_from_runtime(cx: &mut TestAppContex
     wait(&d, cx, "the fallback", |cx| text(&ed, cx).contains("![["));
     assert_eq!(files_in(&d.root.join("attachments")).len(), 1);
     assert!(notice(&d, cx).is_some_and(|n| n.contains("app.attachmentsDir")));
+}
+
+/// An engine that reads and writes the files of `root` and names `pdf` as the PDF of every
+/// paper. A read of a path with `raced` in it changes the file after it. Gives the count of
+/// the calls that it refused as unknown, such as `backlinks`.
+fn fake_engine(d: &Dir, pdf: Option<PathBuf>, cx: &mut TestAppContext) -> Arc<AtomicUsize> {
+    let refused = Arc::new(AtomicUsize::new(0));
+    let count = refused.clone();
+    use std::io::{BufRead, Write};
+    let dir = tempfile::tempdir().unwrap().keep();
+    let sock = dir.join("s");
+    let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
+    let root = d.root.clone();
+    std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut out = stream.try_clone().unwrap();
+        for line in std::io::BufReader::new(stream).lines() {
+            let Ok(line) = line else { return };
+            let req: serde_json::Value = serde_json::from_str(&line).unwrap();
+            let arg = |k: &str| req[k].as_str().unwrap_or_default().to_string();
+            let path = root.join(arg("path"));
+            let disk = std::fs::read_to_string(&path).ok();
+            let fail = |kind: &str| Err(json!({"kind": kind, "message": "refused"}));
+            let written = |text: String| {
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, &text).unwrap();
+                Ok(json!({"hash": text_hash(&text)}))
+            };
+            let reply: Result<serde_json::Value, serde_json::Value> = match arg("op").as_str() {
+                "read" => match disk {
+                    Some(text) => {
+                        if arg("path").contains("raced") {
+                            std::fs::write(&path, format!("{text}meanwhile\n")).unwrap();
+                        }
+                        Ok(json!({"text": text, "hash": text_hash(&text)}))
+                    }
+                    None => fail("not_found"),
+                },
+                "create" if disk.is_none() => written(arg("text")),
+                "write" if disk.is_some_and(|t| text_hash(&t) == arg("base")) => {
+                    written(arg("text"))
+                }
+                "write" => fail("conflict"),
+                "paper_pdf" => Ok(json!({"path": pdf})),
+                _ => {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    fail("bad")
+                }
+            };
+            let mut reply = match reply {
+                Ok(ok) => json!({"id": req["id"], "ok": ok}),
+                Err(e) => json!({"id": req["id"], "error": e}),
+            }
+            .to_string();
+            reply.push('\n');
+            if out.write_all(reply.as_bytes()).is_err() {
+                return;
+            }
+        }
+    });
+    let engine = Arc::new(crate::engine::Engine::connected_to(&sock));
+    d.vault.update(cx, |v, _| v.use_engine(engine));
+    cx.executor().allow_parking();
+    refused
+}
+
+fn paper_row(key: &str, note: Option<&str>) -> PaperRow {
+    PaperRow {
+        paper: rnote_core::Paper {
+            key: key.into(),
+            title: "New title".into(),
+            ..Default::default()
+        },
+        bib: "library.bib".into(),
+        note: note.map(str::to_string),
+    }
+}
+
+fn set_papers(d: &Dir, rows: Vec<PaperRow>, cx: &mut TestAppContext) {
+    let reply = PapersReply {
+        papers: rows,
+        problems: Vec::new(),
+    };
+    d.vault.update(cx, |v, cx| v.set_papers(reply, cx));
+}
+
+fn cite(key: &str) -> EditorEvent {
+    EditorEvent::OpenCitation {
+        key: key.into(),
+        split: false,
+    }
+}
+
+fn current(d: &Dir, cx: &mut TestAppContext) -> Option<String> {
+    d.ws.read_with(cx, |w, _| w.current().map(str::to_string))
+}
+
+fn shown_a(d: &Dir, cx: &mut TestAppContext) -> Entity<EditorView> {
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    editor(d, 0, "A.md", cx)
+}
+
+#[gpui_kit::test]
+fn a_failed_backlinks_read_does_not_draw_for_ever(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "# A\n")], cx);
+    let refused = fake_engine(&d, None, cx);
+    let draws = Rc::new(std::cell::Cell::new(0));
+    let count = draws.clone();
+    let _watch = cx.update(|cx| cx.observe(&d.vault, move |_, _| count.set(count.get() + 1)));
+    shown_a(&d, cx);
+    for _ in 0..60 {
+        // A bounded number of steps, since the loop would never park.
+        for _ in 0..50 {
+            cx.executor().tick();
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(refused.load(Ordering::SeqCst) > 0, "no read failed");
+    assert!(draws.get() < 10, "{} notifies", draws.get());
+}
+
+#[gpui_kit::test]
+fn a_citation_opens_the_note_of_its_paper_without_case(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "# A\n"), ("B.md", "# B\n")], cx);
+    set_papers(&d, vec![paper_row("Smith2024", Some("B.md"))], cx);
+    emit(&shown_a(&d, cx), cite("smith2024"), cx);
+    cx.run_until_parked();
+    assert_eq!(current(&d, cx).as_deref(), Some("B.md"));
+}
+
+#[gpui_kit::test]
+fn a_citation_of_no_paper_says_so(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "# A\n")], cx);
+    emit(&shown_a(&d, cx), cite("nope"), cx);
+    cx.run_until_parked();
+    assert_eq!(
+        notice(&d, cx).as_deref(),
+        Some("No paper \"nope\" in the .bib files of this vault.")
+    );
+}
+
+#[gpui_kit::test]
+fn two_fast_clicks_make_one_paper_note_with_its_pdf(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "# A\n"), ("papers/smith2024.pdf", "")], cx);
+    fake_engine(&d, None, cx);
+    set_papers(&d, vec![paper_row("smith2024", None)], cx);
+    let a = shown_a(&d, cx);
+    emit(&a, cite("smith2024"), cx);
+    emit(&a, cite("smith2024"), cx);
+    wait(&d, cx, "the paper note", |cx| {
+        current(&d, cx).as_deref() == Some("papers/smith2024.md")
+    });
+    assert_eq!(files_in(&d.root.join("papers")), ["smith2024.md"]);
+    let made = std::fs::read_to_string(d.root.join("papers/smith2024.md")).unwrap();
+    assert!(made.contains("citekey: smith2024"), "{made}");
+    assert!(made.contains("PDF: [[papers/smith2024.pdf]]"), "{made}");
+}
+
+#[gpui_kit::test]
+fn a_pdf_name_that_two_keys_give_is_not_linked(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "# A\n"), ("papers/a-b.pdf", "")], cx);
+    fake_engine(&d, None, cx);
+    set_papers(&d, vec![paper_row("a/b", None), paper_row("A:b", None)], cx);
+    emit(&shown_a(&d, cx), cite("a/b"), cx);
+    wait(&d, cx, "the paper note", |cx| {
+        current(&d, cx).as_deref() == Some("papers/a-b.md")
+    });
+    let made = std::fs::read_to_string(d.root.join("papers/a-b.md")).unwrap();
+    assert!(!made.contains("a-b.pdf"), "{made}");
+}
+
+#[gpui_kit::test]
+fn a_paper_note_takes_a_free_name_without_regard_to_case(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "# A\n"), ("Papers/Smith2024.md", "mine\n")], cx);
+    fake_engine(&d, None, cx);
+    set_papers(&d, vec![paper_row("smith2024", None)], cx);
+    emit(&shown_a(&d, cx), cite("smith2024"), cx);
+    wait(&d, cx, "the paper note", |cx| {
+        current(&d, cx).as_deref() == Some("Papers/smith2024-2.md")
+    });
+}
+
+const PAPER_NOTE: &str = "---\ncitekey: k\ntitle: Old\n---\n# Mine\n\nWords.\n";
+
+#[gpui_kit::test]
+fn a_refresh_keeps_an_unsaved_edit_and_skips_a_note_that_changed(cx: &mut TestAppContext) {
+    let notes = [
+        ("A.md", "# A\n"),
+        ("open.md", PAPER_NOTE),
+        ("plain.md", PAPER_NOTE),
+        ("raced.md", PAPER_NOTE),
+    ];
+    let d = dir_vault(&notes, cx);
+    for (path, text) in notes {
+        std::fs::write(d.root.join(path), text).unwrap();
+    }
+    fake_engine(&d, None, cx);
+    set_papers(
+        &d,
+        ["open", "plain", "raced"]
+            .map(|k| paper_row(k, Some(&format!("{k}.md"))))
+            .to_vec(),
+        cx,
+    );
+    d.ws.update(cx, |w, cx| w.open_note("open.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "open.md", cx);
+    ed.update(cx, |e, cx| {
+        e.go_to_byte(PAPER_NOTE.len(), cx);
+        e.insert("draft", cx);
+    });
+    d.ws.update(cx, |w, cx| w.refresh_paper_notes(cx));
+    wait(&d, cx, "the count", |cx| {
+        notice(&d, cx).as_deref() == Some("Refreshed 2 paper notes, 1 skipped.")
+    });
+    let open = text(&ed, cx);
+    assert!(open.contains("title: New title"), "{open}");
+    assert!(open.contains("draft"), "{open}");
+    let plain = std::fs::read_to_string(d.root.join("plain.md")).unwrap();
+    assert_eq!(plain, PAPER_NOTE.replace("Old", "New title"));
+    let raced = std::fs::read_to_string(d.root.join("raced.md")).unwrap();
+    assert!(raced.contains("title: Old"), "{raced}");
+    assert!(
+        raced.contains("meanwhile"),
+        "the other write stays: {raced}"
+    );
+}
+
+/// A vault with an open paper note, and `source` outside it as the PDF of the paper.
+fn copy_vault(source: &[u8], cx: &mut TestAppContext) -> (Dir, Entity<EditorView>) {
+    let d = dir_vault(&[("A.md", PAPER_NOTE)], cx);
+    let outside = tempfile::tempdir().unwrap().keep().join("z.pdf");
+    std::fs::write(&outside, source).unwrap();
+    fake_engine(&d, Some(outside), cx);
+    let ed = shown_a(&d, cx);
+    (d, ed)
+}
+
+#[gpui_kit::test]
+fn a_paper_pdf_is_copied_once_and_linked_once(cx: &mut TestAppContext) {
+    let (d, ed) = copy_vault(b"%PDF-1.7 body", cx);
+    for _ in 0..2 {
+        d.ws.update(cx, |w, cx| {
+            w.set_notice(String::new(), cx);
+            w.copy_paper_pdf(cx);
+        });
+        wait(&d, cx, "the copy", |cx| {
+            notice(&d, cx).as_deref() == Some("Copied the PDF to papers/k.pdf.")
+        });
+    }
+    assert_eq!(files_in(&d.root.join("papers")), ["k.pdf"]);
+    assert_eq!(text(&ed, cx).matches("PDF: [[papers/k.pdf]]").count(), 1);
+}
+
+#[gpui_kit::test]
+fn a_file_that_is_no_pdf_is_not_copied(cx: &mut TestAppContext) {
+    let (d, ed) = copy_vault(b"<html>", cx);
+    d.ws.update(cx, |w, cx| w.copy_paper_pdf(cx));
+    wait(&d, cx, "the refusal", |cx| {
+        notice(&d, cx).as_deref() == Some("Cannot copy the PDF of \"k\": the file is not a PDF")
+    });
+    assert!(files_in(&d.root.join("papers")).is_empty());
+    assert_eq!(text(&ed, cx), PAPER_NOTE);
+}
+
+#[gpui_kit::test]
+fn a_note_with_no_citekey_has_no_pdf_to_copy(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "# A\n")], cx);
+    shown_a(&d, cx);
+    d.ws.update(cx, |w, cx| w.copy_paper_pdf(cx));
+    assert_eq!(
+        notice(&d, cx).as_deref(),
+        Some("This note has no citekey property.")
+    );
+}
+
+#[gpui_kit::test]
+fn the_problems_of_the_bib_files_show_once_per_change(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "# A\n")], cx);
+    let problem = |line| BibProblem {
+        bib: "library.bib".into(),
+        line,
+        message: "no key".into(),
+    };
+    let reply = |rows: usize| PapersReply {
+        papers: (0..rows).map(|i| paper_row(&i.to_string(), None)).collect(),
+        problems: vec![problem(41), problem(50)],
+    };
+    d.vault.update(cx, |v, cx| v.set_papers(reply(1), cx));
+    assert_eq!(
+        notice(&d, cx).as_deref(),
+        Some("library.bib: 2 entries were skipped (line 41: no key)")
+    );
+    d.vault.update(cx, |v, cx| {
+        v.notice = None;
+        v.set_papers(reply(2), cx);
+    });
+    assert_eq!(notice(&d, cx), None);
+}
+
+fn blocks(ed: &Entity<EditorView>, cx: &mut TestAppContext) -> Vec<String> {
+    use crate::editor::custom_blocks::RenderedBlock;
+    ed.read_with(cx, |e, _| {
+        e.blocks_in_view()
+            .iter()
+            .map(|b| match b {
+                RenderedBlock::Quiet(line) => line.to_string(),
+                RenderedBlock::Highlights(h) => {
+                    let ids: Vec<&str> = h.rows.iter().map(|r| r.id.as_str()).collect();
+                    format!("{}: {}", h.pdf, ids.join(" "))
+                }
+                other => format!("{other:?}"),
+            })
+            .collect()
+    })
+}
+
+const FENCES: &str = "# P\n\n[[B]] [[doc.pdf]] [[two.pdf]]\n\n```highlights\n```\n\n```highlights\n[[two.pdf]]\n```\n\n```highlights\ngone.pdf\n```\n";
+
+#[gpui_kit::test]
+fn a_highlights_fence_shows_the_pdf_of_its_note_and_follows_its_sidecar(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", FENCES), ("B.md", "b\n")], cx);
+    d.vault.update(cx, |v, _| {
+        v.files = Arc::new(["A.md", "B.md", "doc.pdf", "two.pdf"].iter().collect());
+    });
+    let ed = shown_a(&d, cx);
+    wait(&d, cx, "the first read", |cx| {
+        blocks(&ed, cx) == ["No highlights yet", "No highlights yet", "PDF not found"]
+    });
+
+    let list = [highlight("late", 9, "b"), highlight("early", 2, "a")];
+    let side = rnote_pdf::serialize_highlights(&list);
+    std::fs::write(d.root.join(DOC_SIDE), side).unwrap();
+    record(&d, "create", DOC_SIDE, "external", 1, cx);
+    wait(&d, cx, "the new sidecar", |cx| {
+        blocks(&ed, cx)[0] == "doc.pdf: early late"
+    });
+}
+
+#[gpui_kit::test]
+fn a_highlights_fence_in_a_note_with_no_pdf_says_so(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "# P\n\n```highlights\n```\n")], cx);
+    let ed = shown_a(&d, cx);
+    wait(&d, cx, "the read", |cx| {
+        blocks(&ed, cx) == ["No PDF linked"]
+    });
 }

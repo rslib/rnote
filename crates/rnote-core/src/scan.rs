@@ -1,5 +1,7 @@
 use std::ops::Range;
 
+use crate::cite::{self, Citation};
+
 /// One `[[...]]` or `![[...]]` found in the source, with exact byte ranges.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RawWikiLink {
@@ -10,14 +12,15 @@ pub(crate) struct RawWikiLink {
     pub embed: bool,
 }
 
-/// Finds wiki links outside `skip`, inline code and `%%` comments.
+/// Finds wiki links and citations outside `skip`, inline code and `%%` comments.
 ///
 /// `skip` holds the sorted ranges the Markdown parser marks as front matter, code,
 /// HTML or math. Rename rewrites links by these ranges, so they come from the source
 /// itself and not from the Markdown tree, whose inline positions are not exact.
-pub(crate) fn wiki_links(text: &str, skip: &[Range<usize>]) -> Vec<RawWikiLink> {
+pub(crate) fn inline_links(text: &str, skip: &[Range<usize>]) -> (Vec<RawWikiLink>, Vec<Citation>) {
     let b = text.as_bytes();
     let mut out = Vec::new();
+    let mut citations = Vec::new();
     let mut skip = skip.iter().peekable();
     let mut in_comment = false;
     let mut i = 0;
@@ -62,10 +65,20 @@ pub(crate) fn wiki_links(text: &str, skip: &[Range<usize>]) -> Vec<RawWikiLink> 
                     None => i += 2,
                 }
             }
+            b'[' => {
+                let line_end = memchr(b'\n', &b[i..]).map_or(b.len(), |n| i + n);
+                match cite::group_at(text, i, line_end) {
+                    Some(group) => {
+                        i = group[0].group.end;
+                        citations.extend(group);
+                    }
+                    None => i += 1,
+                }
+            }
             _ => i += 1,
         }
     }
-    out
+    (out, citations)
 }
 
 fn memchr(needle: u8, hay: &[u8]) -> Option<usize> {
@@ -143,6 +156,10 @@ pub fn split_alias(inner: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn wiki_links(text: &str, skip: &[Range<usize>]) -> Vec<RawWikiLink> {
+        inline_links(text, skip).0
+    }
 
     fn targets(text: &str) -> Vec<String> {
         wiki_links(text, &[])

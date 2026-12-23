@@ -25,7 +25,7 @@ const SCHEMA_VERSION: i64 = 1;
 const DROP: &str = "
 DROP TABLE IF EXISTS files; DROP TABLE IF EXISTS links; DROP TABLE IF EXISTS tags;
 DROP TABLE IF EXISTS properties; DROP TABLE IF EXISTS task_items; DROP TABLE IF EXISTS headings;
-DROP TABLE IF EXISTS block_ids; DROP TABLE IF EXISTS fts;
+DROP TABLE IF EXISTS block_ids; DROP TABLE IF EXISTS cites; DROP TABLE IF EXISTS fts;
 DROP TABLE IF EXISTS pdf_files; DROP TABLE IF EXISTS pdf_pages; DROP TABLE IF EXISTS pdf_fts;
 ";
 
@@ -85,6 +85,12 @@ CREATE TABLE IF NOT EXISTS block_ids(
     file INTEGER NOT NULL, id TEXT NOT NULL, start INTEGER NOT NULL, end INTEGER NOT NULL,
     PRIMARY KEY(file, id)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS cites(
+    file INTEGER NOT NULL, ord INTEGER NOT NULL, key TEXT NOT NULL, key_fold TEXT NOT NULL,
+    start INTEGER NOT NULL, end INTEGER NOT NULL, key_start INTEGER NOT NULL, key_end INTEGER NOT NULL,
+    PRIMARY KEY(file, ord)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS cites_key ON cites(key_fold);
 CREATE VIRTUAL TABLE IF NOT EXISTS fts USING fts5(
     title, body, content='', contentless_delete=1, tokenize='unicode61 remove_diacritics 2'
 );
@@ -210,6 +216,11 @@ fn remap(n: &mut Note, m: &LossyMap) {
         m.range(&mut l.range);
         m.range(&mut l.target_range);
     }
+    for c in &mut n.citations {
+        m.range(&mut c.range);
+        m.range(&mut c.key_range);
+        m.range(&mut c.group);
+    }
     for h in &mut n.headings {
         m.range(&mut h.range);
     }
@@ -314,7 +325,9 @@ impl Index {
         let writer = Connection::open(db)?;
         configure(&writer)?;
         let version: i64 = writer.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version != SCHEMA_VERSION {
+        // An index from before citations has notes whose citations were never read.
+        let has_cites = writer.table_exists(None, "cites")?;
+        if version != SCHEMA_VERSION || !has_cites {
             writer.execute_batch(DROP)?;
             writer.execute_batch(SCHEMA)?;
             writer.pragma_update(None, "user_version", SCHEMA_VERSION)?;
@@ -614,11 +627,54 @@ impl Index {
             .ok_or_else(|| crate::Error::NotFound(path.to_string()))
     }
 
-    /// Links in other notes that resolve to `path`.
+    /// Links in other notes that resolve to `path`, and citations there of the paper that
+    /// its `citekey` property names.
     pub fn backlinks(&self, path: &str) -> Result<Vec<LinkRow>> {
         self.read(|c| {
             let id = Self::id_of(c, path)?;
-            links_where(c, "l.dst = ?1 AND l.src != ?1", id)
+            let mut rows = links_where(c, "l.dst = ?1 AND l.src != ?1", id)?;
+            let mut st =
+                c.prepare_cached("SELECT val FROM properties WHERE file = ?1 AND key = 'citekey'")?;
+            let keys: Vec<String> = st
+                .query_map([id], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            for key in keys.iter().filter(|k| !k.is_empty()) {
+                let cites = cites_of(c, key)?.into_iter().filter(|r| r.src != path);
+                rows.extend(cites.map(|r| LinkRow {
+                    resolved: Some(path.to_string()),
+                    ..r
+                }));
+            }
+            rows.sort_by(|a, b| (&a.src, a.start).cmp(&(&b.src, b.start)));
+            Ok(rows)
+        })
+    }
+
+    /// Every citation of the paper `key`, compared without case.
+    pub fn cited_by(&self, key: &str) -> Result<Vec<LinkRow>> {
+        self.read(|c| cites_of(c, &key.to_lowercase()))
+    }
+
+    /// Each note with a `citekey` property, as (lowercase key, path), by path.
+    pub fn citekey_notes(&self) -> Result<Vec<(String, String)>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT p.val, f.path FROM properties p JOIN files f ON f.id = p.file
+                 WHERE p.key = 'citekey' AND p.val != '' ORDER BY f.path",
+            )?;
+            let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    pub fn bib_files(&self) -> Result<Vec<FileRow>> {
+        self.read(|c| {
+            let mut st = c.prepare_cached(
+                "SELECT id, path, size, mtime_ns, hash FROM files
+                 WHERE path LIKE '%.bib' ORDER BY path",
+            )?;
+            let rows = st.query_map([], row_of)?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
 
@@ -840,6 +896,7 @@ impl Index {
 fn clear_note(tx: &Connection, id: u32) -> rusqlite::Result<()> {
     for sql in [
         "DELETE FROM links WHERE src = ?1",
+        "DELETE FROM cites WHERE file = ?1",
         "DELETE FROM tags WHERE file = ?1",
         "DELETE FROM properties WHERE file = ?1",
         "DELETE FROM task_items WHERE file = ?1",
@@ -889,6 +946,22 @@ fn write_note(tx: &Connection, id: u32, path: &str, p: &Parsed) -> rusqlite::Res
                 l.target_range.start as i64,
                 l.target_range.end as i64,
                 dst
+            ],
+        )?;
+    }
+    for (ord, c) in n.citations.iter().enumerate() {
+        tx.execute(
+            "INSERT INTO cites(file, ord, key, key_fold, start, end, key_start, key_end)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                id,
+                ord as i64,
+                c.key,
+                c.key.to_lowercase(),
+                c.range.start as i64,
+                c.range.end as i64,
+                c.key_range.start as i64,
+                c.key_range.end as i64
             ],
         )?;
     }
@@ -986,6 +1059,28 @@ fn reresolve(tx: &Connection, names: &BTreeSet<String>) -> rusqlite::Result<()> 
         }
     }
     Ok(())
+}
+
+fn cites_of(c: &Connection, key_fold: &str) -> Result<Vec<LinkRow>> {
+    let mut st = c.prepare_cached(
+        "SELECT f.path, c.key, c.start, c.end, c.key_start, c.key_end
+         FROM cites c JOIN files f ON f.id = c.file
+         WHERE c.key_fold = ?1 ORDER BY f.path, c.ord",
+    )?;
+    let rows = st.query_map([key_fold], |r| {
+        Ok(LinkRow {
+            src: r.get(0)?,
+            target: format!("@{}", r.get::<_, String>(1)?),
+            subpath: None,
+            embed: false,
+            resolved: None,
+            start: r.get::<_, i64>(2)? as usize,
+            end: r.get::<_, i64>(3)? as usize,
+            target_start: r.get::<_, i64>(4)? as usize,
+            target_end: r.get::<_, i64>(5)? as usize,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
 fn links_where(c: &Connection, cond: &str, id: u32) -> Result<Vec<LinkRow>> {

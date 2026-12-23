@@ -121,6 +121,7 @@ Find ignores case unless the query has a capital letter.
 |---|---|
 | `/` at line start or after a space | Slash menu for headings, lists, code, tables, callouts, math, dividers, embeds, `/mermaid`, `/query` and `/typst` blocks, and each `app.slash` command of the extensions |
 | `[[` | Note link picker (when notes match) |
+| `@` | Paper picker, after a space or an open bracket (when papers match) |
 | `#` | Tag picker (when tags match) |
 | `> [!` | Callout kind picker (`note`, `tip`, `warning`, `info`, `danger`) |
 
@@ -128,7 +129,7 @@ While a popup is open, `Up`, `Down`, `Tab` and `Shift+Tab` move the pick, `Retur
 
 ### Custom blocks
 
-A fence tagged `mermaid`, `query` (or `base`) or `typst` draws as a block in place of the fence.
+A fence tagged `mermaid`, `query` (or `base`), `typst` or `highlights` draws as a block in place of the fence.
 While the caret or a selection touches the fence, or in source mode (Cmd+Shift+E), the fence shows its source and the block hides.
 A click on a block, other than on a row that opens a note, puts the caret in the source.
 Move the caret out of the fence to see the block again.
@@ -138,6 +139,7 @@ Move the caret out of the fence to see the block again.
 | `/mermaid` | A flowchart or sequence diagram, scaled to the page width | Puts the caret in the source |
 | `/query` | A table of the vault's notes, from `prop:key=value`, `tag:`, `path:` and `columns:`, `sort:`, `limit:` lines, up to 10 rows | Click on a row opens the note, Cmd+click in a split |
 | `/typst` | A text preview of the source with `$...$` math as symbols, up to 24 lines | Puts the caret in the source |
+| a `highlights` fence | The highlights of the PDF it names, or of the first PDF the note links, up to 24 rows | Click on a row opens the PDF at the highlight, Cmd+click in a split |
 
 A diagram or query that does not parse shows a one-line error.
 A query with no match shows "No matching notes".
@@ -199,6 +201,7 @@ The `Http` service is off by default; use Cmd+K, "Trust vault for network (Http)
 | Triple click | Select the line |
 | Cmd+click on a wiki link | Open the linked note in a tab of this pane |
 | Cmd+Option+click on a wiki link | Open the linked note in a split to the right |
+| Cmd+click on a citation | Open the paper's note, or make it; with Option held too, in a split to the right |
 | Cmd+click on an external link | Open an `http://` or `https://` link in the default browser |
 | Hold Cmd and point at a wiki link | Show the start of the linked note after 300 ms |
 | Click on a task checkbox | Toggle the checkbox |

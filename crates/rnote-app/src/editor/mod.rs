@@ -6,9 +6,11 @@ pub mod bench;
 pub(crate) mod blocks;
 pub(crate) mod custom_blocks;
 mod find;
+pub(crate) mod highlights;
 mod layout;
 mod markdown_edit;
 pub(crate) mod math_render;
+pub mod papers;
 mod pdf_embed;
 mod style;
 #[cfg(test)]
@@ -29,7 +31,7 @@ use gpui_kit::{
     Focusable, Hitbox, HitboxBehavior, Hsla, KeyBinding, KeyDownEvent, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point,
     ScrollEvent, SharedString, Subscription, Task, TextAlign, UTF16Selection, Window, canvas, div,
-    fill, img, point, px, quad, size, transparent_black,
+    fill, img, point, px, quad, relative, size, transparent_black,
 };
 use rnote_core::Board;
 use rnote_editor::motion::{self, Motion};
@@ -49,8 +51,10 @@ use custom_blocks::{
     BlockCache, BlockConfig, BlockContext, BlockRegistry, BlockStyle, RenderedBlock,
 };
 use find::Find;
+use highlights::Highlights;
 use layout::{LaidLine, LineCache, LinkTarget, Show, TaskBox};
 use markdown_edit::{EnterAction, Trigger, TriggerKind};
+use papers::{PaperItem, paper_completions};
 use pdf_embed::Figures;
 pub use pdf_embed::{HighlightEmbed, PeekHighlight};
 pub use style::EditorStyle;
@@ -94,6 +98,10 @@ const CALLOUT_SCAN: usize = 64;
 const COMPLETION_MAX: usize = 8;
 /// The completion popup's width, row height and gap under the caret, in px.
 const COMPLETION_W: f32 = 280.0;
+/// The popup of papers, whose titles are long.
+const COMPLETION_CITE_W: f32 = 460.0;
+/// The most of a row that its detail takes, so a long citation key leaves room for the title.
+const COMPLETION_DETAIL: f32 = 0.55;
 const COMPLETION_ROW: f32 = 22.0;
 const COMPLETION_GAP: f32 = 4.0;
 const COMPLETION_BAR: f32 = 2.0;
@@ -169,6 +177,8 @@ pub fn author_letters(name: &str) -> String {
 pub enum EditorEvent {
     /// Cmd+click on a wiki link; `split` with Option held too.
     OpenLink { target: String, split: bool },
+    /// Cmd+click on a citation; `split` with Option held too.
+    OpenCitation { key: String, split: bool },
     /// The pointer came to rest on another wiki link with Cmd held, or left one:
     /// `hover_link` says which and where.
     HoverLink,
@@ -352,6 +362,7 @@ pub struct EditorView {
     /// The note paths and the tags that completion offers.
     notes: Rc<[String]>,
     tags: Rc<[String]>,
+    papers: Rc<[PaperItem]>,
     completion: Option<CompletionState>,
     /// The names of the `app.slash` commands.
     ext_slashes: Arc<[String]>,
@@ -428,6 +439,7 @@ pub struct EditorView {
     hide_front_matter: bool,
     source_mode: bool,
     blocks: BlockRegistry,
+    highlights: Option<(Highlights, u64)>,
     block_cache: BlockCache,
     query: Option<QueryProvider>,
     block_config: BlockConfig,
@@ -498,6 +510,7 @@ impl EditorView {
             link_hot: false,
             notes: Rc::from(Vec::new()),
             tags: Rc::from(Vec::new()),
+            papers: Rc::default(),
             completion: None,
             ext_slashes: Arc::from(Vec::new()),
             pointer_in: false,
@@ -545,7 +558,8 @@ impl EditorView {
             figures: Figures::default(),
             hide_front_matter: false,
             source_mode: false,
-            blocks: BlockRegistry::builtin(),
+            blocks: BlockRegistry::editor(),
+            highlights: None,
             block_cache: BlockCache::default(),
             query: None,
             block_config: BlockConfig::default(),
@@ -773,6 +787,12 @@ impl EditorView {
     /// Sets where `query` blocks read the vault's notes. The next frame draws them.
     pub fn set_query_provider(&mut self, provider: Option<QueryProvider>) {
         self.query = provider;
+    }
+
+    /// Sets where `highlights` blocks read, at the vault revision `rev`. The next frame
+    /// draws them.
+    pub fn set_highlights(&mut self, highlights: Highlights, rev: u64) {
+        self.highlights = Some((highlights, rev));
     }
 
     /// Sets the blocks of the vault's config. The next frame draws them.
@@ -1354,6 +1374,16 @@ impl EditorView {
         })
     }
 
+    /// The rendered block of each fence in view.
+    #[cfg(test)]
+    pub fn blocks_in_view(&self) -> Vec<RenderedBlock> {
+        let blocks = self.frame.overlays.iter().filter_map(|o| match o {
+            Overlay::CustomBlock { block, .. } => Some(block.clone()),
+            _ => None,
+        });
+        blocks.collect()
+    }
+
     /// The output of each config block in view.
     #[cfg(test)]
     pub fn script_blocks_in_view(&self) -> Vec<rnote_core::CustomBlockOutput> {
@@ -1537,6 +1567,8 @@ impl EditorView {
             config_ts: self.block_config.config_ts.clone(),
             config_blocks: self.block_config.config_blocks.clone(),
             config_rev: self.block_config.config_rev,
+            highlights: self.highlights.clone(),
+            width: self.wrap_width.into(),
         };
         let block = self.block_cache.get(&self.blocks, lang, source, &ctx)?;
         let extra = (custom_blocks::rendered_height(&block) + EMBED_GAP) as u32;
@@ -2859,6 +2891,9 @@ impl EditorView {
                 items
             }
             TriggerKind::Tag => tag_items(&self.tags, &trigger.query),
+            TriggerKind::Cite => {
+                cite_items(&self.papers, &line[..trigger.start_col], &trigger.query)
+            }
             TriggerKind::Callout => blocks::callout_items(&trigger.query)
                 .into_iter()
                 .map(|(name, label)| CompletionItem {
@@ -2986,6 +3021,7 @@ impl EditorView {
             TriggerKind::Tag => "#",
             TriggerKind::Slash => "/",
             TriggerKind::Callout => "[!",
+            TriggerKind::Cite => "@",
         };
         if at < from
             || !buf
@@ -3004,8 +3040,19 @@ impl EditorView {
         if c.trigger.kind == TriggerKind::Callout && buf.slice(at..at + 1).as_deref() == Some("]") {
             to += 1;
         }
+        let mut insert = item.insert.clone();
+        let mut from = from;
+        // A new group: the `]` that auto-close left goes, and a `-` moves inside.
+        if c.trigger.kind == TriggerKind::Cite && insert.starts_with('[') {
+            if buf.slice(at..at + 1).as_deref() == Some("]") {
+                to += 1;
+            }
+            if from > 0 && buf.slice(from - 1..from).as_deref() == Some("-") {
+                from -= 1;
+                insert.insert(1, '-');
+            }
+        }
         let now = self.now(cx);
-        let insert = item.insert.clone();
         let run = item.run.clone();
         let caret = from + insert.len() - item.caret_back.min(insert.len());
         if let Some(edits) = self.replace_select(from..to, &insert, caret..caret, now) {
@@ -3022,6 +3069,11 @@ impl EditorView {
     /// Hands the popup the `app.slash` commands to offer.
     pub fn set_ext_slashes(&mut self, slashes: Arc<[String]>) {
         self.ext_slashes = slashes;
+    }
+
+    /// Hands the popup the papers that `@` offers; the list is shared.
+    pub fn set_papers(&mut self, papers: Rc<[PaperItem]>) {
+        self.papers = papers;
     }
 
     /// Hands the popup the note paths and tags to offer; the lists are shared.
@@ -3359,6 +3411,10 @@ impl EditorView {
                     target,
                     split: e.modifiers.alt,
                 }),
+                LinkTarget::Cite(key) => cx.emit(EditorEvent::OpenCitation {
+                    key,
+                    split: e.modifiers.alt,
+                }),
                 LinkTarget::External(url) if layout::is_http_url(&url) => cx.open_url(&url),
                 LinkTarget::External(_) => {}
             }
@@ -3418,7 +3474,7 @@ impl EditorView {
                 let note = target.split('#').next().unwrap_or_default().to_string();
                 Some((note, at))
             }
-            LinkTarget::External(_) => None,
+            LinkTarget::Cite(_) | LinkTarget::External(_) => None,
         });
         if now.as_ref().map(|h| &h.0) != self.hover.as_ref().map(|h| &h.0) {
             self.hover = now;
@@ -4008,6 +4064,24 @@ fn note_items(notes: &[String], query: &str) -> Vec<CompletionItem> {
     .collect()
 }
 
+/// Citation items; `before` is the line up to the `@`. Outside an open `[` an item
+/// brings its own brackets and leaves the caret inside them.
+fn cite_items(papers: &[PaperItem], before: &str, query: &str) -> Vec<CompletionItem> {
+    let open = before.chars().fold(0usize, |depth, c| match c {
+        '[' => depth + 1,
+        ']' => depth.saturating_sub(1),
+        _ => depth,
+    });
+    let mut items = paper_completions(papers, query);
+    if open == 0 {
+        for item in &mut items {
+            item.insert = format!("[{}]", item.insert);
+            item.caret_back = 1;
+        }
+    }
+    items
+}
+
 /// Tag items for the tags that `query` matches.
 fn tag_items(tags: &[String], query: &str) -> Vec<CompletionItem> {
     fn bare(t: &str) -> &str {
@@ -4453,8 +4527,12 @@ impl EditorView {
         let caret = self.caret_rect(self.head(), self.upstream)?;
         let o = self.frame.bounds.origin;
         let p = Self::palette(cx);
+        let w = match c.trigger.kind {
+            TriggerKind::Cite => px(COMPLETION_CITE_W).min(self.frame.bounds.size.width),
+            _ => px(COMPLETION_W),
+        };
         let x = (caret.origin.x - o.x)
-            .min(self.frame.bounds.size.width - px(COMPLETION_W))
+            .min(self.frame.bounds.size.width - w)
             .max(px(0.0));
         let y = caret.origin.y - o.y + caret.size.height + px(COMPLETION_GAP);
         let rows = c.items.iter().enumerate().map(|(i, item)| {
@@ -4486,11 +4564,14 @@ impl EditorView {
                     }),
                 )
                 .child(div().min_w_0().truncate().child(item.label.clone()))
-                .children(
-                    item.detail
-                        .clone()
-                        .map(|d| div().flex_none().text_color(theme::fill(p.muted)).child(d)),
-                )
+                .children(item.detail.clone().map(|d| {
+                    div()
+                        .flex_none()
+                        .max_w(relative(COMPLETION_DETAIL))
+                        .truncate()
+                        .text_color(theme::fill(p.muted))
+                        .child(d)
+                }))
         });
         Some(
             div()
@@ -4499,7 +4580,7 @@ impl EditorView {
                 .occlude()
                 .top(y)
                 .left(x)
-                .w(px(COMPLETION_W))
+                .w(w)
                 .flex()
                 .flex_col()
                 .bg(theme::fill(p.paper))
