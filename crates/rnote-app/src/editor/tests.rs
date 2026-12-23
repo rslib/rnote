@@ -5118,3 +5118,123 @@ fn a_config_fence_draws_its_output_until_the_caret_enters_it(cx: &mut TestAppCon
     assert_eq!(line_of(&view, cx), 2, "a click off the rows edits");
     assert!(custom_blocks(&view, cx).is_empty(), "the source shows");
 }
+
+fn paper(key: &str, title: &str, authors: &[&str], year: &str) -> rnote_core::Paper {
+    rnote_core::Paper {
+        key: key.into(),
+        title: title.into(),
+        authors: authors.iter().map(|a| a.to_string()).collect(),
+        year: year.into(),
+        ..Default::default()
+    }
+}
+
+fn with_papers(view: &Entity<EditorView>, cx: &mut VisualTestContext) {
+    let papers = [
+        paper("li2024", "Bursty writes", &["Bo Li", "Ada Smith"], "2024"),
+        paper("smith2020", "Old caches", &["Smith, Ada"], "2020"),
+        paper("zed", "", &[], ""),
+        paper("a--b", "Dashes", &["Cy Poe"], "1999"),
+    ];
+    let items = papers::paper_items(papers.iter());
+    cx.update(|_, cx| view.update(cx, |v, _| v.set_papers(items)));
+}
+
+fn popup(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<(String, String)> {
+    cx.update(|_, cx| {
+        view.read(cx).completion.as_ref().map_or(Vec::new(), |c| {
+            c.items
+                .iter()
+                .map(|i| (i.label.clone(), i.detail.clone().unwrap_or_default()))
+                .collect()
+        })
+    })
+}
+
+#[gpui_kit::test]
+fn a_citation_popup_ranks_a_key_prefix_first(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    with_papers(&view, cx);
+    cx.simulate_input("@smi");
+    draw(cx);
+    let row = |l: &str, d: &str| (l.to_string(), d.to_string());
+    assert_eq!(
+        popup(&view, cx),
+        [
+            row("Old caches", "Smith, 2020, smith2020"),
+            row("Bursty writes", "Li et al., 2024, li2024"),
+        ]
+    );
+    cx.simulate_keystrokes("backspace backspace backspace");
+    cx.simulate_input("BURS");
+    draw(cx);
+    assert_eq!(popup(&view, cx).len(), 1, "a title word, without case");
+    cx.simulate_keystrokes("backspace backspace backspace backspace");
+    cx.simulate_input("ze");
+    draw(cx);
+    assert_eq!(popup(&view, cx), [row("zed", "zed")]);
+}
+
+#[gpui_kit::test]
+fn with_no_papers_an_at_opens_no_popup(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    cx.simulate_input("@a");
+    draw(cx);
+    assert!(popup(&view, cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_taken_citation_gets_brackets_only_outside_a_group(cx: &mut TestAppContext) {
+    for (start, typed, want, caret) in [
+        ("", "@smi", "[@smith2020]", "[@smith2020".len()),
+        (
+            "",
+            "see -@smi",
+            "see [-@smith2020]",
+            "see [-@smith2020".len(),
+        ),
+        ("", "[@smi", "[@smith2020]", "[@smith2020".len()),
+        (
+            "",
+            "[see -@smi",
+            "[see -@smith2020]",
+            "[see -@smith2020".len(),
+        ),
+        ("", "@a--", "[@{a--b}]", "[@{a--b}".len()),
+        (
+            "[@zed; ",
+            "@smi",
+            "[@zed; @smith2020",
+            "[@zed; @smith2020".len(),
+        ),
+        ("]", "@smi", "[@smith2020]", "[@smith2020".len()),
+    ] {
+        let (view, cx) = open(cx, start);
+        with_papers(&view, cx);
+        if start == "[@zed; " {
+            cx.update(|_, cx| view.update(cx, |v, cx| v.go_to_byte(start.len(), cx)));
+        }
+        cx.simulate_input(typed);
+        draw(cx);
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        assert_eq!(text(&view, cx), want, "{start:?} then {typed:?}");
+        assert_eq!(head(&view, cx), caret, "{start:?} then {typed:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_cmd_click_on_a_citation_asks_to_open_it(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "\n[@smith2020]");
+    let log = events(&view, cx);
+    let at = cx.update(|_, cx| view.read(cx).caret_bounds("\nsmi".len()).unwrap());
+    let mods = Modifiers {
+        platform: true,
+        ..Modifiers::default()
+    };
+    press(cx, point(at.origin.x + px(1.0), at.center().y), mods, 1);
+    assert!(log.borrow().contains(&EditorEvent::OpenCitation {
+        key: "smith2020".into(),
+        split: false,
+    }));
+}

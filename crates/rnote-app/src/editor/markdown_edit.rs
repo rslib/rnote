@@ -23,6 +23,7 @@ pub enum TriggerKind {
     Tag,
     Slash,
     Callout,
+    Cite,
 }
 
 /// Active inline completion trigger and its byte start on the current line.
@@ -301,6 +302,7 @@ fn prefix_trigger(
     line: &str,
     trigger: char,
     is_query_char: impl Fn(char) -> bool,
+    may_precede: impl Fn(char) -> bool,
 ) -> Option<(usize, &str)> {
     let query_start = line
         .char_indices()
@@ -314,7 +316,7 @@ fn prefix_trigger(
     let preceded_ok = line[..start_col]
         .chars()
         .next_back()
-        .is_none_or(char::is_whitespace);
+        .is_none_or(may_precede);
     preceded_ok.then_some((start_col, &line[query_start..]))
 }
 
@@ -338,7 +340,8 @@ fn callout_trigger(line: &str) -> Option<Trigger> {
         })
 }
 
-/// Detects an active wiki-link, tag, slash or callout completion trigger before the caret.
+/// Detects an active wiki-link, citation, tag, slash or callout completion trigger before
+/// the caret.
 pub fn detect_trigger(line_before_caret: &str) -> Option<Trigger> {
     if let Some(t) = callout_trigger(line_before_caret) {
         return Some(t);
@@ -354,9 +357,25 @@ pub fn detect_trigger(line_before_caret: &str) -> Option<Trigger> {
         }
     }
 
-    if let Some((start_col, query)) = prefix_trigger(line_before_caret, '#', |c| {
-        c.is_alphanumeric() || matches!(c, '_' | '-' | '/')
-    }) {
+    if let Some((start_col, query)) = prefix_trigger(
+        line_before_caret,
+        '@',
+        |c| !(c.is_whitespace() || matches!(c, '@' | ']' | ';' | ',' | '{' | '}')),
+        |c| c.is_whitespace() || matches!(c, '(' | '[' | ';' | '-'),
+    ) {
+        return Some(Trigger {
+            kind: TriggerKind::Cite,
+            start_col,
+            query: query.to_string(),
+        });
+    }
+
+    if let Some((start_col, query)) = prefix_trigger(
+        line_before_caret,
+        '#',
+        |c| c.is_alphanumeric() || matches!(c, '_' | '-' | '/'),
+        char::is_whitespace,
+    ) {
         return Some(Trigger {
             kind: TriggerKind::Tag,
             start_col,
@@ -364,9 +383,12 @@ pub fn detect_trigger(line_before_caret: &str) -> Option<Trigger> {
         });
     }
 
-    if let Some((start_col, query)) = prefix_trigger(line_before_caret, '/', |c| {
-        c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
-    }) {
+    if let Some((start_col, query)) = prefix_trigger(
+        line_before_caret,
+        '/',
+        |c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'),
+        char::is_whitespace,
+    ) {
         return Some(Trigger {
             kind: TriggerKind::Slash,
             start_col,
@@ -745,5 +767,33 @@ mod tests {
                 query: "plan".to_string(),
             })
         );
+    }
+
+    #[test]
+    fn an_at_starts_a_citation_only_where_one_can_start() {
+        let cite = |line: &str| {
+            detect_trigger(line)
+                .filter(|t| t.kind == TriggerKind::Cite)
+                .map(|t| (t.start_col, t.query))
+        };
+        for (line, col, query) in [
+            ("@", 0, ""),
+            ("see @smi", 4, "smi"),
+            ("(@a", 1, "a"),
+            ("[@a", 1, "a"),
+            ("[@a; @b:c/d.e", 5, "b:c/d.e"),
+            ("[-@a", 2, "a"),
+            ("\t@é", 1, "é"),
+        ] {
+            assert_eq!(cite(line), Some((col, query.to_string())), "{line}");
+        }
+        for line in [
+            "a@b", "mail me@", "@a ", "@a]", "@a;", "@a,", "@{a", "@a}", "@@", "[[@a",
+        ] {
+            assert_eq!(cite(line), None, "{line}");
+        }
+        assert_eq!(detect_trigger("[[@a").unwrap().kind, TriggerKind::WikiLink);
+        assert_eq!(detect_trigger("@a #t").unwrap().kind, TriggerKind::Tag);
+        assert_eq!(detect_trigger("@a /t").unwrap().kind, TriggerKind::Slash);
     }
 }

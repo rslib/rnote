@@ -4510,6 +4510,7 @@ impl Workspace {
                 self.focus_pane(key.0, cx);
                 self.open_link(target, *split, cx);
             }
+            EditorEvent::OpenCitation { .. } => {}
             EditorEvent::PasteImage { bytes, ext } => {
                 self.paste_image(view, bytes.clone(), ext.clone(), cx);
             }
