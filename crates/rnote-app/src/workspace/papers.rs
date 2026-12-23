@@ -7,12 +7,15 @@ use std::sync::Arc;
 use gpui_kit::{Context, Entity, Task};
 use rnote_client::proto::PapersReply;
 use rnote_core::{Paper, PropNode, PropScalar, add_pdf_link, paper_file_stem};
+use rnote_pdf::{PdfHighlight, is_pdf_path, parse_highlights, sidecar_path};
 
-use super::Workspace;
 use super::vault_files::store_pdf;
+use super::{SIDECAR_MAX_BYTES, Workspace, read_vault_head};
 use crate::editor::EditorView;
+use crate::editor::highlights::{HighlightRequest, HighlightsData};
 use crate::editor::papers::{PaperItem, paper_items};
-use crate::vault::{PaperRefresh, refreshed_paper};
+use crate::paths::Paths;
+use crate::vault::{NoteBody, PaperRefresh, refreshed_paper, resolve_in};
 
 const NO_CITEKEY: &str = "This note has no citekey property.";
 
@@ -39,7 +42,66 @@ fn refreshed_notice(written: usize, skipped: usize) -> String {
     format!("Refreshed {written} paper {notes}{skipped}.")
 }
 
+/// What the `highlights` fence `source` shows in a note with text `note`: the highlights
+/// of the PDF it names, else of the first PDF that the note links.
+fn read_highlights(root: &Path, files: &Paths, note: &str, source: &str) -> HighlightsData {
+    let pdf_of = |target: &str| resolve_in(files, target).filter(|p| is_pdf_path(p));
+    let source = source.trim();
+    let pdf = if source.is_empty() {
+        let links = rnote_core::parse(note).links;
+        match links.iter().find_map(|l| pdf_of(&l.target)) {
+            Some(pdf) => pdf,
+            None if links.iter().any(|l| is_pdf_path(&l.target)) => {
+                return HighlightsData::NotFound;
+            }
+            None => return HighlightsData::NoPdf,
+        }
+    } else {
+        let name = source.trim_start_matches(['!', '[']).trim_end_matches(']');
+        let name = name.split(['|', '#']).next().unwrap_or_default();
+        match pdf_of(name.trim()) {
+            Some(pdf) => pdf,
+            None => return HighlightsData::NotFound,
+        }
+    };
+    let side = read_vault_head(root, &sidecar_path(&pdf), SIDECAR_MAX_BYTES);
+    let mut list = side.map_or(Vec::new(), |text| parse_highlights(&text));
+    // Down the page, then across it.
+    list.sort_by(|a, b| {
+        let top = |h: &PdfHighlight| h.rects.first().map_or((0.0, 0.0), |r| (r[1], r[0]));
+        let (a_top, b_top) = (top(a), top(b));
+        (a.page.cmp(&b.page))
+            .then(a_top.0.total_cmp(&b_top.0))
+            .then(a_top.1.total_cmp(&b_top.1))
+    });
+    HighlightsData::Found { pdf, list }
+}
+
 impl Workspace {
+    /// Reads one `highlights` block off the UI thread and draws the editors again.
+    pub(super) fn load_highlights(&mut self, request: HighlightRequest, cx: &mut Context<Self>) {
+        let vault = self.vault.read(cx);
+        let (root, files) = (PathBuf::from(&vault.path), vault.files.clone());
+        let note = match vault.notes.get(&request.key.note_path) {
+            Some(NoteBody::Text(text, _) | NoteBody::Lossy(text)) => text.clone(),
+            _ => Default::default(),
+        };
+        let source = request.key.source.clone();
+        let read = cx
+            .background_executor()
+            .spawn(async move { read_highlights(&root, &files, &note, &source) });
+        cx.spawn(async move |this, cx| {
+            let data = read.await;
+            this.update(cx, |w, cx| {
+                if w.highlights.finish(&request, data) {
+                    w.redraw_query_blocks(cx);
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     /// The papers the editors complete `@` from, made again only when the list changes.
     pub(super) fn paper_list(&mut self, cx: &Context<Self>) -> Rc<[PaperItem]> {
         let reply: &Arc<PapersReply> = self.vault.read(cx).papers();

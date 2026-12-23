@@ -6,6 +6,7 @@ pub mod bench;
 pub(crate) mod blocks;
 pub(crate) mod custom_blocks;
 mod find;
+pub(crate) mod highlights;
 mod layout;
 mod markdown_edit;
 pub(crate) mod math_render;
@@ -50,6 +51,7 @@ use custom_blocks::{
     BlockCache, BlockConfig, BlockContext, BlockRegistry, BlockStyle, RenderedBlock,
 };
 use find::Find;
+use highlights::Highlights;
 use layout::{LaidLine, LineCache, LinkTarget, Show, TaskBox};
 use markdown_edit::{EnterAction, Trigger, TriggerKind};
 use papers::{PaperItem, paper_completions};
@@ -437,6 +439,7 @@ pub struct EditorView {
     hide_front_matter: bool,
     source_mode: bool,
     blocks: BlockRegistry,
+    highlights: Option<(Highlights, u64)>,
     block_cache: BlockCache,
     query: Option<QueryProvider>,
     block_config: BlockConfig,
@@ -555,7 +558,8 @@ impl EditorView {
             figures: Figures::default(),
             hide_front_matter: false,
             source_mode: false,
-            blocks: BlockRegistry::builtin(),
+            blocks: BlockRegistry::editor(),
+            highlights: None,
             block_cache: BlockCache::default(),
             query: None,
             block_config: BlockConfig::default(),
@@ -783,6 +787,12 @@ impl EditorView {
     /// Sets where `query` blocks read the vault's notes. The next frame draws them.
     pub fn set_query_provider(&mut self, provider: Option<QueryProvider>) {
         self.query = provider;
+    }
+
+    /// Sets where `highlights` blocks read, at the vault revision `rev`. The next frame
+    /// draws them.
+    pub fn set_highlights(&mut self, highlights: Highlights, rev: u64) {
+        self.highlights = Some((highlights, rev));
     }
 
     /// Sets the blocks of the vault's config. The next frame draws them.
@@ -1364,6 +1374,16 @@ impl EditorView {
         })
     }
 
+    /// The rendered block of each fence in view.
+    #[cfg(test)]
+    pub fn blocks_in_view(&self) -> Vec<RenderedBlock> {
+        let blocks = self.frame.overlays.iter().filter_map(|o| match o {
+            Overlay::CustomBlock { block, .. } => Some(block.clone()),
+            _ => None,
+        });
+        blocks.collect()
+    }
+
     /// The output of each config block in view.
     #[cfg(test)]
     pub fn script_blocks_in_view(&self) -> Vec<rnote_core::CustomBlockOutput> {
@@ -1547,6 +1567,8 @@ impl EditorView {
             config_ts: self.block_config.config_ts.clone(),
             config_blocks: self.block_config.config_blocks.clone(),
             config_rev: self.block_config.config_rev,
+            highlights: self.highlights.clone(),
+            width: self.wrap_width.into(),
         };
         let block = self.block_cache.get(&self.blocks, lang, source, &ctx)?;
         let extra = (custom_blocks::rendered_height(&block) + EMBED_GAP) as u32;

@@ -3808,6 +3808,7 @@ impl BoardView {
             config_ts: self.ctx.blocks.config_ts.clone(),
             config_blocks: self.ctx.blocks.config_blocks.clone(),
             config_rev: self.ctx.blocks.config_rev,
+            ..BlockContext::default()
         };
         let Some(block) = self.block_cache.get(&self.registry, lang, source, &ctx) else {
             return self.code_el(lang, source, z, p).into_any_element();

@@ -5238,3 +5238,33 @@ fn a_cmd_click_on_a_citation_asks_to_open_it(cx: &mut TestAppContext) {
         split: false,
     }));
 }
+
+#[gpui_kit::test]
+fn a_click_on_a_highlight_row_asks_to_open_the_pdf_there(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "\n```highlights\n```\n");
+    let (send, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let handle = highlights::Highlights::new(send);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_highlights(handle.clone(), 0);
+            cx.notify();
+        })
+    });
+    draw(cx);
+    let found = highlights::HighlightsData::Found {
+        pdf: "papers/k.pdf".into(),
+        list: rnote_pdf::parse_highlights(
+            r#"{"version":1,"highlights":[{"id":"hl-1","page":3,"kind":"text","color":"red","rects":[[0.1,0.1,0.2,0.1]],"quote":"q"}]}"#,
+        ),
+    };
+    assert!(handle.finish(&requests.try_recv().unwrap(), found));
+    cx.update(|_, cx| view.update(cx, |_, cx| cx.notify()));
+    draw(cx);
+    let log = events(&view, cx);
+    let row = cx.debug_bounds("highlight-row-0").expect("a row is drawn");
+    press(cx, row.center(), Modifiers::default(), 1);
+    assert!(log.borrow().contains(&EditorEvent::OpenLink {
+        target: "papers/k.pdf#hl-1".into(),
+        split: false,
+    }));
+}

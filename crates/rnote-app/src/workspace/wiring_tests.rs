@@ -3442,3 +3442,51 @@ fn the_problems_of_the_bib_files_show_once_per_change(cx: &mut TestAppContext) {
     });
     assert_eq!(notice(&d, cx), None);
 }
+
+fn blocks(ed: &Entity<EditorView>, cx: &mut TestAppContext) -> Vec<String> {
+    use crate::editor::custom_blocks::RenderedBlock;
+    ed.read_with(cx, |e, _| {
+        e.blocks_in_view()
+            .iter()
+            .map(|b| match b {
+                RenderedBlock::Quiet(line) => line.to_string(),
+                RenderedBlock::Highlights(h) => {
+                    let ids: Vec<&str> = h.rows.iter().map(|r| r.id.as_str()).collect();
+                    format!("{}: {}", h.pdf, ids.join(" "))
+                }
+                other => format!("{other:?}"),
+            })
+            .collect()
+    })
+}
+
+const FENCES: &str = "# P\n\n[[B]] [[doc.pdf]] [[two.pdf]]\n\n```highlights\n```\n\n```highlights\n[[two.pdf]]\n```\n\n```highlights\ngone.pdf\n```\n";
+
+#[gpui_kit::test]
+fn a_highlights_fence_shows_the_pdf_of_its_note_and_follows_its_sidecar(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", FENCES), ("B.md", "b\n")], cx);
+    d.vault.update(cx, |v, _| {
+        v.files = Arc::new(["A.md", "B.md", "doc.pdf", "two.pdf"].iter().collect());
+    });
+    let ed = shown_a(&d, cx);
+    wait(&d, cx, "the first read", |cx| {
+        blocks(&ed, cx) == ["No highlights yet", "No highlights yet", "PDF not found"]
+    });
+
+    let list = [highlight("late", 9, "b"), highlight("early", 2, "a")];
+    let side = rnote_pdf::serialize_highlights(&list);
+    std::fs::write(d.root.join(DOC_SIDE), side).unwrap();
+    record(&d, "create", DOC_SIDE, "external", 1, cx);
+    wait(&d, cx, "the new sidecar", |cx| {
+        blocks(&ed, cx)[0] == "doc.pdf: early late"
+    });
+}
+
+#[gpui_kit::test]
+fn a_highlights_fence_in_a_note_with_no_pdf_says_so(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "# P\n\n```highlights\n```\n")], cx);
+    let ed = shown_a(&d, cx);
+    wait(&d, cx, "the read", |cx| {
+        blocks(&ed, cx) == ["No PDF linked"]
+    });
+}

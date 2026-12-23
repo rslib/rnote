@@ -36,6 +36,7 @@ use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::board_view::{BoardContext, BoardView, BoardViewEvent, DROP_STEP};
 use crate::editor::bench::bench_key;
 use crate::editor::custom_blocks::{BlockConfig, ScriptRequest, Scripts};
+use crate::editor::highlights::Highlights;
 use crate::editor::papers::PaperItem;
 use crate::editor::{
     EditorEvent, EditorStyle, EditorView, HighlightEmbed, MarginKind, MarginMark, PeekHighlight,
@@ -300,6 +301,9 @@ pub struct Workspace {
     completions: Option<Completions>,
     /// The editors' `@` list and the reply it came from.
     paper_items: Option<(Arc<rnote_client::proto::PapersReply>, Rc<[PaperItem]>)>,
+    /// What the `highlights` blocks of every editor read, and the task that reads it.
+    highlights: Highlights,
+    _highlight_reads: Task<()>,
     /// What the `query` blocks of every editor read, shared so they scan the vault once.
     query: QueryState,
     ext: ExtState,
@@ -790,6 +794,17 @@ impl Workspace {
             vault_name: vault_name_slot,
             ..ExtState::default()
         };
+        let (highlight_send, mut highlight_requests) = mpsc::unbounded_channel();
+        let highlight_reads = cx.spawn(async move |this, cx| {
+            while let Some(request) = highlight_requests.recv().await {
+                if this
+                    .update(cx, |w, cx| w.load_highlights(request, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let mut ws = Workspace {
             vault,
             id: cx.entity_id(),
@@ -807,6 +822,8 @@ impl Workspace {
             props_cache: HashMap::new(),
             completions: None,
             paper_items: None,
+            highlights: Highlights::new(highlight_send),
+            _highlight_reads: highlight_reads,
             collapsed_props: HashMap::new(),
             area: None,
             sidebar_hidden: false,
@@ -6006,12 +6023,18 @@ impl Workspace {
                                 self.editor(&key, (text, hash), &style, page.text_w, window, cx);
                             let (notes, tags) = self.completion_lists(cx);
                             let papers = self.paper_list(cx);
+                            let highlights = self.highlights.clone();
+                            let rev = {
+                                let vault = self.vault.read(cx);
+                                vault.tree_rev.wrapping_add(vault.content_rev())
+                            };
                             let query = self.query_provider(cx);
                             let blocks = self.ext.blocks.clone();
                             let slashes = self.ext.slashes.clone();
                             ed.update(cx, |e, _| {
                                 e.set_completions(notes, tags);
                                 e.set_papers(papers);
+                                e.set_highlights(highlights, rev);
                                 e.set_ext_slashes(slashes);
                                 e.set_query_provider(Some(query));
                                 e.set_block_config(blocks);

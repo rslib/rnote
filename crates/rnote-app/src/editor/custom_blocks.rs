@@ -1,5 +1,5 @@
 //! Custom fenced blocks: renderers for `mermaid`, `query`/`base`, `typst` and the
-//! `app.block` fences of the extensions, a cache keyed by the hash of what a block renders from, and the flat
+//! `highlights` and `app.block` fences, a cache keyed by the hash of what a block renders from, and the flat
 //! elements that draw them.
 
 use std::cell::RefCell;
@@ -17,10 +17,13 @@ use rnote_core::{
     CustomBlockOutput, DiagramEdge, DiagramNode, EdgeStyle, MermaidLayout, NodeShape, QueryNote,
     QueryRow, ShapeKind, evaluate_query_counted, layout_mermaid, parse_query_spec,
 };
+use rnote_pdf::{HighlightColor, HighlightKind};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::blocks;
+use super::highlights::{Highlights, HighlightsData};
 use crate::board_view::{arrow_head, shape_polylines};
+use crate::pdf_view::swatch;
 use crate::style::SMALL_PX;
 use crate::theme::{Palette, fill, tint};
 
@@ -43,6 +46,12 @@ const SCRIPT_MAX_ROWS: usize = 24;
 /// The chars a line of a text block holds before it wraps; they fit the default column.
 const WRAP_COLS: usize = 88;
 const ERROR_H: f32 = 36.0;
+/// The most lines of a quote or a comment in one highlight row.
+const HIGHLIGHT_LINES: usize = 6;
+const HIGHLIGHT_PAD: f32 = 4.0;
+const HIGHLIGHT_BAR: f32 = 3.0;
+/// The px of one char of a highlight row, a little over the average of the UI font.
+const HIGHLIGHT_CHAR: f32 = 7.0;
 const DASH_ON: f32 = 4.0;
 const DASH_OFF: f32 = 3.0;
 const EDGE_LABEL_W: f32 = 96.0;
@@ -135,6 +144,28 @@ pub struct BlockContext<'a> {
     pub config_ts: Option<Scripts>,
     pub config_blocks: Arc<[String]>,
     pub config_rev: u64,
+    /// The `highlights` blocks and the vault revision they read at.
+    pub highlights: Option<(Highlights, u64)>,
+    /// The px of the column, for the lines of a `highlights` block.
+    pub width: f32,
+}
+
+/// The rows of a `highlights` block.
+#[derive(Debug)]
+pub struct HighlightRows {
+    pub pdf: String,
+    pub rows: Vec<HighlightRow>,
+    /// The highlights past the cap.
+    pub more: usize,
+}
+
+#[derive(Debug)]
+pub struct HighlightRow {
+    pub id: String,
+    pub page: usize,
+    pub color: HighlightColor,
+    pub quote: Vec<String>,
+    pub comment: Vec<String>,
 }
 
 /// A block after rendering, ready to draw.
@@ -154,6 +185,9 @@ pub enum RenderedBlock {
         hint: Option<String>,
         svg_path: Option<PathBuf>,
     },
+    Highlights(Rc<HighlightRows>),
+    /// One muted line with no frame.
+    Quiet(&'static str),
     /// What an `app.block` gave.
     Script(Rc<CustomBlockOutput>),
     /// An `app.block` that is still running.
@@ -229,6 +263,73 @@ impl BlockRenderer for TypstRenderer {
     fn render(&self, _: &str, source: &str, _: &BlockContext) -> RenderedBlock {
         typst_block(source, typst_on_path())
     }
+}
+
+/// Shows the highlights of a PDF that the note links or the fence names.
+pub struct HighlightsRenderer;
+
+impl BlockRenderer for HighlightsRenderer {
+    fn lang_matches(&self, lang: &str, _: &[String]) -> bool {
+        lang.eq_ignore_ascii_case("highlights")
+    }
+
+    fn render(&self, _: &str, source: &str, ctx: &BlockContext) -> RenderedBlock {
+        let Some((highlights, rev)) = &ctx.highlights else {
+            return RenderedBlock::Quiet(LOADING);
+        };
+        let cols = (ctx.width - 2.0 * CELL_PAD - HIGHLIGHT_BAR) / HIGHLIGHT_CHAR;
+        let data = highlights.get(*rev, &ctx.note_path, source);
+        highlights_block(&data, (cols as usize).clamp(20, WRAP_COLS))
+    }
+
+    fn keeps_own_cache(&self) -> bool {
+        true
+    }
+}
+
+fn highlights_block(data: &HighlightsData, cols: usize) -> RenderedBlock {
+    let (pdf, list) = match data {
+        HighlightsData::Loading => return RenderedBlock::Quiet(LOADING),
+        HighlightsData::NoPdf => return RenderedBlock::Quiet("No PDF linked"),
+        HighlightsData::NotFound => return RenderedBlock::Quiet("PDF not found"),
+        HighlightsData::Found { list, .. } if list.is_empty() => {
+            return RenderedBlock::Quiet("No highlights yet");
+        }
+        HighlightsData::Found { pdf, list } => (pdf, list),
+    };
+    let lines = |text: &str| -> Vec<String> {
+        let (rows, cut) = wrap(text, cols, HIGHLIGHT_LINES);
+        let mut rows: Vec<String> = rows.into_iter().map(String::from).collect();
+        if let Some(last) = rows.last_mut().filter(|_| cut) {
+            last.push('\u{2026}');
+        }
+        rows
+    };
+    let rows = list.iter().take(SCRIPT_MAX_ROWS).map(|h| {
+        // A quote keeps the line breaks of the PDF's columns, which say nothing.
+        let quote = h.quote.split_whitespace().collect::<Vec<_>>().join(" ");
+        let quote = match h.kind {
+            HighlightKind::Area if quote.is_empty() => "Area highlight".into(),
+            _ => quote,
+        };
+        HighlightRow {
+            id: h.id.clone(),
+            page: h.page,
+            color: h.color,
+            quote: lines(&quote),
+            comment: h.comment.as_deref().map_or(Vec::new(), lines),
+        }
+    });
+    RenderedBlock::Highlights(Rc::new(HighlightRows {
+        pdf: pdf.clone(),
+        rows: rows.collect(),
+        more: list.len().saturating_sub(SCRIPT_MAX_ROWS),
+    }))
+}
+
+fn highlight_row_height(row: &HighlightRow) -> f32 {
+    // One more line for the page number.
+    (row.quote.len() + row.comment.len() + 1) as f32 * TYPST_LINE_H + 2.0 * HIGHLIGHT_PAD
 }
 
 /// Shows the `app.block` that a fence names.
@@ -340,6 +441,14 @@ impl BlockRegistry {
             Box::new(TypstRenderer),
             Box::new(ScriptRenderer),
         ])
+    }
+
+    /// `builtin` and `highlights`, which need the note that holds the block. A board
+    /// shows that fence as code.
+    pub fn editor() -> Self {
+        let mut registry = Self::builtin();
+        registry.renderers.insert(0, Box::new(HighlightsRenderer));
+        registry
     }
 
     fn find(&self, lang: &str, config_blocks: &[String]) -> Option<&dyn BlockRenderer> {
@@ -470,6 +579,11 @@ pub fn rendered_height(block: &RenderedBlock) -> f32 {
             preview_lines.len().max(1) as f32 * TYPST_LINE_H + 2.0 * TYPST_PAD + hint_h
         }
         RenderedBlock::Script(output) => script_height(output),
+        RenderedBlock::Highlights(h) => {
+            let foot = if h.more > 0 { FOOT_H } else { 0.0 };
+            h.rows.iter().map(highlight_row_height).sum::<f32>() + foot
+        }
+        RenderedBlock::Quiet(_) => ROW_H,
         RenderedBlock::Loading | RenderedBlock::Error(_) => ERROR_H,
     }
 }
@@ -495,13 +609,19 @@ fn script_height(output: &CustomBlockOutput) -> f32 {
 /// The lines of `text` as a block shows them, each of at most `WRAP_COLS` chars and cut at a
 /// space where there is one. True when lines past `SCRIPT_MAX_ROWS` are left out.
 fn text_rows(text: &str) -> (Vec<&str>, bool) {
+    wrap(text, WRAP_COLS, SCRIPT_MAX_ROWS)
+}
+
+/// The lines of `text`, each of at most `cols` chars and cut at a space where there is
+/// one. True when lines past `max` are left out.
+fn wrap(text: &str, cols: usize, max: usize) -> (Vec<&str>, bool) {
     let mut rows = Vec::new();
     for mut line in text.trim_end().lines() {
         loop {
-            if rows.len() == SCRIPT_MAX_ROWS {
+            if rows.len() == max {
                 return (rows, true);
             }
-            let Some((end, _)) = line.char_indices().nth(WRAP_COLS) else {
+            let Some((end, _)) = line.char_indices().nth(cols) else {
                 rows.push(line);
                 break;
             };
@@ -563,9 +683,65 @@ pub fn element(
             svg_path,
         } => typst_el(frame, preview_lines, hint.as_deref(), svg_path.as_ref(), st),
         RenderedBlock::Script(output) => script_el(frame, output, st, open),
+        RenderedBlock::Highlights(h) => highlights_el(frame, h, st, open),
+        RenderedBlock::Quiet(line) => frame.child(empty_row(st, line)).into_any_element(),
         RenderedBlock::Loading => error_el(frame, LOADING, st),
         RenderedBlock::Error(msg) => error_el(frame, msg, st),
     }
+}
+
+fn highlights_el(
+    frame: gpui_kit::Stateful<gpui_kit::Div>,
+    h: &HighlightRows,
+    st: &BlockStyle,
+    open: OpenRow,
+) -> AnyElement {
+    let p = st.p;
+    let line = |text: &str, color| {
+        div()
+            .h(px(TYPST_LINE_H))
+            .truncate()
+            .text_color(fill(color))
+            .child(text.to_string())
+    };
+    let rows = h.rows.iter().enumerate().map(|(i, row)| {
+        let (open, target) = (open.clone(), format!("{}#{}", h.pdf, row.id));
+        div()
+            .id(("rnote-highlight-row", st.id * SCRIPT_MAX_ROWS + i))
+            .debug_selector(move || format!("highlight-row-{i}"))
+            .h(px(highlight_row_height(row)))
+            .py(px(HIGHLIGHT_PAD))
+            .flex()
+            .gap(px(CELL_PAD))
+            .cursor(CursorStyle::PointingHand)
+            .hover(move |d| d.bg(tint(p.ink, 0.04)))
+            .on_mouse_down(MouseButton::Left, move |e, _, cx| {
+                open(target.clone(), e.modifiers.platform, cx);
+                cx.stop_propagation();
+            })
+            .child(
+                div()
+                    .w(px(HIGHLIGHT_BAR))
+                    .h_full()
+                    .flex_none()
+                    .bg(fill(swatch(row.color))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .children(row.quote.iter().map(|l| line(l, p.ink)))
+                    .children(row.comment.iter().map(|l| line(l, p.muted)))
+                    .child(line(&format!("p. {}", row.page), p.muted)),
+            )
+    });
+    let more = (h.more > 0).then(|| foot_row(st, format!("{} more highlights", h.more)));
+    frame
+        .font_family(st.ui.clone())
+        .text_size(px(SMALL_PX))
+        .children(rows)
+        .children(more)
+        .into_any_element()
 }
 
 fn script_el(
@@ -1423,5 +1599,94 @@ mod tests {
         assert_eq!(runs[0], vec![[0.0, 0.0], [4.0, 0.0]]);
         assert_eq!(runs[1].first(), Some(&[7.0, 0.0]));
         assert!(dashes(&[[0.0, 0.0]], 4.0, 3.0).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod highlight_tests {
+    use rnote_pdf::{HighlightColor, HighlightKind, PdfHighlight};
+    use tokio::sync::mpsc::unbounded_channel;
+
+    use super::*;
+
+    fn highlight(id: usize, quote: &str) -> PdfHighlight {
+        PdfHighlight {
+            id: format!("hl-{id}"),
+            page: id + 1,
+            kind: HighlightKind::Text,
+            color: HighlightColor::Green,
+            rects: Vec::new(),
+            quote: quote.into(),
+            comment: Some("why".into()),
+        }
+    }
+
+    fn render(data: HighlightsData, cols: usize) -> RenderedBlock {
+        highlights_block(&data, cols)
+    }
+
+    fn found(list: Vec<PdfHighlight>) -> HighlightsData {
+        HighlightsData::Found {
+            pdf: "p.pdf".into(),
+            list,
+        }
+    }
+
+    #[test]
+    fn each_state_without_rows_is_one_line() {
+        for (data, want) in [
+            (HighlightsData::Loading, LOADING),
+            (HighlightsData::NoPdf, "No PDF linked"),
+            (HighlightsData::NotFound, "PDF not found"),
+            (found(Vec::new()), "No highlights yet"),
+        ] {
+            let block = render(data, 80);
+            let RenderedBlock::Quiet(line) = &block else {
+                panic!("one line, got {block:?}");
+            };
+            assert_eq!(*line, want);
+            assert_eq!(rendered_height(&block), ROW_H);
+        }
+    }
+
+    #[test]
+    fn rows_wrap_and_a_long_quote_ends_with_a_sign() {
+        let long = "word ".repeat(200);
+        let block = render(found(vec![highlight(0, &long)]), 20);
+        let RenderedBlock::Highlights(h) = &block else {
+            panic!("rows, got {block:?}");
+        };
+        let row = &h.rows[0];
+        assert_eq!(row.quote.len(), HIGHLIGHT_LINES);
+        assert!(row.quote.iter().all(|l| l.chars().count() <= 21), "{row:?}");
+        assert!(row.quote.last().unwrap().ends_with('\u{2026}'), "{row:?}");
+        assert_eq!(row.comment, ["why"]);
+        assert_eq!(row.page, 1);
+    }
+
+    #[test]
+    fn the_rows_stop_at_their_cap_and_count_the_rest() {
+        let list = (0..30).map(|i| highlight(i, "q")).collect();
+        let block = render(found(list), 80);
+        let RenderedBlock::Highlights(h) = &block else {
+            panic!("rows, got {block:?}");
+        };
+        assert_eq!((h.rows.len(), h.more), (SCRIPT_MAX_ROWS, 6));
+    }
+
+    #[test]
+    fn a_new_revision_reads_again_and_keeps_the_rows_until_then() {
+        let (send, mut requests) = unbounded_channel();
+        let handle = Highlights::new(send);
+        assert_eq!(*handle.get(1, "A.md", ""), HighlightsData::Loading);
+        let first = requests.try_recv().unwrap();
+        handle.get(1, "A.md", "");
+        assert!(requests.try_recv().is_err(), "one read per revision");
+        assert!(handle.finish(&first, HighlightsData::NoPdf));
+        assert_eq!(*handle.get(2, "A.md", ""), HighlightsData::NoPdf);
+        let second = requests.try_recv().unwrap();
+        assert!(!handle.finish(&first, HighlightsData::NotFound), "too old");
+        assert!(handle.finish(&second, HighlightsData::NotFound));
+        assert_eq!(*handle.get(2, "A.md", ""), HighlightsData::NotFound);
     }
 }
