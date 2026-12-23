@@ -683,6 +683,9 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
                 Seq(tags.iter().map(|(tag, count)| Tag { tag, count: *count })),
             )
         }
+        Op::Papers | Op::CitedBy { .. } | Op::PaperPdf { .. } => {
+            Err(Error::Bad("not supported yet".into()))
+        }
         Op::Tasks => {
             let keep = filter
                 .as_ref()
