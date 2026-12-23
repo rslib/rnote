@@ -6292,7 +6292,7 @@ mod tests {
         assert_eq!(shown_color(&view, ColorSlot::Stroke, cx), "Navy");
 
         focus_color(&view, ColorSlot::Stroke, cx);
-        cx.simulate_keystrokes("cmd-a backspace enter");
+        cx.simulate_keystrokes("secondary-a backspace enter");
         draw(cx);
         assert_eq!(panel_style(&view, cx).stroke, None, "empty is the default");
         assert_eq!(shown_color(&view, ColorSlot::Stroke, cx), "");

@@ -2487,11 +2487,16 @@ fn a_hidden_task_line_draws_a_box_for_its_mark() {
     let laid = laid_of(&view, 1, cx);
     let b = laid.task.as_ref().expect("a task box").bounds;
     assert_eq!(b.origin.x, px(0.0));
-    let text_x = laid.position(6).x;
-    assert!(
-        b.size.width > px(8.0) && b.origin.x + b.size.width < text_x,
-        "{b:?} {text_x:?}"
-    );
+    // The hidden mark shows as an em space, as wide as the text size, so the box must be
+    // narrower. The test text system draws it as narrow as a letter, so only real glyphs
+    // can check the text itself.
+    let em = EditorStyle::default_light().body_size;
+    assert!(b.size.width > px(8.0) && b.size.width < em, "{b:?}");
+    #[cfg(target_os = "macos")]
+    {
+        let text_x = laid.position(6).x;
+        assert!(b.origin.x + b.size.width < text_x, "{b:?} {text_x:?}");
+    }
     let y = laid.pad_top + laid.row_h / 2.0;
     assert_eq!(laid.hit(point(b.center().x, y), false).0, 6);
     let s = EditorStyle::default_light();

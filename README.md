@@ -20,7 +20,7 @@ sudo apt-get install pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland
 Then build the app, the engine and the MCP server:
 
 ```bash
-git clone https://github.com/rayandrew/rnote
+git clone https://github.com/rslib/rnote
 cd rnote
 cargo install --locked --path crates/rnote-engine
 cargo install --locked --path crates/rnote-mcp
@@ -62,7 +62,7 @@ Each change goes to the vault's history, so you can roll it back.
 
 ## Help
 
-Report a bug or ask a question in the [issue tracker](https://github.com/rayandrew/rnote/issues).
+Report a bug or ask a question in the [issue tracker](https://github.com/rslib/rnote/issues).
 
 ## License
 

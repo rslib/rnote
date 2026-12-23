@@ -4,7 +4,7 @@
 //! With `--app` it also runs the app in its bench mode on macOS: start time, memory,
 //! idle CPU, key to drawn frame and an agent edit of the open note.
 //!
-//! `cargo run --release -p rnote-bench -- --notes 100000 [--idle-secs 10] [--clients 32] [--app]`
+//! `cargo run --release -p rnote-bench -- --notes 100000 [--idle-secs 10] [--clients 32] [--app] [--slow-machine]`
 
 mod app;
 
@@ -19,8 +19,10 @@ use rnote_engine::client::Client;
 use rnote_engine::proto::Op;
 use serde_json::{Value, json};
 
-const USAGE: &str =
-    "usage: rnote-bench [--notes N] [--idle-secs S] [--clients C] [--dir PATH] [--app]";
+const USAGE: &str = "usage: rnote-bench [--notes N] [--idle-secs S] [--clients C] [--dir PATH] [--app] [--slow-machine]";
+
+/// How much looser `--slow-machine` makes the start and search limits.
+const SLOW_MACHINE: f64 = 10.0;
 
 /// The note the app bench opens and types into, at the vault root.
 const LONG_NOTE: &str = "long.md";
@@ -34,6 +36,19 @@ struct Args {
     /// skips the generator and the first open. A temp folder when not given.
     dir: Option<PathBuf>,
     app: bool,
+    /// For shared CI runners: only a very large slowdown of a start or a search is a miss.
+    slow_machine: bool,
+}
+
+impl Args {
+    /// The limit of a start or search time whose target is `ms`.
+    fn time_limit(&self, ms: f64) -> f64 {
+        if self.slow_machine {
+            ms * SLOW_MACHINE
+        } else {
+            ms
+        }
+    }
 }
 
 fn args() -> Result<Args, String> {
@@ -43,6 +58,7 @@ fn args() -> Result<Args, String> {
         clients: 32,
         dir: None,
         app: false,
+        slow_machine: false,
     };
     let mut it = std::env::args().skip(1);
     while let Some(k) = it.next() {
@@ -57,6 +73,7 @@ fn args() -> Result<Args, String> {
             "--clients" => a.clients = num()? as usize,
             "--dir" => a.dir = Some(it.next().ok_or(USAGE)?.into()),
             "--app" => a.app = true,
+            "--slow-machine" => a.slow_machine = true,
             _ => return Err(USAGE.into()),
         }
     }
@@ -79,20 +96,28 @@ fn build_bins(app: bool) -> (PathBuf, PathBuf) {
         .parent()
         .unwrap()
         .to_path_buf();
-    let mut c = Command::new(option_env!("CARGO").unwrap_or("cargo"));
-    c.args(["build", "-q", "-p", "rnote-engine", "--bin", "rnote-engine"]);
-    c.args(["-p", "rnote-mcp", "--bin", "rnote-mcp"]);
+    build(&dir, &["rnote-engine", "rnote-mcp"], &[]);
     if app {
-        c.args(["-p", "rnote-app", "--bin", "rnote"]);
+        // On its own, because one cargo call would give the app's features to all three.
+        build(&dir, &["rnote-app"], &["--bin", "rnote"]);
     }
+    (dir.join("rnote-engine"), dir.join("rnote-mcp"))
+}
+
+fn build(dir: &Path, packages: &[&str], args: &[&str]) {
+    let mut c = Command::new(option_env!("CARGO").unwrap_or("cargo"));
+    c.args(["build", "-q"]);
+    for p in packages {
+        c.args(["-p", p]);
+    }
+    c.args(args);
     if dir.ends_with("release") {
         c.arg("--release");
     }
     assert!(
         c.status().unwrap().success(),
-        "building the binaries failed"
+        "building {packages:?} failed"
     );
-    (dir.join("rnote-engine"), dir.join("rnote-mcp"))
 }
 
 /// CPU time (user plus system) of process `pid`, in ns.
@@ -126,27 +151,42 @@ fn rss(pid: u32) -> u64 {
     rusage(pid).ri_resident_size
 }
 
+/// Memory that process `pid` does not share, in bytes. RSS also counts the pages of the
+/// program and its libraries, which all its processes share.
+#[cfg(target_os = "macos")]
+fn own_memory(pid: u32) -> u64 {
+    rusage(pid).ri_phys_footprint
+}
+
 #[cfg(target_os = "linux")]
 fn cpu_ns(pid: u32) -> u64 {
-    // schedstat counts ns on CPU per thread; /proc/<pid>/stat has only 10 ms ticks.
-    let mut ns = 0;
-    for t in std::fs::read_dir(format!("/proc/{pid}/task")).unwrap() {
-        let s = std::fs::read_to_string(t.unwrap().path().join("schedstat")).unwrap_or_default();
-        ns += s
-            .split_whitespace()
-            .next()
-            .and_then(|v| v.parse::<u64>().ok())
-            .unwrap_or(0);
-    }
-    ns
+    // The process clock keeps the time of threads that ended, which a sum over
+    // /proc/<pid>/task loses. /proc/<pid>/stat has only 10 ms ticks.
+    let mut clock: libc::clockid_t = 0;
+    let rc = unsafe { libc::clock_getcpuclockid(pid as i32, &mut clock) };
+    assert_eq!(rc, 0, "clock_getcpuclockid {pid}");
+    let mut t: libc::timespec = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::clock_gettime(clock, &mut t) };
+    assert_eq!(rc, 0, "clock_gettime {pid}");
+    t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
 }
 
 #[cfg(target_os = "linux")]
 fn rss(pid: u32) -> u64 {
+    status_bytes(pid, "VmRSS:")
+}
+
+#[cfg(target_os = "linux")]
+fn own_memory(pid: u32) -> u64 {
+    status_bytes(pid, "RssAnon:")
+}
+
+#[cfg(target_os = "linux")]
+fn status_bytes(pid: u32, field: &str) -> u64 {
     let s = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
     let kb: u64 = s
         .lines()
-        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .find_map(|l| l.strip_prefix(field))
         .and_then(|v| v.split_whitespace().next()?.parse().ok())
         .unwrap();
     kb * 1024
@@ -267,8 +307,9 @@ async fn call(mcp: &Mcp, tool: &'static str, args: Value) -> Result<Value, Strin
     serde_json::from_str(text).map_err(|e| format!("{tool}: {e}: {text}"))
 }
 
-/// One agent: starts `rnote-mcp`, makes a few calls and reports its RSS after them.
-async fn agent(env: &Env, i: usize, note: &str) -> Result<u64, String> {
+/// One agent: starts `rnote-mcp`, makes a few calls and reports its own memory and its
+/// RSS after them.
+async fn agent(env: &Env, i: usize, note: &str) -> Result<(u64, u64), String> {
     let (mcp, pid) = start_mcp(env, &format!("bench-{i}")).await?;
     for (tool, args) in [
         (
@@ -280,7 +321,7 @@ async fn agent(env: &Env, i: usize, note: &str) -> Result<u64, String> {
     ] {
         call(&mcp, tool, args).await?;
     }
-    let mem = rss(pid);
+    let mem = (own_memory(pid), rss(pid));
     mcp.cancel().await.map_err(|e| e.to_string())?;
     Ok(mem)
 }
@@ -307,7 +348,7 @@ async fn run(a: &Args, env: std::sync::Arc<Env>) -> Vec<Check> {
     checks.push(Check {
         name: "start with a saved index",
         value: t.elapsed().as_secs_f64() * 1000.0,
-        limit: 1000.0,
+        limit: a.time_limit(1000.0),
         unit: "ms",
     });
 
@@ -349,7 +390,7 @@ async fn run(a: &Args, env: std::sync::Arc<Env>) -> Vec<Check> {
     checks.push(Check {
         name: "search p95",
         value: pct(&times, 0.95),
-        limit: 50.0,
+        limit: a.time_limit(50.0),
         unit: "ms",
     });
 
@@ -379,12 +420,15 @@ async fn run(a: &Args, env: std::sync::Arc<Env>) -> Vec<Check> {
         set.spawn(async move { agent(&env, i, note).await });
     }
     let mut peak_engine = rss(pid);
-    let mut mcp_rss = Vec::new();
+    let (mut mcp_own, mut mcp_rss) = (0, 0);
     let mut failed = 0;
     while let Some(r) = set.join_next().await {
         peak_engine = peak_engine.max(rss(pid));
         match r.unwrap() {
-            Ok(m) => mcp_rss.push(m),
+            Ok((own, rss)) => {
+                mcp_own = mcp_own.max(own);
+                mcp_rss = mcp_rss.max(rss);
+            }
             Err(e) => {
                 failed += 1;
                 eprintln!("agent failed: {e}");
@@ -398,9 +442,16 @@ async fn run(a: &Args, env: std::sync::Arc<Env>) -> Vec<Check> {
         unit: "",
     });
     checks.push(Check {
-        name: "largest rnote-mcp RSS",
-        value: mcp_rss.iter().copied().max().unwrap_or(0) as f64 / 1e6,
+        name: "largest rnote-mcp own memory",
+        value: mcp_own as f64 / 1e6,
         limit: 5.0,
+        unit: "MB",
+    });
+    // The agents share these pages, so this limit only catches a large new library.
+    checks.push(Check {
+        name: "largest rnote-mcp RSS",
+        value: mcp_rss as f64 / 1e6,
+        limit: 8.0,
         unit: "MB",
     });
     println!(

@@ -5,8 +5,13 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+# Fonts of the system for PDFs that embed none. Only drawing needs them, and on macOS they
+# load CoreText with about 300 libraries, so the engine and rnote-mcp leave them out.
+system-fonts = ["mupdf/system-fonts"]
+
 [dependencies]
-mupdf = { version = "0.8.0", default-features = false, features = ["base14-fonts", "system-fonts"] }
+mupdf = { version = "0.8.0", default-features = false, features = ["base14-fonts"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 

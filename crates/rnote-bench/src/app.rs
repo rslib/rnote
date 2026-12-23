@@ -152,7 +152,7 @@ mod mac {
         let (at, inside) = app.expect("usable")?;
         let start_ms = (at - t0).as_secs_f64() * 1000.0;
         println!("app start to the drawn note: {start_ms:.1} ms (in the app {inside} ms)");
-        checks.push(check("app start", start_ms, 1000.0, "ms"));
+        checks.push(check("app start", start_ms, a.time_limit(1000.0), "ms"));
 
         let (_, keys) = app.expect("keys")?;
         println!("app key to drawn frame: {keys} ms");

@@ -447,8 +447,11 @@ struct QueryState {
     base: Rc<Vec<rnote_core::QueryNote>>,
     /// The vault's note count when the scan stopped at its cap.
     truncated: Option<usize>,
-    /// The notes of the open editors, with the `edit_gen` each was read at.
-    live: HashMap<EdKey, (u64, rnote_core::QueryNote)>,
+    /// The notes of the open editors, with the editor and `edit_gen` each was read at. A
+    /// note that was replaced has the same key in a new editor.
+    live: HashMap<EdKey, (EntityId, u64, rnote_core::QueryNote)>,
+    /// The read of changed open editors. One runs at a time, so fast typing starts no pile.
+    live_read: Option<Task<()>>,
     /// What the open editors' notes looked like when `diffs` was made; none to read again.
     stamp: Option<u64>,
     /// The live notes that differ from `base`.
@@ -2457,13 +2460,17 @@ impl Workspace {
                 this.query.scan = None;
                 this.set_query_base(notes, truncated);
                 this.overlay_open_editors(cx);
-                for ed in this.eds.open.values() {
-                    ed.view.update(cx, |_, cx| cx.notify());
-                }
-                cx.notify();
+                this.redraw_query_blocks(cx);
             })
             .ok();
         }));
+    }
+
+    fn redraw_query_blocks(&self, cx: &mut Context<Self>) {
+        for ed in self.eds.open.values() {
+            ed.view.update(cx, |_, cx| cx.notify());
+        }
+        cx.notify();
     }
 
     fn set_query_base(&mut self, notes: Vec<rnote_core::QueryNote>, truncated: Option<usize>) {
@@ -2477,8 +2484,10 @@ impl Workspace {
     }
 
     /// Puts the notes of the open editors over the scanned notes, so an edit that is not
-    /// saved yet shows in the tables. An editor is read again only after it changed.
-    fn overlay_open_editors(&mut self, cx: &App) -> bool {
+    /// saved yet shows in the tables. An editor is read again only after it changed, off the
+    /// UI thread because a parse of a long note is slower than a frame. Until the read ends
+    /// the tables keep the editor's last note.
+    fn overlay_open_editors(&mut self, cx: &mut Context<Self>) -> bool {
         let v = self.vault.read(cx);
         let mut stamp = 0u64;
         let mut open = Vec::new();
@@ -2489,7 +2498,7 @@ impl Workspace {
             }
             let gen_ = ed.view.read(cx).edit_gen();
             let mut h = DefaultHasher::new();
-            (&ed.key, gen_).hash(&mut h);
+            (&ed.key, ed.view.entity_id(), gen_).hash(&mut h);
             stamp = stamp.wrapping_add(h.finish());
             open.push((ed.key.clone(), gen_, ed.view.clone()));
         }
@@ -2497,19 +2506,25 @@ impl Workspace {
             return false;
         }
         let q = &mut self.query;
-        q.stamp = Some(stamp);
-        q.live.retain(|k, _| open.iter().any(|(o, ..)| o == k));
+        q.live.retain(|k, (id, ..)| {
+            open.iter()
+                .any(|(o, _, view)| o == k && view.entity_id() == *id)
+        });
+        let changed: Vec<_> = open
+            .iter()
+            .filter(|(key, gen_, _)| q.live.get(key).is_none_or(|(_, g, _)| g != gen_))
+            .cloned()
+            .collect();
+        q.stamp = changed.is_empty().then_some(stamp);
+        if !changed.is_empty() && q.live_read.is_none() {
+            self.start_live_read(changed, cx);
+        }
+        let q = &mut self.query;
         let mut diffs = Vec::new();
-        for (key, gen_, view) in &open {
-            let fresh = match q.live.get(key) {
-                Some((g, _)) => g != gen_,
-                None => true,
+        for (key, ..) in &open {
+            let Some((_, _, note)) = q.live.get(key) else {
+                continue;
             };
-            if fresh {
-                let note = query_note(&key.1, &view.read(cx).text());
-                q.live.insert(key.clone(), (*gen_, note));
-            }
-            let note = &q.live[key].1;
             let in_base = q
                 .base
                 .binary_search_by(|n| n.path.as_str().cmp(&note.path))
@@ -2541,6 +2556,40 @@ impl Workspace {
         q.diffs = diffs;
         q.rev += 1;
         true
+    }
+
+    /// Parses the text of the `changed` editors on the background executor.
+    fn start_live_read(
+        &mut self,
+        changed: Vec<(EdKey, u64, Entity<EditorView>)>,
+        cx: &mut Context<Self>,
+    ) {
+        let texts: Vec<_> = changed
+            .into_iter()
+            .map(|(key, gen_, view)| (key, gen_, view.entity_id(), view.read(cx).text()))
+            .collect();
+        let read = cx.background_executor().spawn(async move {
+            texts
+                .into_iter()
+                .map(|(key, gen_, id, text)| {
+                    let note = query_note(&key.1, &text);
+                    (key, gen_, id, note)
+                })
+                .collect::<Vec<_>>()
+        });
+        self.query.live_read = Some(cx.spawn(async move |this, cx| {
+            let notes = read.await;
+            this.update(cx, |this, cx| {
+                this.query.live_read = None;
+                for (key, gen_, id, note) in notes {
+                    this.query.live.insert(key, (id, gen_, note));
+                }
+                if this.overlay_open_editors(cx) {
+                    this.redraw_query_blocks(cx);
+                }
+            })
+            .ok();
+        }));
     }
 
     fn note_active(&self) {
