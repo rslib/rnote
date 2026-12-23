@@ -7,7 +7,7 @@ mod ts;
 pub use host::{
     CanvasShape, DailyNoteSpec, ExtError, ExtHost, ExtManifest, HostFuture, HttpRequest,
     HttpResponse, KeyBindingSpec, LogEntry, LogLevel, NoopHost, PaneSpec, PanelSide, PanelSpec,
-    RuleInput, StatusAlign, StatusSpec, SurfaceKind, ThemeInput, ThemePatch, UiNode,
+    PointerEvent, RuleInput, StatusAlign, StatusSpec, SurfaceKind, ThemeInput, ThemePatch, UiNode,
     WorkspaceAction,
 };
 pub use rnote_core::{CustomBlockOutput, RuleDecision};

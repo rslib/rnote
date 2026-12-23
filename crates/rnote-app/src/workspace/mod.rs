@@ -11,7 +11,7 @@ pub(crate) mod windows;
 mod wiring_tests;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -485,6 +485,8 @@ struct ExtState {
     /// Runs the block requests of the current load.
     requests: Option<Task<()>>,
     blocks: BlockConfig,
+    /// The `app.slash` names, shared with the editors.
+    slashes: Arc<[String]>,
     /// The window appearance the theme function last ran for.
     theme_dark: bool,
     /// The window left its vault, so late answers of the runtime are dropped.
@@ -1299,6 +1301,145 @@ impl Workspace {
         self.open_made(made, cx);
     }
 
+    /// The answer of a runtime call made at `ext_gen` `asked` still counts.
+    fn ext_current(&self, asked: u64) -> bool {
+        !self.ext.left && self.ext_gen == asked
+    }
+
+    /// Types what the `app.slash` command `name` returns where the caret of `view` was.
+    fn run_ext_slash(
+        &mut self,
+        view: Entity<EditorView>,
+        note_path: String,
+        name: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(handle) = &self.ext.handle else {
+            return;
+        };
+        let (command, note) = (name.clone(), note_path);
+        let run = on_ext_runtime(handle, move |rt| async move {
+            rt.run_slash(&command, &note).await
+        });
+        let gen_now = self.ext_gen;
+        let task = cx.spawn(async move |this, cx| {
+            let done = run.await;
+            if !this
+                .read_with(cx, |w, _| w.ext_current(gen_now))
+                .unwrap_or(false)
+            {
+                return (Vec::new(), Vec::new());
+            }
+            match done {
+                Ok(text) => (text.into_iter().collect(), Vec::new()),
+                Err(e) => (Vec::new(), vec![format!("/{name}: {e}")]),
+            }
+        });
+        self.finish_attach(view, task, cx);
+    }
+
+    /// Runs the `app.var` handlers that `src` names off the UI thread, then `then` with
+    /// their values. With none to run, `then` runs at once.
+    fn with_ext_vars(
+        &mut self,
+        src: &str,
+        ctx: &TemplateContext,
+        note_path: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, BTreeMap<String, String>, &mut Window, &mut Context<Self>)
+        + 'static,
+    ) {
+        let mut names = vault_files::unknown_names(src, ctx, &vault_files::prompt_defaults(src));
+        names.retain(|n| self.ext_manifest.vars.contains(n));
+        let Some(handle) = self.ext.handle.as_ref().filter(|_| !names.is_empty()) else {
+            then(self, BTreeMap::new(), window, cx);
+            return;
+        };
+        let date = format!("{:04}-{:02}-{:02}", ctx.year, ctx.month, ctx.day);
+        let input = json!({ "notePath": note_path, "date": date });
+        let run = on_ext_runtime(handle, move |rt| async move {
+            let mut vars = BTreeMap::new();
+            let mut errors = Vec::new();
+            for name in names {
+                match rt.run_var(&name, input.clone()).await {
+                    Ok(Some(value)) => {
+                        vars.insert(name, value);
+                    }
+                    Ok(None) => {}
+                    Err(e) => errors.push(format!("app.var {name}: {e}")),
+                }
+            }
+            Ok((vars, errors))
+        });
+        let gen_now = self.ext_gen;
+        cx.spawn_in(window, async move |this, cx| {
+            let done = run.await;
+            this.update_in(cx, |w, window, cx| {
+                if !w.ext_current(gen_now) {
+                    return;
+                }
+                match done {
+                    Ok((vars, errors)) => {
+                        if !errors.is_empty() {
+                            w.set_notice(errors.join(" "), cx);
+                        }
+                        then(w, vars, window, cx);
+                    }
+                    Err(e) => w.set_notice(format!("app.var: {e}"), cx),
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// The folder a new attachment of `note_path` goes into: what `app.attachmentsDir`
+    /// gives, else `fallback`, with why when its answer cannot be used.
+    fn attachments_dir(
+        &self,
+        note_path: String,
+        fallback: String,
+        cx: &mut Context<Self>,
+    ) -> Task<(String, Option<String>)> {
+        let Some(handle) = self
+            .ext
+            .handle
+            .as_ref()
+            .filter(|_| self.ext_manifest.has_attachments_dir)
+        else {
+            return Task::ready((fallback, None));
+        };
+        let run = on_ext_runtime(handle, move |rt| async move {
+            rt.eval_attachments_dir(&note_path).await
+        });
+        let root = PathBuf::from(&self.vault.read(cx).path);
+        let gen_now = self.ext_gen;
+        cx.spawn(async move |this, cx| {
+            let done = run.await;
+            let current = this
+                .read_with(cx, |w, _| w.ext_current(gen_now))
+                .unwrap_or(false);
+            if !current {
+                return (fallback, None);
+            }
+            let chosen = done.and_then(|dir| match dir.filter(|d| !d.is_empty()) {
+                Some(dir) => {
+                    validate_vault_path(&dir)?;
+                    if vault_files::through_symlink(&root, &dir) {
+                        return Err(ExtError::Security(format!("{dir} goes through a symlink")));
+                    }
+                    Ok(Some(dir))
+                }
+                None => Ok(None),
+            });
+            match chosen {
+                Ok(dir) => (dir.unwrap_or(fallback), None),
+                Err(e) => (fallback, Some(format!("app.attachmentsDir: {e}"))),
+            }
+        })
+    }
+
     /// Opens today's daily note, made from the daily template when it is not there.
     /// Cmd+Option+T and Today on the start page both come here. A template with
     /// prompts asks them first.
@@ -1364,9 +1505,20 @@ impl Workspace {
         let folder = path.rsplit_once('/').map_or("", |(dir, _)| dir);
         let ctx = at.context(&title, folder);
         let root = PathBuf::from(&self.vault.read(cx).path);
-        let src = spec.template.as_deref().unwrap_or("# {{title}}\n");
-        let rendered = vault_files::render(&root, src, &ctx);
-        self.create_daily(path, rendered, cx);
+        let src = spec.template.unwrap_or_else(|| "# {{title}}\n".into());
+        let note = path.clone();
+        self.with_ext_vars(
+            &src.clone(),
+            &ctx.clone(),
+            note,
+            window,
+            cx,
+            move |w, vars, _, cx| {
+                let prompts = vault_files::prompt_defaults(&src);
+                let rendered = vault_files::render_with(&root, &src, &ctx, &prompts, &vars);
+                w.create_daily(path, rendered, cx);
+            },
+        );
     }
 
     fn open_default_daily(&mut self, at: Stamp, window: &mut Window, cx: &mut Context<Self>) {
@@ -1383,15 +1535,29 @@ impl Workspace {
             self.open_note(&path, cx);
             return;
         }
-        if let Some(src) = vault_files::daily_template_source(&root, &cfg)
-            && !rnote_core::find_prompts(&src).is_empty()
-        {
-            let title = at.format(&cfg.daily_format);
-            let ctx = at.context(&title, cfg.daily_dir.trim_matches('/'));
+        let src = vault_files::daily_template_source(&root, &cfg).unwrap_or_default();
+        let title = at.format(&cfg.daily_format);
+        let ctx = at.context(&title, cfg.daily_dir.trim_matches('/'));
+        if !rnote_core::find_prompts(&src).is_empty() {
             self.ask_template(TemplateTarget::Daily(path), src, ctx, window, cx);
             return;
         }
-        let Some(daily) = vault_files::daily_note(&root, &cfg, &at) else {
+        let note = path.clone();
+        self.with_ext_vars(&src, &ctx, note, window, cx, move |w, vars, _, cx| {
+            w.create_default_daily(path, &root, &cfg, &at, &vars, cx);
+        });
+    }
+
+    fn create_default_daily(
+        &mut self,
+        path: String,
+        root: &std::path::Path,
+        cfg: &VaultConfig,
+        at: &Stamp,
+        vars: &BTreeMap<String, String>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(daily) = vault_files::daily_note(root, cfg, at, vars) else {
             return;
         };
         if daily.template_missing {
@@ -1402,6 +1568,11 @@ impl Workspace {
     }
 
     fn create_daily(&mut self, path: String, rendered: RenderedTemplate, cx: &mut Context<Self>) {
+        // A second press can land while `app.var` still runs for the first.
+        if self.vault.read(cx).files.contains(&path) {
+            self.open_note(&path, cx);
+            return;
+        }
         let cursor = rendered.cursor;
         let made = self
             .vault
@@ -1533,10 +1704,39 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let root = PathBuf::from(&self.vault.read(cx).path);
-        let rendered = vault_files::render_with(&root, src, ctx, answers);
+        let note_path = match &target {
+            TemplateTarget::Insert(view) => self.ed_of(view).map(|ed| ed.key.1.clone()),
+            TemplateTarget::Daily(path) => Some(path.clone()),
+        };
+        let (owned, ctx_owned, answers) = (src.to_string(), ctx.clone(), answers.clone());
+        self.with_ext_vars(
+            src,
+            ctx,
+            note_path.unwrap_or_default(),
+            window,
+            cx,
+            move |w, vars, window, cx| {
+                let root = PathBuf::from(&w.vault.read(cx).path);
+                let rendered = vault_files::render_with(&root, &owned, &ctx_owned, &answers, &vars);
+                w.put_template(target, rendered, window, cx);
+            },
+        );
+    }
+
+    fn put_template(
+        &mut self,
+        target: TemplateTarget,
+        rendered: RenderedTemplate,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match target {
             TemplateTarget::Insert(view) => {
+                // The note can close while `app.var` runs.
+                if self.ed_of(&view).is_none() {
+                    self.set_notice("The note of the template is closed.".into(), cx);
+                    return;
+                }
                 view.update(cx, |e, cx| {
                     let start = e.selection_range().map_or(0, |r| r.start);
                     e.insert(&rendered.text, cx);
@@ -1723,6 +1923,13 @@ impl Workspace {
         }
     }
 
+    /// The note that `view` shows, empty when it shows none.
+    fn note_of(&self, view: &Entity<EditorView>) -> String {
+        self.ed_of(view)
+            .map(|ed| ed.key.1.clone())
+            .unwrap_or_default()
+    }
+
     /// Stores a pasted image in the attachments folder and types its embed.
     fn paste_image(
         &mut self,
@@ -1733,13 +1940,17 @@ impl Workspace {
     ) {
         let (root, cfg) = self.vault_config(cx);
         let at = Stamp::now();
+        let note = self.note_of(&view);
+        let dir = self.attachments_dir(note, cfg.attachments_dir, cx);
         let task = cx.background_executor().spawn(async move {
-            match vault_files::store_pasted(&root, &cfg.attachments_dir, &at, &ext, &bytes) {
-                Ok(name) => (vec![format!("![[{name}]]")], Vec::new()),
-                Err(e) => (
-                    Vec::new(),
-                    vec![format!("Cannot save the pasted image: {e}")],
-                ),
+            let (dir, warning) = dir.await;
+            let mut errors: Vec<String> = warning.into_iter().collect();
+            match vault_files::store_pasted(&root, &dir, &at, &ext, &bytes) {
+                Ok(name) => (vec![format!("![[{name}]]")], errors),
+                Err(e) => {
+                    errors.push(format!("Cannot save the pasted image: {e}"));
+                    (Vec::new(), errors)
+                }
             }
         });
         self.finish_attach(view, task, cx);
@@ -1754,9 +1965,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let (root, cfg) = self.vault_config(cx);
-        let task = cx
-            .background_executor()
-            .spawn(async move { vault_files::store_dropped(&root, &cfg.attachments_dir, &paths) });
+        let note = self.note_of(&view);
+        let dir = self.attachments_dir(note, cfg.attachments_dir, cx);
+        let task = cx.background_executor().spawn(async move {
+            let (dir, warning) = dir.await;
+            let (embeds, mut errors) = vault_files::store_dropped(&root, &dir, &paths);
+            errors.extend(warning);
+            (embeds, errors)
+        });
         self.finish_attach(view, task, cx);
     }
 
@@ -2467,6 +2683,7 @@ impl Workspace {
         self.ext.requests = None;
         self.ext.blocks = BlockConfig::default();
         self.ext_manifest = ExtManifest::default();
+        self.ext.slashes = Arc::default();
         self.ext.load_seq = self.ext.load_seq.wrapping_add(1);
         if !had_any {
             return;
@@ -2821,6 +3038,7 @@ impl Workspace {
             };
             let tick = spec.tick_ms.map(|ms| self.tick_pane(key.clone(), ms, cx));
             let s = self.surface(SurfaceKind::Pane, &spec.id, &spec.title, tick, cx);
+            s.view.update(cx, |v, _| v.has_pointer = spec.has_pointer);
             self.surfaces.panes.insert(key.clone(), s);
             stale = true;
         }
@@ -2927,6 +3145,29 @@ impl Workspace {
             return;
         };
         let what = id.clone();
+        let gen_now = self.ext_gen;
+        if let ExtSurfaceEvent::Pointer(event) = ev {
+            let event = event.clone();
+            let run = on_ext_runtime(handle, move |rt| async move {
+                rt.dispatch_surface_pointer(&id, event, EXT_EVENT_TIMEOUT)
+                    .await
+            });
+            cx.spawn(async move |this, cx| {
+                let done = run.await;
+                this.update(cx, |w, cx| {
+                    if !w.ext_current(gen_now) {
+                        return;
+                    }
+                    if let Err(e) = done {
+                        w.set_notice(format!("{what}: {e}"), cx);
+                    }
+                    w.render_surface(&view, cx);
+                })
+                .ok();
+            })
+            .detach();
+            return;
+        }
         let run: Pin<Box<dyn Future<Output = Result<(), ExtError>>>> = match ev {
             ExtSurfaceEvent::OpenNote { path, split } => {
                 match validate_vault_path(path) {
@@ -2935,6 +3176,7 @@ impl Workspace {
                 }
                 return;
             }
+            ExtSurfaceEvent::Pointer(_) => return,
             ExtSurfaceEvent::Action { action, payload } => {
                 let (action, payload) = (action.clone(), payload.clone());
                 Box::pin(on_ext_runtime(handle, move |rt| async move {
@@ -2958,11 +3200,10 @@ impl Workspace {
                 }))
             }
         };
-        let gen_now = self.ext_gen;
         cx.spawn(async move |this, cx| {
             let done = run.await;
             this.update(cx, |w, cx| {
-                if w.ext.left || w.ext_gen != gen_now {
+                if !w.ext_current(gen_now) {
                     return;
                 }
                 if let Err(e) = done {
@@ -2997,7 +3238,10 @@ impl Workspace {
         };
         let view = s.view.clone();
         if v.focused && (self.focus_note || self.focus.is_focused(window)) {
-            window.focus(&view.focus_handle(cx), cx);
+            // A click on a field also focuses the pane; the field keeps the keyboard.
+            if !view.read(cx).input_focused(window, cx) {
+                window.focus(&view.focus_handle(cx), cx);
+            }
             self.focus_note = false;
         }
         div()
@@ -3025,6 +3269,7 @@ impl Workspace {
             config_blocks: names.collect::<Vec<_>>().into(),
             config_rev: gen_now,
         };
+        self.ext.slashes = self.ext_manifest.slashes.clone().into();
         let drain = cx.spawn(async move |this, cx| {
             while let Some(request) = requests.recv().await {
                 if this
@@ -3617,14 +3862,16 @@ impl Workspace {
             BoardViewEvent::PasteImage { world, bytes, ext } => {
                 let (root, cfg) = self.vault_config(cx);
                 let (at, bytes, ext) = (Stamp::now(), bytes.clone(), ext.clone());
+                let dir = self.attachments_dir(key.1.clone(), cfg.attachments_dir, cx);
                 let task = cx.background_executor().spawn(async move {
-                    match vault_files::store_pasted(&root, &cfg.attachments_dir, &at, &ext, &bytes)
-                    {
-                        Ok(path) => (vec![path], Vec::new()),
-                        Err(e) => (
-                            Vec::new(),
-                            vec![format!("Cannot save the pasted image: {e}")],
-                        ),
+                    let (dir, warning) = dir.await;
+                    let mut errors: Vec<String> = warning.into_iter().collect();
+                    match vault_files::store_pasted(&root, &dir, &at, &ext, &bytes) {
+                        Ok(path) => (vec![path], errors),
+                        Err(e) => {
+                            errors.push(format!("Cannot save the pasted image: {e}"));
+                            (Vec::new(), errors)
+                        }
                     }
                 });
                 self.attach_to_board(view, *world, task, cx);
@@ -3632,9 +3879,11 @@ impl Workspace {
             BoardViewEvent::DropFiles { world, paths } => {
                 let (root, cfg) = self.vault_config(cx);
                 let paths = paths.clone();
+                let dir = self.attachments_dir(key.1.clone(), cfg.attachments_dir, cx);
                 let task = cx.background_executor().spawn(async move {
-                    let (embeds, errors) =
-                        vault_files::store_dropped(&root, &cfg.attachments_dir, &paths);
+                    let (dir, warning) = dir.await;
+                    let (embeds, mut errors) = vault_files::store_dropped(&root, &dir, &paths);
+                    errors.extend(warning);
                     let stored = embeds
                         .iter()
                         .filter_map(|e| e.strip_prefix("![[")?.strip_suffix("]]"))
@@ -4216,6 +4465,9 @@ impl Workspace {
                 self.paste_image(view, bytes.clone(), ext.clone(), cx);
             }
             EditorEvent::DropFiles { paths } => self.drop_files(view, paths.clone(), cx),
+            EditorEvent::RunExtSlash(name) => {
+                self.run_ext_slash(view, key.1.clone(), name.clone(), cx);
+            }
             EditorEvent::ClickMarginMark { change_id } => {
                 self.focus_pane(key.0, cx);
                 self.vault.update(cx, |v, cx| v.mark_seen(*change_id, cx));
@@ -5697,8 +5949,10 @@ impl Workspace {
                             let (notes, tags) = self.completion_lists(cx);
                             let query = self.query_provider(cx);
                             let blocks = self.ext.blocks.clone();
+                            let slashes = self.ext.slashes.clone();
                             ed.update(cx, |e, _| {
                                 e.set_completions(notes, tags);
+                                e.set_ext_slashes(slashes);
                                 e.set_query_provider(Some(query));
                                 e.set_block_config(blocks);
                             });

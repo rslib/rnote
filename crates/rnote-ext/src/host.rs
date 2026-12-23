@@ -172,6 +172,14 @@ pub struct PanelSpec {
     pub side: PanelSide,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PointerEvent {
+    pub kind: String,
+    pub x: f32,
+    pub y: f32,
+    pub button: u8,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PaneSpec {
@@ -179,6 +187,8 @@ pub struct PaneSpec {
     pub title: String,
     #[serde(default)]
     pub has_key: bool,
+    #[serde(default)]
+    pub has_pointer: bool,
     #[serde(default)]
     pub tick_ms: Option<u32>,
 }
@@ -259,6 +269,15 @@ pub enum UiNode {
         action: String,
         #[serde(default)]
         payload: Option<Value>,
+    },
+    Input {
+        id: String,
+        #[serde(default)]
+        value: String,
+        #[serde(default)]
+        placeholder: Option<String>,
+        #[serde(rename = "submitAction")]
+        submit_action: String,
     },
     Link {
         label: String,

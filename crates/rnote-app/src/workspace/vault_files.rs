@@ -1,6 +1,6 @@
 //! Files the app writes beside notes: attachments, daily notes and templates.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::io;
@@ -159,6 +159,15 @@ pub fn read_in_vault(root: &Path, rel: &str) -> io::Result<String> {
             "the file is outside the vault",
         )),
     }
+}
+
+/// Some folder on the way to `rel` in the vault is a symlink.
+pub fn through_symlink(root: &Path, rel: &str) -> bool {
+    let mut cur = root.to_path_buf();
+    rel.split('/').any(|part| {
+        cur.push(part);
+        cur.symlink_metadata().is_ok_and(|m| m.is_symlink())
+    })
 }
 
 /// A file made by `create_unique`: open for writing, its path inside the vault and its
@@ -358,11 +367,17 @@ pub fn resolve_daily_case<'a>(files: impl IntoIterator<Item = &'a str>, path: &s
 
 /// The path and first text of the daily note of `at`: the expanded daily template, or
 /// `# <date>` when there is none. None when `daily_path` is none.
-pub fn daily_note(root: &Path, cfg: &VaultConfig, at: &Stamp) -> Option<DailyNote> {
+pub fn daily_note(
+    root: &Path,
+    cfg: &VaultConfig,
+    at: &Stamp,
+    vars: &BTreeMap<String, String>,
+) -> Option<DailyNote> {
     let path = daily_path(cfg, at)?;
     let title = at.format(&cfg.daily_format);
     let ctx = at.context(&title, cfg.daily_dir.trim_matches('/'));
-    let from_template = daily_template_source(root, cfg).map(|src| render(root, &src, &ctx));
+    let from_template = daily_template_source(root, cfg)
+        .map(|src| render_with(root, &src, &ctx, &prompt_defaults(&src), vars));
     let template_missing = cfg.daily_template.is_some() && from_template.is_none();
     let text = from_template.unwrap_or_else(|| RenderedTemplate {
         text: format!("# {title}\n\n"),
@@ -411,12 +426,6 @@ pub fn template_files(root: &Path, cfg: &VaultConfig) -> Vec<String> {
     out
 }
 
-/// Expands `src` with each prompt at its default and each unknown name from the
-/// `vars` of `.rnote/config.ts`.
-pub fn render(root: &Path, src: &str, ctx: &TemplateContext) -> RenderedTemplate {
-    render_with(root, src, ctx, &prompt_defaults(src))
-}
-
 /// The prompts of `src`, each at its default.
 pub fn prompt_defaults(src: &str) -> HashMap<String, String> {
     rnote_core::find_prompts(src)
@@ -425,14 +434,12 @@ pub fn prompt_defaults(src: &str) -> HashMap<String, String> {
         .collect()
 }
 
-/// Expands `src` with the answers in `prompts` and each unknown name from the `vars`
-/// of `.rnote/config.ts` in one QuickJS evaluation.
-pub fn render_with(
-    root: &Path,
+/// The names of `src` that are neither built in nor in `prompts`.
+pub fn unknown_names(
     src: &str,
     ctx: &TemplateContext,
     prompts: &HashMap<String, String>,
-) -> RenderedTemplate {
+) -> Vec<String> {
     let names = std::cell::RefCell::new(Vec::new());
     let _ = rnote_core::render_template(src, ctx, prompts, |name| {
         let mut list = names.borrow_mut();
@@ -441,13 +448,28 @@ pub fn render_with(
         }
         None
     });
-    let names = names.into_inner();
+    names.into_inner()
+}
+
+/// Expands `src` with the answers in `prompts`, then each unknown name from `vars` or
+/// else from the `vars` of `.rnote/config.ts` in one QuickJS evaluation.
+pub fn render_with(
+    root: &Path,
+    src: &str,
+    ctx: &TemplateContext,
+    prompts: &HashMap<String, String>,
+    vars: &BTreeMap<String, String>,
+) -> RenderedTemplate {
+    let mut names = unknown_names(src, ctx, prompts);
+    names.retain(|n| !vars.contains_key(n));
     let resolved = if names.is_empty() {
         HashMap::new()
     } else {
         rnote_core::eval_template_vars(root, &names, ctx).unwrap_or_default()
     };
-    rnote_core::render_template(src, ctx, prompts, |name| resolved.get(name).cloned())
+    rnote_core::render_template(src, ctx, prompts, |name| {
+        vars.get(name).or_else(|| resolved.get(name)).cloned()
+    })
 }
 
 /// The first text of `.rnote/config.ts`.
@@ -488,6 +510,10 @@ pub fn ensure_config(root: &Path) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn render(root: &Path, src: &str, ctx: &TemplateContext) -> RenderedTemplate {
+        render_with(root, src, ctx, &prompt_defaults(src), &BTreeMap::new())
+    }
 
     fn at() -> Stamp {
         Stamp {
@@ -764,14 +790,14 @@ mod tests {
     fn a_new_daily_note_is_its_heading_or_the_rendered_template() {
         let d = tempfile::tempdir().unwrap();
         let mut cfg = VaultConfig::default();
-        let plain = daily_note(d.path(), &cfg, &at()).unwrap();
+        let plain = daily_note(d.path(), &cfg, &at(), &BTreeMap::new()).unwrap();
         assert_eq!(plain.path, "daily/2026-12-20.md");
         assert_eq!(plain.text.text, "# 2026-12-20\n\n");
         assert_eq!(plain.text.cursor, None);
         assert!(!plain.template_missing);
 
         cfg.daily_template = Some("day.md".into());
-        let missing = daily_note(d.path(), &cfg, &at()).unwrap();
+        let missing = daily_note(d.path(), &cfg, &at(), &BTreeMap::new()).unwrap();
         assert_eq!(missing.text.text, "# 2026-12-20\n\n");
         assert!(missing.template_missing);
 
@@ -781,13 +807,13 @@ mod tests {
             "# {{title}}\n\n## Plan\n{{cursor}}\n",
         )
         .unwrap();
-        let made = daily_note(d.path(), &cfg, &at()).unwrap();
+        let made = daily_note(d.path(), &cfg, &at(), &BTreeMap::new()).unwrap();
         assert_eq!(made.text.text, "# 2026-12-20\n\n## Plan\n\n");
         assert_eq!(made.text.cursor, Some("# 2026-12-20\n\n## Plan\n".len()));
         assert!(!made.template_missing);
 
         cfg.daily_format = "../x".into();
-        assert_eq!(daily_note(d.path(), &cfg, &at()), None);
+        assert_eq!(daily_note(d.path(), &cfg, &at(), &BTreeMap::new()), None);
     }
 
     #[test]
@@ -837,7 +863,7 @@ mod tests {
             ("team".to_string(), "red".to_string()),
         ]);
         assert_eq!(
-            render_with(d.path(), src, &ctx, &answers).text,
+            render_with(d.path(), src, &ctx, &answers, &BTreeMap::new()).text,
             "bob bob red"
         );
     }

@@ -174,10 +174,18 @@ declare module "rnote" {
     side: PanelSide;
   }
 
+  export interface PointerEvent {
+    kind: "down" | "up" | "move";
+    x: number;
+    y: number;
+    button: number;
+  }
+
   export interface PaneSpec {
     id: string;
     title: string;
     hasKey: boolean;
+    hasPointer: boolean;
     tickMs: number | null;
   }
 
@@ -236,6 +244,13 @@ declare module "rnote" {
     | { kind: "badge"; text: string; tone?: string }
     | { kind: "divider" }
     | { kind: "button"; label: string; action: string; payload?: unknown }
+    | {
+        kind: "input";
+        id: string;
+        value?: string;
+        placeholder?: string;
+        submitAction: string;
+      }
     | { kind: "link"; label: string; path: string }
     | { kind: "kv"; entries: Array<[string, string]> | Record<string, string> }
     | { kind: "list"; items: string[] }
@@ -267,6 +282,7 @@ declare module "rnote" {
     render: Handler<[ctx: unknown], UiNode>;
     onAction?: Handler<[action: string, payload: unknown], void>;
     onKey?: Handler<[key: string], void>;
+    onPointer?: Handler<[event: PointerEvent], void>;
     onTick?: Handler<[dtMs: number], void>;
     tickMs?: number;
   }

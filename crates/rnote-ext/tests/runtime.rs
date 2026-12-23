@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 use rnote_ext::{
     CanvasShape, CustomBlockOutput, DailyNoteSpec, ExtError, ExtHost, ExtRuntime, HostFuture,
     HttpRequest, HttpResponse, KeyBindingSpec, ModuleSource, NoopHost, PaneSpec, PanelSide,
-    PanelSpec, RNOTE_DTS, RuleDecision, StatusAlign, StatusSpec, SurfaceKind, UiNode,
+    PanelSpec, PointerEvent, RNOTE_DTS, RuleDecision, StatusAlign, StatusSpec, SurfaceKind, UiNode,
     WorkspaceAction, strip_typescript_module,
 };
 use serde_json::{Value, json};
@@ -1230,12 +1230,14 @@ export default defineConfig((app) => {
                 id: "game".into(),
                 title: "Game".into(),
                 has_key: true,
+                has_pointer: false,
                 tick_ms: Some(16),
             },
             PaneSpec {
                 id: "slow_pane".into(),
                 title: "Slow".into(),
                 has_key: false,
+                has_pointer: false,
                 tick_ms: Some(60_000),
             },
         ]
@@ -1613,4 +1615,280 @@ export default defineConfig((app) => {
             rgba: Some(vec![1, 2, 3, 4]),
         }
     );
+}
+
+#[tokio::test]
+async fn input_node_parses_and_enforces_required_and_bounded_fields() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let cfg = r#"
+import { defineConfig } from "rnote";
+
+export default defineConfig((app) => {
+  app.panel("inputs", {
+    title: "Inputs",
+    render: () => ({
+      kind: "col",
+      children: [
+        {
+          kind: "input",
+          id: "search",
+          value: "hello",
+          placeholder: "Type here",
+          submitAction: "submit_search",
+        },
+        {
+          kind: "input",
+          id: "minimal",
+          submitAction: "submit_minimal",
+        },
+      ],
+    }),
+  });
+  app.panel("missing_id", {
+    title: "Missing ID",
+    render: () => ({ kind: "input", submitAction: "go" }),
+  });
+  app.panel("empty_id", {
+    title: "Empty ID",
+    render: () => ({ kind: "input", id: "", submitAction: "go" }),
+  });
+  app.panel("missing_action", {
+    title: "Missing Action",
+    render: () => ({ kind: "input", id: "q" }),
+  });
+  app.panel("empty_action", {
+    title: "Empty Action",
+    render: () => ({ kind: "input", id: "q", submitAction: "   " }),
+  });
+  app.panel("long_id", {
+    title: "Long ID",
+    render: () => ({ kind: "input", id: "a".repeat(129), submitAction: "go" }),
+  });
+  app.panel("long_value", {
+    title: "Long Value",
+    render: () => ({
+      kind: "input",
+      id: "q",
+      value: "v".repeat(4097),
+      submitAction: "go",
+    }),
+  });
+  app.panel("long_placeholder", {
+    title: "Long Placeholder",
+    render: () => ({
+      kind: "input",
+      id: "q",
+      placeholder: "p".repeat(257),
+      submitAction: "go",
+    }),
+  });
+  app.panel("long_action", {
+    title: "Long Action",
+    render: () => ({
+      kind: "input",
+      id: "q",
+      submitAction: "s".repeat(129),
+    }),
+  });
+});
+"#;
+    rt.reload_from_source(cfg, None).await.unwrap();
+
+    let node = rt
+        .render_surface(
+            SurfaceKind::Panel,
+            "inputs",
+            Value::Null,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        node,
+        UiNode::Col {
+            gap: 0.0,
+            children: vec![
+                UiNode::Input {
+                    id: "search".into(),
+                    value: "hello".into(),
+                    placeholder: Some("Type here".into()),
+                    submit_action: "submit_search".into(),
+                },
+                UiNode::Input {
+                    id: "minimal".into(),
+                    value: String::new(),
+                    placeholder: None,
+                    submit_action: "submit_minimal".into(),
+                },
+            ],
+        }
+    );
+
+    let json = serde_json::to_value(UiNode::Input {
+        id: "search".into(),
+        value: "hello".into(),
+        placeholder: Some("Type here".into()),
+        submit_action: "submit_search".into(),
+    })
+    .unwrap();
+    assert_eq!(
+        json,
+        json!({
+            "kind": "input",
+            "id": "search",
+            "value": "hello",
+            "placeholder": "Type here",
+            "submitAction": "submit_search",
+        })
+    );
+
+    for id in [
+        "missing_id",
+        "empty_id",
+        "missing_action",
+        "empty_action",
+        "long_id",
+        "long_value",
+        "long_placeholder",
+        "long_action",
+    ] {
+        let err = rt
+            .render_surface(SurfaceKind::Panel, id, Value::Null, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ExtError::Output(_)),
+            "expected ExtError::Output for {id}, got: {err:?}"
+        );
+    }
+    assert!(RNOTE_DTS.contains("submitAction: string;"));
+}
+
+#[tokio::test]
+async fn pane_pointer_events_update_state_and_validate_inputs() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let cfg = r#"
+import { defineConfig } from "rnote";
+
+export default defineConfig((app) => {
+  let events: string[] = [];
+
+  app.pane("draw", {
+    title: "Draw",
+    onPointer: (ev) => {
+      events.push(`${ev.kind}:${ev.x},${ev.y}:${ev.button}`);
+    },
+    render: () => ({ kind: "text", text: events.join("|") }),
+  });
+  app.pane("static_pane", {
+    title: "Static",
+    render: () => ({ kind: "text", text: "ok" }),
+  });
+});
+"#;
+    let m = rt.reload_from_source(cfg, None).await.unwrap();
+    assert_eq!(
+        m.panes,
+        vec![
+            PaneSpec {
+                id: "draw".into(),
+                title: "Draw".into(),
+                has_key: false,
+                has_pointer: true,
+                tick_ms: None,
+            },
+            PaneSpec {
+                id: "static_pane".into(),
+                title: "Static".into(),
+                has_key: false,
+                has_pointer: false,
+                tick_ms: None,
+            },
+        ]
+    );
+
+    for (kind, x, y, button) in [
+        ("down", 10.5, 20.25, 0),
+        ("move", 12.0, 21.0, 0),
+        ("up", 12.0, 21.0, 2),
+    ] {
+        rt.dispatch_surface_pointer(
+            "draw",
+            PointerEvent {
+                kind: kind.into(),
+                x,
+                y,
+                button,
+            },
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    }
+
+    let rendered = rt
+        .render_surface(
+            SurfaceKind::Pane,
+            "draw",
+            Value::Null,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        rendered,
+        UiNode::Text {
+            text: "down:10.5,20.25:0|move:12,21:0|up:12,21:2".into(),
+            muted: false,
+            bold: false,
+            mono: false,
+        }
+    );
+
+    rt.dispatch_surface_pointer(
+        "static_pane",
+        PointerEvent {
+            kind: "down".into(),
+            x: 0.0,
+            y: 0.0,
+            button: 0,
+        },
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap();
+
+    for bad in [
+        PointerEvent {
+            kind: "hover".into(),
+            x: 1.0,
+            y: 1.0,
+            button: 0,
+        },
+        PointerEvent {
+            kind: "down".into(),
+            x: f32::NAN,
+            y: 1.0,
+            button: 0,
+        },
+        PointerEvent {
+            kind: "move".into(),
+            x: 1.0,
+            y: f32::INFINITY,
+            button: 0,
+        },
+    ] {
+        let err = rt
+            .dispatch_surface_pointer("draw", bad, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ExtError::Output(_)),
+            "expected ExtError::Output, got: {err:?}"
+        );
+    }
+
+    assert!(RNOTE_DTS.contains("export interface PointerEvent"));
+    assert!(RNOTE_DTS.contains("hasPointer: boolean;"));
+    assert!(RNOTE_DTS.contains("onPointer?:"));
 }

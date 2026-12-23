@@ -1,15 +1,20 @@
 //! The native view of one extension surface: a panel, pane or status item.
 
+use std::cell::Cell;
+use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, BorderStyle, Bounds, ClickEvent, Context, Div, EventEmitter, FocusHandle,
-    Focusable, Hsla, KeyDownEvent, MouseButton, PathBuilder, Pixels, RenderImage, SharedString,
-    TextAlign, TextRun, Window, canvas, div, font, img, point, px, quad, size, transparent_black,
+    AnyElement, App, BorderStyle, Bounds, ClickEvent, Context, Div, Entity, EventEmitter,
+    FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathBuilder, Pixels, Point, RenderImage, SharedString, Subscription, TextAlign,
+    TextRun, Window, canvas, div, font, img, point, px, quad, size, transparent_black,
 };
-use rnote_ext::{CanvasShape, SurfaceKind, UiNode};
+use rnote_ext::{CanvasShape, PointerEvent, SurfaceKind, UiNode};
 use rnote_pdf::HighlightColor;
 use serde_json::Value;
 
@@ -23,6 +28,8 @@ pub const EXT_PANE_PREFIX: &str = "ext-pane:";
 const BADGE_LINE: f32 = 0.4;
 const BADGE_GROUND: f32 = 0.1;
 const CELL_PAD: f32 = 4.0;
+const INPUT_W: f32 = 220.0;
+const INPUT_LINE: f32 = 1.4;
 
 /// The tab path of the pane `id`.
 pub fn ext_pane_path(id: &str) -> String {
@@ -44,6 +51,17 @@ pub enum ExtSurfaceEvent {
     Action { action: String, payload: Value },
     OpenNote { path: String, split: bool },
     Key(String),
+    Pointer(PointerEvent),
+}
+
+/// The field of one `input` node.
+struct Field {
+    state: Entity<InputState>,
+    /// The `value` and `placeholder` of the tree when it was last applied.
+    value: String,
+    placeholder: String,
+    submit_action: String,
+    _sub: Subscription,
 }
 
 pub struct ExtSurfaceView {
@@ -57,6 +75,11 @@ pub struct ExtSurfaceView {
     focus_handle: FocusHandle,
     /// The newest render asked for; an older reply is dropped.
     asked: u64,
+    /// The pane listens with `onPointer`.
+    pub has_pointer: bool,
+    inputs: HashMap<String, Field>,
+    /// The canvas index and button currently pressed during a drag.
+    pressed: Option<(usize, MouseButton)>,
 }
 
 impl EventEmitter<ExtSurfaceEvent> for ExtSurfaceView {}
@@ -112,6 +135,9 @@ impl ExtSurfaceView {
             gpu_images: Vec::new(),
             focus_handle: cx.focus_handle(),
             asked: 0,
+            has_pointer: false,
+            inputs: HashMap::new(),
+            pressed: None,
         }
     }
 
@@ -174,12 +200,149 @@ impl ExtSurfaceView {
         }
     }
 
-    fn key_down(&mut self, ev: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    /// One of the fields of this surface has the keyboard.
+    pub fn input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.inputs
+            .values()
+            .any(|f| f.state.read(cx).focus_handle(cx).is_focused(window))
+    }
+
+    /// Makes, updates and drops the fields so they match the `input` nodes of the tree.
+    fn sync_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut wanted = Vec::new();
+        if let Some(node) = &self.node {
+            inputs_of(node, &mut wanted);
+        }
+        self.inputs
+            .retain(|id, _| wanted.iter().any(|w| w.id == id.as_str()));
+        for spec in wanted {
+            let placeholder = spec.placeholder.unwrap_or_default();
+            if let Some(field) = self.inputs.get_mut(spec.id) {
+                field.submit_action = spec.submit_action.to_string();
+                if field.value != spec.value {
+                    field.value = spec.value.to_string();
+                    let value = field.value.clone();
+                    field
+                        .state
+                        .update(cx, |i, cx| i.set_value(value, window, cx));
+                }
+                if field.placeholder != placeholder {
+                    field.placeholder = placeholder.to_string();
+                    let text = field.placeholder.clone();
+                    field
+                        .state
+                        .update(cx, |i, cx| i.set_placeholder(text, window, cx));
+                }
+                continue;
+            }
+            let state = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .default_value(spec.value.to_string())
+                    .placeholder(placeholder.to_string())
+            });
+            let id = spec.id.to_string();
+            let key = id.clone();
+            let _sub = cx.subscribe(&state, move |this, state, ev: &InputEvent, cx| {
+                if let InputEvent::PressEnter { .. } = ev
+                    && let Some(field) = this.inputs.get(&key)
+                {
+                    cx.emit(ExtSurfaceEvent::Action {
+                        action: field.submit_action.clone(),
+                        payload: Value::String(state.read(cx).value().to_string()),
+                    });
+                }
+            });
+            let field = Field {
+                state,
+                value: spec.value.to_string(),
+                placeholder: placeholder.to_string(),
+                submit_action: spec.submit_action.to_string(),
+                _sub,
+            };
+            self.inputs.insert(id, field);
+        }
+    }
+
+    fn pointer(
+        &mut self,
+        kind: &str,
+        at: Point<Pixels>,
+        button: MouseButton,
+        canvas: &CanvasArea,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(bounds) = canvas.bounds.get() else {
+            return;
+        };
+        let (x, y) = local_point(at, bounds, canvas.width, canvas.height);
+        cx.emit(ExtSurfaceEvent::Pointer(PointerEvent {
+            kind: kind.to_string(),
+            x,
+            y,
+            button: button_code(button),
+        }));
+    }
+
+    fn key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = &ev.keystroke;
-        if key.modifiers.platform {
+        if key.modifiers.platform || self.input_focused(window, cx) {
             return;
         }
         cx.emit(ExtSurfaceEvent::Key(key.key.clone()));
+    }
+}
+
+/// What an `input` node of a tree asks for.
+struct InputSpec<'a> {
+    id: &'a str,
+    value: &'a str,
+    placeholder: Option<&'a str>,
+    submit_action: &'a str,
+}
+
+fn inputs_of<'a>(node: &'a UiNode, out: &mut Vec<InputSpec<'a>>) {
+    match node {
+        UiNode::Row { children, .. } | UiNode::Col { children, .. } => {
+            children.iter().for_each(|c| inputs_of(c, out))
+        }
+        UiNode::Input {
+            id,
+            value,
+            placeholder,
+            submit_action,
+        } => out.push(InputSpec {
+            id,
+            value,
+            placeholder: placeholder.as_deref(),
+            submit_action,
+        }),
+        _ => {}
+    }
+}
+
+/// A canvas that takes the pointer; `bounds` is where it last painted.
+#[derive(Clone)]
+struct CanvasArea {
+    bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    width: u32,
+    height: u32,
+}
+
+/// `at` in the coordinates of a canvas painted at `bounds`, kept inside it.
+fn local_point(at: Point<Pixels>, bounds: Bounds<Pixels>, width: u32, height: u32) -> (f32, f32) {
+    let local = at - bounds.origin;
+    (
+        f32::from(local.x).clamp(0.0, width as f32),
+        f32::from(local.y).clamp(0.0, height as f32),
+    )
+}
+
+/// The `button` of a DOM mouse event.
+fn button_code(button: MouseButton) -> u8 {
+    match button {
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+        _ => 0,
     }
 }
 
@@ -188,6 +351,8 @@ struct Draw<'a> {
     p: Palette,
     mono: SharedString,
     images: std::slice::Iter<'a, Arc<RenderImage>>,
+    inputs: &'a HashMap<String, Field>,
+    has_pointer: bool,
     /// Numbers the clickable elements, for their ids.
     clicks: usize,
 }
@@ -248,6 +413,34 @@ impl Draw<'_> {
                     }))
                     .into_any_element()
             }
+            UiNode::Input { id, .. } => match self.inputs.get(id) {
+                Some(field) => {
+                    let name = id.clone();
+                    let input = Styled::h(
+                        Input::new(&field.state)
+                            .appearance(false)
+                            .bordered(false)
+                            .focus_bordered(false)
+                            .p_0()
+                            .text_size(px(UI_PX))
+                            .text_color(fill(p.ink))
+                            .w_full(),
+                        px(UI_PX * INPUT_LINE),
+                    );
+                    div()
+                        .debug_selector(move || format!("ext-input-{name}"))
+                        .flex_none()
+                        .w(px(INPUT_W))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(RADIUS))
+                        .border_1()
+                        .border_color(fill(p.hairline))
+                        .child(input)
+                        .into_any_element()
+                }
+                None => div().into_any_element(),
+            },
             UiNode::Link { label, path } => {
                 let id = self.click_id("ext-link");
                 link(id, path.clone(), p, cx)
@@ -334,6 +527,13 @@ impl Draw<'_> {
                 let image = rgba.as_ref().and_then(|_| self.images.next()).cloned();
                 let (w, h) = (px(*width as f32), px(*height as f32));
                 let shapes = shapes.clone();
+                let canvas_id = self.clicks;
+                self.clicks += 1;
+                let area = self.has_pointer.then(|| CanvasArea {
+                    bounds: Rc::default(),
+                    width: *width,
+                    height: *height,
+                });
                 div()
                     .relative()
                     .flex_none()
@@ -359,10 +559,62 @@ impl Draw<'_> {
                             .size_full(),
                         )
                     })
+                    .when_some(area, |d, area| listen(d, canvas_id, area, cx))
                     .into_any_element()
             }
         }
     }
+}
+
+/// Sends the presses, drags and releases on the canvas `d` to the extension.
+fn listen(mut d: Div, canvas_id: usize, area: CanvasArea, cx: &mut Context<ExtSurfaceView>) -> Div {
+    let seen = area.bounds.clone();
+    d = d.debug_selector(|| "ext-canvas".to_string()).child(
+        canvas(move |bounds, _, _| seen.set(Some(bounds)), |_, (), _, _| ())
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full(),
+    );
+    for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
+        let down = area.clone();
+        let up = area.clone();
+        let out = area.clone();
+        d = d
+            .on_mouse_down(
+                button,
+                cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                    this.pressed = Some((canvas_id, ev.button));
+                    this.pointer("down", ev.position, ev.button, &down, cx);
+                }),
+            )
+            .on_mouse_up(
+                button,
+                cx.listener(move |this, ev: &MouseUpEvent, _, cx| {
+                    if this.pressed == Some((canvas_id, ev.button)) {
+                        this.pressed = None;
+                        this.pointer("up", ev.position, ev.button, &up, cx);
+                    }
+                }),
+            )
+            // A drag that ends outside the canvas still gets its release.
+            .on_mouse_up_out(
+                button,
+                cx.listener(move |this, ev: &MouseUpEvent, _, cx| {
+                    if this.pressed == Some((canvas_id, ev.button)) {
+                        this.pressed = None;
+                        this.pointer("up", ev.position, ev.button, &out, cx);
+                    }
+                }),
+            );
+    }
+    d.on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
+        if let Some(button) = ev.pressed_button
+            && this.pressed == Some((canvas_id, button))
+        {
+            this.pointer("move", ev.position, button, &area, cx);
+        }
+    }))
 }
 
 fn badge(text: &str, tone: Option<&str>, p: Palette) -> Div {
@@ -504,12 +756,15 @@ fn paint(
 }
 
 impl Render for ExtSurfaceView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_inputs(window, cx);
         let look = cx.global::<Look>();
         let mut draw = Draw {
             p: look.palette,
             mono: crate::note_view::editor_style(look).mono_family,
             images: self.gpu_images.iter(),
+            inputs: &self.inputs,
+            has_pointer: self.has_pointer,
             clicks: 0,
         };
         let p = draw.p;
@@ -523,10 +778,12 @@ impl Render for ExtSurfaceView {
             .id(("ext-surface", cx.entity_id()))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::key_down))
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|this, _, window, cx| window.focus(&this.focus_handle, cx)),
-            )
+            // In the capture phase, so a field under the pointer takes the keyboard after.
+            .capture_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                if ev.button == MouseButton::Left {
+                    window.focus(&this.focus_handle, cx);
+                }
+            }))
             .min_w_0()
             .children(body)
             .children(error)
@@ -665,5 +922,89 @@ mod tests {
             v.set_node(Err("boom".into()), cx);
             assert!(v.gpu_images.is_empty() && v.node().is_none());
         });
+    }
+
+    fn field(id: &str, value: &str) -> UiNode {
+        UiNode::Input {
+            id: id.into(),
+            value: value.into(),
+            placeholder: Some("type".into()),
+            submit_action: format!("send-{id}"),
+        }
+    }
+
+    fn fields(children: Vec<UiNode>) -> UiNode {
+        UiNode::Col { gap: 4.0, children }
+    }
+
+    #[gpui_kit::test]
+    fn inputs_follow_the_tree_and_enter_submits(cx: &mut TestAppContext) {
+        init(cx);
+        let (view, vcx) = cx.add_window_view(|_, cx| {
+            ExtSurfaceView::new(SurfaceKind::Panel, "p".into(), "P".into(), cx)
+        });
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = events.clone();
+        vcx.update(|_, cx| {
+            cx.subscribe(&view, move |_, e: &ExtSurfaceEvent, _| {
+                sink.borrow_mut().push(e.clone())
+            })
+            .detach();
+        });
+        let show = |tree: UiNode, vcx: &mut gpui_kit::VisualTestContext| {
+            view.update(vcx, |v, cx| v.set_node(Ok(tree), cx));
+            vcx.run_until_parked();
+            vcx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let values = |vcx: &mut gpui_kit::VisualTestContext| {
+            view.read_with(vcx, |v, cx| {
+                let mut out: Vec<(String, String)> = v
+                    .inputs
+                    .iter()
+                    .map(|(id, f)| (id.clone(), f.state.read(cx).value().to_string()))
+                    .collect();
+                out.sort();
+                out
+            })
+        };
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+
+        show(fields(vec![field("a", "x"), field("b", "")]), vcx);
+        assert_eq!(values(vcx), [pair("a", "x"), pair("b", "")]);
+
+        let at = vcx.debug_bounds("ext-input-b").expect("an input").center();
+        vcx.simulate_click(at, gpui_kit::Modifiers::default());
+        vcx.simulate_input("hi");
+        vcx.simulate_keystrokes("enter");
+        assert_eq!(
+            *events.borrow(),
+            [ExtSurfaceEvent::Action {
+                action: "send-b".into(),
+                payload: Value::String("hi".into()),
+            }],
+            "typed keys stay in the field"
+        );
+
+        show(fields(vec![field("b", "")]), vcx);
+        assert_eq!(
+            values(vcx),
+            [pair("b", "hi")],
+            "the same value keeps the text"
+        );
+        show(fields(vec![field("b", "z")]), vcx);
+        assert_eq!(
+            values(vcx),
+            [pair("b", "z")],
+            "a new value replaces the text"
+        );
+    }
+
+    #[test]
+    fn a_pointer_position_is_local_to_the_canvas_and_stays_inside_it() {
+        let bounds = Bounds::new(point(px(10.0), px(20.0)), size(px(100.0), px(50.0)));
+        let at = |x: f32, y: f32| local_point(point(px(x), px(y)), bounds, 100, 50);
+        assert_eq!(at(15.0, 22.0), (5.0, 2.0));
+        assert_eq!(at(0.0, 0.0), (0.0, 0.0));
+        assert_eq!(at(500.0, 500.0), (100.0, 50.0));
     }
 }

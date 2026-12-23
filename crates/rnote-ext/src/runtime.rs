@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 
 use crate::host::{
     CanvasShape, DailyNoteSpec, ExtError, ExtHost, ExtManifest, HttpRequest, KeyBindingSpec,
-    LogEntry, LogLevel, RuleInput, SurfaceKind, ThemeInput, UiNode, WorkspaceAction,
+    LogEntry, LogLevel, PointerEvent, RuleInput, SurfaceKind, ThemeInput, UiNode, WorkspaceAction,
 };
 use crate::ts::strip_typescript_module;
 
@@ -58,6 +58,10 @@ const MAX_UI_DEPTH: usize = 12;
 const MAX_UI_NODES: usize = 512;
 const MAX_CANVAS_SHAPES: usize = 2048;
 const MAX_CANVAS_DIM: u32 = 512;
+const MAX_INPUT_ID_BYTES: usize = 128;
+const MAX_INPUT_VALUE_BYTES: usize = 4096;
+const MAX_INPUT_PLACEHOLDER_BYTES: usize = 256;
+const MAX_INPUT_ACTION_BYTES: usize = 128;
 
 const MAX_ERROR_CAUSE_DEPTH: usize = 64;
 
@@ -1539,6 +1543,33 @@ fn js_opt_string<'js>(
     Ok(Some(truncate_utf8(s, max_bytes)))
 }
 
+fn js_bounded_string<'js>(
+    ctx: &Ctx<'js>,
+    obj: &Object<'js>,
+    field: &str,
+    max_bytes: usize,
+    what: &str,
+) -> Result<Option<String>, ExtError> {
+    let val: Value = obj
+        .get(field)
+        .catch(ctx)
+        .map_err(|e| format_js_error(ctx, e))?;
+    if val.is_undefined() || val.is_null() {
+        return Ok(None);
+    }
+    let s = val
+        .as_string()
+        .ok_or_else(|| ExtError::Output(format!("{what}.{field} must be a string")))?
+        .to_string()
+        .map_err(|e| ExtError::Output(e.to_string()))?;
+    if s.len() > max_bytes {
+        return Err(ExtError::Output(format!(
+            "{what}.{field} exceeds maximum {max_bytes} bytes"
+        )));
+    }
+    Ok(Some(s))
+}
+
 fn js_opt_bool<'js>(
     ctx: &Ctx<'js>,
     obj: &Object<'js>,
@@ -1799,6 +1830,27 @@ fn parse_ui_node<'js>(
                 label: js_req_string(ctx, &obj, "label", MAX_BLOCK_LIST_ITEM_BYTES, what)?,
                 action: js_req_string(ctx, &obj, "action", MAX_BLOCK_KV_KEY_BYTES, what)?,
                 payload,
+            })
+        }
+        "input" => {
+            let id = js_bounded_string(ctx, &obj, "id", MAX_INPUT_ID_BYTES, what)?
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| ExtError::Output(format!("{what}.id must be a non-empty string")))?;
+            let value = js_bounded_string(ctx, &obj, "value", MAX_INPUT_VALUE_BYTES, what)?
+                .unwrap_or_default();
+            let placeholder =
+                js_bounded_string(ctx, &obj, "placeholder", MAX_INPUT_PLACEHOLDER_BYTES, what)?;
+            let submit_action =
+                js_bounded_string(ctx, &obj, "submitAction", MAX_INPUT_ACTION_BYTES, what)?
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| {
+                        ExtError::Output(format!("{what}.submitAction must be a non-empty string"))
+                    })?;
+            Ok(UiNode::Input {
+                id,
+                value,
+                placeholder,
+                submit_action,
             })
         }
         "link" => Ok(UiNode::Link {
@@ -2553,6 +2605,50 @@ impl ExtRuntime {
         )
         .await?;
         Ok(())
+    }
+
+    pub async fn dispatch_surface_pointer(
+        &self,
+        id: &str,
+        event: PointerEvent,
+        timeout: Duration,
+    ) -> Result<(), ExtError> {
+        if !matches!(event.kind.as_str(), "down" | "up" | "move") {
+            return Err(ExtError::Output(format!(
+                "invalid pointer event kind \"{}\"",
+                event.kind
+            )));
+        }
+        if !event.x.is_finite() || !event.y.is_finite() {
+            return Err(ExtError::Output(
+                "pointer event coordinates must be finite".into(),
+            ));
+        }
+        let payload = serde_json::to_value(event).map_err(|e| ExtError::Output(e.to_string()))?;
+        let generation = self.active_generation().await;
+        let id_owned = id.to_string();
+        let timeout_ms = timeout.as_millis() as f64;
+        let fut = generation
+            .context
+            .async_with(async move |js_ctx| -> Result<(), ExtError> {
+                let api = host_api(&js_ctx)?;
+                let func: Function = api
+                    .get("dispatchSurfacePointer")
+                    .catch(&js_ctx)
+                    .map_err(|e| format_js_error(&js_ctx, e))?;
+                let event_js = json_to_js(&js_ctx, &payload)?;
+                let promise: Promise = func
+                    .call((id_owned, event_js, timeout_ms))
+                    .catch(&js_ctx)
+                    .map_err(|e| format_js_error(&js_ctx, e))?;
+                let _: Value = promise
+                    .into_future()
+                    .await
+                    .catch(&js_ctx)
+                    .map_err(|e| format_js_error(&js_ctx, e))?;
+                Ok(())
+            });
+        run_with_deadline(&generation, "dispatchSurfacePointer", timeout, fut).await
     }
 
     pub async fn tick_surface(

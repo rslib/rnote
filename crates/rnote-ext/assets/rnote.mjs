@@ -385,6 +385,10 @@ function createApp(reg) {
         spec.onAction,
       );
       const onKey = ensureOptionalFn(`pane(${key}).onKey`, spec.onKey);
+      const onPointer = ensureOptionalFn(
+        `pane(${key}).onPointer`,
+        spec.onPointer,
+      );
       const onTick = ensureOptionalFn(`pane(${key}).onTick`, spec.onTick);
       let tickMs = null;
       if (spec.tickMs !== undefined && spec.tickMs !== null) {
@@ -402,6 +406,7 @@ function createApp(reg) {
         render: spec.render,
         onAction,
         onKey,
+        onPointer,
         onTick,
         tickMs,
       });
@@ -439,6 +444,7 @@ function buildManifest(reg) {
       id: p.id,
       title: p.title,
       hasKey: p.onKey !== null,
+      hasPointer: typeof p.onPointer === "function",
       tickMs: p.tickMs,
     })),
     statuses: Array.from(reg.statuses.values(), (s) => ({
@@ -654,6 +660,18 @@ globalThis.__rnote_host_api = {
       return Promise.resolve(null);
     }
     return runEffect(toEffect(spec.onKey, key), timeoutMs).then(() => null);
+  },
+  dispatchSurfacePointer(id, event, timeoutMs) {
+    const spec = activeRegistry.panes.get(id);
+    if (!spec) {
+      return Promise.reject(new Error(`unknown pane surface "${id}"`));
+    }
+    if (!spec.onPointer) {
+      return Promise.resolve(null);
+    }
+    return runEffect(toEffect(spec.onPointer, event), timeoutMs).then(
+      () => null,
+    );
   },
   tickSurface(id, dtMs, timeoutMs) {
     const spec = activeRegistry.panes.get(id);

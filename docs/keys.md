@@ -58,7 +58,9 @@ To open a vault folder named `ctl`, run `rnote ./ctl`.
 Cmd+K also lists "Open pane: <title>" for each `app.pane` of the extensions, and "Toggle Bottom Panel" when an extension has a bottom panel.
 Cmd+K also lists "Toggle Vault Rail" to show or hide the slim vault rail on the left (it shows automatically when 2 or more vaults exist).
 An extension keymap can bind `toggle-bottom-panel`.
-A pane with `onKey` gets the keys typed in it, except keys with Cmd.
+A pane with `onKey` gets the keys typed in it, except keys with Cmd and keys typed in one of its input fields.
+Enter in an input field of a panel, pane or status item sends its `submitAction` with the text to `onAction`.
+A pane with `onPointer` gets the presses, drags and releases on its canvases, not plain pointer moves.
 
 Each pane keeps its own list for Cmd+[ and Cmd+], up to 50 notes back.
 A note whose tab closed opens again as a preview tab, and a note that no longer exists is skipped.
@@ -117,7 +119,7 @@ Find ignores case unless the query has a capital letter.
 
 | Type | Opens |
 |---|---|
-| `/` at line start or after a space | Slash menu for headings, lists, code, tables, callouts, math, dividers, embeds, `/mermaid`, `/query` and `/typst` blocks |
+| `/` at line start or after a space | Slash menu for headings, lists, code, tables, callouts, math, dividers, embeds, `/mermaid`, `/query` and `/typst` blocks, and each `app.slash` command of the extensions |
 | `[[` | Note link picker (when notes match) |
 | `#` | Tag picker (when tags match) |
 | `> [!` | Callout kind picker (`note`, `tip`, `warning`, `info`, `danger`) |

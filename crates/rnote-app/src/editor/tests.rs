@@ -3779,6 +3779,34 @@ fn accepting_a_slash_command_puts_the_caret_inside_the_block(cx: &mut TestAppCon
     assert_eq!(text(&view, cx), crate::tasks_view::today_ymd());
 }
 
+#[gpui_kit::test]
+fn an_extension_slash_command_is_offered_and_deletes_its_trigger(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "a ");
+    let slashes: Arc<[String]> = ["sig", "mycode"].map(String::from).into();
+    cx.update(|_, cx| view.update(cx, |v, _| v.set_ext_slashes(slashes)));
+    let log = events(&view, cx);
+    at_end(&view, cx);
+    cx.simulate_input("/");
+    let all = labels(&view, cx);
+    assert!(all.contains(&"sig".to_string()) && all.contains(&"mycode".to_string()));
+    cx.simulate_input("co");
+    assert_eq!(
+        labels(&view, cx),
+        ["Code block", "mycode"],
+        "a prefix comes first"
+    );
+    cx.simulate_keystrokes("backspace backspace");
+    cx.simulate_input("si");
+    assert_eq!(labels(&view, cx), ["sig"]);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), "a ");
+    assert_eq!(head(&view, cx), 2);
+    assert!(
+        log.borrow()
+            .contains(&EditorEvent::RunExtSlash("sig".into()))
+    );
+}
+
 #[test]
 fn inline_math_hides_its_dollars_and_sets_the_inside_in_italic_mono() {
     use layout::Show;

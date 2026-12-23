@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
@@ -182,6 +183,8 @@ pub enum EditorEvent {
     PasteImage { bytes: Vec<u8>, ext: String },
     /// Files were dropped on the editor, or pasted from the file manager.
     DropFiles { paths: Vec<PathBuf> },
+    /// The `app.slash` command of this name was taken from the `/` popup.
+    RunExtSlash(String),
     /// The badge of a change mark was clicked: open review at `change_id`.
     ClickMarginMark { change_id: i64 },
 }
@@ -195,6 +198,8 @@ struct CompletionItem {
     detail: Option<String>,
     /// How many bytes before the end of `insert` the caret goes.
     caret_back: usize,
+    /// The `app.slash` command to run once the trigger is gone.
+    run: Option<String>,
 }
 
 /// The open `[[` or `#` completion popup.
@@ -348,6 +353,8 @@ pub struct EditorView {
     notes: Rc<[String]>,
     tags: Rc<[String]>,
     completion: Option<CompletionState>,
+    /// The names of the `app.slash` commands.
+    ext_slashes: Arc<[String]>,
     /// The pointer is on the text area; gpui keeps the last point after it leaves the window.
     pointer_in: bool,
     caret_on: bool,
@@ -492,6 +499,7 @@ impl EditorView {
             notes: Rc::from(Vec::new()),
             tags: Rc::from(Vec::new()),
             completion: None,
+            ext_slashes: Arc::from(Vec::new()),
             pointer_in: false,
             caret_on: true,
             blink_epoch: 0,
@@ -2858,19 +2866,42 @@ impl EditorView {
                     insert: format!("[!{name}] "),
                     detail: None,
                     caret_back: 0,
+                    run: None,
                 })
                 .collect(),
             TriggerKind::Slash => {
                 let today = crate::tasks_view::today_ymd();
-                blocks::slash_items(&trigger.query, &today)
+                let mut items: Vec<CompletionItem> = blocks::slash_items(&trigger.query, &today)
                     .into_iter()
                     .map(|i| CompletionItem {
                         label: i.label.to_string(),
                         insert: i.insert,
                         detail: Some(format!("/{}", i.name)),
                         caret_back: i.caret_back,
+                        run: None,
                     })
-                    .collect()
+                    .collect();
+                let q = trigger.query.to_lowercase();
+                items.extend(
+                    self.ext_slashes
+                        .iter()
+                        .filter(|name| name.to_lowercase().contains(&q))
+                        .map(|name| CompletionItem {
+                            label: name.clone(),
+                            insert: String::new(),
+                            detail: Some(format!("/{name}")),
+                            caret_back: 0,
+                            run: Some(name.clone()),
+                        }),
+                );
+                if !q.is_empty() {
+                    items.sort_by_key(|i| {
+                        let name = i.detail.as_deref().and_then(|d| d.strip_prefix('/'));
+                        !(name.is_some_and(|n| n.to_lowercase().starts_with(&q))
+                            || i.label.to_lowercase().starts_with(&q))
+                    });
+                }
+                items
             }
         };
         Some(CompletionState {
@@ -2924,6 +2955,7 @@ impl EditorView {
                 insert: format!("[[{note}#{mark}{n}]]"),
                 detail: None,
                 caret_back: 0,
+                run: None,
             })
             .collect()
     }
@@ -2974,13 +3006,22 @@ impl EditorView {
         }
         let now = self.now(cx);
         let insert = item.insert.clone();
+        let run = item.run.clone();
         let caret = from + insert.len() - item.caret_back.min(insert.len());
         if let Some(edits) = self.replace_select(from..to, &insert, caret..caret, now) {
             self.after_edit(&edits, cx);
             self.composition_ended(cx);
+            if let Some(name) = run {
+                cx.emit(EditorEvent::RunExtSlash(name));
+            }
         }
         cx.notify();
         true
+    }
+
+    /// Hands the popup the `app.slash` commands to offer.
+    pub fn set_ext_slashes(&mut self, slashes: Arc<[String]>) {
+        self.ext_slashes = slashes;
     }
 
     /// Hands the popup the note paths and tags to offer; the lists are shared.
@@ -3961,6 +4002,7 @@ fn note_items(notes: &[String], query: &str) -> Vec<CompletionItem> {
             ),
             detail: folder,
             caret_back: 0,
+            run: None,
         }
     })
     .collect()
@@ -3979,6 +4021,7 @@ fn tag_items(tags: &[String], query: &str) -> Vec<CompletionItem> {
             insert: format!("#{} ", bare(t)),
             detail: None,
             caret_back: 0,
+            run: None,
         })
         .collect()
 }

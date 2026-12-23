@@ -2992,3 +2992,142 @@ fn ui_command_from_engine_drives_workspace_layout_and_ext_commands(cx: &mut Test
         assert_eq!(w.notice(cx), None);
     });
 }
+
+fn pane_line(d: &Dir, cx: &mut TestAppContext, line: &str) -> bool {
+    pane_text(d, cx).is_some_and(|t| t.split(';').any(|l| l == line))
+}
+
+#[gpui_kit::test]
+fn extension_pane_handles_input_submit_and_pointer_events(cx: &mut TestAppContext) {
+    let d = surface_vault(
+        r##"import { defineConfig } from "rnote";
+        export default defineConfig((app) => {
+            const log: string[] = ["log"];
+            app.pane("pad", {
+                title: "Pad",
+                onAction: (action: string, payload: unknown) => {
+                    log.push(`${action} ${payload}`);
+                },
+                onPointer: (e) => {
+                    log.push(`${e.kind} ${e.button}`);
+                },
+                render: () => ({
+                    kind: "col",
+                    children: [
+                        { kind: "text", text: log.join(";") },
+                        { kind: "input", id: "name", submitAction: "say" },
+                        { kind: "canvas", width: 80, height: 40, shapes: [] },
+                    ],
+                }),
+            });
+        });"##,
+        cx,
+    );
+    wait(&d, cx, "the manifest", |cx| {
+        d.ws.read_with(cx, |w, _| !w.ext_pane_specs().is_empty())
+    });
+    d.ws.update(cx, |w, cx| w.open_ext_pane("pad", None, cx));
+    wait(&d, cx, "the first render", |cx| pane_line(&d, cx, "log"));
+    draw(d.w, cx);
+
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    let field = vcx.debug_bounds("ext-input-name").expect("an input");
+    vcx.simulate_click(field.center(), Modifiers::default());
+    draw(d.w, cx);
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    vcx.simulate_input("bob");
+    vcx.simulate_keystrokes("enter");
+    wait(&d, cx, "the submit", |cx| pane_line(&d, cx, "say bob"));
+
+    draw(d.w, cx);
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    let canvas = vcx.debug_bounds("ext-canvas").expect("a canvas");
+    vcx.simulate_mouse_down(canvas.center(), MouseButton::Left, Modifiers::default());
+    wait(&d, cx, "the press", |cx| pane_line(&d, cx, "down 0"));
+    draw(d.w, cx);
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    vcx.simulate_mouse_move(
+        canvas.center(),
+        Some(MouseButton::Left),
+        Modifiers::default(),
+    );
+    vcx.simulate_mouse_up(canvas.center(), MouseButton::Left, Modifiers::default());
+    wait(&d, cx, "the release", |cx| pane_line(&d, cx, "up 0"));
+    assert!(pane_line(&d, cx, "move 0"));
+}
+
+#[gpui_kit::test]
+fn extension_slash_inserts_async_text_into_editor(cx: &mut TestAppContext) {
+    let d = surface_vault(
+        r#"import { defineConfig } from "rnote";
+        export default defineConfig((app) => {
+            app.slash("sig", (ctx) => `from ${ctx.notePath}`);
+        });"#,
+        cx,
+    );
+    wait(&d, cx, "the manifest", |cx| {
+        d.ws.read_with(cx, |w, _| w.ext_manifest.slashes == ["sig"])
+    });
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    ed.update(cx, |e, cx| e.go_to_byte(e.text().len(), cx));
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    vcx.update(|window, cx| window.focus(&ed.focus_handle(cx), cx));
+    vcx.simulate_input("/sig");
+    vcx.simulate_keystrokes("enter");
+    wait(&d, cx, "the text", |cx| text(&ed, cx) == "# A\nfrom A.md");
+}
+
+#[gpui_kit::test]
+fn extension_var_and_attachments_dir_resolve_from_runtime(cx: &mut TestAppContext) {
+    let d = surface_vault(
+        r#"import { defineConfig } from "rnote";
+        export default defineConfig((app) => {
+            app.var("who", (ctx) => `me in ${ctx.notePath}`);
+            app.attachmentsDir((notePath) =>
+                notePath === "A.md" ? "media" : "../out");
+        });"#,
+        cx,
+    );
+    std::fs::create_dir_all(d.root.join("templates")).unwrap();
+    std::fs::write(d.root.join("templates/t.md"), "by {{who}}").unwrap();
+    std::fs::write(d.root.join("B.md"), "# B\n").unwrap();
+    d.vault.update(cx, |v, _| {
+        v.files = Arc::new(["A.md", "B.md"].iter().collect());
+        v.notes.insert(
+            "B.md".into(),
+            NoteBody::Text("# B\n".into(), text_hash("# B\n").into()),
+        );
+    });
+    wait(&d, cx, "the manifest", |cx| {
+        d.ws.read_with(cx, |w, _| {
+            w.ext_manifest.vars == ["who"] && w.ext_manifest.has_attachments_dir
+        })
+    });
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    d.w.update(cx, |_, window, cx| {
+        d.ws.update(cx, |w, cx| w.insert_template("templates/t.md", window, cx));
+    })
+    .unwrap();
+    wait(&d, cx, "the var", |cx| {
+        text(&ed, cx).contains("by me in A.md")
+    });
+
+    paste(&ed, cx);
+    wait(&d, cx, "the attachment", |cx| text(&ed, cx).contains("![["));
+    assert_eq!(files_in(&d.root.join("media")).len(), 1);
+
+    d.ws.update(cx, |w, cx| w.open_note("B.md", cx));
+    draw(d.w, cx);
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "B.md", cx);
+    paste(&ed, cx);
+    wait(&d, cx, "the fallback", |cx| text(&ed, cx).contains("![["));
+    assert_eq!(files_in(&d.root.join("attachments")).len(), 1);
+    assert!(notice(&d, cx).is_some_and(|n| n.contains("app.attachmentsDir")));
+}
