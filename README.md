@@ -56,6 +56,7 @@ Each change goes to the vault's history, so you can roll it back.
 ## Learn more
 
 - [Connect an AI agent to a vault](docs/mcp.md): the tools, folder rules and history.
+- [Cite papers and keep a note for each one](docs/papers.md): `.bib` files, paper notes and PDF highlights.
 - [Keys in the app](docs/keys.md): every key and click the app knows.
 - [The design](docs/design/2026-12-12-rnote.md): how the engine, index and history work.
 - [The glossary](GLOSSARY.md): the words the project uses.
