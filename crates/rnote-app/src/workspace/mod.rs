@@ -2506,14 +2506,13 @@ impl Workspace {
             return false;
         }
         let q = &mut self.query;
-        q.live.retain(|k, _| open.iter().any(|(o, ..)| o == k));
+        q.live.retain(|k, (id, ..)| {
+            open.iter()
+                .any(|(o, _, view)| o == k && view.entity_id() == *id)
+        });
         let changed: Vec<_> = open
             .iter()
-            .filter(|(key, gen_, view)| {
-                q.live
-                    .get(key)
-                    .is_none_or(|(id, g, _)| *id != view.entity_id() || g != gen_)
-            })
+            .filter(|(key, gen_, _)| q.live.get(key).is_none_or(|(_, g, _)| g != gen_))
             .cloned()
             .collect();
         q.stamp = changed.is_empty().then_some(stamp);
