@@ -195,7 +195,7 @@ fn keys_move_across_groups_and_emit(cx: &mut TestAppContext) {
             split: false
         })
     );
-    cx.simulate_keystrokes("down cmd-enter");
+    cx.simulate_keystrokes("down secondary-enter");
     assert_eq!(
         last(&log),
         Some(FinderEvent::Open {

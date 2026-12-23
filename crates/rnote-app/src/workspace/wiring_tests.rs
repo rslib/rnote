@@ -1752,7 +1752,7 @@ fn saved_comment(saves: &Saves) -> Option<String> {
 }
 
 fn type_over(text: &str, vcx: &mut VisualTestContext) {
-    vcx.simulate_keystrokes("cmd-a backspace");
+    vcx.simulate_keystrokes("secondary-a backspace");
     vcx.simulate_input(text);
     redraw(vcx);
 }
