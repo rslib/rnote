@@ -134,6 +134,13 @@ fn rss(pid: u32) -> u64 {
     rusage(pid).ri_resident_size
 }
 
+/// Memory that process `pid` does not share, in bytes. RSS also counts the pages of the
+/// program and its libraries, which all its processes share.
+#[cfg(target_os = "macos")]
+fn own_memory(pid: u32) -> u64 {
+    rusage(pid).ri_phys_footprint
+}
+
 #[cfg(target_os = "linux")]
 fn cpu_ns(pid: u32) -> u64 {
     // The process clock keeps the time of threads that ended, which a sum over
@@ -149,10 +156,20 @@ fn cpu_ns(pid: u32) -> u64 {
 
 #[cfg(target_os = "linux")]
 fn rss(pid: u32) -> u64 {
+    status_bytes(pid, "VmRSS:")
+}
+
+#[cfg(target_os = "linux")]
+fn own_memory(pid: u32) -> u64 {
+    status_bytes(pid, "RssAnon:")
+}
+
+#[cfg(target_os = "linux")]
+fn status_bytes(pid: u32, field: &str) -> u64 {
     let s = std::fs::read_to_string(format!("/proc/{pid}/status")).unwrap();
     let kb: u64 = s
         .lines()
-        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .find_map(|l| l.strip_prefix(field))
         .and_then(|v| v.split_whitespace().next()?.parse().ok())
         .unwrap();
     kb * 1024
@@ -273,8 +290,9 @@ async fn call(mcp: &Mcp, tool: &'static str, args: Value) -> Result<Value, Strin
     serde_json::from_str(text).map_err(|e| format!("{tool}: {e}: {text}"))
 }
 
-/// One agent: starts `rnote-mcp`, makes a few calls and reports its RSS after them.
-async fn agent(env: &Env, i: usize, note: &str) -> Result<u64, String> {
+/// One agent: starts `rnote-mcp`, makes a few calls and reports its own memory and its
+/// RSS after them.
+async fn agent(env: &Env, i: usize, note: &str) -> Result<(u64, u64), String> {
     let (mcp, pid) = start_mcp(env, &format!("bench-{i}")).await?;
     for (tool, args) in [
         (
@@ -286,7 +304,7 @@ async fn agent(env: &Env, i: usize, note: &str) -> Result<u64, String> {
     ] {
         call(&mcp, tool, args).await?;
     }
-    let mem = rss(pid);
+    let mem = (own_memory(pid), rss(pid));
     mcp.cancel().await.map_err(|e| e.to_string())?;
     Ok(mem)
 }
@@ -385,12 +403,15 @@ async fn run(a: &Args, env: std::sync::Arc<Env>) -> Vec<Check> {
         set.spawn(async move { agent(&env, i, note).await });
     }
     let mut peak_engine = rss(pid);
-    let mut mcp_rss = Vec::new();
+    let (mut mcp_own, mut mcp_rss) = (0, 0);
     let mut failed = 0;
     while let Some(r) = set.join_next().await {
         peak_engine = peak_engine.max(rss(pid));
         match r.unwrap() {
-            Ok(m) => mcp_rss.push(m),
+            Ok((own, rss)) => {
+                mcp_own = mcp_own.max(own);
+                mcp_rss = mcp_rss.max(rss);
+            }
             Err(e) => {
                 failed += 1;
                 eprintln!("agent failed: {e}");
@@ -404,9 +425,16 @@ async fn run(a: &Args, env: std::sync::Arc<Env>) -> Vec<Check> {
         unit: "",
     });
     checks.push(Check {
-        name: "largest rnote-mcp RSS",
-        value: mcp_rss.iter().copied().max().unwrap_or(0) as f64 / 1e6,
+        name: "largest rnote-mcp own memory",
+        value: mcp_own as f64 / 1e6,
         limit: 5.0,
+        unit: "MB",
+    });
+    // The agents share these pages, so this limit only catches a large new library.
+    checks.push(Check {
+        name: "largest rnote-mcp RSS",
+        value: mcp_rss as f64 / 1e6,
+        limit: 8.0,
         unit: "MB",
     });
     println!(
