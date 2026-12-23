@@ -159,6 +159,7 @@ sort: priority
 | Line | Does |
 |---|---|
 | `prop:key=value`, `prop:key`, `tag:name`, `path:Folder/` or a word | Keeps the notes that match; a `-` in front keeps the others |
+| `type:pdf` | Lists [files that are not notes](#files-in-a-table) |
 | `columns:` | The columns: `title`, `path`, `tags` or any property |
 | `sort: key` or `sort: key desc` | The order, by title when left out |
 | `limit: 20` | The most rows, 500 when left out and at most |
@@ -187,7 +188,35 @@ It also refuses a value that one line cannot hold, such as a map or a list item 
 A note that is open gets the edit in its editor, so Cmd+Z works there.
 
 A table in a board is read-only, and a click on its row opens the note.
-A table reads at most 5,000 notes from disk, and its last line says when the vault has more.
+A table reads at most 5,000 notes and 5,000 other files from disk, and its last line says when the vault has more.
+
+#### Files in a table
+
+With `type:` a table also lists PDFs, images, boards and other files.
+
+````markdown
+```query
+type:pdf,image
+columns: preview, title, status, modified
+```
+````
+
+| Word | Lists |
+|---|---|
+| `type:note`, `type:pdf`, `type:image` or `type:board` | Files of that kind; commas join more than one |
+| `type:file` | Every file that is not a note |
+| `type:any` | Notes and files |
+
+Hidden files never show.
+A file has the columns `type`, `size` and `modified`, which are read-only.
+The column `preview` draws a small picture of an image or of the first page of a PDF, but not in a board.
+A click on the picture, title or path opens the file.
+
+The other cells of a file come from its file note, a note that links the file and has `about: file` in its properties.
+The first edit of a cell makes that note next to the file, such as `scan.md` for `scan.pdf`.
+A paper note is the file note of the first PDF it links, so the PDF needs no second one.
+Rename and move the file in rnote, and the link follows.
+A file whose path has one of `# | [ ] ^` gets no file note, because no link can name it.
 
 A fence can also name an `app.block` of `.rnote/config.ts`, in a note or in a block node of a board.
 The function gets the fence's source and `{ notePath }`, and reads notes through the `Vault` service.

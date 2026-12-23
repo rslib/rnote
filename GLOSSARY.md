@@ -34,9 +34,15 @@ A block quote with a type marker, such as `> [!note]`, that shows as a styled bo
 _Avoid_: Admonition
 
 **Live table**:
-A table that a `query` fence in a note draws from the properties of the notes that match it.
+A table that a `query` fence in a note draws from the properties of the notes and files that match it.
 An edit of a cell changes the property in its note, and the table itself stores nothing.
 _Avoid_: Database, query block, base
+
+**File note**:
+A note that holds the properties of a file that is not a note, such as a PDF.
+It has `about: file` in its properties and links the file in its text.
+A paper note is the file note of its PDF.
+_Avoid_: Sidecar, companion note
 
 ## Papers
 
