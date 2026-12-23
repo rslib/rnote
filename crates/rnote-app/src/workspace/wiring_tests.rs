@@ -1159,6 +1159,21 @@ fn the_unsaved_text_of_an_open_note_shows_in_the_query_table(cx: &mut TestAppCon
     draw(d.w, cx);
     assert!(table(&ed, cx).is_empty(), "the draft no longer matches");
 
+    // Two edits with no pause: the second lands while the first is being read.
+    ed.update(cx, |e, cx| e.insert_at(at + 1, "y", cx));
+    frame_without_parking(&d, cx);
+    ed.update(cx, |e, cx| {
+        e.insert_at(at, " ", cx);
+    });
+    frame_without_parking(&d, cx);
+    assert!(
+        table(&ed, cx).is_empty(),
+        "typing does not wait for the parse"
+    );
+    draw(d.w, cx);
+    draw(d.w, cx);
+    assert_eq!(paths(&table(&ed, cx)), ["Index.md"], "the last edit wins");
+
     d.vault.read_with(cx, |v, _| {
         assert!(matches!(
             v.notes.get("Index.md"),
