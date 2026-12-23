@@ -12,7 +12,7 @@ use gpui_kit::{
 use rnote_client::proto::{
     ChangeRecord, ErrorKind, Event, Op, Presence, Suggestion, TasksReply, UiAction,
 };
-use rnote_core::{PropNode, PropScalar, PropStep, Resolution};
+use rnote_core::{PropNode, PropScalar, PropStep, Resolution, is_bib_path};
 
 use crate::engine::{
     Engine, EngineError, Feed, HistoryRow, NoteText as Read, Opened, Renamed, Watch, Written,
@@ -24,8 +24,11 @@ use crate::paths::{NoteList, Paths};
 use crate::sidebar::{recent, tree};
 use crate::smoke;
 use crate::state::{Saved, VaultState};
-use crate::workspace::Workspace;
 use crate::workspace::layout::{Layout, renamed};
+use crate::workspace::{Workspace, is_note_path};
+
+mod papers;
+pub use papers::{PaperRefresh, refreshed_paper};
 
 /// How long the "Starting" mark waits for the engine before it shows.
 const SLOW_START: Duration = Duration::from_secs(1);
@@ -551,6 +554,7 @@ pub struct Vault {
     tasks_refresh: Refresh,
     /// Cached task notes and inline dated checkboxes from the engine.
     pub tasks: Arc<TasksReply>,
+    papers: papers::Papers,
     undo: Option<RenameUndo>,
     holds: Holds,
     notice_task: Option<Task<()>>,
@@ -650,6 +654,13 @@ pub fn resolve_in(files: &Paths, target: &str) -> Option<String> {
 }
 
 impl Vault {
+    /// Sends the calls of the vault to `engine`, as if it had opened the vault.
+    #[cfg(test)]
+    pub(crate) fn use_engine(&mut self, engine: Arc<Engine>) {
+        self.engine = engine;
+        self.name = Some("test".into());
+    }
+
     /// Shows the vault from what the app saved, and opens it in the engine.
     pub fn new(path: String, cx: &mut Context<Self>) -> Vault {
         let mut v = Vault::bare(path, cx);
@@ -698,6 +709,7 @@ impl Vault {
             refresh: Refresh::default(),
             tasks_refresh: Refresh::default(),
             tasks: Arc::new(TasksReply::default()),
+            papers: Default::default(),
             undo: None,
             holds: Holds::default(),
             notice_task: None,
@@ -875,6 +887,14 @@ impl Vault {
     fn set_files(&mut self, files: Paths, cx: &mut Context<Self>) {
         let first = !self.fresh;
         self.fresh = true;
+        let bibs_changed = if first {
+            papers::bib_files(&files).next().is_some()
+        } else {
+            !papers::bib_files(&self.files).eq(papers::bib_files(&files))
+        };
+        if bibs_changed {
+            self.refresh_papers(cx);
+        }
         if *self.files != files {
             self.files = Arc::new(files);
             self.tree_rev += 1;
@@ -1330,6 +1350,14 @@ impl Vault {
         if !replay {
             self.refresh_tasks(cx);
         }
+        // With no papers, only a `.bib` file can change the list.
+        let bib = is_bib_path(&record.path) || record.path2.as_deref().is_some_and(is_bib_path);
+        let note = !replay
+            && !self.papers().papers.is_empty()
+            && (is_note_path(&record.path) || matches!(record.kind.as_str(), "move" | "delete"));
+        if bib || note {
+            self.refresh_papers(cx);
+        }
         // Moves and deletes, the app's own included, take effect only here, in record
         // order: a reply could land after a later record and undo it.
         match record.kind.as_str() {
@@ -1453,6 +1481,10 @@ impl Vault {
 
     fn reread_open(&mut self, cx: &mut Context<Self>) {
         self.refresh_tree(cx);
+        // A lag can hide an edit inside a `.bib` file, which changes no file list.
+        if papers::bib_files(&self.files).next().is_some() {
+            self.refresh_papers(cx);
+        }
         let open: Vec<String> = self.notes.keys().cloned().collect();
         for p in open {
             self.read_note(&p, true, cx);

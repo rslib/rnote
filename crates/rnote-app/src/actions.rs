@@ -40,6 +40,8 @@ gpui_kit::actions!(
         ToggleSourceMode,
         OpenDailyNote,
         InsertTemplate,
+        RefreshPaperNotes,
+        CopyPaperPdf,
         OpenVaultConfig,
         MoveTabToWindow,
         GoBack,

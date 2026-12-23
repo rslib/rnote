@@ -3049,7 +3049,6 @@ impl EditorView {
         self.ext_slashes = slashes;
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     /// Hands the popup the papers that `@` offers; the list is shared.
     pub fn set_papers(&mut self, papers: Rc<[PaperItem]>) {
         self.papers = papers;

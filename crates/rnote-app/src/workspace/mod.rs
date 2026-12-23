@@ -4,7 +4,8 @@
 mod editors;
 mod history;
 pub mod layout;
-mod vault_files;
+mod papers;
+pub(crate) mod vault_files;
 #[cfg(test)]
 pub(crate) mod windows;
 #[cfg(test)]
@@ -35,6 +36,7 @@ use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::board_view::{BoardContext, BoardView, BoardViewEvent, DROP_STEP};
 use crate::editor::bench::bench_key;
 use crate::editor::custom_blocks::{BlockConfig, ScriptRequest, Scripts};
+use crate::editor::papers::PaperItem;
 use crate::editor::{
     EditorEvent, EditorStyle, EditorView, HighlightEmbed, MarginKind, MarginMark, PeekHighlight,
     PeekNote, QueryData, QueryProvider, author_letters,
@@ -296,6 +298,8 @@ pub struct Workspace {
     /// The note paths and tags that the editors complete from, with the vault data they
     /// came from, so they are built again only when that changes.
     completions: Option<Completions>,
+    /// The editors' `@` list and the reply it came from.
+    paper_items: Option<(Arc<rnote_client::proto::PapersReply>, Rc<[PaperItem]>)>,
     /// What the `query` blocks of every editor read, shared so they scan the vault once.
     query: QueryState,
     ext: ExtState,
@@ -802,6 +806,7 @@ impl Workspace {
             task_input: None,
             props_cache: HashMap::new(),
             completions: None,
+            paper_items: None,
             collapsed_props: HashMap::new(),
             area: None,
             sidebar_hidden: false,
@@ -4510,7 +4515,10 @@ impl Workspace {
                 self.focus_pane(key.0, cx);
                 self.open_link(target, *split, cx);
             }
-            EditorEvent::OpenCitation { .. } => {}
+            EditorEvent::OpenCitation { key: paper, split } => {
+                self.focus_pane(key.0, cx);
+                self.open_citation(paper, *split, cx);
+            }
             EditorEvent::PasteImage { bytes, ext } => {
                 self.paste_image(view, bytes.clone(), ext.clone(), cx);
             }
@@ -5997,11 +6005,13 @@ impl Workspace {
                             let ed =
                                 self.editor(&key, (text, hash), &style, page.text_w, window, cx);
                             let (notes, tags) = self.completion_lists(cx);
+                            let papers = self.paper_list(cx);
                             let query = self.query_provider(cx);
                             let blocks = self.ext.blocks.clone();
                             let slashes = self.ext.slashes.clone();
                             ed.update(cx, |e, _| {
                                 e.set_completions(notes, tags);
+                                e.set_papers(papers);
                                 e.set_ext_slashes(slashes);
                                 e.set_query_provider(Some(query));
                                 e.set_block_config(blocks);

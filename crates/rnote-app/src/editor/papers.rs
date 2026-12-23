@@ -14,7 +14,6 @@ pub struct PaperItem {
     title: String,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 pub fn paper_items<'a>(papers: impl Iterator<Item = &'a Paper>) -> Rc<[PaperItem]> {
     papers
         .map(|p| PaperItem {
