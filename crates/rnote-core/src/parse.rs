@@ -17,6 +17,7 @@ pub struct Note {
     /// Inline `- [ ]` / `- [x]` checkbox lines that carry a scheduled or deadline date.
     pub task_items: Vec<crate::task::TaskItem>,
     pub links: Vec<Link>,
+    pub citations: Vec<crate::cite::Citation>,
     pub headings: Vec<Heading>,
     /// Block IDs (`^id`) and the index in `blocks` of the block each one names.
     pub block_ids: Vec<(String, usize)>,
@@ -182,7 +183,9 @@ pub fn parse(text: &str) -> Note {
         }
     }
 
-    note.links = scan::wiki_links(text, &skip)
+    let (links, citations) = scan::inline_links(text, &skip);
+    note.citations = citations;
+    note.links = links
         .into_iter()
         .map(|l| Link {
             target: text[l.target_range.clone()].to_string(),
