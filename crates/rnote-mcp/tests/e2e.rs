@@ -148,6 +148,8 @@ async fn an_agent_works_a_vault_over_mcp() {
         "tags",
         "history",
         "rollback",
+        "papers_search",
+        "paper_cited_by",
         "tasks_list",
         "task_set_status",
         "task_toggle_item",
@@ -656,6 +658,108 @@ fn assert_no_overlap(board: &Value) {
             assert!(apart, "{} overlaps {}", a.0, b.0);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paper_tools_read_the_bib_file_and_keep_folder_rules() {
+    let engine = engine_exe();
+    let data = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let pdf = outside.path().join("Smith.pdf");
+    std::fs::write(&pdf, "%PDF-1.7").unwrap();
+    for dir in ["papers", "secret", ".rnote"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+    }
+    let bib = format!(
+        "@article{{smith2024,\n  title = {{Bursts of I/O}},\n  author = {{Smith, Ada and Ng, Bo}},\n  date = {{2024-05}},\n  journaltitle = {{TOS}},\n  file = {{{}}}\n}}\n\n@article{{broken, title = {{no end}}\n\n@book{{doe99, title = {{Disks}}, author = {{Doe, Jo}}, year = 1999}}\n",
+        pdf.display()
+    );
+    std::fs::write(root.join("library.bib"), bib).unwrap();
+    std::fs::write(
+        root.join("secret/hidden.bib"),
+        "@book{hush1, title = {Hidden}}\n@book{bad",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("papers/smith2024.md"),
+        "---\ncitekey: smith2024\n---\n# Bursts\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("secret/doe.md"),
+        "---\ncitekey: doe99\n---\n[@smith2024]\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("draft.md"), "Seen [see @Smith2024, p. 3].\n").unwrap();
+    std::fs::write(
+        root.join(".rnote/rules.toml"),
+        "[folders.secret]\nread = \"deny\"\n",
+    )
+    .unwrap();
+    let _stop = StopEngine(run.path().to_path_buf());
+    let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
+        c.args(["--agent", "e2e", "--vault"])
+            .arg(&root)
+            .env("RNOTE_ENGINE", &engine)
+            .env("RNOTE_DATA_DIR", data.path())
+            .env("RNOTE_RUNTIME_DIR", run.path());
+    });
+    let a = Agent {
+        mcp: ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap(),
+    };
+
+    let all = a.ok("papers_search", json!({})).await;
+    assert_eq!(all["total"], 2, "{all}");
+    assert_eq!(all["papers"][0]["key"], "doe99");
+    assert_eq!(all["papers"][0].get("note"), None, "its note is hidden");
+    let smith = &all["papers"][1];
+    assert_eq!(smith["note"], "papers/smith2024.md");
+    assert_eq!(smith["authors"], json!(["Ada Smith", "Bo Ng"]));
+    assert_eq!(smith["year"], "2024");
+    assert_eq!(all["problems"].as_array().unwrap().len(), 1, "{all}");
+    assert_eq!(all["problems"][0]["line"], 9);
+    let text = all.to_string();
+    assert!(!text.contains("Smith.pdf"), "no outside path: {text}");
+    assert!(!text.contains("hidden.bib"), "{text}");
+
+    let hit = a
+        .ok("papers_search", json!({ "query": "SMITH bursts" }))
+        .await;
+    assert_eq!(hit["total"], 1);
+    let none = a.ok("papers_search", json!({ "query": "hidden" })).await;
+    assert_eq!(none["total"], 0);
+
+    let cited = a.ok("paper_cited_by", json!({ "key": "@smith2024" })).await;
+    assert_eq!(paths(&cited, "src"), ["draft.md"]);
+    let back = a
+        .ok("backlinks", json!({ "path": "papers/smith2024.md" }))
+        .await;
+    assert_eq!(paths(&back, "src"), ["draft.md"]);
+    let (s, e) = (
+        back[0]["start"].as_u64().unwrap() as usize,
+        back[0]["end"].as_u64().unwrap() as usize,
+    );
+    assert_eq!(&disk(&root, "draft.md")[s..e], "see @Smith2024, p. 3");
+
+    // The engine itself refuses an agent, and gives the app the path.
+    let mut c = Client::connect_to(&run.path().join("engine.sock"))
+        .await
+        .unwrap();
+    let name = root.file_name().unwrap().to_str().unwrap();
+    let op = Op::PaperPdf {
+        key: "smith2024".into(),
+    };
+    let denied = c.call_as::<Value>(Some(name), Some("e2e"), &op).await;
+    let denied = denied.unwrap_err().to_string();
+    assert!(
+        denied.contains("denied") && !denied.contains("Smith.pdf"),
+        "{denied}"
+    );
+    let app: Value = c.call_as(Some(name), None, &op).await.unwrap();
+    assert_eq!(app["path"].as_str(), pdf.to_str());
 }
 
 #[tokio::test(flavor = "multi_thread")]

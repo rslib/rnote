@@ -57,6 +57,21 @@ Each takes an optional `reason` for the history.
 | `task_toggle_item` | Checks or unchecks one checkbox. Pass the `line` and `expected_text` that `tasks_list` returned, plus its `scheduled` and `deadline` when it has them. A line that no longer holds that item is an error. |
 | `note_set_property` | Sets one top-level front matter key to a string, number, bool, list or map, or removes it when `value` is left out or null. Setting `status` to a task status follows the rules of `task_set_status`. |
 
+## Paper tools
+
+Two tools let an agent find a paper and see where it is cited.
+The papers come from the `.bib` files in the vault, and rnote never writes to those files.
+An agent sees a `.bib` file, a paper's note and a citing note only when the folder rules let it `read` them.
+`papers_search` and `paper_cited_by` also need `search` for the vault, the `.bib` file and the citing note.
+No reply holds the path of a PDF outside the vault.
+
+| Tool | What it does |
+|---|---|
+| `papers_search` | Returns `{ total, papers, problems }`. Each word of `query` must be in the key, title, authors, year, venue or DOI, ignoring case. `limit` is 20 by default and at most 100. `note` is the paper's note, when it has one. `problems` lists the entries that rnote cannot read, with their file and line. |
+| `paper_cited_by` | Returns each citation of `key` in the notes, in the same form as `backlinks`. `backlinks` on the paper's own note also lists them. |
+
+An agent cites a paper in a note as `[@key]` or `[@key, p. 3]`.
+
 ## Board tools
 
 A `.rboard` file is a diagram of nodes, edges and pen strokes.

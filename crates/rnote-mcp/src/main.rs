@@ -21,7 +21,7 @@ use rmcp::service::RequestContext;
 use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router,
 };
-use rnote_client::proto::{Op, TasksReply, UiAction};
+use rnote_client::proto::{Op, PapersReply, TasksReply, UiAction};
 use rnote_client::{CallError, Client};
 use rnote_core::{
     Board, BoardEdge, BoardLayoutMode, BoardNode, BoardNodeKind, PropNode, PropScalar, PropStep,
@@ -990,6 +990,37 @@ struct TasksListArgs {
     include_done: Option<bool>,
 }
 
+/// The most papers of one `papers_search` reply, and the most problems.
+const PAPERS_MAX: usize = 100;
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct PapersSearchArgs {
+    vault: Option<String>,
+    /// Words that must all occur in the key, title, authors, year, venue or DOI, ignoring
+    /// case. Leave out for every paper.
+    query: Option<String>,
+    /// Default 20, at most 100.
+    limit: Option<usize>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct PaperCitedByArgs {
+    vault: Option<String>,
+    /// The citation key, such as `smith2024`, without `@`.
+    key: String,
+}
+
+fn paper_matches(p: &rnote_core::Paper, words: &[String]) -> bool {
+    let mut all = [&p.key, &p.title, &p.year, &p.venue, &p.doi]
+        .map(|s| s.to_lowercase())
+        .join("\n");
+    for a in &p.authors {
+        all.push('\n');
+        all.push_str(&a.to_lowercase());
+    }
+    words.iter().all(|w| all.contains(w))
+}
+
 #[derive(Deserialize, schemars::JsonSchema)]
 struct TaskSetStatusArgs {
     vault: Option<String>,
@@ -1433,6 +1464,50 @@ impl Server {
             Ok(j) => CallToolResult::success(vec![ContentBlock::text(j)]),
             Err(e) => tool_error(format!("engine: {e}")),
         }
+    }
+
+    #[tool(
+        description = "Search the papers of the vault's .bib files. Cite one in a note as [@key] or [@key, p. 3]. Returns {total, papers: [{key, title, authors, year, venue, doi, bib, note}], problems: [{bib, line, message}]}; note is the paper's own note when it has one, and problems are entries that could not be read."
+    )]
+    async fn papers_search(
+        &self,
+        Parameters(a): Parameters<PapersSearchArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let r = self.run(a.vault, Op::Papers, &ctx).await;
+        if r.is_error == Some(true) {
+            return r;
+        }
+        let mut found: PapersReply = match serde_json::from_str(&result_text(&r)) {
+            Ok(p) => p,
+            Err(e) => return tool_error(format!("engine: {e}")),
+        };
+        let words: Vec<String> = a
+            .query
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        found.papers.retain(|p| paper_matches(&p.paper, &words));
+        let total = found.papers.len();
+        found
+            .papers
+            .truncate(a.limit.unwrap_or(20).clamp(1, PAPERS_MAX));
+        found.problems.truncate(PAPERS_MAX);
+        let reply = serde_json::json!({ "total": total, "papers": found.papers, "problems": found.problems });
+        CallToolResult::success(vec![ContentBlock::text(reply.to_string())])
+    }
+
+    #[tool(
+        description = "Citations of one paper in the notes of the vault, by its key. Returns the same rows as backlinks: src is the note, start and end are the byte range of the citation. backlinks on the paper's own note also lists them."
+    )]
+    async fn paper_cited_by(
+        &self,
+        Parameters(a): Parameters<PaperCitedByArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let key = a.key.trim().trim_start_matches('@').to_string();
+        self.run(a.vault, Op::CitedBy { key }, &ctx).await
     }
 
     #[tool(
