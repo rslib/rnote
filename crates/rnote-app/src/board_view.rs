@@ -3661,7 +3661,7 @@ impl BoardView {
             _ => QueryData {
                 rev: 0,
                 notes: Rc::default(),
-                truncated: None,
+                truncated: Default::default(),
             },
         }
     }
@@ -5444,8 +5444,9 @@ mod tests {
                 title: "Spec".into(),
                 props: Vec::new(),
                 tags: Vec::new(),
+                ..Default::default()
             }]),
-            truncated: None,
+            truncated: Default::default(),
         });
         BoardContext {
             blocks: Default::default(),

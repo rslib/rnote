@@ -4601,7 +4601,7 @@ fn provide_notes(
     let provider: QueryProvider = Rc::new(move || QueryData {
         rev,
         notes: notes.clone(),
-        truncated: None,
+        truncated: Default::default(),
     });
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
@@ -4618,6 +4618,7 @@ fn query_note(path: &str, status: &str) -> rnote_core::QueryNote {
         title: path.trim_end_matches(".md").into(),
         props: vec![("status".into(), status.into())],
         tags: vec![],
+        ..Default::default()
     }
 }
 
@@ -5504,5 +5505,45 @@ fn a_sort_uses_the_line_breaks_of_the_note(cx: &mut TestAppContext) {
     assert_eq!(
         text(&view, cx),
         "x\r\n```query\r\ntag:a\r\nsort: status\r\n```\r\ny"
+    );
+}
+
+#[gpui_kit::test]
+fn a_preview_column_draws_a_picture_in_a_high_row(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    image::RgbaImage::from_pixel(40, 20, image::Rgba([255, 0, 0, 255]))
+        .save(dir.path().join("a.png"))
+        .unwrap();
+    let src = "x\n```query\ntype:any\ncolumns: preview, title, status\n```\ny";
+    let (view, cx) = open_in_root(cx, src);
+    let mut picture = query_note("a.png", "");
+    picture.file = Some(rnote_core::QueryFile {
+        kind: rnote_core::FileKind::Image,
+        size: 1,
+        modified: String::new(),
+        modified_ns: 0,
+    });
+    view.update(cx, |v, _| v.embed.root = Some(dir.path().into()));
+    provide_notes(&view, vec![picture, query_note("b.md", "todo")], 1, cx);
+    draw(cx);
+    cx.run_until_parked();
+    draw(cx);
+    let row = cx.debug_bounds("block-row-0").unwrap();
+    let shown = cx.debug_bounds("block-preview-0").unwrap();
+    assert_eq!(row.size.height, px(56.0));
+    assert!(row.contains(&shown.center()));
+    assert_eq!((shown.size.width, shown.size.height), (px(48.0), px(24.0)));
+    assert!(
+        cx.debug_bounds("block-preview-1").is_none(),
+        "a note has none"
+    );
+    click_on("block-cell-1-2", Modifiers::default(), cx);
+    cx.simulate_keystrokes("shift-tab");
+    draw(cx);
+    let open = view.read_with(cx, |v, _| v.tables.open_cell(1).map(|c| (c.0, c.1)));
+    assert_eq!(
+        open,
+        Some(("a.png".into(), 2)),
+        "Shift+Tab goes over the preview"
     );
 }

@@ -2,7 +2,7 @@
 
 use std::cmp::Ordering;
 
-use crate::parse::parse_front_matter;
+use crate::parse::{Note, parse_front_matter};
 use crate::props::{PropNode, PropScalar, parse_front_matter_tree, scalar_from_input};
 use crate::task::{TaskPriority, TaskStatus};
 
@@ -28,15 +28,85 @@ pub enum QueryFilter {
     Tag(String, bool),
     PathPrefix(String, bool),
     Text(String, bool),
+    /// Files of any of these kinds. Without such a filter a query lists only notes.
+    Kind(Vec<FileKind>, bool),
+}
+
+/// What a vault file is, by its extension.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Note,
+    Pdf,
+    Image,
+    Board,
+    Other,
+}
+
+impl FileKind {
+    const ALL: [FileKind; 5] = [
+        FileKind::Note,
+        FileKind::Pdf,
+        FileKind::Image,
+        FileKind::Board,
+        FileKind::Other,
+    ];
+
+    pub fn of(path: &str) -> FileKind {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
+        match ext.to_ascii_lowercase().as_str() {
+            "md" => FileKind::Note,
+            "pdf" => FileKind::Pdf,
+            "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "tiff" => FileKind::Image,
+            "rboard" => FileKind::Board,
+            _ => FileKind::Other,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FileKind::Note => "note",
+            FileKind::Pdf => "pdf",
+            FileKind::Image => "image",
+            FileKind::Board => "board",
+            FileKind::Other => "file",
+        }
+    }
+
+    /// The kinds that a word of `type:` names; `file` is every kind but a note.
+    fn named(word: &str) -> Vec<FileKind> {
+        let all = Self::ALL.into_iter();
+        match word.trim().to_ascii_lowercase().as_str() {
+            "any" => all.collect(),
+            "file" => all.filter(|k| *k != FileKind::Note).collect(),
+            word => all.filter(|k| k.as_str() == word).collect(),
+        }
+    }
+}
+
+/// What a query knows of a file that is not a note.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueryFile {
+    pub kind: FileKind,
+    pub size: u64,
+    /// Such as `2026-12-23 14:05`; empty when unknown.
+    pub modified: String,
+    /// The same moment in ns since 1970, to tell two changes in one minute apart.
+    pub modified_ns: u128,
 }
 
 /// Note metadata evaluated against a [`QuerySpec`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QueryNote {
     pub path: String,
     pub title: String,
     pub props: Vec<(String, String)>,
     pub tags: Vec<String>,
+    /// `None` for a note. For another file, `props` and `tags` come from its file note.
+    pub file: Option<QueryFile>,
+    /// The link targets of a file note: the first that names a file says whose properties
+    /// this note holds. See [`file_note_targets`].
+    pub holds: Vec<String>,
 }
 
 /// One projected result row produced by [`evaluate_query`].
@@ -44,6 +114,8 @@ pub struct QueryNote {
 pub struct QueryRow {
     pub path: String,
     pub cells: Vec<String>,
+    /// `None` for a note.
+    pub file: Option<QueryFile>,
 }
 
 /// Parses a `query` or `base` block into a [`QuerySpec`].
@@ -105,14 +177,22 @@ pub fn evaluate_query_counted(spec: &QuerySpec, notes: &[QueryNote]) -> (Vec<Que
         .sort_by
         .as_ref()
         .map_or(("title", true), |(col, asc)| (col.as_str(), *asc));
+    let any_kind = spec
+        .filters
+        .iter()
+        .any(|f| matches!(f, QueryFilter::Kind(..)));
     let mut matched: Vec<(Option<SortKey>, &QueryNote)> = notes
         .iter()
+        .filter(|note| any_kind || note.file.is_none())
         .filter(|note| spec.filters.iter().all(|f| matches_filter(note, f)))
         .map(|note| {
-            (
-                SortKey::new(sort_col, &note_column_value(note, sort_col)),
-                note,
-            )
+            let key = match &note.file {
+                Some(f) if sort_col.eq_ignore_ascii_case("size") => {
+                    Some(SortKey::Number(f.size as f64))
+                }
+                _ => SortKey::new(sort_col, &note_column_value(note, sort_col)),
+            };
+            (key, note)
         })
         .collect();
 
@@ -138,6 +218,7 @@ pub fn evaluate_query_counted(spec: &QuerySpec, notes: &[QueryNote]) -> (Vec<Que
                 .iter()
                 .map(|col| note_column_value(note, col))
                 .collect(),
+            file: note.file.clone(),
         })
         .collect();
     (rows, total)
@@ -188,11 +269,70 @@ pub fn set_query_sort(source: &str, column: &str, ascending: bool) -> Option<Str
     (parse_query_spec(&out).sort_by == Some((column.to_string(), ascending))).then_some(out)
 }
 
-/// True when a cell of `column` shows a property, which [`cell_edit`] can change.
-pub fn is_property_column(column: &str) -> bool {
-    !["title", "path", "tags"]
-        .iter()
-        .any(|c| column.eq_ignore_ascii_case(c))
+/// The column that draws a small picture of an image or a PDF.
+pub const PREVIEW_COLUMN: &str = "preview";
+
+/// True when a cell of `column` shows a property, which [`cell_edit`] can change. `file`
+/// says that the row is not a note, so its type, size and date come from the disk.
+pub fn is_property_column(column: &str, file: bool) -> bool {
+    let of_file = ["type", "size", "modified", ABOUT];
+    let is = |names: &[&str]| names.iter().any(|c| column.eq_ignore_ascii_case(c));
+    !is(&["title", "path", "tags", PREVIEW_COLUMN]) && !(file && is(&of_file))
+}
+
+/// The property that marks a file note, a note that holds the properties of another file.
+const ABOUT: &str = "about";
+
+/// The link targets of `note` when it is a file note: one with `about: file` or a paper
+/// note, which stands for the first PDF it links.
+pub fn file_note_targets(note: &Note) -> Vec<String> {
+    let has = |key: &str, test: fn(&str) -> bool| {
+        note.properties
+            .iter()
+            .any(|p| p.key.eq_ignore_ascii_case(key) && test(&p.value.to_text()))
+    };
+    let about = has(ABOUT, |v| v.trim().eq_ignore_ascii_case("file"));
+    if !about && !has("citekey", |v| !v.is_empty()) {
+        return Vec::new();
+    }
+    let targets = note.links.iter().map(|l| l.target.as_str());
+    targets
+        .filter(|t| match FileKind::of(t) {
+            FileKind::Pdf => true,
+            FileKind::Note => false,
+            _ => about,
+        })
+        .map(str::to_string)
+        .collect()
+}
+
+/// The text of a new file note for the vault file `path`. `None` when no link can carry
+/// the path.
+pub fn file_note(path: &str) -> Option<String> {
+    if path.contains(['#', '|', '[', ']', '^']) {
+        return None;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    Some(format!(
+        "---\n{ABOUT}: file\n---\n\n# {name}\n\n[[{path}]]\n"
+    ))
+}
+
+/// `size` in bytes as a short text, such as `1.4 MB`.
+fn size_text(size: u64) -> String {
+    let mut value = size as f64;
+    let mut unit = "B";
+    for next in ["KB", "MB", "GB", "TB"] {
+        if value < 1000.0 {
+            break;
+        }
+        (value, unit) = (value / 1000.0, next);
+    }
+    if unit == "B" || value >= 100.0 {
+        format!("{value:.0} {unit}")
+    } else {
+        format!("{value:.1} {unit}")
+    }
 }
 
 /// Why a cell edit writes nothing.
@@ -417,6 +557,16 @@ fn parse_filter_token(token: &str) -> Option<QueryFilter> {
         return None;
     }
 
+    if let Some(words) = strip_directive(rest, "type:") {
+        let kinds: Vec<FileKind> = unquote(words)
+            .split(',')
+            .flat_map(FileKind::named)
+            .collect();
+        if !kinds.is_empty() {
+            return Some(QueryFilter::Kind(kinds, negated));
+        }
+    }
+
     if let Some(tag) = strip_directive(rest, "tag:") {
         let cleaned = unquote(tag).trim_start_matches('#').to_string();
         if !cleaned.is_empty() {
@@ -489,6 +639,10 @@ fn matches_filter(note: &QueryNote, filter: &QueryFilter) -> bool {
         QueryFilter::PathPrefix(prefix, _) => {
             note.path.to_lowercase().starts_with(&prefix.to_lowercase())
         }
+        QueryFilter::Kind(kinds, _) => {
+            let kind = note.file.as_ref().map_or(FileKind::Note, |f| f.kind);
+            kinds.contains(&kind)
+        }
         QueryFilter::Text(needle, _) => {
             let q = needle.to_lowercase();
             note.title.to_lowercase().contains(&q)
@@ -506,7 +660,8 @@ fn matches_filter(note: &QueryNote, filter: &QueryFilter) -> bool {
         | QueryFilter::PropExists(_, n)
         | QueryFilter::Tag(_, n)
         | QueryFilter::PathPrefix(_, n)
-        | QueryFilter::Text(_, n) => *n,
+        | QueryFilter::Text(_, n)
+        | QueryFilter::Kind(_, n) => *n,
     };
     if negated { !raw } else { raw }
 }
@@ -520,6 +675,14 @@ fn note_column_value(note: &QueryNote, col: &str) -> String {
     }
     if col.eq_ignore_ascii_case("tags") {
         return note.tags.join(", ");
+    }
+    if let Some(file) = &note.file {
+        match col.to_ascii_lowercase().as_str() {
+            "type" => return file.kind.as_str().to_string(),
+            "size" => return size_text(file.size),
+            "modified" => return file.modified.clone(),
+            _ => {}
+        }
     }
     note.props
         .iter()
@@ -543,6 +706,7 @@ mod tests {
                     ("deadline".into(), "2026-12-30".into()),
                 ],
                 tags: vec!["work".into(), "rust".into()],
+                ..Default::default()
             },
             QueryNote {
                 path: "Projects/Beta.md".into(),
@@ -552,6 +716,7 @@ mod tests {
                     ("priority".into(), "2".into()),
                 ],
                 tags: vec!["work".into(), "archive".into()],
+                ..Default::default()
             },
             QueryNote {
                 path: "Inbox/Gamma.md".into(),
@@ -561,6 +726,7 @@ mod tests {
                     ("priority".into(), "3".into()),
                 ],
                 tags: vec!["personal".into()],
+                ..Default::default()
             },
         ]
     }
@@ -686,6 +852,7 @@ limit: 9999
                 title: (*v).into(),
                 props: vec![(column.into(), v.trim_end_matches('_').into())],
                 tags: vec![],
+                ..Default::default()
             })
             .collect();
         let rows = evaluate_query(&parse_query_spec(src), &notes);
@@ -813,7 +980,7 @@ limit: 9999
                 "{col}"
             );
         }
-        assert!(is_property_column("status") && !is_property_column("Tags"));
+        assert!(is_property_column("status", false) && !is_property_column("Tags", false));
     }
 
     trait RowExt {
@@ -824,5 +991,90 @@ limit: 9999
         fn title_or_path(&self) -> &str {
             self.cells.first().map(String::as_str).unwrap_or(&self.path)
         }
+    }
+
+    fn file(path: &str, size: u64) -> QueryNote {
+        QueryNote {
+            path: path.into(),
+            title: path.into(),
+            file: Some(QueryFile {
+                kind: FileKind::of(path),
+                size,
+                modified: "2026-12-23 09:00".into(),
+                modified_ns: 0,
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn type_lists_other_files_and_a_query_without_it_only_notes() {
+        let mut all = sample_notes();
+        let notes = all.len();
+        all.extend([
+            file("a.pdf", 1_400_000),
+            file("b.PNG", 999),
+            file("c.rboard", 20_000),
+            file("d.bib", 250_000_000),
+        ]);
+        let paths = |src: &str| -> Vec<String> {
+            let rows = evaluate_query(&parse_query_spec(src), &all);
+            rows.into_iter().map(|r| r.path).collect()
+        };
+        assert_eq!(paths("").len(), notes);
+        assert_eq!(paths("type:note").len(), notes);
+        assert_eq!(paths("type:any").len(), notes + 4);
+        assert_eq!(paths("type:pdf,Image"), ["a.pdf", "b.PNG"]);
+        assert_eq!(paths("type:file -type:board"), ["a.pdf", "b.PNG", "d.bib"]);
+        assert_eq!(
+            paths("type:file\nsort: size desc"),
+            ["d.bib", "a.pdf", "c.rboard", "b.PNG"]
+        );
+        assert_eq!(
+            parse_query_spec("type:odd").filters,
+            [QueryFilter::Text("type:odd".into(), false)]
+        );
+        let spec = parse_query_spec("type:file\ncolumns: type, size, modified, status");
+        let cells: Vec<_> = evaluate_query(&spec, &all)
+            .into_iter()
+            .map(|r| r.cells.join("|"))
+            .collect();
+        assert_eq!(
+            cells,
+            [
+                "pdf|1.4 MB|2026-12-23 09:00|",
+                "image|999 B|2026-12-23 09:00|",
+                "board|20.0 KB|2026-12-23 09:00|",
+                "file|250 MB|2026-12-23 09:00|",
+            ]
+        );
+    }
+
+    #[test]
+    fn type_size_and_date_are_read_only_on_files_and_properties_on_notes() {
+        for column in ["type", "Size", "modified", "about"] {
+            assert!(is_property_column(column, false));
+            assert!(!is_property_column(column, true));
+        }
+        assert!(is_property_column("status", true));
+        assert!(!is_property_column("preview", false));
+    }
+
+    #[test]
+    fn a_file_note_names_its_file_and_other_notes_name_none() {
+        let targets = |text: &str| file_note_targets(&crate::parse(text));
+        let made = file_note("Papers/a b.pdf").unwrap();
+        assert_eq!(targets(&made), ["Papers/a b.pdf"]);
+        assert_eq!(file_note("a[1].pdf"), None);
+        assert_eq!(
+            targets("---\nabout: file\n---\n[[Other note.md]] ![[pic.png]]"),
+            ["pic.png"]
+        );
+        assert_eq!(
+            targets("---\ncitekey: x\n---\n![[fig.png]]\n\nPDF: [[x.pdf]] [[y.pdf]]"),
+            ["x.pdf", "y.pdf"]
+        );
+        assert!(targets("---\nabout: me\n---\n[[x.pdf]]").is_empty());
+        assert!(targets("[[x.pdf]]").is_empty());
     }
 }

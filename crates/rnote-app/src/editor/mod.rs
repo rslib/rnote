@@ -12,6 +12,7 @@ mod markdown_edit;
 pub(crate) mod math_render;
 pub mod papers;
 mod pdf_embed;
+mod previews;
 mod style;
 mod table;
 #[cfg(test)]
@@ -58,6 +59,7 @@ use markdown_edit::{EnterAction, Trigger, TriggerKind};
 use papers::{PaperItem, paper_completions};
 use pdf_embed::Figures;
 pub use pdf_embed::{HighlightEmbed, PeekHighlight};
+use previews::Previews;
 pub use style::EditorStyle;
 
 /// Edits this long apart end a save pause.
@@ -317,8 +319,8 @@ pub struct QueryData {
     /// Changes whenever `notes` do.
     pub rev: u64,
     pub notes: Rc<Vec<rnote_core::QueryNote>>,
-    /// The vault's note count when `notes` holds only the part that was read.
-    pub truncated: Option<usize>,
+    /// What `notes` leaves out.
+    pub truncated: custom_blocks::Unread,
 }
 
 /// Gives the text of the note that a link target names, when it is loaded.
@@ -444,6 +446,7 @@ pub struct EditorView {
     /// The highlight of a `![[file.pdf#hl-x]]` embed by its target.
     embed_highlights: HashMap<String, Option<Rc<HighlightEmbed>>>,
     figures: Figures,
+    previews: Previews,
     hide_front_matter: bool,
     source_mode: bool,
     blocks: BlockRegistry,
@@ -496,8 +499,11 @@ impl EditorView {
         ];
         let editor = Editor::new(text);
         let base_text = editor.buffer().clone();
-        cx.on_release(|this: &mut Self, cx| this.figures.release(cx))
-            .detach();
+        cx.on_release(|this: &mut Self, cx| {
+            this.figures.release(cx);
+            this.previews.release(cx);
+        })
+        .detach();
         EditorView {
             editor,
             style,
@@ -565,6 +571,7 @@ impl EditorView {
             pdf: None,
             embed_highlights: HashMap::new(),
             figures: Figures::default(),
+            previews: Previews::default(),
             hide_front_matter: false,
             source_mode: false,
             blocks: BlockRegistry::editor(),
@@ -1573,7 +1580,7 @@ impl EditorView {
             _ => QueryData {
                 rev: 0,
                 notes: Rc::default(),
-                truncated: None,
+                truncated: Default::default(),
             },
         };
         let ctx = BlockContext {
@@ -3738,6 +3745,7 @@ fn build_overlays(
             .text_size(px(SMALL_PX))
             .text_color(theme::fill(p.muted))
     };
+    view.update(cx, |this, _| this.previews.next_frame());
     let mut out = Vec::new();
     for (n, ov) in overlays.into_iter().enumerate() {
         let figure = match &ov {
@@ -3749,15 +3757,19 @@ fn build_overlays(
         };
         let table = match &ov {
             Overlay::CustomBlock {
-                block: RenderedBlock::Table { .. },
+                block: b @ RenderedBlock::Table { .. },
                 fence_start,
+                y,
                 ..
             } => {
                 let this = view.read(cx);
-                Some((
-                    this.tables.open_cell(*fence_start),
-                    this.frame.bounds.size.height,
-                ))
+                let editing = this.tables.open_cell(*fence_start);
+                let shown = f32::from(-*y)..f32::from(this.frame.bounds.size.height - *y);
+                let previews = match custom_blocks::rows_with_previews(b, &shown) {
+                    [] => HashMap::new(),
+                    rows => view.update(cx, |this, cx| this.previews(rows, cx)),
+                };
+                Some((editing, shown, previews))
             }
             _ => None,
         };
@@ -3850,7 +3862,7 @@ fn build_overlays(
                     mono: style.mono_family.clone(),
                     p,
                 };
-                let table = table.map(|(editing, view_h)| {
+                let table = table.map(|(editing, shown, previews)| {
                     let v = view.clone();
                     custom_blocks::TableUi {
                         act: Rc::new(move |action, window, cx| {
@@ -3859,7 +3871,8 @@ fn build_overlays(
                             });
                         }),
                         editing,
-                        view: f32::from(-y)..f32::from(view_h - y),
+                        view: shown,
+                        previews,
                     }
                 });
                 let el = custom_blocks::element(&b, &st, table, open, edit);

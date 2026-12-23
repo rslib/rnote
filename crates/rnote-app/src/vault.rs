@@ -12,7 +12,7 @@ use gpui_kit::{
 use rnote_client::proto::{
     ChangeRecord, ErrorKind, Event, Op, Presence, Suggestion, TasksReply, UiAction,
 };
-use rnote_core::{CellRefusal, PropNode, PropScalar, PropStep, Resolution, is_bib_path};
+use rnote_core::{CellRefusal, FileKind, PropNode, PropScalar, PropStep, Resolution, is_bib_path};
 
 use crate::engine::{
     Engine, EngineError, Feed, HistoryRow, NoteText as Read, Opened, Renamed, Watch, Written,
@@ -444,14 +444,30 @@ pub enum PropOp {
         was: String,
         typed: String,
     },
+    /// Each edit after the one before; none when one of them fails.
+    All(Vec<PropOp>),
 }
 
 impl PropOp {
+    /// The column of a table that a cell edit changes.
+    pub fn column(&self) -> Option<&str> {
+        match self {
+            PropOp::Cell { column, .. } => Some(column),
+            _ => None,
+        }
+    }
+
     /// `text` after the edit, or `text` itself when the edit changes nothing. The error
     /// says why a cell edit would lose something.
     pub fn try_apply(&self, text: &str, today: &str) -> Result<String, &'static str> {
-        let PropOp::Cell { column, was, typed } = self else {
-            return Ok(self.apply(text, today));
+        let (column, was, typed) = match self {
+            PropOp::Cell { column, was, typed } => (column, was, typed),
+            PropOp::All(ops) => {
+                return ops
+                    .iter()
+                    .try_fold(text.to_string(), |text, op| op.try_apply(&text, today));
+            }
+            _ => return Ok(self.apply(text, today)),
         };
         let edit = rnote_core::cell_edit(text, column, was, typed).map_err(|e| match e {
             CellRefusal::Changed => "The note changed since the table showed it",
@@ -476,7 +492,7 @@ impl PropOp {
     /// through the task rules so `repeat` and `closed` stay in step.
     pub fn apply(&self, text: &str, today: &str) -> String {
         match self {
-            PropOp::Cell { .. } => self
+            PropOp::Cell { .. } | PropOp::All(_) => self
                 .try_apply(text, today)
                 .unwrap_or_else(|_| text.to_string()),
             PropOp::Set(path, node) => {
@@ -2301,6 +2317,37 @@ impl Vault {
             }
         }
         cx.notify();
+    }
+
+    /// The file note of `path` that the index and the notes themselves know, the first by path.
+    pub fn file_note_of(
+        &mut self,
+        path: &str,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<Option<String>, EngineError>> {
+        let back = self.call::<Vec<BackRow>>(Op::Backlinks {
+            path: path.to_string(),
+        });
+        let (engine, name) = (self.engine.clone(), self.name.clone());
+        let (files, path) = (self.files.clone(), path.to_string());
+        cx.background_executor().spawn(async move {
+            let mut srcs: Vec<String> = back.await?.into_iter().map(|r| r.src).collect();
+            srcs.sort();
+            srcs.dedup();
+            for src in srcs {
+                let op = Op::Read { path: src.clone() };
+                let note = engine.call::<Read>(name.as_deref(), op).await?;
+                let note = rnote_core::parse(&note.text);
+                let first = rnote_core::file_note_targets(&note)
+                    .iter()
+                    .filter_map(|t| resolve_in(&files, t))
+                    .find(|p| FileKind::of(p) != FileKind::Note);
+                if first.as_deref() == Some(&path) {
+                    return Ok(Some(src));
+                }
+            }
+            Ok(None)
+        })
     }
 
     /// The notes that link to `path`, as last read; reads them again when they are
