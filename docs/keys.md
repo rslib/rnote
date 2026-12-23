@@ -131,18 +131,63 @@ While a popup is open, `Up`, `Down`, `Tab` and `Shift+Tab` move the pick, `Retur
 
 A fence tagged `mermaid`, `query` (or `base`), `typst` or `highlights` draws as a block in place of the fence.
 While the caret or a selection touches the fence, or in source mode (Cmd+Shift+E), the fence shows its source and the block hides.
-A click on a block, other than on a row that opens a note, puts the caret in the source.
+A click on a block, other than on a table or a row that opens a note, puts the caret in the source.
 Move the caret out of the fence to see the block again.
 
 | Block | Draws | Click |
 |---|---|---|
 | `/mermaid` | A flowchart or sequence diagram, scaled to the page width | Puts the caret in the source |
-| `/query` | A table of the vault's notes, from `prop:key=value`, `tag:`, `path:` and `columns:`, `sort:`, `limit:` lines, up to 10 rows | Click on a row opens the note, Cmd+click in a split |
+| `/query` | A [live table](#live-tables) of the vault's notes | Click on a title opens the note, click on a property edits it |
 | `/typst` | A text preview of the source with `$...$` math as symbols, up to 24 lines | Puts the caret in the source |
 | a `highlights` fence | The highlights of the PDF it names, or of the first PDF the note links, up to 24 rows | Click on a row opens the PDF at the highlight, Cmd+click in a split |
 
 A diagram or query that does not parse shows a one-line error.
 A query with no match shows "No matching notes".
+
+### Live tables
+
+A `query` fence lists the notes that match it and edits their properties in place.
+
+````markdown
+```query
+path:Projects/ -prop:status=done
+columns: title, status, priority, deadline
+sort: priority
+```
+````
+
+| Line | Does |
+|---|---|
+| `prop:key=value`, `prop:key`, `tag:name`, `path:Folder/` or a word | Keeps the notes that match; a `-` in front keeps the others |
+| `columns:` | The columns: `title`, `path`, `tags` or any property |
+| `sort: key` or `sort: key desc` | The order, by title when left out |
+| `limit: 20` | The most rows, 500 when left out and at most |
+
+Numbers sort by size, `status` and `priority` in task order, and empty cells go last.
+
+| Click | Does |
+|---|---|
+| A title, path or tags cell | Opens the note |
+| A property cell | Edits it, or swaps `true` and `false` at once |
+| Cmd+click on any cell | Opens the note in a split |
+| A column head | Sorts by it, and a second click turns the order around; the fence gets the `sort:` line, so Cmd+Z takes it back |
+| "Show all" under the table | Shows the rows past the first 10, until you edit the fence or close the note |
+
+| Key in a cell | Does |
+|---|---|
+| Return, or a click elsewhere | Writes the text to the note |
+| Tab / Shift+Tab | Writes it and goes to the next or previous property cell |
+| Escape | Leaves the note as it was |
+
+Empty text removes the property.
+A list takes commas between its items.
+A `status` follows the task rules, so `done` stamps `closed` and moves a task with a `repeat`.
+rnote writes nothing and says so when the property changed since the table showed it.
+It also refuses a value that one line cannot hold, such as a map or a list item with a comma in it.
+A note that is open gets the edit in its editor, so Cmd+Z works there.
+
+A table in a board is read-only, and a click on its row opens the note.
+A table reads at most 5,000 notes from disk, and its last line says when the vault has more.
 
 A fence can also name an `app.block` of `.rnote/config.ts`, in a note or in a block node of a board.
 The function gets the fence's source and `{ notePath }`, and reads notes through the `Vault` service.
