@@ -174,6 +174,7 @@ Numbers sort by size, `status` and `priority` in task order, and empty cells go 
 | A property cell | Edits it, or swaps `true` and `false` at once |
 | Cmd+click on any cell | Opens the note in a split |
 | A column head | Sorts by it, and a second click turns the order around; the fence gets the `sort:` line, so Cmd+Z takes it back |
+| "+ New note" under the rows | [Makes a note](#new-notes-from-a-table) that the table lists |
 | "Show all" under the table | Shows the rows past the first 10, until you edit the fence or close the note |
 
 | Key in a cell | Does |
@@ -191,6 +192,24 @@ A note that is open gets the edit in its editor, so Cmd+Z works there.
 
 A table in a board is read-only, and a click on its row opens the note.
 A table reads at most 5,000 notes and 5,000 other files from disk, and its last line says when the vault has more.
+
+#### New notes from a table
+
+Click "+ New note", type a name and press Return or click elsewhere.
+Escape or an empty name makes nothing.
+
+The new note gets what the query asks for, so it shows as a row at once.
+
+| In the query | In the new note |
+|---|---|
+| `path:Projects/` | It goes in that folder, else in the root of the vault |
+| `prop:status=todo` | The property `status: todo` |
+| `tag:work` | The tag `work` |
+
+The line is not there when no new note is sure to fit, such as with `type:pdf`, a plain word or `prop:key` with no value.
+A `path:` with no `/` at its end counts only when it names a folder that has notes.
+A `limit:` can still hide the new row.
+Tables in a board do not have the line.
 
 #### Files in a table
 

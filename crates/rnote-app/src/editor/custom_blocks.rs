@@ -17,9 +17,9 @@ use gpui_kit::{
     quad, transparent_black,
 };
 use rnote_core::{
-    CustomBlockOutput, DiagramEdge, DiagramNode, EdgeStyle, MermaidLayout, NodeShape,
+    CustomBlockOutput, DiagramEdge, DiagramNode, EdgeStyle, MermaidLayout, NewRow, NodeShape,
     PREVIEW_COLUMN, QueryFilter, QueryNote, QueryRow, ShapeKind, evaluate_query_counted,
-    is_property_column, layout_mermaid, parse_query_spec,
+    is_property_column, layout_mermaid, new_row, parse_query_spec,
 };
 use rnote_pdf::{HighlightColor, HighlightKind};
 use tokio::sync::mpsc::UnboundedSender;
@@ -169,6 +169,8 @@ pub struct BlockContext<'a> {
     pub highlights: Option<(Highlights, u64)>,
     /// The px of the column, for the lines of a `highlights` block.
     pub width: f32,
+    /// True where a query table can make notes.
+    pub adds_notes: bool,
 }
 
 /// The rows of a `highlights` block.
@@ -204,6 +206,8 @@ pub enum RenderedBlock {
         total: usize,
         /// The vault's note count when it is too big to have been read whole.
         truncated_vault: Unread,
+        /// What the "New note" line makes; `None` draws no such line.
+        new_row: Option<Rc<NewRow>>,
     },
     Typst {
         preview_lines: Vec<String>,
@@ -286,9 +290,15 @@ impl BlockRenderer for QueryRenderer {
             files: ctx.truncated.files.filter(lists_files),
             ..ctx.truncated
         };
+        let new_row = if ctx.adds_notes {
+            new_row(&spec, ctx.notes).map(Rc::new)
+        } else {
+            None
+        };
         RenderedBlock::Table {
             total,
             truncated_vault,
+            new_row,
             columns: spec.columns,
             rows: rows.into(),
             sort: spec.sort_by.unwrap_or_else(|| ("title".into(), true)),
@@ -641,6 +651,16 @@ pub fn row_span(columns: &[String], row: usize) -> Range<f32> {
     top..top + row_h
 }
 
+/// Where the "New note" line of a table that draws `shown` rows is.
+pub fn new_row_span(columns: &[String], shown: usize) -> Range<f32> {
+    let top = match shown {
+        // The line that says there are no rows is one row high.
+        0 => TABLE_LINE + HEAD_H + ROW_H,
+        shown => row_span(columns, shown - 1).end,
+    };
+    top..top + ROW_H
+}
+
 /// The rows of a table that `view` shows, in px from the top of its block.
 fn rows_in_view(columns: &[String], rows: usize, view: &Range<f32>) -> Range<usize> {
     let row_h = row_height(columns);
@@ -680,19 +700,18 @@ pub fn rendered_height(block: &RenderedBlock) -> f32 {
             total,
             truncated_vault,
             expanded,
+            new_row,
             ..
         } => {
-            // The line that says there are no rows is one row high.
-            let body = match shown_rows(rows.len(), *expanded) {
-                0 => ROW_H,
-                shown => shown as f32 * row_height(columns),
-            };
+            let shown = shown_rows(rows.len(), *expanded);
+            let above = new_row_span(columns, shown).start;
+            let new = if new_row.is_some() { ROW_H } else { 0.0 };
             let foot = if table_foot(rows.len(), *total, *truncated_vault, *expanded).is_some() {
                 FOOT_H
             } else {
                 0.0
             };
-            2.0 * TABLE_LINE + HEAD_H + body + foot
+            above + new + foot + TABLE_LINE
         }
         RenderedBlock::Typst {
             preview_lines,
@@ -787,6 +806,8 @@ pub enum TableAction {
     Edit { path: String, column: usize },
     /// Writes the open cell and closes it, then opens another one for a `step`.
     Commit { step: CellStep },
+    /// A click on the "New note" line.
+    NewRow,
     /// Closes the open cell and writes nothing.
     Cancel,
 }
@@ -806,6 +827,8 @@ pub struct TableUi {
     pub act: TableAct,
     /// The note path and column of the open cell, with its field.
     pub editing: Option<(String, usize, Entity<InputState>)>,
+    /// The field for the name of a new note.
+    pub naming: Option<Entity<InputState>>,
     /// The part of the block in view, in px from its top. Rows outside it are not drawn.
     pub view: Range<f32>,
     /// The pictures of the rows in view, by path.
@@ -842,12 +865,14 @@ pub fn element(
             truncated_vault,
             sort,
             expanded,
+            new_row,
         } => {
             let foot = table_foot(rows.len(), *total, *truncated_vault, *expanded);
             if let Some(ui) = table {
                 let shown = &rows[..shown_rows(rows.len(), *expanded)];
                 let foot = foot.map(|text| (text, rows.len() > TABLE_ROWS, *expanded));
-                return query_table_el(frame, columns, shown, sort, foot, st, ui, open);
+                let adds = new_row.is_some();
+                return query_table_el(frame, columns, shown, sort, adds, foot, st, ui, open);
             }
             let row_h = row_height(columns);
             let rows = rows
@@ -1199,6 +1224,7 @@ fn query_table_el(
     columns: &[String],
     rows: &[QueryRow],
     sort: &(String, bool),
+    adds: bool,
     foot: Option<(String, bool, bool)>,
     st: &BlockStyle,
     ui: TableUi,
@@ -1298,6 +1324,18 @@ fn query_table_el(
             .children(cells)
     });
     let space = |rows: usize| div().flex_none().h(px(rows as f32 * row_h));
+    let new_row = adds.then(|| {
+        let line = empty_row(st, "").debug_selector(|| "block-new".into());
+        match &ui.naming {
+            Some(input) => cell_input(line, input, ui.act.clone(), p),
+            None => line
+                .child("+ New note")
+                .cursor(CursorStyle::PointingHand)
+                .hover(move |d| d.text_color(fill(p.ink)))
+                .on_mouse_down(MouseButton::Left, run(TableAction::NewRow))
+                .into_any_element(),
+        }
+    });
     let foot = foot.map(|(text, toggles, expanded)| {
         if !toggles {
             return foot_row(st, text);
@@ -1323,6 +1361,7 @@ fn query_table_el(
         .when(rows.is_empty(), |d| {
             d.child(empty_row(st, "No matching notes"))
         })
+        .children(new_row)
         .children(foot)
         .into_any_element()
 }
@@ -1764,6 +1803,19 @@ mod tests {
     }
 
     #[test]
+    fn only_a_table_that_can_make_notes_has_room_for_the_new_note_line() {
+        let notes = [note("A.md", "open")];
+        let table = |adds_notes: bool| {
+            let ctx = BlockContext {
+                adds_notes,
+                ..ctx(&notes, 1)
+            };
+            rendered_height(&QueryRenderer.render("query", "prop:status=open", &ctx))
+        };
+        assert_eq!(table(true) - table(false), ROW_H);
+    }
+
+    #[test]
     fn a_query_table_counts_matches_before_its_limit_and_says_when_the_vault_was_cut() {
         let notes = [
             note("A.md", "open"),
@@ -1910,6 +1962,7 @@ mod tests {
             truncated_vault: Unread::default(),
             sort: ("title".into(), true),
             expanded: false,
+            new_row: None,
         };
         assert_eq!(rendered_height(&empty), 2.0 * TABLE_LINE + HEAD_H + ROW_H);
         let row = |i: usize| QueryRow {
@@ -1924,6 +1977,7 @@ mod tests {
             truncated_vault: Unread::default(),
             sort: ("title".into(), true),
             expanded: false,
+            new_row: None,
         };
         assert_eq!(
             rendered_height(&many),

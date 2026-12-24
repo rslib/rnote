@@ -4068,3 +4068,39 @@ fn a_view_of_a_query_draws_the_rows_with_a_function_of_lib(cx: &mut TestAppConte
     });
     assert_eq!(faces(&d, cx).len(), 1, "one block draws both");
 }
+
+#[gpui_kit::test]
+fn the_new_note_line_makes_a_note_that_shows_as_a_row(cx: &mut TestAppContext) {
+    let (d, ed) = table_vault(cx);
+    cx.update(crate::actions::bind_keys);
+    fake_engine(&d, None, cx);
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    press("block-new", vcx);
+    redraw(vcx);
+    vcx.simulate_input("Two.md");
+    vcx.simulate_keystrokes("enter");
+    wait(&d, cx, "the row", |cx| {
+        draw(d.w, cx);
+        table(&ed, cx).iter().any(|row| row.0 == "Work/Two.md")
+    });
+    let two = std::fs::read_to_string(d.root.join("Work/Two.md")).unwrap();
+    assert_eq!(two, "");
+
+    let new = |name: &str| EditorEvent::NewRow {
+        row: Rc::new(rnote_core::NewRow {
+            folder: "Work".into(),
+            text: "new\n".into(),
+        }),
+        name: name.into(),
+    };
+    emit(&ed, new("a/b"), cx);
+    wait(&d, cx, "the notice", |cx| {
+        notice(&d, cx).is_some_and(|n| n.contains("cannot have the name \"a/b\""))
+    });
+    emit(&ed, new("One"), cx);
+    wait(&d, cx, "the refusal", |cx| {
+        d.vault.read_with(cx, |v, _| v.error.is_some())
+    });
+    let one = std::fs::read_to_string(d.root.join("Work/One.md")).unwrap();
+    assert!(one.contains("year: 2024"), "a note with the name stays");
+}

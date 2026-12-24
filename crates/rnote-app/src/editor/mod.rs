@@ -204,6 +204,11 @@ pub enum EditorEvent {
         was: String,
         typed: String,
     },
+    /// Make the note `name` for a query table.
+    NewRow {
+        row: Rc<rnote_core::NewRow>,
+        name: String,
+    },
     /// The `app.slash` command of this name was taken from the `/` popup.
     RunExtSlash(String),
     /// The badge of a change mark was clicked: open review at `change_id`.
@@ -1595,6 +1600,7 @@ impl EditorView {
             canvases: self.block_config.canvases.clone(),
             highlights: self.highlights.clone(),
             width: self.wrap_width.into(),
+            adds_notes: true,
         };
         let mut block = self.block_cache.get(&self.blocks, lang, source, &ctx)?;
         if let RenderedBlock::Table { expanded, .. } = &mut block {
@@ -3825,12 +3831,13 @@ fn build_overlays(
             } => {
                 let this = view.read(cx);
                 let editing = this.tables.open_cell(*fence_start);
+                let naming = this.tables.naming(*fence_start);
                 let shown = f32::from(-*y)..f32::from(this.frame.bounds.size.height - *y);
                 let previews = match custom_blocks::rows_with_previews(b, &shown) {
                     [] => HashMap::new(),
                     rows => view.update(cx, |this, cx| this.previews(rows, cx)),
                 };
-                Some((editing, shown, previews))
+                Some((editing, naming, shown, previews))
             }
             _ => None,
         };
@@ -3925,7 +3932,7 @@ fn build_overlays(
                     mono: style.mono_family.clone(),
                     p,
                 };
-                let table = table.map(|(editing, shown, previews)| {
+                let table = table.map(|(editing, naming, shown, previews)| {
                     let v = view.clone();
                     custom_blocks::TableUi {
                         act: Rc::new(move |action, window, cx| {
@@ -3934,6 +3941,7 @@ fn build_overlays(
                             });
                         }),
                         editing,
+                        naming,
                         view: shown,
                         previews,
                     }
