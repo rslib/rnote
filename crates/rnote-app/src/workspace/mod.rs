@@ -2805,6 +2805,7 @@ impl Workspace {
     /// Stops the vault's scripts until the user allows them again.
     pub fn revoke_vault_code(&mut self, cx: &mut Context<Self>) {
         let root = self.vault_root(cx);
+        self.each_window(cx, |w, _| w.ext.code_trust.end_epoch());
         let saved = self.ext.code_trust.revoke(&root);
         if saved.is_ok() {
             self.each_window(cx, |w, cx| {
@@ -3227,24 +3228,26 @@ impl Workspace {
         };
         let needed = all.needed(&source);
         let stops = self.ext.canvas_stops;
+        let epoch = trust.epoch();
         let check = cx.background_executor().spawn(async move {
             let was_empty = needed.contains(&source_hash(""));
             let ok = allow || was_empty || trust.allows_any(&root, &needed);
             // The version that runs stays allowed after a restart.
-            let new = (ok && !trust.allows(&root, &needed[0])).then_some(needed[0]);
-            (ok, new)
+            let from = (!allow && !was_empty).then_some(&needed[..]);
+            let saved = if ok {
+                trust.follow(&root, &needed[0], from, epoch)
+            } else {
+                Ok(())
+            };
+            (ok, saved)
         });
-        let trust = self.ext.code_trust.clone();
-        let root = self.vault_root(cx);
         cx.spawn(async move |this, cx| {
-            let (ok, new) = check.await;
+            let (ok, saved) = check.await;
             this.update(cx, |w, cx| {
                 if w.ext.left || w.ext.canvas_stops != stops {
                     return;
                 }
-                // Saved only here, or it could outlive an answer that was taken back meanwhile.
-                let saved = new.map(|code| trust.allow(&root, &code));
-                if let Some(Err(e)) = saved {
+                if let Err(e) = saved {
                     w.set_notice(format!("Could not save the answer: {e}"), cx);
                 }
                 if !ok {

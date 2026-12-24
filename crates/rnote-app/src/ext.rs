@@ -1759,6 +1759,8 @@ pub struct CodeTrust {
     /// `None` keeps the answers for this session only.
     store: Option<JsonStore>,
     session: Arc<std::sync::Mutex<CodeGrants>>,
+    /// Goes up when the answers that were read before count no more.
+    epoch: Arc<AtomicU64>,
 }
 
 impl CodeTrust {
@@ -1766,6 +1768,7 @@ impl CodeTrust {
         Self {
             store: path.map(|path| JsonStore { path }),
             session: Arc::default(),
+            epoch: Arc::default(),
         }
     }
 
@@ -1794,9 +1797,44 @@ impl CodeTrust {
 
     /// Allows the version `code`.
     pub fn allow(&self, vault_root: &Path, code: &Hash) -> Result<(), ExtError> {
+        self.allow_when(vault_root, code, |_| true)
+    }
+
+    /// The number that `follow` takes.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// Makes each `follow` with an older `epoch` do nothing.
+    pub fn end_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Allows `code` when one of `from` is still allowed. With no `from`, the user allowed it.
+    /// Does nothing when the answers were taken back after `epoch`.
+    pub fn follow(
+        &self,
+        vault_root: &Path,
+        code: &Hash,
+        from: Option<&[Hash]>,
+        epoch: u64,
+    ) -> Result<(), ExtError> {
+        self.allow_when(vault_root, code, |g| {
+            let is_there = |h: &Hash| g.hashes.contains(&h.to_string());
+            self.epoch() == epoch && from.is_none_or(|from| from.iter().any(is_there))
+        })
+    }
+
+    /// `when` runs under the lock of the file, so no other app can change the answers after it.
+    fn allow_when(
+        &self,
+        vault_root: &Path,
+        code: &Hash,
+        when: impl FnOnce(&CodeGrant) -> bool,
+    ) -> Result<(), ExtError> {
         let code = code.to_string();
         self.change(vault_root, |g| {
-            if g.always || g.hashes.contains(&code) {
+            if g.always || g.hashes.contains(&code) || !when(g) {
                 return;
             }
             if g.hashes.len() >= MAX_ALLOWED_CODE {
@@ -1813,6 +1851,7 @@ impl CodeTrust {
 
     /// Takes back every answer for the vault.
     pub fn revoke(&self, vault_root: &Path) -> Result<(), ExtError> {
+        self.end_epoch();
         self.change(vault_root, |g| *g = CodeGrant::default())
     }
 
@@ -2922,6 +2961,31 @@ export default defineConfig((app) => {
             });
             assert!(codes.iter().all(|c| trust.allows(vault.path(), c)));
         }
+    }
+
+    #[test]
+    fn an_edit_of_allowed_code_is_not_saved_after_the_answer_was_taken_back() {
+        let (vault, config) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let open = || CodeTrust::new(Some(config.path().join("code.json")));
+        let [first, edit, typed] = [1u8, 2, 3].map(|i| rnote_core::hash(&[i]));
+        let (ours, other_app) = (open(), open());
+        let root = vault.path();
+        ours.allow(root, &first).unwrap();
+        ours.follow(root, &edit, Some(&[first]), ours.epoch())
+            .unwrap();
+        assert!(ours.allows(root, &edit));
+
+        other_app.revoke(root).unwrap();
+        ours.follow(root, &edit, Some(&[first]), ours.epoch())
+            .unwrap();
+        assert!(!ours.allows(root, &edit), "another app took it back");
+
+        let before = ours.epoch();
+        ours.revoke(root).unwrap();
+        ours.follow(root, &typed, None, before).unwrap();
+        assert!(!ours.allows(root, &typed), "this app took it back");
+        ours.follow(root, &typed, None, ours.epoch()).unwrap();
+        assert!(ours.allows(root, &typed));
     }
 
     #[test]
