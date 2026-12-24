@@ -179,7 +179,7 @@ async fn scripts_wait_for_the_answer_of_the_user_and_stop_when_it_is_taken_back(
     assert!(w.script.command("slow", "").await.is_err());
 
     p.trust.allow(p.vault.path(), &version).unwrap();
-    w.script.tell(ToScript::Trust);
+    w.script.tell(ToScript::Trust { revoked: false });
     let state = w.loaded().await;
     assert_eq!((state.waiting, state.code), (None, Some(version)));
     assert_eq!(state.manifest.commands.len(), 1);
@@ -187,7 +187,7 @@ async fn scripts_wait_for_the_answer_of_the_user_and_stop_when_it_is_taken_back(
     let slow = tokio::spawn(w.script.command("slow", ""));
     tokio::time::sleep(Duration::from_millis(50)).await;
     p.trust.revoke(p.vault.path()).unwrap();
-    w.script.tell(ToScript::Trust);
+    w.script.tell(ToScript::Trust { revoked: false });
     let ended = timeout(Duration::from_secs(4), slow).await;
     assert!(ended.expect("the call ends at once").unwrap().is_err());
     let state = w.state(|s| s.waiting.is_some()).await;
@@ -228,10 +228,28 @@ async fn an_answer_taken_back_stops_scripts_that_cannot_be_read() {
     w.script.command("one", "").await.unwrap();
 
     p.trust.revoke(p.vault.path()).unwrap();
-    w.script.tell(ToScript::Trust);
+    w.script.tell(ToScript::Trust { revoked: false });
     let stopped = w.state(|s| s.load > first.load).await;
     assert!(stopped.manifest.commands.is_empty());
     assert!(w.script.command("one", "").await.is_err());
+}
+
+#[tokio::test]
+async fn the_other_windows_hear_that_the_answer_was_taken_back() {
+    let p = Program::new(&command("one", ""), true);
+    let (mut a, mut b) = (p.open(), p.open());
+    a.loaded().await;
+    b.loaded().await;
+    p.trust.revoke(p.vault.path()).unwrap();
+    a.script.tell(ToScript::Trust { revoked: true });
+    while b.next().await != ScriptEvent::Revoked {}
+    b.state(|s| s.waiting.is_some()).await;
+    loop {
+        match a.next().await {
+            ScriptEvent::State(state) if state.waiting.is_some() => break,
+            event => assert_ne!(event, ScriptEvent::Revoked),
+        }
+    }
 }
 
 #[tokio::test]
@@ -239,16 +257,15 @@ async fn an_answer_taken_back_does_not_wait_for_a_load() {
     let p = Program::new(&command("one", ""), true);
     let mut w = p.open();
     let first = w.loaded().await;
-    let slow = format!(
-        "{}\nawait new Promise((done) => setTimeout(done, 2000));",
-        command("two", "")
-    );
-    write(p.vault.path(), "config.ts", &slow);
+    let slow = "import { command, config, Effect, Storage } from 'rnote';\n\
+         export default config(function* () { yield* Effect.sleep('1500 millis'); \
+         yield* (yield* Storage).set('late', true); yield* command('two', function* () {}); });";
+    write(p.vault.path(), "config.ts", slow);
     tokio::time::sleep(Duration::from_millis(700)).await;
     w.script.command("one", "").await.unwrap();
 
     p.trust.revoke(p.vault.path()).unwrap();
-    w.script.tell(ToScript::Trust);
+    w.script.tell(ToScript::Trust { revoked: false });
     let stopped = timeout(Duration::from_millis(500), w.state(|s| s.load > first.load)).await;
     let stopped = stopped.expect("the old scripts stop at once");
     assert!(stopped.manifest.commands.is_empty());
@@ -257,9 +274,11 @@ async fn an_answer_taken_back_does_not_wait_for_a_load() {
     for name in ["one", "two"] {
         assert!(w.script.command(name, "").await.is_err());
     }
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(!p.vault.path().join(".rnote/ext-state.json").exists());
     // The user can allow the same version again.
     p.trust.allow_always(p.vault.path()).unwrap();
-    w.script.tell(ToScript::Trust);
+    w.script.tell(ToScript::Trust { revoked: false });
     w.state(|s| s.load > after.load).await;
     w.script.command("two", "").await.unwrap();
 }

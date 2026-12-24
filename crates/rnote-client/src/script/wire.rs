@@ -15,8 +15,9 @@ pub enum ToScript {
     Call { id: u64, call: Call },
     /// The note and the panes that the window shows now.
     Window { note: Option<String>, state: Value },
-    /// The answers of the user about this vault changed.
-    Trust,
+    /// The answers of the user about this vault changed. With `revoked` its scripts may no
+    /// longer run, which the other connections get as [`FromScript::Revoked`].
+    Trust { revoked: bool },
     /// Loads the scripts again, their imports included.
     Reload,
     /// `run` goes up when the window starts its canvas blocks anew. An act of a new `run` stops
@@ -113,6 +114,8 @@ pub enum FromScript {
         result: Result<Value, ExtError>,
     },
     State(Box<ScriptState>),
+    /// Another window took back what the user allowed. A state comes next.
+    Revoked,
     Ui(ExtUiCommand),
     Canvas {
         run: u64,

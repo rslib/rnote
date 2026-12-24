@@ -79,6 +79,18 @@ impl Workspace {
         }
     }
 
+    /// Tells the program of the vault through any window that has a connection.
+    fn tell_program(&mut self, what: ToScript, cx: &mut Context<Self>) {
+        let mut what = Some(what);
+        self.each_window(cx, |w, _| {
+            if let Some(script) = &w.ext.script
+                && let Some(what) = what.take()
+            {
+                script.tell(what);
+            }
+        });
+    }
+
     fn on_script(&mut self, told: ScriptFeed, cx: &mut Context<Self>) {
         if self.ext.left {
             return;
@@ -87,9 +99,15 @@ impl Workspace {
             ScriptFeed::Connected(script) => {
                 self.ext.script = Some(script);
                 self.tell_shown();
+                // An answer that changed with no connection did not reach the program.
+                self.tell(ToScript::Trust { revoked: false });
             }
             ScriptFeed::Event(event) => match *event {
                 ScriptEvent::State(state) => self.on_script_state(*state, cx),
+                ScriptEvent::Revoked => {
+                    self.ext.code_trust.end_epoch();
+                    self.forget_code(cx);
+                }
                 ScriptEvent::Ui(command) => self.on_ext_command(command, cx),
                 ScriptEvent::Canvas { run, event } => {
                     if run == self.ext.canvas_stops
@@ -165,7 +183,7 @@ impl Workspace {
 
     /// Loads the extensions again, their imports included.
     pub fn reload_extensions(&mut self, cx: &mut Context<Self>) {
-        self.tell(ToScript::Reload);
+        self.tell_program(ToScript::Reload, cx);
         self.each_window(cx, |w, cx| {
             if w.ext.script.is_none() {
                 w.link_scripts(true, cx);
@@ -231,7 +249,7 @@ impl Workspace {
             Some(code) => trust.allow(&root, &code),
             None => return,
         };
-        self.after_code_answer(saved, "This vault's scripts may run.", cx);
+        self.after_code_answer(saved, "This vault's scripts may run.", false, cx);
     }
 
     /// Stops the vault's scripts until the user allows them again.
@@ -240,19 +258,22 @@ impl Workspace {
         self.each_window(cx, |w, _| w.ext.code_trust.end_epoch());
         let saved = self.ext.code_trust.revoke(&root);
         if saved.is_ok() {
-            self.each_window(cx, |w, cx| {
-                w.ext.load = None;
-                w.clear_ext(cx);
-                w.halt_canvases();
-            });
+            self.each_window(cx, Self::forget_code);
         }
-        self.after_code_answer(saved, "This vault's scripts no longer run.", cx);
+        self.after_code_answer(saved, "This vault's scripts no longer run.", true, cx);
+    }
+
+    fn forget_code(&mut self, cx: &mut Context<Self>) {
+        self.ext.load = None;
+        self.clear_ext(cx);
+        self.halt_canvases();
     }
 
     fn after_code_answer(
         &mut self,
         saved: Result<(), ExtError>,
         done: &str,
+        revoked: bool,
         cx: &mut Context<Self>,
     ) {
         if let Err(e) = saved {
@@ -272,7 +293,7 @@ impl Workspace {
                 all.reopen(true);
             }
         });
-        self.tell(ToScript::Trust);
+        self.tell_program(ToScript::Trust { revoked }, cx);
     }
 
     /// Runs `f` in each window of this vault, this one included.
@@ -472,6 +493,14 @@ pub(crate) mod in_process {
     impl Program {
         pub fn crash(&self) {
             self.server.lock().unwrap().take();
+        }
+
+        /// A connection of another app.
+        pub fn open(&self) -> (Script, UnboundedReceiver<ScriptEvent>) {
+            let server = self.server.lock().unwrap();
+            let (ours, theirs) = UnixStream::pair().unwrap();
+            server.as_ref().unwrap().serve(theirs);
+            Script::open(ours)
         }
     }
 

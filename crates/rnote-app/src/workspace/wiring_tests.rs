@@ -13,7 +13,7 @@ use gpui_kit::{
     VisualTestContext, WindowHandle,
 };
 use rnote_client::proto::{ChangeRecord, Event, Presence, Suggestion, UiAction};
-use rnote_client::script::{PanelSide, StatusAlign};
+use rnote_client::script::{PanelSide, StatusAlign, ToScript};
 
 use super::scripts::in_process;
 use super::windows::{draw, setup_at, window_at};
@@ -2617,6 +2617,7 @@ fn vault_network_trust_toggles_http_access(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn revoking_network_trust_disables_all_windows_of_the_vault(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
     let trust_dir = tempfile::tempdir().unwrap();
     let trust_path = trust_dir.path().join("trusted-vaults.json");
     let store = TrustStore::new(trust_path);
@@ -4239,5 +4240,38 @@ fn a_reload_draws_the_plots_of_a_vault_with_no_scripts(cx: &mut TestAppContext) 
     d.ws.update(cx, |w, cx| w.reload_extensions(cx));
     wait(&d, cx, "the plot after a reload", |cx| {
         faces(&d, cx) == ["drawn"]
+    });
+}
+
+#[gpui_kit::test]
+fn a_plot_stops_when_another_app_takes_the_answer_back(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let d = dir_vault(&[("A.md", &canvas_note(ONE_BAR))], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    wait(&d, cx, "the plot", |cx| faces(&d, cx) == ["drawn"]);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _in = rt.enter();
+    let (other, _events) = cx.update(|cx| {
+        let p = in_process::program(&d.root, cx);
+        p.code.revoke(&d.root).unwrap();
+        p.open()
+    });
+    other.tell(ToScript::Trust { revoked: true });
+    wait(&d, cx, "the question", |cx| faces(&d, cx) == ["asks"]);
+}
+
+#[gpui_kit::test]
+fn a_window_with_no_connection_takes_the_answer_back_through_another(cx: &mut TestAppContext) {
+    let d = ext_vault(&[("A.md", "x")], STAMP, cx);
+    let (_w2, ws2) = window_at(d.root.to_str().unwrap(), cx);
+    wait(&d, cx, "the scripts in both windows", |cx| {
+        ws2.read_with(cx, |w, _| w.ext_commands() == ["stamp"])
+    });
+    d.ws.update(cx, |w, cx| {
+        w.unlink_scripts();
+        w.revoke_vault_code(cx);
+    });
+    wait(&d, cx, "the program to stop the scripts", |cx| {
+        ws2.read_with(cx, |w, _| w.code_waits())
     });
 }

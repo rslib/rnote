@@ -61,6 +61,8 @@ struct Window {
 
 /// Why the scripts are looked at again.
 enum Ask {
+    /// The watch of the files began, and a file can have changed since the first look.
+    Watched,
     /// A file changed, which can also be one that the user's own scripts import.
     Files,
     /// The answers of the user changed.
@@ -76,8 +78,6 @@ struct Loaded {
     files: Option<(Arc<ModuleFiles>, Hash)>,
     /// The fingerprint of the scripts that were tried last.
     tried: Option<u64>,
-    /// Goes up when the user may have changed an answer.
-    answers: u64,
 }
 
 impl Loaded {
@@ -98,6 +98,8 @@ struct Shared {
     state: watch::Sender<Option<Box<ScriptState>>>,
     /// Goes up when calls that run must end at once.
     stops: watch::Sender<u64>,
+    /// Goes up when the user may have changed an answer. Changes under the lock of `loaded`.
+    answers: watch::Sender<u64>,
     windows: Mutex<HashMap<u64, Window>>,
     /// The number of windows, for [`Server::idle`].
     open: watch::Sender<usize>,
@@ -119,6 +121,7 @@ impl Server {
             loaded: Mutex::default(),
             state: watch::Sender::new(None),
             stops: watch::Sender::new(0),
+            answers: watch::Sender::new(0),
             windows: Mutex::default(),
             open: watch::Sender::new(0),
             next: AtomicU64::new(1),
@@ -158,16 +161,14 @@ impl Server {
 
 /// Asks for a look at the scripts when one of their files changes.
 async fn watch_files(shared: Arc<Shared>) {
-    let mut first = true;
+    let mut ask = Ask::Watched;
     loop {
         let (root, global) = (&shared.config.root, shared.config.global_dir.as_deref());
         let (watcher, mut changes) = match ExtWatcher::start(root, global) {
             Ok(started) => started,
             Err(e) => return eprintln!("rnote-script: cannot watch the scripts: {e}"),
         };
-        if !std::mem::take(&mut first) {
-            let _ = shared.asks.send(Ask::Files);
-        }
+        let _ = shared.asks.send(std::mem::replace(&mut ask, Ask::Files));
         while !watcher.is_stale(root, global) {
             if changes.recv().await.is_none() {
                 return;
@@ -193,6 +194,7 @@ impl Shared {
     async fn look(self: &Arc<Self>, ask: &Ask) {
         let (root, global) = (self.config.root.clone(), self.config.global_dir.clone());
         let code = self.config.code.clone();
+        let answers = self.answers.subscribe();
         let read = tokio::task::spawn_blocking(move || {
             let mut found = discover_extensions(&root, global.as_deref())?;
             let waiting = found.vault_code.filter(|hash| !code.allows(&root, hash));
@@ -225,15 +227,15 @@ impl Shared {
         };
         let force = match ask {
             Ask::Files => found.global > 0,
-            Ask::Trust => false,
+            Ask::Watched | Ask::Trust => false,
             Ask::Reload => true,
         };
         let was_waiting = self.state.borrow().as_ref().and_then(|s| s.waiting);
         // A reload can drop the state of the scripts, so late file events must not cause one.
         let tried = lock(&self.loaded).tried;
         if force || tried != Some(found.fingerprint) || was_waiting != waiting {
-            self.load(found, waiting, notice).await;
-        } else if !matches!(ask, Ask::Files) {
+            self.load(found, waiting, notice, answers).await;
+        } else if !matches!(ask, Ask::Watched | Ask::Files) {
             self.tell(|state| state.notice = None);
         }
     }
@@ -243,6 +245,7 @@ impl Shared {
         found: DiscoveredExtensions,
         waiting: Option<Hash>,
         mut notice: Option<String>,
+        mut answers: watch::Receiver<u64>,
     ) {
         // `None` keeps the manifest.
         let mut manifest = None;
@@ -254,6 +257,7 @@ impl Shared {
             manifest = Some(ExtManifest::default());
         }
         let code = found.vault_code.filter(|_| found.scripts.is_some());
+        let codes: Vec<Hash> = code.into_iter().collect();
         let mut runtime = None;
         if !found.modules.is_empty() {
             let old = lock(&self.loaded).runtime.as_ref().map(|r| r.0.clone());
@@ -265,23 +269,33 @@ impl Shared {
                 let manifest = runtime.reload_modules(&found.modules).await?;
                 Ok::<_, ExtError>((runtime, manifest))
             };
-            match loaded.await {
+            tokio::pin!(loaded);
+            // A script can work while it loads, so the load ends when the user takes the
+            // answer back.
+            let loaded = loop {
+                tokio::select! {
+                    loaded = &mut loaded => break loaded,
+                    _ = answers.changed() => {
+                        if !self.allows(codes.clone()).await {
+                            return self.drop_code(lock(&self.loaded));
+                        }
+                    }
+                }
+            };
+            match loaded {
                 Ok((rt, new)) => (runtime, manifest) = (Some((rt, code)), Some(new)),
                 Err(e) => notice = Some(format!("Extensions did not load: {e}")),
             }
         }
-        // The user can take the answer back while the scripts load.
         let mut loaded = loop {
-            let answers = lock(&self.loaded).answers;
-            let allowed = self.allows(code.into_iter().collect()).await;
+            answers.borrow_and_update();
+            let allowed = self.allows(codes.clone()).await;
             let loaded = lock(&self.loaded);
-            if loaded.answers != answers {
+            if answers.has_changed().unwrap_or(false) {
                 continue;
             }
             if !allowed {
-                self.drop_code(loaded);
-                let _ = self.asks.send(Ask::Trust);
-                return;
+                return self.drop_code(loaded);
             }
             break loaded;
         };
@@ -316,12 +330,12 @@ impl Shared {
         allowed.await.unwrap_or(false)
     }
 
-    /// Stops the vault's scripts when the user no longer allows them. It does not wait for a
-    /// load that runs, which looks at `answers` when it ends.
+    /// Stops the vault's scripts when the user no longer allows them. A load that runs looks at
+    /// `answers` itself.
     async fn refuse(&self) {
         let codes = {
-            let mut loaded = lock(&self.loaded);
-            loaded.answers += 1;
+            let loaded = lock(&self.loaded);
+            self.answers.send_modify(|n| *n += 1);
             loaded.codes()
         };
         if self.allows(codes.clone()).await {
@@ -334,16 +348,15 @@ impl Shared {
     }
 
     fn drop_code(&self, mut loaded: MutexGuard<'_, Loaded>) {
-        *loaded = Loaded {
-            answers: loaded.answers,
-            ..Loaded::default()
-        };
+        *loaded = Loaded::default();
         self.stops.send_modify(|n| *n += 1);
         self.tell(|state| {
             state.load += 1;
             state.manifest = ExtManifest::default();
             state.code = None;
         });
+        // The user's own scripts load again.
+        let _ = self.asks.send(Ask::Trust);
     }
 
     fn host(self: &Arc<Self>, window: Option<u64>) -> Arc<dyn ExtHost> {
@@ -392,8 +405,13 @@ impl Shared {
                         (window.note, window.state) = (note, state);
                     }
                 }
-                Ok(Some(ToScript::Trust)) => {
+                Ok(Some(ToScript::Trust { revoked })) => {
                     self.refuse().await;
+                    if revoked {
+                        for (_, other) in lock(&self.windows).iter().filter(|(of, _)| **of != id) {
+                            let _ = other.send.send(FromScript::Revoked);
+                        }
+                    }
                     let _ = self.asks.send(Ask::Trust);
                 }
                 Ok(Some(ToScript::Reload)) => {

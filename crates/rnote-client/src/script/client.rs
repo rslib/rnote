@@ -24,6 +24,7 @@ const KEEP_BUF: usize = 64 * 1024;
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScriptEvent {
     State(Box<ScriptState>),
+    Revoked,
     Ui(ExtUiCommand),
     Canvas { run: u64, event: CanvasEvent },
 }
@@ -335,6 +336,7 @@ impl Waiting {
                 return self.draws.answer(id, drawing);
             }
             FromScript::State(state) => ScriptEvent::State(state),
+            FromScript::Revoked => ScriptEvent::Revoked,
             FromScript::Ui(command) => ScriptEvent::Ui(command),
             FromScript::Canvas { run, event } => ScriptEvent::Canvas { run, event },
         };
