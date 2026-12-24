@@ -4,6 +4,7 @@
 
 pub mod bench;
 pub(crate) mod blocks;
+pub(crate) mod canvas;
 pub(crate) mod custom_blocks;
 mod find;
 pub(crate) mod highlights;
@@ -1591,6 +1592,7 @@ impl EditorView {
             config_ts: self.block_config.config_ts.clone(),
             config_blocks: self.block_config.config_blocks.clone(),
             config_rev: self.block_config.config_rev,
+            canvases: self.block_config.canvases.clone(),
             highlights: self.highlights.clone(),
             width: self.wrap_width.into(),
         };
@@ -2482,7 +2484,66 @@ impl EditorView {
         plan: Vec<Replace>,
         f: impl FnOnce(&mut Editor) -> bool,
     ) -> Option<Vec<Replace>> {
-        f(&mut self.editor).then_some(plan)
+        let canvases = self.edited_canvases(&plan);
+        if !f(&mut self.editor) {
+            return None;
+        }
+        if let Some(all) = &self.block_config.canvases {
+            for (open_at, old) in canvases {
+                let line = self.editor.buffer().byte_to_line(open_at);
+                all.user_edited(&old, &self.fence_body(line));
+            }
+        }
+        Some(plan)
+    }
+
+    /// The canvas blocks that hold an edit of `plan` as a whole: the byte of the opening
+    /// fence after the edit and the source before it.
+    fn edited_canvases(&self, plan: &[Replace]) -> Vec<(usize, String)> {
+        if self.block_config.canvases.is_none() {
+            return Vec::new();
+        }
+        let buf = self.editor.buffer();
+        let mut out: Vec<(usize, String)> = Vec::new();
+        let mut last = None;
+        for (range, _) in plan {
+            let line = buf.byte_to_line(range.start);
+            let Some(r) = self.verbatim_range(line).filter(|r| r.start < line) else {
+                continue;
+            };
+            let end = r.end.min(buf.line_count());
+            let is_inside = buf.byte_to_line(range.end) + 1 < end || r.end > end;
+            let is_canvas = || {
+                let lang = self.code_fence(&r).flatten();
+                lang.is_some_and(|l| canvas::is_canvas(&l))
+            };
+            if last == Some(r.start) || !is_inside || !is_canvas() {
+                continue;
+            }
+            last = Some(r.start);
+            let open_at = buf.line_to_byte(r.start);
+            let before = plan.iter().filter(|(e, _)| e.end <= open_at);
+            let moved = before.fold(open_at, |at, (e, len)| at + len - e.len());
+            out.push((moved, self.fence_body(r.start)));
+        }
+        out
+    }
+
+    /// The text between the fence that opens at `line` and the next fence line.
+    fn fence_body(&self, line: usize) -> String {
+        let buf = self.editor.buffer();
+        let close = (line + 1..buf.line_count())
+            .find(|&ix| layout::is_fence_line(&self.line_text(ix)))
+            .unwrap_or(buf.line_count());
+        let at = |ix: usize| {
+            if ix < buf.line_count() {
+                buf.line_to_byte(ix)
+            } else {
+                buf.len()
+            }
+        };
+        let body = buf.rope().byte_slice(at(line + 1)..at(close)).to_string();
+        body.trim_end_matches(['\n', '\r']).to_string()
     }
 
     /// Undo or redo. Its edits apply one after another, so the marks move through each
@@ -3858,6 +3919,8 @@ fn build_overlays(
                 let st = BlockStyle {
                     id: n,
                     width: text_w,
+                    height: None,
+                    zoom: 1.0,
                     ui: style.ui_family.clone(),
                     mono: style.mono_family.clone(),
                     p,

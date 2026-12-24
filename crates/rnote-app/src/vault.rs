@@ -185,6 +185,8 @@ pub enum PathChange {
 /// What the vault tells every window that shows it, in record order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VaultEvent {
+    /// The files at these paths changed, whoever wrote them.
+    Changed(Vec<String>),
     /// Tabs, editors and the tree's selection follow it.
     Path(PathChange),
     /// Another writer changed a note: its path, text and hash, for its open editors.
@@ -1402,6 +1404,8 @@ impl Vault {
             return;
         }
         self.note_change(&record, cx);
+        let paths = std::iter::once(record.path.clone()).chain(record.path2.clone());
+        cx.emit(VaultEvent::Changed(paths.collect()));
         self.holds.record(&record);
         if !replay {
             self.refresh_tasks(cx);

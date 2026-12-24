@@ -55,6 +55,8 @@ gpui_kit::actions!(
         ReloadExtensions,
         TrustVaultNetwork,
         UntrustVaultNetwork,
+        AllowVaultCode,
+        RevokeVaultCode,
     ]
 );
 

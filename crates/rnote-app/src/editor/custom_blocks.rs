@@ -25,6 +25,7 @@ use rnote_pdf::{HighlightColor, HighlightKind};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::blocks;
+use super::canvas::{self, CanvasBlock, Canvases};
 use super::highlights::{Highlights, HighlightsData};
 use super::previews::Preview;
 use crate::board_view::{arrow_head, shape_polylines};
@@ -38,7 +39,7 @@ const MERMAID_MIN_H: f32 = 80.0;
 const MERMAID_MAX_H: f32 = 360.0;
 const MERMAID_PAD: f32 = 12.0;
 const HEAD_H: f32 = 26.0;
-const ROW_H: f32 = 24.0;
+pub(super) const ROW_H: f32 = 24.0;
 const FOOT_H: f32 = 24.0;
 /// A row of a table with a `preview` column, and the gap around its picture.
 const PREVIEW_ROW_H: f32 = 56.0;
@@ -55,7 +56,7 @@ const TYPST_MAX_LINES: usize = 24;
 const SCRIPT_MAX_ROWS: usize = 24;
 /// The chars a line of a text block holds before it wraps; they fit the default column.
 const WRAP_COLS: usize = 88;
-const ERROR_H: f32 = 36.0;
+pub(super) const ERROR_H: f32 = 36.0;
 /// The most lines of a quote or a comment in one highlight row.
 const HIGHLIGHT_LINES: usize = 6;
 const HIGHLIGHT_PAD: f32 = 4.0;
@@ -67,11 +68,11 @@ const DASH_OFF: f32 = 3.0;
 const EDGE_LABEL_W: f32 = 96.0;
 const ARROW_LEN: f32 = 8.0;
 const NODE_RADIUS: f32 = 6.0;
-const CELL_PAD: f32 = 8.0;
+pub(super) const CELL_PAD: f32 = 8.0;
 
 const TYPST_HINT: &str = "Install typst CLI for full SVG rendering";
 const TYPST_TEXT_HINT: &str = "Text preview";
-const LOADING: &str = "Loading...";
+pub(super) const LOADING: &str = "Loading...";
 
 /// A block of `app.block` that waits to be evaluated.
 #[derive(Debug, Clone)]
@@ -137,6 +138,8 @@ pub struct BlockConfig {
     pub config_blocks: Arc<[String]>,
     /// Changes with each load of the extensions.
     pub config_rev: u64,
+    /// `None` where canvas blocks show as code.
+    pub canvases: Option<Canvases>,
 }
 
 /// How many notes and other files the vault has, when only a part of them was read.
@@ -161,6 +164,7 @@ pub struct BlockContext<'a> {
     pub config_ts: Option<Scripts>,
     pub config_blocks: Arc<[String]>,
     pub config_rev: u64,
+    pub canvases: Option<Canvases>,
     /// The `highlights` blocks and the vault revision they read at.
     pub highlights: Option<(Highlights, u64)>,
     /// The px of the column, for the lines of a `highlights` block.
@@ -207,6 +211,7 @@ pub enum RenderedBlock {
         svg_path: Option<PathBuf>,
     },
     Highlights(Rc<HighlightRows>),
+    Canvas(CanvasBlock),
     /// One muted line with no frame.
     Quiet(&'static str),
     /// What an `app.block` gave.
@@ -261,6 +266,18 @@ impl BlockRenderer for QueryRenderer {
     fn render(&self, _: &str, source: &str, ctx: &BlockContext) -> RenderedBlock {
         let spec = parse_query_spec(source);
         let (rows, total) = evaluate_query_counted(&spec, ctx.notes);
+        if let Some(view) = &spec.view {
+            return match (
+                &ctx.canvases,
+                canvas::view_script(view, &spec.columns, &rows),
+            ) {
+                (_, Err(e)) => RenderedBlock::Error(e),
+                (None, _) => RenderedBlock::Quiet(LOADING),
+                (Some(all), Ok(script)) => {
+                    RenderedBlock::Canvas(all.get_view(&ctx.note_path, source, script))
+                }
+            };
+        }
         let lists_files = |_: &usize| {
             let mut filters = spec.filters.iter();
             filters.any(|f| matches!(f, QueryFilter::Kind(..)))
@@ -384,6 +401,26 @@ impl BlockRenderer for ScriptRenderer {
     }
 }
 
+/// Runs the script of a `canvas` fence and shows its plot.
+pub struct CanvasRenderer;
+
+impl BlockRenderer for CanvasRenderer {
+    fn lang_matches(&self, lang: &str, _: &[String]) -> bool {
+        canvas::is_canvas(lang)
+    }
+
+    fn render(&self, _: &str, source: &str, ctx: &BlockContext) -> RenderedBlock {
+        match &ctx.canvases {
+            Some(all) => RenderedBlock::Canvas(all.get(&ctx.note_path, source)),
+            None => RenderedBlock::Quiet(LOADING),
+        }
+    }
+
+    fn keeps_own_cache(&self) -> bool {
+        true
+    }
+}
+
 /// Whether a `typst` binary sits in a `PATH` folder; looked up once, never run.
 fn typst_on_path() -> bool {
     static FOUND: OnceLock<bool> = OnceLock::new();
@@ -464,12 +501,13 @@ impl BlockRegistry {
         Self { renderers }
     }
 
-    /// The `mermaid`, `query`/`base` and `typst` renderers, then the extension blocks.
+    /// The `mermaid`, `query`/`base`, `typst` and `canvas` renderers, then the extension blocks.
     pub fn builtin() -> Self {
         Self::new(vec![
             Box::new(MermaidRenderer),
             Box::new(QueryRenderer),
             Box::new(TypstRenderer),
+            Box::new(CanvasRenderer),
             Box::new(ScriptRenderer),
         ])
     }
@@ -523,7 +561,8 @@ impl BlockCache {
         }
         let rev = renderer.uses_vault(lang).then_some(ctx.rev);
         let key = cache_key(lang, source, rev, None);
-        if let Some(block) = self.hit(&key) {
+        let is_gone = |b: &RenderedBlock| matches!(b, RenderedBlock::Canvas(c) if c.is_gone());
+        if let Some(block) = self.hit(&key).filter(|b| !is_gone(b)) {
             return Some(block);
         }
         let block = renderer.render(lang, source, ctx);
@@ -668,6 +707,7 @@ pub fn rendered_height(block: &RenderedBlock) -> f32 {
             let foot = if h.more > 0 { FOOT_H } else { 0.0 };
             h.rows.iter().map(highlight_row_height).sum::<f32>() + foot
         }
+        RenderedBlock::Canvas(c) => c.height(),
         RenderedBlock::Quiet(_) => ROW_H,
         RenderedBlock::Loading | RenderedBlock::Error(_) => ERROR_H,
     }
@@ -699,7 +739,7 @@ fn text_rows(text: &str) -> (Vec<&str>, bool) {
 
 /// The lines of `text`, each of at most `cols` chars and cut at a space where there is
 /// one. True when lines past `max` are left out.
-fn wrap(text: &str, cols: usize, max: usize) -> (Vec<&str>, bool) {
+pub(super) fn wrap(text: &str, cols: usize, max: usize) -> (Vec<&str>, bool) {
     let mut rows = Vec::new();
     for mut line in text.trim_end().lines() {
         loop {
@@ -722,6 +762,10 @@ fn wrap(text: &str, cols: usize, max: usize) -> (Vec<&str>, bool) {
 pub struct BlockStyle {
     pub id: usize,
     pub width: Pixels,
+    /// The height that a plot fills when it sets none, such as that of a board's card.
+    pub height: Option<f32>,
+    /// The scale of the board that holds the block.
+    pub zoom: f32,
     pub ui: SharedString,
     pub mono: SharedString,
     pub p: Palette,
@@ -779,6 +823,9 @@ pub fn element(
 ) -> AnyElement {
     let h = px(rendered_height(block));
     let frame = div().id(("rnote-custom-block", st.id)).w(st.width).h(h);
+    if let RenderedBlock::Canvas(c) = block {
+        return c.element(frame, st, edit);
+    }
     let frame =
         frame
             .cursor(CursorStyle::IBeam)
@@ -823,6 +870,8 @@ pub fn element(
         } => typst_el(frame, preview_lines, hint.as_deref(), svg_path.as_ref(), st),
         RenderedBlock::Script(output) => script_el(frame, output, st, open),
         RenderedBlock::Highlights(h) => highlights_el(frame, h, st, open),
+        // Drawn above, because a click on a plot can mean something else than an edit.
+        RenderedBlock::Canvas(_) => frame.into_any_element(),
         RenderedBlock::Quiet(line) => frame.child(empty_row(st, line)).into_any_element(),
         RenderedBlock::Loading => error_el(frame, LOADING, st),
         RenderedBlock::Error(msg) => error_el(frame, msg, st),
@@ -996,7 +1045,7 @@ fn text_el(frame: gpui_kit::Stateful<gpui_kit::Div>, text: &str, st: &BlockStyle
         .into_any_element()
 }
 
-fn empty_row(st: &BlockStyle, text: &'static str) -> gpui_kit::Div {
+pub(super) fn empty_row(st: &BlockStyle, text: &'static str) -> gpui_kit::Div {
     small(st)
         .h(px(ROW_H))
         .flex()

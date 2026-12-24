@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -26,10 +26,11 @@ use crate::ts::strip_typescript_module;
 
 pub const EFFECT_BUNDLE: &str = include_str!("../assets/effect.mjs");
 pub const RNOTE_SDK: &str = include_str!("../assets/rnote.mjs");
+const MARKS_MODULE: &str = include_str!("../assets/marks.mjs");
 pub const RNOTE_DTS: &str = include_str!("../assets/rnote.d.ts");
 
-const JS_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
-const JS_STACK_LIMIT: usize = 512 * 1024;
+pub(crate) const JS_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
+pub(crate) const JS_STACK_LIMIT: usize = 512 * 1024;
 const MAX_MODULE_BYTES: usize = 1024 * 1024;
 const MAX_LOGS: usize = 500;
 const MAX_LOG_ENTRY_BYTES: usize = 8 * 1024;
@@ -40,7 +41,13 @@ const TIMEOUT_GRACE: Duration = Duration::from_millis(250);
 
 const VIRTUAL_EFFECT: &str = "effect";
 const VIRTUAL_RNOTE: &str = "rnote";
-const MOD_PREFIX: &str = "rnote-mod:/";
+/// The modules that only the SDK itself imports start with this.
+const INTERNAL_PREFIX: &str = "rnote:";
+const MARKS: &str = "rnote:marks";
+pub(crate) const MOD_PREFIX: &str = "rnote-mod:/";
+const LIB_PREFIX: &str = "lib/";
+/// The root of the modules that an import of `lib/` gives.
+pub(crate) const LIB_ROOT: &str = "lib";
 const ENTRY_NAME: &str = "__entry__.ts";
 
 const MAX_BLOCK_TEXT_BYTES: usize = 32 * 1024;
@@ -67,19 +74,62 @@ const MAX_ERROR_CAUSE_DEPTH: usize = 64;
 
 type TimerMap = Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>;
 
-struct LogState {
+#[derive(Default)]
+pub(crate) struct LogState {
     entries: VecDeque<LogEntry>,
     total_bytes: usize,
 }
 
-type LogBuffer = Arc<Mutex<LogState>>;
+pub(crate) type LogBuffer = Arc<Mutex<LogState>>;
+
+/// The scripts of one vault, read once.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ModuleFiles {
+    /// The folder that `lib/` in an import means.
+    pub lib: PathBuf,
+    /// The text of each script by its full path.
+    pub files: BTreeMap<PathBuf, String>,
+}
 
 /// Source unit passed to [`ExtRuntime::reload_modules`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModuleSource {
     pub name: String,
     pub source: String,
     pub base_dir: Option<PathBuf>,
+    /// When set, imports come only from these and never from the disk.
+    pub files: Option<Arc<ModuleFiles>>,
+}
+
+/// Where the relative imports of one module come from.
+#[derive(Debug, Clone)]
+pub(crate) struct ModuleRoot {
+    dir: PathBuf,
+    files: Option<Arc<ModuleFiles>>,
+}
+
+impl ModuleRoot {
+    /// The scripts that `lib/` in an import means.
+    pub(crate) fn lib(files: &Arc<ModuleFiles>) -> Self {
+        Self {
+            dir: files.lib.clone(),
+            files: Some(files.clone()),
+        }
+    }
+
+    /// The file that the import `rel` names, and its text.
+    fn read(&self, rel: &str) -> Result<(PathBuf, String), ExtError> {
+        let Some(files) = &self.files else {
+            let (target, file) = open_safe_module_file(&self.dir, rel)?;
+            let source = read_module_handle(file, &target)?;
+            return Ok((target, source));
+        };
+        module_candidates(rel)?
+            .into_iter()
+            .find_map(|rel| Some((files.files.get(&self.dir.join(&rel))?.clone(), rel)))
+            .map(|(source, rel)| (rel, source))
+            .ok_or_else(|| ExtError::NotFound(format!("module not found: {rel}")))
+    }
 }
 
 fn now_monotonic_ms() -> u64 {
@@ -88,7 +138,7 @@ fn now_monotonic_ms() -> u64 {
     (epoch.elapsed().as_millis() as u64).saturating_add(1)
 }
 
-struct CallCancel {
+pub(crate) struct CallCancel {
     tx: tokio::sync::watch::Sender<bool>,
 }
 
@@ -113,7 +163,7 @@ impl CallCancel {
     }
 }
 
-type ActiveCallCancel = Arc<Mutex<Arc<CallCancel>>>;
+pub(crate) type ActiveCallCancel = Arc<Mutex<Arc<CallCancel>>>;
 
 struct CancelGuard(Arc<CallCancel>);
 
@@ -215,7 +265,7 @@ impl Generation {
     async fn new(
         host: Arc<dyn ExtHost>,
         logs: LogBuffer,
-        roots: HashMap<String, PathBuf>,
+        roots: HashMap<String, ModuleRoot>,
         start: Instant,
     ) -> Result<Self, ExtError> {
         let runtime = AsyncRuntime::new().map_err(|e| ExtError::Js(e.to_string()))?;
@@ -238,7 +288,11 @@ impl Generation {
                 .await;
         }
 
-        runtime.set_loader(ModResolver, ModLoader { roots }).await;
+        let loader = ModLoader {
+            roots,
+            sdk: vec![(VIRTUAL_EFFECT, EFFECT_BUNDLE), (VIRTUAL_RNOTE, RNOTE_SDK)],
+        };
+        runtime.set_loader(ModResolver, loader).await;
 
         let context = AsyncContext::full(&runtime)
             .await
@@ -297,7 +351,7 @@ impl Generation {
     }
 }
 
-struct ModResolver;
+pub(crate) struct ModResolver;
 
 impl Resolver for ModResolver {
     fn resolve<'js>(
@@ -310,23 +364,30 @@ impl Resolver for ModResolver {
         if name == VIRTUAL_EFFECT || name == VIRTUAL_RNOTE {
             return Ok(name.to_string());
         }
-        if name.starts_with("./") || name.starts_with("../") {
+        if name.starts_with(INTERNAL_PREFIX)
+            && (base == VIRTUAL_RNOTE || base.starts_with(INTERNAL_PREFIX))
+        {
+            return Ok(name.to_string());
+        }
+        let in_lib = name.strip_prefix(LIB_PREFIX);
+        if in_lib.is_some() || name.starts_with("./") || name.starts_with("../") {
             let rest = base
                 .strip_prefix(MOD_PREFIX)
                 .ok_or_else(|| rquickjs::Error::new_resolving(base, name))?;
             let (root_id, rel_base) = rest
                 .split_once('/')
                 .ok_or_else(|| rquickjs::Error::new_resolving(base, name))?;
-            let base_dir = match rel_base.rsplit_once('/') {
-                Some((dir, _)) => dir,
-                None => "",
+            let (root_id, base_dir) = match (in_lib, rel_base.rsplit_once('/')) {
+                (Some(_), _) => (LIB_ROOT, ""),
+                (None, Some((dir, _))) => (root_id, dir),
+                (None, None) => (root_id, ""),
             };
             let mut segments: Vec<&str> = if base_dir.is_empty() {
                 Vec::new()
             } else {
                 base_dir.split('/').collect()
             };
-            for part in name.split('/') {
+            for part in in_lib.unwrap_or(name).split('/') {
                 match part {
                     "" | "." => {}
                     ".." => {
@@ -351,14 +412,16 @@ impl Resolver for ModResolver {
             Err(rquickjs::Error::new_resolving_message(
                 base,
                 name,
-                "only 'effect', 'rnote' and relative './' imports are allowed",
+                "only 'effect', 'rnote', 'lib/' and relative './' imports are allowed",
             ))
         }
     }
 }
 
-struct ModLoader {
-    roots: HashMap<String, PathBuf>,
+pub(crate) struct ModLoader {
+    pub(crate) roots: HashMap<String, ModuleRoot>,
+    /// The name and the code of each module of the app itself.
+    pub(crate) sdk: Vec<(&'static str, &'static str)>,
 }
 
 impl Loader for ModLoader {
@@ -368,11 +431,11 @@ impl Loader for ModLoader {
         name: &str,
         _attributes: Option<ImportAttributes<'js>>,
     ) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
-        if name == VIRTUAL_EFFECT {
-            return Module::declare(ctx.clone(), name, EFFECT_BUNDLE);
+        if name == MARKS {
+            return Module::declare(ctx.clone(), name, MARKS_MODULE);
         }
-        if name == VIRTUAL_RNOTE {
-            return Module::declare(ctx.clone(), name, RNOTE_SDK);
+        if let Some((_, code)) = self.sdk.iter().find(|(sdk, _)| *sdk == name) {
+            return Module::declare(ctx.clone(), name, *code);
         }
         let rest = name
             .strip_prefix(MOD_PREFIX)
@@ -380,15 +443,16 @@ impl Loader for ModLoader {
         let (root_id, rel) = rest
             .split_once('/')
             .ok_or_else(|| rquickjs::Error::new_loading(name))?;
-        let base_dir = self.roots.get(root_id).ok_or_else(|| {
-            rquickjs::Error::new_loading_message(
-                name,
-                "relative imports require a vault config directory",
-            )
+        let root = self.roots.get(root_id).ok_or_else(|| {
+            let why = if root_id == LIB_ROOT {
+                "the scripts of this vault are not allowed yet, or it has no .rnote/lib"
+            } else {
+                "relative imports require a vault config directory"
+            };
+            rquickjs::Error::new_loading_message(name, why)
         })?;
-        let (target, file) = open_safe_module_file(base_dir, rel)
-            .map_err(|e| rquickjs::Error::new_loading_message(name, e.to_string()))?;
-        let source = read_module_handle(file, &target)
+        let (target, source) = root
+            .read(rel)
             .map_err(|e| rquickjs::Error::new_loading_message(name, e.to_string()))?;
         let is_ts = matches!(
             target.extension().and_then(|s| s.to_str()),
@@ -453,7 +517,8 @@ fn openat_nofollow(dir: &OwnedFd, name: &[u8], flags: libc::c_int) -> std::io::R
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn open_safe_module_file(base_dir: &Path, rel: &str) -> Result<(PathBuf, std::fs::File), ExtError> {
+/// The paths that the import `rel` can mean, best first.
+fn module_candidates(rel: &str) -> Result<Vec<PathBuf>, ExtError> {
     if rel.contains('\0') {
         return Err(ExtError::Security(
             "module path contains a null byte".into(),
@@ -483,6 +548,11 @@ fn open_safe_module_file(base_dir: &Path, rel: &str) -> Result<(PathBuf, std::fs
             candidates.push(PathBuf::from(name));
         }
     }
+    Ok(candidates)
+}
+
+fn open_safe_module_file(base_dir: &Path, rel: &str) -> Result<(PathBuf, std::fs::File), ExtError> {
+    let candidates = module_candidates(rel)?;
 
     #[cfg(unix)]
     {
@@ -659,7 +729,7 @@ fn classify_js_exception<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> ErrorKind {
     ErrorKind::Js
 }
 
-fn format_js_error<'js>(ctx: &Ctx<'js>, err: rquickjs::CaughtError<'js>) -> ExtError {
+pub(crate) fn format_js_error<'js>(ctx: &Ctx<'js>, err: rquickjs::CaughtError<'js>) -> ExtError {
     let text = err.to_string();
     if let rquickjs::CaughtError::Exception(val) = err {
         return match classify_js_exception(ctx, &val) {
@@ -744,7 +814,7 @@ where
     })
 }
 
-fn install_polyfills<'js>(
+pub(crate) fn install_polyfills<'js>(
     ctx: &Ctx<'js>,
     timers: TimerMap,
     cancelled: Arc<AtomicBool>,
@@ -931,12 +1001,15 @@ fn install_polyfills<'js>(
     Ok(())
 }
 
-fn install_host_bridge<'js>(
+pub(crate) fn install_host_bridge<'js>(
     ctx: &Ctx<'js>,
     host: Arc<dyn ExtHost>,
     active_call: ActiveCallCancel,
 ) -> Result<(), ExtError> {
     let bridge = Object::new(ctx.clone()).map_err(|e| ExtError::Js(e.to_string()))?;
+    let tree = Function::new(ctx.clone(), crate::canvas::make_tree);
+    tree.and_then(|tree| bridge.set("tree", tree))
+        .map_err(|e| ExtError::Js(e.to_string()))?;
 
     macro_rules! bind_host {
         ($name:literal, $f:expr) => {
@@ -2140,7 +2213,11 @@ impl ExtRuntime {
             }
             let root_id = idx.to_string();
             if let Some(dir) = &module.base_dir {
-                roots.insert(root_id.clone(), dir.clone());
+                let root = ModuleRoot {
+                    dir: dir.clone(),
+                    files: module.files.clone(),
+                };
+                roots.insert(root_id.clone(), root);
             }
             let name = if module.name.trim().is_empty() {
                 ENTRY_NAME.to_string()
@@ -2153,6 +2230,10 @@ impl ExtRuntime {
                 strip_typescript_module(&module.source)
             };
             prepared.push((format!("{MOD_PREFIX}{root_id}/{name}"), code));
+        }
+
+        if let Some(files) = modules.iter().find_map(|m| m.files.as_ref()) {
+            roots.insert(LIB_ROOT.into(), ModuleRoot::lib(files));
         }
 
         let _reload_guard = self.reload_lock.lock().await;
@@ -2251,6 +2332,7 @@ impl ExtRuntime {
             name: ENTRY_NAME.to_string(),
             source: source.to_string(),
             base_dir: base_dir.map(Path::to_path_buf),
+            files: None,
         };
         self.reload_modules(&[module]).await
     }
@@ -2266,6 +2348,7 @@ impl ExtRuntime {
             name,
             source,
             base_dir: path.parent().map(Path::to_path_buf),
+            files: None,
         };
         self.reload_modules(&[module]).await
     }

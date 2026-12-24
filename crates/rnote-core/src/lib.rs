@@ -8,6 +8,7 @@ mod hash;
 pub mod math;
 pub mod mermaid;
 mod parse;
+pub mod plot;
 mod props;
 pub mod query_block;
 mod resolve;

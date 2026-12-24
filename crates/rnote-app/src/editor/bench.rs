@@ -17,3 +17,11 @@ pub fn bench_key(view: &Entity<EditorView>, key: &str, window: &mut Window, cx: 
         Err(_) => false,
     }
 }
+
+/// The first line from `line` on that is not code, because a key in a script breaks it.
+pub fn text_line(view: &EditorView, line: usize) -> usize {
+    match view.verbatim_range(line) {
+        Some(r) if r.end < view.editor.buffer().line_count() => r.end,
+        _ => line,
+    }
+}

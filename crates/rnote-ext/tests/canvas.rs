@@ -1,0 +1,751 @@
+mod common;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use common::MockHost;
+use rnote_core::plot::{Column, MarkKind, Plot};
+use rnote_ext::{
+    CanvasEvent, CanvasRuntime, ExtRuntime, ModuleFiles, ModuleSource, NoopHost, PlotSpot,
+};
+use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+
+struct Canvas {
+    rt: CanvasRuntime,
+    events: UnboundedReceiver<CanvasEvent>,
+    host: Arc<MockHost>,
+}
+
+fn canvas(lib: &[(&str, &str)]) -> Canvas {
+    let (send, events) = unbounded_channel();
+    let host = Arc::new(MockHost::default());
+    let files = (!lib.is_empty()).then(|| Arc::new(files(lib)));
+    let rt = CanvasRuntime::start(host.clone(), files, send).unwrap();
+    Canvas { rt, events, host }
+}
+
+fn files(lib: &[(&str, &str)]) -> ModuleFiles {
+    let dir = PathBuf::from("/vault/.rnote/lib");
+    let file = |(name, text): &(&str, &str)| (dir.join(name), text.to_string());
+    ModuleFiles {
+        files: lib.iter().map(file).collect(),
+        lib: dir,
+    }
+}
+
+impl Canvas {
+    async fn next(&mut self) -> CanvasEvent {
+        let next = tokio::time::timeout(Duration::from_secs(20), self.events.recv());
+        next.await.expect("no event").expect("the thread ended")
+    }
+
+    async fn plot(&mut self) -> (u32, Arc<Plot>) {
+        match self.next().await {
+            CanvasEvent::Plot { seq, plot, .. } => (seq, plot),
+            other => panic!("not a plot: {other:?}"),
+        }
+    }
+
+    async fn error(&mut self) -> String {
+        match self.next().await {
+            CanvasEvent::Error { message, .. } => message,
+            other => panic!("not an error: {other:?}"),
+        }
+    }
+
+    async fn error_of(&mut self, source: &str) -> String {
+        self.rt.run(1, source.into());
+        self.error().await
+    }
+
+    async fn is_still(&mut self, ms: u64) -> bool {
+        let next = tokio::time::timeout(Duration::from_millis(ms), self.events.recv());
+        next.await.is_err()
+    }
+}
+
+fn num(c: &Option<Column>) -> Vec<f64> {
+    match c {
+        Some(Column::Num { values, .. }) => values.clone(),
+        other => panic!("not numbers: {other:?}"),
+    }
+}
+
+fn names(c: &Option<Column>) -> Vec<String> {
+    match c {
+        Some(Column::Text { names, index }) => {
+            index.iter().map(|i| names[*i as usize].clone()).collect()
+        }
+        other => panic!("not text: {other:?}"),
+    }
+}
+
+const SALES: &str = r#"
+const sales = [
+  { month: "Jan", team: "A", sold: 3 },
+  { month: "Feb", team: "B", sold: 5 },
+];
+"#;
+
+#[tokio::test]
+async fn a_block_sends_its_marks_as_columns() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        7,
+        format!(
+            r#"{SALES}
+            type Row = {{ month: string }};
+            canvas.plot([
+              bar(sales, {{ x: "month", y: (r) => r.sold * 2, fill: "team", place: "group" }}),
+              dot(sales, {{ x: "month", y: "sold", fill: "\u0023abc", r: 3, onClick: () => {{}} }}),
+            ], {{ height: 100, x: {{ label: "Month" }} }});"#
+        ),
+    );
+    let (_, plot) = c.plot().await;
+    let [bar, dot] = &plot.marks[..] else {
+        panic!()
+    };
+    assert_eq!((bar.kind, bar.rows, bar.group), (MarkKind::Bar, 2, true));
+    assert_eq!(names(&bar.x), ["Jan", "Feb"]);
+    assert_eq!(num(&bar.y), [6.0, 10.0]);
+    assert_eq!(names(&bar.fill), ["A", "B"]);
+    assert_eq!(names(&dot.fill), ["#abc", "#abc"]);
+    assert_eq!(num(&dot.r), [3.0, 3.0]);
+    assert!(dot.clicks && !bar.clicks);
+    assert_eq!(plot.height(), 100.0);
+    assert_eq!(plot.settings.x.label.as_deref(), Some("Month"));
+    assert!(c.is_still(50).await);
+}
+
+#[tokio::test]
+async fn dates_and_missing_values_keep_their_meaning() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        r#"canvas.plot(line([
+            { at: new Date(1000), v: 1, who: "a" },
+            { at: null, v: undefined, who: null },
+        ], { x: "at", y: "v", text: "who" }));"#
+            .into(),
+    );
+    let mark = c.plot().await.1.marks[0].clone();
+    let Some(Column::Num { values, time: true }) = &mark.x else {
+        panic!("{:?}", mark.x)
+    };
+    assert!(values[0] == 1000.0 && values[1].is_nan());
+    let Some(Column::Text { names, index }) = &mark.text else {
+        panic!("{:?}", mark.text)
+    };
+    assert_eq!((names.len(), index[1]), (1, u32::MAX));
+}
+
+#[tokio::test]
+async fn a_change_of_state_draws_once_with_the_newest_values() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        r#"const s = state({ rows: [{ x: 1, y: 1 }], picked: null });
+        canvas.plot(s, (now) => ({
+            marks: dot(now.rows, {
+                x: "x", y: "y",
+                onClick: function* (row) {
+                    s.rows = [...s.rows, { x: 2, y: row.y }];
+                    yield* Effect.sleep(1);
+                    s.picked = "a";
+                    s.picked = row.x;
+                },
+                tip: (row) => `picked ${now.picked}, y ${row.y}`,
+            }),
+            height: 100 + now.rows.length,
+        }));"#
+            .into(),
+    );
+    let (seq, plot) = c.plot().await;
+    assert_eq!((plot.marks[0].rows, plot.height()), (1, 101.0));
+    let spot = PlotSpot {
+        seq,
+        mark: 0,
+        row: 0,
+    };
+    c.rt.click(1, spot);
+    let mut last = c.plot().await;
+    let mut draws = 1;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    while let Ok(event) = c.events.try_recv() {
+        let CanvasEvent::Plot { seq, plot, .. } = event else {
+            panic!("{event:?}")
+        };
+        last = (seq, plot);
+        draws += 1;
+    }
+    assert!(draws <= 2, "each frame draws once");
+    assert_eq!(last.1.height(), 102.0);
+    let spot = PlotSpot {
+        seq: last.0,
+        mark: 0,
+        row: 1,
+    };
+    c.rt.tip(1, spot);
+    let text = Some("picked 1, y 1".to_string());
+    assert_eq!(
+        c.next().await,
+        CanvasEvent::Tip {
+            block: 1,
+            spot,
+            text
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_subscription_ref_and_the_ref_of_a_state_draw_too() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        r#"const n = yield* SubscriptionRef.make(1);
+        canvas.plot(n, (now) => dot([{ x: now, y: 1 }], { x: "x", y: "y" }));
+        yield* Effect.sleep(40);
+        yield* SubscriptionRef.set(n, 2);
+        yield* Effect.sleep(40);
+        const s = state({ v: 3 });
+        canvas.plot(s, (now) => dot([{ x: now.v, y: 1 }], { x: "x", y: "y" }));
+        yield* Effect.sleep(40);
+        yield* SubscriptionRef.update(state.ref(s), (old) => ({ ...old, v: old.v + 1 }));
+        yield* SubscriptionRef.set(n, 9);"#
+            .into(),
+    );
+    for want in [1.0, 2.0, 3.0, 4.0] {
+        assert_eq!(num(&c.plot().await.1.marks[0].x), [want]);
+    }
+    assert!(c.is_still(60).await);
+}
+
+#[tokio::test]
+async fn mistakes_name_the_line_and_what_to_do() {
+    let mut c = canvas(&[]);
+    let cases = [
+        (
+            "const rows = [{ month: 1, sold: 2 }];\n\nbar(rows, { x: \"month\", y: \"slod\" });",
+            "line 3: bar.y: no column \"slod\". The rows have month, sold",
+        ),
+        (
+            "bar([], { x: \"a\", y: \"b\", colour: \"c\" });",
+            "line 1: bar has no option \"colour\". It has x, y, place, fill, stroke, opacity, text, tip, onClick",
+        ),
+        ("line([], { x: \"a\" });", "line 1: line needs x, y"),
+        (
+            "const s = state({ picked: null });\ns.pickd = 1;",
+            "line 2: state has no field \"pickd\". It has picked",
+        ),
+        (
+            "const s = state({ rows: [] });\ns.rows.push(1);",
+            "line 2: object is not extensible",
+        ),
+        (
+            "canvas.plot({ a: 1 }, () => []);",
+            "line 1: canvas.plot(state, draw) needs what state() gave, or a SubscriptionRef",
+        ),
+        (
+            "canvas.plot([], { colour: {} });",
+            "line 1: canvas.plot settings: unknown field `colour`, expected one of `x`, `y`, `color`, `polar`, `width`, `height`",
+        ),
+        (
+            "canvas.plot(dot(Array.from({ length: 20001 }, (_, i) => ({ i })), { x: \"i\", y: \"i\" }));",
+            "line 1: this plot has 20001 marks and the most is 20000. Group or filter the rows",
+        ),
+        ("\nyield* Effect.fail(\"no data\");", "no data"),
+        (
+            "const a = 1;\nconst b = ;",
+            "line 2: unexpected token in expression: ';'",
+        ),
+    ];
+    for (source, want) in cases {
+        assert_eq!(c.error_of(source).await, want, "{source}");
+    }
+}
+
+#[tokio::test]
+async fn a_block_can_reuse_a_name_and_import_from_lib_effect_and_rnote() {
+    let mut c = canvas(&[
+        (
+            "radar.ts",
+            r#"import { line, state } from "rnote";
+            import { twice } from "./parts/twice";
+            export default (rows: { y: number }[]) => line(rows, { x: "x", y: (r) => twice(r.y) });
+            export const make = () => state({ y: 4 });"#,
+        ),
+        (
+            "parts/twice.ts",
+            "export const twice = (n: number) => n * 2;",
+        ),
+        ("bad.ts", "import '../../config';"),
+        (
+            "throws.ts",
+            "export const f = () => {\n  throw new Error('nope');\n};",
+        ),
+    ]);
+    c.rt.run(
+        1,
+        r#"// the plot of the week
+        import radar, { make } from "lib/radar";
+        import {
+          Option, // from Effect
+        } from "effect";
+        import { Storage } from "rnote"
+        const text = Option.getOrElse(Option.none(), () => "x"), line = make();
+        canvas.plot(radar([{ [text]: 1, y: line.y }]));"#
+            .into(),
+    );
+    assert_eq!(num(&c.plot().await.1.marks[0].y), [8.0]);
+    let up = c.error_of("import '../x';").await;
+    assert!(up.contains("parent directory"), "{up}");
+    let up = c.error_of("import 'lib/bad';").await;
+    assert!(up.contains("parent directory"), "{up}");
+    let none = c.error_of("import 'lib/none';").await;
+    assert!(none.contains("module not found: none"), "{none}");
+    let inner = c.error_of("import 'rnote:sdk';").await;
+    assert!(inner.contains("imports are allowed"), "{inner}");
+    let lib = c.error_of("import { f } from 'lib/throws';\nf();").await;
+    assert_eq!(lib, "lib/throws line 2: nope");
+
+    let mut bare = canvas(&[]);
+    let e = bare.error_of("import 'lib/radar';").await;
+    assert!(e.contains("not allowed yet"), "{e}");
+}
+
+#[tokio::test]
+async fn an_endless_script_ends_and_the_others_run_again() {
+    let mut c = canvas(&[]);
+    let good = "canvas.plot(dot([{ x: 1, y: 1 }], { x: 'x', y: 'y' }));";
+    c.rt.run(1, good.into());
+    c.plot().await;
+    for endless in [
+        "while (true) {}",
+        "yield* Effect.sleep(5); while (true) {}",
+        "const next = () => { Promise.resolve().then(next); }; next();",
+    ] {
+        c.rt.run(2, endless.into());
+        let mut seen = [c.next().await, c.next().await];
+        while matches!(seen[0], CanvasEvent::Quiet { .. }) {
+            seen = [seen[1].clone(), c.next().await];
+        }
+        assert!(
+            matches!(&seen[0], CanvasEvent::Error { block: 2, message } if message.contains("2 s")),
+            "{seen:?}"
+        );
+        assert!(
+            matches!(seen[1], CanvasEvent::Plot { block: 1, .. }),
+            "{seen:?}"
+        );
+    }
+    c.rt.run(2, good.into());
+    assert!(matches!(c.next().await, CanvasEvent::Plot { block: 2, .. }));
+}
+
+#[tokio::test]
+async fn a_script_that_takes_all_the_memory_ends_and_the_others_run_again() {
+    let mut c = canvas(&[]);
+    let good = "canvas.plot(dot([{ x: 1, y: 1 }], { x: 'x', y: 'y' }));";
+    c.rt.run(1, good.into());
+    c.plot().await;
+    for greedy in [
+        "const a = []; while (true) a.push(new Array(1000).fill(1));",
+        "yield* Effect.sleep(5); let a = 'x'; while (true) a = [a, a + a];",
+    ] {
+        c.rt.run(2, greedy.into());
+        let mut events = Vec::new();
+        while !matches!(events.last(), Some(CanvasEvent::Error { .. })) {
+            events.push(c.next().await);
+        }
+        let Some(CanvasEvent::Error { block, message }) = events.last() else {
+            panic!()
+        };
+        assert_eq!(
+            (*block, message.as_str()),
+            (
+                2,
+                "the script needs more than 32 MB. Edit it to run it again"
+            )
+        );
+        assert!(matches!(c.next().await, CanvasEvent::Plot { block: 1, .. }));
+    }
+}
+
+#[tokio::test]
+async fn one_block_waits_while_another_goes_on_and_a_stop_ends_it() {
+    let mut c = canvas(&[]);
+    let clock = |x: u32| {
+        format!(
+            "const s = state({{ n: 0 }});
+            canvas.plot(s, (now) => dot([{{ x: {x}, y: now.n }}], {{ x: 'x', y: 'y' }}));
+            while (true) {{ yield* Effect.sleep(20); s.n += 1; }}"
+        )
+    };
+    c.rt.run(1, clock(1));
+    c.rt.run(2, clock(2));
+    let mut seen = [0, 0, 0];
+    while seen[1] < 3 || seen[2] < 3 {
+        if let CanvasEvent::Plot { block, .. } = c.next().await {
+            seen[block as usize] += 1;
+        }
+    }
+    c.rt.stop(1);
+    c.rt.show(2, false);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    while c.events.try_recv().is_ok() {}
+    assert!(c.is_still(100).await);
+    c.rt.show(2, true);
+    assert!(matches!(c.next().await, CanvasEvent::Plot { block: 2, .. }));
+}
+
+#[tokio::test]
+async fn a_block_runs_again_when_a_note_it_read_changes_but_not_for_its_own_write() {
+    let mut c = canvas(&[]);
+    let write = |path: &str, text: &str| {
+        c.host
+            .notes
+            .lock()
+            .unwrap()
+            .insert(path.into(), text.into());
+    };
+    write("a.md", "1");
+    write("b.md", "1");
+    c.rt.run(
+        1,
+        r#"const vault = yield* Vault;
+        const n = Number(yield* vault.read("a.md"));
+        yield* vault.write("b.md", String(n));
+        yield* vault.read("b.md");
+        canvas.plot(dot([{ x: n, y: 1 }], { x: "x", y: "y" }));"#
+            .into(),
+    );
+    assert_eq!(num(&c.plot().await.1.marks[0].x), [1.0]);
+    c.rt.changed(vec!["b.md".into(), "c.md".into()]);
+    assert!(c.is_still(700).await);
+    c.host
+        .notes
+        .lock()
+        .unwrap()
+        .insert("a.md".into(), "2".into());
+    c.rt.changed(vec!["a.md".into()]);
+    assert_eq!(num(&c.plot().await.1.marks[0].x), [2.0]);
+    assert!(c.is_still(2100).await);
+    c.rt.changed(vec!["b.md".into()]);
+    c.plot().await;
+}
+
+#[tokio::test]
+async fn a_block_that_draws_nothing_says_so() {
+    let mut c = canvas(&[]);
+    c.rt.run(3, "const a = 1;".into());
+    assert_eq!(c.next().await, CanvasEvent::Quiet { block: 3 });
+}
+
+#[tokio::test]
+async fn partition_gives_boxes_and_keeps_its_tree() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        r#"const rows = Array.from({ length: 10000 }, (_, i) => ({ path: `main;f${i % 97};g${i % 1009}`, n: 1 }));
+        const at = performance.now();
+        const all = partition(rows, { path: "path", value: "n" });
+        const one = performance.now();
+        for (let i = 0; i < 10; i++) partition(rows, { path: "path", value: "n", view: [0, 0.001] });
+        const ten = performance.now();
+        if ((ten - one) > (one - at)) throw new Error(`no memory: ${one - at} then ${ten - one}`);
+        canvas.plot(rect(all, { text: "name", fill: "depth" }));"#
+            .into(),
+    );
+    let mark = c.plot().await.1.marks[0].clone();
+    assert_eq!(num(&mark.x1)[0], 0.0);
+    assert_eq!(names(&mark.text)[..2], ["all", "main"]);
+    assert_eq!(num(&mark.y2)[..2], [1.0, 2.0]);
+}
+
+const STACKS: &str = r#"
+const stacks = [
+  { stack: "main;read;copy", n: 30, kind: "io" },
+  { stack: "main;read;parse", n: 10, kind: "cpu" },
+  { stack: "main;solve", n: 60, kind: "cpu" },
+];
+"#;
+
+fn row_of(plot: &Plot, text: &str) -> u32 {
+    let names = names(&plot.marks[0].text);
+    let at = names.iter().position(|n| n.starts_with(text));
+    at.unwrap_or_else(|| panic!("no {text} in {names:?}")) as u32
+}
+
+#[tokio::test]
+async fn a_flamegraph_zooms_to_a_box_and_back_and_keeps_its_colors() {
+    let mut c = canvas(&[]);
+    let call = r#"flamegraph(stacks, { path: "stack", value: "n", fill: "kind" })"#;
+    c.rt.run(1, format!("{STACKS}canvas.plot({call});"));
+    let (seq, plot) = c.plot().await;
+    let fills = names(&plot.marks[0].fill);
+    let fill =
+        |plot: &Plot, text: &str| names(&plot.marks[0].fill)[row_of(plot, text) as usize].clone();
+    assert_eq!(fills.len(), 6);
+    // Of the 100 samples, 70 are `cpu`. In `read`, 30 of 40 are `io`.
+    assert_eq!(
+        ["all", "main", "read", "copy", "solve"].map(|n| fill(&plot, n)),
+        ["cpu", "cpu", "io", "io", "cpu"]
+    );
+    assert_eq!(plot.settings.height, Some(100.0));
+    let domain = |plot: &Plot| format!("{:?} {:?}", plot.settings.x.domain, plot.settings.y.domain);
+    assert_eq!(
+        domain(&plot),
+        "Some(Range([0.0, 1.0])) Some(Range([4.0, 0.0]))"
+    );
+
+    let row = row_of(&plot, "read");
+    c.rt.click(1, PlotSpot { seq, mark: 0, row });
+    let (seq, zoomed) = c.plot().await;
+    assert_eq!(
+        domain(&zoomed),
+        "Some(Range([0.6, 1.0])) Some(Range([4.0, 0.0]))"
+    );
+    assert_eq!(
+        ["all", "main", "read"].map(|n| fill(&zoomed, n)),
+        ["#line", "#line", "io"]
+    );
+    assert_eq!(zoomed.settings.color, plot.settings.color);
+    let spot = PlotSpot {
+        seq,
+        mark: 0,
+        row: row_of(&zoomed, "copy"),
+    };
+    c.rt.tip(1, spot);
+    match c.next().await {
+        CanvasEvent::Tip { text, .. } => {
+            assert_eq!(text.unwrap(), "copy\n30, 30.0% of all\n75.0% of read");
+        }
+        other => panic!("{other:?}"),
+    }
+    c.rt.click(
+        1,
+        PlotSpot {
+            seq,
+            mark: 0,
+            row: row_of(&zoomed, "all"),
+        },
+    );
+    assert_eq!(domain(&c.plot().await.1), domain(&plot));
+}
+
+#[tokio::test]
+async fn a_sunburst_goes_in_by_a_part_and_out_by_the_middle() {
+    let mut c = canvas(&[]);
+    let call = r#"sunburst(stacks, { path: "stack", value: "n" })"#;
+    c.rt.run(
+        1,
+        format!("{STACKS}canvas.plot({call}, {{ height: 200 }});"),
+    );
+    let (seq, plot) = c.plot().await;
+    assert!(plot.settings.polar);
+    assert_eq!(plot.settings.height, Some(200.0));
+    c.rt.click(
+        1,
+        PlotSpot {
+            seq,
+            mark: 0,
+            row: row_of(&plot, "read"),
+        },
+    );
+    let (seq, zoomed) = c.plot().await;
+    let mut seen = names(&zoomed.marks[0].text);
+    seen.sort();
+    assert_eq!(seen, ["copy", "parse", "read"]);
+    c.rt.click(
+        1,
+        PlotSpot {
+            seq,
+            mark: 0,
+            row: row_of(&zoomed, "read"),
+        },
+    );
+    let (_, out) = c.plot().await;
+    assert_eq!(names(&out.marks[0].text).len(), 5, "main and all under it");
+    let none = r#"canvas.plot(flamegraph([], { path: "stack", value: "n" }));"#;
+    c.rt.run(2, none.into());
+    assert_eq!(c.plot().await.1.marks.len(), 0);
+}
+
+#[tokio::test]
+async fn an_extension_can_use_lib_and_its_marks_but_not_state() {
+    let files = Arc::new(files(&[(
+        "sum.ts",
+        r#"import { bar, state } from "rnote";
+        export const kind = (): string => bar([{ a: 1 }], { x: "a", y: "a" }).kind;
+        export const keep = () => state({ a: 1 });"#,
+    )]));
+    let module = |source: &str| ModuleSource {
+        name: "config.ts".into(),
+        source: source.into(),
+        base_dir: Some("/vault/.rnote".into()),
+        files: Some(files.clone()),
+    };
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    rt.reload_modules(&[module(
+        r#"import { kind, keep } from "lib/sum";
+        export default (app) => {
+            app.block("kind", () => kind());
+            app.block("keep", () => keep());
+        };"#,
+    )])
+    .await
+    .unwrap();
+    let run = |name| rt.eval_block(name, "", "a.md", Duration::from_secs(2));
+    assert_eq!(format!("{:?}", run("kind").await), "Ok(Text(\"bar\"))");
+    let e = run("keep").await.unwrap_err().to_string();
+    assert!(e.contains("only in a canvas block"), "{e}");
+    let taken = module("export default (app) => { app.block('canvas', () => ''); };");
+    let e = rt.reload_modules(&[taken]).await.unwrap_err().to_string();
+    assert!(e.contains("give your block another name"), "{e}");
+}
+
+/// The fences of a page whose first line starts with `tag`, as (rest of that line, text).
+fn fences(page: &str, tag: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut open = false;
+    for line in page.lines().map(str::trim_start) {
+        match line.strip_prefix("```") {
+            Some("") => open = false,
+            Some(info) if info.split(' ').next() == Some(tag) => {
+                let rest = info[tag.len()..].trim();
+                out.push((rest.into(), String::new()));
+                open = true;
+            }
+            _ if open => {
+                let text = &mut out.last_mut().unwrap().1;
+                text.push_str(line);
+                text.push('\n');
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn the_examples_of_the_docs_draw() {
+    let guide = include_str!("../../../docs/canvas.md");
+    let reference = include_str!("../../../docs/canvas-reference.md");
+    let lib = fences(guide, "ts");
+    let lib: Vec<(&str, &str)> = lib
+        .iter()
+        .map(|(name, text)| (name.strip_prefix("lib/").unwrap(), text.as_str()))
+        .collect();
+    let mut blocks = fences(guide, "canvas");
+    blocks.extend(fences(reference, "canvas"));
+    let view = r#"import view from "lib/scores";
+        canvas.plot(view([{ path: "a.md", title: "a", score: 2 }]));"#;
+    blocks.push((String::new(), view.into()));
+    assert_eq!((lib.len(), blocks.len()), (2, 9));
+    let mut c = canvas(&lib);
+    let notes = [("a.md".to_string(), "one two".to_string())];
+    c.host.notes.lock().unwrap().extend(notes);
+    for (i, (_, source)) in blocks.iter().enumerate() {
+        c.rt.run(i as u64, source.clone());
+        let plot = c.plot().await.1;
+        assert!(plot.marks.iter().any(|m| m.rows > 0), "{source}");
+    }
+}
+
+const DOT: &str = "canvas.plot(dot([{ x: 1, y: 1 }], { x: 'x', y: 'y' }));";
+
+#[tokio::test]
+async fn a_loop_that_only_yields_ends_too() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        "yield* Effect.sleep(5); yield* Effect.forever(Effect.sync(() => {}));".into(),
+    );
+    let e = c.error().await;
+    assert!(e.contains("2 s"), "{e}");
+    c.rt.run(1, DOT.into());
+    c.plot().await;
+}
+
+#[tokio::test]
+async fn work_with_waits_in_it_may_take_longer_than_one_turn() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        format!(
+            "const spin = () => {{ const end = performance.now() + 700; while (performance.now() < end); }};
+            for (let i = 0; i < 4; i++) {{ spin(); yield* Effect.sleep(1); }}
+            {DOT}"
+        ),
+    );
+    c.plot().await;
+}
+
+#[tokio::test]
+async fn a_plain_plot_after_a_live_one_stays() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        format!(
+            "const s = state({{ n: 1 }});
+            canvas.plot(s, () => []);
+            {DOT}
+            s.n = 2;"
+        ),
+    );
+    assert_eq!(num(&c.plot().await.1.marks[0].x), [1.0]);
+    assert!(c.is_still(80).await);
+}
+
+#[tokio::test]
+async fn a_timer_that_was_cleared_out_of_view_does_not_run() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        "const a = setTimeout(() => { throw new Error('ran'); }, 60);
+        canvas.plot([]);
+        setTimeout(() => clearTimeout(a), 90);
+        setTimeout(() => canvas.plot([]), 120);"
+            .into(),
+    );
+    c.plot().await;
+    c.rt.show(1, false);
+    assert!(c.is_still(200).await);
+    c.rt.stop(1);
+    c.rt.show(1, true);
+    assert!(c.is_still(60).await, "a stopped block has no timers");
+    c.rt.run(
+        1,
+        "setTimeout(() => clearTimeout(b), 30);
+        const b = setTimeout(() => { throw new Error('ran'); }, 60);
+        canvas.plot([]);"
+            .into(),
+    );
+    c.plot().await;
+    c.rt.show(1, false);
+    assert!(c.is_still(150).await);
+    c.rt.show(1, true);
+    assert!(
+        c.is_still(60).await,
+        "the first late timer clears the second"
+    );
+}
+
+#[tokio::test]
+async fn a_huge_count_of_rows_is_an_error() {
+    let mut c = canvas(&[]);
+    let e = c
+        .error_of(
+            "globalThis.__rnote_canvas.plot(1, 1, [{ kind: 'dot', rows: 1e9, opacity: 1, group: false, clicks: false }], '{}');",
+        )
+        .await;
+    assert!(e.contains("1000000000 marks"), "{e}");
+    let e = c
+        .error_of(
+            "const none = { kind: 'dot', rows: 0, opacity: 1, group: false, clicks: false };
+            globalThis.__rnote_canvas.plot(1, 1, new Array(30000).fill(none), '{}');",
+        )
+        .await;
+    assert!(e.contains("20001 marks"), "{e}");
+}

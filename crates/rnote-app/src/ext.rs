@@ -14,12 +14,14 @@ use reqwest::header::{
 };
 use reqwest::{Method, Url};
 use rnote_client::proto::{ErrorKind, Op};
+use rnote_core::Hash;
 use rnote_core::config::is_extension_module_source;
 use rnote_ext::{
-    ExtError, ExtHost, ExtRuntime, HostFuture, HttpRequest, HttpResponse, ModuleSource,
-    WorkspaceAction,
+    ExtError, ExtHost, ExtRuntime, HostFuture, HttpRequest, HttpResponse, ModuleFiles,
+    ModuleSource, WorkspaceAction,
 };
-use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::runtime::{Handle, Runtime};
 use tokio::sync::{Mutex, mpsc};
@@ -52,6 +54,13 @@ const EXT_STATE_FILE: &str = "ext-state.json";
 const EXT_STATE_LOCK_FILE: &str = "ext-state.json.lock";
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 pub const MAX_MODULE_BYTES: usize = 1024 * 1024;
+const MAX_VAULT_SCRIPTS: usize = 1000;
+const MAX_VAULT_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
+const LOCK_TRIES: usize = 20;
+/// How many versions of a vault's code stay allowed.
+const MAX_ALLOWED_CODE: usize = 5000;
+/// The folder in `.rnote` with the code that blocks and extensions share.
+const LIB_DIR: &str = "lib";
 const EXT_SCRIPT_EXTS: &[&str] = &["ts", "mts", "mjs", "js"];
 const EXT_WATCH_COALESCE: Duration = Duration::from_millis(60);
 const DEFAULT_TSCONFIG_JSON: &str = r#"{
@@ -429,13 +438,19 @@ fn open_rnote_dir_nofollow(
 fn lock_file_in_dir(dir: &std::os::fd::OwnedFd, name: &str) -> Result<File, ExtError> {
     use std::os::fd::AsRawFd;
 
-    let fd = openat_nofollow(
-        dir,
-        name,
-        libc::O_WRONLY | libc::O_CREAT | libc::O_NONBLOCK,
-        0o600,
-    )
-    .map_err(|e| {
+    let open = || {
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_NONBLOCK;
+        openat_nofollow(dir, name, flags, 0o600)
+    };
+    // macOS can answer ENOENT while another thread creates the same file.
+    let mut fd = open();
+    for _ in 0..LOCK_TRIES {
+        match &fd {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fd = open(),
+            _ => break,
+        }
+    }
+    let fd = fd.map_err(|e| {
         if e.raw_os_error() == Some(libc::ELOOP) {
             ExtError::Security(format!("refusing symlink lock file {name}"))
         } else if e.raw_os_error() == Some(libc::ENXIO) {
@@ -591,8 +606,24 @@ pub fn default_config_dir() -> Option<PathBuf> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredExtensions {
     pub modules: Vec<ModuleSource>,
+    /// The hash of `scripts`.
+    pub vault_code: Option<Hash>,
+    /// Every script in `.rnote`, when the vault has an extension or a file in `lib`.
+    pub scripts: Option<Arc<ModuleFiles>>,
+    /// How many of `modules` are the user's own, not the vault's. They come first.
+    pub global: usize,
+    /// Covers all text of the vault's scripts, but not what the user's own ones import.
     pub fingerprint: u64,
     pub has_vault_ext: bool,
+}
+
+impl DiscoveredExtensions {
+    /// Leaves out the vault's own scripts.
+    pub fn hold_vault_code(&mut self) {
+        self.modules.truncate(self.global);
+        self.scripts = None;
+        self.fingerprint = fingerprint_modules(&self.modules, None);
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -668,8 +699,11 @@ fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
     }
 }
 
-fn fingerprint_modules(modules: &[ModuleSource]) -> u64 {
+fn fingerprint_modules(modules: &[ModuleSource], vault_code: Option<&Hash>) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
+    if let Some(code) = vault_code {
+        fnv1a_update(&mut hash, code.to_string().as_bytes());
+    }
     fnv1a_update(&mut hash, &(modules.len() as u64).to_le_bytes());
     for m in modules {
         fnv1a_update(&mut hash, &(m.name.len() as u64).to_le_bytes());
@@ -707,6 +741,7 @@ fn discover_global_dir(global_dir: &Path, out: &mut Vec<ModuleSource>) -> Result
                     name,
                     source: decode_utf8(bytes, &display)?,
                     base_dir: Some(ext_dir.clone()),
+                    files: None,
                 });
             }
         } else if meta.is_dir() {
@@ -734,6 +769,7 @@ fn discover_global_dir(global_dir: &Path, out: &mut Vec<ModuleSource>) -> Result
                         name: entry.to_string(),
                         source: decode_utf8(bytes, &display)?,
                         base_dir: Some(path),
+                        files: None,
                     });
                     break;
                 }
@@ -751,6 +787,7 @@ fn discover_global_dir(global_dir: &Path, out: &mut Vec<ModuleSource>) -> Result
                 name: EXT_CONFIG_FILE.into(),
                 source,
                 base_dir: Some(global_dir.to_path_buf()),
+                files: None,
             });
         }
     }
@@ -810,6 +847,7 @@ fn discover_vault_dir(vault_root: &Path, out: &mut Vec<ModuleSource>) -> Result<
                         name,
                         source: decode_utf8(bytes, &display)?,
                         base_dir: Some(ext_dir.clone()),
+                        files: None,
                     });
                     found = true;
                 }
@@ -864,6 +902,7 @@ fn discover_vault_dir(vault_root: &Path, out: &mut Vec<ModuleSource>) -> Result<
                             name: entry.to_string(),
                             source: decode_utf8(bytes, &display)?,
                             base_dir: Some(entry_path),
+                            files: None,
                         });
                         found = true;
                         break;
@@ -886,6 +925,7 @@ fn discover_vault_dir(vault_root: &Path, out: &mut Vec<ModuleSource>) -> Result<
                 name: EXT_CONFIG_FILE.into(),
                 source,
                 base_dir: Some(rnote_path),
+                files: None,
             });
             found = true;
         }
@@ -916,6 +956,7 @@ fn discover_vault_dir(vault_root: &Path, out: &mut Vec<ModuleSource>) -> Result<
                     name,
                     source: decode_utf8(bytes, &display)?,
                     base_dir: Some(ext_dir.clone()),
+                    files: None,
                 });
                 found = true;
             }
@@ -945,6 +986,7 @@ fn discover_vault_dir(vault_root: &Path, out: &mut Vec<ModuleSource>) -> Result<
                         name: entry.to_string(),
                         source: decode_utf8(bytes, &display)?,
                         base_dir: Some(path),
+                        files: None,
                     });
                     found = true;
                     break;
@@ -964,11 +1006,93 @@ fn discover_vault_dir(vault_root: &Path, out: &mut Vec<ModuleSource>) -> Result<
                 name: EXT_CONFIG_FILE.into(),
                 source,
                 base_dir: Some(rnote_path),
+                files: None,
             });
             found = true;
         }
     }
     Ok(found)
+}
+
+/// Reads every script under `.rnote` into memory, without symlinks, dot folders and
+/// `node_modules`. A plain settings `config.ts` is not a script.
+fn read_vault_scripts(vault_root: &Path) -> Result<ModuleFiles, ExtError> {
+    let rnote_path = vault_root.join(RNOTE_DIR);
+    #[cfg(unix)]
+    let Some(rnote_fd) = open_rnote_dir_nofollow(vault_root, false)? else {
+        return Ok(ModuleFiles::default());
+    };
+    let mut out = BTreeMap::new();
+    let mut total = 0;
+    let mut dirs = vec![String::new()];
+    while let Some(dir) = dirs.pop() {
+        for name in sorted_dir_names(&rnote_path.join(&dir))? {
+            if name.starts_with('.') || name == "node_modules" {
+                continue;
+            }
+            let rel = if dir.is_empty() {
+                name
+            } else {
+                format!("{dir}/{name}")
+            };
+            let path = rnote_path.join(&rel);
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() {
+                dirs.push(rel);
+                continue;
+            }
+            if !meta.is_file() || !is_importable(&path) || meta.len() > MAX_MODULE_BYTES as u64 {
+                continue;
+            }
+            let display = format!("{RNOTE_DIR}/{rel}");
+            #[cfg(unix)]
+            let bytes =
+                read_nested_file_capped_in_dir(&rnote_fd, &rel, &display, MAX_MODULE_BYTES)?;
+            #[cfg(not(unix))]
+            let bytes = read_regular_file_capped(&path, &display, MAX_MODULE_BYTES)?;
+            let Some(Ok(source)) = bytes.map(String::from_utf8) else {
+                continue;
+            };
+            if rel == EXT_CONFIG_FILE && !is_extension_module_source(&source) {
+                continue;
+            }
+            total += source.len();
+            if out.len() == MAX_VAULT_SCRIPTS || total > MAX_VAULT_SCRIPT_BYTES {
+                return Err(ExtError::Host(format!(
+                    "{RNOTE_DIR} has more than {MAX_VAULT_SCRIPTS} scripts or {MAX_VAULT_SCRIPT_BYTES} bytes of them"
+                )));
+            }
+            out.insert(path, source);
+        }
+    }
+    Ok(ModuleFiles {
+        lib: rnote_path.join(LIB_DIR),
+        files: out,
+    })
+}
+
+fn is_importable(path: &Path) -> bool {
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        EXT_SCRIPT_EXTS
+            .iter()
+            .chain(&["tsx"])
+            .any(|allowed| e.eq_ignore_ascii_case(allowed))
+    }) && !path.ends_with(RNOTE_DTS_FILE)
+}
+
+/// One hash over the paths inside the vault and the text of `scripts`.
+fn hash_scripts(vault_root: &Path, scripts: &ModuleFiles) -> Hash {
+    let mut bytes = Vec::new();
+    for (path, source) in &scripts.files {
+        let rel = path.strip_prefix(vault_root).unwrap_or(path);
+        for part in [rel.as_os_str().as_encoded_bytes(), source.as_bytes()] {
+            bytes.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            bytes.extend_from_slice(part);
+        }
+    }
+    rnote_core::hash(&bytes)
 }
 
 /// Discovers global and vault extension modules in override order.
@@ -983,10 +1107,34 @@ pub fn discover_extensions(
     if let Some(global_dir) = global_dir {
         discover_global_dir(global_dir, &mut modules)?;
     }
+    let global = modules.len();
     let has_vault_ext = discover_vault_dir(vault_root, &mut modules)?;
-    let fingerprint = fingerprint_modules(&modules);
+    let mut vault_code = None;
+    let mut kept = None;
+    let has_lib = fs::symlink_metadata(vault_root.join(RNOTE_DIR).join(LIB_DIR))
+        .is_ok_and(|meta| meta.is_dir());
+    if has_vault_ext || has_lib {
+        let scripts = Arc::new(read_vault_scripts(vault_root)?);
+        vault_code = Some(hash_scripts(vault_root, &scripts));
+        // The hash covers these bytes, so the modules take their text from them too.
+        for m in &mut modules[global..] {
+            let path = m.base_dir.clone().unwrap_or_default().join(&m.name);
+            m.source = scripts.files.get(&path).cloned().ok_or_else(|| {
+                ExtError::Io(format!(
+                    "{} changed while it was read, or is in `node_modules` or a dot folder",
+                    path.display()
+                ))
+            })?;
+            m.files = Some(scripts.clone());
+        }
+        kept = Some(scripts);
+    }
+    let fingerprint = fingerprint_modules(&modules, vault_code.as_ref());
     Ok(DiscoveredExtensions {
         modules,
+        vault_code,
+        scripts: kept,
+        global,
         fingerprint,
         has_vault_ext,
     })
@@ -1054,7 +1202,11 @@ pub fn ensure_vault_ext_types(vault_root: &Path) -> Result<(), ExtError> {
 fn is_ignored_watch_name(name: &str) -> bool {
     matches!(
         name,
-        RNOTE_DTS_FILE | TSCONFIG_FILE | EXT_STATE_FILE | "trusted-vaults.json"
+        RNOTE_DTS_FILE
+            | TSCONFIG_FILE
+            | EXT_STATE_FILE
+            | "trusted-vaults.json"
+            | "trusted-code.json"
     ) || name.ends_with(".lock")
         || name.ends_with(".tmp")
 }
@@ -1086,7 +1238,7 @@ fn is_relevant_ext_path(
     if name == MANIFEST_FILE || name == EXTENSIONS_DIR {
         return true;
     }
-    if is_ext_script_name(name) {
+    if is_ext_script_name(name) || is_importable(path) {
         return true;
     }
     if let Some(parent) = path.parent() {
@@ -1443,203 +1595,292 @@ impl ExtStorage {
     }
 }
 
-/// Persistent allow-list of canonical vault roots granted network access.
+/// A small JSON file in the config folder that several windows and apps share.
 #[derive(Debug, Clone)]
-pub struct TrustStore {
+struct JsonStore {
     path: PathBuf,
 }
 
+impl JsonStore {
+    fn parent_and_name(&self) -> Result<(&Path, &str), ExtError> {
+        self.path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .zip(self.path.file_name().and_then(|n| n.to_str()))
+            .ok_or_else(|| {
+                ExtError::Io(format!("invalid trust store path: {}", self.path.display()))
+            })
+    }
+
+    fn parse<T: DeserializeOwned + Default>(bytes: Option<Vec<u8>>) -> Result<T, ExtError> {
+        bytes.map_or(Ok(T::default()), |b| {
+            serde_json::from_slice(&b)
+                .map_err(|e| ExtError::Io(format!("invalid trust store JSON: {e}")))
+        })
+    }
+
+    fn load<T: DeserializeOwned + Default>(&self) -> Result<T, ExtError> {
+        let (dir, name) = self.parent_and_name()?;
+        let display = self.path.display().to_string();
+        #[cfg(unix)]
+        {
+            let dir_file = match File::open(dir) {
+                Ok(f) => f,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
+                Err(err) => return Err(ExtError::Io(err.to_string())),
+            };
+            let dir_fd = std::os::fd::OwnedFd::from(dir_file);
+            Self::parse(read_file_capped_in_dir(
+                &dir_fd,
+                name,
+                &display,
+                MAX_STORAGE_BYTES,
+            )?)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (dir, name);
+            Self::parse(read_regular_file_capped(
+                &self.path,
+                &display,
+                MAX_STORAGE_BYTES,
+            )?)
+        }
+    }
+
+    /// Reads the value again under the file's lock and saves it when `change` returns true.
+    fn update<T: DeserializeOwned + Serialize + Default>(
+        &self,
+        change: impl FnOnce(&mut T) -> bool,
+    ) -> Result<(), ExtError> {
+        let (dir, name) = self.parent_and_name()?;
+        fs::create_dir_all(dir).map_err(|e| ExtError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            let dir_file = File::open(dir).map_err(|e| ExtError::Io(e.to_string()))?;
+            let dir_fd = std::os::fd::OwnedFd::from(dir_file);
+            let _flock = lock_file_in_dir(&dir_fd, &format!("{name}.lock"))?;
+            let display = self.path.display().to_string();
+            let mut value = Self::parse(read_file_capped_in_dir(
+                &dir_fd,
+                name,
+                &display,
+                MAX_STORAGE_BYTES,
+            )?)?;
+            if !change(&mut value) {
+                return Ok(());
+            }
+            let bytes = serde_json::to_vec(&value).map_err(|e| ExtError::Io(e.to_string()))?;
+            write_file_atomic_in_dir(&dir_fd, name, "trust", &bytes)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = name;
+            let mut value = self.load()?;
+            if !change(&mut value) {
+                return Ok(());
+            }
+            let bytes = serde_json::to_vec(&value).map_err(|e| ExtError::Io(e.to_string()))?;
+            let tmp = dir.join(tmp_name("trust"));
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| ExtError::Io(e.to_string()))?;
+            f.write_all(&bytes)
+                .and_then(|()| f.sync_all())
+                .map_err(|e| ExtError::Io(e.to_string()))?;
+            drop(f);
+            fs::rename(&tmp, &self.path).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                ExtError::Io(e.to_string())
+            })
+        }
+    }
+}
+
+/// The key of a vault in the trust files: its real path.
+fn vault_key(vault_root: &Path) -> Result<String, ExtError> {
+    fs::canonicalize(vault_root)
+        .map_err(|e| ExtError::Io(e.to_string()))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| ExtError::Io("vault path is not valid UTF-8".into()))
+}
+
+/// Persistent allow-list of canonical vault roots granted network access.
+#[derive(Debug, Clone)]
+pub struct TrustStore(JsonStore);
+
 impl TrustStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        Self(JsonStore { path })
     }
 
     pub fn default_path() -> Option<PathBuf> {
         default_config_dir().map(|dir| dir.join("trusted-vaults.json"))
     }
 
-    #[cfg(unix)]
-    fn load_set_in_dir(
-        &self,
-        dir_fd: &std::os::fd::OwnedFd,
-        name: &str,
-    ) -> Result<BTreeSet<String>, ExtError> {
-        let display = self.path.display().to_string();
-        let Some(bytes) = read_file_capped_in_dir(dir_fd, name, &display, MAX_STORAGE_BYTES)?
-        else {
-            return Ok(BTreeSet::new());
-        };
-        let list: Vec<String> = serde_json::from_slice(&bytes)
-            .map_err(|e| ExtError::Io(format!("invalid trust store JSON: {e}")))?;
-        Ok(list.into_iter().collect())
-    }
-
-    fn load_set(&self) -> Result<BTreeSet<String>, ExtError> {
-        let Some((dir, name)) = self.parent_and_name() else {
-            return Err(ExtError::Io(format!(
-                "invalid trust store path: {}",
-                self.path.display()
-            )));
-        };
-        #[cfg(unix)]
-        {
-            use std::os::fd::OwnedFd;
-
-            let dir_file = match File::open(dir) {
-                Ok(f) => f,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-                Err(err) => return Err(ExtError::Io(err.to_string())),
-            };
-            self.load_set_in_dir(&OwnedFd::from(dir_file), name)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = (dir, name);
-            let file = match File::open(&self.path) {
-                Ok(f) => f,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(BTreeSet::new()),
-                Err(err) => return Err(ExtError::Io(err.to_string())),
-            };
-            let meta = file.metadata().map_err(|e| ExtError::Io(e.to_string()))?;
-            if !meta.is_file() {
-                return Err(ExtError::Security(format!(
-                    "{} is not a regular file",
-                    self.path.display()
-                )));
-            }
-            if meta.len() > MAX_STORAGE_BYTES as u64 {
-                return Err(ExtError::Host(format!(
-                    "{} exceeds {MAX_STORAGE_BYTES} bytes",
-                    self.path.display()
-                )));
-            }
-            let mut bytes = Vec::new();
-            file.take((MAX_STORAGE_BYTES + 1) as u64)
-                .read_to_end(&mut bytes)
-                .map_err(|e| ExtError::Io(e.to_string()))?;
-            if bytes.len() > MAX_STORAGE_BYTES {
-                return Err(ExtError::Host(format!(
-                    "{} exceeds {MAX_STORAGE_BYTES} bytes",
-                    self.path.display()
-                )));
-            }
-            let list: Vec<String> = serde_json::from_slice(&bytes)
-                .map_err(|e| ExtError::Io(format!("invalid trust store JSON: {e}")))?;
-            Ok(list.into_iter().collect())
-        }
-    }
-
-    #[cfg(not(unix))]
-    fn save_set(&self, set: &BTreeSet<String>) -> Result<(), ExtError> {
-        let Some((dir, _name)) = self.parent_and_name() else {
-            return Err(ExtError::Io(format!(
-                "invalid trust store path: {}",
-                self.path.display()
-            )));
-        };
-        fs::create_dir_all(dir).map_err(|e| ExtError::Io(e.to_string()))?;
-        let bytes = serde_json::to_vec(set).map_err(|e| ExtError::Io(e.to_string()))?;
-        let tmp = dir.join(tmp_name("trusted-vaults"));
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
-            .map_err(|e| ExtError::Io(e.to_string()))?;
-        f.write_all(&bytes)
-            .and_then(|()| f.sync_all())
-            .map_err(|e| ExtError::Io(e.to_string()))?;
-        drop(f);
-        fs::rename(&tmp, &self.path).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            ExtError::Io(e.to_string())
-        })
-    }
-
-    fn parent_and_name(&self) -> Option<(&Path, &str)> {
-        let dir = self.path.parent().filter(|p| !p.as_os_str().is_empty())?;
-        let name = self.path.file_name()?.to_str()?;
-        Some((dir, name))
-    }
-
     pub fn is_trusted(&self, vault_root: &Path) -> bool {
-        let Ok(canon) = fs::canonicalize(vault_root) else {
+        let Ok(key) = vault_key(vault_root) else {
             return false;
         };
-        let Ok(key) = canon.into_os_string().into_string() else {
-            return false;
-        };
-        self.load_set().is_ok_and(|set| set.contains(&key))
+        self.0
+            .load::<BTreeSet<String>>()
+            .is_ok_and(|set| set.contains(&key))
     }
 
     pub fn trust(&self, vault_root: &Path) -> Result<(), ExtError> {
-        let canon = fs::canonicalize(vault_root).map_err(|e| ExtError::Io(e.to_string()))?;
-        let key = canon
-            .into_os_string()
-            .into_string()
-            .map_err(|_| ExtError::Io("vault path is not valid UTF-8".into()))?;
-        #[cfg(unix)]
-        {
-            use std::os::fd::OwnedFd;
-
-            let Some((dir, name)) = self.parent_and_name() else {
-                return Err(ExtError::Io(format!(
-                    "invalid trust store path: {}",
-                    self.path.display()
-                )));
-            };
-            fs::create_dir_all(dir).map_err(|e| ExtError::Io(e.to_string()))?;
-            let dir_fd = OwnedFd::from(File::open(dir).map_err(|e| ExtError::Io(e.to_string()))?);
-            let _flock = lock_file_in_dir(&dir_fd, &format!("{name}.lock"))?;
-            let mut set = self.load_set_in_dir(&dir_fd, name)?;
-            set.insert(key);
-            let bytes = serde_json::to_vec(&set).map_err(|e| ExtError::Io(e.to_string()))?;
-            write_file_atomic_in_dir(&dir_fd, name, "trusted-vaults", &bytes)
-        }
-        #[cfg(not(unix))]
-        {
-            let mut set = self.load_set()?;
-            set.insert(key);
-            self.save_set(&set)
-        }
+        let key = vault_key(vault_root)?;
+        self.0.update(|set: &mut BTreeSet<String>| set.insert(key))
     }
 
     pub fn untrust(&self, vault_root: &Path) -> Result<(), ExtError> {
-        let canon = fs::canonicalize(vault_root).map_err(|e| ExtError::Io(e.to_string()))?;
-        let key = canon
-            .into_os_string()
-            .into_string()
-            .map_err(|_| ExtError::Io("vault path is not valid UTF-8".into()))?;
-        #[cfg(unix)]
-        {
-            use std::os::fd::OwnedFd;
+        let key = vault_key(vault_root)?;
+        self.0.update(|set: &mut BTreeSet<String>| set.remove(&key))
+    }
+}
 
-            let Some((dir, name)) = self.parent_and_name() else {
-                return Err(ExtError::Io(format!(
-                    "invalid trust store path: {}",
-                    self.path.display()
-                )));
-            };
-            let dir_file = match File::open(dir) {
-                Ok(f) => f,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-                Err(err) => return Err(ExtError::Io(err.to_string())),
-            };
-            let dir_fd = OwnedFd::from(dir_file);
-            let _flock = lock_file_in_dir(&dir_fd, &format!("{name}.lock"))?;
-            let mut set = self.load_set_in_dir(&dir_fd, name)?;
-            if set.remove(&key) {
-                let bytes = serde_json::to_vec(&set).map_err(|e| ExtError::Io(e.to_string()))?;
-                write_file_atomic_in_dir(&dir_fd, name, "trusted-vaults", &bytes)?;
-            }
-            Ok(())
+/// What the user allowed the scripts of one vault.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct CodeGrant {
+    /// Every script of the vault may run, also after a change.
+    always: bool,
+    /// The versions that may run, oldest first.
+    hashes: Vec<String>,
+}
+
+type CodeGrants = BTreeMap<String, CodeGrant>;
+
+/// Which code of which vault may run. Code that is not here does not run.
+#[derive(Debug, Clone, Default)]
+pub struct CodeTrust {
+    /// `None` keeps the answers for this session only.
+    store: Option<JsonStore>,
+    session: Arc<std::sync::Mutex<CodeGrants>>,
+    /// Goes up when the answers that were read before count no more.
+    epoch: Arc<AtomicU64>,
+}
+
+impl CodeTrust {
+    pub fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            store: path.map(|path| JsonStore { path }),
+            session: Arc::default(),
+            epoch: Arc::default(),
         }
-        #[cfg(not(unix))]
-        {
-            let mut set = self.load_set()?;
-            if set.remove(&key) {
-                self.save_set(&set)?;
+    }
+
+    pub fn default_path() -> Option<PathBuf> {
+        default_config_dir().map(|dir| dir.join("trusted-code.json"))
+    }
+
+    pub fn allows(&self, vault_root: &Path, code: &Hash) -> bool {
+        self.allows_any(vault_root, &[*code])
+    }
+
+    /// True when one of `codes` may run.
+    pub fn allows_any(&self, vault_root: &Path, codes: &[Hash]) -> bool {
+        let Ok(key) = vault_key(vault_root) else {
+            return false;
+        };
+        let grant = match &self.store {
+            Some(store) => store.load::<CodeGrants>().unwrap_or_default().remove(&key),
+            None => self.session.lock().unwrap().get(&key).cloned(),
+        };
+        grant.is_some_and(|g| {
+            let mut codes = codes.iter().map(Hash::to_string);
+            g.always || codes.any(|code| g.hashes.contains(&code))
+        })
+    }
+
+    /// Allows the version `code`.
+    pub fn allow(&self, vault_root: &Path, code: &Hash) -> Result<(), ExtError> {
+        self.allow_when(vault_root, code, |_| true)
+    }
+
+    /// The number that `follow` takes.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// Makes each `follow` with an older `epoch` do nothing.
+    pub fn end_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Allows `code` when one of `from` is still allowed. With no `from`, the user allowed it.
+    /// Does nothing when the answers were taken back after `epoch`.
+    pub fn follow(
+        &self,
+        vault_root: &Path,
+        code: &Hash,
+        from: Option<&[Hash]>,
+        epoch: u64,
+    ) -> Result<(), ExtError> {
+        self.allow_when(vault_root, code, |g| {
+            let is_there = |h: &Hash| g.hashes.contains(&h.to_string());
+            self.epoch() == epoch && from.is_none_or(|from| from.iter().any(is_there))
+        })
+    }
+
+    /// `when` runs under the lock of the file, so no other app can change the answers after it.
+    fn allow_when(
+        &self,
+        vault_root: &Path,
+        code: &Hash,
+        when: impl FnOnce(&CodeGrant) -> bool,
+    ) -> Result<(), ExtError> {
+        let code = code.to_string();
+        self.change(vault_root, |g| {
+            if g.always || g.hashes.contains(&code) || !when(g) {
+                return;
             }
-            Ok(())
+            if g.hashes.len() >= MAX_ALLOWED_CODE {
+                g.hashes.remove(0);
+            }
+            g.hashes.push(code);
+        })
+    }
+
+    /// Allows all code of the vault, also after a change.
+    pub fn allow_always(&self, vault_root: &Path) -> Result<(), ExtError> {
+        self.change(vault_root, |g| g.always = true)
+    }
+
+    /// Takes back every answer for the vault.
+    pub fn revoke(&self, vault_root: &Path) -> Result<(), ExtError> {
+        self.end_epoch();
+        self.change(vault_root, |g| *g = CodeGrant::default())
+    }
+
+    fn change(
+        &self,
+        vault_root: &Path,
+        change: impl FnOnce(&mut CodeGrant),
+    ) -> Result<(), ExtError> {
+        let key = vault_key(vault_root)?;
+        let edit = |grants: &mut CodeGrants| {
+            let before = grants.get(&key).cloned().unwrap_or_default();
+            let mut grant = before.clone();
+            change(&mut grant);
+            if grant == before {
+                return false;
+            }
+            if grant == CodeGrant::default() {
+                grants.remove(&key);
+            } else {
+                grants.insert(key, grant);
+            }
+            true
+        };
+        match &self.store {
+            Some(store) => store.update(edit),
+            None => {
+                edit(&mut self.session.lock().unwrap());
+                Ok(())
+            }
         }
     }
 }
@@ -2680,6 +2921,104 @@ export default defineConfig((app) => {
         let disk = std::fs::read_to_string(dir.path().join(".rnote/ext-state.json")).unwrap();
         let parsed: Value = serde_json::from_str(&disk).unwrap();
         assert_eq!(parsed, json!({ "last": "Daily/2026-12-21.md" }));
+    }
+
+    #[test]
+    fn code_trust_allows_one_version_or_always_until_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let (a, b) = (rnote_core::hash(b"a"), rnote_core::hash(b"b"));
+        let path = dir.path().join("trusted-code.json");
+        for trust in [CodeTrust::default(), CodeTrust::new(Some(path.clone()))] {
+            assert!(!trust.allows(vault.path(), &a));
+            trust.allow(vault.path(), &a).unwrap();
+            assert!(trust.allows(vault.path(), &a));
+            assert!(!trust.allows(vault.path(), &b));
+            assert!(!trust.allows(other.path(), &a));
+            trust.allow_always(vault.path()).unwrap();
+            assert!(trust.allows(vault.path(), &b));
+            assert!(!trust.allows(other.path(), &b));
+            trust.revoke(vault.path()).unwrap();
+            assert!(!trust.allows(vault.path(), &a));
+        }
+        fs::write(&path, "not json").unwrap();
+        let trust = CodeTrust::new(Some(path));
+        assert!(!trust.allows(vault.path(), &a));
+        assert!(trust.allow(vault.path(), &a).is_err());
+    }
+
+    #[test]
+    fn answers_given_at_the_same_time_are_all_kept() {
+        let (vault, config) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for round in 0..20 {
+            let trust = CodeTrust::new(Some(config.path().join(format!("{round}/code.json"))));
+            let codes: Vec<Hash> = (0..8u8).map(|i| rnote_core::hash(&[i])).collect();
+            std::thread::scope(|s| {
+                for code in &codes {
+                    s.spawn(|| trust.allow(vault.path(), code).unwrap());
+                }
+            });
+            assert!(codes.iter().all(|c| trust.allows(vault.path(), c)));
+        }
+    }
+
+    #[test]
+    fn an_edit_of_allowed_code_is_not_saved_after_the_answer_was_taken_back() {
+        let (vault, config) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let open = || CodeTrust::new(Some(config.path().join("code.json")));
+        let [first, edit, typed] = [1u8, 2, 3].map(|i| rnote_core::hash(&[i]));
+        let (ours, other_app) = (open(), open());
+        let root = vault.path();
+        ours.allow(root, &first).unwrap();
+        ours.follow(root, &edit, Some(&[first]), ours.epoch())
+            .unwrap();
+        assert!(ours.allows(root, &edit));
+
+        other_app.revoke(root).unwrap();
+        ours.follow(root, &edit, Some(&[first]), ours.epoch())
+            .unwrap();
+        assert!(!ours.allows(root, &edit), "another app took it back");
+
+        let before = ours.epoch();
+        ours.revoke(root).unwrap();
+        ours.follow(root, &typed, None, before).unwrap();
+        assert!(!ours.allows(root, &typed), "this app took it back");
+        ours.follow(root, &typed, None, ours.epoch()).unwrap();
+        assert!(ours.allows(root, &typed));
+    }
+
+    #[test]
+    fn vault_code_covers_every_script_and_loads_from_memory() {
+        let vault = tempfile::tempdir().unwrap();
+        let rnote = vault.path().join(".rnote");
+        fs::create_dir_all(rnote.join("extensions/parts")).unwrap();
+        let write = |rel: &str, text: &str| fs::write(rnote.join(rel), text).unwrap();
+        write("extensions/a.ts", "import './parts/b';\n");
+        write("extensions/parts/b.ts", "export const b = 1;\n");
+        write("config.ts", "export default { dailyDir: \"Daily\" };");
+        let code = || {
+            discover_extensions(vault.path(), None)
+                .unwrap()
+                .vault_code
+                .unwrap()
+        };
+        let first = code();
+        write("config.ts", "export default { dailyDir: \"Log\" };");
+        write("notes.md", "not a script");
+        write("rnote.d.ts", "types");
+        assert_eq!(code(), first);
+        write("extensions/parts/b.ts", "export const b = 2;\n");
+        assert_ne!(code(), first);
+
+        let mut found = discover_extensions(vault.path(), None).unwrap();
+        let files = found.modules[0].files.clone().unwrap();
+        assert_eq!(
+            files.files[&rnote.join("extensions/parts/b.ts")],
+            "export const b = 2;\n"
+        );
+        found.hold_vault_code();
+        assert!(found.modules.is_empty());
     }
 
     #[test]

@@ -36,6 +36,7 @@ use gpui_kit::{
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::board_view::{BoardContext, BoardView, BoardViewEvent, DROP_STEP};
 use crate::editor::bench::bench_key;
+use crate::editor::canvas::{CanvasAsk, Canvases, source_hash};
 use crate::editor::custom_blocks::{BlockConfig, ScriptRequest, Scripts, Unread};
 use crate::editor::highlights::Highlights;
 use crate::editor::papers::PaperItem;
@@ -45,9 +46,9 @@ use crate::editor::{
 };
 use crate::engine::Engine;
 use crate::ext::{
-    ActiveNoteSlot, AppExtHost, EngineVaultBackend, ExtRuntimeHandle, ExtStorage, ExtUiCommand,
-    ExtWatcher, TrustStore, WorkspaceStateSlot, default_config_dir, discover_extensions,
-    ensure_vault_ext_types, validate_vault_path,
+    ActiveNoteSlot, AppExtHost, CodeTrust, EngineVaultBackend, ExtRuntimeHandle, ExtStorage,
+    ExtUiCommand, ExtWatcher, TrustStore, WorkspaceStateSlot, default_config_dir,
+    discover_extensions, ensure_vault_ext_types, validate_vault_path,
 };
 use crate::ext_surface::{
     ExtSurfaceEvent, ExtSurfaceView, ext_pane_id, ext_pane_path, is_ext_pane_tab,
@@ -100,7 +101,10 @@ use layout::{Axis, Dir, Layout, Node, PaneId, Rect};
 use rnote_core::config::is_extension_module_source;
 use rnote_core::{RenderedTemplate, TemplateContext, TemplatePrompt, VaultConfig};
 use rnote_editor::Pick;
-use rnote_ext::{DailyNoteSpec, ExtError, ExtManifest, ExtRuntime, ModuleSource, WorkspaceAction};
+use rnote_ext::{
+    CanvasRuntime, DailyNoteSpec, ExtError, ExtManifest, ExtRuntime, ModuleFiles, ModuleSource,
+    WorkspaceAction,
+};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use vault_files::{LinkJump, Stamp};
@@ -488,6 +492,10 @@ struct ExtState {
     global_dir: Option<PathBuf>,
     /// Persistent trust store for vault network access (`None` in tests by default).
     trust_store: Option<TrustStore>,
+    /// Which scripts of the vault may run.
+    code_trust: CodeTrust,
+    /// The version of the vault's scripts that waits for the user's answer.
+    waiting_code: Option<rnote_core::Hash>,
     /// Shared flag read by `AppExtHost` for `Http` requests.
     network_enabled: Arc<AtomicBool>,
     /// Owns the push watcher task while the window is attached.
@@ -504,6 +512,16 @@ struct ExtState {
     /// Runs the block requests of the current load.
     requests: Option<Task<()>>,
     blocks: BlockConfig,
+    /// The scripts of the vault that may run, once `scripts_read`.
+    scripts: Option<Arc<ModuleFiles>>,
+    scripts_read: bool,
+    /// Answers the canvas blocks.
+    _canvas_asks: Option<Task<()>>,
+    /// Follows the runtime of the canvas blocks.
+    canvas_events: Option<Task<()>>,
+    canvas_commands: Option<Task<()>>,
+    /// Counts the stops of the canvas blocks. An answer from before the last one is old.
+    canvas_stops: u64,
     /// The `app.slash` names, shared with the editors.
     slashes: Arc<[String]>,
     /// The window appearance the theme function last ran for.
@@ -537,6 +555,16 @@ fn plain_config_error(root: &std::path::Path) -> Option<String> {
     rnote_core::load_vault_config(root)
         .err()
         .map(|e| e.to_string())
+}
+
+/// When the extensions load again.
+#[derive(Clone, Copy)]
+enum Refresh {
+    /// Only when the text that the fingerprint covers changed.
+    Changed,
+    /// After a file event, which can also be for a file that the user's own scripts import.
+    Watched,
+    All,
 }
 
 /// Runs `f` on the extension runtime's own thread.
@@ -784,16 +812,37 @@ impl Workspace {
         let initial_trust = trust_store
             .as_ref()
             .is_some_and(|s| s.is_trusted(&root_path));
+        let code_trust = if cfg!(test) {
+            let trust = CodeTrust::new(None);
+            trust.allow_always(&root_path).ok();
+            trust
+        } else {
+            CodeTrust::new(CodeTrust::default_path())
+        };
         let vault_name_slot = Arc::new(OnceLock::new());
         if let Some(name) = vault_name {
             let _ = vault_name_slot.set(name);
         }
+        let (canvas_send, mut asks) = mpsc::unbounded_channel();
+        let canvas_asks = cx.spawn(async move |this, cx| {
+            while let Some(ask) = asks.recv().await {
+                if this.update(cx, |w, cx| w.on_canvas_ask(ask, cx)).is_err() {
+                    break;
+                }
+            }
+        });
         let ext = ExtState {
             global_dir,
             trust_store,
+            code_trust,
             network_enabled: Arc::new(AtomicBool::new(initial_trust)),
             sidebar_open: true,
             vault_name: vault_name_slot,
+            blocks: BlockConfig {
+                canvases: Some(Canvases::new(canvas_send)),
+                ..BlockConfig::default()
+            },
+            _canvas_asks: Some(canvas_asks),
             ..ExtState::default()
         };
         let (highlight_send, mut highlight_requests) = mpsc::unbounded_channel();
@@ -861,7 +910,7 @@ impl Workspace {
         };
         ws.sync_workspace_state();
         ws.start_ext_watch(cx);
-        ws.refresh_extensions(false, cx);
+        ws.refresh_extensions(Refresh::Changed, cx);
         ws
     }
 
@@ -874,7 +923,7 @@ impl Workspace {
         if std::mem::take(&mut self.ext.left) {
             self.ext.fingerprint = None;
             self.start_ext_watch(cx);
-            self.refresh_extensions(true, cx);
+            self.refresh_extensions(Refresh::All, cx);
         }
         let me = cx.entity().downgrade();
         // Away from the vault, its tabs' notes may have left the loaded notes.
@@ -894,7 +943,9 @@ impl Workspace {
     /// window left becomes main and saves its layout.
     pub fn leave(&mut self, cx: &mut App) {
         self.ext.left = true;
+        self.ext.code_trust.end_epoch();
         self.ext.watcher = None;
+        self.halt_canvases();
         self.ext_gen = self.ext_gen.wrapping_add(1);
         self.surfaces.release(cx);
         self.ext.read_seq = self.ext.read_seq.wrapping_add(1);
@@ -1148,6 +1199,11 @@ impl Workspace {
                 }
             }
             VaultEvent::Disk { path, text, hash } => self.follow_disk(path, text, hash, cx),
+            VaultEvent::Changed(paths) => {
+                if let Some(all) = &self.ext.blocks.canvases {
+                    all.changed(paths.clone());
+                }
+            }
             VaultEvent::FirstTree => self.open_first(cx),
             VaultEvent::UiCommand(action) => {
                 if !self.ext.left && self.is_main(cx) {
@@ -1167,7 +1223,7 @@ impl Workspace {
             UiAction::ToggleRightPanel { open } => WorkspaceAction::ToggleRightPanel { open },
             UiAction::ToggleBottomPanel { open } => WorkspaceAction::ToggleBottomPanel { open },
             UiAction::OpenPane { id, split } => WorkspaceAction::OpenPane { id, split },
-            UiAction::ReloadExtensions => return self.refresh_extensions(true, cx),
+            UiAction::ReloadExtensions => return self.refresh_extensions(Refresh::All, cx),
             UiAction::RunCommand { name } => {
                 return if name.is_empty()
                     || name.chars().count() > 128
@@ -2718,6 +2774,132 @@ impl Workspace {
         self.set_notice("Network access (Http) disabled for this vault.".into(), cx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_code_trust(
+        &mut self,
+        trust: CodeTrust,
+        global_dir: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        self.ext.global_dir = Some(global_dir.into());
+        self.ext.code_trust = trust;
+        self.reload_extensions(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_waits(&self) -> bool {
+        self.ext.waiting_code.is_some()
+    }
+
+    /// Runs the vault's scripts as they are now; with `always`, also after they change.
+    pub fn allow_vault_code(&mut self, always: bool, cx: &mut Context<Self>) {
+        let root = self.vault_root(cx);
+        let trust = &self.ext.code_trust;
+        let saved = match self.ext.waiting_code {
+            _ if always => trust.allow_always(&root),
+            Some(code) => trust.allow(&root, &code),
+            None => return,
+        };
+        self.after_code_answer(saved, "This vault's scripts may run.", cx);
+    }
+
+    /// Stops the vault's scripts until the user allows them again.
+    pub fn revoke_vault_code(&mut self, cx: &mut Context<Self>) {
+        let root = self.vault_root(cx);
+        self.each_window(cx, |w, _| w.ext.code_trust.end_epoch());
+        let saved = self.ext.code_trust.revoke(&root);
+        if saved.is_ok() {
+            self.each_window(cx, |w, cx| {
+                w.clear_ext_runtime(&root, cx);
+                w.halt_canvases();
+            });
+        }
+        self.after_code_answer(saved, "This vault's scripts no longer run.", cx);
+    }
+
+    fn after_code_answer(
+        &mut self,
+        saved: Result<(), rnote_ext::ExtError>,
+        done: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = saved {
+            self.set_notice(format!("Could not save the answer: {e}"), cx);
+            return;
+        }
+        self.set_notice(done.into(), cx);
+        let trust = self.ext.code_trust.clone();
+        self.each_window(cx, |w, cx| {
+            w.ext.code_trust.end_epoch();
+            w.ext.code_trust = trust.clone();
+            w.reload_extensions(cx);
+        });
+    }
+
+    /// Runs `f` in each window of this vault, this one included.
+    fn each_window(
+        &mut self,
+        cx: &mut Context<Self>,
+        mut f: impl FnMut(&mut Workspace, &mut Context<Workspace>),
+    ) {
+        let others: Vec<Entity<Workspace>> = self
+            .vault
+            .read(cx)
+            .windows()
+            .filter(|w| w.entity_id() != self.id)
+            .collect();
+        for other in others {
+            other.update(cx, &mut f);
+        }
+        f(self, cx);
+    }
+
+    /// The question about the vault's scripts, until the user answers it.
+    fn code_line(&self, p: Palette, text_x: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.ext.waiting_code?;
+        let button = |id: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .text_color(fill(p.ink))
+                .font_weight(MEDIUM)
+                .cursor_pointer()
+                .hover(|d| d.underline())
+                .child(id)
+        };
+        Some(
+            h_flex()
+                .id("vault-code")
+                .w_full()
+                .flex_none()
+                .min_h(px(BANNER_H))
+                .pl(px(text_x))
+                .pr(px(TAB_PAD))
+                .gap(px(BANNER_GAP))
+                .items_center()
+                .bg(fill(p.desk))
+                .text_color(fill(p.muted))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child("This vault has scripts that can read and change its notes."),
+                )
+                .child(button("Review").on_click(cx.listener(|this, _, _, cx| {
+                    cx.reveal_path(&this.vault_root(cx).join(".rnote"));
+                })))
+                .child(
+                    button("Allow")
+                        .on_click(cx.listener(|this, _, _, cx| this.allow_vault_code(false, cx))),
+                )
+                .child(
+                    button("Always allow this vault")
+                        .on_click(cx.listener(|this, _, _, cx| this.allow_vault_code(true, cx))),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn start_ext_watch(&mut self, cx: &mut Context<Self>) {
         let root = self.vault_root(cx);
         let global_dir = self.ext.global_dir.clone();
@@ -2750,7 +2932,7 @@ impl Workspace {
                         if needs_rearm {
                             w.start_ext_watch(cx);
                         }
-                        w.refresh_extensions(true, cx);
+                        w.refresh_extensions(Refresh::Watched, cx);
                         !needs_rearm
                     })
                     .unwrap_or(false);
@@ -2770,7 +2952,10 @@ impl Workspace {
         self.ext.handle = None;
         self.ext.commands = None;
         self.ext.requests = None;
-        self.ext.blocks = BlockConfig::default();
+        self.ext.blocks = BlockConfig {
+            canvases: self.ext.blocks.canvases.take(),
+            ..BlockConfig::default()
+        };
         self.ext_manifest = ExtManifest::default();
         self.ext.slashes = Arc::default();
         self.ext.load_seq = self.ext.load_seq.wrapping_add(1);
@@ -2783,8 +2968,8 @@ impl Workspace {
         self.redraw_blocks(cx);
     }
 
-    /// Discovers extensions in the background and reloads only on change or when forced.
-    fn refresh_extensions(&mut self, force: bool, cx: &mut Context<Self>) {
+    /// Discovers extensions in the background and reloads as `refresh` says.
+    fn refresh_extensions(&mut self, refresh: Refresh, cx: &mut Context<Self>) {
         let vault = self.vault.read(cx);
         if let Some(name) = &vault.name {
             let _ = self.ext.vault_name.set(name.clone());
@@ -2794,17 +2979,29 @@ impl Workspace {
         self.ext.read_seq = self.ext.read_seq.wrapping_add(1);
         let seq = self.ext.read_seq;
         let root_now = root.clone();
+        let code_trust = self.ext.code_trust.clone();
         let read = cx.background_executor().spawn(async move {
-            let discovered = discover_extensions(&root, global_dir.as_deref());
+            let mut waiting = None;
+            let discovered = discover_extensions(&root, global_dir.as_deref()).map(|mut found| {
+                waiting = found
+                    .vault_code
+                    .filter(|code| !code_trust.allows(&root, code));
+                if waiting.is_some() {
+                    found.hold_vault_code();
+                }
+                found
+            });
             let types_err = match &discovered {
-                Ok(d) if d.has_vault_ext => ensure_vault_ext_types(&root).err(),
+                Ok(d) if d.scripts.is_some() && waiting.is_none() => {
+                    ensure_vault_ext_types(&root).err()
+                }
                 _ => None,
             };
             let config_err = plain_config_error(&root);
-            (discovered, types_err, config_err)
+            (discovered, waiting, types_err, config_err)
         });
         cx.spawn(async move |this, cx| {
-            let (discovered, types_err, config_err) = read.await;
+            let (discovered, waiting, types_err, config_err) = read.await;
             this.update(cx, |w, cx| {
                 if w.ext.left || w.ext.read_seq != seq || w.vault_root(cx) != root_now {
                     return;
@@ -2816,13 +3013,31 @@ impl Workspace {
                 if let Some(err) = types_err {
                     w.set_notice(format!("Could not update extension types: {err}"), cx);
                 }
+                if w.ext.waiting_code != waiting {
+                    w.ext.waiting_code = waiting;
+                    cx.notify();
+                }
                 match discovered {
-                    Err(e) => w.set_notice(format!("Extensions did not load: {e}"), cx),
-                    Ok(discovered) => {
+                    Err(e) => {
+                        w.set_notice(format!("Extensions did not load: {e}"), cx);
+                        w.take_scripts(None, cx);
+                    }
+                    Ok(mut discovered) => {
+                        w.take_scripts(discovered.scripts.take(), cx);
+                        let force = match refresh {
+                            Refresh::Changed => false,
+                            Refresh::Watched => discovered.global > 0,
+                            Refresh::All => true,
+                        };
+                        // A reload drops the calls that run, so late file events must not cause one.
                         if !force && w.ext.fingerprint == Some(discovered.fingerprint) {
                             return;
                         }
                         w.ext.fingerprint = Some(discovered.fingerprint);
+                        // A load that fails keeps the code before it, which may be the vault's.
+                        if waiting.is_some() {
+                            w.clear_ext_runtime(&root_now, cx);
+                        }
                         if discovered.modules.is_empty() {
                             w.clear_ext_runtime(&root_now, cx);
                         } else {
@@ -2839,7 +3054,7 @@ impl Workspace {
     /// Loads the extensions again, their imports included.
     pub fn reload_extensions(&mut self, cx: &mut Context<Self>) {
         self.ext.fingerprint = None;
-        self.refresh_extensions(true, cx);
+        self.refresh_extensions(Refresh::All, cx);
         cx.notify();
     }
 
@@ -2890,6 +3105,31 @@ impl Workspace {
         if let Some(handle) = &self.ext.handle {
             return Task::ready(Ok(handle.clone()));
         }
+        let (host, drain) = self.ext_host(cx);
+        self.ext.commands = Some(drain);
+        let made = cx
+            .background_executor()
+            .spawn(async move { ExtRuntimeHandle::new(Arc::new(host)) });
+        cx.spawn(async move |this, cx| {
+            let handle = Arc::new(made.await?);
+            let stored = this
+                .update(cx, |w, _| {
+                    if w.ext.left || w.ext.load_seq != load_seq {
+                        return false;
+                    }
+                    w.ext.handle = Some(handle.clone());
+                    true
+                })
+                .map_err(|e| ExtError::Host(e.to_string()))?;
+            if !stored {
+                return Err(ExtError::Host("extension load superseded".into()));
+            }
+            Ok(handle)
+        })
+    }
+
+    /// What a runtime of this window calls, and the task that runs its UI commands.
+    fn ext_host(&self, cx: &mut Context<Self>) -> (AppExtHost, Task<()>) {
         let engine: Arc<Engine> = cx.global::<EngineHandle>().0.clone();
         let root = PathBuf::from(&self.vault.read(cx).path);
         let (send, mut commands) = mpsc::unbounded_channel();
@@ -2914,26 +3154,154 @@ impl Workspace {
                 }
             }
         });
-        self.ext.commands = Some(drain);
-        let made = cx
-            .background_executor()
-            .spawn(async move { ExtRuntimeHandle::new(Arc::new(host)) });
-        cx.spawn(async move |this, cx| {
-            let handle = Arc::new(made.await?);
-            let stored = this
-                .update(cx, |w, _| {
-                    if w.ext.left || w.ext.load_seq != load_seq {
-                        return false;
-                    }
-                    w.ext.handle = Some(handle.clone());
-                    true
+        (host, drain)
+    }
+
+    /// Takes the scripts of the vault that may run. Canvas blocks import from them.
+    fn take_scripts(&mut self, scripts: Option<Arc<ModuleFiles>>, cx: &mut Context<Self>) {
+        let first = !std::mem::replace(&mut self.ext.scripts_read, true);
+        let is_new = self.ext.scripts != scripts;
+        self.ext.scripts = scripts;
+        let Some(all) = self.ext.blocks.canvases.clone() else {
+            return;
+        };
+        if is_new {
+            self.stop_canvases();
+        }
+        all.reopen(!first && !is_new);
+        self.redraw_blocks(cx);
+    }
+
+    fn stop_canvases(&mut self) {
+        self.ext.canvas_stops += 1;
+        self.ext.canvas_events = None;
+        self.ext.canvas_commands = None;
+        if let Some(all) = &self.ext.blocks.canvases {
+            all.set_runtime(None);
+        }
+    }
+
+    fn halt_canvases(&mut self) {
+        self.stop_canvases();
+        self.ext.scripts = None;
+        self.ext.scripts_read = false;
+        if let Some(all) = &self.ext.blocks.canvases {
+            all.halt();
+        }
+    }
+
+    fn on_canvas_ask(&mut self, ask: CanvasAsk, cx: &mut Context<Self>) {
+        // The first read of the scripts asks for each block again.
+        if self.ext.left || !self.ext.scripts_read {
+            return;
+        }
+        let Some(all) = self.ext.blocks.canvases.clone() else {
+            return;
+        };
+        let (id, allow) = match ask {
+            CanvasAsk::Open(id) => (id, false),
+            CanvasAsk::Allow(id) => (id, true),
+            CanvasAsk::Layout(job) => {
+                let laid = cx.background_executor().spawn(async move { job.run() });
+                cx.spawn(async move |this, cx| {
+                    let laid = laid.await;
+                    this.update(cx, |w, cx| {
+                        all.on_laid_out(laid);
+                        w.redraw_blocks(cx);
+                    })
+                    .ok();
                 })
-                .map_err(|e| ExtError::Host(e.to_string()))?;
-            if !stored {
-                return Err(ExtError::Host("extension load superseded".into()));
+                .detach();
+                return;
             }
-            Ok(handle)
+        };
+        let Some((note_path, source)) = all.block(id) else {
+            return;
+        };
+        if let Some(NoteBody::Text(text, _)) = self.vault.read(cx).notes.get(&note_path) {
+            all.drop_old(&note_path, text);
+        }
+        let root = self.vault_root(cx);
+        let trust = self.ext.code_trust.clone();
+        let Some(source) = source else {
+            self.run_canvas(id, cx);
+            self.redraw_blocks(cx);
+            return;
+        };
+        let needed = all.needed(&source);
+        let stops = self.ext.canvas_stops;
+        let epoch = trust.epoch();
+        let check = cx.background_executor().spawn(async move {
+            let was_empty = needed.contains(&source_hash(""));
+            let ok = allow || was_empty || trust.allows_any(&root, &needed);
+            // The version that runs stays allowed after a restart.
+            let from = (!allow && !was_empty).then_some(&needed[..]);
+            let saved = if ok {
+                trust.follow(&root, &needed[0], from, epoch)
+            } else {
+                Ok(())
+            };
+            (ok, saved)
+        });
+        cx.spawn(async move |this, cx| {
+            let (ok, saved) = check.await;
+            this.update(cx, |w, cx| {
+                if w.ext.left || w.ext.canvas_stops != stops {
+                    return;
+                }
+                if let Err(e) = saved {
+                    w.set_notice(format!("Could not save the answer: {e}"), cx);
+                }
+                if !ok {
+                    all.wait_for_user(id);
+                } else {
+                    w.run_canvas(id, cx);
+                }
+                w.redraw_blocks(cx);
+                if allow && ok {
+                    w.each_window(cx, |w, _| {
+                        if let Some(all) = &w.ext.blocks.canvases {
+                            all.reopen(true);
+                        }
+                    });
+                }
+            })
+            .ok();
         })
+        .detach();
+    }
+
+    /// Runs the block, in a runtime that the first one makes.
+    fn run_canvas(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(all) = self.ext.blocks.canvases.clone() else {
+            return;
+        };
+        if self.ext.waiting_code.is_some() && all.uses_lib(id) {
+            let why = "This uses a script of .rnote/lib, so allow this vault's scripts first";
+            return all.fail(id, why.into());
+        }
+        if !all.has_runtime() {
+            let (host, commands) = self.ext_host(cx);
+            let (send, mut events) = mpsc::unbounded_channel();
+            match CanvasRuntime::start(Arc::new(host), self.ext.scripts.clone(), send) {
+                Ok(runtime) => all.set_runtime(Some(runtime)),
+                Err(e) => return all.fail(id, e.to_string()),
+            }
+            self.ext.canvas_commands = Some(commands);
+            let all = all.clone();
+            self.ext.canvas_events = Some(cx.spawn(async move |this, cx| {
+                while let Some(event) = events.recv().await {
+                    let drawn = this.update(cx, |w, cx| {
+                        all.on_event(event);
+                        w.redraw_blocks(cx);
+                    });
+                    if drawn.is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        all.run(id);
     }
 
     fn on_ext_command(&mut self, command: ExtUiCommand, cx: &mut Context<Self>) {
@@ -3357,6 +3725,7 @@ impl Workspace {
             config_ts: Some(Scripts::new(send)),
             config_blocks: names.collect::<Vec<_>>().into(),
             config_rev: gen_now,
+            canvases: self.ext.blocks.canvases.take(),
         };
         self.ext.slashes = self.ext_manifest.slashes.clone().into();
         let drain = cx.spawn(async move |this, cx| {
@@ -6226,10 +6595,13 @@ impl Workspace {
             let at = (page.text_x, f.style.mono_family.clone());
             self.suggestion_strip(id, path, p, at, cx)
         });
-        let prompt = if v.focused {
-            self.prompt_line(p, page.text_x, cx)
+        let (prompt, code) = if v.focused {
+            (
+                self.prompt_line(p, page.text_x, cx),
+                self.code_line(p, page.text_x, cx),
+            )
         } else {
-            None
+            (None, None)
         };
         v_flex()
             .size_full()
@@ -6246,6 +6618,7 @@ impl Workspace {
             .when_some(notice, |d, (text, error)| {
                 d.child(self.notice_banner(text, error, p, page.text_x))
             })
+            .children(code)
             .children(prompt)
             .children(suggestion)
             .child(div().flex_1().min_h_0().child(body))
@@ -6557,6 +6930,9 @@ fn one_line(text: &str) -> &str {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.note_active();
+        if let Some(all) = &self.ext.blocks.canvases {
+            all.next_frame();
+        }
         let look = cx.global::<Look>();
         let p = look.palette;
         let style = note_view::editor_style(look);

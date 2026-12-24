@@ -22,7 +22,7 @@ use rnote_client::proto::Op;
 use serde_json::json;
 
 use crate::editor::EditorView;
-use crate::editor::bench::bench_key;
+use crate::editor::bench::{bench_key, text_line};
 use crate::engine::Engine;
 use crate::vault::Vault;
 
@@ -145,7 +145,7 @@ async fn run(
     {
         let key = KEYS[i % KEYS.len()];
         cx.update(|window, cx| {
-            ed.update(cx, |e, cx| e.go_to_line(line, cx));
+            ed.update(cx, |e, cx| e.go_to_line(text_line(e, line), cx));
             window.draw(cx).clear(cx);
         })
         .map_err(|e| e.to_string())?;

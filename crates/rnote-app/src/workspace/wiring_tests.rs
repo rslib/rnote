@@ -17,6 +17,7 @@ use rnote_ext::{PanelSide, StatusAlign};
 
 use super::windows::{draw, setup_at, window_at};
 use super::*;
+use crate::editor::canvas::Canvases;
 use crate::editor::{MarginKind, MarginMark};
 use crate::graph_view::GRAPH_PATH;
 use crate::panel::{PanelTab, RightPanel};
@@ -2505,6 +2506,71 @@ fn plain_vault_starts_lazily_without_spawning_ext_runtime(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn vault_scripts_wait_for_the_answer_and_ask_again_after_a_change(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let d = dir_vault(&[("A.md", "# A\n")], cx);
+    let script = |name: &str| {
+        format!(
+            r#"import {{ defineConfig }} from "rnote";
+            export default defineConfig((app) => {{ app.command("{name}", function* () {{}}); }});"#
+        )
+    };
+    // Both windows load while there is no script yet, so only the store below answers.
+    let (_w2, ws2) = window_at(d.root.to_str().unwrap(), cx);
+    draw(d.w, cx);
+    cx.run_until_parked();
+    let global = tempfile::tempdir().unwrap();
+    for (dir, name) in [(global.path(), "mine"), (&d.root.join(".rnote"), "one")] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("config.ts"), script(name)).unwrap();
+    }
+    let trust = crate::ext::CodeTrust::default();
+    for ws in [&d.ws, &ws2] {
+        ws.update(cx, |w, cx| {
+            w.set_code_trust(trust.clone(), global.path(), cx);
+        });
+    }
+    let both = |cx: &mut TestAppContext, waits: bool, commands: &[&str]| {
+        [&d.ws, &ws2].iter().all(|ws| {
+            ws.read_with(cx, |w, _| {
+                w.code_waits() == waits && w.ext_commands() == commands
+            })
+        })
+    };
+    wait(&d, cx, "only my own script", |cx| both(cx, true, &["mine"]));
+    assert!(!d.root.join(".rnote/rnote.d.ts").exists());
+
+    d.ws.update(cx, |w, cx| w.allow_vault_code(false, cx));
+    wait(&d, cx, "both scripts", |cx| {
+        both(cx, false, &["mine", "one"])
+    });
+
+    std::fs::write(d.root.join(".rnote/config.ts"), script("two")).unwrap();
+    for ws in [&d.ws, &ws2] {
+        ws.update(cx, |w, cx| w.reload_extensions(cx));
+    }
+    wait(&d, cx, "the question again", |cx| both(cx, true, &["mine"]));
+
+    cx.update_window(d.w.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(crate::actions::AllowVaultCode), cx);
+    })
+    .unwrap();
+    wait(&d, cx, "the new script", |cx| {
+        both(cx, false, &["mine", "two"])
+    });
+    cx.update_window(d.w.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(crate::actions::RevokeVaultCode), cx);
+    })
+    .unwrap();
+    assert!(
+        [&d.ws, &ws2]
+            .iter()
+            .all(|ws| ws.read_with(cx, |w, _| !w.has_ext_runtime()))
+    );
+    wait(&d, cx, "no vault script", |cx| both(cx, true, &["mine"]));
+}
+
+#[gpui_kit::test]
 fn vault_network_trust_toggles_http_access(cx: &mut TestAppContext) {
     let trust_dir = tempfile::tempdir().unwrap();
     let trust_path = trust_dir.path().join("trusted-vaults.json");
@@ -2623,6 +2689,27 @@ fn watcher_event_reloads_edited_imported_helper_file(cx: &mut TestAppContext) {
         ed.read_with(cx, |e, _| e.script_blocks_in_view()),
         notice(&d, cx)
     );
+}
+
+#[gpui_kit::test]
+fn a_file_event_with_no_change_keeps_the_loaded_extensions(cx: &mut TestAppContext) {
+    let d = ext_vault(&[("A.md", "# A\n")], STAMP, cx);
+    let before = d.ws.read_with(cx, |w, _| w.ext_gen);
+    let seen = |cx: &mut TestAppContext| {
+        for _ in 0..40 {
+            draw(d.w, cx);
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        d.ws.read_with(cx, |w, _| w.ext_gen)
+    };
+    d.ws.update(cx, |w, cx| w.refresh_extensions(Refresh::Watched, cx));
+    assert_eq!(seen(cx), before, "the same text does not load again");
+    std::fs::write(d.root.join(".rnote/other.ts"), "export const a = 1;").unwrap();
+    d.ws.update(cx, |w, cx| w.refresh_extensions(Refresh::Watched, cx));
+    wait(&d, cx, "the reload", |cx| {
+        d.ws.read_with(cx, |w, _| w.ext_gen) > before
+    });
 }
 
 #[gpui_kit::test]
@@ -3715,4 +3802,246 @@ fn an_edit_of_a_file_finds_its_note_that_the_scan_did_not_read(cx: &mut TestAppC
             .contains("rating: 4\n")
     });
     assert!(!d.root.join("in/paper 2.md").exists());
+}
+
+fn canvases(d: &Dir, cx: &mut TestAppContext) -> Canvases {
+    d.ws.read_with(cx, |w, _| w.ext.blocks.canvases.clone().unwrap())
+}
+
+fn faces(d: &Dir, cx: &mut TestAppContext) -> Vec<String> {
+    canvases(d, cx).faces()
+}
+
+/// The `y` values of the first mark of the only plot.
+fn heights(d: &Dir, cx: &mut TestAppContext) -> Vec<f64> {
+    let plots = canvases(d, cx).plots();
+    let Some((plot, _)) = plots.first() else {
+        return Vec::new();
+    };
+    match &plot.marks[0].y {
+        Some(rnote_core::plot::Column::Num { values, .. }) => values.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn click_on(what: &'static str, d: &Dir, cx: &mut TestAppContext) {
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    let at = vcx.debug_bounds(what).unwrap().center();
+    vcx.simulate_mouse_move(at, None, Modifiers::default());
+    vcx.simulate_click(at, Modifiers::default());
+}
+
+fn canvas_note(script: &str) -> String {
+    format!("x\n```canvas\n{script}\n```\ny")
+}
+
+const ONE_BAR: &str = r#"canvas.plot(bar([{ a: "p", b: 1 }], { x: "a", y: "b" }));"#;
+
+#[gpui_kit::test]
+fn a_canvas_block_runs_after_run_and_after_the_users_own_edits_only(cx: &mut TestAppContext) {
+    let global = tempfile::tempdir().unwrap();
+    let note = canvas_note(ONE_BAR);
+    let d = dir_vault(&[("A.md", &note)], cx);
+    let trust = crate::ext::CodeTrust::default();
+    d.ws.update(cx, |w, cx| {
+        w.set_code_trust(trust, global.path(), cx);
+        w.open_note("A.md", cx);
+    });
+    wait(&d, cx, "the question", |cx| faces(&d, cx) == ["asks"]);
+    click_on("canvas-run", &d, cx);
+    wait(&d, cx, "the plot", |cx| faces(&d, cx) == ["drawn"]);
+    assert_eq!(heights(&d, cx), [1.0]);
+
+    let ed = editor(&d, 0, "A.md", cx);
+    let write = |at: &str, new: &str, cx: &mut TestAppContext| {
+        ed.update(cx, |e, cx| {
+            let i = e.text().find(at).unwrap();
+            e.go_to_byte(i, cx);
+            e.insert(new, cx);
+            e.go_to_byte(0, cx);
+        });
+    };
+    write("1 }]", "2", cx);
+    wait(&d, cx, "the edited plot", |cx| {
+        faces(&d, cx).last().is_some_and(|f| f == "drawn") && heights_of_last(&d, cx) == [21.0]
+    });
+
+    // Text that comes from another program was not typed here.
+    let other = canvas_note(&ONE_BAR.replace("b: 1", "b: 7"));
+    ed.update(cx, |e, cx| e.set_text(&other, cx));
+    wait(&d, cx, "the question again", |cx| {
+        faces(&d, cx).last().is_some_and(|f| f == "asks")
+    });
+    write("7 }]", "2", cx);
+    wait(&d, cx, "an edit of a block that may not run", |cx| {
+        let faces = faces(&d, cx);
+        faces.iter().filter(|f| *f == "asks").count() >= 1 && faces.last().unwrap() == "asks"
+    });
+
+    d.ws.update(cx, |w, cx| w.revoke_vault_code(cx));
+    wait(&d, cx, "no plot", |cx| {
+        let faces = faces(&d, cx);
+        !faces.iter().any(|f| f == "drawn" || f == "plot") && faces.contains(&"asks".into())
+    });
+}
+
+#[gpui_kit::test]
+fn a_block_typed_in_an_empty_fence_runs_until_the_trust_is_taken_back(cx: &mut TestAppContext) {
+    let global = tempfile::tempdir().unwrap();
+    let d = dir_vault(&[("A.md", &canvas_note(""))], cx);
+    let trust = crate::ext::CodeTrust::default();
+    d.ws.update(cx, |w, cx| {
+        w.set_code_trust(trust, global.path(), cx);
+        w.open_note("A.md", cx);
+    });
+    wait(&d, cx, "the empty block", |cx| faces(&d, cx) == ["quiet"]);
+    let ed = editor(&d, 0, "A.md", cx);
+    ed.update(cx, |e, cx| {
+        e.go_to_byte("x\n```canvas\n".len(), cx);
+        e.insert(ONE_BAR, cx);
+        e.go_to_byte(0, cx);
+    });
+    wait(&d, cx, "the plot", |cx| {
+        faces(&d, cx).last().is_some_and(|f| f == "drawn")
+    });
+    d.ws.update(cx, |w, cx| w.revoke_vault_code(cx));
+    wait(&d, cx, "the question", |cx| {
+        faces(&d, cx).last().is_some_and(|f| f == "asks")
+    });
+}
+
+fn heights_of_last(d: &Dir, cx: &mut TestAppContext) -> Vec<f64> {
+    let plots = canvases(d, cx).plots();
+    match plots.last().map(|(p, _)| p.marks[0].y.clone()) {
+        Some(Some(rnote_core::plot::Column::Num { values, .. })) => values,
+        _ => Vec::new(),
+    }
+}
+
+#[gpui_kit::test]
+fn a_click_on_a_mark_runs_its_script_and_any_other_click_shows_the_source(cx: &mut TestAppContext) {
+    let script = r#"const s = state({ n: 1 });
+canvas.plot(s, (now) => rect([{ v: now.n }], {
+  x1: 0, x2: 1, y1: 0, y2: 1,
+  text: "v", tip: (r) => `value ${r.v}`, onClick: () => { s.n += 1; },
+}), { x: { show: false, domain: [0, 1.5] }, y: { show: false }, height: 200 });"#;
+    let note = canvas_note(script);
+    let d = dir_vault(&[("A.md", &note), ("B.md", B)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    wait(&d, cx, "the plot", |cx| faces(&d, cx) == ["drawn"]);
+    let label = |cx: &mut TestAppContext| {
+        let plots = canvases(&d, cx).plots();
+        format!("{:?}", plots[0].0.marks[0].text)
+    };
+    assert!(label(cx).contains("1.0"), "{}", label(cx));
+    click_on("canvas-plot", &d, cx);
+    wait(&d, cx, "the next number", |cx| label(cx).contains("2.0"));
+    wait(&d, cx, "its picture and its tip", |cx| {
+        canvases(&d, cx).tips() == ["value 2"]
+    });
+
+    d.ws.update(cx, |w, cx| w.open_note("B.md", cx));
+    wait(&d, cx, "a hidden block", |cx| {
+        canvases(&d, cx).plots().iter().all(|(_, shown)| !shown)
+    });
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    wait(&d, cx, "the block in view", |cx| {
+        canvases(&d, cx).plots()[0].1
+    });
+    assert!(label(cx).contains("2.0"), "a tab switch keeps the state");
+
+    let ed = editor(&d, 0, "A.md", cx);
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    let b = vcx.debug_bounds("canvas-plot").unwrap();
+    let empty = gpui_kit::point(b.right() - px(9.0), b.center().y);
+    vcx.simulate_click(empty, Modifiers::default());
+    assert_eq!(caret(&ed, cx), note.find("const s").unwrap());
+}
+
+#[gpui_kit::test]
+fn a_canvas_block_uses_lib_and_runs_again_when_lib_changes(cx: &mut TestAppContext) {
+    let note = canvas_note(
+        r#"import one from "lib/one";
+canvas.plot(one(3));"#,
+    );
+    let d = dir_vault(&[("A.md", &note)], cx);
+    let lib = |k: u32| {
+        std::fs::create_dir_all(d.root.join(".rnote/lib")).unwrap();
+        let code = format!(
+            r#"import {{ bar }} from "rnote";
+            export default (n: number) => bar([{{ a: "p", b: n * {k} }}], {{ x: "a", y: "b" }});"#
+        );
+        std::fs::write(d.root.join(".rnote/lib/one.ts"), code).unwrap();
+    };
+    lib(1);
+    d.ws.update(cx, |w, cx| {
+        w.reload_extensions(cx);
+        w.open_note("A.md", cx);
+    });
+    wait(&d, cx, "the plot of lib", |cx| heights(&d, cx) == [3.0]);
+    lib(5);
+    d.ws.update(cx, |w, cx| w.reload_extensions(cx));
+    wait(&d, cx, "the new lib", |cx| heights(&d, cx) == [15.0]);
+}
+
+#[gpui_kit::test]
+fn a_canvas_card_of_a_board_fills_the_card(cx: &mut TestAppContext) {
+    let board = serde_json::json!({ "version": 1, "nodes": [{
+        "id": "b1", "x": 40, "y": 80, "w": 320, "h": 160,
+        "type": "block", "lang": "canvas", "source": ONE_BAR,
+    }] });
+    let d = dir_vault(&[("B.md", B), ("arch.rboard", &board.to_string())], cx);
+    d.ws.update(cx, |w, cx| w.open_note("arch.rboard", cx));
+    wait(&d, cx, "the plot on the card", |cx| {
+        faces(&d, cx) == ["drawn"]
+    });
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    let b = vcx.debug_bounds("canvas-plot").unwrap();
+    assert!((b.size.height.as_f32() - 158.0).abs() < 1.0, "{b:?}");
+}
+
+#[gpui_kit::test]
+fn a_view_of_a_query_draws_the_rows_with_a_function_of_lib(cx: &mut TestAppContext) {
+    let global = tempfile::tempdir().unwrap();
+    let index = "x\n```query\npath:Runs/\ncolumns: title, score\nview: radar\n```\ny";
+    let run = |score: u32| format!("---\nscore: {score}\n---\n# One\n");
+    let d = dir_vault(&[("A.md", index), ("Runs/One.md", &run(4))], cx);
+    std::fs::create_dir_all(d.root.join(".rnote/lib")).unwrap();
+    std::fs::write(
+        d.root.join(".rnote/lib/radar.ts"),
+        r#"import { bar } from "rnote";
+        export default (rows: { title: string; score: number }[]) =>
+          bar(rows, { x: "title", y: "score" });"#,
+    )
+    .unwrap();
+    let trust = crate::ext::CodeTrust::default();
+    d.ws.update(cx, |w, cx| {
+        w.set_code_trust(trust, global.path(), cx);
+        w.open_note("A.md", cx);
+    });
+    wait(&d, cx, "the reason", |cx| {
+        faces(&d, cx)
+            .iter()
+            .any(|f| f.contains("allow this vault's scripts first"))
+    });
+    d.ws.update(cx, |w, cx| w.allow_vault_code(false, cx));
+    wait(&d, cx, "the plot of the rows", |cx| {
+        faces(&d, cx) == ["drawn"]
+    });
+    assert_eq!(heights(&d, cx), [4.0]);
+
+    let text = run(9);
+    d.vault.update(cx, |v, cx| {
+        let hash = text_hash(&text);
+        v.notes.insert(
+            "Runs/One.md".into(),
+            NoteBody::Text(text.clone().into(), hash.into()),
+        );
+        v.tree_rev += 1;
+        cx.notify();
+    });
+    wait(&d, cx, "the plot of the new rows", |cx| {
+        heights(&d, cx) == [9.0]
+    });
+    assert_eq!(faces(&d, cx).len(), 1, "one block draws both");
 }

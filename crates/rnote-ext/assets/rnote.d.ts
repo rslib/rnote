@@ -1,5 +1,5 @@
 declare module "rnote" {
-  import type { Context, Effect } from "effect";
+  import type { Context, Effect, SubscriptionRef } from "effect";
 
   export type Handler<Args extends readonly unknown[], R> = (
     ...args: Args
@@ -333,4 +333,193 @@ declare module "rnote" {
     fn: Handler<Args, R>,
     ...args: Args
   ): Effect.Effect<R, unknown, RnoteEnv>;
+
+  type PlotValue = string | number | Date | null;
+  type PlotNumber = number | Date | null;
+  /** The name of a column, or a function of the row. */
+  export type Channel<R, V = PlotValue> =
+    | { [K in keyof R]-?: R[K] extends V ? K : never }[keyof R]
+    | ((row: R, index: number) => V);
+  /**
+   * A color such as `#1b6ca8`, a color of the theme (`#ink`, `#muted`, `#line`, `#paper`),
+   * or a channel whose values get colors.
+   */
+  export type PlotPaint<R> = Channel<R> | `#${string}`;
+  type Position<R, V = PlotValue> = Channel<R, V> | number;
+  type RowHandler<R> = (
+    row: R,
+    index: number,
+  ) => void | Generator<any, void, any> | Effect.Effect<void, unknown, any>;
+
+  export interface MarkLook<R> {
+    fill?: PlotPaint<R>;
+    stroke?: PlotPaint<R>;
+    /** From 0 to 1. */
+    opacity?: number;
+    text?: Channel<R>;
+    /** What shows over the mark. Without it, the columns of the plot show. */
+    tip?: Channel<R>;
+    onClick?: RowHandler<R>;
+  }
+
+  export interface Mark {
+    readonly kind: string;
+    readonly rows: readonly unknown[];
+    readonly options: object;
+  }
+  export type Marks = Mark | null | false | readonly Marks[];
+
+  type Sides<R> = {
+    x1: Position<R, PlotNumber>;
+    x2: Position<R, PlotNumber>;
+    y1: Position<R, PlotNumber>;
+    y2: Position<R, PlotNumber>;
+  };
+
+  export function bar<R>(
+    rows: readonly R[],
+    options: MarkLook<R> & {
+      x: Position<R>;
+      y: Position<R>;
+      place?: "stack" | "group";
+    },
+  ): Mark;
+  export function line<R>(
+    rows: readonly R[],
+    options: MarkLook<R> & { x: Position<R>; y: Position<R, PlotNumber> },
+  ): Mark;
+  export function dot<R>(
+    rows: readonly R[],
+    options: MarkLook<R> & {
+      x: Position<R>;
+      y: Position<R>;
+      r?: Position<R, number>;
+    },
+  ): Mark;
+  export function text<R>(
+    rows: readonly R[],
+    options: MarkLook<R> & {
+      x: Position<R>;
+      y: Position<R>;
+      text: Channel<R>;
+    },
+  ): Mark;
+  export function rule<R>(
+    rows: readonly R[],
+    options: MarkLook<R> &
+      (
+        | {
+            x: Position<R>;
+            y1: Position<R, PlotNumber>;
+            y2: Position<R, PlotNumber>;
+          }
+        | {
+            y: Position<R>;
+            x1: Position<R, PlotNumber>;
+            x2: Position<R, PlotNumber>;
+          }
+      ),
+  ): Mark;
+  export function rect<
+    R extends { x1: number; x2: number; y1: number; y2: number },
+  >(rows: readonly R[], options?: MarkLook<R> & Partial<Sides<R>>): Mark;
+  export function rect<R>(
+    rows: readonly R[],
+    options: MarkLook<R> & ({ x: Position<R>; y: Position<R> } | Sides<R>),
+  ): Mark;
+
+  /** A part of a tree. `x1` and `x2` go from 0 to 1, and `y1` is the depth. */
+  export interface Box {
+    id: string;
+    name: string;
+    depth: number;
+    value: number;
+    x1: number;
+    x2: number;
+    y1: number;
+    y2: number;
+  }
+  /**
+   * The boxes of a tree whose rows have a path such as `main;read`. `view` is the part of
+   * the width to keep, and boxes too thin to see in it are left out.
+   */
+  export function partition<R>(
+    rows: readonly R[],
+    options: {
+      path: Channel<R, string>;
+      value: Channel<R, number>;
+      view?: readonly [number, number];
+    },
+  ): readonly Box[];
+
+  export interface PlotAxis {
+    label?: string;
+    domain?: readonly [PlotNumber, PlotNumber] | readonly string[];
+    scale?: "linear" | "log" | "time" | "band";
+    show?: boolean;
+  }
+  export interface PlotSettings {
+    x?: PlotAxis;
+    y?: PlotAxis;
+    color?: {
+      domain?: readonly PlotValue[];
+      range?: readonly string[];
+      legend?: boolean;
+    };
+    polar?: boolean;
+    width?: number;
+    height?: number;
+  }
+
+  const stateOf: unique symbol;
+  type Frozen<S> = {
+    [K in keyof S]: S[K] extends readonly unknown[] ? Readonly<S[K]> : S[K];
+  };
+  export type State<S> = { -readonly [K in keyof S]: Frozen<S>[K] } & {
+    readonly [stateOf]: S;
+  };
+  /** Values of a canvas block. The plot draws again when one gets a new value. */
+  export const state: {
+    <S extends object>(init: S): State<S>;
+    ref<S>(state: State<S>): SubscriptionRef.SubscriptionRef<Readonly<Frozen<S>>>;
+  };
+
+  export type Drawn = Marks | ({ marks: Marks } & PlotSettings);
+  /** A plot that brings its own state. */
+  export type LivePlot<S = any> = {
+    state: State<S> | SubscriptionRef.SubscriptionRef<S>;
+    draw: (now: any) => Drawn;
+  } & PlotSettings;
+
+  type TreeOptions<R> = {
+    path: Channel<R, string>;
+    value: Channel<R, number>;
+    /** The kind of a row. A box gets the color of most of its rows. */
+    fill?: Channel<R>;
+  } & PlotSettings;
+  /** A flamegraph with the root on top. A click on a box zooms to it. */
+  export function flamegraph<R>(
+    rows: readonly R[],
+    options: TreeOptions<R>,
+  ): LivePlot;
+  /** Rings around the root. A click on a part zooms in, and one on the middle zooms out. */
+  export function sunburst<R>(
+    rows: readonly R[],
+    options: TreeOptions<R>,
+  ): LivePlot;
+
+  /** The `canvas` that a canvas block has. */
+  export interface Canvas {
+    plot(marks: Marks | LivePlot, settings?: PlotSettings): void;
+    plot<S>(
+      state: State<S>,
+      draw: (now: Readonly<Frozen<S>>) => Drawn,
+      settings?: PlotSettings,
+    ): void;
+    plot<S>(
+      ref: SubscriptionRef.SubscriptionRef<S>,
+      draw: (now: S) => Drawn,
+      settings?: PlotSettings,
+    ): void;
+  }
 }

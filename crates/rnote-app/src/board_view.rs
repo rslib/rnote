@@ -30,6 +30,7 @@ use crate::board_rough::{
     seed_of,
 };
 use crate::editor::blocks::resolve_vault_image;
+use crate::editor::canvas;
 use crate::editor::custom_blocks::{
     self, BlockCache, BlockConfig, BlockContext, BlockRegistry, BlockStyle, EditSource, OpenRow,
 };
@@ -2684,6 +2685,20 @@ impl BoardView {
             .iter_mut()
             .find(|n| n.id == edit.node)
             .is_some_and(|n| set_edit_text(n, &value));
+        if let Some(all) = &self.ctx.blocks.canvases {
+            let source = |board: &Board| {
+                let node = board.nodes.iter().find(|n| n.id == edit.node)?;
+                match &node.kind {
+                    BoardNodeKind::Block { lang, source } if canvas::is_canvas(lang) => {
+                        Some(source.clone())
+                    }
+                    _ => None,
+                }
+            };
+            if let (Some(old), Some(new)) = (source(&edit.before), source(&self.board)) {
+                all.user_edited(&old, &new);
+            }
+        }
         if self.board != edit.before {
             self.remember(edit.before);
         }
@@ -3786,7 +3801,7 @@ impl BoardView {
 
     fn block_el(
         &mut self,
-        (index, w): (usize, f32),
+        (index, w, h): (usize, f32, f32),
         lang: &str,
         source: &str,
         z: f32,
@@ -3808,6 +3823,7 @@ impl BoardView {
             config_ts: self.ctx.blocks.config_ts.clone(),
             config_blocks: self.ctx.blocks.config_blocks.clone(),
             config_rev: self.ctx.blocks.config_rev,
+            canvases: self.ctx.blocks.canvases.clone(),
             ..BlockContext::default()
         };
         let Some(block) = self.block_cache.get(&self.registry, lang, source, &ctx) else {
@@ -3816,6 +3832,8 @@ impl BoardView {
         let st = BlockStyle {
             id: index,
             width: px(w.max(1.0)),
+            height: Some(h),
+            zoom: z,
             ui: UI.into(),
             mono: self.mono.clone(),
             p,
@@ -3903,10 +3921,15 @@ impl BoardView {
                 el = el.child(self.note_el(path, subpath.as_deref(), z, p));
             }
             BoardNodeKind::Block { lang, source } => {
-                let inner = (w - 2.0 * NODE_BORDER).max(1.0);
-                el = el
-                    .p(px(0.0))
-                    .child(self.block_el((index, inner), lang, source, z, p, cx));
+                let inner = |side: f32| (side - 2.0 * NODE_BORDER).max(1.0);
+                el = el.p(px(0.0)).child(self.block_el(
+                    (index, inner(w), inner(h)),
+                    lang,
+                    source,
+                    z,
+                    p,
+                    cx,
+                ));
             }
             BoardNodeKind::Board { path } => el = el.child(self.board_el(path, z, p)),
             BoardNodeKind::File { path } => {

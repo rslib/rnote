@@ -5068,6 +5068,7 @@ fn a_config_fence_draws_its_output_until_the_caret_enters_it(cx: &mut TestAppCon
                 config_ts: Some(scripts),
                 config_blocks: ["summary".to_string()].into(),
                 config_rev: 1,
+                canvases: None,
             });
             cx.notify();
         })
