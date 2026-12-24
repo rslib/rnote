@@ -1314,3 +1314,74 @@ fn a_rollback_is_judged_on_the_texts_that_it_brings_back() {
         ]
     );
 }
+
+#[test]
+fn a_rollback_to_a_note_name_is_judged_on_the_note() {
+    let t = T::new(&[("a.md", "#keep\n")]);
+    let id = t.v.rename("a.md", "a.bak", &Who::app()).unwrap().record;
+    rule(&t, |change| {
+        let after = change.after.as_ref().unwrap();
+        assert_eq!(
+            (after.path.as_str(), after.text.as_deref()),
+            ("a.md", Some("#keep\n"))
+        );
+        asks("Tagged.")
+    });
+    let e = t.v.rollback(id, &agent()).unwrap_err();
+    assert!(matches!(e, Error::NeedsApproval(_)), "{e}");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn highlights_come_back_when_their_pdf_cannot_go() {
+    let side = ".p.pdf.highlights.json";
+    let t = T::new(&[("p.pdf", "%PDF"), (side, "[]")]);
+    let big = vec![b'x'; crate::vault::LARGE_FILE as usize + 1];
+    fs::write(t.path("p.pdf"), &big).unwrap();
+    let flag = |flag| {
+        let mut chflags = std::process::Command::new("chflags");
+        assert!(
+            chflags
+                .arg(flag)
+                .arg(t.path("p.pdf"))
+                .status()
+                .unwrap()
+                .success()
+        );
+    };
+    flag("uchg");
+    let gone = t.v.delete("p.pdf", None, &Who::app());
+    flag("nouchg");
+    gone.unwrap_err();
+    assert_eq!(fs::read(t.path("p.pdf")).unwrap().len(), big.len());
+    assert_eq!(t.text(side), "[]");
+    t.v.delete("p.pdf", None, &Who::app()).unwrap();
+    assert!(!t.path("p.pdf").exists() && !t.path(side).exists());
+}
+
+#[test]
+fn a_changed_file_shows_the_reasons_that_hold_for_it_now() {
+    let t = T::new(&[("a.md", "one\n")]);
+    rule(&t, |change| {
+        let text = change.before.as_ref().unwrap().text.clone().unwrap();
+        match text.contains("deny") {
+            true => Verdict {
+                deny: vec!["Never.".into()],
+                ..Default::default()
+            },
+            false => asks(text.trim()),
+        }
+    });
+    let s = suggested(t.v.delete_or_suggest("a.md", None, &agent()));
+    assert_eq!(s.why, ["one"]);
+    t.put("a.md", "two\n");
+    t.v.accept_suggestion(s.id, &Who::app()).unwrap_err();
+    let shown = t.v.suggestions(None, &Who::app()).unwrap().remove(0);
+    assert_eq!(shown.why, ["two"]);
+    t.put("a.md", "deny\n");
+    let e = t.v.accept_suggestion(shown.id, &Who::app()).unwrap_err();
+    assert!(
+        matches!(&e, Error::Denied(why) if why.contains("Never.")),
+        "{e}"
+    );
+}

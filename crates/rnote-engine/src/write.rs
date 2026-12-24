@@ -929,7 +929,7 @@ impl Vault {
         Ok(done)
     }
 
-    /// Brings a PDF back when its highlights could not go with it.
+    /// Brings the highlights back when their PDF could not go with them.
     pub(crate) fn finish_delete(&self, done: Outcome<Deleted>) -> Result<Outcome> {
         Ok(match done {
             Outcome::Suggested(s) => Outcome::Suggested(s),
@@ -958,7 +958,7 @@ impl Vault {
         self.reach(rel, who)?;
         let sidecar = rnote_pdf::is_pdf_path(rel).then(|| rnote_pdf::sidecar_path(rel));
         let sidecar = match sidecar {
-            Some(s) => self.hash_exact(&s)?.map(|hash| (s, hash)),
+            Some(s) => self.read_exact(&s)?.map(|disk| (s, disk)),
             None => None,
         };
         if j.binds() {
@@ -973,7 +973,9 @@ impl Vault {
             let ruling = j.rule(ChangeAction::Delete, Some(before), None)?;
             // The highlights of a PDF go with it, so the owner answers for both.
             let both = match &sidecar {
-                Some((_, side)) => rnote_core::hash(format!("{} {side}", cur.hash).as_bytes()),
+                Some((_, side)) => {
+                    rnote_core::hash(format!("{} {}", cur.hash, side.hash).as_bytes())
+                }
                 None => cur.hash,
             };
             let card = Card {
@@ -985,7 +987,12 @@ impl Vault {
             if let Answer::Given(s) = answer
                 && s.base != both.to_string()
             {
-                self.renew_suggestion(s, card, s.why.clone());
+                let why = match ruling {
+                    Ruling::Deny(why) => return Err(Error::Denied(why)),
+                    Ruling::Ask(why) => why,
+                    Ruling::Allow => Vec::new(),
+                };
+                self.renew_suggestion(s, card, why);
                 return Err(conflict(
                     rel,
                     "the file changed after the agent asked to delete it; look at it again",
@@ -1002,13 +1009,21 @@ impl Vault {
             .is_some()
             .then(|| self.history.new_group())
             .transpose()?;
-        let id = self.do_delete(rel, base, group, who)?;
-        self.clear_suggestions_for(&[rel]);
-        let mut failed = None;
-        if let Some((s, hash)) = &sidecar {
-            match self.do_delete(s, Some(*hash), group, who) {
-                Ok(_) => self.clear_suggestions_for(&[s]),
-                Err(e) => failed = Some(e),
+        // The highlights go first, as history may not hold a large PDF to bring back.
+        let mut side = None;
+        if let Some((s, disk)) = &sidecar {
+            self.keep(&disk.bytes)?;
+            side = Some(self.do_delete(s, Some(disk.hash), group, who)?);
+        }
+        let (id, failed) = match (self.do_delete(rel, base, group, who), side) {
+            (Ok(id), _) => (id, None),
+            (Err(e), Some(side)) => (side, Some(e)),
+            (Err(e), None) => return Err(e),
+        };
+        if failed.is_none() {
+            self.clear_suggestions_for(&[rel]);
+            if let Some((s, _)) = &sidecar {
+                self.clear_suggestions_for(&[s]);
             }
         }
         Ok(Outcome::Applied(Deleted { id, failed }))
@@ -1150,11 +1165,9 @@ impl Vault {
         Ok(out)
     }
 
-    /// The text with `hash` that `rel` had, or `None` when no rule sees the text of that file.
+    /// The text with `hash` that `rel` had.
     fn past_text(&self, rel: &str, hash: Option<Hash>) -> Result<Option<Vec<u8>>> {
-        let Some(hash) = hash.filter(|_| vault::is_text(rel)) else {
-            return Ok(None);
-        };
+        let Some(hash) = hash else { return Ok(None) };
         if let Ok(bytes) = self.store.get(&hash) {
             return Ok(Some(bytes));
         }
@@ -1174,9 +1187,14 @@ impl Vault {
         }
         let mut rulings = Vec::new();
         for r in recs {
-            let now = self.past_text(r.path2.as_ref().unwrap_or(&r.path), r.new)?;
+            let at = r.path2.as_ref().unwrap_or(&r.path);
+            // `Judged::file` gives the text only to the side that is a text file.
+            let is_text = vault::is_text(&r.path) || vault::is_text(at);
+            let now = self.past_text(at, r.new.filter(|_| is_text))?;
             let back = match r.kind {
-                Kind::Write | Kind::Delete => self.past_text(&r.path, r.parent)?,
+                Kind::Write | Kind::Delete => {
+                    self.past_text(&r.path, r.parent.filter(|_| is_text))?
+                }
                 Kind::Create | Kind::Move => None,
             };
             let (act, action, before, after) = match r.kind {
