@@ -13,6 +13,7 @@ pub(crate) mod math_render;
 pub mod papers;
 mod pdf_embed;
 mod style;
+mod table;
 #[cfg(test)]
 mod tests;
 
@@ -193,6 +194,13 @@ pub enum EditorEvent {
     PasteImage { bytes: Vec<u8>, ext: String },
     /// Files were dropped on the editor, or pasted from the file manager.
     DropFiles { paths: Vec<PathBuf> },
+    /// A cell of a query table that showed `was` got `typed`: write it to the note at `path`.
+    SetCell {
+        path: String,
+        column: String,
+        was: String,
+        typed: String,
+    },
     /// The `app.slash` command of this name was taken from the `/` popup.
     RunExtSlash(String),
     /// The badge of a change mark was clicked: open review at `change_id`.
@@ -443,6 +451,7 @@ pub struct EditorView {
     block_cache: BlockCache,
     query: Option<QueryProvider>,
     block_config: BlockConfig,
+    tables: table::Tables,
     _subs: Vec<Subscription>,
 }
 
@@ -563,6 +572,7 @@ impl EditorView {
             block_cache: BlockCache::default(),
             query: None,
             block_config: BlockConfig::default(),
+            tables: table::Tables::default(),
             find_origin: 0,
             _subs: subs,
         }
@@ -1064,6 +1074,13 @@ impl EditorView {
         if let Some(edit) = self.replace_text(new, cx) {
             self.after_edit(&[edit], cx);
         }
+    }
+
+    /// [`Self::set_text`] for a change away from the caret: the page does not scroll to it.
+    pub fn set_text_in_place(&mut self, new: &str, cx: &mut Context<Self>) {
+        let scroll = self.autoscroll;
+        self.set_text(new, cx);
+        self.autoscroll = scroll;
     }
 
     /// The conflicts of the last merge that the caller has not settled, in the current
@@ -1570,7 +1587,10 @@ impl EditorView {
             highlights: self.highlights.clone(),
             width: self.wrap_width.into(),
         };
-        let block = self.block_cache.get(&self.blocks, lang, source, &ctx)?;
+        let mut block = self.block_cache.get(&self.blocks, lang, source, &ctx)?;
+        if let RenderedBlock::Table { expanded, .. } = &mut block {
+            *expanded = self.tables.expanded.contains(source);
+        }
         let extra = (custom_blocks::rendered_height(&block) + EMBED_GAP) as u32;
         Some((block, extra))
     }
@@ -3727,6 +3747,20 @@ fn build_overlays(
             } => pdf_embed::figure_of(view, found, cx),
             _ => None,
         };
+        let table = match &ov {
+            Overlay::CustomBlock {
+                block: RenderedBlock::Table { .. },
+                fence_start,
+                ..
+            } => {
+                let this = view.read(cx);
+                Some((
+                    this.tables.open_cell(*fence_start),
+                    this.frame.bounds.size.height,
+                ))
+            }
+            _ => None,
+        };
         let mut place = |mut el: AnyElement, at: Point<Pixels>, space, right: bool| {
             let sz = el.layout_as_root(space, window, cx);
             let x = if right {
@@ -3816,7 +3850,19 @@ fn build_overlays(
                     mono: style.mono_family.clone(),
                     p,
                 };
-                let el = custom_blocks::element(&b, &st, open, edit);
+                let table = table.map(|(editing, view_h)| {
+                    let v = view.clone();
+                    custom_blocks::TableUi {
+                        act: Rc::new(move |action, window, cx| {
+                            v.update(cx, |this, cx| {
+                                this.table_action(fence_start, action, window, cx);
+                            });
+                        }),
+                        editing,
+                        view: f32::from(-y)..f32::from(view_h - y),
+                    }
+                });
+                let el = custom_blocks::element(&b, &st, table, open, edit);
                 place(el, point(o.x, o.y + y), block, false);
             }
             Overlay::Math { y, latex, edit_at } => {

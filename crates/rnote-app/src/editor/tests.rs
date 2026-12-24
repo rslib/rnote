@@ -5268,3 +5268,241 @@ fn a_click_on_a_highlight_row_asks_to_open_the_pdf_there(cx: &mut TestAppContext
         split: false,
     }));
 }
+
+/// An editor in the app's root with its keys bound, so a field takes Tab and Return.
+fn open_in_root<'a>(
+    cx: &'a mut TestAppContext,
+    text: &str,
+) -> (Entity<EditorView>, &'a mut VisualTestContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::actions::bind_keys(cx);
+    });
+    let mut editor = None;
+    let (_, cx) = cx.add_window_view(|window, cx| {
+        let style = EditorStyle::default_light();
+        let view = cx.new(|cx| EditorView::new(text, "h0".into(), style, px(WIDTH), window, cx));
+        editor = Some(view.clone());
+        // A window that is not active tells nothing of a lost focus.
+        window.activate_window();
+        gpui_kit::component::Root::new(view, window, cx)
+    });
+    draw(cx);
+    (editor.expect("editor view"), cx)
+}
+
+fn click_on(selector: &'static str, mods: Modifiers, cx: &mut VisualTestContext) {
+    let at = cx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("no {selector}"));
+    press(cx, at.center(), mods, 1);
+    draw(cx);
+}
+
+fn set_cell(path: &str, column: &str, was: &str, typed: &str) -> EditorEvent {
+    EditorEvent::SetCell {
+        path: path.into(),
+        column: column.into(),
+        was: was.into(),
+        typed: typed.into(),
+    }
+}
+
+fn row_paths(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<String> {
+    let rows = cx.update(|_, cx| view.read(cx).query_table_in_view());
+    rows.unwrap_or_default().into_iter().map(|r| r.0).collect()
+}
+
+#[gpui_kit::test]
+fn a_click_on_a_column_head_writes_the_sort_line_as_one_undo_step(cx: &mut TestAppContext) {
+    let src = "x\n```query\ncolumns: title, status\n```\ny";
+    let (view, cx) = open_in_root(cx, src);
+    let notes = vec![query_note("A.md", "done"), query_note("B.md", "todo")];
+    provide_notes(&view, notes, 1, cx);
+    click_on("block-head-1", Modifiers::default(), cx);
+    assert_eq!(
+        text(&view, cx),
+        "x\n```query\ncolumns: title, status\nsort: status\n```\ny"
+    );
+    assert_eq!(row_paths(&view, cx), ["B.md", "A.md"], "todo before done");
+    click_on("block-head-1", Modifiers::default(), cx);
+    assert!(text(&view, cx).contains("\nsort: status desc\n```"));
+    assert_eq!(row_paths(&view, cx), ["A.md", "B.md"]);
+    cx.update(|window, cx| {
+        let f = view.read(cx).focus.clone();
+        window.focus(&f, cx);
+    });
+    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_keystrokes("cmd-z");
+    assert_eq!(text(&view, cx), src);
+}
+
+#[gpui_kit::test]
+fn a_sort_works_on_an_empty_query_and_keeps_the_fence(cx: &mut TestAppContext) {
+    let (view, cx) = open_in_root(cx, "x\n```query\n```\ny");
+    provide_notes(&view, vec![query_note("A.md", "done")], 1, cx);
+    click_on("block-head-0", Modifiers::default(), cx);
+    assert_eq!(text(&view, cx), "x\n```query\nsort: title desc\n```\ny");
+}
+
+#[gpui_kit::test]
+fn a_property_cell_edits_in_place_and_tab_goes_to_the_next_one(cx: &mut TestAppContext) {
+    let src = "x\n```query\ncolumns: title, status, effort\n```\ny";
+    let (view, cx) = open_in_root(cx, src);
+    let log = events(&view, cx);
+    let notes = vec![query_note("A.md", "todo"), query_note("B.md", "done")];
+    provide_notes(&view, notes, 1, cx);
+    let taken = || std::mem::take(&mut *log.borrow_mut());
+
+    click_on("block-cell-0-1", Modifiers::default(), cx);
+    assert_eq!(text(&view, cx), src, "the source stays hidden");
+    cx.simulate_input("doing");
+    cx.simulate_keystrokes("tab");
+    draw(cx);
+    assert_eq!(taken(), [set_cell("A.md", "status", "todo", "doing")]);
+    cx.simulate_input("2h");
+    cx.simulate_keystrokes("tab");
+    draw(cx);
+    assert_eq!(taken(), [set_cell("A.md", "effort", "", "2h")]);
+    cx.simulate_keystrokes("shift-tab shift-tab tab tab");
+    draw(cx);
+    assert_eq!(taken(), [], "a cell with the same text writes nothing");
+    cx.simulate_input("open");
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    assert_eq!(taken(), [set_cell("B.md", "status", "done", "open")]);
+    assert!(editor_focused(&view, cx));
+
+    click_on("block-cell-1-1", Modifiers::default(), cx);
+    cx.simulate_input("lost");
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert_eq!(taken(), [], "Escape drops the text");
+    click_on("block-cell-1-1", Modifiers::default(), cx);
+    cx.simulate_input("kept");
+    click_on("block-cell-0-1", Modifiers::default(), cx);
+    assert_eq!(taken(), [set_cell("B.md", "status", "done", "kept")]);
+    assert_eq!(text(&view, cx), src);
+}
+
+#[gpui_kit::test]
+fn a_click_in_the_text_writes_the_open_cell(cx: &mut TestAppContext) {
+    let (view, cx) = open_in_root(cx, "x\n```query\ncolumns: title, status\n```\ny");
+    let log = events(&view, cx);
+    provide_notes(&view, vec![query_note("A.md", "todo")], 1, cx);
+    click_on("block-cell-0-1", Modifiers::default(), cx);
+    cx.simulate_input("done");
+    let at = spot(&view, 0, cx);
+    press(cx, at, Modifiers::default(), 1);
+    draw(cx);
+    assert_eq!(*log.borrow(), [set_cell("A.md", "status", "todo", "done")]);
+}
+
+#[gpui_kit::test]
+fn a_true_or_false_cell_toggles_and_cmd_click_opens_the_note(cx: &mut TestAppContext) {
+    let (view, cx) = open_in_root(cx, "x\n```query\ncolumns: title, status\n```\ny");
+    let log = events(&view, cx);
+    provide_notes(&view, vec![query_note("A.md", "true")], 1, cx);
+    click_on("block-cell-0-1", Modifiers::default(), cx);
+    click_on("block-cell-0-1", Modifiers::command(), cx);
+    let open = |split| EditorEvent::OpenLink {
+        target: "A.md".into(),
+        split,
+    };
+    click_on("block-cell-0-0", Modifiers::default(), cx);
+    assert_eq!(
+        *log.borrow(),
+        [
+            set_cell("A.md", "status", "true", "false"),
+            open(true),
+            open(false)
+        ]
+    );
+}
+
+#[gpui_kit::test]
+fn show_all_grows_the_table_and_draws_only_the_rows_in_view(cx: &mut TestAppContext) {
+    let src = "x\n```query\ncolumns: title, status\n```\ny";
+    let (view, cx) = open_in_root(cx, src);
+    let notes: Vec<_> = (0..300)
+        .map(|i| query_note(&format!("N{i:03}.md"), "todo"))
+        .collect();
+    provide_notes(&view, notes, 1, cx);
+    let height = |cx: &mut VisualTestContext| {
+        let (_, block, _) = custom_blocks(&view, cx).remove(0);
+        custom_blocks::rendered_height(&block)
+    };
+    let small = height(cx);
+    assert!(cx.debug_bounds("block-row-10").is_none());
+    click_on("block-foot", Modifiers::default(), cx);
+    assert_eq!(height(cx) - small, 290.0 * 24.0);
+    assert!(cx.debug_bounds("block-row-10").is_some());
+    assert!(cx.debug_bounds("block-row-299").is_none(), "out of view");
+
+    click_on("block-head-0", Modifiers::default(), cx);
+    assert_eq!(height(cx) - small, 290.0 * 24.0, "a sort keeps it open");
+    assert_eq!(row_paths(&view, cx)[0], "N299.md");
+
+    click_on("block-cell-3-1", Modifiers::default(), cx);
+    for _ in 0..60 {
+        cx.simulate_keystrokes("tab");
+        draw(cx);
+    }
+    let cell = cx
+        .debug_bounds("block-cell-63-1")
+        .expect("Tab keeps the open cell in view");
+    let bounds = cx.update(|_, cx| view.read(cx).frame.bounds);
+    assert!(cell.top() >= bounds.top() && cell.bottom() <= bounds.bottom());
+    assert!(cx.debug_bounds("block-row-3").is_none());
+}
+
+#[gpui_kit::test]
+fn tab_opens_a_true_cell_and_does_not_swap_it(cx: &mut TestAppContext) {
+    let (view, cx) = open_in_root(cx, "x\n```query\ncolumns: title, effort, status\n```\ny");
+    let log = events(&view, cx);
+    provide_notes(&view, vec![query_note("A.md", "true")], 1, cx);
+    click_on("block-cell-0-1", Modifiers::default(), cx);
+    cx.simulate_keystrokes("tab enter");
+    draw(cx);
+    assert_eq!(*log.borrow(), []);
+    assert!(editor_focused(&view, cx));
+}
+
+#[gpui_kit::test]
+fn a_cell_that_scrolls_out_of_view_is_written_and_gives_the_keyboard_back(cx: &mut TestAppContext) {
+    let tail = "line\n".repeat(200);
+    let src = format!("x\n```query\ncolumns: title, status\n```\n{tail}");
+    let (view, cx) = open_in_root(cx, &src);
+    let log = events(&view, cx);
+    provide_notes(&view, vec![query_note("A.md", "todo")], 1, cx);
+    click_on("block-cell-0-1", Modifiers::default(), cx);
+    cx.simulate_input("done");
+    cx.update(|_, cx| view.update(cx, |v, cx| v.scroll_to_line(150, cx)));
+    draw(cx);
+    draw(cx);
+    assert!(cx.debug_bounds("block-cell-0-1").is_none());
+    assert_eq!(*log.borrow(), [set_cell("A.md", "status", "todo", "done")]);
+    assert!(editor_focused(&view, cx));
+}
+
+#[gpui_kit::test]
+fn a_sort_keeps_the_blank_lines_and_the_text_around_the_fence(cx: &mut TestAppContext) {
+    let (view, cx) = open_in_root(cx, "x\n```query\ntag:a\n\n\n```\ny");
+    provide_notes(&view, vec![], 1, cx);
+    click_on("block-head-1", Modifiers::default(), cx);
+    assert_eq!(
+        text(&view, cx),
+        "x\n```query\ntag:a\nsort: status\n\n\n```\ny"
+    );
+}
+
+#[gpui_kit::test]
+fn a_sort_uses_the_line_breaks_of_the_note(cx: &mut TestAppContext) {
+    let (view, cx) = open_in_root(cx, "x\r\n```query\r\ntag:a\r\n```\r\ny");
+    provide_notes(&view, vec![], 1, cx);
+    click_on("block-head-1", Modifiers::default(), cx);
+    assert_eq!(
+        text(&view, cx),
+        "x\r\n```query\r\ntag:a\r\nsort: status\r\n```\r\ny"
+    );
+}

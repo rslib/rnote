@@ -1,0 +1,288 @@
+//! Query tables in the editor: which show all their rows, the open cell, and the edits of
+//! the fence and of the notes.
+
+use std::collections::HashSet;
+use std::ops::Range;
+
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::prelude::*;
+use gpui_kit::{Context, Entity, Focusable, Subscription, Window, px};
+use rnote_core::{QueryRow, is_property_column, set_query_sort};
+
+use super::custom_blocks::{self, CellStep, RenderedBlock, TableAction};
+use super::{EditorEvent, EditorView, Overlay};
+
+#[derive(Default)]
+pub(super) struct Tables {
+    /// The sources of the tables that show all their rows.
+    pub expanded: HashSet<String>,
+    open: Option<OpenCell>,
+}
+
+struct OpenCell {
+    fence_start: usize,
+    path: String,
+    column: usize,
+    name: String,
+    was: String,
+    input: Entity<InputState>,
+    _blur: Subscription,
+}
+
+impl Tables {
+    /// The note path, column and field of the open cell in the table of `fence_start`.
+    pub fn open_cell(&self, fence_start: usize) -> Option<(String, usize, Entity<InputState>)> {
+        let cell = self
+            .open
+            .as_ref()
+            .filter(|c| c.fence_start == fence_start)?;
+        Some((cell.path.clone(), cell.column, cell.input.clone()))
+    }
+}
+
+/// A query table as the last frame shows it.
+struct Table {
+    /// The bytes between the fence lines.
+    source: Range<usize>,
+    columns: Vec<String>,
+    /// The rows that draw, without those that the footer counts.
+    rows: Vec<QueryRow>,
+    sort: (String, bool),
+}
+
+impl EditorView {
+    pub(super) fn table_action(
+        &mut self,
+        fence_start: usize,
+        action: TableAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if action == TableAction::Cancel {
+            self.tables.open = None;
+            window.focus(&self.focus, cx);
+            cx.notify();
+            return;
+        }
+        let from = self
+            .tables
+            .open
+            .as_ref()
+            .map(|c| (c.path.clone(), c.column));
+        self.commit_cell(cx);
+        let Some(table) = self.table_at(fence_start) else {
+            return;
+        };
+        match action {
+            TableAction::Cancel => {}
+            TableAction::Sort { column } => self.sort_table(&table, column, cx),
+            TableAction::ToggleRows => {
+                let source = self.table_source(&table);
+                if !self.tables.expanded.remove(&source) {
+                    self.tables.expanded.insert(source);
+                }
+            }
+            TableAction::Edit { path, column } => {
+                if self.toggle_cell(&table, &path, column, cx) {
+                    window.focus(&self.focus, cx);
+                } else {
+                    self.open_cell(fence_start, &table, &path, column, window, cx);
+                }
+            }
+            TableAction::Commit { step } => {
+                match from.and_then(|(path, column)| step_cell(&table, &path, column, step)) {
+                    Some((row, column)) => {
+                        let path = table.rows[row].path.clone();
+                        self.open_cell(fence_start, &table, &path, column, window, cx);
+                    }
+                    None => window.focus(&self.focus, cx),
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn table_at(&mut self, fence_start: usize) -> Option<Table> {
+        let fence = self.verbatim_range(fence_start)?;
+        let lang = self.code_fence(&fence)?;
+        let close = self.block_close(&fence, lang.as_deref())?;
+        let (block, _) = self.custom_block(&fence, lang.as_deref())?;
+        let RenderedBlock::Table {
+            columns,
+            rows,
+            sort,
+            expanded,
+            ..
+        } = block
+        else {
+            return None;
+        };
+        let open = self.editor.buffer().line_to_byte(fence.start + 1);
+        Some(Table {
+            source: open..close,
+            columns,
+            rows: rows[..custom_blocks::shown_rows(rows.len(), expanded)].to_vec(),
+            sort,
+        })
+    }
+
+    /// The source of `table` as [`EditorView::custom_block`] reads it.
+    fn table_source(&self, table: &Table) -> String {
+        let source = self.editor.buffer().slice(table.source.clone());
+        let source = source.unwrap_or_default();
+        source.trim_end_matches(['\n', '\r']).to_string()
+    }
+
+    /// Writes the new order into the fence; a second sort by a column turns it around.
+    fn sort_table(&mut self, table: &Table, column: usize, cx: &mut Context<Self>) {
+        let Some(name) = table.columns.get(column) else {
+            return;
+        };
+        let ascending = !(table.sort.0.eq_ignore_ascii_case(name) && table.sort.1);
+        let old = self.table_source(table);
+        let mut text = self.editor.text();
+        let nl = if text.contains("\r\n") { "\r\n" } else { "\n" };
+        // The line break tells `set_query_sort` which kind the note uses.
+        let lines = if old.is_empty() {
+            String::new()
+        } else {
+            format!("{old}{nl}")
+        };
+        let Some(new) = set_query_sort(&lines, name, ascending) else {
+            return;
+        };
+        let new = new.trim_end_matches(nl).to_string();
+        if self.tables.expanded.remove(&old) {
+            self.tables.expanded.insert(new.clone());
+        }
+        let end = table.source.start + old.len();
+        // An empty fence has no line break of its own.
+        let rest = if table.source.is_empty() { nl } else { "" };
+        text.replace_range(table.source.start..end, &format!("{new}{rest}"));
+        self.set_text_in_place(&text, cx);
+    }
+
+    /// Swaps a `true` or `false` cell. False for any other cell.
+    fn toggle_cell(
+        &self,
+        table: &Table,
+        path: &str,
+        column: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let row = table.rows.iter().find(|r| r.path == path);
+        let was = row.and_then(|r| r.cells.get(column)).map(String::as_str);
+        let typed = match was {
+            Some("true") => "false",
+            Some("false") => "true",
+            _ => return false,
+        };
+        cx.emit(EditorEvent::SetCell {
+            path: path.to_string(),
+            column: table.columns[column].clone(),
+            was: was.unwrap_or_default().to_string(),
+            typed: typed.to_string(),
+        });
+        true
+    }
+
+    fn open_cell(
+        &mut self,
+        fence_start: usize,
+        table: &Table,
+        path: &str,
+        column: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = table.rows.iter().position(|r| r.path == path) else {
+            return;
+        };
+        let (Some(name), Some(was)) =
+            (table.columns.get(column), table.rows[row].cells.get(column))
+        else {
+            return;
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).default_value(was.clone()));
+        let blur = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, ev: &InputEvent, window, cx| {
+                if let InputEvent::Blur = ev {
+                    // A cell that scrolled out of view still holds the keyboard.
+                    if input.focus_handle(cx).is_focused(window) {
+                        window.focus(&this.focus, cx);
+                    }
+                    this.commit_cell(cx);
+                    cx.notify();
+                }
+            },
+        );
+        input.update(cx, |i, cx| {
+            i.focus(window, cx);
+            i.select_all(window, cx);
+        });
+        self.show_row(fence_start, row);
+        self.tables.open = Some(OpenCell {
+            fence_start,
+            path: path.to_string(),
+            column,
+            name: name.clone(),
+            was: was.clone(),
+            input,
+            _blur: blur,
+        });
+    }
+
+    /// Scrolls just far enough to have row `row` of the table in view.
+    fn show_row(&mut self, fence_start: usize, row: usize) {
+        let top = self.frame.overlays.iter().find_map(|o| match o {
+            Overlay::CustomBlock {
+                y, fence_start: f, ..
+            } if *f == fence_start => Some(*y),
+            _ => None,
+        });
+        let Some(top) = top else {
+            return;
+        };
+        let rows = custom_blocks::row_span(row);
+        let (start, end) = (top + px(rows.start), top + px(rows.end));
+        if start < px(0.0) {
+            self.offset += start;
+        } else if end > self.frame.bounds.size.height {
+            self.offset += end - self.frame.bounds.size.height;
+        }
+    }
+
+    /// Closes the open cell and asks for the write of what it holds.
+    fn commit_cell(&mut self, cx: &mut Context<Self>) {
+        let Some(cell) = self.tables.open.take() else {
+            return;
+        };
+        let typed = cell.input.read(cx).value().trim().to_string();
+        if typed != cell.was.trim() {
+            cx.emit(EditorEvent::SetCell {
+                path: cell.path,
+                column: cell.name,
+                was: cell.was,
+                typed,
+            });
+        }
+    }
+}
+
+/// The row and column of the property cell a `step` away from `column` of the note `path`.
+fn step_cell(table: &Table, path: &str, column: usize, step: CellStep) -> Option<(usize, usize)> {
+    let columns: Vec<usize> = (0..table.columns.len())
+        .filter(|&c| is_property_column(&table.columns[c]))
+        .collect();
+    let row = table.rows.iter().position(|r| r.path == path)?;
+    let at = row * columns.len() + columns.iter().position(|&c| c == column)?;
+    let to = match step {
+        CellStep::None => None,
+        CellStep::Next => Some(at + 1),
+        CellStep::Previous => at.checked_sub(1),
+    }?;
+    (to < table.rows.len() * columns.len())
+        .then(|| (to / columns.len(), columns[to % columns.len()]))
+}

@@ -3517,3 +3517,107 @@ fn a_highlights_fence_in_a_note_with_no_pdf_says_so(cx: &mut TestAppContext) {
         blocks(&ed, cx) == ["No PDF linked"]
     });
 }
+
+const TASKS: &str = "# Tasks\n\n```query\npath:Work/\ncolumns: title, status, year\n```\n";
+
+/// A vault on disk with the table note open and a note with a `status` and a `year`.
+fn table_vault(cx: &mut TestAppContext) -> (Dir, Entity<EditorView>) {
+    let one = "---\nstatus: todo\nyear: 2024\n---\n# One\n";
+    let d = dir_vault(&[("Tasks.md", TASKS), ("Work/One.md", one)], cx);
+    std::fs::create_dir_all(d.root.join("Work")).unwrap();
+    std::fs::write(d.root.join("Tasks.md"), TASKS).unwrap();
+    std::fs::write(d.root.join("Work/One.md"), one).unwrap();
+    d.ws.update(cx, |w, cx| w.open_note("Tasks.md", cx));
+    draw(d.w, cx);
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "Tasks.md", cx);
+    assert_eq!(table(&ed, cx)[0].1, ["One", "todo", "2024"]);
+    (d, ed)
+}
+
+fn cell(column: &str, was: &str, typed: &str) -> EditorEvent {
+    EditorEvent::SetCell {
+        path: "Work/One.md".into(),
+        column: column.into(),
+        was: was.into(),
+        typed: typed.into(),
+    }
+}
+
+#[gpui_kit::test]
+fn a_cell_edit_writes_a_closed_note_and_leaves_a_changed_one(cx: &mut TestAppContext) {
+    let (d, ed) = table_vault(cx);
+    fake_engine(&d, None, cx);
+    let file = d.root.join("Work/One.md");
+    emit(&ed, cell("year", "2024", "2025"), cx);
+    wait(&d, cx, "the write", |_| {
+        std::fs::read_to_string(&file).unwrap() == "---\nstatus: todo\nyear: 2025\n---\n# One\n"
+    });
+    emit(&ed, cell("year", "2024", "2026"), cx);
+    wait(&d, cx, "the notice", |cx| {
+        notice(&d, cx).is_some_and(|n| n.contains("changed since the table showed it"))
+    });
+    assert!(
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("year: 2025\n")
+    );
+}
+
+#[gpui_kit::test]
+fn a_cell_edit_of_an_open_note_keeps_its_unsaved_text(cx: &mut TestAppContext) {
+    let (d, ed) = table_vault(cx);
+    d.ws.update(cx, |w, cx| w.open_from_list("Work/One.md", true, cx));
+    draw(d.w, cx);
+    let one = d.ws.read_with(cx, |w, _| {
+        let open = w.eds.open.values().find(|e| e.key.1 == "Work/One.md");
+        open.unwrap().view.clone()
+    });
+    let typed = text(&one, cx) + "not saved yet\n";
+    one.update(cx, |e, cx| e.set_text(&typed, cx));
+    emit(&ed, cell("status", "todo", "done"), cx);
+    cx.run_until_parked();
+    let now = text(&one, cx);
+    assert!(now.contains("status: done\n"), "{now}");
+    assert!(now.contains("closed: "), "the task rules hold: {now}");
+    assert!(now.ends_with("not saved yet\n"), "{now}");
+    draw(d.w, cx);
+    draw(d.w, cx);
+    assert_eq!(table(&ed, cx)[0].1, ["One", "done", "2024"]);
+}
+
+#[gpui_kit::test]
+fn a_cell_edit_of_the_note_that_holds_the_table_goes_in_its_text(cx: &mut TestAppContext) {
+    let me = "---\nstatus: open\n---\n```query\ncolumns: title, status\n```\n";
+    let d = dir_vault(&[("Index.md", me)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("Index.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "Index.md", cx);
+    let ev = EditorEvent::SetCell {
+        path: "Index.md".into(),
+        column: "status".into(),
+        was: "open".into(),
+        typed: "shut".into(),
+    };
+    emit(&ed, ev, cx);
+    cx.run_until_parked();
+    assert_eq!(text(&ed, cx), me.replace("open", "shut"));
+}
+
+#[gpui_kit::test]
+fn a_click_on_a_cell_of_the_real_window_takes_text_and_return(cx: &mut TestAppContext) {
+    let (d, _) = table_vault(cx);
+    cx.update(crate::actions::bind_keys);
+    fake_engine(&d, None, cx);
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    press("block-cell-0-2", vcx);
+    redraw(vcx);
+    vcx.simulate_input("1999");
+    vcx.simulate_keystrokes("enter");
+    let file = d.root.join("Work/One.md");
+    wait(&d, cx, "the write", |_| {
+        std::fs::read_to_string(&file)
+            .unwrap()
+            .contains("year: 1999\n")
+    });
+}

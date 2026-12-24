@@ -321,7 +321,7 @@ fn parse_date_marker(inner: &str) -> Option<(bool, String)> {
 }
 
 /// Splits a YAML scalar value and any trailing `# comment`.
-fn split_yaml_comment(val: &str) -> (&str, &str) {
+pub(crate) fn split_yaml_comment(val: &str) -> (&str, &str) {
     let trimmed = val.trim();
     if let Some(first) = trimmed.bytes().next()
         && (first == b'"' || first == b'\'')
@@ -332,7 +332,8 @@ fn split_yaml_comment(val: &str) -> (&str, &str) {
                 escaped = false;
                 continue;
             }
-            if first == b'"' && b == b'\\' {
+            let doubled = first == b'\'' && trimmed[i..].starts_with("''");
+            if doubled || (first == b'"' && b == b'\\') {
                 escaped = true;
             } else if b == first {
                 return (&trimmed[..=i], &trimmed[i + 1..]);

@@ -33,6 +33,11 @@ A citation of a paper is also a backlink of its paper note.
 A block quote with a type marker, such as `> [!note]`, that shows as a styled box.
 _Avoid_: Admonition
 
+**Live table**:
+A table that a `query` fence in a note draws from the properties of the notes that match it.
+An edit of a cell changes the property in its note, and the table itself stores nothing.
+_Avoid_: Database, query block, base
+
 ## Papers
 
 **Paper**:
