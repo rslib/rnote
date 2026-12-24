@@ -3231,20 +3231,20 @@ impl Workspace {
             let was_empty = needed.contains(&source_hash(""));
             let ok = allow || was_empty || trust.allows_any(&root, &needed);
             // The version that runs stays allowed after a restart.
-            let saved = if ok {
-                trust.allow(&root, &needed[0])
-            } else {
-                Ok(())
-            };
-            (ok, saved)
+            let new = (ok && !trust.allows(&root, &needed[0])).then_some(needed[0]);
+            (ok, new)
         });
+        let trust = self.ext.code_trust.clone();
+        let root = self.vault_root(cx);
         cx.spawn(async move |this, cx| {
-            let (ok, saved) = check.await;
+            let (ok, new) = check.await;
             this.update(cx, |w, cx| {
                 if w.ext.left || w.ext.canvas_stops != stops {
                     return;
                 }
-                if let Err(e) = saved {
+                // Saved only here, or it could outlive an answer that was taken back meanwhile.
+                let saved = new.map(|code| trust.allow(&root, &code));
+                if let Some(Err(e)) = saved {
                     w.set_notice(format!("Could not save the answer: {e}"), cx);
                 }
                 if !ok {

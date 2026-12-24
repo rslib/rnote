@@ -461,8 +461,6 @@ struct Watch {
     start: Instant,
     /// The ms at which the turn began, plus one. 0 when no script runs.
     began: AtomicU64,
-    /// Where the turn began when its last poll left jobs that can run at once, else 0.
-    carried: AtomicU64,
     block: AtomicU64,
     fault: AtomicU8,
     wake: Notify,
@@ -473,7 +471,6 @@ impl Watch {
         Self {
             start: Instant::now(),
             began: AtomicU64::new(0),
-            carried: AtomicU64::new(0),
             block: AtomicU64::new(0),
             fault: AtomicU8::new(Fault::None as u8),
             wake: Notify::new(),
@@ -538,16 +535,25 @@ impl Wake for Again {
 struct Turn<F> {
     inner: Pin<Box<F>>,
     watch: Arc<Watch>,
+    /// Where the turn began when its last poll left jobs that can run at once.
+    carried: Option<u64>,
+}
+
+impl<F> Turn<F> {
+    fn new(inner: F, watch: &Arc<Watch>) -> Self {
+        Self {
+            inner: Box::pin(inner),
+            watch: watch.clone(),
+            carried: None,
+        }
+    }
 }
 
 impl<F: Future> Future for Turn<F> {
     type Output = F::Output;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        let began = match self.watch.carried.load(Ordering::Relaxed) {
-            0 => self.watch.now(),
-            carried => carried,
-        };
+        let began = self.carried.unwrap_or_else(|| self.watch.now());
         self.watch.began.store(began, Ordering::Relaxed);
         let again = Arc::new(Again {
             waker: cx.waker().clone(),
@@ -557,8 +563,7 @@ impl<F: Future> Future for Turn<F> {
         let out = self.inner.as_mut().poll(&mut Context::from_waker(&waker));
         self.watch.began.store(0, Ordering::Relaxed);
         let more = out.is_pending() && again.asked.load(Ordering::Relaxed);
-        let carried = if more { began } else { 0 };
-        self.watch.carried.store(carried, Ordering::Relaxed);
+        self.carried = more.then_some(began);
         out
     }
 }
@@ -639,10 +644,7 @@ impl Engine {
                 Ok(())
             })
             .await?;
-        let drive = Turn {
-            inner: Box::pin(runtime.drive()),
-            watch: watch.clone(),
-        };
+        let drive = Turn::new(runtime.drive(), &watch);
         Ok(Self {
             context,
             runtime,
@@ -653,11 +655,7 @@ impl Engine {
     }
 
     async fn with<R: Send>(&self, f: impl for<'js> FnOnce(&Ctx<'js>) -> R + Send) -> R {
-        Turn {
-            inner: Box::pin(self.context.with(|ctx| f(&ctx))),
-            watch: self.watch.clone(),
-        }
-        .await
+        Turn::new(self.context.with(|ctx| f(&ctx)), &self.watch).await
     }
 
     /// Runs what the last call left for later, because `drive` wakes only for host calls.
@@ -672,11 +670,7 @@ impl Engine {
                 }
             }
         };
-        Turn {
-            inner: Box::pin(jobs),
-            watch: watch.clone(),
-        }
-        .await;
+        Turn::new(jobs, watch).await;
     }
 }
 
@@ -771,7 +765,7 @@ fn read_plot(marks: &Array, settings: &str) -> Result<Plot, ReadError> {
     let mut out = Vec::new();
     for m in marks.iter::<Object>() {
         let m = read_mark(&m?, &mut bytes)?;
-        rows = rows.saturating_add(m.rows);
+        rows = rows.saturating_add(m.rows.max(1));
         // A script can reach this call with no check before it.
         if rows > MAX_PLOT_MARKS {
             return Err(ReadError::Plot(format!("the plot has {rows} marks")));

@@ -715,6 +715,21 @@ async fn a_timer_that_was_cleared_out_of_view_does_not_run() {
     c.rt.stop(1);
     c.rt.show(1, true);
     assert!(c.is_still(60).await, "a stopped block has no timers");
+    c.rt.run(
+        1,
+        "setTimeout(() => clearTimeout(b), 30);
+        const b = setTimeout(() => { throw new Error('ran'); }, 60);
+        canvas.plot([]);"
+            .into(),
+    );
+    c.plot().await;
+    c.rt.show(1, false);
+    assert!(c.is_still(150).await);
+    c.rt.show(1, true);
+    assert!(
+        c.is_still(60).await,
+        "the first late timer clears the second"
+    );
 }
 
 #[tokio::test]
@@ -726,4 +741,11 @@ async fn a_huge_count_of_rows_is_an_error() {
         )
         .await;
     assert!(e.contains("1000000000 marks"), "{e}");
+    let e = c
+        .error_of(
+            "const none = { kind: 'dot', rows: 0, opacity: 1, group: false, clicks: false };
+            globalThis.__rnote_canvas.plot(1, 1, new Array(30000).fill(none), '{}');",
+        )
+        .await;
+    assert!(e.contains("20001 marks"), "{e}");
 }

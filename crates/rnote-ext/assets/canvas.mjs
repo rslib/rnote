@@ -30,20 +30,20 @@ globalThis.setTimeout = (run, ms, ...args) => {
   const block = current;
   if (!block) return setTimer(run, ms, ...args);
   const go = () => {
-    block.timers.delete(id);
+    // A stop or a clear takes the id away, also while the timers of a hidden block run late.
+    if (block.dead || !block.timers.delete(id)) return;
     enter(block);
     run(...args);
   };
   const id = setTimer(() => {
-    if (block.shown) return go();
-    block.timers.delete(id);
-    block.timers.set(id, go);
+    if (block.shown) go();
+    else if (block.timers.delete(id)) block.timers.set(id, go);
   }, ms);
   block.timers.set(id, null);
   return id;
 };
 globalThis.clearTimeout = (id) => {
-  for (const block of blocks.values()) block.timers.delete(id);
+  for (const block of blocks.values()) block.timers.delete(Number(id));
   clearTimer(id);
 };
 

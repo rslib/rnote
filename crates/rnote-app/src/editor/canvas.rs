@@ -279,13 +279,14 @@ impl Canvases {
             None => {
                 inner.next += 1;
                 let (id, seen) = (inner.next, inner.frame);
-                let is_empty = source.trim().is_empty();
+                let face = Face::first(source);
+                let is_empty = face == Face::Quiet;
                 inner.blocks.push(Block {
                     id,
                     note_path: note_path.into(),
                     source: source.into(),
                     view,
-                    face: if is_empty { Face::Quiet } else { Face::Loading },
+                    face,
                     drawn: None,
                     scenes: Vec::new(),
                     forgot: 0,
@@ -403,7 +404,7 @@ impl Canvases {
         inner.runtime = None;
         inner.edited.clear();
         for b in &mut inner.blocks {
-            b.face = Face::Loading;
+            b.face = Face::first(&b.source);
             b.forget(inner.draws);
         }
     }
@@ -526,6 +527,17 @@ impl Canvases {
             Face::Plot => "drawn".into(),
         };
         inner.blocks.iter().map(face).collect()
+    }
+}
+
+impl Face {
+    /// What a block shows before it runs. One with no text never runs.
+    fn first(source: &str) -> Self {
+        if source.trim().is_empty() {
+            Self::Quiet
+        } else {
+            Self::Loading
+        }
     }
 }
 
