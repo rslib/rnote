@@ -439,7 +439,7 @@ declare module "rnote" {
     y2: Position<R, PlotNumber>;
   };
 
-  /** With `polar`, `draw` gets a `PlotCircle`, which has no `width` and no `height`. */
+  /** With `polar`, `draw` gets only the fields of a `PlotCircle`. */
   type BarLook<R> = Omit<MarkLook<R, PlotArea & Partial<PlotCircle>>, "fill"> & {
     fill?: PlotPaint<R> | Gradient<PlotPaint<R>>;
   };

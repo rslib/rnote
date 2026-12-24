@@ -425,7 +425,7 @@ fn draw_slots(f: Function, ask: &DrawAsk) -> rquickjs::Result<Option<Drawing>> {
         }
         shapes.push(read_shape(slot as u32, &mut numbers).ok_or_else(bad)?);
     }
-    let colors = out.get("colors")?;
+    let colors = read_texts(&out.get("colors")?)?;
     Ok(Some(Drawing { colors, shapes }))
 }
 
@@ -938,6 +938,23 @@ fn read_mark(m: &Object, bytes: &mut usize) -> Result<Mark, ReadError> {
     })
 }
 
+/// Stops early, because one text can be in the list many times.
+fn read_texts(list: &Array) -> rquickjs::Result<Vec<String>> {
+    let (mut out, mut bytes) = (Vec::new(), 0);
+    for text in list.iter::<String>() {
+        let text = text?;
+        bytes += text.len() + size_of::<String>();
+        if bytes > MAX_PLOT_BYTES {
+            return Err(Exception::throw_range(
+                list.ctx(),
+                "the plot has too much text",
+            ));
+        }
+        out.push(text);
+    }
+    Ok(out)
+}
+
 fn read_column(
     m: &Object,
     name: &str,
@@ -949,7 +966,7 @@ fn read_column(
     };
     let num: Value = c.get("num")?;
     let column = if num.is_undefined() {
-        let names: Vec<String> = c.get("names")?;
+        let names = read_texts(&c.get("names")?)?;
         let index: TypedArray<u32> = c.get("index")?;
         // Safe: no script runs while the slice is borrowed.
         let index = unsafe { index.as_bytes() }.ok_or_else(gone)?;

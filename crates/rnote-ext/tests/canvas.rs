@@ -1008,3 +1008,11 @@ async fn shapes_that_go_around_the_checks_of_the_script_are_an_error() {
         assert_eq!(c.error().await, "draw gave wrong shapes", "{numbers}");
     }
 }
+
+#[tokio::test]
+async fn one_long_text_in_many_rows_is_an_error() {
+    let mut c = canvas(&[]);
+    let source = "const long = 'x'.repeat(4e6);
+        canvas.plot(text([{ x: 1 }], { x: 'x', y: 'x', text: () => long + long }));";
+    assert!(c.error_of(source).await.contains("too much text"));
+}
