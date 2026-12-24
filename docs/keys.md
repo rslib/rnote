@@ -208,6 +208,7 @@ The new note gets what the query asks for, so it shows as a row at once.
 
 The line is not there when no new note is sure to fit, such as with `type:pdf`, a plain word or `prop:key` with no value.
 A `path:` with no `/` at its end counts only when it names a folder that has notes.
+rnote refuses a name that the query keeps out, such as `draft 2` for `-draft`.
 A `limit:` can still hide the new row.
 Tables in a board do not have the line.
 

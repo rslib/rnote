@@ -282,6 +282,21 @@ pub struct NewRow {
     /// Empty for the root of the vault.
     pub folder: String,
     pub text: String,
+    /// The filters that a name can still break.
+    pub keeps_out: Vec<QueryFilter>,
+}
+
+impl NewRow {
+    /// True when the table lists the note once it is at `path`.
+    pub fn fits(&self, path: &str) -> bool {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let note = QueryNote {
+            path: path.into(),
+            title: crate::strip_md(name).into(),
+            ..Default::default()
+        };
+        self.keeps_out.iter().all(|f| matches_filter(&note, f))
+    }
 }
 
 /// The note that the table of `spec` lists once it has a name: in the folder of `path:` and
@@ -290,6 +305,7 @@ pub struct NewRow {
 pub fn new_row(spec: &QuerySpec, notes: &[QueryNote]) -> Option<NewRow> {
     let (mut folder, mut text, mut tags) = (String::new(), String::new(), Vec::new());
     let set = |text: &str, key: &str, node| set_prop_at(text, &[PropStep::Key(key.into())], node);
+    let mut keys: Vec<&String> = Vec::new();
     for filter in &spec.filters {
         match filter {
             QueryFilter::PathPrefix(prefix, false) if prefix.len() > folder.len() => {
@@ -303,6 +319,13 @@ pub fn new_row(spec: &QuerySpec, notes: &[QueryNote]) -> Option<NewRow> {
                 let node = match same {
                     true => typed,
                     false => PropNode::Scalar(PropScalar::Text(value.clone())),
+                };
+                let key = match keys.iter().find(|k| k.eq_ignore_ascii_case(key)) {
+                    Some(same) => same,
+                    None => {
+                        keys.push(key);
+                        key
+                    }
                 };
                 text = set(&text, key, node);
             }
@@ -326,20 +349,27 @@ pub fn new_row(spec: &QuerySpec, notes: &[QueryNote]) -> Option<NewRow> {
         tags: made.tags,
         ..Default::default()
     };
-    // Only the name can still break a filter that keeps a word out.
-    let fits =
-        |f: &QueryFilter| matches!(f, QueryFilter::Text(_, true)) || matches_filter(&note, f);
-    spec.filters
-        .iter()
-        .all(fits)
-        .then_some(NewRow { folder, text })
+    if !spec.filters.iter().all(|f| matches_filter(&note, f)) {
+        return None;
+    }
+    let by_name = |f: &&QueryFilter| {
+        matches!(
+            f,
+            QueryFilter::Text(_, true) | QueryFilter::PathPrefix(_, true)
+        )
+    };
+    Some(NewRow {
+        folder,
+        text,
+        keeps_out: spec.filters.iter().filter(by_name).cloned().collect(),
+    })
 }
 
 /// The folder that `prefix` names, as the vault spells it. One with no `/` at its end can
 /// also be the start of a name, so it counts only when the vault has it.
 fn folder_of(prefix: &str, notes: &[QueryNote]) -> Option<String> {
     let name = prefix.trim_end_matches('/');
-    let ok = |part: &str| !part.is_empty() && !part.starts_with('.');
+    let ok = |part: &str| !part.is_empty() && !part.starts_with('.') && !part.contains('\\');
     if !name.split('/').all(ok) {
         return None;
     }
@@ -1193,8 +1223,24 @@ limit: 9999
             made("Projects/Old", "")
         );
         assert_eq!(row("type:any -type:pdf"), made("", ""));
+        assert_eq!(
+            row("prop:Status=open prop:status=open"),
+            made("", "---\nStatus: open\n---\n")
+        );
         let quoted = row("prop:v=1.0 prop:\"due by\"=\"a: b\"").unwrap().1;
         assert_eq!(crate::parse(&quoted).properties.len(), 2);
+    }
+
+    #[test]
+    fn a_new_row_knows_which_names_its_query_keeps_out() {
+        let row = new_row(
+            &parse_query_spec("path:Projects/ -draft -path:Projects/Old"),
+            &sample_notes(),
+        )
+        .unwrap();
+        assert!(row.fits("Projects/Plan.md"));
+        assert!(!row.fits("Projects/My Draft.md"));
+        assert!(!row.fits("Projects/Older.md"));
     }
 
     #[test]
@@ -1216,6 +1262,9 @@ limit: 9999
             "prop:status=open prop:status=done",
             "prop:status=open -prop:status",
             "tag:work -tag:work",
+            "tag:work -work",
+            "prop:status=open prop:STATUS=done",
+            "path:a\\b/",
         ] {
             let spec = parse_query_spec(src);
             assert_eq!(new_row(&spec, &sample_notes()), None, "{src}");

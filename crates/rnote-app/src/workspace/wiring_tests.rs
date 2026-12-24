@@ -4090,6 +4090,7 @@ fn the_new_note_line_makes_a_note_that_shows_as_a_row(cx: &mut TestAppContext) {
         row: Rc::new(rnote_core::NewRow {
             folder: "Work".into(),
             text: "new\n".into(),
+            keeps_out: vec![rnote_core::QueryFilter::Text("draft".into(), true)],
         }),
         name: name.into(),
     };
@@ -4097,6 +4098,11 @@ fn the_new_note_line_makes_a_note_that_shows_as_a_row(cx: &mut TestAppContext) {
     wait(&d, cx, "the notice", |cx| {
         notice(&d, cx).is_some_and(|n| n.contains("cannot have the name \"a/b\""))
     });
+    emit(&ed, new("My draft"), cx);
+    wait(&d, cx, "the second notice", |cx| {
+        notice(&d, cx).is_some_and(|n| n.contains("keeps out \"My draft\""))
+    });
+    assert!(!d.root.join("Work/My draft.md").exists());
     emit(&ed, new("One"), cx);
     wait(&d, cx, "the refusal", |cx| {
         d.vault.read_with(cx, |v, _| v.error.is_some())

@@ -5554,6 +5554,7 @@ fn new_row(folder: &str, text: &str, name: &str) -> EditorEvent {
         row: Rc::new(rnote_core::NewRow {
             folder: folder.into(),
             text: text.into(),
+            keeps_out: vec![],
         }),
         name: name.into(),
     }

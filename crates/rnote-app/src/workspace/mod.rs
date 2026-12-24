@@ -4952,6 +4952,10 @@ impl Workspace {
                     self.set_notice(format!("A note cannot have the name \"{name}\"."), cx);
                     return;
                 };
+                if !row.fits(&path) {
+                    self.set_notice(format!("The query of this table keeps out \"{name}\"."), cx);
+                    return;
+                }
                 let text = row.text.clone();
                 self.vault
                     .update(cx, |v, cx| v.create(path, text, cx))
