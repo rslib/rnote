@@ -30,6 +30,8 @@ use crate::watch::ExtWatcher;
 
 const MAX_NOTICE_BYTES: usize = 1024;
 const MAX_INSERT_BYTES: usize = 256 * 1024;
+/// How long the first load waits for the watch of the files.
+const WATCH_WAIT: Duration = Duration::from_millis(500);
 /// The time of a call that the window waits for.
 const EVENT_TIMEOUT: Duration = Duration::from_secs(2);
 /// The time of a call that the user started, which can use the network.
@@ -166,7 +168,10 @@ async fn watch_files(shared: Arc<Shared>) {
         let (root, global) = (&shared.config.root, shared.config.global_dir.as_deref());
         let (watcher, mut changes) = match ExtWatcher::start(root, global) {
             Ok(started) => started,
-            Err(e) => return eprintln!("rnote-script: cannot watch the scripts: {e}"),
+            Err(e) => {
+                let _ = shared.asks.send(ask);
+                return eprintln!("rnote-script: cannot watch the scripts: {e}");
+            }
         };
         let _ = shared.asks.send(std::mem::replace(&mut ask, Ask::Files));
         while !watcher.is_stale(root, global) {
@@ -180,6 +185,9 @@ async fn watch_files(shared: Arc<Shared>) {
 
 impl Shared {
     async fn load_all(self: Arc<Self>, mut asked: mpsc::UnboundedReceiver<Ask>) {
+        // The watch comes first, so the first look misses no change. A busy system can start it
+        // late, and then `Ask::Watched` looks again.
+        let _ = tokio::time::timeout(WATCH_WAIT, asked.recv()).await;
         let mut ask = Ask::Reload;
         loop {
             self.look(&ask).await;
@@ -236,7 +244,7 @@ impl Shared {
         if force || tried != Some(found.fingerprint) || was_waiting != waiting {
             self.load(found, waiting, notice, answers).await;
         } else if !matches!(ask, Ask::Watched | Ask::Files) {
-            self.tell(|state| state.notice = None);
+            self.state.send_modify(|_| {});
         }
     }
 
@@ -274,12 +282,14 @@ impl Shared {
             // answer back.
             let loaded = loop {
                 tokio::select! {
-                    loaded = &mut loaded => break loaded,
+                    // An answer that is already here comes before any code runs.
+                    biased;
                     _ = answers.changed() => {
                         if !self.allows(codes.clone()).await {
                             return self.drop_code(lock(&self.loaded));
                         }
                     }
+                    loaded = &mut loaded => break loaded,
                 }
             };
             match loaded {

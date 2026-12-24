@@ -79,8 +79,9 @@ impl Workspace {
         }
     }
 
-    /// Tells the program of the vault through any window that has a connection.
-    fn tell_program(&mut self, what: ToScript, cx: &mut Context<Self>) {
+    /// Tells the program of the vault through any window that has a connection. False when
+    /// none has one.
+    fn tell_program(&mut self, what: ToScript, cx: &mut Context<Self>) -> bool {
         let mut what = Some(what);
         self.each_window(cx, |w, _| {
             if let Some(script) = &w.ext.script
@@ -89,6 +90,7 @@ impl Workspace {
                 script.tell(what);
             }
         });
+        what.is_none()
     }
 
     fn on_script(&mut self, told: ScriptFeed, cx: &mut Context<Self>) {
@@ -99,8 +101,9 @@ impl Workspace {
             ScriptFeed::Connected(script) => {
                 self.ext.script = Some(script);
                 self.tell_shown();
-                // An answer that changed with no connection did not reach the program.
-                self.tell(ToScript::Trust { revoked: false });
+                if let Some(revoked) = self.ext.untold.take() {
+                    self.tell(ToScript::Trust { revoked });
+                }
             }
             ScriptFeed::Event(event) => match *event {
                 ScriptEvent::State(state) => self.on_script_state(*state, cx),
@@ -293,7 +296,9 @@ impl Workspace {
                 all.reopen(true);
             }
         });
-        self.tell_program(ToScript::Trust { revoked }, cx);
+        if !self.tell_program(ToScript::Trust { revoked }, cx) {
+            self.each_window(cx, |w, _| w.ext.untold = Some(revoked));
+        }
     }
 
     /// Runs `f` in each window of this vault, this one included.

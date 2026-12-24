@@ -206,6 +206,11 @@ async fn a_change_loads_and_a_broken_one_keeps_the_code_before_it() {
         (first.load, &first.manifest)
     );
     w.script.command("one", "").await.unwrap();
+    // A window that opens later hears why, also after an answer that changes nothing.
+    w.script.tell(ToScript::Trust { revoked: false });
+    w.state(|s| s.notice.is_some()).await;
+    let late = p.open().state(|_| true).await;
+    assert_eq!(late.notice, broken.notice);
     write(p.vault.path(), "config.ts", &command("two", ""));
     let next = w.state(|s| s.load > first.load).await;
     assert_eq!(next.notice, None);

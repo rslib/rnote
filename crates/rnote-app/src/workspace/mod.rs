@@ -477,6 +477,8 @@ struct ExtState {
     load: Option<u64>,
     /// Why no script runs.
     down: Option<String>,
+    /// An answer that no connection could tell the program, and if it took the trust back.
+    untold: Option<bool>,
     /// Which vaults may use the network.
     trust_store: Option<TrustStore>,
     /// Which scripts of the vault may run.

@@ -4275,3 +4275,26 @@ fn a_window_with_no_connection_takes_the_answer_back_through_another(cx: &mut Te
         ws2.read_with(cx, |w, _| w.code_waits())
     });
 }
+
+#[gpui_kit::test]
+fn an_answer_taken_back_with_no_connection_reaches_the_program_later(cx: &mut TestAppContext) {
+    let d = ext_vault(&[("A.md", "x")], STAMP, cx);
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _in = rt.enter();
+    let (_other, mut events) = cx.update(|cx| in_process::program(&d.root, cx).open());
+    d.ws.update(cx, |w, cx| {
+        w.unlink_scripts();
+        w.revoke_vault_code(cx);
+    });
+    wait(&d, cx, "the other app to hear it", |_| {
+        while let Ok(event) = events.try_recv() {
+            if event == rnote_client::script::ScriptEvent::Revoked {
+                return true;
+            }
+        }
+        false
+    });
+    wait(&d, cx, "the question", |cx| {
+        d.ws.read_with(cx, |w, _| w.code_waits())
+    });
+}
