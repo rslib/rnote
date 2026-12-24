@@ -4283,7 +4283,7 @@ fn an_answer_taken_back_with_no_connection_reaches_the_program_later(cx: &mut Te
     let _in = rt.enter();
     let (_other, mut events) = cx.update(|cx| in_process::program(&d.root, cx).open());
     d.ws.update(cx, |w, cx| {
-        w.unlink_scripts();
+        w.on_script(crate::engine::ScriptFeed::Failed("no engine".into()), cx);
         w.revoke_vault_code(cx);
     });
     wait(&d, cx, "the other app to hear it", |_| {

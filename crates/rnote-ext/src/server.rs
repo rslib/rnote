@@ -63,8 +63,6 @@ struct Window {
 
 /// Why the scripts are looked at again.
 enum Ask {
-    /// The watch of the files began, and a file can have changed since the first look.
-    Watched,
     /// A file changed, which can also be one that the user's own scripts import.
     Files,
     /// The answers of the user changed.
@@ -163,17 +161,16 @@ impl Server {
 
 /// Asks for a look at the scripts when one of their files changes.
 async fn watch_files(shared: Arc<Shared>) {
-    let mut ask = Ask::Watched;
     loop {
         let (root, global) = (&shared.config.root, shared.config.global_dir.as_deref());
         let (watcher, mut changes) = match ExtWatcher::start(root, global) {
             Ok(started) => started,
             Err(e) => {
-                let _ = shared.asks.send(ask);
+                let _ = shared.asks.send(Ask::Files);
                 return eprintln!("rnote-script: cannot watch the scripts: {e}");
             }
         };
-        let _ = shared.asks.send(std::mem::replace(&mut ask, Ask::Files));
+        let _ = shared.asks.send(Ask::Files);
         while !watcher.is_stale(root, global) {
             if changes.recv().await.is_none() {
                 return;
@@ -186,7 +183,7 @@ async fn watch_files(shared: Arc<Shared>) {
 impl Shared {
     async fn load_all(self: Arc<Self>, mut asked: mpsc::UnboundedReceiver<Ask>) {
         // The watch comes first, so the first look misses no change. A busy system can start it
-        // late, and then `Ask::Watched` looks again.
+        // late, and then its `Ask::Files` looks again.
         let _ = tokio::time::timeout(WATCH_WAIT, asked.recv()).await;
         let mut ask = Ask::Reload;
         loop {
@@ -235,7 +232,7 @@ impl Shared {
         };
         let force = match ask {
             Ask::Files => found.global > 0,
-            Ask::Watched | Ask::Trust => false,
+            Ask::Trust => false,
             Ask::Reload => true,
         };
         let was_waiting = self.state.borrow().as_ref().and_then(|s| s.waiting);
@@ -243,7 +240,7 @@ impl Shared {
         let tried = lock(&self.loaded).tried;
         if force || tried != Some(found.fingerprint) || was_waiting != waiting {
             self.load(found, waiting, notice, answers).await;
-        } else if !matches!(ask, Ask::Watched | Ask::Files) {
+        } else if !matches!(ask, Ask::Files) {
             self.state.send_modify(|_| {});
         }
     }

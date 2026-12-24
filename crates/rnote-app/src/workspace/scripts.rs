@@ -93,7 +93,7 @@ impl Workspace {
         what.is_none()
     }
 
-    fn on_script(&mut self, told: ScriptFeed, cx: &mut Context<Self>) {
+    pub(super) fn on_script(&mut self, told: ScriptFeed, cx: &mut Context<Self>) {
         if self.ext.left {
             return;
         }
@@ -103,6 +103,7 @@ impl Workspace {
                 self.tell_shown();
                 if let Some(revoked) = self.ext.untold.take() {
                     self.tell(ToScript::Trust { revoked });
+                    self.each_window(cx, |w, _| w.ext.untold = None);
                 }
             }
             ScriptFeed::Event(event) => match *event {
@@ -296,8 +297,13 @@ impl Workspace {
                 all.reopen(true);
             }
         });
-        if !self.tell_program(ToScript::Trust { revoked }, cx) {
-            self.each_window(cx, |w, _| w.ext.untold = Some(revoked));
+        let told = self.tell_program(ToScript::Trust { revoked }, cx);
+        self.each_window(cx, |w, _| {
+            let revoked = revoked || w.ext.untold == Some(true);
+            w.ext.untold = (!told).then_some(revoked);
+        });
+        if !told && self.ext.down.is_some() {
+            self.link_scripts(false, cx);
         }
     }
 
