@@ -3,7 +3,9 @@
 use std::cmp::Ordering;
 
 use crate::parse::{Note, parse_front_matter};
-use crate::props::{PropNode, PropScalar, parse_front_matter_tree, scalar_from_input};
+use crate::props::{
+    PropNode, PropScalar, PropStep, parse_front_matter_tree, scalar_from_input, set_prop_at,
+};
 use crate::task::{TaskPriority, TaskStatus};
 
 const MIN_LIMIT: usize = 1;
@@ -272,6 +274,82 @@ pub fn set_query_sort(source: &str, column: &str, ascending: bool) -> Option<Str
         }
     }
     (parse_query_spec(&out).sort_by == Some((column.to_string(), ascending))).then_some(out)
+}
+
+/// A note to make from the table of a query, all but its name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewRow {
+    /// Empty for the root of the vault.
+    pub folder: String,
+    pub text: String,
+}
+
+/// The note that the table of `spec` lists once it has a name: in the folder of `path:` and
+/// with the tags and properties that the query asks for. `None` when no name is sure to do,
+/// such as for `type:pdf` or a word. `notes` tell which folders there are.
+pub fn new_row(spec: &QuerySpec, notes: &[QueryNote]) -> Option<NewRow> {
+    let (mut folder, mut text, mut tags) = (String::new(), String::new(), Vec::new());
+    let set = |text: &str, key: &str, node| set_prop_at(text, &[PropStep::Key(key.into())], node);
+    for filter in &spec.filters {
+        match filter {
+            QueryFilter::PathPrefix(prefix, false) if prefix.len() > folder.len() => {
+                folder = folder_of(prefix, notes)?;
+            }
+            QueryFilter::PropEq(key, value, false) => {
+                let typed = PropNode::Scalar(scalar_from_input(value));
+                // YAML reads `1.0` back as 1, so such a value stays text.
+                let read = parse_front_matter(&set("", "v", typed.clone()));
+                let same = read.first().is_some_and(|p| p.value.to_text() == *value);
+                let node = match same {
+                    true => typed,
+                    false => PropNode::Scalar(PropScalar::Text(value.clone())),
+                };
+                text = set(&text, key, node);
+            }
+            QueryFilter::Tag(tag, false) => {
+                tags.push(PropNode::Scalar(PropScalar::Text(tag.clone())));
+            }
+            _ => {}
+        }
+    }
+    if !tags.is_empty() {
+        text = set(&text, "tags", PropNode::List(tags));
+    }
+    let made = crate::parse(&text);
+    let props = made.properties.into_iter();
+    let note = QueryNote {
+        path: match folder.as_str() {
+            "" => ".md".into(),
+            folder => format!("{folder}/.md"),
+        },
+        props: props.map(|p| (p.key, p.value.to_text())).collect(),
+        tags: made.tags,
+        ..Default::default()
+    };
+    // Only the name can still break a filter that keeps a word out.
+    let fits =
+        |f: &QueryFilter| matches!(f, QueryFilter::Text(_, true)) || matches_filter(&note, f);
+    spec.filters
+        .iter()
+        .all(fits)
+        .then_some(NewRow { folder, text })
+}
+
+/// The folder that `prefix` names, as the vault spells it. One with no `/` at its end can
+/// also be the start of a name, so it counts only when the vault has it.
+fn folder_of(prefix: &str, notes: &[QueryNote]) -> Option<String> {
+    let name = prefix.trim_end_matches('/');
+    let ok = |part: &str| !part.is_empty() && !part.starts_with('.');
+    if !name.split('/').all(ok) {
+        return None;
+    }
+    let depth = name.split('/').count();
+    let known = notes.iter().find_map(|n| {
+        let (end, _) = n.path.match_indices('/').nth(depth - 1)?;
+        let folder = &n.path[..end];
+        (folder.to_lowercase() == name.to_lowercase()).then(|| folder.to_string())
+    });
+    known.or_else(|| prefix.ends_with('/').then(|| name.to_string()))
 }
 
 /// The column that draws a small picture of an image or a PDF.
@@ -1089,5 +1167,58 @@ limit: 9999
         );
         assert!(targets("---\nabout: me\n---\n[[x.pdf]]").is_empty());
         assert!(targets("[[x.pdf]]").is_empty());
+    }
+
+    #[test]
+    fn a_new_row_has_what_the_query_asks_for() {
+        let row = |src: &str| {
+            let row = new_row(&parse_query_spec(src), &sample_notes())?;
+            Some((row.folder, row.text))
+        };
+        let made = |folder: &str, text: &str| Some((folder.to_string(), text.to_string()));
+        assert_eq!(row(""), made("", ""));
+        assert_eq!(
+            row(
+                "path:projects/ -prop:status=done prop:status=open prop:year=2024 tag:work tag:#rust\nsort: year"
+            ),
+            made(
+                "Projects",
+                "---\nstatus: open\nyear: 2024\ntags: [work, rust]\n---\n"
+            )
+        );
+        assert_eq!(row("path:Projects"), made("Projects", ""));
+        assert_eq!(row("path:New/Sub/"), made("New/Sub", ""));
+        assert_eq!(
+            row("path:Projects/ path:Projects/Old/ -draft"),
+            made("Projects/Old", "")
+        );
+        assert_eq!(row("type:any -type:pdf"), made("", ""));
+        let quoted = row("prop:v=1.0 prop:\"due by\"=\"a: b\"").unwrap().1;
+        assert_eq!(crate::parse(&quoted).properties.len(), 2);
+    }
+
+    #[test]
+    fn a_query_that_no_new_note_can_fit_has_no_new_row() {
+        for src in [
+            "type:pdf",
+            "type:file",
+            "-type:note",
+            "kernel",
+            "prop:rating",
+            "path:Proj",
+            "path:Projects/Al",
+            "path:Projects/Alpha.md",
+            "path:../",
+            "path:a//b/",
+            "path:.rnote/",
+            "path:Projects/ path:Inbox/",
+            "path:Projects/ -path:projects/",
+            "prop:status=open prop:status=done",
+            "prop:status=open -prop:status",
+            "tag:work -tag:work",
+        ] {
+            let spec = parse_query_spec(src);
+            assert_eq!(new_row(&spec, &sample_notes()), None, "{src}");
+        }
     }
 }
