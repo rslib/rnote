@@ -612,6 +612,7 @@ pub struct DiscoveredExtensions {
     pub scripts: Option<Arc<ModuleFiles>>,
     /// How many of `modules` are the user's own, not the vault's. They come first.
     pub global: usize,
+    /// Covers all text of the vault's scripts, but not what the user's own ones import.
     pub fingerprint: u64,
     pub has_vault_ext: bool,
 }
@@ -621,7 +622,7 @@ impl DiscoveredExtensions {
     pub fn hold_vault_code(&mut self) {
         self.modules.truncate(self.global);
         self.scripts = None;
-        self.fingerprint = fingerprint_modules(&self.modules);
+        self.fingerprint = fingerprint_modules(&self.modules, None);
     }
 }
 
@@ -698,8 +699,11 @@ fn fnv1a_update(hash: &mut u64, bytes: &[u8]) {
     }
 }
 
-fn fingerprint_modules(modules: &[ModuleSource]) -> u64 {
+fn fingerprint_modules(modules: &[ModuleSource], vault_code: Option<&Hash>) -> u64 {
     let mut hash = 0xcbf29ce484222325u64;
+    if let Some(code) = vault_code {
+        fnv1a_update(&mut hash, code.to_string().as_bytes());
+    }
     fnv1a_update(&mut hash, &(modules.len() as u64).to_le_bytes());
     for m in modules {
         fnv1a_update(&mut hash, &(m.name.len() as u64).to_le_bytes());
@@ -1125,7 +1129,7 @@ pub fn discover_extensions(
         }
         kept = Some(scripts);
     }
-    let fingerprint = fingerprint_modules(&modules);
+    let fingerprint = fingerprint_modules(&modules, vault_code.as_ref());
     Ok(DiscoveredExtensions {
         modules,
         vault_code,

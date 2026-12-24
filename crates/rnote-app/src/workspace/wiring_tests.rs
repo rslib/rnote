@@ -2692,6 +2692,27 @@ fn watcher_event_reloads_edited_imported_helper_file(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_file_event_with_no_change_keeps_the_loaded_extensions(cx: &mut TestAppContext) {
+    let d = ext_vault(&[("A.md", "# A\n")], STAMP, cx);
+    let before = d.ws.read_with(cx, |w, _| w.ext_gen);
+    let seen = |cx: &mut TestAppContext| {
+        for _ in 0..40 {
+            draw(d.w, cx);
+            cx.run_until_parked();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        d.ws.read_with(cx, |w, _| w.ext_gen)
+    };
+    d.ws.update(cx, |w, cx| w.refresh_extensions(Refresh::Watched, cx));
+    assert_eq!(seen(cx), before, "the same text does not load again");
+    std::fs::write(d.root.join(".rnote/other.ts"), "export const a = 1;").unwrap();
+    d.ws.update(cx, |w, cx| w.refresh_extensions(Refresh::Watched, cx));
+    wait(&d, cx, "the reload", |cx| {
+        d.ws.read_with(cx, |w, _| w.ext_gen) > before
+    });
+}
+
+#[gpui_kit::test]
 fn ext_command_controls_workspace_layout_and_reads_state(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let d = dir_vault(&[("a.md", "# A\n"), ("b.md", "# B\n")], cx);

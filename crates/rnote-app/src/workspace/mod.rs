@@ -557,6 +557,16 @@ fn plain_config_error(root: &std::path::Path) -> Option<String> {
         .map(|e| e.to_string())
 }
 
+/// When the extensions load again.
+#[derive(Clone, Copy)]
+enum Refresh {
+    /// Only when the text that the fingerprint covers changed.
+    Changed,
+    /// After a file event, which can also be for a file that the user's own scripts import.
+    Watched,
+    All,
+}
+
 /// Runs `f` on the extension runtime's own thread.
 fn on_ext_runtime<T, C, F>(
     handle: &ExtRuntimeHandle,
@@ -900,7 +910,7 @@ impl Workspace {
         };
         ws.sync_workspace_state();
         ws.start_ext_watch(cx);
-        ws.refresh_extensions(false, cx);
+        ws.refresh_extensions(Refresh::Changed, cx);
         ws
     }
 
@@ -913,7 +923,7 @@ impl Workspace {
         if std::mem::take(&mut self.ext.left) {
             self.ext.fingerprint = None;
             self.start_ext_watch(cx);
-            self.refresh_extensions(true, cx);
+            self.refresh_extensions(Refresh::All, cx);
         }
         let me = cx.entity().downgrade();
         // Away from the vault, its tabs' notes may have left the loaded notes.
@@ -1212,7 +1222,7 @@ impl Workspace {
             UiAction::ToggleRightPanel { open } => WorkspaceAction::ToggleRightPanel { open },
             UiAction::ToggleBottomPanel { open } => WorkspaceAction::ToggleBottomPanel { open },
             UiAction::OpenPane { id, split } => WorkspaceAction::OpenPane { id, split },
-            UiAction::ReloadExtensions => return self.refresh_extensions(true, cx),
+            UiAction::ReloadExtensions => return self.refresh_extensions(Refresh::All, cx),
             UiAction::RunCommand { name } => {
                 return if name.is_empty()
                     || name.chars().count() > 128
@@ -2919,7 +2929,7 @@ impl Workspace {
                         if needs_rearm {
                             w.start_ext_watch(cx);
                         }
-                        w.refresh_extensions(true, cx);
+                        w.refresh_extensions(Refresh::Watched, cx);
                         !needs_rearm
                     })
                     .unwrap_or(false);
@@ -2955,8 +2965,8 @@ impl Workspace {
         self.redraw_blocks(cx);
     }
 
-    /// Discovers extensions in the background and reloads only on change or when forced.
-    fn refresh_extensions(&mut self, force: bool, cx: &mut Context<Self>) {
+    /// Discovers extensions in the background and reloads as `refresh` says.
+    fn refresh_extensions(&mut self, refresh: Refresh, cx: &mut Context<Self>) {
         let vault = self.vault.read(cx);
         if let Some(name) = &vault.name {
             let _ = self.ext.vault_name.set(name.clone());
@@ -3011,6 +3021,12 @@ impl Workspace {
                     }
                     Ok(mut discovered) => {
                         w.take_scripts(discovered.scripts.take(), cx);
+                        let force = match refresh {
+                            Refresh::Changed => false,
+                            Refresh::Watched => discovered.global > 0,
+                            Refresh::All => true,
+                        };
+                        // A reload drops the calls that run, so late file events must not cause one.
                         if !force && w.ext.fingerprint == Some(discovered.fingerprint) {
                             return;
                         }
@@ -3035,7 +3051,7 @@ impl Workspace {
     /// Loads the extensions again, their imports included.
     pub fn reload_extensions(&mut self, cx: &mut Context<Self>) {
         self.ext.fingerprint = None;
-        self.refresh_extensions(true, cx);
+        self.refresh_extensions(Refresh::All, cx);
         cx.notify();
     }
 
