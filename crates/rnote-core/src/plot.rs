@@ -1189,12 +1189,13 @@ impl Painter<'_> {
         self.push(form, None, Some(Paint { rgb, alpha }));
     }
 
-    fn slot(&mut self, mark: usize, rows: Vec<u32>, region: Region, rgb: u32) {
+    fn slot(&mut self, mark: usize, rows: Vec<u32>, region: Region, rgb: u32, edge: Option<Paint>) {
         self.scene.slots.push(Slot {
             mark: mark as u32,
             rows,
             region,
             rgb,
+            edge: edge.map(|p| p.rgb),
             at: self.scene.shapes.len(),
         });
     }
@@ -1570,7 +1571,7 @@ fn draw_mark(
                 };
                 let line = edge(row).or_else(|| f.polar.then_some(paper));
                 if m.draws {
-                    paint.slot(at, vec![row as u32], region, rgb);
+                    paint.slot(at, vec![row as u32], region, rgb, line);
                 } else {
                     paint.push_faded(form.clone(), painted(rgb), fade, line);
                 }
@@ -1613,7 +1614,7 @@ fn draw_mark(
                     continue;
                 }
                 if m.draws {
-                    paint.slot(at, rows, Region::Points(points), rgb);
+                    paint.slot(at, rows, Region::Points(points), rgb, None);
                 } else {
                     paint.line(points, 2.0, rgb, alpha);
                 }
@@ -1632,7 +1633,13 @@ fn draw_mark(
                 };
                 let r = r.min(MAX_SIZE);
                 if m.draws {
-                    paint.slot(at, vec![row as u32], Region::circle(x, y, r), rgb);
+                    paint.slot(
+                        at,
+                        vec![row as u32],
+                        Region::circle(x, y, r),
+                        rgb,
+                        edge(row),
+                    );
                 } else {
                     paint.push_faded(Form::Dot { x, y, r }, painted(rgb), fade, edge(row));
                 }
@@ -1665,7 +1672,7 @@ fn draw_mark(
                         continue;
                     };
                     if m.draws {
-                        paint.slot(at, vec![row as u32], region, rgb);
+                        paint.slot(at, vec![row as u32], region, rgb, None);
                     }
                     paint.text(p, text, Anchor::Middle, rgb, alpha);
                     paint.spot(form, at, row);
@@ -1700,7 +1707,13 @@ fn draw_mark(
                     paint.text([x, y - FONT * 0.8], text, Anchor::End, look.muted, alpha);
                 }
                 if m.draws {
-                    paint.slot(at, vec![row as u32], Region::Points(points.clone()), rgb);
+                    paint.slot(
+                        at,
+                        vec![row as u32],
+                        Region::Points(points.clone()),
+                        rgb,
+                        None,
+                    );
                 } else {
                     paint.line(points.clone(), 1.5, rgb, alpha);
                 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::MockHost;
-use rnote_core::plot::{Column, Form, MarkKind, Plot, PlotLook, Scene, layout_plot};
+use rnote_core::plot::{Column, Form, MarkKind, Paint, Plot, PlotLook, Scene, layout_plot};
 use rnote_ext::{
     CanvasEvent, CanvasRuntime, DrawAsk, ExtRuntime, ModuleFiles, ModuleSource, NoopHost, PlotSpot,
 };
@@ -909,6 +909,14 @@ async fn a_wrong_draw_says_what_to_do() {
             "first color of a gradient",
         ),
         (
+            "*draw(box) { canvas.plot(dot([], { x: 1, y: 1 })); }",
+            "can not call canvas.plot",
+        ),
+        (
+            "*draw(box) { yield shape(box, { fill: '#INK' }); }",
+            "fill must be a color",
+        ),
+        (
             "*draw(box) { while (true) yield shape(box); }",
             "too much for one plot",
         ),
@@ -949,4 +957,54 @@ async fn a_draw_with_no_end_stops_and_one_of_an_old_plot_gives_nothing() {
     let (new, _) = c.plot().await;
     assert!(c.rt.draw(ask(seq, &scene)).await.is_none());
     assert!(c.rt.draw(ask(new, &scene)).await.is_some());
+}
+
+#[tokio::test]
+async fn a_shape_with_no_look_has_the_edge_of_its_mark() {
+    let mut c = canvas(&[]);
+    let source = format!(
+        r##"{SALES}
+        const own = {{ *draw(where) {{ yield shape(where, {{ fill: undefined, round: 3 }}); }} }};
+        canvas.plot(bar(sales, {{ x: "month", y: "sold", fill: "#112233", stroke: "#445566", ...own }}), {BARE});"##
+    );
+    let scene = c.scene(&source).await;
+    let bar = &scene.shapes[0];
+    let rgb = |p: Option<Paint>| p.map(|p| p.rgb);
+    assert_eq!(
+        (rgb(bar.fill), rgb(bar.stroke), bar.round),
+        (Some(0x112233), Some(0x445566), 3.0)
+    );
+    let ring = source.replace(", stroke: \"#445566\"", "").replacen(
+        "{ x: { show",
+        "{ polar: true, x: { show",
+        1,
+    );
+    let scene = c.scene(&ring).await;
+    assert_eq!(rgb(scene.shapes[0].stroke), Some(0xFFFFFF));
+}
+
+#[tokio::test]
+async fn shapes_that_go_around_the_checks_of_the_script_are_an_error() {
+    let mut c = canvas(&[]);
+    let numbers = [
+        "[0, 1, 6, 0, 0, NaN, 0, 0, 1, 0, -1, 0, -1, 1, 1, 0]",
+        "[0, 1, 6, 0]",
+        "[0, 9, 0, 0, -1, 0, -1, 1, 1, 0]",
+        "1100000",
+        "new Float64Array(300000).map((_, i) => (i % 10 === 1 ? 2 : 0))",
+    ];
+    for numbers in numbers {
+        c.rt.run(
+            1,
+            format!(
+                "{SALES}globalThis.__rnote_canvas_api.shapes = () => ({{ numbers: new Float64Array({numbers}), colors: ['#fff'] }});
+                canvas.plot(bar(sales, {{ x: 'month', y: 'sold', *draw() {{}} }}));"
+            ),
+        );
+        let (seq, plot) = c.plot().await;
+        let look = PlotLook::new(false, 0, 0, 0, 0);
+        let scene = layout_plot(&plot, 400.0, None, &look).unwrap();
+        assert!(c.rt.draw(ask(seq, &scene)).await.is_none(), "{numbers}");
+        assert_eq!(c.error().await, "draw gave wrong shapes", "{numbers}");
+    }
 }

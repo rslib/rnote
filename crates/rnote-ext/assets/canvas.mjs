@@ -216,37 +216,40 @@ function show(block, drawn, settings) {
   native.plot(block.id, seq, flat.map(encode), JSON.stringify(all));
 }
 
+const hex = (rgb) => `#${rgb.toString(16).padStart(6, "0")}`;
+
 /** The slots that `numbers` holds, each with the place that rnote gives to one shape. */
-function* slotsOf(numbers) {
+function* slotsOf(list, numbers) {
   let i = 0;
   const some = (n) => numbers.subarray(i, (i += n));
   while (i < numbers.length) {
-    const [mark, rgb, count] = some(3);
+    const [mark, rgb, edge, count] = some(4);
     const rows = some(count);
     const [kind, size] = some(2);
     const at = some(size);
-    const color = `#${rgb.toString(16).padStart(6, "0")}`;
+    const color = hex(rgb);
     let where;
     if (kind === 0) {
       where = { x: at[0], y: at[1], width: at[2], height: at[3], color };
     } else if (kind === 1) {
       where = { x: at[0], y: at[1], r: at[2], color };
-      if (at[3] > 0 || at[5] - at[4] < 1) Object.assign(where, { inner: at[3], from: at[4], to: at[5] });
+      if (list[mark].kind !== "dot") Object.assign(where, { inner: at[3], from: at[4], to: at[5] });
     } else {
       const points = [];
       for (let p = 0; p < size; p += 2) points.push({ x: at[p], y: at[p + 1] });
       where = { points, color };
     }
-    yield { mark, rows, where };
+    yield { mark, rows, where, edge: edge < 0 ? undefined : hex(edge) };
   }
 }
 
 /** What a shape with no color of its own gets, which is how the mark looks with no `draw`. */
-function plainLook({ kind, options }, color) {
+function plainLook({ kind, options }, color, edge) {
   if (kind === "line" || kind === "rule") return { stroke: color, width: kind === "line" ? 2 : 1.5 };
   if (kind === "text") return { fill: "#line" };
   const { fill } = options;
-  return { fill: fill instanceof marks.Gradient ? marks.gradient(color, fill.to, fill.angle) : color };
+  const isFade = fill instanceof marks.Gradient;
+  return { fill: isFade ? marks.gradient(color, fill.to, fill.angle) : color, stroke: edge };
 }
 
 /** Runs `draw` of the marks and gives the shapes as numbers, with their colors by place. */
@@ -261,7 +264,7 @@ function ownShapes(list, numbers, frame) {
   };
   let count = 0;
   let slot = 0;
-  for (const { mark, rows, where } of slotsOf(numbers)) {
+  for (const { mark, rows, where, edge } of slotsOf(list, numbers)) {
     const { kind, rows: all, options } = list[mark];
     const row = kind === "line" ? Array.from(rows, (r) => all[r]) : all[rows[0]];
     const drawn = options.draw(where, row, frame);
@@ -274,7 +277,9 @@ function ownShapes(list, numbers, frame) {
       }
       const { fill, stroke } = s.look;
       const look =
-        fill === undefined && stroke === undefined ? { ...plainLook(list[mark], where.color), ...s.look } : s.look;
+        fill === undefined && stroke === undefined
+          ? { ...plainLook(list[mark], where.color, edge), ...s.look }
+          : s.look;
       const fade = look.fill instanceof marks.Gradient ? look.fill : null;
       out.push(slot, s.kind, s.at.length);
       for (const v of s.at) out.push(v);
@@ -321,6 +326,7 @@ function redraw(block) {
 
 function canvasOf(block) {
   const plot = (source, ...rest) => {
+    if (block.drawing) throw new Error("a draw generator can not call canvas.plot");
     // A plot from a function can bring its own state, as `flamegraph` does.
     if (typeof source?.draw === "function" && !refOf(source)) {
       const { state: own, draw: fn, ...settings } = source;
@@ -387,6 +393,8 @@ globalThis.__rnote_canvas_api = {
       shown,
       dead: false,
       dirty: false,
+      /** The `draw` generators run, and a new plot would run them again with no end. */
+      drawing: false,
       waits: false,
       at: -FRAME_MS,
       plots: 0,
@@ -434,12 +442,15 @@ globalThis.__rnote_canvas_api = {
     const list = block?.drawn.get(seq);
     if (!list) return null;
     enter(block);
+    block.drawing = true;
     try {
       return ownShapes(list, numbers, Object.freeze({ x, y, width, height }));
     } catch (error) {
       // A newer draw is on its way, and it may be right.
       if (Math.max(...block.drawn.keys()) > seq) return null;
       throw error;
+    } finally {
+      block.drawing = false;
     }
   },
   /** The text over a row: its `tip`, or its columns that the plot shows. */

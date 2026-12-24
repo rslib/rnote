@@ -57,7 +57,7 @@ impl Region {
                 to,
             } => {
                 let part = f64::from(to - from).clamp(0.0, 1.0);
-                if *r <= 0.0 || part.is_nan() || part <= 0.0 {
+                if r.is_nan() || part.is_nan() || *r <= 0.0 || part <= 0.0 {
                     return None;
                 }
                 let inner = inner.clamp(0.0, *r);
@@ -97,7 +97,7 @@ impl Region {
     fn cut(mut self) -> Self {
         let cut = |v: &mut f32| *v = v.clamp(-FAR, FAR);
         match &mut self {
-            Self::Box { x, y, w, h } => [x, y, w, h].map(cut),
+            Self::Box { x, y, w, h } => [x, y, w, h].into_iter().for_each(cut),
             Self::Circle {
                 x,
                 y,
@@ -105,15 +105,9 @@ impl Region {
                 inner,
                 from,
                 to,
-            } => {
-                [x, y, r, inner, from, to].into_iter().for_each(cut);
-                return self;
-            }
-            Self::Points(points) => {
-                points.iter_mut().flatten().for_each(cut);
-                return self;
-            }
-        };
+            } => [x, y, r, inner, from, to].into_iter().for_each(cut),
+            Self::Points(points) => points.iter_mut().flatten().for_each(cut),
+        }
         self
     }
 }
@@ -126,6 +120,8 @@ pub struct Slot {
     pub rows: Vec<u32>,
     pub region: Region,
     pub rgb: u32,
+    /// The color of the edge.
+    pub edge: Option<u32>,
     /// How many shapes of the scene paint before it.
     pub(super) at: usize,
 }

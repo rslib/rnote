@@ -379,7 +379,13 @@ impl Worker {
 fn draw_slots(f: Function, ask: &DrawAsk) -> rquickjs::Result<Option<Drawing>> {
     let mut numbers = Vec::new();
     for slot in &ask.slots {
-        numbers.extend([slot.mark, slot.rgb, slot.rows.len() as u32].map(f64::from));
+        let edge = slot.edge.map_or(-1.0, f64::from);
+        numbers.extend([
+            slot.mark.into(),
+            slot.rgb.into(),
+            edge,
+            slot.rows.len() as f64,
+        ]);
         numbers.extend(slot.rows.iter().map(|r| f64::from(*r)));
         let (kind, at) = match &slot.region {
             Region::Box { x, y, w, h } => (0.0, vec![*x, *y, *w, *h]),
@@ -408,16 +414,24 @@ fn draw_slots(f: Function, ask: &DrawAsk) -> rquickjs::Result<Option<Drawing>> {
     // Safe: no script runs while the slice is borrowed.
     let numbers = unsafe { numbers.as_bytes() }.ok_or_else(bad)?;
     let (numbers, _) = numbers.as_chunks::<8>();
+    if numbers.len() > 2 * MAX_PLOT_NUMBERS {
+        return Err(bad());
+    }
     let mut numbers = numbers.iter().map(|b| f64::from_ne_bytes(*b));
     let mut shapes = Vec::new();
     while let Some(slot) = numbers.next() {
+        if shapes.len() == MAX_PLOT_MARKS {
+            return Err(bad());
+        }
         shapes.push(read_shape(slot as u32, &mut numbers).ok_or_else(bad)?);
     }
     let colors = out.get("colors")?;
     Ok(Some(Drawing { colors, shapes }))
 }
 
+/// `None` when a number is missing or is not one.
 fn read_shape(slot: u32, numbers: &mut impl Iterator<Item = f64>) -> Option<OwnShape> {
+    let mut numbers = numbers.map_while(|v| (!v.is_nan()).then(|| v.clamp(-1e30, 1e30)));
     let kind = numbers.next()?;
     let size = numbers.next()? as usize;
     let at: Vec<f32> = numbers.by_ref().take(size).map(|v| v as f32).collect();

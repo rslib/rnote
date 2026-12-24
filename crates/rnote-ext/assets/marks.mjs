@@ -11,7 +11,7 @@ const OPTIONS = {
 };
 const NOT_CHANNELS = new Set(["opacity", "tip", "onClick", "place", "draw"]);
 const FADES = ["bar", "rect", "dot"];
-const COLOR = /^#([0-9a-f]{3}|[0-9a-f]{6}|ink|muted|line|paper)$/i;
+const COLOR = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|ink|muted|line|paper)$/;
 
 export const isColor = (v) => typeof v === "string" && v.startsWith("#");
 
@@ -44,7 +44,7 @@ export function gradient(from, to, angle = 180) {
 /** A shape as numbers: `kind` is 0 for a box, 1 for a circle and 2 for points. */
 export class Shape {
   constructor(kind, at, look) {
-    Object.assign(this, { kind, at, look });
+    Object.assign(this, { kind, at: Object.freeze(at), look });
     Object.freeze(this);
   }
 }
@@ -71,7 +71,8 @@ export function shape(where, look = {}) {
     if (v !== undefined) needNumber(`shape: ${name}`, v);
   }
   const num = (name, or) => needNumber(`shape: ${name}`, where[name] ?? or);
-  const own = Object.freeze({ ...look });
+  const set = Object.entries(look).filter(([, v]) => v !== undefined);
+  const own = Object.freeze(Object.fromEntries(set));
   if (where.points !== undefined) {
     const at = [];
     for (const p of rowsOf("shape: points", where.points)) {

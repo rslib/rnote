@@ -56,10 +56,10 @@ An `angle` of 180 goes down, which is the default, and one of 90 goes right.
 
 ## Shapes of your own
 
-`draw` runs once for each row and gets `(where, row, plot)`.
+`draw` runs once for each row that the plot shows, and gets `(where, row, plot)`.
 
 - `where` is the place that rnote gives to the row, with its color in `where.color`.
-- `row` is your row. A `line` runs once for each color, and gets a list of rows.
+- `row` is your row. A `line` runs once for each part with no gap, and gets a list of rows.
 - `plot` is the part of the plot with the marks, as `{ x, y, width, height }`.
 
 All places are in pixels from the top left.
@@ -76,6 +76,7 @@ All places are in pixels from the top left.
 `shape(where, look?)` takes any of these places.
 Points are a line, or an area when they have a `fill`.
 With no `fill` and no `stroke`, the shape looks as the mark does with no `draw`.
+A shape of a `text` gets the color of the lines, so you can read the text on it.
 
 | Look | Sets |
 |---|---|
