@@ -473,8 +473,10 @@ impl Vault {
             let s = self.lock_collab().get_suggestion(id);
             let s = s.ok_or_else(|| Error::NotFound(format!("suggestion {id}")))?;
             let done = self.apply_suggestion(j, &s, &author)?;
-            // A delete and a rename dropped it already.
-            self.drop_suggestion(id);
+            // A delete drops it itself, and keeps it when the file could not go.
+            if matches!(done, Applied::Change(_)) {
+                self.drop_suggestion(id);
+            }
             Ok(done)
         })?;
         let change = match done {

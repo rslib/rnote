@@ -951,7 +951,7 @@ impl Vault {
         &self,
         j: &mut Judged<'_>,
         rel: &str,
-        mut base: Option<Hash>,
+        base: Option<Hash>,
         who: &Who,
         answer: Answer<'_>,
     ) -> Result<Outcome<Deleted>> {
@@ -961,14 +961,13 @@ impl Vault {
             Some(s) => self.read_exact(&s)?.map(|disk| (s, disk)),
             None => None,
         };
+        let cur = self
+            .read_exact(rel)?
+            .ok_or_else(|| Error::NotFound(rel.to_string()))?;
+        if base.is_some_and(|base| base != cur.hash) {
+            return Err(conflict(rel, "the note changed since it was read"));
+        }
         if j.binds() {
-            let cur = self
-                .read_exact(rel)?
-                .ok_or_else(|| Error::NotFound(rel.to_string()))?;
-            if base.is_some_and(|base| base != cur.hash) {
-                return Err(conflict(rel, "the note changed since it was read"));
-            }
-            base = Some(cur.hash);
             let before = j.file(rel, Some(&cur.bytes));
             let ruling = j.rule(ChangeAction::Delete, Some(before), None)?;
             // The highlights of a PDF go with it, so the owner answers for both.
@@ -1004,6 +1003,10 @@ impl Vault {
         }
         if let Some((s, _)) = &sidecar {
             self.full(s)?;
+            // Then they could not come back.
+            if let Some(other) = self.clash(s, Some(s))? {
+                return Err(conflict(s, &format!("{other} already exists")));
+            }
         }
         let group = sidecar
             .is_some()
@@ -1015,7 +1018,7 @@ impl Vault {
             self.keep(&disk.bytes)?;
             side = Some(self.do_delete(s, Some(disk.hash), group, who)?);
         }
-        let (id, failed) = match (self.do_delete(rel, base, group, who), side) {
+        let (id, failed) = match (self.do_delete(rel, Some(cur.hash), group, who), side) {
             (Ok(id), _) => (id, None),
             (Err(e), Some(side)) => (side, Some(e)),
             (Err(e), None) => return Err(e),

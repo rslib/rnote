@@ -1349,10 +1349,14 @@ fn highlights_come_back_when_their_pdf_cannot_go() {
                 .success()
         );
     };
+    let s = suggested(t.v.delete_or_suggest("p.pdf", None, &agent()));
     flag("uchg");
     let gone = t.v.delete("p.pdf", None, &Who::app());
+    let accepted = t.v.accept_suggestion(s.id, &Who::app());
     flag("nouchg");
     gone.unwrap_err();
+    accepted.unwrap_err();
+    assert!(t.v.lock_collab().get_suggestion(s.id).is_some());
     assert_eq!(fs::read(t.path("p.pdf")).unwrap().len(), big.len());
     assert_eq!(t.text(side), "[]");
     t.v.delete("p.pdf", None, &Who::app()).unwrap();
@@ -1384,4 +1388,15 @@ fn a_changed_file_shows_the_reasons_that_hold_for_it_now() {
         matches!(&e, Error::Denied(why) if why.contains("Never.")),
         "{e}"
     );
+}
+
+#[test]
+fn a_delete_of_a_pdf_that_changed_leaves_its_highlights_alone() {
+    let t = T::new(&[("p.pdf", "%PDF"), (".p.pdf.highlights.json", "[]")]);
+    let old = t.h("p.pdf");
+    t.put("p.pdf", "%PDF new");
+    let before = t.records().len();
+    let e = t.v.delete("p.pdf", Some(old), &Who::app()).unwrap_err();
+    assert!(matches!(e, Error::Conflict(_)), "{e}");
+    assert_eq!(t.records().len(), before);
 }
