@@ -1004,6 +1004,7 @@ impl Vault {
         if let Some((s, _)) = &sidecar {
             self.full(s)?;
             // Then they could not come back.
+            self.check_folder_case(s)?;
             if let Some(other) = self.clash(s, Some(s))? {
                 return Err(conflict(s, &format!("{other} already exists")));
             }
@@ -1016,12 +1017,21 @@ impl Vault {
         let mut side = None;
         if let Some((s, disk)) = &sidecar {
             self.keep(&disk.bytes)?;
-            side = Some(self.do_delete(s, Some(disk.hash), group, who)?);
+            match self.do_delete(s, Some(disk.hash), group, who) {
+                Ok(id) => side = Some(id),
+                Err(e) => {
+                    // The file can be gone before the error, and the PDF stays.
+                    if !self.exists_exact(s)? {
+                        self.do_create(s, &disk.bytes, group, who)?;
+                    }
+                    return Err(e);
+                }
+            }
         }
         let (id, failed) = match (self.do_delete(rel, Some(cur.hash), group, who), side) {
             (Ok(id), _) => (id, None),
-            (Err(e), Some(side)) => (side, Some(e)),
-            (Err(e), None) => return Err(e),
+            (Err(e), Some(side)) if self.exists_exact(rel)? => (side, Some(e)),
+            (Err(e), _) => return Err(e),
         };
         if failed.is_none() {
             self.clear_suggestions_for(&[rel]);

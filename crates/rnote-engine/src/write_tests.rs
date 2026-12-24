@@ -1400,3 +1400,33 @@ fn a_delete_of_a_pdf_that_changed_leaves_its_highlights_alone() {
     assert!(matches!(e, Error::Conflict(_)), "{e}");
     assert_eq!(t.records().len(), before);
 }
+
+#[test]
+fn a_delete_that_fails_half_way_leaves_a_pdf_and_its_highlights_together() {
+    let side = ".p.pdf.highlights.json";
+    for (stuck, left) in [(side, true), ("p.pdf", false)] {
+        let t = T::new(&[("p.pdf", "%PDF"), (side, "[]")]);
+        let db = rusqlite::Connection::open(t._dir.path().join("data/history.db")).unwrap();
+        db.execute_batch(&format!(
+            "CREATE TRIGGER stuck BEFORE UPDATE OF seq ON changes \
+             WHEN OLD.path = '{stuck}' AND OLD.kind = 'delete' AND NOT EXISTS \
+             (SELECT 1 FROM changes WHERE path = OLD.path AND id > OLD.id) \
+             BEGIN SELECT RAISE(ABORT, 'stuck'); END"
+        ))
+        .unwrap();
+        t.v.delete("p.pdf", None, &Who::app()).unwrap_err();
+        assert_eq!(t.path("p.pdf").exists(), left, "{stuck}");
+        assert_eq!(t.path(side).exists(), left, "{stuck}");
+    }
+}
+
+#[test]
+fn a_delete_of_a_pdf_names_its_folder_as_the_disk_does() {
+    let t = T::new(&[
+        ("Papers/p.pdf", "%PDF"),
+        ("Papers/.p.pdf.highlights.json", "[]"),
+    ]);
+    t.v.delete("papers/p.pdf", None, &Who::app()).unwrap_err();
+    assert!(t.path("Papers/p.pdf").exists());
+    assert_eq!(t.text("Papers/.p.pdf.highlights.json"), "[]");
+}
