@@ -59,6 +59,10 @@ impl Dirs {
 
     fn start(&self) -> Engine {
         let child = self.command().spawn().unwrap();
+        self.wait(child)
+    }
+
+    fn wait(&self, child: Child) -> Engine {
         let sock = self.run.path().join("engine.sock");
         let until = Instant::now() + WAIT;
         // The socket file exists a moment before the engine listens on it.
@@ -1786,4 +1790,62 @@ async fn ui_command_broadcasts_and_enforces_rules_and_validation() {
     .await;
     assert_eq!(ok_open["ok"], true);
     assert_eq!(ok_open["delivered"], 1);
+}
+
+#[tokio::test]
+async fn the_script_program_starts_again_until_it_crashed_three_times() {
+    let d = Dirs::new();
+    let bin = TempDir::new().unwrap();
+    let (exe, starts) = (bin.path().join("script"), bin.path().join("starts"));
+    // Stays until its file `stop` holds a status to end with, or its folder is gone.
+    let text = format!(
+        "#!/bin/sh\necho \"$2 $3\" >> {0}/starts\necho ready\n\
+         while [ ! -s {0}/stop ]; do [ -e {0} ] || exit 0; sleep 0.02; done\n\
+         code=$(cat {0}/stop); rm {0}/stop; exit $code\n",
+        bin.path().display()
+    );
+    std::fs::write(&exe, text).unwrap();
+    std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let mut command = d.command();
+    let child = command.env("RNOTE_SCRIPT", &exe).spawn().unwrap();
+    let e = d.wait(child);
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    let count = || std::fs::read_to_string(&starts).unwrap().lines().count();
+    let stop = |code: &str| {
+        std::fs::write(bin.path().join("stop"), code).unwrap();
+        let until = Instant::now() + WAIT;
+        while bin.path().join("stop").exists() {
+            assert!(Instant::now() < until, "the program did not stop");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let start = |again| Op::Script { again };
+
+    let err = c.call_as::<Value>(vault, Some("bot"), &start(false)).await;
+    assert!(matches!(err, Err(CallError::Engine(e)) if e.kind == ErrorKind::Denied));
+
+    let first = call(&mut c, vault, None, start(false)).await;
+    assert_eq!(call(&mut c, vault, None, start(false)).await, first);
+    let line = std::fs::read_to_string(&starts).unwrap();
+    assert_eq!(
+        line,
+        format!("{name} {}\n", first["socket"].as_str().unwrap())
+    );
+
+    // An end with no error is no crash.
+    stop("0");
+    for starts in 2..=4 {
+        call(&mut c, vault, None, start(false)).await;
+        assert_eq!(count(), starts);
+        stop("3");
+    }
+    let err = c.call_as::<Value>(vault, None, &start(false)).await;
+    let err = err.unwrap_err().to_string();
+    assert!(err.contains("Reload extensions"), "got: {err}");
+    assert_eq!(count(), 4);
+    call(&mut c, vault, None, start(true)).await;
+    assert_eq!(count(), 5);
 }

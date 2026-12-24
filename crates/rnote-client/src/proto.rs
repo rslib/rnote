@@ -163,6 +163,18 @@ pub enum Op {
     PaperPdf {
         key: String,
     },
+    /// App-only: the socket of the vault's `rnote-script`, as a [`ScriptReply`]. Starts the
+    /// program when it does not run.
+    Script {
+        /// The user asked for it, so earlier crashes do not count.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        again: bool,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScriptReply {
+    pub socket: std::path::PathBuf,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]

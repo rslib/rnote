@@ -1,5 +1,7 @@
 //! The shapes that a script draws in place of those of a mark.
 
+use serde::{Deserialize, Serialize};
+
 use std::f64::consts::TAU;
 
 use super::{ARC_STEP, Fade, Form, Paint, PlotLook, Scene, Shape, named, theme};
@@ -8,7 +10,7 @@ use super::{ARC_STEP, Fade, Form, Paint, PlotLook, Scene, Shape, named, theme};
 const FAR: f32 = 1e5;
 
 /// A part of the plot in px.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Region {
     Box {
         x: f32,
@@ -113,7 +115,7 @@ impl Region {
 }
 
 /// The place of a shape that the script draws.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Slot {
     pub mark: u32,
     /// One row, or all rows of a line.
@@ -127,7 +129,7 @@ pub struct Slot {
 }
 
 /// One shape of a script. The colors are places in [`Drawing::colors`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OwnShape {
     pub slot: u32,
     pub region: Region,
@@ -141,7 +143,7 @@ pub struct OwnShape {
 }
 
 /// What a script drew for the slots of a scene, in their order.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Drawing {
     pub colors: Vec<String>,
     pub shapes: Vec<OwnShape>,

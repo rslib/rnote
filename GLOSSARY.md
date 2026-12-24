@@ -122,6 +122,11 @@ The one background process that owns the vaults, the index and the note history.
 The app and the MCP server are clients of the engine.
 _Avoid_: Daemon, server, backend
 
+**Script program**:
+The process `rnote-script`, which runs the scripts and the canvas blocks of one vault for its windows.
+The engine starts it, and it ends when no window needs it.
+_Avoid_: Plugin host, worker, sandbox
+
 **Snapshot**:
 A saved copy of one note at one moment, kept in the note history.
 _Avoid_: Backup, version

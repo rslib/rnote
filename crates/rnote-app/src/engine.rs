@@ -3,10 +3,12 @@
 //! through futures and channels that the UI executor awaits.
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rnote_client::proto::{ErrorKind, Event, Op};
+use rnote_client::proto::{ErrorKind, Event, Op, ScriptReply};
+use rnote_client::script::{Script, ScriptEvent};
 use rnote_client::{CallError, Client};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -16,6 +18,9 @@ use tokio::task::JoinHandle;
 
 /// How long a dropped event stream waits before it connects again.
 const RESUBSCRIBE_AFTER: Duration = Duration::from_secs(1);
+/// How long a window waits before it connects to the scripts again, and how often.
+const RESCRIPT_AFTER: Duration = Duration::from_millis(200);
+const RESCRIPT_TRIES: usize = 10;
 
 #[derive(Debug, Clone, thiserror::Error)]
 #[error("{message}")]
@@ -98,6 +103,37 @@ pub enum Feed {
     Event(Event),
     /// The stream ended; no record comes until the next `Connected`.
     Dropped,
+}
+
+/// What the connection to the scripts of a vault delivers.
+#[derive(Debug)]
+pub enum ScriptFeed {
+    Connected(Script),
+    Event(Box<ScriptEvent>),
+    /// The program stopped. A new `Connected` or `Failed` follows.
+    Dropped,
+    /// Why the scripts do not run. The feed ends.
+    Failed(String),
+}
+
+type ScriptLine = (Script, mpsc::UnboundedReceiver<ScriptEvent>);
+/// An `Ok(Err(_))` is worth another try, such as when the program ended between the answer of
+/// the engine and the connection.
+type Opening = Result<std::io::Result<ScriptLine>, String>;
+pub type OpenScripts = Pin<Box<dyn Future<Output = Opening> + Send>>;
+
+/// Asks the engine for the scripts of `vault` and connects to them.
+async fn open_scripts(vault: &str, again: bool) -> Opening {
+    let mut engine = match Client::connect_or_spawn().await {
+        Ok(engine) => engine,
+        Err(e) => return Ok(Err(e)),
+    };
+    let op = Op::Script { again };
+    match engine.call_as::<ScriptReply>(Some(vault), None, &op).await {
+        Ok(reply) => Ok(Script::connect(&reply.socket).await),
+        Err(CallError::Engine(e)) => Err(e.message),
+        Err(CallError::Unsent(e) | CallError::Io(e)) => Ok(Err(e)),
+    }
 }
 
 impl Engine {
@@ -190,6 +226,63 @@ impl Engine {
                     }
                 }
                 tokio::time::sleep(RESUBSCRIBE_AFTER).await;
+            }
+        });
+        (Watch { task }, rx)
+    }
+
+    /// Connects a window to the scripts of `vault`, and again each time their program stops.
+    /// `again` starts a program that crashed too often.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn scripts(
+        &self,
+        vault: &str,
+        again: bool,
+    ) -> (Watch, mpsc::UnboundedReceiver<ScriptFeed>) {
+        let vault = vault.to_string();
+        let mut again = again;
+        self.follow_scripts(move || {
+            let (vault, again) = (vault.clone(), std::mem::take(&mut again));
+            Box::pin(async move { open_scripts(&vault, again).await })
+        })
+    }
+
+    pub fn follow_scripts(
+        &self,
+        mut open: impl FnMut() -> OpenScripts + Send + 'static,
+    ) -> (Watch, mpsc::UnboundedReceiver<ScriptFeed>) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let task = self.rt.spawn(async move {
+            let mut tries = 0;
+            loop {
+                match open().await {
+                    Err(why) => {
+                        let _ = tx.send(ScriptFeed::Failed(why));
+                        return;
+                    }
+                    Ok(Err(e)) => {
+                        tries += 1;
+                        if tries == RESCRIPT_TRIES {
+                            let _ = tx.send(ScriptFeed::Failed(e.to_string()));
+                            return;
+                        }
+                    }
+                    Ok(Ok((script, mut events))) => {
+                        tries = 0;
+                        if tx.send(ScriptFeed::Connected(script)).is_err() {
+                            return;
+                        }
+                        while let Some(event) = events.recv().await {
+                            if tx.send(ScriptFeed::Event(Box::new(event))).is_err() {
+                                return;
+                            }
+                        }
+                        if tx.send(ScriptFeed::Dropped).is_err() {
+                            return;
+                        }
+                    }
+                }
+                tokio::time::sleep(RESCRIPT_AFTER).await;
             }
         });
         (Watch { task }, rx)

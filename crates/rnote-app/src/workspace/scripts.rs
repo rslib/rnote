@@ -1,0 +1,570 @@
+//! The window's side of the vault's scripts: the connection to `rnote-script`, the answers
+//! about which code may run and the canvas blocks.
+
+use rnote_client::script::{ScriptEvent, ScriptState, ToScript};
+
+use super::*;
+use crate::editor::canvas::CanvasRuntime;
+use crate::engine::ScriptFeed;
+
+/// Which code of the vault may run, and which vaults may use the network.
+#[cfg(not(test))]
+pub(super) fn trust(_root: &std::path::Path, _cx: &mut App) -> (CodeTrust, Option<TrustStore>) {
+    (
+        CodeTrust::new(CodeTrust::default_path()),
+        TrustStore::default_path().map(TrustStore::new),
+    )
+}
+
+#[cfg(test)]
+pub(super) use in_process::trust;
+
+impl Workspace {
+    /// Connects to the scripts of the vault, once the engine knows its name. `again` also
+    /// starts a program that crashed too often.
+    pub(super) fn link_scripts(&mut self, again: bool, cx: &mut Context<Self>) {
+        if self.ext.left {
+            return;
+        }
+        #[cfg(not(test))]
+        let link = {
+            let name = self.vault.read(cx).name.clone();
+            let engine = cx.global::<crate::vault::EngineHandle>().0.clone();
+            name.map(|name| engine.scripts(&name, again))
+        };
+        #[cfg(test)]
+        let link = in_process::link(&self.vault_root(cx), again, cx);
+        let Some((watch, mut feed)) = link else {
+            if cfg!(test) {
+                // A test vault with no scripts has nothing to wait for.
+                self.ext.code_read = true;
+                self.ext.ready.send_replace(true);
+            }
+            return;
+        };
+        self.ext.ready.send_replace(false);
+        self.ext.down = None;
+        self.ext.script = None;
+        self.ext.link = Some(cx.spawn(async move |this, cx| {
+            let _watch = watch;
+            while let Some(told) = feed.recv().await {
+                if this.update(cx, |w, cx| w.on_script(told, cx)).is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub(super) fn unlink_scripts(&mut self) {
+        self.ext.link = None;
+        self.ext.script = None;
+        self.ext.load = None;
+        self.ext.down = None;
+    }
+
+    pub(super) fn tell_shown(&self) {
+        self.tell(ToScript::Window {
+            note: self.ext.note.clone(),
+            state: self.ext.panes.clone(),
+        });
+    }
+
+    fn tell(&self, what: ToScript) {
+        if let Some(script) = &self.ext.script {
+            script.tell(what);
+        }
+    }
+
+    fn on_script(&mut self, told: ScriptFeed, cx: &mut Context<Self>) {
+        if self.ext.left {
+            return;
+        }
+        match told {
+            ScriptFeed::Connected(script) => {
+                self.ext.script = Some(script);
+                self.tell_shown();
+            }
+            ScriptFeed::Event(event) => match *event {
+                ScriptEvent::State(state) => self.on_script_state(*state, cx),
+                ScriptEvent::Ui(command) => self.on_ext_command(command, cx),
+                ScriptEvent::Canvas { run, event } => {
+                    if run == self.ext.canvas_stops
+                        && let Some(all) = &self.ext.blocks.canvases
+                    {
+                        all.on_event(event);
+                        self.redraw_blocks(cx);
+                    }
+                }
+            },
+            ScriptFeed::Dropped => {
+                self.ext.script = None;
+                self.ext.load = None;
+                self.ext.code = None;
+                self.ext.code_read = false;
+                self.stop_canvases();
+                self.ext.ready.send_replace(false);
+            }
+            ScriptFeed::Failed(why) => {
+                self.ext.script = None;
+                self.ext.load = None;
+                self.ext.waiting_code = None;
+                self.clear_ext(cx);
+                self.set_notice(format!("Scripts do not run: {why}"), cx);
+                self.ext.down = Some(why);
+                self.ext.code_read = false;
+                self.take_code(None, cx);
+                self.ext.ready.send_replace(true);
+            }
+        }
+    }
+
+    fn on_script_state(&mut self, state: ScriptState, cx: &mut Context<Self>) {
+        if let Some(notice) = state.notice {
+            self.set_notice(notice, cx);
+        }
+        if self.ext.waiting_code != state.waiting {
+            self.ext.waiting_code = state.waiting;
+            cx.notify();
+        }
+        self.take_code(state.code, cx);
+        if self.ext.load.replace(state.load) != Some(state.load) {
+            if state.manifest == ExtManifest::default() {
+                self.clear_ext(cx);
+            } else {
+                self.take_manifest(state.manifest, cx);
+            }
+        }
+        self.ext.ready.send_replace(true);
+    }
+
+    fn clear_ext(&mut self, cx: &mut Context<Self>) {
+        let had_any =
+            self.ext.blocks.config_ts.is_some() || self.ext_manifest != ExtManifest::default();
+        if !had_any {
+            return;
+        }
+        self.ext.requests = None;
+        self.ext.blocks = BlockConfig {
+            canvases: self.ext.blocks.canvases.take(),
+            ..BlockConfig::default()
+        };
+        self.ext_manifest = ExtManifest::default();
+        self.ext.slashes = Arc::default();
+        self.ext_gen = self.ext_gen.wrapping_add(1);
+        let root = self.vault_root(cx);
+        crate::theme::clear_ext_patch_for(cx, &root);
+        crate::actions::clear_ext_keymap_for(cx, &root);
+        self.vault
+            .update(cx, |v, cx| v.set_config(VaultConfig::default(), cx));
+        self.redraw_blocks(cx);
+    }
+
+    /// Loads the extensions again, their imports included.
+    pub fn reload_extensions(&mut self, cx: &mut Context<Self>) {
+        self.tell(ToScript::Reload);
+        self.each_window(cx, |w, cx| {
+            if w.ext.script.is_none() {
+                w.link_scripts(true, cx);
+            }
+        });
+        cx.notify();
+    }
+
+    /// True once the scripts of the vault registered something.
+    #[cfg(test)]
+    pub fn has_extensions(&self) -> bool {
+        self.ext.blocks.config_ts.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn vault_network_trusted(&self, cx: &App) -> bool {
+        let root = self.vault_root(cx);
+        let store = self.ext.trust_store.as_ref();
+        store.is_some_and(|store| store.is_trusted(&root))
+    }
+
+    /// Lets the scripts of this vault use the network (`Http`).
+    pub fn trust_vault_network(&mut self, cx: &mut Context<Self>) {
+        let done = "Network access (Http) enabled for this vault.";
+        self.set_network(TrustStore::trust, done, cx);
+    }
+
+    /// Takes the network (`Http`) away from the scripts of this vault.
+    pub fn untrust_vault_network(&mut self, cx: &mut Context<Self>) {
+        let done = "Network access (Http) disabled for this vault.";
+        self.set_network(TrustStore::untrust, done, cx);
+    }
+
+    fn set_network(
+        &mut self,
+        change: impl FnOnce(&TrustStore, &std::path::Path) -> Result<(), ExtError>,
+        done: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let root = self.vault_root(cx);
+        let saved = match &self.ext.trust_store {
+            // `rnote-script` reads the file for each request.
+            Some(store) => change(store, &root),
+            None => Err(ExtError::Io("there is no config folder".into())),
+        };
+        match saved {
+            Ok(()) => self.set_notice(done.into(), cx),
+            Err(e) => self.set_notice(format!("Could not save the answer: {e}"), cx),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_waits(&self) -> bool {
+        self.ext.waiting_code.is_some()
+    }
+
+    /// Runs the vault's scripts as they are now; with `always`, also after they change.
+    pub fn allow_vault_code(&mut self, always: bool, cx: &mut Context<Self>) {
+        let root = self.vault_root(cx);
+        let trust = &self.ext.code_trust;
+        let saved = match self.ext.waiting_code {
+            _ if always => trust.allow_always(&root),
+            Some(code) => trust.allow(&root, &code),
+            None => return,
+        };
+        self.after_code_answer(saved, "This vault's scripts may run.", cx);
+    }
+
+    /// Stops the vault's scripts until the user allows them again.
+    pub fn revoke_vault_code(&mut self, cx: &mut Context<Self>) {
+        let root = self.vault_root(cx);
+        self.each_window(cx, |w, _| w.ext.code_trust.end_epoch());
+        let saved = self.ext.code_trust.revoke(&root);
+        if saved.is_ok() {
+            self.each_window(cx, |w, cx| {
+                w.ext.load = None;
+                w.clear_ext(cx);
+                w.halt_canvases();
+            });
+        }
+        self.after_code_answer(saved, "This vault's scripts no longer run.", cx);
+    }
+
+    fn after_code_answer(
+        &mut self,
+        saved: Result<(), ExtError>,
+        done: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = saved {
+            self.set_notice(format!("Could not save the answer: {e}"), cx);
+            return;
+        }
+        self.set_notice(done.into(), cx);
+        let trust = self.ext.code_trust.clone();
+        self.each_window(cx, |w, cx| {
+            w.ext.code_trust.end_epoch();
+            w.ext.code_trust = trust.clone();
+            if w.ext.down.is_some() {
+                w.take_code(None, cx);
+            } else if let Some(all) = &w.ext.blocks.canvases
+                && w.ext.waiting_code.is_none()
+            {
+                all.reopen(true);
+            }
+        });
+        self.tell(ToScript::Trust);
+    }
+
+    /// Runs `f` in each window of this vault, this one included.
+    pub(super) fn each_window(
+        &mut self,
+        cx: &mut Context<Self>,
+        mut f: impl FnMut(&mut Workspace, &mut Context<Workspace>),
+    ) {
+        let others: Vec<Entity<Workspace>> = self
+            .vault
+            .read(cx)
+            .windows()
+            .filter(|w| w.entity_id() != self.id)
+            .collect();
+        for other in others {
+            other.update(cx, &mut f);
+        }
+        f(self, cx);
+    }
+
+    /// Takes the version of the vault's scripts that may run. Canvas blocks import from them.
+    fn take_code(&mut self, code: Option<rnote_core::Hash>, cx: &mut Context<Self>) {
+        let first = !std::mem::replace(&mut self.ext.code_read, true);
+        let is_new = self.ext.code != code;
+        self.ext.code = code;
+        let Some(all) = self.ext.blocks.canvases.clone() else {
+            return;
+        };
+        if is_new {
+            self.stop_canvases();
+        }
+        all.reopen(!first && !is_new);
+        self.redraw_blocks(cx);
+    }
+
+    fn stop_canvases(&mut self) {
+        self.ext.canvas_stops += 1;
+        if let Some(all) = &self.ext.blocks.canvases {
+            all.set_runtime(None);
+        }
+    }
+
+    pub(super) fn halt_canvases(&mut self) {
+        self.stop_canvases();
+        self.ext.code = None;
+        self.ext.code_read = false;
+        if let Some(all) = &self.ext.blocks.canvases {
+            all.halt();
+        }
+    }
+
+    pub(super) fn on_canvas_ask(&mut self, ask: CanvasAsk, cx: &mut Context<Self>) {
+        // The first read of the scripts asks for each block again.
+        if self.ext.left || !self.ext.code_read {
+            return;
+        }
+        let Some(all) = self.ext.blocks.canvases.clone() else {
+            return;
+        };
+        let (id, allow) = match ask {
+            CanvasAsk::Open(id) => (id, false),
+            CanvasAsk::Allow(id) => (id, true),
+            CanvasAsk::Layout(job) => {
+                let work = cx.background_executor().clone();
+                cx.spawn(async move |this, cx| {
+                    let mut laid = work.spawn(async move { job.run() }).await;
+                    let drawing = match laid.ask().and_then(|ask| all.draw(ask)) {
+                        Some(drawing) => drawing.await,
+                        None => None,
+                    };
+                    if let Some(drawing) = drawing {
+                        laid = work.spawn(async move { laid.fill(drawing) }).await;
+                    }
+                    this.update(cx, |w, cx| {
+                        all.on_laid_out(laid);
+                        w.redraw_blocks(cx);
+                    })
+                    .ok();
+                })
+                .detach();
+                return;
+            }
+        };
+        let Some((note_path, source)) = all.block(id) else {
+            return;
+        };
+        if let Some(NoteBody::Text(text, _)) = self.vault.read(cx).notes.get(&note_path) {
+            all.drop_old(&note_path, text);
+        }
+        let root = self.vault_root(cx);
+        let trust = self.ext.code_trust.clone();
+        let Some(source) = source else {
+            self.run_canvas(id, cx);
+            self.redraw_blocks(cx);
+            return;
+        };
+        let needed = all.needed(&source);
+        let stops = self.ext.canvas_stops;
+        let epoch = trust.epoch();
+        let check = cx.background_executor().spawn(async move {
+            let was_empty = needed.contains(&source_hash(""));
+            let ok = allow || was_empty || trust.allows_any(&root, &needed);
+            // The version that runs stays allowed after a restart.
+            let from = (!allow && !was_empty).then_some(&needed[..]);
+            let saved = if ok {
+                trust.follow(&root, &needed[0], from, epoch)
+            } else {
+                Ok(())
+            };
+            (ok, saved)
+        });
+        cx.spawn(async move |this, cx| {
+            let (ok, saved) = check.await;
+            this.update(cx, |w, cx| {
+                if w.ext.left || w.ext.canvas_stops != stops {
+                    return;
+                }
+                if let Err(e) = saved {
+                    w.set_notice(format!("Could not save the answer: {e}"), cx);
+                }
+                if !ok {
+                    all.wait_for_user(id);
+                } else {
+                    w.run_canvas(id, cx);
+                }
+                w.redraw_blocks(cx);
+                if allow && ok {
+                    w.each_window(cx, |w, _| {
+                        if let Some(all) = &w.ext.blocks.canvases {
+                            all.reopen(true);
+                        }
+                    });
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Runs the block.
+    fn run_canvas(&mut self, id: u64, cx: &mut Context<Self>) {
+        let Some(all) = self.ext.blocks.canvases.clone() else {
+            return;
+        };
+        if self.ext.waiting_code.is_some() && all.uses_lib(id) {
+            let why = "This uses a script of .rnote/lib, so allow this vault's scripts first";
+            return all.fail(id, why.into());
+        }
+        if !all.has_runtime() {
+            if let Some(why) = &self.ext.down {
+                return all.fail(id, format!("scripts do not run: {why}"));
+            }
+            let Some(script) = self.ext.script.clone() else {
+                // The first state of the scripts asks for each block again.
+                self.ext.code_read = false;
+                if self.ext.link.is_none() {
+                    self.link_scripts(true, cx);
+                }
+                return;
+            };
+            let run = self.ext.canvas_stops;
+            all.set_runtime(Some(CanvasRuntime { script, run }));
+        }
+        all.run(id);
+    }
+}
+
+/// The scripts of a test, which run in its process.
+#[cfg(test)]
+pub(crate) mod in_process {
+    use std::path::Path;
+    use std::sync::{Arc, Mutex};
+
+    use rnote_client::script::Script;
+    use rnote_ext::{ExtError, HostFuture, Server, ServerConfig, VaultBackend};
+    use tokio::net::UnixStream;
+    use tokio::sync::mpsc::UnboundedReceiver;
+
+    use super::*;
+    use crate::engine::Watch;
+    use crate::vault::EngineHandle;
+
+    #[derive(Default)]
+    pub struct TestScripts(HashMap<PathBuf, Program>);
+
+    impl gpui_kit::Global for TestScripts {}
+
+    pub struct Program {
+        pub code: CodeTrust,
+        pub network: Option<TrustStore>,
+        pub global_dir: Option<PathBuf>,
+        /// Why the engine does not start the program.
+        pub refused: Arc<Mutex<Option<String>>>,
+        server: Arc<Mutex<Option<Server>>>,
+    }
+
+    impl Program {
+        pub fn crash(&self) {
+            self.server.lock().unwrap().take();
+        }
+    }
+
+    struct NoVault;
+
+    impl VaultBackend for NoVault {
+        fn read(&self, path: String) -> HostFuture<'_, String> {
+            Box::pin(async { Err(ExtError::NotFound(path)) })
+        }
+
+        fn write(&self, path: String, _: String) -> HostFuture<'_, ()> {
+            Box::pin(async { Err(ExtError::NotFound(path)) })
+        }
+
+        fn create(&self, path: String, _: String) -> HostFuture<'_, ()> {
+            Box::pin(async { Err(ExtError::NotFound(path)) })
+        }
+
+        fn list(&self, _: Option<String>) -> HostFuture<'_, Vec<String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn query(&self, _: Option<Value>) -> HostFuture<'_, Value> {
+            Box::pin(async { Ok(json!([])) })
+        }
+    }
+
+    pub fn program<'a>(root: &Path, cx: &'a mut App) -> &'a mut Program {
+        let all = &mut cx.default_global::<TestScripts>().0;
+        all.entry(root.into()).or_insert_with(|| {
+            let code = CodeTrust::new(None);
+            code.allow_always(root).ok();
+            Program {
+                code,
+                network: None,
+                global_dir: None,
+                refused: Arc::default(),
+                server: Arc::default(),
+            }
+        })
+    }
+
+    pub fn trust(root: &Path, cx: &mut App) -> (CodeTrust, Option<TrustStore>) {
+        let program = program(root, cx);
+        (program.code.clone(), program.network.clone())
+    }
+
+    /// `None` for a vault with no scripts, so most tests run no program.
+    pub fn link(
+        root: &Path,
+        again: bool,
+        cx: &mut App,
+    ) -> Option<(Watch, UnboundedReceiver<ScriptFeed>)> {
+        if !again && !root.join(".rnote").exists() {
+            return None;
+        }
+        let engine = cx.global::<EngineHandle>().0.clone();
+        let program = program(root, cx);
+        let (refused, server) = (program.refused.clone(), program.server.clone());
+        let (code, network) = (program.code.clone(), program.network.clone());
+        let (root, global_dir) = (PathBuf::from(root), program.global_dir.clone());
+        Some(engine.follow_scripts(move || {
+            let config = ServerConfig {
+                root: root.clone(),
+                global_dir: global_dir.clone(),
+                code: code.clone(),
+                network: network.clone(),
+                vault: Arc::new(NoVault),
+            };
+            let (refused, server) = (refused.clone(), server.clone());
+            Box::pin(async move {
+                if let Some(why) = refused.lock().unwrap().clone() {
+                    return Err(why);
+                }
+                let mut server = server.lock().unwrap();
+                let server = server.get_or_insert_with(|| Server::start(config));
+                Ok(UnixStream::pair().map(|(ours, theirs)| {
+                    server.serve(theirs);
+                    Script::open(ours)
+                }))
+            })
+        }))
+    }
+
+    /// Changes what the scripts of the vault may do and starts them again.
+    pub fn change(ws: &Entity<Workspace>, f: impl FnOnce(&mut Program), cx: &mut App) {
+        ws.update(cx, |w, cx| {
+            let root = w.vault_root(cx);
+            let program = program(&root, cx);
+            f(program);
+            program.server = Arc::default();
+            w.each_window(cx, |w, cx| {
+                let root = w.vault_root(cx);
+                (w.ext.code_trust, w.ext.trust_store) = trust(&root, cx);
+                w.unlink_scripts();
+                w.link_scripts(true, cx);
+            });
+        });
+    }
+}

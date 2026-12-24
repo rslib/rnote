@@ -810,19 +810,19 @@ async fn user_error_containing_timed_out_is_not_classified_as_timeout() {
         fn vault_list(&self, _: Option<String>) -> HostFuture<'_, Vec<String>> {
             Box::pin(async { Ok(Vec::new()) })
         }
-        fn editor_open(&self, _: String) -> HostFuture<'_, ()> {
+        fn editor_open(&self, _window: u64, _: String) -> HostFuture<'_, ()> {
             Box::pin(async { Ok(()) })
         }
-        fn editor_insert(&self, _: String) -> HostFuture<'_, ()> {
+        fn editor_insert(&self, _window: u64, _: String) -> HostFuture<'_, ()> {
             Box::pin(async { Ok(()) })
         }
-        fn editor_active_note(&self) -> HostFuture<'_, Option<String>> {
+        fn editor_active_note(&self, _window: u64) -> HostFuture<'_, Option<String>> {
             Box::pin(async { Ok(None) })
         }
         fn http_request(&self, _: HttpRequest) -> HostFuture<'_, HttpResponse> {
             Box::pin(async { Err(ExtError::Host("remote host timed out".into())) })
         }
-        fn ui_notice(&self, _: String) -> HostFuture<'_, ()> {
+        fn ui_notice(&self, _window: u64, _: String) -> HostFuture<'_, ()> {
             Box::pin(async { Ok(()) })
         }
         fn storage_get(&self, _: String) -> HostFuture<'_, Option<Value>> {
@@ -975,19 +975,19 @@ impl ExtHost for SlowWriteHost {
     fn vault_list(&self, _folder: Option<String>) -> HostFuture<'_, Vec<String>> {
         Box::pin(async { Ok(Vec::new()) })
     }
-    fn editor_open(&self, _path: String) -> HostFuture<'_, ()> {
+    fn editor_open(&self, _window: u64, _path: String) -> HostFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
-    fn editor_insert(&self, _text: String) -> HostFuture<'_, ()> {
+    fn editor_insert(&self, _window: u64, _text: String) -> HostFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
-    fn editor_active_note(&self) -> HostFuture<'_, Option<String>> {
+    fn editor_active_note(&self, _window: u64) -> HostFuture<'_, Option<String>> {
         Box::pin(async { Ok(None) })
     }
     fn http_request(&self, _req: HttpRequest) -> HostFuture<'_, HttpResponse> {
         Box::pin(async { Err(ExtError::Host("denied".into())) })
     }
-    fn ui_notice(&self, _message: String) -> HostFuture<'_, ()> {
+    fn ui_notice(&self, _window: u64, _message: String) -> HostFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
     fn storage_get(&self, _key: String) -> HostFuture<'_, Option<serde_json::Value>> {

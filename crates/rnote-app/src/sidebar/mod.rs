@@ -37,7 +37,7 @@ use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::{Vault, VaultEvent, followed};
 use crate::workspace::Workspace;
 use recent::Item;
-use rnote_ext::PanelSide;
+use rnote_client::script::PanelSide;
 use tree::{Row, RowKind};
 
 const EXT_SECTION_H: f32 = 240.0;

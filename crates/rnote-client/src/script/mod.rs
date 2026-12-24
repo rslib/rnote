@@ -1,0 +1,11 @@
+//! The scripts of a vault run in a program of their own, `rnote-script`. This is what the app
+//! needs to talk to it.
+
+mod client;
+mod types;
+mod wire;
+
+pub use client::{Script, ScriptEvent, read_line, write_lines};
+pub use rnote_core::{CustomBlockOutput, VaultConfig};
+pub use types::*;
+pub use wire::*;

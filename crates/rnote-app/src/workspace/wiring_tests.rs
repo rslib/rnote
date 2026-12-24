@@ -13,8 +13,9 @@ use gpui_kit::{
     VisualTestContext, WindowHandle,
 };
 use rnote_client::proto::{ChangeRecord, Event, Presence, Suggestion, UiAction};
-use rnote_ext::{ModuleSource, PanelSide, StatusAlign};
+use rnote_client::script::{PanelSide, StatusAlign};
 
+use super::scripts::in_process;
 use super::windows::{draw, setup_at, window_at};
 use super::*;
 use crate::editor::canvas::Canvases;
@@ -2228,7 +2229,8 @@ fn wait(
 ) {
     cx.executor().allow_parking();
     for _ in 0..1000 {
-        // A frame looks at the config file again.
+        // Starts the scripts once the vault has some.
+        d.vault.update(cx, |_, cx| cx.notify());
         d.ws.update(cx, |_, cx| cx.notify());
         draw(d.w, cx);
         cx.run_until_parked();
@@ -2238,6 +2240,15 @@ fn wait(
         std::thread::sleep(Duration::from_millis(5));
     }
     panic!("timed out waiting for {what}: {:?}", notice(d, cx));
+}
+
+/// Asks `trust` which scripts may run, with the user's own scripts in `global`.
+fn answer_with(d: &Dir, trust: CodeTrust, global: &Path, cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let answer = |p: &mut in_process::Program| {
+        (p.code, p.global_dir) = (trust, Some(global.into()));
+    };
+    cx.update(|cx| in_process::change(&d.ws, answer, cx));
 }
 
 fn write_ext_config(root: &Path, setup: &str) {
@@ -2473,12 +2484,12 @@ fn closing_a_vault_keeps_the_extension_look_of_another(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
-fn plain_vault_starts_lazily_without_spawning_ext_runtime(cx: &mut TestAppContext) {
+fn a_vault_takes_its_first_script_and_forgets_its_last_one(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let d = dir_vault(&[("A.md", "# A\n")], cx);
     draw(d.w, cx);
     cx.run_until_parked();
-    assert!(!d.ws.read_with(cx, |w, _| w.has_ext_runtime()));
+    assert!(!d.ws.read_with(cx, |w, _| w.has_extensions()));
 
     let ext_dir = d.root.join(".rnote/extensions");
     std::fs::create_dir_all(&ext_dir).unwrap();
@@ -2496,7 +2507,7 @@ fn plain_vault_starts_lazily_without_spawning_ext_runtime(cx: &mut TestAppContex
     d.ws.update(cx, |w, cx| w.reload_extensions(cx));
     wait(&d, cx, "lazy runtime start", |cx| {
         d.ws.read_with(cx, |w, _| {
-            w.has_ext_runtime() && w.ext_commands() == ["hello"]
+            w.has_extensions() && w.ext_commands() == ["hello"]
         })
     });
     assert!(d.root.join(".rnote/rnote.d.ts").is_file());
@@ -2506,7 +2517,7 @@ fn plain_vault_starts_lazily_without_spawning_ext_runtime(cx: &mut TestAppContex
     d.ws.update(cx, |w, cx| w.reload_extensions(cx));
     wait(&d, cx, "runtime drop when empty", |cx| {
         d.ws.read_with(cx, |w, _| {
-            !w.has_ext_runtime() && w.ext_commands().is_empty()
+            !w.has_extensions() && w.ext_commands().is_empty()
         })
     });
 }
@@ -2530,12 +2541,8 @@ fn vault_scripts_wait_for_the_answer_and_ask_again_after_a_change(cx: &mut TestA
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("config.ts"), script(name)).unwrap();
     }
-    let trust = crate::ext::CodeTrust::default();
-    for ws in [&d.ws, &ws2] {
-        ws.update(cx, |w, cx| {
-            w.set_code_trust(trust.clone(), global.path(), cx);
-        });
-    }
+    let trust = CodeTrust::default();
+    answer_with(&d, trust, global.path(), cx);
     let both = |cx: &mut TestAppContext, waits: bool, commands: &[&str]| {
         [&d.ws, &ws2].iter().all(|ws| {
             ws.read_with(cx, |w, _| {
@@ -2552,9 +2559,7 @@ fn vault_scripts_wait_for_the_answer_and_ask_again_after_a_change(cx: &mut TestA
     });
 
     std::fs::write(d.root.join(".rnote/config.ts"), script("two")).unwrap();
-    for ws in [&d.ws, &ws2] {
-        ws.update(cx, |w, cx| w.reload_extensions(cx));
-    }
+    d.ws.update(cx, |w, cx| w.reload_extensions(cx));
     wait(&d, cx, "the question again", |cx| both(cx, true, &["mine"]));
 
     cx.update_window(d.w.into(), |_, window, cx| {
@@ -2571,7 +2576,7 @@ fn vault_scripts_wait_for_the_answer_and_ask_again_after_a_change(cx: &mut TestA
     assert!(
         [&d.ws, &ws2]
             .iter()
-            .all(|ws| ws.read_with(cx, |w, _| !w.has_ext_runtime()))
+            .all(|ws| ws.read_with(cx, |w, _| !w.has_extensions()))
     );
     wait(&d, cx, "no vault script", |cx| both(cx, true, &["mine"]));
 }
@@ -2581,17 +2586,16 @@ fn vault_network_trust_toggles_http_access(cx: &mut TestAppContext) {
     let trust_dir = tempfile::tempdir().unwrap();
     let trust_path = trust_dir.path().join("trusted-vaults.json");
     let d = dir_vault(&[("A.md", "# A\n")], cx);
-    d.ws.update(cx, |w, cx| {
-        w.set_trust_store(Some(crate::ext::TrustStore::new(trust_path.clone())), cx);
-    });
-    assert!(!d.ws.read_with(cx, |w, _| w.vault_network_trusted()));
+    let store = TrustStore::new(trust_path.clone());
+    cx.update(|cx| in_process::change(&d.ws, |p| p.network = Some(store), cx));
+    assert!(!d.ws.read_with(cx, |w, cx| w.vault_network_trusted(cx)));
 
     cx.update_window(d.w.into(), |_, window, cx| {
         window.dispatch_action(Box::new(crate::actions::TrustVaultNetwork), cx);
     })
     .unwrap();
-    assert!(d.ws.read_with(cx, |w, _| w.vault_network_trusted()));
-    assert!(crate::ext::TrustStore::new(trust_path.clone()).is_trusted(&d.root));
+    assert!(d.ws.read_with(cx, |w, cx| w.vault_network_trusted(cx)));
+    assert!(TrustStore::new(trust_path.clone()).is_trusted(&d.root));
     assert!(
         notice(&d, cx).is_some_and(|n| n.contains("enabled")),
         "got: {:?}",
@@ -2602,8 +2606,8 @@ fn vault_network_trust_toggles_http_access(cx: &mut TestAppContext) {
         window.dispatch_action(Box::new(crate::actions::UntrustVaultNetwork), cx);
     })
     .unwrap();
-    assert!(!d.ws.read_with(cx, |w, _| w.vault_network_trusted()));
-    assert!(!crate::ext::TrustStore::new(trust_path).is_trusted(&d.root));
+    assert!(!d.ws.read_with(cx, |w, cx| w.vault_network_trusted(cx)));
+    assert!(!TrustStore::new(trust_path).is_trusted(&d.root));
     assert!(
         notice(&d, cx).is_some_and(|n| n.contains("disabled")),
         "got: {:?}",
@@ -2615,29 +2619,27 @@ fn vault_network_trust_toggles_http_access(cx: &mut TestAppContext) {
 fn revoking_network_trust_disables_all_windows_of_the_vault(cx: &mut TestAppContext) {
     let trust_dir = tempfile::tempdir().unwrap();
     let trust_path = trust_dir.path().join("trusted-vaults.json");
-    let store = crate::ext::TrustStore::new(trust_path);
+    let store = TrustStore::new(trust_path);
     let d1 = dir_vault(&[("A.md", "# A\n")], cx);
     let path = d1.root.to_str().unwrap().to_string();
     let (_w2, ws2) = window_at(&path, cx);
-    d1.ws
-        .update(cx, |w, cx| w.set_trust_store(Some(store.clone()), cx));
-    ws2.update(cx, |w, cx| w.set_trust_store(Some(store), cx));
-    assert!(!d1.ws.read_with(cx, |w, _| w.vault_network_trusted()));
-    assert!(!ws2.read_with(cx, |w, _| w.vault_network_trusted()));
+    cx.update(|cx| in_process::change(&d1.ws, |p| p.network = Some(store), cx));
+    assert!(!d1.ws.read_with(cx, |w, cx| w.vault_network_trusted(cx)));
+    assert!(!ws2.read_with(cx, |w, cx| w.vault_network_trusted(cx)));
 
     cx.update_window(d1.w.into(), |_, window, cx| {
         window.dispatch_action(Box::new(crate::actions::TrustVaultNetwork), cx);
     })
     .unwrap();
-    assert!(d1.ws.read_with(cx, |w, _| w.vault_network_trusted()));
-    assert!(ws2.read_with(cx, |w, _| w.vault_network_trusted()));
+    assert!(d1.ws.read_with(cx, |w, cx| w.vault_network_trusted(cx)));
+    assert!(ws2.read_with(cx, |w, cx| w.vault_network_trusted(cx)));
 
     cx.update_window(d1.w.into(), |_, window, cx| {
         window.dispatch_action(Box::new(crate::actions::UntrustVaultNetwork), cx);
     })
     .unwrap();
-    assert!(!d1.ws.read_with(cx, |w, _| w.vault_network_trusted()));
-    assert!(!ws2.read_with(cx, |w, _| w.vault_network_trusted()));
+    assert!(!d1.ws.read_with(cx, |w, cx| w.vault_network_trusted(cx)));
+    assert!(!ws2.read_with(cx, |w, cx| w.vault_network_trusted(cx)));
 }
 
 #[gpui_kit::test]
@@ -2662,7 +2664,6 @@ fn watcher_event_reloads_edited_imported_helper_file(cx: &mut TestAppContext) {
     .unwrap();
     d.ws.update(cx, |w, cx| {
         w.open_note("A.md", cx);
-        w.start_ext_watch(cx);
         w.reload_extensions(cx);
     });
     draw(d.w, cx);
@@ -2709,10 +2710,9 @@ fn a_file_event_with_no_change_keeps_the_loaded_extensions(cx: &mut TestAppConte
         }
         d.ws.read_with(cx, |w, _| w.ext_gen)
     };
-    d.ws.update(cx, |w, cx| w.refresh_extensions(Refresh::Watched, cx));
+    write_ext_config(&d.root, STAMP);
     assert_eq!(seen(cx), before, "the same text does not load again");
     std::fs::write(d.root.join(".rnote/other.ts"), "export const a = 1;").unwrap();
-    d.ws.update(cx, |w, cx| w.refresh_extensions(Refresh::Watched, cx));
     wait(&d, cx, "the reload", |cx| {
         d.ws.read_with(cx, |w, _| w.ext_gen) > before
     });
@@ -2843,8 +2843,8 @@ fn pane_text(d: &Dir, cx: &mut TestAppContext) -> Option<String> {
     cx.read(|cx| {
         let view = d.ws.read(cx).ext_pane_views().next()?;
         match view.read(cx).node()? {
-            rnote_ext::UiNode::Col { children, .. } => match children.first()? {
-                rnote_ext::UiNode::Text { text, .. } => Some(text.clone()),
+            rnote_client::script::UiNode::Col { children, .. } => match children.first()? {
+                rnote_client::script::UiNode::Text { text, .. } => Some(text.clone()),
                 _ => None,
             },
             _ => None,
@@ -3018,10 +3018,7 @@ fn ui_command_from_engine_drives_workspace_layout_and_ext_commands(cx: &mut Test
         });"#,
     )
     .unwrap();
-    d.ws.update(cx, |w, cx| {
-        w.ext.watcher = None;
-        w.open_note("A.md", cx);
-    });
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
     let path = d.root.to_str().unwrap().to_string();
     let (_w2, ws2) = window_at(&path, cx);
     wait(&d, cx, "second window loaded extensions", |cx| {
@@ -3036,14 +3033,10 @@ fn ui_command_from_engine_drives_workspace_layout_and_ext_commands(cx: &mut Test
     wait(&d, cx, "main window loaded extensions", |cx| {
         d.ws.read_with(cx, |w, _| w.ext_commands() == ["hello"])
     });
-    std::fs::write(&helper, r#"export const name: string = "hello2";"#).unwrap();
-    for _ in 0..20 {
-        draw(d.w, cx);
-    }
-    assert!(d.ws.read_with(cx, |w, _| w.ext_commands() == ["hello"]));
+    let before = d.ws.read_with(cx, |w, _| w.ext_gen);
     send(UiAction::ReloadExtensions, cx);
     wait(&d, cx, "extensions reloaded", |cx| {
-        d.ws.read_with(cx, |w, _| w.ext_commands() == ["hello2"])
+        d.ws.read_with(cx, |w, _| w.ext_gen) > before
     });
 
     send(
@@ -3072,7 +3065,7 @@ fn ui_command_from_engine_drives_workspace_layout_and_ext_commands(cx: &mut Test
 
     send(
         UiAction::RunCommand {
-            name: "hello2".into(),
+            name: "hello".into(),
         },
         cx,
     );
@@ -3848,11 +3841,9 @@ fn a_canvas_block_runs_after_run_and_after_the_users_own_edits_only(cx: &mut Tes
     let global = tempfile::tempdir().unwrap();
     let note = canvas_note(ONE_BAR);
     let d = dir_vault(&[("A.md", &note)], cx);
-    let trust = crate::ext::CodeTrust::default();
-    d.ws.update(cx, |w, cx| {
-        w.set_code_trust(trust, global.path(), cx);
-        w.open_note("A.md", cx);
-    });
+    let trust = CodeTrust::default();
+    answer_with(&d, trust, global.path(), cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
     wait(&d, cx, "the question", |cx| faces(&d, cx) == ["asks"]);
     click_on("canvas-run", &d, cx);
     wait(&d, cx, "the plot", |cx| faces(&d, cx) == ["drawn"]);
@@ -3895,11 +3886,9 @@ fn a_canvas_block_runs_after_run_and_after_the_users_own_edits_only(cx: &mut Tes
 fn a_block_typed_in_an_empty_fence_runs_until_the_trust_is_taken_back(cx: &mut TestAppContext) {
     let global = tempfile::tempdir().unwrap();
     let d = dir_vault(&[("A.md", &canvas_note(""))], cx);
-    let trust = crate::ext::CodeTrust::default();
-    d.ws.update(cx, |w, cx| {
-        w.set_code_trust(trust, global.path(), cx);
-        w.open_note("A.md", cx);
-    });
+    let trust = CodeTrust::default();
+    answer_with(&d, trust, global.path(), cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
     wait(&d, cx, "the empty block", |cx| faces(&d, cx) == ["quiet"]);
     let ed = editor(&d, 0, "A.md", cx);
     ed.update(cx, |e, cx| {
@@ -4043,11 +4032,9 @@ fn a_view_of_a_query_draws_the_rows_with_a_function_of_lib(cx: &mut TestAppConte
           bar(rows, { x: "title", y: "score" });"#,
     )
     .unwrap();
-    let trust = crate::ext::CodeTrust::default();
-    d.ws.update(cx, |w, cx| {
-        w.set_code_trust(trust, global.path(), cx);
-        w.open_note("A.md", cx);
-    });
+    let trust = CodeTrust::default();
+    answer_with(&d, trust, global.path(), cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
     wait(&d, cx, "the reason", |cx| {
         faces(&d, cx)
             .iter()
@@ -4156,7 +4143,10 @@ fn a_daily_note_asked_before_the_config_loads_goes_to_its_folder(cx: &mut TestAp
     let d = dir_vault(&[("A.md", "# A\n")], cx);
     write_ext_config(&d.root, r#"yield* daily({ dir: "journal" });"#);
     d.w.update(cx, |_, window, cx| {
-        d.ws.update(cx, |w, cx| w.open_daily_note(window, cx));
+        d.ws.update(cx, |w, cx| {
+            w.reload_extensions(cx);
+            w.open_daily_note(window, cx);
+        });
     })
     .unwrap();
     // The test has no engine, so the notice says where the note goes.
@@ -4166,26 +4156,17 @@ fn a_daily_note_asked_before_the_config_loads_goes_to_its_folder(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-fn a_load_that_ended_counts_when_the_next_one_fails(cx: &mut TestAppContext) {
+fn a_load_that_fails_keeps_the_config_before_it(cx: &mut TestAppContext) {
     let d = ext_vault(&[("A.md", "# A\n")], STAMP, cx);
-    let module = |body: &str| ModuleSource {
-        name: "config.ts".into(),
-        source: format!(
-            r#"import {{ command, daily, Effect }} from "rnote";
-            export default function* () {{ {body} }}"#
-        ),
-        base_dir: None,
-        files: None,
-    };
-    let slow = module(
-        r#"yield* Effect.sleep(100);
-        yield* daily({ dir: "log" });
-        yield* command("second", () => {});"#,
+    write_ext_config(
+        &d.root,
+        r#"yield* daily({ dir: "log" });
+        yield* command("second", function* () {});"#,
     );
-    d.ws.update(cx, |w, cx| w.load_ext_modules(vec![slow], cx));
-    cx.run_until_parked();
-    let bad = module(r#"throw new Error("boom");"#);
-    d.ws.update(cx, |w, cx| w.load_ext_modules(vec![bad], cx));
+    wait(&d, cx, "the second config", |cx| {
+        d.ws.read_with(cx, |w, _| w.ext_commands() == ["second"])
+    });
+    write_ext_config(&d.root, r#"throw new Error("boom");"#);
     wait(&d, cx, "the error", |cx| {
         notice(&d, cx).is_some_and(|n| n.contains("boom"))
     });
@@ -4197,4 +4178,45 @@ fn a_load_that_ended_counts_when_the_next_one_fails(cx: &mut TestAppContext) {
         cx.read(|cx| d.vault.read(cx).config.daily_dir.clone()),
         "log"
     );
+}
+
+#[gpui_kit::test]
+fn a_window_connects_again_when_its_scripts_crash_until_the_engine_refuses(
+    cx: &mut TestAppContext,
+) {
+    let d = ext_vault(&[("A.md", &canvas_note(ONE_BAR))], STAMP, cx);
+    let program = |f: &dyn Fn(&in_process::Program), cx: &mut TestAppContext| {
+        cx.update(|cx| f(in_process::program(&d.root, cx)));
+    };
+    wait(&d, cx, "the plot", |cx| faces(&d, cx) == ["drawn"]);
+    let before = d.ws.read_with(cx, |w, _| w.ext_gen);
+    program(&|p| p.crash(), cx);
+    wait(&d, cx, "the scripts again", |cx| {
+        d.ws.read_with(cx, |w, _| {
+            w.ext_gen > before && w.ext_commands() == ["stamp"]
+        })
+    });
+    wait(&d, cx, "the plot again", |cx| faces(&d, cx) == ["drawn"]);
+
+    program(
+        &|p| {
+            *p.refused.lock().unwrap() = Some("crashed too often".into());
+            p.crash();
+        },
+        cx,
+    );
+    wait(&d, cx, "the reason", |cx| {
+        notice(&d, cx).is_some_and(|n| n.contains("crashed too often"))
+            && faces(&d, cx)[0].contains("crashed too often")
+    });
+    assert!(d.ws.read_with(cx, |w, _| w.ext_commands().is_empty()));
+
+    program(&|p| *p.refused.lock().unwrap() = None, cx);
+    d.ws.update(cx, |w, cx| w.reload_extensions(cx));
+    wait(&d, cx, "the scripts after a reload", |cx| {
+        d.ws.read_with(cx, |w, _| w.ext_commands() == ["stamp"])
+    });
+    wait(&d, cx, "the plot after a reload", |cx| {
+        faces(&d, cx) == ["drawn"]
+    });
 }

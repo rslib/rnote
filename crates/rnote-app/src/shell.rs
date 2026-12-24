@@ -40,7 +40,7 @@ use crate::theme::{self, Color, Look, Palette, fill, tint};
 use crate::vault::{self, EngineHandle, Vault};
 use crate::workspace::layout::{Axis, Dir, Layout, PANE_MIN_W};
 use crate::workspace::{Draft, EdKey, Walk, Workspace, WorkspaceEvent, sidebar_beside};
-use rnote_ext::{PaneSpec, PanelSide, StatusAlign};
+use rnote_client::script::{PaneSpec, PanelSide, StatusAlign};
 
 const DRAWER_H: f32 = 220.0;
 const STATUS_H: f32 = 24.0;

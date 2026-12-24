@@ -40,7 +40,7 @@ impl Canvas {
         next.await.expect("no event").expect("the thread ended")
     }
 
-    async fn plot(&mut self) -> (u32, Arc<Plot>) {
+    async fn plot(&mut self) -> (u32, Plot) {
         match self.next().await {
             CanvasEvent::Plot { seq, plot, .. } => (seq, plot),
             other => panic!("not a plot: {other:?}"),

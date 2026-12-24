@@ -1,5 +1,5 @@
 //! The canvas blocks of one window: which run, what each draws and how it paints. The scripts
-//! run in [`CanvasRuntime`], and the workspace answers the [`CanvasAsk`]s.
+//! run in `rnote-script`, and the workspace answers the [`CanvasAsk`]s.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -13,9 +13,9 @@ use gpui_kit::{
     TextRun, Window, canvas, div, font, linear_color_stop, linear_gradient, point, px, quad, rgb,
     size, transparent_black,
 };
+use rnote_client::script::{CanvasAct, CanvasEvent, DrawAsk, PlotSpot, Script, ToScript};
 use rnote_core::plot::{Anchor, Drawing, Form, Paint, Plot, PlotLook, Scene, Shape, layout_plot};
 use rnote_core::{Hash, QueryRow};
-use rnote_ext::{CanvasEvent, CanvasRuntime, DrawAsk, PlotSpot};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::custom_blocks::{
@@ -42,6 +42,25 @@ const TEXT_LEADING: f32 = 1.3;
 const ERROR_COLS: usize = 88;
 /// Under this text size a plot on a board shows no text.
 const MIN_TEXT: f32 = 4.0;
+
+/// Where the blocks run. Each start of the blocks has its own `run`.
+#[derive(Debug)]
+pub struct CanvasRuntime {
+    pub script: Script,
+    pub run: u64,
+}
+
+impl CanvasRuntime {
+    fn act(&self, act: CanvasAct) {
+        self.script.tell(ToScript::Canvas { run: self.run, act });
+    }
+}
+
+impl Drop for CanvasRuntime {
+    fn drop(&mut self) {
+        self.act(CanvasAct::End);
+    }
+}
 
 /// What a canvas block needs from the workspace.
 #[derive(Debug)]
@@ -277,9 +296,9 @@ impl Canvases {
         let _ = self.send.send(ask);
     }
 
-    fn tell(&self, f: impl FnOnce(&CanvasRuntime)) {
+    fn act(&self, act: CanvasAct) {
         if let Some(rt) = &self.inner.borrow().runtime {
-            f(rt);
+            rt.act(act);
         }
     }
 
@@ -351,7 +370,7 @@ impl Canvases {
                 b.shown = false;
                 b.hover = None;
                 if let Some(rt) = &inner.runtime {
-                    rt.show(b.id, false);
+                    rt.act(CanvasAct::Show(b.id, false));
                 }
             }
         }
@@ -453,9 +472,10 @@ impl Canvases {
             if b.face == Face::Asks {
                 b.face = Face::Loading;
             }
-            rt.run(id, b.view.clone().unwrap_or_else(|| b.source.to_string()));
+            let source = b.view.clone().unwrap_or_else(|| b.source.to_string());
+            rt.act(CanvasAct::Run { block: id, source });
             if !b.shown {
-                rt.show(id, false);
+                rt.act(CanvasAct::Show(id, false));
             }
         }
     }
@@ -474,7 +494,7 @@ impl Canvases {
 
     /// The notes `paths` changed.
     pub fn changed(&self, paths: Vec<String>) {
-        self.tell(|rt| rt.changed(paths));
+        self.act(CanvasAct::Changed(paths));
     }
 
     pub fn on_event(&self, event: CanvasEvent) {
@@ -485,6 +505,7 @@ impl Canvases {
                     inner.draws += 1;
                     inner.draws
                 };
+                let plot = Arc::new(plot);
                 self.with(block, |b| {
                     b.drawn = Some(Drawn { draw, seq, plot });
                     b.face = Face::Plot;
@@ -517,7 +538,9 @@ impl Canvases {
         &self,
         ask: DrawAsk,
     ) -> Option<impl Future<Output = Option<Drawing>> + Send + use<>> {
-        Some(self.inner.borrow().runtime.as_ref()?.draw(ask))
+        let inner = self.inner.borrow();
+        let rt = inner.runtime.as_ref()?;
+        Some(rt.script.draw(rt.run, ask))
     }
 
     pub fn on_laid_out(&self, laid: LaidOut) {
@@ -607,7 +630,7 @@ impl Inner {
     fn drop_block(&mut self, i: usize) {
         let b = self.blocks.remove(i);
         if let Some(rt) = &self.runtime {
-            rt.stop(b.id);
+            rt.act(CanvasAct::Stop(b.id));
         }
     }
 
@@ -619,7 +642,7 @@ impl Inner {
             if !std::mem::replace(&mut b.shown, true)
                 && let Some(rt) = &self.runtime
             {
-                rt.show(id, true);
+                rt.act(CanvasAct::Show(id, true));
             }
         }
     }
@@ -860,7 +883,7 @@ impl CanvasBlock {
             .h(px(height))
             .on_mouse_down(MouseButton::Left, move |e, window, cx| {
                 match find_down(e.position).filter(|s| clicks_down(*s)) {
-                    Some(spot) => pressed.all.tell(|rt| rt.click(pressed.id, spot)),
+                    Some(spot) => pressed.all.act(CanvasAct::Click(pressed.id, spot)),
                     None => edit(window, cx),
                 }
                 cx.stop_propagation();
@@ -910,7 +933,7 @@ impl CanvasBlock {
             Some(h.clone())
         });
         if let Some(spot) = ask {
-            self.all.tell(|rt| rt.tip(self.id, spot));
+            self.all.act(CanvasAct::Tip(self.id, spot));
         }
         hover.flatten()
     }

@@ -69,13 +69,13 @@ const liveVault = {
     ),
 };
 
-const liveEditor = {
-  open: (path) => callNative("Editor", (p) => nativeBridge().editorOpen(p), path),
+const liveEditor = (window) => ({
+  open: (path) => callNative("Editor", (p) => nativeBridge().editorOpen(window, p), path),
   insert: (text) =>
-    callNative("Editor", (t) => nativeBridge().editorInsert(t), text),
+    callNative("Editor", (t) => nativeBridge().editorInsert(window, t), text),
   activeNote: () =>
-    callNative("Editor", () => nativeBridge().editorActiveNote()),
-};
+    callNative("Editor", () => nativeBridge().editorActiveNote(window)),
+});
 
 const liveHttp = {
   request: (url, opts) =>
@@ -100,10 +100,10 @@ const liveHttp = {
     }),
 };
 
-const liveUi = {
+const liveUi = (window) => ({
   notice: (message) =>
-    callNative("Ui", (m) => nativeBridge().uiNotice(String(m)), message),
-};
+    callNative("Ui", (m) => nativeBridge().uiNotice(window, String(m)), message),
+});
 
 const liveStorage = {
   get: (key) => callNative("Storage", (k) => nativeBridge().storageGet(k), key),
@@ -118,13 +118,13 @@ const liveStorage = {
     callNative("Storage", (k) => nativeBridge().storageDelete(k), key),
 };
 
-const liveWorkspace = {
-  state: () => callNative("Workspace", () => nativeBridge().workspaceState()),
+const liveWorkspace = (window) => ({
+  state: () => callNative("Workspace", () => nativeBridge().workspaceState(window)),
   openTab: (path, opts) =>
     callNative(
       "Workspace",
       (p, o) =>
-        nativeBridge().workspaceDispatch({
+        nativeBridge().workspaceDispatch(window, {
           type: "openTab",
           path: p,
           split: o && o.split !== undefined ? o.split : null,
@@ -136,7 +136,7 @@ const liveWorkspace = {
     callNative(
       "Workspace",
       (p) =>
-        nativeBridge().workspaceDispatch({
+        nativeBridge().workspaceDispatch(window, {
           type: "closeTab",
           path: p === undefined ? null : p,
         }),
@@ -146,7 +146,7 @@ const liveWorkspace = {
     callNative(
       "Workspace",
       (d) =>
-        nativeBridge().workspaceDispatch({
+        nativeBridge().workspaceDispatch(window, {
           type: "split",
           direction: d,
         }),
@@ -156,7 +156,7 @@ const liveWorkspace = {
     callNative(
       "Workspace",
       (d) =>
-        nativeBridge().workspaceDispatch({
+        nativeBridge().workspaceDispatch(window, {
           type: "focusPane",
           direction: d,
         }),
@@ -166,7 +166,7 @@ const liveWorkspace = {
     callNative(
       "Workspace",
       (o) =>
-        nativeBridge().workspaceDispatch({
+        nativeBridge().workspaceDispatch(window, {
           type: "toggleSidebar",
           open: o === undefined ? null : o,
         }),
@@ -176,7 +176,7 @@ const liveWorkspace = {
     callNative(
       "Workspace",
       (o) =>
-        nativeBridge().workspaceDispatch({
+        nativeBridge().workspaceDispatch(window, {
           type: "toggleRightPanel",
           open: o === undefined ? null : o,
         }),
@@ -186,7 +186,7 @@ const liveWorkspace = {
     callNative(
       "Workspace",
       (o) =>
-        nativeBridge().workspaceDispatch({
+        nativeBridge().workspaceDispatch(window, {
           type: "toggleBottomPanel",
           open: o === undefined ? null : o,
         }),
@@ -196,7 +196,7 @@ const liveWorkspace = {
     callNative(
       "Workspace",
       (i, o) =>
-        nativeBridge().workspaceDispatch({
+        nativeBridge().workspaceDispatch(window, {
           type: "openPane",
           id: i,
           split: o && o.split !== undefined ? o.split : null,
@@ -204,15 +204,17 @@ const liveWorkspace = {
       id,
       opts,
     ),
-};
+});
 
-const services = Context.make(Vault, liveVault).pipe(
-  Context.add(Editor, liveEditor),
-  Context.add(Http, liveHttp),
-  Context.add(Ui, liveUi),
-  Context.add(Storage, liveStorage),
-  Context.add(Workspace, liveWorkspace),
-);
+/** The services of a call from `window`. A canvas block has a host that knows its window. */
+const servicesOf = (window) =>
+  Context.make(Vault, liveVault).pipe(
+    Context.add(Editor, liveEditor(window)),
+    Context.add(Http, liveHttp),
+    Context.add(Ui, liveUi(window)),
+    Context.add(Storage, liveStorage),
+    Context.add(Workspace, liveWorkspace(window)),
+  );
 
 export function toEffect(fn, ...args) {
   return Effect.suspend(() => {
@@ -493,7 +495,7 @@ function buildManifest() {
   };
 }
 
-const withRegistry = (reg) => Context.add(services, Registry, reg);
+const withRegistry = (reg) => Context.add(servicesOf(hostApi.window), Registry, reg);
 
 function runEffect(eff, timeoutMs) {
   let runnable = eff.pipe(Effect.provideContext(withRegistry(activeRegistry)));
@@ -511,8 +513,10 @@ function surfaceOf(kind, id) {
   return (from && readActive(from).get(id)) || null;
 }
 
-globalThis.__rnote_host_api = {
-  services,
+const hostApi = {
+  /** Set before each call. */
+  window: 0,
+  services: servicesOf(0),
   beginStaging() {
     stagingRegistry = createRegistry();
   },
@@ -663,3 +667,4 @@ globalThis.__rnote_host_api = {
     return runEffect(toEffect(spec.onTick, dtMs), timeoutMs).then(() => null);
   },
 };
+globalThis.__rnote_host_api = hostApi;
