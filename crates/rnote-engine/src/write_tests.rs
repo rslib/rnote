@@ -1417,6 +1417,11 @@ fn a_delete_that_fails_half_way_leaves_a_pdf_and_its_highlights_together() {
         t.v.delete("p.pdf", None, &Who::app()).unwrap_err();
         assert_eq!(t.path("p.pdf").exists(), left, "{stuck}");
         assert_eq!(t.path(side).exists(), left, "{stuck}");
+        db.execute_batch("DROP TRIGGER stuck").unwrap();
+        t.v.observe(side).unwrap();
+        let last = t.records().into_iter().find(|r| r.path == side).unwrap();
+        let kind = if left { Kind::Create } else { Kind::Delete };
+        assert_eq!((last.kind, last.seq.is_some()), (kind, true), "{stuck}");
     }
 }
 

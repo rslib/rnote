@@ -1020,9 +1020,9 @@ impl Vault {
             match self.do_delete(s, Some(disk.hash), group, who) {
                 Ok(id) => side = Some(id),
                 Err(e) => {
-                    // The file can be gone before the error, and the PDF stays.
+                    // With no record here, a start or the watch settles the history.
                     if !self.exists_exact(s)? {
-                        self.do_create(s, &disk.bytes, group, who)?;
+                        fsutil::write_new(&self.full(s)?, &disk.bytes)?;
                     }
                     return Err(e);
                 }
