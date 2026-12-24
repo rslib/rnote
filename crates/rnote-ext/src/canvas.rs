@@ -9,13 +9,16 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
-use rnote_core::plot::{Column, MAX_PLOT_MARKS, Mark, MarkKind, Plot, PlotSettings, Tree};
+use rnote_core::plot::{
+    Column, Drawing, MAX_PLOT_MARKS, Mark, MarkKind, OwnShape, Plot, PlotSettings, Region, Slot,
+    Tree,
+};
 use rquickjs::runtime::RejectionTracker;
 use rquickjs::{
     Array, AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, Exception, Function,
     Module, Object, Promise, TypedArray, Value,
 };
-use tokio::sync::{Notify, mpsc};
+use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::host::{ExtError, ExtHost};
 use crate::runtime::{
@@ -34,12 +37,13 @@ const RNOTE: &str = r#"export * from "rnote:sdk";
 export { state } from "rnote:state"; export { flamegraph, sunburst } from "rnote:views";"#;
 /// The names that a block has with no import, in the order of `inScope` in `canvas.mjs`.
 const SCOPE: &str = "canvas, state, bar, rect, line, dot, text, rule, partition, \
-                     flamegraph, sunburst, Vault, Effect, Stream, SubscriptionRef";
+                     shape, gradient, flamegraph, sunburst, Vault, Effect, Stream, SubscriptionRef";
 
 /// How long a script runs before it gives way. The wait for a note or the network is free.
 const TURN: Duration = Duration::from_secs(2);
 static DRAWS: AtomicU32 = AtomicU32::new(1);
 const MAX_PLOT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_PLOT_NUMBERS: usize = MAX_PLOT_BYTES / 8;
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
 /// How long a change of a note waits for the next one before its readers run again.
 const SETTLE: Duration = Duration::from_millis(500);
@@ -77,7 +81,18 @@ pub struct PlotSpot {
     pub row: u32,
 }
 
+/// The slots of a scene that wait for the script. `frame` is the part of the plot with the
+/// marks, as x, y, width and height.
+#[derive(Debug)]
+pub struct DrawAsk {
+    pub block: u64,
+    pub seq: u32,
+    pub slots: Vec<Slot>,
+    pub frame: [f32; 4],
+}
+
 enum Command {
+    Draw(DrawAsk, oneshot::Sender<Drawing>),
     Run { block: u64, source: String },
     Stop(u64),
     Show(u64, bool),
@@ -145,6 +160,14 @@ impl CanvasRuntime {
 
     pub fn tip(&self, block: u64, spot: PlotSpot) {
         self.tell(Command::Tip(block, spot));
+    }
+
+    /// The shapes of the script for `ask`. `None` when the draw is too old or the script
+    /// failed, which an event tells.
+    pub fn draw(&self, ask: DrawAsk) -> impl Future<Output = Option<Drawing>> + Send + use<> {
+        let (send, drawing) = oneshot::channel();
+        self.tell(Command::Draw(ask, send));
+        async move { drawing.await.ok() }
     }
 
     /// Runs the blocks again that read one of the notes `paths`.
@@ -237,6 +260,13 @@ impl Worker {
                 let tip = |f: Function| f.call::<_, Option<String>>(args);
                 let text = self.call(block, "tip", tip).await.flatten();
                 self.send(CanvasEvent::Tip { block, spot, text });
+            }
+            Command::Draw(ask, answer) => {
+                let block = ask.block;
+                let draw = move |f: Function| draw_slots(f, &ask);
+                if let Some(drawing) = self.call(block, "shapes", draw).await.flatten() {
+                    let _ = answer.send(drawing);
+                }
             }
             Command::Changed(_) => {}
         }
@@ -344,6 +374,79 @@ impl Worker {
             }
         }
     }
+}
+
+fn draw_slots(f: Function, ask: &DrawAsk) -> rquickjs::Result<Option<Drawing>> {
+    let mut numbers = Vec::new();
+    for slot in &ask.slots {
+        numbers.extend([slot.mark, slot.rgb, slot.rows.len() as u32].map(f64::from));
+        numbers.extend(slot.rows.iter().map(|r| f64::from(*r)));
+        let (kind, at) = match &slot.region {
+            Region::Box { x, y, w, h } => (0.0, vec![*x, *y, *w, *h]),
+            Region::Circle {
+                x,
+                y,
+                r,
+                inner,
+                from,
+                to,
+            } => (1.0, vec![*x, *y, *r, *inner, *from, *to]),
+            Region::Points(points) => (2.0, points.as_flattened().to_vec()),
+        };
+        numbers.extend([kind, at.len() as f64]);
+        numbers.extend(at.into_iter().map(f64::from));
+    }
+    let ctx = f.ctx().clone();
+    let numbers = TypedArray::new(ctx.clone(), numbers)?;
+    let [x, y, w, h] = ask.frame;
+    let args = (ask.block as f64, ask.seq, numbers, x, y, w, h);
+    let Some(out) = f.call::<_, Option<Object>>(args)? else {
+        return Ok(None);
+    };
+    let bad = || Exception::throw_type(&ctx, "draw gave wrong shapes");
+    let numbers: TypedArray<f64> = out.get("numbers")?;
+    // Safe: no script runs while the slice is borrowed.
+    let numbers = unsafe { numbers.as_bytes() }.ok_or_else(bad)?;
+    let (numbers, _) = numbers.as_chunks::<8>();
+    let mut numbers = numbers.iter().map(|b| f64::from_ne_bytes(*b));
+    let mut shapes = Vec::new();
+    while let Some(slot) = numbers.next() {
+        shapes.push(read_shape(slot as u32, &mut numbers).ok_or_else(bad)?);
+    }
+    let colors = out.get("colors")?;
+    Ok(Some(Drawing { colors, shapes }))
+}
+
+fn read_shape(slot: u32, numbers: &mut impl Iterator<Item = f64>) -> Option<OwnShape> {
+    let kind = numbers.next()?;
+    let size = numbers.next()? as usize;
+    let at: Vec<f32> = numbers.by_ref().take(size).map(|v| v as f32).collect();
+    let region = match (kind as u8, &at[..]) {
+        (0, &[x, y, w, h]) => Region::Box { x, y, w, h },
+        (1, &[x, y, r, inner, from, to]) => Region::Circle {
+            x,
+            y,
+            r,
+            inner,
+            from,
+            to,
+        },
+        (2, at) => Region::Points(at.as_chunks::<2>().0.to_vec()),
+        _ => return None,
+    };
+    let mut next = || numbers.next();
+    let color = |v: f64| (v >= 0.0).then_some(v as u32);
+    let (fill, fade, angle) = (color(next()?), color(next()?), next()? as f32);
+    Some(OwnShape {
+        slot,
+        region,
+        fill,
+        fade: fade.map(|to| (to, angle)),
+        stroke: color(next()?),
+        width: next()? as f32,
+        opacity: next()? as f32,
+        round: next()? as f32,
+    })
 }
 
 fn api<'js>(ctx: &Ctx<'js>) -> rquickjs::Result<Object<'js>> {
@@ -681,6 +784,7 @@ fn install_canvas<'js>(
 ) -> rquickjs::Result<()> {
     let native = Object::new(ctx.clone())?;
     native.set("maxMarks", MAX_PLOT_MARKS)?;
+    native.set("maxNumbers", MAX_PLOT_NUMBERS)?;
     // One count for all runtimes, so a click on an old picture never finds newer rows.
     let next = || DRAWS.fetch_add(1, Ordering::Relaxed);
     native.set("nextDraw", Function::new(ctx.clone(), next)?)?;
@@ -793,6 +897,11 @@ fn read_mark(m: &Object, bytes: &mut usize) -> Result<Mark, ReadError> {
         other => return Err(ReadError::Plot(format!("there is no mark \"{other}\""))),
     };
     let rows: usize = m.get("rows")?;
+    let fade: Option<Object> = m.get("fade")?;
+    let fade = match fade {
+        Some(f) => Some((f.get::<_, String>("to")?, f.get::<_, f64>("angle")?)),
+        None => None,
+    };
     let mut column = |name: &str| read_column(m, name, rows, bytes);
     Ok(Mark {
         kind,
@@ -810,6 +919,8 @@ fn read_mark(m: &Object, bytes: &mut usize) -> Result<Mark, ReadError> {
         opacity: m.get::<_, f64>("opacity")? as f32,
         group: m.get("group")?,
         clicks: m.get("clicks")?,
+        fade: fade.map(|(to, angle)| (to, angle as f32)),
+        draws: m.get("draws")?,
     })
 }
 

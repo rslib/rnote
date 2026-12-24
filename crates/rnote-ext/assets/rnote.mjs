@@ -1,7 +1,7 @@
 import { Effect, Context, Layer, Duration, Scope } from "effect";
 
 export { Effect, Context, Layer, Scope };
-export { bar, rect, line, dot, text, rule, partition } from "rnote:marks";
+export { bar, rect, line, dot, text, rule, partition, shape, gradient } from "rnote:marks";
 
 /** These work only in a canvas block, which has its own `rnote` module. */
 const onlyInCanvas = (name) => () => {

@@ -167,6 +167,9 @@ function column(rows, channel) {
   return { names, index };
 }
 
+/** The channel of an option, which is the first color of a gradient. */
+const channelOf = (v) => (v instanceof marks.Gradient ? v.from : v);
+
 const CHANNELS = ["x", "y", "x1", "x2", "y1", "y2", "r", "fill", "stroke", "text"];
 
 function encode({ kind, rows, options }) {
@@ -176,9 +179,13 @@ function encode({ kind, rows, options }) {
     opacity: options.opacity ?? 1,
     group: options.place === "group",
     clicks: options.onClick !== undefined,
+    draws: options.draw !== undefined,
   };
+  if (options.fill instanceof marks.Gradient) {
+    out.fade = { to: options.fill.to, angle: options.fill.angle };
+  }
   for (const name of CHANNELS) {
-    if (options[name] !== undefined) out[name] = column(rows, options[name]);
+    if (options[name] !== undefined) out[name] = column(rows, channelOf(options[name]));
   }
   return out;
 }
@@ -207,6 +214,87 @@ function show(block, drawn, settings) {
   block.drawn.set(seq, flat);
   if (block.drawn.size > 3) block.drawn.delete(block.drawn.keys().next().value);
   native.plot(block.id, seq, flat.map(encode), JSON.stringify(all));
+}
+
+/** The slots that `numbers` holds, each with the place that rnote gives to one shape. */
+function* slotsOf(numbers) {
+  let i = 0;
+  const some = (n) => numbers.subarray(i, (i += n));
+  while (i < numbers.length) {
+    const [mark, rgb, count] = some(3);
+    const rows = some(count);
+    const [kind, size] = some(2);
+    const at = some(size);
+    const color = `#${rgb.toString(16).padStart(6, "0")}`;
+    let where;
+    if (kind === 0) {
+      where = { x: at[0], y: at[1], width: at[2], height: at[3], color };
+    } else if (kind === 1) {
+      where = { x: at[0], y: at[1], r: at[2], color };
+      if (at[3] > 0 || at[5] - at[4] < 1) Object.assign(where, { inner: at[3], from: at[4], to: at[5] });
+    } else {
+      const points = [];
+      for (let p = 0; p < size; p += 2) points.push({ x: at[p], y: at[p + 1] });
+      where = { points, color };
+    }
+    yield { mark, rows, where };
+  }
+}
+
+/** What a shape with no color of its own gets, which is how the mark looks with no `draw`. */
+function plainLook({ kind, options }, color) {
+  if (kind === "line" || kind === "rule") return { stroke: color, width: kind === "line" ? 2 : 1.5 };
+  if (kind === "text") return { fill: "#line" };
+  const { fill } = options;
+  return { fill: fill instanceof marks.Gradient ? marks.gradient(color, fill.to, fill.angle) : color };
+}
+
+/** Runs `draw` of the marks and gives the shapes as numbers, with their colors by place. */
+function ownShapes(list, numbers, frame) {
+  const out = [];
+  const colors = [];
+  const places = new Map();
+  const place = (color) => {
+    if (color === undefined) return -1;
+    if (!places.has(color)) places.set(color, colors.push(color) - 1);
+    return places.get(color);
+  };
+  let count = 0;
+  let slot = 0;
+  for (const { mark, rows, where } of slotsOf(numbers)) {
+    const { kind, rows: all, options } = list[mark];
+    const row = kind === "line" ? Array.from(rows, (r) => all[r]) : all[rows[0]];
+    const drawn = options.draw(where, row, frame);
+    if (typeof drawn?.[Symbol.iterator] !== "function") {
+      throw new TypeError(`${kind}: draw must be a generator, such as function* (box) { yield shape(box); }`);
+    }
+    for (const s of drawn) {
+      if (!(s instanceof marks.Shape)) {
+        throw new TypeError(`${kind}: draw can yield only shape(...). It has no waits`);
+      }
+      const { fill, stroke } = s.look;
+      const look =
+        fill === undefined && stroke === undefined ? { ...plainLook(list[mark], where.color), ...s.look } : s.look;
+      const fade = look.fill instanceof marks.Gradient ? look.fill : null;
+      out.push(slot, s.kind, s.at.length);
+      for (const v of s.at) out.push(v);
+      out.push(
+        place(channelOf(look.fill)),
+        place(fade?.to),
+        fade?.angle ?? 0,
+        place(look.stroke),
+        look.width ?? 1,
+        look.opacity ?? options.opacity ?? 1,
+        look.round ?? 0,
+      );
+      count += 1;
+      if (count > native.maxMarks || out.length > native.maxNumbers) {
+        throw new RangeError(`draw gave ${count} shapes, which is too much for one plot. Group or filter the rows`);
+      }
+    }
+    slot += 1;
+  }
+  return { numbers: new Float64Array(out), colors };
 }
 
 function draw(block) {
@@ -281,6 +369,8 @@ const inScope = [
   marks.text,
   marks.rule,
   marks.partition,
+  marks.shape,
+  marks.gradient,
   flamegraph,
   sunburst,
   Vault,
@@ -338,6 +428,20 @@ globalThis.__rnote_canvas_api = {
     enter(block);
     fork(block, toEffect(m.options.onClick, m.rows[row], row));
   },
+  /** The shapes for the slots of a draw, or null when the draw is too old. */
+  shapes(id, seq, numbers, x, y, width, height) {
+    const block = blocks.get(id);
+    const list = block?.drawn.get(seq);
+    if (!list) return null;
+    enter(block);
+    try {
+      return ownShapes(list, numbers, Object.freeze({ x, y, width, height }));
+    } catch (error) {
+      // A newer draw is on its way, and it may be right.
+      if (Math.max(...block.drawn.keys()) > seq) return null;
+      throw error;
+    }
+  },
   /** The text over a row: its `tip`, or its columns that the plot shows. */
   tip(id, seq, mark, row) {
     const block = blocks.get(id);
@@ -350,7 +454,7 @@ globalThis.__rnote_canvas_api = {
       const tip = marks.read(options.tip)(rows[row], row);
       return tip === null || tip === undefined ? null : plain(tip);
     }
-    const names = CHANNELS.map((c) => options[c]).filter(
+    const names = CHANNELS.map((c) => channelOf(options[c])).filter(
       (c) => typeof c === "string" && !marks.isColor(c),
     );
     const lines = [...new Set(names)].map((c) => `${c}: ${plain(rows[row]?.[c])}`);

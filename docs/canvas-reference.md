@@ -14,6 +14,7 @@ The exact types are in `.rnote/rnote.d.ts`, which rnote writes in a vault with s
 | `canvas.plot(marks, settings?)` | Draws the marks |
 | `canvas.plot(state, draw, settings?)` | Draws what `draw` returns, and again when the state changes |
 | `bar`, `line`, `dot`, `text`, `rule`, `rect` | The marks |
+| `shape`, `gradient` | What a `draw` generator yields, and a color that changes |
 | `partition`, `flamegraph`, `sunburst` | Trees |
 | `state` | Values that draw the plot again |
 | `Vault`, `Effect`, `Stream`, `SubscriptionRef` | The notes, and the parts of Effect |
@@ -44,9 +45,63 @@ An option is the name of a column or a function of the row.
 | `text` | The label on the mark |
 | `tip` | The text while you point at it, else the columns of the plot |
 | `onClick` | A function that gets the row, and can be a generator |
+| `draw` | A generator that [gives its own shapes](#shapes-of-your-own) |
 
 Text in a color column takes a color for each name, and a number takes a shade.
 `#ink`, `#muted`, `#line` and `#paper` are the colors of the theme.
+
+`fill` of a `bar`, `rect` or `dot` also takes `gradient(from, to, angle?)`.
+`from` is a column or a color, and `to` is a color.
+An `angle` of 180 goes down, which is the default, and one of 90 goes right.
+
+## Shapes of your own
+
+`draw` runs once for each row and gets `(where, row, plot)`.
+
+- `where` is the place that rnote gives to the row, with its color in `where.color`.
+- `row` is your row. A `line` runs once for each color, and gets a list of rows.
+- `plot` is the part of the plot with the marks, as `{ x, y, width, height }`.
+
+All places are in pixels from the top left.
+
+| Mark | `where` |
+|---|---|
+| `bar`, `rect`, `text` | `{ x, y, width, height }` |
+| `dot` | `{ x, y, r }` with the middle and the radius |
+| `line`, `rule` | `{ points }`, a list of `{ x, y }` |
+| `bar` and `rect` with `polar` | `{ x, y, r, inner, from, to }`, a part of a ring |
+
+`from` and `to` are turns from the top, so 0.25 is a quarter to the right.
+
+`shape(where, look?)` takes any of these places.
+Points are a line, or an area when they have a `fill`.
+With no `fill` and no `stroke`, the shape looks as the mark does with no `draw`.
+
+| Look | Sets |
+|---|---|
+| `fill` | A color or a `gradient` of two colors |
+| `stroke`, `width` | The color and the width of the edge |
+| `opacity` | A number from 0 to 1, else the one of the mark |
+| `round` | The radius of the corners of a box |
+
+`draw` gives its shapes at once and has no waits, so load data before `canvas.plot`.
+The text of a mark stays on top of its shapes.
+
+```canvas
+const days = [{ day: 1, rain: 3 }, { day: 2, rain: 8 }, { day: 3, rain: 5 }];
+canvas.plot(
+  line(days, {
+    x: "day",
+    y: "rain",
+    *draw(path, rows, plot) {
+      const floor = plot.y + plot.height;
+      const ends = [path.points.at(-1), path.points[0]].map((p) => ({ x: p.x, y: floor }));
+      yield shape({ points: [...path.points, ...ends] }, { fill: gradient(path.color, "#paper") });
+      yield shape(path);
+    },
+  }),
+);
+```
 
 ## Settings
 
@@ -121,6 +176,7 @@ It has the `path` of the note and each column of the `columns:` line.
 | What | Most |
 |---|---|
 | Marks in one plot | 20,000 |
+| Shapes that `draw` gives in one plot | 20,000 |
 | Data in one plot | 4 MB |
 | One turn of running script, without the time it waits | 2 s |
 | Memory of all blocks together | 32 MB |

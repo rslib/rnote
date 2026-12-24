@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::MockHost;
-use rnote_core::plot::{Column, MarkKind, Plot};
+use rnote_core::plot::{Column, Form, MarkKind, Plot, PlotLook, Scene, layout_plot};
 use rnote_ext::{
-    CanvasEvent, CanvasRuntime, ExtRuntime, ModuleFiles, ModuleSource, NoopHost, PlotSpot,
+    CanvasEvent, CanvasRuntime, DrawAsk, ExtRuntime, ModuleFiles, ModuleSource, NoopHost, PlotSpot,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 
@@ -231,7 +231,7 @@ async fn mistakes_name_the_line_and_what_to_do() {
         ),
         (
             "bar([], { x: \"a\", y: \"b\", colour: \"c\" });",
-            "line 1: bar has no option \"colour\". It has x, y, place, fill, stroke, opacity, text, tip, onClick",
+            "line 1: bar has no option \"colour\". It has x, y, place, fill, stroke, opacity, text, tip, onClick, draw",
         ),
         ("line([], { x: \"a\" });", "line 1: line needs x, y"),
         (
@@ -642,14 +642,25 @@ async fn the_examples_of_the_docs_draw() {
     let view = r#"import view from "lib/scores";
         canvas.plot(view([{ path: "a.md", title: "a", score: 2 }]));"#;
     blocks.push((String::new(), view.into()));
-    assert_eq!((lib.len(), blocks.len()), (2, 9));
+    assert_eq!((lib.len(), blocks.len()), (2, 11));
     let mut c = canvas(&lib);
     let notes = [("a.md".to_string(), "one two".to_string())];
     c.host.notes.lock().unwrap().extend(notes);
     for (i, (_, source)) in blocks.iter().enumerate() {
         c.rt.run(i as u64, source.clone());
-        let plot = c.plot().await.1;
+        let (seq, plot) = c.plot().await;
         assert!(plot.marks.iter().any(|m| m.rows > 0), "{source}");
+        let look = PlotLook::new(false, 0, 0, 0, 0);
+        let mut scene = layout_plot(&plot, 400.0, None, &look).unwrap();
+        if !scene.slots.is_empty() {
+            let ask = DrawAsk {
+                block: i as u64,
+                ..ask(seq, &scene)
+            };
+            let drawing = c.rt.draw(ask).await.expect(source);
+            assert!(drawing.shapes.len() >= scene.slots.len(), "{source}");
+            scene.fill(drawing, &look).unwrap();
+        }
     }
 }
 
@@ -737,15 +748,205 @@ async fn a_huge_count_of_rows_is_an_error() {
     let mut c = canvas(&[]);
     let e = c
         .error_of(
-            "globalThis.__rnote_canvas.plot(1, 1, [{ kind: 'dot', rows: 1e9, opacity: 1, group: false, clicks: false }], '{}');",
+            "globalThis.__rnote_canvas.plot(1, 1, [{ kind: 'dot', rows: 1e9, opacity: 1, group: false, clicks: false, draws: false }], '{}');",
         )
         .await;
     assert!(e.contains("1000000000 marks"), "{e}");
     let e = c
         .error_of(
-            "const none = { kind: 'dot', rows: 0, opacity: 1, group: false, clicks: false };
+            "const none = { kind: 'dot', rows: 0, opacity: 1, group: false, clicks: false, draws: false };
             globalThis.__rnote_canvas.plot(1, 1, new Array(30000).fill(none), '{}');",
         )
         .await;
     assert!(e.contains("20001 marks"), "{e}");
+}
+
+impl Canvas {
+    /// Draws `source` at 400 px and gives the scene with the shapes of the script.
+    async fn scene(&mut self, source: &str) -> Scene {
+        self.rt.run(1, source.into());
+        let (seq, plot) = self.plot().await;
+        let look = PlotLook::new(false, 0xFFFFFF, 0x191919, 0x666666, 0xE7E7E7);
+        let mut scene = layout_plot(&plot, 400.0, None, &look).unwrap();
+        let ask = ask(seq, &scene);
+        let drawing = self.rt.draw(ask).await.expect("the script drew nothing");
+        scene.fill(drawing, &look).unwrap();
+        scene
+    }
+}
+
+fn ask(seq: u32, scene: &Scene) -> DrawAsk {
+    DrawAsk {
+        block: 1,
+        seq,
+        slots: scene.slots.clone(),
+        frame: scene.frame,
+    }
+}
+
+const BARE: &str = "{ x: { show: false }, y: { show: false } }";
+
+#[tokio::test]
+async fn a_draw_generator_gives_the_shapes_of_a_mark() {
+    let mut c = canvas(&[(
+        "caps.ts",
+        r##"import { shape, type PlotArea } from "rnote";
+        export function* cap(box: PlotArea) {
+          yield shape({ ...box, height: 4 }, { fill: "#ink", round: 2 });
+        }"##,
+    )]);
+    let source = format!(
+        r##"import {{ cap }} from "lib/caps";
+        {SALES}
+        canvas.plot(bar(sales, {{
+          x: "month",
+          y: "sold",
+          fill: "#112233",
+          opacity: 0.5,
+          *draw(box, row, plot) {{
+            yield shape({{ ...plot, x: box.x, width: box.width }}, {{ fill: "#line" }});
+            yield shape(box);
+            if (row.sold > 4) yield* cap(box);
+          }},
+        }}), {BARE});"##
+    );
+    let scene = c.scene(&source).await;
+    let rects: Vec<_> = scene
+        .shapes
+        .iter()
+        .map(|s| match s.form {
+            Form::Rect { h, .. } => (h.round(), s.fill.unwrap().rgb, s.fill.unwrap().alpha),
+            _ => panic!("not a box"),
+        })
+        .collect();
+    assert_eq!(
+        rects,
+        [
+            (260.0, 0xE7E7E7, 0.5),
+            (155.0, 0x112233, 0.5),
+            (260.0, 0xE7E7E7, 0.5),
+            (259.0, 0x112233, 0.5),
+            (4.0, 0x191919, 0.5),
+        ]
+    );
+    assert_eq!(scene.shapes[4].round, 2.0);
+    assert_eq!(scene.hit(100.0, 250.0), Some((0, 0)));
+}
+
+#[tokio::test]
+async fn gradients_fill_marks_and_shapes() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        format!(
+            r##"{SALES} canvas.plot(bar(sales, {{ x: "month", y: "sold", fill: gradient("team", "#paper", 90) }}));"##
+        ),
+    );
+    let (seq, plot) = c.plot().await;
+    assert_eq!(names(&plot.marks[0].fill), ["A", "B"]);
+    assert_eq!(plot.marks[0].fade, Some(("#paper".into(), 90.0)));
+    let spot = PlotSpot {
+        seq,
+        mark: 0,
+        row: 0,
+    };
+    c.rt.tip(1, spot);
+    let CanvasEvent::Tip { text, .. } = c.next().await else {
+        panic!("no tip")
+    };
+    assert_eq!(text.as_deref(), Some("month: Jan\nsold: 3\nteam: A"));
+
+    let source = format!(
+        r##"{SALES} canvas.plot(line(sales, {{
+          x: "month",
+          y: "sold",
+          stroke: "#aa0000",
+          *draw(line, rows, plot) {{
+            const floor = plot.y + plot.height;
+            const [first, last] = [line.points[0], line.points.at(-1)];
+            yield shape(
+              {{ points: [...line.points, {{ x: last.x, y: floor }}, {{ x: first.x, y: floor }}] }},
+              {{ fill: gradient(line.color, "#paper") }},
+            );
+            yield shape(line);
+            yield shape({{ ...last, r: rows.length }}, {{ fill: line.color }});
+          }},
+        }}), {BARE});"##
+    );
+    let scene = c.scene(&source).await;
+    let [area, line, dot] = &scene.shapes[..] else {
+        panic!("{:?}", scene.shapes)
+    };
+    assert!(matches!(&area.form, Form::Area(p) if p.len() == 4));
+    let fade = area.fade.unwrap();
+    assert_eq!((fade.rgb, fade.angle), (0xFFFFFF, 180.0));
+    assert!(matches!(&line.form, Form::Line { width: 2.0, points } if points.len() == 2));
+    assert_eq!(line.stroke.unwrap().rgb, 0xAA0000);
+    assert!(matches!(dot.form, Form::Dot { r: 2.0, .. }));
+}
+
+#[tokio::test]
+async fn a_wrong_draw_says_what_to_do() {
+    let mut c = canvas(&[]);
+    let cases = [
+        ("draw: (box) => shape(box)", "must be a generator"),
+        ("*draw(box) { yield box; }", "only shape(...)"),
+        ("*draw(box) { yield Effect.succeed(1); }", "It has no waits"),
+        (
+            "*draw(box) { yield shape({ x: 1 }); }",
+            "line 7: shape: y must be a number",
+        ),
+        (
+            "*draw(box) { yield shape(box, { fill: 'red' }); }",
+            "line 7: shape: fill must be a color",
+        ),
+        (
+            "*draw(box) { yield shape(box, { color: '#fff' }); }",
+            "no option \"color\"",
+        ),
+        (
+            "*draw(box) { yield shape(box, { fill: gradient('team', '#fff') }); }",
+            "first color of a gradient",
+        ),
+        (
+            "*draw(box) { while (true) yield shape(box); }",
+            "too much for one plot",
+        ),
+    ];
+    for (draw, want) in cases {
+        let source =
+            format!("{SALES}canvas.plot(bar(sales, {{ x: 'month', y: 'sold',\n{draw} }}));");
+        c.rt.run(1, source);
+        let (seq, plot) = c.plot().await;
+        let look = PlotLook::new(false, 0, 0, 0, 0);
+        let scene = layout_plot(&plot, 400.0, None, &look).unwrap();
+        assert!(c.rt.draw(ask(seq, &scene)).await.is_none(), "{draw}");
+        let error = c.error().await;
+        assert!(error.contains(want), "{draw}: {error}");
+    }
+    let error = c
+        .error_of(&format!(
+            "{SALES}canvas.plot(line(sales, {{ x: 'month', y: 'sold', fill: gradient('team', '#fff') }}));"
+        ))
+        .await;
+    assert!(error.contains("fill can not be a gradient"), "{error}");
+}
+
+#[tokio::test]
+async fn a_draw_with_no_end_stops_and_one_of_an_old_plot_gives_nothing() {
+    let mut c = canvas(&[]);
+    let bars = |draw: &str| {
+        format!("{SALES}canvas.plot(bar(sales, {{ x: 'month', y: 'sold', {draw} }}));")
+    };
+    c.rt.run(1, bars("*draw() { while (true); }"));
+    let (seq, plot) = c.plot().await;
+    let look = PlotLook::new(false, 0, 0, 0, 0);
+    let scene = layout_plot(&plot, 400.0, None, &look).unwrap();
+    assert!(c.rt.draw(ask(seq, &scene)).await.is_none());
+    assert!(c.error().await.contains("with no stop"));
+
+    c.rt.run(1, bars("*draw(box) { yield shape(box); }"));
+    let (new, _) = c.plot().await;
+    assert!(c.rt.draw(ask(seq, &scene)).await.is_none());
+    assert!(c.rt.draw(ask(new, &scene)).await.is_some());
 }
