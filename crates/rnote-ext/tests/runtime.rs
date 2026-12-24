@@ -203,7 +203,7 @@ export default defineConfig((app) => {
         try {
           out.push(`${module}.${name} gives ${effect[module][name]}`);
         } catch (error) {
-          const [to, now] = error.message.split(" is now ")[1].split(",")[0].split(".");
+          const [to, now] = / is now (\w+)\.(\w+)/.exec(error.message).slice(1);
           const good = now in effect[to] && !old(to, now);
           out.push(good ? "ok" : error.message);
         }
@@ -1865,4 +1865,32 @@ export default defineConfig((app) => {
     assert!(RNOTE_DTS.contains("export interface PointerEvent"));
     assert!(RNOTE_DTS.contains("hasPointer: boolean;"));
     assert!(RNOTE_DTS.contains("onPointer?:"));
+}
+
+#[tokio::test]
+async fn set_immediate_runs_in_order_and_can_be_cleared() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let cfg = r#"
+import { defineConfig } from "rnote";
+
+export default defineConfig((app) => {
+  app.block("order", async () => {
+    const out = [];
+    let bad = "";
+    try { setImmediate(null); } catch (error) { bad = error.message; }
+    setImmediate((v) => out.push(v), "a");
+    clearImmediate(setImmediate(() => out.push("cleared")));
+    await new Promise((done) => setImmediate(() => { out.push("b"); done(); }));
+    await new Promise((done) => setTimeout(done, 5));
+    return [bad, ...out].join(" ");
+  });
+});
+"#;
+    rt.reload_config(cfg, None).await.unwrap();
+    let out = rt
+        .eval_block("order", "", "a.md", Duration::from_secs(2))
+        .await
+        .unwrap();
+    let want = "setImmediate callback must be a function a b";
+    assert_eq!(out, CustomBlockOutput::Text(want.into()));
 }

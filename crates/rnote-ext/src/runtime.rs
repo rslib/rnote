@@ -896,6 +896,7 @@ pub(crate) fn install_polyfills<'js>(
 (() => {
   const p = globalThis.__rnote_polyfills;
   const timers = new Map();
+  const soon = new Map();
   let nextId = 1;
   globalThis.setTimeout = (cb, ms, ...args) => {
     if (typeof cb !== "function") {
@@ -921,17 +922,22 @@ pub(crate) fn install_polyfills<'js>(
   };
   // Effect yields through this. A timer of 0 ms takes more than 1 ms.
   globalThis.setImmediate = (cb, ...args) => {
+    if (typeof cb !== "function") {
+      throw new TypeError("setImmediate callback must be a function");
+    }
     const id = nextId++;
-    timers.set(id, () => cb(...args));
+    soon.set(id, () => cb(...args));
     p.turn().then((fired) => {
-      const fn = timers.get(id);
-      timers.delete(id);
-      if (fired) fn?.();
+      // Turns can end in any order, so each one runs the oldest call.
+      const [first] = soon;
+      if (!first) return;
+      soon.delete(first[0]);
+      if (fired) first[1]();
     });
     return id;
   };
   globalThis.clearImmediate = (id) => {
-    timers.delete(Number(id));
+    soon.delete(Number(id));
   };
   globalThis.queueMicrotask = (cb) => {
     if (typeof cb !== "function") {

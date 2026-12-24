@@ -436,6 +436,54 @@ async fn a_block_runs_again_when_a_note_it_read_changes_but_not_for_its_own_writ
 }
 
 #[tokio::test]
+async fn a_block_keeps_its_reads_after_a_slow_answer_while_another_runs() {
+    let mut c = canvas(&[]);
+    for path in ["slow.md", "a.md"] {
+        let mut notes = c.host.notes.lock().unwrap();
+        notes.insert(path.into(), "1".into());
+    }
+    let draw = r#"canvas.plot(dot([{ x: 1, y: 1 }], { x: "x", y: "y" }));"#;
+    let read = r#"const vault = yield* Vault;
+        yield* vault.read("slow.md");
+        yield* vault.read("a.md");"#;
+    c.rt.run(1, format!("{read}{draw}"));
+    c.rt.run(2, draw.into());
+    for id in [2, 1] {
+        let next = c.next().await;
+        assert!(
+            matches!(next, CanvasEvent::Plot { block, .. } if block == id),
+            "{next:?}"
+        );
+    }
+    c.rt.changed(vec!["a.md".into()]);
+    let next = c.next().await;
+    assert!(
+        matches!(next, CanvasEvent::Plot { block: 1, .. }),
+        "{next:?}"
+    );
+    assert!(c.is_still(300).await);
+}
+
+#[tokio::test]
+async fn the_clean_up_of_a_replaced_block_draws_nothing() {
+    let mut c = canvas(&[]);
+    let mark = |x: u32| format!(r#"canvas.plot(dot([{{ x: {x}, y: 1 }}], {{ x: "x", y: "y" }}));"#);
+    let old = format!(
+        "{} yield* Effect.never.pipe(Effect.ensuring(Effect.gen(function* () {{
+            yield* Effect.yieldNow;
+            {}
+        }})));",
+        mark(1),
+        mark(9)
+    );
+    c.rt.run(1, old);
+    c.plot().await;
+    c.rt.run(1, mark(2));
+    assert_eq!(num(&c.plot().await.1.marks[0].x), [2.0]);
+    assert!(c.is_still(200).await);
+}
+
+#[tokio::test]
 async fn a_block_that_draws_nothing_says_so() {
     let mut c = canvas(&[]);
     c.rt.run(3, "const a = 1;".into());

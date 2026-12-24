@@ -71,19 +71,27 @@ for (const name of ["vaultWrite", "vaultCreate"]) {
   };
 }
 
-/** Its yields stay jobs, so a loop with no wait counts as one turn and ends. */
-function schedulerOf(block) {
-  return new Scheduler.MixedScheduler("async", (run) => {
-    let waits = true;
-    Promise.resolve().then(() => {
-      if (!waits) return;
-      enter(block);
-      run();
+class BlockScheduler extends Scheduler.MixedScheduler {
+  constructor(block) {
+    // Its yields stay jobs, so a loop with no wait counts as one turn and ends.
+    super("async", (run) => {
+      let waits = true;
+      Promise.resolve().then(() => {
+        if (!waits) return;
+        enter(block);
+        run();
+      });
+      return () => {
+        waits = false;
+      };
     });
-    return () => {
-      waits = false;
-    };
-  });
+    this.block = block;
+  }
+  // Effect asks before each step, also when an answer of the host resumes a fiber.
+  shouldYield(fiber) {
+    if (current !== this.block) enter(this.block);
+    return super.shouldYield(fiber);
+  }
 }
 
 function fail(block, error) {
@@ -324,6 +332,8 @@ function redraw(block) {
 
 function canvasOf(block) {
   const plot = (source, ...rest) => {
+    // The clean-up of a stopped block still runs, but its place belongs to the next one.
+    if (block.dead) return;
     if (block.drawing) throw new Error("a draw generator can not call canvas.plot");
     // A plot from a function can bring its own state, as `flamegraph` does.
     if (typeof source?.draw === "function" && !refOf(source)) {
@@ -357,8 +367,8 @@ function stop(id) {
   const block = blocks.get(id);
   if (!block) return;
   blocks.delete(id);
-  block.fibers.forEach(interrupt);
   block.dead = true;
+  block.fibers.forEach(interrupt);
   for (const timer of block.timers.keys()) clearTimer(timer);
   block.timers.clear();
   block.drawn.clear();
@@ -405,7 +415,7 @@ globalThis.__rnote_canvas_api = {
       /** When the block last wrote each note. */
       writes: new Map(),
     };
-    block.scheduler = schedulerOf(block);
+    block.scheduler = new BlockScheduler(block);
     blocks.set(id, block);
     enter(block);
   },
