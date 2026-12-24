@@ -1010,9 +1010,10 @@ async fn shapes_that_go_around_the_checks_of_the_script_are_an_error() {
 }
 
 #[tokio::test]
-async fn one_long_text_in_many_rows_is_an_error() {
+async fn one_long_text_many_times_is_an_error() {
     let mut c = canvas(&[]);
-    let source = "const long = 'x'.repeat(4e6);
-        canvas.plot(text([{ x: 1 }], { x: 'x', y: 'x', text: () => long + long }));";
+    let source = "const x = { names: new Array(20).fill('x'.repeat(1e6)), index: new Uint32Array(1) };
+        const dot = { kind: 'dot', rows: 1, x, opacity: 1, group: false, clicks: false, draws: false };
+        globalThis.__rnote_canvas.plot(1, 1, [dot], '{}');";
     assert!(c.error_of(source).await.contains("too much text"));
 }
