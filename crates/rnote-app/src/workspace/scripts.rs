@@ -305,7 +305,10 @@ impl Workspace {
         });
         let revoked = self.take_untold(cx).unwrap_or(false) || revoked;
         let told = self.tell_program(ToScript::Trust { revoked }, cx);
-        self.ext.untold = (!told).then_some(revoked);
+        if !told {
+            // In each window, as this one can close first.
+            self.each_window(cx, |w, _| w.ext.untold = Some(revoked));
+        }
         if !told && self.ext.down.is_some() {
             self.link_scripts(false, cx);
         }

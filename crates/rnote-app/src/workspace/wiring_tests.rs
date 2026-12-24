@@ -4298,3 +4298,17 @@ fn an_answer_taken_back_with_no_connection_reaches_the_program_later(cx: &mut Te
         d.ws.read_with(cx, |w, _| w.code_waits())
     });
 }
+
+#[gpui_kit::test]
+fn an_untold_answer_stays_when_its_window_closes(cx: &mut TestAppContext) {
+    let d = ext_vault(&[("A.md", "x")], STAMP, cx);
+    let (_w2, ws2) = window_at(d.root.to_str().unwrap(), cx);
+    for ws in [&d.ws, &ws2] {
+        ws.update(cx, |w, _| w.unlink_scripts());
+    }
+    let untold = cx.update(|cx| {
+        d.ws.update(cx, |w, cx| w.revoke_vault_code(cx));
+        ws2.read(cx).ext.untold
+    });
+    assert_eq!(untold, Some(true));
+}

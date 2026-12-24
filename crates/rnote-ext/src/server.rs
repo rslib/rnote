@@ -1,7 +1,7 @@
 //! The scripts of one vault and the windows that use them.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
@@ -163,7 +163,15 @@ impl Server {
 async fn watch_files(shared: Arc<Shared>) {
     loop {
         let (root, global) = (&shared.config.root, shared.config.global_dir.as_deref());
-        let (watcher, mut changes) = match ExtWatcher::start(root, global) {
+        // macOS can take seconds to start a watch when it is busy.
+        let started = tokio::task::spawn_blocking({
+            let (root, global) = (root.clone(), global.map(Path::to_path_buf));
+            move || ExtWatcher::start(&root, global.as_deref())
+        });
+        let started = started
+            .await
+            .unwrap_or_else(|e| Err(ExtError::Io(e.to_string())));
+        let (watcher, mut changes) = match started {
             Ok(started) => started,
             Err(e) => {
                 let _ = shared.asks.send(Ask::Files);
