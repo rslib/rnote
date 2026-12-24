@@ -548,6 +548,12 @@ export default config(function* () {
             export default config(function* () { yield* words.add("a"); yield* words.get; });"#,
             "read words in a handler",
         ),
+        (
+            r#"import { slot } from "rnote";
+            slot("words", (all) => { if (all.length === 0) throw new Error("no words"); });
+            export default function* () {}"#,
+            "no words",
+        ),
     ] {
         let err = rt.reload_from_source(bad, None).await.unwrap_err();
         assert!(err.to_string().contains(why), "{bad}\ngot: {err}");

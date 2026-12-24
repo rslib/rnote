@@ -245,9 +245,11 @@ const GeneratorFunction = Object.getPrototypeOf(function* () {}).constructor;
 const Registry = Context.Service("rnote/Registry");
 /** The registry of the setup that runs now. */
 let loading = null;
+/** How to read each slot made before the load ended, so that the load checks all of them. */
+let made = [];
 
 function createRegistry() {
-  return { slots: new Map(), unused: new Set(), done: false };
+  return { slots: new Map(), all: new Map(), unused: new Set(), done: false };
 }
 
 /** The first line of a script of the user in the stack, such as `config.ts:4`. */
@@ -265,11 +267,10 @@ export function slot(name, combine = (all) => all) {
   ensureFn(`slot(${title}) combine`, combine);
   const id = Symbol(title);
   const read = (reg) => {
-    const own = reg.slots.get(id);
-    if (!own) return combine([]);
-    if (!("all" in own)) own.all = combine([...own.values]);
-    return own.all;
+    if (!reg.all.has(id)) reg.all.set(id, combine([...(reg.slots.get(id) ?? [])]));
+    return reg.all.get(id);
   };
+  made?.push(read);
   const add = (value) => {
     const part = { title, at: callerLine() };
     loading?.unused.add(part);
@@ -277,9 +278,8 @@ export function slot(name, combine = (all) => all) {
       Effect.sync(() => {
         if (reg.done) throw new Error(`${title} works only while the config loads (${part.at})`);
         reg.unused.delete(part);
-        const own = reg.slots.get(id) ?? { values: [], read };
-        own.values.push(value);
-        reg.slots.set(id, own);
+        if (!reg.slots.has(id)) reg.slots.set(id, []);
+        reg.slots.get(id).push(value);
       }),
     );
   };
@@ -534,7 +534,8 @@ globalThis.__rnote_host_api = {
   },
   commitStaging() {
     stagingRegistry.done = true;
-    for (const own of stagingRegistry.slots.values()) own.read(stagingRegistry);
+    for (const read of made) read(stagingRegistry);
+    made = null;
     activeRegistry = stagingRegistry;
     stagingRegistry = null;
     return buildManifest();

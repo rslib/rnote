@@ -15,7 +15,8 @@ declare module "rnote" {
     | HttpService
     | UiService
     | StorageService
-    | WorkspaceService;
+    | WorkspaceService
+    | Loaded;
 
   export interface HttpRequestOptions {
     method?: string;
@@ -283,6 +284,10 @@ declare module "rnote" {
   export interface Loading {
     readonly rnote: "Loading";
   }
+  /** What `get` of a slot needs. Only a handler has it. */
+  export interface Loaded {
+    readonly rnote: "Loaded";
+  }
   /** Adds itself to the config with `yield*`. */
   export type Part = Effect.Effect<void, never, Loading>;
   /** What a config and an extension export. It can yield parts, services and other effects. */
@@ -294,7 +299,7 @@ declare module "rnote" {
   export interface Slot<V, All = readonly V[]> {
     add(value: V): Part;
     /** All values as one, for a handler. It fails while the config still loads. */
-    readonly get: Effect.Effect<All>;
+    readonly get: Effect.Effect<All, never, Loaded>;
   }
   /**
    * A named place that configs and extensions add values to. `combine` makes one value of all
