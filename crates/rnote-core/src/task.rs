@@ -710,7 +710,7 @@ fn days_in_month(y: i32, m: u32) -> u32 {
 }
 
 /// Civil date -> days since 1970-01-01 (Howard Hinnant's algorithm).
-fn to_days((y, m, d): (i32, u32, u32)) -> i64 {
+pub(crate) fn to_days((y, m, d): (i32, u32, u32)) -> i64 {
     let y = i64::from(y) - i64::from(m <= 2);
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
@@ -721,7 +721,7 @@ fn to_days((y, m, d): (i32, u32, u32)) -> i64 {
 }
 
 /// Days since 1970-01-01 -> civil date (Howard Hinnant's algorithm).
-fn from_days(z: i64) -> (i32, u32, u32) {
+pub(crate) fn from_days(z: i64) -> (i32, u32, u32) {
     let z = z + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
