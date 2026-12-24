@@ -73,6 +73,13 @@ impl Workspace {
         });
     }
 
+    /// Takes what the windows could not tell. A revoke wins over a later answer.
+    fn take_untold(&mut self, cx: &mut Context<Self>) -> Option<bool> {
+        let mut all = None;
+        self.each_window(cx, |w, _| all = all.max(w.ext.untold.take()));
+        all
+    }
+
     fn tell(&self, what: ToScript) {
         if let Some(script) = &self.ext.script {
             script.tell(what);
@@ -101,9 +108,8 @@ impl Workspace {
             ScriptFeed::Connected(script) => {
                 self.ext.script = Some(script);
                 self.tell_shown();
-                if let Some(revoked) = self.ext.untold.take() {
+                if let Some(revoked) = self.take_untold(cx) {
                     self.tell(ToScript::Trust { revoked });
-                    self.each_window(cx, |w, _| w.ext.untold = None);
                 }
             }
             ScriptFeed::Event(event) => match *event {
@@ -297,11 +303,9 @@ impl Workspace {
                 all.reopen(true);
             }
         });
+        let revoked = self.take_untold(cx).unwrap_or(false) || revoked;
         let told = self.tell_program(ToScript::Trust { revoked }, cx);
-        self.each_window(cx, |w, _| {
-            let revoked = revoked || w.ext.untold == Some(true);
-            w.ext.untold = (!told).then_some(revoked);
-        });
+        self.ext.untold = (!told).then_some(revoked);
         if !told && self.ext.down.is_some() {
             self.link_scripts(false, cx);
         }
