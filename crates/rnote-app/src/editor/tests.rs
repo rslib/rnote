@@ -5729,6 +5729,9 @@ fn an_empty_board_and_a_lane_of_a_synonym_make_a_note(cx: &mut TestAppContext) {
         made("path:Work/\nboard: stage", "lane-new-0", cx),
         [new_row("Work", "", "New")]
     );
+    let (view, cx2) = open_in_root(cx, "x\n```query\nprop:stage=idea\nboard: stage\n```\ny");
+    provide_notes(&view, vec![query_note("A.md", "todo")], 1, cx2);
+    assert_eq!(lane_titles(&view, cx2), "idea: ");
     assert_eq!(
         made(
             "path:Work/ prop:status=doing\nboard: status = in-progress",

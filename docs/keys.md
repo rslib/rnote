@@ -229,16 +229,17 @@ board: status
 | Do | What happens |
 |---|---|
 | Drag a card to another lane | rnote writes the value of that lane to the note |
-| Drag a card to the "No status" lane | rnote removes the property. The lane is there only when a note has no value |
+| Drag a card to the "No status" lane | rnote removes the property |
 | Click a card, or Cmd+click it | Opens the note, or opens it in a split |
 | Click "+ New note" in a lane | [Makes a note](#new-notes-from-a-table) with the value of that lane |
 
 The first column is the title of a card, and the other columns go under it.
 Cards follow the `sort:` line, so you cannot drag them up or down in a lane.
 
-A board of `status` shows a lane for `todo`, `in-progress` and `done`, also when it is empty.
-For other lanes, name the ones that must always show.
-Then only those show when they are empty.
+The "No status" lane shows only when a note has no value, or when the board would have no lane.
+
+If you name no lanes, a board of `status` always shows `todo`, `in-progress` and `done`.
+For other lanes, name the ones that must show when they are empty.
 
 ````markdown
 ```query

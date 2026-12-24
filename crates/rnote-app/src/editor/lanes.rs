@@ -103,7 +103,17 @@ impl LaneBoard {
         let value = |row: &QueryRow| row.cells.last().cloned().unwrap_or_default();
         let values: Vec<String> = rows.iter().map(value).collect();
         let values: Vec<&str> = values.iter().map(String::as_str).collect();
-        let lanes = rnote_core::lanes(by, &values);
+        let mut lanes = rnote_core::lanes(by, &values);
+        // With `prop:stage=idea` and no note yet, a new note goes in the lane `idea`.
+        if rows.is_empty() && lanes[0].value.is_empty() {
+            let asked = spec.filters.iter().find_map(|f| match f {
+                QueryFilter::PropEq(key, value, false) if key.eq_ignore_ascii_case(&by.key) => {
+                    Some(value)
+                }
+                _ => None,
+            });
+            lanes[0].value = asked.cloned().unwrap_or_default();
+        }
         if lanes.len() > MAX_LANES {
             return Err(format!(
                 "board: \"{}\" has {} values, and a board shows at most {MAX_LANES}.",
