@@ -26,6 +26,7 @@ struct Naming {
     fence_start: usize,
     /// The source of the table.
     source: String,
+    lane: usize,
     row: Rc<NewRow>,
     input: Entity<InputState>,
     _blur: Subscription,
@@ -51,11 +52,11 @@ impl Tables {
         Some((cell.path.clone(), cell.column, cell.input.clone()))
     }
 
-    /// The field for the name of a new note in the table of `fence_start`.
-    pub fn naming(&self, fence_start: usize) -> Option<Entity<InputState>> {
+    /// The lane and field for the name of a new note in the table of `fence_start`.
+    pub fn naming(&self, fence_start: usize) -> Option<(usize, Entity<InputState>)> {
         let naming = self.naming.as_ref();
         let naming = naming.filter(|n| n.fence_start == fence_start)?;
-        Some(naming.input.clone())
+        Some((naming.lane, naming.input.clone()))
     }
 }
 
@@ -67,7 +68,9 @@ struct Table {
     /// The rows that draw, without those that the footer counts.
     rows: Vec<QueryRow>,
     sort: (String, bool),
-    new_row: Option<Rc<NewRow>>,
+    /// What the "New note" line of each lane makes and where it is, in px from the top of
+    /// the block. A table is one lane.
+    new_rows: Vec<Option<(Rc<NewRow>, Range<f32>)>>,
 }
 
 impl EditorView {
@@ -103,7 +106,21 @@ impl EditorView {
                     self.tables.expanded.insert(source);
                 }
             }
-            TableAction::NewRow => self.name_note(fence_start, &table, window, cx),
+            TableAction::NewRow { lane } => self.name_note(fence_start, &table, lane, window, cx),
+            TableAction::Move {
+                path,
+                column,
+                was,
+                typed,
+            } => {
+                window.focus(&self.focus, cx);
+                cx.emit(EditorEvent::SetCell {
+                    path,
+                    column,
+                    was,
+                    typed,
+                });
+            }
             TableAction::Edit { path, column } => {
                 if self.toggle_cell(&table, &path, column, cx) {
                     window.focus(&self.focus, cx);
@@ -129,25 +146,35 @@ impl EditorView {
         let lang = self.code_fence(&fence)?;
         let close = self.block_close(&fence, lang.as_deref())?;
         let (block, _) = self.custom_block(&fence, lang.as_deref())?;
-        let RenderedBlock::Table {
-            columns,
-            rows,
-            sort,
-            expanded,
-            new_row,
-            ..
-        } = block
-        else {
-            return None;
-        };
-        let open = self.editor.buffer().line_to_byte(fence.start + 1);
-        Some(Table {
-            source: open..close,
-            columns,
-            rows: rows[..custom_blocks::shown_rows(rows.len(), expanded)].to_vec(),
-            sort,
-            new_row,
-        })
+        let source = self.editor.buffer().line_to_byte(fence.start + 1)..close;
+        match block {
+            RenderedBlock::Table {
+                columns,
+                rows,
+                sort,
+                expanded,
+                new_row,
+                ..
+            } => {
+                let shown = custom_blocks::shown_rows(rows.len(), expanded);
+                let span = custom_blocks::new_row_span(&columns, shown);
+                Some(Table {
+                    source,
+                    columns,
+                    rows: rows[..shown].to_vec(),
+                    sort,
+                    new_rows: vec![new_row.map(|row| (row, span))],
+                })
+            }
+            RenderedBlock::Lanes { board, expanded } => Some(Table {
+                source,
+                columns: Vec::new(),
+                rows: Vec::new(),
+                sort: Default::default(),
+                new_rows: board.new_rows(expanded),
+            }),
+            _ => None,
+        }
     }
 
     /// The source of `table` as [`EditorView::custom_block`] reads it.
@@ -246,19 +273,20 @@ impl EditorView {
         &mut self,
         fence_start: usize,
         table: &Table,
+        lane: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(row) = table.new_row.clone() else {
+        let Some((row, span)) = table.new_rows.get(lane).cloned().flatten() else {
             return;
         };
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("Name of the new note"));
         let blur = self.take_keyboard(&input, window, cx);
-        let span = custom_blocks::new_row_span(&table.columns, table.rows.len());
         self.show_span(fence_start, span);
         self.tables.naming = Some(Naming {
             fence_start,
             source: self.table_source(table),
+            lane,
             row,
             input,
             _blur: blur,
