@@ -55,7 +55,7 @@ To open a vault folder named `ctl`, run `rnote ./ctl`.
 | Cmd+, | Open `.rnote/config.ts` in the system editor, made first when it is not there |
 | Cmd+Q | Quit after the open edits save |
 
-Cmd+K also lists "Open pane: <title>" for each `app.pane` of the extensions, and "Toggle Bottom Panel" when an extension has a bottom panel.
+Cmd+K also lists "Open pane: <title>" for each `pane` of the extensions, and "Toggle Bottom Panel" when an extension has a bottom panel.
 Cmd+K also lists "Toggle Vault Rail" to show or hide the slim vault rail on the left (it shows automatically when 2 or more vaults exist).
 An extension keymap can bind `toggle-bottom-panel`.
 A pane with `onKey` gets the keys typed in it, except keys with Cmd and keys typed in one of its input fields.
@@ -119,7 +119,7 @@ Find ignores case unless the query has a capital letter.
 
 | Type | Opens |
 |---|---|
-| `/` at line start or after a space | Slash menu for headings, lists, code, tables, callouts, math, dividers, embeds, `/mermaid`, `/query` and `/typst` blocks, and each `app.slash` command of the extensions |
+| `/` at line start or after a space | Slash menu for headings, lists, code, tables, callouts, math, dividers, embeds, `/mermaid`, `/query` and `/typst` blocks, and each `slash` command of the extensions |
 | `[[` | Note link picker (when notes match) |
 | `@` | Paper picker, after a space or an open bracket (when papers match) |
 | `#` | Tag picker (when tags match) |
@@ -284,21 +284,18 @@ A paper note is the file note of the first PDF it links, so the PDF needs no sec
 Rename and move the file in rnote, and the link follows.
 A file whose path has one of `# | [ ] ^` gets no file note, because no link can name it.
 
-A fence can also name an `app.block` of `.rnote/config.ts`, in a note or in a block node of a board.
+A fence can also name a `block` of `.rnote/config.ts`, in a note or in a block node of a board.
 The function gets the fence's source and `{ notePath }`, and reads notes through the `Vault` service.
 It returns a string or one of `{ kind: "text", text }`, `{ kind: "list", items }`, `{ kind: "kv", items: [[key, value]] }` and `{ kind: "table", columns, rows, links }`.
 
 ```ts
-import { Effect } from "effect";
-import { defineConfig, Vault } from "rnote";
+import { block, config, Vault } from "rnote";
 
-export default defineConfig((app) => {
-  app.block("open", () =>
-    Effect.gen(function* () {
-      const vault = yield* Vault;
-      return { kind: "list", items: yield* vault.list("open") };
-    }),
-  );
+export default config(function* () {
+  yield* block("open", function* () {
+    const vault = yield* Vault;
+    return { kind: "list", items: yield* vault.list("open") };
+  });
 });
 ```
 
@@ -310,21 +307,86 @@ A function that throws or runs for more than 2 s shows a one-line error.
 `import ... from "effect"` gives Effect 4.
 The names `mermaid`, `query`, `base`, `typst` and `canvas` are taken.
 
+### The config file
+
+`.rnote/config.ts` holds the settings and the scripts of a vault.
+It exports one `function*` that adds each part with `yield*`.
+
+```ts
+import { command, config, daily, key, theme, Ui } from "rnote";
+
+export default config(function* () {
+  yield* theme({ accent: "#1b6ca8" });
+  yield* daily({ dir: "journal" });
+  yield* command("hello", function* () {
+    const ui = yield* Ui;
+    yield* ui.notice("Hello");
+  });
+  yield* key("cmd-alt-h", "ext:hello");
+});
+```
+
+It is plain code, so an `if` or a `for` can choose what to add, and a part can come from an `import`.
+A part made in the `function*` without `yield*` is an error that names its line.
+
+| Part | Effect |
+|---|---|
+| `theme(values or fn)` | Sets palette colors by name with `#RRGGBB` and `mode` to `light`, `dark` or `system` |
+| `daily({ dir, format, template })` | Sets the folder, the name and the template of the daily note |
+| `daily(fn)` | Picks the path and the template text of today's note |
+| `templates(dir)` | Sets the folder of the templates |
+| `attachments(dir or fn)` | Sets the folder of the attachments, for all notes or by note |
+| `variable(name, fn)` | Gives the value of `{{name}}` in a template |
+| `command(name, fn)` | Cmd+K lists `name` and runs it |
+| `key(stroke, command)` | Binds a key to `ext:<name>` or a built-in such as `open-finder`, `new-note` or `reload-extensions` |
+| `slash(name, fn)` | Adds a command to the `/` menu that types what `fn` returns |
+| `block(name, fn)` | Draws the fences of that name |
+| `panel(id, spec)`, `pane(id, spec)`, `status(id, spec)` | Add a panel, a tab and an item of the status bar |
+| `on("note.saved", fn)` | Runs after a note saves |
+| `on("pdf.highlighted", fn)` | Runs after a new highlight |
+
+When two places set the same color, key or `daily` field, the last one wins.
+The same goes for a folder and a function, so `attachments("media")` turns off an `attachments(fn)` before it.
+Two commands, blocks or other parts with one name are an error that shows both lines.
+
 ### Extensions
 
-A `.rnote/config.ts` that calls `defineConfig` or `defineExtension` can also register these.
-The folder settings such as `dailyDir` then keep their defaults.
+An extension is a file that exports a `function*` too.
+Make it take options to use it as a part of a config, such as `yield* journal({ dir: "log" })`.
 
-| Call | Effect |
-|---|---|
-| `app.command(name, fn)` | Cmd+K lists `name` and runs it |
-| `app.keymap(fn)` | Binds each `{ key, command }`, where `command` is `ext:<name>` or a built-in such as `open-finder`, `new-note` or `reload-extensions` |
-| `app.theme(fn)` | Overrides palette colors by name with `#RRGGBB` and can set `mode` to `light`, `dark` or `system` |
-| `app.dailyNote(fn)` | Picks the path and the template text of today's note |
-| `app.on("note.saved", fn)` | Runs after a note saves |
-| `app.on("pdf.highlighted", fn)` | Runs after a new highlight |
+An extension can open a place of its own for others to add to, called a slot.
+The parts above are made with `slot` too.
 
-The app loads extensions from `~/.config/rnote/extensions/`, `~/.config/rnote/config.ts`, `.rnote/extensions/`, and `.rnote/config.ts` in that order (later entries override earlier ones).
+```ts
+// .rnote/lib/lint.ts
+import { block, slot } from "rnote";
+
+export const linters = slot<(text: string) => string>("linters");
+
+export const lint = function* () {
+  yield* block("lint", function* (text) {
+    const all = yield* linters.get;
+    return all.map((run) => run(text)).join("\n");
+  });
+};
+```
+
+```ts
+// .rnote/config.ts
+import { config } from "rnote";
+import { lint, linters } from "lib/lint";
+
+export default config(function* () {
+  yield* lint();
+  yield* linters.add((text) => (text.includes("TODO") ? "open TODO" : ""));
+});
+```
+
+A slot that more than one extension uses must be in `.rnote/lib`, because two extensions that import the same other file each get their own copy.
+A handler reads the slot with `get`, which works after the load.
+A second argument of `slot` is a function that makes one value of all of them, and an error in it stops the load.
+
+The app loads extensions from `~/.config/rnote/extensions/`, `~/.config/rnote/config.ts`, `.rnote/extensions/` and `.rnote/config.ts` in that order.
 Each `extensions/` folder accepts single scripts (`.ts`, `.mts`, `.mjs`, `.js`) and plugin folders with an optional `manifest.json` (`id`, `name`, `version`, `entry`, `enabled`).
 When a vault has extensions, the app writes `.rnote/rnote.d.ts` and creates `.rnote/tsconfig.json` if missing without overwriting your edits.
 The app watches those folders and reloads automatically on file changes when content changes.
@@ -343,7 +405,8 @@ A bar over the note says "This vault has scripts that can read and change its no
 | Always allow this vault | Runs them now and after each change, for a vault whose scripts you write |
 
 Cmd+K, Stop trusting this vault's scripts takes every answer back and stops the scripts at once.
-A `config.ts` with settings only is not a script, and your own `~/.config/rnote` never asks.
+A `config.ts` asks too, also when it has settings only, and the vault has the default settings until you allow it.
+Your own `~/.config/rnote` never asks.
 The answers are in `~/.config/rnote/trusted-code.json`, which is not part of the vault.
 The files in `.rnote/lib` count as scripts too, also with no extension in the vault.
 Scripts in `node_modules` and in folders that start with a dot do not load.

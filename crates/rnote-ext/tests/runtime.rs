@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use rnote_ext::{
     CanvasShape, CustomBlockOutput, DailyNoteSpec, ExtError, ExtHost, ExtRuntime, HostFuture,
     HttpRequest, HttpResponse, KeyBindingSpec, ModuleSource, NoopHost, PaneSpec, PanelSide,
-    PanelSpec, PointerEvent, RNOTE_DTS, RuleDecision, StatusAlign, StatusSpec, SurfaceKind, UiNode,
+    PanelSpec, PointerEvent, RNOTE_DTS, StatusAlign, StatusSpec, SurfaceKind, UiNode, VaultConfig,
     WorkspaceAction, strip_typescript_module,
 };
 use serde_json::{Value, json};
@@ -19,7 +19,7 @@ fn strip_ts_module_preserves_imports_exports_and_generators() {
     let src = r#"
 import type { Foo } from "rnote";
 import { Effect, type Schedule } from "effect";
-import { defineConfig, Http } from "rnote";
+import { block, config, Http } from "rnote";
 
 export interface Paper { title: string; year: number; }
 export type Tag = string | number;
@@ -33,8 +33,8 @@ export async function* gen(x: number): AsyncGenerator<number> {
   yield x + 1;
 }
 
-export default defineConfig((app) => {
-  app.block("arxiv", function* (source: string) {
+export default config(function* () {
+  yield* block("arxiv", function* (source: string) {
     const http = yield* Http;
     const raw: string = source.trim();
     return { kind: "text", text: `${raw}` };
@@ -49,7 +49,7 @@ export default defineConfig((app) => {
     assert!(!js.contains("export type Tag"), "got:\n{js}");
     assert!(js.contains("export function formatTitle("), "got:\n{js}");
     assert!(js.contains("export async function* gen("), "got:\n{js}");
-    assert!(js.contains("export default defineConfig("), "got:\n{js}");
+    assert!(js.contains("export default config("), "got:\n{js}");
     assert!(js.contains("function* (source)"), "got:\n{js}");
     assert!(
         js.contains("comment with : type and as string"),
@@ -69,10 +69,10 @@ async fn loads_effect_and_rnote_sdk_and_exports_dts() {
     let rt = ExtRuntime::new(host.clone()).await.unwrap();
     let cfg = r#"
 import { Effect, Schedule } from "effect";
-import { defineConfig, Http, Vault, Ui } from "rnote";
+import { block, config, Http, Ui, Vault } from "rnote";
 
-export default defineConfig((app) => {
-  app.block("greet", function* () {
+export default config(function* () {
+  yield* block("greet", function* () {
     const vault = yield* Vault;
     const ui = yield* Ui;
     const text = yield* vault.read("hello.md");
@@ -103,10 +103,10 @@ async fn generator_block_retries_http_with_schedule() {
     let rt = ExtRuntime::new(host.clone()).await.unwrap();
     let cfg = r#"
 import { Effect, Schedule } from "effect";
-import { defineConfig, Http } from "rnote";
+import { block, config, Http } from "rnote";
 
-export default defineConfig((app) => {
-  app.block("arxiv", function* (source: string) {
+export default config(function* () {
+  yield* block("arxiv", function* (source: string) {
     const http = yield* Http;
     const id: string = source.trim();
     const data = yield* http
@@ -144,16 +144,16 @@ async fn effect_sleep_and_timeout_cancellation() {
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     let cfg = r#"
 import { Effect } from "effect";
-import { defineConfig } from "rnote";
+import { block, config } from "rnote";
 
-export default defineConfig((app) => {
-  app.block("sleep_ok", function* () {
+export default config(function* () {
+  yield* block("sleep_ok", function* () {
     const start = performance.now();
     yield* Effect.sleep("20 millis");
     const elapsed = Math.round(performance.now() - start);
     return `slept:${elapsed >= 15}`;
   });
-  app.block("sleep_timeout", function* () {
+  yield* block("sleep_timeout", function* () {
     yield* Effect.sleep("5 seconds").pipe(Effect.timeout("40 millis"));
     return "unreachable";
   });
@@ -187,11 +187,11 @@ async fn a_loop_that_yields_lets_the_timers_run() {
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     let cfg = r#"
 import { Effect } from "effect";
-import { defineConfig } from "rnote";
+import { block, config } from "rnote";
 
-export default defineConfig((app) => {
-  app.block("spin", () => Effect.forever(Effect.yieldNow).pipe(Effect.timeout("40 millis")));
-  app.block("many", function* () {
+export default config(function* () {
+  yield* block("spin", () => Effect.forever(Effect.yieldNow).pipe(Effect.timeout("40 millis")));
+  yield* block("many", function* () {
     for (let i = 0; i < 2000; i++) yield* Effect.yieldNow;
     return "done";
   });
@@ -222,38 +222,36 @@ async fn all_app_hooks_execute_and_return_typed_values() {
     let host = Arc::new(MockHost::default());
     let rt = ExtRuntime::new(host.clone()).await.unwrap();
     let cfg = r##"
-import { defineConfig, Ui } from "rnote";
+import { attachments, command, config, daily, key, on, slash, templates, theme, Ui, variable } from "rnote";
 
-export default defineConfig((app) => {
-  app.theme((input) => ({
-    accent: input.mode === "dark" ? "#ff9900" : "#0055ff",
-  }));
-  app.keymap(() => [
-    { key: "cmd-k", command: "hello", when: "editor" },
-  ]);
-  app.dailyNote((d) => ({
+export default config(function* () {
+  yield* key("cmd-k", "new-note");
+  yield* key("cmd-k", "ext:hello", { when: "editor" });
+  yield* theme({ paper: "#101010", accent: "#000000" });
+  yield* theme((input) => ({ accent: input.mode === "dark" ? "#ff9900" : "#0055ff" }));
+  yield* daily({ dir: "./journal/", format: "YYYY" });
+  yield* daily({ format: "YYYY-MM" });
+  yield* templates("tpl");
+  yield* daily((d) => ({
     path: `daily/${d.year}-${String(d.month).padStart(2, "0")}-${String(d.day).padStart(2, "0")}.md`,
     template: "templates/daily.md",
   }));
-  app.attachmentsDir((notePath) => `assets/${notePath.replace(/\.md$/, "")}`);
-  app.rule((input) => (input.path.startsWith("private/") ? "deny" : "allow"));
-  app.command("hello", function* (ctx) {
+  yield* attachments((notePath) => `assets/${notePath.replace(/\.md$/, "")}`);
+  yield* command("hello", function* (ctx) {
     const ui = yield* Ui;
     yield* ui.notice(`hi from ${ctx.notePath}`);
   });
-  app.slash("sig", () => "signature");
-  app.var("greeting", () => "howdy");
-  app.on("note.before_save", (payload: { text: string }) => ({
+  yield* slash("sig", () => "signature");
+  yield* variable("greeting", () => "howdy");
+  yield* on("note.before_save", (payload: { text: string }) => ({
     text: payload.text.trimEnd(),
   }));
 });
 "##;
     let m = rt.reload_config(cfg, None).await.unwrap();
     assert!(m.has_theme);
-    assert!(m.has_keymap);
     assert!(m.has_daily_note);
     assert!(m.has_attachments_dir);
-    assert!(m.has_rule);
     assert_eq!(m.commands, vec!["hello"]);
     assert_eq!(m.slashes, vec!["sig"]);
     assert_eq!(m.vars, vec!["greeting"]);
@@ -263,14 +261,23 @@ export default defineConfig((app) => {
         .eval_theme("dark", json!({ "bg": "#111" }))
         .await
         .unwrap();
-    assert_eq!(theme, Some(json!({ "accent": "#ff9900" })));
-
-    let keys = rt.eval_keymap().await.unwrap();
     assert_eq!(
-        keys,
+        theme,
+        Some(json!({ "paper": "#101010", "accent": "#ff9900" }))
+    );
+    let settings = VaultConfig {
+        daily_dir: "journal".into(),
+        daily_format: "YYYY-MM".into(),
+        templates_dir: "tpl".into(),
+        ..VaultConfig::default()
+    };
+    assert_eq!(m.settings, settings);
+
+    assert_eq!(
+        m.keys,
         vec![KeyBindingSpec {
             key: "cmd-k".into(),
-            command: "hello".into(),
+            command: "ext:hello".into(),
             when: Some("editor".into()),
         }]
     );
@@ -289,17 +296,6 @@ export default defineConfig((app) => {
 
     let attach = rt.eval_attachments_dir("notes/foo.md").await.unwrap();
     assert_eq!(attach, Some("assets/notes/foo".into()));
-
-    assert_eq!(
-        rt.eval_rule("read", "private/secret.md", Some("agent"))
-            .await
-            .unwrap(),
-        Some(RuleDecision::Deny)
-    );
-    assert_eq!(
-        rt.eval_rule("read", "public/a.md", None).await.unwrap(),
-        Some(RuleDecision::Allow)
-    );
 
     rt.run_command("hello", "notes/a.md", Duration::from_secs(2))
         .await
@@ -321,15 +317,15 @@ export default defineConfig((app) => {
 async fn denied_http_returns_typed_error_and_runtime_stays_healthy() {
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     let cfg = r#"
-import { defineConfig, Http } from "rnote";
+import { block, config, Http } from "rnote";
 
-export default defineConfig((app) => {
-  app.block("net", function* () {
+export default config(function* () {
+  yield* block("net", function* () {
     const http = yield* Http;
     const res = yield* http.request("https://example.test");
     return res.body;
   });
-  app.block("ok", () => "still alive");
+  yield* block("ok", () => "still alive");
 });
 "#;
     rt.reload_config(cfg, None).await.unwrap();
@@ -353,27 +349,27 @@ export default defineConfig((app) => {
 async fn stage_then_swap_preserves_previous_config_on_error() {
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     let good = r##"
-import { defineConfig } from "rnote";
+import { block, command, config, theme } from "rnote";
 
-export default defineConfig((app) => {
-  app.theme(() => ({ accent: "#123456" }));
-  app.command("ping", () => {});
-  app.block("good", () => "v1");
+export default config(function* () {
+  yield* theme(() => ({ accent: "#123456" }));
+  yield* command("ping", () => {});
+  yield* block("good", () => "v1");
 });
 "##;
     rt.reload_config(good, None).await.unwrap();
 
     let broken = r#"
-import { defineConfig } from "rnote";
+import { block, config } from "rnote";
 
-export default defineConfig((app) => {
-  app.block("mermaid", () => "illegal override");
+export default config(function* () {
+  yield* block("mermaid", () => "illegal override");
 });
 "#;
     let err = rt.reload_config(broken, None).await.unwrap_err();
     assert!(err.to_string().contains("mermaid"), "unexpected: {err}");
 
-    let syntax_err = r#"export default defineConfig((app) => { syntax error here"#;
+    let syntax_err = r#"export default config(function* () { syntax error here"#;
     assert!(rt.reload_config(syntax_err, None).await.is_err());
 
     let m = rt.manifest();
@@ -407,11 +403,11 @@ async fn relative_imports_work_while_escapes_and_symlinks_are_rejected() {
 
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     let ok_cfg = r#"
-import { defineConfig } from "rnote";
+import { block, config } from "rnote";
 import { shout } from "./helper.ts";
 
-export default defineConfig((app) => {
-  app.block("up", (src: string) => shout(src));
+export default config(function* () {
+  yield* block("up", (src: string) => shout(src));
 });
 "#;
     rt.reload_config(ok_cfg, Some(dir.path())).await.unwrap();
@@ -422,10 +418,10 @@ export default defineConfig((app) => {
     assert_eq!(out, CustomBlockOutput::Text("HELLO".into()));
 
     let escape_cfg = r#"
-import { defineConfig } from "rnote";
+import { block, config } from "rnote";
 import { secret } from "../escape.ts";
-export default defineConfig((app) => {
-  app.block("x", () => secret);
+export default config(function* () {
+  yield* block("x", () => secret);
 });
 "#;
     assert!(
@@ -439,10 +435,10 @@ export default defineConfig((app) => {
         let link_path = dir.path().join("linked.ts");
         std::os::unix::fs::symlink(&escape_path, &link_path).unwrap();
         let sym_cfg = r#"
-import { defineConfig } from "rnote";
+import { block, config } from "rnote";
 import { secret } from "./linked.ts";
-export default defineConfig((app) => {
-  app.block("x", () => secret);
+export default config(function* () {
+  yield* block("x", () => secret);
 });
 "#;
         assert!(rt.reload_config(sym_cfg, Some(dir.path())).await.is_err());
@@ -453,10 +449,10 @@ export default defineConfig((app) => {
 async fn infinite_loop_in_block_and_setup_returns_timeout() {
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     let cfg = r#"
-import { defineConfig } from "rnote";
+import { block, config } from "rnote";
 
-export default defineConfig((app) => {
-  app.block("spin", () => {
+export default config(function* () {
+  yield* block("spin", () => {
     while (true) {}
   });
 });
@@ -479,9 +475,9 @@ export default defineConfig((app) => {
     );
 
     let spin_setup = r#"
-import { defineConfig } from "rnote";
+import { config } from "rnote";
 
-export default defineConfig((_app) => {
+export default config(function* () {
   while (true) {}
 });
 "#;
@@ -499,45 +495,69 @@ export default defineConfig((_app) => {
 }
 
 #[tokio::test]
-async fn rejects_async_and_generator_setup_preserving_active_generation() {
+async fn a_wrong_config_says_what_to_do_and_keeps_the_one_before() {
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     let good = r#"
-import { defineConfig } from "rnote";
+import { block, config } from "rnote";
 
-export default defineConfig((app) => {
-  app.block("ok", () => "still-good");
+export default config(function* () {
+  yield* block("ok", () => "still-good");
 });
 "#;
     rt.reload_from_source(good, None).await.unwrap();
 
-    let async_setup = r#"
-import { defineConfig } from "rnote";
-
-export default defineConfig(async (app) => {
-  app.block("ok", () => "bad-async");
-});
-"#;
-    assert!(rt.reload_from_source(async_setup, None).await.is_err());
-
-    let gen_setup = r#"
-import { defineConfig } from "rnote";
-
-export default defineConfig(function* (app) {
-  app.block("ok", () => "bad-gen");
-});
-"#;
-    assert!(rt.reload_from_source(gen_setup, None).await.is_err());
-
-    let effect_setup = r#"
-import { Effect } from "effect";
-import { defineConfig } from "rnote";
-
-export default defineConfig((app) => {
-  app.block("ok", () => "bad-effect");
-  return Effect.succeed(undefined);
-});
-"#;
-    assert!(rt.reload_from_source(effect_setup, None).await.is_err());
+    for (bad, why) in [
+        (
+            r#"export default async () => {};"#,
+            "__entry__.ts must export one function*",
+        ),
+        (
+            r#"export default { dailyDir: "journal" };"#,
+            "such as: export default config(function*",
+        ),
+        (r#"export const x = 1;"#, "must export one function*"),
+        (
+            r#"import { config } from "rnote"; export default config(() => {});"#,
+            "config needs a function*",
+        ),
+        (
+            "import { block, config, theme } from \"rnote\";\nexport default config(function* () {\n  yield* theme({});\n  block(\"ok\", () => \"lost\");\n});",
+            "not added: block (__entry__.ts:4). Write yield* before each",
+        ),
+        (
+            "import { command, config } from \"rnote\";\nexport default config(function* () {\n  yield* command(\"a\", () => {});\n  yield* command(\"a\", () => {});\n});",
+            "two commands have the name \"a\" (__entry__.ts:3 and __entry__.ts:4)",
+        ),
+        (
+            r#"import { config, daily } from "rnote"; export default config(function* () { yield* daily({ folder: "x" }); });"#,
+            "daily has no \"folder\". It has dir, format, template",
+        ),
+        (
+            r#"import { attachments, config } from "rnote"; export default config(function* () { yield* attachments("../x"); });"#,
+            "attachments must not contain '..'",
+        ),
+        (
+            r#"import { config, slot } from "rnote";
+            const one = slot("one", (all) => { if (all.length > 1) throw new Error("only one"); });
+            export default config(function* () { yield* one.add(1); yield* one.add(2); });"#,
+            "only one",
+        ),
+        (
+            r#"import { config, slot } from "rnote";
+            const words = slot("words");
+            export default config(function* () { yield* words.add("a"); yield* words.get; });"#,
+            "read words in a handler",
+        ),
+        (
+            r#"import { slot } from "rnote";
+            slot("words", (all) => { if (all.length === 0) throw new Error("no words"); });
+            export default function* () {}"#,
+            "no words",
+        ),
+    ] {
+        let err = rt.reload_from_source(bad, None).await.unwrap_err();
+        assert!(err.to_string().contains(why), "{bad}\ngot: {err}");
+    }
 
     let out = rt
         .eval_block("ok", "", "a.md", Duration::from_secs(2))
@@ -551,18 +571,18 @@ async fn failed_reload_cannot_pollute_host_api_or_leave_timers() {
     let host = Arc::new(MockHost::default());
     let rt = ExtRuntime::new(host.clone()).await.unwrap();
     let good = r#"
-import { defineConfig } from "rnote";
+import { block, config } from "rnote";
 
-export default defineConfig((app) => {
-  app.block("ping", () => "pong-v1");
+export default config(function* () {
+  yield* block("ping", () => "pong-v1");
 });
 "#;
     rt.reload_from_source(good, None).await.unwrap();
 
     let poisoned = r#"
-import { defineConfig } from "rnote";
+import { config } from "rnote";
 
-export default defineConfig((app) => {
+export default config(function* () {
   globalThis.__rnote_host_api.runBlock = () => Promise.resolve("poisoned");
   setTimeout(() => {
     globalThis.__rnote_native.uiNotice("stale-timer-fired");
@@ -601,10 +621,10 @@ async fn repeated_reloads_of_large_module_do_not_oom() {
     for i in 0..50 {
         let cfg = format!(
             r#"
-import {{ defineConfig }} from "rnote";
+import {{ block, config }} from "rnote";
 const PAYLOAD = "{pad}";
-export default defineConfig((app) => {{
-  app.block("size", () => `${{{i}}}:${{PAYLOAD.length}}`);
+export default config(function* () {{
+  yield* block("size", () => `${{{i}}}:${{PAYLOAD.length}}`);
 }});
 "#
         );
@@ -621,10 +641,10 @@ export default defineConfig((app) => {{
 async fn log_buffer_truncates_entries_and_caps_total_bytes() {
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     let cfg = r#"
-import { defineConfig } from "rnote";
+import { block, config } from "rnote";
 
-export default defineConfig((app) => {
-  app.block("spam", () => {
+export default config(function* () {
+  yield* block("spam", () => {
     const big = "é".repeat(10_000);
     for (let i = 0; i < 120; i++) {
       console.log(big);
@@ -671,14 +691,14 @@ async fn ts_aliases_export_type_from_and_dotted_relative_imports_work() {
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     let cfg = r#"
 import { Effect as E } from "effect";
-import { defineConfig } from "rnote";
+import { block, config } from "rnote";
 import { answer as ans } from "./helper";
 import { bg } from "./theme.dark";
 export { ans as exportedAnswer };
 export type { Foo } from "./helper";
 
-export default defineConfig((app) => {
-  app.block("check", () => E.succeed(`${ans}:${bg}`));
+export default config(function* () {
+  yield* block("check", () => E.succeed(`${ans}:${bg}`));
 });
 "#;
     let stripped = strip_typescript_module(cfg);
@@ -707,17 +727,14 @@ async fn multi_module_reload_coexists_and_runs_slash_and_var() {
     let m1 = ModuleSource {
         name: "first.ts".into(),
         source: r#"
-import { defineExtension } from "rnote";
+import { block, on, slash, variable } from "rnote";
 
-export default defineExtension({
-  id: "first",
-  setup(app) {
-    app.block("a", () => "from-first");
-    app.slash("hi", (ctx) => `hello ${ctx.notePath}`);
-    app.var("who", (ctx) => `user:${ctx.notePath}`);
-    app.on("note.save", (p: { log: string[] }) => ({ log: [...p.log, "first"] }));
-  },
-});
+export default function* () {
+    yield* block("a", () => "from-first");
+    yield* slash("hi", (ctx) => `hello ${ctx.notePath}`);
+    yield* variable("who", (ctx) => `user:${ctx.notePath}`);
+    yield* on("note.save", (p: { log: string[] }) => ({ log: [...p.log, "first"] }));
+}
 "#
         .into(),
         base_dir: None,
@@ -726,15 +743,12 @@ export default defineExtension({
     let m2 = ModuleSource {
         name: "second.ts".into(),
         source: r#"
-import { defineExtension } from "rnote";
+import { block, on } from "rnote";
 
-export default defineExtension({
-  id: "second",
-  setup(app) {
-    app.block("b", () => "from-second");
-    app.on("note.save", (p: { log: string[] }) => ({ log: [...p.log, "second"] }));
-  },
-});
+export default function* () {
+    yield* block("b", () => "from-second");
+    yield* on("note.save", (p: { log: string[] }) => ({ log: [...p.log, "second"] }));
+}
 "#
         .into(),
         base_dir: None,
@@ -745,7 +759,6 @@ export default defineExtension({
     assert_eq!(manifest.blocks, vec!["a", "b"]);
     assert_eq!(manifest.slashes, vec!["hi"]);
     assert_eq!(manifest.vars, vec!["who"]);
-    assert_eq!(manifest.extensions, vec!["first", "second"]);
 
     assert_eq!(
         rt.eval_block("a", "", "n.md", Duration::from_secs(2))
@@ -825,13 +838,13 @@ async fn user_error_containing_timed_out_is_not_classified_as_timeout() {
 
     let rt = ExtRuntime::new(Arc::new(TimeoutMsgHost)).await.unwrap();
     let cfg = r#"
-import { defineConfig, Http } from "rnote";
+import { block, config, Http } from "rnote";
 
-export default defineConfig((app) => {
-  app.block("user_err", () => {
+export default config(function* () {
+  yield* block("user_err", () => {
     throw new Error("upstream service timed out while reading cache");
   });
-  app.block("host_err", function* () {
+  yield* block("host_err", function* () {
     const http = yield* Http;
     return (yield* http.request("https://example.test")).body;
   });
@@ -862,15 +875,15 @@ export default defineConfig((app) => {
 async fn sparse_huge_array_length_is_safely_clamped_or_rejected() {
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     let cfg = r#"
-import { defineConfig } from "rnote";
+import { block, config } from "rnote";
 
-export default defineConfig((app) => {
-  app.block("bad_len", () => {
+export default config(function* () {
+  yield* block("bad_len", () => {
     const arr = [];
     arr.length = 0xffffffff;
     return { kind: "list", items: arr };
   });
-  app.block("neg_len", () => {
+  yield* block("neg_len", () => {
     return { kind: "list", items: { length: -5 } };
   });
 });
@@ -901,16 +914,16 @@ async fn overlapping_calls_with_different_timeouts_do_not_clobber_each_other() {
     let rt = Arc::new(ExtRuntime::new(Arc::new(NoopHost)).await.unwrap());
     let cfg = r#"
 import { Effect } from "effect";
-import { defineConfig } from "rnote";
+import { block, config } from "rnote";
 
-export default defineConfig((app) => {
-  app.block("slow_ok", function* () {
+export default config(function* () {
+  yield* block("slow_ok", function* () {
     yield* Effect.sleep("120 millis");
     const end = performance.now() + 80;
     while (performance.now() < end) {}
     return { kind: "text", text: "done" };
   });
-  app.block("short_spin", () => {
+  yield* block("short_spin", () => {
     const end = performance.now() + 250;
     while (performance.now() < end) {}
     return { kind: "text", text: "never" };
@@ -996,15 +1009,15 @@ async fn timed_out_host_write_does_not_land_later() {
     });
     let rt = ExtRuntime::new(host).await.unwrap();
     let cfg = r#"
-import { defineConfig, Vault } from "rnote";
+import { block, config, Vault } from "rnote";
 
-export default defineConfig((app) => {
-  app.block("slow_write", function* () {
+export default config(function* () {
+  yield* block("slow_write", function* () {
     const vault = yield* Vault;
     yield* vault.write("a.md", "late");
     return { kind: "text", text: "wrote" };
   });
-  app.block("ok", () => ({ kind: "text", text: "ok" }));
+  yield* block("ok", () => ({ kind: "text", text: "ok" }));
 });
 "#;
     rt.reload_from_source(cfg, None).await.unwrap();
@@ -1043,10 +1056,10 @@ async fn workspace_service_reads_state_and_dispatches_actions() {
 
     let rt = ExtRuntime::new(host.clone()).await.unwrap();
     let cfg = r#"
-import { defineConfig, Workspace, Storage } from "rnote";
+import { command, config, Storage, Workspace } from "rnote";
 
-export default defineConfig((app) => {
-  app.command("arrange", function* () {
+export default config(function* () {
+  yield* command("arrange", function* () {
     const ws = yield* Workspace;
     const storage = yield* Storage;
     const state = yield* ws.state();
@@ -1105,35 +1118,35 @@ export default defineConfig((app) => {
 async fn surfaces_register_in_manifest_with_metadata() {
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     let cfg = r#"
-import { defineConfig } from "rnote";
+import { config, pane, panel, status } from "rnote";
 
-export default defineConfig((app) => {
-  app.panel("stats", {
+export default config(function* () {
+  yield* panel("stats", {
     title: "Stats",
     side: "bottom",
     render: () => ({ kind: "text", text: "ok" }),
   });
-  app.panel("default_side", {
+  yield* panel("default_side", {
     title: "Default Side",
     render: () => ({ kind: "divider" }),
   });
-  app.pane("game", {
+  yield* pane("game", {
     title: "Game",
     tickMs: 5,
     onKey: () => {},
     onTick: () => {},
     render: () => ({ kind: "text", text: "frame" }),
   });
-  app.pane("slow_pane", {
+  yield* pane("slow_pane", {
     title: "Slow",
     tickMs: 999999,
     render: () => ({ kind: "text", text: "slow" }),
   });
-  app.status("clock", {
+  yield* status("clock", {
     align: "left",
     render: () => ({ kind: "badge", text: "12:00" }),
   });
-  app.status("default_align", {
+  yield* status("default_align", {
     render: () => ({ kind: "badge", text: "ok" }),
   });
 });
@@ -1196,14 +1209,14 @@ async fn surfaces_render_ui_tree_canvas_and_handle_interactions() {
     let host = Arc::new(MockHost::default());
     let rt = ExtRuntime::new(host.clone()).await.unwrap();
     let cfg = r##"
-import { defineConfig, Workspace } from "rnote";
+import { config, pane, panel, status, Workspace } from "rnote";
 
-export default defineConfig((app) => {
+export default config(function* () {
   let count = 0;
   let lastKey = "";
   let elapsed = 0;
 
-  app.panel("counter", {
+  yield* panel("counter", {
     title: "Counter",
     side: "bottom",
     onAction: function* (action, payload: { delta?: number } | null) {
@@ -1241,7 +1254,7 @@ export default defineConfig((app) => {
     }),
   });
 
-  app.pane("canvas_demo", {
+  yield* pane("canvas_demo", {
     title: "Canvas",
     tickMs: 16,
     onKey: (key: string) => {
@@ -1271,7 +1284,7 @@ export default defineConfig((app) => {
     },
   });
 
-  app.status("badge", {
+  yield* status("badge", {
     align: "right",
     onAction: (action: string) => {
       if (action === "reset") count = 0;
@@ -1471,18 +1484,18 @@ export default defineConfig((app) => {
 async fn surface_parser_enforces_canvas_depth_and_float_bounds() {
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     let cfg = r#"
-import { defineConfig } from "rnote";
+import { config, pane } from "rnote";
 
-export default defineConfig((app) => {
-  app.pane("too_big", {
+export default config(function* () {
+  yield* pane("too_big", {
     title: "Big",
     render: () => ({ kind: "canvas", width: 513, height: 10, shapes: [] }),
   });
-  app.pane("bad_rgba", {
+  yield* pane("bad_rgba", {
     title: "Bad RGBA",
     render: () => ({ kind: "canvas", width: 2, height: 2, shapes: [], rgba: new Uint8Array(8) }),
   });
-  app.pane("ab_rgba", {
+  yield* pane("ab_rgba", {
     title: "ArrayBuffer RGBA",
     render: () => {
       const buf = new ArrayBuffer(4);
@@ -1490,7 +1503,7 @@ export default defineConfig((app) => {
       return { kind: "canvas", width: 1, height: 1, shapes: [], rgba: buf };
     },
   });
-  app.pane("nan_shape", {
+  yield* pane("nan_shape", {
     title: "NaN",
     render: () => ({
       kind: "canvas",
@@ -1499,11 +1512,11 @@ export default defineConfig((app) => {
       shapes: [{ kind: "rect", x: NaN, y: 0, w: 1, h: 1 }],
     }),
   });
-  app.pane("neg_dim", {
+  yield* pane("neg_dim", {
     title: "Neg",
     render: () => ({ kind: "canvas", width: -4, height: 4, shapes: [] }),
   });
-  app.pane("deep", {
+  yield* pane("deep", {
     title: "Deep",
     render: () => {
       let node = { kind: "text", text: "leaf" };
@@ -1552,10 +1565,10 @@ export default defineConfig((app) => {
 async fn input_node_parses_and_enforces_required_and_bounded_fields() {
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     let cfg = r#"
-import { defineConfig } from "rnote";
+import { config, panel } from "rnote";
 
-export default defineConfig((app) => {
-  app.panel("inputs", {
+export default config(function* () {
+  yield* panel("inputs", {
     title: "Inputs",
     render: () => ({
       kind: "col",
@@ -1575,27 +1588,27 @@ export default defineConfig((app) => {
       ],
     }),
   });
-  app.panel("missing_id", {
+  yield* panel("missing_id", {
     title: "Missing ID",
     render: () => ({ kind: "input", submitAction: "go" }),
   });
-  app.panel("empty_id", {
+  yield* panel("empty_id", {
     title: "Empty ID",
     render: () => ({ kind: "input", id: "", submitAction: "go" }),
   });
-  app.panel("missing_action", {
+  yield* panel("missing_action", {
     title: "Missing Action",
     render: () => ({ kind: "input", id: "q" }),
   });
-  app.panel("empty_action", {
+  yield* panel("empty_action", {
     title: "Empty Action",
     render: () => ({ kind: "input", id: "q", submitAction: "   " }),
   });
-  app.panel("long_id", {
+  yield* panel("long_id", {
     title: "Long ID",
     render: () => ({ kind: "input", id: "a".repeat(129), submitAction: "go" }),
   });
-  app.panel("long_value", {
+  yield* panel("long_value", {
     title: "Long Value",
     render: () => ({
       kind: "input",
@@ -1604,7 +1617,7 @@ export default defineConfig((app) => {
       submitAction: "go",
     }),
   });
-  app.panel("long_placeholder", {
+  yield* panel("long_placeholder", {
     title: "Long Placeholder",
     render: () => ({
       kind: "input",
@@ -1613,7 +1626,7 @@ export default defineConfig((app) => {
       submitAction: "go",
     }),
   });
-  app.panel("long_action", {
+  yield* panel("long_action", {
     title: "Long Action",
     render: () => ({
       kind: "input",
@@ -1699,19 +1712,19 @@ export default defineConfig((app) => {
 async fn pane_pointer_events_update_state_and_validate_inputs() {
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     let cfg = r#"
-import { defineConfig } from "rnote";
+import { config, pane } from "rnote";
 
-export default defineConfig((app) => {
+export default config(function* () {
   let events: string[] = [];
 
-  app.pane("draw", {
+  yield* pane("draw", {
     title: "Draw",
     onPointer: (ev) => {
       events.push(`${ev.kind}:${ev.x},${ev.y}:${ev.button}`);
     },
     render: () => ({ kind: "text", text: events.join("|") }),
   });
-  app.pane("static_pane", {
+  yield* pane("static_pane", {
     title: "Static",
     render: () => ({ kind: "text", text: "ok" }),
   });
@@ -1828,10 +1841,10 @@ export default defineConfig((app) => {
 async fn set_immediate_runs_in_order_and_can_be_cleared() {
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     let cfg = r#"
-import { defineConfig } from "rnote";
+import { block, config } from "rnote";
 
-export default defineConfig((app) => {
-  app.block("order", async () => {
+export default config(function* () {
+  yield* block("order", async () => {
     const out = [];
     let bad = "";
     try { setImmediate(null); } catch (error) { bad = error.message; }
@@ -1850,4 +1863,46 @@ export default defineConfig((app) => {
         .unwrap();
     let want = "setImmediate callback must be a function a b";
     assert_eq!(out, CustomBlockOutput::Text(want.into()));
+}
+
+#[tokio::test]
+async fn an_extension_takes_options_and_opens_a_slot_of_its_own() {
+    let host = Arc::new(MockHost::default());
+    host.notes
+        .lock()
+        .unwrap()
+        .insert("rules.md".into(), "no tabs".into());
+    let rt = ExtRuntime::new(host).await.unwrap();
+    let cfg = r#"
+import { block, config, slot, Vault } from "rnote";
+
+const linters = slot<(text: string) => string | false>("linters");
+const lint = function* ({ name }: { name: string }) {
+  yield* linters.add((text) => text.includes("TODO") && "open TODO");
+  yield* block(name, function* (source) {
+    const all = yield* linters.get;
+    return all.map((run) => run(source)).filter(Boolean).join(", ");
+  });
+};
+export default config(function* () {
+  yield* lint({ name: "lint" });
+  const vault = yield* Vault;
+  const note = yield* vault.read("rules.md");
+  for (const word of ["tabs", "dogs"])
+    if (note.includes(word)) yield* linters.add((text) => text.includes(word) && `no ${word}`);
+  yield* block("late", function* () { yield* linters.add(() => false); });
+});
+"#;
+    rt.reload_config(cfg, None).await.unwrap();
+    let run =
+        |name: &'static str| rt.eval_block(name, "TODO tabs dogs", "a.md", Duration::from_secs(2));
+    assert_eq!(
+        run("lint").await.unwrap(),
+        CustomBlockOutput::Text("open TODO, no tabs".into())
+    );
+    let err = run("late").await.unwrap_err().to_string();
+    assert!(
+        err.contains("linters works only while the config loads"),
+        "{err}"
+    );
 }

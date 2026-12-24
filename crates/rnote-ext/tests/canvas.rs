@@ -638,11 +638,12 @@ async fn an_extension_can_use_lib_and_its_marks_but_not_state() {
     };
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     rt.reload_modules(&[module(
-        r#"import { kind, keep } from "lib/sum";
-        export default (app) => {
-            app.block("kind", () => kind());
-            app.block("keep", () => keep());
-        };"#,
+        r#"import { block } from "rnote";
+        import { kind, keep } from "lib/sum";
+        export default function* () {
+            yield* block("kind", () => kind());
+            yield* block("keep", () => keep());
+        }"#,
     )])
     .await
     .unwrap();
@@ -650,7 +651,10 @@ async fn an_extension_can_use_lib_and_its_marks_but_not_state() {
     assert_eq!(format!("{:?}", run("kind").await), "Ok(Text(\"bar\"))");
     let e = run("keep").await.unwrap_err().to_string();
     assert!(e.contains("only in a canvas block"), "{e}");
-    let taken = module("export default (app) => { app.block('canvas', () => ''); };");
+    let taken = module(
+        r#"import { block } from "rnote";
+        export default function* () { yield* block("canvas", () => ""); }"#,
+    );
     let e = rt.reload_modules(&[taken]).await.unwrap_err().to_string();
     assert!(e.contains("give your block another name"), "{e}");
 }
@@ -1066,4 +1070,63 @@ async fn one_long_text_many_times_is_an_error() {
         const dot = { kind: 'dot', rows: 1, x, opacity: 1, group: false, clicks: false, draws: false };
         globalThis.__rnote_canvas.plot(1, 1, [dot], '{}');";
     assert!(c.error_of(source).await.contains("too much text"));
+}
+
+#[tokio::test]
+async fn two_extensions_share_a_slot_of_lib() {
+    let files = Arc::new(files(&[(
+        "words",
+        r#"import { slot } from "rnote";
+        let runs = 0;
+        export const words = slot("words", (all) => { if (++runs > 1) throw new Error("twice"); return all.join(" "); });"#,
+    )]));
+    let module = |name: &str, dir: &str, source: &str| ModuleSource {
+        name: name.into(),
+        source: source.into(),
+        base_dir: Some(dir.into()),
+        files: Some(files.clone()),
+    };
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    rt.reload_modules(&[
+        module(
+            "a b.ts",
+            "/vault/.rnote/extensions",
+            r#"import { attachments, block, daily } from "rnote";
+            import { words } from "lib/words";
+            export default function* () {
+                yield* block("words", () => words.get);
+                yield* attachments(() => "fn");
+                yield* daily(() => ({ path: "fn.md" }));
+                yield* words.add("one");
+            }"#,
+        ),
+        module(
+            "config.ts",
+            "/vault/.rnote",
+            r#"import { attachments, daily } from "rnote";
+            import { words } from "lib/words";
+            export default function* () {
+                yield* words.add("two");
+                yield* attachments("media");
+                yield* daily({ dir: "log" });
+            }"#,
+        ),
+    ])
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let out = rt.eval_block("words", "", "a.md", Duration::from_secs(2));
+        assert_eq!(format!("{:?}", out.await), "Ok(Text(\"one two\"))");
+    }
+    let m = rt.manifest();
+    assert!(!m.has_attachments_dir && !m.has_daily_note, "{m:?}");
+    assert_eq!(m.settings.attachments_dir, "media");
+
+    let lost = module(
+        "a b.ts",
+        "/vault/.rnote/extensions",
+        "import { theme } from \"rnote\";\nexport default function* () {\n  theme({});\n}",
+    );
+    let err = rt.reload_modules(&[lost]).await.unwrap_err().to_string();
+    assert!(err.contains("theme (a b.ts:3)"), "{err}");
 }

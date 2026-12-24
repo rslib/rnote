@@ -2,6 +2,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 
+use rnote_core::VaultConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -85,14 +86,6 @@ pub struct ThemeInput {
 pub struct ThemePatch {
     #[serde(flatten)]
     pub values: serde_json::Map<String, Value>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct RuleInput {
-    pub action: String,
-    pub path: String,
-    #[serde(default)]
-    pub agent: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -339,15 +332,14 @@ pub struct ExtManifest {
     #[serde(default)]
     pub has_theme: bool,
     #[serde(default)]
-    pub has_keymap: bool,
-    #[serde(default)]
     pub has_daily_note: bool,
     #[serde(default)]
     pub has_attachments_dir: bool,
     #[serde(default)]
-    pub has_rule: bool,
+    pub keys: Vec<KeyBindingSpec>,
+    /// The folders and names that need no script to run.
     #[serde(default)]
-    pub extensions: Vec<String>,
+    pub settings: VaultConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

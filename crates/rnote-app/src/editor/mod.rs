@@ -210,7 +210,7 @@ pub enum EditorEvent {
         row: Rc<rnote_core::NewRow>,
         name: String,
     },
-    /// The `app.slash` command of this name was taken from the `/` popup.
+    /// The `slash` command of this name was taken from the `/` popup.
     RunExtSlash(String),
     /// The badge of a change mark was clicked: open review at `change_id`.
     ClickMarginMark { change_id: i64 },
@@ -225,7 +225,7 @@ struct CompletionItem {
     detail: Option<String>,
     /// How many bytes before the end of `insert` the caret goes.
     caret_back: usize,
-    /// The `app.slash` command to run once the trigger is gone.
+    /// The `slash` command to run once the trigger is gone.
     run: Option<String>,
 }
 
@@ -381,7 +381,7 @@ pub struct EditorView {
     tags: Rc<[String]>,
     papers: Rc<[PaperItem]>,
     completion: Option<CompletionState>,
-    /// The names of the `app.slash` commands.
+    /// The names of the `slash` commands.
     ext_slashes: Arc<[String]>,
     /// The pointer is on the text area; gpui keeps the last point after it leaves the window.
     pointer_in: bool,
@@ -1428,7 +1428,7 @@ impl EditorView {
         blocks.collect()
     }
 
-    /// The `app.block` fences in view that still wait for their output.
+    /// The `block` fences in view that still wait for their output.
     #[cfg(test)]
     pub fn loading_blocks_in_view(&self) -> usize {
         let loading = |o: &&Overlay| {
@@ -3163,7 +3163,7 @@ impl EditorView {
         true
     }
 
-    /// Hands the popup the `app.slash` commands to offer.
+    /// Hands the popup the `slash` commands to offer.
     pub fn set_ext_slashes(&mut self, slashes: Arc<[String]>) {
         self.ext_slashes = slashes;
     }

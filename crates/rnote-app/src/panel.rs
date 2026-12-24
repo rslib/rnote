@@ -159,7 +159,7 @@ pub struct RightPanel {
     vault: Entity<Vault>,
     workspace: Entity<Workspace>,
     tab: PanelTab,
-    /// The `app.panel` shown in place of `tab`.
+    /// The `panel` shown in place of `tab`.
     ext_tab: Option<String>,
     /// The one color the Highlights tab lists; `None` lists all.
     color: Option<HighlightColor>,

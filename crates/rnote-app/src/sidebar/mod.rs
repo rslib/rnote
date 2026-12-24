@@ -7,7 +7,6 @@ mod tests;
 pub mod tree;
 
 use std::collections::HashSet;
-use std::path::Path;
 
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::ContextMenuExt;
@@ -71,7 +70,7 @@ pub struct Sidebar {
     view: View,
     /// Recent hides your own edits.
     agents_only: bool,
-    /// The left `app.panel`s the user folded.
+    /// The left `panel`s the user folded.
     folded: HashSet<String>,
     /// Made when the Search tab first shows: its field needs a window.
     search: Option<search::Search>,
@@ -121,10 +120,8 @@ impl Sidebar {
         let v = self.vault.read(cx);
         if self.rev != Some(v.tree_rev) {
             self.rev = Some(v.tree_rev);
-            let hidden = rnote_core::load_vault_config(Path::new(&v.path))
-                .unwrap_or_default()
-                .attachments_dir;
-            self.rows = tree::rows(&v.files, &v.state.open_folders, hidden.trim_matches('/'));
+            let hidden = &v.config.attachments_dir;
+            self.rows = tree::rows(&v.files, &v.state.open_folders, hidden);
         }
     }
 
@@ -877,7 +874,7 @@ fn tab(
 }
 
 impl Sidebar {
-    /// The left `app.panel`s, each a section that folds.
+    /// The left `panel`s, each a section that folds.
     fn ext_sections(&self, p: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let panels = self.workspace.read(cx).ext_panels(PanelSide::Left);
         panels

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use rnote_core::{CustomBlockOutput, RuleDecision};
+use rnote_core::CustomBlockOutput;
 use rquickjs::function::Opt;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{
@@ -19,8 +19,8 @@ use serde_json::Value as JsonValue;
 use tokio::sync::oneshot;
 
 use crate::host::{
-    CanvasShape, DailyNoteSpec, ExtError, ExtHost, ExtManifest, HttpRequest, KeyBindingSpec,
-    LogEntry, LogLevel, PointerEvent, RuleInput, SurfaceKind, ThemeInput, UiNode, WorkspaceAction,
+    CanvasShape, DailyNoteSpec, ExtError, ExtHost, ExtManifest, HttpRequest, LogEntry, LogLevel,
+    PointerEvent, SurfaceKind, ThemeInput, UiNode, WorkspaceAction,
 };
 use crate::ts::strip_typescript_module;
 
@@ -2262,8 +2262,14 @@ impl ExtRuntime {
                             .get("default")
                             .catch(&ctx)
                             .map_err(|e| format_js_error(&ctx, e))?;
-                        let _: Value = stage
-                            .call((default_export,))
+                        let file = mod_name.rsplit('/').next().unwrap_or_default();
+                        let staged: Promise = stage
+                            .call((default_export, file))
+                            .catch(&ctx)
+                            .map_err(|e| format_js_error(&ctx, e))?;
+                        staged
+                            .into_future::<()>()
+                            .await
                             .catch(&ctx)
                             .map_err(|e| format_js_error(&ctx, e))?;
                     }
@@ -2277,8 +2283,10 @@ impl ExtRuntime {
                         .catch(&ctx)
                         .map_err(|e| format_js_error(&ctx, e))?;
                     let manifest_json = js_to_json(&ctx, manifest_val)?;
-                    serde_json::from_value(manifest_json)
-                        .map_err(|e| ExtError::Output(format!("invalid manifest: {e}")))
+                    let mut manifest: ExtManifest = serde_json::from_value(manifest_json)
+                        .map_err(|e| ExtError::Output(format!("invalid manifest: {e}")))?;
+                    manifest.settings.normalize().map_err(ExtError::Output)?;
+                    Ok(manifest)
                 }),
         )
         .await;
@@ -2517,23 +2525,6 @@ impl ExtRuntime {
         }
     }
 
-    pub async fn eval_keymap(&self) -> Result<Vec<KeyBindingSpec>, ExtError> {
-        let generation = self.active_generation().await;
-        let timeout_ms = DEFAULT_HOOK_TIMEOUT.as_millis() as f64;
-        let json = call_host_async(
-            &generation,
-            "runKeymap",
-            (timeout_ms,),
-            DEFAULT_HOOK_TIMEOUT,
-        )
-        .await?;
-        if json.is_null() {
-            return Ok(Vec::new());
-        }
-        serde_json::from_value(json)
-            .map_err(|e| ExtError::Output(format!("keymap returned invalid value: {e}")))
-    }
-
     pub async fn eval_daily_note(
         &self,
         date_json: JsonValue,
@@ -2555,34 +2546,6 @@ impl ExtRuntime {
         )
         .await?;
         parse_optional_typed(json, "attachmentsDir")
-    }
-
-    pub async fn eval_rule(
-        &self,
-        action: &str,
-        path: &str,
-        agent: Option<&str>,
-    ) -> Result<Option<RuleDecision>, ExtError> {
-        let generation = self.active_generation().await;
-        let input = serde_json::to_value(RuleInput {
-            action: action.to_string(),
-            path: path.to_string(),
-            agent: agent.map(str::to_string),
-        })
-        .map_err(|e| ExtError::Output(e.to_string()))?;
-        let json = call_host_json_arg(&generation, "runRule", input, DEFAULT_HOOK_TIMEOUT).await?;
-        if json.is_null() {
-            return Ok(None);
-        }
-        let s = json.as_str().ok_or_else(|| {
-            ExtError::Output("rule must return 'allow', 'ask', 'deny' or null".into())
-        })?;
-        match s {
-            "allow" => Ok(Some(RuleDecision::Allow)),
-            "ask" => Ok(Some(RuleDecision::Ask)),
-            "deny" => Ok(Some(RuleDecision::Deny)),
-            other => Err(ExtError::Output(format!("invalid rule decision: {other}"))),
-        }
     }
 
     pub async fn render_surface(

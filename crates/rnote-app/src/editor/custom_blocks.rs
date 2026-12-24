@@ -1,5 +1,5 @@
 //! Custom fenced blocks: renderers for `mermaid`, `query`/`base`, `typst` and the
-//! `highlights` and `app.block` fences, a cache keyed by the hash of what a block renders from, and the flat
+//! `highlights` and `block` fences, a cache keyed by the hash of what a block renders from, and the flat
 //! elements that draw them.
 
 use std::cell::RefCell;
@@ -75,7 +75,7 @@ const TYPST_HINT: &str = "Install typst CLI for full SVG rendering";
 const TYPST_TEXT_HINT: &str = "Text preview";
 pub(super) const LOADING: &str = "Loading...";
 
-/// A block of `app.block` that waits to be evaluated.
+/// A block of `block` that waits to be evaluated.
 #[derive(Debug, Clone)]
 pub struct ScriptRequest {
     pub key: rnote_core::Hash,
@@ -84,7 +84,7 @@ pub struct ScriptRequest {
     pub note_path: String,
 }
 
-/// The `app.block` results of one config load, shared by the editors and boards. A miss
+/// The `block` results of one config load, shared by the editors and boards. A miss
 /// shows as loading and asks for its evaluation once.
 #[derive(Debug, Clone)]
 pub struct Scripts {
@@ -225,9 +225,9 @@ pub enum RenderedBlock {
     Canvas(CanvasBlock),
     /// One muted line with no frame.
     Quiet(&'static str),
-    /// What an `app.block` gave.
+    /// What a `block` gave.
     Script(Rc<CustomBlockOutput>),
-    /// An `app.block` that is still running.
+    /// An `block` that is still running.
     Loading,
     Error(String),
 }
@@ -408,7 +408,7 @@ fn highlight_row_height(row: &HighlightRow) -> f32 {
     (row.quote.len() + row.comment.len() + 1) as f32 * TYPST_LINE_H + 2.0 * HIGHLIGHT_PAD
 }
 
-/// Shows the `app.block` that a fence names.
+/// Shows the `block` that a fence names.
 pub struct ScriptRenderer;
 
 impl BlockRenderer for ScriptRenderer {

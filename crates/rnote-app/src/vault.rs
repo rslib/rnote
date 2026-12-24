@@ -12,7 +12,9 @@ use gpui_kit::{
 use rnote_client::proto::{
     ChangeRecord, ErrorKind, Event, Op, Presence, Suggestion, TasksReply, UiAction,
 };
-use rnote_core::{CellRefusal, FileKind, PropNode, PropScalar, PropStep, Resolution, is_bib_path};
+use rnote_core::{
+    CellRefusal, FileKind, PropNode, PropScalar, PropStep, Resolution, VaultConfig, is_bib_path,
+};
 
 use crate::engine::{
     Engine, EngineError, Feed, HistoryRow, NoteText as Read, Opened, Renamed, Watch, Written,
@@ -571,6 +573,8 @@ pub struct Vault {
     pub fresh: bool,
     /// Counts changes of `files` and of the folded folders, so the tree knows when to rebuild.
     pub tree_rev: u64,
+    /// The folders that the extensions of a window set, or the defaults before they load.
+    pub config: VaultConfig,
     /// Counts changes of the loaded notes' text, so a view that reads them knows to read again.
     content_rev: u64,
     /// Fold state and the last note; `layout` is the main window's, as saved.
@@ -742,6 +746,7 @@ impl Vault {
             files,
             fresh: false,
             tree_rev: 0,
+            config: VaultConfig::default(),
             content_rev: 0,
             state,
             notes: HashMap::new(),
@@ -979,6 +984,14 @@ impl Vault {
         }
     }
 
+    pub fn set_config(&mut self, config: VaultConfig, cx: &mut Context<Self>) {
+        if self.config.attachments_dir != config.attachments_dir {
+            self.tree_rev += 1;
+            cx.notify();
+        }
+        self.config = config;
+    }
+
     /// The note a window with no tab opens: the last note, else the first of the tree.
     pub fn first_note(&self) -> Option<String> {
         let last = self
@@ -987,10 +1000,7 @@ impl Vault {
             .clone()
             .filter(|p| self.files.contains(p) && !is_binary_path(p));
         last.or_else(|| {
-            let hidden = rnote_core::load_vault_config(std::path::Path::new(&self.path))
-                .unwrap_or_default()
-                .attachments_dir;
-            tree::first_note(&self.files, hidden.trim_matches('/')).map(str::to_string)
+            tree::first_note(&self.files, &self.config.attachments_dir).map(str::to_string)
         })
     }
 

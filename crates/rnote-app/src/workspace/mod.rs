@@ -98,7 +98,6 @@ use editors::{Ed, Editors};
 use history::History;
 pub use history::Walk;
 use layout::{Axis, Dir, Layout, Node, PaneId, Rect};
-use rnote_core::config::is_extension_module_source;
 use rnote_core::{RenderedTemplate, TemplateContext, TemplatePrompt, VaultConfig};
 use rnote_editor::Pick;
 use rnote_ext::{
@@ -106,11 +105,9 @@ use rnote_ext::{
     WorkspaceAction,
 };
 use serde_json::{Value, json};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use vault_files::{LinkJump, Stamp};
 
-const EXT_CONFIG: &str = ".rnote/config.ts";
-const EXT_CONFIG_MAX_BYTES: usize = 1 << 20;
 const EXT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 const EXT_EVENT_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -522,12 +519,15 @@ struct ExtState {
     canvas_commands: Option<Task<()>>,
     /// Counts the stops of the canvas blocks. An answer from before the last one is old.
     canvas_stops: u64,
-    /// The `app.slash` names, shared with the editors.
+    /// The `slash` names, shared with the editors.
     slashes: Arc<[String]>,
     /// The window appearance the theme function last ran for.
     theme_dark: bool,
     /// The window left its vault, so late answers of the runtime are dropped.
     left: bool,
+    /// The first load of the extensions ended, or there is nothing to load. The folders of
+    /// the config are known from then on.
+    ready: watch::Sender<bool>,
     /// The number of the newest config read.
     read_seq: u64,
     /// The number of the newest extension load or clear.
@@ -536,25 +536,6 @@ struct ExtState {
     theme_seq: u64,
     /// The ids of the highlights last seen in each sidecar.
     highlights: HashMap<String, HashSet<String>>,
-}
-
-/// The text of the config of the vault `root`; `None` when it or `.rnote` is a symlink.
-fn read_ext_source(root: &std::path::Path) -> Option<String> {
-    let dir = std::fs::symlink_metadata(root.join(".rnote")).ok()?;
-    if dir.file_type().is_symlink() {
-        return None;
-    }
-    read_vault_head(root, EXT_CONFIG, EXT_CONFIG_MAX_BYTES + 1)
-}
-
-fn plain_config_error(root: &std::path::Path) -> Option<String> {
-    let source = read_ext_source(root)?;
-    if is_extension_module_source(&source) {
-        return None;
-    }
-    rnote_core::load_vault_config(root)
-        .err()
-        .map(|e| e.to_string())
 }
 
 /// When the extensions load again.
@@ -1390,7 +1371,7 @@ impl Workspace {
         !self.ext.left && self.ext_gen == asked
     }
 
-    /// Types what the `app.slash` command `name` returns where the caret of `view` was.
+    /// Types what the `slash` command `name` returns where the caret of `view` was.
     fn run_ext_slash(
         &mut self,
         view: Entity<EditorView>,
@@ -1422,7 +1403,7 @@ impl Workspace {
         self.finish_attach(view, task, cx);
     }
 
-    /// Runs the `app.var` handlers that `src` names off the UI thread, then `then` with
+    /// Runs the `variable` functions that `src` names off the UI thread, then `then` with
     /// their values. With none to run, `then` runs at once.
     fn with_ext_vars(
         &mut self,
@@ -1451,7 +1432,7 @@ impl Workspace {
                         vars.insert(name, value);
                     }
                     Ok(None) => {}
-                    Err(e) => errors.push(format!("app.var {name}: {e}")),
+                    Err(e) => errors.push(format!("{name}: {e}")),
                 }
             }
             Ok((vars, errors))
@@ -1470,7 +1451,7 @@ impl Workspace {
                         }
                         then(w, vars, window, cx);
                     }
-                    Err(e) => w.set_notice(format!("app.var: {e}"), cx),
+                    Err(e) => w.set_notice(format!("variable: {e}"), cx),
                 }
             })
             .ok();
@@ -1478,28 +1459,33 @@ impl Workspace {
         .detach();
     }
 
-    /// The folder a new attachment of `note_path` goes into: what `app.attachmentsDir`
-    /// gives, else `fallback`, with why when its answer cannot be used.
+    /// The folder a new attachment of `note_path` goes into, with why when the answer of
+    /// the `attachments` function cannot be used.
     fn attachments_dir(
         &self,
         note_path: String,
-        fallback: String,
         cx: &mut Context<Self>,
     ) -> Task<(String, Option<String>)> {
-        let Some(handle) = self
-            .ext
-            .handle
-            .as_ref()
-            .filter(|_| self.ext_manifest.has_attachments_dir)
-        else {
-            return Task::ready((fallback, None));
-        };
-        let run = on_ext_runtime(handle, move |rt| async move {
-            rt.eval_attachments_dir(&note_path).await
-        });
-        let root = PathBuf::from(&self.vault.read(cx).path);
-        let gen_now = self.ext_gen;
+        let mut ready = self.ext.ready.subscribe();
         cx.spawn(async move |this, cx| {
+            let _ = ready.wait_for(|ready| *ready).await;
+            let Ok((root, fallback, gen_now, run)) = this.update(cx, |w, cx| {
+                let (root, cfg) = w.vault_config(cx);
+                let handle = w.ext.handle.as_ref();
+                let run = handle
+                    .filter(|_| w.ext_manifest.has_attachments_dir)
+                    .map(|handle| {
+                        on_ext_runtime(handle, move |rt| async move {
+                            rt.eval_attachments_dir(&note_path).await
+                        })
+                    });
+                (root, cfg.attachments_dir, w.ext_gen, run)
+            }) else {
+                return (VaultConfig::default().attachments_dir, None);
+            };
+            let Some(run) = run else {
+                return (fallback, None);
+            };
             let done = run.await;
             let current = this
                 .read_with(cx, |w, _| w.ext_current(gen_now))
@@ -1519,7 +1505,7 @@ impl Workspace {
             });
             match chosen {
                 Ok(dir) => (dir.unwrap_or(fallback), None),
-                Err(e) => (fallback, Some(format!("app.attachmentsDir: {e}"))),
+                Err(e) => (fallback, Some(format!("attachments: {e}"))),
             }
         })
     }
@@ -1528,6 +1514,20 @@ impl Workspace {
     /// Cmd+Option+T and Today on the start page both come here. A template with
     /// prompts asks them first.
     pub fn open_daily_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !*self.ext.ready.borrow() {
+            let mut ready = self.ext.ready.subscribe();
+            cx.spawn_in(window, async move |this, cx| {
+                let _ = ready.wait_for(|ready| *ready).await;
+                this.update_in(cx, |w, window, cx| w.open_loaded_daily(window, cx))
+                    .ok();
+            })
+            .detach();
+            return;
+        }
+        self.open_loaded_daily(window, cx);
+    }
+
+    fn open_loaded_daily(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let at = Stamp::now();
         let Some(handle) = self
             .ext
@@ -1554,7 +1554,7 @@ impl Workspace {
         .detach();
     }
 
-    /// Opens what `app.dailyNote` chose; the default daily note when it chose nothing
+    /// Opens what the `daily` function chose; the default daily note when it chose nothing
     /// or what it chose cannot be used.
     fn open_ext_daily(
         &mut self,
@@ -1574,7 +1574,7 @@ impl Workspace {
             Ok(Some(spec)) => spec,
             other => {
                 if let Err(e) = other {
-                    self.set_notice(format!("app.dailyNote: {e}"), cx);
+                    self.set_notice(format!("daily: {e}"), cx);
                 }
                 self.open_default_daily(at, window, cx);
                 return;
@@ -1588,7 +1588,6 @@ impl Workspace {
         let title = sidebar::tree::title(&path).to_string();
         let folder = path.rsplit_once('/').map_or("", |(dir, _)| dir);
         let ctx = at.context(&title, folder);
-        let root = PathBuf::from(&self.vault.read(cx).path);
         let src = spec.template.unwrap_or_else(|| "# {{title}}\n".into());
         let note = path.clone();
         self.with_ext_vars(
@@ -1599,7 +1598,7 @@ impl Workspace {
             cx,
             move |w, vars, _, cx| {
                 let prompts = vault_files::prompt_defaults(&src);
-                let rendered = vault_files::render_with(&root, &src, &ctx, &prompts, &vars);
+                let rendered = vault_files::render_with(&src, &ctx, &prompts, &vars);
                 w.create_daily(path, rendered, cx);
             },
         );
@@ -1609,7 +1608,7 @@ impl Workspace {
         let (root, cfg) = self.vault_config(cx);
         let Some(raw_path) = vault_files::daily_path(&cfg, &at) else {
             self.set_notice(
-                "dailyFormat gives a path outside the daily folder.".into(),
+                "The format of daily gives a path outside the daily folder.".into(),
                 cx,
             );
             return;
@@ -1652,7 +1651,7 @@ impl Workspace {
     }
 
     fn create_daily(&mut self, path: String, rendered: RenderedTemplate, cx: &mut Context<Self>) {
-        // A second press can land while `app.var` still runs for the first.
+        // A second press can land while a `variable` still runs for the first.
         if self.vault.read(cx).files.contains(&path) {
             self.open_note(&path, cx);
             return;
@@ -1800,8 +1799,7 @@ impl Workspace {
             window,
             cx,
             move |w, vars, window, cx| {
-                let root = PathBuf::from(&w.vault.read(cx).path);
-                let rendered = vault_files::render_with(&root, &owned, &ctx_owned, &answers, &vars);
+                let rendered = vault_files::render_with(&owned, &ctx_owned, &answers, &vars);
                 w.put_template(target, rendered, window, cx);
             },
         );
@@ -1816,7 +1814,7 @@ impl Workspace {
     ) {
         match target {
             TemplateTarget::Insert(view) => {
-                // The note can close while `app.var` runs.
+                // The note can close while a `variable` runs.
                 if self.ed_of(&view).is_none() {
                     self.set_notice("The note of the template is closed.".into(), cx);
                     return;
@@ -1896,18 +1894,9 @@ impl Workspace {
         }
     }
 
-    /// The vault's folder and `.rnote/config.ts` settings. A config that does not load
-    /// shows as the vault's error and gives the defaults.
-    fn vault_config(&mut self, cx: &mut Context<Self>) -> (PathBuf, VaultConfig) {
-        let root = PathBuf::from(&self.vault.read(cx).path);
-        match rnote_core::load_vault_config(&root) {
-            Ok(cfg) => (root, cfg),
-            Err(e) => {
-                let msg = format!(".rnote/config.ts: {e}");
-                self.vault.update(cx, |v, cx| v.fail(msg, cx));
-                (root, VaultConfig::default())
-            }
-        }
+    fn vault_config(&self, cx: &App) -> (PathBuf, VaultConfig) {
+        let v = self.vault.read(cx);
+        (PathBuf::from(&v.path), v.config.clone())
     }
 
     /// The text of the focused pane's note: the open editor's, with unsaved edits, else the
@@ -2022,10 +2011,10 @@ impl Workspace {
         ext: String,
         cx: &mut Context<Self>,
     ) {
-        let (root, cfg) = self.vault_config(cx);
+        let root = self.vault_root(cx);
         let at = Stamp::now();
         let note = self.note_of(&view);
-        let dir = self.attachments_dir(note, cfg.attachments_dir, cx);
+        let dir = self.attachments_dir(note, cx);
         let task = cx.background_executor().spawn(async move {
             let (dir, warning) = dir.await;
             let mut errors: Vec<String> = warning.into_iter().collect();
@@ -2048,9 +2037,9 @@ impl Workspace {
         paths: Vec<PathBuf>,
         cx: &mut Context<Self>,
     ) {
-        let (root, cfg) = self.vault_config(cx);
+        let root = self.vault_root(cx);
         let note = self.note_of(&view);
-        let dir = self.attachments_dir(note, cfg.attachments_dir, cx);
+        let dir = self.attachments_dir(note, cx);
         let task = cx.background_executor().spawn(async move {
             let (dir, warning) = dir.await;
             let (embeds, mut errors) = vault_files::store_dropped(&root, &dir, &paths);
@@ -2696,7 +2685,7 @@ impl Workspace {
         self.ext.active_note.set(note.map(str::to_string));
     }
 
-    /// The names of the `app.command`s.
+    /// The names of the `command`s.
     pub fn ext_commands(&self) -> &[String] {
         &self.ext_manifest.commands
     }
@@ -2965,6 +2954,8 @@ impl Workspace {
         self.ext_gen = self.ext_gen.wrapping_add(1);
         crate::theme::clear_ext_patch_for(cx, root);
         crate::actions::clear_ext_keymap_for(cx, root);
+        self.vault
+            .update(cx, |v, cx| v.set_config(VaultConfig::default(), cx));
         self.redraw_blocks(cx);
     }
 
@@ -2997,18 +2988,13 @@ impl Workspace {
                 }
                 _ => None,
             };
-            let config_err = plain_config_error(&root);
-            (discovered, waiting, types_err, config_err)
+            (discovered, waiting, types_err)
         });
         cx.spawn(async move |this, cx| {
-            let (discovered, waiting, types_err, config_err) = read.await;
+            let (discovered, waiting, types_err) = read.await;
             this.update(cx, |w, cx| {
                 if w.ext.left || w.ext.read_seq != seq || w.vault_root(cx) != root_now {
                     return;
-                }
-                if let Some(err) = config_err {
-                    let msg = format!("{EXT_CONFIG}: {err}");
-                    w.vault.update(cx, |v, cx| v.fail(msg, cx));
                 }
                 if let Some(err) = types_err {
                     w.set_notice(format!("Could not update extension types: {err}"), cx);
@@ -3021,6 +3007,7 @@ impl Workspace {
                     Err(e) => {
                         w.set_notice(format!("Extensions did not load: {e}"), cx);
                         w.take_scripts(None, cx);
+                        w.ext.ready.send_replace(true);
                     }
                     Ok(mut discovered) => {
                         w.take_scripts(discovered.scripts.take(), cx);
@@ -3040,6 +3027,7 @@ impl Workspace {
                         }
                         if discovered.modules.is_empty() {
                             w.clear_ext_runtime(&root_now, cx);
+                            w.ext.ready.send_replace(true);
                         } else {
                             w.load_ext_modules(discovered.modules, cx);
                         }
@@ -3087,10 +3075,26 @@ impl Workspace {
                     }
                     Err(e) => Err(e),
                 };
-            this.update(cx, |w, cx| match loaded {
-                _ if w.ext.left || w.ext.load_seq != load_seq => {}
-                Ok((handle, manifest)) => w.take_manifest(handle, manifest, cx),
-                Err(e) => w.set_notice(format!("Extensions did not load: {e}"), cx),
+            this.update(cx, |w, cx| {
+                let newest = w.ext.load_seq == load_seq;
+                // The runtime already has the new code, so its manifest counts even when a
+                // newer load waits, which may fail.
+                let runs = loaded.as_ref().is_ok_and(|(handle, _)| {
+                    w.ext
+                        .handle
+                        .as_ref()
+                        .is_some_and(|h| Arc::ptr_eq(h, handle))
+                });
+                if w.ext.left || !(newest || runs) {
+                    return;
+                }
+                match loaded {
+                    Ok((_, manifest)) => w.take_manifest(manifest, cx),
+                    Err(e) => w.set_notice(format!("Extensions did not load: {e}"), cx),
+                }
+                if newest {
+                    w.ext.ready.send_replace(true);
+                }
             })
             .ok();
         }));
@@ -3404,7 +3408,7 @@ impl Workspace {
         done
     }
 
-    /// Opens the `app.pane` `id` in a tab, in a new pane with `split`.
+    /// Opens the `pane` `id` in a tab, in a new pane with `split`.
     pub fn open_ext_pane(&mut self, id: &str, split: Option<String>, cx: &mut Context<Self>) {
         let action = WorkspaceAction::OpenPane {
             id: id.to_string(),
@@ -3429,7 +3433,7 @@ impl Workspace {
         Some(spec.map_or(id, |p| p.title.as_str()).to_string())
     }
 
-    /// The `app.panel`s of `side`, with their views.
+    /// The `panel`s of `side`, with their views.
     pub fn ext_panels(&self, side: PanelSide) -> Vec<(PanelSpec, Entity<ExtSurfaceView>)> {
         self.surfaces
             .panels
@@ -3439,7 +3443,7 @@ impl Workspace {
             .collect()
     }
 
-    /// The `app.status` items, with their views.
+    /// The `status` items, with their views.
     pub fn ext_statuses(&self) -> Vec<(StatusSpec, Entity<ExtSurfaceView>)> {
         self.surfaces
             .statuses
@@ -3717,12 +3721,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn take_manifest(
-        &mut self,
-        handle: Arc<ExtRuntimeHandle>,
-        manifest: ExtManifest,
-        cx: &mut Context<Self>,
-    ) {
+    fn take_manifest(&mut self, manifest: ExtManifest, cx: &mut Context<Self>) {
         let before = std::mem::replace(&mut self.ext_manifest, manifest);
         self.ext_gen += 1;
         let (send, mut requests) = mpsc::unbounded_channel();
@@ -3754,25 +3753,14 @@ impl Workspace {
             let root = self.vault_root(cx);
             crate::theme::clear_ext_patch_for(cx, &root);
         }
-        if self.ext_manifest.has_keymap {
-            let keymap = on_ext_runtime(&handle, |rt| async move { rt.eval_keymap().await });
-            cx.spawn(async move |this, cx| {
-                let keymap = keymap.await;
-                this.update(cx, |w, cx| match keymap {
-                    _ if w.ext.left || w.ext_gen != gen_now => {}
-                    Ok(bindings) => {
-                        let root = w.vault_root(cx);
-                        crate::actions::apply_ext_keymap(cx, root, &bindings);
-                    }
-                    Err(e) => w.set_notice(format!("app.keymap: {e}"), cx),
-                })
-                .ok();
-            })
-            .detach();
-        } else if before.has_keymap {
-            let root = self.vault_root(cx);
+        let root = self.vault_root(cx);
+        if self.ext_manifest.keys.is_empty() {
             crate::actions::clear_ext_keymap_for(cx, &root);
+        } else {
+            crate::actions::apply_ext_keymap(cx, root, &self.ext_manifest.keys);
         }
+        let settings = self.ext_manifest.settings.clone();
+        self.vault.update(cx, |v, cx| v.set_config(settings, cx));
     }
 
     fn redraw_blocks(&mut self, cx: &mut Context<Self>) {
@@ -3843,7 +3831,7 @@ impl Workspace {
                         None => crate::theme::clear_ext_patch_for(cx, &root),
                     }
                 }
-                Err(e) => w.set_notice(format!("app.theme: {e}"), cx),
+                Err(e) => w.set_notice(format!("theme: {e}"), cx),
             })
             .ok();
         })
@@ -3894,7 +3882,7 @@ impl Workspace {
         .detach();
     }
 
-    /// Runs the `app.on` listeners of `event`, when there are any.
+    /// Runs the `on` functions of `event`, when there are any.
     fn emit_hook(&mut self, event: &'static str, payload: Value, cx: &mut Context<Self>) {
         let listens = self.ext_manifest.hooks.iter().any(|h| h == event);
         let Some(handle) = self.ext.handle.as_ref().filter(|_| listens) else {
@@ -4325,9 +4313,9 @@ impl Workspace {
                 self.vault.update(cx, |v, cx| v.fail(msg, cx));
             }
             BoardViewEvent::PasteImage { world, bytes, ext } => {
-                let (root, cfg) = self.vault_config(cx);
+                let root = self.vault_root(cx);
                 let (at, bytes, ext) = (Stamp::now(), bytes.clone(), ext.clone());
-                let dir = self.attachments_dir(key.1.clone(), cfg.attachments_dir, cx);
+                let dir = self.attachments_dir(key.1.clone(), cx);
                 let task = cx.background_executor().spawn(async move {
                     let (dir, warning) = dir.await;
                     let mut errors: Vec<String> = warning.into_iter().collect();
@@ -4342,9 +4330,9 @@ impl Workspace {
                 self.attach_to_board(view, *world, task, cx);
             }
             BoardViewEvent::DropFiles { world, paths } => {
-                let (root, cfg) = self.vault_config(cx);
+                let root = self.vault_root(cx);
                 let paths = paths.clone();
-                let dir = self.attachments_dir(key.1.clone(), cfg.attachments_dir, cx);
+                let dir = self.attachments_dir(key.1.clone(), cx);
                 let task = cx.background_executor().spawn(async move {
                     let (dir, warning) = dir.await;
                     let (embeds, mut errors) = vault_files::store_dropped(&root, &dir, &paths);

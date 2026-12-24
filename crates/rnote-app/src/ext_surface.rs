@@ -22,7 +22,7 @@ use crate::pdf_view::swatch;
 use crate::style::{MEDIUM, RADIUS, SMALL_PX, UI_PX};
 use crate::theme::{Color, Look, Palette, fill, tint};
 
-/// The start of the tab path of an `app.pane`.
+/// The start of the tab path of a `pane`.
 pub const EXT_PANE_PREFIX: &str = "ext-pane:";
 
 const BADGE_LINE: f32 = 0.4;

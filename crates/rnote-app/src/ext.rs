@@ -15,7 +15,6 @@ use reqwest::header::{
 use reqwest::{Method, Url};
 use rnote_client::proto::{ErrorKind, Op};
 use rnote_core::Hash;
-use rnote_core::config::is_extension_module_source;
 use rnote_ext::{
     ExtError, ExtHost, ExtRuntime, HostFuture, HttpRequest, HttpResponse, ModuleFiles,
     ModuleSource, WorkspaceAction,
@@ -71,7 +70,8 @@ const DEFAULT_TSCONFIG_JSON: &str = r#"{
     "noEmit": true,
     "strict": true,
     "paths": {
-      "rnote": ["./rnote.d.ts"]
+      "rnote": ["./rnote.d.ts"],
+      "lib/*": ["./lib/*"]
     }
   },
   "include": ["./**/*.ts", "./**/*.mts"]
@@ -782,14 +782,12 @@ fn discover_global_dir(global_dir: &Path, out: &mut Vec<ModuleSource>) -> Result
     if let Some(bytes) = read_regular_file_capped(&config_path, &config_display, MAX_MODULE_BYTES)?
     {
         let source = decode_utf8(bytes, &config_display)?;
-        if is_extension_module_source(&source) {
-            out.push(ModuleSource {
-                name: EXT_CONFIG_FILE.into(),
-                source,
-                base_dir: Some(global_dir.to_path_buf()),
-                files: None,
-            });
-        }
+        out.push(ModuleSource {
+            name: EXT_CONFIG_FILE.into(),
+            source,
+            base_dir: Some(global_dir.to_path_buf()),
+            files: None,
+        });
     }
     Ok(())
 }
@@ -920,15 +918,13 @@ fn discover_vault_dir(vault_root: &Path, out: &mut Vec<ModuleSource>) -> Result<
         MAX_MODULE_BYTES,
     )? {
         let source = decode_utf8(bytes, &config_display)?;
-        if is_extension_module_source(&source) {
-            out.push(ModuleSource {
-                name: EXT_CONFIG_FILE.into(),
-                source,
-                base_dir: Some(rnote_path),
-                files: None,
-            });
-            found = true;
-        }
+        out.push(ModuleSource {
+            name: EXT_CONFIG_FILE.into(),
+            source,
+            base_dir: Some(rnote_path),
+            files: None,
+        });
+        found = true;
     }
     Ok(found)
 }
@@ -1001,21 +997,19 @@ fn discover_vault_dir(vault_root: &Path, out: &mut Vec<ModuleSource>) -> Result<
         MAX_MODULE_BYTES,
     )? {
         let source = decode_utf8(bytes, &config_display)?;
-        if is_extension_module_source(&source) {
-            out.push(ModuleSource {
-                name: EXT_CONFIG_FILE.into(),
-                source,
-                base_dir: Some(rnote_path),
-                files: None,
-            });
-            found = true;
-        }
+        out.push(ModuleSource {
+            name: EXT_CONFIG_FILE.into(),
+            source,
+            base_dir: Some(rnote_path),
+            files: None,
+        });
+        found = true;
     }
     Ok(found)
 }
 
 /// Reads every script under `.rnote` into memory, without symlinks, dot folders and
-/// `node_modules`. A plain settings `config.ts` is not a script.
+/// `node_modules`.
 fn read_vault_scripts(vault_root: &Path) -> Result<ModuleFiles, ExtError> {
     let rnote_path = vault_root.join(RNOTE_DIR);
     #[cfg(unix)]
@@ -1055,9 +1049,6 @@ fn read_vault_scripts(vault_root: &Path) -> Result<ModuleFiles, ExtError> {
             let Some(Ok(source)) = bytes.map(String::from_utf8) else {
                 continue;
             };
-            if rel == EXT_CONFIG_FILE && !is_extension_module_source(&source) {
-                continue;
-            }
             total += source.len();
             if out.len() == MAX_VAULT_SCRIPTS || total > MAX_VAULT_SCRIPT_BYTES {
                 return Err(ExtError::Host(format!(
@@ -2775,15 +2766,15 @@ mod tests {
         let rt = ExtRuntime::new(host).await.unwrap();
         let src = format!(
             r#"
-import {{ defineConfig, Http, Storage }} from "rnote";
-export default defineConfig((app) => {{
-  app.command("fetch", function* () {{
+import {{ command, config, Http, Storage }} from "rnote";
+export default config(function* () {{
+  yield* command("fetch", function* () {{
     const http = yield* Http;
     const storage = yield* Storage;
     const data = yield* http.json("{ok_url}/data");
     yield* storage.set("fetched", data);
   }});
-  app.command("fetchBig", function* () {{
+  yield* command("fetchBig", function* () {{
     const http = yield* Http;
     yield* http.request("{big_url}/big");
   }});
@@ -2882,9 +2873,9 @@ export default defineConfig((app) => {{
         ));
         let rt = ExtRuntime::new(host).await.unwrap();
         let src = r#"
-import { defineConfig, Editor, Ui, Storage } from "rnote";
-export default defineConfig((app) => {
-  app.command("roundtrip", function* () {
+import { command, config, Editor, Storage, Ui } from "rnote";
+export default config(function* () {
+  yield* command("roundtrip", function* () {
     const editor = yield* Editor;
     const ui = yield* Ui;
     const storage = yield* Storage;
@@ -2996,7 +2987,7 @@ export default defineConfig((app) => {
         let write = |rel: &str, text: &str| fs::write(rnote.join(rel), text).unwrap();
         write("extensions/a.ts", "import './parts/b';\n");
         write("extensions/parts/b.ts", "export const b = 1;\n");
-        write("config.ts", "export default { dailyDir: \"Daily\" };");
+        write("config.ts", "export default function* () {}");
         let code = || {
             discover_extensions(vault.path(), None)
                 .unwrap()
@@ -3004,12 +2995,14 @@ export default defineConfig((app) => {
                 .unwrap()
         };
         let first = code();
-        write("config.ts", "export default { dailyDir: \"Log\" };");
         write("notes.md", "not a script");
         write("rnote.d.ts", "types");
         assert_eq!(code(), first);
         write("extensions/parts/b.ts", "export const b = 2;\n");
         assert_ne!(code(), first);
+        let second = code();
+        write("config.ts", "export default function* () { }");
+        assert_ne!(code(), second);
 
         let mut found = discover_extensions(vault.path(), None).unwrap();
         let files = found.modules[0].files.clone().unwrap();
@@ -3044,7 +3037,7 @@ export default defineConfig((app) => {
         .unwrap();
         fs::write(
             global.path().join("config.ts"),
-            r#"import { defineConfig } from "rnote"; export default defineConfig(() => {});"#,
+            r#"import { config } from "rnote"; export default config(function* () {});"#,
         )
         .unwrap();
 
@@ -3081,7 +3074,7 @@ export default defineConfig((app) => {
         .unwrap();
         fs::write(
             vault.path().join(".rnote/config.ts"),
-            r#"import { defineExtension } from "rnote"; export default defineExtension(() => {});"#,
+            r#"export default function* () {}"#,
         )
         .unwrap();
 
@@ -3107,17 +3100,6 @@ export default defineConfig((app) => {
             first.modules[4].base_dir.as_deref(),
             Some(vext.join("b-plug").as_path())
         );
-
-        let plain_vault = tempfile::tempdir().unwrap();
-        fs::create_dir_all(plain_vault.path().join(".rnote")).unwrap();
-        fs::write(
-            plain_vault.path().join(".rnote/config.ts"),
-            r#"export default { dailyDir: "Daily" };"#,
-        )
-        .unwrap();
-        let plain = discover_extensions(plain_vault.path(), None).unwrap();
-        assert!(!plain.has_vault_ext);
-        assert!(plain.modules.is_empty());
 
         fs::write(vext.join("a-vault.mjs"), "export const from = 'changed';\n").unwrap();
         let changed = discover_extensions(vault.path(), Some(global.path())).unwrap();
@@ -3237,17 +3219,14 @@ export default defineConfig((app) => {
         .unwrap();
         fs::write(
             plug_dir.join("index.ts"),
-            r#"import { defineExtension, Ui } from "rnote";
+            r#"import { command, Ui } from "rnote";
 import { msg } from "./helper";
-export default defineExtension({
-  id: "plug",
-  setup: (app) => {
-    app.command("greet", function* () {
-      const ui = yield* Ui;
-      yield* ui.notice(msg("ok"));
-    });
-  },
-});
+export default function* () {
+  yield* command("greet", function* () {
+    const ui = yield* Ui;
+    yield* ui.notice(msg("ok"));
+  });
+}
 "#,
         )
         .unwrap();
