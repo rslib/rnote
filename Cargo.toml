@@ -10,3 +10,10 @@ repository = "https://github.com/rslib/rnote"
 
 [profile.release]
 debug = "line-tables-only"
+
+# One unit makes rnote-mcp 8% smaller. Each agent runs one, and the bench limits its RSS.
+[profile.release.package.rmcp]
+codegen-units = 1
+
+[profile.release.package.rnote-mcp]
+codegen-units = 1
