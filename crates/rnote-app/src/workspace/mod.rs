@@ -2,6 +2,7 @@
 //! A lone pane puts its tabs in the title bar instead.
 
 mod editors;
+mod file_rows;
 mod history;
 pub mod layout;
 mod papers;
@@ -35,7 +36,7 @@ use gpui_kit::{
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::board_view::{BoardContext, BoardView, BoardViewEvent, DROP_STEP};
 use crate::editor::bench::bench_key;
-use crate::editor::custom_blocks::{BlockConfig, ScriptRequest, Scripts};
+use crate::editor::custom_blocks::{BlockConfig, ScriptRequest, Scripts, Unread};
 use crate::editor::highlights::Highlights;
 use crate::editor::papers::PaperItem;
 use crate::editor::{
@@ -306,6 +307,8 @@ pub struct Workspace {
     _highlight_reads: Task<()>,
     /// What the `query` blocks of every editor read, shared so they scan the vault once.
     query: QueryState,
+    /// The images that tabs show, by vault path, and the vault revision they were found at.
+    image_files: ((u64, u64), HashMap<String, Option<PathBuf>>),
     ext: ExtState,
     ext_manifest: ExtManifest,
     /// Counts the loads of the extensions that took.
@@ -464,7 +467,12 @@ struct QueryState {
     stamp: Option<u64>,
     /// The live notes that differ from `base`.
     diffs: Vec<rnote_core::QueryNote>,
-    /// `base` with `diffs` over it, and the number that changes with it.
+    files: file_rows::FileRows,
+    /// The file note of each file that has one, by the path of the file.
+    file_notes: HashMap<String, String>,
+    /// The edits of files whose file note is looked up or made, by the path of the file.
+    making: HashMap<String, Vec<PropOp>>,
+    /// `base` with `diffs` over it and `files` after it, and the number that changes with it.
     merged: Rc<Vec<rnote_core::QueryNote>>,
     rev: u64,
 }
@@ -651,6 +659,7 @@ fn keeps_all_highlights(text: &str) -> bool {
 /// and its tags.
 fn query_note(path: &str, text: &str) -> rnote_core::QueryNote {
     let note = rnote_core::parse(text);
+    let holds = rnote_core::file_note_targets(&note);
     let props = note
         .properties
         .into_iter()
@@ -661,6 +670,8 @@ fn query_note(path: &str, text: &str) -> rnote_core::QueryNote {
         title: sidebar::tree::title(path).to_string(),
         props,
         tags: note.tags,
+        file: None,
+        holds,
     }
 }
 
@@ -827,6 +838,7 @@ impl Workspace {
             jump: None,
             pending_caret: HashMap::new(),
             query: QueryState::default(),
+            image_files: Default::default(),
             ext,
             ext_manifest: ExtManifest::default(),
             ext_gen: 0,
@@ -2428,7 +2440,11 @@ impl Workspace {
         }
         self.overlay_open_editors(cx);
         let q = &self.query;
-        let (rev, notes, truncated) = (q.rev, q.merged.clone(), q.truncated);
+        let (rev, notes) = (q.rev, q.merged.clone());
+        let truncated = Unread {
+            notes: q.truncated,
+            files: q.files.truncated,
+        };
         Rc::new(move || QueryData {
             rev,
             notes: notes.clone(),
@@ -2457,21 +2473,25 @@ impl Workspace {
                 .map(|(p, t)| query_note(p, t))
                 .collect();
             first.sort_by(|a, b| a.path.cmp(&b.path));
-            self.set_query_base(first, None);
+            self.set_query_base(first, None, file_rows::FileRows::default());
         }
         self.query.scan_gen += 1;
         let scan_gen = self.query.scan_gen;
-        let read = cx
-            .background_executor()
-            .spawn(async move { scan_query_notes(&root, &files, &loaded, QUERY_SCAN_NOTES) });
+        let read = cx.background_executor().spawn(async move {
+            let rows = file_rows::FileRows::scan(&root, &files, file_rows::FILE_SCAN);
+            (
+                scan_query_notes(&root, &files, &loaded, QUERY_SCAN_NOTES),
+                rows,
+            )
+        });
         self.query.scan = Some(cx.spawn(async move |this, cx| {
-            let (notes, truncated) = read.await;
+            let ((notes, truncated), files) = read.await;
             this.update(cx, |this, cx| {
                 if this.query.scan_gen != scan_gen {
                     return;
                 }
                 this.query.scan = None;
-                this.set_query_base(notes, truncated);
+                this.set_query_base(notes, truncated, files);
                 this.overlay_open_editors(cx);
                 this.redraw_query_blocks(cx);
             })
@@ -2486,13 +2506,19 @@ impl Workspace {
         cx.notify();
     }
 
-    fn set_query_base(&mut self, notes: Vec<rnote_core::QueryNote>, truncated: Option<usize>) {
+    fn set_query_base(
+        &mut self,
+        notes: Vec<rnote_core::QueryNote>,
+        truncated: Option<usize>,
+        files: file_rows::FileRows,
+    ) {
         let q = &mut self.query;
         q.base = Rc::new(notes);
         q.truncated = truncated;
         q.stamp = None;
         q.diffs.clear();
-        q.merged = q.base.clone();
+        q.files = files;
+        (q.merged, q.file_notes) = q.files.join(q.base.clone());
         q.rev += 1;
     }
 
@@ -2554,7 +2580,7 @@ impl Workspace {
         if diffs == q.diffs {
             return false;
         }
-        q.merged = if diffs.is_empty() {
+        let notes = if diffs.is_empty() {
             q.base.clone()
         } else {
             let mut all: Vec<_> = q
@@ -2566,6 +2592,7 @@ impl Workspace {
             all.extend(diffs.iter().cloned());
             Rc::new(all)
         };
+        (q.merged, q.file_notes) = q.files.join(notes);
         q.diffs = diffs;
         q.rev += 1;
         true
@@ -5675,6 +5702,10 @@ impl Workspace {
     /// Writes a table cell to the note at `path`. An open note goes through its editor, so
     /// an unsaved edit survives and undo works.
     fn set_cell(&mut self, path: &str, op: PropOp, cx: &mut Context<Self>) {
+        if !is_note_path(path) {
+            self.set_file_cell(path, op, cx);
+            return;
+        }
         let Some(view) = self.editor_of_note(path, cx) else {
             self.vault
                 .update(cx, |v, cx| v.edit_front_matter(path, op, cx));
@@ -5783,12 +5814,23 @@ impl Workspace {
         input.update(cx, |i, cx| i.set_value("", window, cx));
     }
 
-    /// The history tab of note `note` in pane `v`.
+    /// The image at `path` on disk. The disk is asked again only after the vault changed.
+    fn image_file(&mut self, path: &str, cx: &App) -> Option<PathBuf> {
+        let v = self.vault.read(cx);
+        let rev = (v.tree_rev, v.content_rev());
+        if self.image_files.0 != rev {
+            self.image_files = (rev, HashMap::new());
+        }
+        let root = PathBuf::from(&v.path);
+        let find = || crate::editor::blocks::resolve_vault_image(&root, "", path);
+        let known = self.image_files.1.entry(path.to_string());
+        known.or_insert_with(find).clone()
+    }
+
     /// Placeholder or image preview for a binary file opened from the sidebar or finder.
-    fn binary_page(&self, path: &str, f: &Frame, cx: &App) -> AnyElement {
+    fn binary_page(&mut self, path: &str, f: &Frame, cx: &App) -> AnyElement {
         let c = f.p;
-        let root = PathBuf::from(&self.vault.read(cx).path);
-        let body = if let Some(abs) = crate::editor::blocks::resolve_vault_image(&root, "", path) {
+        let body = if let Some(abs) = self.image_file(path, cx) {
             div()
                 .flex()
                 .flex_1()
@@ -5819,6 +5861,7 @@ impl Workspace {
             .into_any_element()
     }
 
+    /// The history tab of note `note` in pane `v`.
     fn history_page(
         &mut self,
         v: &PaneView,

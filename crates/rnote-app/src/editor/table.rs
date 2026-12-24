@@ -222,7 +222,7 @@ impl EditorView {
             i.focus(window, cx);
             i.select_all(window, cx);
         });
-        self.show_row(fence_start, row);
+        self.show_row(fence_start, &table.columns, row);
         self.tables.open = Some(OpenCell {
             fence_start,
             path: path.to_string(),
@@ -235,7 +235,7 @@ impl EditorView {
     }
 
     /// Scrolls just far enough to have row `row` of the table in view.
-    fn show_row(&mut self, fence_start: usize, row: usize) {
+    fn show_row(&mut self, fence_start: usize, columns: &[String], row: usize) {
         let top = self.frame.overlays.iter().find_map(|o| match o {
             Overlay::CustomBlock {
                 y, fence_start: f, ..
@@ -245,7 +245,7 @@ impl EditorView {
         let Some(top) = top else {
             return;
         };
-        let rows = custom_blocks::row_span(row);
+        let rows = custom_blocks::row_span(columns, row);
         let (start, end) = (top + px(rows.start), top + px(rows.end));
         if start < px(0.0) {
             self.offset += start;
@@ -273,16 +273,19 @@ impl EditorView {
 
 /// The row and column of the property cell a `step` away from `column` of the note `path`.
 fn step_cell(table: &Table, path: &str, column: usize, step: CellStep) -> Option<(usize, usize)> {
-    let columns: Vec<usize> = (0..table.columns.len())
-        .filter(|&c| is_property_column(&table.columns[c]))
-        .collect();
     let row = table.rows.iter().position(|r| r.path == path)?;
-    let at = row * columns.len() + columns.iter().position(|&c| c == column)?;
+    let width = table.columns.len();
+    let edits = |at: &usize| {
+        is_property_column(
+            &table.columns[at % width],
+            table.rows[at / width].file.is_some(),
+        )
+    };
+    let at = row * width + column;
     let to = match step {
         CellStep::None => None,
-        CellStep::Next => Some(at + 1),
-        CellStep::Previous => at.checked_sub(1),
+        CellStep::Next => (at + 1..table.rows.len() * width).find(edits),
+        CellStep::Previous => (0..at).rev().find(edits),
     }?;
-    (to < table.rows.len() * columns.len())
-        .then(|| (to / columns.len(), columns[to % columns.len()]))
+    Some((to / width, to % width))
 }

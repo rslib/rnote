@@ -3213,6 +3213,18 @@ fn fake_engine(d: &Dir, pdf: Option<PathBuf>, cx: &mut TestAppContext) -> Arc<At
                 }
                 "write" => fail("conflict"),
                 "paper_pdf" => Ok(json!({"path": pdf})),
+                // The backlinks of a note fail, for the test of that case.
+                "backlinks" if !arg("path").ends_with(".md") => {
+                    let link = format!("[[{}]]", arg("path"));
+                    let notes = std::fs::read_dir(&root).unwrap().flatten();
+                    let rows: Vec<_> = notes
+                        .filter(|f| {
+                            std::fs::read_to_string(f.path()).is_ok_and(|t| t.contains(&link))
+                        })
+                        .map(|f| json!({"src": f.file_name().to_str(), "start": 0}))
+                        .collect();
+                    Ok(json!(rows))
+                }
                 _ => {
                     count.fetch_add(1, Ordering::SeqCst);
                     fail("bad")
@@ -3620,4 +3632,87 @@ fn a_click_on_a_cell_of_the_real_window_takes_text_and_return(cx: &mut TestAppCo
             .unwrap()
             .contains("year: 1999\n")
     });
+}
+
+/// A vault with a table of its files and an engine that knows no backlinks.
+fn file_table(name: &str, cx: &mut TestAppContext) -> (Dir, Entity<EditorView>) {
+    let src = "x\n```query\ntype:file\ncolumns: title, status, type\n```\n";
+    let d = dir_vault(&[("Files.md", src), ("in/paper.md", "mine\n")], cx);
+    std::fs::create_dir_all(d.root.join("in")).unwrap();
+    std::fs::write(d.root.join("in/paper.md"), "mine\n").unwrap();
+    std::fs::write(d.root.join(name), "%PDF").unwrap();
+    d.vault.update(cx, |v, cx| {
+        v.files = Arc::new(v.files.with_inserted(name));
+        v.tree_rev += 1;
+        cx.notify();
+    });
+    d.ws.update(cx, |w, cx| w.open_note("Files.md", cx));
+    draw(d.w, cx);
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "Files.md", cx);
+    let file = name.rsplit('/').next().unwrap();
+    assert_eq!(table(&ed, cx)[0].1, [file, "", "pdf"]);
+    (d, ed)
+}
+
+fn file_cell(path: &str, column: &str, was: &str, typed: &str) -> EditorEvent {
+    EditorEvent::SetCell {
+        path: path.into(),
+        column: column.into(),
+        was: was.into(),
+        typed: typed.into(),
+    }
+}
+
+#[gpui_kit::test]
+fn the_first_edit_of_a_file_makes_one_note_and_the_next_ones_go_in_it(cx: &mut TestAppContext) {
+    let (d, ed) = file_table("in/paper.pdf", cx);
+    fake_engine(&d, None, cx);
+    emit(&ed, file_cell("in/paper.pdf", "Status", "", "todo"), cx);
+    emit(&ed, file_cell("in/paper.pdf", "status", "", "reading"), cx);
+    emit(&ed, file_cell("in/paper.pdf", "rating", "", "4"), cx);
+    emit(&ed, file_cell("in/paper.pdf", "year", "", "2024"), cx);
+    let made = d.root.join("in/paper 2.md");
+    let want = "---\nabout: file\nstatus: reading\nrating: 4\nyear: 2024\n---\n\n# paper.pdf\n\n[[in/paper.pdf]]\n";
+    wait(&d, cx, "all edits", |_| {
+        std::fs::read_to_string(&made).is_ok_and(|text| text == want)
+    });
+    assert_eq!(
+        std::fs::read_to_string(d.root.join("in/paper.md")).unwrap(),
+        "mine\n",
+        "a note with the same name stays"
+    );
+    assert!(!d.root.join("in/paper 3.md").exists());
+    wait(&d, cx, "the row", |cx| {
+        draw(d.w, cx);
+        table(&ed, cx)[0].1 == ["paper.pdf", "reading", "pdf"]
+    });
+}
+
+#[gpui_kit::test]
+fn a_file_that_no_link_can_name_gets_no_note(cx: &mut TestAppContext) {
+    let (d, ed) = file_table("a[1].pdf", cx);
+    fake_engine(&d, None, cx);
+    emit(&ed, file_cell("a[1].pdf", "status", "", "reading"), cx);
+    wait(&d, cx, "the notice", |cx| {
+        notice(&d, cx).is_some_and(|n| n.contains("Rename a[1].pdf first"))
+    });
+    assert!(!d.root.join("a[1].md").exists());
+}
+
+#[gpui_kit::test]
+fn an_edit_of_a_file_finds_its_note_that_the_scan_did_not_read(cx: &mut TestAppContext) {
+    let (d, ed) = file_table("in/paper.pdf", cx);
+    fake_engine(&d, None, cx);
+    let unread = d.root.join("Unread.md");
+    let text = "---\nabout: file\nstatus: old\n---\n[[Files]] [[in/paper.pdf]]\n";
+    std::fs::write(d.root.join("A.md"), "[[in/paper.pdf]]\n").unwrap();
+    std::fs::write(&unread, text).unwrap();
+    emit(&ed, file_cell("in/paper.pdf", "rating", "", "4"), cx);
+    wait(&d, cx, "the write", |_| {
+        std::fs::read_to_string(&unread)
+            .unwrap()
+            .contains("rating: 4\n")
+    });
+    assert!(!d.root.join("in/paper 2.md").exists());
 }

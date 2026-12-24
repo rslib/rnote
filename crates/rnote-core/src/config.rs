@@ -3081,12 +3081,14 @@ export default {
                     ("priority".into(), "1".into()),
                 ],
                 tags: vec!["proj".into(), "rust".into()],
+                ..Default::default()
             },
             crate::QueryNote {
                 path: "daily/2026-12-21.md".into(),
                 title: "Today".into(),
                 props: vec![("status".into(), "open".into())],
                 tags: vec!["daily".into()],
+                ..Default::default()
             },
         ]
     }

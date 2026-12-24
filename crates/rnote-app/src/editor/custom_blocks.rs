@@ -17,15 +17,16 @@ use gpui_kit::{
     quad, transparent_black,
 };
 use rnote_core::{
-    CustomBlockOutput, DiagramEdge, DiagramNode, EdgeStyle, MermaidLayout, NodeShape, QueryNote,
-    QueryRow, ShapeKind, evaluate_query_counted, is_property_column, layout_mermaid,
-    parse_query_spec,
+    CustomBlockOutput, DiagramEdge, DiagramNode, EdgeStyle, MermaidLayout, NodeShape,
+    PREVIEW_COLUMN, QueryFilter, QueryNote, QueryRow, ShapeKind, evaluate_query_counted,
+    is_property_column, layout_mermaid, parse_query_spec,
 };
 use rnote_pdf::{HighlightColor, HighlightKind};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::blocks;
 use super::highlights::{Highlights, HighlightsData};
+use super::previews::Preview;
 use crate::board_view::{arrow_head, shape_polylines};
 use crate::pdf_view::swatch;
 use crate::style::SMALL_PX;
@@ -39,6 +40,9 @@ const MERMAID_PAD: f32 = 12.0;
 const HEAD_H: f32 = 26.0;
 const ROW_H: f32 = 24.0;
 const FOOT_H: f32 = 24.0;
+/// A row of a table with a `preview` column, and the gap around its picture.
+const PREVIEW_ROW_H: f32 = 56.0;
+const PREVIEW_PAD: f32 = 4.0;
 /// The hairline over a table's head.
 const TABLE_LINE: f32 = 1.0;
 /// The most table rows a block draws.
@@ -135,6 +139,13 @@ pub struct BlockConfig {
     pub config_rev: u64,
 }
 
+/// How many notes and other files the vault has, when only a part of them was read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Unread {
+    pub notes: Option<usize>,
+    pub files: Option<usize>,
+}
+
 /// What a renderer reads besides the block's source: the vault's notes, the note that holds
 /// the block and the vault's extension blocks.
 #[derive(Default)]
@@ -142,8 +153,8 @@ pub struct BlockContext<'a> {
     pub notes: &'a [QueryNote],
     /// Changes whenever `notes` do.
     pub rev: u64,
-    /// The vault's note count when the notes above are only the part that was read.
-    pub truncated: Option<usize>,
+    /// What the notes above leave out.
+    pub truncated: Unread,
     /// The vault path of the note or board that holds the block; empty when unknown.
     pub note_path: String,
     /// The fields of [`BlockConfig`].
@@ -188,7 +199,7 @@ pub enum RenderedBlock {
         /// The notes that matched, before the block's limit cut them.
         total: usize,
         /// The vault's note count when it is too big to have been read whole.
-        truncated_vault: Option<usize>,
+        truncated_vault: Unread,
     },
     Typst {
         preview_lines: Vec<String>,
@@ -250,9 +261,17 @@ impl BlockRenderer for QueryRenderer {
     fn render(&self, _: &str, source: &str, ctx: &BlockContext) -> RenderedBlock {
         let spec = parse_query_spec(source);
         let (rows, total) = evaluate_query_counted(&spec, ctx.notes);
+        let lists_files = |_: &usize| {
+            let mut filters = spec.filters.iter();
+            filters.any(|f| matches!(f, QueryFilter::Kind(..)))
+        };
+        let truncated_vault = Unread {
+            files: ctx.truncated.files.filter(lists_files),
+            ..ctx.truncated
+        };
         RenderedBlock::Table {
             total,
-            truncated_vault: ctx.truncated,
+            truncated_vault,
             columns: spec.columns,
             rows: rows.into(),
             sort: spec.sort_by.unwrap_or_else(|| ("title".into(), true)),
@@ -566,10 +585,47 @@ pub fn shown_rows(rows: usize, expanded: bool) -> usize {
     if expanded { rows } else { rows.min(TABLE_ROWS) }
 }
 
+/// The height of a row of a table with these columns.
+fn row_height(columns: &[String]) -> f32 {
+    let mut columns = columns.iter();
+    if columns.any(|c| c.eq_ignore_ascii_case(PREVIEW_COLUMN)) {
+        PREVIEW_ROW_H
+    } else {
+        ROW_H
+    }
+}
+
 /// Where row `row` of a table is, in px from the top of its block.
-pub fn row_span(row: usize) -> Range<f32> {
-    let top = TABLE_LINE + HEAD_H + row as f32 * ROW_H;
-    top..top + ROW_H
+pub fn row_span(columns: &[String], row: usize) -> Range<f32> {
+    let row_h = row_height(columns);
+    let top = TABLE_LINE + HEAD_H + row as f32 * row_h;
+    top..top + row_h
+}
+
+/// The rows of a table that `view` shows, in px from the top of its block.
+fn rows_in_view(columns: &[String], rows: usize, view: &Range<f32>) -> Range<usize> {
+    let row_h = row_height(columns);
+    let row_at = |y: f32| ((y - TABLE_LINE - HEAD_H) / row_h).max(0.0) as usize;
+    if view.end <= 0.0 {
+        return 0..0;
+    }
+    let last = (row_at(view.end) + 1).min(rows);
+    row_at(view.start).min(last)..last
+}
+
+/// The rows of `block` in `view` when it is a table that draws pictures.
+pub fn rows_with_previews<'a>(block: &'a RenderedBlock, view: &Range<f32>) -> &'a [QueryRow] {
+    match block {
+        RenderedBlock::Table {
+            columns,
+            rows,
+            expanded,
+            ..
+        } if row_height(columns) > ROW_H => {
+            &rows[rows_in_view(columns, shown_rows(rows.len(), *expanded), view)]
+        }
+        _ => &[],
+    }
 }
 
 /// The px a block takes: a diagram between 80 and 360, a table of ten rows or all and
@@ -580,19 +636,24 @@ pub fn rendered_height(block: &RenderedBlock) -> f32 {
             (l.height + 2.0 * MERMAID_PAD).clamp(MERMAID_MIN_H, MERMAID_MAX_H)
         }
         RenderedBlock::Table {
+            columns,
             rows,
             total,
             truncated_vault,
             expanded,
             ..
         } => {
-            let shown = shown_rows(rows.len(), *expanded).max(1);
+            // The line that says there are no rows is one row high.
+            let body = match shown_rows(rows.len(), *expanded) {
+                0 => ROW_H,
+                shown => shown as f32 * row_height(columns),
+            };
             let foot = if table_foot(rows.len(), *total, *truncated_vault, *expanded).is_some() {
                 FOOT_H
             } else {
                 0.0
             };
-            2.0 * TABLE_LINE + HEAD_H + shown as f32 * ROW_H + foot
+            2.0 * TABLE_LINE + HEAD_H + body + foot
         }
         RenderedBlock::Typst {
             preview_lines,
@@ -703,6 +764,8 @@ pub struct TableUi {
     pub editing: Option<(String, usize, Entity<InputState>)>,
     /// The part of the block in view, in px from its top. Rows outside it are not drawn.
     pub view: Range<f32>,
+    /// The pictures of the rows in view, by path.
+    pub previews: HashMap<String, Preview>,
 }
 
 /// The element of `block`: flat, with hairline borders. A query table without a `table`
@@ -739,10 +802,19 @@ pub fn element(
                 let foot = foot.map(|text| (text, rows.len() > TABLE_ROWS, *expanded));
                 return query_table_el(frame, columns, shown, sort, foot, st, ui, open);
             }
+            let row_h = row_height(columns);
             let rows = rows
                 .iter()
                 .map(|r| (Some(r.path.as_str()), r.cells.as_slice()));
-            table_el(frame, columns, rows, "No matching notes", foot, st, open)
+            table_el(
+                frame,
+                columns,
+                (rows, row_h),
+                "No matching notes",
+                foot,
+                st,
+                open,
+            )
         }
         RenderedBlock::Typst {
             preview_lines,
@@ -852,12 +924,12 @@ fn script_el(
             rows,
             links,
         } => {
-            let foot = table_foot(rows.len(), rows.len(), None, false);
+            let foot = table_foot(rows.len(), rows.len(), Unread::default(), false);
             let rows = rows.iter().enumerate().map(|(i, cells)| {
                 let link = links.get(i).and_then(|l| l.as_deref());
                 (link, cells.as_slice())
             });
-            table_el(frame, columns, rows, "No rows", foot, st, open)
+            table_el(frame, columns, (rows, ROW_H), "No rows", foot, st, open)
         }
     }
 }
@@ -1010,7 +1082,7 @@ fn typst_el(
 fn table_el<'a>(
     frame: gpui_kit::Stateful<gpui_kit::Div>,
     columns: &[String],
-    rows: impl Iterator<Item = (Option<&'a str>, &'a [String])>,
+    (rows, row_h): (impl Iterator<Item = (Option<&'a str>, &'a [String])>, f32),
     empty: &'static str,
     foot: Option<String>,
     st: &BlockStyle,
@@ -1034,6 +1106,7 @@ fn table_el<'a>(
         .enumerate()
         .map(|(i, (path, cells))| {
             cell_row()
+                .h(px(row_h))
                 .id(("rnote-query-row", st.id * TABLE_ROWS + i))
                 .debug_selector(move || format!("block-row-{i}"))
                 .font_family(st.ui.clone())
@@ -1083,10 +1156,13 @@ fn query_table_el(
     open: OpenRow,
 ) -> AnyElement {
     let p = st.p;
-    let slot = || {
-        div()
-            .flex_1()
-            .min_w(px(0.0))
+    let is_preview = |column: usize| columns[column].eq_ignore_ascii_case(PREVIEW_COLUMN);
+    let slot = |column: usize| {
+        let cell = match is_preview(column) {
+            true => div().flex_none().w(px(PREVIEW_ROW_H + CELL_PAD)),
+            false => div().flex_1(),
+        };
+        cell.min_w(px(0.0))
             .h_full()
             .flex()
             .items_center()
@@ -1110,7 +1186,7 @@ fn query_table_el(
             }
             _ => "",
         };
-        slot()
+        slot(column)
             .debug_selector(move || format!("block-head-{column}"))
             .cursor(CursorStyle::PointingHand)
             .hover(move |d| d.text_color(fill(p.ink)))
@@ -1128,13 +1204,15 @@ fn query_table_el(
         .px(px(CELL_PAD))
         .children(heads);
 
-    let row_at = |y: f32| ((y - TABLE_LINE - HEAD_H) / ROW_H).max(0.0) as usize;
-    let last = (row_at(ui.view.end) + 1).min(rows.len());
-    let first = row_at(ui.view.start).min(last);
+    let row_h = row_height(columns);
+    let Range {
+        start: first,
+        end: last,
+    } = rows_in_view(columns, rows.len(), &ui.view);
     let body = rows[first..last].iter().enumerate().map(|(i, row)| {
         let i = first + i;
         let cells = row.cells.iter().enumerate().map(|(column, text)| {
-            let cell = slot().debug_selector(move || format!("block-cell-{i}-{column}"));
+            let cell = slot(column).debug_selector(move || format!("block-cell-{i}-{column}"));
             if let Some((path, at, input)) = &ui.editing
                 && *at == column
                 && *path == row.path
@@ -1143,7 +1221,7 @@ fn query_table_el(
             }
             let (open, path) = (open.clone(), row.path.clone());
             let act = ui.act.clone();
-            let edits = is_property_column(&columns[column]);
+            let edits = is_property_column(&columns[column], row.file.is_some());
             cell.cursor(if edits {
                 CursorStyle::IBeam
             } else {
@@ -1159,14 +1237,18 @@ fn query_table_el(
                 }
                 cx.stop_propagation();
             })
-            .child(div().truncate().child(one_line(text)))
+            .child(match ui.previews.get(&row.path) {
+                Some(preview) if is_preview(column) => preview_el(preview, i, p),
+                _ => div().truncate().child(one_line(text)).into_any_element(),
+            })
             .into_any_element()
         });
         cell_row()
+            .h(px(row_h))
             .debug_selector(move || format!("block-row-{i}"))
             .children(cells)
     });
-    let space = |rows: usize| div().flex_none().h(px(rows as f32 * ROW_H));
+    let space = |rows: usize| div().flex_none().h(px(rows as f32 * row_h));
     let foot = foot.map(|(text, toggles, expanded)| {
         if !toggles {
             return foot_row(st, text);
@@ -1194,6 +1276,28 @@ fn query_table_el(
         })
         .children(foot)
         .into_any_element()
+}
+
+/// The picture of row `row`, or an empty box until it is ready.
+fn preview_el(preview: &Preview, row: usize, p: Palette) -> AnyElement {
+    let side = px(PREVIEW_ROW_H - 2.0 * PREVIEW_PAD);
+    match preview {
+        Preview::Shown(image) => {
+            let size = image.size(0);
+            let (w, h) = (size.width.0 as f32, size.height.0 as f32);
+            let scale = 1.0 / w.max(h).max(1.0);
+            img(image.clone())
+                .debug_selector(move || format!("block-preview-{row}"))
+                .w(side * (w * scale))
+                .h(side * (h * scale))
+                .border_1()
+                .border_color(fill(p.hairline))
+                .into_any_element()
+        }
+        Preview::Vector(file) => img(file.clone()).max_w(side).max_h(side).into_any_element(),
+        Preview::Loading => div().size(side).bg(tint(p.ink, 0.04)).into_any_element(),
+        Preview::None => div().into_any_element(),
+    }
 }
 
 /// The open cell: a field that Return, Tab and Shift+Tab write and Escape drops.
@@ -1244,7 +1348,7 @@ fn cell_input(
 fn table_foot(
     rows_len: usize,
     total: usize,
-    truncated_vault: Option<usize>,
+    truncated_vault: Unread,
     expanded: bool,
 ) -> Option<String> {
     let shown = shown_rows(rows_len, expanded);
@@ -1252,8 +1356,11 @@ fn table_foot(
     if shown < total || shown > TABLE_ROWS {
         parts.push(format!("Showing {shown} of {total}"));
     }
-    if let Some(n) = truncated_vault {
+    if let Some(n) = truncated_vault.notes {
         parts.push(format!("Only part of the vault's {n} notes was read"));
+    }
+    if let Some(n) = truncated_vault.files {
+        parts.push(format!("Only part of its {n} other files was read"));
     }
     (!parts.is_empty()).then(|| parts.join(" \u{b7} "))
 }
@@ -1524,6 +1631,7 @@ mod tests {
             title: path.trim_end_matches(".md").into(),
             props: vec![("status".into(), status.into())],
             tags: vec![],
+            ..Default::default()
         }
     }
 
@@ -1599,7 +1707,7 @@ mod tests {
         else {
             panic!("a table");
         };
-        assert_eq!(truncated_vault, None);
+        assert_eq!(truncated_vault, Unread::default());
         assert_eq!(columns, ["title", "status"]);
         assert_eq!(total, 1);
         assert_eq!(rows[0].path, "A.md");
@@ -1617,7 +1725,10 @@ mod tests {
         let mut c = BlockCache::default();
         let src = "prop:status=open\nlimit: 2";
         let cut = BlockContext {
-            truncated: Some(9000),
+            truncated: Unread {
+                notes: Some(9000),
+                files: Some(7000),
+            },
             ..ctx(&notes, 1)
         };
         let RenderedBlock::Table {
@@ -1629,14 +1740,24 @@ mod tests {
         else {
             panic!("a table");
         };
-        assert_eq!((rows.len(), total, truncated_vault), (2, 3, Some(9000)));
+        assert_eq!(
+            (rows.len(), total, truncated_vault),
+            (
+                2,
+                3,
+                Unread {
+                    notes: Some(9000),
+                    files: None
+                }
+            )
+        );
         assert_eq!(
             table_foot(rows.len(), total, truncated_vault, false).as_deref(),
             Some("Showing 2 of 3 \u{b7} Only part of the vault's 9000 notes was read")
         );
-        assert_eq!(table_foot(3, 3, None, false), None);
+        assert_eq!(table_foot(3, 3, Unread::default(), false), None);
         assert_eq!(
-            table_foot(30, 30, None, false).as_deref(),
+            table_foot(30, 30, Unread::default(), false).as_deref(),
             Some("Showing 10 of 30")
         );
     }
@@ -1737,20 +1858,21 @@ mod tests {
             columns: vec!["title".into()],
             rows: Rc::from([]),
             total: 0,
-            truncated_vault: None,
+            truncated_vault: Unread::default(),
             sort: ("title".into(), true),
             expanded: false,
         };
         assert_eq!(rendered_height(&empty), 2.0 * TABLE_LINE + HEAD_H + ROW_H);
         let row = |i: usize| QueryRow {
             path: format!("{i}.md"),
+            file: None,
             cells: vec![i.to_string()],
         };
         let many = RenderedBlock::Table {
             columns: vec!["title".into()],
             rows: (0..30).map(row).collect(),
             total: 30,
-            truncated_vault: None,
+            truncated_vault: Unread::default(),
             sort: ("title".into(), true),
             expanded: false,
         };
