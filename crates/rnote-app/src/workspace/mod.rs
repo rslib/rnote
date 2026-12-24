@@ -4943,6 +4943,24 @@ impl Workspace {
                 };
                 self.set_cell(path, op, cx);
             }
+            EditorEvent::NewRow { row, name } => {
+                let beside = match row.folder.as_str() {
+                    "" => "new.md".to_string(),
+                    folder => format!("{folder}/new.md"),
+                };
+                let Some(path) = sidebar::tree::renamed_path(&beside, name) else {
+                    self.set_notice(format!("A note cannot have the name \"{name}\"."), cx);
+                    return;
+                };
+                if !row.fits(&path) {
+                    self.set_notice(format!("The query of this table keeps out \"{name}\"."), cx);
+                    return;
+                }
+                let text = row.text.clone();
+                self.vault
+                    .update(cx, |v, cx| v.create(path, text, cx))
+                    .detach();
+            }
             EditorEvent::PasteImage { bytes, ext } => {
                 self.paste_image(view, bytes.clone(), ext.clone(), cx);
             }

@@ -5548,3 +5548,83 @@ fn a_preview_column_draws_a_picture_in_a_high_row(cx: &mut TestAppContext) {
         "Shift+Tab goes over the preview"
     );
 }
+
+fn new_row(folder: &str, text: &str, name: &str) -> EditorEvent {
+    EditorEvent::NewRow {
+        row: Rc::new(rnote_core::NewRow {
+            folder: folder.into(),
+            text: text.into(),
+            keeps_out: vec![],
+        }),
+        name: name.into(),
+    }
+}
+
+#[gpui_kit::test]
+fn the_new_note_line_takes_a_name_and_asks_for_a_note_that_fits(cx: &mut TestAppContext) {
+    let src = "x\n```query\npath:Work/ prop:status=todo\ncolumns: title, status\n```\ny";
+    let (view, cx) = open_in_root(cx, src);
+    let log = events(&view, cx);
+    let taken = || std::mem::take(&mut *log.borrow_mut());
+    let made = |name: &str| new_row("Work", "---\nstatus: todo\n---\n", name);
+    provide_notes(&view, vec![query_note("Work/A.md", "todo")], 1, cx);
+
+    click_on("block-new", Modifiers::default(), cx);
+    cx.simulate_input("  First run ");
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    assert_eq!(taken(), [made("First run")]);
+    assert!(editor_focused(&view, cx));
+    assert_eq!(text(&view, cx), src, "the source stays hidden");
+
+    click_on("block-new", Modifiers::default(), cx);
+    cx.simulate_input("lost");
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    click_on("block-new", Modifiers::default(), cx);
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    assert_eq!(taken(), [], "Escape and an empty name make nothing");
+
+    click_on("block-new", Modifiers::default(), cx);
+    cx.simulate_input("Second");
+    click_on("block-cell-0-1", Modifiers::default(), cx);
+    assert_eq!(taken(), [made("Second")]);
+    cx.simulate_input("done");
+    click_on("block-new", Modifiers::default(), cx);
+    assert_eq!(taken(), [set_cell("Work/A.md", "status", "todo", "done")]);
+    cx.simulate_input("Third");
+    let at = spot(&view, 0, cx);
+    press(cx, at, Modifiers::default(), 1);
+    draw(cx);
+    assert_eq!(taken(), [made("Third")]);
+}
+
+#[gpui_kit::test]
+fn an_empty_table_has_the_new_note_line_and_one_of_files_has_none(cx: &mut TestAppContext) {
+    let (view, cx) = open_in_root(cx, "x\n```query\npath:New/\n```\ny");
+    provide_notes(&view, vec![query_note("A.md", "todo")], 1, cx);
+    let line = cx.debug_bounds("block-new").expect("the line");
+    let (y, block, _) = custom_blocks(&view, cx).remove(0);
+    let top = cx.update(|_, cx| view.read(cx).frame.bounds.origin.y) + y;
+    let end = top + px(custom_blocks::rendered_height(&block));
+    let gap = f32::from(end - line.bottom());
+    assert!((0.0..2.0).contains(&gap), "the last thing in the block");
+
+    let (view, cx) = open_in_root(cx, "x\n```query\ntype:pdf\n```\ny");
+    provide_notes(&view, vec![query_note("A.md", "todo")], 1, cx);
+    assert!(cx.debug_bounds("block-new").is_none());
+}
+
+#[gpui_kit::test]
+fn a_new_note_shows_all_the_rows_of_a_long_table(cx: &mut TestAppContext) {
+    let (view, cx) = open_in_root(cx, "x\n```query\n```\ny");
+    let notes = (0..12).map(|i| query_note(&format!("N{i:02}.md"), "todo"));
+    provide_notes(&view, notes.collect(), 1, cx);
+    click_on("block-new", Modifiers::default(), cx);
+    assert!(cx.debug_bounds("block-row-10").is_none());
+    cx.simulate_input("Z");
+    cx.simulate_keystrokes("enter");
+    draw(cx);
+    assert!(cx.debug_bounds("block-row-11").is_some());
+}

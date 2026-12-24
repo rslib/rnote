@@ -3,11 +3,12 @@
 
 use std::collections::HashSet;
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{Context, Entity, Focusable, Subscription, Window, px};
-use rnote_core::{QueryRow, is_property_column, set_query_sort};
+use rnote_core::{NewRow, QueryRow, is_property_column, set_query_sort};
 
 use super::custom_blocks::{self, CellStep, RenderedBlock, TableAction};
 use super::{EditorEvent, EditorView, Overlay};
@@ -17,6 +18,17 @@ pub(super) struct Tables {
     /// The sources of the tables that show all their rows.
     pub expanded: HashSet<String>,
     open: Option<OpenCell>,
+    naming: Option<Naming>,
+}
+
+/// The field for the name of a new note.
+struct Naming {
+    fence_start: usize,
+    /// The source of the table.
+    source: String,
+    row: Rc<NewRow>,
+    input: Entity<InputState>,
+    _blur: Subscription,
 }
 
 struct OpenCell {
@@ -38,6 +50,13 @@ impl Tables {
             .filter(|c| c.fence_start == fence_start)?;
         Some((cell.path.clone(), cell.column, cell.input.clone()))
     }
+
+    /// The field for the name of a new note in the table of `fence_start`.
+    pub fn naming(&self, fence_start: usize) -> Option<Entity<InputState>> {
+        let naming = self.naming.as_ref();
+        let naming = naming.filter(|n| n.fence_start == fence_start)?;
+        Some(naming.input.clone())
+    }
 }
 
 /// A query table as the last frame shows it.
@@ -48,6 +67,7 @@ struct Table {
     /// The rows that draw, without those that the footer counts.
     rows: Vec<QueryRow>,
     sort: (String, bool),
+    new_row: Option<Rc<NewRow>>,
 }
 
 impl EditorView {
@@ -60,6 +80,7 @@ impl EditorView {
     ) {
         if action == TableAction::Cancel {
             self.tables.open = None;
+            self.tables.naming = None;
             window.focus(&self.focus, cx);
             cx.notify();
             return;
@@ -82,6 +103,7 @@ impl EditorView {
                     self.tables.expanded.insert(source);
                 }
             }
+            TableAction::NewRow => self.name_note(fence_start, &table, window, cx),
             TableAction::Edit { path, column } => {
                 if self.toggle_cell(&table, &path, column, cx) {
                     window.focus(&self.focus, cx);
@@ -112,6 +134,7 @@ impl EditorView {
             rows,
             sort,
             expanded,
+            new_row,
             ..
         } = block
         else {
@@ -123,6 +146,7 @@ impl EditorView {
             columns,
             rows: rows[..custom_blocks::shown_rows(rows.len(), expanded)].to_vec(),
             sort,
+            new_row,
         })
     }
 
@@ -204,25 +228,8 @@ impl EditorView {
             return;
         };
         let input = cx.new(|cx| InputState::new(window, cx).default_value(was.clone()));
-        let blur = cx.subscribe_in(
-            &input,
-            window,
-            |this, input, ev: &InputEvent, window, cx| {
-                if let InputEvent::Blur = ev {
-                    // A cell that scrolled out of view still holds the keyboard.
-                    if input.focus_handle(cx).is_focused(window) {
-                        window.focus(&this.focus, cx);
-                    }
-                    this.commit_cell(cx);
-                    cx.notify();
-                }
-            },
-        );
-        input.update(cx, |i, cx| {
-            i.focus(window, cx);
-            i.select_all(window, cx);
-        });
-        self.show_row(fence_start, &table.columns, row);
+        let blur = self.take_keyboard(&input, window, cx);
+        self.show_span(fence_start, custom_blocks::row_span(&table.columns, row));
         self.tables.open = Some(OpenCell {
             fence_start,
             path: path.to_string(),
@@ -234,8 +241,56 @@ impl EditorView {
         });
     }
 
-    /// Scrolls just far enough to have row `row` of the table in view.
-    fn show_row(&mut self, fence_start: usize, columns: &[String], row: usize) {
+    /// Opens the field for the name of a new note.
+    fn name_note(
+        &mut self,
+        fence_start: usize,
+        table: &Table,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = table.new_row.clone() else {
+            return;
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Name of the new note"));
+        let blur = self.take_keyboard(&input, window, cx);
+        let span = custom_blocks::new_row_span(&table.columns, table.rows.len());
+        self.show_span(fence_start, span);
+        self.tables.naming = Some(Naming {
+            fence_start,
+            source: self.table_source(table),
+            row,
+            input,
+            _blur: blur,
+        });
+    }
+
+    /// Gives `input` the keyboard, and writes what it holds once it loses it.
+    fn take_keyboard(
+        &self,
+        input: &Entity<InputState>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        let blur = cx.subscribe_in(input, window, |this, input, ev: &InputEvent, window, cx| {
+            if let InputEvent::Blur = ev {
+                // A cell that scrolled out of view still holds the keyboard.
+                if input.focus_handle(cx).is_focused(window) {
+                    window.focus(&this.focus, cx);
+                }
+                this.commit_cell(cx);
+                cx.notify();
+            }
+        });
+        input.update(cx, |i, cx| {
+            i.focus(window, cx);
+            i.select_all(window, cx);
+        });
+        blur
+    }
+
+    /// Scrolls just far enough to have `span` in view, in px from the top of the table.
+    fn show_span(&mut self, fence_start: usize, span: Range<f32>) {
         let top = self.frame.overlays.iter().find_map(|o| match o {
             Overlay::CustomBlock {
                 y, fence_start: f, ..
@@ -245,8 +300,7 @@ impl EditorView {
         let Some(top) = top else {
             return;
         };
-        let rows = custom_blocks::row_span(columns, row);
-        let (start, end) = (top + px(rows.start), top + px(rows.end));
+        let (start, end) = (top + px(span.start), top + px(span.end));
         if start < px(0.0) {
             self.offset += start;
         } else if end > self.frame.bounds.size.height {
@@ -254,8 +308,17 @@ impl EditorView {
         }
     }
 
-    /// Closes the open cell and asks for the write of what it holds.
+    /// Closes the open cell or name field and asks for the write of what it holds.
     fn commit_cell(&mut self, cx: &mut Context<Self>) {
+        if let Some(naming) = self.tables.naming.take() {
+            let name = naming.input.read(cx).value().trim().to_string();
+            if !name.is_empty() {
+                // The new row can be past the first ones.
+                self.tables.expanded.insert(naming.source);
+                let row = naming.row;
+                cx.emit(EditorEvent::NewRow { row, name });
+            }
+        }
         let Some(cell) = self.tables.open.take() else {
             return;
         };
