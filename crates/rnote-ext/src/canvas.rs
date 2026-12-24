@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
 use rnote_core::plot::{Column, MAX_PLOT_MARKS, Mark, MarkKind, Plot, PlotSettings, Tree};
@@ -38,6 +38,7 @@ const SCOPE: &str = "canvas, state, bar, rect, line, dot, text, rule, partition,
 
 /// How long a script runs before it gives way. The wait for a note or the network is free.
 const TURN: Duration = Duration::from_secs(2);
+static DRAWS: AtomicU32 = AtomicU32::new(1);
 const MAX_PLOT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
 /// How long a change of a note waits for the next one before its readers run again.
@@ -460,6 +461,8 @@ struct Watch {
     start: Instant,
     /// The ms at which the turn began, plus one. 0 when no script runs.
     began: AtomicU64,
+    /// Where the turn began when its last poll left jobs that can run at once, else 0.
+    carried: AtomicU64,
     block: AtomicU64,
     fault: AtomicU8,
     wake: Notify,
@@ -470,6 +473,7 @@ impl Watch {
         Self {
             start: Instant::now(),
             began: AtomicU64::new(0),
+            carried: AtomicU64::new(0),
             block: AtomicU64::new(0),
             fault: AtomicU8::new(Fault::None as u8),
             wake: Notify::new(),
@@ -517,7 +521,20 @@ impl Watch {
     }
 }
 
-/// Counts each poll of `inner` as one turn.
+/// Knows whether a future asked for its next poll while it was in a poll.
+struct Again {
+    waker: Waker,
+    asked: AtomicBool,
+}
+
+impl Wake for Again {
+    fn wake(self: Arc<Self>) {
+        self.asked.store(true, Ordering::Relaxed);
+        self.waker.wake_by_ref();
+    }
+}
+
+/// Counts the polls of `inner` up to one with nothing left to run as one turn.
 struct Turn<F> {
     inner: Pin<Box<F>>,
     watch: Arc<Watch>,
@@ -527,9 +544,21 @@ impl<F: Future> Future for Turn<F> {
     type Output = F::Output;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        self.watch.began.store(self.watch.now(), Ordering::Relaxed);
-        let out = self.inner.as_mut().poll(cx);
+        let began = match self.watch.carried.load(Ordering::Relaxed) {
+            0 => self.watch.now(),
+            carried => carried,
+        };
+        self.watch.began.store(began, Ordering::Relaxed);
+        let again = Arc::new(Again {
+            waker: cx.waker().clone(),
+            asked: AtomicBool::new(false),
+        });
+        let waker = Waker::from(again.clone());
+        let out = self.inner.as_mut().poll(&mut Context::from_waker(&waker));
         self.watch.began.store(0, Ordering::Relaxed);
+        let more = out.is_pending() && again.asked.load(Ordering::Relaxed);
+        let carried = if more { began } else { 0 };
+        self.watch.carried.store(carried, Ordering::Relaxed);
         out
     }
 }
@@ -658,6 +687,9 @@ fn install_canvas<'js>(
 ) -> rquickjs::Result<()> {
     let native = Object::new(ctx.clone())?;
     native.set("maxMarks", MAX_PLOT_MARKS)?;
+    // One count for all runtimes, so a click on an old picture never finds newer rows.
+    let next = || DRAWS.fetch_add(1, Ordering::Relaxed);
+    native.set("nextDraw", Function::new(ctx.clone(), next)?)?;
     let enter = watch.clone();
     let on_enter = move |block: f64| enter.block.store(block as u64, Ordering::Relaxed);
     native.set("enter", Function::new(ctx.clone(), on_enter)?)?;
@@ -735,10 +767,16 @@ fn read_plot(marks: &Array, settings: &str) -> Result<Plot, ReadError> {
         let text = text.split(" at line ").next().unwrap_or_default();
         ReadError::Plot(format!("canvas.plot settings: {text}"))
     })?;
-    let mut bytes = 0;
-    let mut out = Vec::with_capacity(marks.len());
+    let (mut bytes, mut rows) = (0, 0usize);
+    let mut out = Vec::new();
     for m in marks.iter::<Object>() {
-        out.push(read_mark(&m?, &mut bytes)?);
+        let m = read_mark(&m?, &mut bytes)?;
+        rows = rows.saturating_add(m.rows);
+        // A script can reach this call with no check before it.
+        if rows > MAX_PLOT_MARKS {
+            return Err(ReadError::Plot(format!("the plot has {rows} marks")));
+        }
+        out.push(m);
         if bytes > MAX_PLOT_BYTES {
             let mb = MAX_PLOT_BYTES / (1024 * 1024);
             return Err(ReadError::Plot(format!("the plot is over {mb} MB")));

@@ -124,6 +124,6 @@ It has the `path` of the note and each column of the `columns:` line.
 | Data in one plot | 4 MB |
 | One turn of running script, without the time it waits | 2 s |
 | Memory of all blocks together | 32 MB |
-| Blocks that run at once | 32, and then the one not seen for the longest time stops |
+| Blocks that stay ready while out of view | 32, and then the one not seen for the longest time stops |
 
 A block out of view does not draw until you scroll to it.

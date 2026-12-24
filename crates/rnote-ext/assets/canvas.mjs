@@ -12,11 +12,11 @@ const { layer } = globalThis.__rnote_host_api;
 const FRAME_MS = 16;
 /** Stands for every note in a list of the notes that a block read. */
 const ALL = "*";
+/** A change of a note this soon after a block wrote it is taken as that write. */
+const OWN_WRITE_MS = 2000;
 
 const blocks = new Map();
 let current = null;
-/** Counts the draws of all blocks, so a click on an old picture finds no newer rows. */
-let draws = 0;
 
 function enter(block) {
   current = block;
@@ -25,18 +25,26 @@ function enter(block) {
 
 // Timers belong to the block that set them, and they wait while it is out of view.
 const setTimer = globalThis.setTimeout;
+const clearTimer = globalThis.clearTimeout;
 globalThis.setTimeout = (run, ms, ...args) => {
   const block = current;
   if (!block) return setTimer(run, ms, ...args);
-  return setTimer(() => {
-    if (block.dead) return;
-    const go = () => {
-      enter(block);
-      run(...args);
-    };
-    if (block.shown) go();
-    else block.held.push(go);
+  const go = () => {
+    block.timers.delete(id);
+    enter(block);
+    run(...args);
+  };
+  const id = setTimer(() => {
+    if (block.shown) return go();
+    block.timers.delete(id);
+    block.timers.set(id, go);
   }, ms);
+  block.timers.set(id, null);
+  return id;
+};
+globalThis.clearTimeout = (id) => {
+  for (const block of blocks.values()) block.timers.delete(id);
+  clearTimer(id);
 };
 
 // A block runs again when a note that it read changes, but not for its own writes.
@@ -50,14 +58,19 @@ for (const name of ["vaultRead", "vaultQuery", "vaultList"]) {
 for (const name of ["vaultWrite", "vaultCreate"]) {
   const call = bridge[name];
   bridge[name] = (path, text) => {
-    current?.writes.add(path);
-    return call(path, text);
+    const writes = current?.writes;
+    const mark = () => writes?.set(path, performance.now());
+    mark();
+    const done = call(path, text);
+    done.then(mark, mark);
+    return done;
   };
 }
 
 class BlockScheduler extends Scheduler.MixedScheduler {
   constructor(block) {
-    super(2048);
+    // Its yields stay jobs, so a loop with no wait counts as one turn and ends.
+    super(Infinity);
     this.block = block;
   }
   scheduleTask(task, priority, fiber) {
@@ -190,7 +203,7 @@ function show(block, drawn, settings) {
   const plain = (axis) => (axis.domain ? { ...axis, domain: axis.domain.map(time) } : axis);
   const all = { ...settings, ...own };
   for (const name of ["x", "y", "color"]) if (all[name]) all[name] = plain(all[name]);
-  const seq = ++draws;
+  const seq = native.nextDraw();
   block.drawn.set(seq, flat);
   if (block.drawn.size > 3) block.drawn.delete(block.drawn.keys().next().value);
   native.plot(block.id, seq, flat.map(encode), JSON.stringify(all));
@@ -198,7 +211,7 @@ function show(block, drawn, settings) {
 
 function draw(block) {
   block.waits = false;
-  if (block.dead || !block.dirty || !block.shown) return;
+  if (block.dead || !block.dirty || !block.shown || !block.live) return;
   block.dirty = false;
   block.at = performance.now();
   enter(block);
@@ -254,7 +267,8 @@ function stop(id) {
   blocks.delete(id);
   block.fibers.forEach(interrupt);
   block.dead = true;
-  block.held = [];
+  for (const timer of block.timers.keys()) clearTimer(timer);
+  block.timers.clear();
   block.drawn.clear();
 }
 
@@ -287,11 +301,13 @@ globalThis.__rnote_canvas_api = {
       at: -FRAME_MS,
       plots: 0,
       live: null,
-      held: [],
+      /** By id, with what to run when it ended while the block was out of view. */
+      timers: new Map(),
       drawn: new Map(),
       fibers: new Set(),
       reads: new Set(),
-      writes: new Set(),
+      /** When the block last wrote each note. */
+      writes: new Map(),
     };
     block.scheduler = new BlockScheduler(block);
     blocks.set(id, block);
@@ -312,9 +328,7 @@ globalThis.__rnote_canvas_api = {
     if (!block || block.shown === shown) return;
     block.shown = shown;
     if (!shown) return;
-    const held = block.held;
-    block.held = [];
-    for (const run of held) run();
+    for (const run of [...block.timers.values()]) run?.();
     if (block.dirty) redraw(block);
   },
   click(id, seq, mark, row) {
@@ -345,8 +359,9 @@ globalThis.__rnote_canvas_api = {
   /** The blocks that read one of the notes `paths`. */
   readers(paths) {
     const out = [];
+    const now = performance.now();
     for (const block of blocks.values()) {
-      const news = paths.filter((p) => !block.writes.has(p));
+      const news = paths.filter((p) => !(now - block.writes.get(p) < OWN_WRITE_MS));
       const hit = news.some((p) => block.reads.has(p)) || (news.length > 0 && block.reads.has(ALL));
       if (hit) out.push(block.id);
     }

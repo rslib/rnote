@@ -32,6 +32,8 @@ const NONE: u32 = u32::MAX;
 const DAY_MS: f64 = 86_400_000.0;
 /// The last time a JavaScript `Date` can hold.
 const MAX_TIME: f64 = 8.64e15;
+/// Numbers past this do not show, so that no sum or span of two overflows.
+const MAX_NUMBER: f64 = 1e300;
 const MAX_TICKS: usize = 50;
 
 /// One value per row. `NaN` and `u32::MAX` are rows with no value.
@@ -600,21 +602,20 @@ fn places(m: &Mark, side: Side, bands: Option<&Bands>) -> Vec<Place> {
 /// Gives each bar its part of the band and its length from the bars before it.
 fn place_bars(m: &Mark, band: &mut [Place], length: &mut [Place]) {
     if m.group {
-        let mut order: Vec<u32> = Vec::new();
+        let mut order: HashMap<u32, u32> = HashMap::new();
         let series = |row: usize| match m.color() {
             Some(Column::Text { index, .. }) => index.get(row).copied().unwrap_or(NONE),
             _ => 0,
         };
         for row in 0..m.rows {
-            if !order.contains(&series(row)) {
-                order.push(series(row));
-            }
+            let next = order.len() as u32;
+            order.entry(series(row)).or_insert(next);
         }
         for row in 0..m.rows {
             if let (Place::Slot { sub, of, .. }, Some(at)) =
-                (&mut band[row], order.iter().position(|s| *s == series(row)))
+                (&mut band[row], order.get(&series(row)))
             {
-                (*sub, *of) = (at as u32, order.len() as u32);
+                (*sub, *of) = (*at, order.len() as u32);
             }
             if let Place::At(v) = length[row] {
                 length[row] = Place::Span(0.0, v);
@@ -653,9 +654,9 @@ fn range_scale(
     let mut exact = true;
     let mut add = |v: f64| {
         let fits = match kind {
-            ScaleKind::Log => v > 0.0,
+            ScaleKind::Log => (1.0 / MAX_NUMBER..=MAX_NUMBER).contains(&v),
             ScaleKind::Time => v.abs() <= MAX_TIME,
-            _ => true,
+            _ => v.abs() <= MAX_NUMBER,
         };
         if fits {
             lo = lo.min(v);
@@ -676,7 +677,7 @@ fn range_scale(
         }
     }
     match &set.domain {
-        Some(Domain::Range([a, b])) if a != b && a.is_finite() && b.is_finite() => {
+        Some(Domain::Range([a, b])) if a != b && a.abs().max(b.abs()) <= MAX_NUMBER => {
             if kind == ScaleKind::Log && (*a <= 0.0 || *b <= 0.0) {
                 return Err("a log scale needs a domain over 0".into());
             }
@@ -858,7 +859,10 @@ fn ticks(scale: &Scale) -> Vec<(f64, String)> {
         ScaleKind::Log => {
             let (from, to) = (a.log10().ceil() as i32, b.log10().floor() as i32);
             let step = ((to - from) / 6 + 1).max(1) as usize;
-            let powers = (from..=to).step_by(step).map(|e| 10f64.powi(e));
+            let powers = (from..=to)
+                .step_by(step)
+                .take(MAX_TICKS)
+                .map(|e| 10f64.powi(e));
             powers.map(|v| (v, short(v))).collect()
         }
         _ => {
@@ -905,9 +909,10 @@ impl Frame {
 
     /// The form over a part of both axes, cut to the plot. `None` when nothing is left.
     fn area(&self, x: [f64; 2], y: [f64; 2], gap: f64) -> Option<Form> {
-        let cut = |[a, b]: [f64; 2]| {
-            let (a, b) = (a.min(b).max(0.0), a.max(b).min(1.0));
-            (a <= b).then_some((a, b))
+        let cut = |[from, to]: [f64; 2]| {
+            let (a, b) = (from.min(to).max(0.0), from.max(to).min(1.0));
+            // A box that only touches the edge is outside, but a box with no size may show.
+            (a < b || (a == b && from == to)).then_some((a, b))
         };
         let ((x1, x2), (y1, y2)) = (cut(x)?, cut(y)?);
         if self.polar {
@@ -971,11 +976,17 @@ struct ColorScale {
 impl ColorScale {
     fn new(plot: &Plot, look: &PlotLook) -> Result<Self, String> {
         let set = &plot.settings.color;
+        let theme = [
+            ("#ink", look.ink),
+            ("#muted", look.muted),
+            ("#line", look.hairline),
+            ("#paper", look.paper),
+        ];
         let custom = match &set.range {
             Some(colors) => Some(
                 colors
                     .iter()
-                    .map(|c| hex(c))
+                    .map(|c| named(&theme, c))
                     .collect::<Result<Vec<_>, _>>()?,
             )
             .filter(|c| !c.is_empty()),
@@ -994,7 +1005,7 @@ impl ColorScale {
                         plain.for_each(|n| names.add(n));
                     }
                     Column::Num { values, .. } => {
-                        for v in values.iter().filter(|v| v.is_finite()) {
+                        for v in values.iter().filter(|v| v.abs() <= MAX_NUMBER) {
                             (lo, hi) = (lo.min(*v), hi.max(*v));
                         }
                     }
@@ -1011,19 +1022,13 @@ impl ColorScale {
             other: look.muted,
             range,
             ramp: custom.unwrap_or_else(|| look.ramp.clone()),
-            theme: [
-                ("#ink", look.ink),
-                ("#muted", look.muted),
-                ("#line", look.hairline),
-                ("#paper", look.paper),
-            ],
+            theme,
         })
     }
 
     fn name(&self, name: &str) -> Result<u32, String> {
         if name.starts_with('#') {
-            let theme = self.theme.iter().find(|(n, _)| *n == name);
-            return theme.map_or_else(|| hex(name), |(_, color)| Ok(*color));
+            return named(&self.theme, name);
         }
         let at = self.names.at.get(name).copied().unwrap_or(NONE);
         // A color never stands for two names, so the names past the list share one gray.
@@ -1049,6 +1054,12 @@ impl ColorScale {
             Some(Column::Num { values, .. }) => Colors::Numbers(values, self),
         })
     }
+}
+
+/// The color of `theme` with this name, else what `hex` gives.
+fn named(theme: &[(&str, u32)], name: &str) -> Result<u32, String> {
+    let found = theme.iter().find(|(n, _)| *n == name);
+    found.map_or_else(|| hex(name), |(_, color)| Ok(*color))
 }
 
 /// The color of `#rgb` or `#rrggbb`.
@@ -1490,7 +1501,8 @@ fn draw_mark(
                 let line = edge(row).or_else(|| f.polar.then_some(paper));
                 paint.push(form.clone(), Some(painted(rgb)), line);
                 if let Some(text) = text(row) {
-                    label_area(paint, m, &form, rgb, text, [tx, ty]);
+                    let seen = [tx, ty].map(|part| part.map(|t| t.clamp(0.0, 1.0)));
+                    label_area(paint, m, &form, rgb, text, seen);
                 }
                 paint.spot(form, at, row);
             }
@@ -1997,6 +2009,68 @@ mod tests {
         let years = time_ticks(0.0, 2920.0 * DAY_MS);
         assert_eq!(years[1].1, "1972");
         assert_eq!(years[1].0, 730.0 * DAY_MS);
+    }
+
+    #[test]
+    fn huge_numbers_leave_the_other_marks_in_place() {
+        let dots = Mark {
+            x: num(&[1.0, 10.0, f64::INFINITY, 1e308]),
+            y: num(&[1.0, 2.0, 1.0, -1e308]),
+            ..Mark::new(MarkKind::Dot, 4)
+        };
+        for set in ["{}", r#"{"x":{"scale":"log"}}"#] {
+            let s = scene(dots.clone(), set);
+            let shown = s.shapes.iter().filter(|s| match s.form {
+                Form::Dot { x, y, .. } => (0.0..=600.0).contains(&x) && y.is_finite(),
+                _ => false,
+            });
+            assert_eq!(shown.count(), 2, "{set}");
+        }
+        let tiny = Mark {
+            x: num(&[1e-320, 1e300]),
+            y: num(&[1.0, 2.0]),
+            ..Mark::new(MarkKind::Dot, 2)
+        };
+        assert!(scene(tiny, r#"{"x":{"scale":"log"}}"#).shapes.len() < 100);
+    }
+
+    #[test]
+    fn a_ring_past_the_domain_shows_nothing_and_a_cut_one_keeps_its_label_inside() {
+        let rings = Mark {
+            x1: num(&[0.0, 0.0]),
+            x2: num(&[0.5, 0.5]),
+            y1: num(&[1.0, 0.0]),
+            y2: num(&[2.0, 5.0]),
+            text: text(&["far", "near"]),
+            ..Mark::new(MarkKind::Rect, 2)
+        };
+        let set =
+            r#"{"polar":true,"height":300,"x":{"show":false},"y":{"domain":[0,1],"show":false}}"#;
+        let s = scene(rings, set);
+        assert_eq!(texts(&s), ["near"]);
+        let at = s.shapes.iter().find_map(|s| match s.form {
+            Form::Text { x, y, .. } => Some([x - 300.0, y - 150.0]),
+            _ => None,
+        });
+        let [x, y] = at.unwrap();
+        assert!(x.hypot(y) < 150.0, "{x} {y}");
+    }
+
+    #[test]
+    fn many_groups_of_bars_are_fast() {
+        let n = MAX_PLOT_MARKS;
+        let names: Vec<String> = (0..n).map(|i| i.to_string()).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let bars = Mark {
+            x: text(&vec!["a"; n]),
+            y: num(&vec![1.0; n]),
+            fill: text(&names),
+            group: true,
+            ..Mark::new(MarkKind::Bar, n)
+        };
+        let began = std::time::Instant::now();
+        scene(bars, "{}");
+        assert!(began.elapsed().as_secs() < 2, "{:?}", began.elapsed());
     }
 
     #[test]

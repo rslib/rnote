@@ -1238,7 +1238,7 @@ fn is_relevant_ext_path(
     if name == MANIFEST_FILE || name == EXTENSIONS_DIR {
         return true;
     }
-    if is_ext_script_name(name) {
+    if is_ext_script_name(name) || is_importable(path) {
         return true;
     }
     if let Some(parent) = path.parent() {

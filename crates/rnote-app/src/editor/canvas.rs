@@ -142,6 +142,8 @@ struct Block {
     face: Face,
     drawn: Option<Drawn>,
     scenes: Vec<(SceneKey, Picture)>,
+    /// Pictures of this draw and of those before it must not show again.
+    forgot: u64,
     /// A layout is on its way.
     laying: bool,
     hover: Option<Hover>,
@@ -153,6 +155,8 @@ struct Block {
 
 #[derive(Debug, Default)]
 struct Inner {
+    /// How many plots came in, for all blocks.
+    draws: u64,
     blocks: Vec<Block>,
     runtime: Option<CanvasRuntime>,
     next: u64,
@@ -284,6 +288,7 @@ impl Canvases {
                     face: if is_empty { Face::Quiet } else { Face::Loading },
                     drawn: None,
                     scenes: Vec::new(),
+                    forgot: 0,
                     laying: false,
                     hover: None,
                     seen,
@@ -352,7 +357,8 @@ impl Canvases {
         }
     }
 
-    /// The hashes of which one must be allowed before `source` runs.
+    /// The hashes of which one must be allowed before `source` runs. The one of an empty
+    /// source is always allowed.
     pub fn needed(&self, source: &str) -> Vec<Hash> {
         let own = source_hash(source);
         let first = self.inner.borrow().edited.get(&own).copied();
@@ -390,15 +396,15 @@ impl Canvases {
         }
     }
 
-    /// Stops all blocks and forgets their pictures.
+    /// Stops all blocks and forgets their pictures and which edits were the user's.
     pub fn halt(&self) {
         let mut inner = self.inner.borrow_mut();
+        let inner = &mut *inner;
         inner.runtime = None;
+        inner.edited.clear();
         for b in &mut inner.blocks {
             b.face = Face::Loading;
-            b.drawn = None;
-            b.scenes.clear();
-            b.hover = None;
+            b.forget(inner.draws);
         }
     }
 
@@ -421,10 +427,10 @@ impl Canvases {
     }
 
     pub fn wait_for_user(&self, id: u64) {
+        let draws = self.inner.borrow().draws;
         self.with(id, |b| {
             b.face = Face::Asks;
-            b.drawn = None;
-            b.scenes.clear();
+            b.forget(draws);
         });
     }
 
@@ -440,8 +446,12 @@ impl Canvases {
     pub fn on_event(&self, event: CanvasEvent) {
         match event {
             CanvasEvent::Plot { block, seq, plot } => {
+                let draw = {
+                    let mut inner = self.inner.borrow_mut();
+                    inner.draws += 1;
+                    inner.draws
+                };
                 self.with(block, |b| {
-                    let draw = b.drawn.as_ref().map_or(1, |d| d.draw + 1);
                     b.drawn = Some(Drawn { draw, seq, plot });
                     b.face = Face::Plot;
                 });
@@ -471,6 +481,9 @@ impl Canvases {
     pub fn on_laid_out(&self, laid: LaidOut) {
         self.with(laid.block, |b| {
             b.laying = false;
+            if laid.key.draw <= b.forgot {
+                return;
+            }
             let newest = b.drawn.as_ref().is_some_and(|d| d.draw == laid.key.draw);
             match laid.picture {
                 Ok(picture) => {
@@ -513,6 +526,15 @@ impl Canvases {
             Face::Plot => "drawn".into(),
         };
         inner.blocks.iter().map(face).collect()
+    }
+}
+
+impl Block {
+    fn forget(&mut self, draws: u64) {
+        self.drawn = None;
+        self.scenes.clear();
+        self.hover = None;
+        self.forgot = draws;
     }
 }
 

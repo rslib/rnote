@@ -102,8 +102,7 @@ async fn a_block_sends_its_marks_as_columns() {
             ], {{ height: 100, x: {{ label: "Month" }} }});"#
         ),
     );
-    let (seq, plot) = c.plot().await;
-    assert_eq!((seq, plot.marks.len()), (1, 2));
+    let (_, plot) = c.plot().await;
     let [bar, dot] = &plot.marks[..] else {
         panic!()
     };
@@ -171,14 +170,16 @@ async fn a_change_of_state_draws_once_with_the_newest_values() {
     };
     c.rt.click(1, spot);
     let mut last = c.plot().await;
+    let mut draws = 1;
     tokio::time::sleep(Duration::from_millis(100)).await;
     while let Ok(event) = c.events.try_recv() {
         let CanvasEvent::Plot { seq, plot, .. } = event else {
             panic!("{event:?}")
         };
         last = (seq, plot);
+        draws += 1;
     }
-    assert!(last.0 <= seq + 2, "each frame draws once");
+    assert!(draws <= 2, "each frame draws once");
     assert_eq!(last.1.height(), 102.0);
     let spot = PlotSpot {
         seq: last.0,
@@ -429,6 +430,9 @@ async fn a_block_runs_again_when_a_note_it_read_changes_but_not_for_its_own_writ
         .insert("a.md".into(), "2".into());
     c.rt.changed(vec!["a.md".into()]);
     assert_eq!(num(&c.plot().await.1.marks[0].x), [2.0]);
+    assert!(c.is_still(2100).await);
+    c.rt.changed(vec!["b.md".into()]);
+    c.plot().await;
 }
 
 #[tokio::test]
@@ -647,4 +651,79 @@ async fn the_examples_of_the_docs_draw() {
         let plot = c.plot().await.1;
         assert!(plot.marks.iter().any(|m| m.rows > 0), "{source}");
     }
+}
+
+const DOT: &str = "canvas.plot(dot([{ x: 1, y: 1 }], { x: 'x', y: 'y' }));";
+
+#[tokio::test]
+async fn a_loop_that_only_yields_ends_too() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        "yield* Effect.sleep(5); yield* Effect.forever(Effect.sync(() => {}));".into(),
+    );
+    let e = c.error().await;
+    assert!(e.contains("2 s"), "{e}");
+    c.rt.run(1, DOT.into());
+    c.plot().await;
+}
+
+#[tokio::test]
+async fn work_with_waits_in_it_may_take_longer_than_one_turn() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        format!(
+            "const spin = () => {{ const end = performance.now() + 700; while (performance.now() < end); }};
+            for (let i = 0; i < 4; i++) {{ spin(); yield* Effect.sleep(1); }}
+            {DOT}"
+        ),
+    );
+    c.plot().await;
+}
+
+#[tokio::test]
+async fn a_plain_plot_after_a_live_one_stays() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        format!(
+            "const s = state({{ n: 1 }});
+            canvas.plot(s, () => []);
+            {DOT}
+            s.n = 2;"
+        ),
+    );
+    assert_eq!(num(&c.plot().await.1.marks[0].x), [1.0]);
+    assert!(c.is_still(80).await);
+}
+
+#[tokio::test]
+async fn a_timer_that_was_cleared_out_of_view_does_not_run() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        "const a = setTimeout(() => { throw new Error('ran'); }, 60);
+        canvas.plot([]);
+        setTimeout(() => clearTimeout(a), 90);
+        setTimeout(() => canvas.plot([]), 120);"
+            .into(),
+    );
+    c.plot().await;
+    c.rt.show(1, false);
+    assert!(c.is_still(200).await);
+    c.rt.stop(1);
+    c.rt.show(1, true);
+    assert!(c.is_still(60).await, "a stopped block has no timers");
+}
+
+#[tokio::test]
+async fn a_huge_count_of_rows_is_an_error() {
+    let mut c = canvas(&[]);
+    let e = c
+        .error_of(
+            "globalThis.__rnote_canvas.plot(1, 1, [{ kind: 'dot', rows: 1e9, opacity: 1, group: false, clicks: false }], '{}');",
+        )
+        .await;
+    assert!(e.contains("1000000000 marks"), "{e}");
 }

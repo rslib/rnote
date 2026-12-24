@@ -36,7 +36,7 @@ use gpui_kit::{
 use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::board_view::{BoardContext, BoardView, BoardViewEvent, DROP_STEP};
 use crate::editor::bench::bench_key;
-use crate::editor::canvas::{CanvasAsk, Canvases};
+use crate::editor::canvas::{CanvasAsk, Canvases, source_hash};
 use crate::editor::custom_blocks::{BlockConfig, ScriptRequest, Scripts, Unread};
 use crate::editor::highlights::Highlights;
 use crate::editor::papers::PaperItem;
@@ -3228,7 +3228,8 @@ impl Workspace {
         let needed = all.needed(&source);
         let stops = self.ext.canvas_stops;
         let check = cx.background_executor().spawn(async move {
-            let ok = allow || trust.allows_any(&root, &needed);
+            let was_empty = needed.contains(&source_hash(""));
+            let ok = allow || was_empty || trust.allows_any(&root, &needed);
             // The version that runs stays allowed after a restart.
             let saved = if ok {
                 trust.allow(&root, &needed[0])

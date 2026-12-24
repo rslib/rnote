@@ -3885,6 +3885,31 @@ fn a_canvas_block_runs_after_run_and_after_the_users_own_edits_only(cx: &mut Tes
     });
 }
 
+#[gpui_kit::test]
+fn a_block_typed_in_an_empty_fence_runs_until_the_trust_is_taken_back(cx: &mut TestAppContext) {
+    let global = tempfile::tempdir().unwrap();
+    let d = dir_vault(&[("A.md", &canvas_note(""))], cx);
+    let trust = crate::ext::CodeTrust::default();
+    d.ws.update(cx, |w, cx| {
+        w.set_code_trust(trust, global.path(), cx);
+        w.open_note("A.md", cx);
+    });
+    wait(&d, cx, "the empty block", |cx| faces(&d, cx) == ["quiet"]);
+    let ed = editor(&d, 0, "A.md", cx);
+    ed.update(cx, |e, cx| {
+        e.go_to_byte("x\n```canvas\n".len(), cx);
+        e.insert(ONE_BAR, cx);
+        e.go_to_byte(0, cx);
+    });
+    wait(&d, cx, "the plot", |cx| {
+        faces(&d, cx).last().is_some_and(|f| f == "drawn")
+    });
+    d.ws.update(cx, |w, cx| w.revoke_vault_code(cx));
+    wait(&d, cx, "the question", |cx| {
+        faces(&d, cx).last().is_some_and(|f| f == "asks")
+    });
+}
+
 fn heights_of_last(d: &Dir, cx: &mut TestAppContext) -> Vec<f64> {
     let plots = canvases(d, cx).plots();
     match plots.last().map(|(p, _)| p.marks[0].y.clone()) {
