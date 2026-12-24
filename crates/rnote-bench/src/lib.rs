@@ -99,20 +99,27 @@ pub fn long_note(lines: usize) -> String {
     text
 }
 
-/// [`long_note`] with a canvas block of `marks` marks every 40 lines.
+/// [`long_note`] with a canvas block of `marks` marks every 40 lines. A script draws the
+/// marks of every second block.
 pub fn plot_note(lines: usize, marks: usize) -> String {
-    let block = format!(
-        "\n```canvas\n\
-         const rows = Array.from({{ length: {marks} }}, (_, i) => \
-         ({{ x: i % 200, y: Math.floor(i / 200), v: Math.sin(i) }}));\n\
-         canvas.plot(rect(rows, {{ x: \"x\", y: \"y\", fill: \"v\" }}));\n```\n"
+    let block = |draw: &str| {
+        format!(
+            "\n```canvas\n\
+             const rows = Array.from({{ length: {marks} }}, (_, i) => \
+             ({{ x: i % 200, y: Math.floor(i / 200), v: Math.sin(i) }}));\n\
+             canvas.plot(rect(rows, {{ x: \"x\", y: \"y\", fill: \"v\"{draw} }}));\n```\n"
+        )
+    };
+    let plain = block("");
+    let own = block(
+        ", *draw(box) { yield shape(box, { fill: gradient(box.color, \"#paper\"), round: 2 }); }",
     );
     let mut text = String::new();
     for (i, line) in long_note(lines).lines().enumerate() {
         text.push_str(line);
         text.push('\n');
         if i % 40 == 24 {
-            text.push_str(&block);
+            text.push_str(if i % 80 == 24 { &own } else { &plain });
         }
     }
     text
