@@ -2505,6 +2505,71 @@ fn plain_vault_starts_lazily_without_spawning_ext_runtime(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn vault_scripts_wait_for_the_answer_and_ask_again_after_a_change(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let d = dir_vault(&[("A.md", "# A\n")], cx);
+    let script = |name: &str| {
+        format!(
+            r#"import {{ defineConfig }} from "rnote";
+            export default defineConfig((app) => {{ app.command("{name}", function* () {{}}); }});"#
+        )
+    };
+    // Both windows load while there is no script yet, so only the store below answers.
+    let (_w2, ws2) = window_at(d.root.to_str().unwrap(), cx);
+    draw(d.w, cx);
+    cx.run_until_parked();
+    let global = tempfile::tempdir().unwrap();
+    for (dir, name) in [(global.path(), "mine"), (&d.root.join(".rnote"), "one")] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("config.ts"), script(name)).unwrap();
+    }
+    let trust = crate::ext::CodeTrust::default();
+    for ws in [&d.ws, &ws2] {
+        ws.update(cx, |w, cx| {
+            w.set_code_trust(trust.clone(), global.path(), cx);
+        });
+    }
+    let both = |cx: &mut TestAppContext, waits: bool, commands: &[&str]| {
+        [&d.ws, &ws2].iter().all(|ws| {
+            ws.read_with(cx, |w, _| {
+                w.code_waits() == waits && w.ext_commands() == commands
+            })
+        })
+    };
+    wait(&d, cx, "only my own script", |cx| both(cx, true, &["mine"]));
+    assert!(!d.root.join(".rnote/rnote.d.ts").exists());
+
+    d.ws.update(cx, |w, cx| w.allow_vault_code(false, cx));
+    wait(&d, cx, "both scripts", |cx| {
+        both(cx, false, &["mine", "one"])
+    });
+
+    std::fs::write(d.root.join(".rnote/config.ts"), script("two")).unwrap();
+    for ws in [&d.ws, &ws2] {
+        ws.update(cx, |w, cx| w.reload_extensions(cx));
+    }
+    wait(&d, cx, "the question again", |cx| both(cx, true, &["mine"]));
+
+    cx.update_window(d.w.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(crate::actions::AllowVaultCode), cx);
+    })
+    .unwrap();
+    wait(&d, cx, "the new script", |cx| {
+        both(cx, false, &["mine", "two"])
+    });
+    cx.update_window(d.w.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(crate::actions::RevokeVaultCode), cx);
+    })
+    .unwrap();
+    assert!(
+        [&d.ws, &ws2]
+            .iter()
+            .all(|ws| ws.read_with(cx, |w, _| !w.has_ext_runtime()))
+    );
+    wait(&d, cx, "no vault script", |cx| both(cx, true, &["mine"]));
+}
+
+#[gpui_kit::test]
 fn vault_network_trust_toggles_http_access(cx: &mut TestAppContext) {
     let trust_dir = tempfile::tempdir().unwrap();
     let trust_path = trust_dir.path().join("trusted-vaults.json");

@@ -45,9 +45,9 @@ use crate::editor::{
 };
 use crate::engine::Engine;
 use crate::ext::{
-    ActiveNoteSlot, AppExtHost, EngineVaultBackend, ExtRuntimeHandle, ExtStorage, ExtUiCommand,
-    ExtWatcher, TrustStore, WorkspaceStateSlot, default_config_dir, discover_extensions,
-    ensure_vault_ext_types, validate_vault_path,
+    ActiveNoteSlot, AppExtHost, CodeTrust, EngineVaultBackend, ExtRuntimeHandle, ExtStorage,
+    ExtUiCommand, ExtWatcher, TrustStore, WorkspaceStateSlot, default_config_dir,
+    discover_extensions, ensure_vault_ext_types, validate_vault_path,
 };
 use crate::ext_surface::{
     ExtSurfaceEvent, ExtSurfaceView, ext_pane_id, ext_pane_path, is_ext_pane_tab,
@@ -488,6 +488,10 @@ struct ExtState {
     global_dir: Option<PathBuf>,
     /// Persistent trust store for vault network access (`None` in tests by default).
     trust_store: Option<TrustStore>,
+    /// Which scripts of the vault may run.
+    code_trust: CodeTrust,
+    /// The version of the vault's scripts that waits for the user's answer.
+    waiting_code: Option<rnote_core::Hash>,
     /// Shared flag read by `AppExtHost` for `Http` requests.
     network_enabled: Arc<AtomicBool>,
     /// Owns the push watcher task while the window is attached.
@@ -784,6 +788,13 @@ impl Workspace {
         let initial_trust = trust_store
             .as_ref()
             .is_some_and(|s| s.is_trusted(&root_path));
+        let code_trust = if cfg!(test) {
+            let trust = CodeTrust::new(None);
+            trust.allow_always(&root_path).ok();
+            trust
+        } else {
+            CodeTrust::new(CodeTrust::default_path())
+        };
         let vault_name_slot = Arc::new(OnceLock::new());
         if let Some(name) = vault_name {
             let _ = vault_name_slot.set(name);
@@ -791,6 +802,7 @@ impl Workspace {
         let ext = ExtState {
             global_dir,
             trust_store,
+            code_trust,
             network_enabled: Arc::new(AtomicBool::new(initial_trust)),
             sidebar_open: true,
             vault_name: vault_name_slot,
@@ -2718,6 +2730,127 @@ impl Workspace {
         self.set_notice("Network access (Http) disabled for this vault.".into(), cx);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_code_trust(
+        &mut self,
+        trust: CodeTrust,
+        global_dir: &std::path::Path,
+        cx: &mut Context<Self>,
+    ) {
+        self.ext.global_dir = Some(global_dir.into());
+        self.ext.code_trust = trust;
+        self.reload_extensions(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn code_waits(&self) -> bool {
+        self.ext.waiting_code.is_some()
+    }
+
+    /// Runs the vault's scripts as they are now; with `always`, also after they change.
+    pub fn allow_vault_code(&mut self, always: bool, cx: &mut Context<Self>) {
+        let root = self.vault_root(cx);
+        let trust = &self.ext.code_trust;
+        let saved = match self.ext.waiting_code {
+            _ if always => trust.allow_always(&root),
+            Some(code) => trust.allow(&root, &code),
+            None => return,
+        };
+        self.after_code_answer(saved, "This vault's scripts may run.", cx);
+    }
+
+    /// Stops the vault's scripts until the user allows them again.
+    pub fn revoke_vault_code(&mut self, cx: &mut Context<Self>) {
+        let root = self.vault_root(cx);
+        let saved = self.ext.code_trust.revoke(&root);
+        if saved.is_ok() {
+            self.each_window(cx, |w, cx| w.clear_ext_runtime(&root, cx));
+        }
+        self.after_code_answer(saved, "This vault's scripts no longer run.", cx);
+    }
+
+    fn after_code_answer(
+        &mut self,
+        saved: Result<(), rnote_ext::ExtError>,
+        done: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Err(e) = saved {
+            self.set_notice(format!("Could not save the answer: {e}"), cx);
+            return;
+        }
+        self.set_notice(done.into(), cx);
+        let trust = self.ext.code_trust.clone();
+        self.each_window(cx, |w, cx| {
+            w.ext.code_trust = trust.clone();
+            w.reload_extensions(cx);
+        });
+    }
+
+    /// Runs `f` in each window of this vault, this one included.
+    fn each_window(
+        &mut self,
+        cx: &mut Context<Self>,
+        mut f: impl FnMut(&mut Workspace, &mut Context<Workspace>),
+    ) {
+        let others: Vec<Entity<Workspace>> = self
+            .vault
+            .read(cx)
+            .windows()
+            .filter(|w| w.entity_id() != self.id)
+            .collect();
+        for other in others {
+            other.update(cx, &mut f);
+        }
+        f(self, cx);
+    }
+
+    /// The question about the vault's scripts, until the user answers it.
+    fn code_line(&self, p: Palette, text_x: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.ext.waiting_code?;
+        let button = |id: &'static str| {
+            div()
+                .id(id)
+                .flex_none()
+                .text_color(fill(p.ink))
+                .font_weight(MEDIUM)
+                .cursor_pointer()
+                .hover(|d| d.underline())
+                .child(id)
+        };
+        Some(
+            h_flex()
+                .id("vault-code")
+                .w_full()
+                .flex_none()
+                .min_h(px(BANNER_H))
+                .pl(px(text_x))
+                .pr(px(TAB_PAD))
+                .gap(px(BANNER_GAP))
+                .items_center()
+                .bg(fill(p.desk))
+                .text_color(fill(p.muted))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child("This vault has scripts that can read and change its notes."),
+                )
+                .child(button("Review").on_click(cx.listener(|this, _, _, cx| {
+                    cx.reveal_path(&this.vault_root(cx).join(".rnote"));
+                })))
+                .child(
+                    button("Allow")
+                        .on_click(cx.listener(|this, _, _, cx| this.allow_vault_code(false, cx))),
+                )
+                .child(
+                    button("Always allow this vault")
+                        .on_click(cx.listener(|this, _, _, cx| this.allow_vault_code(true, cx))),
+                )
+                .into_any_element(),
+        )
+    }
+
     fn start_ext_watch(&mut self, cx: &mut Context<Self>) {
         let root = self.vault_root(cx);
         let global_dir = self.ext.global_dir.clone();
@@ -2794,17 +2927,29 @@ impl Workspace {
         self.ext.read_seq = self.ext.read_seq.wrapping_add(1);
         let seq = self.ext.read_seq;
         let root_now = root.clone();
+        let code_trust = self.ext.code_trust.clone();
         let read = cx.background_executor().spawn(async move {
-            let discovered = discover_extensions(&root, global_dir.as_deref());
+            let mut waiting = None;
+            let discovered = discover_extensions(&root, global_dir.as_deref()).map(|mut found| {
+                waiting = found
+                    .vault_code
+                    .filter(|code| !code_trust.allows(&root, code));
+                if waiting.is_some() {
+                    found.hold_vault_code();
+                }
+                found
+            });
             let types_err = match &discovered {
-                Ok(d) if d.has_vault_ext => ensure_vault_ext_types(&root).err(),
+                Ok(d) if d.has_vault_ext && waiting.is_none() => {
+                    ensure_vault_ext_types(&root).err()
+                }
                 _ => None,
             };
             let config_err = plain_config_error(&root);
-            (discovered, types_err, config_err)
+            (discovered, waiting, types_err, config_err)
         });
         cx.spawn(async move |this, cx| {
-            let (discovered, types_err, config_err) = read.await;
+            let (discovered, waiting, types_err, config_err) = read.await;
             this.update(cx, |w, cx| {
                 if w.ext.left || w.ext.read_seq != seq || w.vault_root(cx) != root_now {
                     return;
@@ -2816,6 +2961,10 @@ impl Workspace {
                 if let Some(err) = types_err {
                     w.set_notice(format!("Could not update extension types: {err}"), cx);
                 }
+                if w.ext.waiting_code != waiting {
+                    w.ext.waiting_code = waiting;
+                    cx.notify();
+                }
                 match discovered {
                     Err(e) => w.set_notice(format!("Extensions did not load: {e}"), cx),
                     Ok(discovered) => {
@@ -2823,6 +2972,10 @@ impl Workspace {
                             return;
                         }
                         w.ext.fingerprint = Some(discovered.fingerprint);
+                        // A load that fails keeps the code before it, which may be the vault's.
+                        if waiting.is_some() {
+                            w.clear_ext_runtime(&root_now, cx);
+                        }
                         if discovered.modules.is_empty() {
                             w.clear_ext_runtime(&root_now, cx);
                         } else {
@@ -6226,10 +6379,13 @@ impl Workspace {
             let at = (page.text_x, f.style.mono_family.clone());
             self.suggestion_strip(id, path, p, at, cx)
         });
-        let prompt = if v.focused {
-            self.prompt_line(p, page.text_x, cx)
+        let (prompt, code) = if v.focused {
+            (
+                self.prompt_line(p, page.text_x, cx),
+                self.code_line(p, page.text_x, cx),
+            )
         } else {
-            None
+            (None, None)
         };
         v_flex()
             .size_full()
@@ -6246,6 +6402,7 @@ impl Workspace {
             .when_some(notice, |d, (text, error)| {
                 d.child(self.notice_banner(text, error, p, page.text_x))
             })
+            .children(code)
             .children(prompt)
             .children(suggestion)
             .child(div().flex_1().min_h_0().child(body))

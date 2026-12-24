@@ -263,6 +263,22 @@ When a vault has extensions, the app writes `.rnote/rnote.d.ts` and creates `.rn
 The app watches those folders and reloads automatically on file changes when content changes.
 Cmd+K, Reload extensions forces a full reload including imports.
 A load that fails shows why and keeps what was loaded before.
+
+#### Scripts of a vault ask first
+
+The scripts in a vault can read and change its notes, so they run only after you allow them.
+A bar over the note says "This vault has scripts that can read and change its notes."
+
+| Button | Does |
+|---|---|
+| Review | Shows the `.rnote` folder in Finder |
+| Allow | Runs the scripts as they are now, and asks again after a script changes |
+| Always allow this vault | Runs them now and after each change, for a vault whose scripts you write |
+
+Cmd+K, Stop trusting this vault's scripts takes every answer back and stops the scripts at once.
+A `config.ts` with settings only is not a script, and your own `~/.config/rnote` never asks.
+The answers are in `~/.config/rnote/trusted-code.json`, which is not part of the vault.
+Scripts in `node_modules` and in folders that start with a dot do not load.
 The `Http` service is off by default; use Cmd+K, "Trust vault for network (Http)" or "Revoke vault network trust" to toggle it per vault.
 
 ## Mouse in a note

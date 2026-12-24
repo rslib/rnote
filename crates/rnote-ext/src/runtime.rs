@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read;
 #[cfg(unix)]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -74,12 +74,40 @@ struct LogState {
 
 type LogBuffer = Arc<Mutex<LogState>>;
 
+/// The scripts a module may import, by full path.
+pub type ModuleFiles = BTreeMap<PathBuf, String>;
+
 /// Source unit passed to [`ExtRuntime::reload_modules`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModuleSource {
     pub name: String,
     pub source: String,
     pub base_dir: Option<PathBuf>,
+    /// When set, imports come only from these and never from the disk.
+    pub files: Option<Arc<ModuleFiles>>,
+}
+
+/// Where the relative imports of one module come from.
+#[derive(Debug, Clone)]
+struct ModuleRoot {
+    dir: PathBuf,
+    files: Option<Arc<ModuleFiles>>,
+}
+
+impl ModuleRoot {
+    /// The file that the import `rel` names, and its text.
+    fn read(&self, rel: &str) -> Result<(PathBuf, String), ExtError> {
+        let Some(files) = &self.files else {
+            let (target, file) = open_safe_module_file(&self.dir, rel)?;
+            let source = read_module_handle(file, &target)?;
+            return Ok((target, source));
+        };
+        module_candidates(rel)?
+            .into_iter()
+            .find_map(|rel| Some((files.get(&self.dir.join(&rel))?.clone(), rel)))
+            .map(|(source, rel)| (rel, source))
+            .ok_or_else(|| ExtError::NotFound(format!("module not found: {rel}")))
+    }
 }
 
 fn now_monotonic_ms() -> u64 {
@@ -215,7 +243,7 @@ impl Generation {
     async fn new(
         host: Arc<dyn ExtHost>,
         logs: LogBuffer,
-        roots: HashMap<String, PathBuf>,
+        roots: HashMap<String, ModuleRoot>,
         start: Instant,
     ) -> Result<Self, ExtError> {
         let runtime = AsyncRuntime::new().map_err(|e| ExtError::Js(e.to_string()))?;
@@ -358,7 +386,7 @@ impl Resolver for ModResolver {
 }
 
 struct ModLoader {
-    roots: HashMap<String, PathBuf>,
+    roots: HashMap<String, ModuleRoot>,
 }
 
 impl Loader for ModLoader {
@@ -380,15 +408,14 @@ impl Loader for ModLoader {
         let (root_id, rel) = rest
             .split_once('/')
             .ok_or_else(|| rquickjs::Error::new_loading(name))?;
-        let base_dir = self.roots.get(root_id).ok_or_else(|| {
+        let root = self.roots.get(root_id).ok_or_else(|| {
             rquickjs::Error::new_loading_message(
                 name,
                 "relative imports require a vault config directory",
             )
         })?;
-        let (target, file) = open_safe_module_file(base_dir, rel)
-            .map_err(|e| rquickjs::Error::new_loading_message(name, e.to_string()))?;
-        let source = read_module_handle(file, &target)
+        let (target, source) = root
+            .read(rel)
             .map_err(|e| rquickjs::Error::new_loading_message(name, e.to_string()))?;
         let is_ts = matches!(
             target.extension().and_then(|s| s.to_str()),
@@ -453,7 +480,8 @@ fn openat_nofollow(dir: &OwnedFd, name: &[u8], flags: libc::c_int) -> std::io::R
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-fn open_safe_module_file(base_dir: &Path, rel: &str) -> Result<(PathBuf, std::fs::File), ExtError> {
+/// The paths that the import `rel` can mean, best first.
+fn module_candidates(rel: &str) -> Result<Vec<PathBuf>, ExtError> {
     if rel.contains('\0') {
         return Err(ExtError::Security(
             "module path contains a null byte".into(),
@@ -483,6 +511,11 @@ fn open_safe_module_file(base_dir: &Path, rel: &str) -> Result<(PathBuf, std::fs
             candidates.push(PathBuf::from(name));
         }
     }
+    Ok(candidates)
+}
+
+fn open_safe_module_file(base_dir: &Path, rel: &str) -> Result<(PathBuf, std::fs::File), ExtError> {
+    let candidates = module_candidates(rel)?;
 
     #[cfg(unix)]
     {
@@ -2140,7 +2173,11 @@ impl ExtRuntime {
             }
             let root_id = idx.to_string();
             if let Some(dir) = &module.base_dir {
-                roots.insert(root_id.clone(), dir.clone());
+                let root = ModuleRoot {
+                    dir: dir.clone(),
+                    files: module.files.clone(),
+                };
+                roots.insert(root_id.clone(), root);
             }
             let name = if module.name.trim().is_empty() {
                 ENTRY_NAME.to_string()
@@ -2251,6 +2288,7 @@ impl ExtRuntime {
             name: ENTRY_NAME.to_string(),
             source: source.to_string(),
             base_dir: base_dir.map(Path::to_path_buf),
+            files: None,
         };
         self.reload_modules(&[module]).await
     }
@@ -2266,6 +2304,7 @@ impl ExtRuntime {
             name,
             source,
             base_dir: path.parent().map(Path::to_path_buf),
+            files: None,
         };
         self.reload_modules(&[module]).await
     }

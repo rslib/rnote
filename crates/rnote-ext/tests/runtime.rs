@@ -792,6 +792,7 @@ export default defineExtension({
 "#
         .into(),
         base_dir: None,
+        files: None,
     };
     let m2 = ModuleSource {
         name: "second.ts".into(),
@@ -808,6 +809,7 @@ export default defineExtension({
 "#
         .into(),
         base_dir: None,
+        files: None,
     };
 
     let manifest = rt.reload_modules(&[m1, m2]).await.unwrap();

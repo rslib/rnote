@@ -11,5 +11,5 @@ pub use host::{
     WorkspaceAction,
 };
 pub use rnote_core::{CustomBlockOutput, RuleDecision};
-pub use runtime::{EFFECT_BUNDLE, ExtRuntime, ModuleSource, RNOTE_DTS, RNOTE_SDK};
+pub use runtime::{EFFECT_BUNDLE, ExtRuntime, ModuleFiles, ModuleSource, RNOTE_DTS, RNOTE_SDK};
 pub use ts::strip_typescript_module;

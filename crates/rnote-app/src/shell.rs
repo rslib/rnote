@@ -17,13 +17,13 @@ use gpui_kit::{
 };
 
 use crate::actions::{
-    self, ApplyHeldEdit, CloseTab, CopyPaperPdf, FocusDown, FocusEditor, FocusLeft, FocusRight,
-    FocusRightPanel, FocusSidebar, FocusUp, GoBack, GoForward, ImportBoard, InsertTemplate,
-    MoveTabToWindow, NewBoard, NewNote, OpenDailyNote, OpenExtPane, OpenFinder, OpenGraph,
-    OpenHistory, OpenRecent, OpenSearch, OpenTasks, OpenVault, OpenVaultConfig, RefreshPaperNotes,
-    ReloadExtensions, RunExtCommand, SelectTab, SplitDown, SplitRight, ToggleBottomPanel,
-    ToggleRightPanel, ToggleSidebar, ToggleSourceMode, ToggleVaultRail, TrustVaultNetwork,
-    UntrustVaultNetwork,
+    self, AllowVaultCode, ApplyHeldEdit, CloseTab, CopyPaperPdf, FocusDown, FocusEditor, FocusLeft,
+    FocusRight, FocusRightPanel, FocusSidebar, FocusUp, GoBack, GoForward, ImportBoard,
+    InsertTemplate, MoveTabToWindow, NewBoard, NewNote, OpenDailyNote, OpenExtPane, OpenFinder,
+    OpenGraph, OpenHistory, OpenRecent, OpenSearch, OpenTasks, OpenVault, OpenVaultConfig,
+    RefreshPaperNotes, ReloadExtensions, RevokeVaultCode, RunExtCommand, SelectTab, SplitDown,
+    SplitRight, ToggleBottomPanel, ToggleRightPanel, ToggleSidebar, ToggleSourceMode,
+    ToggleVaultRail, TrustVaultNetwork, UntrustVaultNetwork,
 };
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::{UI, tabular};
@@ -1617,6 +1617,16 @@ pub(crate) fn commands(has_tab: bool, ext: &[String]) -> Vec<Command> {
         "",
         Box::new(UntrustVaultNetwork),
     ));
+    list.push(c(
+        "Always allow this vault's scripts",
+        "",
+        Box::new(AllowVaultCode),
+    ));
+    list.push(c(
+        "Stop trusting this vault's scripts",
+        "",
+        Box::new(RevokeVaultCode),
+    ));
     list.extend(ext.iter().map(|name| Command {
         name: name.clone().into(),
         key_hint: "".into(),
@@ -1901,6 +1911,16 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &UntrustVaultNetwork, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.untrust_vault_network(cx));
+                this.restore_focus(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AllowVaultCode, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| w.allow_vault_code(true, cx));
+                this.restore_focus(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &RevokeVaultCode, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| w.revoke_vault_code(cx));
                 this.restore_focus(window, cx);
             }))
             .on_action(cx.listener(|this, a: &RunExtCommand, window, cx| {
