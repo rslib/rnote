@@ -45,6 +45,3 @@ npx esbuild entry.js --bundle --minify --format=esm --target=es2022 --outfile=ef
 ```
 
 Current pinned artifact: `effect@4.2.2` (224,595 bytes), built with `esbuild 0.28.2`.
-
-A new major version can rename calls.
-`MOVED` in `rnote.mjs` holds the old names, and a script that uses one gets an error with the new name.

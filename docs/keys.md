@@ -307,7 +307,7 @@ The result stays until the source changes or the extensions load again, so a cha
 Text, lists and key-value pairs show up to 24 rows and tables up to 10.
 A click on a table row with a link opens that note.
 A function that throws or runs for more than 2 s shows a one-line error.
-`import ... from "effect"` gives Effect 4, and an old name such as `Effect.catchAll` shows an error with the new one.
+`import ... from "effect"` gives Effect 4.
 The names `mermaid`, `query`, `base`, `typst` and `canvas` are taken.
 
 ### Extensions

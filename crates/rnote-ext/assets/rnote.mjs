@@ -1,60 +1,7 @@
-import { Cause, Context, Duration, Effect, Layer, Option, Schedule, Scope, Stream } from "effect";
+import { Effect, Context, Layer, Duration, Scope } from "effect";
 
 export { Effect, Context, Layer, Scope };
 export { bar, rect, line, dot, text, rule, partition, shape, gradient } from "rnote:marks";
-
-/** Names of Effect 3 that scripts and old examples use, with their names in Effect 4. */
-const MOVED = [
-  ["Effect", Effect, {
-    async: "callback",
-    catchAll: "catch",
-    catchAllCause: "catchCause",
-    catchAllDefect: "catchDefect",
-    catchSome: "catchFilter",
-    catchSomeCause: "catchCauseFilter",
-    either: "result",
-    fork: "forkChild",
-    forkDaemon: "forkDetach",
-    fromNullable: "fromNullishOr",
-    orElse: "catch",
-    repeatN: "repeat({ times })",
-    tapErrorCause: "tapCause",
-    timeoutFail: "timeoutOrElse({ duration, orElse })",
-    zipLeft: "tap",
-    zipRight: "andThen",
-  }],
-  ["Stream", Stream, {
-    async: "callback",
-    catchAll: "catch",
-    catchAllCause: "catchCause",
-    orElse: "catch",
-    repeatEffect: "fromEffectRepeat",
-    repeatEffectWithSchedule: "fromEffectSchedule",
-  }],
-  ["Schedule", Schedule, {
-    andThen: "concat",
-    intersect: "max([a, b])",
-    recurUpTo: "upTo({ duration })",
-    union: "min([a, b])",
-  }],
-  ["Option", Option, { fromNullable: "fromNullishOr" }],
-  ["Context", Context, { GenericTag: "Service", Tag: "Service" }],
-  ["Cause", Cause, {
-    isInterrupted: "hasInterrupts",
-    isInterruptedOnly: "hasInterruptsOnly",
-    isTimeoutException: "isTimeoutError",
-    TimeoutException: "TimeoutError",
-  }],
-];
-for (const [module, names, moved] of MOVED) {
-  for (const [old, now] of Object.entries(moved)) {
-    Object.defineProperty(names, old, {
-      get() {
-        throw new TypeError(`${module}.${old} is now ${module}.${now}, because rnote uses Effect 4`);
-      },
-    });
-  }
-}
 
 /** These work only in a canvas block, which has its own `rnote` module. */
 const onlyInCanvas = (name) => () => {
