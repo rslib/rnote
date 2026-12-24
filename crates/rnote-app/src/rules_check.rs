@@ -98,13 +98,6 @@ fn blocked(state: &ScriptState) -> Option<String> {
 /// Prints what it finds. True when no note has a problem.
 pub async fn check(vault: &Path) -> Result<bool, String> {
     let root = std::fs::canonicalize(vault).map_err(|e| format!("{}: {e}", vault.display()))?;
-    if root.join(".rnote/rules.toml").symlink_metadata().is_ok() {
-        return Err(
-            "move the rules of .rnote/rules.toml to .rnote/config.ts, then delete it. \
-            Until then agents can do nothing in this vault"
-                .into(),
-        );
-    }
     let mut engine = Client::connect_or_spawn()
         .await
         .map_err(|e| format!("cannot start the engine: {e}"))?;

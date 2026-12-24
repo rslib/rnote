@@ -22,9 +22,6 @@ const IDLE: Duration = Duration::from_secs(60);
 /// The time for the first load of the config.
 const LOAD_WAIT: Duration = Duration::from_secs(20);
 
-const OLD_RULES: &str = "rnote no longer reads .rnote/rules.toml, so agents can do nothing here. \
-    Move its rules to .rnote/config.ts with hide, allow, check and guard, then delete the file";
-
 /// The connection of the engine to the scripts of one vault.
 pub(crate) struct Gate {
     vault: Arc<Vault>,
@@ -64,22 +61,14 @@ impl Gate {
     /// request then fails with. The program stays while the caller holds what this gives.
     pub(crate) async fn ready(&self, scripts: &Mutex<script::Script>) -> Result<Option<Arc<()>>> {
         let (root, global) = (self.vault.root.clone(), self.global.clone());
-        let look = move || {
-            let old = root.join(".rnote/rules.toml").symlink_metadata().is_ok();
-            (old, rnote_ext::may_have_scripts(&root, global.as_deref()))
-        };
-        let (old, scripted) = tokio::task::spawn_blocking(look)
+        let look = move || rnote_ext::may_have_scripts(&root, global.as_deref());
+        let scripted = tokio::task::spawn_blocking(look)
             .await
             .map_err(|e| Error::Io(std::io::Error::other(e.to_string())))?;
         let mut link = self.link.lock().await;
-        if old || !scripted {
+        if !scripted {
             *link = None;
-            let rules = if old {
-                Err(OLD_RULES.into())
-            } else {
-                Ok(RuleSet::default())
-            };
-            self.vault.rules.set(rules);
+            self.vault.rules.set(Ok(RuleSet::default()));
             return Ok(None);
         }
         let mut closed = self.closed.clone();

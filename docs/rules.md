@@ -106,7 +106,6 @@ When a note that you open does not pass a `check`, a line over the page says why
 | A rename goes into or out of a folder | A `guard` of either folder runs, and `allow` must match both paths. |
 | A rule throws an error or takes too long | The change is refused, and the agent sees the error. |
 | The config does not load | Agents can do nothing until you fix it. |
-| The vault still has `.rnote/rules.toml` | Agents can do nothing until you move its rules and delete the file. |
 | A file changes after the agent asked to delete it | **Accept** shows the change again, so you can look first. |
 | The engine stops, such as when the Mac restarts | The waiting changes are lost, and the agent must ask again. |
 | An agent writes files without rnote | No rule runs. The history keeps the old text, so you can roll it back. |

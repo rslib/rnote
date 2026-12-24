@@ -1933,19 +1933,13 @@ async fn agents_can_do_nothing_until_the_rules_are_known() {
     };
 
     call(&mut c, vault, Some("bot"), read.clone()).await;
-    std::fs::write(rnote.join("rules.toml"), "").unwrap();
-    refused(&mut c, "no longer reads .rnote/rules.toml").await;
-    std::fs::remove_file(rnote.join("rules.toml")).unwrap();
-    call(&mut c, vault, Some("bot"), read.clone()).await;
-
     let config = "export default function* () {}";
     std::fs::write(rnote.join("config.ts"), config).unwrap();
     refused(&mut c, "waits for its owner").await;
     d.rules("yield* hide('*');");
     // The app tells the program of the answer; here a new program finds it.
-    std::fs::write(rnote.join("rules.toml"), "").unwrap();
-    refused(&mut c, "rules.toml").await;
-    std::fs::remove_file(rnote.join("rules.toml")).unwrap();
+    let again = Op::Script { again: true };
+    call(&mut c, vault, None, again).await;
     refused(&mut c, "hide takes folders").await;
     d.rules("yield* hide('b.md');");
     until("the rules to load", async || {
