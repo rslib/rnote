@@ -600,3 +600,51 @@ async fn an_extension_can_use_lib_and_its_marks_but_not_state() {
     let e = rt.reload_modules(&[taken]).await.unwrap_err().to_string();
     assert!(e.contains("give your block another name"), "{e}");
 }
+
+/// The fences of a page whose first line starts with `tag`, as (rest of that line, text).
+fn fences(page: &str, tag: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut open = false;
+    for line in page.lines().map(str::trim_start) {
+        match line.strip_prefix("```") {
+            Some("") => open = false,
+            Some(info) if info.split(' ').next() == Some(tag) => {
+                let rest = info[tag.len()..].trim();
+                out.push((rest.into(), String::new()));
+                open = true;
+            }
+            _ if open => {
+                let text = &mut out.last_mut().unwrap().1;
+                text.push_str(line);
+                text.push('\n');
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+#[tokio::test]
+async fn the_examples_of_the_docs_draw() {
+    let guide = include_str!("../../../docs/canvas.md");
+    let reference = include_str!("../../../docs/canvas-reference.md");
+    let lib = fences(guide, "ts");
+    let lib: Vec<(&str, &str)> = lib
+        .iter()
+        .map(|(name, text)| (name.strip_prefix("lib/").unwrap(), text.as_str()))
+        .collect();
+    let mut blocks = fences(guide, "canvas");
+    blocks.extend(fences(reference, "canvas"));
+    let view = r#"import view from "lib/scores";
+        canvas.plot(view([{ path: "a.md", title: "a", score: 2 }]));"#;
+    blocks.push((String::new(), view.into()));
+    assert_eq!((lib.len(), blocks.len()), (2, 9));
+    let mut c = canvas(&lib);
+    let notes = [("a.md".to_string(), "one two".to_string())];
+    c.host.notes.lock().unwrap().extend(notes);
+    for (i, (_, source)) in blocks.iter().enumerate() {
+        c.rt.run(i as u64, source.clone());
+        let plot = c.plot().await.1;
+        assert!(plot.marks.iter().any(|m| m.rows > 0), "{source}");
+    }
+}

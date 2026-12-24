@@ -129,7 +129,7 @@ While a popup is open, `Up`, `Down`, `Tab` and `Shift+Tab` move the pick, `Retur
 
 ### Custom blocks
 
-A fence tagged `mermaid`, `query` (or `base`), `typst` or `highlights` draws as a block in place of the fence.
+A fence tagged `mermaid`, `query` (or `base`), `typst`, `highlights` or `canvas` draws as a block in place of the fence.
 While the caret or a selection touches the fence, or in source mode (Cmd+Shift+E), the fence shows its source and the block hides.
 A click on a block, other than on a table or a row that opens a note, puts the caret in the source.
 Move the caret out of the fence to see the block again.
@@ -140,6 +140,7 @@ Move the caret out of the fence to see the block again.
 | `/query` | A [live table](#live-tables) of the vault's notes | Click on a title opens the note, click on a property edits it |
 | `/typst` | A text preview of the source with `$...$` math as symbols, up to 24 lines | Puts the caret in the source |
 | a `highlights` fence | The highlights of the PDF it names, or of the first PDF the note links, up to 24 rows | Click on a row opens the PDF at the highlight, Cmd+click in a split |
+| a `canvas` fence | The [plot that its script makes](canvas.md) | Runs the `onClick` of the mark, else puts the caret in the source |
 
 A diagram or query that does not parse shows a one-line error.
 A query with no match shows "No matching notes".
@@ -163,6 +164,7 @@ sort: priority
 | `columns:` | The columns: `title`, `path`, `tags` or any property |
 | `sort: key` or `sort: key desc` | The order, by title when left out |
 | `limit: 20` | The most rows, 500 when left out and at most |
+| `view: name` | Draws the rows with a [function of `.rnote/lib`](canvas.md#draw-the-rows-of-a-query) in place of the table |
 
 Numbers sort by size, `status` and `priority` in task order, and empty cells go last.
 
@@ -241,7 +243,7 @@ The result stays until the source changes or the extensions load again, so a cha
 Text, lists and key-value pairs show up to 24 rows and tables up to 10.
 A click on a table row with a link opens that note.
 A function that throws or runs for more than 2 s shows a one-line error.
-The names `mermaid`, `query`, `base` and `typst` are taken.
+The names `mermaid`, `query`, `base`, `typst` and `canvas` are taken.
 
 ### Extensions
 
@@ -278,6 +280,7 @@ A bar over the note says "This vault has scripts that can read and change its no
 Cmd+K, Stop trusting this vault's scripts takes every answer back and stops the scripts at once.
 A `config.ts` with settings only is not a script, and your own `~/.config/rnote` never asks.
 The answers are in `~/.config/rnote/trusted-code.json`, which is not part of the vault.
+The files in `.rnote/lib` count as scripts too, also with no extension in the vault.
 Scripts in `node_modules` and in folders that start with a dot do not load.
 The `Http` service is off by default; use Cmd+K, "Trust vault for network (Http)" or "Revoke vault network trust" to toggle it per vault.
 
@@ -404,7 +407,7 @@ Snapshots are fetched from the engine's snapshot store on demand when not alread
 A board is a `.rboard` file: nodes, edges and pen strokes on an endless page.
 A node is a text card, a note, a block, another board, a file, a link, a group or a shape (Rect, Ellipse, Diamond, Arrow, Line).
 A note node shows the lines of its note, or only the lines under its `#Heading` or the block with its `^id`.
-A block node draws a `mermaid`, `query`, `base`, `typst` or config block like a note does, and shows any other language as code.
+A block node draws a `mermaid`, `query`, `base`, `typst`, `canvas` or config block like a note does, and shows any other language as code.
 A board node shows a small picture of another board, and a file node shows an image from the vault.
 An edge joins any two nodes, for example a shape and a note, or a block and another board.
 Cmd+K lists "New Board", which makes `Untitled.rboard` in the vault root and opens it, and "Import Canvas or Excalidraw", which asks for a `.canvas`, `.excalidraw` or `.excalidraw.md` file and makes a board of it.
@@ -539,5 +542,6 @@ A click on `paper.pdf · p. 3` below it opens the PDF at the highlight.
 
 ## What's next
 
+- [Draw a plot in a note](canvas.md)
 - [Connect an AI agent to a vault](mcp.md)
 - [The design](design/2026-12-12-rnote.md)
