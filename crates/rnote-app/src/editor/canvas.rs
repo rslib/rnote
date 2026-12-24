@@ -12,8 +12,8 @@ use gpui_kit::{
     MouseMoveEvent, PathBuilder, Pixels, Point, ShapedLine, SharedString, TextAlign, TextRun,
     Window, canvas, div, font, point, px, quad, rgb, size, transparent_black,
 };
-use rnote_core::Hash;
 use rnote_core::plot::{Anchor, Form, Paint, Plot, PlotLook, Scene, Shape, layout_plot};
+use rnote_core::{Hash, QueryRow};
 use rnote_ext::{CanvasEvent, CanvasRuntime, PlotSpot};
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -135,7 +135,10 @@ struct Hover {
 struct Block {
     id: u64,
     note_path: String,
+    /// The text of the fence.
     source: Rc<str>,
+    /// What runs in place of `source`, for a `view:` of a query.
+    view: Option<String>,
     face: Face,
     drawn: Option<Drawn>,
     scenes: Vec<(SceneKey, Picture)>,
@@ -182,6 +185,49 @@ pub fn is_canvas(lang: &str) -> bool {
     lang.eq_ignore_ascii_case("canvas")
 }
 
+/// The script that gives `rows` to the default export of `lib/<view>`.
+pub fn view_script(view: &str, columns: &[String], rows: &[QueryRow]) -> Result<String, String> {
+    let is_plain = |c: char| c.is_alphanumeric() || "-_/.".contains(c);
+    if !view.chars().all(is_plain) || view.split('/').any(|p| p.is_empty() || p == "..") {
+        return Err(format!(
+            "view: \"{view}\" is not the name of a file in .rnote/lib"
+        ));
+    }
+    let list: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let path = format!("[\"path\"]: {}", quoted(&row.path));
+            let cells = columns.iter().zip(&row.cells);
+            let cells = cells.map(|(name, cell)| format!("[{}]: {}", quoted(name), value(cell)));
+            let fields: Vec<String> = std::iter::once(path).chain(cells).collect();
+            format!("{{ {} }}", fields.join(", "))
+        })
+        .collect();
+    Ok(format!(
+        r#"import view from "lib/{view}";
+if (typeof view !== "function") throw new TypeError("lib/{view} must have a function as its default export");
+const made = view([{}]);
+canvas.plot(typeof made?.next === "function" || Effect.isEffect(made) ? yield* made : made);"#,
+        list.join(",\n")
+    ))
+}
+
+fn quoted(text: &str) -> String {
+    serde_json::Value::from(text).to_string()
+}
+
+/// The cell of a table as a value of a script.
+fn value(cell: &str) -> String {
+    let number = cell.parse::<f64>().ok().filter(|n| n.is_finite());
+    match cell {
+        "" => "null".into(),
+        "true" | "false" => cell.into(),
+        _ if number.is_some() => number.map_or(String::new(), |n| n.to_string()),
+        _ if rnote_core::parse_ymd(cell).is_some() => format!("new Date({})", quoted(cell)),
+        _ => quoted(cell),
+    }
+}
+
 impl Canvases {
     pub fn new(send: UnboundedSender<CanvasAsk>) -> Self {
         Self {
@@ -207,33 +253,48 @@ impl Canvases {
     }
 
     pub fn get(&self, note_path: &str, source: &str) -> CanvasBlock {
+        self.open(note_path, source, None)
+    }
+
+    /// The block of a query whose rows `script` draws. New rows run it again.
+    pub fn get_view(&self, note_path: &str, source: &str, script: String) -> CanvasBlock {
+        self.open(note_path, source, Some(script))
+    }
+
+    fn open(&self, note_path: &str, source: &str, view: Option<String>) -> CanvasBlock {
         let mut inner = self.inner.borrow_mut();
-        let found = inner
-            .blocks
-            .iter()
-            .find(|b| *b.source == *source && b.note_path == note_path)
-            .map(|b| b.id);
-        let id = found.unwrap_or_else(|| {
-            inner.next += 1;
-            let (id, seen) = (inner.next, inner.frame);
-            let empty = source.trim().is_empty();
-            inner.blocks.push(Block {
-                id,
-                note_path: note_path.into(),
-                source: source.into(),
-                face: if empty { Face::Quiet } else { Face::Loading },
-                drawn: None,
-                scenes: Vec::new(),
-                laying: false,
-                hover: None,
-                seen,
-                shown: true,
-            });
-            if !empty {
-                self.ask(CanvasAsk::Open(id));
-            }
-            id
+        let found = inner.blocks.iter_mut().find(|b| {
+            *b.source == *source && b.note_path == note_path && b.view.is_some() == view.is_some()
         });
+        let (id, is_new) = match found {
+            Some(b) => {
+                let is_new = b.view != view;
+                b.view = view;
+                (b.id, is_new)
+            }
+            None => {
+                inner.next += 1;
+                let (id, seen) = (inner.next, inner.frame);
+                let is_empty = source.trim().is_empty();
+                inner.blocks.push(Block {
+                    id,
+                    note_path: note_path.into(),
+                    source: source.into(),
+                    view,
+                    face: if is_empty { Face::Quiet } else { Face::Loading },
+                    drawn: None,
+                    scenes: Vec::new(),
+                    laying: false,
+                    hover: None,
+                    seen,
+                    shown: true,
+                });
+                (id, !is_empty)
+            }
+        };
+        if is_new {
+            self.ask(CanvasAsk::Open(id));
+        }
         CanvasBlock {
             all: self.clone(),
             id,
@@ -264,9 +325,19 @@ impl Canvases {
         }
     }
 
-    /// The note and the source of a block.
-    pub fn block(&self, id: u64) -> Option<(String, Rc<str>)> {
-        self.with(id, |b| (b.note_path.clone(), b.source.clone()))
+    /// The note and the source of a block. The source is `None` for the view of a query,
+    /// whose script is rnote's own and a file of `lib` that has its own question.
+    pub fn block(&self, id: u64) -> Option<(String, Option<Rc<str>>)> {
+        self.with(id, |b| {
+            let own = b.view.is_none().then(|| b.source.clone());
+            (b.note_path.clone(), own)
+        })
+    }
+
+    pub fn uses_lib(&self, id: u64) -> bool {
+        let uses = |code: &str| ["\"lib/", "'lib/"].iter().any(|s| code.contains(s));
+        self.with(id, |b| uses(b.view.as_deref().unwrap_or(&b.source)))
+            .unwrap_or(false)
     }
 
     /// Stops the blocks of `note_path` that are out of view and no longer in its `text`, such
@@ -342,7 +413,7 @@ impl Canvases {
             if b.face == Face::Asks {
                 b.face = Face::Loading;
             }
-            rt.run(id, b.source.to_string());
+            rt.run(id, b.view.clone().unwrap_or_else(|| b.source.to_string()));
             if !b.shown {
                 rt.show(id, false);
             }
@@ -378,7 +449,14 @@ impl Canvases {
             CanvasEvent::Quiet { block } => {
                 self.with(block, |b| b.face = Face::Quiet);
             }
-            CanvasEvent::Error { block, message } => self.fail(block, message),
+            CanvasEvent::Error { block, message } => {
+                self.with(block, |b| {
+                    // The lines of a view's script are not in the note.
+                    let own = b.view.as_ref().and_then(|_| message.strip_prefix("line "));
+                    let text = own.and_then(|m| m.split_once(": ")).map(|(_, m)| m.into());
+                    b.face = Face::Error(text.unwrap_or(message));
+                });
+            }
             CanvasEvent::Tip { block, spot, text } => {
                 self.with(block, |b| {
                     if let Some(h) = b.hover.as_mut().filter(|h| h.spot == Some(spot)) {
@@ -488,6 +566,11 @@ impl Picture {
 }
 
 impl CanvasBlock {
+    /// True when the block was dropped to make room.
+    pub fn is_gone(&self) -> bool {
+        self.all.with(self.id, |_| ()).is_none()
+    }
+
     pub fn height(&self) -> f32 {
         let height = self.all.with(self.id, |b| match (&b.face, &b.drawn) {
             (Face::Plot, Some(d)) => d.plot.height(),
@@ -1014,4 +1097,30 @@ fn paint_tip(hover: &Hover, bounds: Bounds<Pixels>, p: Palette, window: &mut Win
             let _ = line.paint(at, px(LINE_H), TextAlign::Left, None, window, cx);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_view_gets_the_cells_as_values() {
+        let row = QueryRow {
+            path: "a \"b\".md".into(),
+            cells: ["5", "2026-12-01", "", "true", "x\ny", "nan"]
+                .map(String::from)
+                .into(),
+            file: None,
+        };
+        let columns = ["n", "day", "none", "done", "__proto__", "word"].map(String::from);
+        let script = view_script("charts/radar", &columns, &[row]).unwrap();
+        assert!(script.starts_with("import view from \"lib/charts/radar\";\n"));
+        let list = r#"[{ ["path"]: "a \"b\".md", ["n"]: 5, ["day"]: new Date("2026-12-01"), "#
+            .to_string()
+            + r#"["none"]: null, ["done"]: true, ["__proto__"]: "x\ny", ["word"]: "nan" }]"#;
+        assert!(script.contains(&list), "{script}");
+        for bad in ["../x", "a//b", "x\";y", "/x"] {
+            assert!(view_script(bad, &columns, &[]).is_err(), "{bad}");
+        }
+    }
 }

@@ -3204,6 +3204,11 @@ impl Workspace {
         }
         let root = self.vault_root(cx);
         let trust = self.ext.code_trust.clone();
+        let Some(source) = source else {
+            self.run_canvas(id, cx);
+            self.redraw_blocks(cx);
+            return;
+        };
         let needed = all.needed(&source);
         let stops = self.ext.canvas_stops;
         let check = cx.background_executor().spawn(async move {
@@ -3249,6 +3254,10 @@ impl Workspace {
         let Some(all) = self.ext.blocks.canvases.clone() else {
             return;
         };
+        if self.ext.waiting_code.is_some() && all.uses_lib(id) {
+            let why = "This uses a script of .rnote/lib, so allow this vault's scripts first";
+            return all.fail(id, why.into());
+        }
         if !all.has_runtime() {
             let (host, commands) = self.ext_host(cx);
             let (send, mut events) = mpsc::unbounded_channel();

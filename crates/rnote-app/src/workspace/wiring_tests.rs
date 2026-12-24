@@ -3953,3 +3953,49 @@ fn a_canvas_card_of_a_board_fills_the_card(cx: &mut TestAppContext) {
     let b = vcx.debug_bounds("canvas-plot").unwrap();
     assert!((b.size.height.as_f32() - 158.0).abs() < 1.0, "{b:?}");
 }
+
+#[gpui_kit::test]
+fn a_view_of_a_query_draws_the_rows_with_a_function_of_lib(cx: &mut TestAppContext) {
+    let global = tempfile::tempdir().unwrap();
+    let index = "x\n```query\npath:Runs/\ncolumns: title, score\nview: radar\n```\ny";
+    let run = |score: u32| format!("---\nscore: {score}\n---\n# One\n");
+    let d = dir_vault(&[("A.md", index), ("Runs/One.md", &run(4))], cx);
+    std::fs::create_dir_all(d.root.join(".rnote/lib")).unwrap();
+    std::fs::write(
+        d.root.join(".rnote/lib/radar.ts"),
+        r#"import { bar } from "rnote";
+        export default (rows: { title: string; score: number }[]) =>
+          bar(rows, { x: "title", y: "score" });"#,
+    )
+    .unwrap();
+    let trust = crate::ext::CodeTrust::default();
+    d.ws.update(cx, |w, cx| {
+        w.set_code_trust(trust, global.path(), cx);
+        w.open_note("A.md", cx);
+    });
+    wait(&d, cx, "the reason", |cx| {
+        faces(&d, cx)
+            .iter()
+            .any(|f| f.contains("allow this vault's scripts first"))
+    });
+    d.ws.update(cx, |w, cx| w.allow_vault_code(false, cx));
+    wait(&d, cx, "the plot of the rows", |cx| {
+        faces(&d, cx) == ["drawn"]
+    });
+    assert_eq!(heights(&d, cx), [4.0]);
+
+    let text = run(9);
+    d.vault.update(cx, |v, cx| {
+        let hash = text_hash(&text);
+        v.notes.insert(
+            "Runs/One.md".into(),
+            NoteBody::Text(text.clone().into(), hash.into()),
+        );
+        v.tree_rev += 1;
+        cx.notify();
+    });
+    wait(&d, cx, "the plot of the new rows", |cx| {
+        heights(&d, cx) == [9.0]
+    });
+    assert_eq!(faces(&d, cx).len(), 1, "one block draws both");
+}

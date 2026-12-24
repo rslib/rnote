@@ -18,6 +18,8 @@ pub struct QuerySpec {
     /// `(column, ascending)`: `true` for ascending, `false` for descending.
     pub sort_by: Option<(String, bool)>,
     pub limit: usize,
+    /// The file of `.rnote/lib` that draws the rows in place of the table.
+    pub view: Option<String>,
 }
 
 /// A single filter predicate with an optional negation flag.
@@ -125,6 +127,7 @@ pub fn parse_query_spec(src: &str) -> QuerySpec {
         columns: DEFAULT_COLUMNS.iter().map(|s| (*s).to_string()).collect(),
         sort_by: None,
         limit: MAX_LIMIT,
+        view: None,
     };
 
     for raw in src.lines() {
@@ -150,6 +153,8 @@ pub fn parse_query_spec(src: &str) -> QuerySpec {
             if let Some(sort) = parse_sort(rest) {
                 spec.sort_by = Some(sort);
             }
+        } else if let Some(rest) = strip_directive(line, "view:") {
+            spec.view = Some(unquote(rest)).filter(|v| !v.is_empty());
         } else if let Some(rest) = strip_directive(line, "limit:") {
             if let Ok(n) = rest.trim().parse::<usize>() {
                 spec.limit = n.clamp(MIN_LIMIT, MAX_LIMIT);
@@ -729,6 +734,14 @@ mod tests {
                 ..Default::default()
             },
         ]
+    }
+
+    #[test]
+    fn a_view_names_what_draws_the_rows() {
+        let spec = parse_query_spec("tag:bench\nview: charts/radar\ncolumns: title, score");
+        assert_eq!(spec.view.as_deref(), Some("charts/radar"));
+        assert_eq!(spec.filters.len(), 1);
+        assert_eq!(parse_query_spec("view:\ntag:bench").view, None);
     }
 
     #[test]

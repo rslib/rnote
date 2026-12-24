@@ -266,6 +266,18 @@ impl BlockRenderer for QueryRenderer {
     fn render(&self, _: &str, source: &str, ctx: &BlockContext) -> RenderedBlock {
         let spec = parse_query_spec(source);
         let (rows, total) = evaluate_query_counted(&spec, ctx.notes);
+        if let Some(view) = &spec.view {
+            return match (
+                &ctx.canvases,
+                canvas::view_script(view, &spec.columns, &rows),
+            ) {
+                (_, Err(e)) => RenderedBlock::Error(e),
+                (None, _) => RenderedBlock::Quiet(LOADING),
+                (Some(all), Ok(script)) => {
+                    RenderedBlock::Canvas(all.get_view(&ctx.note_path, source, script))
+                }
+            };
+        }
         let lists_files = |_: &usize| {
             let mut filters = spec.filters.iter();
             filters.any(|f| matches!(f, QueryFilter::Kind(..)))
@@ -549,7 +561,8 @@ impl BlockCache {
         }
         let rev = renderer.uses_vault(lang).then_some(ctx.rev);
         let key = cache_key(lang, source, rev, None);
-        if let Some(block) = self.hit(&key) {
+        let is_gone = |b: &RenderedBlock| matches!(b, RenderedBlock::Canvas(c) if c.is_gone());
+        if let Some(block) = self.hit(&key).filter(|b| !is_gone(b)) {
             return Some(block);
         }
         let block = renderer.render(lang, source, ctx);
