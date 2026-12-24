@@ -290,7 +290,10 @@ async fn the_first_outside_edit_rolls_back() {
     })
     .await;
 
-    std::fs::write(d.vault.path().join("b.md"), "outside\n").unwrap();
+    // A plain write empties the file first, which Linux can report as an edit of its own.
+    let new = d.vault.path().join(".b.tmp");
+    std::fs::write(&new, "outside\n").unwrap();
+    std::fs::rename(&new, d.vault.path().join("b.md")).unwrap();
     let id = until("the outside record", async || {
         let op = Op::History {
             path: Some("b.md".into()),
