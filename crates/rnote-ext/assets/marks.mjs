@@ -1,6 +1,6 @@
 // The marks of a plot. A mark holds its rows and options, and `canvas.plot` reads them.
 
-const LOOK = ["fill", "stroke", "opacity", "text", "tip", "onClick"];
+const LOOK = ["fill", "stroke", "opacity", "text", "tip", "onClick", "draw"];
 const OPTIONS = {
   bar: ["x", "y", "place"],
   rect: ["x", "y", "x1", "x2", "y1", "y2"],
@@ -9,9 +9,83 @@ const OPTIONS = {
   text: ["x", "y"],
   rule: ["x", "y", "x1", "x2", "y1", "y2"],
 };
-const NOT_CHANNELS = new Set(["opacity", "tip", "onClick", "place"]);
+const NOT_CHANNELS = new Set(["opacity", "tip", "onClick", "place", "draw"]);
+const FADES = ["bar", "rect", "dot"];
+const COLOR = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|ink|muted|line|paper)$/;
 
 export const isColor = (v) => typeof v === "string" && v.startsWith("#");
+
+function needColor(what, v) {
+  if (typeof v !== "string" || !COLOR.test(v)) {
+    throw new TypeError(`${what} must be a color such as "#1b6ca8" or "#paper"`);
+  }
+}
+
+function needNumber(what, v) {
+  if (typeof v !== "number" || !Number.isFinite(v)) throw new TypeError(`${what} must be a number`);
+  return v;
+}
+
+export class Gradient {
+  constructor(from, to, angle) {
+    Object.assign(this, { from, to, angle });
+    Object.freeze(this);
+  }
+}
+
+export function gradient(from, to, angle = 180) {
+  if (typeof from !== "function" && typeof from !== "string") {
+    throw new TypeError("gradient: from must be a color or a column");
+  }
+  needColor("gradient: to", to);
+  return new Gradient(from, to, needNumber("gradient: angle", angle) % 360);
+}
+
+/** A shape as numbers: `kind` is 0 for a box, 1 for a circle and 2 for points. */
+export class Shape {
+  constructor(kind, at, look) {
+    Object.assign(this, { kind, at: Object.freeze(at), look });
+    Object.freeze(this);
+  }
+}
+
+const LOOKS = ["fill", "stroke", "width", "opacity", "round"];
+
+export function shape(where, look = {}) {
+  if (where === null || typeof where !== "object") {
+    throw new TypeError("shape needs a box, a circle or points");
+  }
+  for (const name of Object.keys(look)) {
+    if (!LOOKS.includes(name)) {
+      throw new TypeError(`shape has no option "${name}". It has ${LOOKS.join(", ")}`);
+    }
+  }
+  const { fill, stroke, width, opacity, round } = look;
+  if (fill instanceof Gradient) {
+    needColor("shape: the first color of a gradient", fill.from);
+  } else if (fill !== undefined) {
+    needColor("shape: fill", fill);
+  }
+  if (stroke !== undefined) needColor("shape: stroke", stroke);
+  for (const [name, v] of Object.entries({ width, opacity, round })) {
+    if (v !== undefined) needNumber(`shape: ${name}`, v);
+  }
+  const num = (name, or) => needNumber(`shape: ${name}`, where[name] ?? or);
+  const set = Object.entries(look).filter(([, v]) => v !== undefined);
+  const own = Object.freeze(Object.fromEntries(set));
+  if (where.points !== undefined) {
+    const at = [];
+    for (const p of rowsOf("shape: points", where.points)) {
+      at.push(needNumber("shape: x of a point", p?.x), needNumber("shape: y of a point", p?.y));
+    }
+    return new Shape(2, at, own);
+  }
+  if (where.r !== undefined) {
+    const part = [num("inner", 0), num("from", 0), num("to", 1)];
+    return new Shape(1, [num("x"), num("y"), num("r"), ...part], own);
+  }
+  return new Shape(0, [num("x"), num("y"), num("width"), num("height")], own);
+}
 
 export function rowsOf(what, rows) {
   if (Array.isArray(rows)) return rows;
@@ -42,7 +116,12 @@ function mark(kind, rows, options) {
     }
     if (value === undefined) {
       delete o[name];
-    } else if (name === "onClick" || (name === "tip" && typeof value !== "string")) {
+    } else if (value instanceof Gradient) {
+      if (name !== "fill" || !FADES.includes(kind)) {
+        throw new TypeError(`${kind}: ${name} can not be a gradient. The fill of a bar, rect or dot can`);
+      }
+      if (!isColor(value.from)) checkColumn(`${kind}.${name}`, list, value.from);
+    } else if (name === "onClick" || name === "draw" || (name === "tip" && typeof value !== "string")) {
       if (typeof value !== "function") throw new TypeError(`${kind}: ${name} must be a function`);
     } else if (!NOT_CHANNELS.has(name) || name === "tip") {
       const color = (name === "fill" || name === "stroke") && isColor(value);

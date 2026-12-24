@@ -351,7 +351,70 @@ declare module "rnote" {
     index: number,
   ) => void | Generator<any, void, any> | Effect.Effect<void, unknown, any>;
 
-  export interface MarkLook<R> {
+  export type PlotColor = `#${string}`;
+  /** A part of the plot in pixels, from the top left. */
+  export interface PlotArea {
+    x: number;
+    y: number;
+    width: number;
+    height: number;
+  }
+  /** The middle and the radius. `from` and `to` are turns from the top, such as 0 and 0.25. */
+  export interface PlotCircle {
+    x: number;
+    y: number;
+    r: number;
+    /** The radius of the hole. */
+    inner?: number;
+    from?: number;
+    to?: number;
+  }
+  /** A line, or an area when it has a `fill`. */
+  export interface PlotPoints {
+    points: readonly { x: number; y: number }[];
+  }
+  export interface Gradient<From = unknown> {
+    readonly from: From;
+    readonly to: PlotColor;
+    readonly angle: number;
+  }
+  /** Goes from one color to another. An `angle` of 180 goes down and one of 90 goes right. */
+  export function gradient<const From extends string | ((row: any, index: number) => PlotValue)>(
+    from: From,
+    to: PlotColor,
+    angle?: number,
+  ): Gradient<From>;
+
+  export interface ShapeLook {
+    fill?: PlotColor | Gradient<PlotColor>;
+    stroke?: PlotColor;
+    /** The width of the stroke in pixels. */
+    width?: number;
+    /** From 0 to 1. */
+    opacity?: number;
+    /** The radius of the corners of a box in pixels. */
+    round?: number;
+  }
+  export interface Shape {
+    readonly look: ShapeLook;
+  }
+  /** A value for `draw` to yield. With no `fill` and no `stroke` it looks as the mark does. */
+  export function shape(
+    where: PlotArea | PlotCircle | PlotPoints,
+    look?: ShapeLook,
+  ): Shape;
+  /**
+   * Gives the shapes of a row in place of those of rnote. `where` is the place that rnote
+   * gives to the row, with its `color`. `plot` is the part of the plot with the marks.
+   */
+  export type Draw<Where, Row> = (
+    where: Where & { color: PlotColor },
+    row: Row,
+    plot: PlotArea,
+  ) => Iterable<Shape>;
+
+  export interface MarkLook<R, Where = PlotArea, Row = R> {
+    draw?: Draw<Where, Row>;
     fill?: PlotPaint<R>;
     stroke?: PlotPaint<R>;
     /** From 0 to 1. */
@@ -376,9 +439,14 @@ declare module "rnote" {
     y2: Position<R, PlotNumber>;
   };
 
+  /** With `polar`, `draw` gets only the fields of a `PlotCircle`. */
+  type BarLook<R> = Omit<MarkLook<R, PlotArea & Partial<PlotCircle>>, "fill"> & {
+    fill?: PlotPaint<R> | Gradient<PlotPaint<R>>;
+  };
+
   export function bar<R>(
     rows: readonly R[],
-    options: MarkLook<R> & {
+    options: BarLook<R> & {
       x: Position<R>;
       y: Position<R>;
       place?: "stack" | "group";
@@ -386,11 +454,15 @@ declare module "rnote" {
   ): Mark;
   export function line<R>(
     rows: readonly R[],
-    options: MarkLook<R> & { x: Position<R>; y: Position<R, PlotNumber> },
+    options: MarkLook<R, PlotPoints, readonly R[]> & {
+      x: Position<R>;
+      y: Position<R, PlotNumber>;
+    },
   ): Mark;
   export function dot<R>(
     rows: readonly R[],
-    options: MarkLook<R> & {
+    options: Omit<MarkLook<R, PlotCircle>, "fill"> & {
+      fill?: PlotPaint<R> | Gradient<PlotPaint<R>>;
       x: Position<R>;
       y: Position<R>;
       r?: Position<R, number>;
@@ -406,7 +478,7 @@ declare module "rnote" {
   ): Mark;
   export function rule<R>(
     rows: readonly R[],
-    options: MarkLook<R> &
+    options: MarkLook<R, PlotPoints> &
       (
         | {
             x: Position<R>;
@@ -422,10 +494,10 @@ declare module "rnote" {
   ): Mark;
   export function rect<
     R extends { x1: number; x2: number; y1: number; y2: number },
-  >(rows: readonly R[], options?: MarkLook<R> & Partial<Sides<R>>): Mark;
+  >(rows: readonly R[], options?: BarLook<R> & Partial<Sides<R>>): Mark;
   export function rect<R>(
     rows: readonly R[],
-    options: MarkLook<R> & ({ x: Position<R>; y: Position<R> } | Sides<R>),
+    options: BarLook<R> & ({ x: Position<R>; y: Position<R> } | Sides<R>),
   ): Mark;
 
   /** A part of a tree. `x1` and `x2` go from 0 to 1, and `y1` is the depth. */

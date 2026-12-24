@@ -8,13 +8,14 @@ use std::sync::Arc;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, BorderStyle, Bounds, CursorStyle, Hitbox, HitboxBehavior, Hsla, MouseButton,
-    MouseMoveEvent, PathBuilder, Pixels, Point, ShapedLine, SharedString, TextAlign, TextRun,
-    Window, canvas, div, font, point, px, quad, rgb, size, transparent_black,
+    AnyElement, App, Background, BorderStyle, Bounds, CursorStyle, Hitbox, HitboxBehavior, Hsla,
+    MouseButton, MouseMoveEvent, PathBuilder, Pixels, Point, ShapedLine, SharedString, TextAlign,
+    TextRun, Window, canvas, div, font, linear_color_stop, linear_gradient, point, px, quad, rgb,
+    size, transparent_black,
 };
-use rnote_core::plot::{Anchor, Form, Paint, Plot, PlotLook, Scene, Shape, layout_plot};
+use rnote_core::plot::{Anchor, Drawing, Form, Paint, Plot, PlotLook, Scene, Shape, layout_plot};
 use rnote_core::{Hash, QueryRow};
-use rnote_ext::{CanvasEvent, CanvasRuntime, PlotSpot};
+use rnote_ext::{CanvasEvent, CanvasRuntime, DrawAsk, PlotSpot};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::custom_blocks::{
@@ -89,6 +90,35 @@ pub struct LaidOut {
     picture: Result<Picture, String>,
 }
 
+impl LaidOut {
+    fn is_waiting(&self) -> bool {
+        let picture = self.picture.as_ref();
+        picture.is_ok_and(|p| !p.scene.slots.is_empty())
+    }
+
+    /// What the script must draw before the picture is ready.
+    pub fn ask(&self) -> Option<DrawAsk> {
+        let picture = self.picture.as_ref().ok()?;
+        let scene = &picture.scene;
+        self.is_waiting().then(|| DrawAsk {
+            block: self.block,
+            seq: picture.seq,
+            slots: scene.slots.clone(),
+            frame: scene.frame,
+        })
+    }
+
+    pub fn fill(mut self, drawing: Drawing) -> Self {
+        if let Ok(picture) = &mut self.picture {
+            let scene = Arc::make_mut(&mut picture.scene);
+            if let Err(e) = scene.fill(drawing, &self.key.look) {
+                self.picture = Err(e);
+            }
+        }
+        self
+    }
+}
+
 /// What a scene is made from. `draw` counts the plots of the block.
 #[derive(Debug, Clone, PartialEq)]
 struct SceneKey {
@@ -146,6 +176,8 @@ struct Block {
     forgot: u64,
     /// A layout is on its way.
     laying: bool,
+    /// The script gave no shapes for this one, so it is not asked again.
+    missed: Option<SceneKey>,
     hover: Option<Hover>,
     /// The last frame that drew the block.
     seen: u64,
@@ -291,6 +323,7 @@ impl Canvases {
                     scenes: Vec::new(),
                     forgot: 0,
                     laying: false,
+                    missed: None,
                     hover: None,
                     seen,
                     shown: true,
@@ -479,10 +512,22 @@ impl Canvases {
         }
     }
 
+    /// The shapes of the script for `ask`, or `None` when no runtime is there.
+    pub fn draw(
+        &self,
+        ask: DrawAsk,
+    ) -> Option<impl Future<Output = Option<Drawing>> + Send + use<>> {
+        Some(self.inner.borrow().runtime.as_ref()?.draw(ask))
+    }
+
     pub fn on_laid_out(&self, laid: LaidOut) {
         self.with(laid.block, |b| {
             b.laying = false;
             if laid.key.draw <= b.forgot {
+                return;
+            }
+            if laid.is_waiting() {
+                b.missed = Some(laid.key);
                 return;
             }
             let newest = b.drawn.as_ref().is_some_and(|d| d.draw == laid.key.draw);
@@ -506,6 +551,14 @@ impl Canvases {
         let inner = self.inner.borrow();
         let plot = |b: &Block| Some((b.drawn.as_ref()?.plot.clone(), b.shown));
         inner.blocks.iter().filter_map(plot).collect()
+    }
+
+    /// The shapes in the newest picture of each block.
+    #[cfg(test)]
+    pub fn shape_counts(&self) -> Vec<usize> {
+        let inner = self.inner.borrow();
+        let last = |b: &Block| Some(b.scenes.last()?.1.scene.shapes.len());
+        inner.blocks.iter().filter_map(last).collect()
     }
 
     #[cfg(test)]
@@ -721,7 +774,7 @@ impl CanvasBlock {
                 look,
             };
             let ready = b.scenes.iter().find(|(k, _)| *k == key);
-            if ready.is_none() && !b.laying {
+            if ready.is_none() && !b.laying && b.missed.as_ref() != Some(&key) {
                 b.laying = true;
                 job = Some(LayoutJob {
                     block: b.id,
@@ -924,12 +977,24 @@ fn paint_scene(scene: &Scene, origin: Point<Pixels>, zoom: f32, window: &mut Win
 
 fn paint_shape(shape: &Shape, origin: Point<Pixels>, zoom: f32, window: &mut Window, cx: &mut App) {
     let at = |x: f32, y: f32| origin + point(px(x * zoom), px(y * zoom));
-    let ground = shape.fill.map_or(transparent_black(), hsla);
-    let edge = shape.stroke.map(hsla);
+    let color = shape.fill.map_or(transparent_black(), hsla);
+    let ground = match shape.fade {
+        Some(fade) => {
+            let alpha = color.a;
+            let end = hsla(Paint {
+                rgb: fade.rgb,
+                alpha,
+            });
+            let (from, to) = (linear_color_stop(color, 0.0), linear_color_stop(end, 1.0));
+            linear_gradient(fade.angle, from, to)
+        }
+        None => color.into(),
+    };
+    let edge = shape.stroke.map(|p| (hsla(p), shape.width * zoom));
     match &shape.form {
         Form::Rect { x, y, w, h } => {
             let bounds = Bounds::new(at(*x, *y), size(px(w * zoom), px(h * zoom)));
-            window.paint_quad(boxy(bounds, 0.0, ground, edge));
+            window.paint_quad(boxy(bounds, shape.round * zoom, ground, edge));
         }
         Form::Dot { x, y, r } => {
             let bounds = Bounds::new(
@@ -939,7 +1004,7 @@ fn paint_shape(shape: &Shape, origin: Point<Pixels>, zoom: f32, window: &mut Win
             window.paint_quad(boxy(bounds, r * zoom, ground, edge));
         }
         Form::Line { points, width } => {
-            let Some(color) = edge else {
+            let Some((color, _)) = edge else {
                 return;
             };
             if let Some((a, b)) = straight(points) {
@@ -957,7 +1022,7 @@ fn paint_shape(shape: &Shape, origin: Point<Pixels>, zoom: f32, window: &mut Win
                     (top - half, *width)
                 };
                 let bounds = Bounds::new(at(x, y), size(px(w * zoom), px(h * zoom)));
-                window.paint_quad(boxy(bounds, 0.0, color, None));
+                window.paint_quad(boxy(bounds, 0.0, color.into(), None));
             } else {
                 path(
                     PathBuilder::stroke(px(width * zoom)),
@@ -973,9 +1038,9 @@ fn paint_shape(shape: &Shape, origin: Point<Pixels>, zoom: f32, window: &mut Win
             if shape.fill.is_some() {
                 path(PathBuilder::fill(), points, true, &at, ground, window);
             }
-            if let Some(color) = edge {
+            if let Some((color, width)) = edge {
                 path(
-                    PathBuilder::stroke(px(zoom)),
+                    PathBuilder::stroke(px(width)),
                     points,
                     true,
                     &at,
@@ -995,7 +1060,7 @@ fn paint_shape(shape: &Shape, origin: Point<Pixels>, zoom: f32, window: &mut Win
             if size < MIN_TEXT {
                 return;
             }
-            let line = shape_text(text.clone().into(), size, ground, window);
+            let line = shape_text(text.clone().into(), size, color, window);
             let left = match anchor {
                 Anchor::Start => px(0.0),
                 Anchor::Middle => line.width / 2.0,
@@ -1020,15 +1085,16 @@ fn paint_shape(shape: &Shape, origin: Point<Pixels>, zoom: f32, window: &mut Win
 fn boxy(
     bounds: Bounds<Pixels>,
     radius: f32,
-    ground: Hsla,
-    edge: Option<Hsla>,
+    ground: Background,
+    edge: Option<(Hsla, f32)>,
 ) -> gpui_kit::PaintQuad {
+    let (color, width) = edge.unwrap_or((transparent_black(), 0.0));
     quad(
         bounds,
         px(radius),
         ground,
-        px(if edge.is_some() { 1.0 } else { 0.0 }),
-        edge.unwrap_or_else(transparent_black),
+        px(width),
+        color,
         BorderStyle::Solid,
     )
 }
@@ -1038,7 +1104,7 @@ fn path(
     points: &[[f32; 2]],
     close: bool,
     at: &impl Fn(f32, f32) -> Point<Pixels>,
-    color: Hsla,
+    color: impl Into<Background>,
     window: &mut Window,
 ) {
     let Some((first, rest)) = points.split_first() else {
@@ -1071,7 +1137,8 @@ fn outline(form: &Form, origin: Point<Pixels>, zoom: f32, color: Hsla, window: &
                 at(*x, *y) - point(px(r), px(r)),
                 size(px(2.0 * r), px(2.0 * r)),
             );
-            window.paint_quad(boxy(bounds, r, transparent_black(), Some(color)));
+            let ground = transparent_black().into();
+            window.paint_quad(boxy(bounds, r, ground, Some((color, 1.0))));
         }
         Form::Area(points) => path(line(), points, true, &at, color, window),
         Form::Line { points, .. } => path(line(), points, false, &at, color, window),
@@ -1125,7 +1192,12 @@ fn paint_tip(hover: &Hover, bounds: Bounds<Pixels>, p: Palette, window: &mut Win
     );
     let tip = Bounds::new(origin, area);
     window.paint_layer(tip, |window| {
-        window.paint_quad(boxy(tip, 0.0, fill(p.paper), Some(fill(p.hairline))));
+        window.paint_quad(boxy(
+            tip,
+            0.0,
+            fill(p.paper).into(),
+            Some((fill(p.hairline), 1.0)),
+        ));
         for (i, line) in lines.iter().enumerate() {
             let at = origin + point(px(TIP_PAD), px(TIP_PAD + i as f32 * LINE_H));
             let _ = line.paint(at, px(LINE_H), TextAlign::Left, None, window, cx);

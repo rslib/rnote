@@ -74,6 +74,40 @@ Point at a bar to see its values.
 
 ## Other ways to do it
 
+### Draw a bar your own way
+
+Give a mark a `draw` generator, and each `shape` that it yields takes the place of the bar.
+rnote still makes the axes, the stacks, the tips and the clicks.
+
+```canvas
+const runs = [
+  { name: "read", time: 4 },
+  { name: "solve", time: 9 },
+];
+
+function* cap(box) {
+  yield shape({ ...box, height: 4 }, { fill: "#ink" });
+}
+
+canvas.plot(
+  bar(runs, {
+    x: "name",
+    y: "time",
+    fill: "name",
+    *draw(box, row) {
+      yield shape(box, { fill: gradient(box.color, "#paper"), round: 6 });
+      if (row.time > 5) yield* cap(box);
+    },
+  }),
+);
+```
+
+`box` is the place of the bar in pixels, and `box.color` is its color.
+`shape` gives a new value and changes nothing, so you can build one generator from others with `yield*`.
+Save a generator such as `cap` in `.rnote/lib` to use it in more notes.
+
+For only a gradient, give it to `fill` and leave `draw` out, as in `fill: gradient("name", "#paper")`.
+
 ### Use a plot in many notes
 
 Save a function in `.rnote/lib`, such as `.rnote/lib/lollipop.ts`.

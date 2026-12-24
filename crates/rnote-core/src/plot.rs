@@ -5,7 +5,10 @@ use std::f64::consts::TAU;
 
 use serde::Deserialize;
 
+pub use self::own::{Drawing, OwnShape, Region, Slot};
 use crate::task::{from_days, to_days};
+
+mod own;
 
 /// The most rows that the marks of one plot have together.
 pub const MAX_PLOT_MARKS: usize = 20_000;
@@ -120,6 +123,10 @@ pub struct Mark {
     pub group: bool,
     /// A click on a row of the mark does something.
     pub clicks: bool,
+    /// The color at the end of the fill and the angle of the gradient in degrees.
+    pub fade: Option<(String, f32)>,
+    /// The script draws the shapes of the mark.
+    pub draws: bool,
 }
 
 impl Mark {
@@ -140,6 +147,8 @@ impl Mark {
             opacity: 1.0,
             group: false,
             clicks: false,
+            fade: None,
+            draws: false,
         }
     }
 
@@ -311,7 +320,33 @@ pub enum Form {
 pub struct Shape {
     pub form: Form,
     pub fill: Option<Paint>,
+    /// Where the fill goes to when it is a gradient.
+    pub fade: Option<Fade>,
     pub stroke: Option<Paint>,
+    /// The width of the stroke. A [`Form::Line`] has its own.
+    pub width: f32,
+    /// The radius of the corners of a box.
+    pub round: f32,
+}
+
+/// The end of a gradient. An angle of 0 goes up and one of 90 goes right.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Fade {
+    pub rgb: u32,
+    pub angle: f32,
+}
+
+impl Shape {
+    fn new(form: Form, fill: Option<Paint>, stroke: Option<Paint>) -> Self {
+        Self {
+            form,
+            fill,
+            fade: None,
+            stroke,
+            width: 1.0,
+            round: 0.0,
+        }
+    }
 }
 
 /// A place that answers to the pointer.
@@ -328,6 +363,10 @@ pub struct Scene {
     pub width: f32,
     pub height: f32,
     pub shapes: Vec<Shape>,
+    /// The part with the marks, as x, y, width and height.
+    pub frame: [f32; 4],
+    /// Where the script draws, until [`Scene::fill`].
+    pub slots: Vec<Slot>,
     spots: Vec<Spot>,
 }
 
@@ -907,8 +946,8 @@ impl Frame {
         ]
     }
 
-    /// The form over a part of both axes, cut to the plot. `None` when nothing is left.
-    fn area(&self, x: [f64; 2], y: [f64; 2], gap: f64) -> Option<Form> {
+    /// The part of the plot over a part of both axes. `None` when nothing is left.
+    fn area(&self, x: [f64; 2], y: [f64; 2], gap: f64) -> Option<Region> {
         let cut = |[from, to]: [f64; 2]| {
             let (a, b) = (from.min(to).max(0.0), from.max(to).min(1.0));
             // A box that only touches the edge is outside, but a box with no size may show.
@@ -916,32 +955,24 @@ impl Frame {
         };
         let ((x1, x2), (y1, y2)) = (cut(x)?, cut(y)?);
         if self.polar {
-            return self.wedge(x1, x2, y1, y2);
+            let (cx, cy) = self.center();
+            return (y2 > 0.0 && x1 < x2).then(|| Region::Circle {
+                x: cx as f32,
+                y: cy as f32,
+                r: (y2 * self.radius()) as f32,
+                inner: (y1 * self.radius()) as f32,
+                from: x1 as f32,
+                to: x2 as f32,
+            });
         }
         let shrink = |size: f64| if size > 3.0 * gap { size - gap } else { size };
         let (w, h) = ((x2 - x1) * self.w, (y2 - y1) * self.h);
-        Some(Form::Rect {
+        Some(Region::Box {
             x: (self.x + x1 * self.w) as f32,
             y: (self.y + (1.0 - y2) * self.h) as f32,
             w: shrink(w) as f32,
             h: shrink(h) as f32,
         })
-    }
-
-    fn wedge(&self, x1: f64, x2: f64, y1: f64, y2: f64) -> Option<Form> {
-        if y2 <= 0.0 || x2 <= x1 {
-            return None;
-        }
-        let arc = (x2 - x1) * TAU * y2 * self.radius();
-        let pieces = (arc / ARC_STEP).ceil().clamp(1.0, 180.0) as usize;
-        let at = |i: usize| x1 + (x2 - x1) * i as f64 / pieces as f64;
-        let mut points: Vec<_> = (0..=pieces).map(|i| self.point(at(i), y2)).collect();
-        if y1 > 0.0 {
-            points.extend((0..=pieces).rev().map(|i| self.point(at(i), y1)));
-        } else if x2 - x1 < 1.0 {
-            points.push(self.point(0.0, 0.0));
-        }
-        Some(Form::Area(points))
     }
 }
 
@@ -970,18 +1001,13 @@ struct ColorScale {
     range: Option<(f64, f64)>,
     ramp: Vec<u32>,
     /// The colors of the theme by name.
-    theme: [(&'static str, u32); 4],
+    theme: Theme,
 }
 
 impl ColorScale {
     fn new(plot: &Plot, look: &PlotLook) -> Result<Self, String> {
         let set = &plot.settings.color;
-        let theme = [
-            ("#ink", look.ink),
-            ("#muted", look.muted),
-            ("#line", look.hairline),
-            ("#paper", look.paper),
-        ];
+        let theme = theme(look);
         let custom = match &set.range {
             Some(colors) => Some(
                 colors
@@ -1056,6 +1082,17 @@ impl ColorScale {
     }
 }
 
+type Theme = [(&'static str, u32); 4];
+
+fn theme(look: &PlotLook) -> Theme {
+    [
+        ("#ink", look.ink),
+        ("#muted", look.muted),
+        ("#line", look.hairline),
+        ("#paper", look.paper),
+    ]
+}
+
 /// The color of `theme` with this name, else what `hex` gives.
 fn named(theme: &[(&str, u32)], name: &str) -> Result<u32, String> {
     let found = theme.iter().find(|(n, _)| *n == name);
@@ -1115,13 +1152,24 @@ fn fit(text: &str, width: f32, size: f32) -> Option<String> {
 
 struct Painter<'a> {
     scene: Scene,
+    /// The texts of the mark at work. They go over all its forms, so they paint together.
+    texts: Vec<Shape>,
     look: &'a PlotLook,
     frame: Frame,
 }
 
 impl Painter<'_> {
     fn push(&mut self, form: Form, fill: Option<Paint>, stroke: Option<Paint>) {
-        self.scene.shapes.push(Shape { form, fill, stroke });
+        self.scene.shapes.push(Shape::new(form, fill, stroke));
+    }
+
+    fn push_faded(&mut self, form: Form, fill: Paint, fade: Option<Fade>, edge: Option<Paint>) {
+        let shape = Shape::new(form, Some(fill), edge);
+        self.scene.shapes.push(Shape { fade, ..shape });
+    }
+
+    fn end_mark(&mut self) {
+        self.scene.shapes.append(&mut self.texts);
     }
 
     fn text(&mut self, at: [f32; 2], text: String, anchor: Anchor, rgb: u32, alpha: f32) {
@@ -1132,12 +1180,24 @@ impl Painter<'_> {
             anchor,
             size: FONT,
         };
-        self.push(form, Some(Paint { rgb, alpha }), None);
+        let shape = Shape::new(form, Some(Paint { rgb, alpha }), None);
+        self.texts.push(shape);
     }
 
     fn line(&mut self, points: Vec<[f32; 2]>, width: f32, rgb: u32, alpha: f32) {
         let form = Form::Line { points, width };
         self.push(form, None, Some(Paint { rgb, alpha }));
+    }
+
+    fn slot(&mut self, mark: usize, rows: Vec<u32>, region: Region, rgb: u32, edge: Option<Paint>) {
+        self.scene.slots.push(Slot {
+            mark: mark as u32,
+            rows,
+            region,
+            rgb,
+            edge: edge.map(|p| p.rgb),
+            at: self.scene.shapes.len(),
+        });
     }
 
     fn spot(&mut self, form: Form, mark: usize, row: usize) {
@@ -1214,6 +1274,7 @@ pub fn layout_plot(
             height,
             ..Scene::default()
         },
+        texts: Vec::new(),
         look,
         frame: Frame {
             x: 0.0,
@@ -1224,18 +1285,18 @@ pub fn layout_plot(
         },
     };
     let top = legend(&mut paint, plot, &colors, [sx, sy], width);
-    paint.frame = frame(plot, [sx, sy], width, height, top);
+    let f = frame(plot, [sx, sy], width, height, top);
+    paint.frame = f;
+    paint.scene.frame = [f.x, f.y, f.w, f.h].map(|v| v as f32);
     if set.polar {
         polar_axes(&mut paint, plot, sx, sy);
     } else {
         draw_axes(&mut paint, plot, sx, sy);
     }
+    paint.end_mark();
     for (i, m) in plot.marks.iter().enumerate() {
-        let start = paint.scene.shapes.len();
         draw_mark(&mut paint, i, m, [sx, sy], [&xs[i], &ys[i]], &colors)?;
-        // The texts of a mark go over all its forms, so they paint together.
-        let is_text = |s: &Shape| matches!(s.form, Form::Text { .. });
-        paint.scene.shapes[start..].sort_by_key(is_text);
+        paint.end_mark();
     }
     Ok(paint.scene)
 }
@@ -1475,6 +1536,13 @@ fn draw_mark(
         Some(c) => Some(colors.colors(Some(c), or)?),
         None => None,
     };
+    let fade = match &m.fade {
+        Some((to, angle)) => Some(Fade {
+            rgb: named(&colors.theme, to)?,
+            angle: *angle,
+        }),
+        None => None,
+    };
     let alpha = m.opacity.clamp(0.0, 1.0);
     let painted = |rgb: u32| Paint { rgb, alpha };
     let edge = |row: usize| edges.as_ref().and_then(|e| e.at(row)).map(painted);
@@ -1490,7 +1558,10 @@ fn draw_mark(
                 let (Some(tx), Some(ty)) = (sx.part(xs[row]), sy.part(ys[row])) else {
                     continue;
                 };
-                let (Some(rgb), Some(form)) = (fills.at(row), f.area(tx, ty, 1.0)) else {
+                let (Some(rgb), Some(region)) = (fills.at(row), f.area(tx, ty, 1.0)) else {
+                    continue;
+                };
+                let Some(form) = region.form() else {
                     continue;
                 };
                 // Neighbor wedges have no gap, so a line of paper keeps them apart.
@@ -1499,7 +1570,11 @@ fn draw_mark(
                     alpha: 1.0,
                 };
                 let line = edge(row).or_else(|| f.polar.then_some(paper));
-                paint.push(form.clone(), Some(painted(rgb)), line);
+                if m.draws {
+                    paint.slot(at, vec![row as u32], region, rgb, line);
+                } else {
+                    paint.push_faded(form.clone(), painted(rgb), fade, line);
+                }
                 if let Some(text) = text(row) {
                     let seen = [tx, ty].map(|part| part.map(|t| t.clamp(0.0, 1.0)));
                     label_area(paint, m, &form, rgb, text, seen);
@@ -1508,7 +1583,7 @@ fn draw_mark(
             }
         }
         MarkKind::Line => {
-            let mut lines: Vec<(u32, Vec<[f32; 2]>)> = Vec::new();
+            let mut lines: Vec<(u32, Vec<[f32; 2]>, Vec<u32>)> = Vec::new();
             let mut open: HashMap<u32, usize> = HashMap::new();
             for row in 0..m.rows {
                 let series = match m.color() {
@@ -1520,21 +1595,27 @@ fn draw_mark(
                     continue;
                 };
                 let line = *open.entry(series).or_insert_with(|| {
-                    lines.push((rgb, Vec::new()));
+                    lines.push((rgb, Vec::new(), Vec::new()));
                     lines.len() - 1
                 });
                 lines[line].1.push(p);
+                lines[line].2.push(row as u32);
                 let [x, y] = p;
                 paint.spot(Form::Dot { x, y, r: HIT + 2.0 }, at, row);
                 if let Some(text) = text(row) {
                     paint.text([x, y - FONT], text, Anchor::Middle, look.ink, alpha);
                 }
             }
-            for (rgb, mut points) in lines {
+            for (rgb, mut points, rows) in lines {
                 if f.polar && matches!(sx, Scale::Band { .. }) && points.len() > 2 {
                     points.push(points[0]);
                 }
-                if points.len() > 1 {
+                if points.len() < 2 {
+                    continue;
+                }
+                if m.draws {
+                    paint.slot(at, rows, Region::Points(points), rgb, None);
+                } else {
                     paint.line(points, 2.0, rgb, alpha);
                 }
             }
@@ -1551,7 +1632,17 @@ fn draw_mark(
                     continue;
                 };
                 let r = r.min(MAX_SIZE);
-                paint.push(Form::Dot { x, y, r }, Some(painted(rgb)), edge(row));
+                if m.draws {
+                    paint.slot(
+                        at,
+                        vec![row as u32],
+                        Region::circle(x, y, r),
+                        rgb,
+                        edge(row),
+                    );
+                } else {
+                    paint.push_faded(Form::Dot { x, y, r }, painted(rgb), fade, edge(row));
+                }
                 paint.spot(
                     Form::Dot {
                         x,
@@ -1571,12 +1662,18 @@ fn draw_mark(
             for row in 0..m.rows {
                 if let (Some(p), Some(rgb), Some(text)) = (middle(row), fills.at(row), text(row)) {
                     let half = text_width(&text, FONT) / 2.0;
-                    let form = Form::Rect {
+                    let region = Region::Box {
                         x: p[0] - half,
                         y: p[1] - FONT / 2.0,
                         w: 2.0 * half,
                         h: FONT,
                     };
+                    let Some(form) = region.form() else {
+                        continue;
+                    };
+                    if m.draws {
+                        paint.slot(at, vec![row as u32], region, rgb, None);
+                    }
                     paint.text(p, text, Anchor::Middle, rgb, alpha);
                     paint.spot(form, at, row);
                 }
@@ -1609,7 +1706,17 @@ fn draw_mark(
                 if let (Some(text), Some([x, y])) = (text(row), points.last().copied()) {
                     paint.text([x, y - FONT * 0.8], text, Anchor::End, look.muted, alpha);
                 }
-                paint.line(points.clone(), 1.5, rgb, alpha);
+                if m.draws {
+                    paint.slot(
+                        at,
+                        vec![row as u32],
+                        Region::Points(points.clone()),
+                        rgb,
+                        None,
+                    );
+                } else {
+                    paint.line(points.clone(), 1.5, rgb, alpha);
+                }
                 paint.spot(Form::Line { points, width: 1.5 }, at, row);
             }
         }
@@ -1908,6 +2015,97 @@ mod tests {
             ..Mark::new(MarkKind::Line, 2)
         };
         assert_eq!(scene(line, BARE).hit(598.0, 3.0), Some((0, 1)));
+    }
+
+    fn drawn(region: Region, slot: u32) -> OwnShape {
+        OwnShape {
+            slot,
+            region,
+            fill: Some(0),
+            fade: None,
+            stroke: None,
+            width: 1.0,
+            opacity: 1.0,
+            round: 0.0,
+        }
+    }
+
+    #[test]
+    fn a_script_draws_in_the_slots_and_the_rest_stays_in_order() {
+        let mut bars = sales();
+        bars.text = text(&["one", "two", "three", "four"]);
+        let mut plain = scene(bars.clone(), BARE);
+        bars.draws = true;
+        let mut own = scene(bars, BARE);
+        assert_eq!(own.slots.len(), 4);
+        assert_eq!(rects(&own), Vec::<[f32; 4]>::new());
+        assert_eq!(own.hit(10.0, 250.0), plain.hit(10.0, 250.0));
+        let again = own.slots.iter().zip(0..);
+        let shapes = again.map(|(s, i)| drawn(s.region.clone(), i)).collect();
+        let colors = vec!["#ink".into()];
+        own.fill(Drawing { colors, shapes }, &look()).unwrap();
+        for s in plain.shapes.iter_mut().take(4) {
+            s.fill = Some(Paint {
+                rgb: look().ink,
+                alpha: 1.0,
+            });
+        }
+        assert_eq!(own, plain);
+    }
+
+    #[test]
+    fn a_script_may_draw_nothing_or_nonsense() {
+        let dots = Mark {
+            x: num(&[1.0, 2.0]),
+            y: num(&[1.0, 2.0]),
+            draws: true,
+            ..Mark::new(MarkKind::Dot, 2)
+        };
+        let base = scene(dots, BARE);
+        let mut empty = base.clone();
+        empty.fill(Drawing::default(), &look()).unwrap();
+        assert!(empty.shapes.is_empty() && empty.slots.is_empty());
+
+        let huge = Region::Box {
+            x: -1e30,
+            y: 0.0,
+            w: 1e30,
+            h: 4.0,
+        };
+        let thin = Region::circle(0.0, 0.0, -1.0);
+        let line = Region::Points(vec![[0.0, 0.0], [5.0, 5.0]]);
+        let mut shapes = vec![drawn(huge, 0), drawn(thin, 0), drawn(line, 1)];
+        shapes[2].fill = None;
+        shapes[2].stroke = Some(0);
+        let colors = vec!["#fff".to_string()];
+        let drawing = Drawing { colors, shapes };
+        let mut own = base.clone();
+        own.fill(drawing.clone(), &look()).unwrap();
+        assert_eq!(rects(&own), [[-1e5, 0.0, 1e5, 4.0]]);
+        assert!(matches!(own.shapes[1].form, Form::Line { width: 1.0, .. }));
+        let colors = vec!["#nope".to_string()];
+        let wrong = base.clone().fill(Drawing { colors, ..drawing }, &look());
+        assert!(wrong.unwrap_err().contains("#nope"));
+    }
+
+    #[test]
+    fn a_line_gives_one_slot_for_each_color_and_a_ring_its_part() {
+        let mut lines = sales();
+        (lines.kind, lines.draws) = (MarkKind::Line, true);
+        let s = scene(lines, BARE);
+        let rows: Vec<_> = s.slots.iter().map(|s| s.rows.clone()).collect();
+        assert_eq!(rows, [[0, 2], [1, 3]]);
+
+        let mut ring = sales();
+        ring.draws = true;
+        let s = scene(ring, &BARE.replacen('{', r#"{"polar":true,"#, 1));
+        let Region::Circle {
+            inner, from, to, ..
+        } = s.slots[1].region
+        else {
+            panic!("not a part of a ring")
+        };
+        assert!(inner > 0.0 && (from, to) == (0.0, 0.5));
     }
 
     #[test]

@@ -3202,9 +3202,16 @@ impl Workspace {
             CanvasAsk::Open(id) => (id, false),
             CanvasAsk::Allow(id) => (id, true),
             CanvasAsk::Layout(job) => {
-                let laid = cx.background_executor().spawn(async move { job.run() });
+                let work = cx.background_executor().clone();
                 cx.spawn(async move |this, cx| {
-                    let laid = laid.await;
+                    let mut laid = work.spawn(async move { job.run() }).await;
+                    let drawing = match laid.ask().and_then(|ask| all.draw(ask)) {
+                        Some(drawing) => drawing.await,
+                        None => None,
+                    };
+                    if let Some(drawing) = drawing {
+                        laid = work.spawn(async move { laid.fill(drawing) }).await;
+                    }
                     this.update(cx, |w, cx| {
                         all.on_laid_out(laid);
                         w.redraw_blocks(cx);

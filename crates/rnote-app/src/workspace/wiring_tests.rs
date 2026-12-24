@@ -3919,6 +3919,29 @@ fn heights_of_last(d: &Dir, cx: &mut TestAppContext) -> Vec<f64> {
 }
 
 #[gpui_kit::test]
+fn a_script_draws_the_shapes_of_a_mark_and_its_error_shows(cx: &mut TestAppContext) {
+    let script = r##"const s = state({ n: 1 });
+canvas.plot(s, (now) => rect([{ v: now.n }], {
+  x1: 0, x2: 1, y1: 0, y2: 1,
+  onClick: () => { s.n += 1; },
+  *draw(box, row) {
+    if (row.v === 3) throw new Error("no three");
+    for (let i = 0; i < row.v; i++) yield shape({ ...box, height: 9 + i }, { fill: "#ink" });
+  },
+}), { x: { show: false }, y: { show: false }, height: 200 });"##;
+    let d = dir_vault(&[("A.md", &canvas_note(script))], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    let shapes = |cx: &mut TestAppContext| canvases(&d, cx).shape_counts();
+    wait(&d, cx, "one shape", |cx| shapes(cx) == [1]);
+    click_on("canvas-plot", &d, cx);
+    wait(&d, cx, "two shapes", |cx| shapes(cx) == [2]);
+    click_on("canvas-plot", &d, cx);
+    wait(&d, cx, "the error", |cx| {
+        faces(&d, cx) == ["error: line 6: no three"]
+    });
+}
+
+#[gpui_kit::test]
 fn a_click_on_a_mark_runs_its_script_and_any_other_click_shows_the_source(cx: &mut TestAppContext) {
     let script = r#"const s = state({ n: 1 });
 canvas.plot(s, (now) => rect([{ v: now.n }], {
