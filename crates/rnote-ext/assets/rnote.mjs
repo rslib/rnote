@@ -252,7 +252,7 @@ function createRegistry() {
 
 /** The first line of a script of the user in the stack, such as `config.ts:4`. */
 function callerLine() {
-  const at = /rnote-mod:\/[^/\s]+\/([^\s():]+:\d+)/.exec(new Error().stack ?? "");
+  const at = /rnote-mod:\/[^/\s]+\/([^():\n]+:\d+)/.exec(new Error().stack ?? "");
   return at ? at[1] : "the config";
 }
 
@@ -267,8 +267,6 @@ export function slot(name, combine = (all) => all) {
   const read = (reg) => {
     const own = reg.slots.get(id);
     if (!own) return combine([]);
-    // A handler can ask often, and nothing changes after the load.
-    if (!reg.done) return combine([...own.values]);
     if (!("all" in own)) own.all = combine([...own.values]);
     return own.all;
   };
@@ -285,7 +283,13 @@ export function slot(name, combine = (all) => all) {
       }),
     );
   };
-  return Object.freeze({ add, get: Effect.map(Registry, read), [READ]: read });
+  const get = Effect.flatMap(Registry, (reg) =>
+    Effect.sync(() => {
+      if (!reg.done) throw new Error(`read ${title} in a handler; the config still adds to it`);
+      return read(reg);
+    }),
+  );
+  return Object.freeze({ add, get, [READ]: read });
 }
 
 /** Checks the function that a config or an extension exports and gives it back. */
@@ -340,7 +344,8 @@ const byName = (what) => (all) => {
 };
 
 const fields = (all) => Object.assign({}, ...all.filter((v) => typeof v !== "function"));
-const lastFn = (all) => all.findLast((v) => typeof v === "function") ?? null;
+/** The function that decides; values that come after it take its place. */
+const lastFn = (all) => (typeof all.at(-1) === "function" ? all.at(-1) : null);
 
 const themes = slot("theme");
 const keys = slot("key", (all) => [...new Map(all.map((k) => [k.key, k])).values()]);
@@ -528,8 +533,8 @@ globalThis.__rnote_host_api = {
     }
   },
   commitStaging() {
-    for (const own of stagingRegistry.slots.values()) own.read(stagingRegistry);
     stagingRegistry.done = true;
+    for (const own of stagingRegistry.slots.values()) own.read(stagingRegistry);
     activeRegistry = stagingRegistry;
     stagingRegistry = null;
     return buildManifest();

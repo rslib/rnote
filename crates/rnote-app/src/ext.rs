@@ -70,7 +70,8 @@ const DEFAULT_TSCONFIG_JSON: &str = r#"{
     "noEmit": true,
     "strict": true,
     "paths": {
-      "rnote": ["./rnote.d.ts"]
+      "rnote": ["./rnote.d.ts"],
+      "lib/*": ["./lib/*"]
     }
   },
   "include": ["./**/*.ts", "./**/*.mts"]

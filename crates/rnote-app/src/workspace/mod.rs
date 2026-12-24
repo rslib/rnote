@@ -3071,19 +3071,30 @@ impl Workspace {
                         let load = on_ext_runtime(&handle, |rt| async move {
                             rt.reload_modules(&modules).await
                         });
-                        load.await
+                        load.await.map(|manifest| (handle, manifest))
                     }
                     Err(e) => Err(e),
                 };
             this.update(cx, |w, cx| {
-                if w.ext.left || w.ext.load_seq != load_seq {
+                let newest = w.ext.load_seq == load_seq;
+                // The runtime already has the new code, so its manifest counts even when a
+                // newer load waits, which may fail.
+                let runs = loaded.as_ref().is_ok_and(|(handle, _)| {
+                    w.ext
+                        .handle
+                        .as_ref()
+                        .is_some_and(|h| Arc::ptr_eq(h, handle))
+                });
+                if w.ext.left || !(newest || runs) {
                     return;
                 }
                 match loaded {
-                    Ok(manifest) => w.take_manifest(manifest, cx),
+                    Ok((_, manifest)) => w.take_manifest(manifest, cx),
                     Err(e) => w.set_notice(format!("Extensions did not load: {e}"), cx),
                 }
-                w.ext.ready.send_replace(true);
+                if newest {
+                    w.ext.ready.send_replace(true);
+                }
             })
             .ok();
         }));

@@ -542,6 +542,12 @@ export default config(function* () {
             export default config(function* () { yield* one.add(1); yield* one.add(2); });"#,
             "only one",
         ),
+        (
+            r#"import { config, slot } from "rnote";
+            const words = slot("words");
+            export default config(function* () { yield* words.add("a"); yield* words.get; });"#,
+            "read words in a handler",
+        ),
     ] {
         let err = rt.reload_from_source(bad, None).await.unwrap_err();
         assert!(err.to_string().contains(why), "{bad}\ngot: {err}");

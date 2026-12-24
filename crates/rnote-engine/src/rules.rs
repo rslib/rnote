@@ -78,21 +78,55 @@ fn builtin(a: Action) -> Rule {
     }
 }
 
-const OLD_RULES: &str = ".rnote/config.ts has `rules` in the old form, which rnote does not read. \
-    Move them to .rnote/rules.toml";
+const OLD_CONFIG: &str = ".rnote/config.ts is in an old form, so rnote cannot tell which rules it has. \
+    Move the rules to .rnote/rules.toml and write the file as export default config(function* () { ... })";
 
-/// True for a config of the old form `export default { rules }`. To skip its rules in
-/// silence would open the vault to agents.
-fn has_old_rules(config: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(config) else {
-        return false;
-    };
+/// Fails when `config.ts` may hold rules of the old form `export default { rules }`. To
+/// skip them in silence would open the vault to agents, so any doubt counts as old.
+fn check_config(config: &Path) -> std::result::Result<(), String> {
+    match std::fs::read_to_string(config) {
+        Ok(text) if may_have_rules(&text) => Err(OLD_CONFIG.into()),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(".rnote/config.ts: {e}")),
+    }
+}
+
+fn may_have_rules(text: &str) -> bool {
     let is_name = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
-    let mut names = text
-        .match_indices("config")
-        .filter(|(at, _)| !text[..*at].ends_with(is_name));
-    let is_new = names.any(|(at, name)| text[at + name.len()..].trim_start().starts_with('('));
-    !is_new && text.split(|c| !is_name(c)).any(|word| word == "rules")
+    let names_rules = text.split(|c| !is_name(c)).any(|word| word == "rules");
+    let mut found = false;
+    for (at, word) in text.match_indices("default") {
+        let before = text[..at].trim_end();
+        let line = text[..at].rsplit('\n').next().unwrap_or_default();
+        if line.trim_start().starts_with("//")
+            || !["export", "as"].iter().any(|w| before.ends_with(w))
+        {
+            continue;
+        }
+        found = true;
+        let value = text[at + word.len()..].trim_start();
+        let is_new = [&["function", "*"][..], &["config", "(", "function", "*"]]
+            .iter()
+            .any(|form| starts_with(value, form));
+        let by_name = before.ends_with("as") || value.starts_with(is_name);
+        if !is_new && (names_rules || !by_name) {
+            return true;
+        }
+    }
+    !found && names_rules
+}
+
+/// True when `text` starts with `words`, with any space between them.
+fn starts_with(text: &str, words: &[&str]) -> bool {
+    let mut rest = text;
+    words.iter().all(|word| match rest.strip_prefix(word) {
+        Some(after) => {
+            rest = after.trim_start();
+            true
+        }
+        None => false,
+    })
 }
 
 type FileStamp = (SystemTime, u64);
@@ -129,27 +163,27 @@ impl Rules {
         let mut c = self.cache.lock().unwrap();
         let current = (file_stamp(&self.config_path), file_stamp(&self.toml_path));
         if c.0 != Some(current) {
-            let loaded: std::result::Result<Arc<File>, String> = if has_old_rules(&self.config_path)
-            {
-                Err(OLD_RULES.into())
-            } else {
-                match std::fs::read_to_string(&self.toml_path) {
-                    Ok(s) => match toml::from_str::<File>(&s) {
-                        Ok(mut parsed) => {
-                            parsed.folders = std::mem::take(&mut parsed.folders)
-                                .into_iter()
-                                .map(|(k, v)| (k.trim_matches('/').to_lowercase(), v))
-                                .collect();
-                            Ok(Arc::new(parsed))
+            let loaded: std::result::Result<Arc<File>, String> =
+                if let Err(e) = check_config(&self.config_path) {
+                    Err(e)
+                } else {
+                    match std::fs::read_to_string(&self.toml_path) {
+                        Ok(s) => match toml::from_str::<File>(&s) {
+                            Ok(mut parsed) => {
+                                parsed.folders = std::mem::take(&mut parsed.folders)
+                                    .into_iter()
+                                    .map(|(k, v)| (k.trim_matches('/').to_lowercase(), v))
+                                    .collect();
+                                Ok(Arc::new(parsed))
+                            }
+                            Err(e) => Err(format!(".rnote/rules.toml: {}", e.message())),
+                        },
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            Ok(Arc::new(File::default()))
                         }
-                        Err(e) => Err(format!(".rnote/rules.toml: {}", e.message())),
-                    },
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        Ok(Arc::new(File::default()))
+                        Err(e) => return Err(e.into()),
                     }
-                    Err(e) => return Err(e.into()),
-                }
-            };
+                };
             *c = (Some(current), loaded);
         }
         match &c.1 {
@@ -274,7 +308,8 @@ mod tests {
         for fine in [
             "import { config } from \"rnote\";\nexport default config(function* () {});",
             "// my rules\nexport default config (function* () {});",
-            "export default { dailyDir: \"journal\" };",
+            "// export default { rules: {} };\nexport default function* () { yield* block(\"rules\", f); }",
+            "const made = config(function* () {});\nexport default made;",
         ] {
             std::fs::write(&config, fine).unwrap();
             assert_eq!(rule().unwrap(), Rule::Deny, "{fine}");
@@ -282,6 +317,12 @@ mod tests {
         for old in [
             "export default { rules: { default: { edit: \"deny\" } } };",
             "const myconfig = (x) => x;\nconst rules = {};\nexport default { rules };",
+            "// move to config(function* () {})\nexport default { [\"ru\" + \"les\"]: {} };",
+            "// export default config(function* () {})\nexport  default\n{ rules: {} };",
+            "const config = (x) => x;\nexport default config({ rules: {} });",
+            "const c = { rules: {} };\nexport { c as default };",
+            "const c = { rules: {} };\nexport default c;",
+            "export default { dailyDir: \"journal\" };",
         ] {
             std::fs::write(&config, old).unwrap();
             let err = rule().unwrap_err();
@@ -290,6 +331,8 @@ mod tests {
                 "{old}: {err:?}"
             );
         }
+        std::fs::write(&config, b"export default { r\xff }").unwrap();
+        assert!(rule().is_err(), "not text");
     }
 
     #[test]

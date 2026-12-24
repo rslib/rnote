@@ -1071,3 +1071,62 @@ async fn one_long_text_many_times_is_an_error() {
         globalThis.__rnote_canvas.plot(1, 1, [dot], '{}');";
     assert!(c.error_of(source).await.contains("too much text"));
 }
+
+#[tokio::test]
+async fn two_extensions_share_a_slot_of_lib() {
+    let files = Arc::new(files(&[(
+        "words",
+        r#"import { slot } from "rnote";
+        let runs = 0;
+        export const words = slot("words", (all) => { if (++runs > 1) throw new Error("twice"); return all.join(" "); });"#,
+    )]));
+    let module = |name: &str, dir: &str, source: &str| ModuleSource {
+        name: name.into(),
+        source: source.into(),
+        base_dir: Some(dir.into()),
+        files: Some(files.clone()),
+    };
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    rt.reload_modules(&[
+        module(
+            "a b.ts",
+            "/vault/.rnote/extensions",
+            r#"import { attachments, block, daily } from "rnote";
+            import { words } from "lib/words";
+            export default function* () {
+                yield* block("words", () => words.get);
+                yield* attachments(() => "fn");
+                yield* daily(() => ({ path: "fn.md" }));
+                yield* words.add("one");
+            }"#,
+        ),
+        module(
+            "config.ts",
+            "/vault/.rnote",
+            r#"import { attachments, daily } from "rnote";
+            import { words } from "lib/words";
+            export default function* () {
+                yield* words.add("two");
+                yield* attachments("media");
+                yield* daily({ dir: "log" });
+            }"#,
+        ),
+    ])
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let out = rt.eval_block("words", "", "a.md", Duration::from_secs(2));
+        assert_eq!(format!("{:?}", out.await), "Ok(Text(\"one two\"))");
+    }
+    let m = rt.manifest();
+    assert!(!m.has_attachments_dir && !m.has_daily_note, "{m:?}");
+    assert_eq!(m.settings.attachments_dir, "media");
+
+    let lost = module(
+        "a b.ts",
+        "/vault/.rnote/extensions",
+        "import { theme } from \"rnote\";\nexport default function* () {\n  theme({});\n}",
+    );
+    let err = rt.reload_modules(&[lost]).await.unwrap_err().to_string();
+    assert!(err.contains("theme (a b.ts:3)"), "{err}");
+}

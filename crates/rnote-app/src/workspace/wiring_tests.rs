@@ -13,7 +13,7 @@ use gpui_kit::{
     VisualTestContext, WindowHandle,
 };
 use rnote_client::proto::{ChangeRecord, Event, Presence, Suggestion, UiAction};
-use rnote_ext::{PanelSide, StatusAlign};
+use rnote_ext::{ModuleSource, PanelSide, StatusAlign};
 
 use super::windows::{draw, setup_at, window_at};
 use super::*;
@@ -4163,4 +4163,38 @@ fn a_daily_note_asked_before_the_config_loads_goes_to_its_folder(cx: &mut TestAp
     wait(&d, cx, "the daily note", |cx| {
         notice(&d, cx).is_some_and(|n| n.starts_with("Cannot make journal/"))
     });
+}
+
+#[gpui_kit::test]
+fn a_load_that_ended_counts_when_the_next_one_fails(cx: &mut TestAppContext) {
+    let d = ext_vault(&[("A.md", "# A\n")], STAMP, cx);
+    let module = |body: &str| ModuleSource {
+        name: "config.ts".into(),
+        source: format!(
+            r#"import {{ command, daily, Effect }} from "rnote";
+            export default function* () {{ {body} }}"#
+        ),
+        base_dir: None,
+        files: None,
+    };
+    let slow = module(
+        r#"yield* Effect.sleep(100);
+        yield* daily({ dir: "log" });
+        yield* command("second", () => {});"#,
+    );
+    d.ws.update(cx, |w, cx| w.load_ext_modules(vec![slow], cx));
+    cx.run_until_parked();
+    let bad = module(r#"throw new Error("boom");"#);
+    d.ws.update(cx, |w, cx| w.load_ext_modules(vec![bad], cx));
+    wait(&d, cx, "the error", |cx| {
+        notice(&d, cx).is_some_and(|n| n.contains("boom"))
+    });
+    assert_eq!(
+        d.ws.read_with(cx, |w, _| w.ext_commands().to_vec()),
+        ["second"]
+    );
+    assert_eq!(
+        cx.read(|cx| d.vault.read(cx).config.daily_dir.clone()),
+        "log"
+    );
 }

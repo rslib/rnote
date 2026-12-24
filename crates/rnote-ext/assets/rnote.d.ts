@@ -293,7 +293,7 @@ declare module "rnote" {
 
   export interface Slot<V, All = readonly V[]> {
     add(value: V): Part;
-    /** All values as one. */
+    /** All values as one, for a handler. It fails while the config still loads. */
     readonly get: Effect.Effect<All>;
   }
   /**
@@ -328,7 +328,10 @@ declare module "rnote" {
   export function command(name: string, run: Handler<[ctx: CommandContext], void>): Part;
   export function slash(name: string, run: Handler<[ctx: CommandContext], string | void>): Part;
   /** The value of `{{name}}` in a template. */
-  export function variable(name: string, run: Handler<[ctx: CommandContext], string>): Part;
+  export function variable(
+    name: string,
+    run: Handler<[ctx: CommandContext & { date: string }], string>,
+  ): Part;
   export function on(
     event: "note.saved" | "pdf.highlighted",
     run: Handler<[payload: any], unknown>,

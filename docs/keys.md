@@ -327,7 +327,7 @@ export default config(function* () {
 ```
 
 It is plain code, so an `if` or a `for` can choose what to add, and a part can come from an `import`.
-A part without `yield*` is an error that names its line.
+A part made in the `function*` without `yield*` is an error that names its line.
 
 | Part | Effect |
 |---|---|
@@ -346,6 +346,7 @@ A part without `yield*` is an error that names its line.
 | `on("pdf.highlighted", fn)` | Runs after a new highlight |
 
 When two places set the same color, key or `daily` field, the last one wins.
+The same goes for a folder and a function, so `attachments("media")` turns off an `attachments(fn)` before it.
 Two commands, blocks or other parts with one name are an error that shows both lines.
 
 ### Extensions
@@ -357,19 +358,32 @@ An extension can open a place of its own for others to add to, called a slot.
 The parts above are made with `slot` too.
 
 ```ts
+// .rnote/lib/lint.ts
 import { block, slot } from "rnote";
 
 export const linters = slot<(text: string) => string>("linters");
 
-export default function* () {
+export const lint = function* () {
   yield* block("lint", function* (text) {
     const all = yield* linters.get;
     return all.map((run) => run(text)).join("\n");
   });
-}
+};
 ```
 
-Another file adds to it with `yield* linters.add((text) => ...)`.
+```ts
+// .rnote/config.ts
+import { config } from "rnote";
+import { lint, linters } from "lib/lint";
+
+export default config(function* () {
+  yield* lint();
+  yield* linters.add((text) => (text.includes("TODO") ? "open TODO" : ""));
+});
+```
+
+A slot that more than one extension uses must be in `.rnote/lib`, because two extensions that import the same other file each get their own copy.
+A handler reads the slot with `get`, which works after the load.
 A second argument of `slot` is a function that makes one value of all of them, and an error in it stops the load.
 
 The app loads extensions from `~/.config/rnote/extensions/`, `~/.config/rnote/config.ts`, `.rnote/extensions/` and `.rnote/config.ts` in that order.
