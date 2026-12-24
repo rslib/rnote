@@ -15,7 +15,7 @@ export function state(init) {
     throw new TypeError("state needs an object, such as state({ picked: null })");
   }
   const ref = Effect.runSync(SubscriptionRef.make(freeze({ ...init })));
-  const now = () => Effect.runSync(SubscriptionRef.get(ref));
+  const now = () => SubscriptionRef.getUnsafe(ref);
   return new Proxy(Object.create(null), {
     get: (_, key) => (key === REF ? ref : now()[key]),
     has: (_, key) => key === REF || key in now(),

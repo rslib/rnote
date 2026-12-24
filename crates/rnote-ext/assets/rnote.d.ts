@@ -102,12 +102,12 @@ declare module "rnote" {
     ): Effect.Effect<void, Error>;
   }
 
-  export const Vault: Context.Tag<VaultService, VaultService>;
-  export const Editor: Context.Tag<EditorService, EditorService>;
-  export const Http: Context.Tag<HttpService, HttpService>;
-  export const Ui: Context.Tag<UiService, UiService>;
-  export const Storage: Context.Tag<StorageService, StorageService>;
-  export const Workspace: Context.Tag<WorkspaceService, WorkspaceService>;
+  export const Vault: Context.Service<VaultService, VaultService>;
+  export const Editor: Context.Service<EditorService, EditorService>;
+  export const Http: Context.Service<HttpService, HttpService>;
+  export const Ui: Context.Service<UiService, UiService>;
+  export const Storage: Context.Service<StorageService, StorageService>;
+  export const Workspace: Context.Service<WorkspaceService, WorkspaceService>;
 
   export interface ThemeInput {
     mode: "light" | "dark" | string;

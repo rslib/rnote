@@ -177,9 +177,87 @@ export default defineConfig((app) => {
         "timeout took too long: {elapsed:?}"
     );
     assert!(
-        err.to_string().to_lowercase().contains("timeout"),
-        "expected timeout error, got: {err}"
+        matches!(&err, ExtError::Timeout(text) if text.contains("timed out after '40ms'")),
+        "expected timeout error, got: {err:?}"
     );
+}
+
+#[tokio::test]
+async fn a_name_of_effect_3_says_the_new_one() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let cfg = r#"
+import * as effect from "effect";
+import { defineConfig } from "rnote";
+
+export default defineConfig((app) => {
+  app.block("old", () => effect.Effect.catchAll(effect.Effect.fail("no"), () => "yes"));
+  app.block("names", () => {
+    const old = (module, name) => {
+      const own = Object.getOwnPropertyDescriptor(effect[module], name);
+      return own && !own.enumerable && typeof own.get === "function";
+    };
+    const out = [];
+    for (const module of Object.keys(effect)) {
+      for (const name of Object.getOwnPropertyNames(effect[module])) {
+        if (!old(module, name)) continue;
+        try {
+          out.push(`${module}.${name} gives ${effect[module][name]}`);
+        } catch (error) {
+          const [to, now] = error.message.split(" is now ")[1].split(",")[0].split(".");
+          const good = now in effect[to] && !old(to, now);
+          out.push(good ? "ok" : error.message);
+        }
+      }
+    }
+    return { kind: "list", items: out };
+  });
+});
+"#;
+    rt.reload_config(cfg, None).await.unwrap();
+    let wait = Duration::from_secs(2);
+    let err = rt.eval_block("old", "", "a.md", wait).await.unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("Effect.catchAll is now Effect.catch, because rnote uses Effect 4"),
+        "got: {err}"
+    );
+    let CustomBlockOutput::List(names) = rt.eval_block("names", "", "a.md", wait).await.unwrap()
+    else {
+        panic!("not a list");
+    };
+    assert!(names.len() > 30, "only {} names", names.len());
+    assert!(names.iter().all(|name| name == "ok"), "got: {names:?}");
+}
+
+#[tokio::test]
+async fn an_effect_that_yields_forever_ends_at_the_limit() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let cfg = r#"
+import { Effect } from "effect";
+import { defineConfig } from "rnote";
+
+export default defineConfig((app) => {
+  app.block("spin", () => Effect.forever(Effect.yieldNow));
+  app.block("many", function* () {
+    for (let i = 0; i < 2000; i++) yield* Effect.yieldNow;
+    return "done";
+  });
+});
+"#;
+    rt.reload_config(cfg, None).await.unwrap();
+    let start = Instant::now();
+    let err = rt
+        .eval_block("spin", "", "a.md", Duration::from_millis(100))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ExtError::Timeout(_)), "got: {err:?}");
+    assert!(start.elapsed() < Duration::from_secs(1));
+    // With a timer of 1 ms for each yield this takes more than 2 s.
+    let done = rt
+        .eval_block("many", "", "a.md", Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(done, CustomBlockOutput::Text("done".into()));
 }
 
 #[tokio::test]

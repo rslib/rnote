@@ -1,7 +1,57 @@
-import { Effect, Context, Layer, Duration, Scope } from "effect";
+import { Cause, Context, Duration, Effect, Layer, Option, Schedule, Scope, Stream } from "effect";
 
 export { Effect, Context, Layer, Scope };
 export { bar, rect, line, dot, text, rule, partition, shape, gradient } from "rnote:marks";
+
+/** Names of Effect 3 that scripts and old examples use, with their names in Effect 4. */
+const MOVED = [
+  ["Effect", Effect, {
+    async: "callback",
+    catchAll: "catch",
+    catchAllCause: "catchCause",
+    catchAllDefect: "catchDefect",
+    catchSome: "catchFilter",
+    catchSomeCause: "catchCauseFilter",
+    either: "result",
+    fork: "forkChild",
+    forkDaemon: "forkDetach",
+    fromNullable: "fromNullishOr",
+    mergeAll: "all",
+    orElse: "catch",
+    repeatN: "repeat",
+    tapErrorCause: "tapCause",
+    timeoutFail: "timeoutOrElse",
+    timeoutTo: "timeoutOrElse",
+    zipLeft: "tap",
+    zipRight: "andThen",
+  }],
+  ["Stream", Stream, {
+    async: "callback",
+    catchAll: "catch",
+    catchAllCause: "catchCause",
+    orElse: "catch",
+    repeatEffect: "fromEffectRepeat",
+    repeatEffectWithSchedule: "fromEffectSchedule",
+  }],
+  ["Schedule", Schedule, { intersect: "max", union: "min", andThen: "concat", recurUpTo: "upTo" }],
+  ["Option", Option, { fromNullable: "fromNullishOr" }],
+  ["Context", Context, { GenericTag: "Service", Tag: "Service" }],
+  ["Cause", Cause, {
+    isInterrupted: "hasInterrupts",
+    isInterruptedOnly: "hasInterruptsOnly",
+    isTimeoutException: "isTimeoutError",
+    TimeoutException: "TimeoutError",
+  }],
+];
+for (const [module, names, moved] of MOVED) {
+  for (const [old, now] of Object.entries(moved)) {
+    Object.defineProperty(names, old, {
+      get() {
+        throw new TypeError(`${module}.${old} is now ${module}.${now}, because rnote uses Effect 4`);
+      },
+    });
+  }
+}
 
 /** These work only in a canvas block, which has its own `rnote` module. */
 const onlyInCanvas = (name) => () => {
@@ -41,12 +91,12 @@ function nativeBridge() {
   return bridge;
 }
 
-export const Vault = Context.GenericTag("rnote/Vault");
-export const Editor = Context.GenericTag("rnote/Editor");
-export const Http = Context.GenericTag("rnote/Http");
-export const Ui = Context.GenericTag("rnote/Ui");
-export const Storage = Context.GenericTag("rnote/Storage");
-export const Workspace = Context.GenericTag("rnote/Workspace");
+export const Vault = Context.Service("rnote/Vault");
+export const Editor = Context.Service("rnote/Editor");
+export const Http = Context.Service("rnote/Http");
+export const Ui = Context.Service("rnote/Ui");
+export const Storage = Context.Service("rnote/Storage");
+export const Workspace = Context.Service("rnote/Workspace");
 
 const liveVault = {
   read: (path) => callNative("Vault", (p) => nativeBridge().vaultRead(p), path),
@@ -205,13 +255,12 @@ const liveWorkspace = {
     ),
 };
 
-const liveLayer = Layer.mergeAll(
-  Layer.succeed(Vault, liveVault),
-  Layer.succeed(Editor, liveEditor),
-  Layer.succeed(Http, liveHttp),
-  Layer.succeed(Ui, liveUi),
-  Layer.succeed(Storage, liveStorage),
-  Layer.succeed(Workspace, liveWorkspace),
+const services = Context.make(Vault, liveVault).pipe(
+  Context.add(Editor, liveEditor),
+  Context.add(Http, liveHttp),
+  Context.add(Ui, liveUi),
+  Context.add(Storage, liveStorage),
+  Context.add(Workspace, liveWorkspace),
 );
 
 export function toEffect(fn, ...args) {
@@ -472,7 +521,7 @@ function buildManifest(reg) {
 }
 
 function runEffect(eff, timeoutMs) {
-  let runnable = eff.pipe(Effect.provide(liveLayer));
+  let runnable = eff.pipe(Effect.provideContext(services));
   if (typeof timeoutMs === "number" && timeoutMs > 0) {
     runnable = runnable.pipe(Effect.timeout(Duration.millis(timeoutMs)));
   }
@@ -496,7 +545,7 @@ function requireSurface(reg, kind, id) {
 }
 
 globalThis.__rnote_host_api = {
-  layer: liveLayer,
+  services,
   beginStaging() {
     stagingRegistry = createRegistry();
   },
