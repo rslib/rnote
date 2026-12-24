@@ -19,13 +19,14 @@ use rnote_engine::client::Client;
 use rnote_engine::proto::Op;
 use serde_json::{Value, json};
 
-const USAGE: &str = "usage: rnote-bench [--notes N] [--idle-secs S] [--clients C] [--dir PATH] [--app] [--slow-machine]";
+const USAGE: &str = "usage: rnote-bench [--notes N] [--idle-secs S] [--clients C] [--dir PATH] [--app] [--marks M] [--slow-machine]";
 
 /// How much looser `--slow-machine` makes the start and search limits.
 const SLOW_MACHINE: f64 = 10.0;
 
 /// The note the app bench opens and types into, at the vault root.
 const LONG_NOTE: &str = "long.md";
+const PLOT_NOTE: &str = "plots.md";
 const LONG_LINES: usize = 10_000;
 
 struct Args {
@@ -36,11 +37,18 @@ struct Args {
     /// skips the generator and the first open. A temp folder when not given.
     dir: Option<PathBuf>,
     app: bool,
+    /// Opens a note with canvas blocks of this many marks in the app.
+    marks: usize,
     /// For shared CI runners: only a very large slowdown of a start or a search is a miss.
     slow_machine: bool,
 }
 
 impl Args {
+    /// The note that the app opens.
+    fn note(&self) -> &'static str {
+        if self.marks > 0 { PLOT_NOTE } else { LONG_NOTE }
+    }
+
     /// The limit of a start or search time whose target is `ms`.
     fn time_limit(&self, ms: f64) -> f64 {
         if self.slow_machine {
@@ -58,6 +66,7 @@ fn args() -> Result<Args, String> {
         clients: 32,
         dir: None,
         app: false,
+        marks: 0,
         slow_machine: false,
     };
     let mut it = std::env::args().skip(1);
@@ -73,6 +82,7 @@ fn args() -> Result<Args, String> {
             "--clients" => a.clients = num()? as usize,
             "--dir" => a.dir = Some(it.next().ok_or(USAGE)?.into()),
             "--app" => a.app = true,
+            "--marks" => a.marks = num()? as usize,
             "--slow-machine" => a.slow_machine = true,
             _ => return Err(USAGE.into()),
         }
@@ -496,6 +506,10 @@ fn main() {
     let long = env.vault.join(LONG_NOTE);
     if a.app && !long.exists() {
         std::fs::write(&long, rnote_bench::long_note(LONG_LINES)).unwrap();
+    }
+    if a.marks > 0 {
+        let text = rnote_bench::plot_note(LONG_LINES, a.marks);
+        std::fs::write(env.vault.join(PLOT_NOTE), text).unwrap();
     }
     println!(
         "vault: {} notes, generated in {:.1} s",

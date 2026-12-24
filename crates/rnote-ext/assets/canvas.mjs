@@ -13,6 +13,8 @@ const ALL = "*";
 
 const blocks = new Map();
 let current = null;
+/** Counts the draws of all blocks, so a click on an old picture finds no newer rows. */
+let draws = 0;
 
 function enter(block) {
   current = block;
@@ -232,9 +234,9 @@ function show(block, drawn, settings) {
   const plain = (axis) => (axis.domain ? { ...axis, domain: axis.domain.map(time) } : axis);
   const all = { ...settings, ...own };
   for (const name of ["x", "y", "color"]) if (all[name]) all[name] = plain(all[name]);
-  const seq = ++block.seq;
+  const seq = ++draws;
   block.drawn.set(seq, flat);
-  block.drawn.delete(seq - 3);
+  if (block.drawn.size > 3) block.drawn.delete(block.drawn.keys().next().value);
   native.plot(block.id, seq, flat.map(encode), JSON.stringify(all));
 }
 
@@ -321,7 +323,6 @@ globalThis.__rnote_canvas_api = {
       dirty: false,
       waits: false,
       at: -FRAME_MS,
-      seq: 0,
       plots: 0,
       live: null,
       held: [],

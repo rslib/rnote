@@ -1,4 +1,4 @@
-//! `--app`: runs the app in its bench mode on the vault with the long note open, reads
+//! `--app`: runs the app in its bench mode on the vault with the note of the run open, reads
 //! its memory and idle CPU from outside and drives `rnote-mcp` for the agent smoke.
 
 #[cfg(not(target_os = "macos"))]
@@ -20,25 +20,25 @@ mod mac {
 
     use serde_json::{Value, json};
 
-    use crate::{Args, Check, Env, LONG_NOTE, call, cpu_ns, rss, rusage, start_mcp};
+    use crate::{Args, Check, Env, call, cpu_ns, rss, rusage, start_mcp};
 
     /// The longest the app may take to print its next line.
     const LINE_WAIT: Duration = Duration::from_secs(120);
 
     /// The app's state file with the vault as the last one and the long note open,
     /// in the shape of `rnote-app`'s `AppState`.
-    fn app_state(vault: &str) -> Value {
+    fn app_state(vault: &str, note: &str) -> Value {
         json!({
             "recent": [vault],
             "vaults": { vault: {
                 "open_folders": [],
                 "layout": {
                     "root": { "Pane": 0 },
-                    "panes": [{ "id": 0, "tabs": [LONG_NOTE], "active": 0 }],
+                    "panes": [{ "id": 0, "tabs": [note], "active": 0 }],
                     "focused": 0,
                     "next": 1,
                 },
-                "last_note": LONG_NOTE,
+                "last_note": note,
             }},
         })
     }
@@ -47,7 +47,8 @@ mod mac {
         let mut c = Command::new(app);
         c.env("RNOTE_DATA_DIR", &env.data)
             .env("RNOTE_RUNTIME_DIR", &env.run)
-            .env("RNOTE_ENGINE", &env.engine);
+            .env("RNOTE_ENGINE", &env.engine)
+            .env("XDG_CONFIG_HOME", env.data.join("config"));
         c
     }
 
@@ -104,7 +105,16 @@ mod mac {
         let vault = env.vault.to_str().ok_or("the vault path is not UTF-8")?;
         std::fs::write(
             env.data.join("app-state.json"),
-            app_state(vault).to_string(),
+            app_state(vault, a.note()).to_string(),
+        )
+        .map_err(|e| e.to_string())?;
+
+        // The scripts of the note run without a question.
+        let config = env.data.join("config/rnote");
+        std::fs::create_dir_all(&config).map_err(|e| e.to_string())?;
+        std::fs::write(
+            config.join("trusted-code.json"),
+            json!({ vault: { "always": true } }).to_string(),
         )
         .map_err(|e| e.to_string())?;
 
@@ -173,10 +183,12 @@ mod mac {
             10.0,
             "ms",
         ));
-        checks.push(check("app idle footprint", footprint, 55.0, "MB"));
+        // The runtime of canvas blocks has up to 32 MB of its own.
+        let most = if a.marks > 0 { 55.0 + 32.0 } else { 55.0 };
+        checks.push(check("app idle footprint", footprint, most, "MB"));
 
         let agent = rt.block_on(start_mcp(env, "bench-app"))?.0;
-        let read = rt.block_on(call(&agent, "read", json!({ "path": LONG_NOTE })))?;
+        let read = rt.block_on(call(&agent, "read", json!({ "path": a.note() })))?;
         let base = read["hash"]
             .as_str()
             .ok_or("read gave no hash")?
@@ -188,7 +200,7 @@ mod mac {
             &agent,
             "edit",
             json!({
-                "path": LONG_NOTE,
+                "path": a.note(),
                 "base": base,
                 "old": rnote_bench::AGENT_OLD,
                 "new": rnote_bench::AGENT_NEW,
@@ -227,10 +239,11 @@ mod mac {
     #[cfg(test)]
     mod tests {
         use super::*;
+        use crate::LONG_NOTE;
 
         #[test]
         fn the_state_opens_the_long_note() {
-            let s = app_state("/v");
+            let s = app_state("/v", LONG_NOTE);
             assert_eq!(s["recent"][0], "/v");
             assert_eq!(
                 s["vaults"]["/v"]["layout"]["panes"][0]["tabs"][0],

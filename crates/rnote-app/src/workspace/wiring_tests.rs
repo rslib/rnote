@@ -17,6 +17,7 @@ use rnote_ext::{PanelSide, StatusAlign};
 
 use super::windows::{draw, setup_at, window_at};
 use super::*;
+use crate::editor::canvas::Canvases;
 use crate::editor::{MarginKind, MarginMark};
 use crate::graph_view::GRAPH_PATH;
 use crate::panel::{PanelTab, RightPanel};
@@ -3780,4 +3781,175 @@ fn an_edit_of_a_file_finds_its_note_that_the_scan_did_not_read(cx: &mut TestAppC
             .contains("rating: 4\n")
     });
     assert!(!d.root.join("in/paper 2.md").exists());
+}
+
+fn canvases(d: &Dir, cx: &mut TestAppContext) -> Canvases {
+    d.ws.read_with(cx, |w, _| w.ext.blocks.canvases.clone().unwrap())
+}
+
+fn faces(d: &Dir, cx: &mut TestAppContext) -> Vec<String> {
+    canvases(d, cx).faces()
+}
+
+/// The `y` values of the first mark of the only plot.
+fn heights(d: &Dir, cx: &mut TestAppContext) -> Vec<f64> {
+    let plots = canvases(d, cx).plots();
+    let Some((plot, _)) = plots.first() else {
+        return Vec::new();
+    };
+    match &plot.marks[0].y {
+        Some(rnote_core::plot::Column::Num { values, .. }) => values.clone(),
+        other => panic!("{other:?}"),
+    }
+}
+
+fn click_on(what: &'static str, d: &Dir, cx: &mut TestAppContext) {
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    let at = vcx.debug_bounds(what).unwrap().center();
+    vcx.simulate_mouse_move(at, None, Modifiers::default());
+    vcx.simulate_click(at, Modifiers::default());
+}
+
+fn canvas_note(script: &str) -> String {
+    format!("x\n```canvas\n{script}\n```\ny")
+}
+
+const ONE_BAR: &str = r#"canvas.plot(bar([{ a: "p", b: 1 }], { x: "a", y: "b" }));"#;
+
+#[gpui_kit::test]
+fn a_canvas_block_runs_after_run_and_after_the_users_own_edits_only(cx: &mut TestAppContext) {
+    let global = tempfile::tempdir().unwrap();
+    let note = canvas_note(ONE_BAR);
+    let d = dir_vault(&[("A.md", &note)], cx);
+    let trust = crate::ext::CodeTrust::default();
+    d.ws.update(cx, |w, cx| {
+        w.set_code_trust(trust, global.path(), cx);
+        w.open_note("A.md", cx);
+    });
+    wait(&d, cx, "the question", |cx| faces(&d, cx) == ["asks"]);
+    click_on("canvas-run", &d, cx);
+    wait(&d, cx, "the plot", |cx| faces(&d, cx) == ["drawn"]);
+    assert_eq!(heights(&d, cx), [1.0]);
+
+    let ed = editor(&d, 0, "A.md", cx);
+    let write = |at: &str, new: &str, cx: &mut TestAppContext| {
+        ed.update(cx, |e, cx| {
+            let i = e.text().find(at).unwrap();
+            e.go_to_byte(i, cx);
+            e.insert(new, cx);
+            e.go_to_byte(0, cx);
+        });
+    };
+    write("1 }]", "2", cx);
+    wait(&d, cx, "the edited plot", |cx| {
+        faces(&d, cx).last().is_some_and(|f| f == "drawn") && heights_of_last(&d, cx) == [21.0]
+    });
+
+    // Text that comes from another program was not typed here.
+    let other = canvas_note(&ONE_BAR.replace("b: 1", "b: 7"));
+    ed.update(cx, |e, cx| e.set_text(&other, cx));
+    wait(&d, cx, "the question again", |cx| {
+        faces(&d, cx).last().is_some_and(|f| f == "asks")
+    });
+    write("7 }]", "2", cx);
+    wait(&d, cx, "an edit of a block that may not run", |cx| {
+        let faces = faces(&d, cx);
+        faces.iter().filter(|f| *f == "asks").count() >= 1 && faces.last().unwrap() == "asks"
+    });
+
+    d.ws.update(cx, |w, cx| w.revoke_vault_code(cx));
+    wait(&d, cx, "no plot", |cx| {
+        let faces = faces(&d, cx);
+        !faces.iter().any(|f| f == "drawn" || f == "plot") && faces.contains(&"asks".into())
+    });
+}
+
+fn heights_of_last(d: &Dir, cx: &mut TestAppContext) -> Vec<f64> {
+    let plots = canvases(d, cx).plots();
+    match plots.last().map(|(p, _)| p.marks[0].y.clone()) {
+        Some(Some(rnote_core::plot::Column::Num { values, .. })) => values,
+        _ => Vec::new(),
+    }
+}
+
+#[gpui_kit::test]
+fn a_click_on_a_mark_runs_its_script_and_any_other_click_shows_the_source(cx: &mut TestAppContext) {
+    let script = r#"const s = state({ n: 1 });
+canvas.plot(s, (now) => rect([{ v: now.n }], {
+  x1: 0, x2: 1, y1: 0, y2: 1,
+  text: "v", tip: (r) => `value ${r.v}`, onClick: () => { s.n += 1; },
+}), { x: { show: false, domain: [0, 1.5] }, y: { show: false }, height: 200 });"#;
+    let note = canvas_note(script);
+    let d = dir_vault(&[("A.md", &note), ("B.md", B)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    wait(&d, cx, "the plot", |cx| faces(&d, cx) == ["drawn"]);
+    let label = |cx: &mut TestAppContext| {
+        let plots = canvases(&d, cx).plots();
+        format!("{:?}", plots[0].0.marks[0].text)
+    };
+    assert!(label(cx).contains("1.0"), "{}", label(cx));
+    click_on("canvas-plot", &d, cx);
+    wait(&d, cx, "the next number", |cx| label(cx).contains("2.0"));
+    wait(&d, cx, "its picture and its tip", |cx| {
+        canvases(&d, cx).tips() == ["value 2"]
+    });
+
+    d.ws.update(cx, |w, cx| w.open_note("B.md", cx));
+    wait(&d, cx, "a hidden block", |cx| {
+        canvases(&d, cx).plots().iter().all(|(_, shown)| !shown)
+    });
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    wait(&d, cx, "the block in view", |cx| {
+        canvases(&d, cx).plots()[0].1
+    });
+    assert!(label(cx).contains("2.0"), "a tab switch keeps the state");
+
+    let ed = editor(&d, 0, "A.md", cx);
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    let b = vcx.debug_bounds("canvas-plot").unwrap();
+    let empty = gpui_kit::point(b.right() - px(9.0), b.center().y);
+    vcx.simulate_click(empty, Modifiers::default());
+    assert_eq!(caret(&ed, cx), note.find("const s").unwrap());
+}
+
+#[gpui_kit::test]
+fn a_canvas_block_uses_lib_and_runs_again_when_lib_changes(cx: &mut TestAppContext) {
+    let note = canvas_note(
+        r#"import one from "lib/one";
+canvas.plot(one(3));"#,
+    );
+    let d = dir_vault(&[("A.md", &note)], cx);
+    let lib = |k: u32| {
+        std::fs::create_dir_all(d.root.join(".rnote/lib")).unwrap();
+        let code = format!(
+            r#"import {{ bar }} from "rnote";
+            export default (n: number) => bar([{{ a: "p", b: n * {k} }}], {{ x: "a", y: "b" }});"#
+        );
+        std::fs::write(d.root.join(".rnote/lib/one.ts"), code).unwrap();
+    };
+    lib(1);
+    d.ws.update(cx, |w, cx| {
+        w.reload_extensions(cx);
+        w.open_note("A.md", cx);
+    });
+    wait(&d, cx, "the plot of lib", |cx| heights(&d, cx) == [3.0]);
+    lib(5);
+    d.ws.update(cx, |w, cx| w.reload_extensions(cx));
+    wait(&d, cx, "the new lib", |cx| heights(&d, cx) == [15.0]);
+}
+
+#[gpui_kit::test]
+fn a_canvas_card_of_a_board_fills_the_card(cx: &mut TestAppContext) {
+    let board = serde_json::json!({ "version": 1, "nodes": [{
+        "id": "b1", "x": 40, "y": 80, "w": 320, "h": 160,
+        "type": "block", "lang": "canvas", "source": ONE_BAR,
+    }] });
+    let d = dir_vault(&[("B.md", B), ("arch.rboard", &board.to_string())], cx);
+    d.ws.update(cx, |w, cx| w.open_note("arch.rboard", cx));
+    wait(&d, cx, "the plot on the card", |cx| {
+        faces(&d, cx) == ["drawn"]
+    });
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    let b = vcx.debug_bounds("canvas-plot").unwrap();
+    assert!((b.size.height.as_f32() - 158.0).abs() < 1.0, "{b:?}");
 }

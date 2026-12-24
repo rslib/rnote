@@ -56,8 +56,9 @@ pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 pub const MAX_MODULE_BYTES: usize = 1024 * 1024;
 const MAX_VAULT_SCRIPTS: usize = 1000;
 const MAX_VAULT_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
+const LOCK_TRIES: usize = 20;
 /// How many versions of a vault's code stay allowed.
-const MAX_ALLOWED_CODE: usize = 1000;
+const MAX_ALLOWED_CODE: usize = 5000;
 /// The folder in `.rnote` with the code that blocks and extensions share.
 const LIB_DIR: &str = "lib";
 const EXT_SCRIPT_EXTS: &[&str] = &["ts", "mts", "mjs", "js"];
@@ -437,13 +438,19 @@ fn open_rnote_dir_nofollow(
 fn lock_file_in_dir(dir: &std::os::fd::OwnedFd, name: &str) -> Result<File, ExtError> {
     use std::os::fd::AsRawFd;
 
-    let fd = openat_nofollow(
-        dir,
-        name,
-        libc::O_WRONLY | libc::O_CREAT | libc::O_NONBLOCK,
-        0o600,
-    )
-    .map_err(|e| {
+    let open = || {
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_NONBLOCK;
+        openat_nofollow(dir, name, flags, 0o600)
+    };
+    // macOS can answer ENOENT while another thread creates the same file.
+    let mut fd = open();
+    for _ in 0..LOCK_TRIES {
+        match &fd {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fd = open(),
+            _ => break,
+        }
+    }
+    let fd = fd.map_err(|e| {
         if e.raw_os_error() == Some(libc::ELOOP) {
             ExtError::Security(format!("refusing symlink lock file {name}"))
         } else if e.raw_os_error() == Some(libc::ENXIO) {
@@ -599,8 +606,10 @@ pub fn default_config_dir() -> Option<PathBuf> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredExtensions {
     pub modules: Vec<ModuleSource>,
-    /// The hash of every script in `.rnote`, when an extension of the vault is in `modules`.
+    /// The hash of `scripts`.
     pub vault_code: Option<Hash>,
+    /// Every script in `.rnote`, when the vault has an extension or a file in `lib`.
+    pub scripts: Option<Arc<ModuleFiles>>,
     /// How many of `modules` are the user's own, not the vault's. They come first.
     pub global: usize,
     pub fingerprint: u64,
@@ -611,6 +620,7 @@ impl DiscoveredExtensions {
     /// Leaves out the vault's own scripts.
     pub fn hold_vault_code(&mut self) {
         self.modules.truncate(self.global);
+        self.scripts = None;
         self.fingerprint = fingerprint_modules(&self.modules);
     }
 }
@@ -1096,7 +1106,10 @@ pub fn discover_extensions(
     let global = modules.len();
     let has_vault_ext = discover_vault_dir(vault_root, &mut modules)?;
     let mut vault_code = None;
-    if has_vault_ext {
+    let mut kept = None;
+    let has_lib = fs::symlink_metadata(vault_root.join(RNOTE_DIR).join(LIB_DIR))
+        .is_ok_and(|meta| meta.is_dir());
+    if has_vault_ext || has_lib {
         let scripts = Arc::new(read_vault_scripts(vault_root)?);
         vault_code = Some(hash_scripts(vault_root, &scripts));
         // The hash covers these bytes, so the modules take their text from them too.
@@ -1110,11 +1123,13 @@ pub fn discover_extensions(
             })?;
             m.files = Some(scripts.clone());
         }
+        kept = Some(scripts);
     }
     let fingerprint = fingerprint_modules(&modules);
     Ok(DiscoveredExtensions {
         modules,
         vault_code,
+        scripts: kept,
         global,
         fingerprint,
         has_vault_ext,
@@ -1755,6 +1770,11 @@ impl CodeTrust {
     }
 
     pub fn allows(&self, vault_root: &Path, code: &Hash) -> bool {
+        self.allows_any(vault_root, &[*code])
+    }
+
+    /// True when one of `codes` may run.
+    pub fn allows_any(&self, vault_root: &Path, codes: &[Hash]) -> bool {
         let Ok(key) = vault_key(vault_root) else {
             return false;
         };
@@ -1762,14 +1782,17 @@ impl CodeTrust {
             Some(store) => store.load::<CodeGrants>().unwrap_or_default().remove(&key),
             None => self.session.lock().unwrap().get(&key).cloned(),
         };
-        grant.is_some_and(|g| g.always || g.hashes.contains(&code.to_string()))
+        grant.is_some_and(|g| {
+            let mut codes = codes.iter().map(Hash::to_string);
+            g.always || codes.any(|code| g.hashes.contains(&code))
+        })
     }
 
     /// Allows the version `code`.
     pub fn allow(&self, vault_root: &Path, code: &Hash) -> Result<(), ExtError> {
         let code = code.to_string();
         self.change(vault_root, |g| {
-            if g.hashes.contains(&code) {
+            if g.always || g.hashes.contains(&code) {
                 return;
             }
             if g.hashes.len() >= MAX_ALLOWED_CODE {
@@ -2880,6 +2903,21 @@ export default defineConfig((app) => {
         let trust = CodeTrust::new(Some(path));
         assert!(!trust.allows(vault.path(), &a));
         assert!(trust.allow(vault.path(), &a).is_err());
+    }
+
+    #[test]
+    fn answers_given_at_the_same_time_are_all_kept() {
+        let (vault, config) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for round in 0..20 {
+            let trust = CodeTrust::new(Some(config.path().join(format!("{round}/code.json"))));
+            let codes: Vec<Hash> = (0..8u8).map(|i| rnote_core::hash(&[i])).collect();
+            std::thread::scope(|s| {
+                for code in &codes {
+                    s.spawn(|| trust.allow(vault.path(), code).unwrap());
+                }
+            });
+            assert!(codes.iter().all(|c| trust.allows(vault.path(), c)));
+        }
     }
 
     #[test]

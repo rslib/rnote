@@ -332,8 +332,17 @@ pub struct Scene {
 impl Scene {
     /// The mark and the row under the point, the top one first.
     pub fn hit(&self, x: f32, y: f32) -> Option<(usize, usize)> {
-        let spot = self.spots.iter().rev().find(|s| s.form.covers(x, y))?;
+        let spot = self.spot(x, y)?;
         Some((spot.mark as usize, spot.row as usize))
+    }
+
+    /// The form that answers to the pointer at the point.
+    pub fn form_at(&self, x: f32, y: f32) -> Option<&Form> {
+        self.spot(x, y).map(|s| &s.form)
+    }
+
+    fn spot(&self, x: f32, y: f32) -> Option<&Spot> {
+        self.spots.iter().rev().find(|s| s.form.covers(x, y))
     }
 }
 
@@ -1120,11 +1129,19 @@ impl Painter<'_> {
     }
 }
 
-/// The shapes of `plot` at `width` px.
-pub fn layout_plot(plot: &Plot, width: f32, look: &PlotLook) -> Result<Scene, String> {
+/// The shapes of `plot` at `width` px. `height` is for a plot that sets none.
+pub fn layout_plot(
+    plot: &Plot,
+    width: f32,
+    height: Option<f32>,
+    look: &PlotLook,
+) -> Result<Scene, String> {
     let set = &plot.settings;
     let width = set.width.unwrap_or(width).min(width).max(MIN_SIZE);
-    let height = plot.height();
+    let height = match (set.height, height) {
+        (None, Some(height)) => height.clamp(MIN_SIZE, MAX_SIZE),
+        _ => plot.height(),
+    };
     let colors = ColorScale::new(plot, look)?;
 
     let mut axes = Vec::with_capacity(2);
@@ -1194,7 +1211,11 @@ pub fn layout_plot(plot: &Plot, width: f32, look: &PlotLook) -> Result<Scene, St
         draw_axes(&mut paint, plot, sx, sy);
     }
     for (i, m) in plot.marks.iter().enumerate() {
+        let start = paint.scene.shapes.len();
         draw_mark(&mut paint, i, m, [sx, sy], [&xs[i], &ys[i]], &colors)?;
+        // The texts of a mark go over all its forms, so they paint together.
+        let is_text = |s: &Shape| matches!(s.form, Form::Text { .. });
+        paint.scene.shapes[start..].sort_by_key(is_text);
     }
     Ok(paint.scene)
 }
@@ -1784,7 +1805,7 @@ mod tests {
             marks: vec![mark],
             settings: serde_json::from_str(set).unwrap(),
         };
-        layout_plot(&plot, 600.0, &look()).unwrap()
+        layout_plot(&plot, 600.0, None, &look()).unwrap()
     }
 
     const BARE: &str = r#"{"x":{"show":false},"y":{"show":false},"color":{"legend":false}}"#;
@@ -1886,7 +1907,7 @@ mod tests {
             marks: vec![mark],
             settings: PlotSettings::default(),
         };
-        let e = layout_plot(&plot, 600.0, &look()).unwrap_err();
+        let e = layout_plot(&plot, 600.0, None, &look()).unwrap_err();
         assert_eq!(e, "\"#nope\" is not a color such as #1b6ca8");
     }
 
@@ -1965,7 +1986,7 @@ mod tests {
             marks: vec![mark],
             settings: serde_json::from_str(set).unwrap(),
         };
-        let err = |p: &Plot| layout_plot(p, 600.0, &look()).unwrap_err();
+        let err = |p: &Plot| layout_plot(p, 600.0, None, &look()).unwrap_err();
         let log = plot(sales(), r#"{"x":{"scale":"log"}}"#);
         assert_eq!(
             err(&log),
