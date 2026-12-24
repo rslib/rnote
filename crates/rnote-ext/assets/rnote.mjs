@@ -3,10 +3,13 @@ import { Effect, Context, Layer, Duration, Scope } from "effect";
 export { Effect, Context, Layer, Scope };
 export { bar, rect, line, dot, text, rule, partition } from "rnote:marks";
 
-/** Works only in a canvas block, which has its own `rnote` module. */
-export function state() {
-  throw new Error("state works only in a canvas block");
-}
+/** These work only in a canvas block, which has its own `rnote` module. */
+const onlyInCanvas = (name) => () => {
+  throw new Error(`${name} works only in a canvas block`);
+};
+export const state = onlyInCanvas("state");
+export const flamegraph = onlyInCanvas("flamegraph");
+export const sunburst = onlyInCanvas("sunburst");
 
 const RESERVED_BLOCKS = new Set(["mermaid", "query", "base", "typst", "canvas"]);
 

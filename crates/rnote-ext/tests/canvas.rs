@@ -459,6 +459,115 @@ async fn partition_gives_boxes_and_keeps_its_tree() {
     assert_eq!(num(&mark.y2)[..2], [1.0, 2.0]);
 }
 
+const STACKS: &str = r#"
+const stacks = [
+  { stack: "main;read;copy", n: 30, kind: "io" },
+  { stack: "main;read;parse", n: 10, kind: "cpu" },
+  { stack: "main;solve", n: 60, kind: "cpu" },
+];
+"#;
+
+fn row_of(plot: &Plot, text: &str) -> u32 {
+    let names = names(&plot.marks[0].text);
+    let at = names.iter().position(|n| n.starts_with(text));
+    at.unwrap_or_else(|| panic!("no {text} in {names:?}")) as u32
+}
+
+#[tokio::test]
+async fn a_flamegraph_zooms_to_a_box_and_back_and_keeps_its_colors() {
+    let mut c = canvas(&[]);
+    let call = r#"flamegraph(stacks, { path: "stack", value: "n", fill: "kind" })"#;
+    c.rt.run(1, format!("{STACKS}canvas.plot({call});"));
+    let (seq, plot) = c.plot().await;
+    let fills = names(&plot.marks[0].fill);
+    let fill =
+        |plot: &Plot, text: &str| names(&plot.marks[0].fill)[row_of(plot, text) as usize].clone();
+    assert_eq!(fills.len(), 6);
+    // Of the 100 samples, 70 are `cpu`. In `read`, 30 of 40 are `io`.
+    assert_eq!(
+        ["all", "main", "read", "copy", "solve"].map(|n| fill(&plot, n)),
+        ["cpu", "cpu", "io", "io", "cpu"]
+    );
+    assert_eq!(plot.settings.height, Some(100.0));
+    let domain = |plot: &Plot| format!("{:?} {:?}", plot.settings.x.domain, plot.settings.y.domain);
+    assert_eq!(
+        domain(&plot),
+        "Some(Range([0.0, 1.0])) Some(Range([4.0, 0.0]))"
+    );
+
+    let row = row_of(&plot, "read");
+    c.rt.click(1, PlotSpot { seq, mark: 0, row });
+    let (seq, zoomed) = c.plot().await;
+    assert_eq!(
+        domain(&zoomed),
+        "Some(Range([0.6, 1.0])) Some(Range([4.0, 0.0]))"
+    );
+    assert_eq!(
+        ["all", "main", "read"].map(|n| fill(&zoomed, n)),
+        ["#line", "#line", "io"]
+    );
+    assert_eq!(zoomed.settings.color, plot.settings.color);
+    let spot = PlotSpot {
+        seq,
+        mark: 0,
+        row: row_of(&zoomed, "copy"),
+    };
+    c.rt.tip(1, spot);
+    match c.next().await {
+        CanvasEvent::Tip { text, .. } => {
+            assert_eq!(text.unwrap(), "copy\n30, 30.0% of all\n75.0% of read");
+        }
+        other => panic!("{other:?}"),
+    }
+    c.rt.click(
+        1,
+        PlotSpot {
+            seq,
+            mark: 0,
+            row: row_of(&zoomed, "all"),
+        },
+    );
+    assert_eq!(domain(&c.plot().await.1), domain(&plot));
+}
+
+#[tokio::test]
+async fn a_sunburst_goes_in_by_a_part_and_out_by_the_middle() {
+    let mut c = canvas(&[]);
+    let call = r#"sunburst(stacks, { path: "stack", value: "n" })"#;
+    c.rt.run(
+        1,
+        format!("{STACKS}canvas.plot({call}, {{ height: 200 }});"),
+    );
+    let (seq, plot) = c.plot().await;
+    assert!(plot.settings.polar);
+    assert_eq!(plot.settings.height, Some(200.0));
+    c.rt.click(
+        1,
+        PlotSpot {
+            seq,
+            mark: 0,
+            row: row_of(&plot, "read"),
+        },
+    );
+    let (seq, zoomed) = c.plot().await;
+    let mut seen = names(&zoomed.marks[0].text);
+    seen.sort();
+    assert_eq!(seen, ["copy", "parse", "read"]);
+    c.rt.click(
+        1,
+        PlotSpot {
+            seq,
+            mark: 0,
+            row: row_of(&zoomed, "read"),
+        },
+    );
+    let (_, out) = c.plot().await;
+    assert_eq!(names(&out.marks[0].text).len(), 5, "main and all under it");
+    let none = r#"canvas.plot(flamegraph([], { path: "stack", value: "n" }));"#;
+    c.rt.run(2, none.into());
+    assert_eq!(c.plot().await.1.marks.len(), 0);
+}
+
 #[tokio::test]
 async fn an_extension_can_use_lib_and_its_marks_but_not_state() {
     let files = Arc::new(files(&[(

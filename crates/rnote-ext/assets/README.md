@@ -4,7 +4,9 @@
 - `rnote.mjs`: embedded SDK module exposed as `"rnote"`.
 - `effect-canvas.mjs`: the same `effect` with `Stream`, `SubscriptionRef` and `Scheduler`, for canvas blocks. Built with `esbuild 0.28.2`.
 - `marks.mjs`: the marks of a plot, such as `bar`. Both runtimes load it.
-- `canvas.mjs`: the script side of canvas blocks: their fibers, `state` and `canvas.plot`.
+- `state.mjs`: `state` of a canvas block.
+- `views.mjs`: `flamegraph` and `sunburst`, made from `partition`, `rect` and `state`.
+- `canvas.mjs`: the script side of canvas blocks: their fibers and `canvas.plot`.
 - `rnote.d.ts`: TypeScript declarations for `"rnote"`.
 
 ## Rebuilding `effect.mjs`

@@ -2,6 +2,8 @@
 
 import { Cause, Effect, Exit, Scheduler, Stream, SubscriptionRef } from "effect";
 import * as marks from "rnote:marks";
+import { refOf, state } from "rnote:state";
+import { flamegraph, sunburst } from "rnote:views";
 import { toEffect, Vault } from "rnote:sdk";
 
 const native = globalThis.__rnote_canvas;
@@ -73,7 +75,8 @@ class BlockScheduler extends Scheduler.MixedScheduler {
 function fail(block, error) {
   if (block.dead) return;
   const isError = error instanceof Error;
-  const message = isError ? error.message : typeof error === "string" ? error : String(error);
+  // QuickJS throws null when there is no memory left for the error.
+  const message = isError ? error.message : error === null ? "out of memory" : String(error);
   native.error(block.id, message || "the block failed", isError ? String(error.stack ?? "") : "");
 }
 
@@ -90,53 +93,6 @@ function fork(block, effect, done) {
 }
 
 const interrupt = (fiber) => fiber.unsafeInterruptAsFork(fiber.id());
-
-const REF = Symbol("ref");
-
-const freeze = (value) => {
-  for (const v of Object.values(value)) if (Array.isArray(v)) Object.freeze(v);
-  return Object.freeze(value);
-};
-
-/** An object whose fields draw again when they change. */
-export function state(init) {
-  if (init === null || typeof init !== "object" || Array.isArray(init)) {
-    throw new TypeError("state needs an object, such as state({ picked: null })");
-  }
-  const ref = Effect.runSync(SubscriptionRef.make(freeze({ ...init })));
-  const now = () => Effect.runSync(SubscriptionRef.get(ref));
-  return new Proxy(Object.create(null), {
-    get: (_, key) => (key === REF ? ref : now()[key]),
-    has: (_, key) => key === REF || key in now(),
-    ownKeys: () => Reflect.ownKeys(now()),
-    getOwnPropertyDescriptor: (_, key) => {
-      const value = now();
-      if (!(key in value)) return undefined;
-      return { value: value[key], enumerable: true, configurable: true, writable: true };
-    },
-    set: (_, key, value) => {
-      const old = now();
-      if (!(key in old)) {
-        throw new TypeError(
-          `state has no field "${String(key)}". It has ${Object.keys(old).join(", ")}`,
-        );
-      }
-      if (!Object.is(old[key], value)) {
-        Effect.runSync(SubscriptionRef.set(ref, freeze({ ...old, [key]: value })));
-      }
-      return true;
-    },
-    deleteProperty: () => {
-      throw new TypeError("a field of state cannot be deleted");
-    },
-  });
-}
-
-state.ref = (s) => {
-  const ref = s?.[REF];
-  if (!ref) throw new TypeError("state.ref needs what state() gave");
-  return ref;
-};
 
 const isRef = (v) =>
   v !== null && typeof v === "object" && SubscriptionRef.SubscriptionRefTypeId in v;
@@ -263,29 +219,33 @@ function redraw(block) {
 }
 
 function canvasOf(block) {
-  return Object.freeze({
-    plot(source, ...rest) {
-      const ref = isRef(source) ? source : (isMark(source) ? null : source?.[REF]) ?? null;
-      if (block.live) interrupt(block.live.fiber);
-      block.live = null;
-      block.plots += 1;
-      if (!ref) {
-        if (typeof rest[0] === "function") {
-          throw new TypeError("canvas.plot(state, draw) needs what state() gave, or a SubscriptionRef");
-        }
-        show(block, source, rest[0]);
-        return;
+  const plot = (source, ...rest) => {
+    // A plot from a function can bring its own state, as `flamegraph` does.
+    if (typeof source?.draw === "function" && !refOf(source)) {
+      const { state: own, draw: fn, ...settings } = source;
+      return plot(own, fn, { ...settings, ...rest[0] });
+    }
+    const ref = isRef(source) ? source : refOf(source);
+    if (block.live) interrupt(block.live.fiber);
+    block.live = null;
+    block.plots += 1;
+    if (!ref) {
+      if (typeof rest[0] === "function") {
+        throw new TypeError("canvas.plot(state, draw) needs what state() gave, or a SubscriptionRef");
       }
-      const [fn, settings] = rest;
-      if (typeof fn !== "function") {
-        throw new TypeError("canvas.plot(state, draw) needs a draw function");
-      }
-      const watch = Stream.runForEach(ref.changes, () => Effect.sync(() => redraw(block)));
-      block.live = { ref, fn, settings, fiber: null };
-      redraw(block);
-      block.live.fiber = fork(block, watch);
-    },
-  });
+      show(block, source, rest[0]);
+      return;
+    }
+    const [fn, settings] = rest;
+    if (typeof fn !== "function") {
+      throw new TypeError("canvas.plot(state, draw) needs a draw function");
+    }
+    const watch = Stream.runForEach(ref.changes, () => Effect.sync(() => redraw(block)));
+    block.live = { ref, fn, settings, fiber: null };
+    redraw(block);
+    block.live.fiber = fork(block, watch);
+  };
+  return Object.freeze({ plot });
 }
 
 function stop(id) {
@@ -307,6 +267,8 @@ const inScope = [
   marks.text,
   marks.rule,
   marks.partition,
+  flamegraph,
+  sunburst,
   Vault,
   Effect,
   Stream,

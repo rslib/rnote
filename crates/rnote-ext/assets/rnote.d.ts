@@ -340,7 +340,10 @@ declare module "rnote" {
   export type Channel<R, V = PlotValue> =
     | { [K in keyof R]-?: R[K] extends V ? K : never }[keyof R]
     | ((row: R, index: number) => V);
-  /** A `#` color, or a channel whose values get colors. */
+  /**
+   * A color such as `#1b6ca8`, a color of the theme (`#ink`, `#muted`, `#line`, `#paper`),
+   * or a channel whose values get colors.
+   */
   export type PlotPaint<R> = Channel<R> | `#${string}`;
   type Position<R, V = PlotValue> = Channel<R, V> | number;
   type RowHandler<R> = (
@@ -482,9 +485,32 @@ declare module "rnote" {
   };
 
   export type Drawn = Marks | ({ marks: Marks } & PlotSettings);
+  /** A plot that brings its own state. */
+  export type LivePlot<S = any> = {
+    state: State<S> | SubscriptionRef.SubscriptionRef<S>;
+    draw: (now: any) => Drawn;
+  } & PlotSettings;
+
+  type TreeOptions<R> = {
+    path: Channel<R, string>;
+    value: Channel<R, number>;
+    /** The kind of a row. A box gets the color of most of its rows. */
+    fill?: Channel<R>;
+  } & PlotSettings;
+  /** A flamegraph with the root on top. A click on a box zooms to it. */
+  export function flamegraph<R>(
+    rows: readonly R[],
+    options: TreeOptions<R>,
+  ): LivePlot;
+  /** Rings around the root. A click on a part zooms in, and one on the middle zooms out. */
+  export function sunburst<R>(
+    rows: readonly R[],
+    options: TreeOptions<R>,
+  ): LivePlot;
+
   /** The `canvas` that a canvas block has. */
   export interface Canvas {
-    plot(marks: Marks, settings?: PlotSettings): void;
+    plot(marks: Marks | LivePlot, settings?: PlotSettings): void;
     plot<S>(
       state: State<S>,
       draw: (now: Readonly<Frozen<S>>) => Drawn,

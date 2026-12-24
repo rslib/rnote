@@ -964,6 +964,8 @@ struct ColorScale {
     other: u32,
     range: Option<(f64, f64)>,
     ramp: Vec<u32>,
+    /// The colors of the theme by name.
+    theme: [(&'static str, u32); 4],
 }
 
 impl ColorScale {
@@ -1009,12 +1011,19 @@ impl ColorScale {
             other: look.muted,
             range,
             ramp: custom.unwrap_or_else(|| look.ramp.clone()),
+            theme: [
+                ("#ink", look.ink),
+                ("#muted", look.muted),
+                ("#line", look.hairline),
+                ("#paper", look.paper),
+            ],
         })
     }
 
     fn name(&self, name: &str) -> Result<u32, String> {
         if name.starts_with('#') {
-            return hex(name);
+            let theme = self.theme.iter().find(|(n, _)| *n == name);
+            return theme.map_or_else(|| hex(name), |(_, color)| Ok(*color));
         }
         let at = self.names.at.get(name).copied().unwrap_or(NONE);
         // A color never stands for two names, so the names past the list share one gray.
@@ -1644,7 +1653,12 @@ fn label_area(
             let room = if whole {
                 2.0 * depth
             } else {
-                depth.min(arc.max(depth))
+                // Level text runs along the ring at the top and across it at the sides.
+                let (sin, cos) = (mx * TAU).sin_cos();
+                let (sin, cos) = (sin.abs() as f32, cos.abs() as f32);
+                let across = (depth - FONT * cos) / sin.max(1e-3);
+                let bend = 2.0 * (2.0 * (my * f.radius()) as f32 * (depth - FONT).max(0.0)).sqrt();
+                across.min(arc.min(bend) / cos.max(1e-3))
             };
             if !whole && arc < FONT * 1.3 {
                 return;
@@ -1902,6 +1916,11 @@ mod tests {
         let s = scene(mark.clone(), BARE);
         let fills: Vec<u32> = s.shapes.iter().map(|s| s.fill.unwrap().rgb).collect();
         assert_eq!(fills, [0x102030, 0xAABBCC, 0x102030, 0xAABBCC]);
+        mark.fill = text(&["#ink", "#muted", "#line", "#paper"]);
+        let s = scene(mark.clone(), BARE);
+        let fills: Vec<u32> = s.shapes.iter().map(|s| s.fill.unwrap().rgb).collect();
+        let l = look();
+        assert_eq!(fills, [l.ink, l.muted, l.hairline, l.paper]);
         mark.fill = text(&["#nope", "#abc", "#abc", "#abc"]);
         let plot = Plot {
             marks: vec![mark],

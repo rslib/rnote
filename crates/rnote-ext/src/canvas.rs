@@ -26,12 +26,15 @@ use crate::runtime::{
 use crate::ts::strip_typescript_module;
 
 const EFFECT: &str = include_str!("../assets/effect-canvas.mjs");
+const STATE: &str = include_str!("../assets/state.mjs");
+const VIEWS: &str = include_str!("../assets/views.mjs");
 const CANVAS: &str = include_str!("../assets/canvas.mjs");
 /// `rnote` in a canvas block: the SDK, with a `state` that works.
-const RNOTE: &str = r#"export * from "rnote:sdk"; export { state } from "rnote:canvas";"#;
+const RNOTE: &str = r#"export * from "rnote:sdk";
+export { state } from "rnote:state"; export { flamegraph, sunburst } from "rnote:views";"#;
 /// The names that a block has with no import, in the order of `inScope` in `canvas.mjs`.
-const SCOPE: &str = "canvas, state, bar, rect, line, dot, text, rule, partition, Vault, Effect, \
-                     Stream, SubscriptionRef";
+const SCOPE: &str = "canvas, state, bar, rect, line, dot, text, rule, partition, \
+                     flamegraph, sunburst, Vault, Effect, Stream, SubscriptionRef";
 
 /// How long a script runs before it gives way. The wait for a note or the network is free.
 const TURN: Duration = Duration::from_secs(2);
@@ -414,6 +417,8 @@ fn describe(e: CaughtError, block: u64) -> String {
             let message = e.message().unwrap_or_else(|| "the block failed".into());
             locate(&message, &e.stack().unwrap_or_default(), block)
         }
+        // QuickJS throws null when there is no memory left for the error.
+        CaughtError::Value(v) if v.is_null() => "out of memory".into(),
         CaughtError::Value(v) => match v.as_string().map(|s| s.to_string()) {
             Some(Ok(text)) => text,
             _ => "the block failed".into(),
@@ -574,6 +579,8 @@ impl Engine {
                 ("effect", EFFECT),
                 ("rnote", RNOTE),
                 ("rnote:sdk", RNOTE_SDK),
+                ("rnote:state", STATE),
+                ("rnote:views", VIEWS),
                 ("rnote:canvas", CANVAS),
             ],
         };
