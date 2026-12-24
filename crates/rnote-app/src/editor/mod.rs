@@ -8,6 +8,7 @@ pub(crate) mod canvas;
 pub(crate) mod custom_blocks;
 mod find;
 pub(crate) mod highlights;
+mod lanes;
 mod layout;
 mod markdown_edit;
 pub(crate) mod math_render;
@@ -1603,7 +1604,9 @@ impl EditorView {
             adds_notes: true,
         };
         let mut block = self.block_cache.get(&self.blocks, lang, source, &ctx)?;
-        if let RenderedBlock::Table { expanded, .. } = &mut block {
+        if let RenderedBlock::Table { expanded, .. } | RenderedBlock::Lanes { expanded, .. } =
+            &mut block
+        {
             *expanded = self.tables.expanded.contains(source);
         }
         let extra = (custom_blocks::rendered_height(&block) + EMBED_GAP) as u32;
@@ -3824,7 +3827,7 @@ fn build_overlays(
         };
         let table = match &ov {
             Overlay::CustomBlock {
-                block: b @ RenderedBlock::Table { .. },
+                block: b @ (RenderedBlock::Table { .. } | RenderedBlock::Lanes { .. }),
                 fence_start,
                 y,
                 ..
@@ -3935,6 +3938,7 @@ fn build_overlays(
                 let table = table.map(|(editing, naming, shown, previews)| {
                     let v = view.clone();
                     custom_blocks::TableUi {
+                        id: (view.entity_id(), fence_start),
                         act: Rc::new(move |action, window, cx| {
                             v.update(cx, |this, cx| {
                                 this.table_action(fence_start, action, window, cx);

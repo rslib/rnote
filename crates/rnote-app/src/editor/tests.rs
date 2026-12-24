@@ -5628,3 +5628,145 @@ fn a_new_note_shows_all_the_rows_of_a_long_table(cx: &mut TestAppContext) {
     draw(cx);
     assert!(cx.debug_bounds("block-row-11").is_some());
 }
+
+/// Presses on `from`, moves to `to` and lets go there.
+fn drag(from: &'static str, to: &'static str, cx: &mut VisualTestContext) {
+    let at = |s: &'static str, cx: &mut VisualTestContext| {
+        cx.debug_bounds(s).unwrap_or_else(|| panic!("no {s}"))
+    };
+    let (start, end) = (at(from, cx).center(), at(to, cx).center());
+    cx.simulate_mouse_down(start, MouseButton::Left, Modifiers::default());
+    let near = start + point(px(6.0), px(0.0));
+    for spot in [near, end] {
+        cx.simulate_mouse_move(spot, MouseButton::Left, Modifiers::default());
+        draw(cx);
+    }
+    cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+    draw(cx);
+}
+
+fn lane_titles(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> String {
+    let RenderedBlock::Lanes { board, .. } = custom_blocks(view, cx).remove(0).1 else {
+        panic!("a board");
+    };
+    let lanes = board.titles().into_iter();
+    let lanes = lanes.map(|(value, cards)| format!("{value}: {}", cards.join(" ")));
+    lanes.collect::<Vec<_>>().join(" | ")
+}
+
+#[gpui_kit::test]
+fn a_card_dropped_on_a_lane_writes_its_property(cx: &mut TestAppContext) {
+    let src = "x\n```query\nboard: status\n```\ny";
+    let (view, cx) = open_in_root(cx, src);
+    let log = events(&view, cx);
+    let taken = || std::mem::take(&mut *log.borrow_mut());
+    let notes = vec![query_note("A.md", "todo"), query_note("B.md", "doing")];
+    provide_notes(&view, notes, 1, cx);
+    assert_eq!(lane_titles(&view, cx), "todo: A | doing: B | done: ");
+
+    drag("card-0-0", "lane-2", cx);
+    assert_eq!(taken(), [set_cell("A.md", "status", "todo", "done")]);
+    drag("card-0-0", "lane-1", cx);
+    let own_word = set_cell("A.md", "status", "todo", "doing");
+    assert_eq!(taken(), [own_word], "the lane keeps the word of the notes");
+    drag("card-0-0", "lane-0", cx);
+    assert_eq!(taken(), [], "its own lane changes nothing");
+    assert_eq!(text(&view, cx), src, "the source stays hidden");
+
+    let open = |split| EditorEvent::OpenLink {
+        target: "B.md".into(),
+        split,
+    };
+    click_on("card-1-0", Modifiers::default(), cx);
+    click_on("card-1-0", Modifiers::command(), cx);
+    assert_eq!(taken(), [open(false), open(true)]);
+}
+
+#[gpui_kit::test]
+fn a_card_does_not_go_to_another_board(cx: &mut TestAppContext) {
+    let src = "x\n```query\nboard: status\n```\n\n```query\nboard: stage = a, b, c, d\n```\ny";
+    let (view, cx) = open_in_root(cx, src);
+    let log = events(&view, cx);
+    provide_notes(&view, vec![query_note("A.md", "todo")], 1, cx);
+    let RenderedBlock::Lanes { .. } = custom_blocks(&view, cx).remove(1).1 else {
+        panic!("a second board");
+    };
+    // The fourth lane is only in the second board.
+    drag("card-0-0", "lane-3", cx);
+    assert_eq!(*log.borrow(), []);
+}
+
+#[gpui_kit::test]
+fn a_lane_makes_a_note_with_its_value(cx: &mut TestAppContext) {
+    let (view, cx) = open_in_root(cx, "x\n```query\npath:Work/\nboard: status\n```\ny");
+    let log = events(&view, cx);
+    let taken = || std::mem::take(&mut *log.borrow_mut());
+    provide_notes(&view, vec![query_note("Work/A.md", "todo")], 1, cx);
+    for (lane, status) in [("lane-new-0", "todo"), ("lane-new-2", "done")] {
+        click_on(lane, Modifiers::default(), cx);
+        cx.simulate_input("New");
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        let front = format!("---\nstatus: {status}\n---\n");
+        assert_eq!(taken(), [new_row("Work", &front, "New")]);
+        assert!(editor_focused(&view, cx));
+    }
+}
+
+#[gpui_kit::test]
+fn an_empty_board_and_a_lane_of_a_synonym_make_a_note(cx: &mut TestAppContext) {
+    let made = |query: &str, lane: &'static str, cx: &mut TestAppContext| {
+        let (view, cx) = open_in_root(cx, &format!("x\n```query\n{query}\n```\ny"));
+        let log = events(&view, cx);
+        provide_notes(&view, vec![query_note("A.md", "todo")], 1, cx);
+        click_on(lane, Modifiers::default(), cx);
+        cx.simulate_input("New");
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        log.take()
+    };
+    assert_eq!(
+        made("path:Work/\nboard: stage", "lane-new-0", cx),
+        [new_row("Work", "", "New")]
+    );
+    let (view, cx2) = open_in_root(cx, "x\n```query\nprop:stage=idea\nboard: stage\n```\ny");
+    provide_notes(&view, vec![query_note("A.md", "todo")], 1, cx2);
+    assert_eq!(lane_titles(&view, cx2), "idea: ");
+    assert_eq!(
+        made(
+            "path:Work/ prop:status=doing\nboard: status = in-progress",
+            "lane-new-0",
+            cx
+        ),
+        [new_row("Work", "---\nstatus: doing\n---\n", "New")]
+    );
+}
+
+#[gpui_kit::test]
+fn a_long_lane_shows_all_its_cards_on_a_click(cx: &mut TestAppContext) {
+    let (view, cx) = open_in_root(cx, "x\n```query\nboard: status\n```\ny");
+    let notes = (0..300).map(|i| query_note(&format!("N{i:03}.md"), "todo"));
+    provide_notes(&view, notes.collect(), 1, cx);
+    assert!(cx.debug_bounds("card-0-9").is_some());
+    assert!(cx.debug_bounds("card-0-10").is_none());
+    click_on("block-foot", Modifiers::default(), cx);
+    assert!(cx.debug_bounds("card-0-10").is_some());
+    assert!(cx.debug_bounds("card-0-299").is_none(), "out of view");
+}
+
+#[gpui_kit::test]
+fn a_board_of_no_property_or_of_too_many_values_says_so(cx: &mut TestAppContext) {
+    let src = "x\n```query\nboard: tags\n```\n\n```query\nboard: status\n```\ny";
+    let (view, cx) = open_in_root(cx, src);
+    let notes = (0..30).map(|i| query_note(&format!("N{i}.md"), &format!("s{i}")));
+    provide_notes(&view, notes.collect(), 1, cx);
+    let said: Vec<String> = custom_blocks(&view, cx)
+        .into_iter()
+        .map(|(_, block, _)| match block {
+            RenderedBlock::Error(why) => why,
+            other => panic!("an error, got {other:?}"),
+        })
+        .collect();
+    assert!(said[0].contains("\"tags\" is not a property"), "{said:?}");
+    assert!(said[1].contains("has 33 values"), "{said:?}");
+}

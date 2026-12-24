@@ -4110,3 +4110,36 @@ fn the_new_note_line_makes_a_note_that_shows_as_a_row(cx: &mut TestAppContext) {
     let one = std::fs::read_to_string(d.root.join("Work/One.md")).unwrap();
     assert!(one.contains("year: 2024"), "a note with the name stays");
 }
+
+#[gpui_kit::test]
+fn a_card_dropped_on_done_writes_the_note_by_the_task_rules(cx: &mut TestAppContext) {
+    let src = "x\n\n```query\npath:Work/\nboard: status\n```\n";
+    let one = "---\nstatus: todo\n---\n# One\n";
+    let d = dir_vault(&[("Tasks.md", src), ("Work/One.md", one)], cx);
+    std::fs::create_dir_all(d.root.join("Work")).unwrap();
+    let file = d.root.join("Work/One.md");
+    std::fs::write(&file, one).unwrap();
+    d.ws.update(cx, |w, cx| w.open_note("Tasks.md", cx));
+    draw(d.w, cx);
+    draw(d.w, cx);
+    fake_engine(&d, None, cx);
+    let vcx = &mut VisualTestContext::from_window(d.w.into(), cx);
+    redraw(vcx);
+    let card = vcx.debug_bounds("card-0-0").expect("the card").center();
+    let done = vcx.debug_bounds("lane-2").expect("the lane").center();
+    let left = gpui_kit::MouseButton::Left;
+    vcx.simulate_mouse_down(card, left, Default::default());
+    vcx.simulate_mouse_move(
+        card + gpui_kit::point(px(6.0), px(0.0)),
+        left,
+        Default::default(),
+    );
+    redraw(vcx);
+    vcx.simulate_mouse_move(done, left, Default::default());
+    redraw(vcx);
+    vcx.simulate_mouse_up(done, left, Default::default());
+    wait(&d, cx, "the write", |_| {
+        let text = std::fs::read_to_string(&file).unwrap();
+        text.contains("status: done\n") && text.contains("closed: ")
+    });
+}

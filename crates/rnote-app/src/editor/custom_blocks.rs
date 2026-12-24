@@ -12,14 +12,14 @@ use std::sync::{Arc, OnceLock};
 use gpui_kit::component::input::{Enter, Escape, IndentInline, Input, InputState, OutdentInline};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, BorderStyle, Bounds, ContentMask, CursorStyle, Entity, Hsla, MouseButton,
-    MouseDownEvent, PathBuilder, Pixels, Point, SharedString, Window, canvas, div, img, point, px,
-    quad, transparent_black,
+    AnyElement, App, BorderStyle, Bounds, ContentMask, CursorStyle, Entity, EntityId, Hsla,
+    MouseButton, MouseDownEvent, PathBuilder, Pixels, Point, SharedString, Window, canvas, div,
+    img, point, px, quad, transparent_black,
 };
 use rnote_core::{
     CustomBlockOutput, DiagramEdge, DiagramNode, EdgeStyle, MermaidLayout, NewRow, NodeShape,
-    PREVIEW_COLUMN, QueryFilter, QueryNote, QueryRow, ShapeKind, evaluate_query_counted,
-    is_property_column, layout_mermaid, new_row, parse_query_spec,
+    PREVIEW_COLUMN, QueryFilter, QueryNote, QueryRow, ShapeKind, evaluate_query,
+    evaluate_query_counted, is_property_column, layout_mermaid, new_row, parse_query_spec,
 };
 use rnote_pdf::{HighlightColor, HighlightKind};
 use tokio::sync::mpsc::UnboundedSender;
@@ -27,6 +27,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::blocks;
 use super::canvas::{self, CanvasBlock, Canvases};
 use super::highlights::{Highlights, HighlightsData};
+use super::lanes::LaneBoard;
 use super::previews::Preview;
 use crate::board_view::{arrow_head, shape_polylines};
 use crate::pdf_view::swatch;
@@ -38,16 +39,16 @@ const CACHE_CAP: usize = 128;
 const MERMAID_MIN_H: f32 = 80.0;
 const MERMAID_MAX_H: f32 = 360.0;
 const MERMAID_PAD: f32 = 12.0;
-const HEAD_H: f32 = 26.0;
+pub(super) const HEAD_H: f32 = 26.0;
 pub(super) const ROW_H: f32 = 24.0;
-const FOOT_H: f32 = 24.0;
+pub(super) const FOOT_H: f32 = 24.0;
 /// A row of a table with a `preview` column, and the gap around its picture.
 const PREVIEW_ROW_H: f32 = 56.0;
 const PREVIEW_PAD: f32 = 4.0;
 /// The hairline over a table's head.
 const TABLE_LINE: f32 = 1.0;
 /// The most table rows a block draws.
-const TABLE_ROWS: usize = 10;
+pub(super) const TABLE_ROWS: usize = 10;
 const TYPST_LINE_H: f32 = 18.0;
 const TYPST_PAD: f32 = 12.0;
 const TYPST_HINT_H: f32 = 18.0;
@@ -209,6 +210,12 @@ pub enum RenderedBlock {
         /// What the "New note" line makes; `None` draws no such line.
         new_row: Option<Rc<NewRow>>,
     },
+    /// A query as cards in lanes.
+    Lanes {
+        board: Rc<LaneBoard>,
+        /// Shows all the cards and not only the first ten of a lane.
+        expanded: bool,
+    },
     Typst {
         preview_lines: Vec<String>,
         hint: Option<String>,
@@ -269,8 +276,8 @@ impl BlockRenderer for QueryRenderer {
 
     fn render(&self, _: &str, source: &str, ctx: &BlockContext) -> RenderedBlock {
         let spec = parse_query_spec(source);
-        let (rows, total) = evaluate_query_counted(&spec, ctx.notes);
         if let Some(view) = &spec.view {
+            let rows = evaluate_query(&spec, ctx.notes);
             return match (
                 &ctx.canvases,
                 canvas::view_script(view, &spec.columns, &rows),
@@ -290,6 +297,17 @@ impl BlockRenderer for QueryRenderer {
             files: ctx.truncated.files.filter(lists_files),
             ..ctx.truncated
         };
+        if let Some(by) = &spec.board {
+            let board = LaneBoard::new(&spec, by, ctx.notes, truncated_vault, ctx.adds_notes);
+            return match board {
+                Ok(board) => RenderedBlock::Lanes {
+                    board: Rc::new(board),
+                    expanded: false,
+                },
+                Err(why) => RenderedBlock::Error(why),
+            };
+        }
+        let (rows, total) = evaluate_query_counted(&spec, ctx.notes);
         let new_row = if ctx.adds_notes {
             new_row(&spec, ctx.notes).map(Rc::new)
         } else {
@@ -721,6 +739,7 @@ pub fn rendered_height(block: &RenderedBlock) -> f32 {
             let hint_h = if hint.is_some() { TYPST_HINT_H } else { 0.0 };
             preview_lines.len().max(1) as f32 * TYPST_LINE_H + 2.0 * TYPST_PAD + hint_h
         }
+        RenderedBlock::Lanes { board, expanded } => board.height(*expanded),
         RenderedBlock::Script(output) => script_height(output),
         RenderedBlock::Highlights(h) => {
             let foot = if h.more > 0 { FOOT_H } else { 0.0 };
@@ -806,8 +825,15 @@ pub enum TableAction {
     Edit { path: String, column: usize },
     /// Writes the open cell and closes it, then opens another one for a `step`.
     Commit { step: CellStep },
-    /// A click on the "New note" line.
-    NewRow,
+    /// A click on the "New note" line of a lane; a table has only lane 0.
+    NewRow { lane: usize },
+    /// A card went to the lane of `typed`.
+    Move {
+        path: String,
+        column: String,
+        was: String,
+        typed: String,
+    },
     /// Closes the open cell and writes nothing.
     Cancel,
 }
@@ -825,10 +851,12 @@ pub type TableAct = Rc<dyn Fn(TableAction, &mut Window, &mut App)>;
 /// What makes a query table editable.
 pub struct TableUi {
     pub act: TableAct,
+    /// The editor and the line of the fence.
+    pub id: (EntityId, usize),
     /// The note path and column of the open cell, with its field.
     pub editing: Option<(String, usize, Entity<InputState>)>,
-    /// The field for the name of a new note.
-    pub naming: Option<Entity<InputState>>,
+    /// The lane and the field for the name of a new note.
+    pub naming: Option<(usize, Entity<InputState>)>,
     /// The part of the block in view, in px from its top. Rows outside it are not drawn.
     pub view: Range<f32>,
     /// The pictures of the rows in view, by path.
@@ -893,6 +921,9 @@ pub fn element(
             hint,
             svg_path,
         } => typst_el(frame, preview_lines, hint.as_deref(), svg_path.as_ref(), st),
+        RenderedBlock::Lanes { board, expanded } => {
+            board.element(frame, *expanded, st, table, open)
+        }
         RenderedBlock::Script(output) => script_el(frame, output, st, open),
         RenderedBlock::Highlights(h) => highlights_el(frame, h, st, open),
         // Drawn above, because a click on a plot can mean something else than an edit.
@@ -1024,7 +1055,7 @@ fn value_cell(st: &BlockStyle, text: &str) -> gpui_kit::Div {
 }
 
 /// `text` without line breaks, which would grow a row past its height.
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     text.replace(['\n', '\r'], " ")
 }
 
@@ -1079,7 +1110,7 @@ pub(super) fn empty_row(st: &BlockStyle, text: &'static str) -> gpui_kit::Div {
         .child(text)
 }
 
-fn foot_row(st: &BlockStyle, text: String) -> gpui_kit::Div {
+pub(super) fn foot_row(st: &BlockStyle, text: String) -> gpui_kit::Div {
     small(st)
         .h(px(FOOT_H))
         .flex()
@@ -1089,7 +1120,7 @@ fn foot_row(st: &BlockStyle, text: String) -> gpui_kit::Div {
         .child(text)
 }
 
-fn small(st: &BlockStyle) -> gpui_kit::Div {
+pub(super) fn small(st: &BlockStyle) -> gpui_kit::Div {
     div()
         .font_family(st.ui.clone())
         .text_size(px(SMALL_PX))
@@ -1327,26 +1358,17 @@ fn query_table_el(
     let new_row = adds.then(|| {
         let line = empty_row(st, "").debug_selector(|| "block-new".into());
         match &ui.naming {
-            Some(input) => cell_input(line, input, ui.act.clone(), p),
+            Some((_, input)) => cell_input(line, input, ui.act.clone(), p),
             None => line
                 .child("+ New note")
                 .cursor(CursorStyle::PointingHand)
                 .hover(move |d| d.text_color(fill(p.ink)))
-                .on_mouse_down(MouseButton::Left, run(TableAction::NewRow))
+                .on_mouse_down(MouseButton::Left, run(TableAction::NewRow { lane: 0 }))
                 .into_any_element(),
         }
     });
-    let foot = foot.map(|(text, toggles, expanded)| {
-        if !toggles {
-            return foot_row(st, text);
-        }
-        let more = if expanded { "Show less" } else { "Show all" };
-        foot_row(st, format!("{text} \u{b7} {more}"))
-            .debug_selector(|| "block-foot".into())
-            .cursor(CursorStyle::PointingHand)
-            .hover(move |d| d.text_color(fill(p.ink)))
-            .on_mouse_down(MouseButton::Left, run(TableAction::ToggleRows))
-    });
+    let foot =
+        foot.map(|(text, toggles, expanded)| foot_line(st, text, toggles, expanded, &ui.act));
     frame
         .border_t_1()
         .border_b_1()
@@ -1364,6 +1386,29 @@ fn query_table_el(
         .children(new_row)
         .children(foot)
         .into_any_element()
+}
+
+/// The footer; a click on it shows more or fewer rows when it `toggles`.
+pub(super) fn foot_line(
+    st: &BlockStyle,
+    text: String,
+    toggles: bool,
+    expanded: bool,
+    act: &TableAct,
+) -> gpui_kit::Div {
+    if !toggles {
+        return foot_row(st, text);
+    }
+    let (p, act) = (st.p, act.clone());
+    let more = if expanded { "Show less" } else { "Show all" };
+    foot_row(st, format!("{text} \u{b7} {more}"))
+        .debug_selector(|| "block-foot".into())
+        .cursor(CursorStyle::PointingHand)
+        .hover(move |d| d.text_color(fill(p.ink)))
+        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            act(TableAction::ToggleRows, window, cx);
+            cx.stop_propagation();
+        })
 }
 
 /// The picture of row `row`, or an empty box until it is ready.
@@ -1389,7 +1434,7 @@ fn preview_el(preview: &Preview, row: usize, p: Palette) -> AnyElement {
 }
 
 /// The open cell: a field that Return, Tab and Shift+Tab write and Escape drops.
-fn cell_input(
+pub(super) fn cell_input(
     cell: gpui_kit::Div,
     input: &Entity<InputState>,
     act: TableAct,
@@ -1440,8 +1485,19 @@ fn table_foot(
     expanded: bool,
 ) -> Option<String> {
     let shown = shown_rows(rows_len, expanded);
+    let counts = shown < total || shown > TABLE_ROWS;
+    foot_text(shown, total, truncated_vault, counts)
+}
+
+/// The text of a footer, with how many of `total` show when it `counts`.
+pub(super) fn foot_text(
+    shown: usize,
+    total: usize,
+    truncated_vault: Unread,
+    counts: bool,
+) -> Option<String> {
     let mut parts = Vec::new();
-    if shown < total || shown > TABLE_ROWS {
+    if counts {
         parts.push(format!("Showing {shown} of {total}"));
     }
     if let Some(n) = truncated_vault.notes {
@@ -1810,9 +1866,12 @@ mod tests {
                 adds_notes,
                 ..ctx(&notes, 1)
             };
-            rendered_height(&QueryRenderer.render("query", "prop:status=open", &ctx))
+            let height = |src| rendered_height(&QueryRenderer.render("query", src, &ctx));
+            [height("prop:status=open"), height("board: status")]
         };
-        assert_eq!(table(true) - table(false), ROW_H);
+        let (with, without) = (table(true), table(false));
+        assert_eq!(with[0] - without[0], ROW_H);
+        assert_eq!(with[1] - without[1], ROW_H);
     }
 
     #[test]

@@ -164,6 +164,7 @@ sort: priority
 | `columns:` | The columns: `title`, `path`, `tags` or any property |
 | `sort: key` or `sort: key desc` | The order, by title when left out |
 | `limit: 20` | The most rows, 500 when left out and at most |
+| `board: status` | Shows the rows as [cards in lanes](#a-board-of-a-query) in place of the table |
 | `view: name` | Draws the rows with a [function of `.rnote/lib`](canvas.md#draw-the-rows-of-a-query) in place of the table |
 
 Numbers sort by size, `status` and `priority` in task order, and empty cells go last.
@@ -211,6 +212,49 @@ A `path:` with no `/` at its end counts only when it names a folder that has fil
 rnote refuses a name that the query keeps out, such as `draft 2` for `-draft`.
 A `limit:` can still hide the new row.
 Tables in a board do not have the line.
+
+#### A board of a query
+
+A `board:` line names a property.
+Each value of it is a lane, and each note is a card.
+
+````markdown
+```query
+path:Projects/
+columns: title, priority, deadline
+board: status
+```
+````
+
+| Do | What happens |
+|---|---|
+| Drag a card to another lane | rnote writes the value of that lane to the note |
+| Drag a card to the "No status" lane | rnote removes the property |
+| Click a card, or Cmd+click it | Opens the note, or opens it in a split |
+| Click "+ New note" in a lane | [Makes a note](#new-notes-from-a-table) with the value of that lane |
+
+The first column is the title of a card, and the other columns go under it.
+Cards follow the `sort:` line, so you cannot drag them up or down in a lane.
+
+The "No status" lane shows only when a note has no value.
+A board with no notes and no named lanes, such as `board: stage`, shows one lane, "No stage".
+With `prop:stage=idea` in the query, that lane is `idea`.
+
+If you name no lanes, a board of `status` always shows `todo`, `in-progress` and `done`.
+For other lanes, name the ones that must show when they are empty.
+
+````markdown
+```query
+tag:paper
+board: stage = idea, draft, in review, published
+```
+````
+
+Put a name that has a comma in quotes.
+A note with a value that you did not name still shows, in a lane after the named ones.
+A board shows at most 20 lanes, so a property such as `deadline` can have too many values.
+When a query has a `view:` line too, the view shows and not the board.
+On a whiteboard you can only click a card to open its note.
 
 #### Files in a table
 
