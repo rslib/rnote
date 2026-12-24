@@ -35,6 +35,15 @@ pub struct LaneSpec {
     pub named: Vec<String>,
 }
 
+impl LaneSpec {
+    /// True when the two values go in one lane, such as `doing` and `in-progress` of `status`.
+    pub fn same_lane(&self, a: &str, b: &str) -> bool {
+        a.trim().to_lowercase() == b.trim().to_lowercase()
+            || self.key.eq_ignore_ascii_case("status")
+                && TaskStatus::parse(a).is_some_and(|status| TaskStatus::parse(b) == Some(status))
+    }
+}
+
 /// One value of the property of a [`LaneSpec`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lane {
@@ -179,8 +188,9 @@ pub fn parse_query_spec(src: &str) -> QuerySpec {
         } else if let Some(rest) = strip_directive(line, "view:") {
             spec.view = Some(unquote(rest)).filter(|v| !v.is_empty());
         } else if let Some(rest) = strip_directive(line, "board:") {
-            let (key, named) = rest.split_once('=').unwrap_or((rest, ""));
-            let named = named.split(',').map(unquote);
+            let key = split_unquoted(rest, '=').next().unwrap_or_default();
+            let named = rest.get(key.len() + 1..).unwrap_or_default();
+            let named = split_unquoted(named, ',').map(unquote);
             spec.board = Some(LaneSpec {
                 key: unquote(key),
                 named: named.filter(|v| !v.is_empty()).collect(),
@@ -208,14 +218,11 @@ pub fn evaluate_query(spec: &QuerySpec, notes: &[QueryNote]) -> Vec<QueryRow> {
 }
 
 /// Puts each of `values` in its lane: the named lanes first, then the other values in the
-/// order of a sort, then the lane of the empty ones. No value is left out.
+/// order of a sort, then the lane of the empty ones. No value is left out, and there is
+/// always a lane.
 pub fn lanes(spec: &LaneSpec, values: &[&str]) -> Vec<Lane> {
     let is_status = spec.key.eq_ignore_ascii_case("status");
-    let same = |a: &str, b: &str| {
-        a.trim().to_lowercase() == b.trim().to_lowercase()
-            || is_status
-                && TaskStatus::parse(a).is_some_and(|status| TaskStatus::parse(b) == Some(status))
-    };
+    let same = |a: &str, b: &str| spec.same_lane(a, b);
     let mut out: Vec<Lane> = Vec::new();
     for name in &spec.named {
         if !out.iter().any(|lane| same(&lane.value, name)) {
@@ -244,6 +251,12 @@ pub fn lanes(spec: &LaneSpec, values: &[&str]) -> Vec<Lane> {
                 });
             }
         }
+    }
+    if out.is_empty() {
+        out.push(Lane {
+            value: String::new(),
+            rows: Vec::new(),
+        });
     }
     let key = |lane: &Lane| SortKey::new(&spec.key, &lane.value);
     out[named..].sort_by(|a, b| match (key(a), key(b)) {
@@ -664,6 +677,22 @@ fn strip_directive<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     } else {
         None
     }
+}
+
+/// Splits at each `at` that is not in an item that starts with a quote.
+fn split_unquoted(input: &str, at: char) -> impl Iterator<Item = &str> {
+    let mut quote = None;
+    let mut blank = true;
+    input.split(move |ch: char| {
+        let ends = ch == at && quote.is_none();
+        if quote == Some(ch) {
+            quote = None;
+        } else if blank && (ch == '"' || ch == '\'') {
+            quote = Some(ch);
+        }
+        blank = ends || blank && ch.is_whitespace();
+        ends
+    })
 }
 
 fn tokenize_preserving_quotes(input: &str) -> Vec<String> {
@@ -1288,6 +1317,10 @@ limit: 9999
             board("board: \"my stage\" = first idea, \"Draft\",, final"),
             some("my stage", &["first idea", "Draft", "final"])
         );
+        assert_eq!(
+            board("board: \"a = b\" = \"x, y\", don't, 'p, q' , z"),
+            some("a = b", &["x, y", "don't", "p, q", "z"])
+        );
         assert_eq!(board("board:"), None);
         assert_eq!(board("board: = a"), None);
         assert_eq!(parse_query_spec("board: status").filters, []);
@@ -1327,7 +1360,7 @@ limit: 9999
             lay("score", &[], &["10", "9"]),
             [lane("9", &[1]), lane("10", &[0])]
         );
-        assert_eq!(lay("stage", &[], &[]), []);
+        assert_eq!(lay("stage", &[], &[]), [lane("", &[])]);
     }
 
     #[test]

@@ -5714,6 +5714,32 @@ fn a_lane_makes_a_note_with_its_value(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_empty_board_and_a_lane_of_a_synonym_make_a_note(cx: &mut TestAppContext) {
+    let made = |query: &str, lane: &'static str, cx: &mut TestAppContext| {
+        let (view, cx) = open_in_root(cx, &format!("x\n```query\n{query}\n```\ny"));
+        let log = events(&view, cx);
+        provide_notes(&view, vec![query_note("A.md", "todo")], 1, cx);
+        click_on(lane, Modifiers::default(), cx);
+        cx.simulate_input("New");
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        log.take()
+    };
+    assert_eq!(
+        made("path:Work/\nboard: stage", "lane-new-0", cx),
+        [new_row("Work", "", "New")]
+    );
+    assert_eq!(
+        made(
+            "path:Work/ prop:status=doing\nboard: status = in-progress",
+            "lane-new-0",
+            cx
+        ),
+        [new_row("Work", "---\nstatus: doing\n---\n", "New")]
+    );
+}
+
+#[gpui_kit::test]
 fn a_long_lane_shows_all_its_cards_on_a_click(cx: &mut TestAppContext) {
     let (view, cx) = open_in_root(cx, "x\n```query\nboard: status\n```\ny");
     let notes = (0..300).map(|i| query_note(&format!("N{i:03}.md"), "todo"));

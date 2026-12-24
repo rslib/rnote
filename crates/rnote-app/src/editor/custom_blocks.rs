@@ -18,8 +18,8 @@ use gpui_kit::{
 };
 use rnote_core::{
     CustomBlockOutput, DiagramEdge, DiagramNode, EdgeStyle, MermaidLayout, NewRow, NodeShape,
-    PREVIEW_COLUMN, QueryFilter, QueryNote, QueryRow, ShapeKind, evaluate_query_counted,
-    is_property_column, layout_mermaid, new_row, parse_query_spec,
+    PREVIEW_COLUMN, QueryFilter, QueryNote, QueryRow, ShapeKind, evaluate_query,
+    evaluate_query_counted, is_property_column, layout_mermaid, new_row, parse_query_spec,
 };
 use rnote_pdf::{HighlightColor, HighlightKind};
 use tokio::sync::mpsc::UnboundedSender;
@@ -276,8 +276,8 @@ impl BlockRenderer for QueryRenderer {
 
     fn render(&self, _: &str, source: &str, ctx: &BlockContext) -> RenderedBlock {
         let spec = parse_query_spec(source);
-        let (rows, total) = evaluate_query_counted(&spec, ctx.notes);
         if let Some(view) = &spec.view {
+            let rows = evaluate_query(&spec, ctx.notes);
             return match (
                 &ctx.canvases,
                 canvas::view_script(view, &spec.columns, &rows),
@@ -307,6 +307,7 @@ impl BlockRenderer for QueryRenderer {
                 Err(why) => RenderedBlock::Error(why),
             };
         }
+        let (rows, total) = evaluate_query_counted(&spec, ctx.notes);
         let new_row = if ctx.adds_notes {
             new_row(&spec, ctx.notes).map(Rc::new)
         } else {

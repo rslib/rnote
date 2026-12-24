@@ -140,7 +140,12 @@ impl LaneBoard {
             new_row: adds
                 .then(|| {
                     let mut spec = spec.clone();
-                    if !lane.value.is_empty() {
+                    // The filter `prop:status=doing` already fits the lane `in-progress`.
+                    let fits = spec.filters.iter().any(|f| {
+                        matches!(f, QueryFilter::PropEq(key, value, false)
+                            if key.eq_ignore_ascii_case(&by.key) && by.same_lane(value, &lane.value))
+                    });
+                    if !lane.value.is_empty() && !fits {
                         let is = QueryFilter::PropEq(by.key.clone(), lane.value.clone(), false);
                         spec.filters.push(is);
                     }
@@ -186,7 +191,7 @@ impl LaneBoard {
                 line.start
             }
         });
-        // An empty board still has room for its text or a drop.
+        // An empty lane still has room for a drop.
         ends.fold(HEAD_H + CARD_GAP + self.step(), f32::max)
     }
 
@@ -232,10 +237,6 @@ impl LaneBoard {
             None => foot_row(st, text),
         });
         let frame = frame.font_family(st.ui.clone()).text_size(px(SMALL_PX));
-        if self.lanes.is_empty() {
-            let empty = small(st).px(px(CELL_PAD)).child("No matching notes");
-            return frame.child(empty).children(foot).into_any_element();
-        }
         let n = self.lanes.len() as f32;
         let each = (f32::from(st.width) - LANE_GAP * (n - 1.0)) / n;
         let lane_w = each.max(LANE_MIN_W);
