@@ -470,10 +470,12 @@ async fn the_clean_up_of_a_replaced_block_draws_nothing() {
     let mark = |x: u32| format!(r#"canvas.plot(dot([{{ x: {x}, y: 1 }}], {{ x: "x", y: "y" }}));"#);
     let old = format!(
         "{} yield* Effect.never.pipe(Effect.ensuring(Effect.gen(function* () {{
+            {}
             yield* Effect.yieldNow;
             {}
         }})));",
         mark(1),
+        mark(8),
         mark(9)
     );
     c.rt.run(1, old);
