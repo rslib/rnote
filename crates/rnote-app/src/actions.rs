@@ -70,12 +70,12 @@ pub struct OpenRecent(pub usize);
 #[action(namespace = rnote, no_json)]
 pub struct SelectTab(pub usize);
 
-/// Runs the `app.command` of this name.
+/// Runs the `command` of this name.
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = rnote, no_json)]
 pub struct RunExtCommand(pub String);
 
-/// Opens the `app.pane` of this id.
+/// Opens the `pane` of this id.
 #[derive(Clone, PartialEq, Action)]
 #[action(namespace = rnote, no_json)]
 pub struct OpenExtPane(pub String);

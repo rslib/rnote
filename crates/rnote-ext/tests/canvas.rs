@@ -638,11 +638,12 @@ async fn an_extension_can_use_lib_and_its_marks_but_not_state() {
     };
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     rt.reload_modules(&[module(
-        r#"import { kind, keep } from "lib/sum";
-        export default (app) => {
-            app.block("kind", () => kind());
-            app.block("keep", () => keep());
-        };"#,
+        r#"import { block } from "rnote";
+        import { kind, keep } from "lib/sum";
+        export default function* () {
+            yield* block("kind", () => kind());
+            yield* block("keep", () => keep());
+        }"#,
     )])
     .await
     .unwrap();
@@ -650,7 +651,10 @@ async fn an_extension_can_use_lib_and_its_marks_but_not_state() {
     assert_eq!(format!("{:?}", run("kind").await), "Ok(Text(\"bar\"))");
     let e = run("keep").await.unwrap_err().to_string();
     assert!(e.contains("only in a canvas block"), "{e}");
-    let taken = module("export default (app) => { app.block('canvas', () => ''); };");
+    let taken = module(
+        r#"import { block } from "rnote";
+        export default function* () { yield* block("canvas", () => ""); }"#,
+    );
     let e = rt.reload_modules(&[taken]).await.unwrap_err().to_string();
     assert!(e.contains("give your block another name"), "{e}");
 }

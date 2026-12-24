@@ -426,7 +426,7 @@ pub fn daily_note(
     let title = at.format(&cfg.daily_format);
     let ctx = at.context(&title, cfg.daily_dir.trim_matches('/'));
     let from_template = daily_template_source(root, cfg)
-        .map(|src| render_with(root, &src, &ctx, &prompt_defaults(&src), vars));
+        .map(|src| render_with(&src, &ctx, &prompt_defaults(&src), vars));
     let template_missing = cfg.daily_template.is_some() && from_template.is_none();
     let text = from_template.unwrap_or_else(|| RenderedTemplate {
         text: format!("# {title}\n\n"),
@@ -500,33 +500,21 @@ pub fn unknown_names(
     names.into_inner()
 }
 
-/// Expands `src` with the answers in `prompts`, then each unknown name from `vars` or
-/// else from the `vars` of `.rnote/config.ts` in one QuickJS evaluation.
+/// Expands `src` with the answers in `prompts`, then each unknown name from `vars`.
 pub fn render_with(
-    root: &Path,
     src: &str,
     ctx: &TemplateContext,
     prompts: &HashMap<String, String>,
     vars: &BTreeMap<String, String>,
 ) -> RenderedTemplate {
-    let mut names = unknown_names(src, ctx, prompts);
-    names.retain(|n| !vars.contains_key(n));
-    let resolved = if names.is_empty() {
-        HashMap::new()
-    } else {
-        rnote_core::eval_template_vars(root, &names, ctx).unwrap_or_default()
-    };
-    rnote_core::render_template(src, ctx, prompts, |name| {
-        vars.get(name).or_else(|| resolved.get(name)).cloned()
-    })
+    rnote_core::render_template(src, ctx, prompts, |name| vars.get(name).cloned())
 }
 
 /// The first text of `.rnote/config.ts`.
-pub const CONFIG_STARTER: &str = r#"import { Effect } from "effect";
-import { defineConfig } from "rnote";
+pub const CONFIG_STARTER: &str = r#"import { block, config } from "rnote";
 
-export default defineConfig((app) => {
-  app.block("hello", (source) => Effect.succeed(`Hello, ${source || "rnote"}`));
+export default config(function* () {
+  yield* block("hello", (source) => `Hello, ${source || "rnote"}`);
 });
 "#;
 
@@ -560,8 +548,8 @@ pub fn ensure_config(root: &Path) -> io::Result<PathBuf> {
 mod tests {
     use super::*;
 
-    fn render(root: &Path, src: &str, ctx: &TemplateContext) -> RenderedTemplate {
-        render_with(root, src, ctx, &prompt_defaults(src), &BTreeMap::new())
+    fn render(src: &str, ctx: &TemplateContext) -> RenderedTemplate {
+        render_with(src, ctx, &prompt_defaults(src), &BTreeMap::new())
     }
 
     fn at() -> Stamp {
@@ -887,10 +875,8 @@ mod tests {
 
     #[test]
     fn a_daily_template_renders_with_the_date_a_title_and_a_cursor() {
-        let d = tempfile::tempdir().unwrap();
         let ctx = at().context("2026-12-20", "daily");
         let out = render(
-            d.path(),
             "# {{title}}\n{{date:YYYY/MM}} {{date}} in {{folder}}\n{{?who:me}}\n{{cursor}}\n",
             &ctx,
         );
@@ -903,42 +889,24 @@ mod tests {
 
     #[test]
     fn typed_answers_replace_the_prompt_defaults() {
-        let d = tempfile::tempdir().unwrap();
         let ctx = at().context("t", "");
         let src = "{{?reviewer:alice}} {{?reviewer}} {{?team}}";
-        assert_eq!(render(d.path(), src, &ctx).text, "alice alice ");
+        assert_eq!(render(src, &ctx).text, "alice alice ");
         let answers = HashMap::from([
             ("reviewer".to_string(), "bob".to_string()),
             ("team".to_string(), "red".to_string()),
         ]);
         assert_eq!(
-            render_with(d.path(), src, &ctx, &answers, &BTreeMap::new()).text,
+            render_with(src, &ctx, &answers, &BTreeMap::new()).text,
             "bob bob red"
         );
     }
 
     #[test]
-    fn a_template_asks_config_vars_for_names_it_does_not_know() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::create_dir(d.path().join(".rnote")).unwrap();
-        std::fs::write(
-            d.path().join(".rnote/config.ts"),
-            "export default { vars: { who: () => \"Ray\" } };\n",
-        )
-        .unwrap();
-        let out = render(d.path(), "by {{who}} {{nobody}}", &at().context("t", ""));
-        assert_eq!(out.text, "by Ray {{nobody}}");
-    }
-
-    #[test]
-    fn the_config_starter_loads_as_the_defaults() {
+    fn a_new_config_gets_the_starter_and_an_old_one_stays() {
         let d = tempfile::tempdir().unwrap();
         let path = ensure_config(d.path()).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), CONFIG_STARTER);
-        assert_eq!(
-            rnote_core::load_vault_config(d.path()).unwrap(),
-            VaultConfig::default()
-        );
         std::fs::write(&path, "export default {};\n").unwrap();
         ensure_config(d.path()).unwrap();
         assert_eq!(

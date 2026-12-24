@@ -27,11 +27,7 @@ pub use cite::{
     Citation, Paper, add_pdf_link, cite_ref, is_bib_path, is_plain_cite_key, paper_file_stem,
     paper_note, refresh_paper_note,
 };
-pub use config::{
-    ConfigError, CustomBlockCtx, CustomBlockOutput, RuleDecision, RuleSetConfig, VaultConfig,
-    VaultRulesConfig, eval_custom_block, eval_template_var, eval_template_vars, format_date,
-    load_vault_config, load_vault_config_with_source, load_vault_rules, strip_typescript,
-};
+pub use config::{CustomBlockOutput, VaultConfig, format_date};
 pub use hash::{Hash, hash, hash_reader};
 pub use math::{
     AccentKind, MathExpr, MathNode, MathStyle, MatrixKind, format_inline_math, parse_math,

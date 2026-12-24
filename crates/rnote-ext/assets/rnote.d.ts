@@ -116,12 +116,6 @@ declare module "rnote" {
 
   export type ThemePatch = Record<string, unknown>;
 
-  export interface KeyBindingSpec {
-    key: string;
-    command: string;
-    when?: string;
-  }
-
   export interface DailyNoteInput {
     date: string;
     year: number;
@@ -134,14 +128,6 @@ declare module "rnote" {
   export interface DailyNoteSpec {
     path: string;
     template?: string;
-  }
-
-  export type RuleDecision = "allow" | "ask" | "deny";
-
-  export interface RuleInput {
-    action: string;
-    path: string;
-    agent?: string;
   }
 
   export interface BlockContext {
@@ -293,42 +279,64 @@ declare module "rnote" {
     onAction?: Handler<[action: string, payload: unknown], void>;
   }
 
-  export interface RnoteApp {
-    theme(handler: Handler<[input: ThemeInput], ThemePatch | null | void>): void;
-    keymap(handler: Handler<[], KeyBindingSpec[]>): void;
-    dailyNote(
-      handler: Handler<[input: DailyNoteInput], DailyNoteSpec | null | void>,
-    ): void;
-    attachmentsDir(
-      handler: Handler<[notePath: string], string | null | void>,
-    ): void;
-    rule(handler: Handler<[input: RuleInput], RuleDecision | null | void>): void;
-    block(
-      name: string,
-      handler: Handler<[source: string, ctx: BlockContext], BlockOutput>,
-    ): void;
-    command(
-      name: string,
-      handler: Handler<[ctx: CommandContext], void>,
-    ): void;
-    slash(name: string, handler: Handler<[ctx: CommandContext], string | void>): void;
-    var(name: string, handler: Handler<[ctx: CommandContext], string>): void;
-    on(
-      event: string,
-      handler: Handler<[payload: unknown], unknown>,
-    ): void;
-    panel(id: string, spec: PanelOptions): void;
-    pane(id: string, spec: PaneOptions): void;
-    status(id: string, spec: StatusOptions): void;
+  /** What the parts of a config need. Only a config that loads has it. */
+  export interface Loading {
+    readonly rnote: "Loading";
   }
+  /** Adds itself to the config with `yield*`. */
+  export type Part = Effect.Effect<void, never, Loading>;
+  /** What a config and an extension export. It can yield parts, services and other effects. */
+  export type Setup = () => Generator<any, void, any>;
 
-  export interface PluginDescriptor {
-    id: string;
-    setup: (app: RnoteApp) => void;
+  /** The function that `config.ts` exports. An extension is a plain `function*`. */
+  export function config(setup: Setup): Setup;
+
+  export interface Slot<V, All = readonly V[]> {
+    add(value: V): Part;
+    /** All values as one. */
+    readonly get: Effect.Effect<All>;
   }
+  /**
+   * A named place that configs and extensions add values to. `combine` makes one value of all
+   * of them, and what it throws stops the load. The parts below are made with it.
+   */
+  export function slot<V>(name: string): Slot<V>;
+  export function slot<V, All>(name: string, combine: (all: V[]) => All): Slot<V, All>;
 
-  export function defineConfig(setup: (app: RnoteApp) => void): PluginDescriptor;
-  export function defineExtension(spec: PluginDescriptor): PluginDescriptor;
+  /** Colors by name. The last value of a color wins. */
+  export function theme(
+    values: ThemePatch | Handler<[input: ThemeInput], ThemePatch | null | void>,
+  ): Part;
+  /** Binds a key to `ext:<command>` or to a built-in command, such as `new-note`. */
+  export function key(stroke: string, command: string, options?: { when?: string }): Part;
+  /** The daily note: its folder, name and template, or a function that gives its path. */
+  export function daily(
+    values:
+      | { dir?: string; format?: string; template?: string }
+      | Handler<[input: DailyNoteInput], DailyNoteSpec | null | void>,
+  ): Part;
+  /** The folder of the templates. */
+  export function templates(dir: string): Part;
+  /** The folder of the attachments, or a function that gives the one of a note. */
+  export function attachments(
+    dir: string | Handler<[notePath: string], string | null | void>,
+  ): Part;
+  export function block(
+    name: string,
+    run: Handler<[source: string, ctx: BlockContext], BlockOutput>,
+  ): Part;
+  export function command(name: string, run: Handler<[ctx: CommandContext], void>): Part;
+  export function slash(name: string, run: Handler<[ctx: CommandContext], string | void>): Part;
+  /** The value of `{{name}}` in a template. */
+  export function variable(name: string, run: Handler<[ctx: CommandContext], string>): Part;
+  export function on(
+    event: "note.saved" | "pdf.highlighted",
+    run: Handler<[payload: any], unknown>,
+  ): Part;
+  export function panel(id: string, spec: PanelOptions): Part;
+  export function pane(id: string, spec: PaneOptions): Part;
+  export function status(id: string, spec: StatusOptions): Part;
+
   export function toEffect<Args extends readonly unknown[], R>(
     fn: Handler<Args, R>,
     ...args: Args

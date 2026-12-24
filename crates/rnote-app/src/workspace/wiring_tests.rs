@@ -240,28 +240,39 @@ fn the_config_picks_the_attachments_folder_and_a_broken_one_shows_its_error(
 ) {
     cx.executor().allow_parking();
     let d = dir_vault(&[("A.md", "# A\n")], cx);
-    std::fs::create_dir(d.root.join(".rnote")).unwrap();
-    std::fs::write(
-        d.root.join(".rnote/config.ts"),
-        "export default { attachmentsDir: \"assets/img\" };\n",
-    )
-    .unwrap();
-    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    write_ext_config(&d.root, r#"yield* attachments("assets/img");"#);
+    d.ws.update(cx, |w, cx| {
+        w.open_note("A.md", cx);
+        w.reload_extensions(cx);
+    });
+    wait(&d, cx, "the settings", |cx| {
+        cx.read(|cx| d.vault.read(cx).config.attachments_dir == "assets/img")
+    });
     draw(d.w, cx);
     let ed = editor(&d, 0, "A.md", cx);
     paste(&ed, cx);
+    wait(&d, cx, "the image", |cx| text(&ed, cx).contains("![["));
     assert_eq!(files_in(&d.root.join("assets/img")).len(), 1);
-    assert!(!d.root.join("attachments").exists());
 
-    std::fs::write(d.root.join(".rnote/config.ts"), "export default {\n").unwrap();
+    std::fs::write(
+        d.root.join(".rnote/config.ts"),
+        "export default { attachmentsDir: \"old\" };\n",
+    )
+    .unwrap();
+    d.ws.update(cx, |w, cx| w.reload_extensions(cx));
+    wait(&d, cx, "the error", |cx| {
+        notice(&d, cx).is_some_and(|n| n.contains("config.ts must export one function*"))
+    });
     paste(&ed, cx);
+    wait(&d, cx, "the second image", |cx| {
+        text(&ed, cx).matches("![[").count() == 2
+    });
     assert_eq!(
-        files_in(&d.root.join("attachments")).len(),
-        1,
-        "the defaults"
+        files_in(&d.root.join("assets/img")).len(),
+        2,
+        "the settings before stay"
     );
-    let error = cx.read(|cx| d.vault.read(cx).error.clone()).unwrap();
-    assert!(error.starts_with(".rnote/config.ts:"), "{error}");
+    assert!(!d.root.join("attachments").exists());
 }
 
 #[gpui_kit::test]
@@ -306,6 +317,7 @@ fn the_daily_note_of_today_opens_when_it_is_there(cx: &mut TestAppContext) {
         d.ws.update(cx, |w, cx| w.open_daily_note(window, cx));
     })
     .unwrap();
+    cx.run_until_parked();
     assert_eq!(
         d.ws.read_with(cx, |w, _| w.layout.current().map(str::to_string)),
         Some(today)
@@ -410,17 +422,16 @@ fn the_daily_template_asks_its_prompts_before_the_note_is_made(cx: &mut TestAppC
     cx.executor().allow_parking();
     let d = dir_vault(&[("A.md", "# A\n")], cx);
     std::fs::create_dir_all(d.root.join("templates")).unwrap();
-    std::fs::create_dir_all(d.root.join(".rnote")).unwrap();
-    std::fs::write(
-        d.root.join(".rnote/config.ts"),
-        "export default { dailyTemplate: \"day.md\" };\n",
-    )
-    .unwrap();
     std::fs::write(
         d.root.join("templates/day.md"),
         "# {{title}}\nwith {{?who:me}}\n",
     )
     .unwrap();
+    write_ext_config(&d.root, r#"yield* daily({ template: "day.md" });"#);
+    d.ws.update(cx, |w, cx| w.reload_extensions(cx));
+    wait(&d, cx, "the settings", |cx| {
+        cx.read(|cx| d.vault.read(cx).config.daily_template.is_some())
+    });
     cx.update_window(d.w.into(), |_, window, cx| {
         d.ws.update(cx, |w, cx| w.open_daily_note(window, cx));
     })
@@ -2114,9 +2125,9 @@ fn tab_close_button_and_middle_click_close_tabs(cx: &mut TestAppContext) {
 fn write_summary_config(root: &Path, head: &str) {
     std::fs::create_dir_all(root.join(".rnote")).unwrap();
     let config = format!(
-        r#"import {{ defineConfig }} from "rnote";
-        export default defineConfig((app) => {{
-            app.block("summary", (source, ctx) => ({{
+        r#"import {{ block, config }} from "rnote";
+        export default config(function* () {{
+            yield* block("summary", (source, ctx) => ({{
                 kind: "table",
                 columns: ["{head}"],
                 rows: [[ctx.notePath]],
@@ -2178,14 +2189,15 @@ fn a_config_that_does_not_load_shows_its_error_and_leaves_the_fence_as_code(
     let d = dir_vault(&[("A.md", "x\n```summary\nB\n```\ny")], cx);
     std::fs::create_dir_all(d.root.join(".rnote")).unwrap();
     std::fs::write(d.root.join(".rnote/config.ts"), "export default {\n").unwrap();
-    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    d.ws.update(cx, |w, cx| {
+        w.open_note("A.md", cx);
+        w.reload_extensions(cx);
+    });
     wait(&d, cx, "the config error", |cx| {
-        cx.read(|cx| d.vault.read(cx).error.is_some())
+        notice(&d, cx).is_some_and(|n| n.starts_with("Extensions did not load:"))
     });
     let ed = editor(&d, 0, "A.md", cx);
     assert!(ed.read_with(cx, |e, _| e.script_blocks_in_view().is_empty()));
-    let error = cx.read(|cx| d.vault.read(cx).error.clone()).unwrap();
-    assert!(error.starts_with(".rnote/config.ts:"), "{error}");
 }
 
 #[gpui_kit::test]
@@ -2232,8 +2244,8 @@ fn write_ext_config(root: &Path, setup: &str) {
     std::fs::create_dir_all(root.join(".rnote")).unwrap();
     let config = format!(
         r#"import {{ Effect }} from "effect";
-        import {{ defineConfig, Editor, Ui }} from "rnote";
-        export default defineConfig((app) => {{
+        import {{ attachments, block, command, config, daily, Editor, key, on, pane, slash, theme, Ui, variable }} from "rnote";
+        export default config(function* () {{
             {setup}
         }});"#
     );
@@ -2253,7 +2265,7 @@ fn ext_vault(notes: &[(&str, &str)], setup: &str, cx: &mut TestAppContext) -> Di
     d
 }
 
-const STAMP: &str = r#"app.command("stamp", function* () {
+const STAMP: &str = r#"yield* command("stamp", function* () {
     const ui = yield* Ui;
     yield* ui.notice("stamped");
     const editor = yield* Editor;
@@ -2266,7 +2278,7 @@ fn an_async_config_block_shows_loading_then_its_output(cx: &mut TestAppContext) 
     let d = dir_vault(&[("A.md", "x\n```slow\nbody\n```\ny")], cx);
     write_ext_config(
         &d.root,
-        r#"app.block("slow", (source) => Effect.gen(function* () {
+        r#"yield* block("slow", (source) => Effect.gen(function* () {
             yield* Effect.sleep("300 millis");
             return "done " + source;
         }));"#,
@@ -2301,7 +2313,7 @@ fn an_extension_command_shows_its_notice_and_inserts_at_the_caret(cx: &mut TestA
 fn an_extension_theme_colors_the_palette_until_a_reload_drops_it(cx: &mut TestAppContext) {
     let d = ext_vault(
         &[("A.md", "# A\n")],
-        r##"app.theme(() => ({ paper: "#102030", ink: "nope" }));"##,
+        r##"yield* theme(() => ({ paper: "#102030", ink: "nope" }));"##,
         cx,
     );
     let palette = |cx: &mut TestAppContext| cx.read(|cx| cx.global::<Look>().palette);
@@ -2319,11 +2331,8 @@ fn an_extension_theme_colors_the_palette_until_a_reload_drops_it(cx: &mut TestAp
 fn an_extension_keymap_runs_a_command_and_skips_bad_keys(cx: &mut TestAppContext) {
     let setup = format!(
         r#"{STAMP}
-        app.keymap(() => [
-            {{ key: "cmd-a-b", command: "new-note" }},
-            {{ key: "", command: "open-finder" }},
-            {{ key: "cmd-alt-y", command: "ext:stamp" }},
-        ]);"#
+        yield* key("cmd-a-b", "new-note");
+        yield* key("cmd-alt-y", "ext:stamp");"#
     );
     let d = ext_vault(&[("A.md", "# A\n")], &setup, cx);
     let ed = editor(&d, 0, "A.md", cx);
@@ -2357,7 +2366,7 @@ fn an_extension_keymap_runs_a_command_and_skips_bad_keys(cx: &mut TestAppContext
 fn an_extension_daily_note_picks_the_path(cx: &mut TestAppContext) {
     let d = ext_vault(
         &[("A.md", "# A\n"), ("journal/today.md", "# today\n")],
-        r#"app.dailyNote((input) => ({
+        r#"yield* daily((input) => ({
             path: input.date.length === 10 && typeof input.isWeekend === "boolean"
                 ? "journal/today.md" : "bad.md",
         }));"#,
@@ -2389,11 +2398,11 @@ fn a_failed_reload_keeps_the_commands_and_says_why(cx: &mut TestAppContext) {
 fn saves_and_new_highlights_run_their_hooks(cx: &mut TestAppContext) {
     let d = ext_vault(
         &[("A.md", "# A\n")],
-        r#"app.on("note.saved", function* (e) {
+        r#"yield* on("note.saved", function* (e) {
             const ui = yield* Ui;
             yield* ui.notice("saved " + e.path);
         });
-        app.on("pdf.highlighted", function* (e) {
+        yield* on("pdf.highlighted", function* (e) {
             const ui = yield* Ui;
             yield* ui.notice("marked " + e.pdf + " " + e.highlight.id);
         });"#,
@@ -2420,8 +2429,8 @@ fn saves_and_new_highlights_run_their_hooks(cx: &mut TestAppContext) {
 fn closing_a_vault_keeps_the_extension_look_of_another(cx: &mut TestAppContext) {
     let setup = |paper: &str, command: &str| {
         format!(
-            r#"app.theme(() => ({{ paper: "{paper}" }}));
-            app.keymap(() => [{{ key: "cmd-alt-y", command: "ext:{command}" }}]);"#
+            r#"yield* theme(() => ({{ paper: "{paper}" }}));
+            yield* key("cmd-alt-y", "ext:{command}");"#
         )
     };
     let paper = |cx: &mut TestAppContext| cx.read(|cx| cx.global::<Look>().palette.paper);
@@ -2475,16 +2484,13 @@ fn plain_vault_starts_lazily_without_spawning_ext_runtime(cx: &mut TestAppContex
     std::fs::create_dir_all(&ext_dir).unwrap();
     std::fs::write(
         ext_dir.join("hello.ts"),
-        r#"import { defineExtension, Ui } from "rnote";
-        export default defineExtension({
-            id: "hello",
-            setup: (app) => {
-                app.command("hello", function* () {
-                    const ui = yield* Ui;
-                    yield* ui.notice("hi");
-                });
-            },
-        });"#,
+        r#"import { command, Ui } from "rnote";
+        export default function* () {
+            yield* command("hello", function* () {
+                const ui = yield* Ui;
+                yield* ui.notice("hi");
+            });
+        }"#,
     )
     .unwrap();
     d.ws.update(cx, |w, cx| w.reload_extensions(cx));
@@ -2511,8 +2517,8 @@ fn vault_scripts_wait_for_the_answer_and_ask_again_after_a_change(cx: &mut TestA
     let d = dir_vault(&[("A.md", "# A\n")], cx);
     let script = |name: &str| {
         format!(
-            r#"import {{ defineConfig }} from "rnote";
-            export default defineConfig((app) => {{ app.command("{name}", function* () {{}}); }});"#
+            r#"import {{ command, config }} from "rnote";
+            export default config(function* () {{ yield* command("{name}", function* () {{}}); }});"#
         )
     };
     // Both windows load while there is no script yet, so only the store below answers.
@@ -2647,10 +2653,10 @@ fn watcher_event_reloads_edited_imported_helper_file(cx: &mut TestAppContext) {
     .unwrap();
     std::fs::write(
         rnote.join("config.ts"),
-        r#"import { defineConfig } from "rnote";
+        r#"import { block, config } from "rnote";
         import { greeting } from "./helper";
-        export default defineConfig((app) => {
-            app.block("greet", (source) => greeting(source.trim()));
+        export default config(function* () {
+            yield* block("greet", (source) => greeting(source.trim()));
         });"#,
     )
     .unwrap();
@@ -2720,33 +2726,33 @@ fn ext_command_controls_workspace_layout_and_reads_state(cx: &mut TestAppContext
     std::fs::create_dir_all(d.root.join(".rnote")).unwrap();
     std::fs::write(
         d.root.join(".rnote/config.ts"),
-        r#"import { defineConfig, Workspace, Storage } from "rnote";
-        export default defineConfig((app) => {
-            app.command("read-state", function* () {
+        r#"import { command, config, Storage, Workspace } from "rnote";
+        export default config(function* () {
+            yield* command("read-state", function* () {
                 const ws = yield* Workspace;
                 const storage = yield* Storage;
                 yield* storage.set("snapshot", yield* ws.state());
             });
-            app.command("open-split", function* () {
+            yield* command("open-split", function* () {
                 const ws = yield* Workspace;
                 const storage = yield* Storage;
                 yield* storage.set("before", yield* ws.state());
                 yield* ws.openTab("b.md", { split: "right" });
             });
-            app.command("focus-left", function* () {
+            yield* command("focus-left", function* () {
                 const ws = yield* Workspace;
                 yield* ws.focusPane("left");
             });
-            app.command("close-active", function* () {
+            yield* command("close-active", function* () {
                 const ws = yield* Workspace;
                 yield* ws.closeTab();
             });
-            app.command("toggle-panels", function* () {
+            yield* command("toggle-panels", function* () {
                 const ws = yield* Workspace;
                 yield* ws.toggleSidebar(false);
                 yield* ws.toggleRightPanel(true);
             });
-            app.command("open-missing-pane", function* () {
+            yield* command("open-missing-pane", function* () {
                 const ws = yield* Workspace;
                 yield* ws.openPane("outline");
             });
@@ -2849,10 +2855,10 @@ fn pane_text(d: &Dir, cx: &mut TestAppContext) -> Option<String> {
 #[gpui_kit::test]
 fn extension_pane_opens_renders_and_handles_button_action(cx: &mut TestAppContext) {
     let d = surface_vault(
-        r#"import { defineConfig, Workspace } from "rnote";
-        export default defineConfig((app) => {
+        r#"import { command, config, pane, Workspace } from "rnote";
+        export default config(function* () {
             let count = 0;
-            app.pane("counter", {
+            yield* pane("counter", {
                 title: "Counter",
                 onAction: (action: string) => {
                     if (action === "inc") count += 1;
@@ -2865,7 +2871,7 @@ fn extension_pane_opens_renders_and_handles_button_action(cx: &mut TestAppContex
                     ],
                 }),
             });
-            app.command("open", function* () {
+            yield* command("open", function* () {
                 const ws = yield* Workspace;
                 yield* ws.openPane("counter");
             });
@@ -2906,17 +2912,17 @@ fn extension_pane_opens_renders_and_handles_button_action(cx: &mut TestAppContex
 #[gpui_kit::test]
 fn extension_panel_and_status_manifest_register_for_sides_and_align(cx: &mut TestAppContext) {
     let d = surface_vault(
-        r#"import { defineConfig } from "rnote";
-        export default defineConfig((app) => {
+        r#"import { config, panel, status } from "rnote";
+        export default config(function* () {
             for (const side of ["left", "right", "bottom"] as const) {
-                app.panel(side, {
+                yield* panel(side, {
                     title: side,
                     side,
                     render: () => ({ kind: "text", text: side }),
                 });
             }
-            app.status("l", { align: "left", render: () => ({ kind: "text", text: "l" }) });
-            app.status("r", { render: () => ({ kind: "badge", text: "r" }) });
+            yield* status("l", { align: "left", render: () => ({ kind: "text", text: "l" }) });
+            yield* status("r", { render: () => ({ kind: "badge", text: "r" }) });
         });"#,
         cx,
     );
@@ -2959,10 +2965,10 @@ fn extension_panel_and_status_manifest_register_for_sides_and_align(cx: &mut Tes
 #[gpui_kit::test]
 fn an_extension_pane_with_a_tick_renders_again_on_each_tick(cx: &mut TestAppContext) {
     let d = surface_vault(
-        r#"import { defineConfig } from "rnote";
-        export default defineConfig((app) => {
+        r#"import { config, pane } from "rnote";
+        export default config(function* () {
             let ticks = 0;
-            app.pane("clock", {
+            yield* pane("clock", {
                 title: "Clock",
                 tickMs: 50,
                 onTick: () => {
@@ -3001,11 +3007,11 @@ fn ui_command_from_engine_drives_workspace_layout_and_ext_commands(cx: &mut Test
     std::fs::write(&helper, r#"export const name: string = "hello";"#).unwrap();
     std::fs::write(
         d.root.join(".rnote/config.ts"),
-        r#"import { defineConfig, Ui } from "rnote";
+        r#"import { command, config, pane, Ui } from "rnote";
         import { name } from "./helper";
-        export default defineConfig((app) => {
-            app.pane("counter", { title: "Counter", render: () => "hi" });
-            app.command(name, function* () {
+        export default config(function* () {
+            yield* pane("counter", { title: "Counter", render: () => "hi" });
+            yield* command(name, function* () {
                 const ui = yield* Ui;
                 yield* ui.notice("hello ran");
             });
@@ -3126,10 +3132,10 @@ fn pane_line(d: &Dir, cx: &mut TestAppContext, line: &str) -> bool {
 #[gpui_kit::test]
 fn extension_pane_handles_input_submit_and_pointer_events(cx: &mut TestAppContext) {
     let d = surface_vault(
-        r##"import { defineConfig } from "rnote";
-        export default defineConfig((app) => {
+        r##"import { config, pane } from "rnote";
+        export default config(function* () {
             const log: string[] = ["log"];
-            app.pane("pad", {
+            yield* pane("pad", {
                 title: "Pad",
                 onAction: (action: string, payload: unknown) => {
                     log.push(`${action} ${payload}`);
@@ -3185,9 +3191,9 @@ fn extension_pane_handles_input_submit_and_pointer_events(cx: &mut TestAppContex
 #[gpui_kit::test]
 fn extension_slash_inserts_async_text_into_editor(cx: &mut TestAppContext) {
     let d = surface_vault(
-        r#"import { defineConfig } from "rnote";
-        export default defineConfig((app) => {
-            app.slash("sig", (ctx) => `from ${ctx.notePath}`);
+        r#"import { config, slash } from "rnote";
+        export default config(function* () {
+            yield* slash("sig", (ctx) => `from ${ctx.notePath}`);
         });"#,
         cx,
     );
@@ -3209,10 +3215,10 @@ fn extension_slash_inserts_async_text_into_editor(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn extension_var_and_attachments_dir_resolve_from_runtime(cx: &mut TestAppContext) {
     let d = surface_vault(
-        r#"import { defineConfig } from "rnote";
-        export default defineConfig((app) => {
-            app.var("who", (ctx) => `me in ${ctx.notePath}`);
-            app.attachmentsDir((notePath) =>
+        r#"import { attachments, config, variable } from "rnote";
+        export default config(function* () {
+            yield* variable("who", (ctx) => `me in ${ctx.notePath}`);
+            yield* attachments((notePath) =>
                 notePath === "A.md" ? "media" : "../out");
         });"#,
         cx,
@@ -3255,7 +3261,7 @@ fn extension_var_and_attachments_dir_resolve_from_runtime(cx: &mut TestAppContex
     paste(&ed, cx);
     wait(&d, cx, "the fallback", |cx| text(&ed, cx).contains("![["));
     assert_eq!(files_in(&d.root.join("attachments")).len(), 1);
-    assert!(notice(&d, cx).is_some_and(|n| n.contains("app.attachmentsDir")));
+    assert!(notice(&d, cx).is_some_and(|n| n.starts_with("attachments:")));
 }
 
 /// An engine that reads and writes the files of `root` and names `pdf` as the PDF of every
@@ -4141,5 +4147,20 @@ fn a_card_dropped_on_done_writes_the_note_by_the_task_rules(cx: &mut TestAppCont
     wait(&d, cx, "the write", |_| {
         let text = std::fs::read_to_string(&file).unwrap();
         text.contains("status: done\n") && text.contains("closed: ")
+    });
+}
+
+#[gpui_kit::test]
+fn a_daily_note_asked_before_the_config_loads_goes_to_its_folder(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let d = dir_vault(&[("A.md", "# A\n")], cx);
+    write_ext_config(&d.root, r#"yield* daily({ dir: "journal" });"#);
+    d.w.update(cx, |_, window, cx| {
+        d.ws.update(cx, |w, cx| w.open_daily_note(window, cx));
+    })
+    .unwrap();
+    // The test has no engine, so the notice says where the note goes.
+    wait(&d, cx, "the daily note", |cx| {
+        notice(&d, cx).is_some_and(|n| n.starts_with("Cannot make journal/"))
     });
 }

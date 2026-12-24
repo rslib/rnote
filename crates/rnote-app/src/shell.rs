@@ -1327,7 +1327,7 @@ impl Shell {
         )
     }
 
-    /// The bar of the `app.status` items; none when there are none.
+    /// The bar of the `status` items; none when there are none.
     fn status_bar(&self, p: Palette, cx: &App) -> Option<AnyElement> {
         let items = self.workspace()?.read(cx).ext_statuses();
         if items.is_empty() {
@@ -1388,10 +1388,7 @@ impl Shell {
             return;
         }
         let v = o.vault.read(cx);
-        let hidden = rnote_core::load_vault_config(std::path::Path::new(&v.path))
-            .unwrap_or_default()
-            .attachments_dir;
-        let paths = std::sync::Arc::new(v.files.without_folder(hidden.trim_matches('/')));
+        let paths = std::sync::Arc::new(v.files.without_folder(&v.config.attachments_dir));
         let call = self.engine_call(cx);
         let ws = o.workspace.read(cx);
         let mut commands = commands(ws.current().is_some(), ws.ext_commands());

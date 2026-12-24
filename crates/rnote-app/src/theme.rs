@@ -248,7 +248,7 @@ pub fn clear_ext_patch_for(cx: &mut App, owner: &Path) {
     sync_components(cx);
 }
 
-/// The mode and palette without the patch, as `app.theme` reads them.
+/// The mode and palette without the patch, as `theme` reads them.
 pub fn ext_theme_input(cx: &App) -> (&'static str, Value) {
     let config = user_config(cx);
     let dark_window = cx.global::<Look>().dark_window;

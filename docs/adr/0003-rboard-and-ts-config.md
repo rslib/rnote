@@ -6,7 +6,9 @@ rnote owns its visual board format (`.rboard`) and its vault configuration forma
 - Vault configuration and custom template variables live in one optional `.rnote/config.ts` file (TypeScript, type-stripped and run in a headless QuickJS sandbox).
   Built-in template placeholders (`{{date}}`, `{{date:...}}`, `{{time}}`, `{{title}}`, `{{folder}}`, `{{uuid}}`, `{{cursor}}`, `{{?prompt}}`) work with zero config file.
 - `.rnote/vault.toml` remains a 1-line internal vault UUID so engine startup never boots JS to read an ID.
-  `.rnote/rules.toml` remains supported as a fallback even after Milestone B when `.rnote/config.ts` does not define rules.
+  Agent rules live in `.rnote/rules.toml` until `config.ts` can hold them.
+- `config.ts` has one form, `export default config(function* () { ... })`, and each part is added with `yield*`.
+  A plain `export default { ... }` was dropped because settings, scripts and extensions then needed three engines and three sets of merge rules.
 
 ## Considered options
 
