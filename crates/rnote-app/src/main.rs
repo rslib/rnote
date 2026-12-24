@@ -20,6 +20,7 @@ mod panel;
 mod paths;
 mod pdf_view;
 mod peek;
+mod rules_check;
 mod shell;
 mod shot;
 mod sidebar;
@@ -60,7 +61,7 @@ pub fn write_heap_profile() {
     drop(HEAP.lock().map(|mut h| h.take()));
 }
 
-const USAGE: &str = "usage: rnote [--smoke | --smoke-edit | --smoke-restore | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|moved|start>] [<vault folder>]\n       rnote ctl <vault> <open <path> [--split right|down] | close [path] | split <right|down> | focus <left|right|up|down> | sidebar [on|off|toggle] | right-panel [on|off|toggle] | drawer [on|off|toggle] | pane <id> [--split right|down] | reload | run <command> | notice <message...>>";
+const USAGE: &str = "usage: rnote [--smoke | --smoke-edit | --smoke-restore | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|moved|start>] [<vault folder>]\n       rnote ctl <vault> <open <path> [--split right|down] | close [path] | split <right|down> | focus <left|right|up|down> | sidebar [on|off|toggle] | right-panel [on|off|toggle] | drawer [on|off|toggle] | pane <id> [--split right|down] | reload | run <command> | notice <message...>>\n       rnote rules check <vault folder>";
 
 struct Args {
     smoke: bool,
@@ -284,11 +285,45 @@ fn ctl(args: impl Iterator<Item = String>) -> ExitCode {
     }
 }
 
+/// The vault folder of `rules check <folder>`.
+fn parse_rules_args(args: &[String]) -> Result<PathBuf, String> {
+    match args {
+        [check, vault] if check == "check" && !vault.starts_with('-') => Ok(vault.into()),
+        _ => Err(USAGE.to_string()),
+    }
+}
+
+fn rules(args: &[String]) -> ExitCode {
+    let vault = match parse_rules_args(args) {
+        Ok(vault) => vault,
+        Err(m) => {
+            eprintln!("{m}");
+            return ExitCode::from(2);
+        }
+    };
+    let checked = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("cannot start the runtime: {e}"))
+        .and_then(|rt| rt.block_on(rules_check::check(&vault)));
+    match checked {
+        Ok(true) => ExitCode::SUCCESS,
+        Ok(false) => ExitCode::FAILURE,
+        Err(m) => {
+            eprintln!("rnote: {m}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     rnote_client::no_large_cache("rnote");
     if std::env::args().nth(1).as_deref() == Some("ctl") {
         return ctl(std::env::args().skip(2));
+    }
+    if std::env::args().nth(1).as_deref() == Some("rules") {
+        return rules(&std::env::args().skip(2).collect::<Vec<_>>());
     }
     let start = Instant::now();
     #[cfg(feature = "dhat")]
@@ -387,6 +422,22 @@ mod tests {
         let parsed = parse(&args).unwrap();
         assert_eq!(parsed.vault, "v");
         parsed.action
+    }
+
+    #[test]
+    fn rules_takes_check_and_one_folder() {
+        let parse = |line: &[&str]| {
+            parse_rules_args(&line.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(parse(&["check", "v"]), Ok("v".into()));
+        for bad in [
+            &["check"][..],
+            &["v"],
+            &["check", "-x"],
+            &["check", "a", "b"],
+        ] {
+            assert!(parse(bad).is_err());
+        }
     }
 
     #[test]

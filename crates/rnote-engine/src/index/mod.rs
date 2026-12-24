@@ -777,7 +777,7 @@ impl Index {
         self.read(|c| search::run(c, root, &q, limit, keep))
     }
 
-    /// Each tag with each path that holds it, for counts under folder rules.
+    /// Each tag with each path that holds it, for counts with hidden files left out.
     pub fn tag_paths(&self) -> Result<Vec<(String, String)>> {
         self.read(|c| {
             let mut st = c.prepare(

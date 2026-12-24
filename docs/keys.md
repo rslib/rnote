@@ -392,6 +392,7 @@ When a vault has extensions, the app writes `.rnote/rnote.d.ts` and creates `.rn
 The app watches those folders and reloads automatically on file changes when content changes.
 Cmd+K, Reload extensions forces a full reload including imports.
 A load that fails shows why and keeps what was loaded before.
+Agents can do nothing in the vault until a load works again, because [the rules for agents](rules.md) are in the config too.
 
 The scripts of a vault run in their own process, `rnote-engine script`, and all windows of the vault share it.
 When it crashes, the engine starts it again and the windows load the scripts anew.
@@ -434,7 +435,8 @@ The `Http` service is off by default; use Cmd+K, "Trust vault for network (Http)
 | Click on a note title | Rename the note inline |
 | Click on a fold button, fold dots, or note embed | Fold or unfold the heading, or open the embedded note |
 | Click on an agent's badge in the margin | Open the note's history at that change |
-| Click on Accept or Dismiss over the note | Apply or drop the agent's suggestion |
+| Click on Accept or Dismiss over the note | Apply or drop what the agent asks for |
+| Click on Open over the note | Open the other note that the agent wants to change |
 
 A plain click on a link moves the caret, so you can edit the link text.
 In backlinks, the Files tree and Recent, the pointer on a note for 600 ms shows the start of the note.

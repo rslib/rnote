@@ -10,6 +10,7 @@ use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
 use rnote_client::Client;
 use rnote_client::proto::{Event, Op, UiAction};
+use rnote_client::trust::CodeTrust;
 use serde_json::{Value, json};
 
 /// Builds `rnote-engine` next to `rnote-mcp`, where `rnote-mcp` looks for it.
@@ -32,6 +33,18 @@ fn build_engine() -> PathBuf {
         "building rnote-engine failed"
     );
     dir.join("rnote-engine")
+}
+
+/// Writes a config with `rules` that its owner allowed.
+fn rules(root: &Path, data: &Path, rules: &str) {
+    std::fs::create_dir_all(root.join(".rnote")).unwrap();
+    let config = format!(
+        "import {{ allow, config, hide }} from 'rnote';
+        export default config(function* () {{ {rules} }});"
+    );
+    std::fs::write(root.join(".rnote/config.ts"), config).unwrap();
+    let trust = data.join("config/rnote/trusted-code.json");
+    CodeTrust::new(Some(trust)).allow_always(root).unwrap();
 }
 
 /// Asks the engine in `run` to stop when a test ends, also when it fails, so no
@@ -120,7 +133,8 @@ async fn an_agent_works_a_vault_over_mcp() {
             .arg(&root)
             .env("RNOTE_ENGINE", &engine)
             .env("RNOTE_DATA_DIR", data.path())
-            .env("RNOTE_RUNTIME_DIR", run.path());
+            .env("RNOTE_RUNTIME_DIR", run.path())
+            .env("XDG_CONFIG_HOME", data.path().join("config"));
     });
     let mcp = ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap();
     let a = Agent { mcp };
@@ -225,18 +239,20 @@ async fn an_agent_works_a_vault_over_mcp() {
     let tags = a.ok("tags", json!({})).await;
     assert_eq!(paths(&tags, "tag"), ["new", "topic"]);
 
-    // Rename and delete need approval until a folder rule allows them.
-    let e = a
-        .err("rename", json!({ "from": "b.md", "to": "d.md" }))
-        .await;
-    assert!(e.starts_with("needs_approval"), "{e}");
-    let e = a.err("delete", json!({ "path": "c.md" })).await;
-    assert!(e.starts_with("needs_approval"), "{e}");
-    std::fs::write(
-        root.join(".rnote/rules.toml"),
-        "[default]\nrename = \"allow\"\ndelete = \"allow\"\n",
-    )
-    .unwrap();
+    // Rename and delete wait for the owner until a rule allows them.
+    let to = json!({ "from": "b.md", "to": "d.md" });
+    let r = a.ok("rename", to).await;
+    assert_eq!(r["status"], "pending_suggestion");
+    let act = json!({ "kind": "rename", "to": "d.md" });
+    assert_eq!(r["suggestion"]["act"], act);
+    let r = a.ok("delete", json!({ "path": "c.md" })).await;
+    assert_eq!(r["status"], "pending_suggestion");
+    assert!(root.join("b.md").exists() && root.join("c.md").exists());
+    rules(
+        &root,
+        data.path(),
+        "yield* allow('type:any', 'rename', 'delete');",
+    );
 
     let r = a
         .ok(
@@ -317,7 +333,8 @@ async fn the_client_name_is_the_agent_id_by_default() {
             .env_remove("RNOTE_AGENT")
             .env("RNOTE_ENGINE", &engine)
             .env("RNOTE_DATA_DIR", data.path())
-            .env("RNOTE_RUNTIME_DIR", run.path());
+            .env("RNOTE_RUNTIME_DIR", run.path())
+            .env("XDG_CONFIG_HOME", data.path().join("config"));
     });
     let info = rmcp::model::ClientConfig::new(
         Default::default(),
@@ -424,7 +441,8 @@ async fn the_app_lists_an_agent_before_its_first_tool_call() {
             .arg(&root)
             .env("RNOTE_ENGINE", &engine)
             .env("RNOTE_DATA_DIR", data.path())
-            .env("RNOTE_RUNTIME_DIR", run.path());
+            .env("RNOTE_RUNTIME_DIR", run.path())
+            .env("XDG_CONFIG_HOME", data.path().join("config"));
     });
     let mcp = ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap();
 
@@ -471,7 +489,8 @@ async fn structured_task_and_property_tools_edit_notes() {
             .arg(&root)
             .env("RNOTE_ENGINE", &engine)
             .env("RNOTE_DATA_DIR", data.path())
-            .env("RNOTE_RUNTIME_DIR", run.path());
+            .env("RNOTE_RUNTIME_DIR", run.path())
+            .env("XDG_CONFIG_HOME", data.path().join("config"));
     });
     let a = Agent {
         mcp: ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap(),
@@ -694,18 +713,15 @@ async fn paper_tools_read_the_bib_file_and_keep_folder_rules() {
     )
     .unwrap();
     std::fs::write(root.join("draft.md"), "Seen [see @Smith2024, p. 3].\n").unwrap();
-    std::fs::write(
-        root.join(".rnote/rules.toml"),
-        "[folders.secret]\nread = \"deny\"\n",
-    )
-    .unwrap();
+    rules(&root, data.path(), "yield* hide('secret/');");
     let _stop = StopEngine(run.path().to_path_buf());
     let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
         c.args(["--agent", "e2e", "--vault"])
             .arg(&root)
             .env("RNOTE_ENGINE", &engine)
             .env("RNOTE_DATA_DIR", data.path())
-            .env("RNOTE_RUNTIME_DIR", run.path());
+            .env("RNOTE_RUNTIME_DIR", run.path())
+            .env("XDG_CONFIG_HOME", data.path().join("config"));
     });
     let a = Agent {
         mcp: ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap(),
@@ -775,7 +791,8 @@ async fn structured_board_tools_build_and_lay_out_a_diagram() {
             .arg(&root)
             .env("RNOTE_ENGINE", &engine)
             .env("RNOTE_DATA_DIR", data.path())
-            .env("RNOTE_RUNTIME_DIR", run.path());
+            .env("RNOTE_RUNTIME_DIR", run.path())
+            .env("XDG_CONFIG_HOME", data.path().join("config"));
     });
     let a = Agent {
         mcp: ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap(),
@@ -1142,18 +1159,15 @@ async fn structured_pdf_tools_read_search_and_highlight() {
     std::fs::write(root.join("secret/hidden.pdf"), &pdf_bytes).unwrap();
     std::fs::write(outside.path().join("escape.pdf"), &pdf_bytes).unwrap();
     std::os::unix::fs::symlink(outside.path().join("escape.pdf"), root.join("link.pdf")).unwrap();
-    std::fs::write(
-        root.join(".rnote/rules.toml"),
-        "[folders.\"secret\"]\nread = \"deny\"\n",
-    )
-    .unwrap();
+    rules(&root, data.path(), "yield* hide('secret/');");
     let _stop = StopEngine(run.path().to_path_buf());
     let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
         c.args(["--agent", "e2e", "--vault"])
             .arg(&root)
             .env("RNOTE_ENGINE", &engine)
             .env("RNOTE_DATA_DIR", data.path())
-            .env("RNOTE_RUNTIME_DIR", run.path());
+            .env("RNOTE_RUNTIME_DIR", run.path())
+            .env("XDG_CONFIG_HOME", data.path().join("config"));
     });
     let a = Agent {
         mcp: ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap(),
@@ -1411,18 +1425,15 @@ async fn workspace_control_forwards_ui_commands_and_denies_restricted_open_tab()
     std::fs::create_dir_all(root.join("secret")).unwrap();
     std::fs::write(root.join("secret/hidden.md"), "secret\n").unwrap();
     std::fs::create_dir_all(root.join(".rnote")).unwrap();
-    std::fs::write(
-        root.join(".rnote/rules.toml"),
-        "[folders.\"secret\"]\nread = \"deny\"\n",
-    )
-    .unwrap();
+    rules(&root, data.path(), "yield* hide('secret/');");
     let _stop = StopEngine(run.path().to_path_buf());
     let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
         c.args(["--agent", "e2e", "--vault"])
             .arg(&root)
             .env("RNOTE_ENGINE", &engine)
             .env("RNOTE_DATA_DIR", data.path())
-            .env("RNOTE_RUNTIME_DIR", run.path());
+            .env("RNOTE_RUNTIME_DIR", run.path())
+            .env("XDG_CONFIG_HOME", data.path().join("config"));
     });
     let a = Agent {
         mcp: ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap(),

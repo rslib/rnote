@@ -341,6 +341,55 @@ declare module "rnote" {
     event: "note.saved" | "pdf.highlighted",
     run: Handler<[payload: any], unknown>,
   ): Part;
+
+  /** A file as a rule sees it. Only a note has `props` and `tags`. */
+  export interface Note {
+    readonly path: string;
+    readonly title: string;
+    readonly type: "note" | "pdf" | "image" | "board" | "file";
+    readonly props: Readonly<Record<string, any>>;
+    readonly tags: readonly string[];
+    /** Empty for a file that is not text. */
+    readonly text: string;
+  }
+  interface ChangeBy {
+    readonly agent: string;
+    /** Why, in the words of the agent. */
+    readonly reason: string | null;
+  }
+  /** What an agent wants to do. */
+  export type Change = ChangeBy &
+    (
+      | { readonly action: "create"; readonly before: null; readonly after: Note }
+      | { readonly action: "edit" | "rename"; readonly before: Note; readonly after: Note }
+      | { readonly action: "delete"; readonly before: Note; readonly after: null }
+    );
+  /** What `ask` and `deny` need. Only a rule has it. */
+  export interface Judging {
+    readonly rnote: "Judging";
+  }
+  /** In a rule, `Vault` reads and does not write. */
+  export type Rule<Arg> = (
+    arg: Arg,
+  ) =>
+    | void
+    | Promise<void>
+    | Generator<any, void, any>
+    | Effect.Effect<void, unknown, VaultService | HttpService | Loaded | Judging>;
+
+  /** Agents cannot see, find or change these folders and files, such as `"Private/"`. */
+  export function hide(...paths: string[]): Part;
+  /** Agents may do this with no question to you where `query` matches, such as `"path:Inbox/"`. */
+  export function allow(query: string, ...actions: ("rename" | "delete")[]): Part;
+  /** Says what a note must be. It runs on each note that an agent leaves behind. */
+  export function check(query: string, rule: Rule<Note>): Part;
+  /** Says what may happen to the files that `query` matches, before or after the change. */
+  export function guard(query: string, rule: Rule<Change>): Part;
+  /** Ends the rule. The change waits for your answer. */
+  export function ask(reason: string): Effect.Effect<never, never, Judging>;
+  /** Ends the rule. The change is refused and the agent sees the reason. */
+  export function deny(reason: string): Effect.Effect<never, never, Judging>;
+
   export function panel(id: string, spec: PanelOptions): Part;
   export function pane(id: string, spec: PaneOptions): Part;
   export function status(id: string, spec: StatusOptions): Part;

@@ -68,6 +68,22 @@ impl DiscoveredExtensions {
     }
 }
 
+/// False when neither the vault nor the user has a script. It reads no file, so a `true` can
+/// still find nothing to load.
+pub fn may_have_scripts(root: &Path, global_dir: Option<&Path>) -> bool {
+    let vault = root.join(RNOTE_DIR);
+    if fs::symlink_metadata(vault.join(EXT_CONFIG_FILE)).is_ok() {
+        return true;
+    }
+    [Some(vault.as_path()), global_dir]
+        .into_iter()
+        .flatten()
+        .any(|dir| {
+            let names = sorted_dir_names(&dir.join(EXTENSIONS_DIR));
+            names.is_ok_and(|names| names.iter().any(|n| !n.starts_with('.')))
+        })
+}
+
 #[derive(Debug, Deserialize)]
 struct ExtManifestFile {
     entry: Option<String>,

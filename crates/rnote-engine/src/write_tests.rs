@@ -1,11 +1,16 @@
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
+use rnote_client::proto::{SuggestedAct, Suggestion};
+use rnote_client::script::{ChangeAction, Proposal, Verdict};
 use rnote_core::{Hash, hash};
 
 use crate::Error;
 use crate::history::{Journal, JournalNote, JournalState, Kind, NewRecord, State, Writer};
-use crate::write::{Vault, Who};
+use crate::rules::RuleSet;
+use crate::write::{Outcome, Vault, Who};
 
 struct T {
     _dir: tempfile::TempDir,
@@ -87,11 +92,23 @@ fn agent() -> Who {
     Who::agent("codex", Some("tidy"))
 }
 
+fn rule(t: &T, judge: impl Fn(&Proposal) -> Verdict + Send + Sync + 'static) {
+    let judge = Arc::new(move |change: &Proposal| Ok(judge(change)));
+    t.v.rules.set(Ok(RuleSet::new(&[], Some(judge))));
+}
+
+fn asks(why: &str) -> Verdict {
+    Verdict {
+        ask: vec![why.into()],
+        ..Default::default()
+    }
+}
+
 fn allow_all(t: &T) {
-    t.put(
-        ".rnote/rules.toml",
-        "[default]\nrename = \"allow\"\ndelete = \"allow\"\n",
-    );
+    rule(t, |_| Verdict {
+        allowed: true,
+        ..Default::default()
+    });
 }
 
 #[test]
@@ -569,10 +586,15 @@ fn agent_rename_leaves_notes_it_may_not_edit() {
         ("Locked/a.md", "[[x]]\n"),
         ("b.md", "[[x]]\n"),
     ]);
-    t.put(
-        ".rnote/rules.toml",
-        "[default]\nrename = \"allow\"\n[folders.Locked]\nedit = \"deny\"\n",
-    );
+    rule(&t, |change| {
+        let path = &change.before.as_ref().unwrap().path;
+        let locked = path.starts_with("Locked/");
+        Verdict {
+            allowed: true,
+            deny: locked.then(|| "It is locked.".into()).into_iter().collect(),
+            ..Default::default()
+        }
+    });
     let r = t.v.rename("x.md", "y.md", &agent()).unwrap();
     assert_eq!(r.updated, ["b.md"]);
     assert_eq!(r.stale, ["Locked/a.md"]);
@@ -606,7 +628,7 @@ fn group_rollback_checks_every_record_first() {
 #[test]
 fn history_hides_records_an_agent_may_not_read() {
     let t = T::new(&[("Secret/s.md", "s\n"), ("a.md", "a\n")]);
-    t.put(".rnote/rules.toml", "[folders.Secret]\nread = \"deny\"\n");
+    t.v.rules.set(Ok(RuleSet::new(&["Secret".into()], None)));
     t.v.write("a.md", t.h("a.md"), b"a2\n", &Who::app())
         .unwrap();
     let seen: Vec<String> =
@@ -912,4 +934,245 @@ fn snapshot_reads_for_app_and_denies_agents() {
         Err(Error::Bad(_))
     ));
     assert_eq!(t.v.snapshot(&"0".repeat(64), &Who::app()).unwrap(), None);
+}
+
+fn suggested<T: std::fmt::Debug>(outcome: crate::Result<Outcome<T>>) -> Suggestion {
+    match outcome.unwrap() {
+        Outcome::Suggested(s) => s,
+        Outcome::Applied(done) => panic!("it was done: {done:?}"),
+    }
+}
+
+#[test]
+fn each_kind_of_change_waits_for_the_owner_and_then_lands_as_the_agent() {
+    let t = T::new(&[("a.md", "one\n"), ("b.md", "[[a]]\n"), ("c.md", "c\n")]);
+    rule(&t, |change| match change.action {
+        ChangeAction::Edit if change.before.as_ref().unwrap().path == "b.md" => Verdict::default(),
+        _ => asks("Sure?"),
+    });
+    let edit = suggested(t.v.edit_or_suggest("a.md", t.h("a.md"), "one", "two", &agent()));
+    let create = suggested(t.v.create_or_suggest("n.md", "new\n", &agent()));
+    let rename = suggested(t.v.rename_or_suggest("a.md", "z.md", &agent()));
+    let delete = suggested(t.v.delete_or_suggest("c.md", None, &agent()));
+    assert_eq!(create.act, SuggestedAct::Create);
+    assert_eq!(rename.act, SuggestedAct::Rename { to: "z.md".into() });
+    assert_eq!(delete.act, SuggestedAct::Delete);
+    for s in [&edit, &create, &rename, &delete] {
+        assert_eq!(
+            (s.why.as_slice(), s.held),
+            (["Sure?".to_string()].as_slice(), false)
+        );
+    }
+    let untouched = t.records();
+    assert!(untouched.iter().all(|r| r.writer == "outside"));
+    assert_eq!(t.v.suggestions(None, &Who::app()).unwrap().len(), 4);
+
+    for s in [&edit, &create, &rename, &delete] {
+        t.v.accept_suggestion(s.id, &Who::app()).unwrap();
+    }
+    assert_eq!(t.text("z.md"), "two\n");
+    assert_eq!(t.text("b.md"), "[[z]]\n");
+    assert_eq!(t.text("n.md"), "new\n");
+    assert!(!t.path("c.md").exists() && !t.path("a.md").exists());
+    assert!(t.v.suggestions(None, &Who::app()).unwrap().is_empty());
+    let made = t.records().len() - untouched.len();
+    let by_agent = |r: &&crate::history::Record| r.writer == "agent:codex";
+    assert_eq!(t.records().iter().filter(by_agent).count(), made);
+}
+
+#[test]
+fn with_no_rules_a_rename_and_a_delete_ask_and_the_rest_goes_on() {
+    let t = T::new(&[("a.md", "one\n")]);
+    let new = t.v.create_or_suggest("n.md", "x\n", &agent()).unwrap();
+    assert!(matches!(new, Outcome::Applied(_)));
+    let delete = suggested(t.v.delete_or_suggest("a.md", None, &agent()));
+    assert!(delete.why.is_empty());
+    let rename = suggested(t.v.rename_or_suggest("a.md", "b.md", &agent()));
+    // What cannot work makes no suggestion.
+    for e in [
+        t.v.rename_or_suggest("a.md", "n.md", &agent()).unwrap_err(),
+        t.v.create_or_suggest("a.md", "x", &agent()).unwrap_err(),
+    ] {
+        assert!(matches!(e, Error::Conflict(_)), "{e}");
+    }
+    // The file that the owner sees is not the one that the agent asked about.
+    t.v.write("a.md", t.h("a.md"), b"mine\n", &Who::app())
+        .unwrap();
+    let e = t.v.accept_suggestion(delete.id, &Who::app()).unwrap_err();
+    assert!(matches!(e, Error::Conflict(_)), "{e}");
+    assert_eq!(t.text("a.md"), "mine\n");
+    t.v.accept_suggestion(rename.id, &Who::app()).unwrap();
+    // The other suggestion went with the note.
+    t.v.accept_suggestion(delete.id, &Who::app()).unwrap();
+    assert!(!t.path("b.md").exists());
+}
+
+#[test]
+fn an_accept_covers_only_the_reasons_that_the_owner_saw() {
+    let t = T::new(&[("a.md", "one\n\n\ntwo\n")]);
+    rule(&t, |change| {
+        let text = change.after.as_ref().unwrap().text.clone().unwrap();
+        match text.contains("deny") {
+            true => Verdict {
+                deny: vec!["Never.".into()],
+                ..Default::default()
+            },
+            false if text.contains("TODO") => asks("A TODO is open."),
+            false => asks("Papers are mine."),
+        }
+    });
+    let edit = |new| {
+        t.v.edit_or_suggest("a.md", t.h("a.md"), "one", new, &agent())
+    };
+    let s = suggested(edit("uno"));
+    assert_eq!(s.why, ["Papers are mine."]);
+    // The owner writes at the other end, and the merged note breaks another rule.
+    t.v.edit("a.md", t.h("a.md"), "two", "TODO", &Who::app())
+        .unwrap();
+    let e = t.v.accept_suggestion(s.id, &Who::app()).unwrap_err();
+    assert!(matches!(e, Error::Conflict(_)), "{e}");
+    let shown = t.v.suggestions(None, &Who::app()).unwrap().remove(0);
+    assert_eq!(shown.why, ["A TODO is open."]);
+    assert_eq!(shown.text, "uno\n\n\nTODO\n");
+    t.v.edit("a.md", t.h("a.md"), "TODO", "deny", &Who::app())
+        .unwrap();
+    let e = t.v.accept_suggestion(s.id, &Who::app()).unwrap_err();
+    assert!(
+        matches!(&e, Error::Denied(why) if why.contains("Never.")),
+        "{e}"
+    );
+    t.v.edit("a.md", t.h("a.md"), "deny", "TODO", &Who::app())
+        .unwrap();
+    t.v.accept_suggestion(s.id, &Who::app()).unwrap();
+    assert_eq!(t.text("a.md"), "uno\n\n\nTODO\n");
+}
+
+#[test]
+fn a_change_is_judged_as_it_lands_and_once_for_each_text() {
+    let t = T::new(&[("a.md", "one\n\ntwo\n")]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let (at, log) = (t.path("a.md"), seen.clone());
+    rule(&t, move |change| {
+        let before = change.before.as_ref().unwrap().text.clone().unwrap();
+        if log.lock().unwrap().is_empty() {
+            // The lock is free, so another writer can come in between.
+            fs::write(&at, "one\n\nmore\n").unwrap();
+        }
+        log.lock().unwrap().push(before);
+        Verdict::default()
+    });
+    let base = t.h("a.md");
+    t.v.read("a.md", &agent()).unwrap();
+    t.v.edit("a.md", base, "one", "uno", &agent()).unwrap();
+    assert_eq!(t.text("a.md"), "uno\n\nmore\n");
+    assert_eq!(*seen.lock().unwrap(), ["one\n\ntwo\n", "one\n\nmore\n"]);
+}
+
+#[test]
+fn a_rename_with_many_links_is_judged_in_two_rounds() {
+    let names: Vec<String> = (0..20).map(|n| format!("n{n}.md")).collect();
+    let mut files: Vec<(&str, &str)> = names.iter().map(|n| (n.as_str(), "[[x]]\n")).collect();
+    files.push(("x.md", "x\n"));
+    let t = T::new(&files);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = calls.clone();
+    rule(&t, move |_| {
+        count.fetch_add(1, Ordering::Relaxed);
+        Verdict {
+            allowed: true,
+            ..Default::default()
+        }
+    });
+    let r = t.v.rename("x.md", "y.md", &agent()).unwrap();
+    assert_eq!(r.updated.len(), 20);
+    assert_eq!(calls.load(Ordering::Relaxed), 21);
+}
+
+#[test]
+fn a_rollback_is_judged_as_the_change_that_it_makes() {
+    let t = T::new(&[("a.md", "one\n"), ("b.md", "b\n")]);
+    let edit =
+        t.v.write("a.md", t.h("a.md"), b"two\n", &Who::app())
+            .unwrap();
+    let gone = t.v.delete("b.md", None, &Who::app()).unwrap();
+    rule(&t, |change| {
+        let text = |f: &Option<_>| -> String {
+            let file: &Option<rnote_client::script::ProposedFile> = f;
+            file.as_ref()
+                .and_then(|f| f.text.clone())
+                .unwrap_or_default()
+        };
+        Verdict {
+            deny: vec![format!(
+                "{:?} {:?} {:?}",
+                change.action,
+                text(&change.before),
+                text(&change.after)
+            )],
+            ..Default::default()
+        }
+    });
+    for (id, want) in [
+        (edit.record, r#"Edit "two\n" "one\n""#),
+        (gone.record, r#"Create "" "b\n""#),
+    ] {
+        let e = t.v.rollback(id, &agent()).unwrap_err().to_string();
+        assert!(e.contains(want), "{e}");
+    }
+    rule(&t, |_| asks("Sure?"));
+    assert!(matches!(
+        t.v.rollback(edit.record, &agent()),
+        Err(Error::NeedsApproval(why)) if why.contains("Sure?")
+    ));
+    t.v.rollback(edit.record, &Who::app()).unwrap();
+}
+
+#[test]
+fn hidden_files_are_closed_from_both_sides() {
+    let t = T::new(&[
+        ("Private/s.md", "[[a]]\n"),
+        ("a.md", "a\n"),
+        ("scan.pdf", "%PDF"),
+    ]);
+    let allow: crate::rules::Judge = Arc::new(|_| {
+        Ok(Verdict {
+            allowed: true,
+            ..Default::default()
+        })
+    });
+    let hide = ["Private".to_string(), "scan.pdf".to_string()];
+    t.v.rules.set(Ok(RuleSet::new(&hide, Some(allow))));
+    let who = agent();
+    for r in [
+        t.v.read("Private/s.md", &who).map(drop),
+        t.v.create("private/n.md", b"x", &who).map(drop),
+        t.v.write("Private/s.md", t.h("Private/s.md"), b"x", &who)
+            .map(drop),
+        t.v.rename("Private/s.md", "s.md", &who).map(drop),
+        t.v.rename("a.md", "Private/a.md", &who).map(drop),
+        t.v.delete("scan.pdf", None, &who).map(drop),
+        t.v.create(".scan.pdf.highlights.json", b"{}", &who)
+            .map(drop),
+    ] {
+        assert!(
+            matches!(&r, Err(Error::Denied(why)) if why.contains("hidden")),
+            "{r:?}"
+        );
+    }
+    // The link of a hidden note stays whole.
+    let r = t.v.rename("a.md", "b.md", &who).unwrap();
+    assert_eq!(r.updated, ["Private/s.md"]);
+    assert_eq!(t.text("Private/s.md"), "[[b]]\n");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_agent_must_spell_the_folders_as_the_disk_does() {
+    let t = T::new(&[("Journal/a.md", "a\n")]);
+    if !t.path("JOURNAL").exists() {
+        return;
+    }
+    let e = t.v.create("JOURNAL/b.md", b"x", &agent()).unwrap_err();
+    assert!(e.to_string().contains("in another way"), "{e}");
+    t.v.create("Journal/New/b.md", b"x", &agent()).unwrap();
 }

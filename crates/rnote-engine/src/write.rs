@@ -8,9 +8,10 @@ use std::io::{self, Read, Write as _};
 use std::ops::Range;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-use rnote_client::proto::{Event, Suggestion};
+use rnote_client::proto::{Event, SuggestedAct, Suggestion};
+use rnote_client::script::ChangeAction;
 use rnote_core::Hash;
 
 use crate::collab::CollabState;
@@ -18,7 +19,7 @@ use crate::collab::CollabState;
 use crate::fsutil::{self, open_in_vault, sync_dir};
 use crate::history::{History, Kind, NewRecord, Record, State, Writer};
 use crate::index::{Index, Update};
-use crate::rules::{Action, Rule, Rules};
+use crate::rules::{Judged, RuleSet, Rules, Ruling};
 use crate::store::Store;
 use crate::vault::{self, FileMeta, LARGE_FILE, MOVE_PREFIX, TMP_PREFIX};
 use crate::{Error, Result};
@@ -29,7 +30,7 @@ pub const KEEP_MS: i64 = 30 * 24 * 3600 * 1000;
 pub const STORE_CAP: u64 = 1 << 30;
 /// A stored text that no record uses (a `read` snapshot kept for an edit rebase) goes after this age.
 const LOOSE_TEXT_MS: u128 = 24 * 3600 * 1000;
-/// Records read per page when history is filtered by folder rules.
+/// Records read per page when history is filtered for an agent.
 const HISTORY_PAGE: usize = 200;
 
 /// Who asks for a change, and the optional one-line reason it gives.
@@ -54,28 +55,28 @@ impl Who {
         }
     }
 
-    /// Folder rules bind MCP clients only.
-    pub(crate) fn check(&self, rules: &Rules, path: &str, action: Action) -> Result<()> {
-        match self.writer {
-            Writer::Agent(_) => rules.check(path, action),
-            _ => Ok(()),
+    /// The name of the agent, which the rules of the vault bind.
+    pub(crate) fn agent_name(&self) -> Option<&str> {
+        match &self.writer {
+            Writer::Agent(name) => Some(name),
+            _ => None,
         }
     }
 
-    /// The rules that filter what this writer sees, or `None` when it sees every note.
-    pub fn read_filter(&self, rules: &Rules) -> Result<Option<crate::rules::View>> {
-        if !matches!(self.writer, Writer::Agent(_)) {
+    /// Fails for a path that this writer cannot see.
+    pub(crate) fn check_seen(&self, rules: &Rules, path: &str) -> Result<()> {
+        match self.agent_name() {
+            Some(_) => rules.check_seen(path),
+            None => Ok(()),
+        }
+    }
+
+    /// The rules that filter what this writer sees, or `None` when it sees every file.
+    pub fn read_filter(&self, rules: &Rules) -> Result<Option<Arc<RuleSet>>> {
+        if self.agent_name().is_none() {
             return Ok(None);
         }
-        let v = rules.view()?;
-        Ok((!v.reads_open()).then_some(v))
-    }
-
-    pub(crate) fn allowed(&self, rules: &Rules, path: &str, action: Action) -> Result<bool> {
-        Ok(match self.writer {
-            Writer::Agent(_) => rules.rule(path, action)? == Rule::Allow,
-            _ => true,
-        })
+        Ok(Some(rules.now()?).filter(|r| !r.hides_nothing()))
     }
 }
 
@@ -93,9 +94,45 @@ pub struct Change {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WriteOutcome {
-    Applied(Change),
+pub enum Outcome<T = Change> {
+    Applied(T),
+    /// The change waits for the answer of the owner.
     Suggested(Suggestion),
+}
+
+impl<T> Outcome<T> {
+    /// The change of a call with [`Answer::None`], which makes no suggestion.
+    pub(crate) fn applied(self) -> T {
+        match self {
+            Outcome::Applied(done) => done,
+            Outcome::Suggested(_) => unreachable!("only a call with Answer::Later suggests"),
+        }
+    }
+}
+
+/// How the owner answers when a rule asks.
+#[derive(Clone, Copy)]
+pub(crate) enum Answer<'a> {
+    /// There is nobody to ask, so the change fails.
+    None,
+    /// The change becomes a suggestion.
+    Later,
+    /// The owner accepted this suggestion, and so the reasons that it shows.
+    Given(&'a Suggestion),
+}
+
+/// A change as a suggestion keeps it.
+pub(crate) struct Card<'a> {
+    pub act: SuggestedAct,
+    pub path: &'a str,
+    pub base: Option<Hash>,
+    pub text: &'a str,
+}
+
+/// A delete that landed. `failed` says why the highlights of the PDF are still there.
+pub(crate) struct Deleted {
+    pub id: i64,
+    pub failed: Option<Error>,
 }
 
 pub struct Vault {
@@ -140,7 +177,7 @@ impl Vault {
             index: Index::open(&data.join("index.db"))?,
             history: History::open(&data.join("history.db"))?,
             store: Store::open(&data.join("store"))?,
-            rules: Rules::new(root),
+            rules: Rules::default(),
             store_cap: STORE_CAP,
             writer: Mutex::new(()),
             bibs: Default::default(),
@@ -560,8 +597,7 @@ impl Vault {
     /// Reads a file. A small text also goes in the store, so a later edit with
     /// this hash can rebase on it.
     pub fn read(&self, rel: &str, who: &Who) -> Result<(Vec<u8>, Hash)> {
-        who.check(&self.rules, rel, Action::Read)?;
-        self.full(rel)?;
+        self.reach(rel, who)?;
         let d = self
             .read_exact(rel)?
             .ok_or_else(|| Error::NotFound(rel.to_string()))?;
@@ -571,33 +607,37 @@ impl Vault {
         Ok((d.bytes, d.hash))
     }
 
+    /// The full path of `rel` for a writer that may see it. An agent must spell the folders as
+    /// the disk does, else a rule for `Journal/` would not see a change in `JOURNAL/`.
+    pub(crate) fn reach(&self, rel: &str, who: &Who) -> Result<PathBuf> {
+        who.check_seen(&self.rules, rel)?;
+        let full = self.full(rel)?;
+        if who.agent_name().is_some()
+            && let Some((folder, _)) = rel.rsplit_once('/')
+            && !fsutil::is_spelled(&self.root, folder)
+        {
+            return Err(Error::Bad(format!(
+                "{rel}: the vault spells this folder in another way"
+            )));
+        }
+        Ok(full)
+    }
+
     /// Replaces the whole text; a conflict when the note no longer hashes to `base`.
     /// Refuses a note whose bytes are not valid UTF-8, since its read text was lossy.
     pub fn write(&self, rel: &str, base: Hash, text: &[u8], who: &Who) -> Result<Change> {
-        self.write_text(rel, base, text, false, who)
+        let done = self.write_inner(rel, base, text, false, who, Answer::None)?;
+        Ok(done.applied())
     }
 
     /// Like `write`, but also replaces bytes that are not valid UTF-8.
     pub fn write_lossy(&self, rel: &str, base: Hash, text: &[u8], who: &Who) -> Result<Change> {
-        self.write_text(rel, base, text, true, who)
+        let done = self.write_inner(rel, base, text, true, who, Answer::None)?;
+        Ok(done.applied())
     }
 
-    fn write_text(
-        &self,
-        rel: &str,
-        base: Hash,
-        text: &[u8],
-        lossy: bool,
-        who: &Who,
-    ) -> Result<Change> {
-        match self.write_inner(rel, base, text, lossy, who, false)? {
-            WriteOutcome::Applied(c) => Ok(c),
-            WriteOutcome::Suggested(_) => unreachable!(),
-        }
-    }
-
-    /// Whole-file write for daemon ops: queues a `Suggestion` when `Action::Edit`
-    /// is `ask` or when an active user caret overlaps the edited lines.
+    /// Whole-file write for daemon ops: queues a `Suggestion` when a rule asks or when an
+    /// active user caret overlaps the edited lines.
     pub fn write_or_suggest(
         &self,
         rel: &str,
@@ -605,56 +645,91 @@ impl Vault {
         text: &str,
         lossy: bool,
         who: &Who,
-    ) -> Result<WriteOutcome> {
-        self.write_inner(rel, base, text.as_bytes(), lossy, who, true)
+    ) -> Result<Outcome> {
+        self.write_inner(rel, base, text.as_bytes(), lossy, who, Answer::Later)
     }
 
-    fn edit_rule(&self, rel: &str, who: &Who, suggest: bool) -> Result<Rule> {
-        let rule = match who.writer {
-            Writer::Agent(_) => self.rules.rule(rel, Action::Edit)?,
-            _ => Rule::Allow,
+    /// Stops a change that a rule denies or asks about. It gives the suggestion when the
+    /// change waits for the owner and `None` when it may go on.
+    pub(crate) fn answer_ruling(
+        &self,
+        ruling: Ruling,
+        answer: Answer<'_>,
+        card: Card<'_>,
+        who: &Who,
+    ) -> Result<Option<Suggestion>> {
+        let why = match ruling {
+            Ruling::Allow => return Ok(None),
+            Ruling::Deny(why) => return Err(Error::Denied(why)),
+            Ruling::Ask(why) => why,
         };
-        match rule {
-            Rule::Deny => Err(Error::Denied(format!("edit {rel}").to_lowercase())),
-            Rule::Ask if !suggest => {
-                Err(Error::NeedsApproval(format!("edit {rel}").to_lowercase()))
+        match answer {
+            Answer::None => {
+                let what = match card.act {
+                    SuggestedAct::Edit => "edit",
+                    SuggestedAct::Create => "create",
+                    SuggestedAct::Rename { .. } => "rename",
+                    SuggestedAct::Delete => "delete",
+                };
+                let what = std::iter::once(format!("{what} {}", card.path)).chain(why);
+                Err(Error::NeedsApproval(what.collect::<Vec<_>>().join(": ")))
             }
-            Rule::Allow | Rule::Ask => Ok(rule),
+            Answer::Later => self.queue_suggestion(card, who, why, false).map(Some),
+            Answer::Given(shown) if why.iter().all(|w| shown.why.contains(w)) => Ok(None),
+            Answer::Given(shown) => {
+                self.renew_suggestion(shown, card, why);
+                Err(conflict(
+                    &shown.path,
+                    "the rules ask something new about this change; look at it again",
+                ))
+            }
         }
     }
 
-    fn maybe_suggest(
+    /// Judges the edit of `rel` from `cur` to `new`. The suggestion says that it waits.
+    pub(crate) fn suggest_edit(
         &self,
+        j: &mut Judged<'_>,
         rel: &str,
         cur: &Disk,
-        cur_text: &str,
-        new_text: &str,
-        rule: Rule,
+        new: &str,
         who: &Who,
+        answer: Answer<'_>,
     ) -> Result<Option<Suggestion>> {
-        let Writer::Agent(agent) = &who.writer else {
+        if !j.binds() {
             return Ok(None);
+        }
+        let (before, after) = (
+            j.file(rel, Some(&cur.bytes)),
+            j.file(rel, Some(new.as_bytes())),
+        );
+        let ruling = j.rule(ChangeAction::Edit, Some(before), Some(after))?;
+        let card = Card {
+            act: SuggestedAct::Edit,
+            path: rel,
+            base: Some(cur.hash),
+            text: new,
         };
-        let held = match rule {
-            Rule::Ask => Some(false),
-            Rule::Allow => self
-                .lock_collab()
-                .caret_overlaps(rel, cur_text, new_text)
-                .then_some(true),
-            Rule::Deny => unreachable!(),
-        };
-        let Some(held) = held else {
+        if matches!(ruling, Ruling::Ask(_)) {
+            self.snap(&cur.bytes)?;
+        }
+        if let Some(s) = self.answer_ruling(ruling, answer, card, who)? {
+            return Ok(Some(s));
+        }
+        let cur_text = String::from_utf8_lossy(&cur.bytes);
+        let typing = matches!(answer, Answer::Later)
+            && self.lock_collab().caret_overlaps(rel, &cur_text, new);
+        if !typing {
             return Ok(None);
-        };
+        }
         self.snap(&cur.bytes)?;
-        Ok(Some(self.queue_suggestion(
-            rel,
-            cur.hash,
-            new_text,
-            agent,
-            who.reason.as_deref(),
-            held,
-        )?))
+        let card = Card {
+            act: SuggestedAct::Edit,
+            path: rel,
+            base: Some(cur.hash),
+            text: new,
+        };
+        self.queue_suggestion(card, who, Vec::new(), true).map(Some)
     }
 
     fn write_inner(
@@ -664,14 +739,13 @@ impl Vault {
         text: &[u8],
         lossy: bool,
         who: &Who,
-        suggest: bool,
-    ) -> Result<WriteOutcome> {
-        let rule = self.edit_rule(rel, who, suggest)?;
-        text_only(rel)?;
-        self.full(rel)?;
-        let id = {
+        answer: Answer<'_>,
+    ) -> Result<Outcome> {
+        let done = self.judged(who, |j| {
+            self.reach(rel, who)?;
+            text_only(rel)?;
             let _w = self.lock();
-            if suggest && matches!(who.writer, Writer::Agent(_)) {
+            if j.binds() {
                 let cur = self
                     .read_exact(rel)?
                     .ok_or_else(|| Error::NotFound(rel.to_string()))?;
@@ -683,34 +757,32 @@ impl Vault {
                         "{rel} is not valid UTF-8 and its read text was lossy; write with lossy to replace it"
                     )));
                 }
-                let cur_text = String::from_utf8_lossy(&cur.bytes);
-                let new_text = std::str::from_utf8(text)
+                let new = std::str::from_utf8(text)
                     .map_err(|_| Error::Bad(format!("{rel}: text is not valid UTF-8")))?;
-                if let Some(s) = self.maybe_suggest(rel, &cur, &cur_text, new_text, rule, who)? {
-                    return Ok(WriteOutcome::Suggested(s));
+                if let Some(s) = self.suggest_edit(j, rel, &cur, new, who, answer)? {
+                    return Ok(Outcome::Suggested(s));
                 }
             }
-            self.do_write(rel, base, text, !lossy, None, who)?
-        };
+            let id = self.do_write(rel, base, text, !lossy, None, who)?;
+            Ok(Outcome::Applied(Change {
+                record: id,
+                hash: Some(rnote_core::hash(text)),
+            }))
+        })?;
         self.after_write();
-        Ok(WriteOutcome::Applied(Change {
-            record: id,
-            hash: Some(rnote_core::hash(text)),
-        }))
+        Ok(done)
     }
 
     /// Replaces `old`, which must occur once, with `new`. With a stale `base` it
     /// still applies when `old` occurs once now and lies outside every byte range
     /// that changed since `base`.
     pub fn edit(&self, rel: &str, base: Hash, old: &str, new: &str, who: &Who) -> Result<Change> {
-        match self.edit_inner(rel, base, old, new, who, false)? {
-            WriteOutcome::Applied(c) => Ok(c),
-            WriteOutcome::Suggested(_) => unreachable!(),
-        }
+        let done = self.edit_inner(rel, base, old, new, who, Answer::None)?;
+        Ok(done.applied())
     }
 
-    /// Targeted edit for daemon ops: queues a `Suggestion` when `Action::Edit`
-    /// is `ask` or when an active user caret overlaps the edited lines.
+    /// Targeted edit for daemon ops: queues a `Suggestion` when a rule asks or when an
+    /// active user caret overlaps the edited lines.
     pub fn edit_or_suggest(
         &self,
         rel: &str,
@@ -718,8 +790,8 @@ impl Vault {
         old: &str,
         new: &str,
         who: &Who,
-    ) -> Result<WriteOutcome> {
-        self.edit_inner(rel, base, old, new, who, true)
+    ) -> Result<Outcome> {
+        self.edit_inner(rel, base, old, new, who, Answer::Later)
     }
 
     fn edit_inner(
@@ -729,12 +801,11 @@ impl Vault {
         old: &str,
         new: &str,
         who: &Who,
-        suggest: bool,
-    ) -> Result<WriteOutcome> {
-        let rule = self.edit_rule(rel, who, suggest)?;
-        text_only(rel)?;
-        self.full(rel)?;
-        let (id, hash) = {
+        answer: Answer<'_>,
+    ) -> Result<Outcome> {
+        let done = self.judged(who, |j| {
+            self.reach(rel, who)?;
+            text_only(rel)?;
             let _w = self.lock();
             let cur = self
                 .read_exact(rel)?
@@ -762,77 +833,175 @@ impl Vault {
             text.push_str(&cur_text[..at]);
             text.push_str(new);
             text.push_str(&cur_text[at + old.len()..]);
-            if suggest && let Some(s) = self.maybe_suggest(rel, &cur, cur_text, &text, rule, who)? {
-                return Ok(WriteOutcome::Suggested(s));
+            if let Some(s) = self.suggest_edit(j, rel, &cur, &text, who, answer)? {
+                return Ok(Outcome::Suggested(s));
             }
             let id = self.do_write(rel, cur.hash, text.as_bytes(), false, None, who)?;
-            (id, rnote_core::hash(text.as_bytes()))
-        };
+            Ok(Outcome::Applied(Change {
+                record: id,
+                hash: Some(rnote_core::hash(text.as_bytes())),
+            }))
+        })?;
         self.after_write();
-        Ok(WriteOutcome::Applied(Change {
-            record: id,
-            hash: Some(hash),
-        }))
+        Ok(done)
     }
 
     pub fn create(&self, rel: &str, text: &[u8], who: &Who) -> Result<Change> {
-        who.check(&self.rules, rel, Action::Create)?;
-        text_only(rel)?;
-        let id = {
+        Ok(self.create_inner(rel, text, who, Answer::None)?.applied())
+    }
+
+    /// Like `create`, and queues a `Suggestion` when a rule asks.
+    pub fn create_or_suggest(&self, rel: &str, text: &str, who: &Who) -> Result<Outcome> {
+        self.create_inner(rel, text.as_bytes(), who, Answer::Later)
+    }
+
+    fn create_inner(
+        &self,
+        rel: &str,
+        text: &[u8],
+        who: &Who,
+        answer: Answer<'_>,
+    ) -> Result<Outcome> {
+        let done = self.judged(who, |j| {
             let _w = self.lock();
-            self.do_create(rel, text, None, who)?
-        };
+            self.create_locked(j, rel, text, who, answer)
+        })?;
         self.after_write();
-        Ok(Change {
-            record: id,
+        Ok(done)
+    }
+
+    pub(crate) fn create_locked(
+        &self,
+        j: &mut Judged<'_>,
+        rel: &str,
+        text: &[u8],
+        who: &Who,
+        answer: Answer<'_>,
+    ) -> Result<Outcome> {
+        self.reach(rel, who)?;
+        text_only(rel)?;
+        if j.binds() {
+            if let Some(other) = self.clash(rel, None)? {
+                return Err(conflict(rel, &format!("{other} already exists")));
+            }
+            let after = j.file(rel, Some(text));
+            let ruling = j.rule(ChangeAction::Create, None, Some(after))?;
+            let card = Card {
+                act: SuggestedAct::Create,
+                path: rel,
+                base: None,
+                text: &String::from_utf8_lossy(text),
+            };
+            if let Some(s) = self.answer_ruling(ruling, answer, card, who)? {
+                return Ok(Outcome::Suggested(s));
+            }
+        }
+        Ok(Outcome::Applied(Change {
+            record: self.do_create(rel, text, None, who)?,
             hash: Some(rnote_core::hash(text)),
-        })
+        }))
     }
 
     /// Deletes a file; with `base`, only while it still hashes to it.
     /// A PDF delete also removes its hidden highlights sidecar in the same group.
     pub fn delete(&self, rel: &str, base: Option<Hash>, who: &Who) -> Result<Change> {
-        who.check(&self.rules, rel, Action::Delete)?;
-        let (id, rollback_err) = {
+        Ok(self.delete_inner(rel, base, who, Answer::None)?.applied())
+    }
+
+    /// Like `delete`, and queues a `Suggestion` when a rule asks.
+    pub fn delete_or_suggest(&self, rel: &str, base: Option<Hash>, who: &Who) -> Result<Outcome> {
+        self.delete_inner(rel, base, who, Answer::Later)
+    }
+
+    fn delete_inner(
+        &self,
+        rel: &str,
+        base: Option<Hash>,
+        who: &Who,
+        answer: Answer<'_>,
+    ) -> Result<Outcome> {
+        let done = self.judged(who, |j| {
             let _w = self.lock();
-            let sidecar = if rnote_pdf::is_pdf_path(rel) {
-                let s = rnote_pdf::sidecar_path(rel);
-                if self.exists_exact(&s)? {
-                    who.check(&self.rules, &s, Action::Delete)?;
-                    self.full(&s)?;
-                    // Verify the sidecar can be opened safely without symlinks before deleting the PDF.
-                    open_in_vault(&self.root, &s)?;
-                    Some(s)
-                } else {
-                    None
-                }
+            self.delete_locked(j, rel, base, who, answer)
+        })?;
+        let done = self.finish_delete(done)?;
+        self.after_write();
+        Ok(done)
+    }
+
+    /// Brings a PDF back when its highlights could not go with it.
+    pub(crate) fn finish_delete(&self, done: Outcome<Deleted>) -> Result<Outcome> {
+        Ok(match done {
+            Outcome::Suggested(s) => Outcome::Suggested(s),
+            Outcome::Applied(Deleted { id, failed: None }) => Outcome::Applied(Change {
+                record: id,
+                hash: None,
+            }),
+            Outcome::Applied(Deleted {
+                id,
+                failed: Some(e),
+            }) => {
+                self.rollback(id, &Who::app())?;
+                return Err(e);
+            }
+        })
+    }
+
+    pub(crate) fn delete_locked(
+        &self,
+        j: &mut Judged<'_>,
+        rel: &str,
+        base: Option<Hash>,
+        who: &Who,
+        answer: Answer<'_>,
+    ) -> Result<Outcome<Deleted>> {
+        self.reach(rel, who)?;
+        if j.binds() {
+            let cur = self
+                .read_exact(rel)?
+                .ok_or_else(|| Error::NotFound(rel.to_string()))?;
+            if base.is_some_and(|base| base != cur.hash) {
+                return Err(conflict(rel, "the note changed since it was read"));
+            }
+            let before = j.file(rel, Some(&cur.bytes));
+            let ruling = j.rule(ChangeAction::Delete, Some(before), None)?;
+            let card = Card {
+                act: SuggestedAct::Delete,
+                path: rel,
+                base: Some(cur.hash),
+                text: "",
+            };
+            if let Some(s) = self.answer_ruling(ruling, answer, card, who)? {
+                return Ok(Outcome::Suggested(s));
+            }
+        }
+        let sidecar = if rnote_pdf::is_pdf_path(rel) {
+            let s = rnote_pdf::sidecar_path(rel);
+            if self.exists_exact(&s)? {
+                self.full(&s)?;
+                // Verify the sidecar can be opened safely without symlinks before deleting the PDF.
+                open_in_vault(&self.root, &s)?;
+                Some(s)
             } else {
                 None
-            };
-            let group = sidecar
-                .is_some()
-                .then(|| self.history.new_group())
-                .transpose()?;
-            let id = self.do_delete(rel, base, group, who)?;
-            self.clear_suggestions_for(&[rel]);
-            let mut rollback_err = None;
-            if let Some(s) = &sidecar {
-                match self.do_delete(s, None, group, who) {
-                    Ok(_) => self.clear_suggestions_for(&[s]),
-                    Err(e) => rollback_err = Some(e),
-                }
             }
-            (id, rollback_err)
+        } else {
+            None
         };
-        if let Some(err) = rollback_err {
-            self.rollback(id, &Who::app())?;
-            return Err(err);
+        let group = sidecar
+            .is_some()
+            .then(|| self.history.new_group())
+            .transpose()?;
+        let id = self.do_delete(rel, base, group, who)?;
+        self.clear_suggestions_for(&[rel]);
+        let mut failed = None;
+        if let Some(s) = &sidecar {
+            match self.do_delete(s, None, group, who) {
+                Ok(_) => self.clear_suggestions_for(&[s]),
+                Err(e) => failed = Some(e),
+            }
         }
-        self.after_write();
-        Ok(Change {
-            record: id,
-            hash: None,
-        })
+        Ok(Outcome::Applied(Deleted { id, failed }))
     }
 
     /// Change records, newest first, for one path or the whole vault. An agent
@@ -840,7 +1009,7 @@ impl Vault {
     /// from one snapshot, so a record published meanwhile cannot split them.
     pub fn history(&self, rel: Option<&str>, limit: usize, who: &Who) -> Result<Vec<Record>> {
         if let Some(p) = rel {
-            who.check(&self.rules, p, Action::Read)?;
+            who.check_seen(&self.rules, p)?;
         }
         self.history.snapshot(|snap| {
             let mut out = Vec::new();
@@ -868,7 +1037,7 @@ impl Vault {
         who: &Who,
     ) -> Result<Vec<Record>> {
         if let Some(p) = rel {
-            who.check(&self.rules, p, Action::Read)?;
+            who.check_seen(&self.rules, p)?;
         }
         self.history.snapshot(|snap| {
             let mut out = Vec::new();
@@ -888,7 +1057,7 @@ impl Vault {
     }
 
     /// Reads one snapshot's UTF-8 text by blake3 hash for the desktop app's diff view.
-    /// Agents are refused because hashes bypass folder read rules.
+    /// Agents are refused because a hash says nothing of a hidden path.
     pub fn snapshot(&self, hex: &str, who: &Who) -> Result<Option<String>> {
         if !matches!(who.writer, Writer::App) {
             return Err(Error::Denied("snapshot".into()));
@@ -909,16 +1078,17 @@ impl Vault {
 
     /// True when `who` may read each path that record `r` names.
     pub fn visible(&self, r: &Record, who: &Who) -> Result<bool> {
-        Ok(who.allowed(&self.rules, &r.path, Action::Read)?
-            && r.path2
-                .as_deref()
-                .map_or(Ok(true), |p| who.allowed(&self.rules, p, Action::Read))?)
+        let Some(rules) = who.read_filter(&self.rules)? else {
+            return Ok(true);
+        };
+        let mut paths = std::iter::once(&r.path).chain(&r.path2);
+        Ok(!paths.any(|p| rules.hides(p)))
     }
 
     /// Undoes record `id` through the normal steps, so it never overwrites a newer text.
     /// A record in a group (a rename) undoes the whole group, newest record first.
     pub fn rollback(&self, id: i64, who: &Who) -> Result<Vec<i64>> {
-        let out = {
+        let out = self.judged(who, |j| {
             let _w = self.lock();
             // Gives each final record a seq first, so `check_later` sees them all.
             self.history.publish()?;
@@ -937,21 +1107,15 @@ impl Vault {
                     r.id, r.state
                 )));
             }
-            for r in &recs {
-                match r.kind {
-                    Kind::Write => who.check(&self.rules, &r.path, Action::Edit)?,
-                    Kind::Create => who.check(&self.rules, &r.path, Action::Delete)?,
-                    Kind::Delete => who.check(&self.rules, &r.path, Action::Create)?,
-                    Kind::Move => {
-                        who.check(&self.rules, &r.path, Action::Rename)?;
-                        if let Some(p) = &r.path2 {
-                            who.check(&self.rules, p, Action::Rename)?;
-                        }
-                    }
-                }
+            for path in recs
+                .iter()
+                .flat_map(|r| std::iter::once(&r.path).chain(&r.path2))
+            {
+                who.check_seen(&self.rules, path)?;
             }
             self.check_later(id, &recs, group)?;
             self.check_undo(&recs)?;
+            self.judge_undo(j, &recs, who)?;
             let group = if recs.len() > 1 {
                 Some(self.history.new_group()?)
             } else {
@@ -970,10 +1134,66 @@ impl Vault {
                 .flat_map(|r| std::iter::once(r.path.as_str()).chain(r.path2.as_deref()))
                 .collect();
             self.clear_suggestions_for(&paths);
-            out
-        };
+            Ok(out)
+        })?;
         self.after_write();
         Ok(out)
+    }
+
+    /// Judges the undo of each record. An `ask` fails, as a rollback makes no suggestion.
+    fn judge_undo(&self, j: &mut Judged<'_>, recs: &[Record], who: &Who) -> Result<()> {
+        if !j.binds() {
+            return Ok(());
+        }
+        let mut rulings = Vec::new();
+        for r in recs {
+            let now = r.path2.as_ref().unwrap_or(&r.path);
+            let now = self.read_exact(now)?.map(|disk| disk.bytes);
+            let back = r.parent.and_then(|hash| self.store.get(&hash).ok());
+            let (act, action, before, after) = match r.kind {
+                Kind::Write => (
+                    SuggestedAct::Edit,
+                    ChangeAction::Edit,
+                    Some(j.file(&r.path, now.as_deref())),
+                    Some(j.file(&r.path, back.as_deref())),
+                ),
+                Kind::Create => (
+                    SuggestedAct::Delete,
+                    ChangeAction::Delete,
+                    Some(j.file(&r.path, now.as_deref())),
+                    None,
+                ),
+                Kind::Delete => (
+                    SuggestedAct::Create,
+                    ChangeAction::Create,
+                    None,
+                    Some(j.file(&r.path, back.as_deref())),
+                ),
+                Kind::Move => {
+                    let from = r.path2.as_deref().unwrap_or_default();
+                    let to = r.path.clone();
+                    (
+                        SuggestedAct::Rename { to },
+                        ChangeAction::Rename,
+                        Some(j.file(from, now.as_deref())),
+                        Some(j.file(&r.path, now.as_deref())),
+                    )
+                }
+            };
+            let path = r.path2.as_ref().unwrap_or(&r.path);
+            rulings.push((path, act, j.ruling(action, before, after)));
+        }
+        j.settled()?;
+        for (path, act, ruling) in rulings {
+            let card = Card {
+                act,
+                path,
+                base: None,
+                text: "",
+            };
+            self.answer_ruling(ruling.unwrap_or(Ruling::Allow), Answer::None, card, who)?;
+        }
+        Ok(())
     }
 
     /// Refuses the rollback when a later record names a path of `recs`: the same

@@ -1,273 +1,246 @@
-//! Folder rules for MCP clients, read from `.rnote/rules.toml`:
-//!
-//! ```toml
-//! [default]
-//! delete = "allow"
-//!
-//! [folders."Projects/Drafts"]
-//! edit = "ask"
-//! ```
-//!
-//! The longest matching folder sets an action; actions it leaves out come from a
-//! shorter folder, then `[default]`, then the built-in defaults. Writes to
-//! `.rnote/` are always denied.
+//! What agents may do. The rules are in the config of the vault, so the script program gives
+//! them and judges each change. See `gate.rs` for how they get here.
 
-use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::borrow::Cow;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use rnote_client::script::{ChangeAction, Proposal, ProposedFile, Verdict};
+use rnote_core::{fold, is_at_or_in};
+
+use crate::write::{Vault, Who};
 use crate::{Error, Result};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Action {
-    Read,
-    Search,
-    Create,
-    Edit,
-    Rename,
-    Delete,
+/// More rounds mean that the files or the rules change faster than the rules answer.
+const MAX_ROUNDS: usize = 8;
+
+pub type Judge = Arc<dyn Fn(&Proposal) -> std::result::Result<Verdict, String> + Send + Sync>;
+
+/// The rules of one load of the config.
+#[derive(Default)]
+pub struct RuleSet {
+    hide: Vec<String>,
+    /// `None` when the config has no rule for a change.
+    judge: Option<Judge>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Rule {
-    Allow,
-    Ask,
-    Deny,
-}
+impl RuleSet {
+    /// `hide` has folders and files with no `/` at the ends.
+    pub fn new(hide: &[String], judge: Option<Judge>) -> Self {
+        let hide = hide.iter().map(|path| fold(path).into_owned()).collect();
+        Self { hide, judge }
+    }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Set {
-    read: Option<Rule>,
-    search: Option<Rule>,
-    create: Option<Rule>,
-    edit: Option<Rule>,
-    rename: Option<Rule>,
-    delete: Option<Rule>,
-}
-
-impl Set {
-    fn get(&self, a: Action) -> Option<Rule> {
-        match a {
-            Action::Read => self.read,
-            Action::Search => self.search,
-            Action::Create => self.create,
-            Action::Edit => self.edit,
-            Action::Rename => self.rename,
-            Action::Delete => self.delete,
+    /// True when agents cannot see `path`. The highlights of a PDF go with the PDF.
+    pub fn hides(&self, path: &str) -> bool {
+        if self.hide.is_empty() {
+            return false;
         }
+        let shown = shown(path);
+        let path = fold(&shown);
+        self.hide.iter().any(|at| is_at_or_in(&path, at))
+    }
+
+    /// True when agents see every file, so results need no filter.
+    pub fn hides_nothing(&self) -> bool {
+        self.hide.is_empty()
     }
 }
 
-#[derive(Debug, Default, Clone, PartialEq, Eq, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct File {
-    #[serde(default)]
-    default: Set,
-    #[serde(default)]
-    folders: BTreeMap<String, Set>,
+fn shown(path: &str) -> Cow<'_, str> {
+    rnote_pdf::pdf_of_sidecar(path).map_or(path.into(), Cow::Owned)
 }
 
-fn builtin(a: Action) -> Rule {
-    match a {
-        Action::Read | Action::Search | Action::Create | Action::Edit => Rule::Allow,
-        Action::Rename | Action::Delete => Rule::Ask,
+/// The rules of one vault as they are now, or why agents can do nothing.
+pub struct Rules(Mutex<std::result::Result<Arc<RuleSet>, String>>);
+
+impl Default for Rules {
+    fn default() -> Self {
+        Self(Mutex::new(Ok(Arc::default())))
     }
 }
-
-const OLD_CONFIG: &str = ".rnote/config.ts is in an old form, so rnote cannot tell which rules it has. \
-    Move the rules to .rnote/rules.toml and write the file as export default config(function* () { ... })";
-
-/// True for a `config.ts` that may hold rules of the old form `export default { rules }`.
-/// To skip them in silence would open the vault to agents, so any doubt counts as old.
-fn may_have_rules(text: &str) -> bool {
-    // The whole text, since a regex can make the words miss a part.
-    let names_rules = text.split(|c| !is_name(c)).any(|word| word == "rules");
-    let words = words(text);
-    let mut found = false;
-    for (at, pair) in words.windows(2).enumerate() {
-        let by_as = pair == ["as", "default"];
-        if !by_as && pair != ["export", "default"] {
-            continue;
-        }
-        found = true;
-        let value = &words[at + 2..];
-        let is_new = value.starts_with(&["function", "*"])
-            || value.starts_with(&["config", "(", "function", "*"]);
-        let by_name = by_as || value.first().is_some_and(|word| word.starts_with(is_name));
-        if !is_new && (names_rules || !by_name) {
-            return true;
-        }
-    }
-    !found && names_rules
-}
-
-fn is_name(c: char) -> bool {
-    c.is_alphanumeric() || c == '_' || c == '$'
-}
-
-/// The names and signs of a script. A string is its first quote and a comment is left out.
-fn words(text: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(c) = rest.chars().next() {
-        let end = if rest.starts_with("//") {
-            rest.find('\n').unwrap_or(rest.len())
-        } else if let Some(inner) = rest.strip_prefix("/*") {
-            inner.find("*/").map_or(rest.len(), |at| at + 4)
-        } else if matches!(c, '"' | '\'' | '`') {
-            out.push(&rest[..1]);
-            string_end(rest, c)
-        } else {
-            let end = match rest.find(|c| !is_name(c)) {
-                Some(at) if at > 0 => at,
-                Some(_) => c.len_utf8(),
-                None => rest.len(),
-            };
-            if !c.is_whitespace() {
-                out.push(&rest[..end]);
-            }
-            end
-        };
-        rest = &rest[end..];
-    }
-    out
-}
-
-/// Where the string that starts `text` ends. Only a template goes over a line.
-fn string_end(text: &str, quote: char) -> usize {
-    let mut escaped = false;
-    for (at, c) in text.char_indices().skip(1) {
-        if !escaped && (c == quote || (c == '\n' && quote != '`')) {
-            return at + 1;
-        }
-        escaped = !escaped && c == '\\';
-    }
-    text.len()
-}
-
-type FileStamp = (SystemTime, u64);
-
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let m = std::fs::metadata(path).ok()?;
-    Some((m.modified().ok()?, m.len()))
-}
-
-type CacheKey = (Option<FileStamp>, Option<FileStamp>);
-type CachedRules = std::result::Result<Arc<File>, String>;
-
-/// The rules of one vault, read again when `.rnote/config.ts` or `.rnote/rules.toml` changes.
-pub struct Rules {
-    config_path: PathBuf,
-    toml_path: PathBuf,
-    cache: Mutex<(Option<CacheKey>, CachedRules)>,
-}
-
-/// The rules as read at one moment, for checking many paths with one file check.
-pub struct View(Arc<File>);
 
 impl Rules {
-    pub fn new(root: &Path) -> Rules {
-        Rules {
-            config_path: root.join(".rnote/config.ts"),
-            toml_path: root.join(".rnote/rules.toml"),
-            cache: Mutex::new((None, Ok(Arc::new(File::default())))),
-        }
+    pub fn set(&self, rules: std::result::Result<RuleSet, String>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = rules.map(Arc::new);
     }
 
-    /// The current rules, read again when `.rnote/config.ts` or `.rnote/rules.toml` changes.
-    pub fn view(&self) -> Result<View> {
-        let mut c = self.cache.lock().unwrap();
-        let current = (file_stamp(&self.config_path), file_stamp(&self.toml_path));
-        if c.0 != Some(current) {
-            let config = match std::fs::read_to_string(&self.config_path) {
-                Ok(text) => text,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-                Err(e) => return Err(Error::Bad(format!(".rnote/config.ts: {e}"))),
-            };
-            let loaded: std::result::Result<Arc<File>, String> = if may_have_rules(&config) {
-                Err(OLD_CONFIG.into())
-            } else {
-                match std::fs::read_to_string(&self.toml_path) {
-                    Ok(s) => match toml::from_str::<File>(&s) {
-                        Ok(mut parsed) => {
-                            parsed.folders = std::mem::take(&mut parsed.folders)
-                                .into_iter()
-                                .map(|(k, v)| (k.trim_matches('/').to_lowercase(), v))
-                                .collect();
-                            Ok(Arc::new(parsed))
-                        }
-                        Err(e) => Err(format!(".rnote/rules.toml: {}", e.message())),
-                    },
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                        Ok(Arc::new(File::default()))
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-            };
-            *c = (Some(current), loaded);
-        }
-        match &c.1 {
-            Ok(f) => Ok(View(f.clone())),
-            Err(msg) => Err(Error::Bad(msg.clone())),
-        }
+    pub fn now(&self) -> Result<Arc<RuleSet>> {
+        let rules = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        rules.clone().map_err(Error::Denied)
     }
 
-    /// The rule for `action` on `path`. Folder names match with case ignored, so
-    /// another spelling of a folder on a case-insensitive disk gets the same rule.
-    pub fn rule(&self, path: &str, action: Action) -> Result<Rule> {
-        Ok(self.view()?.rule(path, action))
-    }
-
-    /// Fails with the error a client gets when the rule is not "allow".
-    pub fn check(&self, path: &str, action: Action) -> Result<()> {
-        let what = || format!("{action:?} {path}").to_lowercase();
-        match self.rule(path, action)? {
-            Rule::Allow => Ok(()),
-            Rule::Ask => Err(Error::NeedsApproval(what())),
-            Rule::Deny => Err(Error::Denied(what())),
+    /// Fails when agents cannot see `path`.
+    pub fn check_seen(&self, path: &str) -> Result<()> {
+        if self.now()?.hides(path) {
+            return Err(Error::Denied(format!("{path} is hidden from agents")));
         }
+        Ok(())
     }
 }
 
-impl View {
-    /// The rule for `action` on `path`; see `Rules::rule`.
-    pub fn rule(&self, path: &str, action: Action) -> Rule {
-        let path = path.to_lowercase();
-        let path = path.as_str();
-        let write = !matches!(action, Action::Read | Action::Search);
-        if write && (path == ".rnote" || path.starts_with(".rnote/")) {
-            return Rule::Deny;
-        }
-        let mut best: Option<(usize, Rule)> = None;
-        for (folder, set) in &self.0.folders {
-            let inside = folder.is_empty()
-                || path == folder
-                || path
-                    .strip_prefix(folder.as_str())
-                    .is_some_and(|r| r.starts_with('/'));
-            if let (true, Some(r)) = (inside, set.get(action))
-                && best.is_none_or(|(n, _)| folder.len() > n)
-            {
-                best = Some((folder.len(), r));
-            }
-        }
-        best.map(|(_, r)| r)
-            .or(self.0.default.get(action))
-            .unwrap_or_else(|| builtin(action))
+/// What happens to a change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Ruling {
+    Allow,
+    /// The owner must answer. It holds the reasons of the rules, none for a built-in `ask`.
+    Ask(Vec<String>),
+    Deny(String),
+}
+
+pub(crate) fn verb(action: ChangeAction) -> &'static str {
+    match action {
+        ChangeAction::Create => "create",
+        ChangeAction::Edit => "edit",
+        ChangeAction::Rename => "rename",
+        ChangeAction::Delete => "delete",
+    }
+}
+
+/// The verdicts for one request. A rule can take seconds, so none runs under the lock of the
+/// vault: a request that meets a change with no verdict ends before its first write, and
+/// [`Vault::judged`] runs it again when the verdicts are there. A verdict holds for exactly the
+/// change that it judged, so a file that changed in between is judged anew.
+pub(crate) struct Judged<'a> {
+    who: &'a Who,
+    /// `None` when the writer is not an agent, whom no rule binds.
+    rules: Option<Arc<RuleSet>>,
+    known: Vec<(Proposal, Verdict)>,
+    missing: Vec<Proposal>,
+}
+
+impl Judged<'_> {
+    pub(crate) fn binds(&self) -> bool {
+        self.rules.is_some()
     }
 
-    /// True when every note may be read and searched, so results need no filter.
-    pub fn reads_open(&self) -> bool {
-        let open = |s: &Set| {
-            [s.read, s.search]
-                .iter()
-                .all(|r| r.is_none_or(|r| r == Rule::Allow))
+    pub(crate) fn hides(&self, path: &str) -> bool {
+        self.rules.as_ref().is_some_and(|rules| rules.hides(path))
+    }
+
+    /// The file at `path` for a proposal, with its text only when a rule may want it.
+    pub(crate) fn file(&self, path: &str, bytes: Option<&[u8]>) -> ProposedFile {
+        let wants = self.rules.as_ref().is_some_and(|r| r.judge.is_some());
+        let sidecar = rnote_pdf::is_highlights_sidecar(path);
+        let bytes = bytes.filter(|_| wants && !sidecar && crate::vault::is_text(path));
+        ProposedFile {
+            path: shown(path).into_owned(),
+            text: bytes.map(|b| String::from_utf8_lossy(b).into_owned()),
+        }
+    }
+
+    /// The ruling on a change, or `None` when it must be judged first. See [`Judged::settled`].
+    pub(crate) fn ruling(
+        &mut self,
+        action: ChangeAction,
+        before: Option<ProposedFile>,
+        after: Option<ProposedFile>,
+    ) -> Option<Ruling> {
+        let Some(rules) = &self.rules else {
+            return Some(Ruling::Allow);
         };
-        open(&self.0.default) && self.0.folders.values().all(open)
+        let at = |file: &ProposedFile| format!("{} {}", verb(action), file.path);
+        for file in [&before, &after].into_iter().flatten() {
+            if rules.hides(&file.path) {
+                return Some(Ruling::Deny(format!("{}: hidden from agents", at(file))));
+            }
+            if file.path == ".rnote" || fold(&file.path).starts_with(".rnote/") {
+                return Some(Ruling::Deny(at(file)));
+            }
+        }
+        let what = before.as_ref().or(after.as_ref()).map(at);
+        let verdict = if rules.judge.is_some() {
+            let change = Proposal {
+                action,
+                agent: self.who.agent_name().unwrap_or_default().into(),
+                reason: self.who.reason.clone(),
+                before,
+                after,
+            };
+            match self.known.iter().find(|(known, _)| *known == change) {
+                Some((_, verdict)) => verdict.clone(),
+                None => {
+                    self.missing.push(change);
+                    return None;
+                }
+            }
+        } else {
+            Verdict::default()
+        };
+        let asks = matches!(action, ChangeAction::Rename | ChangeAction::Delete);
+        Some(if !verdict.deny.is_empty() {
+            let what = what.unwrap_or_default();
+            Ruling::Deny(format!("{what}: {}", verdict.deny.join(" ")))
+        } else if !verdict.ask.is_empty() || (asks && !verdict.allowed) {
+            Ruling::Ask(verdict.ask)
+        } else {
+            Ruling::Allow
+        })
+    }
+
+    /// Ends the round when a ruling is missing.
+    pub(crate) fn settled(&self) -> Result<()> {
+        match self.missing.is_empty() {
+            true => Ok(()),
+            false => Err(Error::Unjudged),
+        }
+    }
+
+    /// Like [`Judged::ruling`] for a request with one change.
+    pub(crate) fn rule(
+        &mut self,
+        action: ChangeAction,
+        before: Option<ProposedFile>,
+        after: Option<ProposedFile>,
+    ) -> Result<Ruling> {
+        self.ruling(action, before, after).ok_or(Error::Unjudged)
+    }
+}
+
+impl Vault {
+    /// Runs `run`, which asks `Judged` before its first write, until each verdict is there.
+    /// `run` takes the lock of the vault itself.
+    pub(crate) fn judged<T>(
+        &self,
+        who: &Who,
+        mut run: impl FnMut(&mut Judged<'_>) -> Result<T>,
+    ) -> Result<T> {
+        let mut judged = Judged {
+            who,
+            rules: None,
+            known: Vec::new(),
+            missing: Vec::new(),
+        };
+        for _ in 0..MAX_ROUNDS {
+            if who.agent_name().is_some() {
+                let now = self.rules.now()?;
+                if !judged
+                    .rules
+                    .as_ref()
+                    .is_some_and(|old| Arc::ptr_eq(old, &now))
+                {
+                    judged.known.clear();
+                    judged.rules = Some(now);
+                }
+            }
+            match run(&mut judged) {
+                Err(Error::Unjudged) => {}
+                done => return done,
+            }
+            let judge = judged.rules.as_ref().and_then(|r| r.judge.clone());
+            for change in std::mem::take(&mut judged.missing) {
+                let verdict = match &judge {
+                    Some(judge) => judge(&change).unwrap_or_else(|e| Verdict {
+                        deny: vec![format!("a rule of this vault failed: {e}")],
+                        ..Default::default()
+                    }),
+                    None => Verdict::default(),
+                };
+                judged.known.push((change, verdict));
+            }
+        }
+        Err(Error::Conflict(
+            "the files changed while the rules judged them; try again".into(),
+        ))
     }
 }
 
@@ -276,129 +249,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_folders_and_reload() {
-        let d = tempfile::tempdir().unwrap();
-        let r = Rules::new(d.path());
-        assert_eq!(r.rule("a.md", Action::Edit).unwrap(), Rule::Allow);
-        assert_eq!(r.rule("a.md", Action::Delete).unwrap(), Rule::Ask);
-        assert_eq!(r.rule(".rnote/x", Action::Create).unwrap(), Rule::Deny);
-        assert_eq!(r.rule(".rnote/x", Action::Read).unwrap(), Rule::Allow);
-
-        std::fs::create_dir(d.path().join(".rnote")).unwrap();
-        std::fs::write(
-            d.path().join(".rnote/rules.toml"),
-            "[default]\ndelete = \"allow\"\n[folders.P]\nedit = \"deny\"\n[folders.\"P/D\"]\nedit = \"ask\"\n[folders.\".rnote\"]\ncreate = \"allow\"\n",
-        )
-        .unwrap();
-        assert_eq!(r.rule("a.md", Action::Delete).unwrap(), Rule::Allow);
-        assert_eq!(r.rule("P/a.md", Action::Edit).unwrap(), Rule::Deny);
-        assert_eq!(r.rule("P/D/a.md", Action::Edit).unwrap(), Rule::Ask);
-        assert_eq!(r.rule("PX/a.md", Action::Edit).unwrap(), Rule::Allow);
-        assert_eq!(r.rule("P/D/a.md", Action::Rename).unwrap(), Rule::Ask);
-        assert_eq!(r.rule("p/d/a.md", Action::Edit).unwrap(), Rule::Ask);
-        assert_eq!(r.rule(".RNOTE/x", Action::Create).unwrap(), Rule::Deny);
-        assert_eq!(r.rule(".rnote/x", Action::Create).unwrap(), Rule::Deny);
-        assert!(matches!(
-            r.check("P/a.md", Action::Edit),
-            Err(Error::Denied(_))
-        ));
-        assert!(matches!(
-            r.check("x.md", Action::Rename),
-            Err(Error::NeedsApproval(_))
-        ));
-
-        std::fs::write(d.path().join(".rnote/rules.toml"), "[default\n").unwrap();
-        let t = SystemTime::now() + std::time::Duration::from_secs(5);
-        std::fs::File::options()
-            .write(true)
-            .open(d.path().join(".rnote/rules.toml"))
-            .unwrap()
-            .set_modified(t)
-            .unwrap();
-        assert!(matches!(r.rule("a.md", Action::Edit), Err(Error::Bad(_))));
-    }
-
-    #[test]
-    fn a_config_leaves_the_rules_to_rules_toml_and_old_rules_are_an_error() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::create_dir(d.path().join(".rnote")).unwrap();
-        let config = d.path().join(".rnote/config.ts");
-        std::fs::write(
-            d.path().join(".rnote/rules.toml"),
-            "[default]\nedit = \"deny\"\n",
-        )
-        .unwrap();
-        let rule = || Rules::new(d.path()).rule("a.md", Action::Edit);
-        for fine in [
-            "import { config } from \"rnote\";\nexport default config(function* () {});",
-            "// my rules\nexport default config (function* () {});",
-            "// export default { rules: {} };\nexport default function* () { yield* block(\"rules\", f); }",
-            "const made = config(function* () {});\nexport default made;",
-            "/* before:\nexport default { rules: {} } */\nexport /* new */ default config(function* () {});",
-            "const s = \"it\\\"s export default { rules }\"; // export default { rules }\nexport default function* () {}",
-            "const s = `has default ${1} rules\n`;\nexport default function* () {}",
+    fn hide_ends_at_folder_borders_and_takes_any_spelling() {
+        let set = RuleSet::new(&["Private".into(), "Caf\u{e9}/a.pdf".into()], None);
+        for path in [
+            "Private",
+            "Private/a.md",
+            "PRIVATE/x/scan.pdf",
+            "Cafe\u{301}/a.pdf",
+            "Caf\u{e9}/.a.pdf.highlights.json",
         ] {
-            std::fs::write(&config, fine).unwrap();
-            assert_eq!(rule().unwrap(), Rule::Deny, "{fine}");
+            assert!(set.hides(path), "{path}");
         }
-        for old in [
-            "export default { rules: { default: { edit: \"deny\" } } };",
-            "const myconfig = (x) => x;\nconst rules = {};\nexport default { rules };",
-            "// move to config(function* () {})\nexport default { [\"ru\" + \"les\"]: {} };",
-            "// export default config(function* () {})\nexport  default\n{ rules: {} };",
-            "const config = (x) => x;\nexport default config({ rules: {} });",
-            "const c = { rules: {} };\nexport { c as default };",
-            "const c = { rules: {} };\nexport default c;",
-            "export default { dailyDir: \"journal\" };",
-            "const a = 1, r = /[/*]/;\nexport default { rules: {} };",
-            "const r = /`/;\nexport default { rules: {} };",
+        for path in [
+            "Private.md",
+            "Privates/a.md",
+            "x/Private/a.md",
+            "Caf\u{e9}/b.pdf",
+            "",
         ] {
-            std::fs::write(&config, old).unwrap();
-            let err = rule().unwrap_err();
-            assert!(
-                matches!(&err, Error::Bad(text) if text.starts_with(".rnote/config.ts")),
-                "{old}: {err:?}"
-            );
-        }
-        std::fs::write(&config, b"export default { r\xff }").unwrap();
-        assert!(rule().is_err(), "not text");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = |mode| {
-                let mode = std::fs::Permissions::from_mode(mode);
-                std::fs::set_permissions(&config, mode).unwrap();
-            };
-            std::fs::write(&config, "export default function* () {}").unwrap();
-            let rules = Rules::new(d.path());
-            mode(0o000);
-            // Root can read any file.
-            if std::fs::read(&config).is_err() {
-                assert!(rules.rule("a.md", Action::Edit).is_err());
-            }
-            mode(0o644);
-            assert_eq!(rules.rule("a.md", Action::Edit).unwrap(), Rule::Deny);
+            assert!(!set.hides(path), "{path}");
         }
     }
 
     #[test]
-    fn rnote_writes_stay_denied_even_when_the_rules_allow() {
-        let d = tempfile::tempdir().unwrap();
-        std::fs::create_dir(d.path().join(".rnote")).unwrap();
-        let all = "create = \"allow\"\nedit = \"allow\"\nrename = \"allow\"\ndelete = \"allow\"\n";
-        std::fs::write(
-            d.path().join(".rnote/rules.toml"),
-            format!("[default]\n{all}[folders.\".rnote\"]\n{all}"),
-        )
-        .unwrap();
-
-        let r = Rules::new(d.path());
-        for path in [".rnote", ".rnote/config.ts", ".RNOTE/rules.toml"] {
-            for action in [Action::Create, Action::Edit, Action::Rename, Action::Delete] {
-                assert_eq!(r.rule(path, action).unwrap(), Rule::Deny);
-            }
-            assert_eq!(r.rule(path, Action::Read).unwrap(), Rule::Allow);
-            assert_eq!(r.rule(path, Action::Search).unwrap(), Rule::Allow);
-        }
+    fn rules_that_did_not_load_stop_every_look() {
+        let rules = Rules::default();
+        rules.check_seen("a.md").unwrap();
+        rules.set(Err("config.ts did not load".into()));
+        assert!(
+            matches!(rules.check_seen("a.md"), Err(Error::Denied(why)) if why.contains("did not load"))
+        );
     }
 }

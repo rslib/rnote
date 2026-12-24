@@ -57,6 +57,6 @@ Keep diagrams clean and readable:
 
 ## Pending suggestions
 
-A folder rule set to `ask` does not write the board.
+A rule that says `ask` does not write the board.
 The reply then holds `status: "pending_suggestion"` and a `suggestion`, and has no new `hash`.
 Stop and wait for the user to approve it before you chain dependent edits, such as edges to nodes that were only suggested.

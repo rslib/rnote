@@ -1,3 +1,5 @@
+use unicode_normalization::UnicodeNormalization;
+
 /// Where a link points.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Resolution {
@@ -13,6 +15,26 @@ pub enum Resolution {
 /// The lookup key of a vault path: case-folded, without a `.md` extension.
 pub fn note_key(path: &str) -> String {
     strip_md(path).to_lowercase()
+}
+
+/// `path` in the one spelling that all names of a file on a disk that ignores case share, for a
+/// comparison.
+pub fn fold(path: &str) -> std::borrow::Cow<'_, str> {
+    if path.is_ascii() {
+        return match path.bytes().any(|b| b.is_ascii_uppercase()) {
+            true => path.to_ascii_lowercase().into(),
+            false => path.into(),
+        };
+    }
+    // The way over upper case folds letters such as the long s.
+    let folded: String = path.nfd().collect::<String>().to_uppercase().to_lowercase();
+    folded.nfd().collect::<String>().into()
+}
+
+/// True when `path` is the file or folder `at` or lies in it. Both come from [`fold`].
+pub fn is_at_or_in(path: &str, at: &str) -> bool {
+    let rest = path.strip_prefix(at);
+    rest.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// `path` without a `.md` extension in any case.

@@ -14,7 +14,10 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot};
 
-use super::types::{DailyNoteSpec, ExtError, ExtUiCommand, PointerEvent, SurfaceKind, UiNode};
+use super::types::{
+    DailyNoteSpec, ExtError, ExtUiCommand, PointerEvent, Proposal, ProposedFile, SurfaceKind,
+    UiNode, Verdict,
+};
 use super::wire::{Call, CanvasAct, CanvasEvent, DrawAsk, FromScript, ScriptState, ToScript};
 
 /// Buffer capacity kept between lines, so one large plot does not pin its memory.
@@ -309,6 +312,25 @@ impl Script {
         ms: f64,
     ) -> impl Future<Output = Result<(), ExtError>> + Send + use<> {
         self.call(Call::Tick { id: id.into(), ms })
+    }
+
+    pub fn judge(
+        &self,
+        change: Proposal,
+    ) -> impl Future<Output = Result<Verdict, ExtError>> + Send + use<> {
+        self.call(Call::Judge(change))
+    }
+
+    /// What the checks of the config say about the note at `path`.
+    pub fn problems(
+        &self,
+        path: &str,
+        text: &str,
+    ) -> impl Future<Output = Result<Vec<String>, ExtError>> + Send + use<> {
+        self.call(Call::Problems(ProposedFile {
+            path: path.into(),
+            text: Some(text.into()),
+        }))
     }
 
     /// The shapes of the script for `ask`. `None` when the draw is too old or the script

@@ -20,7 +20,6 @@ serde_json = { version = "1.0.157", features = ["raw_value"] }
 similar = "3.3.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "io-util", "sync", "macros", "time", "process", "signal"] }
-toml = "1.2.3"
 xattr = "1.7.0"
 zstd = "0.14.5"
 

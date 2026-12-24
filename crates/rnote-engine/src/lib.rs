@@ -4,6 +4,7 @@ pub mod bib;
 pub mod collab;
 pub mod daemon;
 pub mod fsutil;
+mod gate;
 pub mod history;
 pub mod index;
 pub mod passes;
@@ -29,13 +30,16 @@ pub enum Error {
     /// The file changed since the hash the writer read. The writer reads it again.
     #[error("conflict: {0}")]
     Conflict(String),
-    /// A folder rule says "ask" and nobody has allowed it yet.
+    /// A rule says "ask", and this request cannot wait for an answer.
     #[error("needs approval: {0}")]
     NeedsApproval(String),
     #[error("denied: {0}")]
     Denied(String),
     #[error("bad request: {0}")]
     Bad(String),
+    /// Only inside the engine: a change waits for its verdict. See `rules::Judged`.
+    #[error("the rules did not judge this change")]
+    Unjudged,
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
     #[error("sqlite: {0}")]
@@ -50,7 +54,7 @@ impl From<&Error> for proto::ErrorBody {
     fn from(e: &Error) -> Self {
         let kind = match e {
             Error::NotFound(_) => proto::ErrorKind::NotFound,
-            Error::Conflict(_) => proto::ErrorKind::Conflict,
+            Error::Conflict(_) | Error::Unjudged => proto::ErrorKind::Conflict,
             Error::NeedsApproval(_) => proto::ErrorKind::NeedsApproval,
             Error::Denied(_) => proto::ErrorKind::Denied,
             Error::Bad(_) => proto::ErrorKind::Bad,

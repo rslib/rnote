@@ -1,6 +1,7 @@
 //! The panes: nested splits, a tab row on each and a note in each.
 //! A lone pane puts its tabs in the title bar instead.
 
+mod asks;
 mod editors;
 mod file_rows;
 mod history;
@@ -65,7 +66,7 @@ use crate::style::{
 };
 use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::{NOTICE_FOR, NoteBody, PathChange, PropOp, Save, Vault, VaultEvent, text_hash};
-use rnote_client::proto::UiAction;
+use rnote_client::proto::{SuggestedAct, UiAction};
 use rnote_pdf::{
     OutlineEntry, PdfHighlight, PdfService, PdfTarget, parse_highlights, sidecar_path,
 };
@@ -81,9 +82,6 @@ const QUERY_SCAN_NOTES: usize = 5_000;
 const QUERY_HEAD: usize = 32 * 1024;
 /// How long after the last keystroke the typing counts as stopped.
 const TYPING_IDLE: Duration = Duration::from_secs(2);
-/// The most changed lines a suggestion strip previews, and characters of one.
-const PREVIEW_LINES: usize = 4;
-const PREVIEW_CHARS: usize = 200;
 pub use editors::EdKey;
 use editors::{Ed, Editors};
 use history::History;
@@ -347,6 +345,10 @@ pub struct Workspace {
     diffs: HashMap<String, history_view::ViewState>,
     /// What each editor shows of the agents' work, as last worked out.
     collab: HashMap<EntityId, Collab>,
+    /// What the checks of the config say about the note of each editor.
+    checks: HashMap<EntityId, asks::Checked>,
+    /// The change of a note out of view that waits, as last worked out.
+    away: Option<asks::Away>,
     /// The editor and edit count whose caret the vault last got.
     typed: Option<(EntityId, u64)>,
     /// Clears that caret once the typing stops.
@@ -603,38 +605,12 @@ pub(crate) fn find_highlight(root: &std::path::Path, pdf: &str, id: &str) -> Opt
 
 /// The file that opening `path` shows: a highlights sidecar stands for its PDF.
 fn shown_path(path: &str) -> Cow<'_, str> {
-    if !rnote_pdf::is_highlights_sidecar(path) {
-        return path.into();
-    }
-    let (dir, name) = path.split_at(path.rfind('/').map_or(0, |i| i + 1));
-    let pdf = name.strip_prefix('.').unwrap_or(name);
-    let pdf = pdf.strip_suffix(".highlights.json").unwrap_or(pdf);
-    format!("{dir}{pdf}").into()
+    rnote_pdf::pdf_of_sidecar(path).map_or(path.into(), Cow::Owned)
 }
 
 /// True when a write over the sidecar `text` loses no highlight or unknown field.
 fn keeps_all_highlights(text: &str) -> bool {
     text.trim().is_empty() || rnote_pdf::parse_highlights_strict(text).is_ok()
-}
-
-/// The query row data of the note at `path` with text `text`: its front matter as strings
-/// and its tags.
-fn query_note(path: &str, text: &str) -> rnote_core::QueryNote {
-    let note = rnote_core::parse(text);
-    let holds = rnote_core::file_note_targets(&note);
-    let props = note
-        .properties
-        .into_iter()
-        .map(|p| (p.key, p.value.to_text()))
-        .collect();
-    rnote_core::QueryNote {
-        path: path.to_string(),
-        title: sidebar::tree::title(path).to_string(),
-        props,
-        tags: note.tags,
-        file: None,
-        holds,
-    }
 }
 
 /// Each note of `files`, sorted by path: from its loaded text, else from the head of its
@@ -664,7 +640,7 @@ fn scan_query_notes(
                 continue;
             }
         };
-        out.push(query_note(path, &text));
+        out.push(rnote_core::QueryNote::read(path, &text));
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     (out, (unread > 0).then_some(total))
@@ -809,6 +785,8 @@ impl Workspace {
             history,
             diffs: HashMap::new(),
             collab: HashMap::new(),
+            checks: HashMap::new(),
+            away: None,
             typed: None,
             typing_idle: None,
             _subs: vec![sub, events, look],
@@ -2427,7 +2405,7 @@ impl Workspace {
                 .iter()
                 .filter(|(p, _)| is_note_path(p))
                 .take(32)
-                .map(|(p, t)| query_note(p, t))
+                .map(|(p, t)| rnote_core::QueryNote::read(p, t))
                 .collect();
             first.sort_by(|a, b| a.path.cmp(&b.path));
             self.set_query_base(first, None, file_rows::FileRows::default());
@@ -2569,7 +2547,7 @@ impl Workspace {
             texts
                 .into_iter()
                 .map(|(key, gen_, id, text)| {
-                    let note = query_note(&key.1, &text);
+                    let note = rnote_core::QueryNote::read(&key.1, &text);
                     (key, gen_, id, note)
                 })
                 .collect::<Vec<_>>()
@@ -3449,90 +3427,6 @@ impl Workspace {
             view.update(cx, |e, cx| e.set_margin_marks(marks, cx));
         }
         self.collab.insert(id, Collab { key, preview });
-    }
-
-    /// The oldest pending suggestion of `path` in pane `pane`, over its page.
-    fn suggestion_strip(
-        &self,
-        pane: PaneId,
-        path: &str,
-        p: Palette,
-        (text_x, mono): (f32, SharedString),
-        cx: &App,
-    ) -> Option<AnyElement> {
-        let ed = self.eds.open.get(&(pane, path.to_string()))?;
-        let preview = &self.collab.get(&ed.view.entity_id())?.preview;
-        let pending = self.vault.read(cx).suggestions_for(path);
-        let s = pending.first()?;
-        let agent = s.agent.strip_prefix("agent:").unwrap_or(&s.agent);
-        let what = if s.held {
-            format!("{agent} edit held while typing")
-        } else {
-            format!("{agent} suggested an edit")
-        };
-        let link = |label: &'static str, decide: fn(&mut Vault, u64, &mut Context<Vault>)| {
-            let (vault, id) = (self.vault.clone(), s.id);
-            div()
-                .id((label, pane as usize))
-                .flex_none()
-                .underline()
-                .cursor_pointer()
-                .child(label)
-                .on_click(move |_, _, cx| vault.update(cx, |v, cx| decide(v, id, cx)))
-        };
-        let head = h_flex()
-            .w_full()
-            .gap(px(BANNER_GAP))
-            .child(
-                h_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .gap(px(BUTTON_GAP))
-                    .child(div().flex_none().text_color(fill(p.agent)).child(what))
-                    .children(s.reason.clone().map(|r| {
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_color(fill(p.muted))
-                            .child(r)
-                    })),
-            )
-            .when(pending.len() > 1, |d| {
-                d.child(div().flex_none().child(format!("1 of {}", pending.len())))
-            })
-            .child(link("Accept", Vault::accept_suggestion))
-            .child(link("Dismiss", Vault::reject_suggestion));
-        let lines = preview.iter().map(|l| {
-            let (mark, ink) = match l.kind {
-                DiffKind::Removed => ('-', p.muted),
-                _ => ('+', p.ink),
-            };
-            let text: String = l.text.chars().take(PREVIEW_CHARS).collect();
-            div()
-                .w_full()
-                .truncate()
-                .text_color(fill(ink))
-                .child(format!("{mark} {text}"))
-        });
-        let strip = v_flex()
-            .debug_selector(|| "suggestion-strip".into())
-            .w_full()
-            .flex_none()
-            .pl(px(text_x))
-            .pr(px(TAB_PAD))
-            .py(px(6.0))
-            .gap(px(2.0))
-            .border_b_1()
-            .border_color(fill(p.hairline))
-            .child(head)
-            .child(
-                v_flex()
-                    .w_full()
-                    .font_family(mono)
-                    .text_size(px(SMALL_PX))
-                    .children(lines),
-            );
-        Some(strip.into_any_element())
     }
 
     /// Where `view` is now, open or closing.
@@ -5781,6 +5675,7 @@ impl Workspace {
                                 e.set_block_config(blocks);
                             });
                             self.sync_collab(&ed, path, cx);
+                            self.sync_checks(&ed, path, cx);
                             let root = std::path::PathBuf::from(&self.vault.read(cx).path);
                             let peek = self.embed_peek(text, cx);
                             let note_path = path.clone();
@@ -5901,6 +5796,16 @@ impl Workspace {
             let at = (page.text_x, f.style.mono_family.clone());
             self.suggestion_strip(id, path, p, at, cx)
         });
+        let problems = v.tabs.get(v.active).filter(|_| editable).and_then(|path| {
+            let ed = self.eds.open.get(&(id, path.clone()))?;
+            self.problem_strip(ed.view.entity_id(), p, page.text_x)
+        });
+        let away = if v.focused {
+            let at = (page.text_x, f.style.mono_family.clone());
+            self.away_strip(id, p, at, cx)
+        } else {
+            None
+        };
         let (prompt, code) = if v.focused {
             (
                 self.prompt_line(p, page.text_x, cx),
@@ -5926,7 +5831,9 @@ impl Workspace {
             })
             .children(code)
             .children(prompt)
+            .children(away)
             .children(suggestion)
+            .children(problems)
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
     }
@@ -6186,13 +6093,10 @@ fn collab_of(vault: &Vault, path: &str, ed: &EditorView) -> (Vec<MarginMark>, Ve
             marks.push(mark(lines, &e.writer, MarginKind::Change, Some(e.id)));
         }
     }
-    let preview = pending.first().map_or_else(Vec::new, |s| {
-        line_diff(&text, &s.text)
-            .into_iter()
-            .filter(|l| l.kind != DiffKind::Context)
-            .take(PREVIEW_LINES)
-            .collect()
-    });
+    let preview = pending
+        .first()
+        .filter(|s| s.act == SuggestedAct::Edit)
+        .map_or_else(Vec::new, |s| asks::preview(&text, &s.text));
     (marks, preview)
 }
 
@@ -6296,8 +6200,9 @@ impl Render for Workspace {
         self.sweep(&open, cx);
         self.sync_surfaces(&open, cx);
         let eds = &self.eds;
-        self.collab
-            .retain(|id, _| eds.open.values().any(|ed| ed.view.entity_id() == *id));
+        let is_open = |id: &EntityId| eds.open.values().any(|ed| ed.view.entity_id() == *id);
+        self.collab.retain(|id, _| is_open(id));
+        self.checks.retain(|id, _| is_open(id));
         self.props_cache
             .retain(|p, _| open.iter().any(|(_, path)| path == p));
         self.reconcile_title_rename(&panes, cx);
