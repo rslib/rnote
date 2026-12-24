@@ -1888,3 +1888,19 @@ async fn a_script_program_that_does_not_start_holds_up_no_close() {
     alive.args(["-0", pid.trim()]).stderr(Stdio::null());
     assert!(!alive.status().unwrap().success(), "the program still runs");
 }
+
+#[tokio::test]
+async fn the_engine_runs_the_scripts_with_its_own_file() {
+    let d = Dirs::new();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let reply = call(&mut c, Some(&name), None, Op::Script { again: false }).await;
+    let socket = Path::new(reply["socket"].as_str().unwrap());
+    let (_script, mut events) = rnote_ext::Script::connect(socket).await.unwrap();
+    let event = tokio::time::timeout(WAIT, events.recv()).await.unwrap();
+    assert!(matches!(event, Some(rnote_ext::ScriptEvent::State(_))));
+
+    let typo = d.command().arg("scripts").stderr(Stdio::null()).status();
+    assert_eq!(typo.unwrap().code(), Some(2));
+}
