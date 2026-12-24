@@ -236,7 +236,9 @@ board: status
 The first column is the title of a card, and the other columns go under it.
 Cards follow the `sort:` line, so you cannot drag them up or down in a lane.
 
-The "No status" lane shows only when a note has no value, or when the board would have no lane.
+The "No status" lane shows only when a note has no value.
+A board with no notes and no named lanes, such as `board: stage`, shows one lane, "No stage".
+With `prop:stage=idea` in the query, that lane is `idea`.
 
 If you name no lanes, a board of `status` always shows `todo`, `in-progress` and `done`.
 For other lanes, name the ones that must show when they are empty.
