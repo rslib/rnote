@@ -1937,9 +1937,6 @@ async fn agents_can_do_nothing_until_the_rules_are_known() {
     std::fs::write(rnote.join("config.ts"), config).unwrap();
     refused(&mut c, "waits for its owner").await;
     d.rules("yield* hide('*');");
-    // The app tells the program of the answer; here a new program finds it.
-    let again = Op::Script { again: true };
-    call(&mut c, vault, None, again).await;
     refused(&mut c, "hide takes folders").await;
     d.rules("yield* hide('b.md');");
     until("the rules to load", async || {

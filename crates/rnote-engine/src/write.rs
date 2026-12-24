@@ -1022,7 +1022,11 @@ impl Vault {
                 Err(e) => {
                     // With no record here, a start or the watch settles the history.
                     if !self.exists_exact(s)? {
-                        fsutil::write_new(&self.full(s)?, &disk.bytes)?;
+                        let full = self.full(s)?;
+                        let tmp = parent(&full).join(format!("{TMP_PREFIX}back"));
+                        let _ = fs::remove_file(&tmp);
+                        fsutil::write_new(&tmp, &disk.bytes)?;
+                        fsutil::rename_synced(&tmp, &full, true)?;
                     }
                     return Err(e);
                 }
