@@ -35,14 +35,18 @@ impl Workspace {
         #[cfg(test)]
         let link = in_process::link(&self.vault_root(cx), again, cx);
         let Some((watch, mut feed)) = link else {
+            // A test vault with no scripts has nothing to wait for.
             if cfg!(test) {
-                // A test vault with no scripts has nothing to wait for.
                 self.ext.code_read = true;
+            }
+            // Neither has a vault that did not open.
+            if cfg!(test) || self.vault.read(cx).error.is_some() {
                 self.ext.ready.send_replace(true);
             }
             return;
         };
         self.ext.ready.send_replace(false);
+        self.ext.code_read = false;
         self.ext.down = None;
         self.ext.script = None;
         self.ext.link = Some(cx.spawn(async move |this, cx| {

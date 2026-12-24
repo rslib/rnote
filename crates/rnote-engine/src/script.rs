@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
 
 /// After `MAX_CRASHES` crashes in this time, only the user can start the program again.
 const CRASH_TIME: Duration = Duration::from_secs(5 * 60);
@@ -18,9 +20,39 @@ pub(crate) struct Script {
     root: PathBuf,
     vault: String,
     socket: PathBuf,
-    /// A drop of its stdin tells the program that the engine is gone.
-    child: Option<Child>,
+    running: Option<Running>,
     crashes: Vec<Instant>,
+}
+
+struct Running {
+    /// A send or a drop ends the program.
+    stop: oneshot::Sender<()>,
+    /// Gives the time of the crash when the program crashed.
+    ended: JoinHandle<Option<Instant>>,
+}
+
+impl Running {
+    fn new(mut child: Child, vault: String) -> Self {
+        let (stop, stopped) = oneshot::channel();
+        let ended = tokio::spawn(async move {
+            // `wait` would close it, which tells the program that the engine is gone.
+            let _stdin = child.stdin.take();
+            let status = tokio::select! {
+                status = child.wait() => status,
+                _ = stopped => {
+                    let _ = child.kill().await;
+                    return None;
+                }
+            };
+            match status {
+                Ok(status) if status.success() => return None,
+                Ok(status) => eprintln!("rnote-engine: rnote-script of {vault}: {status}"),
+                Err(e) => eprintln!("rnote-engine: rnote-script of {vault}: {e}"),
+            }
+            Some(Instant::now())
+        });
+        Self { stop, ended }
+    }
 }
 
 /// The program: `RNOTE_SCRIPT`, else `rnote-script` next to the engine, else on `PATH`.
@@ -36,35 +68,33 @@ fn exe() -> PathBuf {
 }
 
 impl Script {
-    /// `id` is the ID of the vault. The socket has a part of it, as a path of a socket is short.
+    /// `id` is the ID of the vault. The socket has a part of its hash, as the path of a socket
+    /// must be short and IDs can start with the same digits.
     pub(crate) fn new(root: PathBuf, vault: String, id: &str) -> Self {
-        let short: String = id.chars().take(16).collect();
+        let mut short = rnote_core::hash(id.as_bytes()).to_string();
+        short.truncate(16);
         Self {
             root,
             vault,
             socket: rnote_client::paths::runtime_dir().join(format!("script-{short}.sock")),
-            child: None,
+            running: None,
             crashes: Vec::new(),
         }
     }
 
     /// The socket of the program, which starts when it does not run. `again` forgets the
-    /// crashes.
+    /// crashes. A drop of the future ends a program that still starts.
     pub(crate) async fn socket(&mut self, again: bool) -> io::Result<&PathBuf> {
         if again {
             self.crashes.clear();
         }
-        if let Some(child) = &mut self.child {
-            match child.try_wait()? {
-                None => return Ok(&self.socket),
-                Some(status) => {
-                    self.child = None;
-                    if !status.success() {
-                        eprintln!("rnote-engine: rnote-script of {}: {status}", self.vault);
-                        self.crashes.push(Instant::now());
-                    }
-                }
+        if let Some(running) = &mut self.running {
+            if !running.ended.is_finished() {
+                return Ok(&self.socket);
             }
+            let crash = (&mut running.ended).await.ok().flatten();
+            self.running = None;
+            self.crashes.extend(crash);
         }
         self.crashes.retain(|at| at.elapsed() < CRASH_TIME);
         if self.crashes.len() >= MAX_CRASHES {
@@ -94,14 +124,32 @@ impl Script {
                 "rnote-script did not start; engine.log says why",
             ));
         }
-        self.child = Some(child);
+        self.running = Some(Running::new(child, self.vault.clone()));
         Ok(&self.socket)
     }
 
     pub(crate) async fn stop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill().await;
+        if let Some(Running { stop, ended }) = self.running.take() {
+            let _ = stop.send(());
+            let _ = ended.await;
             let _ = std::fs::remove_file(&self.socket);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vaults_whose_ids_start_alike_have_their_own_sockets() {
+        let socket = |id| Script::new("/v".into(), "v".into(), id).socket;
+        let (a, b) = (socket("0123456789abcdef0"), socket("0123456789abcdef1"));
+        assert_ne!(a, b);
+        assert_eq!(a, socket("0123456789abcdef0"));
+        assert_eq!(
+            a.file_name().unwrap().len(),
+            "script-0123456789abcdef.sock".len()
+        );
     }
 }

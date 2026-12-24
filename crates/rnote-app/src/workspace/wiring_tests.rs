@@ -4220,3 +4220,24 @@ fn a_window_connects_again_when_its_scripts_crash_until_the_engine_refuses(
         faces(&d, cx) == ["drawn"]
     });
 }
+
+#[gpui_kit::test]
+fn a_reload_draws_the_plots_of_a_vault_with_no_scripts(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let d = dir_vault(&[("A.md", &canvas_note(ONE_BAR))], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    wait(&d, cx, "the plot", |cx| faces(&d, cx) == ["drawn"]);
+    cx.update(|cx| {
+        let p = in_process::program(&d.root, cx);
+        *p.refused.lock().unwrap() = Some("crashed too often".into());
+        p.crash();
+    });
+    wait(&d, cx, "the reason", |cx| {
+        faces(&d, cx)[0].contains("crashed too often")
+    });
+    cx.update(|cx| *in_process::program(&d.root, cx).refused.lock().unwrap() = None);
+    d.ws.update(cx, |w, cx| w.reload_extensions(cx));
+    wait(&d, cx, "the plot after a reload", |cx| {
+        faces(&d, cx) == ["drawn"]
+    });
+}

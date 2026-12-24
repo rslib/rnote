@@ -218,6 +218,53 @@ async fn a_change_loads_and_a_broken_one_keeps_the_code_before_it() {
 }
 
 #[tokio::test]
+async fn an_answer_taken_back_stops_scripts_that_cannot_be_read() {
+    let p = Program::new(&command("one", ""), true);
+    let mut w = p.open();
+    let first = w.loaded().await;
+    std::fs::write(p.vault.path().join(".rnote/config.ts"), [0xff]).unwrap();
+    let broken = w.state(|s| s.notice.is_some()).await;
+    assert_eq!((broken.load, broken.code), (first.load, None));
+    w.script.command("one", "").await.unwrap();
+
+    p.trust.revoke(p.vault.path()).unwrap();
+    w.script.tell(ToScript::Trust);
+    let stopped = w.state(|s| s.load > first.load).await;
+    assert!(stopped.manifest.commands.is_empty());
+    assert!(w.script.command("one", "").await.is_err());
+}
+
+#[tokio::test]
+async fn an_answer_taken_back_does_not_wait_for_a_load() {
+    let p = Program::new(&command("one", ""), true);
+    let mut w = p.open();
+    let first = w.loaded().await;
+    let slow = format!(
+        "{}\nawait new Promise((done) => setTimeout(done, 2000));",
+        command("two", "")
+    );
+    write(p.vault.path(), "config.ts", &slow);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    w.script.command("one", "").await.unwrap();
+
+    p.trust.revoke(p.vault.path()).unwrap();
+    w.script.tell(ToScript::Trust);
+    let stopped = timeout(Duration::from_millis(500), w.state(|s| s.load > first.load)).await;
+    let stopped = stopped.expect("the old scripts stop at once");
+    assert!(stopped.manifest.commands.is_empty());
+    let after = w.state(|s| s.waiting.is_some()).await;
+    assert!(after.manifest.commands.is_empty());
+    for name in ["one", "two"] {
+        assert!(w.script.command(name, "").await.is_err());
+    }
+    // The user can allow the same version again.
+    p.trust.allow_always(p.vault.path()).unwrap();
+    w.script.tell(ToScript::Trust);
+    w.state(|s| s.load > after.load).await;
+    w.script.command("two", "").await.unwrap();
+}
+
+#[tokio::test]
 async fn the_network_needs_the_answer_of_the_user() {
     let p = Program::new(
         &command("get", "yield* (yield* Http).json('http://1.1.1.1/');"),

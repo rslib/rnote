@@ -1799,7 +1799,7 @@ async fn the_script_program_starts_again_until_it_crashed_three_times() {
     let (exe, starts) = (bin.path().join("script"), bin.path().join("starts"));
     // Stays until its file `stop` holds a status to end with, or its folder is gone.
     let text = format!(
-        "#!/bin/sh\necho \"$2 $3\" >> {0}/starts\necho ready\n\
+        "#!/bin/sh\necho \"$2 $3\" >> {0}/starts\necho $$ > {0}/pid\necho ready\n\
          while [ ! -s {0}/stop ]; do [ -e {0} ] || exit 0; sleep 0.02; done\n\
          code=$(cat {0}/stop); rm {0}/stop; exit $code\n",
         bin.path().display()
@@ -1837,6 +1837,10 @@ async fn the_script_program_starts_again_until_it_crashed_three_times() {
 
     // An end with no error is no crash.
     stop("0");
+    let pid = std::fs::read_to_string(bin.path().join("pid")).unwrap();
+    let mut alive = Command::new("kill");
+    alive.args(["-0", pid.trim()]).stderr(Stdio::null());
+    assert!(!alive.status().unwrap().success(), "it stays as a zombie");
     for starts in 2..=4 {
         call(&mut c, vault, None, start(false)).await;
         assert_eq!(count(), starts);
@@ -1848,4 +1852,39 @@ async fn the_script_program_starts_again_until_it_crashed_three_times() {
     assert_eq!(count(), 4);
     call(&mut c, vault, None, start(true)).await;
     assert_eq!(count(), 5);
+}
+
+#[tokio::test]
+async fn a_script_program_that_does_not_start_holds_up_no_close() {
+    let d = Dirs::new();
+    let bin = TempDir::new().unwrap();
+    let (exe, pid) = (bin.path().join("script"), bin.path().join("pid"));
+    let text = format!("#!/bin/sh\necho $$ > {}\nexec sleep 60\n", pid.display());
+    std::fs::write(&exe, text).unwrap();
+    std::fs::set_permissions(&exe, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+    let mut command = d.command();
+    let child = command.env("RNOTE_SCRIPT", &exe).spawn().unwrap();
+    let mut e = d.wait(child);
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let mut app = Client::connect_to(&e.sock).await.unwrap();
+    let start = tokio::spawn(async move {
+        let start = Op::Script { again: false };
+        app.call_as::<Value>(Some(&name), None, &start).await
+    });
+    let until = Instant::now() + WAIT;
+    while !std::fs::read_to_string(&pid).is_ok_and(|pid| pid.ends_with('\n')) {
+        assert!(Instant::now() < until, "the program did not run");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let asked = Instant::now();
+    call(&mut c, None, None, Op::Shutdown).await;
+    assert!(wait_exit(&mut e.child).success());
+    assert!(asked.elapsed() < Duration::from_secs(5));
+    assert!(start.await.unwrap().is_err());
+    let pid = std::fs::read_to_string(&pid).unwrap();
+    let mut alive = Command::new("kill");
+    alive.args(["-0", pid.trim()]).stderr(Stdio::null());
+    assert!(!alive.status().unwrap().success(), "the program still runs");
 }

@@ -59,14 +59,16 @@ struct Slot {
     script: tokio::sync::Mutex<Script>,
 }
 
+fn closing() -> Error {
+    Error::Io(io::Error::other("the vault is closing; try again"))
+}
+
 impl Slot {
     /// Admits one piece of work, or refuses it once the vault or the engine closes.
     async fn enter(&self, engine_stopping: &AtomicBool) -> Result<OwnedRwLockReadGuard<()>> {
         let g = self.gate.clone().read_owned().await;
         if self.stop.load(Ordering::Acquire) || engine_stopping.load(Ordering::Acquire) {
-            return Err(Error::Io(io::Error::other(
-                "the vault is closing; try again",
-            )));
+            return Err(closing());
         }
         Ok(g)
     }
@@ -376,8 +378,12 @@ impl Engine {
                 }
                 let s = self.slot(req.vault.as_deref()).await?;
                 let _guard = s.enter(&self.stopping).await?;
-                let mut script = s.script.lock().await;
-                let socket = script.socket(again).await?.clone();
+                let mut closed = s.closed.subscribe();
+                // A program that starts slowly must not hold up the close.
+                let socket = tokio::select! {
+                    socket = async { s.script.lock().await.socket(again).await.cloned() } => socket?,
+                    _ = closed.wait_for(|closed| *closed) => return Err(closing()),
+                };
                 put(out, ScriptReply { socket })
             }
             op => {
