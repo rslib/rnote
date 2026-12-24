@@ -22,13 +22,12 @@ use tokio::sync::{Notify, mpsc, oneshot};
 
 use crate::host::{ExtError, ExtHost};
 use crate::runtime::{
-    ActiveCallCancel, CallCancel, JS_MEMORY_LIMIT, JS_STACK_LIMIT, LIB_ROOT, LogBuffer, LogState,
-    MOD_PREFIX, ModLoader, ModResolver, ModuleFiles, ModuleRoot, RNOTE_SDK, format_js_error,
-    install_host_bridge, install_polyfills,
+    ActiveCallCancel, CallCancel, EFFECT_BUNDLE, JS_MEMORY_LIMIT, JS_STACK_LIMIT, LIB_ROOT,
+    LogBuffer, LogState, MOD_PREFIX, ModLoader, ModResolver, ModuleFiles, ModuleRoot, RNOTE_SDK,
+    format_js_error, install_host_bridge, install_polyfills,
 };
 use crate::ts::strip_typescript_module;
 
-const EFFECT: &str = include_str!("../assets/effect-canvas.mjs");
 const STATE: &str = include_str!("../assets/state.mjs");
 const VIEWS: &str = include_str!("../assets/views.mjs");
 const CANVAS: &str = include_str!("../assets/canvas.mjs");
@@ -727,7 +726,7 @@ impl Engine {
         let loader = ModLoader {
             roots,
             sdk: vec![
-                ("effect", EFFECT),
+                ("effect", EFFECT_BUNDLE),
                 ("rnote", RNOTE),
                 ("rnote:sdk", RNOTE_SDK),
                 ("rnote:state", STATE),

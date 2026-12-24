@@ -26,7 +26,12 @@ impl ExtHost for MockHost {
             .get(&path)
             .cloned()
             .ok_or_else(|| ExtError::NotFound(format!("missing {path}")));
-        Box::pin(async move { res })
+        Box::pin(async move {
+            if path.starts_with("slow") {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            res
+        })
     }
 
     fn vault_write(&self, path: String, text: String) -> HostFuture<'_, ()> {

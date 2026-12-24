@@ -8,7 +8,7 @@ import { toEffect, Vault } from "rnote:sdk";
 
 const native = globalThis.__rnote_canvas;
 const bridge = globalThis.__rnote_native;
-const { layer } = globalThis.__rnote_host_api;
+const { services } = globalThis.__rnote_host_api;
 const FRAME_MS = 16;
 /** Stands for every note in a list of the notes that a block read. */
 const ALL = "*";
@@ -47,6 +47,10 @@ globalThis.clearTimeout = (id) => {
   clearTimer(id);
 };
 
+// So Effect code with a scheduler of its own keeps to its block too.
+globalThis.setImmediate = (run, ...args) => globalThis.setTimeout(run, 0, ...args);
+globalThis.clearImmediate = (id) => globalThis.clearTimeout(id);
+
 // A block runs again when a note that it read changes, but not for its own writes.
 for (const name of ["vaultRead", "vaultQuery", "vaultList"]) {
   const call = bridge[name];
@@ -70,18 +74,23 @@ for (const name of ["vaultWrite", "vaultCreate"]) {
 class BlockScheduler extends Scheduler.MixedScheduler {
   constructor(block) {
     // Its yields stay jobs, so a loop with no wait counts as one turn and ends.
-    super(Infinity);
+    super("async", (run) => {
+      let waits = true;
+      Promise.resolve().then(() => {
+        if (!waits) return;
+        enter(block);
+        run();
+      });
+      return () => {
+        waits = false;
+      };
+    });
     this.block = block;
   }
-  scheduleTask(task, priority, fiber) {
-    super.scheduleTask(
-      () => {
-        enter(this.block);
-        task();
-      },
-      priority,
-      fiber,
-    );
+  // Effect asks before each step, also when an answer of the host resumes a fiber.
+  shouldYield(fiber) {
+    if (current !== this.block) enter(this.block);
+    return super.shouldYield(fiber);
   }
 }
 
@@ -94,21 +103,18 @@ function fail(block, error) {
 }
 
 function fork(block, effect, done) {
-  const fiber = Effect.runFork(Effect.provide(effect, layer), { scheduler: block.scheduler });
+  const fiber = Effect.runFork(Effect.provideContext(effect, services), { scheduler: block.scheduler });
   block.fibers.add(fiber);
   fiber.addObserver((exit) => {
     block.fibers.delete(fiber);
     if (block.dead) return;
     if (Exit.isSuccess(exit)) done?.(exit.value);
-    else if (!Cause.isInterruptedOnly(exit.cause)) fail(block, Cause.squash(exit.cause));
+    else if (!Cause.hasInterruptsOnly(exit.cause)) fail(block, Cause.squash(exit.cause));
   });
   return fiber;
 }
 
-const interrupt = (fiber) => fiber.unsafeInterruptAsFork(fiber.id());
-
-const isRef = (v) =>
-  v !== null && typeof v === "object" && SubscriptionRef.SubscriptionRefTypeId in v;
+const interrupt = (fiber) => fiber.interruptUnsafe(fiber.id);
 
 const isMark = (v) => v !== null && typeof v === "object" && "kind" in v && "options" in v;
 
@@ -310,7 +316,7 @@ function draw(block) {
   enter(block);
   try {
     const { ref, fn, settings } = block.live;
-    show(block, fn(Effect.runSync(SubscriptionRef.get(ref))), settings);
+    show(block, fn(SubscriptionRef.getUnsafe(ref)), settings);
   } catch (error) {
     fail(block, error);
   }
@@ -326,13 +332,15 @@ function redraw(block) {
 
 function canvasOf(block) {
   const plot = (source, ...rest) => {
+    // The clean-up of a stopped block still runs, but its place belongs to the next one.
+    if (block.dead) return;
     if (block.drawing) throw new Error("a draw generator can not call canvas.plot");
     // A plot from a function can bring its own state, as `flamegraph` does.
     if (typeof source?.draw === "function" && !refOf(source)) {
       const { state: own, draw: fn, ...settings } = source;
       return plot(own, fn, { ...settings, ...rest[0] });
     }
-    const ref = isRef(source) ? source : refOf(source);
+    const ref = SubscriptionRef.isSubscriptionRef(source) ? source : refOf(source);
     if (block.live) interrupt(block.live.fiber);
     block.live = null;
     block.plots += 1;
@@ -347,7 +355,7 @@ function canvasOf(block) {
     if (typeof fn !== "function") {
       throw new TypeError("canvas.plot(state, draw) needs a draw function");
     }
-    const watch = Stream.runForEach(ref.changes, () => Effect.sync(() => redraw(block)));
+    const watch = Stream.runForEach(SubscriptionRef.changes(ref), () => Effect.sync(() => redraw(block)));
     block.live = { ref, fn, settings, fiber: null };
     redraw(block);
     block.live.fiber = fork(block, watch);
@@ -359,8 +367,8 @@ function stop(id) {
   const block = blocks.get(id);
   if (!block) return;
   blocks.delete(id);
-  block.fibers.forEach(interrupt);
   block.dead = true;
+  block.fibers.forEach(interrupt);
   for (const timer of block.timers.keys()) clearTimer(timer);
   block.timers.clear();
   block.drawn.clear();

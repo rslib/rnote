@@ -17,7 +17,7 @@ The exact types are in `.rnote/rnote.d.ts`, which rnote writes in a vault with s
 | `shape`, `gradient` | What a `draw` generator yields, and a color that changes |
 | `partition`, `flamegraph`, `sunburst` | Trees |
 | `state` | Values that draw the plot again |
-| `Vault`, `Effect`, `Stream`, `SubscriptionRef` | The notes, and the parts of Effect |
+| `Vault`, `Effect`, `Stream`, `SubscriptionRef` | The notes, and the parts of Effect 4 |
 
 Import other services from `rnote`, and your own files from `lib/`.
 

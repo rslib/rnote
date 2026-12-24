@@ -41,12 +41,12 @@ function nativeBridge() {
   return bridge;
 }
 
-export const Vault = Context.GenericTag("rnote/Vault");
-export const Editor = Context.GenericTag("rnote/Editor");
-export const Http = Context.GenericTag("rnote/Http");
-export const Ui = Context.GenericTag("rnote/Ui");
-export const Storage = Context.GenericTag("rnote/Storage");
-export const Workspace = Context.GenericTag("rnote/Workspace");
+export const Vault = Context.Service("rnote/Vault");
+export const Editor = Context.Service("rnote/Editor");
+export const Http = Context.Service("rnote/Http");
+export const Ui = Context.Service("rnote/Ui");
+export const Storage = Context.Service("rnote/Storage");
+export const Workspace = Context.Service("rnote/Workspace");
 
 const liveVault = {
   read: (path) => callNative("Vault", (p) => nativeBridge().vaultRead(p), path),
@@ -205,13 +205,12 @@ const liveWorkspace = {
     ),
 };
 
-const liveLayer = Layer.mergeAll(
-  Layer.succeed(Vault, liveVault),
-  Layer.succeed(Editor, liveEditor),
-  Layer.succeed(Http, liveHttp),
-  Layer.succeed(Ui, liveUi),
-  Layer.succeed(Storage, liveStorage),
-  Layer.succeed(Workspace, liveWorkspace),
+const services = Context.make(Vault, liveVault).pipe(
+  Context.add(Editor, liveEditor),
+  Context.add(Http, liveHttp),
+  Context.add(Ui, liveUi),
+  Context.add(Storage, liveStorage),
+  Context.add(Workspace, liveWorkspace),
 );
 
 export function toEffect(fn, ...args) {
@@ -472,7 +471,7 @@ function buildManifest(reg) {
 }
 
 function runEffect(eff, timeoutMs) {
-  let runnable = eff.pipe(Effect.provide(liveLayer));
+  let runnable = eff.pipe(Effect.provideContext(services));
   if (typeof timeoutMs === "number" && timeoutMs > 0) {
     runnable = runnable.pipe(Effect.timeout(Duration.millis(timeoutMs)));
   }
@@ -496,7 +495,7 @@ function requireSurface(reg, kind, id) {
 }
 
 globalThis.__rnote_host_api = {
-  layer: liveLayer,
+  services,
   beginStaging() {
     stagingRegistry = createRegistry();
   },

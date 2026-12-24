@@ -70,8 +70,6 @@ const MAX_INPUT_VALUE_BYTES: usize = 4096;
 const MAX_INPUT_PLACEHOLDER_BYTES: usize = 256;
 const MAX_INPUT_ACTION_BYTES: usize = 128;
 
-const MAX_ERROR_CAUSE_DEPTH: usize = 64;
-
 type TimerMap = Arc<Mutex<HashMap<u64, oneshot::Sender<()>>>>;
 
 #[derive(Default)]
@@ -665,74 +663,27 @@ fn open_safe_module_file(base_dir: &Path, rel: &str) -> Result<(PathBuf, std::fs
     }
 }
 
-fn symbol_for<'js>(ctx: &Ctx<'js>, key: &str) -> Option<Value<'js>> {
-    let symbol_ctor: Object<'js> = ctx.globals().get("Symbol").ok()?;
-    let for_fn: Function<'js> = symbol_ctor.get("for").ok()?;
-    for_fn.call((key,)).ok()
-}
-
 enum ErrorKind {
     Timeout,
     Host,
     Js,
 }
 
-fn classify_js_exception<'js>(ctx: &Ctx<'js>, val: &Value<'js>) -> ErrorKind {
-    let Some(timeout_sym) = symbol_for(ctx, "effect/Cause/errors/Timeout") else {
-        return ErrorKind::Js;
-    };
-    let cause_sym = symbol_for(ctx, "effect/Runtime/FiberFailure/Cause");
-
-    let mut stack = vec![val.clone()];
-    let mut steps = 0usize;
-    while let Some(cur) = stack.pop() {
-        if steps >= MAX_ERROR_CAUSE_DEPTH {
-            break;
-        }
-        steps += 1;
-        let Some(obj) = cur.as_object() else {
-            continue;
-        };
-        if obj.contains_key(timeout_sym.clone()).unwrap_or(false) {
-            return ErrorKind::Timeout;
-        }
-        if let Ok(Some(tag)) = obj.get::<_, Option<String>>("_tag") {
-            match tag.as_str() {
-                "HostError" => return ErrorKind::Host,
-                "TimeoutException" => return ErrorKind::Timeout,
-                "Fail" => {
-                    if let Ok(err) = obj.get::<_, Value>("error") {
-                        stack.push(err);
-                    }
-                    continue;
-                }
-                "Sequential" | "Parallel" => {
-                    if let Ok(left) = obj.get::<_, Value>("left") {
-                        stack.push(left);
-                    }
-                    if let Ok(right) = obj.get::<_, Value>("right") {
-                        stack.push(right);
-                    }
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        if let Some(ref sym) = cause_sym
-            && let Ok(cause) = obj.get::<_, Value>(sym.clone())
-            && !cause.is_undefined()
-            && !cause.is_null()
-        {
-            stack.push(cause);
-        }
+fn classify_js_exception(val: &Value<'_>) -> ErrorKind {
+    let tag = val
+        .as_object()
+        .and_then(|o| o.get::<_, String>("_tag").ok());
+    match tag.as_deref() {
+        Some("HostError") => ErrorKind::Host,
+        Some("TimeoutError") => ErrorKind::Timeout,
+        _ => ErrorKind::Js,
     }
-    ErrorKind::Js
 }
 
-pub(crate) fn format_js_error<'js>(ctx: &Ctx<'js>, err: rquickjs::CaughtError<'js>) -> ExtError {
+pub(crate) fn format_js_error<'js>(_: &Ctx<'js>, err: rquickjs::CaughtError<'js>) -> ExtError {
     let text = err.to_string();
     if let rquickjs::CaughtError::Exception(val) = err {
-        return match classify_js_exception(ctx, &val) {
+        return match classify_js_exception(&val) {
             ErrorKind::Timeout => ExtError::Timeout(text),
             ErrorKind::Host => ExtError::Host(text),
             ErrorKind::Js => ExtError::Js(text),
@@ -886,6 +837,20 @@ pub(crate) fn install_polyfills<'js>(
 
     native
         .set(
+            "turn",
+            Function::new(ctx.clone(), move |ctx: Ctx<'js>| {
+                let cancelled = cancelled.clone();
+                Promise::wrap_future(&ctx, async move {
+                    tokio::task::yield_now().await;
+                    !cancelled.load(Ordering::SeqCst)
+                })
+            })
+            .map_err(|e| ExtError::Js(e.to_string()))?,
+        )
+        .map_err(|e| ExtError::Js(e.to_string()))?;
+
+    native
+        .set(
             "nowMs",
             Function::new(ctx.clone(), move || start.elapsed().as_secs_f64() * 1000.0)
                 .map_err(|e| ExtError::Js(e.to_string()))?,
@@ -931,6 +896,7 @@ pub(crate) fn install_polyfills<'js>(
 (() => {
   const p = globalThis.__rnote_polyfills;
   const timers = new Map();
+  const soon = new Map();
   let nextId = 1;
   globalThis.setTimeout = (cb, ms, ...args) => {
     if (typeof cb !== "function") {
@@ -953,6 +919,25 @@ pub(crate) fn install_polyfills<'js>(
     if (timers.delete(num)) {
       p.clearTimeout(num);
     }
+  };
+  // Effect yields through this. A timer of 0 ms takes more than 1 ms.
+  globalThis.setImmediate = (cb, ...args) => {
+    if (typeof cb !== "function") {
+      throw new TypeError("setImmediate callback must be a function");
+    }
+    const id = nextId++;
+    soon.set(id, () => cb(...args));
+    p.turn().then((fired) => {
+      // Turns can end in any order, so each one runs the oldest call.
+      const [first] = soon;
+      if (!first) return;
+      soon.delete(first[0]);
+      if (fired) first[1]();
+    });
+    return id;
+  };
+  globalThis.clearImmediate = (id) => {
+    soon.delete(Number(id));
   };
   globalThis.queueMicrotask = (cb) => {
     if (typeof cb !== "function") {
