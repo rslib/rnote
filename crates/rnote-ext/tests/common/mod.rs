@@ -60,15 +60,15 @@ impl ExtHost for MockHost {
         Box::pin(async move { Ok(list) })
     }
 
-    fn editor_open(&self, _path: String) -> HostFuture<'_, ()> {
+    fn editor_open(&self, _window: u64, _path: String) -> HostFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
 
-    fn editor_insert(&self, _text: String) -> HostFuture<'_, ()> {
+    fn editor_insert(&self, _window: u64, _text: String) -> HostFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
 
-    fn editor_active_note(&self) -> HostFuture<'_, Option<String>> {
+    fn editor_active_note(&self, _window: u64) -> HostFuture<'_, Option<String>> {
         Box::pin(async { Ok(Some("notes/index.md".into())) })
     }
 
@@ -88,7 +88,7 @@ impl ExtHost for MockHost {
         })
     }
 
-    fn ui_notice(&self, message: String) -> HostFuture<'_, ()> {
+    fn ui_notice(&self, _window: u64, message: String) -> HostFuture<'_, ()> {
         self.notices.lock().unwrap().push(message);
         Box::pin(async { Ok(()) })
     }
@@ -108,12 +108,12 @@ impl ExtHost for MockHost {
         Box::pin(async { Ok(()) })
     }
 
-    fn workspace_state(&self) -> HostFuture<'_, Value> {
+    fn workspace_state(&self, _window: u64) -> HostFuture<'_, Value> {
         let state = self.workspace_snapshot.lock().unwrap().clone();
         Box::pin(async move { Ok(state) })
     }
 
-    fn workspace_dispatch(&self, action: WorkspaceAction) -> HostFuture<'_, ()> {
+    fn workspace_dispatch(&self, _window: u64, action: WorkspaceAction) -> HostFuture<'_, ()> {
         self.workspace_actions.lock().unwrap().push(action);
         Box::pin(async { Ok(()) })
     }

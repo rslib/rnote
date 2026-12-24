@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::f64::consts::TAU;
 
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, Serialize};
 
 pub use self::own::{Drawing, OwnShape, Region, Slot};
 use crate::task::{from_days, to_days};
@@ -40,12 +40,22 @@ const MAX_NUMBER: f64 = 1e300;
 const MAX_TICKS: usize = 50;
 
 /// One value per row. `NaN` and `u32::MAX` are rows with no value.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum Column {
     /// Numbers, or milliseconds since 1970 when `time` is set.
-    Num { values: Vec<f64>, time: bool },
+    Num {
+        #[serde(deserialize_with = "null_is_nan")]
+        values: Vec<f64>,
+        time: bool,
+    },
     /// Texts, each as its place in `names`.
     Text { names: Vec<String>, index: Vec<u32> },
+}
+
+/// JSON has no `NaN`, so it writes one as `null`.
+fn null_is_nan<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<f64>, D::Error> {
+    let values = Vec::<Option<f64>>::deserialize(d)?;
+    Ok(values.into_iter().map(|v| v.unwrap_or(f64::NAN)).collect())
 }
 
 impl Column {
@@ -92,7 +102,7 @@ impl Column {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MarkKind {
     Bar,
@@ -104,7 +114,7 @@ pub enum MarkKind {
 }
 
 /// One layer of a plot. A channel that the user left out is `None`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Mark {
     pub kind: MarkKind,
     pub rows: usize,
@@ -170,7 +180,7 @@ impl Mark {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ScaleKind {
     Linear,
@@ -179,14 +189,14 @@ pub enum ScaleKind {
     Band,
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum Domain {
     Range([f64; 2]),
     Names(Vec<String>),
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AxisSettings {
     pub label: Option<String>,
@@ -195,7 +205,7 @@ pub struct AxisSettings {
     pub show: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ColorSettings {
     pub domain: Option<Domain>,
@@ -203,7 +213,7 @@ pub struct ColorSettings {
     pub legend: Option<bool>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PlotSettings {
     pub x: AxisSettings,
@@ -216,7 +226,7 @@ pub struct PlotSettings {
 }
 
 /// What a canvas block draws.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Plot {
     pub marks: Vec<Mark>,
     pub settings: PlotSettings,

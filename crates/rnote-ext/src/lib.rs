@@ -1,17 +1,22 @@
-//! Async QuickJS extension runtime with embedded Effect-TS and the `rnote` SDK.
+//! The scripts of a vault: an async QuickJS runtime with Effect and the `rnote` SDK, and the
+//! script program that runs them for the windows of the app.
 
 mod canvas;
+mod discover;
 mod host;
+mod http;
+pub mod program;
 mod runtime;
+mod server;
+mod storage;
 mod ts;
+mod vault;
+mod watch;
 
-pub use canvas::{CanvasEvent, CanvasRuntime, DrawAsk, PlotSpot};
-pub use host::{
-    CanvasShape, DailyNoteSpec, ExtError, ExtHost, ExtManifest, HostFuture, HttpRequest,
-    HttpResponse, KeyBindingSpec, LogEntry, LogLevel, NoopHost, PaneSpec, PanelSide, PanelSpec,
-    PointerEvent, StatusAlign, StatusSpec, SurfaceKind, ThemeInput, ThemePatch, UiNode,
-    WorkspaceAction,
-};
-pub use rnote_core::{CustomBlockOutput, VaultConfig};
+pub use canvas::CanvasRuntime;
+pub use host::{ExtHost, HostFuture, NoopHost};
+pub use rnote_client::script::*;
 pub use runtime::{EFFECT_BUNDLE, ExtRuntime, ModuleFiles, ModuleSource, RNOTE_DTS, RNOTE_SDK};
+pub use server::{Server, ServerConfig};
 pub use ts::strip_typescript_module;
+pub use vault::{EngineVault, VaultBackend};

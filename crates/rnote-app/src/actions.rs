@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use gpui_kit::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, Menu, MenuItem};
-use rnote_ext::KeyBindingSpec;
+use rnote_client::script::KeyBindingSpec;
 
 use crate::state::AppState;
 

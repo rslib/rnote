@@ -18,10 +18,12 @@ use serde::de::DeserializeOwned;
 use serde_json::Value as JsonValue;
 use tokio::sync::oneshot;
 
-use crate::host::{
-    CanvasShape, DailyNoteSpec, ExtError, ExtHost, ExtManifest, HttpRequest, LogEntry, LogLevel,
+use rnote_client::script::{
+    CanvasShape, DailyNoteSpec, ExtError, ExtManifest, HttpRequest, LogEntry, LogLevel,
     PointerEvent, SurfaceKind, ThemeInput, UiNode, WorkspaceAction,
 };
+
+use crate::host::ExtHost;
 use crate::ts::strip_typescript_module;
 
 pub const EFFECT_BUNDLE: &str = include_str!("../assets/effect.mjs");
@@ -1069,25 +1071,37 @@ pub(crate) fn install_host_bridge<'js>(
     {
         let h = host.clone();
         let ac = active_call.clone();
-        bind_host!("editorOpen", move |ctx: Ctx<'js>, path: String| {
-            let h = h.clone();
-            wrap_host_result(&ctx, &ac, async move { h.editor_open(path).await })
-        });
+        bind_host!(
+            "editorOpen",
+            move |ctx: Ctx<'js>, window: f64, path: String| {
+                let h = h.clone();
+                wrap_host_result(&ctx, &ac, async move {
+                    h.editor_open(window as u64, path).await
+                })
+            }
+        );
     }
     {
         let h = host.clone();
         let ac = active_call.clone();
-        bind_host!("editorInsert", move |ctx: Ctx<'js>, text: String| {
-            let h = h.clone();
-            wrap_host_result(&ctx, &ac, async move { h.editor_insert(text).await })
-        });
+        bind_host!(
+            "editorInsert",
+            move |ctx: Ctx<'js>, window: f64, text: String| {
+                let h = h.clone();
+                wrap_host_result(&ctx, &ac, async move {
+                    h.editor_insert(window as u64, text).await
+                })
+            }
+        );
     }
     {
         let h = host.clone();
         let ac = active_call.clone();
-        bind_host!("editorActiveNote", move |ctx: Ctx<'js>| {
+        bind_host!("editorActiveNote", move |ctx: Ctx<'js>, window: f64| {
             let h = h.clone();
-            wrap_host_result(&ctx, &ac, async move { h.editor_active_note().await })
+            wrap_host_result(&ctx, &ac, async move {
+                h.editor_active_note(window as u64).await
+            })
         });
     }
     {
@@ -1135,10 +1149,15 @@ pub(crate) fn install_host_bridge<'js>(
     {
         let h = host.clone();
         let ac = active_call.clone();
-        bind_host!("uiNotice", move |ctx: Ctx<'js>, message: String| {
-            let h = h.clone();
-            wrap_host_result(&ctx, &ac, async move { h.ui_notice(message).await })
-        });
+        bind_host!(
+            "uiNotice",
+            move |ctx: Ctx<'js>, window: f64, message: String| {
+                let h = h.clone();
+                wrap_host_result(&ctx, &ac, async move {
+                    h.ui_notice(window as u64, message).await
+                })
+            }
+        );
     }
     {
         let h = host.clone();
@@ -1171,9 +1190,13 @@ pub(crate) fn install_host_bridge<'js>(
     {
         let h = host.clone();
         let ac = active_call.clone();
-        bind_host!("workspaceState", move |ctx: Ctx<'js>| {
+        bind_host!("workspaceState", move |ctx: Ctx<'js>, window: f64| {
             let h = h.clone();
-            wrap_host_result(&ctx, &ac, async move { h.workspace_state().await })
+            wrap_host_result(
+                &ctx,
+                &ac,
+                async move { h.workspace_state(window as u64).await },
+            )
         });
     }
     {
@@ -1181,7 +1204,7 @@ pub(crate) fn install_host_bridge<'js>(
         let ac = active_call.clone();
         bind_host!(
             "workspaceDispatch",
-            move |ctx: Ctx<'js>, action: Value<'js>| {
+            move |ctx: Ctx<'js>, window: f64, action: Value<'js>| {
                 let json = js_to_json(&ctx, action).map_err(|e| js_err_from_ext(&ctx, e))?;
                 let parsed: WorkspaceAction = serde_json::from_value(json).map_err(|e| {
                     js_err_from_ext(
@@ -1190,7 +1213,9 @@ pub(crate) fn install_host_bridge<'js>(
                     )
                 })?;
                 let h = h.clone();
-                wrap_host_result(&ctx, &ac, async move { h.workspace_dispatch(parsed).await })
+                wrap_host_result(&ctx, &ac, async move {
+                    h.workspace_dispatch(window as u64, parsed).await
+                })
             }
         );
     }
@@ -2045,11 +2070,23 @@ fn parse_optional_typed<T: DeserializeOwned>(
         .map_err(|e| ExtError::Output(format!("{what} returned invalid value: {e}")))
 }
 
+tokio::task_local! {
+    /// The window whose call this task runs.
+    pub(crate) static WINDOW: u64;
+}
+
 fn host_api<'js>(ctx: &Ctx<'js>) -> Result<Object<'js>, ExtError> {
-    ctx.globals()
+    let api: Object = ctx
+        .globals()
         .get("__rnote_host_api")
         .catch(ctx)
-        .map_err(|e| format_js_error(ctx, e))
+        .map_err(|e| format_js_error(ctx, e))?;
+    let window = WINDOW.try_with(|w| *w).unwrap_or(0);
+    // The call that follows reads it at once, before other JavaScript runs.
+    api.set("window", window as f64)
+        .catch(ctx)
+        .map_err(|e| format_js_error(ctx, e))?;
+    Ok(api)
 }
 
 async fn run_with_deadline<T, F>(

@@ -18,8 +18,9 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, OwnedRwLockReadGuard, mpsc, watch};
 
 use crate::history::{Record, Writer};
-use crate::proto::{ErrorBody, Event, Op, Request, UiAction};
+use crate::proto::{ErrorBody, Event, Op, Request, ScriptReply, UiAction};
 use crate::registry::{self, Entry, Registry};
+use crate::script::Script;
 use crate::write::{Vault, Who, WriteOutcome};
 use crate::{Error, Result, vault};
 
@@ -55,6 +56,11 @@ struct Slot {
     pdf_notify: Arc<Notify>,
     /// Turns true at `close`, which ends each `subscribe` stream of the vault.
     closed: watch::Sender<bool>,
+    script: tokio::sync::Mutex<Script>,
+}
+
+fn closing() -> Error {
+    Error::Io(io::Error::other("the vault is closing; try again"))
 }
 
 impl Slot {
@@ -62,9 +68,7 @@ impl Slot {
     async fn enter(&self, engine_stopping: &AtomicBool) -> Result<OwnedRwLockReadGuard<()>> {
         let g = self.gate.clone().read_owned().await;
         if self.stop.load(Ordering::Acquire) || engine_stopping.load(Ordering::Acquire) {
-            return Err(Error::Io(io::Error::other(
-                "the vault is closing; try again",
-            )));
+            return Err(closing());
         }
         Ok(g)
     }
@@ -77,6 +81,7 @@ impl Slot {
         self.closed.send_replace(true);
         self.watcher.lock().unwrap().take();
         drop(self.gate.write().await);
+        self.script.lock().await.stop().await;
     }
 }
 
@@ -172,8 +177,10 @@ impl Engine {
         .map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
         w.watch(&v.root, notify::RecursiveMode::Recursive)
             .map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
+        let script = Script::new(v.root.clone(), name.clone(), &entry.id);
         let slot = Arc::new(Slot {
             vault: v,
+            script: tokio::sync::Mutex::new(script),
             state: watch::Sender::new(State::Starting),
             hashed: AtomicBool::new(false),
             watcher: Mutex::new(Some(w)),
@@ -365,6 +372,20 @@ impl Engine {
             }
             Op::Shutdown => put(out, json!({})),
             Op::Agents => put(out, &*self.agent_list.borrow()),
+            Op::Script { again } => {
+                if req.agent.is_some() {
+                    return Err(Error::Denied("only the app can run scripts".into()));
+                }
+                let s = self.slot(req.vault.as_deref()).await?;
+                let _guard = s.enter(&self.stopping).await?;
+                let mut closed = s.closed.subscribe();
+                // A program that starts slowly must not hold up the close.
+                let socket = tokio::select! {
+                    socket = async { s.script.lock().await.socket(again).await.cloned() } => socket?,
+                    _ = closed.wait_for(|closed| *closed) => return Err(closing()),
+                };
+                put(out, ScriptReply { socket })
+            }
             op => {
                 let s = self.slot(req.vault.as_deref()).await?;
                 let agent = req.agent;
@@ -768,6 +789,7 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
         | Op::Status
         | Op::Shutdown
         | Op::Subscribe
+        | Op::Script { .. }
         | Op::Hello
         | Op::Agents => Err(Error::Bad("not a vault request".into())),
     }

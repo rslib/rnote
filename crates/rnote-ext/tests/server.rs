@@ -1,0 +1,448 @@
+//! The scripts of a vault as the windows of the app use them, over their connections.
+
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rnote_client::trust::{CodeTrust, TrustStore};
+use rnote_ext::{
+    CanvasAct, CanvasEvent, ExtError, ExtUiCommand, HostFuture, MAX_PANE_ID_BYTES, Script,
+    ScriptEvent, ScriptState, Server, ServerConfig, ToScript, VaultBackend, WorkspaceAction,
+};
+use serde_json::{Value, json};
+use tempfile::TempDir;
+use tokio::net::UnixStream;
+use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::time::timeout;
+
+const WAIT: Duration = Duration::from_secs(10);
+
+#[derive(Default)]
+struct Notes(Mutex<BTreeMap<String, String>>);
+
+impl VaultBackend for Notes {
+    fn read(&self, path: String) -> HostFuture<'_, String> {
+        let text = self.0.lock().unwrap().get(&path).cloned();
+        Box::pin(async move { text.ok_or(ExtError::NotFound(path)) })
+    }
+
+    fn write(&self, path: String, text: String) -> HostFuture<'_, ()> {
+        self.0.lock().unwrap().insert(path, text);
+        Box::pin(async { Ok(()) })
+    }
+
+    fn create(&self, path: String, text: String) -> HostFuture<'_, ()> {
+        self.write(path, text)
+    }
+
+    fn list(&self, _folder: Option<String>) -> HostFuture<'_, Vec<String>> {
+        let paths = self.0.lock().unwrap().keys().cloned().collect();
+        Box::pin(async { Ok(paths) })
+    }
+
+    fn query(&self, _filter: Option<Value>) -> HostFuture<'_, Value> {
+        Box::pin(async { Ok(json!([])) })
+    }
+}
+
+struct Program {
+    vault: TempDir,
+    trust: CodeTrust,
+    server: Server,
+}
+
+/// One window: its connection and what it was told.
+struct Window {
+    script: Script,
+    events: UnboundedReceiver<ScriptEvent>,
+    last: Option<ScriptState>,
+}
+
+fn write(vault: &Path, name: &str, text: &str) {
+    let path = vault.join(".rnote").join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, text).unwrap();
+}
+
+impl Program {
+    /// A vault with `config.ts`, which the user allowed or not.
+    fn new(config: &str, allowed: bool) -> Self {
+        let vault = tempfile::tempdir().unwrap();
+        write(vault.path(), "config.ts", config);
+        let trust = CodeTrust::new(None);
+        if allowed {
+            trust.allow_always(vault.path()).unwrap();
+        }
+        let server = Server::start(ServerConfig {
+            root: vault.path().canonicalize().unwrap(),
+            global_dir: None,
+            code: trust.clone(),
+            network: Some(TrustStore::new(vault.path().join("net.json"))),
+            vault: Arc::new(Notes::default()),
+        });
+        Self {
+            vault,
+            trust,
+            server,
+        }
+    }
+
+    fn open(&self) -> Window {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        self.server.serve(theirs);
+        let (script, events) = Script::open(ours);
+        Window {
+            script,
+            events,
+            last: None,
+        }
+    }
+}
+
+impl Window {
+    async fn next(&mut self) -> ScriptEvent {
+        let event = timeout(WAIT, self.events.recv()).await;
+        let Ok(event) = event else {
+            panic!("no event in time after {:?}", self.last);
+        };
+        let event = event.expect("a connection");
+        if let ScriptEvent::State(state) = &event {
+            self.last = Some((**state).clone());
+        }
+        event
+    }
+
+    async fn state(&mut self, want: impl Fn(&ScriptState) -> bool) -> ScriptState {
+        loop {
+            if let ScriptEvent::State(state) = self.next().await
+                && want(&state)
+            {
+                return *state;
+            }
+        }
+    }
+
+    async fn loaded(&mut self) -> ScriptState {
+        self.state(|s| s.load > 0).await
+    }
+
+    fn shows(&self, note: &str) {
+        self.script.tell(ToScript::Window {
+            note: Some(note.into()),
+            state: json!({ "panes": [note] }),
+        });
+    }
+}
+
+fn command(name: &str, body: &str) -> String {
+    format!(
+        "import {{ command, config, Editor, Effect, Http, Storage, Ui, Workspace }} from 'rnote';\n\
+         export default config(function* () {{ yield* command('{name}', function* () {{ {body} }}); }});"
+    )
+}
+
+#[tokio::test]
+async fn each_window_gets_its_own_answers_and_commands() {
+    let p = Program::new(
+        &command(
+            "go",
+            "const editor = yield* Editor;
+             const note = yield* editor.activeNote();
+             yield* Effect.sleep('20 millis');
+             const state = yield* (yield* Workspace).state();
+             yield* editor.insert(`${note} ${state.panes[0]}`);
+             yield* editor.open('Inbox/next.md');
+             const storage = yield* Storage;
+             yield* storage.set(note, true);",
+        ),
+        true,
+    );
+    let (mut a, mut b) = (p.open(), p.open());
+    a.loaded().await;
+    b.loaded().await;
+    a.shows("a.md");
+    b.shows("b.md");
+    let (went_a, went_b) = tokio::join!(
+        a.script.command("go", "a.md"),
+        b.script.command("go", "b.md")
+    );
+    went_a.unwrap();
+    went_b.unwrap();
+    for (window, note) in [(&mut a, "a.md"), (&mut b, "b.md")] {
+        let insert = ExtUiCommand::InsertText(format!("{note} {note}"));
+        assert_eq!(window.next().await, ScriptEvent::Ui(insert));
+        let open = ExtUiCommand::OpenNote("Inbox/next.md".into());
+        assert_eq!(window.next().await, ScriptEvent::Ui(open));
+        assert!(window.events.try_recv().is_err());
+    }
+    let saved = std::fs::read_to_string(p.vault.path().join(".rnote/ext-state.json")).unwrap();
+    let saved: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved, json!({ "a.md": true, "b.md": true }));
+}
+
+#[tokio::test]
+async fn scripts_wait_for_the_answer_of_the_user_and_stop_when_it_is_taken_back() {
+    let p = Program::new(&command("slow", "yield* Effect.sleep('8 seconds');"), false);
+    let mut w = p.open();
+    let state = w.state(|_| true).await;
+    let version = state.waiting.expect("the scripts wait");
+    assert_eq!((state.load, state.manifest.commands.len()), (0, 0));
+    assert!(w.script.command("slow", "").await.is_err());
+
+    p.trust.allow(p.vault.path(), &version).unwrap();
+    w.script.tell(ToScript::Trust { revoked: false });
+    let state = w.loaded().await;
+    assert_eq!((state.waiting, state.code), (None, Some(version)));
+    assert_eq!(state.manifest.commands.len(), 1);
+
+    let slow = tokio::spawn(w.script.command("slow", ""));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    p.trust.revoke(p.vault.path()).unwrap();
+    w.script.tell(ToScript::Trust { revoked: false });
+    let ended = timeout(Duration::from_secs(4), slow).await;
+    assert!(ended.expect("the call ends at once").unwrap().is_err());
+    let state = w.state(|s| s.waiting.is_some()).await;
+    assert_eq!((state.manifest.commands.len(), state.code), (0, None));
+}
+
+#[tokio::test]
+async fn a_change_loads_and_a_broken_one_keeps_the_code_before_it() {
+    let p = Program::new(&command("one", ""), true);
+    let mut w = p.open();
+    let first = w.loaded().await;
+    write(p.vault.path(), "config.ts", "export default 1 +;");
+    let broken = w.state(|s| s.notice.is_some()).await;
+    assert_eq!(
+        (broken.load, &broken.manifest),
+        (first.load, &first.manifest)
+    );
+    w.script.command("one", "").await.unwrap();
+    // A window that opens later hears why, also after an answer that changes nothing.
+    w.script.tell(ToScript::Trust { revoked: false });
+    w.state(|s| s.notice.is_some()).await;
+    let late = p.open().state(|_| true).await;
+    assert_eq!(late.notice, broken.notice);
+    write(p.vault.path(), "config.ts", &command("two", ""));
+    let next = w.state(|s| s.load > first.load).await;
+    assert_eq!(next.notice, None);
+    w.script.command("two", "").await.unwrap();
+    assert!(w.script.command("one", "").await.is_err());
+
+    // A reload with no change starts the scripts again.
+    w.script.tell(ToScript::Reload);
+    w.state(|s| s.load > next.load).await;
+}
+
+#[tokio::test]
+async fn an_answer_taken_back_stops_scripts_that_cannot_be_read() {
+    let p = Program::new(&command("one", ""), true);
+    let mut w = p.open();
+    let first = w.loaded().await;
+    std::fs::write(p.vault.path().join(".rnote/config.ts"), [0xff]).unwrap();
+    // The program can read the file while it is still empty, which is a failed load.
+    let broken = w.state(|s| s.code.is_none()).await;
+    assert!(broken.notice.is_some());
+    assert_eq!((broken.load, broken.code), (first.load, None));
+    w.script.command("one", "").await.unwrap();
+
+    p.trust.revoke(p.vault.path()).unwrap();
+    w.script.tell(ToScript::Trust { revoked: false });
+    let stopped = w.state(|s| s.load > first.load).await;
+    assert!(stopped.manifest.commands.is_empty());
+    assert!(w.script.command("one", "").await.is_err());
+}
+
+#[tokio::test]
+async fn the_other_windows_hear_that_the_answer_was_taken_back() {
+    let p = Program::new(&command("one", ""), true);
+    let (mut a, mut b) = (p.open(), p.open());
+    a.loaded().await;
+    b.loaded().await;
+    p.trust.revoke(p.vault.path()).unwrap();
+    a.script.tell(ToScript::Trust { revoked: true });
+    while b.next().await != ScriptEvent::Revoked {}
+    b.state(|s| s.waiting.is_some()).await;
+    loop {
+        match a.next().await {
+            ScriptEvent::State(state) if state.waiting.is_some() => break,
+            event => assert_ne!(event, ScriptEvent::Revoked),
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_answer_taken_back_does_not_wait_for_a_load() {
+    let p = Program::new(&command("one", ""), true);
+    let mut w = p.open();
+    let first = w.loaded().await;
+    let slow = "import { command, config, Effect, Storage } from 'rnote';\n\
+         export default config(function* () { yield* Effect.sleep('1500 millis'); \
+         yield* (yield* Storage).set('late', true); yield* command('two', function* () {}); });";
+    write(p.vault.path(), "config.ts", slow);
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    w.script.command("one", "").await.unwrap();
+
+    p.trust.revoke(p.vault.path()).unwrap();
+    w.script.tell(ToScript::Trust { revoked: false });
+    let stopped = timeout(Duration::from_millis(500), w.state(|s| s.load > first.load)).await;
+    let stopped = stopped.expect("the old scripts stop at once");
+    assert!(stopped.manifest.commands.is_empty());
+    // A slow window can get both changes as one state.
+    let after = match stopped.waiting {
+        Some(_) => stopped,
+        None => w.state(|s| s.waiting.is_some()).await,
+    };
+    assert!(after.manifest.commands.is_empty());
+    for name in ["one", "two"] {
+        assert!(w.script.command(name, "").await.is_err());
+    }
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(!p.vault.path().join(".rnote/ext-state.json").exists());
+    // The user can allow the same version again.
+    p.trust.allow_always(p.vault.path()).unwrap();
+    w.script.tell(ToScript::Trust { revoked: false });
+    w.state(|s| s.load > after.load).await;
+    w.script.command("two", "").await.unwrap();
+}
+
+#[tokio::test]
+async fn the_network_needs_the_answer_of_the_user() {
+    let p = Program::new(
+        &command("get", "yield* (yield* Http).json('http://1.1.1.1/');"),
+        true,
+    );
+    let mut w = p.open();
+    w.loaded().await;
+    let err = w.script.command("get", "").await.unwrap_err();
+    assert!(err.to_string().contains("denied"), "got: {err}");
+}
+
+#[tokio::test]
+async fn a_folder_script_imports_its_helper() {
+    let p = Program::new("export default function* () {}", true);
+    write(
+        p.vault.path(),
+        "extensions/types.d.ts",
+        "export declare const bad: string;",
+    );
+    write(
+        p.vault.path(),
+        "extensions/plug/helper.ts",
+        "export const msg = (s: string) => `from-helper:${s}`;",
+    );
+    write(
+        p.vault.path(),
+        "extensions/plug/index.ts",
+        "import { command, Ui } from 'rnote';
+         import { msg } from './helper';
+         export default function* () {
+           yield* command('greet', function* () { yield* (yield* Ui).notice(msg('ok')); });
+         }",
+    );
+    let mut w = p.open();
+    w.script.tell(ToScript::Reload);
+    w.state(|s| !s.manifest.commands.is_empty()).await;
+    w.script.command("greet", "").await.unwrap();
+    loop {
+        if let ScriptEvent::Ui(told) = w.next().await {
+            assert_eq!(told, ExtUiCommand::Notice("from-helper:ok".into()));
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_canvas_block_runs_for_its_window_only() {
+    let p = Program::new(&command("one", ""), true);
+    let (mut a, mut b) = (p.open(), p.open());
+    a.loaded().await;
+    b.loaded().await;
+    let run = |run: u64, source: &str| ToScript::Canvas {
+        run,
+        act: CanvasAct::Run {
+            block: 7,
+            source: source.into(),
+        },
+    };
+    // JSON has no NaN, so a gap in the numbers goes over the wire as null.
+    let source = "canvas.plot([dot([{ a: 1, b: NaN }, { a: 2, b: 3 }], { x: 'a', y: 'b' })]);";
+    a.script.tell(run(1, source));
+    let ScriptEvent::Canvas { run: 1, event } = a.next().await else {
+        panic!("a canvas event of run 1");
+    };
+    let CanvasEvent::Plot { block: 7, plot, .. } = event else {
+        panic!("a plot, got {event:?}");
+    };
+    assert_eq!(plot.marks[0].rows, 2);
+
+    a.script.tell(run(2, "throw new Error('no');"));
+    loop {
+        if let ScriptEvent::Canvas { run: 2, event } = a.next().await {
+            assert!(
+                matches!(event, CanvasEvent::Error { block: 7, .. }),
+                "{event:?}"
+            );
+            break;
+        }
+    }
+    assert!(b.events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn calls_end_when_the_program_stops_and_it_stops_with_no_window() {
+    let p = Program::new(&command("slow", "yield* Effect.sleep('8 seconds');"), true);
+    let mut w = p.open();
+    w.loaded().await;
+    let idle = p.server.idle(Duration::from_millis(100));
+    assert!(timeout(Duration::from_millis(300), idle).await.is_err());
+    drop(w);
+    let idle = p.server.idle(Duration::from_millis(100));
+    timeout(WAIT, idle).await.expect("no window is open");
+
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let (script, _events) = Script::open(ours);
+    let call = script.command("slow", "");
+    drop(theirs);
+    assert!(timeout(WAIT, call).await.unwrap().is_err());
+    assert!(
+        timeout(WAIT, script.command("slow", ""))
+            .await
+            .unwrap()
+            .is_err()
+    );
+}
+
+#[test]
+fn workspace_actions_are_checked() {
+    let open = |id: &str, split: Option<&str>| WorkspaceAction::OpenPane {
+        id: id.into(),
+        split: split.map(Into::into),
+    };
+    let tab = |path: &str, split: Option<&str>| WorkspaceAction::OpenTab {
+        path: path.into(),
+        split: split.map(Into::into),
+    };
+    for bad in [
+        tab("../escape.md", None),
+        tab("a.md", Some("left")),
+        WorkspaceAction::CloseTab {
+            path: Some("/abs.md".into()),
+        },
+        WorkspaceAction::Split {
+            direction: "left".into(),
+        },
+        WorkspaceAction::FocusPane {
+            direction: "diag".into(),
+        },
+        open("", None),
+        open(&"a".repeat(MAX_PANE_ID_BYTES + 1), None),
+        open("bad/id", None),
+        open("ok_id-1", Some("up")),
+    ] {
+        let checked = rnote_client::script::validate_workspace_action(&bad);
+        assert!(checked.is_err(), "expected rejection for {bad:?}");
+    }
+    let good = open("outline_1-a", Some("right"));
+    rnote_client::script::validate_workspace_action(&good).unwrap();
+}

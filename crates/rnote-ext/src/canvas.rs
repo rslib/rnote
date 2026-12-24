@@ -9,9 +9,9 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::{Duration, Instant};
 
+use rnote_client::script::{CanvasEvent, DrawAsk, ExtError, PlotSpot};
 use rnote_core::plot::{
-    Column, Drawing, MAX_PLOT_MARKS, Mark, MarkKind, OwnShape, Plot, PlotSettings, Region, Slot,
-    Tree,
+    Column, Drawing, MAX_PLOT_MARKS, Mark, MarkKind, OwnShape, Plot, PlotSettings, Region, Tree,
 };
 use rquickjs::runtime::RejectionTracker;
 use rquickjs::{
@@ -20,7 +20,7 @@ use rquickjs::{
 };
 use tokio::sync::{Notify, mpsc, oneshot};
 
-use crate::host::{ExtError, ExtHost};
+use crate::host::ExtHost;
 use crate::runtime::{
     ActiveCallCancel, CallCancel, EFFECT_BUNDLE, JS_MEMORY_LIMIT, JS_STACK_LIMIT, LIB_ROOT,
     LogBuffer, LogState, MOD_PREFIX, ModLoader, ModResolver, ModuleFiles, ModuleRoot, RNOTE_SDK,
@@ -46,49 +46,6 @@ const MAX_PLOT_NUMBERS: usize = MAX_PLOT_BYTES / 8;
 const MAX_SOURCE_BYTES: usize = 256 * 1024;
 /// How long a change of a note waits for the next one before its readers run again.
 const SETTLE: Duration = Duration::from_millis(500);
-
-/// What a canvas block did.
-#[derive(Debug, Clone, PartialEq)]
-pub enum CanvasEvent {
-    /// `seq` names this draw in a later [`CanvasRuntime::click`].
-    Plot {
-        block: u64,
-        seq: u32,
-        plot: Arc<Plot>,
-    },
-    /// The script ended and drew nothing.
-    Quiet {
-        block: u64,
-    },
-    Error {
-        block: u64,
-        message: String,
-    },
-    /// The answer to [`CanvasRuntime::tip`].
-    Tip {
-        block: u64,
-        spot: PlotSpot,
-        text: Option<String>,
-    },
-}
-
-/// A row of a mark in one draw of a block.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PlotSpot {
-    pub seq: u32,
-    pub mark: u32,
-    pub row: u32,
-}
-
-/// The slots of a scene that wait for the script. `frame` is the part of the plot with the
-/// marks, as x, y, width and height.
-#[derive(Debug)]
-pub struct DrawAsk {
-    pub block: u64,
-    pub seq: u32,
-    pub slots: Vec<Slot>,
-    pub frame: [f32; 4],
-}
 
 enum Command {
     Draw(DrawAsk, oneshot::Sender<Drawing>),
@@ -828,7 +785,7 @@ fn install_canvas<'js>(
         let _ = events.send(CanvasEvent::Plot {
             block: block as u64,
             seq,
-            plot: Arc::new(plot),
+            plot,
         });
         Ok::<_, rquickjs::Error>(())
     };
@@ -912,7 +869,7 @@ fn read_mark(m: &Object, bytes: &mut usize) -> Result<Mark, ReadError> {
     let rows: usize = m.get("rows")?;
     let fade: Option<Object> = m.get("fade")?;
     let fade = match fade {
-        Some(f) => Some((f.get::<_, String>("to")?, f.get::<_, f64>("angle")?)),
+        Some(f) => Some((f.get::<_, String>("to")?, read_number(&f, "angle")?)),
         None => None,
     };
     let mut column = |name: &str| read_column(m, name, rows, bytes);
@@ -929,12 +886,20 @@ fn read_mark(m: &Object, bytes: &mut usize) -> Result<Mark, ReadError> {
         fill: column("fill")?,
         stroke: column("stroke")?,
         text: column("text")?,
-        opacity: m.get::<_, f64>("opacity")? as f32,
+        opacity: read_number(m, "opacity")?,
         group: m.get("group")?,
         clicks: m.get("clicks")?,
-        fade: fade.map(|(to, angle)| (to, angle as f32)),
+        fade,
         draws: m.get("draws")?,
     })
+}
+
+/// A number that JSON can carry to the app.
+fn read_number(from: &Object, name: &str) -> Result<f32, ReadError> {
+    let v = from.get::<_, f64>(name)? as f32;
+    v.is_finite()
+        .then_some(v)
+        .ok_or_else(|| ReadError::Plot(format!("{name} must be a number")))
 }
 
 /// Stops early, because one text can be in the list many times.

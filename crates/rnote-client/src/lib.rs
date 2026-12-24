@@ -5,6 +5,9 @@
 pub mod client;
 pub mod paths;
 pub mod proto;
+pub mod safe_fs;
+pub mod script;
+pub mod trust;
 
 pub use client::{CallError, Client};
 

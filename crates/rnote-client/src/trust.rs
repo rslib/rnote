@@ -1,0 +1,399 @@
+//! What the user allowed the scripts of each vault. The app writes the answers and
+//! the script program reads them.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, File};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use rnote_core::Hash;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use crate::safe_fs::{
+    default_config_dir, lock_file_in_dir, read_file_capped_in_dir, write_file_atomic_in_dir,
+};
+use crate::script::ExtError;
+
+const MAX_STORE_BYTES: usize = 1024 * 1024;
+const MAX_ALLOWED_CODE: usize = 5000;
+
+/// A small JSON file in the config folder that several windows and apps share.
+#[derive(Debug, Clone)]
+struct JsonStore {
+    path: PathBuf,
+}
+
+impl JsonStore {
+    fn parent_and_name(&self) -> Result<(&Path, &str), ExtError> {
+        self.path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .zip(self.path.file_name().and_then(|n| n.to_str()))
+            .ok_or_else(|| {
+                ExtError::Io(format!("invalid trust store path: {}", self.path.display()))
+            })
+    }
+
+    fn parse<T: DeserializeOwned + Default>(bytes: Option<Vec<u8>>) -> Result<T, ExtError> {
+        bytes.map_or(Ok(T::default()), |b| {
+            serde_json::from_slice(&b)
+                .map_err(|e| ExtError::Io(format!("invalid trust store JSON: {e}")))
+        })
+    }
+
+    fn load<T: DeserializeOwned + Default>(&self) -> Result<T, ExtError> {
+        let (dir, name) = self.parent_and_name()?;
+        let display = self.path.display().to_string();
+        #[cfg(unix)]
+        {
+            let dir_file = match File::open(dir) {
+                Ok(f) => f,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(T::default()),
+                Err(err) => return Err(ExtError::Io(err.to_string())),
+            };
+            let dir_fd = std::os::fd::OwnedFd::from(dir_file);
+            Self::parse(read_file_capped_in_dir(
+                &dir_fd,
+                name,
+                &display,
+                MAX_STORE_BYTES,
+            )?)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = (dir, name);
+            Self::parse(read_regular_file_capped(
+                &self.path,
+                &display,
+                MAX_STORE_BYTES,
+            )?)
+        }
+    }
+
+    /// Reads the value again under the file's lock and saves it when `change` returns true.
+    fn update<T: DeserializeOwned + Serialize + Default>(
+        &self,
+        change: impl FnOnce(&mut T) -> bool,
+    ) -> Result<(), ExtError> {
+        let (dir, name) = self.parent_and_name()?;
+        fs::create_dir_all(dir).map_err(|e| ExtError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            let dir_file = File::open(dir).map_err(|e| ExtError::Io(e.to_string()))?;
+            let dir_fd = std::os::fd::OwnedFd::from(dir_file);
+            let _flock = lock_file_in_dir(&dir_fd, &format!("{name}.lock"))?;
+            let display = self.path.display().to_string();
+            let mut value = Self::parse(read_file_capped_in_dir(
+                &dir_fd,
+                name,
+                &display,
+                MAX_STORE_BYTES,
+            )?)?;
+            if !change(&mut value) {
+                return Ok(());
+            }
+            let bytes = serde_json::to_vec(&value).map_err(|e| ExtError::Io(e.to_string()))?;
+            write_file_atomic_in_dir(&dir_fd, name, "trust", &bytes)
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = name;
+            let mut value = self.load()?;
+            if !change(&mut value) {
+                return Ok(());
+            }
+            let bytes = serde_json::to_vec(&value).map_err(|e| ExtError::Io(e.to_string()))?;
+            let tmp = dir.join(tmp_name("trust"));
+            let mut f = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
+                .map_err(|e| ExtError::Io(e.to_string()))?;
+            f.write_all(&bytes)
+                .and_then(|()| f.sync_all())
+                .map_err(|e| ExtError::Io(e.to_string()))?;
+            drop(f);
+            fs::rename(&tmp, &self.path).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                ExtError::Io(e.to_string())
+            })
+        }
+    }
+}
+
+/// The key of a vault in the trust files: its real path.
+fn vault_key(vault_root: &Path) -> Result<String, ExtError> {
+    fs::canonicalize(vault_root)
+        .map_err(|e| ExtError::Io(e.to_string()))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| ExtError::Io("vault path is not valid UTF-8".into()))
+}
+
+/// Persistent allow-list of canonical vault roots granted network access.
+#[derive(Debug, Clone)]
+pub struct TrustStore(JsonStore);
+
+impl TrustStore {
+    pub fn new(path: PathBuf) -> Self {
+        Self(JsonStore { path })
+    }
+
+    pub fn default_path() -> Option<PathBuf> {
+        default_config_dir().map(|dir| dir.join("trusted-vaults.json"))
+    }
+
+    pub fn is_trusted(&self, vault_root: &Path) -> bool {
+        let Ok(key) = vault_key(vault_root) else {
+            return false;
+        };
+        self.0
+            .load::<BTreeSet<String>>()
+            .is_ok_and(|set| set.contains(&key))
+    }
+
+    pub fn trust(&self, vault_root: &Path) -> Result<(), ExtError> {
+        let key = vault_key(vault_root)?;
+        self.0.update(|set: &mut BTreeSet<String>| set.insert(key))
+    }
+
+    pub fn untrust(&self, vault_root: &Path) -> Result<(), ExtError> {
+        let key = vault_key(vault_root)?;
+        self.0.update(|set: &mut BTreeSet<String>| set.remove(&key))
+    }
+}
+
+/// What the user allowed the scripts of one vault.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct CodeGrant {
+    /// Every script of the vault may run, also after a change.
+    always: bool,
+    /// The versions that may run, oldest first.
+    hashes: Vec<String>,
+}
+
+type CodeGrants = BTreeMap<String, CodeGrant>;
+
+/// Which code of which vault may run. Code that is not here does not run.
+#[derive(Debug, Clone, Default)]
+pub struct CodeTrust {
+    /// `None` keeps the answers for this session only.
+    store: Option<JsonStore>,
+    session: Arc<std::sync::Mutex<CodeGrants>>,
+    /// Goes up when the answers that were read before count no more.
+    epoch: Arc<AtomicU64>,
+}
+
+impl CodeTrust {
+    pub fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            store: path.map(|path| JsonStore { path }),
+            session: Arc::default(),
+            epoch: Arc::default(),
+        }
+    }
+
+    pub fn default_path() -> Option<PathBuf> {
+        default_config_dir().map(|dir| dir.join("trusted-code.json"))
+    }
+
+    pub fn allows(&self, vault_root: &Path, code: &Hash) -> bool {
+        self.allows_any(vault_root, &[*code])
+    }
+
+    /// True when one of `codes` may run.
+    pub fn allows_any(&self, vault_root: &Path, codes: &[Hash]) -> bool {
+        let Ok(key) = vault_key(vault_root) else {
+            return false;
+        };
+        let grant = match &self.store {
+            Some(store) => store.load::<CodeGrants>().unwrap_or_default().remove(&key),
+            None => self.session.lock().unwrap().get(&key).cloned(),
+        };
+        grant.is_some_and(|g| {
+            let mut codes = codes.iter().map(Hash::to_string);
+            g.always || codes.any(|code| g.hashes.contains(&code))
+        })
+    }
+
+    /// Allows the version `code`.
+    pub fn allow(&self, vault_root: &Path, code: &Hash) -> Result<(), ExtError> {
+        self.allow_when(vault_root, code, |_| true)
+    }
+
+    /// The number that `follow` takes.
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::SeqCst)
+    }
+
+    /// Makes each `follow` with an older `epoch` do nothing.
+    pub fn end_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Allows `code` when one of `from` is still allowed. With no `from`, the user allowed it.
+    /// Does nothing when the answers were taken back after `epoch`.
+    pub fn follow(
+        &self,
+        vault_root: &Path,
+        code: &Hash,
+        from: Option<&[Hash]>,
+        epoch: u64,
+    ) -> Result<(), ExtError> {
+        self.allow_when(vault_root, code, |g| {
+            let is_there = |h: &Hash| g.hashes.contains(&h.to_string());
+            self.epoch() == epoch && from.is_none_or(|from| from.iter().any(is_there))
+        })
+    }
+
+    /// `when` runs under the lock of the file, so no other app can change the answers after it.
+    fn allow_when(
+        &self,
+        vault_root: &Path,
+        code: &Hash,
+        when: impl FnOnce(&CodeGrant) -> bool,
+    ) -> Result<(), ExtError> {
+        let code = code.to_string();
+        self.change(vault_root, |g| {
+            if g.always || g.hashes.contains(&code) || !when(g) {
+                return;
+            }
+            if g.hashes.len() >= MAX_ALLOWED_CODE {
+                g.hashes.remove(0);
+            }
+            g.hashes.push(code);
+        })
+    }
+
+    /// Allows all code of the vault, also after a change.
+    pub fn allow_always(&self, vault_root: &Path) -> Result<(), ExtError> {
+        self.change(vault_root, |g| g.always = true)
+    }
+
+    /// Takes back every answer for the vault.
+    pub fn revoke(&self, vault_root: &Path) -> Result<(), ExtError> {
+        self.end_epoch();
+        self.change(vault_root, |g| *g = CodeGrant::default())
+    }
+
+    fn change(
+        &self,
+        vault_root: &Path,
+        change: impl FnOnce(&mut CodeGrant),
+    ) -> Result<(), ExtError> {
+        let key = vault_key(vault_root)?;
+        let edit = |grants: &mut CodeGrants| {
+            let before = grants.get(&key).cloned().unwrap_or_default();
+            let mut grant = before.clone();
+            change(&mut grant);
+            if grant == before {
+                return false;
+            }
+            if grant == CodeGrant::default() {
+                grants.remove(&key);
+            } else {
+                grants.insert(key, grant);
+            }
+            true
+        };
+        match &self.store {
+            Some(store) => store.update(edit),
+            None => {
+                edit(&mut self.session.lock().unwrap());
+                Ok(())
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trust_store_defaults_to_denied_and_persists_trust_and_untrust() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let store = TrustStore::new(dir.path().join("trusted-vaults.json"));
+
+        assert!(!store.is_trusted(vault.path()));
+
+        store.trust(vault.path()).unwrap();
+        assert!(store.is_trusted(vault.path()));
+
+        let reloaded = TrustStore::new(dir.path().join("trusted-vaults.json"));
+        assert!(reloaded.is_trusted(vault.path()));
+
+        reloaded.untrust(vault.path()).unwrap();
+        assert!(!reloaded.is_trusted(vault.path()));
+    }
+
+    #[test]
+    fn code_trust_allows_one_version_or_always_until_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let (a, b) = (rnote_core::hash(b"a"), rnote_core::hash(b"b"));
+        let path = dir.path().join("trusted-code.json");
+        for trust in [CodeTrust::default(), CodeTrust::new(Some(path.clone()))] {
+            assert!(!trust.allows(vault.path(), &a));
+            trust.allow(vault.path(), &a).unwrap();
+            assert!(trust.allows(vault.path(), &a));
+            assert!(!trust.allows(vault.path(), &b));
+            assert!(!trust.allows(other.path(), &a));
+            trust.allow_always(vault.path()).unwrap();
+            assert!(trust.allows(vault.path(), &b));
+            assert!(!trust.allows(other.path(), &b));
+            trust.revoke(vault.path()).unwrap();
+            assert!(!trust.allows(vault.path(), &a));
+        }
+        fs::write(&path, "not json").unwrap();
+        let trust = CodeTrust::new(Some(path));
+        assert!(!trust.allows(vault.path(), &a));
+        assert!(trust.allow(vault.path(), &a).is_err());
+    }
+
+    #[test]
+    fn answers_given_at_the_same_time_are_all_kept() {
+        let (vault, config) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for round in 0..20 {
+            let trust = CodeTrust::new(Some(config.path().join(format!("{round}/code.json"))));
+            let codes: Vec<Hash> = (0..8u8).map(|i| rnote_core::hash(&[i])).collect();
+            std::thread::scope(|s| {
+                for code in &codes {
+                    s.spawn(|| trust.allow(vault.path(), code).unwrap());
+                }
+            });
+            assert!(codes.iter().all(|c| trust.allows(vault.path(), c)));
+        }
+    }
+
+    #[test]
+    fn an_edit_of_allowed_code_is_not_saved_after_the_answer_was_taken_back() {
+        let (vault, config) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let open = || CodeTrust::new(Some(config.path().join("code.json")));
+        let [first, edit, typed] = [1u8, 2, 3].map(|i| rnote_core::hash(&[i]));
+        let (ours, other_app) = (open(), open());
+        let root = vault.path();
+        ours.allow(root, &first).unwrap();
+        ours.follow(root, &edit, Some(&[first]), ours.epoch())
+            .unwrap();
+        assert!(ours.allows(root, &edit));
+
+        other_app.revoke(root).unwrap();
+        ours.follow(root, &edit, Some(&[first]), ours.epoch())
+            .unwrap();
+        assert!(!ours.allows(root, &edit), "another app took it back");
+
+        let before = ours.epoch();
+        ours.revoke(root).unwrap();
+        ours.follow(root, &typed, None, before).unwrap();
+        assert!(!ours.allows(root, &typed), "this app took it back");
+        ours.follow(root, &typed, None, ours.epoch()).unwrap();
+        assert!(ours.allows(root, &typed));
+    }
+}

@@ -41,7 +41,7 @@ impl VaultConfig {
 }
 
 /// Structured output returned by a programmable custom block in `.rnote/config.ts`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CustomBlockOutput {
     Text(String),
     List(Vec<String>),

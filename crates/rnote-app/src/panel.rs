@@ -12,7 +12,7 @@ use gpui_kit::{
     WindowControlArea, canvas, div, point, px, transparent_black,
 };
 use rnote_client::proto::Op;
-use rnote_ext::{PanelSide, PanelSpec};
+use rnote_client::script::{PanelSide, PanelSpec};
 use rnote_pdf::{HighlightColor, HighlightKind, OutlineEntry, PdfHighlight};
 use serde::Deserialize;
 

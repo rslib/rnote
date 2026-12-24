@@ -1,0 +1,324 @@
+//! Reads and writes of small files in `.rnote` and the config folder that follow no link.
+
+use std::ffi::CString;
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::script::ExtError;
+
+pub const RNOTE_DIR: &str = ".rnote";
+const LOCK_TRIES: usize = 20;
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+pub fn tmp_name(prefix: &str) -> String {
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!(".{prefix}.{}.{seq}.tmp", std::process::id())
+}
+
+#[cfg(unix)]
+pub fn openat_nofollow(
+    dir: &std::os::fd::OwnedFd,
+    name: &str,
+    flags: libc::c_int,
+    mode: libc::c_uint,
+) -> io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let c_name = CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains NUL"))?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            mode,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+#[cfg(unix)]
+pub fn is_symlink_in_dir(dir: &std::os::fd::OwnedFd, name: &str) -> io::Result<bool> {
+    use std::os::fd::AsRawFd;
+
+    let c_name = CString::new(name)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains NUL"))?;
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            c_name.as_ptr(),
+            stat.as_mut_ptr(),
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    let st = unsafe { stat.assume_init() };
+    Ok((st.st_mode & libc::S_IFMT) == libc::S_IFLNK)
+}
+
+#[cfg(unix)]
+pub fn write_file_atomic_in_dir(
+    dir: &std::os::fd::OwnedFd,
+    target: &str,
+    tmp_prefix: &str,
+    bytes: &[u8],
+) -> Result<(), ExtError> {
+    use std::os::fd::AsRawFd;
+
+    if is_symlink_in_dir(dir, target).map_err(|e| ExtError::Io(e.to_string()))? {
+        return Err(ExtError::Security(format!("refusing symlink at {target}")));
+    }
+    let tmp = tmp_name(tmp_prefix);
+    let fd = openat_nofollow(
+        dir,
+        &tmp,
+        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
+        0o600,
+    )
+    .map_err(|e| {
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            ExtError::Security(format!("refusing symlink temp file {tmp}"))
+        } else {
+            ExtError::Io(e.to_string())
+        }
+    })?;
+    let mut file = File::from(fd);
+    let c_tmp = CString::new(tmp.as_str()).map_err(|e| ExtError::Io(e.to_string()))?;
+    let c_target = CString::new(target).map_err(|e| ExtError::Io(e.to_string()))?;
+
+    let res = file
+        .write_all(bytes)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| ExtError::Io(e.to_string()));
+    drop(file);
+    if let Err(err) = res {
+        unsafe { libc::unlinkat(dir.as_raw_fd(), c_tmp.as_ptr(), 0) };
+        return Err(err);
+    }
+    let rc = unsafe {
+        libc::renameat(
+            dir.as_raw_fd(),
+            c_tmp.as_ptr(),
+            dir.as_raw_fd(),
+            c_target.as_ptr(),
+        )
+    };
+    if rc != 0 {
+        let err = io::Error::last_os_error();
+        unsafe { libc::unlinkat(dir.as_raw_fd(), c_tmp.as_ptr(), 0) };
+        return Err(ExtError::Io(err.to_string()));
+    }
+    let _ = unsafe { libc::fsync(dir.as_raw_fd()) };
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn open_rnote_dir_nofollow(
+    vault_root: &Path,
+    create: bool,
+) -> Result<Option<std::os::fd::OwnedFd>, ExtError> {
+    use std::os::fd::OwnedFd;
+
+    let root_file = match File::open(vault_root) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound && !create => return Ok(None),
+        Err(err) => return Err(ExtError::Io(err.to_string())),
+    };
+    let root_fd = OwnedFd::from(root_file);
+    if create {
+        let rnote_path = vault_root.join(RNOTE_DIR);
+        if let Err(err) = fs::create_dir(&rnote_path)
+            && err.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(ExtError::Io(err.to_string()));
+        }
+    }
+    match openat_nofollow(&root_fd, RNOTE_DIR, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound && !create => Ok(None),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => Err(
+            ExtError::Security(format!("refusing non-directory or symlink {RNOTE_DIR}")),
+        ),
+        Err(err) => Err(ExtError::Io(err.to_string())),
+    }
+}
+
+#[cfg(unix)]
+pub fn lock_file_in_dir(dir: &std::os::fd::OwnedFd, name: &str) -> Result<File, ExtError> {
+    use std::os::fd::AsRawFd;
+
+    let open = || {
+        let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_NONBLOCK;
+        openat_nofollow(dir, name, flags, 0o600)
+    };
+    // macOS can answer ENOENT while another thread creates the same file.
+    let mut fd = open();
+    for _ in 0..LOCK_TRIES {
+        match &fd {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => fd = open(),
+            _ => break,
+        }
+    }
+    let fd = fd.map_err(|e| {
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            ExtError::Security(format!("refusing symlink lock file {name}"))
+        } else if e.raw_os_error() == Some(libc::ENXIO) {
+            ExtError::Security(format!("refusing non-regular lock file {name}"))
+        } else {
+            ExtError::Io(e.to_string())
+        }
+    })?;
+    let file = File::from(fd);
+    if !file
+        .metadata()
+        .map_err(|e| ExtError::Io(e.to_string()))?
+        .is_file()
+    {
+        return Err(ExtError::Security(format!(
+            "refusing non-regular lock file {name}"
+        )));
+    }
+    loop {
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+            return Ok(file);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            return Err(ExtError::Io(err.to_string()));
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn read_file_capped_in_dir(
+    dir: &std::os::fd::OwnedFd,
+    name: &str,
+    display_name: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ExtError> {
+    let fd = match openat_nofollow(dir, name, libc::O_RDONLY | libc::O_NONBLOCK, 0) {
+        Ok(fd) => fd,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+            return Err(ExtError::Security(format!(
+                "refusing symlink {display_name}"
+            )));
+        }
+        Err(err) => return Err(ExtError::Io(err.to_string())),
+    };
+    let file = File::from(fd);
+    let meta = file.metadata().map_err(|e| ExtError::Io(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(ExtError::Security(format!(
+            "{display_name} is not a regular file"
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(ExtError::Host(format!(
+            "{display_name} exceeds {max_bytes} bytes"
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| ExtError::Io(e.to_string()))?;
+    if buf.len() > max_bytes {
+        return Err(ExtError::Host(format!(
+            "{display_name} exceeds {max_bytes} bytes"
+        )));
+    }
+    Ok(Some(buf))
+}
+
+#[cfg(unix)]
+pub fn read_nested_file_capped_in_dir(
+    dir: &std::os::fd::OwnedFd,
+    rel_path: &str,
+    display_name: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ExtError> {
+    let parts: Vec<&str> = rel_path.split('/').collect();
+    let Some((last, parents)) = parts.split_last() else {
+        return Err(ExtError::Security(format!("invalid path: {rel_path}")));
+    };
+    let mut current: Option<std::os::fd::OwnedFd> = None;
+    for part in parents {
+        let base = current.as_ref().unwrap_or(dir);
+        let next = match openat_nofollow(base, part, libc::O_RDONLY | libc::O_DIRECTORY, 0) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+                return Err(ExtError::Security(format!(
+                    "refusing symlink or non-directory in {display_name}"
+                )));
+            }
+            Err(err) => return Err(ExtError::Io(err.to_string())),
+        };
+        current = Some(next);
+    }
+    let base = current.as_ref().unwrap_or(dir);
+    read_file_capped_in_dir(base, last, display_name, max_bytes)
+}
+
+pub fn read_regular_file_capped(
+    path: &Path,
+    display_name: &str,
+    max_bytes: usize,
+) -> Result<Option<Vec<u8>>, ExtError> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(ExtError::Io(err.to_string())),
+    };
+    let meta = file.metadata().map_err(|e| ExtError::Io(e.to_string()))?;
+    if !meta.is_file() {
+        return Err(ExtError::Security(format!(
+            "{display_name} is not a regular file"
+        )));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(ExtError::Host(format!(
+            "{display_name} exceeds {max_bytes} bytes"
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| ExtError::Io(e.to_string()))?;
+    if buf.len() > max_bytes {
+        return Err(ExtError::Host(format!(
+            "{display_name} exceeds {max_bytes} bytes"
+        )));
+    }
+    Ok(Some(buf))
+}
+
+pub fn default_config_dir() -> Option<PathBuf> {
+    let xdg = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute());
+    let base = match xdg {
+        Some(p) => p,
+        None => {
+            let home = std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())?;
+            home.join(".config")
+        }
+    };
+    Some(base.join("rnote"))
+}

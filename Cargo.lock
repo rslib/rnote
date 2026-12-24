@@ -6795,9 +6795,7 @@ dependencies = [
  "gpui-kit",
  "image",
  "libc",
- "notify",
  "nucleo",
- "reqwest",
  "rnote-client",
  "rnote-core",
  "rnote-editor",
@@ -6829,10 +6827,12 @@ dependencies = [
 name = "rnote-client"
 version = "0.1.0"
 dependencies = [
+ "base64 0.23.1",
  "libc",
  "rnote-core",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
  "tokio",
 ]
@@ -6867,6 +6867,7 @@ dependencies = [
  "rayon",
  "rnote-client",
  "rnote-core",
+ "rnote-ext",
  "rnote-pdf",
  "rusqlite",
  "serde",
@@ -6885,6 +6886,9 @@ name = "rnote-ext"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "notify",
+ "reqwest",
+ "rnote-client",
  "rnote-core",
  "rquickjs",
  "serde",

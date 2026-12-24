@@ -14,7 +14,7 @@ use gpui_kit::{
     MouseUpEvent, PathBuilder, Pixels, Point, RenderImage, SharedString, Subscription, TextAlign,
     TextRun, Window, canvas, div, font, img, point, px, quad, size, transparent_black,
 };
-use rnote_ext::{CanvasShape, PointerEvent, SurfaceKind, UiNode};
+use rnote_client::script::{CanvasShape, PointerEvent, SurfaceKind, UiNode};
 use rnote_pdf::HighlightColor;
 use serde_json::Value;
 
