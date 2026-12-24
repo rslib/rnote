@@ -56,6 +56,7 @@ struct Program {
 struct Window {
     script: Script,
     events: UnboundedReceiver<ScriptEvent>,
+    last: Option<ScriptState>,
 }
 
 fn write(vault: &Path, name: &str, text: &str) {
@@ -91,14 +92,25 @@ impl Program {
         let (ours, theirs) = UnixStream::pair().unwrap();
         self.server.serve(theirs);
         let (script, events) = Script::open(ours);
-        Window { script, events }
+        Window {
+            script,
+            events,
+            last: None,
+        }
     }
 }
 
 impl Window {
     async fn next(&mut self) -> ScriptEvent {
         let event = timeout(WAIT, self.events.recv()).await;
-        event.expect("an event in time").expect("a connection")
+        let Ok(event) = event else {
+            panic!("no event in time after {:?}", self.last);
+        };
+        let event = event.expect("a connection");
+        if let ScriptEvent::State(state) = &event {
+            self.last = Some((**state).clone());
+        }
+        event
     }
 
     async fn state(&mut self, want: impl Fn(&ScriptState) -> bool) -> ScriptState {
@@ -228,7 +240,9 @@ async fn an_answer_taken_back_stops_scripts_that_cannot_be_read() {
     let mut w = p.open();
     let first = w.loaded().await;
     std::fs::write(p.vault.path().join(".rnote/config.ts"), [0xff]).unwrap();
-    let broken = w.state(|s| s.notice.is_some()).await;
+    // The program can read the file while it is still empty, which is a failed load.
+    let broken = w.state(|s| s.code.is_none()).await;
+    assert!(broken.notice.is_some());
     assert_eq!((broken.load, broken.code), (first.load, None));
     w.script.command("one", "").await.unwrap();
 
@@ -274,7 +288,11 @@ async fn an_answer_taken_back_does_not_wait_for_a_load() {
     let stopped = timeout(Duration::from_millis(500), w.state(|s| s.load > first.load)).await;
     let stopped = stopped.expect("the old scripts stop at once");
     assert!(stopped.manifest.commands.is_empty());
-    let after = w.state(|s| s.waiting.is_some()).await;
+    // A slow window can get both changes as one state.
+    let after = match stopped.waiting {
+        Some(_) => stopped,
+        None => w.state(|s| s.waiting.is_some()).await,
+    };
     assert!(after.manifest.commands.is_empty());
     for name in ["one", "two"] {
         assert!(w.script.command(name, "").await.is_err());
