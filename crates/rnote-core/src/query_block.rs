@@ -336,7 +336,9 @@ pub fn new_row(spec: &QuerySpec, notes: &[QueryNote]) -> Option<NewRow> {
         }
     }
     if !tags.is_empty() {
-        text = set(&text, "tags", PropNode::List(tags));
+        let same = keys.iter().find(|k| k.eq_ignore_ascii_case("tags"));
+        let key = same.map_or("tags", |k| k.as_str());
+        text = set(&text, key, PropNode::List(tags));
     }
     let made = crate::parse(&text);
     let props = made.properties.into_iter();
@@ -1263,6 +1265,7 @@ limit: 9999
             "prop:status=open -prop:status",
             "tag:work -tag:work",
             "tag:work -work",
+            "prop:Tags=work tag:work",
             "prop:status=open prop:STATUS=done",
             "path:a\\b/",
         ] {
