@@ -1,6 +1,6 @@
-//! Runs the scripts of one vault. The engine starts it with the root of the vault, its name and
-//! the path of the socket to listen on.
+//! The role of `rnote-engine script`, a process that runs the scripts of one vault.
 
+use std::ffi::OsString;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -9,20 +9,20 @@ use std::time::Duration;
 
 use rnote_client::safe_fs::default_config_dir;
 use rnote_client::trust::{CodeTrust, TrustStore};
-use rnote_ext::{EngineVault, Server, ServerConfig};
 use tokio::net::UnixListener;
+
+use crate::{EngineVault, Server, ServerConfig};
 
 /// How long the program stays with no window, so a window that opens again finds it warm.
 const IDLE: Duration = Duration::from_secs(30);
 
-fn main() {
-    #[cfg(target_os = "macos")]
-    rnote_client::no_large_cache("rnote-script");
-    let mut args = std::env::args_os().skip(1);
+/// Runs until the engine or the last window is gone. `args` are the root of the vault, its name
+/// and the path of the socket to listen on.
+pub fn main(mut args: impl Iterator<Item = OsString>) -> ! {
     let (Some(root), Some(vault), Some(socket), None) =
         (args.next(), args.next(), args.next(), args.next())
     else {
-        eprintln!("usage: rnote-script <vault folder> <vault name> <socket>");
+        eprintln!("usage: rnote-engine script <vault folder> <vault name> <socket>");
         std::process::exit(2);
     };
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -32,7 +32,7 @@ fn main() {
         .expect("start the tokio runtime");
     let vault = vault.to_string_lossy().into_owned();
     if let Err(e) = runtime.block_on(run(root.into(), vault, socket.into())) {
-        eprintln!("rnote-script: {e}");
+        eprintln!("rnote-engine script: {e}");
         std::process::exit(1);
     }
     // A script that still runs must not hold the exit.

@@ -99,7 +99,7 @@ struct Check {
     unit: &'static str,
 }
 
-/// Builds the engine, `rnote-mcp` and with `app` the app and `rnote-script`, with this
+/// Builds the engine, `rnote-mcp` and with `app` the app, with this
 /// program's profile, next to it.
 fn build_bins(app: bool) -> (PathBuf, PathBuf) {
     let dir = std::env::current_exe()
@@ -109,8 +109,7 @@ fn build_bins(app: bool) -> (PathBuf, PathBuf) {
         .to_path_buf();
     build(&dir, &["rnote-engine", "rnote-mcp"], &[]);
     if app {
-        // On their own, because one cargo call would give the features of one to all.
-        build(&dir, &["rnote-ext"], &["--bin", "rnote-script"]);
+        // On its own, because one cargo call would give the features of one to all.
         build(&dir, &["rnote-app"], &["--bin", "rnote"]);
     }
     (dir.join("rnote-engine"), dir.join("rnote-mcp"))

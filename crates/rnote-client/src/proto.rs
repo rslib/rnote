@@ -163,7 +163,7 @@ pub enum Op {
     PaperPdf {
         key: String,
     },
-    /// App-only: the socket of the vault's `rnote-script`, as a [`ScriptReply`]. Starts the
+    /// App-only: the socket of the vault's script program, as a [`ScriptReply`]. Starts the
     /// program when it does not run.
     Script {
         /// The user asked for it, so earlier crashes do not count.

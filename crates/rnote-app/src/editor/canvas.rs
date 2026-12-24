@@ -1,5 +1,5 @@
 //! The canvas blocks of one window: which run, what each draws and how it paints. The scripts
-//! run in `rnote-script`, and the workspace answers the [`CanvasAsk`]s.
+//! run in the script program, and the workspace answers the [`CanvasAsk`]s.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;

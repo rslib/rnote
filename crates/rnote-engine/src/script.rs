@@ -1,5 +1,5 @@
-//! The `rnote-script` program of a vault. It runs the vault's scripts, so a script can neither
-//! stop the engine nor fill its memory.
+//! The script program of a vault, `rnote-engine script`. It is a process of its own, so a script
+//! can neither stop the engine nor fill its memory.
 
 use std::io;
 use std::path::PathBuf;
@@ -46,8 +46,8 @@ impl Running {
             };
             match status {
                 Ok(status) if status.success() => return None,
-                Ok(status) => eprintln!("rnote-engine: rnote-script of {vault}: {status}"),
-                Err(e) => eprintln!("rnote-engine: rnote-script of {vault}: {e}"),
+                Ok(status) => eprintln!("rnote-engine: the script program of {vault}: {status}"),
+                Err(e) => eprintln!("rnote-engine: the script program of {vault}: {e}"),
             }
             Some(Instant::now())
         });
@@ -55,16 +55,14 @@ impl Running {
     }
 }
 
-/// The program: `RNOTE_SCRIPT`, else `rnote-script` next to the engine, else on `PATH`.
-fn exe() -> PathBuf {
-    if let Some(path) = std::env::var_os("RNOTE_SCRIPT") {
-        return path.into();
+/// This program itself, or `RNOTE_SCRIPT` for a test.
+fn exe() -> io::Result<PathBuf> {
+    match std::env::var_os("RNOTE_SCRIPT") {
+        Some(path) => Ok(path.into()),
+        // The path of a program that an update replaced ends in " (deleted)" on Linux.
+        None if cfg!(target_os = "linux") => Ok("/proc/self/exe".into()),
+        None => std::env::current_exe(),
     }
-    std::env::current_exe()
-        .ok()
-        .map(|engine| engine.with_file_name("rnote-script"))
-        .filter(|path| path.is_file())
-        .unwrap_or_else(|| "rnote-script".into())
 }
 
 impl Script {
@@ -103,7 +101,9 @@ impl Script {
                  to start them again"
             )));
         }
-        let mut child = Command::new(exe())
+        let mut child = Command::new(exe()?)
+            .arg0("rnote-engine")
+            .arg("script")
             .arg(&self.root)
             .arg(&self.vault)
             .arg(&self.socket)
@@ -111,7 +111,9 @@ impl Script {
             .stdout(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|e| io::Error::new(e.kind(), format!("cannot start rnote-script: {e}")))?;
+            .map_err(|e| {
+                io::Error::new(e.kind(), format!("cannot start the script program: {e}"))
+            })?;
         let mut line = String::new();
         if let Some(out) = child.stdout.take() {
             let mut out = BufReader::new(out);
@@ -121,7 +123,7 @@ impl Script {
         if line.trim() != "ready" {
             self.crashes.push(Instant::now());
             return Err(io::Error::other(
-                "rnote-script did not start; engine.log says why",
+                "the script program did not start; engine.log says why",
             ));
         }
         self.running = Some(Running::new(child, self.vault.clone()));

@@ -1,10 +1,11 @@
 //! The scripts of a vault: an async QuickJS runtime with Effect and the `rnote` SDK, and the
-//! `rnote-script` program that runs them for the windows of the app.
+//! script program that runs them for the windows of the app.
 
 mod canvas;
 mod discover;
 mod host;
 mod http;
+pub mod program;
 mod runtime;
 mod server;
 mod storage;

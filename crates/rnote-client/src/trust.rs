@@ -1,5 +1,5 @@
 //! What the user allowed the scripts of each vault. The app writes the answers and
-//! `rnote-script` reads them.
+//! the script program reads them.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};

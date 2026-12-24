@@ -1,4 +1,4 @@
-//! The `rnote-script` program as the engine starts it.
+//! The script program as the engine starts it.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -13,7 +13,8 @@ use tokio::time::timeout;
 const WAIT: Duration = Duration::from_secs(20);
 
 async fn start(home: &Path, vault: &Path, socket: &Path) -> Child {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rnote-script"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rnote-engine"))
+        .arg("script")
         .args([vault, Path::new("vault"), socket])
         .env("HOME", home)
         .env_remove("XDG_CONFIG_HOME")

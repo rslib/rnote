@@ -1799,7 +1799,7 @@ async fn the_script_program_starts_again_until_it_crashed_three_times() {
     let (exe, starts) = (bin.path().join("script"), bin.path().join("starts"));
     // Stays until its file `stop` holds a status to end with, or its folder is gone.
     let text = format!(
-        "#!/bin/sh\necho \"$2 $3\" >> {0}/starts\necho $$ > {0}/pid\necho ready\n\
+        "#!/bin/sh\necho \"$3 $4\" >> {0}/starts\necho $$ > {0}/pid\necho ready\n\
          while [ ! -s {0}/stop ]; do [ -e {0} ] || exit 0; sleep 0.02; done\n\
          code=$(cat {0}/stop); rm {0}/stop; exit $code\n",
         bin.path().display()

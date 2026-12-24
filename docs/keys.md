@@ -393,7 +393,7 @@ The app watches those folders and reloads automatically on file changes when con
 Cmd+K, Reload extensions forces a full reload including imports.
 A load that fails shows why and keeps what was loaded before.
 
-The scripts of a vault run in their own program, `rnote-script`, and all windows of the vault share it.
+The scripts of a vault run in their own process, `rnote-engine script`, and all windows of the vault share it.
 When it crashes, the engine starts it again and the windows load the scripts anew.
 After 3 crashes in 5 minutes it stays off until you run Cmd+K, Reload extensions.
 `Editor`, `Ui` and `Workspace` act on the window that asked, so a handler can use them but the setup code of a config cannot.

@@ -1,4 +1,4 @@
-//! The scripts of a vault run in a program of their own, `rnote-script`. This is what the app
+//! The scripts of a vault run in a process of their own, `rnote-engine script`. This is what the app
 //! needs to talk to it.
 
 mod client;

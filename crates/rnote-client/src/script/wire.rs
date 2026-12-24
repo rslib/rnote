@@ -1,4 +1,4 @@
-//! The lines between a window of the app and `rnote-script`: one JSON value per line each way.
+//! The lines between a window of the app and the script program: one JSON value per line each way.
 //! A connection is one window, and its end stops what the window runs.
 
 use rnote_core::Hash;

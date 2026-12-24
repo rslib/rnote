@@ -17,20 +17,18 @@ On Debian or Ubuntu:
 sudo apt-get install pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan1
 ```
 
-Then build the app, the engine, the script program and the MCP server:
+Then build the app, the engine and the MCP server:
 
 ```bash
 git clone https://github.com/rslib/rnote
 cd rnote
 cargo install --locked --path crates/rnote-engine
-cargo install --locked --path crates/rnote-ext
 cargo install --locked --path crates/rnote-mcp
 cargo install --locked --path crates/rnote-app
 ```
 
-The binaries `rnote`, `rnote-engine`, `rnote-script` and `rnote-mcp` go to `~/.cargo/bin`.
+The binaries `rnote`, `rnote-engine` and `rnote-mcp` go to `~/.cargo/bin`.
 `rnote` and `rnote-mcp` start `rnote-engine` from the same folder when no engine runs.
-`rnote-engine` starts `rnote-script` from the same folder to run the scripts of a vault.
 
 ## Quickstart
 

@@ -175,7 +175,7 @@ async fn watch_files(shared: Arc<Shared>) {
             Ok(started) => started,
             Err(e) => {
                 let _ = shared.asks.send(Ask::Files);
-                return eprintln!("rnote-script: cannot watch the scripts: {e}");
+                return eprintln!("rnote-engine script: cannot watch the scripts: {e}");
             }
         };
         let _ = shared.asks.send(Ask::Files);
@@ -435,7 +435,7 @@ impl Shared {
                 Ok(Some(ToScript::Canvas { run, act })) => canvas.act(run, act, &mut tasks),
                 Ok(None) => break,
                 Err(e) => {
-                    eprintln!("rnote-script: {e}");
+                    eprintln!("rnote-engine script: {e}");
                     break;
                 }
             }

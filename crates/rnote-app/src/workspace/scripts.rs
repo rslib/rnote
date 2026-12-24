@@ -1,4 +1,4 @@
-//! The window's side of the vault's scripts: the connection to `rnote-script`, the answers
+//! The window's side of the vault's scripts: the connection to the script program, the answers
 //! about which code may run and the canvas blocks.
 
 use rnote_client::script::{ScriptEvent, ScriptState, ToScript};
@@ -235,7 +235,7 @@ impl Workspace {
     ) {
         let root = self.vault_root(cx);
         let saved = match &self.ext.trust_store {
-            // `rnote-script` reads the file for each request.
+            // The script program reads the file for each request.
             Some(store) => change(store, &root),
             None => Err(ExtError::Io("there is no config folder".into())),
         };
