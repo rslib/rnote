@@ -45,6 +45,7 @@ struct Args {
 
 impl Args {
     /// The note that the app opens.
+    #[cfg(target_os = "macos")]
     fn note(&self) -> &'static str {
         if self.marks > 0 { PLOT_NOTE } else { LONG_NOTE }
     }
