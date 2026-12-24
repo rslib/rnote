@@ -22,6 +22,26 @@ pub struct QuerySpec {
     pub limit: usize,
     /// The file of `.rnote/lib` that draws the rows in place of the table.
     pub view: Option<String>,
+    /// Shows the rows as cards in lanes in place of the table.
+    pub board: Option<LaneSpec>,
+}
+
+/// The `board:` line of a query, such as `board: stage = idea, draft`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaneSpec {
+    /// The property that says in which lane a note is.
+    pub key: String,
+    /// The lanes that always show, in their order. Without any, `status` has three.
+    pub named: Vec<String>,
+}
+
+/// One value of the property of a [`LaneSpec`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Lane {
+    /// The value as the first note of the lane or the query spells it, empty for none.
+    pub value: String,
+    /// The notes, as places in the values that [`lanes`] got.
+    pub rows: Vec<usize>,
 }
 
 /// A single filter predicate with an optional negation flag.
@@ -130,6 +150,7 @@ pub fn parse_query_spec(src: &str) -> QuerySpec {
         sort_by: None,
         limit: MAX_LIMIT,
         view: None,
+        board: None,
     };
 
     for raw in src.lines() {
@@ -157,6 +178,14 @@ pub fn parse_query_spec(src: &str) -> QuerySpec {
             }
         } else if let Some(rest) = strip_directive(line, "view:") {
             spec.view = Some(unquote(rest)).filter(|v| !v.is_empty());
+        } else if let Some(rest) = strip_directive(line, "board:") {
+            let (key, named) = rest.split_once('=').unwrap_or((rest, ""));
+            let named = named.split(',').map(unquote);
+            spec.board = Some(LaneSpec {
+                key: unquote(key),
+                named: named.filter(|v| !v.is_empty()).collect(),
+            })
+            .filter(|b| !b.key.is_empty());
         } else if let Some(rest) = strip_directive(line, "limit:") {
             if let Ok(n) = rest.trim().parse::<usize>() {
                 spec.limit = n.clamp(MIN_LIMIT, MAX_LIMIT);
@@ -176,6 +205,52 @@ pub fn parse_query_spec(src: &str) -> QuerySpec {
 /// Filters, sorts, truncates, and projects notes according to `spec`.
 pub fn evaluate_query(spec: &QuerySpec, notes: &[QueryNote]) -> Vec<QueryRow> {
     evaluate_query_counted(spec, notes).0
+}
+
+/// Puts each of `values` in its lane: the named lanes first, then the other values in the
+/// order of a sort, then the lane of the empty ones. No value is left out.
+pub fn lanes(spec: &LaneSpec, values: &[&str]) -> Vec<Lane> {
+    let is_status = spec.key.eq_ignore_ascii_case("status");
+    let same = |a: &str, b: &str| {
+        a.trim().to_lowercase() == b.trim().to_lowercase()
+            || is_status
+                && TaskStatus::parse(a).is_some_and(|status| TaskStatus::parse(b) == Some(status))
+    };
+    let mut out: Vec<Lane> = Vec::new();
+    for name in &spec.named {
+        if !out.iter().any(|lane| same(&lane.value, name)) {
+            out.push(Lane {
+                value: name.clone(),
+                rows: Vec::new(),
+            });
+        }
+    }
+    let named = out.len();
+    for (row, value) in values.iter().enumerate() {
+        match out.iter_mut().find(|lane| same(&lane.value, value)) {
+            Some(lane) => lane.rows.push(row),
+            None => out.push(Lane {
+                value: value.trim().to_string(),
+                rows: vec![row],
+            }),
+        }
+    }
+    if is_status && named == 0 {
+        for status in [TaskStatus::Todo, TaskStatus::InProgress, TaskStatus::Done] {
+            if !out.iter().any(|lane| same(&lane.value, status.as_str())) {
+                out.push(Lane {
+                    value: status.as_str().to_string(),
+                    rows: Vec::new(),
+                });
+            }
+        }
+    }
+    let key = |lane: &Lane| SortKey::new(&spec.key, &lane.value);
+    out[named..].sort_by(|a, b| match (key(a), key(b)) {
+        (Some(a), Some(b)) => a.cmp(&b),
+        (a, b) => b.is_some().cmp(&a.is_some()),
+    });
+    out
 }
 
 /// Like [`evaluate_query`], with the count of notes that matched before `spec.limit` cut them.
@@ -1199,6 +1274,60 @@ limit: 9999
         );
         assert!(targets("---\nabout: me\n---\n[[x.pdf]]").is_empty());
         assert!(targets("[[x.pdf]]").is_empty());
+    }
+
+    #[test]
+    fn a_board_line_names_the_property_and_its_lanes() {
+        let board = |src: &str| parse_query_spec(src).board.map(|b| (b.key, b.named));
+        let some = |key: &str, named: &[&str]| {
+            let named = named.iter().map(|s| s.to_string()).collect();
+            Some((key.to_string(), named))
+        };
+        assert_eq!(board("tag:work\nboard: status"), some("status", &[]));
+        assert_eq!(
+            board("board: \"my stage\" = first idea, \"Draft\",, final"),
+            some("my stage", &["first idea", "Draft", "final"])
+        );
+        assert_eq!(board("board:"), None);
+        assert_eq!(board("board: = a"), None);
+        assert_eq!(parse_query_spec("board: status").filters, []);
+    }
+
+    #[test]
+    fn lanes_hold_each_row_once_and_show_the_ones_that_are_named() {
+        let lay = |key: &str, named: &[&str], values: &[&str]| {
+            let spec = LaneSpec {
+                key: key.into(),
+                named: named.iter().map(|s| s.to_string()).collect(),
+            };
+            let lanes = lanes(&spec, values).into_iter();
+            lanes.map(|l| (l.value, l.rows)).collect::<Vec<_>>()
+        };
+        let lane = |value: &str, rows: &[usize]| (value.to_string(), rows.to_vec());
+        assert_eq!(
+            lay("Status", &[], &["", "doing", "in-progress", "waiting"]),
+            [
+                lane("todo", &[]),
+                lane("doing", &[1, 2]),
+                lane("done", &[]),
+                lane("waiting", &[3]),
+                lane("", &[0]),
+            ]
+        );
+        assert_eq!(
+            lay("stage", &["final", "idea", "Final"], &["Idea", "b", "a"]),
+            [
+                lane("final", &[]),
+                lane("idea", &[0]),
+                lane("a", &[2]),
+                lane("b", &[1]),
+            ]
+        );
+        assert_eq!(
+            lay("score", &[], &["10", "9"]),
+            [lane("9", &[1]), lane("10", &[0])]
+        );
+        assert_eq!(lay("stage", &[], &[]), []);
     }
 
     #[test]
