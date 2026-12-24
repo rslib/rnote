@@ -1,8 +1,14 @@
 import { Effect, Context, Layer, Duration, Scope } from "effect";
 
 export { Effect, Context, Layer, Scope };
+export { bar, rect, line, dot, text, rule, partition } from "rnote:marks";
 
-const RESERVED_BLOCKS = new Set(["mermaid", "query", "base", "typst"]);
+/** Works only in a canvas block, which has its own `rnote` module. */
+export function state() {
+  throw new Error("state works only in a canvas block");
+}
+
+const RESERVED_BLOCKS = new Set(["mermaid", "query", "base", "typst", "canvas"]);
 
 function toHostError(service, err) {
   const message =
@@ -327,7 +333,9 @@ function createApp(reg) {
       const key = ensureName("block", name);
       const lower = key.toLowerCase();
       if (RESERVED_BLOCKS.has(lower)) {
-        throw new Error(`cannot override reserved built-in block "${lower}"`);
+        throw new Error(
+          `cannot override reserved built-in block "${lower}"; give your block another name`,
+        );
       }
       ensureFn(`block(${key})`, handler);
       reg.blocks.set(key, handler);
@@ -485,6 +493,7 @@ function requireSurface(reg, kind, id) {
 }
 
 globalThis.__rnote_host_api = {
+  layer: liveLayer,
   beginStaging() {
     stagingRegistry = createRegistry();
   },

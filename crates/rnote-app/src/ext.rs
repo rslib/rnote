@@ -58,6 +58,8 @@ const MAX_VAULT_SCRIPTS: usize = 1000;
 const MAX_VAULT_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
 /// How many versions of a vault's code stay allowed.
 const MAX_ALLOWED_CODE: usize = 1000;
+/// The folder in `.rnote` with the code that blocks and extensions share.
+const LIB_DIR: &str = "lib";
 const EXT_SCRIPT_EXTS: &[&str] = &["ts", "mts", "mjs", "js"];
 const EXT_WATCH_COALESCE: Duration = Duration::from_millis(60);
 const DEFAULT_TSCONFIG_JSON: &str = r#"{
@@ -1004,9 +1006,9 @@ fn read_vault_scripts(vault_root: &Path) -> Result<ModuleFiles, ExtError> {
     let rnote_path = vault_root.join(RNOTE_DIR);
     #[cfg(unix)]
     let Some(rnote_fd) = open_rnote_dir_nofollow(vault_root, false)? else {
-        return Ok(ModuleFiles::new());
+        return Ok(ModuleFiles::default());
     };
-    let mut out = ModuleFiles::new();
+    let mut out = BTreeMap::new();
     let mut total = 0;
     let mut dirs = vec![String::new()];
     while let Some(dir) = dirs.pop() {
@@ -1051,7 +1053,10 @@ fn read_vault_scripts(vault_root: &Path) -> Result<ModuleFiles, ExtError> {
             out.insert(path, source);
         }
     }
-    Ok(out)
+    Ok(ModuleFiles {
+        lib: rnote_path.join(LIB_DIR),
+        files: out,
+    })
 }
 
 fn is_importable(path: &Path) -> bool {
@@ -1066,7 +1071,7 @@ fn is_importable(path: &Path) -> bool {
 /// One hash over the paths inside the vault and the text of `scripts`.
 fn hash_scripts(vault_root: &Path, scripts: &ModuleFiles) -> Hash {
     let mut bytes = Vec::new();
-    for (path, source) in scripts {
+    for (path, source) in &scripts.files {
         let rel = path.strip_prefix(vault_root).unwrap_or(path);
         for part in [rel.as_os_str().as_encoded_bytes(), source.as_bytes()] {
             bytes.extend_from_slice(&(part.len() as u64).to_le_bytes());
@@ -1097,7 +1102,7 @@ pub fn discover_extensions(
         // The hash covers these bytes, so the modules take their text from them too.
         for m in &mut modules[global..] {
             let path = m.base_dir.clone().unwrap_or_default().join(&m.name);
-            m.source = scripts.get(&path).cloned().ok_or_else(|| {
+            m.source = scripts.files.get(&path).cloned().ok_or_else(|| {
                 ExtError::Io(format!(
                     "{} changed while it was read, or is in `node_modules` or a dot folder",
                     path.display()
@@ -2903,7 +2908,7 @@ export default defineConfig((app) => {
         let mut found = discover_extensions(vault.path(), None).unwrap();
         let files = found.modules[0].files.clone().unwrap();
         assert_eq!(
-            files[&rnote.join("extensions/parts/b.ts")],
+            files.files[&rnote.join("extensions/parts/b.ts")],
             "export const b = 2;\n"
         );
         found.hold_vault_code();

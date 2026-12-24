@@ -1,9 +1,11 @@
 //! Async QuickJS extension runtime with embedded Effect-TS and the `rnote` SDK.
 
+mod canvas;
 mod host;
 mod runtime;
 mod ts;
 
+pub use canvas::{CanvasEvent, CanvasRuntime, PlotSpot};
 pub use host::{
     CanvasShape, DailyNoteSpec, ExtError, ExtHost, ExtManifest, HostFuture, HttpRequest,
     HttpResponse, KeyBindingSpec, LogEntry, LogLevel, NoopHost, PaneSpec, PanelSide, PanelSpec,
