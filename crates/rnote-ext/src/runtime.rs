@@ -2261,6 +2261,13 @@ fn check_rules(rules: &RuleList) -> Result<(), ExtError> {
             )));
         }
     }
+    for query in &rules.checks {
+        if parse_query_spec(query).names_kind() {
+            return Err(ExtError::Output(format!(
+                "\"{query}\" has a type, and check takes notes only: leave the type out, or use guard for files"
+            )));
+        }
+    }
     Ok(())
 }
 

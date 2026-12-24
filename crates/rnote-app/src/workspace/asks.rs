@@ -15,8 +15,9 @@ const SHOWN_PROBLEMS: usize = 3;
 const CHECK_AFTER: Duration = Duration::from_millis(400);
 
 pub(super) struct Checked {
-    /// The note, the load of the config and the editor's edit count it came from.
-    key: (String, Option<u64>, u64),
+    /// The note, the load of the config, the editor's edit count and the state of the vault, whose
+    /// other notes a check can read.
+    key: (String, Option<u64>, u64, u64),
     problems: Vec<String>,
     _run: Task<()>,
 }
@@ -233,7 +234,9 @@ impl Workspace {
             self.checks.remove(&id);
             return;
         };
-        let key = (path.to_string(), self.ext.load, view.read(cx).edit_gen());
+        let edits = view.read(cx).edit_gen();
+        let vault = self.vault.read(cx).content_rev();
+        let key = (path.to_string(), self.ext.load, edits, vault);
         let old = self.checks.get(&id);
         if old.is_some_and(|c| c.key == key) {
             return;

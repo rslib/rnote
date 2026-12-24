@@ -191,8 +191,9 @@ impl Registry {
         let registry = Registry { file, map };
         if from_old {
             registry.save()?;
-            remove(&old)?;
         }
+        // Also what a crash after an earlier save left.
+        remove(&old)?;
         Ok(registry)
     }
 
@@ -215,8 +216,9 @@ impl Registry {
         }
         let id = match vault_id(&root)? {
             Some(id) => {
-                if !root.join(VAULT_FILE).exists() {
-                    set_vault_id(&root, &id)?;
+                match root.join(VAULT_FILE).exists() {
+                    true => remove(&root.join(OLD_VAULT_FILE))?,
+                    false => set_vault_id(&root, &id)?,
                 }
                 id
             }
@@ -324,9 +326,16 @@ mod tests {
             .map(|(name, e)| (name.clone(), e.id.clone()))
             .collect();
         assert_eq!(ids, [("My Notes".to_string(), a), ("work".to_string(), b)]);
-        assert!(!data.join("vaults.toml").exists());
-        assert!(!notes.join(OLD_VAULT_FILE).exists());
-        assert_eq!(Registry::load(&data).unwrap().vaults().count(), 2);
+        // The second round is a crash after the save.
+        for _ in 0..2 {
+            assert!(!data.join("vaults.toml").exists());
+            assert!(!notes.join(OLD_VAULT_FILE).exists());
+            fs::write(data.join("vaults.toml"), "").unwrap();
+            fs::write(notes.join(OLD_VAULT_FILE), "").unwrap();
+            let mut r = Registry::load(&data).unwrap();
+            assert_eq!(r.vaults().count(), 2);
+            r.open(&notes).unwrap();
+        }
     }
 
     #[test]

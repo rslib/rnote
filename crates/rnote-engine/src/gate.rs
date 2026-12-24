@@ -40,6 +40,8 @@ struct Link {
     /// Turns true with the first state.
     loaded: watch::Receiver<bool>,
     used: Instant,
+    /// Each request that uses the rules holds a clone.
+    busy: Arc<()>,
 }
 
 impl Drop for Link {
@@ -59,8 +61,8 @@ impl Gate {
     }
 
     /// Makes the rules current before a request of an agent. What fails here is what the
-    /// request then fails with.
-    pub(crate) async fn ready(&self, scripts: &Mutex<script::Script>) -> Result<()> {
+    /// request then fails with. The program stays while the caller holds what this gives.
+    pub(crate) async fn ready(&self, scripts: &Mutex<script::Script>) -> Result<Option<Arc<()>>> {
         let (root, global) = (self.vault.root.clone(), self.global.clone());
         let look = move || {
             let old = root.join(".rnote/rules.toml").symlink_metadata().is_ok();
@@ -78,7 +80,7 @@ impl Gate {
                 Ok(RuleSet::default())
             };
             self.vault.rules.set(rules);
-            return Ok(());
+            return Ok(None);
         }
         let mut closed = self.closed.clone();
         tokio::select! {
@@ -87,7 +89,7 @@ impl Gate {
                     *link = None;
                     self.vault.rules.set(Err(format!("the rules of this vault are not known: {e}")));
                 }
-                Ok(())
+                Ok(link.as_ref().map(|l| l.busy.clone()))
             }
             _ = closed.wait_for(|closed| *closed) => Err(closing()),
         }
@@ -141,6 +143,7 @@ impl Gate {
             pump,
             loaded,
             used: Instant::now(),
+            busy: Arc::default(),
         })
     }
 
@@ -190,9 +193,12 @@ async fn leave_when_idle(link: std::sync::Weak<Mutex<Option<Link>>>, vault: Arc<
     loop {
         let Some(held) = link.upgrade() else { return };
         let mut held = held.lock().await;
-        let Some(open) = held.as_ref().filter(|l| !l.pump.is_finished()) else {
+        let Some(open) = held.as_mut().filter(|l| !l.pump.is_finished()) else {
             return;
         };
+        if Arc::strong_count(&open.busy) > 1 {
+            open.used = Instant::now();
+        }
         let left = IDLE.saturating_sub(open.used.elapsed());
         if left.is_zero() {
             *held = None;

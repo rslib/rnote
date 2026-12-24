@@ -947,6 +947,17 @@ impl Vault {
         })
     }
 
+    /// What the owner agrees to lose with the file at `rel`: for a PDF its highlights too.
+    pub(crate) fn delete_base(&self, rel: &str, file: Hash) -> Result<Hash> {
+        if !rnote_pdf::is_pdf_path(rel) {
+            return Ok(file);
+        }
+        Ok(match self.hash_exact(&rnote_pdf::sidecar_path(rel))? {
+            Some(side) => rnote_core::hash(format!("{file} {side}").as_bytes()),
+            None => file,
+        })
+    }
+
     pub(crate) fn delete_locked(
         &self,
         j: &mut Judged<'_>,
@@ -968,7 +979,7 @@ impl Vault {
             let card = Card {
                 act: SuggestedAct::Delete,
                 path: rel,
-                base: Some(cur.hash),
+                base: Some(self.delete_base(rel, cur.hash)?),
                 text: "",
             };
             if let Some(s) = self.answer_ruling(ruling, answer, card, who)? {

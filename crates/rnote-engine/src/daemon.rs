@@ -396,12 +396,14 @@ impl Engine {
                 let s = self.slot(req.vault.as_deref()).await?;
                 let agent = req.agent;
                 let guard = s.enter(&self.stopping).await?;
-                if agent.is_some() || matches!(op, Op::AcceptSuggestion { .. }) {
-                    s.gate_of_agents.ready(&s.script).await?;
-                }
+                let ruled = agent.is_some() || matches!(op, Op::AcceptSuggestion { .. });
+                let busy = match ruled {
+                    true => s.gate_of_agents.ready(&s.script).await?,
+                    false => None,
+                };
                 let mut buf = std::mem::take(out);
                 let (buf, r) = tokio::task::spawn_blocking(move || {
-                    let _guard = guard;
+                    let _guard = (guard, busy);
                     let r = run_op(&s.vault, agent, op, &mut buf);
                     (buf, r)
                 })
@@ -634,13 +636,7 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             put_outcome(out, outcome)
         }
         Op::Rename { from, to, reason } => {
-            let mut outcome = v.rename_or_suggest(&from, &to, &who(&agent, reason))?;
-            if let (Some(f), Outcome::Applied(r)) = (&filter, &mut outcome) {
-                // Links in hidden notes are still updated; the agent only does not see where.
-                r.updated.retain(|p| !f.hides(p));
-                r.stale.retain(|p| !f.hides(p));
-            }
-            put_outcome(out, outcome)
+            put_outcome(out, v.rename_or_suggest(&from, &to, &who(&agent, reason))?)
         }
         Op::Delete { path, base, reason } => {
             let base = base.as_deref().map(parse_hash).transpose()?;

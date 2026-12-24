@@ -180,7 +180,7 @@ impl QueryNote {
 }
 
 impl QuerySpec {
-    fn names_kind(&self) -> bool {
+    pub fn names_kind(&self) -> bool {
         let is_kind = |f: &QueryFilter| matches!(f, QueryFilter::Kind(..));
         self.filters.iter().any(is_kind)
     }

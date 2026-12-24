@@ -375,6 +375,8 @@ impl Shared {
             state.load += 1;
             state.manifest = ExtManifest::default();
             state.code = None;
+            // The rules went away too, so agents must not take this for a vault with none.
+            state.failed = true;
         });
         // The user's own scripts load again.
         let _ = self.asks.send(Ask::Trust);

@@ -188,6 +188,7 @@ impl Vault {
             )));
         }
         self.refresh()?;
+        let mut judged = None;
         if j.binds() {
             let case_only = old.to_lowercase() == new.to_lowercase();
             if let Some(other) = self.clash(new, case_only.then_some(old))? {
@@ -196,11 +197,13 @@ impl Vault {
             let cur = self
                 .read_exact(old)?
                 .ok_or_else(|| Error::NotFound(old.to_string()))?;
+            judged = Some(cur.hash);
             let (from, to) = (j.file(old, Some(&cur.bytes)), j.file(new, Some(&cur.bytes)));
             // With no ruling yet, the links go on, so one round judges all of it.
             if let Some(ruling) = j.ruling(ChangeAction::Rename, Some(from), Some(to)) {
                 let act = SuggestedAct::Rename { to: new.into() };
-                let base = Some(cur.hash);
+                // The owner agrees to the names, so the text can change until then.
+                let base = None;
                 let (path, text) = (old, "");
                 let card = Card {
                     act,
@@ -270,7 +273,7 @@ impl Vault {
             notes,
             state: JournalState::Running,
         })?;
-        let record = match self.do_move(old, new, None, Some(group), who) {
+        let record = match self.do_move(old, new, judged, Some(group), who) {
             Ok(record) => record,
             Err(e) => {
                 // A move record still pending means the file may have moved;
@@ -312,6 +315,8 @@ impl Vault {
             }
         }
         self.history.journal_set(group, JournalState::Done)?;
+        r.updated.retain(|path| !j.hides(path));
+        r.stale.retain(|path| !j.hides(path));
         Ok(Outcome::Applied(r))
     }
 

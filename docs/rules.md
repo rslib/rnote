@@ -62,7 +62,7 @@ A change that needs your answer then waits in the engine until you open the vaul
 | `guard(query, rule)` | Says what may happen to a file. The rule gets the change. |
 
 A `query` has the form of a line in a query block, such as `path:Inbox/`, `tag:paper` or `prop:status=done`.
-`check` matches notes only.
+`check` matches notes only, so its query takes no `type:`.
 `allow` and `guard` match files of every kind, such as PDFs and boards.
 
 In a rule, `yield* ask("...")` makes the change wait for you, and `yield* deny("...")` refuses it.
@@ -107,6 +107,7 @@ When a note that you open does not pass a `check`, a line over the page says why
 | A rule throws an error or takes too long | The change is refused, and the agent sees the error. |
 | The config does not load | Agents can do nothing until you fix it. |
 | The vault still has `.rnote/rules.toml` | Agents can do nothing until you move its rules and delete the file. |
+| A file changes after the agent asked to delete it | **Accept** shows the change again, so you can look first. |
 | The engine stops, such as when the Mac restarts | The waiting changes are lost, and the agent must ask again. |
 | An agent writes files without rnote | No rule runs. The history keeps the old text, so you can roll it back. |
 

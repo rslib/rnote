@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 
 use rnote_client::proto::{SuggestedAct, Suggestion};
 use rnote_client::script::{ChangeAction, Proposal, Verdict};
@@ -1002,8 +1002,12 @@ fn with_no_rules_a_rename_and_a_delete_ask_and_the_rest_goes_on() {
     assert!(matches!(e, Error::Conflict(_)), "{e}");
     assert_eq!(t.text("a.md"), "mine\n");
     t.v.accept_suggestion(rename.id, &Who::app()).unwrap();
-    // The other suggestion went with the note.
-    t.v.accept_suggestion(delete.id, &Who::app()).unwrap();
+    // A second click on the old one does nothing. The new one went with the note.
+    let e = t.v.accept_suggestion(delete.id, &Who::app()).unwrap_err();
+    assert!(matches!(e, Error::NotFound(_)), "{e}");
+    let shown = t.v.suggestions(None, &Who::app()).unwrap().remove(0);
+    assert_eq!((shown.path.as_str(), &shown.act), ("b.md", &delete.act));
+    t.v.accept_suggestion(shown.id, &Who::app()).unwrap();
     assert!(!t.path("b.md").exists());
 }
 
@@ -1036,14 +1040,14 @@ fn an_accept_covers_only_the_reasons_that_the_owner_saw() {
     assert_eq!(shown.text, "uno\n\n\nTODO\n");
     t.v.edit("a.md", t.h("a.md"), "TODO", "deny", &Who::app())
         .unwrap();
-    let e = t.v.accept_suggestion(s.id, &Who::app()).unwrap_err();
+    let e = t.v.accept_suggestion(shown.id, &Who::app()).unwrap_err();
     assert!(
         matches!(&e, Error::Denied(why) if why.contains("Never.")),
         "{e}"
     );
     t.v.edit("a.md", t.h("a.md"), "deny", "TODO", &Who::app())
         .unwrap();
-    t.v.accept_suggestion(s.id, &Who::app()).unwrap();
+    t.v.accept_suggestion(shown.id, &Who::app()).unwrap();
     assert_eq!(t.text("a.md"), "uno\n\n\nTODO\n");
 }
 
@@ -1161,7 +1165,7 @@ fn hidden_files_are_closed_from_both_sides() {
     }
     // The link of a hidden note stays whole.
     let r = t.v.rename("a.md", "b.md", &who).unwrap();
-    assert_eq!(r.updated, ["Private/s.md"]);
+    assert_eq!(r.updated, [] as [&str; 0]);
     assert_eq!(t.text("Private/s.md"), "[[b]]\n");
 }
 
@@ -1175,4 +1179,70 @@ fn an_agent_must_spell_the_folders_as_the_disk_does() {
     let e = t.v.create("JOURNAL/b.md", b"x", &agent()).unwrap_err();
     assert!(e.to_string().contains("in another way"), "{e}");
     t.v.create("Journal/New/b.md", b"x", &agent()).unwrap();
+}
+
+#[test]
+fn a_delete_of_a_pdf_asks_again_when_its_highlights_changed() {
+    let side = ".p.pdf.highlights.json";
+    let t = T::new(&[("p.pdf", "%PDF")]);
+    let delete = suggested(t.v.delete_or_suggest("p.pdf", None, &agent()));
+    fs::write(t.path(side), "[]").unwrap();
+    let e = t.v.accept_suggestion(delete.id, &Who::app()).unwrap_err();
+    assert!(matches!(e, Error::Conflict(_)), "{e}");
+    assert!(t.path("p.pdf").exists() && t.path(side).exists());
+    let shown = t.v.suggestions(None, &Who::app()).unwrap().remove(0);
+    t.v.accept_suggestion(shown.id, &Who::app()).unwrap();
+    assert!(!t.path("p.pdf").exists() && !t.path(side).exists());
+}
+
+#[test]
+fn a_rename_moves_only_the_file_that_the_rules_judged() {
+    let t = T::new(&[("a.md", "one\n"), ("b.md", "[[a]]\n")]);
+    let (at, seen) = (t.path("a.md"), Arc::new(Mutex::new(Vec::new())));
+    let log = seen.clone();
+    rule(&t, move |change| {
+        if change.action == ChangeAction::Edit && log.lock().unwrap().len() == 1 {
+            fs::write(&at, "TODO\n").unwrap();
+        }
+        let before = change.before.as_ref().unwrap();
+        log.lock().unwrap().push(before.text.clone().unwrap());
+        Verdict {
+            allowed: true,
+            ..Default::default()
+        }
+    });
+    t.v.rename("a.md", "z.md", &agent()).unwrap();
+    assert_eq!(*seen.lock().unwrap(), ["one\n", "[[a]]\n", "TODO\n"]);
+    assert_eq!(t.text("z.md"), "TODO\n");
+}
+
+#[test]
+fn a_rename_does_not_name_a_note_that_was_hidden_while_the_rules_judged() {
+    let t = T::new(&[("a.md", "one\n"), ("s.md", "[[a]]\n"), ("b.md", "[[a]]\n")]);
+    let allow = |_: &Proposal| {
+        Ok(Verdict {
+            allowed: true,
+            ..Default::default()
+        })
+    };
+    let (asked, was_asked) = mpsc::channel();
+    let (hide, hidden) = mpsc::channel::<()>();
+    let hidden = Mutex::new(hidden);
+    let judge = Arc::new(move |change: &Proposal| {
+        let _ = asked.send(());
+        let _ = hidden.lock().unwrap().recv();
+        allow(change)
+    });
+    t.v.rules.set(Ok(RuleSet::new(&[], Some(judge))));
+    let r = std::thread::scope(|scope| {
+        let rename = scope.spawn(|| t.v.rename("a.md", "z.md", &agent()).unwrap());
+        was_asked.recv().unwrap();
+        let rules = RuleSet::new(&["s.md".into()], Some(Arc::new(allow)));
+        t.v.rules.set(Ok(rules));
+        // The rest of the first round needs no answer.
+        drop(hide);
+        rename.join().unwrap()
+    });
+    assert_eq!((r.updated, r.stale), (vec!["b.md".to_string()], vec![]));
+    assert_eq!(t.text("s.md"), "[[z]]\n");
 }

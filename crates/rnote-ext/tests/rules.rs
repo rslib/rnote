@@ -108,6 +108,10 @@ async fn a_rule_that_cannot_hold_stops_the_load() {
             r#"yield* guard("sort: title", function* () {});"#,
             "is not a query",
         ),
+        (
+            r#"yield* check("type:pdf", function* () {});"#,
+            "check takes notes only",
+        ),
         (r#"hide("Private/");"#, "not added: hide (config.ts"),
     ] {
         let e = load(body).await.err().expect(body).to_string();

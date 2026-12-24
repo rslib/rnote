@@ -310,10 +310,14 @@ impl Vault {
         Ok(s)
     }
 
-    /// Shows the change of `old` as it is now, so the owner can answer again.
+    /// Shows the change of `old` as it is now, so the owner can answer again. The new ID keeps an
+    /// answer to the old one, such as a second click, from counting for it.
     pub(crate) fn renew_suggestion(&self, old: &Suggestion, card: Card<'_>, why: Vec<String>) {
         let mut c = self.lock_collab();
+        let id = c.next_id;
+        c.next_id += 1;
         if let Some(s) = c.suggestions.iter_mut().find(|s| s.id == old.id) {
+            s.id = id;
             s.base = card.base.map(|b| b.to_string()).unwrap_or_default();
             s.text = card.text.into();
             s.why = why;
@@ -442,11 +446,12 @@ impl Vault {
                 let cur = self
                     .read_exact(&s.path)?
                     .ok_or_else(|| Error::NotFound(s.path.clone()))?;
-                if cur.hash != base_of(s)? {
+                let base = self.delete_base(&s.path, cur.hash)?;
+                if base != base_of(s)? {
                     let card = Card {
                         act: SuggestedAct::Delete,
                         path: &s.path,
-                        base: Some(cur.hash),
+                        base: Some(base),
                         text: "",
                     };
                     self.renew_suggestion(s, card, s.why.clone());

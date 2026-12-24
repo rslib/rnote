@@ -72,16 +72,13 @@ impl DiscoveredExtensions {
 /// still find nothing to load.
 pub fn may_have_scripts(root: &Path, global_dir: Option<&Path>) -> bool {
     let vault = root.join(RNOTE_DIR);
-    if fs::symlink_metadata(vault.join(EXT_CONFIG_FILE)).is_ok() {
-        return true;
-    }
-    [Some(vault.as_path()), global_dir]
-        .into_iter()
-        .flatten()
-        .any(|dir| {
-            let names = sorted_dir_names(&dir.join(EXTENSIONS_DIR));
-            names.is_ok_and(|names| names.iter().any(|n| !n.starts_with('.')))
-        })
+    let mut dirs = [Some(vault.as_path()), global_dir].into_iter().flatten();
+    dirs.any(|dir| {
+        // What cannot be read counts, so the load tells why.
+        let names = sorted_dir_names(&dir.join(EXTENSIONS_DIR));
+        fs::symlink_metadata(dir.join(EXT_CONFIG_FILE)).is_ok()
+            || names.map_or(true, |names| names.iter().any(|n| !n.starts_with('.')))
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -686,6 +683,22 @@ mod tests {
         );
         found.hold_vault_code();
         assert!(found.modules.is_empty());
+    }
+
+    #[test]
+    fn a_script_of_the_vault_or_of_the_user_may_be_there() {
+        let (vault, global) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let found = || may_have_scripts(vault.path(), Some(global.path()));
+        assert!(!found());
+        let config = global.path().join(EXT_CONFIG_FILE);
+        fs::write(&config, "").unwrap();
+        assert!(found());
+        fs::remove_file(config).unwrap();
+        let extensions = vault.path().join(".rnote/extensions");
+        fs::create_dir_all(&extensions).unwrap();
+        assert!(!found());
+        fs::write(extensions.join("a.ts"), "").unwrap();
+        assert!(found());
     }
 
     #[test]
