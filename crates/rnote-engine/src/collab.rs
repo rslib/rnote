@@ -166,6 +166,9 @@ impl CollabState {
             .retain(|s| !(s.path == to && moved_agents.contains(&s.agent)));
         for s in &mut self.suggestions {
             if s.path == from {
+                // The owner saw the old name, so an answer to that card no longer counts.
+                s.id = self.next_id;
+                self.next_id += 1;
                 s.path = to.to_string();
             }
         }
@@ -327,6 +330,13 @@ impl Vault {
         self.tell_suggestions(&old.path, list);
     }
 
+    pub(crate) fn drop_suggestion(&self, id: u64) {
+        let mut c = self.lock_collab();
+        if let Some((gone, list)) = c.remove_suggestion(id) {
+            self.tell_suggestions(&gone.path, list);
+        }
+    }
+
     fn tell_suggestions(&self, path: &str, suggestions: Vec<Suggestion>) {
         let path = path.to_string();
         let _ = self
@@ -443,24 +453,7 @@ impl Vault {
                 })
             }
             SuggestedAct::Delete => {
-                let cur = self
-                    .read_exact(&s.path)?
-                    .ok_or_else(|| Error::NotFound(s.path.clone()))?;
-                let base = self.delete_base(&s.path, cur.hash)?;
-                if base != base_of(s)? {
-                    let card = Card {
-                        act: SuggestedAct::Delete,
-                        path: &s.path,
-                        base: Some(base),
-                        text: "",
-                    };
-                    self.renew_suggestion(s, card, s.why.clone());
-                    return Err(Error::Conflict(format!(
-                        "{}: the file changed after the agent asked to delete it; look at it again",
-                        s.path
-                    )));
-                }
-                let done = self.delete_locked(j, &s.path, Some(cur.hash), author, answer)?;
+                let done = self.delete_locked(j, &s.path, None, author, answer)?;
                 Applied::Delete(done.applied())
             }
         })
@@ -480,11 +473,8 @@ impl Vault {
             let s = self.lock_collab().get_suggestion(id);
             let s = s.ok_or_else(|| Error::NotFound(format!("suggestion {id}")))?;
             let done = self.apply_suggestion(j, &s, &author)?;
-            // A delete drops it with the file and a rename moves it.
-            let left = self.lock_collab().remove_suggestion(id);
-            if let Some((gone, list)) = left {
-                self.tell_suggestions(&gone.path, list);
-            }
+            // A delete and a rename dropped it already.
+            self.drop_suggestion(id);
             Ok(done)
         })?;
         let change = match done {

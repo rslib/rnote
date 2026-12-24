@@ -947,26 +947,20 @@ impl Vault {
         })
     }
 
-    /// What the owner agrees to lose with the file at `rel`: for a PDF its highlights too.
-    pub(crate) fn delete_base(&self, rel: &str, file: Hash) -> Result<Hash> {
-        if !rnote_pdf::is_pdf_path(rel) {
-            return Ok(file);
-        }
-        Ok(match self.hash_exact(&rnote_pdf::sidecar_path(rel))? {
-            Some(side) => rnote_core::hash(format!("{file} {side}").as_bytes()),
-            None => file,
-        })
-    }
-
     pub(crate) fn delete_locked(
         &self,
         j: &mut Judged<'_>,
         rel: &str,
-        base: Option<Hash>,
+        mut base: Option<Hash>,
         who: &Who,
         answer: Answer<'_>,
     ) -> Result<Outcome<Deleted>> {
         self.reach(rel, who)?;
+        let sidecar = rnote_pdf::is_pdf_path(rel).then(|| rnote_pdf::sidecar_path(rel));
+        let sidecar = match sidecar {
+            Some(s) => self.hash_exact(&s)?.map(|hash| (s, hash)),
+            None => None,
+        };
         if j.binds() {
             let cur = self
                 .read_exact(rel)?
@@ -974,31 +968,36 @@ impl Vault {
             if base.is_some_and(|base| base != cur.hash) {
                 return Err(conflict(rel, "the note changed since it was read"));
             }
+            base = Some(cur.hash);
             let before = j.file(rel, Some(&cur.bytes));
             let ruling = j.rule(ChangeAction::Delete, Some(before), None)?;
+            // The highlights of a PDF go with it, so the owner answers for both.
+            let both = match &sidecar {
+                Some((_, side)) => rnote_core::hash(format!("{} {side}", cur.hash).as_bytes()),
+                None => cur.hash,
+            };
             let card = Card {
                 act: SuggestedAct::Delete,
                 path: rel,
-                base: Some(self.delete_base(rel, cur.hash)?),
+                base: Some(both),
                 text: "",
             };
+            if let Answer::Given(s) = answer
+                && s.base != both.to_string()
+            {
+                self.renew_suggestion(s, card, s.why.clone());
+                return Err(conflict(
+                    rel,
+                    "the file changed after the agent asked to delete it; look at it again",
+                ));
+            }
             if let Some(s) = self.answer_ruling(ruling, answer, card, who)? {
                 return Ok(Outcome::Suggested(s));
             }
         }
-        let sidecar = if rnote_pdf::is_pdf_path(rel) {
-            let s = rnote_pdf::sidecar_path(rel);
-            if self.exists_exact(&s)? {
-                self.full(&s)?;
-                // Verify the sidecar can be opened safely without symlinks before deleting the PDF.
-                open_in_vault(&self.root, &s)?;
-                Some(s)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
+        if let Some((s, _)) = &sidecar {
+            self.full(s)?;
+        }
         let group = sidecar
             .is_some()
             .then(|| self.history.new_group())
@@ -1006,8 +1005,8 @@ impl Vault {
         let id = self.do_delete(rel, base, group, who)?;
         self.clear_suggestions_for(&[rel]);
         let mut failed = None;
-        if let Some(s) = &sidecar {
-            match self.do_delete(s, None, group, who) {
+        if let Some((s, hash)) = &sidecar {
+            match self.do_delete(s, Some(*hash), group, who) {
                 Ok(_) => self.clear_suggestions_for(&[s]),
                 Err(e) => failed = Some(e),
             }
@@ -1151,16 +1150,35 @@ impl Vault {
         Ok(out)
     }
 
-    /// Judges the undo of each record. An `ask` fails, as a rollback makes no suggestion.
+    /// The text with `hash` that `rel` had, or `None` when no rule sees the text of that file.
+    fn past_text(&self, rel: &str, hash: Option<Hash>) -> Result<Option<Vec<u8>>> {
+        let Some(hash) = hash.filter(|_| vault::is_text(rel)) else {
+            return Ok(None);
+        };
+        if let Ok(bytes) = self.store.get(&hash) {
+            return Ok(Some(bytes));
+        }
+        match self.read_exact(rel)? {
+            Some(disk) if disk.hash == hash => Ok(Some(disk.bytes)),
+            _ => Err(Error::NotFound(format!(
+                "a text of {rel} is not in history"
+            ))),
+        }
+    }
+
+    /// Judges the undo of each record, on the texts that it meets when the records after it are
+    /// undone. An `ask` fails, as a rollback makes no suggestion.
     fn judge_undo(&self, j: &mut Judged<'_>, recs: &[Record], who: &Who) -> Result<()> {
         if !j.binds() {
             return Ok(());
         }
         let mut rulings = Vec::new();
         for r in recs {
-            let now = r.path2.as_ref().unwrap_or(&r.path);
-            let now = self.read_exact(now)?.map(|disk| disk.bytes);
-            let back = r.parent.and_then(|hash| self.store.get(&hash).ok());
+            let now = self.past_text(r.path2.as_ref().unwrap_or(&r.path), r.new)?;
+            let back = match r.kind {
+                Kind::Write | Kind::Delete => self.past_text(&r.path, r.parent)?,
+                Kind::Create | Kind::Move => None,
+            };
             let (act, action, before, after) = match r.kind {
                 Kind::Write => (
                     SuggestedAct::Edit,

@@ -289,6 +289,9 @@ impl Vault {
                 return Err(e);
             }
         };
+        if let Answer::Given(s) = answer {
+            self.drop_suggestion(s.id);
+        }
         self.rename_suggestions(old, new);
         if let Some((old_side, new_side)) = &sidecar_move {
             self.do_move(old_side, new_side, None, Some(group), who)?;

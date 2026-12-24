@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 
 use rnote_client::proto::{SuggestedAct, Suggestion};
-use rnote_client::script::{ChangeAction, Proposal, Verdict};
+use rnote_client::script::{ChangeAction, Proposal, ProposedFile, Verdict};
 use rnote_core::{Hash, hash};
 
 use crate::Error;
@@ -1245,4 +1245,72 @@ fn a_rename_does_not_name_a_note_that_was_hidden_while_the_rules_judged() {
     });
     assert_eq!((r.updated, r.stale), (vec!["b.md".to_string()], vec![]));
     assert_eq!(t.text("s.md"), "[[z]]\n");
+}
+
+#[test]
+fn a_rename_card_does_not_follow_the_note_with_its_old_answer() {
+    let t = T::new(&[("a.md", "one\n")]);
+    let rename = suggested(t.v.rename_or_suggest("a.md", "c.md", &agent()));
+    t.v.rename("a.md", "b.md", &Who::app()).unwrap();
+    let e = t.v.accept_suggestion(rename.id, &Who::app()).unwrap_err();
+    assert!(matches!(e, Error::NotFound(_)), "{e}");
+    let shown = t.v.suggestions(None, &Who::app()).unwrap().remove(0);
+    assert_eq!((shown.path.as_str(), &shown.act), ("b.md", &rename.act));
+    t.v.accept_suggestion(shown.id, &Who::app()).unwrap();
+    assert!(t.path("c.md").exists());
+    assert!(t.v.suggestions(None, &Who::app()).unwrap().is_empty());
+}
+
+#[test]
+fn a_delete_takes_only_the_file_that_the_rules_judged() {
+    let t = T::new(&[("a.md", "one\n")]);
+    let (at, seen) = (t.path("a.md"), Arc::new(Mutex::new(Vec::new())));
+    let log = seen.clone();
+    rule(&t, move |change| {
+        let text = change.before.as_ref().unwrap().text.clone().unwrap();
+        if log.lock().unwrap().is_empty() {
+            fs::write(&at, "keep\n").unwrap();
+        }
+        let deny = text.contains("keep").then(|| "Keep it.".to_string());
+        log.lock().unwrap().push(text);
+        Verdict {
+            allowed: true,
+            deny: deny.into_iter().collect(),
+            ..Default::default()
+        }
+    });
+    let e = t.v.delete("a.md", None, &agent()).unwrap_err();
+    assert!(matches!(&e, Error::Denied(why) if why.contains("Keep it.")));
+    assert_eq!(*seen.lock().unwrap(), ["one\n", "keep\n"]);
+    assert_eq!(t.text("a.md"), "keep\n");
+}
+
+#[test]
+fn a_rollback_is_judged_on_the_texts_that_it_brings_back() {
+    let t = T::new(&[("a.md", "[[a]]\n")]);
+    let id = t.v.rename("a.md", "b.md", &Who::app()).unwrap().record;
+    assert_eq!(t.text("b.md"), "[[b]]\n");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    rule(&t, move |change| {
+        let text = |f: &Option<ProposedFile>| f.as_ref().unwrap().text.clone().unwrap();
+        let both = (change.action, text(&change.before), text(&change.after));
+        log.lock().unwrap().push(both);
+        Verdict {
+            allowed: true,
+            ..Default::default()
+        }
+    });
+    t.v.rollback(id, &agent()).unwrap();
+    assert_eq!(t.text("a.md"), "[[a]]\n");
+    let (old, new) = ("[[a]]\n".to_string(), "[[b]]\n".to_string());
+    let mut seen = seen.lock().unwrap().clone();
+    seen.sort_by_key(|(_, before, _)| before.clone());
+    assert_eq!(
+        seen,
+        [
+            (ChangeAction::Rename, old.clone(), old.clone()),
+            (ChangeAction::Edit, new, old),
+        ]
+    );
 }
