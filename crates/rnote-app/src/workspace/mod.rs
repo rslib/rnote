@@ -943,6 +943,7 @@ impl Workspace {
     /// window left becomes main and saves its layout.
     pub fn leave(&mut self, cx: &mut App) {
         self.ext.left = true;
+        self.ext.code_trust.end_epoch();
         self.ext.watcher = None;
         self.halt_canvases();
         self.ext_gen = self.ext_gen.wrapping_add(1);
@@ -2829,6 +2830,7 @@ impl Workspace {
         self.set_notice(done.into(), cx);
         let trust = self.ext.code_trust.clone();
         self.each_window(cx, |w, cx| {
+            w.ext.code_trust.end_epoch();
             w.ext.code_trust = trust.clone();
             w.reload_extensions(cx);
         });
