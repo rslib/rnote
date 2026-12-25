@@ -5953,7 +5953,20 @@ fn keys_step_over_a_closed_part_and_delete_the_lines_beside_it(cx: &mut TestAppC
     assert!(head(cx) < start);
     cx.simulate_keystrokes("home shift-down backspace");
     assert!(text(&view, cx) == format!("{fence}\nbelow"));
-    cx.simulate_keystrokes("secondary-z secondary-down shift-home backspace backspace");
+    cx.simulate_keystrokes("secondary-z");
+    cx.update(|_, cx| {
+        view.update(cx, |e, cx| {
+            e.dragging = true;
+            for inside in [40, 80, 40, 90] {
+                let drag = Selection::new(0, start + inside);
+                e.editor.set_selections(Selections::new(vec![drag]));
+                e.after_move(cx);
+                assert_eq!(e.head(), end);
+            }
+            e.dragging = false;
+        })
+    });
+    cx.simulate_keystrokes("secondary-down shift-home backspace backspace");
     assert!(text(&view, cx).starts_with(&format!("above\n{fence}")));
     assert!(!text(&view, cx).contains("below"));
 }

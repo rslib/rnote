@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ops::Range;
 
 use comrak::nodes::{AstNode, NodeValue, Sourcepos};
@@ -502,6 +503,39 @@ fn part_hint(info: &str) -> Option<String> {
         });
     }
     (hint.chars().count() <= 100).then_some(hint)
+}
+
+/// Puts each secret part that only `side` changed into `base` and `other` too, so that a
+/// merge never sees it as a change on both sides.
+pub fn carry_parts<'a>(
+    mut base: Cow<'a, str>,
+    mut other: Cow<'a, str>,
+    side: &str,
+) -> (Cow<'a, str>, Cow<'a, str>) {
+    let fences = |text: &str| -> Vec<Range<usize>> {
+        let parts = secret_parts(text);
+        parts.into_iter().map(|p| p.range).collect()
+    };
+    let (from, to) = (fences(&base), fences(side));
+    if from.is_empty() || from.len() != to.len() {
+        return (base, other);
+    }
+    for i in (0..from.len()).rev() {
+        let (old, new) = (base[from[i].clone()].to_owned(), &side[to[i].clone()]);
+        if old == new || side.contains(&old) || base.matches(&old).count() != 1 {
+            continue;
+        }
+        let held = fences(&other);
+        if let [at] = &held
+            .into_iter()
+            .filter(|r| other[r.clone()] == old)
+            .collect::<Vec<_>>()[..]
+        {
+            other.to_mut().replace_range(at.clone(), new);
+            base.to_mut().replace_range(from[i].clone(), new);
+        }
+    }
+    (base, other)
 }
 
 pub fn secret_parts(text: &str) -> Vec<SecretPart<'_>> {

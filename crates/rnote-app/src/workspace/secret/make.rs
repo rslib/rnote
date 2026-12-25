@@ -6,6 +6,8 @@ pub(super) struct Make {
     pub(super) parent: Entity<EditorView>,
     generation: u64,
     range: Range<usize>,
+    /// The chosen text, and which one it is of how many equal ones.
+    chosen: (Zeroizing<String>, usize, usize),
     pub(super) own: bool,
     pub(super) pass: Entity<InputState>,
     pub(super) again: Entity<InputState>,
@@ -34,7 +36,45 @@ pub(super) fn fence(armor: &str, hint: &str) -> String {
     format!("```secret{info}\n{}\n```", armor.trim_end())
 }
 
+const CHANGED: &str = "The note changed. Try again.";
+
+/// Which one of how many equal texts stands at `range`.
+fn which(text: &str, range: &Range<usize>) -> Option<(usize, usize)> {
+    let all = text.match_indices(text.get(range.clone())?);
+    let nth = all.clone().position(|(at, _)| at == range.start)?;
+    Some((nth, all.count()))
+}
+
 impl Workspace {
+    /// Moves the form with its text after an edit elsewhere in the note, such as the save
+    /// of a part.
+    pub(super) fn follow_make(&mut self, cx: &mut Context<Self>) {
+        let Some(f) = &mut self.secrets.make else {
+            return;
+        };
+        let generation = f.parent.read(cx).edit_gen();
+        if f.generation == generation {
+            return;
+        }
+        f.generation = generation;
+        let text = Zeroizing::new(f.parent.read(cx).text());
+        let (chosen, nth, copies) = &f.chosen;
+        let found = text.match_indices(chosen.as_str());
+        let Some((at, _)) = found.clone().nth(*nth).filter(|_| found.count() == *copies) else {
+            self.cancel_make(cx);
+            return self.set_notice(CHANGED.into(), cx);
+        };
+        f.range = at..at + chosen.len();
+        let end = f.range.end;
+        f.parent.update(cx, |e, cx| {
+            let line = e.editor().buffer().byte_to_line(end);
+            if let Some(make) = &mut e.make_line {
+                make.0 = line;
+            }
+            cx.notify();
+        });
+    }
+
     pub(crate) fn encrypts(&self, cx: &App) -> bool {
         self.vault.read(cx).config.lock_after_ms.is_some()
     }
@@ -95,9 +135,12 @@ impl Workspace {
         self.cancel_make(cx);
         self.close_part(cx);
         self.dismiss_part_prompt(cx);
-        let Some(key) = self.part_key(&parent) else {
+        let text = Zeroizing::new(parent.read(cx).text());
+        let (Some(key), Some((nth, copies))) = (self.part_key(&parent), which(&text, &range))
+        else {
             return;
         };
+        let chosen = Zeroizing::new(text[range.clone()].to_owned());
         let own = !self.secrets.open.contains_key(&key)
             && self.vault.read(cx).secrets.main.is_none()
             && crate::secret::read_check(std::path::Path::new(&self.vault.read(cx).path)).is_none();
@@ -149,6 +192,7 @@ impl Workspace {
             parent,
             generation,
             range,
+            chosen: (chosen, nth, copies),
             own,
             pass,
             again,
@@ -311,8 +355,6 @@ impl Workspace {
             return self.set_notice("Use a strong password and enter it twice.".into(), cx);
         }
         let parent = f.parent.clone();
-        let generation = f.generation;
-        let range = f.range.clone();
         let id = f.pass.entity_id();
         let lifetime = Rc::downgrade(&self.vault.read(cx).secrets.lifetime);
         if let Some(f) = self.secrets.make.as_mut() {
@@ -324,10 +366,28 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = async {
                 save.await?;
-                let changed = "The note changed. Try again.";
+                let changed = CHANGED;
+                while this
+                    .read_with(cx, |w, cx| w.part_saves(&path, None, cx))
+                    .unwrap_or(false)
+                {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                }
+                let range = this
+                    .update(cx, |w, cx| {
+                        w.follow_make(cx);
+                        let f = w.secrets.make.as_ref();
+                        f.filter(|f| f.pass.entity_id() == id)
+                            .map(|f| f.range.clone())
+                    })
+                    .ok()
+                    .flatten()
+                    .ok_or(changed)?;
                 let (mut text, base) = parent
                     .read_with(cx, |e, _| {
-                        (e.edit_gen() == generation)
+                        (!e.is_dirty())
                             .then(|| (Zeroizing::new(e.text()), e.secret_base().to_owned()))
                     })
                     .ok_or(changed)?;

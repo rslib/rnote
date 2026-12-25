@@ -878,4 +878,9 @@ fn change_main_keeps_the_unsaved_text_of_a_clear_note_with_a_part(
     let parts = rnote_core::secret_parts(&disk);
     assert_eq!(parts.len(), 1);
     assert!(rnote_seal::open(parts[0].armor, &pass.into()).is_ok_and(|s| *s == "one"));
+    let again = d.vault.update(cx, |v, cx| {
+        v.rekey_file("A.md".into(), "old".into(), pass.into(), None, cx)
+    });
+    let again = cx.foreground_executor().block_test(again);
+    assert_eq!(again.err(), Some(convert::SAME_PASSWORD));
 }

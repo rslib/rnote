@@ -2140,7 +2140,17 @@ impl EditorView {
         let head_y = (self.top_line == min_line && self.offset < px(0.0))
             .then(|| -self.offset - self.head_h);
         let foot_y = (ix == count && y < view_h).then_some(y);
-        let overlays = self.overlays_for(&lines);
+        let mut overlays = self.overlays_for(&lines);
+        if self.live_part.is_some()
+            && let Some((live, _)) = self.part_room
+            && !overlays
+                .iter()
+                .any(|o| matches!(o, Overlay::Part { at, .. } if *at == live))
+        {
+            // Out of view it still takes the keys, and a key scrolls back to it.
+            let y = view_h + px(10_000.);
+            overlays.push(Overlay::Part { at: live, y });
+        }
         self.frame = Frame {
             bounds,
             lines,
@@ -2705,7 +2715,9 @@ impl EditorView {
             .iter()
             .map(|s| match hides(s.head) {
                 Some(r) => {
-                    let to = if was <= r.start { r.end } else { r.start };
+                    // A drag moves in the row, so only its start tells the side.
+                    let from = if self.dragging { s.anchor } else { was };
+                    let to = if from <= r.start { r.end } else { r.start };
                     Selection::new(if s.is_empty() { to } else { s.anchor }, to)
                 }
                 None => *s,

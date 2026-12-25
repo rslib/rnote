@@ -373,7 +373,9 @@ impl Vault {
                             }
                             // A stopped change can have moved this part before.
                             Err(_) => {
-                                all &= serial(|| rnote_seal::open(part.armor, &pass)).is_ok();
+                                let moved = serial(|| rnote_seal::open(part.armor, &pass)).is_ok();
+                                all &= moved;
+                                current |= moved && !sealed;
                             }
                         }
                     }

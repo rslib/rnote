@@ -37,8 +37,8 @@ pub use mermaid::{
     MermaidLayout, NodeShape, layout_mermaid,
 };
 pub use parse::{
-    Block, BlockKind, Heading, Link, Note, PropValue, Property, SecretPart, Subpath, parse,
-    parse_front_matter, secret_parts, strip_front_matter, without_secret_parts,
+    Block, BlockKind, Heading, Link, Note, PropValue, Property, SecretPart, Subpath, carry_parts,
+    parse, parse_front_matter, secret_parts, strip_front_matter, without_secret_parts,
 };
 pub use props::{
     PropNode, PropScalar, PropStep, add_map_entry, emit_yaml_map, parse_front_matter_tree,

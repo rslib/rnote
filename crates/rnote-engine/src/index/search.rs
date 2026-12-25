@@ -594,7 +594,7 @@ fn each_line(
     loop {
         if let Some(i) = chunk[start..end].iter().position(|&b| b == b'\n') {
             let line = &chunk[start..start + i];
-            if line.starts_with(b"```secret") {
+            if line.trim_ascii_start().starts_with(b"```secret") {
                 break;
             }
             n += 1;

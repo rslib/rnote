@@ -8,6 +8,7 @@ pub(super) struct Ask {
     pub(super) prompt: Prompt,
 }
 
+const PART_WAITS: &str = "Wait for the note to save.";
 const PART_CHANGED: &str = "The secret part changed. Open it again.";
 
 impl Workspace {
@@ -42,6 +43,7 @@ impl Workspace {
             return;
         };
         self.close_part(cx);
+        self.close_other_parts(cx);
         self.dismiss_part_prompt(cx);
         let input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -82,10 +84,15 @@ impl Workspace {
             .update(cx, |i, cx| i.replace_all(String::new(), window, cx));
         ask.prompt.state = PromptState::Opening;
         cx.spawn_in(window, async move |this, cx| {
+            let mut tries = 0;
             loop {
                 let ready = this.read_with(cx, |w, cx| w.part_to_open(id, cx));
                 let Ok(Some(ready)) = ready else { return };
                 let Some(armor) = ready else {
+                    let stop = this.update(cx, |w, cx| w.prompt_waits(&mut tries, cx));
+                    if stop.unwrap_or(true) {
+                        return;
+                    }
                     cx.background_executor()
                         .timer(Duration::from_millis(50))
                         .await;
@@ -107,6 +114,7 @@ impl Workspace {
                     let Some(ask) = w.secrets.part_prompt.as_mut() else {
                         return true;
                     };
+                    ask.spot.follow(&ask.parent, cx);
                     let (parent, at) = (ask.parent.clone(), ask.spot.at);
                     if let Some(text) = text {
                         w.dismiss_part_prompt(cx);
@@ -138,13 +146,30 @@ impl Workspace {
             return None;
         }
         let armor = &ask.spot.anchor.armor;
-        let saving = self
-            .secrets
-            .closing_parts
-            .values()
-            .any(|p| p.key.1 == ask.path && p.spot.anchor.armor == *armor);
+        let saving = self.part_saves(&ask.path, Some(armor), cx);
         let there = ask.spot.anchor.find(&ask.parent.read(cx).text()).is_some();
         Some((!saving && there).then(|| armor.clone()))
+    }
+
+    /// Stops a prompt whose note does not take the saved part, such as one in a conflict.
+    fn prompt_waits(&mut self, tries: &mut u32, cx: &mut Context<Self>) -> bool {
+        let Some(ask) = &self.secrets.part_prompt else {
+            return true;
+        };
+        if self.part_saves(&ask.path, None, cx) {
+            *tries = 0;
+            return false;
+        }
+        *tries += 1;
+        if *tries < 100 {
+            return false;
+        }
+        if let Some(ask) = &mut self.secrets.part_prompt {
+            ask.prompt.state = PromptState::Locked;
+        }
+        self.set_notice(PART_WAITS.into(), cx);
+        cx.notify();
+        true
     }
 
     pub(crate) fn part_row(
@@ -178,11 +203,11 @@ impl Workspace {
                         let Some(part) = &w.secrets.part else { return };
                         if part.note.view.read(cx).is_dirty() {
                             part.note.view.update(cx, |e, cx| e.flush_secret(cx));
-                            return w.set_notice("Wait for the part to save.".into(), cx);
+                            return w.set_notice(PART_WAITS.into(), cx);
                         }
                         let text = part.parent.read(cx).text();
                         let Some(old) = part.spot.anchor.find(&text) else {
-                            return;
+                            return w.set_notice(PART_WAITS.into(), cx);
                         };
                         let password = part.note.password.clone();
                         w.begin_make(part.parent.clone(), old.range, window, cx);
@@ -392,6 +417,11 @@ impl Spot {
         if self.anchor.armor == old.armor && self.anchor.index == old.index {
             self.seen
                 .push(std::mem::replace(&mut self.anchor, next.clone()));
+        } else if self.anchor.armor == old.armor {
+            // One copy less of the same armor.
+            self.seen.push(self.anchor.clone());
+            self.anchor.copies -= 1;
+            self.anchor.index -= usize::from(self.anchor.index > old.index);
         }
     }
 }
@@ -438,15 +468,7 @@ impl Workspace {
             return self.set_notice(PART_CHANGED.into(), cx);
         };
         self.close_part(cx);
-        for other in self
-            .vault
-            .read(cx)
-            .windows()
-            .filter(|w| w.entity_id() != self.id)
-            .collect::<Vec<_>>()
-        {
-            other.update(cx, |w, cx| w.close_part(cx));
-        }
+        self.close_other_parts(cx);
         self.start_idle(cx);
         let outer = self.secrets.open.get(&key).map(|n| n.password.clone());
         let (text, password) = opened;
@@ -524,6 +546,10 @@ impl Workspace {
         if ask_closed {
             self.dismiss_part_prompt(cx);
         }
+        // A running "Make secret" clears the note itself.
+        if self.secrets.make.as_ref().is_some_and(|m| !m.busy) {
+            self.follow_make(cx);
+        }
         if let Some(ask) = &mut self.secrets.part_prompt
             && !ask.spot.follow(&ask.parent, cx)
         {
@@ -540,6 +566,33 @@ impl Workspace {
         if !p.spot.follow(&p.parent, cx) {
             self.close_part(cx);
         }
+    }
+
+    fn close_other_parts(&self, cx: &mut Context<Self>) {
+        for other in self.other_windows(cx) {
+            other.update(cx, |w, cx| w.close_part(cx));
+        }
+    }
+
+    fn other_windows(&self, cx: &App) -> Vec<Entity<Self>> {
+        let windows = self.vault.read(cx).windows();
+        windows.filter(|w| w.entity_id() != self.id).collect()
+    }
+
+    /// Whether a part of `path` still has edits on the way to the disk in any window.
+    pub(super) fn part_saves(&self, path: &str, armor: Option<&str>, cx: &App) -> bool {
+        let here = |w: &Self| {
+            w.secrets
+                .closing_parts
+                .values()
+                .chain(&w.secrets.part)
+                .any(|p| {
+                    p.key.1 == path
+                        && armor.is_none_or(|a| p.spot.anchor.armor == a)
+                        && p.note.view.read(cx).is_dirty()
+                })
+        };
+        here(self) || self.other_windows(cx).iter().any(|w| here(w.read(cx)))
     }
 
     pub(super) fn close_part(&mut self, cx: &mut Context<Self>) {
@@ -565,12 +618,12 @@ impl Workspace {
         };
         let view = part.note.view.read(cx);
         if view.secret_save().is_some() {
-            return self.set_notice("Wait for the part to save.".into(), cx);
+            return self.set_notice(PART_WAITS.into(), cx);
         }
         let parent = part.parent.clone();
         let mut note = parent.read(cx).text();
         let Some(old) = part.spot.anchor.find(&note) else {
-            return;
+            return self.set_notice(PART_WAITS.into(), cx);
         };
         note.replace_range(old.range, &view.text());
         if let Some(part) = self.secrets.part.take() {
@@ -642,10 +695,16 @@ impl Workspace {
                 p.parent.update(cx, |e, cx| {
                     e.disk_changed(std::mem::take(&mut updated), hash, cx)
                 });
-                if let Some(ask) = &mut self.secrets.part_prompt
-                    && ask.path == path
-                {
-                    ask.spot.saved_as(&old, &next);
+                let follow = |w: &mut Self| {
+                    if let Some(ask) = &mut w.secrets.part_prompt
+                        && ask.path == path
+                    {
+                        ask.spot.saved_as(&old, &next);
+                    }
+                };
+                follow(self);
+                for other in self.other_windows(cx) {
+                    other.update(cx, |w, _| follow(w));
                 }
                 view.update(cx, |e, cx| e.saved(text_hash(&next.armor), cx));
                 if !view.read(cx).is_dirty() {

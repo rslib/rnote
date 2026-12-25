@@ -48,8 +48,8 @@ struct Hunk {
 /// to the next block. The text before the first block is a unit too.
 pub fn merge3(base: &str, mine: &str, theirs: &str) -> Merged {
     let (base, mine, theirs) = (Cow::from(base), Cow::from(mine), Cow::from(theirs));
-    let (base, mine) = carry_parts(base, mine, &theirs);
-    let (base, theirs) = carry_parts(base, theirs, &mine);
+    let (base, mine) = rnote_core::carry_parts(base, mine, &theirs);
+    let (base, theirs) = rnote_core::carry_parts(base, theirs, &mine);
     let (base, mine, theirs) = (base.as_ref(), mine.as_ref(), theirs.as_ref());
     let (b, m, t) = (units(base), units(mine), units(theirs));
     let mut hunks = hunks_of(&b, &m, Side::Mine);
@@ -151,39 +151,6 @@ pub fn resolve(merged: &Merged, index: usize, pick: Pick) -> Option<Merged> {
         conflicts.push(other);
     }
     Some(Merged { text, conflicts })
-}
-
-/// Puts each secret part that only `side` changed into `base` and `other` too, so that a
-/// merge never sees it as a change on both sides.
-fn carry_parts<'a>(
-    mut base: Cow<'a, str>,
-    mut other: Cow<'a, str>,
-    side: &str,
-) -> (Cow<'a, str>, Cow<'a, str>) {
-    let fences = |text: &str| -> Vec<Range<usize>> {
-        let parts = rnote_core::secret_parts(text);
-        parts.into_iter().map(|p| p.range).collect()
-    };
-    let (from, to) = (fences(&base), fences(side));
-    if from.is_empty() || from.len() != to.len() {
-        return (base, other);
-    }
-    for i in (0..from.len()).rev() {
-        let (old, new) = (base[from[i].clone()].to_owned(), &side[to[i].clone()]);
-        if old == new || side.contains(&old) || base.matches(&old).count() != 1 {
-            continue;
-        }
-        let held = fences(&other);
-        if let [at] = &held
-            .into_iter()
-            .filter(|r| other[r.clone()] == old)
-            .collect::<Vec<_>>()[..]
-        {
-            other.to_mut().replace_range(at.clone(), new);
-            base.to_mut().replace_range(from[i].clone(), new);
-        }
-    }
-    (base, other)
 }
 
 fn both(mine: &str, theirs: &str, note: &str) -> String {

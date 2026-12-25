@@ -610,3 +610,114 @@ fn a_part_that_cannot_save_leaves_a_copy_when_it_closes(cx: &mut TestAppContext)
         assert_eq!(inside(&read(&d, path), 0), "one");
     }
 }
+
+#[gpui_kit::test]
+fn a_part_opens_with_the_last_text_of_another_window(cx: &mut TestAppContext) {
+    use crate::workspace::windows::window_at;
+    let (d, parent) = opened("held.md", &format!("{}\n", part("one")), cx);
+    ask(&d, &parent, 0, cx);
+    keys(&d, "first", "enter", cx);
+    live(&d, cx);
+    keys(&d, "typed ", "right", cx);
+    d.vault.update(cx, |v, _| crate::vault::tests::sync(v));
+    let (w, ws) = window_at(d.root.to_str().unwrap(), cx);
+    let two = Dir {
+        vault: d.vault.clone(),
+        root: d.root.clone(),
+        w,
+        ws,
+    };
+    two.ws.update(cx, |w, cx| w.open_note("held.md", cx));
+    draw(two.w, cx);
+    let other = two.ws.read_with(cx, |w, _| w.focused_editor().unwrap());
+    ask(&two, &other, 0, cx);
+    keys(&two, "first", "enter", cx);
+    std::fs::write(d.root.join("go-held.md"), "").unwrap();
+    let view = live(&two, cx);
+    assert_eq!(view.read_with(cx, |e, _| e.text()), "typed one");
+    keys(&two, "more ", "right", cx);
+    two.ws.update(cx, |w, cx| w.close_part(cx));
+    all_saved(&two, &other, cx);
+    let text = inside(&read(&d, "held.md"), 0);
+    assert!(text.contains("more ") && text.contains("typed "), "{text}");
+    assert!(!d.root.join("held.md.recovered.enc").exists());
+}
+
+#[gpui_kit::test]
+fn make_secret_waits_for_the_last_edit_of_an_open_part(cx: &mut TestAppContext) {
+    let note = format!("{}\n\nhide this\n", part("one"));
+    let (d, parent) = opened("A.md", &note, cx);
+    d.vault
+        .update(cx, |v, _| v.config.lock_after_ms = Some(300000));
+    ask(&d, &parent, 0, cx);
+    keys(&d, "first", "enter", cx);
+    live(&d, cx);
+    let long = "typed ".repeat(80);
+    keys(&d, &long, "right", cx);
+    d.w.update(cx, |_, window, cx| {
+        d.ws.update(cx, |w, cx| {
+            let at = parent.read(cx).text().find("hide").unwrap();
+            w.make_at(parent.clone(), at, window, cx);
+            let form = w.secrets.make.as_mut().unwrap();
+            form.own = true;
+            for input in [&form.pass, &form.again] {
+                input.update(cx, |i, cx| {
+                    i.replace_all("cedar-orbit-biscuit-meadow", window, cx)
+                });
+            }
+            w.submit_make(window, cx);
+        })
+    })
+    .unwrap();
+    live(&d, cx);
+    let disk = read(&d, "A.md");
+    assert!(!disk.contains("hide this"));
+    assert_eq!(rnote_core::secret_parts(&disk).len(), 2);
+    assert_eq!(inside(&disk, 0), format!("{long}one"));
+}
+
+#[gpui_kit::test]
+fn typing_in_an_open_part_out_of_view_scrolls_back_to_it(cx: &mut TestAppContext) {
+    let note = format!("{}\n{}", part("one"), "\na line\n".repeat(200));
+    let (d, parent) = opened("A.md", &note, cx);
+    ask(&d, &parent, 0, cx);
+    keys(&d, "first", "enter", cx);
+    let view = live(&d, cx);
+    parent.update(cx, |e, cx| e.scroll_to_line(300, cx));
+    draw(d.w, cx);
+    draw(d.w, cx);
+    let shown = |cx: &mut TestAppContext| {
+        let caret = view.read_with(cx, |e, _| {
+            e.caret_bounds(e.selection_range().unwrap().start).unwrap()
+        });
+        let high =
+            d.w.update(cx, |_, window, _| window.viewport_size().height)
+                .unwrap();
+        caret.top() >= px(0.) && caret.bottom() <= high
+    };
+    assert!(!shown(cx));
+    keys(&d, "typed ", "right", cx);
+    draw(d.w, cx);
+    assert!(view.read_with(cx, |e, _| e.text().starts_with("typed ")));
+    assert!(shown(cx));
+}
+
+#[gpui_kit::test]
+fn a_prompt_stops_when_its_note_never_takes_the_saved_part(cx: &mut TestAppContext) {
+    let (d, parent) = opened("A.md", &format!("{}\n", part("one")), cx);
+    ask(&d, &parent, 0, cx);
+    let gone = seal("gone", &"first".into()).unwrap();
+    d.ws.update(cx, |w, _| {
+        w.secrets.part_prompt.as_mut().unwrap().spot.anchor.armor = gone;
+    });
+    keys(&d, "first", "enter", cx);
+    wait(&d, cx, "stop", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(100));
+        d.ws.read_with(cx, |w, _| {
+            w.secrets
+                .part_prompt
+                .as_ref()
+                .is_some_and(|a| matches!(a.prompt.state, PromptState::Locked))
+        })
+    });
+}

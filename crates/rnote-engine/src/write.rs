@@ -1798,6 +1798,9 @@ pub(crate) fn merge_three_way(
     cur: &str,
     proposed: &str,
 ) -> std::result::Result<String, String> {
+    let (base, proposed) = rnote_core::carry_parts(base.into(), proposed.into(), cur);
+    let (base, cur) = rnote_core::carry_parts(base, cur.into(), &proposed);
+    let (base, cur, proposed) = (base.as_ref(), cur.as_ref(), proposed.as_ref());
     if base == proposed {
         return Ok(cur.to_string());
     }

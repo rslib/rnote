@@ -2497,6 +2497,10 @@ fn secret_fences_merge_as_units() {
     let proposed = format!("before\n{c}\nlast");
     let both = merge_three_way(&base, &cur, &proposed).unwrap();
     assert_eq!(both, format!("changed\n{b}\n{c}\nlast"));
+    // Only one side changed the part, which ends the note with no line end.
+    let (longer, want) = (format!("{a}\nnew"), format!("{b}\nnew"));
+    assert_eq!(merge_three_way(&a, &b, &longer).as_ref(), Ok(&want));
+    assert_eq!(merge_three_way(&a, &longer, &b).as_ref(), Ok(&want));
     assert_eq!(rebase(&base, &cur, "after"), Ok(cur.len() - 5));
     assert!(rebase(&base, &cur, &b).is_err());
 }
