@@ -263,9 +263,8 @@ impl Vault {
         let pending = self.data.join("sealing.json");
         let purging = committed.try_exists()?;
         // A link or a file stands where the folder was, and no file of this job is left.
-        let folder = self.full(&job.paths[0]);
-        let lost = job.swap.is_some() && folder.is_err();
-        if job.swap.is_some() && !replay && !purging && !folder.is_ok_and(|p| parent(&p).is_dir()) {
+        let lost = job.swap.is_some() && self.full(&job.paths[0]).is_err();
+        if !replay && !purging && self.renamed_folder(job).is_some() {
             // The folder moved during the lock. The next try looks for the files.
             return Err(conflict(&job.paths[0], "folder moved while locking"));
         }

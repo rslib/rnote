@@ -2444,12 +2444,14 @@ fn a_waiting_purge_finishes_after_its_folder_is_gone() {
 
 #[test]
 fn a_folder_that_moves_during_a_lock_keeps_the_marker_for_the_next_try() {
-    for linked in [false, true] {
+    for then in ["gone", "linked", "replaced"] {
         let t = T::new(&[("sub/a.md", "age")]);
         crash_on(&t, "sub/a.md", 6);
         fs::rename(t.path("sub"), t.path("new")).unwrap();
-        if linked {
-            std::os::unix::fs::symlink(t.path("new"), t.path("sub")).unwrap();
+        match then {
+            "linked" => std::os::unix::fs::symlink(t.path("new"), t.path("sub")).unwrap(),
+            "replaced" => fs::create_dir(t.path("sub")).unwrap(),
+            _ => {}
         }
         assert!(t.v.finish_live().is_err());
         t.v.retry_purge(true);
