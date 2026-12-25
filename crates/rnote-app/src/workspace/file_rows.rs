@@ -162,7 +162,7 @@ impl Workspace {
             waiting.push(op);
             return;
         }
-        let known = self.query.file_notes.get(path).cloned();
+        let known = self.known_file_note(path, cx);
         if let Some(note) = known.filter(|n| self.vault.read(cx).has_note(n)) {
             self.set_cell(&note, op, cx);
             return;
@@ -191,7 +191,7 @@ impl Workspace {
                 let Some(note) = note else {
                     return;
                 };
-                w.query.file_notes.insert(path, note.clone());
+                w.query.found.insert(path, note.clone());
                 if !waiting.is_empty() {
                     // As one write, because two at a time would race for the note.
                     w.set_cell(&note, PropOp::All(waiting), cx);

@@ -5978,6 +5978,7 @@ impl Render for Workspace {
             .flat_map(|v| v.tabs.iter().map(move |t| (v.id, t.clone())))
             .collect();
         self.sweep_secrets(cx);
+        self.follow_part_query(cx);
         self.sweep(&open, cx);
         self.sync_surfaces(&open, cx);
         let eds = &self.eds;

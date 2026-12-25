@@ -526,6 +526,14 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Gives the live part the newest notes for its tables, as the page does for its editor.
+    pub(in crate::workspace) fn follow_part_query(&mut self, cx: &mut Context<Self>) {
+        if let Some(view) = self.secrets.part.as_ref().map(|p| p.note.view.clone()) {
+            let query = self.query_provider(cx);
+            view.update(cx, |e, _| e.set_query_provider(Some(query)));
+        }
+    }
+
     pub(super) fn sweep_parts(&mut self, cx: &mut Context<Self>) {
         let visible = |parent: &Entity<EditorView>| {
             self.part_key(parent)

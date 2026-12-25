@@ -29,7 +29,7 @@ impl Workspace {
         self.props_cache.remove(path);
         self.collapsed_props.remove(path);
         self.raw_yaml.remove(path);
-        self.query = Default::default();
+        self.query.reset();
         self.completions = None;
         self.away = None;
         self.drop_peek(cx);

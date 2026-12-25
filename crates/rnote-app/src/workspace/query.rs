@@ -8,7 +8,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use gpui_kit::{Context, Entity, EntityId, SharedString, Task};
+use gpui_kit::{App, Context, Entity, EntityId, SharedString, Task};
 use rnote_core::QueryNote;
 use tokio::sync::Notify;
 
@@ -31,12 +31,15 @@ struct Asked {
     wake: Notify,
 }
 
+/// The tree, recent-change, and content revisions of the vault.
+type Key = (u64, Option<i64>, u64);
+
 /// The vault data that `query` blocks read. The notes come from a scan on the background
 /// executor, so a frame never reads a file; open editors' live text goes over them.
 #[derive(Default)]
 pub(super) struct QueryState {
-    /// The tree, recent-change, and content revisions the newest scan was started for.
-    key: Option<(u64, Option<i64>, u64)>,
+    /// What the newest scan was started for.
+    key: Option<Key>,
     /// The scan that runs. One at a time, so fast saves start no pile.
     scan: Option<Task<()>>,
     asked: Rc<Asked>,
@@ -58,7 +61,9 @@ pub(super) struct QueryState {
     diffs: Vec<QueryNote>,
     files: FileRows,
     /// The file note of each file that has one, by the path of the file.
-    pub(super) file_notes: HashMap<String, String>,
+    file_notes: HashMap<String, String>,
+    /// The file notes that an edit looked up or made, until a scan that started later ends.
+    pub(super) found: HashMap<String, String>,
     /// The edits of files whose file note is looked up or made, by the path of the file.
     pub(super) making: HashMap<String, Vec<PropOp>>,
     /// `base` with `diffs` over it and `files` after it, and the number that changes with it.
@@ -71,6 +76,18 @@ impl QueryState {
     fn new_rev(&mut self) {
         self.rev += 1;
         self.asked.yes.set(false);
+    }
+
+    /// Forgets the notes. `rev` goes on, because the blocks keep what they drew by its number.
+    pub(super) fn reset(&mut self) {
+        *self = QueryState {
+            rev: self.rev,
+            asked: self.asked.clone(),
+            wake: self.wake.take(),
+            making: std::mem::take(&mut self.making),
+            ..Default::default()
+        };
+        self.new_rev();
     }
 }
 
@@ -114,8 +131,7 @@ impl Workspace {
     /// open editors over them.
     pub(super) fn query_provider(&mut self, cx: &mut Context<Self>) -> QueryProvider {
         if self.query_shown() {
-            let v = self.vault.read(cx);
-            let key = (v.tree_rev, v.recent.first().map(|r| r.id), v.content_rev());
+            let key = self.query_key(cx);
             if self.query.key != Some(key) && self.query.scan.is_none() {
                 self.start_query_scan(cx);
                 self.query.key = Some(key);
@@ -152,6 +168,20 @@ impl Workspace {
         })
     }
 
+    fn query_key(&self, cx: &App) -> Key {
+        let v = self.vault.read(cx);
+        (v.tree_rev, v.recent.first().map(|r| r.id), v.content_rev())
+    }
+
+    /// The file note of `path`, when an edit found it or the last scan read the vault as it
+    /// is now.
+    pub(super) fn known_file_note(&self, path: &str, cx: &App) -> Option<String> {
+        let q = &self.query;
+        let fresh = q.scan.is_none() && q.live_read.is_none() && q.key == Some(self.query_key(cx));
+        let scanned = q.file_notes.get(path).filter(|_| fresh);
+        q.found.get(path).or(scanned).cloned()
+    }
+
     /// True when a drawn block read the newest notes.
     pub(super) fn query_shown(&self) -> bool {
         self.query.asked.yes.get()
@@ -180,6 +210,7 @@ impl Workspace {
             first.sort_by(|a, b| a.path.cmp(&b.path));
             self.set_query_base(first, None, FileRows::default());
         }
+        let found: Vec<String> = self.query.found.keys().cloned().collect();
         let read = cx.background_executor().spawn(async move {
             let rows = FileRows::scan(&root, &files, FILE_SCAN);
             (
@@ -191,6 +222,7 @@ impl Workspace {
             let ((notes, truncated), files) = read.await;
             this.update(cx, |this, cx| {
                 this.query.scan = None;
+                this.query.found.retain(|file, _| !found.contains(file));
                 this.set_query_base(notes, truncated, files);
                 this.overlay_open_editors(cx);
                 this.redraw_query_blocks(cx);
