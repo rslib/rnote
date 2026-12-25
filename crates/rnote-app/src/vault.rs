@@ -1645,6 +1645,7 @@ impl Vault {
         let Some(to_editors) = self.reads.finish(path, id) else {
             return;
         };
+        let lossy = r.as_ref().is_ok_and(is_lossy);
         let body = match r {
             Ok(n) if rnote_core::is_sealed_path(path) => {
                 if to_editors {
@@ -1669,7 +1670,9 @@ impl Vault {
             }
             Err(_) => NoteBody::Gone,
         };
-        if let NoteBody::Text(text, hash) | NoteBody::Sealed(text, hash) = &body {
+        if let NoteBody::Text(text, hash) | NoteBody::Sealed(text, hash) = &body
+            && !lossy
+        {
             self.texts.keep(hash, text.clone());
         }
         if let Some(slot) = self.notes.get_mut(path) {
