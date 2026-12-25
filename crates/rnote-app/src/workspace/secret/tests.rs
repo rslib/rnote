@@ -1190,6 +1190,36 @@ fn restore_leaves_saving_after_the_editor_finishes(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_expired_grant_gives_no_text_and_keeps_the_card_of_another_agent(cx: &mut TestAppContext) {
+    use rnote_client::proto::{Event, Op};
+    let (_dir, win, ws) = desk(cx);
+    let vault = ws.read_with(cx, |w, _| w.vault.clone());
+    opened(win, &ws, cx);
+    ask(&vault, 1, cx);
+    ws.update(cx, |w, cx| w.allow_reader("id-1", cx));
+    ask(&vault, 2, cx);
+    let read = |conn| Event::SecretRead {
+        id: format!("again-{conn}"),
+        conn,
+        agent: "claude".into(),
+        keyed: false,
+        path: NOTE.into(),
+    };
+    vault.update(cx, |v, cx| {
+        assert!(matches!(
+            v.secret_read(read(1), cx),
+            Some(Op::SecretText { text: Some(_), .. })
+        ));
+        v.secrets.idle.as_mut().unwrap().wall -= Duration::from_secs(301);
+        assert!(v.secret_read(read(1), cx).is_none());
+        v.secrets.idle.as_mut().unwrap().wall += Duration::from_secs(301);
+    });
+    ws.update(cx, |w, cx| w.allow_reader("id-2", cx));
+    let reply = vault.update(cx, |v, cx| v.secret_read(read(2), cx));
+    assert!(matches!(reply, Some(Op::SecretText { text: Some(_), .. })));
+}
+
+#[gpui_kit::test]
 fn closing_the_approved_tab_ends_access_even_if_a_split_keeps_the_editor(cx: &mut TestAppContext) {
     let (_dir, win, ws) = desk(cx);
     let vault = ws.read_with(cx, |w, _| w.vault.clone());
@@ -1359,7 +1389,7 @@ fn password_write_drops_agent_cards_and_grants(cx: &mut TestAppContext) {
             Some(rnote_client::proto::Op::SecretText { text: Some(_), .. })
         ));
         assert!(v.reserve_note(NOTE, "base", cx));
-        assert!(matches!(v.secret_read(request(), cx), None));
+        assert!(v.secret_read(request(), cx).is_none());
         v.sealing.remove(NOTE);
     });
     assert!(ws.read_with(cx, |w, _| w.secrets.offer.is_none()));

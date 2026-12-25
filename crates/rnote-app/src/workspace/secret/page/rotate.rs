@@ -157,7 +157,8 @@ impl Workspace {
             .child(if r.total == 0 && !done {
                 "Saving open notes...".into()
             } else {
-                format!("{} of {} notes", r.done, r.total)
+                let changed = r.done - if done { r.skipped.len() } else { 0 };
+                format!("{changed} of {} notes", r.total)
             });
         if !r.skipped.is_empty() {
             body = body.child(div().font_weight(MEDIUM).child("Not changed"));
