@@ -323,6 +323,7 @@ impl Index {
             std::fs::create_dir_all(dir)?;
         }
         let writer = Connection::open(db)?;
+        writer.set_prepared_statement_cache_capacity(WRITER_STATEMENTS);
         configure(&writer)?;
         let version: i64 = writer.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         // An index from before citations has notes whose citations were never read.
@@ -451,15 +452,15 @@ impl Index {
                 .unwrap_or(&path_fold)
                 .to_string();
             let existed: Option<u32> = tx
-                .query_row("SELECT id FROM files WHERE path = ?1", [&u.path], |r| {
-                    r.get(0)
-                })
+                .prepare_cached("SELECT id FROM files WHERE path = ?1")?
+                .query_row([&u.path], |r| r.get(0))
                 .optional()?;
-            let id: u32 = tx.query_row(
+            let id: u32 = tx.prepare_cached(
                 "INSERT INTO files(path, name_key, path_fold, name_fold, size, mtime_ns, hash)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(path) DO UPDATE SET size = excluded.size, mtime_ns = excluded.mtime_ns, hash = excluded.hash
                  RETURNING id",
+            )?.query_row(
                 params![u.path, name, path_fold, name_fold, u.meta.size as i64, u.meta.mtime_ns, &u.hash.0[..]],
                 |r| r.get(0),
             )?;
@@ -898,6 +899,15 @@ impl Index {
     }
 }
 
+/// More than the statements that the writes below use, so none is compiled again.
+const WRITER_STATEMENTS: usize = 32;
+
+/// Runs `sql` with the compiled statement that the connection keeps, as each note runs
+/// the same ones for each of its rows.
+fn run(tx: &Connection, sql: &str, p: impl rusqlite::Params) -> rusqlite::Result<usize> {
+    tx.prepare_cached(sql)?.execute(p)
+}
+
 fn clear_note(tx: &Connection, id: u32) -> rusqlite::Result<()> {
     for sql in [
         "DELETE FROM links WHERE src = ?1",
@@ -909,20 +919,21 @@ fn clear_note(tx: &Connection, id: u32) -> rusqlite::Result<()> {
         "DELETE FROM block_ids WHERE file = ?1",
         "DELETE FROM fts WHERE rowid = ?1",
     ] {
-        tx.execute(sql, [id])?;
+        run(tx, sql, [id])?;
     }
     Ok(())
 }
 
 fn clear_pdf(tx: &Connection, id: u32) -> rusqlite::Result<()> {
     // Remove tokens from the external-content FTS index before deleting backing rows.
-    tx.execute(
+    run(
+        tx,
         "INSERT INTO pdf_fts(pdf_fts, rowid, text)
          SELECT 'delete', id, text FROM pdf_pages WHERE file = ?1",
         [id],
     )?;
-    tx.execute("DELETE FROM pdf_pages WHERE file = ?1", [id])?;
-    tx.execute("DELETE FROM pdf_files WHERE file = ?1", [id])?;
+    run(tx, "DELETE FROM pdf_pages WHERE file = ?1", [id])?;
+    run(tx, "DELETE FROM pdf_files WHERE file = ?1", [id])?;
     Ok(())
 }
 
@@ -936,7 +947,7 @@ fn write_note(tx: &Connection, id: u32, path: &str, p: &Parsed) -> rusqlite::Res
             resolve_in(tx, &l.target)?.map(|(d, _)| d)
         };
         let key = rnote_core::link_key(&l.target);
-        tx.execute(
+        run(tx,
             "INSERT INTO links(src, ord, target, target_name, subpath, embed, start, end, target_start, target_end, dst)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
@@ -955,7 +966,8 @@ fn write_note(tx: &Connection, id: u32, path: &str, p: &Parsed) -> rusqlite::Res
         )?;
     }
     for (ord, c) in n.citations.iter().enumerate() {
-        tx.execute(
+        run(
+            tx,
             "INSERT INTO cites(file, ord, key, key_fold, start, end, key_start, key_end)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
@@ -971,7 +983,8 @@ fn write_note(tx: &Connection, id: u32, path: &str, p: &Parsed) -> rusqlite::Res
         )?;
     }
     for t in &n.tags {
-        tx.execute(
+        run(
+            tx,
             "INSERT OR IGNORE INTO tags(tag, file) VALUES (?1, ?2)",
             params![t.to_lowercase(), id],
         )?;
@@ -979,7 +992,8 @@ fn write_note(tx: &Connection, id: u32, path: &str, p: &Parsed) -> rusqlite::Res
     for (ord, prop) in n.properties.iter().enumerate() {
         let key = prop.key.to_lowercase();
         let insert_prop = |val: String| -> rusqlite::Result<()> {
-            tx.execute(
+            run(
+                tx,
                 "INSERT OR IGNORE INTO properties(file, ord, key, val) VALUES (?1, ?2, ?3, ?4)",
                 params![id, ord as i64, &key, val],
             )?;
@@ -1007,7 +1021,8 @@ fn write_note(tx: &Connection, id: u32, path: &str, p: &Parsed) -> rusqlite::Res
         }
     }
     for item in &n.task_items {
-        tx.execute(
+        run(
+            tx,
             "INSERT OR REPLACE INTO task_items(file, line, done, text, scheduled, deadline)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
@@ -1021,14 +1036,16 @@ fn write_note(tx: &Connection, id: u32, path: &str, p: &Parsed) -> rusqlite::Res
         )?;
     }
     for (ord, h) in n.headings.iter().enumerate() {
-        tx.execute(
+        run(
+            tx,
             "INSERT INTO headings(file, ord, level, text, start) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![id, ord as i64, h.level, h.text, h.range.start as i64],
         )?;
     }
     for (bid, i) in &n.block_ids {
         let r = &n.blocks[*i].range;
-        tx.execute(
+        run(
+            tx,
             "INSERT OR REPLACE INTO block_ids(file, id, start, end) VALUES (?1, ?2, ?3, ?4)",
             params![id, bid, r.start as i64, r.end as i64],
         )?;
@@ -1039,7 +1056,8 @@ fn write_note(tx: &Connection, id: u32, path: &str, p: &Parsed) -> rusqlite::Res
             .next()
             .unwrap_or(path)
             .trim_end_matches(".md");
-        tx.execute(
+        run(
+            tx,
             "INSERT INTO fts(rowid, title, body) VALUES (?1, ?2, ?3)",
             params![id, title, rnote_core::without_secret_parts(body).as_ref()],
         )?;
