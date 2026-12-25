@@ -3,13 +3,15 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    Entity, Modifiers, MouseButton, MouseDownEvent, Pixels, Point, ScrollDelta, ScrollEvent,
-    TestAppContext, TestDispatcher, VisualTestContext, point, px,
+    Entity, EntityInputHandler, Modifiers, MouseButton, MouseDownEvent, Pixels, Point, ScrollDelta,
+    ScrollEvent, TestAppContext, TestDispatcher, VisualTestContext, point, px,
 };
+use rnote_editor::Pick;
 
 use super::bench::bench_key;
 use super::custom_blocks::{RenderedBlock, Scripts};
 use super::layout::LaidLine;
+use super::parts::{Parts, moved_parts, read_parts};
 use super::*;
 
 const WIDTH: f32 = 640.0;
