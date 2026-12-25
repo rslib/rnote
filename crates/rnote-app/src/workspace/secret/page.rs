@@ -26,7 +26,8 @@ pub(super) struct Form {
     _events: Vec<Subscription>,
 }
 
-pub(super) fn bare(input: &Entity<InputState>, size: f32) -> Input {
+/// The field `input` with no box around it.
+pub(crate) fn bare(input: &Entity<InputState>, size: f32) -> Input {
     Styled::h(
         Input::new(input)
             .appearance(false)

@@ -22,7 +22,7 @@ use gpui_kit::{
 };
 
 use crate::actions::{
-    OpenVault, OpenVaultConfig, TREE, TreeDelete, TreeDown, TreeLeft, TreeRename, TreeRight,
+    OpenVault, TREE, ToggleSettings, TreeDelete, TreeDown, TreeLeft, TreeRename, TreeRight,
     TreeToggle, TreeUndo, TreeUp,
 };
 use crate::smoke;
@@ -818,7 +818,7 @@ fn foot(status: String, agents: &[String], p: Skin) -> AnyElement {
             "settings",
             IconName::Settings,
             p,
-            |window, cx| window.dispatch_action(Box::new(OpenVaultConfig), cx),
+            |window, cx| window.dispatch_action(Box::new(ToggleSettings), cx),
         ))
         .into_any_element()
 }

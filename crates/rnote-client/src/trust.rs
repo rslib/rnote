@@ -225,6 +225,12 @@ impl CodeTrust {
         })
     }
 
+    /// True when the scripts of the vault may run after each change.
+    pub fn always_allows(&self, vault_root: &Path) -> bool {
+        let grant = vault_key(vault_root).and_then(|key| self.grant(&key));
+        grant.ok().flatten().is_some_and(|g| g.always)
+    }
+
     fn grant(&self, key: &str) -> Result<Option<CodeGrant>, ExtError> {
         match &self.store {
             Some(store) => Ok(store.load::<CodeGrants>()?.remove(key)),

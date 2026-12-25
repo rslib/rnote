@@ -4,6 +4,7 @@ mod idle;
 mod make;
 mod page;
 mod part;
+pub(crate) use page::bare;
 pub(super) const CHANGE: &str = "@secret/Change main password";
 pub(super) const NEW: &str = "@secret/New secret note";
 #[cfg(target_os = "macos")]

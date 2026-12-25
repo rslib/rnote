@@ -34,7 +34,7 @@ A rename or a delete waits for your answer.
 
 ## Steps
 
-1. Press Cmd+, to open the config, and add the rules inside `config(function* () { ... })`.
+1. Press Cmd+K and pick **Open Config**, and add the rules inside `config(function* () { ... })`.
 2. Click **Always allow this vault** in the bar over the note.
    Until you allow the config, agents get an error for each request, also for a read.
 3. Check your vault against the rules.

@@ -1,0 +1,689 @@
+//! How the settings look.
+
+use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, Context, Div, FocusHandle, Focusable, FontWeight, MouseButton, SharedString,
+    Stateful, Window, WindowControlArea, anchored, deferred, div, px,
+};
+use rnote_client::script::ConfigScope;
+use rnote_client::script::settings::Page;
+
+use super::rows::{Act, Control, Item, Row};
+use super::{SettingsEvent, SettingsView};
+use crate::style::{LIGHTS_END, MEDIUM};
+use crate::theme::{Color, Look, Skin, fill, tint};
+use crate::workspace::bare;
+
+const NAV_W: f32 = 196.0;
+/// The nav with icons only, in a window narrower than `NARROW`.
+const NAV_ICONS_W: f32 = 54.0;
+const NARROW: f32 = 700.0;
+const BAR_H: f32 = 44.0;
+const COLUMN_W: f32 = 640.0;
+const FIELD_W: f32 = 168.0;
+/// The group of a row, so Reset shows under the pointer.
+const ROW: &str = "settings-row";
+
+macro_rules! icon {
+    ($shape:literal) => {
+        concat!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="black" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round">"#,
+            $shape,
+            "</svg>"
+        )
+    };
+}
+
+const BACK: &str = icon!(r#"<path d="M9.5 3.5 5 8l4.5 4.5"/>"#);
+
+const OPEN: &str = icon!(r#"<path fill="black" stroke="none" d="M3.5 5.8h9L8 10.8z"/>"#);
+
+fn page_icon(page: Page) -> &'static str {
+    match page {
+        Page::Notes => icon!(r#"<path d="M4 2.5h5.5L12 5v8.5H4z"/><path d="M6 8h4M6 10.5h4"/>"#),
+        Page::Secret => icon!(
+            r#"<path d="M5 7V5a3 3 0 0 1 6 0v2"/><rect x="3.2" y="7" width="9.6" height="6.6" rx="1.6"/>"#
+        ),
+        Page::Agents => icon!(
+            r#"<rect x="3" y="5" width="10" height="7.5" rx="2"/><path d="M8 5V2.5M6 8.5v.8M10 8.5v.8"/>"#
+        ),
+        Page::Keyboard => icon!(
+            r#"<rect x="1.8" y="4" width="12.4" height="8" rx="1.6"/><path d="M4.5 7h.1M7 7h.1M9.5 7h.1M12 7h.1M5.5 9.6h5"/>"#
+        ),
+        Page::Scripts => icon!(r#"<path d="M6 4.5 2.5 8 6 11.5M10 4.5 13.5 8 10 11.5"/>"#),
+        Page::About => {
+            icon!(r#"<circle cx="8" cy="8" r="5.5"/><path d="M8 7.4v3.4M8 5.2v.1"/>"#)
+        }
+    }
+}
+
+/// The colors that the theme has no name for.
+#[derive(Clone, Copy)]
+struct Tones {
+    /// The ground of the search and of the open page.
+    on: Color,
+    card: Color,
+    /// The knob of a switch that is on.
+    knob: Color,
+}
+
+impl Tones {
+    fn new(p: Skin, dark: bool) -> Self {
+        let white = Color(0xFF_FFFF);
+        Self {
+            on: p.text.over(p.page, 9),
+            card: if dark { p.text.over(p.page, 3) } else { p.page },
+            knob: if is_light(p.accent) { p.page } else { white },
+        }
+    }
+}
+
+fn is_light(color: Color) -> bool {
+    let part = |shift: u32, weight: u32| ((color.0 >> shift) & 0xFF) * weight;
+    part(16, 299) + part(8, 587) + part(0, 114) > 180_000
+}
+
+/// Runs `run` on a click, and on Space and Return.
+fn press(
+    el: Stateful<Div>,
+    cx: &mut Context<SettingsView>,
+    run: impl Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
+) -> Stateful<Div> {
+    el.cursor_pointer()
+        .on_click(cx.listener(move |this, _, window, cx| run(this, window, cx)))
+}
+
+impl SettingsView {
+    fn nav(&self, narrow: bool, p: Skin, tones: Tones, cx: &mut Context<Self>) -> Stateful<Div> {
+        let pages = Page::ALL.map(|page| {
+            let on = page == self.page && self.query.is_empty();
+            let item = nav_item(page.title(), page_icon(page), on, narrow, p, tones);
+            let item = item.when(page == Page::About, |d| d.mt(px(14.)));
+            press(item, cx, move |this, window, cx| {
+                this.go_to(page, window, cx);
+            })
+        });
+        let back = nav_item("Back to notes", BACK, false, narrow, p, tones);
+        let back = press(back, cx, |_, _, cx| cx.emit(SettingsEvent::Close));
+        let find = narrow.then(|| {
+            let icon = Icon::new(IconName::Search).size(px(15.));
+            let item = nav_box("Search settings", false, true, p, tones).child(icon);
+            press(item, cx, |this, window, cx| this.focus_search(window, cx))
+        });
+        v_flex()
+            .id("settings-nav")
+            .flex_none()
+            .h_full()
+            .w(px(if narrow { NAV_ICONS_W } else { NAV_W }))
+            .bg(fill(p.sidebar))
+            .px(px(8.))
+            .pb(px(10.))
+            .child(
+                div()
+                    .h(px(BAR_H))
+                    .flex_none()
+                    .window_control_area(WindowControlArea::Drag),
+            )
+            .when(!narrow, |d| {
+                d.child(self.search_field(p, tones).w_full().mb(px(10.)))
+            })
+            .children(find)
+            .children(pages)
+            .child(div().flex_1())
+            .child(back)
+    }
+
+    fn search_field(&self, p: Skin, tones: Tones) -> Div {
+        h_flex()
+            .debug_selector(|| "settings-search".into())
+            .flex_none()
+            .h(px(28.))
+            .px(px(10.))
+            .rounded(px(p.sizes.corner(6.)))
+            .bg(fill(tones.on))
+            .child(bare(&self.search, p.sizes.ui(13.)).text_color(fill(p.text)))
+    }
+
+    fn bar(
+        &self,
+        narrow: bool,
+        p: Skin,
+        tones: Tones,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let searching = !self.query.is_empty();
+        let title = if searching {
+            "Results"
+        } else {
+            self.page.title()
+        };
+        let finds = narrow && (searching || self.search.focus_handle(cx).is_focused(window));
+        // The rows of the other pages are the same in both.
+        let scoped = searching || matches!(self.page, Page::Notes | Page::Secret | Page::Agents);
+        let scopes = [
+            ("This vault", ConfigScope::Vault, self.open.is_some()),
+            ("All vaults", ConfigScope::Global, true),
+        ];
+        let scopes = scopes.into_iter().filter(|s| s.2).map(|(name, scope, _)| {
+            let on = scope == self.scope;
+            let button = div()
+                .id(name)
+                .debug_selector(move || format!("settings-{name}"))
+                .tab_stop(true)
+                .focusable()
+                .h(px(24.))
+                .px(px(11.))
+                .flex()
+                .items_center()
+                .rounded(px(p.sizes.corner(5.)))
+                .text_size(px(p.sizes.ui(12.)))
+                .border_1()
+                .border_color(tint(p.line, 0.))
+                .text_color(fill(if on { p.text } else { p.muted }))
+                .when(on, |d| d.bg(fill(p.page)).border_color(fill(p.line)))
+                .hover(|d| d.text_color(fill(p.text)))
+                .focus_visible(|d| d.border_color(fill(p.text)))
+                .child(name);
+            press(button, cx, move |this, window, cx| {
+                this.set_scope(scope, window, cx)
+            })
+        });
+        let scopes = h_flex()
+            .flex_none()
+            .p(px(2.))
+            .rounded(px(p.sizes.corner(7.)))
+            .bg(fill(tones.on))
+            .children(scopes);
+        h_flex()
+            .flex_none()
+            .h(px(BAR_H))
+            .w_full()
+            .items_center()
+            .gap(px(12.))
+            .pr(px(20.))
+            .pl(px(if narrow {
+                LIGHTS_END + 16. - NAV_ICONS_W
+            } else {
+                20.
+            }))
+            .border_b_1()
+            .border_color(fill(p.line))
+            .window_control_area(WindowControlArea::Drag)
+            .child(if finds {
+                let field = self.search_field(p, tones).flex_1().max_w(px(260.));
+                field.into_any_element()
+            } else {
+                let title = div().font_weight(FontWeight::SEMIBOLD).child(title);
+                title.into_any_element()
+            })
+            .child(div().flex_1())
+            .when(scoped, |d| d.child(scopes))
+    }
+
+    fn row(
+        &self,
+        i: usize,
+        row: &Row,
+        p: Skin,
+        tones: Tones,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let handle = self.handle(i, cx);
+        let focused = handle.as_ref().is_some_and(|h| h.is_focused(window));
+        let plain = row.help.is_empty();
+        let corner = px(p.sizes.corner(9.));
+        let reset = row.reset.map(|setting| {
+            let reset = div()
+                .id("reset")
+                .debug_selector(move || format!("reset-{}", setting.path))
+                .tab_stop(true)
+                .focusable()
+                .flex_none()
+                .text_size(px(p.sizes.ui(11.)))
+                .text_color(fill(p.muted))
+                .opacity(if focused { 1. } else { 0. })
+                .group_hover(ROW, |d| d.opacity(1.))
+                .focus(|d| d.opacity(1.).underline())
+                .hover(|d| d.text_color(fill(p.text)))
+                .child("Reset");
+            press(reset, cx, move |this, window, cx| {
+                this.act(&Act::Set(setting, None), window, cx);
+            })
+        });
+        let name = h_flex()
+            .gap(px(7.))
+            .font_weight(MEDIUM)
+            .line_height(px(p.sizes.ui(19.)))
+            .when(row.changed, |d| {
+                d.child(div().size(px(6.)).rounded_full().bg(fill(p.accent)))
+            })
+            .child(row.name.clone());
+        let words = v_flex().flex_1().min_w_0().child(name).when(!plain, |d| {
+            let help = div()
+                .text_size(px(p.sizes.ui(12.)))
+                .line_height(px(p.sizes.ui(19.)))
+                .text_color(fill(p.muted))
+                .child(row.help.clone());
+            d.child(help)
+        });
+        h_flex()
+            .id(("row", i))
+            .debug_selector(|| format!("setting-{}", row.id))
+            .group(ROW)
+            .flex_none()
+            .w_full()
+            .max_w(px(COLUMN_W))
+            .min_h(px(if plain { 46. } else { 58. }))
+            .px(px(14.))
+            .py(px(if plain { 8. } else { 12. }))
+            .gap(px(20.))
+            .bg(fill(tones.card))
+            .border_x_1()
+            .border_t_1()
+            .border_color(fill(p.line))
+            .when(row.first, |d| d.rounded_t(corner))
+            .when(row.last, |d| d.rounded_b(corner).border_b_1())
+            .when(!row.has_control(), |d| match &handle {
+                Some(handle) => d
+                    .track_focus(handle)
+                    .focus_visible(|d| d.bg(fill(tones.on))),
+                None => d,
+            })
+            .child(words)
+            .children(reset)
+            .children(self.control(i, row, handle, focused, p, tones, cx))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn control(
+        &self,
+        i: usize,
+        row: &Row,
+        handle: Option<FocusHandle>,
+        focused: bool,
+        p: Skin,
+        tones: Tones,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let id = row.id;
+        let control = |cx: &mut Context<Self>| {
+            let control = div()
+                .id("control")
+                .debug_selector(move || format!("control-{id}"))
+                .flex_none()
+                .when_some(handle.as_ref(), |d, handle| d.track_focus(handle));
+            press(control, cx, move |this, window, cx| {
+                this.press(i, window, cx)
+            })
+        };
+        let quiet = |text: &SharedString| {
+            div()
+                .flex_none()
+                .max_w(px(280.))
+                .text_size(px(p.sizes.ui(12.)))
+                .text_color(fill(p.muted))
+                .child(text.clone())
+        };
+        Some(match &row.control {
+            Control::None => return None,
+            Control::Switch { on, .. } => control(cx)
+                .w(px(34.))
+                .h(px(20.))
+                .p(px(1.))
+                .border_1()
+                .border_color(tint(p.line, 0.))
+                .rounded_full()
+                .bg(fill(if *on { p.accent } else { p.line }))
+                .flex()
+                .items_center()
+                .when(*on, |d| d.justify_end())
+                .focus_visible(|d| d.border_color(fill(p.text)))
+                .child(
+                    div()
+                        .size(px(16.))
+                        .rounded_full()
+                        .bg(fill(if *on { tones.knob } else { Color(0xFF_FFFF) }))
+                        .shadow_sm(),
+                )
+                .into_any_element(),
+            Control::Field(setting) => {
+                let field = self
+                    .fields
+                    .iter()
+                    .find(|f| f.setting.path == setting.path)?;
+                h_flex()
+                    .debug_selector(move || format!("control-{id}"))
+                    .flex_none()
+                    .h(px(30.))
+                    .w(px(FIELD_W))
+                    .px(px(10.))
+                    .rounded(px(p.sizes.corner(7.)))
+                    .border_1()
+                    .border_color(fill(if focused { p.text } else { p.line }))
+                    .bg(fill(p.page))
+                    .child(bare(&field.input, p.sizes.ui(13.)).text_color(fill(p.text)))
+                    .into_any_element()
+            }
+            Control::Choice { value, .. } => control(cx)
+                .relative()
+                .h(px(30.))
+                .w(px(FIELD_W))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .justify_between()
+                .rounded(px(p.sizes.corner(7.)))
+                .border_1()
+                .border_color(fill(p.line))
+                .bg(fill(p.page))
+                .focus_visible(|d| d.border_color(fill(p.text)))
+                .child(value.clone())
+                .child(
+                    Icon::default()
+                        .data(OPEN.as_bytes())
+                        .size(px(12.))
+                        .text_color(fill(p.muted)),
+                )
+                .children(self.menu(i, p, tones, cx))
+                .into_any_element(),
+            Control::Button(text, _) => boxed(control(cx), text, p).into_any_element(),
+            Control::State(state, text, _) => h_flex()
+                .flex_none()
+                .gap(px(12.))
+                .child(quiet(state))
+                .child(boxed(control(cx), text, p))
+                .into_any_element(),
+            Control::Link(text, _) => control(cx)
+                .text_size(px(p.sizes.ui(12.)))
+                .text_color(fill(p.muted))
+                .border_b_1()
+                .border_color(fill(p.line))
+                .hover(|d| d.text_color(fill(p.text)))
+                .focus_visible(|d| d.text_color(fill(p.text)).border_color(fill(p.text)))
+                .child(text.clone())
+                .into_any_element(),
+            Control::Text(text) => quiet(text).into_any_element(),
+            Control::Keys(keys) => h_flex()
+                .flex_none()
+                .gap(px(6.))
+                .children(keys.iter().map(|key| {
+                    div()
+                        .h(px(26.))
+                        .min_w(px(54.))
+                        .px(px(9.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(p.sizes.corner(6.)))
+                        .border_1()
+                        .border_color(fill(p.line))
+                        .bg(fill(p.page))
+                        .text_size(px(p.sizes.ui(12.)))
+                        .child(key.clone())
+                }))
+                .into_any_element(),
+        })
+    }
+
+    /// The open list of the choice in row `i`, over the control.
+    fn menu(&self, i: usize, p: Skin, tones: Tones, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.menu.as_ref().filter(|menu| menu.item == i)?;
+        let Item::Row(row) = &self.items[i] else {
+            return None;
+        };
+        let (setting, values) = row.choice()?;
+        let values = values.iter().enumerate().map(|(at, value)| {
+            let (name, pick) = (value.clone(), value.clone());
+            div()
+                .id(("value", at))
+                .debug_selector(move || format!("value-{name}"))
+                .h(px(28.))
+                .px(px(9.))
+                .flex()
+                .items_center()
+                .rounded(px(p.sizes.corner(5.)))
+                .cursor_pointer()
+                .when(at == menu.at, |d| d.bg(fill(tones.on)))
+                .hover(|d| d.bg(fill(tones.on)))
+                .child(value.clone())
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.pick(setting, &pick, window, cx);
+                }))
+        });
+        let list = v_flex()
+            .w(px(FIELD_W))
+            .p(px(4.))
+            .rounded(px(p.sizes.corner(8.)))
+            .border_1()
+            .border_color(fill(p.line))
+            .bg(fill(p.page))
+            .shadow_md()
+            .occlude()
+            .children(values);
+        let list = deferred(anchored().snap_to_window_with_margin(px(8.)).child(list));
+        let at = div().absolute().top(px(32.)).left(px(-1.));
+        Some(at.child(list.with_priority(1)).into_any_element())
+    }
+
+    fn press(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Item::Row(row)) = self.items.get(i) else {
+            return;
+        };
+        let act = match &row.control {
+            Control::Switch { act, .. }
+            | Control::Button(_, act)
+            | Control::Link(_, act)
+            | Control::State(_, _, act) => act.clone(),
+            Control::Choice { value, values, .. } => {
+                let at = values.iter().position(|v| v == value).unwrap_or(0);
+                self.menu = Some(super::Menu { item: i, at });
+                return cx.notify();
+            }
+            Control::Field(_) | Control::Text(_) | Control::Keys(_) | Control::None => return,
+        };
+        self.act(&act, window, cx);
+    }
+
+    fn item(
+        &self,
+        i: usize,
+        p: Skin,
+        tones: Tones,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let note = |id: &'static str| {
+            h_flex()
+                .debug_selector(move || id.into())
+                .flex_none()
+                .w_full()
+                .max_w(px(COLUMN_W))
+                .mb(px(20.))
+                .px(px(14.))
+                .py(px(10.))
+                .gap(px(20.))
+                .rounded(px(p.sizes.corner(9.)))
+                .bg(fill(p.popup))
+                .text_size(px(p.sizes.ui(12.)))
+                .line_height(px(p.sizes.ui(18.)))
+        };
+        match &self.items[i] {
+            Item::Row(row) => self.row(i, row, p, tones, window, cx).into_any_element(),
+            Item::Title(title) => div()
+                .flex_none()
+                .w_full()
+                .max_w(px(COLUMN_W))
+                .when(i > 0 && matches!(self.items[i - 1], Item::Row(_)), |d| {
+                    d.mt(px(28.))
+                })
+                .mb(px(8.))
+                .text_size(px(p.sizes.ui(15.)))
+                .line_height(px(p.sizes.ui(22.)))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(title.clone())
+                .into_any_element(),
+            Item::Waits => {
+                let review = div()
+                    .id("review")
+                    .debug_selector(|| "review".into())
+                    .tab_stop(true)
+                    .focusable()
+                    .flex_none();
+                let review = press(review, cx, |this, window, cx| {
+                    this.act(&Act::Review, window, cx);
+                });
+                note("settings-waits")
+                    .child(div().flex_1().min_w_0().child(
+                        "The scripts of this vault wait for you. rnote does not use what they set.",
+                    ))
+                    .child(boxed(review, &"Review...".into(), p))
+                    .into_any_element()
+            }
+            Item::Problem(why) => note("settings-problem")
+                .text_color(fill(p.error))
+                .child(div().flex_1().min_w_0().child(why.clone()))
+                .into_any_element(),
+            Item::Nothing(text) => div()
+                .debug_selector(|| "settings-nothing".into())
+                .flex_none()
+                .w_full()
+                .py(px(60.))
+                .text_center()
+                .text_color(fill(p.muted))
+                .child(text.clone())
+                .into_any_element(),
+        }
+    }
+}
+
+fn nav_box(name: &'static str, on: bool, narrow: bool, p: Skin, tones: Tones) -> Stateful<Div> {
+    h_flex()
+        .id(name)
+        .debug_selector(move || format!("nav-{name}"))
+        .tab_stop(true)
+        .focusable()
+        .flex_none()
+        .w_full()
+        .h(px(30.))
+        .px(px(9.))
+        .gap(px(9.))
+        .rounded(px(p.sizes.corner(6.)))
+        .border_1()
+        .border_color(tint(p.line, 0.))
+        .when(narrow, |d| {
+            d.justify_center().px_0().tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(name).build(window, cx)
+            })
+        })
+        .when(on, |d| d.bg(fill(tones.on)).font_weight(MEDIUM))
+        .hover(|d| d.bg(fill(tones.on)))
+        .focus_visible(|d| d.border_color(fill(p.text)))
+}
+
+fn nav_item(
+    name: &'static str,
+    icon: &'static str,
+    on: bool,
+    narrow: bool,
+    p: Skin,
+    tones: Tones,
+) -> Stateful<Div> {
+    nav_box(name, on, narrow, p, tones)
+        .child(Icon::default().data(icon.as_bytes()).size(px(15.)))
+        .when(!narrow, |d| d.child(name))
+}
+
+/// A button with a line around it.
+fn boxed(button: Stateful<Div>, text: &SharedString, p: Skin) -> Stateful<Div> {
+    button
+        .h(px(30.))
+        .px(px(12.))
+        .flex()
+        .items_center()
+        .rounded(px(p.sizes.corner(7.)))
+        .border_1()
+        .border_color(fill(p.line))
+        .bg(fill(p.page))
+        .text_size(px(p.sizes.ui(13.)))
+        .hover(|d| d.border_color(fill(p.muted)))
+        .focus_visible(|d| d.border_color(fill(p.text)))
+        .child(text.clone())
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let look = cx.global::<Look>();
+        let (p, tones) = (look.skin(), Tones::new(look.skin(), look.is_dark()));
+        let narrow = window.viewport_size().width.as_f32() < NARROW;
+        let nav = self.nav(narrow, p, tones, cx);
+        let bar = self.bar(narrow, p, tones, window, cx);
+        let mut items = Vec::with_capacity(self.items.len());
+        for i in 0..self.items.len() {
+            items.push(self.item(i, p, tones, window, cx));
+        }
+        let toast = self.toast.as_ref().map(|toast| {
+            let (ground, text) = match toast.refused {
+                true => (p.popup, p.error),
+                false => (p.text, p.page),
+            };
+            div()
+                .debug_selector(|| "settings-toast".into())
+                .absolute()
+                .right(px(18.))
+                .bottom(px(16.))
+                .max_w(px(460.))
+                .px(px(12.))
+                .py(px(7.))
+                .rounded(px(p.sizes.corner(7.)))
+                .when(toast.refused, |d| d.border_1().border_color(fill(p.line)))
+                .bg(fill(ground))
+                .text_color(fill(text))
+                .text_size(px(p.sizes.ui(12.)))
+                .line_height(px(p.sizes.ui(17.)))
+                .child(toast.text.clone())
+        });
+        // Under the open list, so a click beside it only closes it.
+        let cover = self.menu.as_ref().map(|_| {
+            let cover = div().absolute().inset_0().occlude().on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.menu = None;
+                    cx.notify();
+                }),
+            );
+            deferred(cover)
+        });
+        div()
+            .key_context("Settings")
+            .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::on_key))
+            .debug_selector(|| "settings".into())
+            .relative()
+            .size_full()
+            .flex()
+            .bg(fill(p.page))
+            .text_color(fill(p.text))
+            .child(nav)
+            .child(
+                v_flex().flex_1().min_w_0().h_full().child(bar).child(
+                    v_flex()
+                        .id(self.page.title())
+                        .flex_1()
+                        .min_h_0()
+                        .items_center()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .px(px(20.))
+                        .pt(px(24.))
+                        .pb(px(44.))
+                        .children(items),
+                ),
+            )
+            .children(toast)
+            .children(cover)
+    }
+}

@@ -53,7 +53,8 @@ To open a vault folder named `ctl`, run `rnote ./ctl`.
 | Cmd+9 | Show the last tab of the pane |
 | Cmd+[ or the mouse back button | Show the note the pane showed before |
 | Cmd+] or the mouse forward button | Show the note the pane showed after |
-| Cmd+, | Open `.rnote/config.ts` in the system editor, made first when it is not there |
+| Cmd+, or the cog at the foot of the sidebar | Open and close the [settings](#the-settings) |
+| Cmd+K, Open Config | Open `.rnote/config.ts` in the system editor, made first when it is not there |
 | Cmd+Q | Quit after the open edits save |
 
 Cmd+K also lists "Open pane: <title>" for each `pane` of the extensions, and "Toggle Bottom Panel" when an extension has a bottom panel.
@@ -308,6 +309,30 @@ A click on a table row with a link opens that note.
 A function that throws or runs for more than 2 s shows a one-line error.
 `import ... from "effect"` gives Effect 4.
 The names `mermaid`, `query`, `base`, `typst` and `canvas` are taken.
+
+### The settings
+
+Cmd+, shows the settings in place of the notes.
+Escape or **Back to notes** closes them.
+
+A change in the settings changes the text of `config.ts`, and the line at the bottom names the line of the file.
+You can edit the same file by hand, and the settings follow.
+
+- **This vault** changes `.rnote/config.ts` of the open vault.
+- **All vaults** changes `~/.config/rnote/config.ts`.
+  A vault starts from these values.
+
+A dot marks a value that the file changes, and **Reset** takes it out.
+"Set by code" means that a script makes the value, such as with a function, a variable or an extension.
+The settings do not change such a value, and a click opens the file.
+
+| Key in the settings | Action |
+|---|---|
+| `/` or Cmd+F | Search all pages |
+| Up and Down | Go to the row above or below |
+| Tab and Shift+Tab | Go to the next or the last control |
+| Space or Return | Use the control, or save the text of a field |
+| Escape | Clear the search, then close the settings |
 
 ### The config file
 

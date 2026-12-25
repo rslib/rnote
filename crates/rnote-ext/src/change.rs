@@ -1,38 +1,28 @@
 //! Writes a changed `config.ts` for the owner. Its text may run only when the scripts before
 //! the change were allowed, or when there were none.
 
-use std::fs::{self, File};
-use std::io;
-use std::os::fd::OwnedFd;
-use std::os::unix::fs::PermissionsExt;
 use std::slice;
 
-use rnote_client::safe_fs::{
-    RNOTE_DIR, open_rnote_dir_nofollow, openat_nofollow, read_file_capped_in_dir,
-    replace_file_in_dir,
+use rnote_client::safe_fs::{RNOTE_DIR, open_rnote_dir_nofollow};
+use rnote_client::script::{
+    CONFIG_CHANGED, ConfigChange, ConfigScope, EXT_CONFIG_FILE, ExtError, check_config_base,
+    check_config_size, no_config_write, write_config, write_global_config,
 };
-use rnote_client::script::{ConfigChange, ConfigScope, ExtError};
 use rnote_client::trust::Since;
 use rnote_core::Hash;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{CatchResultExt, CaughtError, Context, Ctx, Module, Runtime};
 
-use crate::discover::{EXT_CONFIG_FILE, MAX_MODULE_BYTES, hash_scripts, read_vault_scripts};
+use crate::discover::{hash_scripts, read_vault_scripts};
 use crate::runtime::{JS_MEMORY_LIMIT, JS_STACK_LIMIT, ModuleFiles};
 use crate::server::ServerConfig;
 use crate::ts::strip_typescript_module;
 
-const CHANGED: &str =
-    "config.ts changed since rnote read it, so nothing was written. Try it again.";
 const NOT_ALLOWED: &str = "The answer about the scripts of this vault changed, so nothing was written. Allow them and try it again.";
 
 /// Gives the hash of the new file, or why the file stays as it was.
 pub(crate) fn change_config(config: &ServerConfig, change: &ConfigChange) -> Result<Hash, String> {
-    if change.text.len() > MAX_MODULE_BYTES {
-        return Err(format!(
-            "config.ts is larger than {MAX_MODULE_BYTES} bytes."
-        ));
-    }
+    check_config_size(&change.text)?;
     match change.scope {
         ConfigScope::Vault => change_vault(config, change, Before::read(config)?)?,
         ConfigScope::Global => change_global(config, change)?,
@@ -52,8 +42,8 @@ impl Before {
         let since = config
             .code
             .since(&config.root, config.code.epoch())
-            .map_err(no_write)?;
-        let scripts = read_vault_scripts(&config.root).map_err(no_write)?;
+            .map_err(no_config_write)?;
+        let scripts = read_vault_scripts(&config.root).map_err(no_config_write)?;
         Ok(Self { since, scripts })
     }
 }
@@ -68,12 +58,12 @@ fn change_vault(
     let path = root.join(RNOTE_DIR).join(EXT_CONFIG_FILE);
     let old = scripts.files.get(&path);
     if old.map(|text| rnote_core::hash(text.as_bytes())) != change.base {
-        return Err(CHANGED.into());
+        return Err(CONFIG_CHANGED.into());
     }
-    let dir = open_rnote_dir_nofollow(root, false).map_err(no_write)?;
+    let dir = open_rnote_dir_nofollow(root, false).map_err(no_config_write)?;
     match &dir {
-        Some(dir) => check_base(dir, EXT_CONFIG_FILE, change).map_err(no_write)?,
-        None if change.base.is_some() => return Err(CHANGED.into()),
+        Some(dir) => check_config_base(dir, EXT_CONFIG_FILE, change).map_err(no_config_write)?,
+        None if change.base.is_some() => return Err(CONFIG_CHANGED.into()),
         None => {}
     }
     compile(&change.text)?;
@@ -83,7 +73,7 @@ fn change_vault(
         scripts.files.insert(path, change.text.clone());
         let new = hash_scripts(root, &scripts);
         code.follow(root, &new, from.as_ref().map(slice::from_ref), since)
-            .map_err(no_write)?;
+            .map_err(no_config_write)?;
         if !code.allows(root, &new) {
             return Err(NOT_ALLOWED.into());
         }
@@ -92,86 +82,18 @@ fn change_vault(
     let dir = match dir {
         Some(dir) => dir,
         None => open_rnote_dir_nofollow(root, true)
-            .map_err(no_write)?
-            .ok_or_else(|| no_write(ExtError::Io(format!("cannot open {RNOTE_DIR}"))))?,
+            .map_err(no_config_write)?
+            .ok_or_else(|| no_config_write(ExtError::Io(format!("cannot open {RNOTE_DIR}"))))?,
     };
-    write(&dir, EXT_CONFIG_FILE, change)
+    write_config(&dir, EXT_CONFIG_FILE, change)
 }
 
 fn change_global(config: &ServerConfig, change: &ConfigChange) -> Result<(), String> {
-    let io = |e: io::Error| no_write(ExtError::Io(e.to_string()));
     let Some(folder) = &config.global_dir else {
         return Err("There is no config folder for your own config.ts.".into());
     };
     compile(&change.text)?;
-    let mut path = folder.join(EXT_CONFIG_FILE);
-    match fs::symlink_metadata(&path) {
-        Ok(_) => {
-            path = fs::canonicalize(&path).map_err(|e| match e.kind() {
-                io::ErrorKind::NotFound => {
-                    "Your config.ts is a link to a file that is not there.".to_string()
-                }
-                _ => io(e),
-            })?;
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(folder).map_err(io)?;
-        }
-        Err(e) => return Err(io(e)),
-    }
-    let name = path.file_name().and_then(|n| n.to_str());
-    let (Some(name), Some(dir)) = (name, path.parent()) else {
-        return Err("The name of your config.ts is not plain text.".into());
-    };
-    let dir = OwnedFd::from(File::open(dir).map_err(io)?);
-    write(&dir, name, change)
-}
-
-/// Replaces the file `name` of `dir`, when it still is what the change starts from.
-fn write(dir: &OwnedFd, name: &str, change: &ConfigChange) -> Result<(), String> {
-    check_base(dir, name, change).map_err(no_write)?;
-    // A rename does not look at the permissions of the file that it replaces.
-    let flags = libc::O_WRONLY | libc::O_NONBLOCK;
-    let mode = match openat_nofollow(dir, name, flags, 0).map(File::from) {
-        Ok(file) => {
-            let meta = file
-                .metadata()
-                .map_err(|e| no_write(ExtError::Io(e.to_string())))?;
-            Some(meta.permissions().mode() & 0o777)
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
-        Err(e) if is_read_only(&e) => {
-            return Err("config.ts is read-only, so nothing was written.".into());
-        }
-        Err(e) => return Err(no_write(ExtError::Io(e.to_string()))),
-    };
-    let bytes = change.text.as_bytes();
-    replace_file_in_dir(dir, name, "config", bytes, mode, || {
-        check_base(dir, name, change)
-    })
-    .map_err(no_write)
-}
-
-fn is_read_only(e: &io::Error) -> bool {
-    matches!(
-        e.kind(),
-        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
-    )
-}
-
-fn check_base(dir: &OwnedFd, name: &str, change: &ConfigChange) -> Result<(), ExtError> {
-    let now = read_file_capped_in_dir(dir, name, EXT_CONFIG_FILE, MAX_MODULE_BYTES)?;
-    if now.map(|bytes| rnote_core::hash(&bytes)) != change.base {
-        return Err(ExtError::Host(CHANGED.into()));
-    }
-    Ok(())
-}
-
-fn no_write(e: ExtError) -> String {
-    match e {
-        ExtError::Host(why) if why == CHANGED => why,
-        e => format!("rnote cannot write config.ts: {e}."),
-    }
+    write_global_config(folder, change)
 }
 
 /// Finds each import, as the check is only about the text of the config.
@@ -229,10 +151,12 @@ fn compile(text: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use std::fs::{self, File};
+    use std::os::unix::fs::{PermissionsExt, symlink};
     use std::path::PathBuf;
     use std::sync::Arc;
 
+    use rnote_client::script::MAX_MODULE_BYTES;
     use rnote_client::trust::CodeTrust;
     use tempfile::TempDir;
 
@@ -399,13 +323,13 @@ mod tests {
         let change = vault(Some("// other"), NEW);
         assert_eq!(
             change_vault(&p.config, &change, before),
-            Err(CHANGED.into())
+            Err(CONFIG_CHANGED.into())
         );
-        assert_eq!(p.change(Some(OLD), NEW), Err(CHANGED.into()));
-        assert_eq!(p.change(None, NEW), Err(CHANGED.into()));
+        assert_eq!(p.change(Some(OLD), NEW), Err(CONFIG_CHANGED.into()));
+        assert_eq!(p.change(None, NEW), Err(CONFIG_CHANGED.into()));
         assert_eq!(p.text(), "// other");
         fs::remove_file(p.path("config.ts")).unwrap();
-        assert_eq!(p.change(Some(OLD), NEW), Err(CHANGED.into()));
+        assert_eq!(p.change(Some(OLD), NEW), Err(CONFIG_CHANGED.into()));
         assert!(!p.path("config.ts").exists());
     }
 
@@ -415,10 +339,10 @@ mod tests {
         let dir = open_rnote_dir_nofollow(&p.config.root, false)
             .unwrap()
             .unwrap();
-        let done = write(&dir, EXT_CONFIG_FILE, &vault(Some(OLD), NEW));
-        assert_eq!(done, Err(CHANGED.into()));
-        let done = write(&dir, EXT_CONFIG_FILE, &vault(None, NEW));
-        assert_eq!(done, Err(CHANGED.into()));
+        let done = write_config(&dir, EXT_CONFIG_FILE, &vault(Some(OLD), NEW));
+        assert_eq!(done, Err(CONFIG_CHANGED.into()));
+        let done = write_config(&dir, EXT_CONFIG_FILE, &vault(None, NEW));
+        assert_eq!(done, Err(CONFIG_CHANGED.into()));
         assert_eq!(p.text(), "// other");
     }
 
@@ -486,7 +410,7 @@ mod tests {
         assert_eq!(fs::read_to_string(&mine).unwrap(), OLD);
         assert_eq!(
             change_config(&p.config, &global(None, NEW)),
-            Err(CHANGED.into())
+            Err(CONFIG_CHANGED.into())
         );
 
         let target = p.dir.path().join("dotfiles.ts");

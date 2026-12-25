@@ -34,15 +34,15 @@ use crate::sidebar::Sidebar;
 use crate::theme::{Color, Look};
 use crate::vault::text_hash;
 
-pub(super) struct Dir {
-    pub(super) vault: Entity<Vault>,
-    pub(super) root: PathBuf,
-    pub(super) w: WindowHandle<Shell>,
-    pub(super) ws: Entity<Workspace>,
+pub(crate) struct Dir {
+    pub(crate) vault: Entity<Vault>,
+    pub(crate) root: PathBuf,
+    pub(crate) w: WindowHandle<Shell>,
+    pub(crate) ws: Entity<Workspace>,
 }
 
 /// A window on a new vault folder whose loaded notes are `notes`, sorted by path.
-pub(super) fn dir_vault(notes: &[(&str, &str)], cx: &mut TestAppContext) -> Dir {
+pub(crate) fn dir_vault(notes: &[(&str, &str)], cx: &mut TestAppContext) -> Dir {
     let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
     let path = root.to_str().unwrap().to_string();
     let (vault, _) = setup_at(&path, cx);
@@ -2277,7 +2277,7 @@ fn a_config_block_node_of_a_board_draws_and_its_row_opens_a_note(cx: &mut TestAp
 }
 
 /// Draws frames until `done`: the extension runtime answers from its own thread.
-pub(super) fn wait(
+pub(crate) fn wait(
     d: &Dir,
     cx: &mut TestAppContext,
     what: &str,
@@ -2299,7 +2299,7 @@ pub(super) fn wait(
 }
 
 /// Asks `trust` which scripts may run, with the user's own scripts in `global`.
-fn answer_with(d: &Dir, trust: CodeTrust, global: &Path, cx: &mut TestAppContext) {
+pub(crate) fn answer_with(d: &Dir, trust: CodeTrust, global: &Path, cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let answer = |p: &mut in_process::Program| {
         (p.code, p.global_dir) = (trust, Some(global.into()));
