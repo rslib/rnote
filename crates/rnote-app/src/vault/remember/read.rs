@@ -6,8 +6,6 @@ const ASK: &str = "The saved password did not work. Type the main password.";
 
 enum Answer {
     Open(MainPassword),
-    /// Another device made this check for the same password.
-    Follow(MainPassword),
     Forget(Work),
     Keep,
     Ask,
@@ -54,10 +52,6 @@ impl Vault {
             }
             this.update(cx, |v, cx| match result {
                 Ok(Answer::Open(main)) => v.use_remembered(main, cx),
-                Ok(Answer::Follow(main)) => {
-                    v.typed_main(&main, cx);
-                    v.use_remembered(main, cx)
-                }
                 Ok(Answer::Ask) => v.set_notice(ASK.into(), cx),
                 Ok(Answer::Forget(work)) => v.queue_password(work, cx),
                 Ok(Answer::Keep) => (),
@@ -126,14 +120,22 @@ impl Records {
                     return Answer::Keep;
                 }
                 match result {
-                    Ok(main) if seen == record.check => Answer::Open(main),
-                    Ok(main) => Answer::Follow(main),
+                    Ok(main) => Answer::Open(main),
                     Err(Error::WrongPassphrase) if known => forget,
                     Err(_) => Answer::Ask,
                 }
             })
             .await;
-        if current() && self.edit(cx, move |entry| *entry == Some(record)).await? {
+        let check = match &answer {
+            Answer::Open(main) => hash(main.check.as_bytes()),
+            _ => record.check,
+        };
+        let is_same = move |entry: &mut Option<Record>| {
+            let entry = entry.as_mut().filter(|r| **r == record);
+            // Another device can have made a new check for the same password.
+            entry.map(|r| r.check = check).is_some()
+        };
+        if current() && self.edit(cx, is_same).await? {
             Ok(answer)
         } else {
             Ok(Answer::Keep)
