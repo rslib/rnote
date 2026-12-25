@@ -539,33 +539,16 @@ pub(crate) fn resolve_vault_pdf(root: &std::path::Path, rel: &str) -> Result<Pat
 }
 
 /// The first `max_bytes` of the note `rel` of the vault `root`, or `None` when it cannot be
-/// read, is not a regular file, is a symlink, or lies outside the vault once links resolve.
+/// read, is not a regular file or is reached through a symlink.
 pub(crate) fn read_vault_head(
     root: &std::path::Path,
     rel: &str,
     max_bytes: usize,
 ) -> Option<String> {
     use std::io::Read as _;
-    let cand = root.join(rel);
-    if std::fs::symlink_metadata(&cand)
-        .ok()?
-        .file_type()
-        .is_symlink()
-    {
-        return None;
-    }
-    let canon_root = std::fs::canonicalize(root).ok()?;
-    let canon = std::fs::canonicalize(&cand).ok()?;
-    // A pipe would block the read for good.
-    if !canon.starts_with(&canon_root) || !std::fs::metadata(&canon).ok()?.is_file() {
-        return None;
-    }
+    let file = rnote_client::safe_fs::open_in_vault(root, rel).ok()?;
     let mut buf = Vec::new();
-    std::fs::File::open(&canon)
-        .ok()?
-        .take(max_bytes as u64)
-        .read_to_end(&mut buf)
-        .ok()?;
+    file.take(max_bytes as u64).read_to_end(&mut buf).ok()?;
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 

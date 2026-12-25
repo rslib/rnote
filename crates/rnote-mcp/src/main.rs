@@ -3,10 +3,7 @@
 //! Usage: `rnote-mcp [--agent <id>] [--vault <path>]`. The agent ID falls back to
 //! `RNOTE_AGENT`, then to the MCP client's name. A name with a key needs it in `RNOTE_KEY`.
 
-use std::fs::File;
-use std::os::fd::OwnedFd;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -21,7 +18,7 @@ use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router,
 };
 use rnote_client::proto::{Op, PapersReply, TasksReply, UiAction};
-use rnote_client::safe_fs::openat_nofollow;
+use rnote_client::safe_fs::open_in_vault;
 use rnote_client::{CallError, Client};
 use rnote_core::{
     Board, BoardEdge, BoardLayoutMode, BoardNode, BoardNodeKind, PropNode, PropScalar, PropStep,
@@ -221,90 +218,25 @@ fn check_pdf_path(path: &str) -> Result<(), Box<CallToolResult>> {
     }
 }
 
-fn open_pdf_no_symlink(vault_root: &Path, rel: &str) -> Result<Vec<u8>, Box<CallToolResult>> {
-    use std::io::Read;
-
-    let canon_root = std::fs::canonicalize(vault_root)
-        .map_err(|e| Box::new(tool_error(format!("io: vault root: {e}"))))?;
-    let root_file = File::open(&canon_root)
-        .map_err(|e| Box::new(tool_error(format!("io: vault root: {e}"))))?;
-    let mut dir = OwnedFd::from(root_file);
-    let mut parts = rel.split('/').peekable();
-    let mut opened = None;
-    while let Some(part) = parts.next() {
-        let flags = if parts.peek().is_some() {
-            libc::O_RDONLY | libc::O_DIRECTORY
-        } else {
-            libc::O_RDONLY | libc::O_NONBLOCK
-        };
-        let fd = match openat_nofollow(&dir, part, flags, 0) {
-            Ok(fd) => fd,
-            Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-                return Err(Box::new(tool_error(format!(
-                    "denied: {rel} goes through a symlink"
-                ))));
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Box::new(tool_error(format!("not_found: {rel}"))));
-            }
-            Err(e) => return Err(Box::new(tool_error(format!("io: {rel}: {e}")))),
-        };
-        if parts.peek().is_some() {
-            dir = fd;
-        } else {
-            opened = Some(File::from(fd));
-        }
-    }
-    let file = opened.ok_or_else(|| Box::new(tool_error(bad(format!("invalid path: {rel}")))))?;
-    let fmeta = file
-        .metadata()
-        .map_err(|e| Box::new(tool_error(format!("io: {rel}: {e}"))))?;
-    if !fmeta.is_file() {
-        return Err(Box::new(tool_error(bad(format!(
-            "{rel} is not a regular file"
-        )))));
-    }
-    if fmeta.len() == 0 {
-        return Err(Box::new(tool_error(bad(format!("{rel} is empty")))));
-    }
-    if fmeta.len() > MAX_PDF_BYTES {
-        return Err(Box::new(tool_error(bad(format!(
-            "{rel} exceeds the {} byte PDF limit",
-            MAX_PDF_BYTES
-        )))));
-    }
-    let joined = canon_root.join(rel);
-    let lmeta = std::fs::symlink_metadata(&joined)
-        .map_err(|e| Box::new(tool_error(format!("io: {rel}: {e}"))))?;
-    if lmeta.file_type().is_symlink() || lmeta.dev() != fmeta.dev() || lmeta.ino() != fmeta.ino() {
-        return Err(Box::new(tool_error(format!(
-            "denied: {rel} changed or goes through a symlink"
-        ))));
-    }
-    let canon = std::fs::canonicalize(&joined)
-        .map_err(|e| Box::new(tool_error(format!("io: {rel}: {e}"))))?;
-    if !canon.starts_with(&canon_root) || canon != joined {
-        return Err(Box::new(tool_error(format!(
-            "denied: {rel} resolves outside the vault"
-        ))));
-    }
-    // Reject paths whose platform bytes differ from the UTF-8 relative path.
-    if canon.as_os_str().as_bytes() != joined.as_os_str().as_bytes() {
-        return Err(Box::new(tool_error(format!(
-            "denied: {rel} resolves to a different path"
-        ))));
-    }
-    let mut bytes = Vec::with_capacity(fmeta.len().min(MAX_PDF_BYTES) as usize);
-    file.take(MAX_PDF_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|e| Box::new(tool_error(format!("io: {rel}: {e}"))))?;
+fn read_pdf(vault_root: &Path, rel: &str) -> Result<Vec<u8>, Box<CallToolResult>> {
+    let io = |e: std::io::Error| match e.raw_os_error() {
+        Some(libc::ELOOP) => format!("denied: {rel} goes through a symlink"),
+        _ if e.kind() == std::io::ErrorKind::NotFound => format!("not_found: {rel}"),
+        _ => format!("io: {rel}: {e}"),
+    };
+    let mut bytes = Vec::new();
+    open_in_vault(vault_root, rel)
+        .and_then(|f| {
+            bytes.reserve_exact(f.metadata()?.len().min(MAX_PDF_BYTES) as usize + 1);
+            f.take(MAX_PDF_BYTES + 1).read_to_end(&mut bytes)
+        })
+        .map_err(|e| Box::new(tool_error(io(e))))?;
     if bytes.is_empty() {
         return Err(Box::new(tool_error(bad(format!("{rel} is empty")))));
     }
     if bytes.len() as u64 > MAX_PDF_BYTES {
         return Err(Box::new(tool_error(bad(format!(
-            "{rel} exceeds the {} byte PDF limit",
-            MAX_PDF_BYTES
+            "{rel} exceeds the {MAX_PDF_BYTES} byte PDF limit"
         )))));
     }
     Ok(bytes)
@@ -1182,7 +1114,7 @@ impl Server {
                 "not_found: {path} is not visible in vault"
             ))));
         }
-        open_pdf_no_symlink(&root, path)
+        read_pdf(&root, path)
     }
 }
 
