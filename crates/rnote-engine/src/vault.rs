@@ -102,7 +102,7 @@ pub fn join(root: &Path, rel: &str) -> Option<PathBuf> {
     safe.then(|| root.join(rel))
 }
 
-/// Every `.rnote-tmp-*` file in the vault, for recovery to delete.
+#[cfg(test)]
 pub fn temp_files(root: &Path) -> Vec<PathBuf> {
     named_files(root, |name| name.starts_with(TMP_PREFIX))
 }

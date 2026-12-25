@@ -25,6 +25,8 @@ use crate::rules::{Judged, RuleSet, Rules, Ruling};
 use crate::stamp::Stamps;
 use crate::store::Store;
 use crate::vault::{self, FileMeta, LARGE_FILE, MOVE_PREFIX, TMP_PREFIX};
+#[cfg(test)]
+use crate::write_tests::step;
 use crate::{Error, Result};
 
 /// Records younger than this always stay.
@@ -172,6 +174,15 @@ pub struct Vault {
     pub(crate) stamps: Stamps,
 }
 
+enum Stage {
+    Empty,
+    Discard,
+    Taken,
+    Exchanged(Hash),
+    Truncated,
+    Installed,
+}
+
 fn conflict(path: &str, why: &str) -> Error {
     Error::Conflict(format!("{path}: {why}"))
 }
@@ -268,6 +279,10 @@ impl Vault {
     }
 
     fn hash_exact(&self, rel: &str) -> Result<Option<Hash>> {
+        #[cfg(test)]
+        if name_of(rel).starts_with(MOVE_PREFIX) {
+            crate::write_tests::STAGE_HASHES.set(crate::write_tests::STAGE_HASHES.get() + 1);
+        }
         Ok(self.read_exact(rel)?.map(|d| d.hash))
     }
 
@@ -390,33 +405,91 @@ impl Vault {
     }
 
     pub(crate) fn restore_staged(&self, staged: &Path, rel: &str) -> Result<String> {
+        self.place_staged(staged, rel, 0)
+    }
+
+    pub(crate) fn place_staged(&self, staged: &Path, rel: &str, mut n: usize) -> Result<String> {
         let stem = rel
             .trim_end_matches(['.', ' '])
             .rsplit_once('.')
             .filter(|(_, ext)| !ext.contains('/'))
             .map_or(rel, |(stem, _)| stem);
-        let mut to = rel.to_owned();
-        let mut n = 1;
         loop {
+            let to = if n == 0 {
+                rel.to_owned()
+            } else {
+                format!("{stem} (recovered {n}){}", &rel[stem.len()..])
+            };
             match fsutil::rename_synced(staged, &self.full(&to)?, true) {
                 Ok(()) => return Ok(to),
-                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    to = format!("{stem} (recovered {n}){}", &rel[stem.len()..]);
-                    n += 1;
-                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => n += 1,
                 Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    fn with_stage(
+        &self,
+        rel: &str,
+        id: i64,
+        change: impl FnOnce(&str, &Path, &mut Stage) -> Result<()>,
+    ) -> Result<()> {
+        #[cfg(test)]
+        step();
+        let name = self.stage_path(rel, id)?;
+        #[cfg(test)]
+        step();
+        let staged = self.full_any(&name)?;
+        let mut state = Stage::Empty;
+        let Err(error) = change(&name, &staged, &mut state) else {
+            return Ok(());
+        };
+        match state {
+            Stage::Empty => {}
+            Stage::Discard => fsutil::remove_synced(&staged)?,
+            Stage::Taken if staged.try_exists()? => {
+                self.restore_staged(&staged, rel)?;
+            }
+            Stage::Exchanged(new) => self.undo_exchange(rel, &name, new)?,
+            Stage::Truncated => {
+                self.place_staged(&staged, rel, 1)?;
+                self.finish(id, State::Kept, || self.reindex(rel))?;
+                return Err(error);
+            }
+            // A rename or unlink may have landed before its folder sync failed.
+            Stage::Taken | Stage::Installed => return Err(error),
+        }
+        self.history.drop_record(id)?;
+        Err(error)
+    }
+
+    fn checked_meta(&self, rel: &str, expect: Hash, why: &str) -> Result<(fs::File, fs::Metadata)> {
+        let f = open_in_vault(&self.root, rel).map_err(|_| conflict(rel, why))?;
+        #[cfg(test)]
+        if crate::write_tests::RENAME_OPEN.replace(false) {
+            let full = self.full(rel)?;
+            fs::rename(&full, full.with_file_name("A.md"))?;
+            #[cfg(not(target_os = "macos"))]
+            crate::write_tests::CHECK_NAME.set(true);
+        }
+        let seen = f.metadata()?;
+        if (!fsutil::has_name(&f, name_of(rel).as_ref()) && !self.exists_exact(rel)?)
+            || rnote_core::hash_reader(&f, &mut [0; 8192])? != expect
+        {
+            return Err(conflict(rel, why));
+        }
+        Ok((f, seen))
     }
 
     fn take_checked(
         &self,
         rel: &str,
         stage: &str,
-        id: i64,
+        state: &mut Stage,
+        seen: &fs::Metadata,
         expect: Hash,
         why: &str,
-    ) -> Result<PathBuf> {
+    ) -> Result<()> {
         let full = self.full(rel)?;
         let staged = self.full_any(stage)?;
         #[cfg(test)]
@@ -424,23 +497,28 @@ impl Vault {
             action(&full);
         }
         if let Err(e) = fsutil::rename_noreplace(&full, &staged) {
-            self.history.drop_record(id)?;
             return match e.kind() {
                 io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists => Err(conflict(rel, why)),
                 _ => Err(e.into()),
             };
         }
+        *state = Stage::Taken;
+        #[cfg(test)]
+        step();
         sync_dir(parent(&full))?;
+        #[cfg(test)]
+        step();
         #[cfg(test)]
         if let Some(action) = crate::write_tests::AFTER_STAGE.take() {
             action(&full);
         }
-        if self.hash_exact(stage).ok().flatten() != Some(expect) {
-            self.restore_staged(&staged, rel)?;
-            self.history.drop_record(id)?;
+        let m = fs::symlink_metadata(&staged)?;
+        if (m.dev(), m.ino(), FileMeta::of(&m)) != (seen.dev(), seen.ino(), FileMeta::of(seen))
+            && self.hash_exact(stage)? != Some(expect)
+        {
             return Err(conflict(rel, why));
         }
-        Ok(staged)
+        Ok(())
     }
 
     pub(crate) fn undo_exchange(&self, rel: &str, stage: &str, new: Hash) -> Result<()> {
@@ -500,105 +578,113 @@ impl Vault {
             writer: &who.writer,
             reason: who.reason.as_deref(),
         })?;
-        let stage = self.stage_path(rel, id)?;
-        let staged = self.full_any(&stage)?;
         let tmp = parent(&full).join(format!("{TMP_PREFIX}{id}"));
-        fsutil::write_new(&tmp, new)?;
-        fsutil::copy_attrs(&full, &tmp)?;
-        fs::File::open(&tmp)?.sync_all()?;
+        let mut temp_live = false;
         let why = "the note changed during the write";
-        let same = open_in_vault(&self.root, rel)
-            .ok()
-            .filter(|f| rnote_core::hash_reader(f, &mut [0; 8192]).is_ok_and(|h| h == expect));
-        let Some(f) = same else {
-            fs::remove_file(&tmp)?;
-            self.history.drop_record(id)?;
-            return Err(conflict(rel, why));
+        let missing = |e: io::Error| match e.kind() {
+            io::ErrorKind::NotFound => conflict(rel, why),
+            _ => e.into(),
         };
-        let seen = f.metadata()?;
-        if let Err(e) = fsutil::rename_noreplace(&tmp, &staged) {
-            fsutil::remove_synced(&tmp)?;
-            self.history.drop_record(id)?;
-            return Err(e.into());
-        }
-        let cancel = |e: io::Error| -> Result<i64> {
-            fsutil::remove_synced(&staged)?;
-            self.history.drop_record(id)?;
-            if e.kind() == io::ErrorKind::NotFound {
-                return Err(conflict(rel, why));
-            }
-            Err(e.into())
-        };
-        #[cfg(test)]
-        if let Some(action) = crate::write_tests::AFTER_CHECK.take() {
-            action(&full);
-        }
-        if seen.nlink() > 1 {
-            sync_dir(parent(&full))?;
-            let mut w = match fs::OpenOptions::new()
-                .write(true)
-                .custom_flags(libc::O_NOFOLLOW)
-                .open(&full)
-            {
-                Ok(file) => file,
-                Err(e) => return cancel(e),
-            };
-            let m = w.metadata()?;
-            if (m.dev(), m.ino()) != (seen.dev(), seen.ino())
-                || self.hash_exact(rel)? != Some(expect)
-            {
-                fsutil::remove_synced(&staged)?;
-                self.history.drop_record(id)?;
-                return Err(conflict(rel, "the note was replaced during the write"));
-            }
-            w.set_len(0)?;
+        let result = self.with_stage(rel, id, |stage, staged, state| {
+            fsutil::write_new(&tmp, new)?;
             #[cfg(test)]
-            assert!(
-                !crate::write_tests::STOP_AFTER_TRUNCATE.replace(false),
-                "simulated crash"
-            );
-            w.write_all(new)?;
-            w.sync_all()?;
-            if self.hash_exact(rel)? != Some(new_hash) {
-                self.restore_staged(&staged, rel)?;
-                self.finish(id, State::Kept, || self.reindex(rel))?;
-                return Err(conflict(rel, why));
+            step();
+            temp_live = true;
+            fsutil::copy_attrs(&full, &tmp)?;
+            fs::File::open(&tmp)?.sync_all()?;
+            let (_open, seen) = self.checked_meta(rel, expect, why)?;
+            #[cfg(test)]
+            step();
+            fsutil::rename_noreplace(&tmp, staged)?;
+            temp_live = false;
+            *state = Stage::Discard;
+            #[cfg(test)]
+            step();
+            #[cfg(test)]
+            if let Some(action) = crate::write_tests::AFTER_CHECK.take() {
+                action(&full);
             }
-        } else {
-            match fsutil::exchange(&staged, &full) {
-                Ok(true) => {
-                    sync_dir(parent(&full))?;
-                    #[cfg(test)]
-                    if let Some(action) = crate::write_tests::AFTER_STAGE.take() {
-                        action(&full);
-                    }
-                    if self.hash_exact(&stage).ok().flatten() != Some(expect) {
-                        self.undo_exchange(rel, &stage, new_hash)?;
-                        self.history.drop_record(id)?;
+            if seen.nlink() > 1 {
+                sync_dir(parent(&full))?;
+                let mut w = fs::OpenOptions::new()
+                    .write(true)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(&full)
+                    .map_err(missing)?;
+                let m = w.metadata()?;
+                if (m.dev(), m.ino()) != (seen.dev(), seen.ino())
+                    || self.hash_exact(rel)? != Some(expect)
+                {
+                    return Err(conflict(rel, "the note was replaced during the write"));
+                }
+                w.set_len(0)?;
+                *state = Stage::Truncated;
+                #[cfg(test)]
+                step();
+                #[cfg(test)]
+                assert!(
+                    !crate::write_tests::STOP_AFTER_TRUNCATE.replace(false),
+                    "simulated crash"
+                );
+                #[cfg(test)]
+                if crate::write_tests::FAIL_AFTER_TRUNCATE.replace(false) {
+                    return Err(io::Error::from_raw_os_error(libc::ENOSPC).into());
+                }
+                w.write_all(new)?;
+                #[cfg(test)]
+                step();
+                w.sync_all()?;
+                if self.hash_exact(rel)? != Some(new_hash) {
+                    return Err(conflict(rel, why));
+                }
+            } else if fsutil::exchange(staged, &full).map_err(missing)? {
+                *state = Stage::Exchanged(new_hash);
+                #[cfg(test)]
+                step();
+                sync_dir(parent(&full))?;
+                #[cfg(test)]
+                step();
+                #[cfg(test)]
+                if let Some(action) = crate::write_tests::AFTER_STAGE.take() {
+                    action(&full);
+                }
+                if self.hash_exact(stage)? != Some(expect) {
+                    return Err(conflict(rel, why));
+                }
+            } else {
+                fsutil::rename_noreplace(staged, &tmp)?;
+                #[cfg(test)]
+                step();
+                temp_live = true;
+                *state = Stage::Empty;
+                self.take_checked(rel, stage, state, &seen, expect, why)?;
+                if let Err(e) = fsutil::rename_noreplace(&tmp, &full) {
+                    if e.kind() == io::ErrorKind::AlreadyExists {
+                        if self.store.get(&expect).is_ok()
+                            && self.hash_exact(stage)? == Some(expect)
+                        {
+                            *state = Stage::Discard;
+                        }
                         return Err(conflict(rel, why));
                     }
+                    return Err(e.into());
                 }
-                Ok(false) => {
-                    fsutil::rename_noreplace(&staged, &tmp)?;
-                    if let Err(e) = self.take_checked(rel, &stage, id, expect, why) {
-                        fsutil::remove_synced(&tmp)?;
-                        return Err(e);
-                    }
-                    if let Err(e) = fsutil::rename_noreplace(&tmp, &full) {
-                        self.restore_staged(&staged, rel)?;
-                        fsutil::remove_synced(&tmp)?;
-                        self.history.drop_record(id)?;
-                        if e.kind() == io::ErrorKind::AlreadyExists {
-                            return Err(conflict(rel, why));
-                        }
-                        return Err(e.into());
-                    }
-                    sync_dir(parent(&full))?;
-                }
-                Err(e) => return cancel(e),
+                temp_live = false;
+                *state = Stage::Installed;
+                #[cfg(test)]
+                step();
+                sync_dir(parent(&full))?;
             }
+            *state = Stage::Installed;
+            self.commit_part(rel, expect, new_hash)?;
+            #[cfg(test)]
+            step();
+            Ok(fsutil::remove_synced(staged)?)
+        });
+        if temp_live {
+            fsutil::remove_synced(&tmp)?;
         }
-        fsutil::remove_synced(&staged)?;
+        result?;
         if who.agent_name().is_some() || who.reason.is_some() {
             self.stamps.forget(rel);
         }
@@ -671,19 +757,12 @@ impl Vault {
             writer: &who.writer,
             reason: who.reason.as_deref(),
         })?;
-        if self.hash_exact(rel)? != Some(cur.hash) {
-            self.history.drop_record(id)?;
-            return Err(conflict(rel, "the note changed during the delete"));
-        }
-        let stage = self.stage_path(rel, id)?;
-        let staged = self.take_checked(
-            rel,
-            &stage,
-            id,
-            cur.hash,
-            "the note changed during the delete",
-        )?;
-        fsutil::remove_synced(&staged)?;
+        self.with_stage(rel, id, |stage, staged, state| {
+            let why = "the note changed during the delete";
+            let (_open, seen) = self.checked_meta(rel, cur.hash, why)?;
+            self.take_checked(rel, stage, state, &seen, cur.hash, why)?;
+            Ok(fsutil::remove_synced(staged)?)
+        })?;
         self.stamps.forget(rel);
         self.finish(id, State::Done, || self.index.remove(&[rel.to_string()]))?;
         Ok(id)
@@ -698,7 +777,8 @@ impl Vault {
         group: Option<i64>,
         who: &Who,
     ) -> Result<i64> {
-        let (src, dst) = (self.full(from)?, self.full(to)?);
+        self.full(from)?;
+        let dst = self.full(to)?;
         let cur = self
             .read_exact(from)?
             .ok_or_else(|| Error::NotFound(from.to_string()))?;
@@ -728,30 +808,17 @@ impl Vault {
         if !case_only {
             self.make_dirs(&dst)?;
         }
-        if self.hash_exact(from)? != Some(cur.hash) {
-            self.history.drop_record(id)?;
-            return Err(conflict(from, "the file changed during the move"));
-        }
-        let stage = self.stage_path(from, id)?;
-        let staged = self.take_checked(
-            from,
-            &stage,
-            id,
-            cur.hash,
-            "the file changed during the move",
-        )?;
-        if let Err(e) = fsutil::rename_noreplace(&staged, &dst) {
-            self.restore_staged(&staged, from)?;
-            self.history.drop_record(id)?;
-            if e.kind() == io::ErrorKind::AlreadyExists {
-                return Err(conflict(to, "a file with this name exists"));
+        self.with_stage(from, id, |stage, staged, state| {
+            let why = "the file changed during the move";
+            let (_open, seen) = self.checked_meta(from, cur.hash, why)?;
+            self.take_checked(from, stage, state, &seen, cur.hash, why)?;
+            match fsutil::rename_synced(staged, &dst, true) {
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    Err(conflict(to, "a file with this name exists"))
+                }
+                other => Ok(other?),
             }
-            return Err(e.into());
-        }
-        sync_dir(parent(&dst))?;
-        if parent(&src) != parent(&dst) {
-            sync_dir(parent(&src))?;
-        }
+        })?;
         self.finish(id, State::Done, || {
             self.index.remove(&[from.to_string()])?;
             self.reindex(to)
@@ -764,8 +831,14 @@ impl Vault {
     /// update still publishes: the change landed, and `observe` later fixes the
     /// index without a second record.
     fn finish(&self, id: i64, s: State, index: impl FnOnce() -> Result<()>) -> Result<()> {
+        #[cfg(test)]
+        step();
         self.history.set_state_quiet(id, s)?;
+        #[cfg(test)]
+        step();
         let r = index();
+        #[cfg(test)]
+        step();
         self.history.publish()?;
         r
     }

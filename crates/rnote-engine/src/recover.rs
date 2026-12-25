@@ -68,17 +68,38 @@ impl Vault {
         let at = self.at(&r.path);
         let parent = r.parent.map(At::Text);
         let new = r.new.map(At::Text);
+        // Only the fallback takes the original away while the new file is still waiting.
+        let waiting = r.kind == Kind::Write
+            && at == At::Gone
+            && staged
+                .with_file_name(format!("{}{}", vault::TMP_PREFIX, r.id))
+                .try_exists()?;
         match r.kind {
             Kind::Write if Some(held) == new || Some(held) == parent => {
-                if Some(at) == new || Some(at) == parent {
+                if waiting {
+                    self.restore_staged(&staged, &r.path)?;
+                } else if Some(at) == new
+                    || Some(at) == parent
+                    || matches!(held, At::Text(h) if self.store.get(&h).is_ok())
+                {
                     self.make_durable(r)?;
                     fsutil::remove_synced(&staged)?;
                 } else {
                     // This can be the only complete copy of a hard-linked note.
-                    self.restore_staged(&staged, &r.path)?;
+                    self.place_staged(&staged, &r.path, 1)?;
                 }
             }
             Kind::Delete if Some(held) == parent && at == At::Gone => {
+                fsutil::remove_synced(&staged)?;
+            }
+            Kind::Move
+                if at == At::Gone
+                    && Some(held) == parent
+                    && r.path2
+                        .as_deref()
+                        .is_some_and(|to| Some(self.at(to)) == new) =>
+            {
+                self.make_durable(r)?;
                 fsutil::remove_synced(&staged)?;
             }
             Kind::Move
@@ -86,7 +107,9 @@ impl Vault {
                     && at == At::Gone
                     && r.path2.as_deref().is_some_and(|to| self.at(to) == At::Gone) => {}
             _ => {
-                if let (Kind::Write, Some(h)) = (r.kind, r.new) {
+                if r.kind == Kind::Write && at == At::Gone && !waiting {
+                    self.place_staged(&staged, &r.path, 1)?;
+                } else if let (Kind::Write, Some(h)) = (r.kind, r.new) {
                     self.undo_exchange(&r.path, tmp, h)?;
                 } else {
                     self.restore_staged(&staged, &r.path)?;
@@ -99,6 +122,13 @@ impl Vault {
     }
 
     fn settle(&self, r: &Record) -> Result<Outcome> {
+        if r.kind == Kind::Move
+            && let Some((rel, tmp)) = self.relocated_stage(r)
+        {
+            let to = self.restore_staged(&self.full_any(&tmp)?, &rel)?;
+            self.observe_locked(&to)?;
+            return Ok(Outcome::Abort);
+        }
         if self.settle_stage(r)? {
             return Ok(Outcome::Drop);
         }
@@ -120,7 +150,17 @@ impl Vault {
                     Outcome::Done
                 } else if at == At::Gone && Some(tmp) == new && dst == At::Gone {
                     let t = r.tmp.as_deref().unwrap_or_default();
-                    fsutil::rename_synced(&self.full_any(t)?, &self.full(to)?, true)?;
+                    let staged = self.full_any(t)?;
+                    let moved = self
+                        .full(to)
+                        .and_then(|dst| Ok(fsutil::rename_synced(&staged, &dst, true)?));
+                    if let Err(e) = moved {
+                        if !staged.try_exists()? {
+                            return Err(e);
+                        }
+                        self.restore_staged(&staged, &r.path)?;
+                        return Ok(Outcome::Abort);
+                    }
                     Outcome::Done
                 } else if Some(at) == new && dst == At::Gone && tmp == At::Gone {
                     Outcome::Drop
@@ -153,13 +193,31 @@ impl Vault {
     pub fn recover(&self) -> Result<Recovered> {
         let _w = self.lock();
         let mut rep = Recovered::default();
-        let mut touched = BTreeSet::new();
+        let mut claimed = BTreeSet::new();
         for r in self.history.pending()? {
-            touched.insert(r.path.clone());
-            touched.extend(r.path2.clone());
-            match self.settle(&r)? {
+            claimed.insert(format!("{}{}", vault::MOVE_PREFIX, r.id));
+            if let Some(tmp) = &r.tmp {
+                claimed.insert(tmp.rsplit('/').next().unwrap_or(tmp).to_owned());
+            }
+            let outcome = self
+                .settle(&r)
+                .and_then(|outcome| {
+                    if matches!(outcome, Outcome::Done) {
+                        self.make_durable(&r)?;
+                    }
+                    for p in std::iter::once(&r.path).chain(r.path2.iter()) {
+                        if vault::join(&self.root, p).is_some() && !vault::is_ignored(p) {
+                            self.reindex(p)?;
+                        }
+                    }
+                    Ok(outcome)
+                })
+                .unwrap_or_else(|e| {
+                    eprintln!("rnote-engine: keeping change {}: {e}", r.id);
+                    Outcome::Keep
+                });
+            match outcome {
                 Outcome::Done => {
-                    self.make_durable(&r)?;
                     self.history.set_state(r.id, State::Done)?;
                     rep.done.push(r.id);
                 }
@@ -169,8 +227,10 @@ impl Vault {
                 }
                 Outcome::Keep => {
                     // Save the third text, so the owner can restore any side.
-                    if let Ok(Some(d)) = self.read_exact(&r.path) {
-                        self.snap(&d.bytes)?;
+                    if let Ok(Some(d)) = self.read_exact(&r.path)
+                        && let Err(e) = self.snap(&d.bytes)
+                    {
+                        eprintln!("rnote-engine: snapshot of {}: {e}", r.path);
                     }
                     self.history.set_state(r.id, State::Kept)?;
                     rep.kept.push(r.id);
@@ -184,16 +244,28 @@ impl Vault {
         let replay = self.recover_renames()?;
         rep.relinked = replay.relinked;
         rep.rename_missing = replay.missing;
-        for t in vault::temp_files(&self.root) {
-            std::fs::remove_file(&t)?;
-            if let Some(dir) = t.parent() {
-                fsutil::sync_dir(dir)?;
-            }
-            rep.temp_removed += 1;
-        }
-        for p in touched {
-            if vault::join(&self.root, &p).is_some() && !vault::is_ignored(&p) {
-                self.reindex(&p)?;
+        let sealing = self.purge_pending();
+        for t in vault::named_files(&self.root, |n| {
+            n.starts_with(vault::TMP_PREFIX)
+                || (!sealing && n.starts_with(vault::MOVE_PREFIX) && !claimed.contains(n))
+        }) {
+            let name = t.file_name().unwrap_or_default().to_string_lossy();
+            if name.starts_with(vault::TMP_PREFIX) {
+                fsutil::remove_synced(&t)?;
+                rep.temp_removed += 1;
+            } else if let Ok(rel) = t.strip_prefix(&self.root) {
+                let dest = if name.ends_with(".enc") {
+                    "Recovered.md.enc"
+                } else {
+                    "Recovered.md"
+                };
+                if let Some(path) = rel.with_file_name(dest).to_str()
+                    && let Err(e) = self
+                        .restore_staged(&t, path)
+                        .and_then(|to| self.reindex(&to))
+                {
+                    eprintln!("rnote-engine: cannot restore {}: {e}", t.display());
+                }
             }
         }
         Ok(rep)
