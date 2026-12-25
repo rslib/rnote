@@ -174,9 +174,18 @@ struct CodeGrant {
     always: bool,
     /// The versions that may run, oldest first.
     hashes: Vec<String>,
+    /// How often the user took the answers back.
+    revoked: u64,
 }
 
 type CodeGrants = BTreeMap<String, CodeGrant>;
+
+/// A moment of the answers for one vault, for [`CodeTrust::follow`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Since {
+    epoch: u64,
+    revoked: u64,
+}
 
 /// Which code of which vault may run. Code that is not here does not run.
 #[derive(Debug, Clone, Default)]
@@ -210,14 +219,17 @@ impl CodeTrust {
         let Ok(key) = vault_key(vault_root) else {
             return false;
         };
-        let grant = match &self.store {
-            Some(store) => store.load::<CodeGrants>().unwrap_or_default().remove(&key),
-            None => self.session.lock().unwrap().get(&key).cloned(),
-        };
-        grant.is_some_and(|g| {
+        self.grant(&key).ok().flatten().is_some_and(|g| {
             let mut codes = codes.iter().map(Hash::to_string);
             g.always || codes.any(|code| g.hashes.contains(&code))
         })
+    }
+
+    fn grant(&self, key: &str) -> Result<Option<CodeGrant>, ExtError> {
+        match &self.store {
+            Some(store) => Ok(store.load::<CodeGrants>()?.remove(key)),
+            None => Ok(self.session.lock().unwrap().get(key).cloned()),
+        }
     }
 
     /// Allows the version `code`.
@@ -225,28 +237,36 @@ impl CodeTrust {
         self.allow_when(vault_root, code, |_| true)
     }
 
-    /// The number that `follow` takes.
+    /// The number that `since` takes.
     pub fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::SeqCst)
     }
 
-    /// Makes each `follow` with an older `epoch` do nothing.
+    /// Makes each `follow` from before do nothing.
     pub fn end_epoch(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// What `follow` takes. It must come before the read of the code and of the answers.
+    pub fn since(&self, vault_root: &Path, epoch: u64) -> Result<Since, ExtError> {
+        let grant = self.grant(&vault_key(vault_root)?)?;
+        let revoked = grant.map_or(0, |g| g.revoked);
+        Ok(Since { epoch, revoked })
+    }
+
     /// Allows `code` when one of `from` is still allowed. With no `from`, the user allowed it.
-    /// Does nothing when the answers were taken back after `epoch`.
+    /// Does nothing when this app or another one took the answers back after `since`.
     pub fn follow(
         &self,
         vault_root: &Path,
         code: &Hash,
         from: Option<&[Hash]>,
-        epoch: u64,
+        since: Since,
     ) -> Result<(), ExtError> {
         self.allow_when(vault_root, code, |g| {
             let is_there = |h: &Hash| g.hashes.contains(&h.to_string());
-            self.epoch() == epoch && from.is_none_or(|from| from.iter().any(is_there))
+            let same = self.epoch() == since.epoch && g.revoked == since.revoked;
+            same && from.is_none_or(|from| from.iter().any(is_there))
         })
     }
 
@@ -277,7 +297,12 @@ impl CodeTrust {
     /// Takes back every answer for the vault.
     pub fn revoke(&self, vault_root: &Path) -> Result<(), ExtError> {
         self.end_epoch();
-        self.change(vault_root, |g| *g = CodeGrant::default())
+        self.change(vault_root, |g| {
+            *g = CodeGrant {
+                revoked: g.revoked.wrapping_add(1),
+                ..CodeGrant::default()
+            }
+        })
     }
 
     fn change(
@@ -498,21 +523,36 @@ mod tests {
         let [first, edit, typed] = [1u8, 2, 3].map(|i| rnote_core::hash(&[i]));
         let (ours, other_app) = (open(), open());
         let root = vault.path();
+        let now = |trust: &CodeTrust| trust.since(root, trust.epoch()).unwrap();
         ours.allow(root, &first).unwrap();
-        ours.follow(root, &edit, Some(&[first]), ours.epoch())
+        ours.follow(root, &edit, Some(&[first]), now(&ours))
             .unwrap();
         assert!(ours.allows(root, &edit));
 
         other_app.revoke(root).unwrap();
-        ours.follow(root, &edit, Some(&[first]), ours.epoch())
+        ours.follow(root, &edit, Some(&[first]), now(&ours))
             .unwrap();
         assert!(!ours.allows(root, &edit), "another app took it back");
 
-        let before = ours.epoch();
+        let before = now(&ours);
         ours.revoke(root).unwrap();
         ours.follow(root, &typed, None, before).unwrap();
         assert!(!ours.allows(root, &typed), "this app took it back");
-        ours.follow(root, &typed, None, ours.epoch()).unwrap();
+        ours.follow(root, &typed, None, now(&ours)).unwrap();
         assert!(ours.allows(root, &typed));
+
+        // Also in a vault with no answer yet.
+        let new = tempfile::tempdir().unwrap();
+        let before = ours.since(new.path(), ours.epoch()).unwrap();
+        other_app.revoke(new.path()).unwrap();
+        ours.follow(new.path(), &first, None, before).unwrap();
+        assert!(!ours.allows(new.path(), &first), "another app took it back");
+        let now = ours.since(new.path(), ours.epoch()).unwrap();
+        ours.follow(new.path(), &first, None, now).unwrap();
+        ours.follow(new.path(), &edit, Some(&[first]), now).unwrap();
+        ours.follow(new.path(), &typed, Some(&[typed]), now)
+            .unwrap();
+        assert!(ours.allows(new.path(), &edit));
+        assert!(!ours.allows(new.path(), &typed));
     }
 }

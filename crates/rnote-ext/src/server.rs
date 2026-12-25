@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
 use rnote_client::script::{
-    Call, CanvasAct, ExtError, ExtManifest, ExtUiCommand, FromScript, HttpRequest, HttpResponse,
-    ScriptState, ToScript, WorkspaceAction, read_line, validate_vault_path,
-    validate_workspace_action, write_lines,
+    Call, CanvasAct, ConfigAnswer, ConfigChange, ExtError, ExtManifest, ExtUiCommand, FromScript,
+    HttpRequest, HttpResponse, ScriptState, ToScript, WorkspaceAction, read_line,
+    validate_vault_path, validate_workspace_action, write_lines,
 };
 use rnote_client::trust::{CodeTrust, TrustStore};
 use rnote_core::Hash;
@@ -20,6 +20,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::canvas::CanvasRuntime;
+use crate::change::change_config;
 use crate::discover::{
     DiscoveredExtensions, discover_extensions, ensure_user_ext_types, ensure_vault_ext_types,
 };
@@ -73,6 +74,8 @@ enum Ask {
     Files,
     /// The answers of the user changed.
     Trust,
+    /// The app wrote a config.
+    Written,
     Reload,
 }
 
@@ -116,6 +119,8 @@ struct Shared {
     stale: Notify,
     /// The last stamp after a save of the owner failed, and the windows know it.
     stamp_failed: AtomicBool,
+    /// One change of a config at a time.
+    changing: Mutex<()>,
 }
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -139,6 +144,7 @@ impl Server {
             asks,
             stale: Notify::new(),
             stamp_failed: AtomicBool::new(false),
+            changing: Mutex::default(),
         });
         let mut tasks = JoinSet::new();
         tasks.spawn(shared.clone().load_all(asked));
@@ -259,7 +265,7 @@ impl Shared {
         };
         let force = match ask {
             Ask::Files => found.global > 0,
-            Ask::Trust => false,
+            Ask::Trust | Ask::Written => false,
             Ask::Reload => true,
         };
         let was_waiting = self.state.borrow().as_ref().and_then(|s| s.waiting);
@@ -449,6 +455,14 @@ impl Shared {
                         });
                     }));
                 }
+                Ok(Some(ToScript::ChangeConfig { id, change })) => {
+                    let (shared, send) = (self.clone(), send.clone());
+                    // A window that closes must not stop it halfway.
+                    tokio::task::spawn_blocking(move || {
+                        let result = shared.change_config(&change);
+                        let _ = send.send(FromScript::Answer { id, result });
+                    });
+                }
                 Ok(Some(ToScript::Window { note, state })) => {
                     if let Some(window) = lock(&self.windows).get_mut(&id) {
                         (window.note, window.state) = (note, state);
@@ -529,6 +543,18 @@ impl Shared {
             self.tell_all(ExtUiCommand::Refresh);
             tokio::time::sleep(REFRESH).await;
         }
+    }
+
+    fn change_config(&self, change: &ConfigChange) -> Result<Value, ExtError> {
+        let _one = lock(&self.changing);
+        let answer = match change_config(&self.config, change) {
+            Ok(hash) => {
+                let _ = self.asks.send(Ask::Written);
+                ConfigAnswer::Written { hash }
+            }
+            Err(why) => ConfigAnswer::Refused { why },
+        };
+        serde_json::to_value(answer).map_err(|e| ExtError::Output(e.to_string()))
     }
 
     fn tell_all(&self, command: ExtUiCommand) {

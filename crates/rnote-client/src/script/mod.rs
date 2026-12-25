@@ -2,6 +2,8 @@
 //! needs to talk to it.
 
 mod client;
+pub mod config_edit;
+pub mod lex;
 pub mod theme;
 mod types;
 mod wire;

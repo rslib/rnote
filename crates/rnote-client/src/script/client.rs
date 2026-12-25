@@ -19,7 +19,10 @@ use super::types::{
     DailyNoteSpec, ExtError, ExtUiCommand, PointerEvent, Proposal, ProposedFile, Saved,
     SurfaceKind, UiNode, Verdict,
 };
-use super::wire::{Call, CanvasAct, CanvasEvent, DrawAsk, FromScript, ScriptState, ToScript};
+use super::wire::{
+    Call, CanvasAct, CanvasEvent, ConfigAnswer, ConfigChange, DrawAsk, FromScript, ScriptState,
+    ToScript,
+};
 
 /// Buffer capacity kept between lines, so one large plot does not pin its memory.
 const KEEP_BUF: usize = 64 * 1024;
@@ -165,9 +168,31 @@ impl Script {
         &self,
         call: Call,
     ) -> impl Future<Output = Result<T, ExtError>> + Send + use<T> {
-        let id = self.waiting.next.fetch_add(1, Ordering::Relaxed);
+        let id = self.next_id();
+        self.ask(id, ToScript::Call { id, call })
+    }
+
+    /// Writes a changed `config.ts` and loads it. Only for a click of the owner.
+    pub fn change_config(
+        &self,
+        change: ConfigChange,
+    ) -> impl Future<Output = Result<ConfigAnswer, ExtError>> + Send + use<> {
+        let id = self.next_id();
+        self.ask(id, ToScript::ChangeConfig { id, change })
+    }
+
+    fn next_id(&self) -> u64 {
+        self.waiting.next.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Sends `what`, whose answer has the same `id`.
+    fn ask<T: DeserializeOwned>(
+        &self,
+        id: u64,
+        what: ToScript,
+    ) -> impl Future<Output = Result<T, ExtError>> + Send + use<T> {
         let answer = self.waiting.calls.add(id);
-        self.tell(ToScript::Call { id, call });
+        self.tell(what);
         async move {
             let value = answer.await.map_err(|_| gone())??;
             serde_json::from_value(value).map_err(|e| ExtError::Output(e.to_string()))
@@ -349,7 +374,7 @@ impl Script {
         run: u64,
         ask: DrawAsk,
     ) -> impl Future<Output = Option<Drawing>> + Send + use<> {
-        let id = self.waiting.next.fetch_add(1, Ordering::Relaxed);
+        let id = self.next_id();
         let drawing = self.waiting.draws.add(id);
         let act = CanvasAct::Draw { id, ask };
         self.tell(ToScript::Canvas { run, act });

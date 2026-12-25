@@ -115,7 +115,22 @@ pub fn write_file_atomic_in_dir(
     tmp_prefix: &str,
     bytes: &[u8],
 ) -> Result<(), ExtError> {
+    replace_file_in_dir(dir, target, tmp_prefix, bytes, None, || Ok(()))
+}
+
+/// Writes like [`write_file_atomic_in_dir`], with the permissions `mode`. `check` runs when the
+/// new file is complete, and its error keeps the old one.
+#[cfg(unix)]
+pub fn replace_file_in_dir(
+    dir: &std::os::fd::OwnedFd,
+    target: &str,
+    tmp_prefix: &str,
+    bytes: &[u8],
+    mode: Option<u32>,
+    check: impl FnOnce() -> Result<(), ExtError>,
+) -> Result<(), ExtError> {
     use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
 
     if is_symlink_in_dir(dir, target).map_err(|e| ExtError::Io(e.to_string()))? {
         return Err(ExtError::Security(format!("refusing symlink at {target}")));
@@ -140,8 +155,13 @@ pub fn write_file_atomic_in_dir(
 
     let res = file
         .write_all(bytes)
+        .and_then(|()| match mode {
+            Some(mode) => file.set_permissions(fs::Permissions::from_mode(mode)),
+            None => Ok(()),
+        })
         .and_then(|()| file.sync_all())
-        .map_err(|e| ExtError::Io(e.to_string()));
+        .map_err(|e| ExtError::Io(e.to_string()))
+        .and_then(|()| check());
     drop(file);
     if let Err(err) = res {
         unsafe { libc::unlinkat(dir.as_raw_fd(), c_tmp.as_ptr(), 0) };
@@ -392,5 +412,22 @@ mod tests {
         assert!(open_in_vault(d.path(), "ld/secret.md").is_err());
         assert!(open_in_vault(d.path(), "f").is_err());
         assert!(open_in_vault(d.path(), "../x").is_err());
+    }
+
+    #[test]
+    fn a_failed_check_keeps_the_old_file_and_leaves_no_other() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let d = tempfile::tempdir().unwrap();
+        let dir = std::os::fd::OwnedFd::from(File::open(d.path()).unwrap());
+        fs::write(d.path().join("a"), "old").unwrap();
+        let stop = || Err(ExtError::Host("stop".into()));
+        assert!(replace_file_in_dir(&dir, "a", "t", b"new", None, stop).is_err());
+        assert_eq!(fs::read_to_string(d.path().join("a")).unwrap(), "old");
+        replace_file_in_dir(&dir, "a", "t", b"new", Some(0o640), || Ok(())).unwrap();
+        assert_eq!(fs::read_to_string(d.path().join("a")).unwrap(), "new");
+        let mode = fs::metadata(d.path().join("a")).unwrap().permissions();
+        assert_eq!(mode.mode() & 0o777, 0o640);
+        assert_eq!(fs::read_dir(d.path()).unwrap().count(), 1);
     }
 }

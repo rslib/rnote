@@ -7,9 +7,10 @@ use std::time::Duration;
 
 use rnote_client::trust::{CodeTrust, TrustStore};
 use rnote_ext::{
-    CanvasAct, CanvasEvent, ChangeAction, ExtError, ExtUiCommand, HostFuture, MAX_PANE_ID_BYTES,
-    Proposal, ProposedFile, Script, ScriptEvent, ScriptState, Server, ServerConfig, SurfaceKind,
-    ToScript, UiNode, VaultBackend, WorkspaceAction,
+    CanvasAct, CanvasEvent, ChangeAction, ConfigAnswer, ConfigChange, ConfigScope, ExtError,
+    ExtUiCommand, HostFuture, MAX_PANE_ID_BYTES, Proposal, ProposedFile, Script, ScriptEvent,
+    ScriptState, Server, ServerConfig, SurfaceKind, ToScript, UiNode, VaultBackend,
+    WorkspaceAction, config_edit,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -746,4 +747,73 @@ async fn a_timer_stops_at_once_when_the_answer_is_taken_back() {
         while a.next().await != tick {}
     });
     assert!(quiet.await.is_err());
+}
+
+fn change(scope: ConfigScope, base: Option<&str>, text: String) -> ConfigChange {
+    let base = base.map(|text| rnote_core::hash(text.as_bytes()));
+    ConfigChange { scope, base, text }
+}
+
+#[tokio::test]
+async fn a_changed_setting_loads_at_once() {
+    let mine = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let trust = CodeTrust::new(None);
+    let server = Server::start(ServerConfig {
+        root: vault.path().canonicalize().unwrap(),
+        global_dir: Some(mine.path().join("config")),
+        code: trust.clone(),
+        network: None,
+        vault: Arc::new(Notes::default()),
+    });
+    let p = Program {
+        vault,
+        trust,
+        server,
+    };
+    let mut a = p.open();
+    a.state(|s| s.code.is_none() && s.waiting.is_none()).await;
+
+    // The first setting of a vault with no scripts, when no runtime is there yet.
+    let first = config_edit::set(config_edit::STARTER, "daily.dir", &json!("a")).unwrap();
+    let send = |change| a.script.change_config(change);
+    let answer = send(change(ConfigScope::Vault, None, first.clone())).await;
+    let hash = rnote_core::hash(first.as_bytes());
+    assert_eq!(answer.unwrap(), ConfigAnswer::Written { hash });
+    let dir = |s: &ScriptState| s.manifest.settings.daily_dir.clone();
+    let state = a.state(|s| s.load > 0).await;
+    assert_eq!((dir(&state).as_str(), state.waiting), ("a", None));
+
+    // An old text loses.
+    let second = config_edit::set(&first, "daily.dir", &json!("b")).unwrap();
+    let old = change(ConfigScope::Vault, None, second.clone());
+    let answer = a.script.change_config(old).await.unwrap();
+    assert!(matches!(answer, ConfigAnswer::Refused { .. }));
+    let next = change(ConfigScope::Vault, Some(&first), second.clone());
+    a.script.change_config(next).await.unwrap();
+    a.state(|s| dir(s) == "b").await;
+
+    // The user's own config, and a reset in the vault that shows its value.
+    let own = config_edit::set(config_edit::STARTER, "daily.dir", &json!("mine")).unwrap();
+    let own = change(ConfigScope::Global, None, own);
+    a.script.change_config(own).await.unwrap();
+    let reset = config_edit::unset(&second, "daily.dir").unwrap();
+    let reset = change(ConfigScope::Vault, Some(&second), reset);
+    a.script.change_config(reset).await.unwrap();
+    let state = a.state(|s| dir(s) == "mine").await;
+    assert_eq!((state.waiting, state.notice), (None, None));
+}
+
+#[tokio::test]
+async fn a_change_of_scripts_that_wait_does_not_start_them() {
+    let old = command("one", "");
+    let p = Program::new(&old, false);
+    let mut a = p.open();
+    let waits = a.state(|s| s.waiting.is_some()).await.waiting;
+    let new = config_edit::set(&old, "templates", &json!("t")).unwrap();
+    let new = change(ConfigScope::Vault, Some(&old), new);
+    let answer = a.script.change_config(new).await.unwrap();
+    assert!(matches!(answer, ConfigAnswer::Written { .. }));
+    let state = a.state(|s| s.waiting.is_some() && s.waiting != waits).await;
+    assert_eq!((state.load, state.code), (0, None));
 }

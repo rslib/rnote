@@ -15,6 +15,9 @@ use super::types::{
 pub enum ToScript {
     /// Gets a [`FromScript::Answer`] with the same `id`.
     Call { id: u64, call: Call },
+    /// The owner changed a setting. Gets a [`FromScript::Answer`] with the same `id` and a
+    /// [`ConfigAnswer`]. Only the app sends it.
+    ChangeConfig { id: u64, change: ConfigChange },
     /// The note and the panes that the window shows now.
     Window { note: Option<String>, state: Value },
     /// The answers of the user about this vault changed. With `revoked` its scripts may no
@@ -25,6 +28,32 @@ pub enum ToScript {
     /// `run` goes up when the window starts its canvas blocks anew. An act of a new `run` stops
     /// the blocks of the old one.
     Canvas { run: u64, act: CanvasAct },
+}
+
+/// Which `config.ts` a change is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConfigScope {
+    /// The one in `.rnote`.
+    Vault,
+    /// The user's own one, for all vaults.
+    Global,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfigChange {
+    pub scope: ConfigScope,
+    /// The hash of the bytes that the change starts from. `None` when there was no file.
+    pub base: Option<Hash>,
+    /// The whole new text.
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ConfigAnswer {
+    /// The file has the new text, with this hash. A state comes when it is loaded.
+    Written { hash: Hash },
+    /// The file is as it was. `why` is a sentence for the user.
+    Refused { why: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

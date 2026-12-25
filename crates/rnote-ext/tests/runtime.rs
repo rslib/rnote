@@ -8,7 +8,7 @@ use rnote_ext::{
     CanvasShape, CustomBlockOutput, DailyNoteSpec, ExtError, ExtHost, ExtRuntime, HostFuture,
     HttpRequest, HttpResponse, KeyBindingSpec, ModuleSource, NoopHost, PaneSpec, PanelSide,
     PanelSpec, PointerEvent, RNOTE_DTS, StatusAlign, StatusSpec, SurfaceKind, UiNode, VaultConfig,
-    WorkspaceAction, strip_typescript_module,
+    WorkspaceAction, config_edit, strip_typescript_module,
     theme::{BASES, Kind, Setting, SizeName, TABLE, ThemeCall, ThemeValues},
 };
 use serde_json::{Value, json};
@@ -2205,5 +2205,69 @@ fn the_types_and_the_docs_have_every_name_of_the_theme() {
     }
     for part in [colors + "  }\n", patch + "  }\n"] {
         assert!(RNOTE_DTS.contains(&part), "rnote.d.ts has no\n{part}");
+    }
+}
+
+/// The value of `theme.*`, `daily.*` or a plain setting that the scripts give.
+async fn value_in_use(rt: &ExtRuntime, path: &str) -> Value {
+    let settings = rt.manifest().settings;
+    let text = |s: &str| if s.is_empty() { Value::Null } else { json!(s) };
+    match path {
+        "daily.dir" => text(&settings.daily_dir),
+        "templates" => text(&settings.templates_dir),
+        "attachments" => text(&settings.attachments_dir),
+        _ => {
+            let calls = rt.eval_theme("light", json!({})).await.unwrap();
+            let pointer = path.replacen("theme", "", 1).replace('.', "/");
+            let of = |c: &ThemeCall| c.values.pointer(&pointer).cloned();
+            calls.iter().rev().find_map(of).unwrap_or(Value::Null)
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_edit_of_the_text_gives_the_scripts_the_same_value() {
+    let starts = [
+        config_edit::STARTER,
+        "import { config, theme } from \"rnote\"; export default config(function* () { yield* theme({ base: \"Forest\" }); });",
+        "\u{feff}import type { ThemePatch } from 'rnote'\r\nimport { attachments, config, daily, templates, theme } from 'rnote'\r\n\r\nexport default config(function* () {\r\n\tconst re = /[\"'`]/, a = 1\r\n\tyield* daily(() => ({ path: 'x' }))\r\n\tyield* daily({ dir: 'a', /* , */ 'format': `YYYY` })\r\n\tyield* theme(() => ({ textSize: 11 }))\r\n\tyield* theme({\r\n\t\ttextSize: 1_6, // big\r\n\t\tlight: { page: '#\\x66ff' as const, },\r\n\t} as const)\r\n\tyield* templates('t')\r\n\tyield* attachments((n) => n)\r\n\tyield* attachments('f')\r\n\t// yield* theme({ textSize: 9 })\r\n})",
+    ];
+    let edits = [
+        ("theme.textSize", json!(18.5)),
+        ("theme.light.page", json!("#\"a\\\u{2028}\u{1f600}`${b}")),
+        ("theme.dark.accent", json!("#e08a5c")),
+        ("daily.dir", json!("in/journal")),
+        ("templates", json!("T'")),
+        ("attachments", json!("A")),
+    ];
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    for start in starts {
+        let mut text = start.to_string();
+        for (path, value) in &edits {
+            text = config_edit::set(&text, path, value).unwrap();
+        }
+        rt.reload_from_source(&text, None).await.unwrap();
+        for (path, value) in &edits {
+            assert_eq!(value_in_use(&rt, path).await, *value, "{path} in\n{text}");
+        }
+        let calls = rt.eval_theme("light", json!({})).await.unwrap();
+        let read = config_edit::read(&text).calls;
+        let read = read.iter().filter(|c| c.name == "theme").map(|c| c.line);
+        let ran = calls
+            .iter()
+            .map(|c| c.at.rsplit(':').next().unwrap().parse::<usize>().unwrap());
+        assert!(read.eq(ran), "the lines differ in\n{text}");
+
+        for (path, _) in edits.iter().filter(|(p, _)| p.starts_with("theme.")) {
+            text = config_edit::unset(&text, path).unwrap();
+        }
+        rt.reload_from_source(&text, None).await.unwrap();
+        for path in ["theme.light.page", "theme.dark.accent"] {
+            assert_eq!(
+                value_in_use(&rt, path).await,
+                Value::Null,
+                "{path} in\n{text}"
+            );
+        }
     }
 }

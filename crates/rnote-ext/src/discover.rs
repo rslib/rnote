@@ -18,14 +18,14 @@ use serde::Deserialize;
 use crate::runtime::{ModuleFiles, ModuleSource, RNOTE_DTS};
 
 pub(crate) const EXTENSIONS_DIR: &str = "extensions";
-const EXT_CONFIG_FILE: &str = "config.ts";
+pub(crate) const EXT_CONFIG_FILE: &str = "config.ts";
 pub(crate) const MANIFEST_FILE: &str = "manifest.json";
 pub(crate) const RNOTE_DTS_FILE: &str = "rnote.d.ts";
 pub(crate) const EFFECT_DTS_FILE: &str = "effect.d.ts";
 pub(crate) const TSCONFIG_FILE: &str = "tsconfig.json";
 pub(crate) const GITIGNORE_FILE: &str = ".gitignore";
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
-const MAX_MODULE_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_MODULE_BYTES: usize = 1024 * 1024;
 const MAX_TYPES_BYTES: usize = 4 * 1024 * 1024;
 /// The types of what `import ... from "effect"` gives.
 const EFFECT_DTS: &[u8] = include_bytes!("../assets/effect.d.ts.zst");
@@ -501,7 +501,7 @@ fn discover_vault_dir(vault_root: &Path, out: &mut Vec<ModuleSource>) -> Result<
 
 /// Reads every script under `.rnote` into memory, without symlinks, dot folders and
 /// `node_modules`.
-fn read_vault_scripts(vault_root: &Path) -> Result<ModuleFiles, ExtError> {
+pub(crate) fn read_vault_scripts(vault_root: &Path) -> Result<ModuleFiles, ExtError> {
     let rnote_path = vault_root.join(RNOTE_DIR);
     #[cfg(unix)]
     let Some(rnote_fd) = open_rnote_dir_nofollow(vault_root, false)? else {
@@ -568,7 +568,7 @@ pub(crate) fn is_importable(path: &Path) -> bool {
 }
 
 /// One hash over the paths inside the vault and the text of `scripts`.
-fn hash_scripts(vault_root: &Path, scripts: &ModuleFiles) -> Hash {
+pub(crate) fn hash_scripts(vault_root: &Path, scripts: &ModuleFiles) -> Hash {
     let mut bytes = Vec::new();
     for (path, source) in &scripts.files {
         let rel = path.strip_prefix(vault_root).unwrap_or(path);
