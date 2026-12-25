@@ -202,7 +202,9 @@ fn shown_key(action: &dyn Action, cx: &mut TestAppContext) -> Option<String> {
         let map = cx.key_bindings();
         let map = map.borrow();
         let first = map.bindings_for_action(action).next()?;
-        Some(first.keystrokes()[0].unparse(cx.platform_info().os))
+        let key = first.keystrokes()[0].unparse(cx.platform_info().os);
+        // Linux calls the Cmd key so.
+        Some(key.replace("super", "cmd"))
     })
 }
 
