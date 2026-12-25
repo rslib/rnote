@@ -12,14 +12,20 @@ use gpui_kit::{
     Bounds, Entity, Focusable, Modifiers, MouseButton, MouseDownEvent, Pixels, TestAppContext,
     VisualTestContext, WindowHandle,
 };
-use rnote_client::proto::{ChangeRecord, Event, Presence, SuggestedAct, Suggestion, UiAction};
+use rnote_client::proto::{
+    BibProblem, ChangeRecord, Event, PaperRow, PapersReply, Presence, SuggestedAct, Suggestion,
+    UiAction,
+};
 use rnote_client::script::{PanelSide, StatusAlign, ToScript};
 
+use super::pdfs::keeps_all_highlights;
 use super::scripts::in_process;
 use super::windows::{draw, setup_at, window_at};
 use super::*;
+use crate::board_view::BoardViewEvent;
 use crate::editor::canvas::Canvases;
 use crate::editor::{MarginKind, MarginMark};
+use crate::ext_surface::ext_pane_path;
 use crate::graph_view::GRAPH_PATH;
 use crate::panel::{PanelTab, RightPanel};
 use crate::pdf_view::{PdfView, PdfViewEvent};
@@ -27,7 +33,6 @@ use crate::shell::Shell;
 use crate::sidebar::Sidebar;
 use crate::theme::{Color, Look, Palette};
 use crate::vault::text_hash;
-use rnote_client::proto::{BibProblem, PaperRow, PapersReply};
 
 pub(super) struct Dir {
     pub(super) vault: Entity<Vault>,

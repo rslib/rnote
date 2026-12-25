@@ -1,7 +1,5 @@
-use super::{
-    NoteBody, Route, Save, Way, clamp_shown, jump_is_stale, link_target, read_vault_head, route,
-    ways_out,
-};
+use super::saves::{Route, Way, route, ways_out};
+use super::{NoteBody, Save, clamp_shown, jump_is_stale, link_target, read_vault_head};
 
 #[test]
 fn a_head_read_stops_at_the_cap_and_skips_what_is_not_a_plain_file_in_the_vault() {
