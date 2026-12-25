@@ -4,12 +4,14 @@
 use std::collections::HashMap;
 use std::path::Path;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use gpui_kit::{Context, Task};
 use rnote_core::{FileKind, QueryFile, QueryNote, Resolution, link_key, link_matches, name_key};
 
 use super::{Workspace, is_note_path};
+use crate::editor::QueryNotes;
 use crate::paths::Paths;
 use crate::sidebar::recent::local_offset;
 use crate::vault::PropOp;
@@ -20,7 +22,7 @@ pub(super) const FILE_SCAN: usize = 5_000;
 /// The files of the vault that are not notes, sorted by path.
 #[derive(Default)]
 pub(super) struct FileRows {
-    rows: Vec<QueryNote>,
+    rows: Vec<Arc<QueryNote>>,
     /// The paths by the name that a link looks up, with those past the cap: a link to one
     /// of them must not fall through to the next link of its note.
     by_name: HashMap<String, Vec<String>>,
@@ -64,7 +66,7 @@ impl FileRows {
             };
             let since = meta.modified().ok().map(|t| t.duration_since(UNIX_EPOCH));
             let modified = since.and_then(Result::ok);
-            out.rows.push(QueryNote {
+            out.rows.push(Arc::new(QueryNote {
                 path: path.to_string(),
                 title: path.rsplit('/').next().unwrap_or(path).to_string(),
                 file: Some(QueryFile {
@@ -74,7 +76,7 @@ impl FileRows {
                     modified_ns: modified.map_or(0, |d| d.as_nanos()),
                 }),
                 ..Default::default()
-            });
+            }));
         }
         out
     }
@@ -99,7 +101,7 @@ impl FileRows {
 
     /// `notes` and after them each file with the properties of its file note, the first by
     /// path. The map names the file note of each file that has one.
-    pub fn join(&self, notes: Rc<Vec<QueryNote>>) -> (Rc<Vec<QueryNote>>, HashMap<String, String>) {
+    pub fn join(&self, notes: QueryNotes) -> (QueryNotes, HashMap<String, String>) {
         if self.rows.is_empty() {
             return (notes, HashMap::new());
         }
@@ -117,6 +119,7 @@ impl FileRows {
         for row in &self.rows {
             let mut row = row.clone();
             if let Some(note) = holders.get(&row.path) {
+                let row = Arc::make_mut(&mut row);
                 row.props = note.props.clone();
                 row.tags = note.tags.clone();
             }
@@ -229,8 +232,8 @@ impl Workspace {
 mod tests {
     use super::*;
 
-    fn note(path: &str, text: &str) -> QueryNote {
-        QueryNote::read(path, text)
+    fn note(path: &str, text: &str) -> Arc<QueryNote> {
+        Arc::new(QueryNote::read(path, text))
     }
 
     #[test]

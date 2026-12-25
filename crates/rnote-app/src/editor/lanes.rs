@@ -2,6 +2,7 @@
 
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -86,7 +87,7 @@ impl LaneBoard {
     pub fn new(
         spec: &QuerySpec,
         by: &LaneSpec,
-        notes: &[QueryNote],
+        notes: &[Arc<QueryNote>],
         truncated_vault: Unread,
         adds: bool,
     ) -> Result<Self, String> {

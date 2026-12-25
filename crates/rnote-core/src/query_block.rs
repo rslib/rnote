@@ -1,5 +1,6 @@
 //! Bases-style `query` / `base` block parser and note table evaluator.
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 
 use crate::parse::{Note, parse_front_matter};
@@ -278,7 +279,7 @@ pub fn parse_query_spec(src: &str) -> QuerySpec {
 }
 
 /// Filters, sorts, truncates, and projects notes according to `spec`.
-pub fn evaluate_query(spec: &QuerySpec, notes: &[QueryNote]) -> Vec<QueryRow> {
+pub fn evaluate_query<N: Borrow<QueryNote>>(spec: &QuerySpec, notes: &[N]) -> Vec<QueryRow> {
     evaluate_query_counted(spec, notes).0
 }
 
@@ -332,13 +333,17 @@ pub fn lanes(spec: &LaneSpec, values: &[&str]) -> Vec<Lane> {
 }
 
 /// Like [`evaluate_query`], with the count of notes that matched before `spec.limit` cut them.
-pub fn evaluate_query_counted(spec: &QuerySpec, notes: &[QueryNote]) -> (Vec<QueryRow>, usize) {
+pub fn evaluate_query_counted<N: Borrow<QueryNote>>(
+    spec: &QuerySpec,
+    notes: &[N],
+) -> (Vec<QueryRow>, usize) {
     let (sort_col, ascending) = spec
         .sort_by
         .as_ref()
         .map_or(("title", true), |(col, asc)| (col.as_str(), *asc));
     let mut matched: Vec<(Option<SortKey>, &QueryNote)> = notes
         .iter()
+        .map(N::borrow)
         .filter(|note| spec.matches(note, false))
         .map(|note| {
             let key = match &note.file {
@@ -450,7 +455,7 @@ impl NewRow {
 /// The note that the table of `spec` lists once it has a name: in the folder of `path:` and
 /// with the tags and properties that the query asks for. `None` when no name is sure to do,
 /// such as for `type:pdf` or a word. `notes` tell which folders there are.
-pub fn new_row(spec: &QuerySpec, notes: &[QueryNote]) -> Option<NewRow> {
+pub fn new_row<N: Borrow<QueryNote>>(spec: &QuerySpec, notes: &[N]) -> Option<NewRow> {
     let (mut folder, mut text, mut tags) = (String::new(), String::new(), Vec::new());
     let set = |text: &str, key: &str, node| set_prop_at(text, &[PropStep::Key(key.into())], node);
     let mut keys: Vec<&String> = Vec::new();
@@ -517,14 +522,14 @@ pub fn new_row(spec: &QuerySpec, notes: &[QueryNote]) -> Option<NewRow> {
 
 /// The folder that `prefix` names, as the vault spells it. One with no `/` at its end can
 /// also be the start of a name, so it counts only when the vault has it.
-fn folder_of(prefix: &str, notes: &[QueryNote]) -> Option<String> {
+fn folder_of<N: Borrow<QueryNote>>(prefix: &str, notes: &[N]) -> Option<String> {
     let name = prefix.trim_end_matches('/');
     let ok = |part: &str| !part.is_empty() && !part.starts_with('.') && !part.contains('\\');
     if !name.split('/').all(ok) {
         return None;
     }
     let depth = name.split('/').count();
-    let known = notes.iter().find_map(|n| {
+    let known = notes.iter().map(N::borrow).find_map(|n| {
         let (end, _) = n.path.match_indices('/').nth(depth - 1)?;
         let folder = &n.path[..end];
         (folder.to_lowercase() == name.to_lowercase()).then(|| folder.to_string())

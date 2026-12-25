@@ -353,11 +353,14 @@ struct EmbedContext {
 /// Gives the vault's notes for `query` blocks and a number that changes whenever they do.
 pub type QueryProvider = Rc<dyn Fn() -> QueryData>;
 
+/// The rows that a query reads. An edit makes a new list, and the lists share their notes.
+pub type QueryNotes = Rc<Vec<Arc<rnote_core::QueryNote>>>;
+
 /// The notes that `query` blocks read.
 pub struct QueryData {
     /// Changes whenever `notes` do.
     pub rev: u64,
-    pub notes: Rc<Vec<rnote_core::QueryNote>>,
+    pub notes: QueryNotes,
     /// What `notes` leaves out.
     pub truncated: custom_blocks::Unread,
 }

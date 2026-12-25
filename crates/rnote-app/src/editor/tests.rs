@@ -4597,7 +4597,7 @@ fn provide_notes(
     rev: u64,
     cx: &mut VisualTestContext,
 ) {
-    let notes = Rc::new(notes);
+    let notes: QueryNotes = Rc::new(notes.into_iter().map(Arc::new).collect());
     let provider: QueryProvider = Rc::new(move || QueryData {
         rev,
         notes: notes.clone(),
