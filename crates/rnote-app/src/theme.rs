@@ -7,10 +7,10 @@ use std::path::{Path, PathBuf};
 
 use gpui_kit::{App, AsyncApp, Global, Hsla, SharedString, WindowAppearance, rgb};
 use rnote_client::script::theme::{
-    COLOR_COUNT, ColorName, FontName, Kind, SizeName, TABLE, ThemeValues,
+    COLOR_COUNT, ColorName, FontName, SizeName, ThemeValues, default_palette,
 };
 pub use rnote_client::script::theme::{Color, Mode};
-use serde_json::{Map, Value};
+use serde_json::Value;
 
 use crate::fonts;
 use crate::style::COLUMN_BODY;
@@ -339,13 +339,8 @@ fn dark_window(cx: &App) -> bool {
 /// The mode of the window and the default colors in it, as the function of `theme` reads them.
 pub fn theme_input(cx: &App) -> (&'static str, Value) {
     let dark = dark_window(cx);
-    let colors = ThemeValues::default().colors(dark);
-    let names = TABLE.iter().filter_map(|s| match s.kind {
-        Kind::Color(name, _) => Some((s.name.into(), colors[name as usize].hex().into())),
-        _ => None,
-    });
     let mode = if dark { "dark" } else { "light" };
-    (mode, Value::Object(names.collect::<Map<_, _>>()))
+    (mode, default_palette(dark))
 }
 
 /// Leaves out the fonts that this device does not have, and says so.

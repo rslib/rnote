@@ -9,7 +9,7 @@ use rmcp::model::{CallToolRequestParams, CallToolResult};
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
 use rnote_client::Client;
-use rnote_client::proto::{Event, Op, UiAction};
+use rnote_client::proto::{Event, Op, SettingsOutcome, UiAction};
 use rnote_client::trust::{BotKeys, CodeTrust};
 use serde_json::{Value, json};
 
@@ -39,7 +39,7 @@ fn build_engine() -> PathBuf {
 fn rules(root: &Path, data: &Path, rules: &str) {
     std::fs::create_dir_all(root.join(".rnote")).unwrap();
     let config = format!(
-        "import {{ allow, ask, config, guard, hide }} from 'rnote';
+        "import {{ allow, ask, config, daily, guard, hide, theme }} from 'rnote';
         export default config(function* () {{ {rules} }});"
     );
     std::fs::write(root.join(".rnote/config.ts"), config).unwrap();
@@ -168,6 +168,8 @@ async fn an_agent_works_a_vault_over_mcp() {
         "task_set_status",
         "task_toggle_item",
         "note_set_property",
+        "settings_read",
+        "settings_suggest",
     ] {
         assert!(tools.iter().any(|n| n == t), "missing tool {t}");
     }
@@ -1667,4 +1669,90 @@ async fn workspace_control_forwards_ui_commands_and_denies_restricted_open_tab()
         .await
         .unwrap();
     c.call(None, None, &Op::Shutdown).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_offers_a_theme_that_only_the_owner_keeps() {
+    let engine = engine_exe();
+    let data = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    std::fs::write(root.join("a.md"), "# A\n").unwrap();
+    let config =
+        "yield* hide('Private'); yield* daily({ dir: 'Private' }); yield* theme({ textSize: 18 });";
+    rules(&root, data.path(), config);
+    let before = disk(&root, ".rnote/config.ts");
+    let _stop = StopEngine(run.path().to_path_buf());
+    let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
+        c.args(["--agent", "claude", "--vault"])
+            .arg(&root)
+            .env("RNOTE_ENGINE", &engine)
+            .env("RNOTE_DATA_DIR", data.path())
+            .env("RNOTE_RUNTIME_DIR", run.path())
+            .env("XDG_CONFIG_HOME", data.path().join("config"));
+    });
+    let a = Agent {
+        mcp: ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap(),
+    };
+
+    let read = a.ok("settings_read", json!({})).await;
+    let row = |name: &str| {
+        let mut rows = read["settings"].as_array().unwrap().iter();
+        rows.find(|r| r["name"] == name).unwrap().clone()
+    };
+    assert_eq!(row("theme.textSize")["value"], 18);
+    assert_eq!(row("daily.dir")["hidden"], true);
+    assert!(!read.to_string().contains("Private"), "{read}");
+    let colors = a
+        .ok("settings_read", json!({ "names": ["theme.light"] }))
+        .await;
+    assert_eq!(colors["settings"].as_array().unwrap().len(), 22);
+
+    let changes = json!({ "theme.light.pge": "#fbf3e4", "theme.textSize": 99 });
+    let e = a
+        .err(
+            "settings_suggest",
+            json!({ "name": "Warm evening", "changes": changes }),
+        )
+        .await;
+    assert!(e.starts_with("bad"), "{e}");
+    assert!(e.contains("Did you mean \"theme.light.page\"?"), "{e}");
+    assert!(e.contains("a number from 14 to 22"), "{e}");
+
+    let changes = json!({ "theme.light.page": "#fbf3e4", "theme.light.muted": "#808080" });
+    let sent = a
+        .ok(
+            "settings_suggest",
+            json!({ "name": "Warm evening", "changes": changes }),
+        )
+        .await;
+    assert_eq!(sent["state"], "waiting");
+    assert_eq!(sent["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(sent["low_contrast"][0]["name"], "theme.light.muted");
+
+    let mut app = Client::connect_to(&run.path().join("engine.sock"))
+        .await
+        .unwrap();
+    let status: Value = app.call_as(None, None, &Op::Status).await.unwrap();
+    let name = status["vaults"][0]["name"].as_str().unwrap().to_string();
+    let cards: Value = app
+        .call_as(Some(&name), None, &Op::SettingsCards)
+        .await
+        .unwrap();
+    assert_eq!(
+        (&cards[0]["agent"], &cards[0]["id"]),
+        (&json!("claude"), &sent["id"])
+    );
+    let answer = Op::SettingsAnswer {
+        id: sent["id"].as_u64().unwrap(),
+        outcome: SettingsOutcome::Discarded,
+    };
+    app.call(Some(&name), None, &answer).await.unwrap();
+    let last = a
+        .ok("settings_read", json!({ "names": ["theme.mode"] }))
+        .await;
+    assert_eq!(last["last_suggestion"]["state"], "discarded");
+    assert_eq!(disk(&root, ".rnote/config.ts"), before);
+    a.mcp.cancel().await.unwrap();
 }

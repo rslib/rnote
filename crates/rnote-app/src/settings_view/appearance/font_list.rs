@@ -10,7 +10,7 @@ use gpui_kit::{
     AnyElement, App, Context, Entity, EventEmitter, FocusHandle, Focusable, ScrollStrategy,
     SharedString, Subscription, UniformListScrollHandle, Window, div, px, uniform_list,
 };
-use rnote_client::script::theme::FontName;
+use rnote_client::script::theme::{FontName, SAME};
 
 use super::drag::Pick;
 use crate::fonts::{self, FontNames};
@@ -23,8 +23,6 @@ const ROWS: usize = 9;
 const SEARCH_H: f32 = 30.0;
 /// The most that the list takes, with its edges.
 pub const HEIGHT: f32 = SEARCH_H + ROW_H * ROWS as f32 + 14.0;
-/// The heading font while the config names none.
-pub const SAME: &str = "Same as text";
 /// These have no letters, so their own name in them says nothing.
 const SYMBOLS: [&str; 7] = [
     "Bodoni Ornaments",
@@ -35,15 +33,6 @@ const SYMBOLS: [&str; 7] = [
     "Wingdings 3",
     "Zapf Dingbats",
 ];
-
-/// The name that stands for no font in the config.
-pub fn default_name(font: FontName) -> &'static str {
-    match font {
-        FontName::Heading => SAME,
-        FontName::Code => fonts::MONO,
-        FontName::Text | FontName::Window => fonts::SYSTEM,
-    }
-}
 
 pub struct FontList {
     names: Arc<FontNames>,
@@ -74,7 +63,7 @@ impl FontList {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut all = vec![SharedString::new_static(default_name(font))];
+        let mut all = vec![SharedString::new_static(font.default_name())];
         if font == FontName::Heading {
             all.push(SharedString::new_static(fonts::SYSTEM));
         }

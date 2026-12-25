@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
@@ -101,6 +101,7 @@ use tokio::sync::{mpsc, watch};
 pub use vault_files::ensure_config;
 use vault_files::{LinkJump, Stamp};
 
+pub(crate) use asks::settled;
 pub(crate) use secret::{Session, bare, lock_icon};
 
 /// What one pane needs to draw, copied out of the vault.
@@ -192,6 +193,8 @@ pub enum WorkspaceEvent {
     Scripts { problem: Option<String> },
     /// The functions of the theme are done.
     Theme,
+    /// Show this suggested theme in the settings.
+    LookAtOffer(u64),
 }
 
 /// One window's panes on a vault. Each window has its own layout; the vault's main
@@ -285,6 +288,10 @@ pub struct Workspace {
     checks: HashMap<EntityId, asks::Checked>,
     /// The change of a note out of view that waits, as last worked out.
     away: Option<asks::Away>,
+    /// The suggested theme over the page, since when it shows.
+    offer: Option<asks::Offered>,
+    /// The card of a note change in each pane. True for one of a note out of view.
+    asked: HashMap<(PaneId, bool), asks::Asked>,
     /// The editor and edit count whose caret the vault last got.
     typed: Option<(EntityId, u64)>,
     /// Clears that caret once the typing stops.
@@ -545,6 +552,8 @@ impl Workspace {
             collab: HashMap::new(),
             checks: HashMap::new(),
             away: None,
+            offer: None,
+            asked: HashMap::new(),
             typed: None,
             typing_idle: None,
             _subs: vec![sub, events, look],
@@ -3037,20 +3046,10 @@ impl Workspace {
         });
         let notice = if v.focused { self.notice(cx) } else { None };
         let strip = f.split.then(|| self.strip(Some(v), f, cx));
-        let suggestion = v.tabs.get(v.active).filter(|_| editable).and_then(|path| {
-            let at = (page.text_x, f.style.mono_family.clone());
-            self.suggestion_strip(id, path, p, at, cx)
-        });
         let problems = v.tabs.get(v.active).filter(|_| editable).and_then(|path| {
             let ed = self.eds.open.get(&(id, path.clone()))?;
             self.problem_strip(ed.view.entity_id(), p, page.text_x)
         });
-        let away = if v.focused {
-            let at = (page.text_x, f.style.mono_family.clone());
-            self.away_strip(id, p, at, cx)
-        } else {
-            None
-        };
         let (prompt, code) = if v.focused {
             (
                 self.prompt_line(p, page.text_x, cx),
@@ -3059,6 +3058,17 @@ impl Workspace {
         } else {
             (None, None)
         };
+        // From the top down, as each one needs to know what is over it.
+        let over = [
+            stuck.is_some(),
+            notice.is_some(),
+            code.is_some(),
+            prompt.is_some(),
+        ];
+        let offer = (v.focused).then(|| self.offer_strip(id, over, p, page.text_x, cx));
+        let away = (v.focused).then(|| self.away_strip(id, over, p, page.text_x, cx));
+        let path = v.tabs.get(v.active).filter(|_| editable);
+        let suggestion = self.suggestion_strip(id, path, (v.focused, over), p, page.text_x, cx);
         v_flex()
             .size_full()
             .overflow_hidden()
@@ -3076,7 +3086,8 @@ impl Workspace {
             })
             .children(code)
             .children(prompt)
-            .children(away)
+            .children(offer.flatten())
+            .children(away.flatten())
             .children(suggestion)
             .children(problems)
             .child(self.with_note_lock(body, v, p, window, cx))

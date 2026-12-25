@@ -2,11 +2,12 @@
 
 use gpui_kit::SharedString;
 use rnote_client::script::settings::Page;
-use rnote_client::script::theme::{BASES, Color, ColorName, Kind, Part, TABLE, is_hard_to_read};
+use rnote_client::script::theme::{
+    BASES, Color, ColorName, Kind, Part, Source, TABLE, is_hard_to_read,
+};
 
 use super::super::SettingsView;
 use super::super::rows::{Item, Link};
-use super::Source;
 
 /// The control at the end of a title.
 pub enum Side {
@@ -69,7 +70,7 @@ impl SettingsView {
             out.push(Item::Themes(self.link(Part::Base)));
         }
 
-        let colors = self.look.values.colors(self.look.dark);
+        let colors = self.look.now.values.colors(self.look.dark);
         let mut section = "";
         for setting in &TABLE {
             let Kind::Color(name, _) = setting.kind else {
@@ -107,8 +108,8 @@ impl SettingsView {
                 let (section, problem, value) = match part {
                     Part::Font(name) => {
                         let label = self.font_label(name);
-                        let missing =
-                            self.lacks_font(part, &self.look.values) && self.look.fonts.is_some();
+                        let missing = self.lacks_font(part, &self.look.now.values)
+                            && self.look.fonts.is_some();
                         let problem = missing.then_some(NO_FONT);
                         ("Fonts", problem, PartValue::Font(label.into()))
                     }
@@ -154,7 +155,7 @@ impl SettingsView {
     }
 
     fn link(&self, part: Part) -> Option<Link> {
-        match self.look.source(part) {
+        match self.look.now.source(part) {
             Source::Code(scope, line) => Some((self.code_text(scope, line), scope, line)),
             _ => None,
         }
@@ -167,7 +168,7 @@ impl SettingsView {
             name: setting.label,
             help: setting.help,
             problem,
-            is_own: self.look.source(part) == Source::Own,
+            is_own: self.look.now.source(part) == Source::Own,
             link: self.link(part),
             value,
             first: false,

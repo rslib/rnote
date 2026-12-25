@@ -167,6 +167,7 @@ impl SettingsView {
             events.push(cx.subscribe_in(&open.workspace, window, Self::on_workspace));
             events.push(cx.observe_in(&open.vault, window, |this, _, window, cx| {
                 this.take_facts(window, cx);
+                this.take_offers(window, cx);
             }));
         }
         let fields = SETTINGS.iter().filter_map(|setting| {
@@ -296,6 +297,13 @@ impl SettingsView {
         }
     }
 
+    fn take_offers(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rev = self.open.as_ref().map(|o| o.vault.read(cx).offers_rev());
+        if rev.is_some_and(|rev| rev != self.look.offers_rev) {
+            self.show(window, cx);
+        }
+    }
+
     /// The field of `setting` shows its value again, whatever was typed.
     fn put_back(&mut self, setting: &Setting, window: &mut Window, cx: &mut Context<Self>) {
         for field in &self.fields {
@@ -394,6 +402,7 @@ impl SettingsView {
     }
 
     fn push_edit(&mut self, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
+        self.look.stop_look();
         self.edits.push_back(edit);
         self.toast = None;
         self.show(window, cx);
@@ -479,6 +488,7 @@ impl SettingsView {
             self.built += 1;
         }
         self.read_theme();
+        self.sync_offer(cx);
         self.items = self.make_items(cx);
         while self.handles.len() < self.items.len() {
             self.handles.push(cx.focus_handle());

@@ -2,6 +2,7 @@
 //! Each request has an `id`, and its reply carries the same `id`.
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 /// Raised when an `Op` or its reply changes in a way an older engine cannot serve.
 /// A client restarts an engine that reports a lower number in its `status` reply.
@@ -219,6 +220,49 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         again: bool,
     },
+    /// Agent-only: the settings of the vault that an agent may see, all of them or those whose
+    /// name is one of `names` or starts with one and a dot.
+    SettingsRead {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        names: Vec<String>,
+    },
+    /// Agent-only: offers a change of the theme, which the owner keeps or discards in the app.
+    /// `changes` has a value by the name of its setting, or null for the default.
+    SettingsSuggest {
+        name: String,
+        changes: Map<String, Value>,
+    },
+    /// App-only: the settings that agents suggest, as `Event::SettingsCards` has them.
+    SettingsCards,
+    /// App-only: what the owner did with a suggestion for the settings.
+    SettingsAnswer {
+        #[serde(rename = "suggestion")]
+        id: u64,
+        outcome: SettingsOutcome,
+    },
+}
+
+/// A theme that an agent suggests, until the owner answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SettingsSuggestion {
+    pub id: u64,
+    pub agent: String,
+    /// The agent proved its name with a key.
+    pub keyed: bool,
+    /// What the agent calls it, one line.
+    pub name: String,
+    /// See `Op::SettingsSuggest`.
+    pub changes: Map<String, Value>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsOutcome {
+    /// The config has the changes.
+    Kept,
+    Discarded,
+    /// The owner kept it, and the write of the config did not work.
+    Failed,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -333,6 +377,8 @@ pub enum Event {
     Presence { presence: Vec<Presence> },
     /// A UI command broadcast to subscribed app windows on this vault.
     UiCommand { action: UiAction },
+    /// App only. The settings that agents suggest changed; these wait now, oldest first.
+    SettingsCards { cards: Vec<SettingsSuggestion> },
 }
 
 /// What a [`Suggestion`] does when the user accepts it.
@@ -533,5 +579,15 @@ mod tests {
         let acc_back: Request =
             serde_json::from_str(&serde_json::to_string(&acc).unwrap()).unwrap();
         assert_eq!(acc_back, acc);
+        let line = r##"{"id":4,"op":"settings_suggest","name":"Warm","changes":{"theme.light.page":"#fff","theme.mode":null}}"##;
+        let offer: Request = serde_json::from_str(line).unwrap();
+        assert!(matches!(&offer.op, Op::SettingsSuggest { changes, .. } if changes.len() == 2));
+        let answer = r#"{"id":5,"op":"settings_answer","suggestion":7,"outcome":"kept"}"#;
+        let answer: Request = serde_json::from_str(answer).unwrap();
+        let outcome = SettingsOutcome::Kept;
+        assert_eq!(
+            (answer.id, answer.op),
+            (5, Op::SettingsAnswer { id: 7, outcome })
+        );
     }
 }

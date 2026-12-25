@@ -9,10 +9,9 @@ use gpui_kit::{
     px,
 };
 use rnote_client::script::ConfigScope;
-use rnote_client::script::config_edit::Current;
 use rnote_client::script::settings::Page;
 use rnote_client::script::theme::{
-    BASES, ColorName, FontName, Kind, Mode, Part, SizeName, TABLE, ThemeValues,
+    BASES, ColorName, FontName, InUse, Kind, Mode, Part, SizeName, TABLE, ThemeValues,
 };
 use serde_json::Value;
 
@@ -22,6 +21,7 @@ use crate::fonts::{self, FontNames};
 use crate::theme::Look;
 use drag::Pick;
 use font_list::FontList;
+use offer::Offer;
 use picker::Picker;
 use sample::Sample;
 use slider::Slider;
@@ -33,19 +33,11 @@ mod change;
 mod drag;
 mod draw;
 mod font_list;
+mod offer;
 mod picker;
 pub(super) mod rows;
 mod sample;
 mod slider;
-
-/// Who gives a value in the scope that shows.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Source {
-    /// The default, or the file for all vaults under a vault.
-    Below,
-    Own,
-    Code(ConfigScope, Option<usize>),
-}
 
 struct ColorField {
     name: ColorName,
@@ -83,8 +75,7 @@ impl Popup {
 pub(super) struct Appearance {
     /// Made when the page shows first.
     controls: Option<Controls>,
-    values: ThemeValues,
-    sources: Vec<(Part, Source)>,
+    now: InUse,
     /// The colors that the page shows and changes are those of the dark mode.
     dark: bool,
     pub all_colors: bool,
@@ -98,6 +89,9 @@ pub(super) struct Appearance {
     /// The value that a move shows in the sample until the end of the move.
     trying: Option<(Part, Value)>,
     undo: Vec<Undo>,
+    offer: Option<Offer>,
+    /// The list of the vault that `offer` came from.
+    pub offers_rev: u64,
     pub(super) fonts: Option<Arc<FontNames>>,
     /// What the scripts gave last, for the values that code sets.
     given: Option<ThemeValues>,
@@ -116,13 +110,8 @@ impl Appearance {
         self.popup.is_some()
     }
 
-    fn source(&self, part: Part) -> Source {
-        let found = self.sources.iter().find(|(p, _)| *p == part);
-        found.map_or(Source::Below, |(_, source)| *source)
-    }
-
     fn tried(&self) -> ThemeValues {
-        let mut values = self.values.clone();
+        let mut values = self.now.values.clone();
         if let Some((part, value)) = &self.trying {
             values.put(*part, Some(value)).ok();
         }
@@ -184,7 +173,7 @@ impl Appearance {
     pub fn handle(&self, item: &Item, cx: &App) -> Option<FocusHandle> {
         match item {
             Item::Themes(None) => {
-                let at = BASES.iter().position(|b| b == self.values.base())?;
+                let at = BASES.iter().position(|b| b == self.now.values.base())?;
                 Some(self.controls.as_ref()?.bases[at].clone())
             }
             Item::Part(row) if row.link.is_none() => match row.part {
@@ -209,83 +198,31 @@ impl SettingsView {
             self.look.given = Some(given.clone());
         }
         if self.needs_theme() {
-            (self.look.values, self.look.sources) = self.theme(None);
+            self.look.now = self.theme(None);
             if self.look.code.is_some() {
                 self.look.code = Some(self.shown_code());
             }
         }
     }
 
-    /// The values that show. `without` leaves out what the file of the scope says about it.
-    fn theme(&self, without: Option<Part>) -> (ThemeValues, Vec<(Part, Source)>) {
-        let mut values = ThemeValues::default();
-        let mut sources: Vec<(Part, Source)> = Part::all().map(|p| (p, Source::Below)).collect();
-        let scopes = [ConfigScope::Global, ConfigScope::Vault];
-        for scope in scopes {
-            let is_own = scope == self.scope;
-            if !is_own && self.scope == ConfigScope::Global {
-                continue;
-            }
-            let said = |part: Part| self.current(scope, &part.path());
-            let drops_colors = scope == ConfigScope::Vault
-                && without != Some(Part::Base)
-                && match said(Part::Base) {
-                    Some(Current::Unset) => false,
-                    Some(Current::Plain { value, .. }) => BASES.iter().any(|b| value == b.name),
-                    _ => true,
-                };
-            // A base of a vault drops the colors of the file for all vaults.
-            if drops_colors {
-                for (part, source) in &mut sources {
-                    if matches!(part, Part::Color { .. }) {
-                        values.put(*part, None).ok();
-                        *source = Source::Below;
-                    }
-                }
-            }
-            for (part, source) in &mut sources {
-                match said(*part) {
-                    _ if is_own && without == Some(*part) => {}
-                    Some(Current::Unset) => {}
-                    Some(Current::Plain { value, .. }) => {
-                        // A wrong value counts as none, and the notice of the load says it.
-                        values.put(*part, Some(&value)).ok();
-                        *source = if is_own { Source::Own } else { Source::Below };
-                    }
-                    code => {
-                        let line = match code {
-                            Some(Current::Code { line }) => Some(line),
-                            _ => None,
-                        };
-                        *source = Source::Code(scope, line);
-                    }
-                }
-            }
-        }
-        for (part, source) in &mut sources {
-            let from_code = matches!(source, Source::Code(..));
-            // The vault can have its own value over the one of the file that shows.
-            let is_hidden = self.scope == ConfigScope::Global
-                && self.current(ConfigScope::Vault, &part.path()) != Some(Current::Unset);
-            if from_code && !is_hidden {
-                let value = self.look.given.as_ref().and_then(|given| given.get(*part));
-                values.put(*part, value.as_ref()).ok();
-            }
-        }
+    /// The theme that shows. `without` leaves out what the file of the scope says about it.
+    fn theme(&self, without: Option<Part>) -> InUse {
+        self.theme_of(self.scope, without)
+    }
+
+    fn theme_of(&self, scope: ConfigScope, without: Option<Part>) -> InUse {
+        let given = self.look.given.as_ref();
+        let mut theme = InUse::read(scope, without, given, |scope, path| {
+            self.current(scope, path)
+        });
         if let Some(given) = &self.facts.theme
             && without.is_none()
-            && self.knows_facts()
+            && scope == ConfigScope::Vault
+            && self.knows_vault_facts()
         {
-            for (part, source) in &mut sources {
-                let value = given.get(*part);
-                let is_same = value == values.get(*part) || self.lacks_font(*part, &values);
-                if !matches!(source, Source::Code(..)) && !is_same {
-                    values.put(*part, value.as_ref()).ok();
-                    *source = Source::Code(self.scope, None);
-                }
-            }
+            theme.follow(scope, given, |part, values| self.lacks_font(part, values));
         }
-        (values, sources)
+        theme
     }
 
     /// The scripts leave out a font that this device does not have.
@@ -312,15 +249,12 @@ impl SettingsView {
         self.drop_lost_popup();
         // A load that ends in the middle of a move leaves the move as it is.
         let values = self.look.tried();
-        let look = self.look.look(&values);
+        self.draw_sample(cx);
         let colors = values.colors(self.look.dark);
         let wrong = self.look.wrong.clone();
         let Some(controls) = &mut self.look.controls else {
             return;
         };
-        controls
-            .sample
-            .update(cx, |sample, cx| sample.show(look, cx));
         for (name, slider) in &controls.sliders {
             let size = values.size(*name);
             slider.update(cx, |slider, cx| slider.show(size, cx));
@@ -353,7 +287,7 @@ impl SettingsView {
     }
 
     fn make_controls(&self, window: &mut Window, cx: &mut Context<Self>) -> Controls {
-        let sample = cx.new(|_| Sample::new(self.look.look(&self.look.values)));
+        let sample = cx.new(|_| Sample::new(self.look.look(&self.look.now.values)));
         let mut events =
             vec![
                 cx.subscribe_in(&sample, window, |this, _, name: &ColorName, window, cx| {
@@ -428,11 +362,18 @@ impl SettingsView {
     ) {
         self.look.trying = None;
         match pick {
-            Pick::Try(value) => self.look.trying = Some((part, value)),
+            Pick::Try(value) => {
+                self.look.trying = Some((part, value));
+                self.end_look(window, cx);
+            }
             Pick::Take(value) => return self.set_part(part, value, window, cx),
             Pick::Leave => {}
         }
-        let look = self.look.look(&self.look.tried());
+        self.draw_sample(cx);
+    }
+
+    fn draw_sample(&self, cx: &mut Context<Self>) {
+        let look = self.look.look(&self.look.sampled());
         if let Some(controls) = &self.look.controls {
             controls
                 .sample
@@ -460,7 +401,7 @@ impl SettingsView {
 
     /// Shows the colors of the mode that the config sets.
     pub(super) fn follow_mode(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dark = match self.look.values.mode {
+        let dark = match self.look.now.values.mode {
             Mode::System => cx.global::<Look>().dark_window,
             mode => mode == Mode::Dark,
         };
@@ -511,7 +452,7 @@ impl SettingsView {
         self.commit_colors(window, cx);
         self.look.wrong.clear();
         let dark = self.look.dark;
-        let color = self.look.values.colors(dark)[name as usize];
+        let color = self.look.now.values.colors(dark)[name as usize];
         let picker = cx.new(|cx| Picker::new(color, cx));
         let events = cx.subscribe_in(&picker, window, move |this, _, pick, window, cx| {
             if let Pick::Try(color) = pick
@@ -650,7 +591,7 @@ impl SettingsView {
                 let mut sliders = controls.sliders.iter().map(|(_, slider)| slider);
                 let moving = sliders.find(|slider| slider.read(cx).is_moving());
                 let Some(slider) = moving.cloned() else {
-                    return false;
+                    return self.end_look(window, cx);
                 };
                 slider.update(cx, |slider, cx| slider.cancel(cx));
             }
@@ -685,7 +626,7 @@ impl<T> Pick<T> {
 #[cfg(test)]
 impl Appearance {
     pub fn values(&self) -> &ThemeValues {
-        &self.values
+        &self.now.values
     }
 
     fn controls(&self) -> &Controls {

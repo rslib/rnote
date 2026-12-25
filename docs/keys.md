@@ -374,6 +374,19 @@ The settings do not change such a value, and a click goes to its line on the **C
 | Cmd+Z | Undo the last change on the Appearance page |
 | Escape | Close an open list, clear the search, then close the settings |
 
+### A theme from an agent
+
+An agent can [suggest a theme](mcp.md#settings-tools) for the open vault.
+A line over the note says so, and nothing changes yet.
+
+- **Look** opens the Appearance page and shows the theme in the sample only.
+- **Hold to compare** shows the theme of now in the sample while you press it.
+- **Keep** writes the changes in `.rnote/config.ts` of the vault, and **Undo** takes them back.
+- **Discard** drops the suggestion.
+  The line stays away for 10 minutes for that agent, but the page still shows its next one.
+  A discard of an agent with no key does this for all agents with no key.
+- Escape, another page or a change of your own ends the look, and the suggestion stays on the page.
+
 ### The Configuration page
 
 The **Configuration** page of the settings is an editor for `config.ts`.

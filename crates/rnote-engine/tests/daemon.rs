@@ -12,6 +12,9 @@ use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 
+#[path = "daemon/settings.rs"]
+mod settings;
+
 const WAIT: Duration = Duration::from_secs(10);
 
 struct Engine {
@@ -54,7 +57,7 @@ impl Dirs {
         let root = self.vault.path();
         std::fs::create_dir_all(root.join(".rnote")).unwrap();
         let config = format!(
-            "import {{ allow, ask, check, config, deny, guard, hide, stamp, Vault }} from \"rnote\";
+            "import {{ allow, ask, check, config, daily, deny, guard, hide, stamp, theme, Vault }} from \"rnote\";
             export default config(function* () {{ {rules} }});"
         );
         std::fs::write(root.join(".rnote/config.ts"), config).unwrap();
@@ -507,6 +510,7 @@ async fn next_change(s: &mut Subscription, secs: u64) -> ChangeRecord {
             | Event::Presence { .. }
             | Event::SecretRead { .. }
             | Event::AgentLeft { .. }
+            | Event::SettingsCards { .. }
             | Event::UiCommand { .. } => {}
         }
     }

@@ -11,6 +11,7 @@ use crate::fonts;
 use crate::theme::{Color, Look};
 
 mod controls;
+mod offers;
 
 fn open_look(calls: &str, global: &str, cx: &mut TestAppContext) -> (Dir, Entity<SettingsView>) {
     cx.update(|cx| {

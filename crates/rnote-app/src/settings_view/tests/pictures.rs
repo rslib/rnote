@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{HeadlessAppContext, Window, WindowHandle, point, px, size};
+use rnote_client::proto::{Event, SettingsSuggestion};
 use rnote_client::script::theme::{ColorName, FontName, ThemeCall, ThemeValues};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use super::*;
 use crate::engine::Engine;
@@ -30,6 +31,7 @@ struct Pictures {
     cx: HeadlessAppContext,
     w: WindowHandle<Shell>,
     view: Entity<SettingsView>,
+    vault: Entity<Vault>,
     out: Option<PathBuf>,
     theme: &'static str,
 }
@@ -87,6 +89,7 @@ impl Pictures {
             cx,
             w,
             view: view.unwrap(),
+            vault: vault.clone(),
             out: std::env::var_os("RNOTE_SETTINGS_SHOTS").map(PathBuf::from),
             theme,
         };
@@ -143,6 +146,24 @@ impl Pictures {
             let name = page.title().to_lowercase().replace(' ', "-");
             self.take(&format!("{name}-{width}"));
         }
+    }
+
+    fn offer(&mut self, changes: &[Value]) {
+        let cards = changes.iter().zip(1..).map(|(changes, id)| {
+            let agent = if id < 3 { "claude" } else { "codex" };
+            SettingsSuggestion {
+                id,
+                agent: agent.into(),
+                keyed: agent == "claude",
+                name: "Warm evening".into(),
+                changes: changes.as_object().unwrap().clone(),
+            }
+        });
+        let cards = Event::SettingsCards {
+            cards: cards.collect(),
+        };
+        (self.vault).update(&mut self.cx, |v, cx| v.on_event(cards, cx));
+        self.settle();
     }
 
     fn search(&mut self, text: &'static str) {
@@ -261,6 +282,66 @@ fn take_look(theme: &'static str, size: (f32, f32)) {
     take(&mut own, "own-fonts");
 }
 
+/// The theme of an agent over a note and on the Appearance page.
+fn take_offer(theme: &'static str, size: (f32, f32)) {
+    let mut p = Pictures::new(theme, size);
+    let width = size.0;
+    let take = |p: &mut Pictures, name: &str| p.take(&format!("offer-{name}-{width}"));
+    let colors = match theme {
+        "dark" => ["#211c16", "#1a1611", "#ede3d2", "#d99a5b"],
+        _ => ["#fbf3e4", "#f3e8d3", "#43372a", "#b8602a"],
+    };
+    let warm = |names: &[&str]| {
+        let set = |(name, color): (&&str, &str)| (format!("theme.{theme}.{name}"), json!(color));
+        let mut changes: serde_json::Map<_, _> = names.iter().zip(colors).map(set).collect();
+        changes.insert("theme.textFont".into(), "Georgia".into());
+        Value::Object(changes)
+    };
+    let good = warm(&["page", "sidebar", "text", "accent"]);
+    let is_dark = theme == "dark";
+    p.change(|view, window, cx| {
+        view.go_to(Page::Appearance, window, cx);
+        view.show_mode(is_dark, window, cx);
+    });
+    p.offer(std::slice::from_ref(&good));
+    take(&mut p, "waits");
+    p.change(|view, window, cx| view.look_at(1, window, cx));
+    take(&mut p, "look");
+    let more = json!({
+        "theme.base": "Forest", "theme.light.accent": "#c9a27a", "theme.dark.accent": "#6b5236",
+        "theme.light.muted": "#7a7a70", "theme.codeFont": "No Such Font", "theme.headingFont": "Georgia",
+        "theme.textSize": 19, "theme.lineHeight": 1.7, "theme.radius": 2, "theme.mode": theme,
+    });
+    p.offer(&[good.clone(), more.clone()]);
+    p.change(|view, window, cx| view.look_at(2, window, cx));
+    take(&mut p, "many");
+    p.offer(std::slice::from_ref(&good));
+    p.change(|view, window, cx| view.look_at(1, window, cx));
+    p.offer(&[json!({}), more]);
+    take(&mut p, "newer");
+    p.offer(&[]);
+    p.offer(&[json!({ "theme.textSize": 99, "theme.lineHeight": 9 })]);
+    take(&mut p, "wrong");
+
+    p.vault.update(&mut p.cx, |v, _| {
+        let text = "# A quiet morning\n\nCoffee, then the reading list.";
+        let hash = vault::text_hash(text);
+        v.notes.insert(
+            "A.md".into(),
+            vault::NoteBody::Text(text.into(), hash.into()),
+        );
+    });
+    (p.w)
+        .update(&mut p.cx, |shell, window, cx| {
+            shell.toggle_settings(window, cx);
+            let workspace = shell.workspace().unwrap().clone();
+            workspace.update(cx, |w, cx| w.open_note("A.md", cx));
+        })
+        .unwrap();
+    p.offer(&[good]);
+    take(&mut p, "note");
+}
+
 const CODE: &str = r##"import { attachments, command, config, hide, theme } from "rnote";
 
 // The settings of this vault.
@@ -360,6 +441,26 @@ fn dark_code_wide() {
 #[test]
 fn dark_code_small() {
     take_code("dark", (760., 700.));
+}
+
+#[test]
+fn light_offer_wide() {
+    take_offer("light", (1100., 860.));
+}
+
+#[test]
+fn light_offer_small() {
+    take_offer("light", (760., 700.));
+}
+
+#[test]
+fn dark_offer_wide() {
+    take_offer("dark", (1100., 860.));
+}
+
+#[test]
+fn dark_offer_small() {
+    take_offer("dark", (760., 700.));
 }
 
 #[test]

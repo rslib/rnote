@@ -1,13 +1,6 @@
 use super::*;
 use crate::sidebar::agent_name;
-use std::time::Instant;
-
-/// A double click on one card must not also answer the next card in its place.
-const SETTLE: Duration = Duration::from_millis(500);
-
-fn settled(shown: Instant, cx: &App) -> bool {
-    cx.background_executor().now().duration_since(shown) >= SETTLE
-}
+use crate::workspace::asks::settled;
 
 impl Workspace {
     fn reader_editor(&self, path: &str) -> Option<(PaneId, EntityId)> {

@@ -13,6 +13,7 @@ mod registry;
 mod rename;
 mod rules;
 mod script;
+mod settings;
 mod stamp;
 mod store;
 mod vault;

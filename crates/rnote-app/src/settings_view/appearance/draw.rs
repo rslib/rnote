@@ -80,7 +80,7 @@ impl SettingsView {
             Side::None => None,
             Side::Mode(Some(link)) => Some(self.link_el("mode", link, p, cx).into_any_element()),
             Side::Mode(None) => {
-                let now = self.look.values.mode;
+                let now = self.look.now.values.mode;
                 let modes = [
                     ("System", "system", Mode::System),
                     ("Light", "light", Mode::Light),
@@ -146,7 +146,7 @@ impl SettingsView {
             return div();
         };
         let tiles = BASES.iter().enumerate().map(|(at, base)| {
-            let is_on = base == self.look.values.base();
+            let is_on = base == self.look.now.values.base();
             let handle = &controls.bases[at];
             let is_focused = handle.is_focused(window) && window.last_input_was_keyboard();
             let ring = match (is_on, is_focused) {

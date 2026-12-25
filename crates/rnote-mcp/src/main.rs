@@ -32,8 +32,8 @@ use args::{
     CreateArgs, DeleteArgs, EditArgs, HistoryArgs, ListArgs, NearbyArgs, NoteSetPropertyArgs,
     PAPERS_MAX, PaperCitedByArgs, PapersSearchArgs, PathArgs, PdfAddHighlightArgs, PdfPathArgs,
     PdfReadPagesArgs, PdfSearchArgs, RenameArgs, ReviewAnswerArgs, ReviewsArgs, RollbackArgs,
-    SearchArgs, TaskSetStatusArgs, TaskToggleItemArgs, TasksListArgs, VaultArgs,
-    WorkspaceControlArgs, WriteArgs,
+    SearchArgs, SettingsReadArgs, SettingsSuggestArgs, TaskSetStatusArgs, TaskToggleItemArgs,
+    TasksListArgs, VaultArgs, WorkspaceControlArgs, WriteArgs,
 };
 use boards::{
     add_edges, add_nodes, board_bounds_json, check_board_path, parse_layout_mode, remove_ids,
@@ -1294,6 +1294,33 @@ impl Server {
     ) -> CallToolResult {
         self.run(a.vault, Op::Rollback { change: a.change }, &ctx)
             .await
+    }
+
+    #[tool(
+        description = "Read the theme and the folder settings of the vault, with the limits and the contrast of each. Only a setting with can_suggest true can go to settings_suggest. last_suggestion says what the owner did with your last one."
+    )]
+    async fn settings_read(
+        &self,
+        Parameters(a): Parameters<SettingsReadArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let op = Op::SettingsRead { names: a.names };
+        self.run(a.vault, op, &ctx).await
+    }
+
+    #[tool(
+        description = "Offer the owner a theme for this vault. Nothing changes until they keep it in rnote. Read the settings first. Returns {id, state, changes, low_contrast} at once, and settings_read tells the answer later. A new suggestion takes the place of your last one."
+    )]
+    async fn settings_suggest(
+        &self,
+        Parameters(a): Parameters<SettingsSuggestArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let op = Op::SettingsSuggest {
+            name: a.name,
+            changes: a.changes,
+        };
+        self.run(a.vault, op, &ctx).await
     }
 
     #[tool(

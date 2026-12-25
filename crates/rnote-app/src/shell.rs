@@ -1402,6 +1402,11 @@ impl Shell {
     ) {
         match ev {
             WorkspaceEvent::Scripts { .. } | WorkspaceEvent::Theme => {}
+            WorkspaceEvent::LookAtOffer(id) => {
+                self.show_settings(window, cx, |view, window, cx| {
+                    view.look_at(*id, window, cx);
+                });
+            }
             WorkspaceEvent::RevealFolder(folder) => {
                 self.show_sidebar(window, cx);
                 if let Some(o) = &self.open {

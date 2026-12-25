@@ -2,7 +2,7 @@
 
 use rmcp::schemars;
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 /// The most papers of one `papers_search` reply, and the most problems.
 pub(super) const PAPERS_MAX: usize = 100;
@@ -320,4 +320,22 @@ pub(super) struct BoardLayoutArgs {
     /// The hash from `board_read`; the write is a conflict when the board changed since.
     pub(super) base_hash: Option<String>,
     pub(super) reason: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub(super) struct SettingsReadArgs {
+    pub(super) vault: Option<String>,
+    /// Names or groups, such as `theme.textSize`, `theme.light` or `daily`. Empty for all.
+    #[serde(default)]
+    pub(super) names: Vec<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub(super) struct SettingsSuggestArgs {
+    pub(super) vault: Option<String>,
+    /// What to call it, one line of at most 60 letters, such as `Warm evening`.
+    pub(super) name: String,
+    /// A value by setting, such as `{"theme.light.page": "#fbf3e4", "theme.textSize": 18}`.
+    /// Null goes back to the default. At most 64.
+    pub(super) changes: Map<String, Value>,
 }

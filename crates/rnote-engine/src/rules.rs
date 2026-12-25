@@ -74,7 +74,11 @@ impl Default for Rules {
 
 impl Rules {
     pub fn set(&self, rules: std::result::Result<RuleSet, String>) {
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = rules.map(Arc::new);
+        self.share(rules.map(Arc::new));
+    }
+
+    pub(crate) fn share(&self, rules: std::result::Result<Arc<RuleSet>, String>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = rules;
     }
 
     pub fn now(&self) -> Result<Arc<RuleSet>> {

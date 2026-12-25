@@ -2,6 +2,7 @@
 //! and their start passes, in the design's start order.
 
 mod secret;
+mod settings;
 
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
@@ -26,6 +27,7 @@ use crate::history::{Record, Writer};
 use crate::proto::{ErrorBody, Event, Op, Request, ScriptReply, UiAction};
 use crate::registry::{self, Entry, Registry};
 use crate::script::Script;
+use crate::settings::Queue;
 use crate::write::{Outcome, Vault, Who};
 use crate::{Error, Result, vault};
 
@@ -64,6 +66,7 @@ struct Slot {
     script: tokio::sync::Mutex<Script>,
     gate_of_agents: Gate,
     relay: secret::Relay,
+    settings: Mutex<Queue>,
 }
 
 pub(crate) fn closing() -> Error {
@@ -197,6 +200,7 @@ impl Engine {
         let closed = watch::Sender::new(false);
         let slot = Arc::new(Slot {
             relay: secret::Relay::default(),
+            settings: Mutex::default(),
             gate_of_agents: Gate::new(v.clone(), closed.subscribe()),
             vault: v,
             script: tokio::sync::Mutex::new(script),
@@ -844,6 +848,10 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
         | Op::Subscribe
         | Op::Script { .. }
         | Op::Hello { .. }
+        | Op::SettingsRead { .. }
+        | Op::SettingsSuggest { .. }
+        | Op::SettingsCards
+        | Op::SettingsAnswer { .. }
         | Op::Agents => Err(Error::Bad("not a vault request".into())),
     }
 }
@@ -983,7 +991,7 @@ fn filter_collab_event(v: &Vault, who: &Who, ev: Event) -> Option<Event> {
     }
     let filter = who.read_filter(&v.rules).ok()?;
     match ev {
-        Event::SecretRead { .. } | Event::AgentLeft { .. } => None,
+        Event::SecretRead { .. } | Event::AgentLeft { .. } | Event::SettingsCards { .. } => None,
         Event::Suggestions {
             path,
             mut suggestions,
@@ -1011,7 +1019,7 @@ fn filter_collab_event(v: &Vault, who: &Who, ev: Event) -> Option<Event> {
             let allowed = path.is_none_or(|p| filter.as_ref().is_none_or(|f| !f.hides(p)));
             allowed.then_some(Event::UiCommand { action })
         }
-        other => Some(other),
+        ev @ (Event::Change { .. } | Event::Lagged | Event::Agents { .. }) => Some(ev),
     }
 }
 
@@ -1248,6 +1256,12 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
                         )
                         .await
                     }
+                    Op::SettingsRead { .. }
+                    | Op::SettingsSuggest { .. }
+                    | Op::SettingsCards
+                    | Op::SettingsAnswer { .. } => {
+                        engine.settings(req, key.is_some(), &mut reply).await
+                    }
                     _ => engine.handle(req, &mut reply).await,
                 }
             }
@@ -1396,6 +1410,9 @@ mod tests {
         };
         assert!(filter_collab_event(&v, &Who::agent("reader", None), event.clone()).is_none());
         assert!(filter_collab_event(&v, &Who::app(), event).is_some());
+        let cards = Event::SettingsCards { cards: vec![] };
+        assert!(filter_collab_event(&v, &Who::agent("reader", None), cards.clone()).is_none());
+        assert!(filter_collab_event(&v, &Who::app(), cards).is_some());
     }
 
     #[test]
