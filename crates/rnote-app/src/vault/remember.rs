@@ -179,7 +179,7 @@ enum Work {
 }
 
 const SAVE_FAILED: &str = "Could not save the main password. Try again.";
-const BUSY: &str = "Another copy of rnote uses the saved password now. Turn the switch on again.";
+const BUSY: &str = "Another copy of rnote uses the saved password now. Try again later.";
 const REMOVE_FAILED: &str = "Could not remove it. Try again.";
 
 impl Remember {
