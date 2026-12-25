@@ -43,23 +43,7 @@ The app saves after about three seconds and on lock.
 
 ## Remember on this Mac
 
-In **Settings**, select **This vault** and **Secret notes**.
-Turn on **Remember on this Mac** to save the main password in your Keychain.
-On Linux, **Remember on this computer** uses the system keyring.
-The switch starts off.
-It never saves a separate password for a note or part.
-
-Select a secret note or press Return in the empty password field to use the saved password.
-After a lock, type the password again.
-**Lock now** also stops automatic opening after a restart until you type the main password.
-A moved or copied vault asks again.
-Turn the switch off to remove the saved password.
-
-Other programs on your account can ask for the password.
-On Linux they can often read it without asking you.
-macOS can ask for permission again after an update.
-A program on your account can edit `remembered.json` and clear the lock.
-rnote cannot erase all copies of the password from memory.
+[Save your main password](remember.md).
 
 ## Lock an existing note
 
@@ -117,15 +101,15 @@ Type the new password when prompted.
 
 ## Lock and open notes
 
-Select **Lock now**, or choose **Lock Secret Notes** from **View** or **Lock secret notes** from Cmd+K, even after closing all secret tabs.
-All windows share passwords and one idle timer until lock.
-Input in any window resets the timer.
-Select a locked note, type its password and press Enter.
-A wrong try reveals any hint.
+Select **Lock now**, **View > Lock Secret Notes** or **Lock secret notes** in Cmd+K, even with all secret tabs closed.
+All windows share passwords and one idle timer.
+Input resets it.
+Type the password and press Enter.
+A wrong try shows any hint.
 
-Sync `.rnote/secret-check.age` so other devices can check the main password.
-If missing, set it up again on a new note.
-Existing passwords stay unchanged.
+Sync `.rnote/secret-check.age` to verify the main password across devices.
+If missing, create it with a new note.
+Passwords stay unchanged.
 
 ## Let an agent read one note
 

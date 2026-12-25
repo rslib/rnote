@@ -117,6 +117,45 @@ fn ordered_writes_recover_at_each_crash_and_retry_failed_delete(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn a_second_process_leaves_a_live_save_alone(cx: &mut TestAppContext) {
+    if let Ok(path) = std::env::var("RNOTE_TEST_LIVE_SAVE") {
+        let fake = Fake::default();
+        cx.update(|cx| {
+            cx.set_global(fake.clone());
+            cx.set_global(crate::settings_view::OwnDir(
+                Path::new(&path).join("config"),
+            ));
+        });
+        let (vault, _) = crate::workspace::windows::setup_at(&path, cx);
+        cx.run_until_parked();
+        vault.update(cx, |v, cx| v.mark_locked(cx));
+        cx.run_until_parked();
+        assert_eq!(fake.0.borrow().deletes, 0);
+        return;
+    }
+    let (root, fake, vault, main) = setup(cx);
+    let wait = fake.wait();
+    vault.update(cx, |v, cx| v.save_password(Some(main), cx));
+    cx.run_until_parked();
+    assert_eq!(fake.0.borrow().writes, 1);
+    let result = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "vault::remember::tests::a_second_process_leaves_a_live_save_alone",
+        ])
+        .env("RNOTE_TEST_LIVE_SAVE", root.path())
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    wait.send(()).unwrap();
+    cx.run_until_parked();
+    assert!(vault.read_with(cx, |v, _| v.remember.on()));
+    assert!(!vault.read_with(cx, |v, _| v.remember.can_read()));
+    assert_eq!(fake.0.borrow().entries.len(), 1);
+    assert_eq!(fake.0.borrow().deletes, 0);
+}
+
+#[gpui_kit::test]
 fn another_process_removes_the_id_during_a_write(cx: &mut TestAppContext) {
     let (_root, fake, vault, main) = setup(cx);
     let records = vault.read_with(cx, |v, _| v.remember.records.clone().unwrap());
@@ -318,6 +357,22 @@ fn a_typed_password_keeps_the_error_of_the_switch(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_check_changed_before_removal_keeps_the_entry(cx: &mut TestAppContext) {
+    let (root, fake, vault, main) = setup(cx);
+    let records = vault.read_with(cx, |v, _| v.remember.records.clone().unwrap());
+    vault.update(cx, |v, cx| v.save_password(Some(main), cx));
+    cx.run_until_parked();
+    let seen = records.load().unwrap().unwrap();
+    vault.update(cx, |v, cx| {
+        v.queue_password(Work::Remove(seen, Some(seen.check)), cx)
+    });
+    std::fs::write(root.path().join(".rnote/secret-check.age"), "syncing").unwrap();
+    cx.run_until_parked();
+    assert_eq!(fake.0.borrow().deletes, 0);
+    assert!(records.load().unwrap() == Some(seen));
+}
+
+#[gpui_kit::test]
 fn a_lock_does_not_keep_a_record_with_no_entry(cx: &mut TestAppContext) {
     let (_root, _fake, vault, main) = setup(cx);
     let records = vault.read_with(cx, |v, _| v.remember.records.clone().unwrap());
@@ -372,6 +427,37 @@ fn the_error_of_a_lock_ends_with_the_next_one_that_works(cx: &mut TestAppContext
     vault.update(cx, |v, cx| v.mark_locked(cx));
     cx.run_until_parked();
     assert!(error(cx).is_none());
+}
+
+#[gpui_kit::test]
+fn a_crashed_replacement_stays_removable_after_a_failed_delete(cx: &mut TestAppContext) {
+    let (root, fake, vault, main) = setup(cx);
+    let records = vault.read_with(cx, |v, _| v.remember.records.clone().unwrap());
+    vault.update(cx, |v, cx| v.save_password(Some(main), cx));
+    cx.run_until_parked();
+    let next = MainPassword::setup(root.path(), "second".into()).unwrap();
+    let wait = fake.wait();
+    vault.update(cx, |v, cx| v.replace_password(next, cx));
+    cx.run_until_parked();
+    let pending = records.load().unwrap().unwrap();
+    assert!(fake.0.borrow().entries.contains_key(&pending.id));
+    wait.send(()).unwrap();
+    cx.run_until_parked();
+
+    records.change(|e| *e = Some(pending)).unwrap();
+    fake.0.borrow_mut().fail_delete = true;
+    cx.update(forget_runs);
+    let (restarted, _) = crate::workspace::windows::setup_at(&records.key, cx);
+    cx.run_until_parked();
+    let (on, enabled, error) = restarted.read_with(cx, |v, _| v.remember.switch());
+    assert!(on && enabled);
+    assert_eq!(error.as_deref(), Some(REMOVE_FAILED));
+    assert!(!restarted.read_with(cx, |v, _| v.remember.can_read()));
+    fake.0.borrow_mut().fail_delete = false;
+    restarted.update(cx, |v, cx| v.save_password(None, cx));
+    cx.run_until_parked();
+    assert!(records.load().unwrap().is_none());
+    assert!(fake.0.borrow().entries.is_empty());
 }
 
 #[gpui_kit::test]

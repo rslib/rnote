@@ -1103,6 +1103,7 @@ pub fn start(
         let a = StartAction::Open(r.path.clone());
         h_flex()
             .id(("start-row", i))
+            .debug_selector(move || format!("start-row-{i}"))
             .h(px(h))
             .gap(px(12.0))
             .items_center()

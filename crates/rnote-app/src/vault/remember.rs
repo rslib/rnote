@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::fs::{File, TryLockError};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
@@ -23,6 +24,7 @@ mod tests;
 #[serde(rename_all = "lowercase")]
 enum State {
     Adding,
+    Replacing,
     On,
     Removing,
 }
@@ -169,11 +171,11 @@ pub(crate) struct Remember {
 enum Work {
     Save(MainPassword),
     Replace(MainPassword),
-    Remove(Record),
+    Remove(Record, Option<Hash>),
     Missing(Record),
     Off,
     Mark(Option<Task<Result<(), String>>>),
-    Clear(Hash),
+    Clear(Task<Option<Hash>>),
 }
 
 const SAVE_FAILED: &str = "Could not save the main password. Try again.";
@@ -223,7 +225,7 @@ impl Vault {
             .filter(|r| r.state != State::On);
         self.remember.run.saw(result);
         if let Some(record) = pending {
-            self.queue_password(Work::Remove(record), cx);
+            self.queue_password(Work::Remove(record, None), cx);
         }
     }
 
@@ -245,12 +247,13 @@ impl Vault {
         let previous = run.tail.replace(Some(rx));
         match &work {
             Work::Save(_) => run.target.set(Some(true)),
-            Work::Off | Work::Remove(_) | Work::Missing(_) => run.target.set(Some(false)),
+            Work::Off | Work::Remove(..) | Work::Missing(_) => run.target.set(Some(false)),
             _ => (),
         }
         run.pending.set(run.pending.get() + 1);
         // A lock or a typed password says nothing about the last change of the switch.
         let quiet = matches!(work, Work::Mark(_) | Work::Clear(_));
+        let forget = matches!(work, Work::Remove(_, Some(_)) | Work::Missing(_));
         if !quiet {
             run.error.take();
         }
@@ -264,6 +267,7 @@ impl Vault {
                 .background_executor()
                 .spawn(async move { records.load() })
                 .await;
+            let forgotten = forget && matches!(latest, Ok(None));
             run.saw(latest);
             run.pending.set(run.pending.get() - 1);
             if run.pending.get() == 0 {
@@ -277,6 +281,8 @@ impl Vault {
             this.update(cx, |v, cx| {
                 if let Some(error) = error {
                     v.set_notice(error, cx);
+                } else if forgotten {
+                    v.set_notice("rnote no longer remembers the main password.".into(), cx);
                 }
                 cx.notify();
                 cx.refresh_windows();
@@ -289,6 +295,24 @@ impl Vault {
 }
 
 impl Records {
+    // Lock now must still be able to change the JSON while the Keychain waits.
+    async fn writer(&self, cx: &AsyncApp) -> Result<Option<File>, String> {
+        let records = self.clone();
+        self.edit(cx, move |_| {
+            let dir = records.file.path.parent().ok_or_else(|| records.error())?;
+            let dir = File::open(dir).map_err(|_| records.error())?;
+            let name = format!("remembered.writer.{}.lock", hash(records.key.as_bytes()));
+            let file = rnote_client::safe_fs::open_lock_file_in_dir(&dir.into(), &name)
+                .map_err(|_| records.error())?;
+            match file.try_lock() {
+                Ok(()) => Ok(Some(file)),
+                Err(TryLockError::WouldBlock) => Ok(None),
+                Err(TryLockError::Error(_)) => Err(records.error()),
+            }
+        })
+        .await?
+    }
+
     async fn edit<T: Send + 'static>(
         &self,
         cx: &AsyncApp,
@@ -308,8 +332,13 @@ impl Records {
         match work {
             Work::Save(main) => self.save(main, false, cx).await,
             Work::Replace(main) => self.save(main, true, cx).await,
-            Work::Remove(expected) => self.remove(Some(expected), false, cx).await,
-            Work::Off => self.remove(None, false, cx).await,
+            Work::Remove(expected, check) => {
+                let Some(_writer) = self.writer(cx).await? else {
+                    return Ok(());
+                };
+                self.remove(Some(expected), check, cx).await
+            }
+            Work::Off => self.remove(None, None, cx).await,
             Work::Missing(record) => {
                 self.edit(cx, move |entry| {
                     if entry.is_some_and(|r| r.is_step(&record)) {
@@ -336,9 +365,24 @@ impl Records {
                 }
                 result
             }
-            Work::Clear(check) => {
+            Work::Clear(verified) => {
+                let Some(check) = verified.await else {
+                    return Ok(());
+                };
                 let records = self.clone();
-                let clear = move |entry: &mut Record| entry.locked &= entry.check != check;
+                let root = PathBuf::from(&self.key);
+                let clear = move |entry: &mut Record| {
+                    if entry.check == check {
+                        entry.locked = false;
+                    } else if entry.state == State::On
+                        && crate::secret::read_check(&root)
+                            .is_some_and(|s| hash(s.as_bytes()) == check)
+                    {
+                        // The next read can test the saved password against this verified check.
+                        entry.check = check;
+                        entry.locked = false;
+                    }
+                };
                 cx.background_executor()
                     .spawn(async move { records.change_kept(clear) })
                     .await
@@ -346,17 +390,22 @@ impl Records {
         }
     }
 
-    /// `replaced`: the entry holds an old password, also while its record is `Adding`.
     async fn remove(
         &self,
         expected: Option<Record>,
-        replaced: bool,
+        check: Option<Hash>,
         cx: &AsyncApp,
     ) -> Result<(), String> {
+        let root = PathBuf::from(&self.key);
         let claimed = self
             .edit(cx, move |entry| {
                 // A lock can mark the record at any time.
                 if expected.is_some_and(|e| entry.is_none_or(|r| !r.is_step(&e))) {
+                    return None;
+                }
+                if let Some(check) = check
+                    && crate::secret::read_check(&root).is_none_or(|s| hash(s.as_bytes()) != check)
+                {
                     return None;
                 }
                 let r = entry.as_mut()?;
@@ -366,7 +415,7 @@ impl Records {
         if let Some((id, before)) = claimed {
             if store::delete(id, cx).await.is_err() {
                 // The switch is on for a record in removal, and a first save has nothing on.
-                if before == State::Adding && !replaced {
+                if before == State::Adding {
                     self.edit(cx, move |entry| {
                         if let Some(r) = entry
                             && r.id == id
@@ -399,10 +448,11 @@ impl Records {
         if replace && kept.is_none() {
             return Ok(());
         }
-        // The rest of a write that failed, or the live one of another rnote, which then
-        // finds no record and removes its own entry.
+        let Some(_writer) = self.writer(cx).await? else {
+            return Ok(());
+        };
         if let Some(rest) = kept.filter(|r| r.state == State::Adding && !replace) {
-            self.remove(Some(rest), false, cx).await?;
+            self.remove(Some(rest), None, cx).await?;
         }
         let mut record = Record::adding(&main.check);
         let key = self.key.clone();
@@ -414,6 +464,7 @@ impl Records {
                 match (*entry, replace) {
                     (Some(previous), true) if previous.state == State::On => {
                         record.id = previous.id;
+                        record.state = State::Replacing;
                         record.locked = previous.locked;
                     }
                     (None, false) => (),
@@ -439,7 +490,7 @@ impl Records {
         if store::write(record.id, &main.password, cx).await.is_err() {
             // A slow store can still have saved it. A record that stays goes at the next start.
             if replace {
-                self.remove(Some(record), true, cx).await?;
+                self.remove(Some(record), None, cx).await?;
             } else if store::delete(record.id, cx).await.is_ok() {
                 self.edit(cx, move |entry| {
                     if entry.is_some_and(|r| r.is_step(&record)) {
@@ -453,8 +504,7 @@ impl Records {
         let kept = self
             .edit(cx, move |entry| {
                 if let Some(r) = entry
-                    && r.id == record.id
-                    && r.state == State::Adding
+                    && r.is_step(&record)
                 {
                     r.state = State::On;
                     return true;
@@ -499,25 +549,21 @@ impl Vault {
         let Some(records) = self.remember.records.clone() else {
             return;
         };
-        let lifetime = self.secrets.lifetime();
         let root = PathBuf::from(&self.path);
+        let pending = self.remember.run.pending.get() > 0;
         let job = cx.background_executor().spawn(async move {
-            // The check takes long, so only a marked record gets one.
-            records.load().ok().flatten().filter(|r| r.locked)?;
-            MainPassword::verify(&root, password)
-        });
-        cx.spawn(async move |this, cx| {
-            if let Some(main) = job.await
-                && lifetime.upgrade().is_some()
-            {
-                this.update(cx, |v, cx| v.typed_main(&main, cx)).ok();
+            if !pending {
+                records.load().ok().flatten().filter(|r| r.locked)?;
             }
-        })
-        .detach();
+            let main = MainPassword::verify(&root, password)?;
+            Some(hash(main.check.as_bytes()))
+        });
+        self.queue_password(Work::Clear(job), cx);
     }
 
     pub(crate) fn typed_main(&mut self, main: &MainPassword, cx: &mut Context<Self>) {
-        self.queue_password(Work::Clear(hash(main.check.as_bytes())), cx);
+        let check = hash(main.check.as_bytes());
+        self.queue_password(Work::Clear(Task::ready(Some(check))), cx);
     }
 }
 

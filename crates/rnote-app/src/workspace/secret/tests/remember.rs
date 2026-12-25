@@ -82,6 +82,28 @@ fn only_explicit_actions_read_once_across_windows(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn clicking_recent_on_the_start_page_reads_the_saved_password(cx: &mut TestAppContext) {
+    let d = Desk::new(cx);
+    let mut change = crate::vault::tests::change(1, "write", NOTE, None);
+    change.writer = "app".into();
+    d.vault.update(cx, |v, _| {
+        v.recent.push(sidebar::recent::entry(&change).unwrap());
+    });
+    d.ws.update(cx, |w, cx| w.close_tab(cx));
+    draw(d.win, cx);
+    assert_eq!(d.fake.0.borrow().reads, 0);
+    crate::workspace::wiring_tests::press(
+        "start-row-100",
+        &mut gpui_kit::VisualTestContext::from_window(d.win.into(), cx),
+    );
+    draw(d.win, cx);
+    draw(d.win, cx);
+    assert!(d.ws.read_with(cx, |w, _| w.layout.current() == Some(NOTE)));
+    assert_eq!(d.fake.0.borrow().reads, 1);
+    assert!(d.opened(cx));
+}
+
+#[gpui_kit::test]
 fn errors_leave_the_field_and_do_not_retry(cx: &mut TestAppContext) {
     for error in ["cancel", "locked", "unavailable"] {
         let d = Desk::new(cx);
@@ -160,6 +182,75 @@ fn incomplete_sync_keeps_entry_but_another_password_removes_it(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn a_damaged_wrapped_key_keeps_the_saved_password_until_sync_finishes(cx: &mut TestAppContext) {
+    use age::armor::{ArmoredReader, ArmoredWriter, Format};
+    use std::io::{Read, Write};
+
+    let d = Desk::new(cx);
+    let file = d.dir.path().join(".rnote/secret-check.age");
+    let check = std::fs::read(&file).unwrap();
+    let mut bytes = Vec::new();
+    ArmoredReader::new(&check[..])
+        .read_to_end(&mut bytes)
+        .unwrap();
+    let key = bytes.split_mut(|&b| b == b'\n').nth(2).unwrap();
+    key[0] = if key[0] == b'A' { b'B' } else { b'A' };
+    let mut armor = ArmoredWriter::wrap_output(Vec::new(), Format::AsciiArmor).unwrap();
+    armor.write_all(&bytes).unwrap();
+    let damaged = String::from_utf8(armor.finish().unwrap()).unwrap();
+    assert_eq!(
+        rnote_seal::open(&damaged, &"first".into()),
+        Err(rnote_seal::Error::WrongPassphrase)
+    );
+    let wait = d.fake.wait();
+    d.read(cx);
+    std::fs::write(&file, damaged).unwrap();
+    wait.send(()).unwrap();
+    draw(d.win, cx);
+    d.read(cx);
+    assert!(!d.opened(cx));
+    assert_eq!(d.fake.0.borrow().deletes, 0);
+    assert!(d.vault.read_with(cx, |v, _| v.remember.on()));
+    std::fs::write(file, check).unwrap();
+    d.read(cx);
+    assert!(d.opened(cx));
+}
+
+#[gpui_kit::test]
+fn a_new_check_for_the_same_password_keeps_the_entry(cx: &mut TestAppContext) {
+    let d = Desk::new(cx);
+    let check = MainPassword::prepare("first".into()).unwrap().check;
+    std::fs::write(d.dir.path().join(".rnote/secret-check.age"), check).unwrap();
+    d.read(cx);
+    assert_eq!(d.fake.0.borrow().deletes, 0);
+    assert!(d.vault.read_with(cx, |v, _| v.remember.on()));
+}
+
+#[gpui_kit::test]
+fn an_unknown_check_needs_a_verified_password_before_removal(cx: &mut TestAppContext) {
+    let d = Desk::new(cx);
+    let check = MainPassword::prepare("second".into()).unwrap().check;
+    std::fs::write(d.dir.path().join(".rnote/secret-check.age"), check).unwrap();
+    d.read(cx);
+    assert!(!d.opened(cx));
+    assert_eq!(d.fake.0.borrow().deletes, 0);
+    external(&d.ws, "synced", "second", cx);
+    draw(d.win, cx);
+    unlock(d.win, &d.ws, "second", cx);
+    draw(d.win, cx);
+    assert!(d.opened(cx));
+    assert_eq!(d.fake.0.borrow().reads, 1);
+    cx.update(crate::vault::remember::forget_runs);
+    let path = d.dir.path().to_str().unwrap();
+    let (vault, _) = setup_at(path, cx);
+    let (win, ws) = window_at(path, cx);
+    ws.update(cx, |w, cx| w.preview_note(NOTE, cx));
+    draw(win, cx);
+    assert_eq!(d.fake.0.borrow().deletes, 1);
+    assert!(!vault.read_with(cx, |v, _| v.remember.on()));
+}
+
+#[gpui_kit::test]
 fn another_folder_or_a_broken_record_never_reads(cx: &mut TestAppContext) {
     let d = Desk::new(cx);
     let other = tempfile::tempdir().unwrap();
@@ -229,6 +320,85 @@ fn lock_now_on_a_locked_page_survives_quit_and_only_main_clears_it(cx: &mut Test
     draw(d.win, cx);
     assert!(d.opened(cx) && !d.marked());
     assert_eq!(d.fake.0.borrow().reads, 0);
+}
+
+#[gpui_kit::test]
+fn a_typed_main_after_sync_ends_the_lock_and_checks_the_entry_on_restart(cx: &mut TestAppContext) {
+    for password in ["second", "first"] {
+        let d = Desk::new(cx);
+        d.ws.update(cx, |w, cx| w.lock_windows(cx));
+        draw(d.win, cx);
+        assert!(d.marked());
+        let check = MainPassword::prepare(password.into()).unwrap().check;
+        std::fs::write(d.dir.path().join(".rnote/secret-check.age"), check).unwrap();
+        external(&d.ws, "synced", password, cx);
+        draw(d.win, cx);
+        unlock(d.win, &d.ws, password, cx);
+        draw(d.win, cx);
+        assert!(d.opened(cx) && !d.marked());
+        assert_eq!(d.fake.0.borrow().reads, 0);
+        cx.update(crate::vault::remember::forget_runs);
+        let path = d.dir.path().to_str().unwrap();
+        let (vault, _) = setup_at(path, cx);
+        let (win, ws) = window_at(path, cx);
+        external(&ws, "synced", password, cx);
+        ws.update(cx, |w, cx| w.preview_note(NOTE, cx));
+        draw(win, cx);
+        draw(win, cx);
+        assert_eq!(d.fake.0.borrow().reads, 1);
+        assert_eq!(d.fake.0.borrow().deletes, usize::from(password == "second"));
+        assert_eq!(
+            vault.read_with(cx, |v, _| v.remember.on()),
+            password == "first"
+        );
+        assert_eq!(
+            ws.read_with(cx, |w, _| w.is_unlocked(NOTE)),
+            password == "first"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn quitting_as_soon_as_the_note_opens_keeps_the_unlock(cx: &mut TestAppContext) {
+    let d = Desk::new(cx);
+    d.ws.update(cx, |w, cx| w.lock_windows(cx));
+    draw(d.win, cx);
+    assert!(d.marked());
+    unlock(d.win, &d.ws, "first", cx);
+    while !d.opened(cx) {
+        assert!(cx.executor().tick());
+    }
+    cx.update(crate::shell::quit);
+    cx.run_until_parked();
+    assert!(!d.marked());
+    assert_eq!(d.fake.0.borrow().reads, 0);
+    cx.update(crate::vault::remember::forget_runs);
+    let (vault, _) = setup_at(d.dir.path().to_str().unwrap(), cx);
+    assert!(vault.read_with(cx, |v, _| v.remember.can_read()));
+}
+
+#[gpui_kit::test]
+fn quit_waits_for_a_typed_part_password_and_a_later_lock_wins(cx: &mut TestAppContext) {
+    for (password, lock, marked) in [
+        ("first", false, false),
+        ("other", false, true),
+        ("first", true, true),
+    ] {
+        let d = Desk::new(cx);
+        d.ws.update(cx, |w, cx| w.lock_windows(cx));
+        draw(d.win, cx);
+        assert!(d.marked());
+        d.vault
+            .update(cx, |v, cx| v.typed_password(password.into(), cx));
+        if lock {
+            d.ws.update(cx, |w, cx| w.lock_windows(cx));
+        }
+        d.ws.update(cx, |w, cx| w.lock_for_quit(cx));
+        assert!(cx.update(|cx| crate::vault::remember::writes_pending(cx)));
+        cx.run_until_parked();
+        assert_eq!(d.marked(), marked);
+        assert_eq!(d.fake.0.borrow().reads, 0);
+    }
 }
 
 #[gpui_kit::test]

@@ -3133,7 +3133,8 @@ impl Workspace {
                 me.update(cx, |w, cx| w.open_daily_note(window, cx)).ok();
             }
             StartAction::Open(path) => {
-                me.update(cx, |w, cx| w.open_note(path, cx)).ok();
+                me.update(cx, |w, cx| w.open_from_list(path, false, cx))
+                    .ok();
             }
         });
         note_view::start(page, p, &agents, &recent, on)

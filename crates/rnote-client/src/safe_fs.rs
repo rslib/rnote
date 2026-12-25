@@ -216,9 +216,8 @@ pub fn open_rnote_dir_nofollow(
 }
 
 #[cfg(unix)]
-pub fn lock_file_in_dir(dir: &std::os::fd::OwnedFd, name: &str) -> Result<File, ExtError> {
-    use std::os::fd::AsRawFd;
-
+/// Opens a regular lock file without following links. The caller takes the lock.
+pub fn open_lock_file_in_dir(dir: &std::os::fd::OwnedFd, name: &str) -> Result<File, ExtError> {
     let open = || {
         let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_NONBLOCK;
         openat_nofollow(dir, name, flags, 0o600)
@@ -250,6 +249,14 @@ pub fn lock_file_in_dir(dir: &std::os::fd::OwnedFd, name: &str) -> Result<File, 
             "refusing non-regular lock file {name}"
         )));
     }
+    Ok(file)
+}
+
+#[cfg(unix)]
+pub fn lock_file_in_dir(dir: &std::os::fd::OwnedFd, name: &str) -> Result<File, ExtError> {
+    use std::os::fd::AsRawFd;
+
+    let file = open_lock_file_in_dir(dir, name)?;
     loop {
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
             return Ok(file);

@@ -49,10 +49,7 @@ impl Vault {
             }
             this.update(cx, |v, cx| match result {
                 Ok(Answer::Open(main)) => v.use_remembered(main, cx),
-                Ok(Answer::Forget(work)) => {
-                    v.queue_password(work, cx);
-                    v.set_notice("rnote no longer remembers the main password.".into(), cx);
-                }
+                Ok(Answer::Forget(work)) => v.queue_password(work, cx),
                 Ok(Answer::Keep) => (),
                 Err(message) => v.set_notice(message, cx),
             })
@@ -104,28 +101,24 @@ impl Records {
                 if read_check(root).as_ref() != Some(&check) {
                     return Answer::Keep;
                 }
-                let forget = if bytes.is_none() {
-                    Work::Missing(record)
-                } else {
-                    Work::Remove(record)
+                let Some(bytes) = bytes else {
+                    return Answer::Forget(Work::Missing(record));
                 };
-                let password = bytes
-                    .as_ref()
-                    .and_then(|b| std::str::from_utf8(b).ok())
-                    .map(SecretString::from);
-                let same = hash(check.as_bytes()) == record.check;
-                if same && password.is_none() {
-                    return Answer::Forget(forget);
-                }
-                let result =
-                    MainPassword::checked(check.clone(), password.unwrap_or_else(|| "".into()));
+                let seen = hash(check.as_bytes());
+                let known =
+                    seen == record.check || crate::secret::installed_check(root) == Some(seen);
+                let forget = Answer::Forget(Work::Remove(record, Some(seen)));
+                let Ok(password) = std::str::from_utf8(&bytes) else {
+                    return if known { forget } else { Answer::Keep };
+                };
+                let result = MainPassword::checked(check.clone(), SecretString::from(password));
                 if read_check(root).as_ref() != Some(&check) {
                     return Answer::Keep;
                 }
                 match result {
-                    Ok(main) if same => Answer::Open(main),
-                    Ok(_) | Err(Error::WrongPassphrase) => Answer::Forget(forget),
-                    Err(_) => Answer::Keep,
+                    Ok(main) if seen == record.check => Answer::Open(main),
+                    Err(Error::WrongPassphrase) if known => forget,
+                    _ => Answer::Keep,
                 }
             })
             .await;

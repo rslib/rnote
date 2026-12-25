@@ -109,44 +109,24 @@ impl Vault {
         &mut self,
         path: String,
         password: SecretString,
-        check: Option<String>,
+        main: Option<MainPassword>,
         cx: &mut Context<Self>,
     ) {
-        if let Some(main) = &self.secrets.main {
-            if main.password.expose_secret() != password.expose_secret() {
-                self.secrets.own.insert(path, password);
-                cx.refresh_windows();
-            }
-            return;
+        if let Some(main) = main {
+            self.secrets.own.retain(|key, pass| {
+                key != &path && pass.expose_secret() != main.password.expose_secret()
+            });
+            self.typed_main(&main, cx);
+            self.secrets.main = Some(main);
+        } else if self
+            .secrets
+            .main
+            .as_ref()
+            .is_none_or(|m| m.password.expose_secret() != password.expose_secret())
+        {
+            self.secrets.own.insert(path, password);
         }
-        self.secrets.own.insert(path, password.clone());
         cx.refresh_windows();
-        let Some(check) = check else { return };
-        let lifetime = Rc::downgrade(&self.secrets.lifetime);
-        let root = PathBuf::from(&self.path);
-        cx.spawn(async move |this, cx| {
-            let main = cx
-                .background_executor()
-                .spawn(async move {
-                    let main = MainPassword::checked(check, password).ok()?;
-                    (crate::secret::read_check(&root).as_ref() == Some(&main.check)).then_some(main)
-                })
-                .await;
-            if let Some(main) = main
-                && lifetime.upgrade().is_some()
-            {
-                this.update(cx, |v, cx| {
-                    v.secrets
-                        .own
-                        .retain(|_, pass| pass.expose_secret() != main.password.expose_secret());
-                    v.typed_main(&main, cx);
-                    v.secrets.main = Some(main);
-                    cx.refresh_windows();
-                })
-                .ok();
-            }
-        })
-        .detach();
     }
 }
 
@@ -328,19 +308,21 @@ impl Workspace {
             } else {
                 None
             };
-            let check = crate::secret::read_check(&root);
-            let offer = !automatic
+            let mut check = crate::secret::read_check(&root);
+            let verified = if !automatic
                 && text.is_ok()
-                && check.as_ref().is_some_and(|s| {
-                    matches!(
-                        serial(|| rnote_seal::open(s, &password)),
-                        Err(rnote_seal::Error::WrongPassphrase)
-                    )
-                });
-            (text, password, check, hint, offer)
+                && let Some(before) = check.take()
+            {
+                let result = MainPassword::checked(before.clone(), password.clone());
+                check = crate::secret::read_check(&root);
+                (check.as_ref() == Some(&before)).then_some(result)
+            } else {
+                None
+            };
+            (text, password, check, hint, verified)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (result, password, check, hint, offer) = job.await;
+            let (result, password, check, hint, verified) = job.await;
             this.update_in(cx, |w, window, cx| {
                 if w.expire_secrets(cx)
                     || w.secrets
@@ -462,13 +444,13 @@ impl Workspace {
                 );
                 w.vault.update(cx, |_, cx| cx.notify());
                 w.reopen_part(&key, window, cx);
-                if offer {
+                if matches!(verified, Some(Err(rnote_seal::Error::WrongPassphrase))) {
                     w.secrets.offer = Some(key.clone());
                 }
                 if !automatic {
-                    let check = check.filter(|_| !offer);
+                    let main = verified.and_then(Result::ok);
                     w.vault
-                        .update(cx, |v, cx| v.remember_password(key.1, password, check, cx));
+                        .update(cx, |v, cx| v.remember_password(key.1, password, main, cx));
                 }
             })
             .ok();

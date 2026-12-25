@@ -63,6 +63,7 @@ const GITIGNORE: &str = "# Files that rnote makes on each computer.
 /trusted-code.json.lock
 /remembered.json
 /remembered.json.lock
+/remembered.writer.*.lock
 /trusted-vaults.json
 /trusted-vaults.json.lock
 ";
@@ -976,6 +977,8 @@ mod tests {
             "trusted-vaults.json.lock",
             "remembered.json",
             "remembered.json.lock",
+            "remembered.writer.abc.lock",
+            "remembered.mine.lock",
         ] {
             fs::write(mine.join(name), "").unwrap();
         }
@@ -987,6 +990,7 @@ mod tests {
             "?? .rnote/ext-state.json.ts",
             "?? .rnote/extensions/tree/tsconfig.json",
             "?? mine/config.ts",
+            "?? mine/remembered.mine.lock",
         ];
         assert_eq!(new.lines().collect::<Vec<_>>(), want);
         let paths = |dir: &Path| {

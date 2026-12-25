@@ -1,14 +1,23 @@
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use rnote_client::safe_fs::{
     open_rnote_dir_nofollow, read_file_capped_in_dir, write_file_atomic_in_dir,
 };
+use rnote_core::{Hash, hash};
 use rnote_seal::SecretString;
 
 use crate::vault::{PathChange, followed};
 
 const CHECK: &str = "secret-check.age";
+
+// Only a check we installed or verified can distinguish a wrong password from damage.
+static INSTALLED: Mutex<BTreeMap<PathBuf, Hash>> = Mutex::new(BTreeMap::new());
+
+pub(crate) fn installed_check(root: &Path) -> Option<Hash> {
+    INSTALLED.lock().ok()?.get(root).copied()
+}
 
 pub(crate) fn read_check(root: &Path) -> Option<String> {
     let dir = open_rnote_dir_nofollow(root, false).ok()??;
@@ -80,7 +89,13 @@ impl MainPassword {
             .map_err(|_| error)?
             .ok_or(error)?;
         write_file_atomic_in_dir(&dir, CHECK, "secret-check", self.check.as_bytes())
-            .map_err(|_| error)
+            .map_err(|_| error)?;
+        if let Ok(path) = root.canonicalize()
+            && let Ok(mut installed) = INSTALLED.lock()
+        {
+            installed.insert(path, hash(self.check.as_bytes()));
+        }
+        Ok(())
     }
 
     /// Run on a worker with the same vault root used at setup.
