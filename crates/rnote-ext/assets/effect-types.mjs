@@ -46,13 +46,17 @@ function add(file) {
     ts.forEachChild(node, visit);
   };
   visit(source);
-  const scan = ts.createScanner(ts.ScriptTarget.Latest, false, ts.LanguageVariant.Standard, text);
-  // Comments never start inside a string of a declaration file, so the tokens before do not matter.
-  for (let kind = scan.scan(); kind !== ts.SyntaxKind.EndOfFileToken; kind = scan.scan()) {
-    if (kind === ts.SyntaxKind.MultiLineCommentTrivia || kind === ts.SyntaxKind.SingleLineCommentTrivia) {
-      edits.push([scan.getTokenStart(), scan.getTokenEnd(), short(scan.getTokenText())]);
-    }
-  }
+  const comments = new Map();
+  const collect = (node) => {
+    // A doc comment is a node too, but its text is not code.
+    if (ts.isJSDoc(node)) return;
+    const before = ts.getLeadingCommentRanges(text, node.pos) ?? [];
+    const after = ts.getTrailingCommentRanges(text, node.end) ?? [];
+    for (const { pos, end } of [...before, ...after]) comments.set(pos, end);
+    node.getChildren(source).forEach(collect);
+  };
+  collect(source);
+  for (const [pos, end] of comments) edits.push([pos, end, short(text.slice(pos, end))]);
   let out = text;
   for (const [from, to, by] of edits.sort((a, b) => b[0] - a[0])) out = out.slice(0, from) + by + out.slice(to);
   seen.set(file, out.replace(/[ \t]+$/gm, "").replace(/\n{2,}/g, "\n").trim());
