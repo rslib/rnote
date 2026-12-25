@@ -1948,3 +1948,14 @@ fn sealed_agent_operations_never_reach_rules_or_cards() {
     assert_eq!(t.text(path), "armor");
     assert!(v.suggestions(None, &app).unwrap().is_empty());
 }
+
+#[test]
+fn sealed_rename_keeps_trailing_dots_and_spaces_in_links() {
+    for name in ["Diary.md.enc.", "Diary.md.enc "] {
+        let t = T::new(&[("ref.md", "[[Diary]]")]);
+        let app = Who::app();
+        t.v.create("Diary.md.enc", b"armor", &app).unwrap();
+        t.v.rename("Diary.md.enc", name, &app).unwrap();
+        assert_eq!(t.text("ref.md"), format!("[[{name}]]"));
+    }
+}

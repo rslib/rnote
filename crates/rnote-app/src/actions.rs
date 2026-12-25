@@ -13,6 +13,7 @@ gpui_kit::actions!(
         Quit,
         NewNote,
         NewSecretNote,
+        LockSecretNotes,
         NewBoard,
         ImportBoard,
         OpenVault,
@@ -228,6 +229,7 @@ pub fn set_menus(state: &AppState, secrets: bool, cx: &mut App) {
             std::iter::once(MenuItem::action("New Note", NewNote))
                 .chain(secrets.then(|| MenuItem::action("New secret note", NewSecretNote)))
                 .chain([
+                    MenuItem::action("Lock secret notes", LockSecretNotes),
                     MenuItem::action("New Board", NewBoard),
                     MenuItem::action("Import Canvas or Excalidraw", ImportBoard),
                     MenuItem::action("Open Daily Note", OpenDailyNote),

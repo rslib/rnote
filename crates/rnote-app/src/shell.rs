@@ -1417,6 +1417,13 @@ impl Shell {
                 },
             );
         }
+        if v.can_lock(cx) {
+            commands.push(Command {
+                name: "Lock secret notes".into(),
+                key_hint: "".into(),
+                action: Box::new(actions::LockSecretNotes),
+            });
+        }
         commands.extend(surface_commands(
             ws.ext_pane_specs(),
             !ws.ext_panels(PanelSide::Bottom).is_empty(),
@@ -1766,6 +1773,19 @@ impl Render for Shell {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, Workspace::new_secret);
             }))
+            .when(
+                self.open
+                    .as_ref()
+                    .is_some_and(|o| o.vault.read(cx).can_lock(cx)),
+                |root| {
+                    root.on_action(
+                        cx.listener(|this, _: &actions::LockSecretNotes, window, cx| {
+                            this.close_finder(window, cx);
+                            this.with_workspace(cx, Workspace::lock_windows);
+                        }),
+                    )
+                },
+            )
             .on_action(cx.listener(|this, _: &NewBoard, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.new_board(cx));

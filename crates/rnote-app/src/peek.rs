@@ -70,6 +70,17 @@ impl Peek {
         }
     }
 
+    fn body(&self, cx: &App) -> String {
+        if rnote_core::is_sealed_path(&self.path) {
+            return "This note is locked.".into();
+        }
+        match self.vault.read(cx).notes.get(&self.path) {
+            Some(NoteBody::Text(t, _) | NoteBody::Lossy(t)) => opening(t),
+            Some(NoteBody::Gone) => "This note is gone.".into(),
+            _ => "Loading".into(),
+        }
+    }
+
     #[cfg(test)]
     pub fn path(&self) -> &str {
         &self.path
@@ -114,11 +125,7 @@ fn plain(line: &str) -> String {
 impl Render for Peek {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx.global::<Look>().palette;
-        let body = match self.vault.read(cx).notes.get(&self.path) {
-            Some(NoteBody::Text(t, _) | NoteBody::Lossy(t)) => opening(t),
-            Some(NoteBody::Gone) => "This note is gone.".into(),
-            _ => "Loading".into(),
-        };
+        let body = self.body(cx);
         let selector = format!("peek-{}", self.path);
         v_flex()
             .debug_selector(|| selector)
@@ -146,6 +153,24 @@ impl Render for Peek {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui_kit::test]
+    fn a_secret_card_does_not_load_the_note(cx: &mut gpui_kit::TestAppContext) {
+        let vault = crate::workspace::windows::setup(cx);
+        let path = "Diary.md.enc";
+        let card = cx.new(|cx| Peek::new(vault.clone(), path, cx));
+        vault.read_with(cx, |v, _| assert!(!v.notes.contains_key(path)));
+        card.read_with(cx, |card, _| assert_eq!(card.path(), path));
+        assert_eq!(
+            card.read_with(cx, |card, cx| card.body(cx)),
+            "This note is locked."
+        );
+        vault.update(cx, |v, _| v.took_save(path, "armor".into()));
+        assert_eq!(
+            card.read_with(cx, |card, cx| card.body(cx)),
+            "This note is locked."
+        );
+    }
 
     #[test]
     fn the_card_shows_the_first_lines_after_the_title() {

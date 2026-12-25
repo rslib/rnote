@@ -29,15 +29,15 @@ use crate::theme::{Color, Look, Palette};
 use crate::vault::text_hash;
 use rnote_client::proto::{BibProblem, PaperRow, PapersReply};
 
-struct Dir {
-    vault: Entity<Vault>,
-    root: PathBuf,
-    w: WindowHandle<Shell>,
-    ws: Entity<Workspace>,
+pub(super) struct Dir {
+    pub(super) vault: Entity<Vault>,
+    pub(super) root: PathBuf,
+    pub(super) w: WindowHandle<Shell>,
+    pub(super) ws: Entity<Workspace>,
 }
 
 /// A window on a new vault folder whose loaded notes are `notes`, sorted by path.
-fn dir_vault(notes: &[(&str, &str)], cx: &mut TestAppContext) -> Dir {
+pub(super) fn dir_vault(notes: &[(&str, &str)], cx: &mut TestAppContext) -> Dir {
     let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
     let path = root.to_str().unwrap().to_string();
     let (vault, _) = setup_at(&path, cx);
@@ -2224,7 +2224,7 @@ fn a_config_block_node_of_a_board_draws_and_its_row_opens_a_note(cx: &mut TestAp
 }
 
 /// Draws frames until `done`: the extension runtime answers from its own thread.
-fn wait(
+pub(super) fn wait(
     d: &Dir,
     cx: &mut TestAppContext,
     what: &str,
@@ -3289,7 +3289,11 @@ fn extension_var_and_attachments_dir_resolve_from_runtime(cx: &mut TestAppContex
 /// An engine that reads and writes the files of `root` and names `pdf` as the PDF of every
 /// paper. A read of a path with `raced` in it changes the file after it. Gives the count of
 /// the calls that it refused as unknown, such as `backlinks`.
-fn fake_engine(d: &Dir, pdf: Option<PathBuf>, cx: &mut TestAppContext) -> Arc<AtomicUsize> {
+pub(super) fn fake_engine(
+    d: &Dir,
+    pdf: Option<PathBuf>,
+    cx: &mut TestAppContext,
+) -> Arc<AtomicUsize> {
     let refused = Arc::new(AtomicUsize::new(0));
     let count = refused.clone();
     use std::io::{BufRead, Write};

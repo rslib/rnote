@@ -46,12 +46,16 @@ The app saves edits after about three seconds and when you lock the note.
 
 ## Lock and open notes
 
-Select **Lock now** to lock all secret notes in the vault.
-Closing one tab leaves the other notes open.
+Select **Lock now** to lock all secret notes in every window of the vault.
+You can also choose **File > Lock secret notes** or press Cmd+K and find **Lock secret notes**.
+Use this command even after you close the last secret tab.
+All windows of the vault share one idle timer.
+Input in any of them starts the timer again.
 To open a locked note, select it, type its password and press Enter.
 After a wrong try, the app shows the hint if you set one.
 
-The app remembers the main password until it locks.
+The app remembers the main password in all windows of the vault until you lock it.
+A note with its own password opens with that password in each window.
 Sync the hidden file `.rnote/secret-check.age` with your vault so another device can check that password.
 If the file is missing, set up the main password again when you make a new note.
 This does not change the password of an existing note.
@@ -61,7 +65,22 @@ This does not change the password of an existing note.
 Press Cmd+K and choose **Open Note History**.
 Select a version, choose **Restore** and enter the password for that version.
 The app saves it as a new version without showing a text comparison.
-A version too large for the history store cannot be restored.
+Restore works for versions up to 1 MiB of encrypted data, including the text that wraps it (armor).
+This holds about 700 KB of note text.
+You can still open and save larger notes.
+
+## Use a recovery copy
+
+If the app cannot save your edits when it locks or closes a note, it saves an encrypted recovery copy beside the note.
+It also makes a copy if it cannot combine your edits with an outside change.
+The original file keeps the version on disk.
+
+1. Find the file named in the notice, such as `Diary.md.recovered.enc`.
+2. Open it with the password you used to open the note before the failed save.
+3. If you see numbered parts, open each one in order, such as `Diary.md.recovered-1-of-2.enc` and `Diary.md.recovered-2-of-2.enc`.
+   Join the text in that order without adding spaces or line breaks.
+4. Compare your edits with the original note and copy the changes you want to keep.
+   If the text is too large for one note, keep it in separate secret notes.
 
 ## Keep the text private
 

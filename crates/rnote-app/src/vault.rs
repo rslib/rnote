@@ -247,7 +247,7 @@ impl Holds {
     }
 
     fn holds(&self, path: &str) -> bool {
-        self.0.iter().any(|p| p == path)
+        self.0.iter().any(|p| rnote_core::is_at_or_in(path, p))
     }
 }
 
@@ -564,6 +564,7 @@ struct RenameUndo {
 }
 
 pub struct Vault {
+    pub(crate) secrets: crate::workspace::Session,
     /// The vault's real folder path, with links resolved.
     pub path: String,
     /// The engine's name for the vault, once it has opened it.
@@ -742,6 +743,7 @@ impl Vault {
             .unwrap_or_default();
         let files = saved.tree.trees.get(&path).cloned().unwrap_or_default();
         let mut v = Vault {
+            secrets: Default::default(),
             path,
             name: None,
             files,
@@ -901,6 +903,9 @@ impl Vault {
             .is_some_and(|w| w.entity_id() == id);
         self.windows
             .retain(|w| w.entity_id() != id && w.upgrade().is_some());
+        if self.windows.is_empty() {
+            self.secrets = Default::default();
+        }
         main.then(|| self.windows.first().cloned()).flatten()
     }
 
@@ -1657,6 +1662,9 @@ impl Vault {
     /// Reads `path` for a link card. The note leaves the loaded notes once
     /// `PEEK_KEEP` newer cards read theirs, unless a window shows it by then.
     pub fn peek_note(&mut self, path: &str, cx: &mut Context<Self>) {
+        if rnote_core::is_sealed_path(path) {
+            return;
+        }
         if let Some(i) = self.peeked.iter().position(|p| p == path) {
             self.peeked.remove(i);
         } else if self.notes.contains_key(path) {
@@ -1921,22 +1929,8 @@ impl Vault {
         .detach();
     }
 
-    /// Follows a move in the loaded notes and the tree, and tells the windows. A read
-    /// of the old path is dropped; with `read` an open note is read at the new path.
-    fn moved(&mut self, from: &str, to: &str, read: bool, cx: &mut Context<Self>) {
-        if crate::secret::move_hint(std::path::Path::new(&self.path), from, Some(to)).is_err() {
-            self.fail("Could not move the password hint.".into(), cx);
-        }
-        cx.emit(VaultEvent::Path(PathChange::Moved(
-            from.to_string(),
-            to.to_string(),
-        )));
+    fn move_loaded(&mut self, from: &str, to: &str, read: bool, cx: &mut Context<Self>) {
         self.reads.forget(from);
-        self.state.last_note = self
-            .state
-            .last_note
-            .take()
-            .map(|l| if l == from { to.to_string() } else { l });
         // A move of a note that is not loaded over a card's note leaves that entry.
         if let Some(b) = self.notes.remove(from) {
             self.notes.insert(to.to_string(), b);
@@ -1949,6 +1943,36 @@ impl Vault {
         if let Some(w) = self.writers.remove(from) {
             self.writers.insert(to.to_string(), w);
         }
+        if read && self.notes.contains_key(to) {
+            self.read_note(to, true, cx);
+        }
+    }
+
+    /// Follows a move in the loaded notes and the tree, and tells the windows. A read
+    /// of the old path is dropped; with `read` an open note is read at the new path.
+    fn moved(&mut self, from: &str, to: &str, read: bool, cx: &mut Context<Self>) {
+        if crate::secret::move_hint(std::path::Path::new(&self.path), from, Some(to)).is_err() {
+            self.set_notice("Could not move the password hint.".into(), cx);
+        }
+        let change = PathChange::Moved(from.to_string(), to.to_string());
+        self.secrets.follow(&change);
+        cx.emit(VaultEvent::Path(change));
+        if let Some(last) = &mut self.state.last_note
+            && let Some(next) = renamed(last, from, to)
+        {
+            *last = next;
+        }
+        if !self.notes.contains_key(from) {
+            let children: Vec<_> = self
+                .notes
+                .keys()
+                .filter_map(|p| renamed(p, from, to).map(|new| (p.clone(), new)))
+                .collect();
+            for (old, new) in children {
+                self.move_loaded(&old, &new, read, cx);
+            }
+        }
+        self.move_loaded(from, to, read, cx);
         for e in &mut self.agent_edits {
             if let Some(n) = renamed(&e.path, from, to) {
                 e.path = n;
@@ -1958,9 +1982,6 @@ impl Vault {
         if let Some(files) = self.files.with_renamed(from, to) {
             self.files = Arc::new(files);
             self.tree_rev += 1;
-        }
-        if read && self.notes.contains_key(to) {
-            self.read_note(to, true, cx);
         }
         self.persist(cx);
         self.refresh_tree(cx);
@@ -2031,9 +2052,11 @@ impl Vault {
     /// Its editors go with their tabs; one with unsaved edits keeps them.
     fn forget(&mut self, path: &str, cx: &mut Context<Self>) {
         if crate::secret::move_hint(std::path::Path::new(&self.path), path, None).is_err() {
-            self.fail("Could not remove the password hint.".into(), cx);
+            self.set_notice("Could not remove the password hint.".into(), cx);
         }
-        cx.emit(VaultEvent::Path(PathChange::Deleted(path.to_string())));
+        let change = PathChange::Deleted(path.to_string());
+        self.secrets.follow(&change);
+        cx.emit(VaultEvent::Path(change));
         self.reads.forget(path);
         self.notes.remove(path);
         self.content_rev += 1;
@@ -2729,7 +2752,7 @@ fn next_page(page: &[ChangeRecord], limit: usize) -> Option<i64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn key(k: &str) -> PropStep {
@@ -2845,7 +2868,7 @@ mod tests {
         assert!(play.is_empty(), "history ended at the cursor");
     }
 
-    fn change(seq: i64, kind: &str, path: &str, path2: Option<&str>) -> ChangeRecord {
+    pub(crate) fn change(seq: i64, kind: &str, path: &str, path2: Option<&str>) -> ChangeRecord {
         ChangeRecord {
             kind: kind.into(),
             path: path.into(),
@@ -3014,6 +3037,8 @@ mod tests {
     #[test]
     fn saves_at_a_renamed_path_wait_for_its_stream_record() {
         let mut h = Holds::default();
+        h.hold("Work");
+        assert!(h.holds("Work/A.md") && !h.holds("Worker/A.md"));
         h.hold("A.md");
         assert!(h.holds("A.md") && !h.holds("B.md"));
         h.record(&change(1, "write", "A.md", None));

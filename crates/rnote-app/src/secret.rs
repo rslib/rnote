@@ -35,9 +35,10 @@ pub(super) fn seal(text: &str, password: &SecretString) -> Result<String, rnote_
     Ok(String::from_utf8(writer.finish().unwrap().finish().unwrap()).unwrap())
 }
 
+#[derive(Clone)]
 pub struct MainPassword {
-    check: String,
-    password: SecretString,
+    pub(crate) check: String,
+    pub(crate) password: SecretString,
 }
 
 impl MainPassword {
@@ -162,11 +163,14 @@ fn write_hints(root: &Path, hints: Hints) -> Result<(), ()> {
 }
 
 pub(crate) fn set_hint(root: &Path, path: Option<&str>, hint: &str) -> Result<(), ()> {
+    if hint.is_empty() {
+        return Ok(());
+    }
     let mut hints = read_hints(root)?;
     if let Some(path) = path {
         hints.notes.insert(path.into(), hint.into());
     } else {
-        hints.main = (!hint.is_empty()).then(|| hint.into());
+        hints.main = Some(hint.into());
     }
     write_hints(root, hints)
 }
@@ -183,4 +187,17 @@ pub(crate) fn move_hint(root: &Path, from: &str, to: Option<&str>) -> Result<(),
         hints.notes.insert(to.into(), text);
     }
     write_hints(root, hints)
+}
+
+#[test]
+fn empty_hints_leave_even_a_damaged_file_untouched() {
+    let root = tempfile::tempdir().unwrap();
+    set_hint(root.path(), None, "").unwrap();
+    let dir = root.path().join(".rnote");
+    assert!(!dir.join(HINTS).exists());
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(HINTS), "broken").unwrap();
+    set_hint(root.path(), Some("own.enc"), "").unwrap();
+    assert!(set_hint(root.path(), None, "new clue").is_err());
+    assert!(std::fs::read_to_string(dir.join(HINTS)).is_ok_and(|s| s == "broken"));
 }

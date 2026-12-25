@@ -39,9 +39,11 @@ pub struct Replayed {
 /// The link target to write for a link `orig` that pointed at the file now at
 /// `new`: the new name, or with `full` the new path, in the form `orig` used.
 fn new_target(orig: &str, new: &str, full: bool) -> String {
-    if vault::is_sealed(new) && !vault::is_sealed(orig) {
-        return new_target(orig, rnote_core::strip_enc(new), full);
-    }
+    let new = if vault::is_sealed(orig) {
+        new
+    } else {
+        rnote_core::strip_enc(new)
+    };
     let keep_md = rnote_core::strip_md(orig).len() < orig.len();
     let path = if vault::is_note(new) && !keep_md {
         rnote_core::strip_md(new)

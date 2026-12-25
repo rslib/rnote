@@ -279,6 +279,18 @@ impl Layout {
         shown(&self.root, w, h, self.focused)
     }
 
+    pub(super) fn for_storage(&self) -> Self {
+        let mut saved = self.clone();
+        if self
+            .panes
+            .iter()
+            .any(|p| p.tabs.iter().any(|path| path == super::secret::NEW))
+        {
+            saved.remove_path(super::secret::NEW);
+        }
+        saved
+    }
+
     /// Every path that a tab holds, once.
     pub fn paths(&self) -> Vec<&str> {
         let mut v: Vec<&str> = self

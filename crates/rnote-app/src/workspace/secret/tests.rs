@@ -4,24 +4,29 @@ use super::*;
 fn a_changed_or_deleted_check_forgets_the_main_password() {
     let root = tempfile::tempdir().unwrap();
     let password = SecretString::from("first");
-    let mut keys = Keys {
+    let mut keys = Session {
         main: Some(MainPassword::setup(root.path(), password.clone()).unwrap()),
         ..Default::default()
     };
-    assert!(keys.main(root.path()).is_some());
+    keys.check_main(crate::secret::read_check(root.path()).as_deref());
+    assert!(keys.main.is_some());
     let check = crate::secret::read_check(root.path()).unwrap();
     assert!(rnote_seal::open(&check, &password).is_ok());
     assert!(rnote_seal::open(&check, &"wrong".into()).is_err());
     let path = root.path().join(".rnote/secret-check.age");
     std::fs::remove_file(&path).unwrap();
-    assert!(keys.main(root.path()).is_none());
+    keys.check_main(crate::secret::read_check(root.path()).as_deref());
+    assert!(keys.main.is_none());
     keys.main = Some(MainPassword::setup(root.path(), "second".into()).unwrap());
     std::fs::write(&path, check).unwrap();
-    assert!(keys.main(root.path()).is_none());
+    keys.check_main(crate::secret::read_check(root.path()).as_deref());
+    assert!(keys.main.is_none());
     keys.main = MainPassword::verify(root.path(), password);
-    assert!(keys.main(root.path()).is_some());
+    keys.check_main(crate::secret::read_check(root.path()).as_deref());
+    assert!(keys.main.is_some());
     keys.lock();
-    assert!(keys.main(root.path()).is_none());
+    keys.check_main(crate::secret::read_check(root.path()).as_deref());
+    assert!(keys.main.is_none());
 }
 
 use crate::shell::Shell;
@@ -30,6 +35,7 @@ use gpui_kit::{TestAppContext, WindowHandle};
 const NOTE: &str = "Diary.md.enc";
 
 fn desk(cx: &mut TestAppContext) -> (tempfile::TempDir, WindowHandle<Shell>, Entity<Workspace>) {
+    cx.executor().allow_parking();
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path().to_str().unwrap();
     let (vault, _) = setup_at(root, cx);
@@ -71,7 +77,12 @@ fn a_locked_page_rejects_wrong_password_and_late_results(cx: &mut TestAppContext
     draw(win, cx);
     ws.read_with(cx, |w, _| {
         assert!(w.secrets.open.is_empty());
-        assert!(w.secrets.prompts.values().any(|p| p.error.is_some()));
+        assert!(
+            w.secrets
+                .prompts
+                .values()
+                .any(|p| matches!(p.state, PromptState::WrongPassword(_)))
+        );
     });
     unlock(win, &ws, "first", cx);
     ws.update(cx, |w, cx| w.lock(cx));
@@ -431,10 +442,10 @@ fn secret_main_password_opens_another_tab_but_not_a_different_password(cx: &mut 
             let key = (w.layout.focused, path.into());
             assert_eq!(w.secrets.open.contains_key(&key), opens);
             if !opens {
-                assert_eq!(
-                    w.secrets.prompts[&key].error,
-                    Some("Your main password does not open this note.")
-                );
+                assert!(matches!(
+                    w.secrets.prompts[&key].state,
+                    PromptState::MainRejected
+                ));
             }
         });
     }
@@ -446,7 +457,14 @@ fn secret_screen_notification_locks_before_drawing(cx: &mut TestAppContext) {
     let (_dir, win, ws) = desk(cx);
     let weak = opened(win, &ws, cx).downgrade();
     ws.update(cx, |w, cx| {
-        w.secrets.idle.as_ref().unwrap().screen.simulate_lock();
+        w.vault
+            .read(cx)
+            .secrets
+            .idle
+            .as_ref()
+            .unwrap()
+            .screen
+            .simulate_lock();
         assert!(w.expire_secrets(cx));
     });
     draw(win, cx);
@@ -485,7 +503,7 @@ fn closing_a_split_keeps_the_other_secret_and_main(cx: &mut TestAppContext) {
         assert_eq!(w.secrets.open.len(), 2);
         w.close_tab(cx);
         assert!(w.secrets.open.values().any(|n| n.view == ed));
-        assert!(w.secrets.main(dir.path()).is_some());
+        assert!(w.vault.read(cx).secrets.main.is_some());
     });
 }
 
@@ -496,7 +514,10 @@ fn two_windows_keep_both_secret_edits(cx: &mut TestAppContext) {
     let (other, second) = window_at(dir.path().to_str().unwrap(), cx);
     second.update(cx, |w, cx| w.open_note(NOTE, cx));
     draw(other, cx);
-    let b = opened(other, &second, cx);
+    draw(other, cx);
+    let b = second.read_with(cx, |w, _| {
+        w.secrets.open.values().next().unwrap().view.clone()
+    });
     a.update(cx, |e, cx| e.insert("A", cx));
     b.update(cx, |e, cx| e.insert("B", cx));
     external(&ws, "Aone\n\ntwo\n", "first", cx);
@@ -509,13 +530,17 @@ fn sleep_counts_and_clock_rollback_cannot_extend_idle(cx: &mut TestAppContext) {
     let (_dir, win, ws) = desk(cx);
     opened(win, &ws, cx);
     ws.update(cx, |w, cx| {
-        w.secrets.idle.as_mut().unwrap().wall -= Duration::from_secs(301);
+        w.vault.update(cx, |v, _| {
+            v.secrets.idle.as_mut().unwrap().wall -= Duration::from_secs(301)
+        });
         assert!(w.expire_secrets(cx));
     });
     draw(win, cx);
     opened(win, &ws, cx);
-    ws.update(cx, |w, _| {
-        w.secrets.idle.as_mut().unwrap().wall += Duration::from_secs(3600)
+    ws.update(cx, |w, cx| {
+        w.vault.update(cx, |v, _| {
+            v.secrets.idle.as_mut().unwrap().wall += Duration::from_secs(3600)
+        })
     });
     cx.executor().advance_clock(Duration::from_secs(301));
     draw(win, cx);
@@ -563,4 +588,250 @@ fn a_damaged_check_returns_to_setup_without_losing_input(cx: &mut TestAppContext
     vcx.simulate_keystrokes("enter");
     draw(win, cx);
     ws.read_with(cx, |w, _| assert!(w.secrets.form.as_ref().unwrap().setup));
+}
+
+use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};
+
+#[gpui_kit::test]
+fn secret_save_follows_a_move_even_after_lock(cx: &mut TestAppContext) {
+    for lock in [false, true] {
+        let d = dir_vault(&[(NOTE, "")], cx);
+        let armor = seal("before", &"first".into()).unwrap();
+        d.vault.update(cx, |v, _| v.took_save(NOTE, armor.clone()));
+        fake_engine(&d, None, cx);
+        d.ws.update(cx, |w, cx| w.open_note(NOTE, cx));
+        draw(d.w, cx);
+        let view = opened(d.w, &d.ws, cx);
+        let next = format!("After/{NOTE}");
+        std::fs::create_dir(d.root.join("After")).unwrap();
+        std::fs::write(d.root.join(&next), armor).unwrap();
+        view.update(cx, |e, cx| {
+            e.insert("A", cx);
+            e.flush(cx);
+        });
+        if lock {
+            d.ws.update(cx, |w, cx| w.lock(cx));
+        }
+        d.vault.update(cx, |v, cx| {
+            use crate::vault::tests::change;
+            v.on_change(
+                change(1, "move", NOTE, Some("Before/Diary.md.enc")),
+                true,
+                cx,
+            );
+            v.on_change(change(2, "move", "Before", Some("After")), true, cx);
+            assert!(matches!(v.notes.get(&next), Some(NoteBody::Sealed(..))));
+        });
+        wait(&d, cx, "save after move", |cx| {
+            !d.ws.read_with(cx, |w, cx| w.has_drafts(cx))
+        });
+        let saved = std::fs::read_to_string(d.root.join(&next)).unwrap();
+        assert!(rnote_seal::open(&saved, &"first".into()).is_ok_and(|s| *s == "Abefore"));
+        assert_eq!(d.ws.read_with(cx, |w, _| w.is_unlocked(&next)), !lock);
+        d.vault.read_with(cx, |v, _| {
+            assert_eq!(v.secrets.own.contains_key(&next), !lock);
+            assert!(!v.secrets.own.contains_key(NOTE));
+        });
+        assert!(!d.root.join("Diary.md.recovered.enc").exists());
+        assert!(!d.root.join("After/Diary.md.recovered.enc").exists());
+    }
+}
+
+#[gpui_kit::test]
+fn moving_a_secret_tab_waits_for_the_save_and_stops_on_failure(cx: &mut TestAppContext) {
+    for succeeds in [false, true] {
+        let d = dir_vault(&[(NOTE, "")], cx);
+        let armor = seal("before", &"first".into()).unwrap();
+        d.vault.update(cx, |v, _| v.took_save(NOTE, armor.clone()));
+        if succeeds {
+            std::fs::write(d.root.join(NOTE), armor).unwrap();
+            fake_engine(&d, None, cx);
+        }
+        d.ws.update(cx, |w, cx| w.open_note(NOTE, cx));
+        draw(d.w, cx);
+        let ed = opened(d.w, &d.ws, cx);
+        ed.update(cx, |e, cx| e.insert("A", cx));
+        d.w.update(cx, |_, window, cx| {
+            crate::shell::move_tab_to_window(d.ws.clone(), None, window, cx);
+            assert!(ed.read(cx).secret_save().is_some());
+        })
+        .unwrap();
+        wait(&d, cx, "tab save", |cx| {
+            ed.read_with(cx, |e, cx| !e.is_dirty() || e.is_save_late(cx))
+        });
+        cx.executor().advance_clock(Duration::from_millis(100));
+        draw(d.w, cx);
+        assert_eq!(
+            d.vault.read_with(cx, |v, _| v.windows().count()),
+            if succeeds { 2 } else { 1 }
+        );
+        if succeeds {
+            let bytes = std::fs::read_to_string(d.root.join(NOTE)).unwrap();
+            assert!(rnote_seal::open(&bytes, &"first".into()).is_ok_and(|t| *t == "Abefore"));
+        } else {
+            d.ws.read_with(cx, |w, _| {
+                assert!(w.is_unlocked(NOTE));
+                assert_eq!(w.notice.as_deref(), Some(crate::shell::MOVE_UNSAVED));
+            });
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn secret_links_and_cells_reach_the_target_note(cx: &mut TestAppContext) {
+    let (_dir, win, ws) = desk(cx);
+    let ed = opened(win, &ws, cx);
+    external(&ws, "one\n\n## Section\n", "first", cx);
+    ed.update(cx, |_, cx| {
+        cx.emit(EditorEvent::OpenLink {
+            target: "#Section".into(),
+            split: false,
+        })
+    });
+    assert_eq!(
+        ed.read_with(cx, |e, _| e.selection_range().unwrap().start),
+        5
+    );
+    ed.update(cx, |_, cx| {
+        cx.emit(EditorEvent::OpenLink {
+            target: "A".into(),
+            split: true,
+        })
+    });
+    draw(win, cx);
+    let target = ws.read_with(cx, |w, _| {
+        assert_eq!(w.layout.current(), Some("A.md"));
+        w.focused_editor().unwrap()
+    });
+    target.update(cx, |e, cx| e.set_text("---\nyear: 2024\n---\n# A\n", cx));
+    ed.update(cx, |_, cx| {
+        cx.emit(EditorEvent::SetCell {
+            path: "A.md".into(),
+            column: "year".into(),
+            was: "2024".into(),
+            typed: "2025".into(),
+        })
+    });
+    draw(win, cx);
+    assert!(target.read_with(cx, |e, _| e.text().contains("year: 2025")));
+    assert!(ed.read_with(cx, |e, _| !e.is_dirty()));
+}
+
+#[gpui_kit::test]
+fn vault_windows_share_passwords_input_and_lock(cx: &mut TestAppContext) {
+    let (dir, win, ws) = desk(cx);
+    let (other, second) = window_at(dir.path().to_str().unwrap(), cx);
+    MainPassword::setup(dir.path(), "first".into()).unwrap();
+    let armor = seal("note", &"first".into()).unwrap();
+    second.update(cx, |w, cx| {
+        w.vault.update(cx, |v, _| {
+            v.config.lock_after_ms = Some(60000);
+            v.took_save("Other.enc", armor);
+        });
+        w.open_note("Other.enc", cx);
+    });
+    draw(other, cx);
+    opened(win, &ws, cx);
+    draw(other, cx);
+    draw(other, cx);
+    assert!(second.read_with(cx, |w, _| w.is_unlocked("Other.enc")));
+    cx.executor().advance_clock(Duration::from_secs(45));
+    second.update(cx, |w, cx| w.secret_input(cx));
+    cx.executor().advance_clock(Duration::from_secs(30));
+    draw(win, cx);
+    assert!(ws.read_with(cx, |w, _| w.is_unlocked(NOTE)));
+    cx.executor().advance_clock(Duration::from_secs(31));
+    draw(win, cx);
+    draw(other, cx);
+    assert!(!ws.read_with(cx, |w, _| w.is_unlocked(NOTE)));
+    assert!(!second.read_with(cx, |w, _| w.is_unlocked("Other.enc")));
+}
+
+#[gpui_kit::test]
+fn restore_distinguishes_damage_and_uses_the_note_hint(cx: &mut TestAppContext) {
+    let (dir, win, ws) = desk(cx);
+    crate::secret::set_hint(dir.path(), None, "main clue").unwrap();
+    crate::secret::set_hint(dir.path(), Some(NOTE), "note clue").unwrap();
+    let old = seal("old", &"before".into()).unwrap();
+    for (armor, damaged) in [("broken".to_string(), true), (old, false)] {
+        let key = ws.update(cx, |w, cx| {
+            w.open_history(NOTE, None, cx);
+            w.ask_restore(w.layout.focused, NOTE, armor.into(), cx);
+            (w.layout.focused, history_view::history_path(NOTE))
+        });
+        draw(win, cx);
+        ws.update(cx, |w, cx| {
+            w.restore_secret(key.clone(), "wrong".into(), cx)
+        });
+        draw(win, cx);
+        ws.read_with(cx, |w, _| {
+            let prompt = &w.secrets.prompts[&key];
+            if damaged {
+                assert!(matches!(
+                    prompt.state,
+                    PromptState::Failed("rnote cannot open this version.")
+                ));
+            } else {
+                assert!(
+                    matches!(&prompt.state, PromptState::WrongPassword(Some(h)) if h == "note clue")
+                );
+            }
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn an_unreadable_outside_edit_locks_only_its_note(cx: &mut TestAppContext) {
+    let (dir, win, ws) = desk(cx);
+    MainPassword::setup(dir.path(), "first".into()).unwrap();
+    opened(win, &ws, cx);
+    let other = seal("second", &"first".into()).unwrap();
+    ws.update(cx, |w, cx| {
+        w.vault.update(cx, |v, _| v.took_save("Other.enc", other));
+        w.open_note("Other.enc", cx);
+    });
+    draw(win, cx);
+    draw(win, cx);
+    external(&ws, "changed", "other", cx);
+    ws.read_with(cx, |w, cx| {
+        assert!(!w.is_unlocked(NOTE));
+        assert!(w.is_unlocked("Other.enc"));
+        assert!(w.vault.read(cx).secrets.main.is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn lock_command_works_after_the_last_secret_tab_closes(cx: &mut TestAppContext) {
+    let (dir, win, ws) = desk(cx);
+    MainPassword::setup(dir.path(), "first".into()).unwrap();
+    opened(win, &ws, cx);
+    ws.update(cx, |w, cx| w.close_tab(cx));
+    draw(win, cx);
+    win.update(cx, |_, window, cx| {
+        assert!(window.is_action_available(&crate::actions::LockSecretNotes, cx));
+        window.dispatch_action(Box::new(crate::actions::LockSecretNotes), cx);
+    })
+    .unwrap();
+    draw(win, cx);
+    ws.read_with(cx, |w, cx| assert!(w.vault.read(cx).secrets.main.is_none()));
+    win.update(cx, |_, window, cx| {
+        assert!(!window.is_action_available(&crate::actions::LockSecretNotes, cx));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn new_secret_tab_never_enters_the_saved_session(cx: &mut TestAppContext) {
+    let (_dir, _win, ws) = desk(cx);
+    ws.update(cx, |w, cx| {
+        w.vault
+            .update(cx, |v, _| v.config.lock_after_ms = Some(60000));
+        w.new_secret(cx);
+        w.remember_current(cx);
+        assert_eq!(w.layout.current(), Some(NEW));
+        assert_eq!(w.session_layout().paths(), [NOTE]);
+        let state = &w.vault.read(cx).state;
+        assert_eq!(state.layout.paths(), [NOTE]);
+        assert_ne!(state.last_note.as_deref(), Some(NEW));
+    });
 }

@@ -20,6 +20,18 @@ pub(super) fn recovery_copies(
 }
 
 impl Keys {
+    pub(in crate::workspace) fn path_of(&self, view: &Entity<EditorView>) -> Option<String> {
+        self.open
+            .iter()
+            .find(|(_, n)| n.view == *view)
+            .map(|(k, _)| k.1.clone())
+            .or_else(|| {
+                self.finishing
+                    .get(&view.entity_id())
+                    .map(|(p, _)| p.clone())
+            })
+    }
+
     fn note(&self, view: &Entity<EditorView>) -> Option<&Open> {
         self.open
             .values()
@@ -46,6 +58,68 @@ impl Keys {
 }
 
 impl Workspace {
+    /// Sends the unsaved edits of tab `key` now.
+    pub fn flush_tab(&mut self, key: &EdKey, cx: &mut Context<Self>) {
+        if let Some(view) = self.secrets.view(key) {
+            view.update(cx, |e, cx| e.flush_secret(cx));
+        } else if let Some(ed) = self.eds.open.get(key) {
+            ed.view.update(cx, |e, cx| e.flush(cx));
+        }
+        if let Some(b) = self.boards.get(key) {
+            b.view.update(cx, |b, cx| b.flush(cx));
+        }
+    }
+
+    /// Whether tab `key` has edits not on disk, and whether they can still reach it
+    /// without the user. None when the tab closed or took another path.
+    pub fn tab_state(&self, key: &EdKey, cx: &App) -> Option<(bool, bool)> {
+        self.move_target(Some(key.clone()))?;
+        if let Some(note) = self.secrets.open.get(key) {
+            let e = note.view.read(cx);
+            return Some((
+                e.is_dirty(),
+                e.is_dirty() && !e.is_save_late(cx) && !e.needs_attention() && !e.is_stopped(),
+            ));
+        }
+        if let Some(b) = self.boards.get(key) {
+            let b = b.view.read(cx);
+            return Some((b.is_dirty(), b.is_saving()));
+        }
+        Some(self.eds.open.get(key).map_or((false, false), |ed| {
+            (ed.view.read(cx).is_dirty(), saves_alone(ed, cx))
+        }))
+    }
+
+    pub(in crate::workspace) fn hold_editor_save(
+        &mut self,
+        view: Entity<EditorView>,
+        cx: &mut Context<Self>,
+    ) {
+        view.update(cx, |e, cx| e.hold_save(cx));
+        if !self.held.contains(&view) {
+            self.held.push(view);
+        }
+    }
+
+    /// Sends each held save whose path no longer waits, at the editor's path now.
+    pub(in crate::workspace) fn release_held(&mut self, cx: &mut Context<Self>) {
+        let held = std::mem::take(&mut self.held);
+        for view in held {
+            let Some(path) = self
+                .key_of(&view)
+                .map(|k| k.1)
+                .or_else(|| self.secrets.path_of(&view))
+            else {
+                continue;
+            };
+            if self.vault.read(cx).holds_saves(&path) {
+                self.held.push(view);
+            } else {
+                view.update(cx, |e, cx| e.flush(cx));
+            }
+        }
+    }
+
     pub(super) fn secret_event(
         &mut self,
         path: &str,
@@ -66,25 +140,43 @@ impl Workspace {
             EditorEvent::RereadWanted => {
                 return self.vault.update(cx, |v, cx| v.read_note(path, true, cx));
             }
+            EditorEvent::OpenLink { .. }
+            | EditorEvent::OpenCitation { .. }
+            | EditorEvent::HoverLink
+            | EditorEvent::SetCell { .. } => {
+                if let Some((key, _)) = self.secrets.open.iter().find(|(_, n)| n.view == view) {
+                    self.on_editor_event(&key.clone(), view, event, cx);
+                }
+                return;
+            }
             _ => return,
+        }
+        if self.vault.read(cx).holds_saves(path) {
+            self.hold_editor_save(view, cx);
+            return;
         }
         let Some((text, base)) = view.read(cx).secret_save() else {
             return;
         };
         let password = note.password.clone();
-        let path = path.to_string();
         let job = cx
             .background_executor()
             .spawn(async move { serial(|| seal(&text, &password)) });
         cx.spawn(async move |this, cx| {
-            let Ok(armor) = job.await else {
-                this.update(cx, |w, cx| w.recover_secret(&path, view, None, cx))
-                    .ok();
-                return;
-            };
-            let Ok(Some(save)) = this.update(cx, |w, cx| {
+            let result = job.await;
+            let Ok(Some((sent, armor, save))) = this.update(cx, |w, cx| {
                 w.secrets.note(&view).filter(|n| !n.recovering)?;
-                Some(w.vault.read(cx).save(&path, armor.clone(), base.clone()))
+                let path = w.secrets.path_of(&view)?;
+                if w.vault.read(cx).holds_saves(&path) {
+                    w.hold_editor_save(view.clone(), cx);
+                    return None;
+                }
+                let Ok(armor) = result else {
+                    w.recover_secret(&path, view.clone(), None, cx);
+                    return None;
+                };
+                let save = w.vault.read(cx).save(&path, armor.clone(), base.clone());
+                Some((path, armor, save))
             }) else {
                 return;
             };
@@ -96,7 +188,14 @@ impl Workspace {
                 if w.secrets.note(&view).is_none_or(|n| n.recovering) {
                     return;
                 }
+                let Some(path) = w.secrets.path_of(&view) else { return };
                 match reply {
+                    Save::Gone | Save::Conflict(..) if path != sent || w.vault.read(cx).holds_saves(&path) => {
+                        view.update(cx, |e, cx| {
+                            e.hold_save(cx);
+                            e.flush(cx);
+                        });
+                    }
                     Save::Saved(hash) => {
                         view.update(cx, |e, cx| e.saved(hash, cx));
                         w.finish_secret(&view, cx);
@@ -172,6 +271,17 @@ impl Workspace {
                 if w.secrets.note(&view).is_none_or(|n| n.recovering) {
                     return;
                 }
+                let Some(current) = w.secrets.path_of(&view) else {
+                    return;
+                };
+                if conflict && current != path {
+                    view.update(cx, |e, cx| {
+                        e.hold_save(cx);
+                        e.flush(cx);
+                    });
+                    return;
+                }
+                let path = current;
                 if !conflict {
                     let disk = w.vault.read(cx).notes.get(&path);
                     if view.read(cx).secret_base() != base
@@ -193,7 +303,16 @@ impl Workspace {
                         w.finish_secret(&view, cx);
                     }
                     Err(_) if view.read(cx).is_dirty() => w.recover_secret(&path, view, None, cx),
-                    Err(_) => w.lock(cx),
+                    Err(_) => {
+                        w.secrets.open.retain(|_, n| n.view != view);
+                        w.vault.update(cx, |v, _| {
+                            v.secrets.own.remove(&path);
+                        });
+                        if w.layout.current() == Some(path.as_str()) {
+                            w.focus_note = true;
+                        }
+                        cx.notify();
+                    }
                 }
             })
             .ok();

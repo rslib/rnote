@@ -31,7 +31,7 @@ pub(super) struct Screen {
 }
 
 impl Screen {
-    pub(super) fn new(cx: &mut Context<Workspace>) -> Self {
+    pub(super) fn new(cx: &mut Context<Vault>) -> Self {
         let (send, mut recv) = mpsc::channel(1);
         let object = RnoteScreenObserver::alloc().set_ivars(Signal {
             locked: AtomicBool::new(false),
@@ -49,8 +49,10 @@ impl Screen {
                 );
         }
         let task = cx.spawn(async move |this, cx| {
-            if recv.recv().await.is_some() {
-                this.update(cx, |w, cx| w.expire_secrets(cx)).ok();
+            if recv.recv().await.is_some()
+                && let Ok(Some(w)) = this.read_with(cx, |v, _| v.windows().next())
+            {
+                w.update(cx, |w, cx| w.expire_secrets(cx));
             }
         });
         Self {

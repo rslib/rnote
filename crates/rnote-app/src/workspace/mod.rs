@@ -9,7 +9,7 @@ pub mod layout;
 mod papers;
 mod scripts;
 mod secret;
-pub(crate) use secret::lock_icon;
+pub(crate) use secret::{Session, lock_icon};
 pub(crate) mod vault_files;
 #[cfg(test)]
 pub(crate) mod windows;
@@ -1028,7 +1028,7 @@ impl Workspace {
         // The editor under a card may leave the screen with no word of it.
         self.drop_peek(cx);
         self.history.track(&self.layout);
-        let layout = self.is_main(cx).then(|| self.layout.clone());
+        let layout = self.is_main(cx).then(|| self.layout.for_storage());
         self.vault.update(cx, |v, cx| v.keep_state(layout, cx));
         cx.notify();
     }
@@ -1869,14 +1869,17 @@ impl Workspace {
     /// exists, else when the editor first shows.
     fn caret_after_open(&mut self, path: &str, caret: Caret, cx: &mut Context<Self>) {
         let pane = self.layout.focused;
-        match self.eds.open.get(&(pane, path.to_string())) {
-            Some(ed) => {
-                let view = ed.view.clone();
-                self.place_caret(&view, path, &caret, cx);
-            }
-            None => {
-                self.pending_caret.insert(pane, (path.to_string(), caret));
-            }
+        let key = (pane, path.to_string());
+        if let Some(view) = self
+            .eds
+            .open
+            .get(&key)
+            .map(|ed| ed.view.clone())
+            .or_else(|| self.secrets.view(&key))
+        {
+            self.place_caret(&view, path, &caret, cx);
+        } else {
+            self.pending_caret.insert(pane, (key.1, caret));
         }
     }
 
@@ -2074,9 +2077,8 @@ impl Workspace {
         }
         let (note, sub) = match vault_files::split_link(target) {
             LinkJump::Here(sub) => {
-                if let (Some(view), Some(path)) = (self.focused_editor(), self.layout.current()) {
-                    let path = path.to_string();
-                    self.place_caret(&view, &path, &Caret::Subpath(sub), cx);
+                if let Some(path) = self.layout.current().map(str::to_string) {
+                    self.caret_after_open(&path, Caret::Subpath(sub), cx);
                 }
                 return;
             }
@@ -2216,7 +2218,7 @@ impl Workspace {
     /// The panes to keep for the next start: without the moving tabs that a new
     /// window already shows, which that window keeps.
     pub fn session_layout(&self) -> Layout {
-        let mut l = self.layout.clone();
+        let mut l = self.layout.for_storage();
         for (pane, path) in &self.handed {
             l.close(*pane, path);
         }
@@ -2266,7 +2268,10 @@ impl Workspace {
 
     fn remember_current(&mut self, cx: &mut Context<Self>) {
         let note = self.layout.current().filter(|p| {
-            !history_view::is_history_tab(p) && !is_graph_tab(p) && !is_ext_pane_tab(p)
+            *p != secret::NEW
+                && !history_view::is_history_tab(p)
+                && !is_graph_tab(p)
+                && !is_ext_pane_tab(p)
         });
         if let Some(p) = note.map(str::to_string) {
             self.vault.update(cx, |v, _| v.state.last_note = Some(p));
@@ -2306,29 +2311,6 @@ impl Workspace {
                 p.tabs.get(p.active).map(|t| (p.id, t.clone()))
             }
         }
-    }
-
-    /// Sends the unsaved edits of tab `key` now.
-    pub fn flush_tab(&mut self, key: &EdKey, cx: &mut Context<Self>) {
-        if let Some(ed) = self.eds.open.get(key) {
-            ed.view.update(cx, |e, cx| e.flush(cx));
-        }
-        if let Some(b) = self.boards.get(key) {
-            b.view.update(cx, |b, cx| b.flush(cx));
-        }
-    }
-
-    /// Whether tab `key` has edits not on disk, and whether they can still reach it
-    /// without the user. None when the tab closed or took another path.
-    pub fn tab_state(&self, key: &EdKey, cx: &App) -> Option<(bool, bool)> {
-        self.move_target(Some(key.clone()))?;
-        if let Some(b) = self.boards.get(key) {
-            let b = b.view.read(cx);
-            return Some((b.is_dirty(), b.is_saving()));
-        }
-        Some(self.eds.open.get(key).map_or((false, false), |ed| {
-            (ed.view.read(cx).is_dirty(), saves_alone(ed, cx))
-        }))
     }
 
     /// The text of tab `key`'s editor when it has no unsaved edit.
@@ -3454,21 +3436,6 @@ impl Workspace {
             .find(|ed| ed.view == *view)
     }
 
-    /// Sends each held save whose path no longer waits, at the editor's path now.
-    fn release_held(&mut self, cx: &mut Context<Self>) {
-        let held = std::mem::take(&mut self.held);
-        for view in held {
-            let Some(key) = self.key_of(&view) else {
-                continue;
-            };
-            if self.vault.read(cx).holds_saves(&key.1) {
-                self.held.push(view);
-            } else {
-                view.update(cx, |e, cx| e.flush(cx));
-            }
-        }
-    }
-
     /// Gives each editor of `path`, which another writer changed, the text on disk now.
     fn follow_disk(&mut self, path: &str, text: &str, hash: &str, cx: &mut Context<Self>) {
         let views: Vec<Entity<EditorView>> = self
@@ -4091,10 +4058,7 @@ impl Workspace {
             }
             // An own rename or delete of this path has not landed: the save waits.
             EditorEvent::SaveRequested { .. } if self.vault.read(cx).holds_saves(&key.1) => {
-                view.update(cx, |e, cx| e.hold_save(cx));
-                if !self.held.contains(&view) {
-                    self.held.push(view);
-                }
+                self.hold_editor_save(view, cx);
             }
             EditorEvent::SaveRequested { text, base } => {
                 let path = key.1.clone();
@@ -4350,7 +4314,16 @@ impl Workspace {
 
     /// Sends every unsaved edit now, open tabs and closed ones.
     pub fn flush_all(&mut self, cx: &mut Context<Self>) {
-        self.lock(cx);
+        if self
+            .vault
+            .read(cx)
+            .windows()
+            .any(|w| w.entity_id() != self.id)
+        {
+            self.close_secrets(cx);
+        } else {
+            self.lock(cx);
+        }
         for ed in self.eds.open.values().chain(&self.eds.retiring) {
             ed.view.update(cx, |e, cx| e.flush(cx));
         }
