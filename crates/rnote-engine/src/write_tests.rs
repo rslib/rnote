@@ -1999,23 +1999,7 @@ fn seal_note_purges_only_unshared_bytes() {
     assert!(t.v.history.list(Some("a.md"), 100).unwrap().is_empty());
     assert_eq!(t.v.store.get(&hash(b"shared")).unwrap(), b"shared");
     assert!(!t.v.store.has(&hash(rare.as_bytes())));
-    let mut dirs = vec![data];
-    while let Some(dir) = dirs.pop() {
-        for entry in fs::read_dir(dir).unwrap() {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                dirs.push(path);
-            } else {
-                assert!(
-                    !fs::read(&path)
-                        .unwrap()
-                        .windows(rare.len())
-                        .any(|b| b == rare.as_bytes()),
-                    "{path:?}"
-                );
-            }
-        }
-    }
+    assert_data_omits(&t, rare);
 }
 
 #[test]
@@ -2493,4 +2477,106 @@ fn a_waiting_purge_of_versions_finishes_when_a_link_has_the_folder_name() {
     std::os::unix::fs::symlink(t.path("new"), t.path("sub")).unwrap();
     t.v.retry_purge(true);
     assert!(!t.v.store.has(&hash(b"older")));
+}
+
+#[test]
+fn secret_fences_merge_as_units() {
+    use crate::write::{merge_three_way, rebase};
+    let part = |s: &str| {
+        format!(
+            "```secret\n-----BEGIN AGE ENCRYPTED FILE-----\n{s}\n-----END AGE ENCRYPTED FILE-----\n```"
+        )
+    };
+    let (a, b, c) = (part("YWJj"), part("YmNk"), part("Y2Rl"));
+    assert!(rebase(&a, &b, "BEGIN AGE").is_err());
+    let merged = merge_three_way(&a, &b, &c).unwrap();
+    assert!(merged.contains(&b) && merged.contains(&c));
+    assert_eq!(rnote_core::secret_parts(&merged).len(), 2);
+    let base = format!("before\n{a}\nafter");
+    let cur = format!("changed\n{b}\nafter");
+    let proposed = format!("before\n{c}\nlast");
+    let both = merge_three_way(&base, &cur, &proposed).unwrap();
+    assert_eq!(both, format!("changed\n{b}\n{c}\nlast"));
+    assert_eq!(rebase(&base, &cur, "after"), Ok(cur.len() - 5));
+    assert!(rebase(&base, &cur, &b).is_err());
+}
+
+#[test]
+fn secret_part_purge_replays_and_scrubs_data() {
+    let rare = "rarequokka7283";
+    let note = format!("above\n```secret\n{}\n```\nbelow", ARMOR.trim_end());
+    for stop in 0..=7 {
+        let t = T::new(&[("a.md", rare)]);
+        t.v.write("a.md", t.h("a.md"), note.as_bytes(), &Who::app())
+            .unwrap();
+        let now = t.h("a.md");
+        let purge = |base, who: &Who| t.v.purge_versions(vec![("a.md".into(), base)], who);
+        assert!(purge(now, &Who::agent("bot", None)).is_err());
+        assert_eq!(purge(hash(rare.as_bytes()), &Who::app()).unwrap(), ["a.md"]);
+        crate::write::seal::STOP.set(stop);
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| purge(now, &Who::app())));
+        crate::write::seal::STOP.set(0);
+        if stop == 0 {
+            assert!(result.unwrap().unwrap().is_empty());
+        } else {
+            assert!(result.is_err());
+        }
+        let t = t.reopen();
+        assert_eq!(t.text("a.md"), note);
+        assert!(t.v.store.has(&now));
+        assert!(!t.v.store.has(&hash(rare.as_bytes())));
+        assert_data_omits(&t, rare);
+    }
+}
+
+#[test]
+fn make_secret_replays_a_crash_between_write_and_purge() {
+    let old = "quokkarare6223";
+    let note = format!("before\n```secret\n{ARMOR}```\nafter");
+    for stop in 0..=8 {
+        let t = T::new(&[("a.md", old)]);
+        let base = t.h("a.md");
+        assert!(t.v.seal_part("a.md", base, &note, &agent()).is_err());
+        crate::write::seal::STOP.set(stop);
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let saved = t.v.seal_part("a.md", base, &note, &Who::app()).unwrap();
+            let kept =
+                t.v.purge_versions(vec![("a.md".into(), saved)], &Who::app())
+                    .unwrap();
+            assert!(kept.is_empty());
+        }));
+        crate::write::seal::STOP.set(0);
+        assert_eq!(crash.is_err(), stop != 0);
+        let t = t.reopen();
+        if stop == 1 {
+            assert_eq!(t.text("a.md"), old);
+            assert!(t.v.store.has(&base));
+        } else {
+            assert_eq!(t.text("a.md"), note);
+            assert!(!t.v.store.has(&base));
+            assert!(t.v.history.list(Some("a.md"), 100).unwrap().is_empty());
+            assert_data_omits(&t, old);
+        }
+    }
+}
+
+fn assert_data_omits(t: &T, rare: &str) {
+    let mut dirs = vec![t._dir.path().join("data")];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                assert!(
+                    !fs::read(&path)
+                        .unwrap()
+                        .windows(rare.len())
+                        .any(|b| b == rare.as_bytes()),
+                    "{path:?}"
+                );
+            }
+        }
+    }
 }

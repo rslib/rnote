@@ -5829,3 +5829,68 @@ fn secret_copy_marks_the_pasteboard_as_concealed() {
     );
     board.clearContents();
 }
+
+#[gpui_kit::test]
+fn secret_row_never_reveals_armor_at_the_caret(cx: &mut TestAppContext) {
+    let src = format!(
+        "```secret hint=\"home\"\n{}\n```",
+        include_str!("../../../rnote-seal/tests/armor_scrypt.txt").trim_end()
+    );
+    let (view, cx) = open(cx, &src);
+    for line in [0, 2, 5] {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.go_to_line(line, cx)));
+        draw(cx);
+        assert!(matches!(
+            overlays(&view, cx).as_slice(),
+            [Overlay::Part { .. }]
+        ));
+    }
+}
+
+#[gpui_kit::test]
+fn executable_fences_in_parts_stay_disabled_on_the_caret(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "```script\nrun()\n```");
+    cx.update(|_, cx| {
+        view.update(cx, |e, cx| {
+            e.make_secret();
+            e.inside_part = true;
+            cx.notify();
+        })
+    });
+    draw(cx);
+    assert!(matches!(
+        custom_blocks(&view, cx).as_slice(),
+        [(
+            _,
+            RenderedBlock::Quiet("Scripts do not run in a secret note."),
+            _
+        )]
+    ));
+}
+
+#[gpui_kit::test]
+fn typing_on_hidden_armor_never_splits_the_fence(cx: &mut TestAppContext) {
+    let src = format!(
+        "above\n```secret\n{}```\nbelow",
+        include_str!("../../../rnote-seal/tests/armor_scrypt.txt")
+    );
+    let (view, cx) = open(cx, &src);
+    cx.update(|_, cx| view.update(cx, |e, cx| e.go_to_line(3, cx)));
+    cx.simulate_input("x");
+    cx.simulate_keystrokes("backspace delete");
+    assert!(text(&view, cx) == src);
+}
+
+#[gpui_kit::test]
+fn a_mib_with_twenty_parts_opens_without_unlocking(cx: &mut TestAppContext) {
+    let armor = include_str!("../../../rnote-seal/tests/armor_scrypt.txt");
+    let mut src = format!("```secret\n{armor}```\n\n").repeat(20);
+    let left = (1 << 20) - src.len();
+    src.push_str(&"a short line\n".repeat(left / 13));
+    src.push_str(&"x".repeat((1 << 20) - src.len()));
+    let start = Instant::now();
+    let (view, cx) = open(cx, &src);
+    assert_eq!(cx.update(|_, cx| view.read(cx).part_lines.len()), 20);
+    assert!(cx.update(|_, cx| view.read(cx).live_part.is_none()));
+    assert!(start.elapsed() < Duration::from_secs(5));
+}

@@ -7,6 +7,22 @@ impl Vault {
         for window in self.windows().collect::<Vec<_>>() {
             window.update(cx, |w, cx| w.replace_clear_note(path, &target, cx));
         }
+        self.clear_versions(path);
+        self.forget(path, cx);
+        if !self.files.contains(&target) {
+            self.files = Arc::new(self.files.with_inserted(&target));
+            self.tree_rev += 1;
+        }
+        let hash = text_hash(&armor);
+        self.notes
+            .insert(target, NoteBody::Sealed(armor.into(), hash.into()));
+        self.refresh_tasks(cx);
+        cx.refresh_windows();
+    }
+
+    pub(crate) fn clear_versions(&mut self, path: &str) {
+        self.reads.forget(path);
+        self.agent_edits.retain(|e| e.path != path);
         self.texts = Texts::default();
         self.snaps_pending.clear();
         self.histories.remove(path);
@@ -23,16 +39,6 @@ impl Vault {
         self.presence_events += 1;
         self.tasks = Default::default();
         self.undo = None;
-        self.forget(path, cx);
-        if !self.files.contains(&target) {
-            self.files = Arc::new(self.files.with_inserted(&target));
-            self.tree_rev += 1;
-        }
-        let hash = text_hash(&armor);
-        self.notes
-            .insert(target, NoteBody::Sealed(armor.into(), hash.into()));
-        self.refresh_tasks(cx);
-        cx.refresh_windows();
     }
 
     pub(crate) fn purge(&self, notes: Vec<(String, String)>, cx: &mut Context<Self>) -> Task<()> {

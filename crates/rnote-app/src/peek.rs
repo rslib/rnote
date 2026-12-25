@@ -89,6 +89,8 @@ impl Peek {
 
 /// The first `PEEK_LINES` lines with text, after a first `# ` title.
 fn opening(text: &str) -> String {
+    let filtered = rnote_core::without_secret_parts(text);
+    let text = filtered.as_ref();
     let mut lines = text.lines().filter(|l| !l.trim().is_empty()).peekable();
     if lines.peek().is_some_and(|l| l.starts_with("# ")) {
         lines.next();

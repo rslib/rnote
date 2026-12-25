@@ -11,6 +11,7 @@ pub(super) fn verified(text: &str, password: &SecretString) -> Result<String, &'
     })
 }
 
+pub(super) const PART_PASSWORD: &str = "A part did not open with that password.";
 pub(super) const OTHER_PASSWORD: &str = "It has another password.";
 pub(super) const SAME_PASSWORD: &str =
     "It has the main password already. Older versions can still use the old one.";
@@ -21,7 +22,9 @@ impl Workspace {
         self.history.remove(&history);
         self.layout.remove_path(&history);
         self.history.remove(path);
-        self.layout.rename_path(path, target);
+        if path != target {
+            self.layout.rename_path(path, target);
+        }
         self.diffs.remove(path);
         self.props_cache.remove(path);
         self.collapsed_props.remove(path);
@@ -51,7 +54,11 @@ impl Workspace {
     }
 
     fn detach_note(&mut self, path: &str, cx: &mut Context<Self>) {
-        let ids: HashSet<_> = self.editors_of(path).map(Entity::entity_id).collect();
+        let mut ids = HashSet::new();
+        for editor in self.editors_of(path) {
+            ids.insert(editor.entity_id());
+            editor.update(cx, |e, _| e.discard_for_seal());
+        }
         self.held.retain(|v| !ids.contains(&v.entity_id()));
         self.collab.retain(|id, _| !ids.contains(id));
         self.checks.retain(|id, _| !ids.contains(id));
@@ -77,8 +84,8 @@ impl Vault {
                 let w = window.read(cx);
                 w.editing_prop.as_ref().is_some_and(|e| e.path == path)
                     || w.renaming_title.as_ref().is_some_and(|e| e.path == path)
+                    || w.secrets.drafts(cx).any(|draft| draft.name == path)
                     || w.secrets.finishing.values().any(|(p, _)| p == path)
-                    || w.secrets.pending.values().any(|d| d.name == path)
                     || w.editors_of(path).any(|e| {
                         let e = e.read(cx);
                         e.is_dirty() || e.needs_attention() || e.secret_base() != base
@@ -133,6 +140,13 @@ impl Vault {
                 .iter()
                 .filter(|(k, _)| path.is_none_or(|p| p == k.1))
                 .map(|(_, n)| n.view.clone())
+                .chain(
+                    w.secrets
+                        .part
+                        .iter()
+                        .filter(|p| path.is_none_or(|name| name == p.key.1))
+                        .map(|p| p.note.view.clone()),
+                )
                 .collect::<Vec<_>>();
             for view in secrets {
                 if view.read(cx).is_dirty() {
@@ -296,11 +310,11 @@ impl Vault {
             if lifetime.upgrade().is_none() {
                 return Err("The vault was locked.");
             }
-            let base = this
+            let (base, _) = this
                 .update(cx, |v, cx| v.rekey_file(path.clone(), old, new, main, cx))
                 .map_err(|_| "Vault closed.")?
                 .await?;
-            if purge {
+            if purge && let Some(base) = base {
                 this.update(cx, |v, cx| v.purge(vec![(path, base)], cx))
                     .map_err(|_| "Vault closed.")?
                     .await;
@@ -316,7 +330,8 @@ impl Vault {
         new: SecretString,
         main: Option<MainPassword>,
         cx: &mut Context<Self>,
-    ) -> Task<Result<String, &'static str>> {
+    ) -> Task<Result<(Option<String>, usize), &'static str>> {
+        let sealed = rnote_core::is_sealed_path(&path);
         let read = self.call::<crate::engine::NoteText>(Op::Read { path: path.clone() });
         let root = PathBuf::from(&self.path);
         let lifetime = Rc::downgrade(&self.secrets.lifetime);
@@ -325,25 +340,60 @@ impl Vault {
             let base = disk.hash;
             let pass = new.clone();
             let own = main.is_none();
-            let armor = cx
+            let (armor, skipped) = cx
                 .background_executor()
                 .spawn(async move {
-                    let text = match serial(|| rnote_seal::open(&disk.text, &old)) {
-                        Ok(text) => text,
-                        Err(rnote_seal::Error::WrongPassphrase) => {
-                            let new = main.is_some()
-                                && serial(|| rnote_seal::open(&disk.text, &pass)).is_ok();
-                            return Err(if new { SAME_PASSWORD } else { OTHER_PASSWORD });
+                    let mut current = false;
+                    let mut text = if !sealed {
+                        rnote_seal::Zeroizing::new(disk.text)
+                    } else {
+                        match serial(|| rnote_seal::open(&disk.text, &old)) {
+                            Ok(text) => text,
+                            Err(rnote_seal::Error::WrongPassphrase) => {
+                                if own {
+                                    return Err(OTHER_PASSWORD);
+                                }
+                                current = true;
+                                serial(|| rnote_seal::open(&disk.text, &pass))
+                                    .map_err(|_| OTHER_PASSWORD)?
+                            }
+                            Err(_) => return Err("Damaged or unsupported file."),
                         }
-                        Err(_) => return Err("Damaged or unsupported file."),
                     };
-                    let armor = verified(&text, &pass)?;
+                    let mut skipped = 0;
+                    let mut replacements = vec![];
+                    for part in rnote_core::secret_parts(&text) {
+                        match serial(|| rnote_seal::open(part.armor, &old)) {
+                            Ok(clear) => {
+                                let armor = verified(&clear, &pass)?;
+                                replacements.push((part.range, make::fence(&armor, "")));
+                            }
+                            Err(_) => skipped += 1,
+                        }
+                    }
+                    if current && replacements.is_empty() {
+                        return Err(SAME_PASSWORD);
+                    }
+                    if !sealed && replacements.is_empty() {
+                        return Ok((None, skipped));
+                    }
+                    for (range, fence) in replacements.into_iter().rev() {
+                        text.replace_range(range, &fence);
+                    }
+                    let armor = if sealed {
+                        verified(&text, &pass)?
+                    } else {
+                        std::mem::take(&mut *text)
+                    };
                     if main.is_some_and(|m| m.current(&root).is_none()) {
                         return Err("The main password changed.");
                     }
-                    Ok(armor)
+                    Ok((Some(armor), skipped))
                 })
                 .await?;
+            let Some(armor) = armor else {
+                return Ok((None, skipped));
+            };
             let closed = "Vault closed.";
             if lifetime.upgrade().is_none() {
                 return Err("The vault was locked.");
@@ -367,18 +417,18 @@ impl Vault {
                     }
                     return Err("File changed or could not be saved.");
                 };
-                if lifetime.upgrade().is_some() {
+                if sealed && lifetime.upgrade().is_some() {
                     if own {
                         v.secrets.own.insert(path.clone(), new);
                     } else {
                         v.secrets.own.remove(&path);
                     }
                 }
-                if let Some(body) = v.notes.get_mut(&path) {
-                    *body = NoteBody::Sealed(armor.into(), hash.clone().into());
+                if v.notes.contains_key(&path) {
+                    v.took_save(&path, armor);
                 }
                 cx.notify();
-                Ok(hash)
+                Ok((Some(hash), skipped))
             })
             .map_err(|_| closed)?
         })

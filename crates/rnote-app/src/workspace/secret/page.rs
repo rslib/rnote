@@ -25,7 +25,7 @@ pub(super) struct Form {
     _events: Vec<Subscription>,
 }
 
-fn bare(input: &Entity<InputState>, size: f32) -> Input {
+pub(super) fn bare(input: &Entity<InputState>, size: f32) -> Input {
     Styled::h(
         Input::new(input)
             .appearance(false)
@@ -62,7 +62,7 @@ fn label(text: &'static str) -> Div {
     div().mb(px(6.)).font_weight(MEDIUM).child(text)
 }
 
-fn action(
+pub(super) fn action(
     id: &'static str,
     p: Palette,
     content: impl IntoElement,
@@ -721,7 +721,7 @@ impl Workspace {
     }
 }
 
-fn score(pass: &str) -> zxcvbn::Score {
+pub(super) fn score(pass: &str) -> zxcvbn::Score {
     zxcvbn::zxcvbn(pass, &[]).score()
 }
 

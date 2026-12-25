@@ -1,6 +1,6 @@
 use super::*;
 use crate::secret::{read_check, replace_hint};
-use crate::workspace::secret::convert::{OTHER_PASSWORD, SAME_PASSWORD};
+use crate::workspace::secret::convert::{OTHER_PASSWORD, PART_PASSWORD, SAME_PASSWORD};
 
 #[derive(Default)]
 pub(in crate::workspace::secret) struct Rotation {
@@ -157,7 +157,14 @@ impl Workspace {
             .child(if r.total == 0 && !done {
                 "Saving open notes...".into()
             } else {
-                let changed = r.done - if done { r.skipped.len() } else { 0 };
+                let changed = r.done.saturating_sub(if done {
+                    r.skipped
+                        .iter()
+                        .filter(|(_, why)| *why != PART_PASSWORD)
+                        .count()
+                } else {
+                    0
+                });
                 format!("{changed} of {} notes", r.total)
             });
         if !r.skipped.is_empty() {
@@ -300,7 +307,7 @@ impl Workspace {
                     cx.refresh_windows();
                     v.files
                         .iter()
-                        .filter(|p| rnote_core::is_sealed_path(p))
+                        .filter(|p| rnote_core::is_sealed_path(p) || is_note_path(p))
                         .map(str::to_owned)
                         .collect::<Vec<_>>()
                 });
@@ -348,15 +355,16 @@ impl Workspace {
                             )
                         })
                         .await;
-                    if let Ok(hash) = &outcome {
+                    if let Ok((Some(hash), _)) = &outcome {
                         changed.push((path.clone(), hash.clone()));
                         let root = root.clone();
                         let name = path.clone();
-                        if cx
-                            .background_executor()
-                            .spawn(async move { replace_hint(&root, Some(&name), "") })
-                            .await
-                            .is_err()
+                        if rnote_core::is_sealed_path(&path)
+                            && cx
+                                .background_executor()
+                                .spawn(async move { replace_hint(&root, Some(&name), "") })
+                                .await
+                                .is_err()
                         {
                             vault.update(cx, |v, cx| {
                                 v.set_notice("Could not remove an older hint.".into(), cx)
@@ -368,8 +376,17 @@ impl Workspace {
                             && let Some(r) = &mut w.secrets.rotation
                         {
                             r.done += 1;
-                            if let Err(reason) = outcome {
-                                r.skipped.push((path, reason));
+                            match outcome {
+                                Err(reason) => r.skipped.push((path, reason)),
+                                Ok((hash, skips)) => {
+                                    if hash.is_none() && skips == 0 {
+                                        r.done -= 1;
+                                        r.total -= 1;
+                                    }
+                                    for _ in 0..skips {
+                                        r.skipped.push((path.clone(), PART_PASSWORD));
+                                    }
+                                }
                             }
                             cx.notify();
                         }
@@ -383,9 +400,9 @@ impl Workspace {
                     .read_with(cx, |w, _| {
                         active(w)
                             && w.secrets.rotation.as_ref().is_some_and(|r| {
-                                r.skipped
-                                    .iter()
-                                    .all(|s| [OTHER_PASSWORD, SAME_PASSWORD].contains(&s.1))
+                                r.skipped.iter().all(|s| {
+                                    [OTHER_PASSWORD, SAME_PASSWORD, PART_PASSWORD].contains(&s.1)
+                                })
                             })
                     })
                     .unwrap_or(false)

@@ -49,6 +49,16 @@ impl Keys {
                 id: (n.view.entity_id(), n.view.read(cx).edit_gen()),
                 name: path.clone(),
             })
+            .chain(
+                self.part
+                    .iter()
+                    .chain(self.closing_parts.values())
+                    .filter(|p| p.note.view.read(cx).is_dirty())
+                    .map(|p| Draft {
+                        id: (p.note.view.entity_id(), p.note.view.read(cx).edit_gen()),
+                        name: p.key.1.clone(),
+                    }),
+            )
             .chain(self.pending.values().cloned())
     }
 
@@ -343,7 +353,7 @@ impl Workspace {
         .detach();
     }
 
-    fn recover_secret(
+    pub(super) fn recover_secret(
         &mut self,
         path: &str,
         view: Entity<EditorView>,

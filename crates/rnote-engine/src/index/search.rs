@@ -584,39 +584,24 @@ fn ascii_word_start(hay: &[u8], needle: &[u8]) -> bool {
 /// Calls `f` with each line of `file` (no `\n`) and its 1-based number until `f`
 /// returns false. Lines come from one reused buffer.
 fn each_line(
-    mut file: std::fs::File,
+    file: std::fs::File,
     chunk: &mut Vec<u8>,
     mut f: impl FnMut(usize, &[u8]) -> bool,
 ) -> std::io::Result<()> {
     chunk.clear();
-    chunk.resize(CHUNK, 0);
-    let (mut start, mut end, mut n) = (0, 0, 0);
-    loop {
-        if let Some(i) = chunk[start..end].iter().position(|&b| b == b'\n') {
-            n += 1;
-            if !f(n, &chunk[start..start + i]) {
-                return Ok(());
-            }
-            start += i + 1;
-            continue;
-        }
-        if start > 0 {
-            chunk.copy_within(start..end, 0);
-            end -= start;
-            start = 0;
-        }
-        if end == chunk.len() {
-            chunk.resize(chunk.len() * 2, 0);
-        }
-        let got = file.read(&mut chunk[end..])?;
-        if got == 0 {
-            if end > 0 {
-                f(n + 1, &chunk[..end]);
-            }
-            return Ok(());
-        }
-        end += got;
+    chunk.reserve(CHUNK);
+    file.take(LARGE_FILE + 1).read_to_end(chunk)?;
+    if chunk.len() as u64 > LARGE_FILE {
+        return Err(std::io::Error::other("Note grew during search."));
     }
+    let text = String::from_utf8_lossy(chunk);
+    let clean = rnote_core::without_secret_parts(&text);
+    for (i, line) in clean.split_terminator('\n').enumerate() {
+        if !f(i + 1, line.as_bytes()) {
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Reads `path` line by line and checks the line groups. `None` when the note
@@ -821,4 +806,29 @@ mod vault_tests {
         let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
         assert_eq!(paths, ["n4999.md"]);
     }
+}
+
+#[test]
+fn search_omits_armor_and_hints_without_moving_lines() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path().canonicalize().unwrap().join("v");
+    std::fs::create_dir(&root).unwrap();
+    let armor = include_str!("../../../rnote-seal/tests/armor_scrypt.txt");
+    let text = format!("before\n```secret hint=\"rarehint\"\n{armor}```\nafterword\n");
+    std::fs::write(root.join("a.md"), &text).unwrap();
+    let v = crate::Vault::open(&root, &d.path().join("data")).unwrap();
+    v.pass_quick().unwrap();
+    for q in [
+        "rarehint",
+        "line:(rarehint)",
+        "YWdlLWVu",
+        "line:(encrypted)",
+        "encrypted",
+    ] {
+        assert!(v.index.search(&root, q, 5).unwrap().is_empty());
+    }
+    assert_eq!(
+        v.index.search(&root, "afterword", 5).unwrap()[0].line,
+        Some(text.lines().count())
+    );
 }

@@ -1672,6 +1672,12 @@ fn locate(text: &str, old: &str) -> std::result::Result<usize, String> {
     if text[first + step..].contains(old) {
         return Err("the old text occurs more than once".into());
     }
+    if rnote_core::secret_parts(text).iter().any(|p| {
+        let end = first + old.len();
+        (p.range.start < first && first < p.range.end) || (p.range.start < end && end < p.range.end)
+    }) {
+        return Err("Replace the whole secret part.".into());
+    }
     Ok(first)
 }
 
@@ -1682,22 +1688,32 @@ fn locate(text: &str, old: &str) -> std::result::Result<usize, String> {
 pub(crate) fn rebase(base: &str, cur: &str, old: &str) -> std::result::Result<usize, String> {
     let at = locate(cur, old)?;
     let hit = at..at + old.len();
-    let starts = |t: &str| -> Vec<usize> {
-        std::iter::once(0)
-            .chain(t.match_indices('\n').map(|(i, _)| i + 1))
-            .chain(std::iter::once(t.len()))
-            .collect()
+    let starts = |units: &[&str]| {
+        let mut offsets = Vec::with_capacity(units.len() + 1);
+        offsets.push(0);
+        for line in units {
+            offsets.push(offsets.last().copied().unwrap_or(0) + line.len());
+        }
+        offsets
     };
-    let (bs, cs) = (starts(base), starts(cur));
-    let line = |s: &[usize], i: usize| s.get(i).copied().unwrap_or(*s.last().unwrap_or(&0));
-    let diff = similar::TextDiff::from_lines(base, cur);
-    for op in diff.ops() {
+    let (old_lines, new_lines) = (merge_lines(base), merge_lines(cur));
+    let (bs, cs) = (starts(&old_lines), starts(&new_lines));
+    for op in similar::capture_diff_slices(similar::Algorithm::Myers, &old_lines, &new_lines) {
         let (tag, o, n) = op.as_tag_tuple();
         if tag == similar::DiffTag::Equal {
             continue;
         }
-        let ob = line(&bs, o.start)..line(&bs, o.end);
-        let nb = line(&cs, n.start)..line(&cs, n.end);
+        let ob = bs[o.start]..bs[o.end];
+        let nb = cs[n.start]..cs[n.end];
+        if nb.end <= hit.start || hit.end <= nb.start {
+            continue;
+        }
+        if rnote_core::secret_parts(&cur[nb.clone()])
+            .iter()
+            .any(|p| nb.start + p.range.start < hit.end && hit.start < nb.start + p.range.end)
+        {
+            return Err("The secret part changed since it was read.".into());
+        }
         let bytes = similar::capture_diff_slices(
             similar::Algorithm::Myers,
             &base.as_bytes()[ob],
@@ -1719,20 +1735,42 @@ pub(crate) fn rebase(base: &str, cur: &str, old: &str) -> std::result::Result<us
     Ok(at)
 }
 
-fn line_hunks(base: &str, side: &str) -> Vec<(Range<usize>, String)> {
-    let diff = similar::TextDiff::from_lines(base, side);
+fn merge_lines(text: &str) -> Vec<&str> {
+    let mut lines = vec![];
+    let mut at = 0;
+    for p in rnote_core::secret_parts(text) {
+        let start = text[..p.range.start].rfind('\n').map_or(0, |n| n + 1);
+        lines.extend(text[at..start].split_inclusive('\n'));
+        at = text[p.range.end..]
+            .find('\n')
+            .map_or(text.len(), |n| p.range.end + n + 1);
+        lines.push(&text[start..at]);
+    }
+    lines.extend(text[at..].split_inclusive('\n'));
+    lines
+}
+
+fn line_hunks(base: &[&str], side: &[&str]) -> Vec<(Range<usize>, String)> {
+    let diff = similar::capture_diff_slices(similar::Algorithm::Myers, base, side);
     let mut hunks: Vec<(Range<usize>, String)> = Vec::new();
-    for op in diff.ops() {
+    for op in diff {
         let (tag, o, n) = op.as_tag_tuple();
         if tag == similar::DiffTag::Equal {
             continue;
         }
-        let mut text = String::new();
-        for idx in n {
-            if let Some(s) = diff.new_slice(idx) {
-                text.push_str(s);
+        if tag == similar::DiffTag::Replace
+            && o.len() == n.len()
+            && o.len() > 1
+            && side[n.clone()]
+                .iter()
+                .any(|s| !rnote_core::secret_parts(s).is_empty())
+        {
+            for (i, j) in o.zip(n) {
+                hunks.push((i..i + 1, side[j].to_owned()));
             }
+            continue;
         }
+        let text = side[n].concat();
         if let Some(last) = hunks.last_mut()
             && o.start <= last.0.end
         {
@@ -1749,11 +1787,9 @@ fn hunk_precedes(a: &Range<usize>, b: &Range<usize>) -> bool {
     a.end <= b.start && !(a.is_empty() && b.is_empty() && a.start == b.start)
 }
 
-fn push_old_lines(diff: &similar::TextDiff<'_, '_, str>, range: Range<usize>, out: &mut String) {
-    for idx in range {
-        if let Some(s) = diff.old_slice(idx) {
-            out.push_str(s);
-        }
+fn push_old_lines(diff: &[&str], range: Range<usize>, out: &mut String) {
+    for line in &diff[range] {
+        out.push_str(line);
     }
 }
 
@@ -1768,9 +1804,9 @@ pub(crate) fn merge_three_way(
     if base == cur {
         return Ok(proposed.to_string());
     }
-    let diff = similar::TextDiff::from_lines(base, cur);
-    let cur_hunks = line_hunks(base, cur);
-    let prop_hunks = line_hunks(base, proposed);
+    let diff = merge_lines(base);
+    let cur_hunks = line_hunks(&diff, &merge_lines(cur));
+    let prop_hunks = line_hunks(&diff, &merge_lines(proposed));
 
     let mut out = String::with_capacity(cur.len().max(proposed.len()));
     let mut pos = 0usize;
@@ -1797,6 +1833,21 @@ pub(crate) fn merge_three_way(
                 pos = p.0.end;
                 pi += 1;
             }
+            (Some(c), Some(p))
+                if c.0 == p.0
+                    && !rnote_core::secret_parts(&c.1).is_empty()
+                    && !rnote_core::secret_parts(&p.1).is_empty() =>
+            {
+                push_old_lines(&diff, pos..c.0.start, &mut out);
+                out.push_str(&c.1);
+                if !out.ends_with('\n') {
+                    out.push('\n');
+                }
+                out.push_str(&p.1);
+                pos = c.0.end;
+                ci += 1;
+                pi += 1;
+            }
             (Some(_), Some(_)) => {
                 return Err("the suggestion conflicts with newer edits to the note".into());
             }
@@ -1815,6 +1866,6 @@ pub(crate) fn merge_three_way(
             (None, None) => unreachable!(),
         }
     }
-    push_old_lines(&diff, pos..diff.old_len(), &mut out);
+    push_old_lines(&diff, pos..diff.len(), &mut out);
     Ok(out)
 }

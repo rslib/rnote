@@ -2626,6 +2626,7 @@ impl Workspace {
                 Err(e) => self.set_notice(e.to_string(), cx),
             },
             ExtUiCommand::InsertText(text) => match self.focused_editor() {
+                Some(view) if view.read(cx).live_part.is_some() => {}
                 Some(view) => view.update(cx, |e, cx| e.insert(&text, cx)),
                 None => self.set_notice("Open a note to insert text into.".into(), cx),
             },
@@ -3333,6 +3334,8 @@ impl Workspace {
         }
         let view = cx
             .new(|cx| EditorView::new(text, hash.to_string(), style.clone(), px(wrap), window, cx));
+        let host = cx.weak_entity();
+        view.update(cx, |e, _| e.part_host = Some(host));
         let events = cx.subscribe(&view, |this, view, ev, cx| {
             if let Some(key) = this.key_of(&view) {
                 this.on_editor_event(&key, view, ev, cx);

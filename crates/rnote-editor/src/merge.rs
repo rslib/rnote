@@ -97,6 +97,10 @@ pub fn merge3(base: &str, mine: &str, theirs: &str) -> Merged {
             text.push_str(&mu_mid.concat());
         } else if mu_mid == bu_mid {
             text.push_str(&tu_mid.concat());
+        } else if !rnote_core::secret_parts(&mu_mid.concat()).is_empty()
+            && !rnote_core::secret_parts(&tu_mid.concat()).is_empty()
+        {
+            text.push_str(&both(&mu_mid.concat(), &tu_mid.concat(), base));
         } else {
             let start = text.len();
             let mine = mu_mid.concat();
@@ -253,4 +257,18 @@ fn side_end(group: &[Hunk], side: Side, at: usize, lo: usize, hi: usize) -> usiz
         Some(h) => h.new.end + (hi - h.base.end),
         None => at + (hi - lo),
     }
+}
+
+#[test]
+fn secret_fences_merge_as_units() {
+    let part = |s: &str| {
+        format!(
+            "```secret\n-----BEGIN AGE ENCRYPTED FILE-----\n{s}\n-----END AGE ENCRYPTED FILE-----\n```"
+        )
+    };
+    let (a, b, c) = (part("YWJj"), part("YmNk"), part("Y2Rl"));
+    let merged = merge3(&a, &b, &c);
+    assert!(merged.conflicts.is_empty());
+    assert!(merged.text.contains(&b) && merged.text.contains(&c));
+    assert_eq!(rnote_core::secret_parts(&merged.text).len(), 2);
 }

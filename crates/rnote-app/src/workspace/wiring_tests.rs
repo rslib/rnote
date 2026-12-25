@@ -3341,7 +3341,9 @@ pub(super) fn fake_engine(
                     Ok(json!({"kept": []}))
                 }
                 "create" if disk.is_none() => written(arg("text")),
-                "write" if disk.is_some_and(|t| text_hash(&t) == arg("base")) => {
+                "write" | "seal_part"
+                    if disk.as_ref().is_some_and(|t| text_hash(t) == arg("base")) =>
+                {
                     written(arg("text"))
                 }
                 "write" => fail("conflict"),

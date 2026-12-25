@@ -79,6 +79,12 @@ pub enum Op {
     PurgeVersions {
         notes: Vec<(String, String)>,
     },
+    /// Record a pending purge before writing a verified secret part.
+    SealPart {
+        path: String,
+        base: String,
+        text: SecretText,
+    },
     /// Only the app can replace a clear note with verified armor.
     SealNote {
         path: String,
