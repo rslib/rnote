@@ -564,11 +564,14 @@ async fn a_bib_change_reaches_a_subscriber_and_the_papers() {
     let keys = |v: &Value| paths(&v["papers"], "key");
     assert_eq!(keys(&call(&mut c, vault, None, Op::Papers).await), ["one"]);
 
+    // One step, so the watcher never sees a half-written file as a change of its own.
+    let next = tempfile::NamedTempFile::new_in(d.vault.path().parent().unwrap()).unwrap();
     std::fs::write(
-        &bib,
+        next.path(),
         "@book{one, title = {One}}\n@book{two, title = {Two}}\n",
     )
     .unwrap();
+    next.persist(&bib).unwrap();
     let r = next_change(&mut s, 10).await;
     assert_eq!((r.kind.as_str(), r.path.as_str()), ("write", "lib.bib"));
     assert_eq!(
