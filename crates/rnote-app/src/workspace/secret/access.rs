@@ -16,6 +16,8 @@ struct Reader {
 #[derive(Clone)]
 struct Card {
     id: String,
+    /// The last read of this ask.
+    read: String,
     reader: Reader,
 }
 
@@ -49,7 +51,7 @@ impl Access {
         self.waiting = waiting;
         self.grants.retain(|g| fold(&g.reader.path) != path);
         self.denied.insert(path, until);
-        refused.into_iter().map(|c| c.id).collect()
+        refused.into_iter().map(|c| c.read).collect()
     }
 
     /// Adds a card, the last ask of each connection only. False when the owner said no before.
@@ -58,9 +60,15 @@ impl Access {
         if self.denied.contains_key(fold(&reader.path).as_ref()) {
             return false;
         }
-        if self.grant(&reader).is_none() && !self.waiting.iter().any(|c| c.reader == reader) {
+        if let Some(card) = self.waiting.iter_mut().find(|c| c.reader == reader) {
+            card.read = id;
+        } else if self.grant(&reader).is_none() {
             self.waiting.retain(|c| c.reader.conn != reader.conn);
-            self.waiting.push_back(Card { id, reader });
+            self.waiting.push_back(Card {
+                read: id.clone(),
+                id,
+                reader,
+            });
         }
         true
     }
@@ -164,12 +172,10 @@ impl Vault {
             keyed,
             path,
         };
+        if self.remaining(cx).is_zero() {
+            self.secrets.access.grants.clear();
+        }
         if let Some(grant) = self.secrets.access.grant(&reader) {
-            if self.remaining(cx).is_zero() {
-                self.secrets.drop_readers();
-                cx.notify();
-                return None;
-            }
             let window = self.windows().find(|w| w.entity_id() == grant.window)?;
             let (_, note) = window
                 .read(cx)
@@ -217,8 +223,9 @@ mod tests {
         };
         assert!(a.ask("a".into(), reader(1), now));
         assert!(a.ask("b".into(), again.clone(), now));
+        assert!(a.ask("a2".into(), reader(1), now));
         let until = Some(now + Duration::from_secs(600));
-        assert_eq!(a.deny("a", until), ["a", "b"]);
+        assert_eq!(a.deny("a", until), ["a2", "b"]);
         assert!(!a.ask("c".into(), again.clone(), now));
         assert!(a.waiting.is_empty());
         assert!(a.ask("d".into(), again, now + Duration::from_secs(600)));
