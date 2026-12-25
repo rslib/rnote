@@ -879,6 +879,7 @@ fn a_slow_save_leaves_an_open_note_alone_until_it_closes(cx: &mut TestAppContext
     ws.update(cx, |w, cx| {
         assert!(w.notice.is_none());
         let key = (w.layout.focused, NOTE.to_string());
+        assert!(w.secrets.is_late(&key) && !w.is_preview(key.0, NOTE));
         assert_eq!(w.tab_state(&key, cx), Some((true, true)));
         w.lock(cx);
         assert_eq!(w.tab_state(&key, cx), Some((true, false)));
@@ -928,4 +929,31 @@ fn a_secret_save_waits_for_a_rename_to_land(cx: &mut TestAppContext) {
         assert!(!d.root.join("Diary.md.recovered.enc").exists());
         assert!(!d.root.join("Later.md.recovered.enc").exists());
     }
+}
+
+#[gpui_kit::test]
+fn a_failed_automatic_try_keeps_a_newer_own_password(cx: &mut TestAppContext) {
+    let (dir, win, ws) = desk(cx);
+    let main = MainPassword::setup(dir.path(), "main".into()).unwrap();
+    let vault = ws.read_with(cx, |w, _| w.vault.clone());
+    vault.update(cx, |v, _| v.secrets.main = Some(main));
+    win.update(cx, |_, window, cx| {
+        ws.update(cx, |w, cx| {
+            let key = (w.layout.focused, NOTE.to_string());
+            w.unlock(key, "main".into(), true, window, cx);
+        });
+        vault.update(cx, |v, _| v.secrets.own.insert(NOTE.into(), "first".into()));
+    })
+    .unwrap();
+    draw(win, cx);
+    draw(win, cx);
+    draw(win, cx);
+    assert!(ws.read_with(cx, |w, _| w.is_unlocked(NOTE)));
+
+    vault.update(cx, |v, _| {
+        v.secrets.forget_own(NOTE, &"main".into());
+        assert!(v.secrets.own.contains_key(NOTE));
+        v.secrets.forget_own(NOTE, &"first".into());
+        assert!(!v.secrets.own.contains_key(NOTE));
+    });
 }

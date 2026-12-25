@@ -38,6 +38,10 @@ impl Keys {
         self.open.get(key).map(|note| note.view.clone())
     }
 
+    pub(super) fn is_late(&self, key: &EdKey) -> bool {
+        self.open.get(key).is_some_and(|note| note.late)
+    }
+
     pub(super) fn forget_hover(&self, cx: &mut App) {
         for note in self.open.values() {
             note.view.update(cx, |e, _| e.forget_hover());
@@ -69,6 +73,14 @@ impl Session {
             .get(path)
             .cloned()
             .or_else(|| self.main.as_ref().map(|m| m.password.clone()))
+    }
+
+    /// Forgets the own password of `path` if it is still `failed`: another window may hold a newer one.
+    fn forget_own(&mut self, path: &str, failed: &SecretString) {
+        let same = |p: &SecretString| p.expose_secret() == failed.expose_secret();
+        if self.own.get(path).is_some_and(same) {
+            self.own.remove(path);
+        }
     }
 
     fn lock(&mut self) {
@@ -137,7 +149,8 @@ struct Prompt {
 
 struct Open {
     images: Entity<gpui_kit::RetainAllImageCache>,
-    _events: Subscription,
+    _events: [Subscription; 2],
+    late: bool,
     recovering: bool,
     view: Entity<EditorView>,
     password: SecretString,
@@ -225,12 +238,16 @@ impl Workspace {
         if history_view::is_history_tab(&key.1) {
             return self.restore_secret(key, password, cx);
         }
-        if self.secrets.finishing.values().any(|(p, _)| *p == key.1) {
-            return;
-        }
         let Some(prompt) = self.secrets.prompts.get_mut(&key) else {
             return;
         };
+        if self.secrets.finishing.values().any(|(p, _)| *p == key.1) {
+            if !automatic {
+                prompt.state = PromptState::Failed("Wait for the note to save first.");
+                cx.notify();
+            }
+            return;
+        }
         if matches!(prompt.state, PromptState::Opening) {
             return;
         }
@@ -297,9 +314,14 @@ impl Workspace {
                 let text = match result {
                     Ok(t) => t,
                     Err(err) => {
-                        let own = automatic
-                            && w.vault
-                                .update(cx, |v, _| v.secrets.own.remove(&key.1).is_some());
+                        let tried_main = w.vault.update(cx, |v, _| {
+                            if automatic {
+                                v.secrets.forget_own(&key.1, &password);
+                            }
+                            v.secrets.main.as_ref().is_some_and(|m| {
+                                m.password.expose_secret() == password.expose_secret()
+                            })
+                        });
                         if automatic {
                             p.input.update(cx, |i, cx| {
                                 i.set_placeholder("Password for this note", window, cx)
@@ -307,10 +329,10 @@ impl Workspace {
                         }
                         p.state = if err != rnote_seal::Error::WrongPassphrase {
                             PromptState::Failed("rnote cannot open this file.")
-                        } else if own {
-                            PromptState::Locked
-                        } else if automatic {
+                        } else if automatic && tried_main {
                             PromptState::MainRejected
+                        } else if automatic {
+                            PromptState::Locked
                         } else {
                             PromptState::WrongPassword(hint)
                         };
@@ -346,12 +368,28 @@ impl Workspace {
                         w.secret_event(&path, view, ev, cx)
                     }
                 });
+                let state = cx.observe(&view, |w, view, cx| {
+                    let e = view.read(cx);
+                    let (dirty, late) = (e.is_dirty(), e.is_save_late(cx));
+                    let Some((key, note)) = w.secrets.open.iter_mut().find(|(_, n)| n.view == view)
+                    else {
+                        return;
+                    };
+                    let key = key.clone();
+                    if std::mem::replace(&mut note.late, late) != late {
+                        cx.notify();
+                    }
+                    if dirty && w.is_preview(key.0, &key.1) {
+                        w.keep_tab(key.0, &key.1, cx);
+                    }
+                });
                 w.secrets.open.insert(
                     key.clone(),
                     Open {
                         view,
                         password: password.clone(),
-                        _events: events,
+                        _events: [events, state],
+                        late: false,
                         recovering: false,
                         images: gpui_kit::RetainAllImageCache::new(cx),
                     },

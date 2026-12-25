@@ -4875,7 +4875,8 @@ impl Workspace {
                 let keep = path.clone();
                 let close_path = path.clone();
                 let mid_path = path.clone();
-                let late = self.eds.late.contains(&(id, path.clone()));
+                let at = (id, path.clone());
+                let late = self.eds.late.contains(&at) || self.secrets.is_late(&at);
                 let group_name = gpui_kit::SharedString::from(format!("tab-{id}-{i}"));
                 let line = if v.focused || lone {
                     fill(p.ink)

@@ -1938,6 +1938,7 @@ impl Vault {
         }
         self.secrets.follow(change);
         let (root, change) = (std::path::PathBuf::from(&self.path), change.clone());
+        let sealed = rnote_core::is_sealed_path(from);
         let before = self.hint_job.take();
         self.hint_job = Some(cx.spawn(async move |this, cx| {
             if let Some(job) = before {
@@ -1947,7 +1948,7 @@ impl Vault {
                 .background_executor()
                 .spawn(async move { crate::secret::follow_hints(&root, &change) })
                 .await;
-            if moved.is_err() {
+            if moved.is_err() && sealed {
                 this.update(cx, |v, cx| {
                     v.set_notice("Could not update the password hint.".into(), cx)
                 })

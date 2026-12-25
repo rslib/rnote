@@ -321,10 +321,11 @@ impl Workspace {
                     }
                     Err(_) if view.read(cx).is_dirty() => w.recover_secret(&path, view, None, cx),
                     Err(_) => {
-                        w.secrets.open.retain(|_, n| n.view != view);
-                        w.vault.update(cx, |v, _| {
-                            v.secrets.own.remove(&path);
-                        });
+                        let gone = w.secrets.open.extract_if(|_, n| n.view == view);
+                        for (_, note) in gone.collect::<Vec<_>>() {
+                            w.vault
+                                .update(cx, |v, _| v.secrets.forget_own(&path, &note.password));
+                        }
                         if w.layout.current() == Some(path.as_str()) {
                             w.focus_note = true;
                         }
