@@ -2745,6 +2745,25 @@ mod tests {
         assert_eq!(panel.read_with(cx, |p, _| p.parsed_key()).unwrap().1, stamp);
         let mut vcx = VisualTestContext::from_window(win.into(), cx);
         assert!(vcx.debug_bounds("outline-item-3").is_some());
+
+        // With no outline to show, the parse that runs ends and no other one starts.
+        view.update(cx, |e, cx| e.insert_at(0, "## Last\n", cx));
+        cx.update_window(win.into(), |_, window, cx| window.draw(cx).clear(cx))
+            .unwrap();
+        panel.update(cx, |p, cx| p.set_tab(crate::panel::PanelTab::Tags, cx));
+        view.update(cx, |e, cx| e.insert_at(0, "## Unread\n", cx));
+        draw(win, cx);
+        cx.run_until_parked();
+        assert_eq!(
+            panel.read_with(cx, |p, _| p.parsed_key()).unwrap().1,
+            stamp + 1
+        );
+
+        dispatch(win, crate::actions::ToggleRightPanel, cx);
+        assert!(!panel_open(win, cx));
+        ws.update(cx, |w, cx| w.open_note("Gone.md", cx));
+        cx.run_until_parked();
+        assert_eq!(panel.read_with(cx, |p, _| p.parsed_key()), None);
     }
 
     #[gpui_kit::test]

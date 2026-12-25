@@ -186,6 +186,9 @@ pub struct RightPanel {
 /// The files the outgoing links go to, with the tree revision and links they came from.
 type Resolved = (u64, Vec<OutgoingLink>, Vec<String>);
 
+/// A note path, its editor and its edit stamp.
+type NoteKey = (String, Option<EntityId>, u64);
+
 /// The outline and outgoing links of one note state, keyed by path, editor entity, and edit stamp.
 type Parsed = (
     String,
@@ -226,6 +229,8 @@ impl RightPanel {
         let ws_sub = cx.observe(&workspace, |this, _, cx| {
             this.watch_editor(cx);
             this.drop_stale_note(cx);
+            let shown = this.shown_key(cx);
+            this.forget_other_note(shown.as_ref());
             cx.notify();
         });
         let (last_tree_rev, last_recent_id) = {
@@ -327,35 +332,44 @@ impl RightPanel {
         self.parsed.as_ref().map(|(p, _, g, ..)| (p.clone(), *g))
     }
 
+    fn shown_key(&self, cx: &App) -> Option<NoteKey> {
+        self.active_path(cx)?;
+        self.workspace.read(cx).active_note_key(cx)
+    }
+
+    /// Drops the outline and links of a note that is not the shown one, also while the panel
+    /// is closed, so no text of a note that became secret stays here.
+    fn forget_other_note(&mut self, shown: Option<&NoteKey>) {
+        let of = self.parsed.as_ref().map(|(p, id, ..)| (p, id));
+        if of != shown.map(|(p, id, _)| (p, id)) {
+            (self.parsed, self.parsing, self.resolved) = (None, None, None);
+        }
+    }
+
     /// Parses the active note when its path, editor instance, or edit stamp changed. After an
     /// edit the old outline stays until a background parse ends, so a key never waits for it.
     fn refresh_parsed(&mut self, cx: &mut Context<Self>) {
-        let key = self
-            .active_path(cx)
-            .and_then(|_| self.workspace.read(cx).active_note_key(cx));
+        let key = self.shown_key(cx);
+        self.forget_other_note(key.as_ref());
         let Some((path, ed_id, stamp)) = key else {
-            (self.parsed, self.parsing) = (None, None);
             return;
         };
-        match &self.parsed {
-            Some((p, id, g, ..)) if *p == path && *id == ed_id => {
-                if *g == stamp || self.parsing.is_some() {
-                    return;
-                }
-                if let Some(ed) = self.workspace.read(cx).focused_editor() {
-                    let note = ed.read(cx).editor().buffer().clone();
-                    let parse = cx
-                        .background_executor()
-                        .spawn(async move { outline_and_links(&note.text()) });
-                    self.parsing = Some(cx.spawn(async move |this, cx| {
-                        let found = parse.await;
-                        this.update(cx, |this, cx| this.take_parsed(stamp, found, cx))
-                            .ok();
-                    }));
-                    return;
-                }
+        if let Some((_, _, at, ..)) = &self.parsed {
+            if *at == stamp || self.parsing.is_some() {
+                return;
             }
-            _ => self.parsing = None,
+            if let Some(ed) = self.workspace.read(cx).focused_editor() {
+                let note = ed.read(cx).editor().buffer().clone();
+                let parse = cx
+                    .background_executor()
+                    .spawn(async move { outline_and_links(&note.text()) });
+                self.parsing = Some(cx.spawn(async move |this, cx| {
+                    let found = parse.await;
+                    this.update(cx, |this, cx| this.take_parsed(stamp, found, cx))
+                        .ok();
+                }));
+                return;
+            }
         }
         let text = self.workspace.read(cx).active_note_text(cx);
         self.parsed = text.map(|t| {
@@ -375,12 +389,14 @@ impl RightPanel {
             return;
         };
         *at = stamp;
-        if (&*outline, &*links) != (&found.0, &found.1) {
+        let changed = (&*outline, &*links) != (&found.0, &found.1);
+        if changed {
             (*outline, *links) = found;
+        }
+        // A redraw parses newer edits. A closed panel has none, so it stays idle.
+        if changed || self.shown_key(cx).is_some_and(|(.., now)| now != stamp) {
             cx.notify();
         }
-        // The note can have newer edits, whose redraw found this parse running.
-        self.refresh_parsed(cx);
     }
 
     fn refresh_tags(&mut self, cx: &mut Context<Self>) {
