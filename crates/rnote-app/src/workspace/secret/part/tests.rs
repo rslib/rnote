@@ -766,4 +766,7 @@ fn the_form_closes_on_an_edit_at_its_edge() {
         assert_eq!(at(new, 3..6), None);
     }
     assert_eq!(at("ab 1pin cd", 3..3), None);
+    for new in ["a\n\npin\nx\nb", "a\nx\npin\n\nb"] {
+        assert_eq!(make::moved("a\n\npin\n\nb", new, &(3..6)), None);
+    }
 }
