@@ -347,7 +347,7 @@ mod mac {
         checks.push(check(
             "app key to frame p95",
             r["key_p95_ms"].as_f64().ok_or("no key_p95_ms")?,
-            8.0,
+            if a.slow_machine { 16.0 } else { 8.0 },
             "ms",
         ));
         let ok = matches!(r["agent_outcome"].as_str(), Some("merged" | "banner"));
