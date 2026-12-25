@@ -164,6 +164,8 @@ pub const AGENT_DOT: f32 = 6.0;
 pub const FOOT_H: f32 = 36.0;
 pub const BADGE: f32 = 20.0;
 pub const BADGE_GAP: f32 = 4.0;
+/// The widest that the agent badges get in the foot of the sidebar.
+pub const BADGES_W: f32 = 80.0;
 
 /// The Cmd+F field at the top right of a note: its width, text and space.
 pub const FIND_W: f32 = 280.0;
