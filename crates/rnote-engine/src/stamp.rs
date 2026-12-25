@@ -40,6 +40,11 @@ impl Stamps {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// `path` is a new file, so nothing of an old one waits.
+    pub(crate) fn forget(&self, path: &str) {
+        self.lock().remove(path);
+    }
+
     /// The note or the folder `from` is now `to`.
     pub(crate) fn moved(&self, from: &str, to: &str) {
         let mut waiting = self.lock();
@@ -91,14 +96,21 @@ impl Stamps {
 }
 
 impl Vault {
-    /// Notes a save of the owner, under the lock of the vault. A write with a reason is no such
-    /// save: it is a rollback, a script or a stamp.
-    pub(crate) fn await_stamp(&self, rel: &str, who: &Who, record: i64, last: Hash, new: bool) {
+    /// Notes a save of the owner, under the lock of the vault. `base` is the text that it
+    /// replaced. A write with a reason is no such save: it is a rollback, a script or a stamp.
+    pub(crate) fn await_stamp(
+        &self,
+        rel: &str,
+        who: &Who,
+        record: i64,
+        base: Option<Hash>,
+        last: Hash,
+    ) {
         if who.agent_name().is_some() || who.reason.is_some() || !vault::is_note(rel) {
             return;
         }
         let mut waiting = self.stamps.lock();
-        let old = waiting.get(rel).filter(|_| !new);
+        let old = waiting.get(rel).filter(|w| Some(w.last) == base);
         let now = Waiting {
             due: Instant::now() + PAUSE,
             first: old.map_or(record, |w| w.first),

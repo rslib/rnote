@@ -464,6 +464,7 @@ impl Vault {
             }
             Err(e) => return Err(e.into()),
         }
+        self.stamps.forget(rel);
         self.finish(id, State::Done, || self.reindex(rel))?;
         Ok(id)
     }
@@ -779,7 +780,7 @@ impl Vault {
             }
             let id = self.do_write(rel, base, &text, !lossy, None, who)?;
             let hash = rnote_core::hash(&text);
-            self.await_stamp(rel, who, id, hash, false);
+            self.await_stamp(rel, who, id, Some(base), hash);
             Ok(Outcome::Applied(Change {
                 record: id,
                 hash: Some(hash),
@@ -855,7 +856,7 @@ impl Vault {
             };
             let id = self.do_write(rel, cur.hash, text.as_bytes(), false, None, who)?;
             let hash = rnote_core::hash(text.as_bytes());
-            self.await_stamp(rel, who, id, hash, false);
+            self.await_stamp(rel, who, id, Some(cur.hash), hash);
             Ok(Outcome::Applied(Change {
                 record: id,
                 hash: Some(hash),
@@ -924,7 +925,7 @@ impl Vault {
         }
         let id = self.do_create(rel, &text, None, who)?;
         let hash = rnote_core::hash(&text);
-        self.await_stamp(rel, who, id, hash, true);
+        self.await_stamp(rel, who, id, None, hash);
         Ok(Outcome::Applied(Change {
             record: id,
             hash: Some(hash),

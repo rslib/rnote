@@ -105,11 +105,11 @@ pub fn set_prop_at(text: &str, path: &[PropStep], value: PropNode) -> String {
 /// Sets each property of `props`, or takes it out for `None`. Fails when the front matter
 /// cannot take one.
 pub fn set_props(text: &str, mut props: Vec<(String, Option<PropNode>)>) -> Result<String, String> {
-    // Without its last property the block goes, and then a set would read the body as one.
     props.sort_by_key(|(_, value)| value.is_none());
     let mut text = text.to_string();
     for (key, value) in props {
         let now = parse_front_matter_tree(&text);
+        let last = value.is_none() && now.len() == 1;
         let now = now.into_iter().find(|(k, _)| *k == key).map(|(_, v)| v);
         if now == value {
             continue;
@@ -121,6 +121,12 @@ pub fn set_props(text: &str, mut props: Vec<(String, Option<PropNode>)>) -> Resu
         };
         if new == text {
             return Err(format!("the front matter cannot take \"{key}\""));
+        }
+        // The block goes with its last property, and the body must not become the new one.
+        if last && extract_front_matter(&new).is_some() {
+            return Err(format!(
+                "\"{key}\" is the last property, and the text below it would become front matter"
+            ));
         }
         text = new;
     }
@@ -891,6 +897,8 @@ mod tests {
             .unwrap(),
             "---\nb: c\n---\n---\nb: 1\n---\n"
         );
+        let block = "---\na: 1\n---\n---\nb: 1\n---\n";
+        assert!(set(block, &[("a", None), ("b", None)]).is_err());
         assert!(set("---\na: [\n---\nBody\n", &[("a", text("b"))]).is_err());
         assert!(set("Body\n", &[(" ", text("c"))]).is_err());
     }
