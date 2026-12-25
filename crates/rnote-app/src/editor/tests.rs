@@ -5991,6 +5991,14 @@ fn word_edits_move_the_parts_as_a_full_parse_does() {
         "# Head here\n",
         "word\n",
         "    code of it\n",
+        "<b>\n",
+        "===\n",
+        "[a b]: cd\n",
+        "[a b]:\n",
+        "end %% x\n",
+        "end %% ```secre\n",
+        "a b\r```secre\n",
+        "a b\r\n",
         "  more of it\n",
         "> quote\n",
         "```\n",
@@ -6009,7 +6017,7 @@ fn word_edits_move_the_parts_as_a_full_parse_does() {
         &fence,
     ];
     let typed = [
-        "a", " ", "\u{e9}", "-", "%", ">", "<", "`", "\n", "1", "$", "",
+        "a", "t", " ", "\u{e9}", "-", "%", ">", "<", "`", "\n", "1", "$", "",
     ];
     let mut rng = StdRng::seed_from_u64(7);
     let (mut quick, mut kept) = (0, 0);

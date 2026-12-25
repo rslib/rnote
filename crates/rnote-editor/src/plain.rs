@@ -30,16 +30,25 @@ pub fn word_edit(old: &Rope, new: &Rope) -> Option<Replace> {
             .is_none_or(|l| l.chars().all(char::is_whitespace))
     };
     let alone = ix == 0 || blank(ix - 1) || blank(ix + 1);
-    let plain = (alone || a.contains(' ') && b.contains(' '))
+    // The address of a link can stand on the line after its name.
+    let address = ix > 0 && old.line(ix - 1).to_string().trim_end().ends_with("]:");
+    let plain = !address
+        && (alone || a.contains(' ') && b.contains(' '))
         && is_plain(&a, cut.clone())
         && is_plain(&b, cut.start..cut.start + len);
     plain.then(|| (at + cut.start..at + cut.end, len))
 }
 
-/// True when `line` has only words in `cut` and right beside it, holds no HTML and starts
-/// with a letter. Marks of a list, a quote, a heading or a table can come first when there is
-/// a letter between them and `cut`.
+/// True when `line` has only words in `cut` and right beside it and starts with a letter.
+/// Marks of a list, a quote, a heading or a table can come first when there is a letter
+/// between them and `cut`. No line passes that can close a comment, define a link or hold
+/// HTML or a line end of its own, because the text after it can then start a block.
 fn is_plain(line: &str, cut: Range<usize>) -> bool {
+    let line = line.strip_suffix('\n').unwrap_or(line);
+    let line = line.strip_suffix('\r').unwrap_or(line);
+    let Some(changed) = line.get(cut.clone()) else {
+        return false;
+    };
     let first = line.find(char::is_alphabetic).unwrap_or(line.len());
     let lead = &line[..first];
     let marks = |c: char| c.is_ascii_digit() || " \t-*+>#|.)[]".contains(c);
@@ -50,13 +59,12 @@ fn is_plain(line: &str, cut: Range<usize>) -> bool {
         first < cut.start
     }) && lead.chars().all(marks)
         && !lead.contains("--")
-        && !line.contains('<')
-        && line[cut.clone()].chars().all(word)
+        && !line.contains(['<', '\r'])
+        && !line.contains("%%")
+        && !line.contains("]:")
+        && changed.chars().all(word)
         && line[..cut.start].chars().next_back().is_none_or(word)
-        && line[cut.end..]
-            .chars()
-            .next()
-            .is_none_or(|c| word(c) || c == '\n')
+        && line[cut.end..].chars().next().is_none_or(word)
 }
 
 fn common_prefix(a: &Rope, b: &Rope) -> usize {
@@ -98,6 +106,7 @@ mod tests {
         assert_eq!(edit("ab cd\nx\n", "ab ecd\nx\n"), Some((3..3, 1)));
         assert_eq!(edit("x\na b cd", "x\na b"), Some((5..8, 0)));
         assert_eq!(edit("x\n\nab\ny", "x\n\nabc\ny"), Some((5..5, 1)));
+        assert_eq!(edit("a b\r\nx", "a bc\r\nx"), Some((3..3, 1)));
         for line in ["- ab", "  1. ab", "> # ab", "| ab | c |", "- [x] ab"] {
             let at = line.find("ab").unwrap() + 1;
             let new = format!("{}c{}", &line[..at], &line[at..]);
@@ -114,6 +123,10 @@ mod tests {
             ("a b\n", "a b-\n"),
             ("a --b\n", "a -- b\n"),
             ("a %%\n", "a %b%\n"),
+            ("a %% b\n", "a %% \n"),
+            ("a b\r```c\n", "a b\r```cd\n"),
+            ("[a b]: cd\n", "[a b]: c d\n"),
+            ("[a b]:\ncd\n", "[a b]:\nc d\n"),
             ("x\nab\ny\n", "x\nabc\ny\n"),
             ("x\na b\ny\n", "x\nab\ny\n"),
             ("- ab\n", "- cab\n"),

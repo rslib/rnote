@@ -2973,6 +2973,7 @@ impl EditorView {
         self.stopped = true;
         self.frame = Frame::default();
         self.cache = LineCache::default();
+        self.parts.take();
         self.find = Find::default();
         self.find_open = false;
         self.find_input = None;
