@@ -751,7 +751,12 @@ async fn a_timer_stops_at_once_when_the_answer_is_taken_back() {
 
 fn change(scope: ConfigScope, base: Option<&str>, text: String) -> ConfigChange {
     let base = base.map(|text| rnote_core::hash(text.as_bytes()));
-    ConfigChange { scope, base, text }
+    ConfigChange {
+        scope,
+        base,
+        is_new: base.is_none(),
+        text,
+    }
 }
 
 #[tokio::test]

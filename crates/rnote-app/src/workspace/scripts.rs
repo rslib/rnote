@@ -38,6 +38,8 @@ pub struct ScriptFacts {
     pub commands: Vec<String>,
     /// The theme of the last load. `None` while its functions run.
     pub theme: Option<ThemeValues>,
+    /// What is wrong in the theme, each with its file and line.
+    pub theme_problems: Vec<String>,
     /// The scripts of the vault wait for the answer of the user.
     pub waits: bool,
     /// The vault has scripts that may run.
@@ -207,6 +209,7 @@ impl Workspace {
     }
 
     fn clear_ext(&mut self, cx: &mut Context<Self>) {
+        self.ext.theme_problems.clear();
         let had_any =
             self.ext.blocks.config_ts.is_some() || self.ext_manifest != ExtManifest::default();
         if !had_any {
@@ -255,6 +258,7 @@ impl Workspace {
                 true => crate::theme::given_theme(cx, &self.vault_root(cx), self.ext.theme_seq),
                 false => Some(ThemeValues::default()),
             },
+            theme_problems: self.ext.theme_problems.clone(),
             waits: self.ext.waiting_code.is_some(),
             runs: self.ext.code.is_some(),
         }

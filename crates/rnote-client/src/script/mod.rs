@@ -2,6 +2,7 @@
 //! needs to talk to it.
 
 mod client;
+pub mod complete;
 pub mod config_edit;
 mod config_file;
 pub mod lex;

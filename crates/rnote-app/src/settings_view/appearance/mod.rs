@@ -98,7 +98,7 @@ pub(super) struct Appearance {
     /// The value that a move shows in the sample until the end of the move.
     trying: Option<(Part, Value)>,
     undo: Vec<Undo>,
-    fonts: Option<Arc<FontNames>>,
+    pub(super) fonts: Option<Arc<FontNames>>,
     /// What the scripts gave last, for the values that code sets.
     given: Option<ThemeValues>,
 }
@@ -403,7 +403,7 @@ impl SettingsView {
         }
     }
 
-    fn list_fonts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn list_fonts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.look.fonts.is_some() {
             return;
         }

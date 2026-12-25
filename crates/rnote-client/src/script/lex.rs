@@ -316,6 +316,20 @@ pub fn lex(src: &str) -> Vec<Token> {
     tokens
 }
 
+/// True when the last quote of `text` ends it.
+pub fn closes(text: &str) -> bool {
+    let quote = match text.chars().next() {
+        Some('}') => '`',
+        Some(quote) => quote,
+        None => return false,
+    };
+    let slashes = |inner: &str| inner.len() - inner.trim_end_matches('\\').len();
+    text.len() > 1
+        && text
+            .strip_suffix(quote)
+            .is_some_and(|inner| slashes(inner) % 2 == 0)
+}
+
 pub fn next_sig(tokens: &[Token], mut i: usize) -> usize {
     while i < tokens.len() && tokens[i].is_trivia() {
         i += 1;

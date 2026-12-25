@@ -992,15 +992,3 @@ pub(super) fn decoded(name: &str) -> String {
 pub(super) fn has_line_end(text: &str) -> bool {
     text.contains(['\n', '\r'])
 }
-
-/// True when the last quote of `text` ends it.
-fn closes(text: &str) -> bool {
-    let inner = &text[..text.len() - 1];
-    let slashes = inner.len() - inner.trim_end_matches('\\').len();
-    let quote = if text.starts_with('}') {
-        "`"
-    } else {
-        &text[..1]
-    };
-    text.len() > 1 && text.ends_with(quote) && slashes % 2 == 0
-}

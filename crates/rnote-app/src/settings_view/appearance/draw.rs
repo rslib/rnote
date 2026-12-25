@@ -6,7 +6,6 @@ use gpui_kit::{
     Anchor, AnchoredPositionMode, AnyElement, Bounds, Context, Div, FontWeight, Point,
     SharedString, Stateful, Window, anchored, deferred, div, point, px, relative, size,
 };
-use rnote_client::script::ConfigScope;
 use rnote_client::script::theme::{BASES, Base, COLOR_COUNT, ColorName, FontName, Mode, Part};
 
 use super::super::SettingsView;
@@ -520,11 +519,11 @@ impl SettingsView {
     fn link_el(
         &self,
         id: &'static str,
-        (text, scope): &Link,
+        (text, scope, line): &Link,
         p: Skin,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let scope: ConfigScope = *scope;
+        let (scope, line) = (*scope, *line);
         let link = div()
             .id("code-link")
             .debug_selector(move || format!("code-{id}"))
@@ -539,7 +538,7 @@ impl SettingsView {
             .focus_visible(|d| d.text_color(fill(p.text)).border_color(fill(p.text)))
             .child(text.clone());
         press(link, cx, move |this, window, cx| {
-            this.act(&Act::OpenFile(scope), window, cx);
+            this.act(&Act::Code(scope, line), window, cx);
         })
     }
 }

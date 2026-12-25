@@ -133,6 +133,10 @@ impl Lang {
     }
 }
 
+pub fn is_js_keyword(word: &str) -> bool {
+    is_keyword(Lang::Js, word)
+}
+
 /// Returns sorted, non-overlapping UTF-8 byte spans for highlighted tokens in `line`.
 pub fn highlight_code_line(lang: &str, line: &str) -> Vec<CodeSpan> {
     let Some(lang) = Lang::parse(lang) else {

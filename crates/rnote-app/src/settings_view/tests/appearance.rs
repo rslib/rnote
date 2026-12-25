@@ -54,7 +54,7 @@ fn part(view: &Entity<SettingsView>, name: &str, cx: &TestAppContext) -> String 
                 .unwrap_or_default()
                 .to_string(),
         };
-        let link = row.link.as_ref().map(|(text, _)| text.to_string());
+        let link = row.link.as_ref().map(|(text, ..)| text.to_string());
         let more = link.or(row.problem.map(str::to_string));
         let own = if row.is_own { "*" } else { "" };
         match more {
@@ -537,8 +537,9 @@ fn a_value_of_code_has_no_control(cx: &mut TestAppContext) {
     reveal(&d, &view, "code-textSize", cx);
     click(d.w, "code-textSize", cx);
     cx.run_until_parked();
-    let opened = cx.update(|cx| cx.global::<OpenedFile>().0.clone());
-    assert_eq!(opened, d.root.join(".rnote/config.ts"));
+    let at = view.read_with(cx, |v, _| (v.page(), v.code_marks()));
+    assert_eq!(at, (Page::Code, (Some(4), None)));
+    click(d.w, "nav-Appearance", cx);
 
     let theirs = before
         .replace("yield* theme({", "yield* theme(() => ({")

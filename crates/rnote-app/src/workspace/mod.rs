@@ -1117,19 +1117,6 @@ impl Workspace {
         })
     }
 
-    /// Opens `.rnote/config.ts` in the system editor, made first when it is not there.
-    /// The engine does not serve `.rnote`, so the pane cannot show it.
-    pub fn open_vault_config(&mut self, cx: &mut Context<Self>) {
-        let root = PathBuf::from(&self.vault.read(cx).path);
-        match vault_files::ensure_config(&root) {
-            Ok(path) => crate::theme::open_path_in_editor(&path),
-            Err(e) => {
-                let msg = format!("Cannot make .rnote/config.ts: {e}");
-                self.vault.update(cx, |v, cx| v.fail(msg, cx));
-            }
-        }
-    }
-
     /// Shows the raw Markdown of the focused note, or the rendered note again.
     pub fn toggle_source_mode(&mut self, cx: &mut Context<Self>) {
         if let Some(view) = self.focused_editor() {
@@ -1912,12 +1899,12 @@ impl Workspace {
                     Ok((values, problems)) => {
                         let root = w.vault_root(cx);
                         crate::theme::set_theme(cx, root, run, values);
-                        cx.emit(WorkspaceEvent::Theme);
                         problems
                     }
                     Err(problems) => problems,
                 };
                 w.tell_theme_problems(problems, cx);
+                cx.emit(WorkspaceEvent::Theme);
             })
             .ok();
         })
@@ -1926,8 +1913,11 @@ impl Workspace {
 
     /// Says what is wrong in the theme. A second run in the same load says only what is new.
     fn tell_theme_problems(&mut self, problems: Vec<String>, cx: &mut Context<Self>) {
-        if problems.is_empty() || self.ext.theme_problems == problems {
+        if self.ext.theme_problems == problems {
             return;
+        }
+        if problems.is_empty() {
+            return self.ext.theme_problems.clear();
         }
         let more = match problems.len() - 1 {
             0 => String::new(),

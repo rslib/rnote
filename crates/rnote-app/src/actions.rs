@@ -119,6 +119,12 @@ pub struct OpenExtPane(pub String);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys(commands::bindings(cx));
+    #[cfg(not(target_os = "macos"))]
+    cx.bind_keys([KeyBinding::new(
+        "ctrl-shift-z",
+        gpui_kit::component::input::Redo,
+        Some("Input"),
+    )]);
     crate::editor::bind_keys(cx);
     crate::finder::bind_keys(cx);
 }

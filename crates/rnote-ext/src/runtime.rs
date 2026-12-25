@@ -437,6 +437,23 @@ pub(crate) fn format_js_error<'js>(_: &Ctx<'js>, err: rquickjs::CaughtError<'js>
     ExtError::Js(text)
 }
 
+/// `err` with the files of `modules` by the names that the user knows, `global:` before
+/// those of the config folder.
+fn name_files(err: ExtError, modules: &[ModuleSource]) -> ExtError {
+    let name = |mut text: String| {
+        for (idx, module) in modules.iter().enumerate() {
+            let mark = if module.global { "global:" } else { "" };
+            text = text.replace(&format!("{MOD_PREFIX}{idx}/"), mark);
+        }
+        text
+    };
+    match err {
+        ExtError::Js(text) => ExtError::Js(name(text)),
+        ExtError::Host(text) => ExtError::Host(name(text)),
+        err => err,
+    }
+}
+
 fn json_to_js<'js>(ctx: &Ctx<'js>, val: &JsonValue) -> Result<Value<'js>, ExtError> {
     let raw = serde_json::to_string(val).map_err(|e| ExtError::Output(e.to_string()))?;
     ctx.json_parse(raw)
@@ -1063,6 +1080,7 @@ impl ExtRuntime {
                             .catch(&ctx)
                             .map_err(|e| format_js_error(&ctx, e))?;
                         let file = mod_name.rsplit('/').next().unwrap_or_default();
+                        let file = format!("{}{file}", if global { "global:" } else { "" });
                         let staged: Promise = stage
                             .call((default_export, file, global))
                             .catch(&ctx)
@@ -1115,7 +1133,7 @@ impl ExtRuntime {
                     RELOAD_TIMEOUT.as_millis()
                 )));
             }
-            Ok(Err(err)) => return Err(err),
+            Ok(Err(err)) => return Err(name_files(err, modules)),
             Err(_) => {
                 return Err(ExtError::Timeout(format!(
                     "reload timed out after {} ms",

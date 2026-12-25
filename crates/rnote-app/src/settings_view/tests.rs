@@ -603,11 +603,19 @@ fn a_value_from_code_has_a_link_to_its_line(cx: &mut TestAppContext) {
         says(&view, DAILY_DIR, cx),
         "Set by code in All vaults, line 5"
     );
+    let at = |cx: &TestAppContext| {
+        view.read_with(cx, |v, cx| {
+            let editor = v.code_editor().expect("the text");
+            (v.page, v.scope, editor.read(cx).cursor_position().line)
+        })
+    };
     click(d.w, "control-attachments", cx);
-    cx.run_until_parked();
-    let opened = cx.update(|cx| cx.global::<OpenedFile>().0.clone());
-    assert_eq!(opened, d.root.join(".rnote/config.ts"));
+    assert_eq!(at(cx), (Page::Code, ConfigScope::Vault, 3));
+    click(d.w, "nav-Notes", cx);
+    click(d.w, "control-daily.dir", cx);
+    assert_eq!(at(cx), (Page::Code, ConfigScope::Global, 4));
 
+    click(d.w, "settings-This vault", cx);
     click(d.w, "nav-Agents", cx);
     assert_eq!(says(&view, HIDE, cx), "Set by code, line 6");
     let help = row(&view, HIDE, cx, |row| row.help.to_string());
@@ -840,5 +848,6 @@ fn a_small_window_shows_icons_and_the_search_on_demand(cx: &mut TestAppContext) 
 }
 
 mod appearance;
+mod code;
 #[cfg(target_os = "macos")]
 mod pictures;

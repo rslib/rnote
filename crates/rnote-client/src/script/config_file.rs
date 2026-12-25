@@ -149,6 +149,7 @@ mod tests {
         ConfigChange {
             scope: ConfigScope::Global,
             base: base.map(|text| rnote_core::hash(text.as_bytes())),
+            is_new: base.is_none(),
             text: text.into(),
         }
     }

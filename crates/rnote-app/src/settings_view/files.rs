@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use gpui_kit::{App, Context, Window};
+use gpui_kit::{App, Context, EntityId, Window};
 use rnote_client::script::config_edit::{self, Change, Config, Current};
 use rnote_client::script::settings::Setting;
 use rnote_client::script::theme::Part;
@@ -85,6 +85,14 @@ pub(super) enum EditKind {
     },
     /// Takes the last change of the theme back. It gets its changes when it is next.
     Undo,
+    /// The whole text, as it was typed on the page of the file.
+    Code {
+        text: String,
+        /// The text that the typed one starts from.
+        base: Option<Hash>,
+        is_new: bool,
+        id: (EntityId, u64),
+    },
 }
 
 #[cfg(not(test))]
@@ -108,7 +116,7 @@ impl SettingsView {
     }
 
     /// The name of the file of `scope` for a person.
-    fn place(&self, scope: ConfigScope) -> String {
+    pub(super) fn place(&self, scope: ConfigScope) -> String {
         match (scope, &self.own_dir) {
             (ConfigScope::Global, Some(dir)) => {
                 let home = std::env::var("HOME").ok();
@@ -217,8 +225,14 @@ impl SettingsView {
         let Some(edit) = self.edits.front() else {
             return;
         };
+        let typed = match &edit.kind {
+            EditKind::Code {
+                text, base, is_new, ..
+            } => Some((text, *base, *is_new)),
+            _ => None,
+        };
         // An undo with no step left.
-        if edit.changes.is_empty() {
+        if edit.changes.is_empty() && typed.is_none() {
             return self.wrote(Ok(None), window, cx);
         }
         let scope = edit.scope;
@@ -234,7 +248,10 @@ impl SettingsView {
         };
         let adds = edit.changes.iter().any(|(_, value)| value.is_some());
         let start = if adds { config_edit::STARTER } else { "" };
-        let new = config_edit::change(text.unwrap_or(start), &edit.changes);
+        let new = match typed {
+            Some((typed, ..)) => Ok(typed.clone()),
+            None => config_edit::change(text.unwrap_or(start), &edit.changes),
+        };
         let new = match new {
             Ok(new) if Some(new.as_str()) == text => return self.wrote(Ok(None), window, cx),
             Ok(new) => new,
@@ -242,7 +259,8 @@ impl SettingsView {
         };
         let change = ConfigChange {
             scope,
-            base: file.hash,
+            base: typed.map_or(file.hash, |(_, base, _)| base),
+            is_new: typed.map_or(file.hash.is_none(), |(.., is_new)| is_new),
             text: new.clone(),
         };
         let script = edit.script.clone().or_else(|| self.script(cx));
@@ -312,7 +330,7 @@ impl SettingsView {
         let Some(edit) = self.edits.pop_front() else {
             return;
         };
-        let is_setting = matches!(edit.kind, EditKind::Setting(_));
+        let is_setting = matches!(edit.kind, EditKind::Setting(_) | EditKind::Code { .. });
         let sets_mode = edit.changes.iter().any(|c| c.0 == Part::Mode.path());
         match done {
             Ok(None) => self.show(window, cx),
@@ -350,6 +368,10 @@ impl SettingsView {
                         self.scope = edit.scope;
                         "Undone".into()
                     }
+                    EditKind::Code { text, id, .. } => {
+                        self.wrote_code(edit.scope, id, Ok(text), cx);
+                        format!("Saved in {}", self.place(edit.scope))
+                    }
                 };
                 let offers_undo = !is_setting && self.can_undo();
                 self.show(window, cx);
@@ -376,12 +398,19 @@ impl SettingsView {
                         scope: edit.scope,
                         changes: edit.changes,
                     }),
+                    EditKind::Code { id, .. } => {
+                        self.wrote_code(edit.scope, id, Err(why), cx);
+                        self.end_close(window, cx);
+                        return self.read(false, window, cx);
+                    }
                 }
                 self.refuse(why, cx);
+                self.end_close(window, cx);
                 // The edits that wait go on after it.
                 return self.read(false, window, cx);
             }
         }
+        self.end_close(window, cx);
         self.write_next(window, cx);
     }
 
@@ -405,6 +434,7 @@ impl SettingsView {
                         let starter = ConfigChange {
                             scope: ConfigScope::Global,
                             base: None,
+                            is_new: true,
                             text: config_edit::STARTER.into(),
                         };
                         write_global_config(&dir, &starter)?;

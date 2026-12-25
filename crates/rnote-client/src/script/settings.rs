@@ -11,17 +11,19 @@ pub enum Page {
     Agents,
     Keyboard,
     Scripts,
+    Code,
     About,
 }
 
 impl Page {
-    pub const ALL: [Page; 7] = [
+    pub const ALL: [Page; 8] = [
         Self::Appearance,
         Self::Notes,
         Self::Secret,
         Self::Agents,
         Self::Keyboard,
         Self::Scripts,
+        Self::Code,
         Self::About,
     ];
 
@@ -33,6 +35,7 @@ impl Page {
             Self::Agents => "Agents",
             Self::Keyboard => "Keyboard",
             Self::Scripts => "Scripts",
+            Self::Code => "Configuration",
             Self::About => "About",
         }
     }

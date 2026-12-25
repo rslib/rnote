@@ -44,6 +44,8 @@ pub struct ConfigChange {
     pub scope: ConfigScope,
     /// The hash of the bytes that the change starts from. `None` when there was no file.
     pub base: Option<Hash>,
+    /// The text started from no file, so the owner wrote all of it here.
+    pub is_new: bool,
     /// The whole new text.
     pub text: String,
 }

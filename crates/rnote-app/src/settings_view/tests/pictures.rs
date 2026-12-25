@@ -102,7 +102,8 @@ impl Pictures {
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        panic!("the scripts did not load");
+        let why = (this.view).read_with(&this.cx, |v, _| v.facts.problem.clone());
+        panic!("the scripts did not load: {why:?}");
     }
 
     fn settle(&mut self) {
@@ -258,6 +259,107 @@ fn take_look(theme: &'static str, size: (f32, f32)) {
     });
     scroll(&mut own, 380.);
     take(&mut own, "own-fonts");
+}
+
+const CODE: &str = r##"import { attachments, command, config, hide, theme } from "rnote";
+
+// The settings of this vault.
+export default config(function* () {
+  yield* theme({
+    base: "Forest",
+    mode: "MODE",
+    light: { accent: "#1b6ca8" },
+    textSize: 18,
+  });
+
+  // Agents never see these.
+  yield* hide("Private/", "Journal/health.md");
+
+  /* A paper keeps its pictures beside it. */
+  yield* attachments((note) => note.replace(/\.md$/, ""));
+
+  yield* command("Count the runs", function* () {
+    const count = 3;
+    return `ran ${count} times`;
+  });
+
+});
+"##;
+
+/// The Configuration page, with each thing that it can say.
+fn take_code(theme: &'static str, size: (f32, f32)) {
+    let mut p = Pictures::with(&CODE.replace("MODE", theme), theme, size);
+    let width = size.0;
+    let take = |p: &mut Pictures, name: &str| p.take(&format!("code-{name}-{width}"));
+    let go = |p: &mut Pictures, line: usize| {
+        p.change(|view, window, cx| {
+            view.go_to_code(ConfigScope::Vault, Some(line), window, cx);
+        });
+    };
+    // Puts `new` in place of `old`, with the caret at its `|`, and asks for the list.
+    let put = |p: &mut Pictures, old: &str, new: &str| {
+        p.change(|view, window, cx| {
+            view.code_editor().unwrap().update(cx, |editor, cx| {
+                let at = editor.value().find(old).unwrap();
+                editor.focus(window, cx);
+                editor.set_selected_range(at..at + old.len(), cx);
+                editor.replace(new.replace('|', ""), window, cx);
+                let caret = at + new.find('|').unwrap();
+                editor.set_selected_range(caret..caret, cx);
+            });
+        });
+        p.change(|view, _, cx| view.open_list(true, cx));
+    };
+    p.change(|view, window, cx| view.go_to(Page::Code, window, cx));
+    take(&mut p, "plain");
+    go(&mut p, 13);
+    take(&mut p, "line");
+    put(&mut p, "\n\n});", "\n\n  yield* |\n});");
+    take(&mut p, "calls");
+    put(&mut p, "yield* \n", "yield* s|\n");
+    take(&mut p, "under");
+    p.change(|view, window, cx| view.take_new_text(window, cx));
+    put(&mut p, "accent: \"#1b6ca8", "accent: \"|");
+    take(&mut p, "swatches");
+    put(&mut p, "accent: \"\" }", "accent: \"#1b6ca8\", | }");
+    take(&mut p, "fields");
+    p.change(|view, _, cx| {
+        view.close_list(cx);
+        view.refuse_code("config.ts has an error in line 8: expected ',', got ':'.");
+    });
+    take(&mut p, "error");
+    p.change(|view, window, cx| view.ask_close(window, cx));
+    take(&mut p, "close");
+    p.change(|view, window, cx| {
+        view.keep_editing(window, cx);
+        view.conflict_code();
+    });
+    take(&mut p, "outside");
+    p.change(|view, window, cx| {
+        view.take_new_text(window, cx);
+        view.set_scope(ConfigScope::Global, window, cx);
+    });
+    take(&mut p, "starter");
+}
+
+#[test]
+fn light_code_wide() {
+    take_code("light", (1100., 860.));
+}
+
+#[test]
+fn light_code_small() {
+    take_code("light", (760., 700.));
+}
+
+#[test]
+fn dark_code_wide() {
+    take_code("dark", (1100., 860.));
+}
+
+#[test]
+fn dark_code_small() {
+    take_code("dark", (760., 700.));
 }
 
 #[test]

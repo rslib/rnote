@@ -103,11 +103,17 @@ declare module "rnote" {
     ): Effect.Effect<void, Error>;
   }
 
+  /** Reads and writes notes. */
   export const Vault: Context.Service<VaultService, VaultService>;
+  /** Opens notes and types in the open one. */
   export const Editor: Context.Service<EditorService, EditorService>;
+  /** Gets data from the internet, when you allow it. */
   export const Http: Context.Service<HttpService, HttpService>;
+  /** Shows a notice. */
   export const Ui: Context.Service<UiService, UiService>;
+  /** Keeps values of your scripts. */
   export const Storage: Context.Service<StorageService, StorageService>;
+  /** Works with tabs, panes and panels. */
   export const Workspace: Context.Service<WorkspaceService, WorkspaceService>;
 
   /** Colors by name, each as `#RRGGBB`. The ones that you leave out follow from the first four. */
@@ -407,18 +413,23 @@ declare module "rnote" {
   export function attachments(
     dir: string | Handler<[notePath: string], string | null | void>,
   ): Part;
+  /** Secret notes, which only a password opens. */
   export function encryption(options?: { lockAfter?: Duration.Input }): Part;
+  /** Draws the code blocks with this name in a note. */
   export function block(
     name: string,
     run: Handler<[source: string, ctx: BlockContext], BlockOutput>,
   ): Part;
+  /** Your own command in Cmd+K. */
   export function command(name: string, run: Handler<[ctx: CommandContext], void>): Part;
+  /** Your own command after `/` in a note. The text that it gives goes in the note. */
   export function slash(name: string, run: Handler<[ctx: CommandContext], string | void>): Part;
   /** The value of `{{name}}` in a template. */
   export function variable(
     name: string,
     run: Handler<[ctx: CommandContext & { date: string }], string>,
   ): Part;
+  /** Runs after a note is saved or a PDF gets a highlight. */
   export function on(
     event: "note.saved" | "pdf.highlighted",
     run: Handler<[payload: any], unknown>,
@@ -513,8 +524,11 @@ declare module "rnote" {
   /** Ends the rule. The change is refused and the agent sees the reason. */
   export function deny(reason: string): Effect.Effect<never, never, Judging>;
 
+  /** Your own panel at a side of the window. */
   export function panel(id: string, spec: PanelOptions): Part;
+  /** Your own pane, which opens in a tab. */
   export function pane(id: string, spec: PaneOptions): Part;
+  /** Your own text in the status bar. */
   export function status(id: string, spec: StatusOptions): Part;
 
   export function toEffect<Args extends readonly unknown[], R>(
