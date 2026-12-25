@@ -64,6 +64,18 @@ pub fn write_heap_profile() {
     drop(HEAP.lock().map(|mut h| h.take()));
 }
 
+#[cfg(test)]
+fn test_dir() -> PathBuf {
+    // A window can still write during shutdown, after the test body returns.
+    thread_local! {
+        static DIRS: std::cell::RefCell<Vec<tempfile::TempDir>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().to_owned();
+    DIRS.with_borrow_mut(|dirs| dirs.push(dir));
+    path
+}
+
 const USAGE: &str = "usage: rnote [--smoke | --smoke-edit | --smoke-restore | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|moved|start>] [<vault folder>]\n       rnote ctl <vault> <open <path> [--split right|down] | close [path] | split <right|down> | focus <left|right|up|down> | sidebar [on|off|toggle] | right-panel [on|off|toggle] | drawer [on|off|toggle] | pane <id> [--split right|down] | reload | run <command> | notice <message...>>\n       rnote rules check <vault folder>\n       rnote bots <list | add <name> | remove <name>>";
 
 struct Args {

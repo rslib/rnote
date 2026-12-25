@@ -64,8 +64,14 @@ impl Dirs {
             export default config(function* () {{ {rules} }});"
         );
         std::fs::write(root.join(".rnote/config.ts"), config).unwrap();
+        self.allow_scripts();
+    }
+
+    fn allow_scripts(&self) {
         let trust = self.data.path().join("config/rnote/trusted-code.json");
-        CodeTrust::new(Some(trust)).allow_always(root).unwrap();
+        CodeTrust::new(Some(trust))
+            .allow_always(self.vault.path())
+            .unwrap();
     }
 
     fn command(&self) -> Command {
@@ -1975,6 +1981,7 @@ async fn the_engine_runs_the_scripts_with_its_own_file() {
 #[tokio::test]
 async fn agents_can_do_nothing_until_the_rules_are_known() {
     let d = Dirs::new();
+    std::fs::create_dir_all(d.data.path().join("config/rnote")).unwrap();
     let rnote = d.vault.path().join(".rnote");
     std::fs::create_dir(&rnote).unwrap();
     let e = d.start();
@@ -1985,7 +1992,7 @@ async fn agents_can_do_nothing_until_the_rules_are_known() {
     let read = Op::Read {
         path: "a.md".into(),
     };
-    let mut refused = async |agent_conn: &mut Client, want: &str| {
+    let refused = async |c: &mut Client, agent_conn: &mut Client, want: &str| {
         until(want, async || {
             let tags = agent_conn
                 .call_as::<Value>(vault, Some("bot"), &Op::Tags)
@@ -1998,15 +2005,20 @@ async fn agents_can_do_nothing_until_the_rules_are_known() {
             both.iter().all(|e| e.contains(want)).then_some(())
         })
         .await;
-        call(&mut c, vault, None, read.clone()).await;
+        call(c, vault, None, read.clone()).await;
     };
 
     call(&mut agent_conn, vault, Some("bot"), read.clone()).await;
-    let config = "export default function* () {}";
+    let config = "import { config, hide } from 'rnote';
+        export default config(function* () { yield* hide('*'); });";
     std::fs::write(rnote.join("config.ts"), config).unwrap();
-    refused(&mut agent_conn, "waits for its owner").await;
-    d.rules("yield* hide('*');");
-    refused(&mut agent_conn, "hide takes folders").await;
+    refused(&mut c, &mut agent_conn, "waits for its owner").await;
+    let reply = call(&mut c, vault, None, Op::Script { again: false }).await;
+    let socket = Path::new(reply["socket"].as_str().unwrap());
+    let (script, _events) = rnote_ext::Script::connect(socket).await.unwrap();
+    d.allow_scripts();
+    script.tell(rnote_client::script::ToScript::Trust { revoked: false });
+    refused(&mut c, &mut agent_conn, "hide takes folders").await;
     d.rules("yield* hide('b.md');");
     until("the rules to load", async || {
         agent_conn

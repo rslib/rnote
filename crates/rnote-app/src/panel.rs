@@ -1434,7 +1434,7 @@ Also [[Other#^block]] and [[#Local]] and [[Note#Heading|Ignored dup]].
         name: Option<&str>,
         cx: &mut TestAppContext,
     ) -> (Fixture, gpui_kit::VisualTestContext) {
-        let data = tempfile::tempdir().unwrap().keep();
+        let data = crate::test_dir();
         cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_global(Look::default());
@@ -1586,7 +1586,7 @@ Also [[Other#^block]] and [[#Local]] and [[Note#Heading|Ignored dup]].
 
     #[gpui_kit::test]
     fn right_panel_renders_tabs_and_emits_events(cx: &mut TestAppContext) {
-        let data = tempfile::tempdir().unwrap().keep();
+        let data = crate::test_dir();
         cx.update(|cx| {
             gpui_kit::init(cx);
             cx.set_global(Look::default());

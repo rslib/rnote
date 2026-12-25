@@ -44,7 +44,7 @@ impl Pictures {
     }
 
     fn with(config: &str, theme: &'static str, (width, height): (f32, f32)) -> Self {
-        let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+        let root = crate::test_dir().canonicalize().unwrap();
         std::fs::create_dir_all(root.join(".rnote")).unwrap();
         std::fs::write(root.join(".rnote/config.ts"), config).unwrap();
         let path = root.to_str().unwrap().to_string();
@@ -66,9 +66,9 @@ impl Pictures {
             let (values, problems) = ThemeValues::read(&[call]);
             assert_eq!(problems, [""; 0]);
             crate::theme::set_theme(cx, root.clone(), 0, values);
-            cx.set_global(Saved::load_from(tempfile::tempdir().unwrap().keep()));
+            cx.set_global(Saved::load_from(crate::test_dir()));
             cx.set_global(EngineHandle(Arc::new(Engine::new().unwrap())));
-            cx.set_global(OwnDir(tempfile::tempdir().unwrap().keep()));
+            cx.set_global(OwnDir(crate::test_dir()));
             let vault = cx.new(|cx| {
                 let mut v = Vault::bare(path.clone(), cx);
                 v.config.daily_dir = "Journal".into();

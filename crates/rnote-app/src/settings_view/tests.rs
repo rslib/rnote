@@ -43,7 +43,7 @@ fn config(d: &Dir) -> String {
 /// settings open.
 fn open(calls: &str, global: &str, cx: &mut TestAppContext) -> (Dir, Entity<SettingsView>) {
     cx.executor().allow_parking();
-    let own = tempfile::tempdir().unwrap().keep();
+    let own = crate::test_dir();
     cx.update(|cx| cx.set_global(OwnDir(own.clone())));
     let d = dir_vault(&[("A.md", "alpha")], cx);
     cx.update(crate::actions::bind_keys);
@@ -190,7 +190,7 @@ fn written(d: &Dir, view: &Entity<SettingsView>, cx: &mut TestAppContext) {
 fn the_keys_open_and_close_the_settings_with_no_vault(cx: &mut TestAppContext) {
     let _vault = setup(cx);
     cx.update(crate::actions::bind_keys);
-    let own = tempfile::tempdir().unwrap().keep();
+    let own = crate::test_dir();
     cx.update(|cx| cx.set_global(OwnDir(own.clone())));
     let w = cx.add_window(|window, cx| Shell::new(None, None, window, cx));
     let view = open_pane(w, cx);
@@ -374,7 +374,7 @@ fn a_click_that_refuses_a_text_does_not_hide_why(cx: &mut TestAppContext) {
 fn a_refusal_after_the_close_shows_with_no_vault(cx: &mut TestAppContext) {
     let _vault = setup(cx);
     cx.update(crate::actions::bind_keys);
-    let own = tempfile::tempdir().unwrap().keep();
+    let own = crate::test_dir();
     cx.update(|cx| cx.set_global(OwnDir(own.clone())));
     let w = cx.add_window(|window, cx| Shell::new(None, None, window, cx));
     let view = open_pane(w, cx);
@@ -402,7 +402,7 @@ fn a_refusal_after_the_close_shows_with_no_vault(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn a_quit_takes_the_text_of_a_field_in_a_window_of_the_app(cx: &mut TestAppContext) {
     let _vault = setup(cx);
-    let own = tempfile::tempdir().unwrap().keep();
+    let own = crate::test_dir();
     cx.update(|cx| {
         crate::actions::bind_keys(cx);
         cx.set_global(OwnDir(own.clone()));
@@ -450,7 +450,7 @@ fn letters_after_return_stay(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_change_is_written_after_the_window_left_the_vault(cx: &mut TestAppContext) {
     let (d, view) = open("", "", cx);
-    let other = tempfile::tempdir().unwrap().keep();
+    let other = crate::test_dir();
     input(d.w, &view, DAILY_DIR, "Journal", cx);
     d.w.update(cx, |s, window, cx| {
         view.update(cx, |v, cx| v.read(false, window, cx));
@@ -719,7 +719,7 @@ fn scripts_that_wait_are_said_once_and_run_only_after_an_answer(cx: &mut TestApp
         &d.root.join(".rnote"),
         "  yield* daily({ dir: \"Journal\" });\n",
     );
-    let own = tempfile::tempdir().unwrap().keep();
+    let own = crate::test_dir();
     let trust = CodeTrust::new(None);
     answer_with(&d, trust.clone(), &own, cx);
     d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
@@ -750,7 +750,7 @@ fn scripts_that_wait_are_said_once_and_run_only_after_an_answer(cx: &mut TestApp
 #[gpui_kit::test]
 fn the_internet_switch_keeps_its_answer_on_this_mac(cx: &mut TestAppContext) {
     let (d, view) = open("", "", cx);
-    let file = tempfile::tempdir().unwrap().keep().join("network.json");
+    let file = crate::test_dir().join("network.json");
     let store = rnote_client::trust::TrustStore::new(file);
     cx.update(|cx| in_process::change(&d.ws, |p| p.network = Some(store.clone()), cx));
     click(d.w, "nav-Scripts", cx);
