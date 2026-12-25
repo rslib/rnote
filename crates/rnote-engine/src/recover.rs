@@ -1,7 +1,6 @@
 //! Recovery at start: settle each pending change record against the disk with
 //! the design's table, finish or abort running renames, then delete leftover
-//! `.rnote-tmp-*` files. Moves are settled before the temp files go, and
-//! `.rnote-mv-*` names are never deleted here.
+//! `.rnote-tmp-*` files. Only the matching record can retire a staged file.
 
 use std::collections::BTreeSet;
 
@@ -55,7 +54,54 @@ impl Vault {
         }
     }
 
+    /// True when the staged file came from outside and the change must be dropped.
+    pub(crate) fn settle_stage(&self, r: &Record) -> Result<bool> {
+        let Some(tmp) = r.tmp.as_deref() else {
+            return Ok(false);
+        };
+        let held = self.at(tmp);
+        if held == At::Gone {
+            return Ok(false);
+        }
+        self.full(&r.path)?;
+        let staged = self.full_any(tmp)?;
+        let at = self.at(&r.path);
+        let parent = r.parent.map(At::Text);
+        let new = r.new.map(At::Text);
+        match r.kind {
+            Kind::Write if Some(held) == new || Some(held) == parent => {
+                if Some(at) == new || Some(at) == parent {
+                    self.make_durable(r)?;
+                    fsutil::remove_synced(&staged)?;
+                } else {
+                    // This can be the only complete copy of a hard-linked note.
+                    self.restore_staged(&staged, &r.path)?;
+                }
+            }
+            Kind::Delete if Some(held) == parent && at == At::Gone => {
+                fsutil::remove_synced(&staged)?;
+            }
+            Kind::Move
+                if Some(held) == parent
+                    && at == At::Gone
+                    && r.path2.as_deref().is_some_and(|to| self.at(to) == At::Gone) => {}
+            _ => {
+                if let (Kind::Write, Some(h)) = (r.kind, r.new) {
+                    self.undo_exchange(&r.path, tmp, h)?;
+                } else {
+                    self.restore_staged(&staged, &r.path)?;
+                }
+                self.observe_locked(&r.path)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn settle(&self, r: &Record) -> Result<Outcome> {
+        if self.settle_stage(r)? {
+            return Ok(Outcome::Drop);
+        }
         let at = self.at(&r.path);
         let new = r.new.map(At::Text);
         let parent = r.parent.map(At::Text);

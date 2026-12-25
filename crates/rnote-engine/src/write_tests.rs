@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
@@ -13,6 +13,19 @@ use crate::history::{Journal, JournalNote, JournalState, Kind, NewRecord, State,
 use crate::rules::RuleSet;
 use crate::write::{Outcome, Vault, Who};
 use rnote_client::proto::Ask;
+
+thread_local! {
+    pub(crate) static STOP_AFTER_TRUNCATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static AFTER_CHECK: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    pub(crate) static AFTER_STAGE: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
+    pub(crate) static NO_EXCHANGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn sync_note(path: &Path) {
+    let other = path.with_extension("incoming");
+    fs::write(&other, "synced").unwrap();
+    fs::rename(other, path).unwrap();
+}
 
 struct T {
     _dir: tempfile::TempDir,
@@ -139,6 +152,217 @@ fn write_checks_the_hash_and_records_the_change() {
 }
 
 #[test]
+fn a_sync_after_the_last_check_wins_over_a_save_or_rollback() {
+    for path in ["a.md", "a.md.enc"] {
+        for undo in [false, true] {
+            let t = T::new(&[(path, "first")]);
+            let app = Who::app();
+            let saved = t.v.write(path, t.h(path), b"base", &app).unwrap();
+            let before = t.records().len();
+            AFTER_CHECK.set(Some(sync_note));
+            let result = if undo {
+                t.v.rollback(saved.record, &app).map(drop)
+            } else {
+                t.v.write(path, t.h(path), b"local", &app).map(drop)
+            };
+            assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+            assert_eq!(t.text(path), "synced");
+            assert!(t.v.history.pending().unwrap().is_empty());
+            t.v.observe(path).unwrap();
+            assert_eq!(t.v.observe(path).unwrap(), None);
+            assert_eq!(t.records().len(), before + 1);
+            let last = t.v.history.last_at(path).unwrap().unwrap();
+            assert_eq!(last.writer, "outside");
+            assert_eq!((last.parent, last.new), (saved.hash, Some(hash(b"synced"))));
+            assert_eq!(t.v.index.file(path).unwrap().unwrap().hash, hash(b"synced"));
+            assert_eq!(fs::read_dir(&t.v.root).unwrap().count(), 1);
+        }
+    }
+}
+
+#[test]
+fn undoing_an_exchange_keeps_both_syncs_when_the_name_is_taken_again() {
+    for crash in [false, true] {
+        let t = T::new(&[("a.md", "old"), ("a (recovered 1).md", "taken")]);
+        AFTER_CHECK.set(Some(sync_note));
+        if crash {
+            AFTER_STAGE.set(Some(|path| {
+                fs::write(path, "later").unwrap();
+                panic!("simulated crash")
+            }));
+        } else {
+            AFTER_STAGE.set(Some(|path| fs::write(path, "later").unwrap()));
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.v.write("a.md", t.h("a.md"), b"local", &Who::app())
+        }));
+        if crash {
+            assert!(result.is_err());
+        } else {
+            assert!(matches!(result.unwrap(), Err(Error::Conflict(_))));
+        }
+        let t = t.reopen();
+        t.v.recover().unwrap();
+        assert_eq!(t.text("a.md"), "later");
+        assert_eq!(t.text("a (recovered 1).md"), "taken");
+        assert_eq!(t.text("a (recovered 2).md"), "synced");
+        assert_eq!(fs::read_dir(&t.v.root).unwrap().count(), 3);
+    }
+}
+
+#[test]
+fn a_save_never_recreates_a_note_deleted_after_the_last_check() {
+    for linked in [false, true] {
+        let t = T::new(&[("a.md", "old")]);
+        if linked {
+            fs::hard_link(t.path("a.md"), t._dir.path().join("link")).unwrap();
+        }
+        AFTER_CHECK.set(Some(|path| fs::remove_file(path).unwrap()));
+        let result = t.v.write("a.md", t.h("a.md"), b"local", &Who::app());
+        assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+        assert!(t.v.history.pending().unwrap().is_empty());
+        let t = t.reopen();
+        t.v.recover().unwrap();
+        assert_eq!(fs::read_dir(&t.v.root).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn a_sync_after_the_last_check_wins_over_a_delete() {
+    for path in ["a.md", "a.md.enc"] {
+        let t = T::new(&[(path, "old")]);
+        AFTER_CHECK.set(Some(sync_note));
+        let result = t.v.delete(path, Some(t.h(path)), &Who::app());
+        assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+        assert_eq!(t.text(path), "synced");
+        assert!(t.v.history.pending().unwrap().is_empty());
+        assert_eq!(fs::read_dir(&t.v.root).unwrap().count(), 1);
+    }
+}
+
+#[test]
+fn a_sync_after_the_last_check_wins_over_a_move() {
+    for to in ["new.md", "A.md"] {
+        let t = T::new(&[("a.md", "old"), ("ref.md", "[[a]]")]);
+        AFTER_CHECK.set(Some(sync_note));
+        let result = t.v.rename("a.md", to, &Who::app());
+        assert!(matches!(result, Err(Error::Conflict(_))), "{result:?}");
+        assert_eq!(t.text("a.md"), "synced");
+        assert!(!t.v.exists_exact(to).unwrap());
+        assert_eq!(t.text("ref.md"), "[[a]]");
+        assert!(t.v.history.pending().unwrap().is_empty());
+        assert!(t.v.history.journal_running().unwrap().is_empty());
+        assert_eq!(fs::read_dir(&t.v.root).unwrap().count(), 2);
+    }
+}
+
+#[test]
+fn recovery_checks_the_displaced_text_before_finishing_a_change() {
+    let path = "sub/a.md.enc";
+    for kind in [Kind::Write, Kind::Delete, Kind::Move] {
+        for sync in [true, false] {
+            let t = T::new(&[(path, "old")]);
+            let app = Who::app();
+            let base = t.h(path);
+            if sync {
+                AFTER_CHECK.set(Some(sync_note));
+            }
+            AFTER_STAGE.set(Some(|_| panic!("simulated crash")));
+            let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match kind {
+                Kind::Write => t.v.write(path, base, b"local", &app).map(drop),
+                Kind::Delete => t.v.delete(path, Some(base), &app).map(drop),
+                Kind::Move => t.v.rename(path, "moved.md.enc", &app).map(drop),
+                Kind::Create => unreachable!(),
+            }));
+            assert!(crash.is_err());
+            let t = t.reopen();
+            let report = t.v.recover().unwrap();
+            if sync {
+                assert!(report.done.is_empty(), "{kind:?}");
+                assert_eq!(t.text(path), "synced");
+                assert_eq!(t.v.index.file(path).unwrap().unwrap().hash, hash(b"synced"));
+                assert_eq!(t.v.observe(path).unwrap(), None);
+                let last = t.v.history.last_at(path).unwrap().unwrap();
+                assert_eq!(last.writer, "outside");
+                assert_eq!(last.new, Some(hash(b"synced")));
+                assert!(!t.path("moved.md.enc").exists());
+            } else {
+                assert_eq!(report.done.len(), 1);
+                match kind {
+                    Kind::Write => assert_eq!(t.text(path), "local"),
+                    Kind::Delete => assert!(!t.path(path).exists()),
+                    Kind::Move => assert_eq!(t.text("moved.md.enc"), "old"),
+                    Kind::Create => unreachable!(),
+                }
+            }
+            assert_eq!(t.v.recover().unwrap(), crate::recover::Recovered::default());
+            assert!(t.v.history.journal_running().unwrap().is_empty());
+            assert_eq!(
+                fs::read_dir(t.path("sub")).unwrap().count(),
+                usize::from(t.path(path).exists())
+            );
+        }
+    }
+}
+
+#[test]
+fn a_save_without_exchange_keeps_the_note_through_a_crash_or_sync() {
+    let path = "a.md";
+    for during in ["save", "replace", "create", "crash"] {
+        let t = T::new(&[(path, "old")]);
+        NO_EXCHANGE.set(true);
+        match during {
+            "replace" => AFTER_CHECK.set(Some(sync_note)),
+            "create" => AFTER_STAGE.set(Some(sync_note)),
+            "crash" => AFTER_STAGE.set(Some(|_| panic!("simulated crash"))),
+            _ => {}
+        }
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.v.write(path, t.h(path), b"local", &Who::app())
+        }));
+        let t = t.reopen();
+        t.v.recover().unwrap();
+        match during {
+            "save" => {
+                result.unwrap().unwrap();
+                assert_eq!(t.text(path), "local");
+            }
+            "crash" => {
+                assert!(result.is_err());
+                assert_eq!(t.text(path), "old");
+            }
+            _ => {
+                assert!(matches!(result.unwrap(), Err(Error::Conflict(_))));
+                assert_eq!(t.text(path), "synced");
+            }
+        }
+        assert!(crate::vault::temp_files(&t.v.root).is_empty());
+        assert!(t.v.history.pending().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn a_crash_during_a_secret_part_save_settles_the_exchange_before_purge() {
+    for sync in [true, false] {
+        let t = T::new(&[("a.md", "plain")]);
+        if sync {
+            AFTER_CHECK.set(Some(sync_note));
+        }
+        AFTER_STAGE.set(Some(|_| panic!("simulated crash")));
+        let note = format!("```secret\n{ARMOR}```");
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.v.seal_part("a.md", t.h("a.md"), &note, &Who::app())
+        }));
+        assert!(crash.is_err());
+        let t = t.reopen();
+        t.v.recover().unwrap();
+        assert_eq!(t.text("a.md"), if sync { "synced" } else { &note });
+        assert_eq!(t.v.store.has(&hash(b"plain")), sync);
+        assert_eq!(fs::read_dir(&t.v.root).unwrap().count(), 1);
+    }
+}
+
+#[test]
 fn write_keeps_hard_links_and_mode() {
     use std::os::unix::fs::PermissionsExt;
     let t = T::new(&[("a.md", "one\n")]);
@@ -156,6 +380,48 @@ fn write_keeps_hard_links_and_mode() {
         fs::read_to_string(t._dir.path().join("other")).unwrap(),
         "three\n"
     );
+}
+
+#[test]
+fn a_crash_during_a_large_linked_write_keeps_the_complete_note() {
+    let len = crate::vault::LARGE_FILE as usize + 1;
+    let old = "o".repeat(len);
+    let new = vec![b'n'; len];
+    for (path, copy, sync) in [
+        ("sub/a.md", "sub/a (recovered 1).md", false),
+        ("a.md.enc", "a.md (recovered 1).enc", true),
+    ] {
+        let t = T::new(&[(path, &old)]);
+        let link = t._dir.path().join("link");
+        fs::hard_link(t.path(path), &link).unwrap();
+        STOP_AFTER_TRUNCATE.set(true);
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.v.write(path, t.h(path), &new, &Who::app())
+        }));
+        assert!(crash.is_err());
+        assert_eq!(fs::metadata(&link).unwrap().len(), 0);
+        if sync {
+            t.put(path, "outside");
+        }
+        let t = t.reopen();
+        assert_eq!(t.v.recover().unwrap().kept.len(), 1);
+        assert_eq!(t.h(copy), hash(&new));
+        if sync {
+            assert_eq!(t.text(path), "outside");
+        }
+        assert!(t.v.recover().unwrap().kept.is_empty());
+        assert_eq!(t.h(copy), hash(&new));
+        assert!(crate::vault::temp_files(&t.v.root).is_empty());
+        t.v.write(path, t.h(path), &new, &Who::app()).unwrap();
+        assert_eq!(hash(&fs::read(link).unwrap()), hash(&new));
+        assert!(!t.v.store.has(&hash(&new)));
+        assert_eq!(
+            fs::read_dir(t.path(path).parent().unwrap())
+                .unwrap()
+                .count(),
+            2
+        );
+    }
 }
 
 #[test]
@@ -2277,6 +2543,31 @@ fn a_delete_outside_during_a_crashed_lock_never_blocks_the_next_lock() {
                 .unwrap();
             assert!(crate::vault::temp_files(&t.v.root).is_empty());
         }
+    }
+}
+
+#[test]
+fn seal_recovery_keeps_a_sync_during_cleanup() {
+    let t = T::new(&[("a.md", "age")]);
+    crash_at(&t, 3);
+    AFTER_CHECK.set(Some(sync_note));
+    let t = t.reopen();
+    assert_eq!(t.text("a.md"), "age");
+    assert_eq!(t.text("a.md.enc"), "synced");
+    assert!(crate::vault::temp_files(&t.v.root).is_empty());
+}
+
+#[test]
+fn seal_recovery_keeps_an_in_place_sync_of_the_target() {
+    for stop in [6, 3] {
+        let t = T::new(&[("a.md", "age")]);
+        crash_at(&t, stop);
+        assert!(t.path("a.md.enc").exists());
+        t.put("a.md.enc", "synced armor");
+        let t = t.reopen();
+        assert_eq!(t.text("a.md"), "age");
+        assert_eq!(t.text("a.md.enc"), "synced armor");
+        assert!(crate::vault::temp_files(&t.v.root).is_empty());
     }
 }
 

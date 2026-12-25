@@ -43,10 +43,42 @@ pub fn copy_attrs(from: &Path, to: &Path) -> io::Result<()> {
 
 /// Renames `from` to `to`, failing with `AlreadyExists` when `to` exists.
 pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    let flags = libc::RENAME_EXCL;
+    #[cfg(target_os = "linux")]
+    let flags = libc::RENAME_NOREPLACE;
+    rename_with_flags(from, to, flags)
+}
+
+/// Returns false when the disk or kernel cannot exchange two names.
+pub fn exchange(from: &Path, to: &Path) -> io::Result<bool> {
+    #[cfg(test)]
+    if crate::write_tests::NO_EXCHANGE.replace(false) {
+        return Ok(false);
+    }
+    #[cfg(target_os = "macos")]
+    let flags = libc::RENAME_SWAP;
+    #[cfg(target_os = "linux")]
+    let flags = libc::RENAME_EXCHANGE;
+    match rename_with_flags(from, to, flags) {
+        Ok(()) => Ok(true),
+        Err(e)
+            if matches!(
+                e.raw_os_error(),
+                Some(libc::ENOSYS | libc::EINVAL | libc::EOPNOTSUPP)
+            ) || e.raw_os_error() == Some(libc::ENOTSUP) =>
+        {
+            Ok(false)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn rename_with_flags(from: &Path, to: &Path, flags: libc::c_uint) -> io::Result<()> {
     let f = CString::new(from.as_os_str().as_bytes())?;
     let t = CString::new(to.as_os_str().as_bytes())?;
     #[cfg(target_os = "macos")]
-    let rc = unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), libc::RENAME_EXCL) };
+    let rc = unsafe { libc::renamex_np(f.as_ptr(), t.as_ptr(), flags) };
     #[cfg(target_os = "linux")]
     let rc = unsafe {
         libc::renameat2(
@@ -54,7 +86,7 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
             f.as_ptr(),
             libc::AT_FDCWD,
             t.as_ptr(),
-            libc::RENAME_NOREPLACE,
+            flags,
         )
     };
     if rc == 0 {
@@ -62,6 +94,12 @@ pub fn rename_noreplace(from: &Path, to: &Path) -> io::Result<()> {
     } else {
         Err(io::Error::last_os_error())
     }
+}
+
+/// Removes a file and makes the change durable.
+pub fn remove_synced(path: &Path) -> io::Result<()> {
+    fs::remove_file(path)?;
+    sync_dir(parent(path))
 }
 
 /// Renames and makes both folders durable.

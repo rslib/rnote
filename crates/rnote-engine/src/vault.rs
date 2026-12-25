@@ -17,9 +17,9 @@ pub const MAX_PDF_PAGES: usize = 2_000;
 /// Maximum UTF-8 bytes stored per extracted PDF page.
 pub const MAX_PDF_PAGE_BYTES: usize = 64 * 1024;
 
-/// Prefix of the temp file each write renames over its target.
+/// Prefix of disposable files, including a write that is still incomplete.
 pub const TMP_PREFIX: &str = ".rnote-tmp-";
-/// Prefix of the temporary name a case-only move passes through. Recovery never deletes these blindly.
+/// Prefix of staged files that only the matching recovery record can remove.
 pub const MOVE_PREFIX: &str = ".rnote-mv-";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

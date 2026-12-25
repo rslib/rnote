@@ -335,11 +335,26 @@ impl Vault {
             let dir = parent(&source);
             let target = format!("{path}.enc");
             let dest = self.full(&target)?;
-            let tmp = dir.join(format!("{TMP_PREFIX}{sealed}"));
+            let tmp_name = format!("{TMP_PREFIX}{sealed}");
+            let tmp = dir.join(&tmp_name);
             let moved = dir.join(format!("{MOVE_PREFIX}{sealed}"));
-            let same = match (fs::symlink_metadata(&tmp), fs::symlink_metadata(&dest)) {
+            let same = || match (fs::symlink_metadata(&tmp), fs::symlink_metadata(&dest)) {
                 (Ok(a), Ok(b)) => a.ino() == b.ino() && a.dev() == b.dev(),
                 _ => false,
+            };
+            let retire_tmp = || -> Result<()> {
+                if tmp.try_exists()? {
+                    if same()
+                        || open_in_vault(dir, &tmp_name)
+                            .and_then(|f| rnote_core::hash_reader(f, &mut [0; 8192]))
+                            .is_ok_and(|h| h == sealed)
+                    {
+                        fs::remove_file(&tmp)?;
+                    } else {
+                        self.restore_staged(&tmp, &target)?;
+                    }
+                }
+                Ok(())
             };
             let staged = moved.try_exists()?;
             let here = source.try_exists()?;
@@ -352,23 +367,29 @@ impl Vault {
                 !purging && !(gone && locked)
             };
             if back {
-                let mut to = path.clone();
-                if staged {
-                    let (stem, ext) = path.rsplit_once('.').unwrap_or((path, "md"));
-                    let mut n = 1;
-                    while self.full(&to)?.try_exists()? {
-                        to = format!("{stem} (recovered {n}).{ext}");
-                        n += 1;
-                    }
-                    fsutil::rename_synced(&moved, &self.full(&to)?, true)?;
-                }
+                let to = if staged {
+                    self.restore_staged(&moved, path)?
+                } else {
+                    path.clone()
+                };
                 // After a crash, another text at the old path can be a different note.
-                if same && !gone && (!replay || staged || self.hash_exact(path)? == Some(base)) {
-                    fs::remove_file(&dest)?;
-                }
-                if tmp.try_exists()? {
+                if same()
+                    && locked
+                    && !gone
+                    && (!replay || staged || self.hash_exact(path)? == Some(base))
+                {
+                    #[cfg(test)]
+                    if let Some(action) = crate::write_tests::AFTER_CHECK.take() {
+                        action(&dest);
+                    }
                     fs::remove_file(&tmp)?;
+                    if let Err(e) = fsutil::rename_synced(&dest, &tmp, true)
+                        && e.kind() != io::ErrorKind::NotFound
+                    {
+                        return Err(e.into());
+                    }
                 }
+                retire_tmp()?;
                 sync_kept_dir(dir)?;
                 if staged && self.index.file(&to)?.is_none() {
                     self.reindex(&to)?;
@@ -394,9 +415,7 @@ impl Vault {
             }
             sync_kept_dir(dir)?;
             step();
-            if tmp.try_exists()? {
-                fs::remove_file(&tmp)?;
-            }
+            retire_tmp()?;
             sync_kept_dir(dir)?;
             step();
             self.observe_locked(&target)?;
@@ -416,6 +435,12 @@ impl Vault {
                         && r.new == Some(part.sealed)
                 });
             if !purging {
+                if let Some(r) = record.as_ref().filter(|r| r.state == State::Pending)
+                    && self.settle_stage(r)?
+                {
+                    self.history.drop_record(r.id)?;
+                    return self.clear_marker();
+                }
                 // Something else than a file can stand there after a crash.
                 let file = self
                     .full(path)

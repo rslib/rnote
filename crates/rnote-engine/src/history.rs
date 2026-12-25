@@ -115,7 +115,7 @@ pub struct Record {
     pub path: String,
     /// The new path of a move.
     pub path2: Option<String>,
-    /// The temporary name of a case-only move.
+    /// The temporary name recovery must check before it settles this change.
     pub tmp: Option<String>,
     pub parent: Option<Hash>,
     pub new: Option<Hash>,

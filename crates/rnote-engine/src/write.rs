@@ -1,6 +1,5 @@
 //! The write path of one vault. Every change goes through here in the order the
-//! design sets: snapshot, pending change record, temp file, hash check, rename,
-//! done. One lock per vault keeps the writes in one order.
+//! design sets. One lock per vault keeps the writes in one order.
 
 pub(crate) mod seal;
 
@@ -376,6 +375,95 @@ impl Vault {
         Ok(())
     }
 
+    fn stage_path(&self, rel: &str, id: i64) -> Result<String> {
+        let tmp = match rel.rsplit_once('/') {
+            Some((dir, _)) => format!("{dir}/{MOVE_PREFIX}{id}"),
+            None => format!("{MOVE_PREFIX}{id}"),
+        };
+        let full = self.full_any(&tmp)?;
+        if full.try_exists()? {
+            self.history.drop_record(id)?;
+            return Err(conflict(rel, "temporary file exists"));
+        }
+        self.history.set_tmp(id, &tmp)?;
+        Ok(tmp)
+    }
+
+    pub(crate) fn restore_staged(&self, staged: &Path, rel: &str) -> Result<String> {
+        let stem = rel
+            .trim_end_matches(['.', ' '])
+            .rsplit_once('.')
+            .filter(|(_, ext)| !ext.contains('/'))
+            .map_or(rel, |(stem, _)| stem);
+        let mut to = rel.to_owned();
+        let mut n = 1;
+        loop {
+            match fsutil::rename_synced(staged, &self.full(&to)?, true) {
+                Ok(()) => return Ok(to),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                    to = format!("{stem} (recovered {n}){}", &rel[stem.len()..]);
+                    n += 1;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    fn take_checked(
+        &self,
+        rel: &str,
+        stage: &str,
+        id: i64,
+        expect: Hash,
+        why: &str,
+    ) -> Result<PathBuf> {
+        let full = self.full(rel)?;
+        let staged = self.full_any(stage)?;
+        #[cfg(test)]
+        if let Some(action) = crate::write_tests::AFTER_CHECK.take() {
+            action(&full);
+        }
+        if let Err(e) = fsutil::rename_noreplace(&full, &staged) {
+            self.history.drop_record(id)?;
+            return match e.kind() {
+                io::ErrorKind::NotFound | io::ErrorKind::AlreadyExists => Err(conflict(rel, why)),
+                _ => Err(e.into()),
+            };
+        }
+        sync_dir(parent(&full))?;
+        #[cfg(test)]
+        if let Some(action) = crate::write_tests::AFTER_STAGE.take() {
+            action(&full);
+        }
+        if self.hash_exact(stage).ok().flatten() != Some(expect) {
+            self.restore_staged(&staged, rel)?;
+            self.history.drop_record(id)?;
+            return Err(conflict(rel, why));
+        }
+        Ok(staged)
+    }
+
+    pub(crate) fn undo_exchange(&self, rel: &str, stage: &str, new: Hash) -> Result<()> {
+        let full = self.full(rel)?;
+        let staged = self.full_any(stage)?;
+        if self.hash_exact(rel).ok().flatten() == Some(new) {
+            match fsutil::exchange(&staged, &full) {
+                Ok(true) => {
+                    sync_dir(parent(&full))?;
+                    // Another sync can replace the note even during the undo.
+                    if self.hash_exact(stage).ok().flatten() == Some(new) {
+                        return Ok(fsutil::remove_synced(&staged)?);
+                    }
+                }
+                Ok(false) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        self.restore_staged(&staged, rel)?;
+        Ok(())
+    }
+
     /// Replaces the text of `rel`, which must still hash to `expect`.
     /// With `utf8`, refuses when the current bytes are not valid UTF-8.
     pub(crate) fn do_write(
@@ -400,6 +488,7 @@ impl Vault {
             )));
         }
         self.snap(&cur.bytes)?;
+        drop(cur.bytes);
         let new_hash = self.snap(new)?;
         let id = self.history.begin(&NewRecord {
             group,
@@ -411,46 +500,105 @@ impl Vault {
             writer: &who.writer,
             reason: who.reason.as_deref(),
         })?;
+        let stage = self.stage_path(rel, id)?;
+        let staged = self.full_any(&stage)?;
         let tmp = parent(&full).join(format!("{TMP_PREFIX}{id}"));
         fsutil::write_new(&tmp, new)?;
         fsutil::copy_attrs(&full, &tmp)?;
         fs::File::open(&tmp)?.sync_all()?;
-        // Step 4 reads through one handle; an in-place write then goes through
-        // a handle checked to be the same file.
+        let why = "the note changed during the write";
         let same = open_in_vault(&self.root, rel)
             .ok()
-            .and_then(|f| read_all(&f).ok().map(|b| (f, b)))
-            .filter(|(_, b)| rnote_core::hash(b) == cur.hash);
-        let Some((f, _)) = same else {
+            .filter(|f| rnote_core::hash_reader(f, &mut [0; 8192]).is_ok_and(|h| h == expect));
+        let Some(f) = same else {
             fs::remove_file(&tmp)?;
             self.history.drop_record(id)?;
-            return Err(conflict(rel, "the note changed during the write"));
+            return Err(conflict(rel, why));
         };
         let seen = f.metadata()?;
+        if let Err(e) = fsutil::rename_noreplace(&tmp, &staged) {
+            fsutil::remove_synced(&tmp)?;
+            self.history.drop_record(id)?;
+            return Err(e.into());
+        }
+        let cancel = |e: io::Error| -> Result<i64> {
+            fsutil::remove_synced(&staged)?;
+            self.history.drop_record(id)?;
+            if e.kind() == io::ErrorKind::NotFound {
+                return Err(conflict(rel, why));
+            }
+            Err(e.into())
+        };
+        #[cfg(test)]
+        if let Some(action) = crate::write_tests::AFTER_CHECK.take() {
+            action(&full);
+        }
         if seen.nlink() > 1 {
-            fs::remove_file(&tmp)?;
-            let mut w = fs::OpenOptions::new()
+            sync_dir(parent(&full))?;
+            let mut w = match fs::OpenOptions::new()
                 .write(true)
                 .custom_flags(libc::O_NOFOLLOW)
-                .open(&full)?;
+                .open(&full)
+            {
+                Ok(file) => file,
+                Err(e) => return cancel(e),
+            };
             let m = w.metadata()?;
-            if (m.dev(), m.ino()) != (seen.dev(), seen.ino()) {
+            if (m.dev(), m.ino()) != (seen.dev(), seen.ino())
+                || self.hash_exact(rel)? != Some(expect)
+            {
+                fsutil::remove_synced(&staged)?;
                 self.history.drop_record(id)?;
                 return Err(conflict(rel, "the note was replaced during the write"));
             }
             w.set_len(0)?;
+            #[cfg(test)]
+            assert!(
+                !crate::write_tests::STOP_AFTER_TRUNCATE.replace(false),
+                "simulated crash"
+            );
             w.write_all(new)?;
             w.sync_all()?;
             if self.hash_exact(rel)? != Some(new_hash) {
+                self.restore_staged(&staged, rel)?;
                 self.finish(id, State::Kept, || self.reindex(rel))?;
-                return Err(conflict(
-                    rel,
-                    "changed while written in place; both texts are in history",
-                ));
+                return Err(conflict(rel, why));
             }
         } else {
-            fsutil::rename_synced(&tmp, &full, false)?;
+            match fsutil::exchange(&staged, &full) {
+                Ok(true) => {
+                    sync_dir(parent(&full))?;
+                    #[cfg(test)]
+                    if let Some(action) = crate::write_tests::AFTER_STAGE.take() {
+                        action(&full);
+                    }
+                    if self.hash_exact(&stage).ok().flatten() != Some(expect) {
+                        self.undo_exchange(rel, &stage, new_hash)?;
+                        self.history.drop_record(id)?;
+                        return Err(conflict(rel, why));
+                    }
+                }
+                Ok(false) => {
+                    fsutil::rename_noreplace(&staged, &tmp)?;
+                    if let Err(e) = self.take_checked(rel, &stage, id, expect, why) {
+                        fsutil::remove_synced(&tmp)?;
+                        return Err(e);
+                    }
+                    if let Err(e) = fsutil::rename_noreplace(&tmp, &full) {
+                        self.restore_staged(&staged, rel)?;
+                        fsutil::remove_synced(&tmp)?;
+                        self.history.drop_record(id)?;
+                        if e.kind() == io::ErrorKind::AlreadyExists {
+                            return Err(conflict(rel, why));
+                        }
+                        return Err(e.into());
+                    }
+                    sync_dir(parent(&full))?;
+                }
+                Err(e) => return cancel(e),
+            }
         }
+        fsutil::remove_synced(&staged)?;
         if who.agent_name().is_some() || who.reason.is_some() {
             self.stamps.forget(rel);
         }
@@ -505,7 +653,7 @@ impl Vault {
         group: Option<i64>,
         who: &Who,
     ) -> Result<i64> {
-        let full = self.full(rel)?;
+        self.full(rel)?;
         let cur = self
             .read_exact(rel)?
             .ok_or_else(|| Error::NotFound(rel.to_string()))?;
@@ -527,17 +675,21 @@ impl Vault {
             self.history.drop_record(id)?;
             return Err(conflict(rel, "the note changed during the delete"));
         }
-        if let Err(e) = fs::remove_file(&full) {
-            let _ = self.history.drop_record(id);
-            return Err(e.into());
-        }
-        sync_dir(parent(&full))?;
+        let stage = self.stage_path(rel, id)?;
+        let staged = self.take_checked(
+            rel,
+            &stage,
+            id,
+            cur.hash,
+            "the note changed during the delete",
+        )?;
+        fsutil::remove_synced(&staged)?;
         self.stamps.forget(rel);
         self.finish(id, State::Done, || self.index.remove(&[rel.to_string()]))?;
         Ok(id)
     }
 
-    /// Moves the file `from` to `to`. A move that only changes case passes through a temporary name.
+    /// Moves the file `from` to `to` without replacing an existing destination.
     pub(crate) fn do_move(
         &self,
         from: &str,
@@ -573,43 +725,32 @@ impl Vault {
             writer: &who.writer,
             reason: who.reason.as_deref(),
         })?;
-        let tmp = if case_only {
-            let tmp_rel = match from.rsplit_once('/') {
-                Some((dir, _)) => format!("{dir}/{MOVE_PREFIX}{id}"),
-                None => format!("{MOVE_PREFIX}{id}"),
-            };
-            self.history.set_tmp(id, &tmp_rel)?;
-            Some(self.full_any(&tmp_rel)?)
-        } else {
+        if !case_only {
             self.make_dirs(&dst)?;
-            None
-        };
-        // Check again just before the first rename, so a newer text is never moved.
+        }
         if self.hash_exact(from)? != Some(cur.hash) {
             self.history.drop_record(id)?;
             return Err(conflict(from, "the file changed during the move"));
         }
-        let moved = match &tmp {
-            Some(tmp) => fsutil::rename_synced(&src, tmp, true).and_then(|()| {
-                fsutil::rename_synced(tmp, &dst, true).inspect_err(|_| {
-                    // Put the file back under its old name; recovery settles a failure here too.
-                    let _ = fsutil::rename_synced(tmp, &src, true);
-                })
-            }),
-            None => fsutil::rename_synced(&src, &dst, true),
-        };
-        if let Err(e) = moved {
-            // The record goes only when the file is back under its old name. Else
-            // it stays pending and recovery settles it at the next start.
-            let home = self.hash_exact(from).ok().flatten() == Some(cur.hash)
-                && tmp.as_ref().is_none_or(|t| !t.exists());
-            if home {
-                self.history.drop_record(id)?;
-                if e.kind() == io::ErrorKind::AlreadyExists {
-                    return Err(conflict(to, "a file with this name exists"));
-                }
+        let stage = self.stage_path(from, id)?;
+        let staged = self.take_checked(
+            from,
+            &stage,
+            id,
+            cur.hash,
+            "the file changed during the move",
+        )?;
+        if let Err(e) = fsutil::rename_noreplace(&staged, &dst) {
+            self.restore_staged(&staged, from)?;
+            self.history.drop_record(id)?;
+            if e.kind() == io::ErrorKind::AlreadyExists {
+                return Err(conflict(to, "a file with this name exists"));
             }
             return Err(e.into());
+        }
+        sync_dir(parent(&dst))?;
+        if parent(&src) != parent(&dst) {
+            sync_dir(parent(&src))?;
         }
         self.finish(id, State::Done, || {
             self.index.remove(&[from.to_string()])?;
