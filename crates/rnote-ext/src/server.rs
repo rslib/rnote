@@ -475,14 +475,13 @@ impl Shared {
         let mut timers = JoinSet::new();
         let mut now = 0;
         loop {
-            // The timers go away before a stop, so none of them starts after this.
-            stops.borrow_and_update();
             let load = states.borrow_and_update().as_ref().map_or(0, |s| s.load);
             if load != now {
                 timers.shutdown().await;
-                // A load that ended meanwhile changed both under this lock.
+                // A load or a stop that came meanwhile changed these under this lock.
                 let new = {
                     let mut loaded = lock(&self.loaded);
+                    stops.borrow_and_update();
                     now = states.borrow_and_update().as_ref().map_or(0, |s| s.load);
                     std::mem::take(&mut loaded.every)
                 };

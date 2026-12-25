@@ -328,7 +328,7 @@ async function restoreStates() {
     const saved = await nativeBridge().storageGet(`state:${s.save}`);
     if (saved === null || typeof saved !== "object") continue;
     const next = { ...now };
-    for (const name of Object.keys(now)) if (name in saved) next[name] = saved[name];
+    for (const name of Object.keys(now)) if (Object.hasOwn(saved, name)) next[name] = saved[name];
     Effect.runSync(SubscriptionRef.set(s.ref, seal(next)));
     s.told = s.saved = SubscriptionRef.getUnsafe(s.ref);
   }
@@ -350,8 +350,10 @@ async function settle(native, tell) {
     try {
       await native().storageSet(`state:${s.save}`, value);
     } catch (err) {
-      // The next call tries again.
+      // The next call tries again, and only the first one says so.
       s.saved = null;
+      if (s.refused === value) continue;
+      s.refused = value;
       failed ??= new Error(`the state "${s.save}" was not saved: ${err?.message ?? err}`);
     }
   }

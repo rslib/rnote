@@ -665,6 +665,7 @@ async fn a_value_that_cannot_be_saved_still_shows() {
     let e = a.script.command("grow", "a.md").await.unwrap_err();
     assert!(e.to_string().contains("\"big\" was not saved"), "{e}");
     while a.next().await != ScriptEvent::Ui(ExtUiCommand::Refresh) {}
+    assert_eq!(text(&shown(&a).await), "2000000");
     let verdict = a.script.judge(agent_edit()).await.unwrap();
     assert_eq!(verdict.deny, ["closed"]);
     let saved = std::fs::read_to_string(p.vault.path().join(".rnote/ext-state.json")).unwrap();
