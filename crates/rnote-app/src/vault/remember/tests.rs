@@ -154,6 +154,7 @@ fn second_process() {
 
 #[gpui_kit::test]
 fn a_lock_marks_the_record_while_a_write_waits(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
     let (_root, fake, vault, main) = setup(cx);
     let wait = fake.wait();
     vault.update(cx, |v, cx| v.save_password(Some(main), cx));
