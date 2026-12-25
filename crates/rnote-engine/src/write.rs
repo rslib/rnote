@@ -73,6 +73,13 @@ impl Who {
         }
     }
 
+    pub(crate) fn check_access(&self, rules: &Rules, path: &str) -> Result<()> {
+        if self.agent_name().is_some() && vault::is_sealed(path) {
+            return Err(Error::Denied(rnote_client::proto::SEALED_DENIAL.into()));
+        }
+        self.check_seen(rules, path)
+    }
+
     /// The rules that filter what this writer sees, or `None` when it sees every file.
     pub fn read_filter(&self, rules: &Rules) -> Result<Option<Arc<RuleSet>>> {
         if self.agent_name().is_none() {
@@ -335,7 +342,7 @@ impl Vault {
             _ => return self.index.remove(&[rel.to_string()]),
         };
         let meta = FileMeta::of(&f.metadata()?);
-        let up = if vault::is_text(rel) {
+        let up = if vault::has_text_history(rel) {
             Update::prepare(rel, meta, &read_all(&f)?)
         } else {
             Update::attachment(rel, meta)
@@ -543,7 +550,7 @@ impl Vault {
         if let Some(other) = self.clash(to, case_only.then_some(from))? {
             return Err(conflict(to, &format!("{other} already exists")));
         }
-        if vault::is_text(from) {
+        if vault::has_text_history(from) {
             self.snap(&cur.bytes)?;
         }
         let id = self.history.begin(&NewRecord {
@@ -619,7 +626,7 @@ impl Vault {
         let d = self
             .read_exact(rel)?
             .ok_or_else(|| Error::NotFound(rel.to_string()))?;
-        if vault::is_text(rel) {
+        if vault::has_text_history(rel) {
             self.snap(&d.bytes)?;
         }
         Ok((d.bytes, d.hash))
@@ -628,7 +635,7 @@ impl Vault {
     /// The full path of `rel` for a writer that may see it. An agent must spell the folders as
     /// the disk does, else a rule for `Journal/` would not see a change in `JOURNAL/`.
     pub(crate) fn reach(&self, rel: &str, who: &Who) -> Result<PathBuf> {
-        who.check_seen(&self.rules, rel)?;
+        who.check_access(&self.rules, rel)?;
         let full = self.full(rel)?;
         if who.agent_name().is_some()
             && let Some((folder, _)) = rel.rsplit_once('/')
@@ -858,6 +865,9 @@ impl Vault {
         let done = self.judged(who, |j| {
             self.reach(rel, who)?;
             text_only(rel)?;
+            if vault::is_sealed(rel) {
+                return Err(Error::Bad("Replace the whole encrypted note.".into()));
+            }
             let _w = self.lock();
             let cur = self
                 .read_exact(rel)?
@@ -1167,7 +1177,7 @@ impl Vault {
     /// Agents are refused because a hash says nothing of a hidden path.
     pub fn snapshot(&self, hex: &str, who: &Who) -> Result<Option<String>> {
         if !matches!(who.writer, Writer::App) {
-            return Err(Error::Denied("snapshot".into()));
+            return Err(Error::Denied("Only the app can read snapshots.".into()));
         }
         let h: Hash = hex
             .parse()
@@ -1218,7 +1228,12 @@ impl Vault {
                 .iter()
                 .flat_map(|r| std::iter::once(&r.path).chain(&r.path2))
             {
-                who.check_seen(&self.rules, path)?;
+                who.check_access(&self.rules, path)?;
+                if vault::is_sealed(path) {
+                    return Err(Error::Denied(
+                        "Restore encrypted notes from a snapshot in the app.".into(),
+                    ));
+                }
             }
             self.check_later(id, &recs, group)?;
             self.check_undo(&recs)?;
@@ -1449,7 +1464,7 @@ impl Vault {
         }
         let row = self.index.file(rel)?;
         let outside = Writer::Outside;
-        let text = vault::is_text(rel);
+        let text = vault::has_text_history(rel);
         let indexed = row.as_ref().map(|r| r.hash);
         let known = || -> Result<Option<Hash>> { Ok(self.recorded(rel)?.unwrap_or(indexed)) };
         let file = match open_in_vault(&self.root, rel) {
@@ -1625,7 +1640,7 @@ impl Vault {
 }
 
 fn text_only(rel: &str) -> Result<()> {
-    if vault::is_text(rel) {
+    if vault::has_text_history(rel) {
         Ok(())
     } else {
         Err(Error::Bad(format!("{rel} is not a text file")))

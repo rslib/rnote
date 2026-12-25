@@ -79,7 +79,7 @@ impl Vault {
             after.clone_from(&last.path);
             let changed: Vec<&str> = pool.install(|| {
                 rows.par_iter()
-                    .filter(|r| vault::is_text(&r.path))
+                    .filter(|r| vault::has_text_history(&r.path))
                     .map_init(
                         || vec![0u8; HASH_BUF],
                         |buf, r| {
@@ -134,7 +134,7 @@ impl Vault {
                 .filter_map(|e| {
                     let mut f = open_in_vault(&self.root, &e.path).ok()?;
                     let meta = FileMeta::of(&f.metadata().ok()?);
-                    if !vault::is_text(&e.path) {
+                    if !vault::has_text_history(&e.path) {
                         return Some((Update::attachment(&e.path, meta), None));
                     }
                     let mut bytes = Vec::new();

@@ -1804,3 +1804,119 @@ async fn the_stamps_follow_a_rename_and_leave_other_writes() {
     assert_eq!(t.text("c.txt"), "two\n");
     assert_eq!(t.text("b.md"), "two\n");
 }
+
+#[tokio::test(start_paused = true)]
+async fn sealed_history_keeps_armor_without_parsing_or_stamping() {
+    let t = T::new(&[("ref.md", "[[Diary]]"), ("target.md", "")]);
+    let v = &t.v;
+    let app = Who::app();
+    let stamps = log_stamps(&t);
+    let path = "home/Diary.md.EnC";
+    let body = "---\nstatus: todo\n---\n#private\n- [ ] secretword [[target]]\n";
+    let base = v.create(path, body.as_bytes(), &app).unwrap().hash.unwrap();
+    assert_eq!(
+        v.read(path, &app).unwrap(),
+        (body.as_bytes().to_vec(), base)
+    );
+    assert_eq!(v.index.list("home").unwrap()[0].path, path);
+    assert_eq!(rnote_core::FileKind::of(path).as_str(), "sealed");
+    assert_eq!(v.index.backlinks(path).unwrap().len(), 1);
+    assert!(v.index.outlinks(path).unwrap().is_empty());
+    assert!(v.index.tag_paths().unwrap().is_empty());
+    assert!(
+        v.index
+            .search(&v.root, "secretword", 10)
+            .unwrap()
+            .is_empty()
+    );
+    let tasks = v.index.tasks(None).unwrap();
+    assert!(tasks.notes.is_empty() && tasks.items.is_empty());
+    v.create("Diary.md", b"plain", &app).unwrap();
+    assert!(v.index.backlinks(path).unwrap().is_empty());
+    assert_eq!(v.index.backlinks("Diary.md").unwrap().len(), 1);
+    assert_eq!(
+        v.index.resolve(path).unwrap(),
+        rnote_core::Resolution::Found(path.into())
+    );
+    v.delete("Diary.md", None, &app).unwrap();
+    assert_eq!(v.index.backlinks(path).unwrap().len(), 1);
+    let change = v.write(path, base, b"new armor", &app).unwrap();
+    assert_eq!(
+        v.history.get(change.record).unwrap().unwrap().parent,
+        Some(base)
+    );
+    assert_eq!(
+        v.snapshot(&base.to_string(), &app).unwrap().as_deref(),
+        Some(body)
+    );
+    assert!(matches!(
+        v.write(path, base, b"stale", &app),
+        Err(Error::Conflict(_))
+    ));
+    assert!(
+        v.edit(path, change.hash.unwrap(), "new", "bad", &app)
+            .is_err()
+    );
+    tokio::time::advance(Duration::from_secs(6)).await;
+    assert!(v.stamps.due().is_empty());
+    assert!(stamps.lock().unwrap().is_empty());
+    assert!(v.rename(path, "plain.md", &app).is_err());
+    v.rename(path, "new.md.enc", &app).unwrap();
+    assert_eq!(t.text("new.md.enc"), "new armor");
+    assert_eq!(v.index.backlinks("new.md.enc").unwrap().len(), 1);
+    v.delete("new.md.enc", None, &app).unwrap();
+    assert!(!t.path("new.md.enc").exists());
+}
+
+#[test]
+fn sealed_large_saves_do_not_require_a_snapshot() {
+    let t = T::new(&[]);
+    let app = Who::app();
+    let path = "Diary.md.enc";
+    let body = vec![b'x'; (1 << 20) + 1];
+    let hash = t.v.create(path, &body, &app).unwrap().hash.unwrap();
+    assert_eq!(t.v.read(path, &app).unwrap().0, body);
+    assert_eq!(t.v.snapshot(&hash.to_string(), &app).unwrap(), None);
+    t.v.write(path, hash, b"small", &app).unwrap();
+}
+
+#[test]
+fn sealed_agent_operations_never_reach_rules_or_cards() {
+    let path = "Diary.md.EnC";
+    let t = T::new(&[("ref.md", "[[Diary]]")]);
+    rule(&t, |_| panic!("rule saw a sealed operation"));
+    let v = &t.v;
+    let app = Who::app();
+    let a = agent();
+    let change = v.create(path, b"armor", &app).unwrap();
+    let base = change.hash.unwrap();
+    let denied = |e: Error| {
+        assert!(
+            matches!(e, Error::Denied(ref msg) if msg.contains("encrypted")),
+            "{e}"
+        )
+    };
+    denied(v.read(path, &a).unwrap_err());
+    denied(
+        v.write_or_suggest(path, base, "edit", false, &a)
+            .unwrap_err(),
+    );
+    denied(v.edit_or_suggest(path, base, "armor", "", &a).unwrap_err());
+    denied(v.create_or_suggest("new.enc", "new", &a).unwrap_err());
+    denied(v.rename_or_suggest("ref.md", "new.enc", &a).unwrap_err());
+    denied(v.rename_or_suggest(path, "a.md", &a).unwrap_err());
+    denied(v.delete_or_suggest(path, None, &a).unwrap_err());
+    denied(v.rollback(change.record, &a).unwrap_err());
+    denied(v.rollback(change.record, &app).unwrap_err());
+    assert!(matches!(
+        v.snapshot(&base.to_string(), &a),
+        Err(Error::Denied(_))
+    ));
+    let moved = v.rename(path, "other.enc", &app).unwrap();
+    let group = v.history.group(moved.group).unwrap();
+    assert_eq!(group.len(), 2);
+    denied(v.rollback(group[1].id, &a).unwrap_err());
+    denied(v.rollback(group[1].id, &app).unwrap_err());
+    assert_eq!(t.text("other.enc"), "armor");
+    assert!(v.suggestions(None, &app).unwrap().is_empty());
+}

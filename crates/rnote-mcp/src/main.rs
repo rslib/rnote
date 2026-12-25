@@ -193,7 +193,18 @@ const MAX_PDF_PAGE_BYTES: usize = 64 * 1024;
 const DEFAULT_PDF_SEARCH_LIMIT: usize = 20;
 const MAX_PDF_SEARCH_LIMIT: usize = 100;
 
+fn check_unsealed(path: &str) -> Result<(), Box<CallToolResult>> {
+    if rnote_core::is_sealed_path(path) {
+        return Err(Box::new(tool_error(format!(
+            "denied: {}",
+            rnote_client::proto::SEALED_DENIAL
+        ))));
+    }
+    Ok(())
+}
+
 fn check_pdf_path(path: &str) -> Result<(), Box<CallToolResult>> {
+    check_unsealed(path)?;
     let valid_segments = !path.is_empty()
         && !path.contains('\0')
         && !path.contains('\\')
@@ -388,6 +399,7 @@ fn finish_write_reply(
 }
 
 fn check_board_path(path: &str) -> Result<(), Box<CallToolResult>> {
+    check_unsealed(path)?;
     if rnote_core::is_board_path(path) {
         Ok(())
     } else {
@@ -658,6 +670,9 @@ impl Server {
             let client = conn.client.as_mut().expect("ready connected");
             return match client.call(Some(&vault), agent, &op).await {
                 Ok(json) => CallToolResult::success(vec![ContentBlock::text(told(&op, json))]),
+                Err(CallError::Engine(e)) if e.kind == rnote_client::proto::ErrorKind::Denied => {
+                    tool_error(e.message)
+                }
                 Err(CallError::Engine(e)) => {
                     let kind = serde_json::to_value(e.kind).unwrap_or_default();
                     tool_error(format!(

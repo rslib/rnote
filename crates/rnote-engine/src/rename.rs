@@ -178,6 +178,11 @@ impl Vault {
     ) -> Result<Outcome<Renamed>> {
         self.reach(old, who)?;
         self.reach(new, who)?;
+        if vault::is_sealed(old) != vault::is_sealed(new) {
+            return Err(Error::Bad(
+                "A rename cannot add or remove encryption.".into(),
+            ));
+        }
         if old == new {
             return Err(Error::Bad("the new path is the old path".into()));
         }

@@ -69,6 +69,7 @@ pub enum QueryFilter {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileKind {
     Note,
+    Sealed,
     Pdf,
     Image,
     Board,
@@ -76,8 +77,9 @@ pub enum FileKind {
 }
 
 impl FileKind {
-    const ALL: [FileKind; 5] = [
+    const ALL: [FileKind; 6] = [
         FileKind::Note,
+        FileKind::Sealed,
         FileKind::Pdf,
         FileKind::Image,
         FileKind::Board,
@@ -85,6 +87,9 @@ impl FileKind {
     ];
 
     pub fn of(path: &str) -> FileKind {
+        if crate::is_sealed_path(path) {
+            return FileKind::Sealed;
+        }
         let name = path.rsplit('/').next().unwrap_or(path);
         let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
         match ext.to_ascii_lowercase().as_str() {
@@ -99,6 +104,7 @@ impl FileKind {
     pub fn as_str(self) -> &'static str {
         match self {
             FileKind::Note => "note",
+            FileKind::Sealed => "sealed",
             FileKind::Pdf => "pdf",
             FileKind::Image => "image",
             FileKind::Board => "board",

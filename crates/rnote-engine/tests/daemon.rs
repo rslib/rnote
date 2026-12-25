@@ -2111,3 +2111,50 @@ async fn a_stamp_comes_after_the_save_of_the_owner() {
     assert_eq!(done["hash"], note["hash"]);
     assert_eq!(note["text"], text.replace("mine", "bot"));
 }
+
+#[tokio::test]
+async fn sealed_paths_are_listed_but_never_searched_or_read_by_agents() {
+    let d = Dirs::new();
+    let path = "0.md.sync-conflict-1.ENC";
+    std::fs::write(d.vault.path().join(path), "privateword").unwrap();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    let agent = Some("test");
+    let list = call(
+        &mut c,
+        vault,
+        agent,
+        Op::List {
+            folder: String::new(),
+        },
+    )
+    .await;
+    assert_eq!(paths(&list, "path"), [path, "a.md", "b.md"]);
+    for (query, expected) in [
+        ("file:.md", vec!["a.md"]),
+        ("path:conflict", vec![]),
+        ("privateword", vec![]),
+    ] {
+        let rows = call(
+            &mut c,
+            vault,
+            agent,
+            Op::Search {
+                query: query.into(),
+                limit: 1,
+            },
+        )
+        .await;
+        assert_eq!(paths(&rows, "path"), expected);
+    }
+    let read = Op::Read { path: path.into() };
+    assert_eq!(
+        call(&mut c, vault, None, read.clone()).await["text"],
+        "privateword"
+    );
+    assert!(
+        matches!(c.call(vault, agent, &read).await, Err(CallError::Engine(e)) if e.kind == ErrorKind::Denied && e.message.contains("encrypted"))
+    );
+}

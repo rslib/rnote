@@ -51,7 +51,8 @@ pub use query_block::{
     set_query_sort,
 };
 pub use resolve::{
-    Resolution, fold, is_at_or_in, link_key, link_matches, name_key, note_key, pick, strip_md,
+    Resolution, fold, is_at_or_in, is_sealed_path, link_key, link_matches, name_key, note_key,
+    pick, strip_enc, strip_md,
 };
 pub use scan::split_alias;
 pub use task::{

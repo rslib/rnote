@@ -453,10 +453,6 @@ impl Engine {
     }
 }
 
-fn parse_hash(s: &str) -> Result<Hash> {
-    s.parse().map_err(|_| Error::Bad(format!("bad hash: {s}")))
-}
-
 fn who(agent: &Option<String>, reason: Option<String>) -> Who {
     Who {
         writer: agent.clone().map_or(Writer::App, Writer::Agent),
@@ -580,6 +576,12 @@ fn validate_ui_action(v: &Vault, w: &Who, action: &UiAction) -> Result<()> {
 fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result<()> {
     let w = who(&agent, None);
     let filter = w.read_filter(&v.rules)?;
+    let parse_hash = |path: &str, s: &str| -> Result<Hash> {
+        s.parse().or_else(|_| {
+            w.check_access(&v.rules, path)?;
+            Err(Error::Bad(format!("bad hash: {s}")))
+        })
+    };
     match op {
         Op::List { folder } => {
             w.check_seen(&v.rules, folder.trim_matches('/'))?;
@@ -648,7 +650,7 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
         } => {
             let outcome = v.write_or_suggest(
                 &path,
-                parse_hash(&base)?,
+                parse_hash(&path, &base)?,
                 &text,
                 lossy,
                 &who(&agent, reason),
@@ -665,8 +667,13 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             new,
             reason,
         } => {
-            let outcome =
-                v.edit_or_suggest(&path, parse_hash(&base)?, &old, &new, &who(&agent, reason))?;
+            let outcome = v.edit_or_suggest(
+                &path,
+                parse_hash(&path, &base)?,
+                &old,
+                &new,
+                &who(&agent, reason),
+            )?;
             if let Some(a) = &agent {
                 v.record_presence(a, &path, "edit", None);
             }
@@ -676,7 +683,7 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             put_outcome(out, v.rename_or_suggest(&from, &to, &who(&agent, reason))?)
         }
         Op::Delete { path, base, reason } => {
-            let base = base.as_deref().map(parse_hash).transpose()?;
+            let base = base.as_deref().map(|s| parse_hash(&path, s)).transpose()?;
             put_outcome(out, v.delete_or_suggest(&path, base, &who(&agent, reason))?)
         }
         Op::Backlinks { path } => {

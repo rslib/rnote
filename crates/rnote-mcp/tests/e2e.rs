@@ -24,7 +24,7 @@ fn build_engine() -> PathBuf {
     let mcp = Path::new(env!("CARGO_BIN_EXE_rnote-mcp"));
     let dir = mcp.parent().unwrap();
     let mut build = std::process::Command::new(env!("CARGO"));
-    build.args(["build", "-q", "-p", "rnote-engine", "--bin", "rnote-engine"]);
+    build.args(["build", "-q", "--workspace", "--bin", "rnote-engine"]);
     if dir.ends_with("release") {
         build.arg("--release");
     }
@@ -222,6 +222,33 @@ async fn an_agent_works_a_vault_over_mcp() {
         .err("create", json!({ "path": ".rnote/x.md", "text": "x" }))
         .await;
     assert!(e.starts_with("denied"), "{e}");
+
+    let sealed = "Diary.md.EnC";
+    for (tool, args) in [
+        (
+            "write",
+            json!({"path": sealed, "text": "x", "base": "unknown"}),
+        ),
+        ("read", json!({"path": sealed})),
+        ("create", json!({"path": sealed, "text": "new"})),
+        ("write", json!({"path": sealed, "text": "new", "base": h0})),
+        (
+            "edit",
+            json!({"path": sealed, "old": "a", "new": "b", "base": h0}),
+        ),
+        ("rename", json!({"from": "a.md", "to": sealed})),
+        ("delete", json!({"path": sealed, "base": h0})),
+        ("note_set_property", json!({"path": sealed, "key": "title"})),
+        ("pdf_outline", json!({"path": "paper.pdf.ENC"})),
+        ("board_read", json!({"path": "board.rboard.enc"})),
+    ] {
+        let e = a.err(tool, args).await;
+        assert_eq!(
+            e, "denied: Only the app can access encrypted notes.",
+            "{tool}"
+        );
+    }
+    assert!(!root.join(sealed).exists());
 
     let hits = a.ok("search", json!({ "query": "gamma" })).await;
     assert_eq!(paths(&hits, "path"), ["c.md"]);

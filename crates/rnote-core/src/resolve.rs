@@ -12,9 +12,9 @@ pub enum Resolution {
     Missing,
 }
 
-/// The lookup key of a vault path: case-folded, without a `.md` extension.
+/// The lookup key of a vault path: case-folded, without trailing .enc and .md.
 pub fn note_key(path: &str) -> String {
-    strip_md(path).to_lowercase()
+    strip_md(strip_enc(path)).to_lowercase()
 }
 
 /// `path` in the one spelling that all names of a file on a disk that ignores case share, for a
@@ -45,6 +45,19 @@ pub fn strip_md(path: &str) -> &str {
     }
 }
 
+/// Removes one trailing .enc suffix in any case.
+pub fn strip_enc(path: &str) -> &str {
+    match path.split_at_checked(path.len().saturating_sub(4)) {
+        Some((inner, suffix)) if suffix.eq_ignore_ascii_case(".enc") => inner,
+        _ => path,
+    }
+}
+
+/// Includes conflict copies and files with unknown inner formats.
+pub fn is_sealed_path(path: &str) -> bool {
+    strip_enc(path).len() != path.len()
+}
+
 /// The lookup key of a link target, such as `Folder/Note` or `paper.pdf`.
 pub fn link_key(target: &str) -> String {
     note_key(target.trim().trim_start_matches('/'))
@@ -62,17 +75,28 @@ pub fn link_matches(key: &str, path: &str) -> bool {
 }
 
 /// Picks the target of a link among `found`, the files it can mean, sorted by path.
-/// Link resolution ignores case: the exact-case match goes first, else the first by sorted path.
+/// Only an explicit .enc link prefers a sealed file over an ordinary file.
 pub fn pick(target: &str, found: &[&str]) -> Resolution {
     let want = target.trim().trim_start_matches('/');
-    let want = strip_md(want);
-    let exact = found.iter().find(|p| strip_md(p) == want).or_else(|| {
-        found.iter().find(|p| {
-            let p = strip_md(p);
-            p.ends_with(want) && p.as_bytes()[p.len() - want.len() - 1] == b'/'
-        })
+    let explicit = is_sealed_path(want).then(|| want.to_lowercase());
+    let only_sealed = found.iter().all(|p| is_sealed_path(p));
+    let candidates = found.iter().copied().filter(|p| {
+        if let Some(key) = &explicit {
+            return p
+                .to_lowercase()
+                .strip_suffix(key)
+                .is_some_and(|s| s.is_empty() || s.ends_with('/'));
+        }
+        only_sealed || !is_sealed_path(p)
     });
-    match (found.len(), exact.or(found.first())) {
+    let want = strip_md(strip_enc(want));
+    let mut matches = 0;
+    let best = candidates.inspect(|_| matches += 1).min_by_key(|p| {
+        let path = strip_md(strip_enc(p));
+        let suffix = path.strip_suffix(want).is_some_and(|s| s.ends_with('/'));
+        (path != want, !suffix)
+    });
+    match (matches, best) {
         (_, None) => Resolution::Missing,
         (1, Some(p)) => Resolution::Found(p.to_string()),
         (n, Some(p)) => Resolution::Ambiguous {
@@ -108,6 +132,29 @@ mod tests {
 
     fn found(p: &str) -> Resolution {
         Resolution::Found(p.into())
+    }
+
+    #[test]
+    fn sealed_paths_strip_only_the_final_suffix() {
+        for path in ["Diary.md.enc", "A/Diary.md.sync-conflict-1.EnC", ".ENC"] {
+            assert!(is_sealed_path(path));
+            assert_eq!(strip_enc(path), &path[..path.len() - 4]);
+        }
+        for path in ["", "a.enc/x", "A.enc.md", "a\u{e9}ab"] {
+            assert!(!is_sealed_path(path));
+            assert_eq!(strip_enc(path), path);
+        }
+    }
+
+    #[test]
+    fn sealed_links_use_the_plain_note_first_unless_explicit() {
+        let sealed = "Diary.md.EnC";
+        let plain = "logs/diary.md";
+        assert_eq!(pick("Diary", &[sealed, plain]), found(plain));
+        assert_eq!(pick("Diary", &[sealed]), found(sealed));
+        assert_eq!(pick("Diary.md.enc", &[sealed, plain]), found(sealed));
+        assert_eq!(pick("Diary.md.enc", &[plain]), Resolution::Missing);
+        assert_eq!(pick("Diary.enc", &[sealed]), Resolution::Missing);
     }
 
     #[test]

@@ -290,7 +290,7 @@ pub(crate) fn run(
         args.push(Value::Text(m));
     }
     args.extend(fargs);
-    if groups.is_empty() && keep.is_none() {
+    if !fts_words.is_empty() && groups.is_empty() && keep.is_none() {
         sql += " LIMIT ?";
         args.push(Value::Integer(limit as i64));
     }
@@ -303,7 +303,7 @@ pub(crate) fn run(
         && let Some(r) = rows.next()?
     {
         let path = r.get_ref(0)?.as_str().map_err(rusqlite::Error::from)?;
-        if keep.is_some_and(|k| !k(path)) {
+        if crate::vault::is_sealed(path) || keep.is_some_and(|k| !k(path)) {
             continue;
         }
         if words.is_empty() && groups.is_empty() {
