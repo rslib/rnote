@@ -315,7 +315,9 @@ impl Shared {
                     Some(runtime) => runtime,
                     None => Arc::new(ExtRuntime::new(self.host(None)).await?),
                 };
-                let manifest = runtime.reload_modules(&found.modules).await?;
+                let manifest = runtime
+                    .reload_with_library(&found.modules, found.scripts.as_ref())
+                    .await?;
                 let every = runtime.every().await;
                 Ok::<_, ExtError>((runtime, manifest, every))
             };

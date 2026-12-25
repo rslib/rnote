@@ -76,9 +76,8 @@ impl Resolver for ModResolver {
                     seg => segments.push(seg),
                 }
             }
-            // `./theme/` and `./` name a folder, also when there is a `theme.ts`.
             if name.ends_with('/') || name.ends_with("/.") {
-                segments.push("index");
+                segments.push("");
             }
             let rel = segments.join("/");
             // The loader says why a file cannot be read.
@@ -133,9 +132,15 @@ impl Loader for ModLoader {
             };
             rquickjs::Error::new_loading_message(name, why)
         })?;
-        let (target, source) = root
-            .read(rel)
-            .map_err(|e| rquickjs::Error::new_loading_message(name, e.to_string()))?;
+        let (target, source) = root.read(rel).map_err(|e| {
+            let message = match e {
+                ExtError::NotFound(why) => {
+                    format!("{why} (check the case of each folder and file name)")
+                }
+                other => other.to_string(),
+            };
+            rquickjs::Error::new_loading_message(name, message)
+        })?;
         let is_ts = matches!(
             target.extension().and_then(|s| s.to_str()),
             Some("ts" | "mts" | "tsx")
@@ -188,18 +193,34 @@ pub(super) fn module_candidates(rel: &str) -> Result<Vec<PathBuf>, ExtError> {
         )));
     }
 
-    let has_module_ext = matches!(
-        rel_path.extension().and_then(|s| s.to_str()),
-        Some("ts" | "mts" | "tsx" | "mjs" | "js")
-    );
-    let mut candidates = vec![rel_path.to_path_buf()];
-    if !has_module_ext {
-        for base in [rel.to_string(), format!("{rel}/index")] {
-            let names = ["ts", "mts", "mjs", "js"].map(|ext| format!("{base}.{ext}"));
-            candidates.extend(names.map(PathBuf::from));
+    let scripts =
+        |base: &Path| ["ts", "mts", "mjs", "js"].map(|ext| base.with_added_extension(ext));
+    let mut candidates = Vec::new();
+    if !rel.is_empty() && !rel.ends_with('/') {
+        candidates.push(rel_path.to_path_buf());
+        if matches!(
+            rel_path.extension().and_then(|s| s.to_str()),
+            Some("ts" | "mts" | "tsx" | "mjs" | "js")
+        ) {
+            return Ok(candidates);
         }
+        candidates.extend(scripts(rel_path));
     }
+    candidates.extend(scripts(&rel_path.join("index")));
     Ok(candidates)
+}
+
+fn matches_disk_case(base_dir: &Path, candidate: &Path) -> Result<bool, ExtError> {
+    let mut dir = base_dir.to_path_buf();
+    for part in candidate {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| ExtError::Io(format!("failed to list {}: {e}", dir.display())))?;
+        if !entries.flatten().any(|entry| entry.file_name() == part) {
+            return Ok(false);
+        }
+        dir.push(part);
+    }
+    Ok(true)
 }
 
 pub(super) fn open_safe_module_file(
@@ -243,7 +264,7 @@ pub(super) fn open_safe_module_file(
                             let meta = file
                                 .metadata()
                                 .map_err(|e| ExtError::Io(format!("failed to stat {rel}: {e}")))?;
-                            if meta.is_file() {
+                            if meta.is_file() && matches_disk_case(base_dir, &candidate)? {
                                 return Ok((candidate, file));
                             }
                             missing = true;
@@ -299,7 +320,7 @@ pub(super) fn open_safe_module_file(
                     }
                 }
             }
-            if !exists || !cursor.is_file() {
+            if !exists || !cursor.is_file() || !matches_disk_case(&canonical_base, &candidate)? {
                 continue;
             }
             let canonical = cursor

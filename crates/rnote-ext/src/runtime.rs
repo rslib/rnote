@@ -1017,6 +1017,15 @@ impl ExtRuntime {
 
     /// Evaluates modules in a fresh isolated generation and swaps it in only on success.
     pub async fn reload_modules(&self, modules: &[ModuleSource]) -> Result<ExtManifest, ExtError> {
+        let scripts = modules.iter().find_map(|m| m.files.as_ref());
+        self.reload_with_library(modules, scripts).await
+    }
+
+    pub(crate) async fn reload_with_library(
+        &self,
+        modules: &[ModuleSource],
+        scripts: Option<&Arc<ModuleFiles>>,
+    ) -> Result<ExtManifest, ExtError> {
         let mut roots = HashMap::new();
         let mut prepared = Vec::with_capacity(modules.len());
         for (idx, module) in modules.iter().enumerate() {
@@ -1048,7 +1057,7 @@ impl ExtRuntime {
             prepared.push((mod_name, code, module.global));
         }
 
-        if let Some(files) = modules.iter().find_map(|m| m.files.as_ref()) {
+        if let Some(files) = scripts {
             roots.insert(LIB_ROOT.into(), ModuleRoot::lib(files));
         }
 

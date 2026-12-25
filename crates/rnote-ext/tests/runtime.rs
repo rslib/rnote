@@ -745,6 +745,46 @@ export default config(function* () {
 }
 
 #[tokio::test]
+async fn a_trailing_slash_keeps_the_same_index_script() {
+    let files = [
+        ("theme/index", "export const seen = [];"),
+        ("theme/index.ts", "export const seen = [];"),
+    ];
+    let cfg = r#"
+import { block, config } from "rnote";
+import { seen as a } from "./theme";
+import { seen as b } from "./theme/";
+import { seen as c } from "./theme/.";
+import { seen as d } from "./theme/index.ts";
+export default config(function* () {
+  yield* block("out", () => String(a === b && b === c && c === d));
+});
+"#;
+    assert_eq!(
+        out_of(&files, cfg).await.unwrap(),
+        CustomBlockOutput::Text("true".into())
+    );
+}
+
+#[tokio::test]
+async fn a_trailing_slash_never_searches_a_second_index_folder() {
+    let nested = [("theme/index/index.ts", "export const seen = [];")];
+    let cfg = "import './theme/'; export default function* () {}";
+    let err = out_of(&nested, cfg).await.unwrap_err().to_string();
+    assert!(err.contains("not found: theme"), "{err}");
+}
+
+#[tokio::test]
+async fn imports_must_match_the_case_of_each_folder_and_file() {
+    let files = [("theme/index.ts", "export const seen = [];")];
+    for name in ["Theme/index.ts", "theme/Index.ts"] {
+        let cfg = format!("import './theme'; import './{name}'; export default function* () {{}}");
+        let err = out_of(&files, &cfg).await.unwrap_err().to_string();
+        assert!(err.contains(name) && err.contains("case"), "{err}");
+    }
+}
+
+#[tokio::test]
 async fn one_file_loads_once_under_all_its_names() {
     let files = [("count/index.ts", "export const seen: number[] = [];\n")];
     let cfg = r#"

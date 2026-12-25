@@ -209,6 +209,60 @@ async fn scripts_wait_for_the_answer_of_the_user_and_stop_when_it_is_taken_back(
 }
 
 #[tokio::test]
+async fn the_user_config_can_import_a_vault_library_only_while_allowed() {
+    let mine = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    write(
+        vault.path(),
+        "lib/theme/index.ts",
+        "export const name = 'dark';",
+    );
+    std::fs::write(
+        mine.path().join("prefix.ts"),
+        "export const prefix = 'use ';",
+    )
+    .unwrap();
+    std::fs::write(
+        mine.path().join("config.ts"),
+        "import { command, config } from 'rnote';
+         import { prefix } from './prefix';
+         import { name } from 'lib/theme';
+         export default config(function* () { yield* command(prefix + name, () => {}); });",
+    )
+    .unwrap();
+    let trust = CodeTrust::new(None);
+    let server = Server::start(ServerConfig {
+        root: vault.path().canonicalize().unwrap(),
+        global_dir: Some(mine.path().to_path_buf()),
+        code: trust.clone(),
+        network: None,
+        vault: Arc::new(Notes::default()),
+    });
+    let p = Program {
+        vault,
+        trust,
+        server,
+    };
+    let mut w = p.open();
+    let state = w.state(|_| true).await;
+    let version = state.waiting.unwrap();
+    assert!(state.manifest.commands.is_empty());
+    assert!(state.failed);
+
+    p.trust.allow(p.vault.path(), &version).unwrap();
+    w.script.tell(ToScript::Trust { revoked: false });
+    let state = w.state(|s| s.code == Some(version)).await;
+    assert!(!state.failed, "{:?}", state.notice);
+    w.script.command("use dark", "").await.unwrap();
+
+    p.trust.revoke(p.vault.path()).unwrap();
+    w.script.tell(ToScript::Trust { revoked: true });
+    let state = w.state(|s| s.waiting == Some(version)).await;
+    assert!(state.manifest.commands.is_empty());
+    assert!(w.script.command("use dark", "").await.is_err());
+}
+
+#[tokio::test]
 async fn a_change_loads_and_a_broken_one_keeps_the_code_before_it() {
     let p = Program::new(&command("one", ""), true);
     let mut w = p.open();
