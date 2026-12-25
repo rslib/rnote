@@ -31,31 +31,41 @@ pub fn find_all(text: &str, query: &str) -> Vec<Range<usize>> {
         }
         return out;
     }
-    let needle: Vec<char> = query.chars().default_case_fold().collect();
-    // Each case-folded char of the text, with the byte range of the char it came from:
-    // one char can fold to more than one, and a match must take all of them.
-    let folded: Vec<(char, Range<usize>)> = text
-        .char_indices()
-        .flat_map(|(i, c)| {
-            std::iter::once(c)
-                .default_case_fold()
-                .map(move |l| (l, i..i + c.len_utf8()))
-        })
-        .collect();
-    let mut out = Vec::new();
-    let mut k = 0;
-    while k + needle.len() <= folded.len() {
-        let last = k + needle.len() - 1;
-        let starts = k == 0 || folded[k - 1].1 != folded[k].1;
-        let ends = last + 1 == folded.len() || folded[last + 1].1 != folded[last].1;
-        if starts && ends && folded[k..=last].iter().zip(&needle).all(|(f, n)| f.0 == *n) {
-            out.push(folded[k].1.start..folded[last].1.end);
-            k = last + 1;
-        } else {
-            k += 1;
-        }
+    let needle: String = query.chars().default_case_fold().collect();
+    let (mut out, mut at) = (Vec::new(), 0);
+    while let Some(c) = text[at..].chars().next() {
+        at += match folded_prefix(&text[at..], &needle) {
+            Some(len) => {
+                out.push(at..at + len);
+                len
+            }
+            None => c.len_utf8(),
+        };
     }
     out
+}
+
+/// The bytes at the start of `text` that fold to `needle`. One char can fold to more than
+/// one, and a match must take all of them.
+fn folded_prefix(text: &str, needle: &str) -> Option<usize> {
+    let mut left = needle.chars();
+    for (i, c) in text.char_indices() {
+        if left.as_str().is_empty() {
+            return Some(i);
+        }
+        if c.is_ascii() {
+            if left.next()? != c.to_ascii_lowercase() {
+                return None;
+            }
+            continue;
+        }
+        for folded in std::iter::once(c).default_case_fold() {
+            if left.next()? != folded {
+                return None;
+            }
+        }
+    }
+    left.as_str().is_empty().then_some(text.len())
 }
 
 /// The query, its matches in the current text and the current match.
