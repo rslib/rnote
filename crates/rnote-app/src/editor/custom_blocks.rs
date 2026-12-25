@@ -154,7 +154,7 @@ pub struct Unread {
 /// the block and the vault's extension blocks.
 #[derive(Default)]
 pub struct BlockContext<'a> {
-    pub notes: &'a [QueryNote],
+    pub notes: &'a [Arc<QueryNote>],
     /// Changes whenever `notes` do.
     pub rev: u64,
     /// What the notes above leave out.
@@ -1764,7 +1764,7 @@ mod tests {
 
     use super::*;
 
-    fn ctx(notes: &[QueryNote], rev: u64) -> BlockContext<'_> {
+    fn ctx(notes: &[Arc<QueryNote>], rev: u64) -> BlockContext<'_> {
         BlockContext {
             notes,
             rev,
@@ -1772,14 +1772,14 @@ mod tests {
         }
     }
 
-    fn note(path: &str, status: &str) -> QueryNote {
-        QueryNote {
+    fn note(path: &str, status: &str) -> Arc<QueryNote> {
+        Arc::new(QueryNote {
             path: path.into(),
             title: path.trim_end_matches(".md").into(),
             props: vec![("status".into(), status.into())],
             tags: vec![],
             ..Default::default()
-        }
+        })
     }
 
     struct Counting(Arc<AtomicUsize>, bool);

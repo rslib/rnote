@@ -5464,13 +5464,13 @@ mod tests {
         });
         let query: QueryProvider = Rc::new(|| QueryData {
             rev: 1,
-            notes: Rc::new(vec![rnote_core::QueryNote {
+            notes: Rc::new(vec![std::sync::Arc::new(rnote_core::QueryNote {
                 path: "Notes/Spec.md".into(),
                 title: "Spec".into(),
                 props: Vec::new(),
                 tags: Vec::new(),
                 ..Default::default()
-            }]),
+            })]),
             truncated: Default::default(),
         });
         BoardContext {

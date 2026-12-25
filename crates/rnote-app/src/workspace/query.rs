@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::{App, Context, Entity, EntityId, SharedString, Task};
 use rnote_core::QueryNote;
@@ -16,7 +17,7 @@ use super::editors::EdKey;
 use super::file_rows::{FILE_SCAN, FileRows};
 use super::{Workspace, is_note_path, read_vault_head};
 use crate::editor::custom_blocks::Unread;
-use crate::editor::{EditorView, QueryData, QueryProvider};
+use crate::editor::{EditorView, QueryData, QueryNotes, QueryProvider};
 use crate::vault::{NoteBody, PropOp};
 
 /// The most notes a `query` block reads from disk, and the bytes it reads of each.
@@ -47,18 +48,18 @@ pub(super) struct QueryState {
     wake: Option<Task<()>>,
     /// The notes of the last scan, sorted by path; before the first scan ends, the
     /// loaded notes.
-    base: Rc<Vec<QueryNote>>,
+    base: QueryNotes,
     /// The vault's note count when the scan stopped at its cap.
     truncated: Option<usize>,
     /// The notes of the open editors, with the editor and `edit_gen` each was read at. A
     /// note that was replaced has the same key in a new editor.
-    live: HashMap<EdKey, (EntityId, u64, QueryNote)>,
+    live: HashMap<EdKey, (EntityId, u64, Arc<QueryNote>)>,
     /// The read of changed open editors. One runs at a time, so fast typing starts no pile.
     live_read: Option<Task<()>>,
     /// What the open editors' notes looked like when `diffs` was made; none to read again.
     stamp: Option<u64>,
     /// The live notes that differ from `base`.
-    diffs: Vec<QueryNote>,
+    diffs: Vec<Arc<QueryNote>>,
     files: FileRows,
     /// The file note of each file that has one, by the path of the file.
     file_notes: HashMap<String, String>,
@@ -67,7 +68,7 @@ pub(super) struct QueryState {
     /// The edits of files whose file note is looked up or made, by the path of the file.
     pub(super) making: HashMap<String, Vec<PropOp>>,
     /// `base` with `diffs` over it and `files` after it, and the number that changes with it.
-    merged: Rc<Vec<QueryNote>>,
+    merged: QueryNotes,
     pub(super) rev: u64,
 }
 
@@ -99,7 +100,7 @@ pub(super) fn scan_query_notes(
     files: &crate::paths::Paths,
     loaded: &HashMap<String, SharedString>,
     cap: usize,
-) -> (Vec<QueryNote>, Option<usize>) {
+) -> (Vec<Arc<QueryNote>>, Option<usize>) {
     let (mut from_disk, mut unread, mut total) = (0, 0, 0);
     let mut out = Vec::new();
     for path in files.iter().filter(|p| is_note_path(p)) {
@@ -118,7 +119,7 @@ pub(super) fn scan_query_notes(
                 continue;
             }
         };
-        out.push(QueryNote::read(path, &text));
+        out.push(Arc::new(QueryNote::read(path, &text)));
     }
     out.sort_by(|a, b| a.path.cmp(&b.path));
     (out, (unread > 0).then_some(total))
@@ -205,7 +206,7 @@ impl Workspace {
                 .iter()
                 .filter(|(p, _)| is_note_path(p))
                 .take(32)
-                .map(|(p, t)| QueryNote::read(p, t))
+                .map(|(p, t)| Arc::new(QueryNote::read(p, t)))
                 .collect();
             first.sort_by(|a, b| a.path.cmp(&b.path));
             self.set_query_base(first, None, FileRows::default());
@@ -238,7 +239,12 @@ impl Workspace {
         cx.notify();
     }
 
-    fn set_query_base(&mut self, notes: Vec<QueryNote>, truncated: Option<usize>, files: FileRows) {
+    fn set_query_base(
+        &mut self,
+        notes: Vec<Arc<QueryNote>>,
+        truncated: Option<usize>,
+        files: FileRows,
+    ) {
         let q = &mut self.query;
         q.base = Rc::new(notes);
         q.truncated = truncated;
@@ -296,7 +302,8 @@ impl Workspace {
                 .binary_search_by(|n| n.path.as_str().cmp(&note.path))
                 .ok()
                 .map(|i| &q.base[i]);
-            if in_base != Some(note) && !diffs.iter().any(|d: &QueryNote| d.path == note.path) {
+            if in_base != Some(note) && !diffs.iter().any(|d: &Arc<QueryNote>| d.path == note.path)
+            {
                 diffs.push(note.clone());
             }
         }
@@ -335,7 +342,7 @@ impl Workspace {
             texts
                 .into_iter()
                 .map(|(key, gen_, id, text)| {
-                    let note = QueryNote::read(&key.1, &text);
+                    let note = Arc::new(QueryNote::read(&key.1, &text));
                     (key, gen_, id, note)
                 })
                 .collect::<Vec<_>>()
