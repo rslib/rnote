@@ -20,7 +20,9 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::canvas::CanvasRuntime;
-use crate::discover::{DiscoveredExtensions, discover_extensions, ensure_vault_ext_types};
+use crate::discover::{
+    DiscoveredExtensions, discover_extensions, ensure_user_ext_types, ensure_vault_ext_types,
+};
 use crate::host::{ExtHost, HostFuture};
 use crate::http::HttpPolicy;
 use crate::runtime::{ExtRuntime, ModuleFiles, WINDOW};
@@ -211,14 +213,17 @@ impl Shared {
         let read = tokio::task::spawn_blocking(move || {
             let mut found = discover_extensions(&root, global.as_deref())?;
             let waiting = found.vault_code.filter(|hash| !code.allows(&root, hash));
-            let mut notice = None;
+            let mut types = Ok(());
+            if let Some(dir) = global.filter(|_| found.global > 0) {
+                types = ensure_user_ext_types(&dir);
+            }
             if waiting.is_some() {
                 found.hold_vault_code();
-            } else if found.scripts.is_some()
-                && let Err(e) = ensure_vault_ext_types(&root)
-            {
-                notice = Some(format!("Could not update extension types: {e}"));
+            } else if found.scripts.is_some() {
+                types = types.and(ensure_vault_ext_types(&root));
             }
+            let notice = types.err();
+            let notice = notice.map(|e| format!("Could not update extension types: {e}"));
             Ok::<_, ExtError>((found, waiting, notice))
         });
         let read = read

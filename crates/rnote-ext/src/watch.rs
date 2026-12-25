@@ -9,7 +9,8 @@ use rnote_client::script::ExtError;
 use tokio::sync::mpsc;
 
 use crate::discover::{
-    EXTENSIONS_DIR, MANIFEST_FILE, RNOTE_DTS_FILE, TSCONFIG_FILE, is_ext_script_name, is_importable,
+    EFFECT_DTS_FILE, EXTENSIONS_DIR, GITIGNORE_FILE, MANIFEST_FILE, RNOTE_DTS_FILE, TSCONFIG_FILE,
+    is_ext_script_name, is_importable,
 };
 use crate::storage::EXT_STATE_FILE;
 
@@ -19,6 +20,8 @@ fn is_ignored_watch_name(name: &str) -> bool {
     matches!(
         name,
         RNOTE_DTS_FILE
+            | EFFECT_DTS_FILE
+            | GITIGNORE_FILE
             | TSCONFIG_FILE
             | EXT_STATE_FILE
             | "trusted-vaults.json"
@@ -200,6 +203,8 @@ mod tests {
 
         fs::write(rnote.join("ext-state.json"), "{}").unwrap();
         fs::write(rnote.join("rnote.d.ts"), "// dts").unwrap();
+        fs::write(rnote.join("effect.d.ts"), "// dts").unwrap();
+        fs::write(rnote.join(".gitignore"), "").unwrap();
         fs::write(rnote.join("tsconfig.json"), "{}").unwrap();
         fs::write(rnote.join("ext-state.json.lock"), "").unwrap();
         let ignored = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await;
