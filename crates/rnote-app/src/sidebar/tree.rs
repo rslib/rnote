@@ -35,7 +35,7 @@ pub fn is_note(path: &str) -> bool {
 }
 
 fn stem(name: &str) -> &str {
-    let s = rnote_core::strip_md(name);
+    let s = rnote_core::strip_md(rnote_core::strip_enc(name));
     if s.is_empty() { name } else { s }
 }
 
@@ -176,11 +176,25 @@ pub fn untitled(paths: &Paths) -> String {
 /// The path that a rename of `from` to the typed `name` gives, or `None` for a name that cannot be a note.
 pub fn renamed_path(from: &str, name: &str) -> Option<String> {
     let name = name.trim();
-    let base = if is_note(from) { stem(name) } else { name }.trim();
+    let sealed = rnote_core::is_sealed_path(from);
+    let base = if sealed {
+        stem(name)
+    } else if is_note(from) {
+        rnote_core::strip_md(name)
+    } else {
+        name
+    }
+    .trim();
     if base.is_empty() || base.contains('/') || base.starts_with('.') {
         return None;
     }
-    let ext = if is_note(from) { ".md" } else { "" };
+    let ext = if sealed {
+        &file_name(from)[title(from).len()..]
+    } else if is_note(from) {
+        ".md"
+    } else {
+        ""
+    };
     Some(match parent(from) {
         "" => format!("{base}{ext}"),
         dir => format!("{dir}/{base}{ext}"),
@@ -424,4 +438,17 @@ mod tests {
             t.elapsed()
         );
     }
+}
+
+#[test]
+fn secret_names_hide_both_suffixes_and_keep_them_on_rename() {
+    assert_eq!(title("book/Diary.md.enc"), "Diary");
+    assert_eq!(
+        renamed_path("book/Diary.md.enc", "Letters").as_deref(),
+        Some("book/Letters.md.enc")
+    );
+    assert_eq!(
+        renamed_path("book/Diary.EnC", "Letters").as_deref(),
+        Some("book/Letters.EnC")
+    );
 }

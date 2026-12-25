@@ -213,6 +213,16 @@ impl ViewState {
 
     /// The diff of `r`, from the texts that `text` has by hash.
     pub fn show(&mut self, r: &ChangeRecord, text: impl Fn(&str) -> Option<SharedString>) -> Shown {
+        if rnote_core::is_sealed_path(&r.path) {
+            return Shown::Note(
+                if r.new.is_some() {
+                    "Restore this version with its password."
+                } else {
+                    "This version is unavailable."
+                }
+                .into(),
+            );
+        }
         if r.kind == "move" {
             let to = r.path2.as_deref().unwrap_or("?");
             return Shown::Note(format!("Moved from {} to {to}.", r.path));
@@ -454,7 +464,9 @@ fn detail(page: &Page<'_>) -> AnyElement {
     };
     let id = r.id;
     let rollback = page.rollback.clone();
-    let label = if r.group.is_some() {
+    let label = if rnote_core::is_sealed_path(page.note) {
+        "Restore"
+    } else if r.group.is_some() {
         "Rollback rename"
     } else {
         "Rollback"
@@ -482,7 +494,7 @@ fn detail(page: &Page<'_>) -> AnyElement {
         )
         .map(|d| {
             // The engine refuses to roll back a record that is not done.
-            if r.state == "done" {
+            if r.state == "done" && (!rnote_core::is_sealed_path(page.note) || r.new.is_some()) {
                 let act: Act = Rc::new(move |cx| rollback(id, cx));
                 d.child(link(("history-rollback", page.pane), label, act))
             } else {
@@ -708,6 +720,16 @@ mod tests {
             state: "done".into(),
             seq: Some(id),
         }
+    }
+
+    #[test]
+    fn a_secret_version_never_requests_a_text_diff() {
+        let mut r = record(1, "write", Some("a"), Some("b"));
+        r.path = "Diary.md.enc".into();
+        assert!(matches!(
+            ViewState::default().show(&r, |_| panic!("read a diff")),
+            Shown::Note(_)
+        ));
     }
 
     #[test]

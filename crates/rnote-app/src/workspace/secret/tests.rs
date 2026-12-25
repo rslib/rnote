@@ -469,3 +469,98 @@ fn secret_recovery_preserves_utf8_across_the_seal_limit() {
     }
     assert!(joined == text);
 }
+
+#[gpui_kit::test]
+fn closing_a_split_keeps_the_other_secret_and_main(cx: &mut TestAppContext) {
+    let (dir, win, ws) = desk(cx);
+    MainPassword::setup(dir.path(), "first".into()).unwrap();
+    let ed = opened(win, &ws, cx);
+    ws.update(cx, |w, cx| {
+        w.layout.split(Axis::Row);
+        w.layout_changed(cx);
+    });
+    draw(win, cx);
+    draw(win, cx);
+    ws.update(cx, |w, cx| {
+        assert_eq!(w.secrets.open.len(), 2);
+        w.close_tab(cx);
+        assert!(w.secrets.open.values().any(|n| n.view == ed));
+        assert!(w.secrets.main(dir.path()).is_some());
+    });
+}
+
+#[gpui_kit::test]
+fn two_windows_keep_both_secret_edits(cx: &mut TestAppContext) {
+    let (dir, win, ws) = desk(cx);
+    let a = opened(win, &ws, cx);
+    let (other, second) = window_at(dir.path().to_str().unwrap(), cx);
+    second.update(cx, |w, cx| w.open_note(NOTE, cx));
+    draw(other, cx);
+    let b = opened(other, &second, cx);
+    a.update(cx, |e, cx| e.insert("A", cx));
+    b.update(cx, |e, cx| e.insert("B", cx));
+    external(&ws, "Aone\n\ntwo\n", "first", cx);
+    recovered(dir.path(), "Bone\n\ntwo\n");
+    assert!(a.read_with(cx, |e, _| e.text().starts_with('A')));
+}
+
+#[gpui_kit::test]
+fn sleep_counts_and_clock_rollback_cannot_extend_idle(cx: &mut TestAppContext) {
+    let (_dir, win, ws) = desk(cx);
+    opened(win, &ws, cx);
+    ws.update(cx, |w, cx| {
+        w.secrets.idle.as_mut().unwrap().wall -= Duration::from_secs(301);
+        assert!(w.expire_secrets(cx));
+    });
+    draw(win, cx);
+    opened(win, &ws, cx);
+    ws.update(cx, |w, _| {
+        w.secrets.idle.as_mut().unwrap().wall += Duration::from_secs(3600)
+    });
+    cx.executor().advance_clock(Duration::from_secs(301));
+    draw(win, cx);
+    ws.read_with(cx, |w, _| assert!(w.secrets.open.is_empty()));
+}
+
+#[gpui_kit::test]
+fn creation_requires_the_setting_and_setup_is_discarded_at_lock(cx: &mut TestAppContext) {
+    let (_dir, win, ws) = desk(cx);
+    ws.update(cx, |w, cx| {
+        w.new_secret(cx);
+        assert_eq!(w.layout.current(), Some(NOTE));
+        w.vault
+            .update(cx, |v, _| v.config.lock_after_ms = Some(60000));
+        w.new_secret(cx);
+    });
+    draw(win, cx);
+    ws.update(cx, |w, cx| {
+        assert!(w.secrets.form.as_ref().unwrap().setup);
+        w.lock(cx);
+        assert!(w.secrets.form.is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn a_damaged_check_returns_to_setup_without_losing_input(cx: &mut TestAppContext) {
+    let (dir, win, ws) = desk(cx);
+    let path = dir.path().join(".rnote");
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(
+        path.join("secret-check.age"),
+        "-----BEGIN AGE ENCRYPTED FILE-----\nbroken\n-----END AGE ENCRYPTED FILE-----",
+    )
+    .unwrap();
+    ws.update(cx, |w, cx| {
+        w.vault
+            .update(cx, |v, _| v.config.lock_after_ms = Some(300000));
+        w.new_secret(cx)
+    });
+    draw(win, cx);
+    let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    vcx.simulate_input("Private");
+    vcx.simulate_keystrokes("tab tab tab");
+    vcx.simulate_input("first");
+    vcx.simulate_keystrokes("enter");
+    draw(win, cx);
+    ws.read_with(cx, |w, _| assert!(w.secrets.form.as_ref().unwrap().setup));
+}

@@ -11,6 +11,7 @@ name = "rnote"
 path = "src/main.rs"
 
 [dependencies]
+bip39 = { version = "3.0.0", default-features = false }
 caseless = "0.2"
 dhat = { version = "0.3.3", optional = true }
 gpui-kit = { version = "0.13", default-features = false, features = ["gpui-fast", "component", "assets"] }
@@ -27,6 +28,7 @@ serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = "1.0.157"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "sync", "time", "macros", "net", "io-util"] }
+zxcvbn = { version = "3.1.2", default-features = false }
 
 [dev-dependencies]
 age = { version = "0.13", default-features = false, features = ["armor"] }

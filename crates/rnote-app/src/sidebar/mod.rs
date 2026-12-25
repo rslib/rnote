@@ -472,6 +472,12 @@ impl Sidebar {
                 .text_color(fill(if is_open { p.ink } else { p.muted })),
             )
             .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
+            .when(!folder && rnote_core::is_sealed_path(&row.path), |d| {
+                d.child(crate::workspace::lock_icon(
+                    self.workspace.read(cx).is_unlocked(&row.path),
+                    p,
+                ))
+            })
             .when_some(
                 match row.kind {
                     RowKind::Folder { count, .. } => Some(count),

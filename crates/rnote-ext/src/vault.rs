@@ -93,7 +93,7 @@ fn io_err(e: impl std::fmt::Display) -> ExtError {
 
 fn validate_file(path: &str) -> Result<(), ExtError> {
     validate_vault_path(path)?;
-    if rnote_core::is_sealed_path(path) {
+    if path.eq_ignore_ascii_case(".rnote/secret-hints.json") || rnote_core::is_sealed_path(path) {
         return Err(ExtError::Security(
             rnote_client::proto::SEALED_DENIAL.into(),
         ));
@@ -189,4 +189,12 @@ mod tests {
             );
         }
     }
+}
+
+#[test]
+fn hints_are_refused_before_connecting() {
+    assert!(matches!(
+        validate_file(".rnote/secret-hints.json"),
+        Err(ExtError::Security(_))
+    ));
 }

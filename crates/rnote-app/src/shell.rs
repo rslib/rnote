@@ -696,6 +696,11 @@ impl Shell {
         let active = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.with_workspace(cx, Workspace::secret_focus);
+                let enabled = this
+                    .open
+                    .as_ref()
+                    .is_some_and(|o| o.vault.read(cx).config.lock_after_ms.is_some());
+                actions::set_menus(&cx.global::<Saved>().app.clone(), enabled, cx);
             }
             if !window.is_window_active()
                 && let Some(ws) = this.workspace().cloned()
@@ -881,7 +886,13 @@ impl Shell {
         let vault = workspace.read(cx).vault().clone();
         vault.update(cx, |v, cx| v.touch_recent(cx));
         let sidebar = cx.new(|cx| Sidebar::new(vault.clone(), workspace.clone(), cx));
-        let title = cx.observe_in(&vault, window, |_, v, window, cx| {
+        let mut enabled = vault.read(cx).config.lock_after_ms.is_some();
+        let title = cx.observe_in(&vault, window, move |_, v, window, cx| {
+            let now = v.read(cx).config.lock_after_ms.is_some();
+            if now != enabled && window.is_window_active() {
+                actions::set_menus(&cx.global::<Saved>().app.clone(), now, cx);
+            }
+            enabled = now;
             window.set_window_title(&v.read(cx).title());
         });
         let note = cx.observe_in(&workspace, window, |this, w, _, cx| {
@@ -896,7 +907,7 @@ impl Shell {
         let panel_events = cx.subscribe_in(&right_panel, window, Self::on_panel_event);
         window.set_window_title(&vault.read(cx).title());
         let app = cx.global::<Saved>().app.clone();
-        actions::set_menus(&app, cx);
+        actions::set_menus(&app, enabled, cx);
         crate::shot::start(vault.clone(), workspace.clone(), cx);
         self.open = Some(Open {
             vault,
@@ -1396,6 +1407,16 @@ impl Shell {
         let call = self.engine_call(cx);
         let ws = o.workspace.read(cx);
         let mut commands = commands(ws.current().is_some(), ws.ext_commands());
+        if v.config.lock_after_ms.is_some() {
+            commands.insert(
+                1,
+                Command {
+                    name: "New secret note".into(),
+                    key_hint: "".into(),
+                    action: Box::new(actions::NewSecretNote),
+                },
+            );
+        }
         commands.extend(surface_commands(
             ws.ext_pane_specs(),
             !ws.ext_panels(PanelSide::Bottom).is_empty(),
@@ -1740,6 +1761,10 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &NewNote, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.new_note(cx));
+            }))
+            .on_action(cx.listener(|this, _: &actions::NewSecretNote, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, Workspace::new_secret);
             }))
             .on_action(cx.listener(|this, _: &NewBoard, window, cx| {
                 this.close_finder(window, cx);

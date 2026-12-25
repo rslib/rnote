@@ -4439,3 +4439,60 @@ fn secret_typing_and_lock_send_only_armor_with_the_original_password(cx: &mut Te
     assert!(rnote_seal::open(&written, &pass).is_ok_and(|t| *t == "Typed Body"));
     assert!(d.vault.read_with(cx, |v, _| v.carets.is_empty()));
 }
+
+#[gpui_kit::test]
+fn restore_secret_requires_the_old_password_and_writes_fresh_armor(cx: &mut TestAppContext) {
+    let path = "Diary.md.enc";
+    let d = dir_vault(&[], cx);
+    let file = d.root.join(path);
+    let old = crate::secret::seal("old", &"before".into()).unwrap();
+    let now = crate::secret::seal("current", &"after".into()).unwrap();
+    std::fs::write(&file, &now).unwrap();
+    d.vault.update(cx, |v, _| v.took_save(path, now.clone()));
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| {
+        w.open_history(path, None, cx);
+        w.ask_restore(w.layout.focused, path, old.clone().into(), cx);
+    });
+    draw(d.w, cx);
+    for pass in ["after", "before"] {
+        let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+        vcx.simulate_keystrokes("cmd-a");
+        vcx.simulate_input(pass);
+        vcx.simulate_keystrokes("enter");
+        draw(d.w, cx);
+        if pass == "after" {
+            assert!(std::fs::read_to_string(&file).unwrap() == now)
+        }
+    }
+    wait(&d, cx, "restored secret", |_| {
+        std::fs::read_to_string(&file).is_ok_and(|s| s != now && !s.is_empty())
+    });
+    let written = std::fs::read_to_string(file).unwrap();
+    assert!(
+        written != old && rnote_seal::open(&written, &"before".into()).is_ok_and(|s| *s == "old")
+    );
+}
+
+#[gpui_kit::test]
+fn secret_setup_by_keyboard_creates_and_opens_the_note(cx: &mut TestAppContext) {
+    let d = dir_vault(&[], cx);
+    fake_engine(&d, None, cx);
+    d.vault
+        .update(cx, |v, _| v.config.lock_after_ms = Some(300000));
+    d.ws.update(cx, |w, cx| w.new_secret(cx));
+    draw(d.w, cx);
+    let pass = "cedar-orbit-biscuit-meadow";
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    vcx.simulate_input("Diary");
+    vcx.simulate_keystrokes("tab");
+    vcx.simulate_input(pass);
+    vcx.simulate_keystrokes("tab tab tab");
+    vcx.simulate_input(pass);
+    vcx.simulate_keystrokes("enter");
+    wait(&d, cx, "created secret", |cx| {
+        d.ws.read_with(cx, |w, _| w.is_unlocked("Diary.md.enc"))
+    });
+    let written = std::fs::read_to_string(d.root.join("Diary.md.enc")).unwrap();
+    assert!(rnote_seal::open(&written, &pass.into()).is_ok_and(|t| t.is_empty()));
+}

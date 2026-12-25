@@ -12,6 +12,7 @@ gpui_kit::actions!(
     [
         Quit,
         NewNote,
+        NewSecretNote,
         NewBoard,
         ImportBoard,
         OpenVault,
@@ -212,7 +213,7 @@ fn ext_binding(spec: &KeyBindingSpec, cx: &App) -> Option<KeyBinding> {
 }
 
 /// Sets the menu bar. Call it again when the recent list changes.
-pub fn set_menus(state: &AppState, cx: &mut App) {
+pub fn set_menus(state: &AppState, secrets: bool, cx: &mut App) {
     let recent = state.recent.iter().enumerate().map(|(i, p)| {
         let name = p.trim_end_matches('/').rsplit('/').next().unwrap_or(p);
         MenuItem::action(name.to_string(), OpenRecent(i))
@@ -223,17 +224,20 @@ pub fn set_menus(state: &AppState, cx: &mut App) {
             MenuItem::separator(),
             MenuItem::action("Quit rnote", Quit),
         ]),
-        Menu::new("File").items([
-            MenuItem::action("New Note", NewNote),
-            MenuItem::action("New Board", NewBoard),
-            MenuItem::action("Import Canvas or Excalidraw", ImportBoard),
-            MenuItem::action("Open Daily Note", OpenDailyNote),
-            MenuItem::action("Insert Template", InsertTemplate),
-            MenuItem::action("Open Vault...", OpenVault),
-            MenuItem::submenu(Menu::new("Open Recent").items(recent)),
-            MenuItem::separator(),
-            MenuItem::action("Close Tab", CloseTab),
-        ]),
+        Menu::new("File").items(
+            std::iter::once(MenuItem::action("New Note", NewNote))
+                .chain(secrets.then(|| MenuItem::action("New secret note", NewSecretNote)))
+                .chain([
+                    MenuItem::action("New Board", NewBoard),
+                    MenuItem::action("Import Canvas or Excalidraw", ImportBoard),
+                    MenuItem::action("Open Daily Note", OpenDailyNote),
+                    MenuItem::action("Insert Template", InsertTemplate),
+                    MenuItem::action("Open Vault...", OpenVault),
+                    MenuItem::submenu(Menu::new("Open Recent").items(recent)),
+                    MenuItem::separator(),
+                    MenuItem::action("Close Tab", CloseTab),
+                ]),
+        ),
         Menu::new("View").items([
             MenuItem::action("Toggle Sidebar", ToggleSidebar),
             MenuItem::action("Toggle Right Panel", ToggleRightPanel),

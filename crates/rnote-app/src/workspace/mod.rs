@@ -9,6 +9,7 @@ pub mod layout;
 mod papers;
 mod scripts;
 mod secret;
+pub(crate) use secret::lock_icon;
 pub(crate) mod vault_files;
 #[cfg(test)]
 pub(crate) mod windows;
@@ -1055,6 +1056,7 @@ impl Workspace {
                 }
                 match change {
                     PathChange::Moved(from, to) => {
+                        self.rekey_secrets(from, to, cx);
                         self.rekey_boards(from, to, cx);
                         self.drop_pdfs(from, cx);
                         let dir = format!("{to}/");
@@ -1243,7 +1245,9 @@ impl Workspace {
     pub fn open_current_history(&mut self, cx: &mut Context<Self>) {
         match self.layout.current().map(str::to_string) {
             Some(p) if history_view::is_history_tab(&p) => {}
-            Some(p) if is_note_path(&p) => self.open_history(&p, None, cx),
+            Some(p) if is_note_path(&p) || rnote_core::is_sealed_path(&p) => {
+                self.open_history(&p, None, cx)
+            }
             _ => self.set_notice("Open a note to see its history.".into(), cx),
         }
     }
@@ -4928,6 +4932,10 @@ impl Workspace {
                             .border_b(px(UNDERLINE))
                             .border_color(line)
                     })
+                    .when(
+                        path == secret::NEW || rnote_core::is_sealed_path(path),
+                        |d| d.child(lock_icon(self.is_unlocked(path), p).mr(px(6.))),
+                    )
                     .child(
                         div()
                             .debug_selector(move || format!("tab-title-{id}-{i}"))
@@ -5030,6 +5038,19 @@ impl Workspace {
                     .gap(px(TAB_GAP))
                     .children(tabs),
             )
+            .when(v.is_some_and(|v| self.secret_open(v)), |d| {
+                d.child(
+                    div()
+                        .id(("lock", key))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .hover(|d| d.underline())
+                        .child("Lock now")
+                        .on_click(cx.listener(|w, _, _, cx| w.lock_windows(cx))),
+                )
+            })
             .when(dot, |d| {
                 d.child(
                     div()
@@ -5450,8 +5471,12 @@ impl Workspace {
         v: &PaneView,
         note: &str,
         f: &Frame,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(page) = self.restore_page(v, note, f.p, window, cx) {
+            return page;
+        }
         let records = self
             .vault
             .update(cx, |vault, cx| vault.history_of(note, cx));
@@ -5463,6 +5488,7 @@ impl Workspace {
                 let vault = self.vault.read(cx);
                 r.parent
                     .iter()
+                    .filter(|_| !rnote_core::is_sealed_path(note))
                     .chain(r.new.iter())
                     .filter(|h| vault.text_of(h).is_none())
                     .cloned()
@@ -5500,7 +5526,24 @@ impl Workspace {
         };
         let rollback = {
             let vault = self.vault.clone();
-            Rc::new(move |id, cx: &mut App| vault.update(cx, |v, cx| v.rollback(id, cx)))
+            let note = note.to_owned();
+            let pane = v.id;
+            let ws = cx.weak_entity();
+            let hash = picked.as_ref().and_then(|(r, _)| r.new.clone());
+            Rc::new(move |id, cx: &mut App| {
+                if rnote_core::is_sealed_path(&note) {
+                    ws.update(cx, |w, cx| {
+                        if let Some(armor) = hash.as_ref().and_then(|h| vault.read(cx).text_of(h)) {
+                            w.ask_restore(pane, &note, armor, cx)
+                        } else {
+                            w.set_notice("This version is unavailable.".into(), cx)
+                        }
+                    })
+                    .ok();
+                } else {
+                    vault.update(cx, |v, cx| v.rollback(id, cx))
+                }
+            })
         };
         history_view::render(history_view::Page {
             pane: v.id as usize,
@@ -5605,7 +5648,9 @@ impl Workspace {
             self.pending_caret.remove(&id);
         }
         let page = Page::new(v.width, BODY_PX, f.split);
-        let body = if let Some(path) = v.tabs.get(v.active).filter(|p| is_ext_pane_tab(p)) {
+        let body = if v.tabs.get(v.active).is_some_and(|p| p == secret::NEW) {
+            self.creation_page(v, p, window, cx)
+        } else if let Some(path) = v.tabs.get(v.active).filter(|p| is_ext_pane_tab(p)) {
             self.ext_pane(v, path, p, window, cx)
         } else if v.tabs.get(v.active).is_some_and(|p| is_graph_tab(p)) {
             self.graph_pane(v, window, cx)
@@ -5643,7 +5688,7 @@ impl Workspace {
             .get(v.active)
             .and_then(|t| history_view::note_path_of(t))
         {
-            self.history_page(v, note, f, cx)
+            self.history_page(v, note, f, window, cx)
         } else if let Some(path) = v
             .tabs
             .get(v.active)

@@ -1817,6 +1817,19 @@ impl Vault {
         });
         cx.spawn(async move |this, cx| {
             let r = create.await;
+            if r.is_ok() && rnote_core::is_sealed_path(&path) {
+                let read = this
+                    .update(cx, |v, _| v.call::<Read>(Op::Read { path: path.clone() }))
+                    .ok()?;
+                if !read.await.is_ok_and(|n| n.text == text) {
+                    this.update(cx, |v, cx| {
+                        v.refresh_tree(cx);
+                        v.fail("The note was created but could not be verified.".into(), cx);
+                    })
+                    .ok();
+                    return None;
+                }
+            }
             this.update(cx, |v, cx| match r {
                 Ok(w) => {
                     let listed = !rnote_pdf::is_highlights_sidecar(&path);
@@ -1825,8 +1838,12 @@ impl Vault {
                         v.tree_rev += 1;
                     }
                     let hash = w.hash.unwrap_or_default();
-                    v.notes
-                        .insert(path.clone(), NoteBody::Text(text.into(), hash.into()));
+                    let body = if rnote_core::is_sealed_path(&path) {
+                        NoteBody::Sealed(text.into(), hash.into())
+                    } else {
+                        NoteBody::Text(text.into(), hash.into())
+                    };
+                    v.notes.insert(path.clone(), body);
                     v.content_rev += 1;
                     v.refresh_tree(cx);
                     Some(path)
@@ -1907,6 +1924,9 @@ impl Vault {
     /// Follows a move in the loaded notes and the tree, and tells the windows. A read
     /// of the old path is dropped; with `read` an open note is read at the new path.
     fn moved(&mut self, from: &str, to: &str, read: bool, cx: &mut Context<Self>) {
+        if crate::secret::move_hint(std::path::Path::new(&self.path), from, Some(to)).is_err() {
+            self.fail("Could not move the password hint.".into(), cx);
+        }
         cx.emit(VaultEvent::Path(PathChange::Moved(
             from.to_string(),
             to.to_string(),
@@ -2010,6 +2030,9 @@ impl Vault {
     /// Drops a deleted note from the loaded notes and the tree, and tells the windows.
     /// Its editors go with their tabs; one with unsaved edits keeps them.
     fn forget(&mut self, path: &str, cx: &mut Context<Self>) {
+        if crate::secret::move_hint(std::path::Path::new(&self.path), path, None).is_err() {
+            self.fail("Could not remove the password hint.".into(), cx);
+        }
         cx.emit(VaultEvent::Path(PathChange::Deleted(path.to_string())));
         self.reads.forget(path);
         self.notes.remove(path);

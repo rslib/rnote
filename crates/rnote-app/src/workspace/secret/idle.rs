@@ -3,6 +3,7 @@ use std::time::Instant;
 
 pub(super) struct Idle {
     last: Instant,
+    pub(super) wall: std::time::SystemTime,
     _timer: Task<()>,
     #[cfg(target_os = "macos")]
     pub(super) screen: mac::Screen,
@@ -11,7 +12,7 @@ pub(super) struct Idle {
 }
 
 impl Workspace {
-    pub(super) fn lock_windows(&mut self, cx: &mut Context<Self>) {
+    pub(in crate::workspace) fn lock_windows(&mut self, cx: &mut Context<Self>) {
         let others = self
             .vault
             .read(cx)
@@ -33,6 +34,7 @@ impl Workspace {
         if self.expire_secrets(cx) {
             cx.stop_propagation();
         } else if let Some(idle) = &mut self.secrets.idle {
+            idle.wall = std::time::SystemTime::now();
             idle.last = cx.background_executor().now();
         }
     }
@@ -55,7 +57,8 @@ impl Workspace {
         Duration::from_millis(ms).saturating_sub(
             cx.background_executor()
                 .now()
-                .saturating_duration_since(idle.last),
+                .saturating_duration_since(idle.last)
+                .max(idle.wall.elapsed().unwrap_or_default()),
         )
     }
 
@@ -74,6 +77,7 @@ impl Workspace {
         #[cfg(target_os = "macos")]
         let weak = cx.weak_entity();
         self.secrets.idle = Some(Idle {
+            wall: std::time::SystemTime::now(),
             last: cx.background_executor().now(),
             #[cfg(target_os = "macos")]
             screen: mac::Screen::new(cx),

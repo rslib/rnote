@@ -42,9 +42,15 @@ pub struct MainPassword {
 
 impl MainPassword {
     pub(crate) fn verify(root: &Path, password: SecretString) -> Option<Self> {
-        let check = read_check(root)?;
-        serial(|| rnote_seal::open(&check, &password)).ok()?;
-        Some(Self { check, password })
+        Self::checked(read_check(root)?, password).ok()
+    }
+
+    pub(crate) fn checked(
+        check: String,
+        password: SecretString,
+    ) -> Result<Self, rnote_seal::Error> {
+        serial(|| rnote_seal::open(&check, &password))?;
+        Ok(Self { check, password })
     }
 
     pub(crate) fn current(&self, root: &Path) -> Option<SecretString> {
@@ -53,15 +59,25 @@ impl MainPassword {
 
     /// Run on a worker after the owner confirms setup.
     pub fn setup(root: &Path, password: SecretString) -> Result<Self, &'static str> {
+        let main = Self::prepare(password)?;
+        main.install(root)?;
+        Ok(main)
+    }
+
+    pub(crate) fn prepare(password: SecretString) -> Result<Self, &'static str> {
         let error = "Could not set up the main password.";
         let random = format!("{:032x}", rand::random::<u128>());
         let check = serial(|| seal(&random, &password)).map_err(|_| error)?;
+        Ok(Self { check, password })
+    }
+
+    pub(crate) fn install(&self, root: &Path) -> Result<(), &'static str> {
+        let error = "Could not set up the main password.";
         let dir = open_rnote_dir_nofollow(root, true)
             .map_err(|_| error)?
             .ok_or(error)?;
-        write_file_atomic_in_dir(&dir, CHECK, "secret-check", check.as_bytes())
-            .map_err(|_| error)?;
-        Ok(Self { check, password })
+        write_file_atomic_in_dir(&dir, CHECK, "secret-check", self.check.as_bytes())
+            .map_err(|_| error)
     }
 
     /// Run on a worker with the same vault root used at setup.
@@ -73,4 +89,98 @@ impl MainPassword {
             seal(text, &password).map_err(|_| "Could not encrypt the note.")
         })
     }
+}
+
+#[test]
+fn hints_are_public_short_and_follow_a_note() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    for bad in ["DOGS", "red\nblue", "note-Dogs", "second", &"x".repeat(101)] {
+        assert!(!valid_hint("note-Dogs-second", bad));
+    }
+    assert!(!valid_hint("abc", "abc"));
+    assert!(valid_hint("abc-def", "abc"));
+    assert!(valid_hint("abc-def", &"a".repeat(100)));
+    set_hint(root, None, "main").unwrap();
+    set_hint(root, Some("a.enc"), "own").unwrap();
+    move_hint(root, "a.enc", Some("b.enc")).unwrap();
+    assert_eq!(hint(root, "b.enc").as_deref(), Some("own"));
+    assert_eq!(hint(root, "a.enc").as_deref(), Some("main"));
+    move_hint(root, "b.enc", None).unwrap();
+    assert_eq!(hint(root, "b.enc").as_deref(), Some("main"));
+}
+
+const HINTS: &str = "secret-hints.json";
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+struct Hints {
+    main: Option<String>,
+    notes: std::collections::BTreeMap<String, String>,
+}
+
+pub(crate) fn valid_hint(password: &str, hint: &str) -> bool {
+    if hint.chars().count() > 100 || hint.contains(['\n', '\r', '\u{2028}', '\u{2029}']) {
+        return false;
+    }
+    let hint = hint.to_lowercase();
+    let pass = password.to_lowercase();
+    (pass.is_empty() || !hint.contains(&pass))
+        && !pass
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|word| word.chars().count() >= 4 && hint.contains(word))
+}
+
+fn read_hints(root: &Path) -> Result<Hints, ()> {
+    let Some(dir) = open_rnote_dir_nofollow(root, false).map_err(|_| ())? else {
+        return Ok(Hints::default());
+    };
+    let Some(bytes) = read_file_capped_in_dir(&dir, HINTS, HINTS, 1 << 20).map_err(|_| ())? else {
+        return Ok(Hints::default());
+    };
+    serde_json::from_slice(&bytes).map_err(|_| ())
+}
+
+pub(crate) fn hint(root: &Path, path: &str) -> Option<String> {
+    let mut hints = read_hints(root).ok()?;
+    hints
+        .notes
+        .remove(path)
+        .or(hints.main)
+        .filter(|h| !h.is_empty() && valid_hint("", h))
+}
+
+fn write_hints(root: &Path, hints: Hints) -> Result<(), ()> {
+    let dir = open_rnote_dir_nofollow(root, true)
+        .map_err(|_| ())?
+        .ok_or(())?;
+    let bytes = serde_json::to_vec(&hints).map_err(|_| ())?;
+    if bytes.len() > 1 << 20 {
+        return Err(());
+    }
+    write_file_atomic_in_dir(&dir, HINTS, "secret-hints", &bytes).map_err(|_| ())
+}
+
+pub(crate) fn set_hint(root: &Path, path: Option<&str>, hint: &str) -> Result<(), ()> {
+    let mut hints = read_hints(root)?;
+    if let Some(path) = path {
+        hints.notes.insert(path.into(), hint.into());
+    } else {
+        hints.main = (!hint.is_empty()).then(|| hint.into());
+    }
+    write_hints(root, hints)
+}
+
+pub(crate) fn move_hint(root: &Path, from: &str, to: Option<&str>) -> Result<(), ()> {
+    if !rnote_core::is_sealed_path(from) {
+        return Ok(());
+    }
+    let mut hints = read_hints(root)?;
+    let Some(text) = hints.notes.remove(from) else {
+        return Ok(());
+    };
+    if let Some(to) = to {
+        hints.notes.insert(to.into(), text);
+    }
+    write_hints(root, hints)
 }
