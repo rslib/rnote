@@ -35,7 +35,14 @@ pub(super) fn fence(armor: &str, hint: &str) -> String {
 }
 
 impl Workspace {
+    pub(crate) fn encrypts(&self, cx: &App) -> bool {
+        self.vault.read(cx).config.lock_after_ms.is_some()
+    }
+
     pub(crate) fn make_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.encrypts(cx) {
+            return;
+        }
         let Some(path) = self.current() else { return };
         if let Some(parent) = self
             .focused_editor()

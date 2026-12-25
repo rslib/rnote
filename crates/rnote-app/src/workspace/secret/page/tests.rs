@@ -828,3 +828,16 @@ fn change_main_includes_clear_and_nested_parts(cx: &mut gpui_kit::TestAppContext
         });
     }
 }
+
+#[test]
+fn a_change_counts_only_notes_with_something_secret() {
+    let d = tempfile::tempdir().unwrap();
+    let armor = seal("text", &"old".into()).unwrap();
+    std::fs::write(d.path().join("plain.md"), "```secret\nnot armor\n```").unwrap();
+    std::fs::write(d.path().join("part.md"), format!("```secret\n{armor}```")).unwrap();
+    let all = ["plain.md", "part.md", "whole.md.enc", "gone.md"].map(String::from);
+    assert_eq!(
+        rotate::with_secrets(d.path(), all.to_vec()),
+        ["part.md", "whole.md.enc", "gone.md"]
+    );
+}

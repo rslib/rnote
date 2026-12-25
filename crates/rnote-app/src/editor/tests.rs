@@ -5894,3 +5894,39 @@ fn a_mib_with_twenty_parts_opens_without_unlocking(cx: &mut TestAppContext) {
     assert!(cx.update(|_, cx| view.read(cx).live_part.is_none()));
     assert!(start.elapsed() < Duration::from_secs(5));
 }
+
+#[gpui_kit::test]
+fn typing_beside_a_part_starts_a_line_of_its_own(cx: &mut TestAppContext) {
+    let fence = format!(
+        "```secret\n{}```",
+        include_str!("../../../rnote-seal/tests/armor_scrypt.txt")
+    );
+    let caret = |view: &Entity<EditorView>, cx: &mut VisualTestContext, at: usize| {
+        cx.update(|_, cx| {
+            view.update(cx, |e, cx| {
+                e.editor
+                    .set_selections(Selections::new(vec![Selection::cursor(at)]));
+                cx.notify();
+            })
+        });
+        draw(cx);
+    };
+    for typed in ["ab", "(b", "\nb"] {
+        for after in [true, false] {
+            let (view, cx) = open(cx, &fence);
+            caret(&view, cx, if after { fence.len() } else { 0 });
+            for c in typed.chars() {
+                if c == '\n' {
+                    cx.simulate_keystrokes("enter");
+                } else {
+                    cx.simulate_input(&c.to_string());
+                }
+            }
+            let now = text(&view, cx);
+            let rest = now.replace(&fence, "");
+            assert_eq!(rnote_core::secret_parts(&now).len(), 1, "{typed:?} {after}");
+            assert_eq!(now.starts_with(&fence), after);
+            assert_eq!(rest.trim(), typed.trim());
+        }
+    }
+}

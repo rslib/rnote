@@ -488,6 +488,7 @@ pub struct EditorView {
     pub(crate) part_room: Option<(usize, u32)>,
     pub(crate) live_part: Option<Entity<EditorView>>,
     pub(crate) inside_part: bool,
+    can_make_part: bool,
     new_part: Option<usize>,
     pub(crate) make_line: Option<(usize, u32, Decor)>,
     part_lines: HashMap<usize, Range<usize>>,
@@ -621,6 +622,7 @@ impl EditorView {
             part_room: None,
             live_part: None,
             inside_part: false,
+            can_make_part: false,
             new_part: None,
             make_line: None,
             part_lines: HashMap::new(),
@@ -2596,6 +2598,43 @@ impl EditorView {
         out
     }
 
+    fn part_ranges(&self) -> Vec<Range<usize>> {
+        if self.part_lines.is_empty() {
+            vec![]
+        } else if self.verbatim.is_none() {
+            rnote_core::secret_parts(&self.text())
+                .into_iter()
+                .map(|p| p.range)
+                .collect()
+        } else {
+            self.part_lines.values().cloned().collect()
+        }
+    }
+
+    /// The caret when it stands right before or right after a secret part, and which.
+    fn part_edge(&self) -> Option<(usize, bool)> {
+        let at = self.single_selection().filter(|r| r.is_empty())?.start;
+        self.part_ranges().iter().find_map(|r| {
+            (at == r.start || at == r.end).then_some((at, at == r.end && at != r.start))
+        })
+    }
+
+    /// Types `text` on a line of its own above or below the part at the caret.
+    fn type_beside_part(&mut self, text: &str, now: Instant) -> Option<Vec<Replace>> {
+        let (at, after) = self.part_edge().filter(|_| !text.is_empty())?;
+        let (text, caret) = match (after, text) {
+            (true, "\n") => ("\n".to_string(), at + 1),
+            (true, _) => (format!("\n{text}"), at + 1 + text.len()),
+            (false, "\n") => ("\n".to_string(), at),
+            (false, _) => (format!("{text}\n"), at + text.len()),
+        };
+        let plan = vec![(at..at, text.len())];
+        let select = Selections::new(vec![Selection::cursor(caret)]);
+        self.editor
+            .apply_edits(vec![(at..at, text)], Some(select), now)
+            .then_some(plan)
+    }
+
     /// Runs `f`, an edit of the editor, and gives `plan`, the replaces it made (from
     /// `planned_edits` before `f`), or `None` when it changed nothing.
     fn edit_with(
@@ -2610,14 +2649,7 @@ impl EditorView {
                     !covers && r.start <= part.end && part.start <= r.end
                 })
             };
-            if self.verbatim.is_none() {
-                if rnote_core::secret_parts(&self.text())
-                    .iter()
-                    .any(|part| cuts(&part.range))
-                {
-                    return None;
-                }
-            } else if self.part_lines.values().any(cuts) {
+            if self.part_ranges().iter().any(cuts) {
                 return None;
             }
         }
@@ -2974,6 +3006,9 @@ impl EditorView {
 
     /// Enter: continues or leaves a list, task or quote, else breaks the line.
     fn enter_edit(&mut self, now: Instant) -> Option<Vec<Replace>> {
+        if self.part_edge().is_some() {
+            return self.type_beside_part("\n", now);
+        }
         let Some((at, _, start, line)) = self.caret_in_prose() else {
             let plan = self.planned_edits(None, 1);
             return self.edit_with(plan, |ed| ed.insert("\n", now));
@@ -3189,7 +3224,7 @@ impl EditorView {
                     })
                     .collect();
                 let q = trigger.query.to_lowercase();
-                if self.part_host.is_some() && "secret".contains(&q) {
+                if self.can_make_part && "secret".contains(&q) {
                     items.push(CompletionItem {
                         label: "Secret".into(),
                         insert: String::new(),
@@ -3584,6 +3619,9 @@ impl EditorView {
             res
         };
         let insert = |this: &mut Self, text: &str| {
+            if this.part_edge().is_some() {
+                return this.type_beside_part(text, now);
+            }
             let plan = this.planned_edits(None, text.len());
             this.edit_with(plan, |ed| ed.insert(text, now))
         };
@@ -4541,8 +4579,13 @@ impl EditorView {
         self.clamp_selections();
         self.marked = None;
         let now = self.now(cx);
-        let plan = self.planned_edits(None, text.len());
-        match self.edit_with(plan, |ed| ed.insert(text, now)) {
+        let edits = if self.part_edge().is_some() {
+            self.type_beside_part(text, now)
+        } else {
+            let plan = self.planned_edits(None, text.len());
+            self.edit_with(plan, |ed| ed.insert(text, now))
+        };
+        match edits {
             Some(edits) => self.after_edit(&edits, cx),
             None => self.after_move(cx),
         }
@@ -4602,7 +4645,11 @@ impl EntityInputHandler for EditorView {
         {
             return;
         }
-        if target.is_none() && self.marked.is_none() && text.len() == 1 && self.type_pair(text, cx)
+        if target.is_none()
+            && self.marked.is_none()
+            && text.len() == 1
+            && self.part_edge().is_none()
+            && self.type_pair(text, cx)
         {
             return;
         }
@@ -4702,6 +4749,11 @@ impl EntityInputHandler for EditorView {
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
+        self.can_make_part = self
+            .part_host
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .is_some_and(|w| w.read(cx).encrypts(cx));
         if let (Some(at), Some(host)) = (self.new_part.take(), self.part_host.clone()) {
             let parent = view.clone();
             let generation = self.edit_gen;
@@ -4871,12 +4923,19 @@ impl Render for EditorView {
             )
             .children(field)
             .children(popup);
-        if let Some(host) = self.part_host.clone() {
+        if let Some(host) = self.part_host.clone().filter(|_| self.can_make_part) {
             body.context_menu(move |menu, window, cx| {
                 let host = host.clone();
                 let editor = menu_view.clone();
                 let at = editor.read(cx).hit(window.mouse_position(), false);
-                menu.item(
+                let copied = editor.read(cx).editor.copy();
+                let copier = editor.clone();
+                menu.when(!copied.is_empty(), |m| {
+                    m.item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
+                        copier.update(cx, |e, cx| e.write_clip(copied.clone(), cx))
+                    }))
+                })
+                .item(
                     PopupMenuItem::new("Make secret").on_click(move |_, window, cx| {
                         host.update(cx, |w, cx| w.make_at(editor.clone(), at, window, cx))
                             .ok();

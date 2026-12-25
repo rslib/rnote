@@ -2,6 +2,16 @@ use super::*;
 use crate::secret::{read_check, replace_hint};
 use crate::workspace::secret::convert::{OTHER_PASSWORD, PART_PASSWORD, SAME_PASSWORD};
 
+/// Leaves out each clear note that has no secret part.
+pub(super) fn with_secrets(root: &std::path::Path, mut paths: Vec<String>) -> Vec<String> {
+    paths.retain(|p| {
+        rnote_core::is_sealed_path(p)
+            || std::fs::read_to_string(root.join(p))
+                .map_or(true, |text| !rnote_core::secret_parts(&text).is_empty())
+    });
+    paths
+}
+
 #[derive(Default)]
 pub(in crate::workspace::secret) struct Rotation {
     pub(super) done: usize,
@@ -311,6 +321,11 @@ impl Workspace {
                         .map(str::to_owned)
                         .collect::<Vec<_>>()
                 });
+                let folder = root.clone();
+                let paths = cx
+                    .background_executor()
+                    .spawn(async move { with_secrets(&folder, paths) })
+                    .await;
                 let mut changed = Vec::new();
                 this.update(cx, |w, cx| {
                     if active(w)
@@ -378,11 +393,7 @@ impl Workspace {
                             r.done += 1;
                             match outcome {
                                 Err(reason) => r.skipped.push((path, reason)),
-                                Ok((hash, skips)) => {
-                                    if hash.is_none() && skips == 0 {
-                                        r.done -= 1;
-                                        r.total -= 1;
-                                    }
+                                Ok((_, skips)) => {
                                     for _ in 0..skips {
                                         r.skipped.push((path.clone(), PART_PASSWORD));
                                     }

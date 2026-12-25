@@ -59,32 +59,23 @@ If the file changes or the target exists, check both before retrying.
 ## Lock one part of a note
 
 1. Right-click a block or selected text and choose **Make secret**.
-   You can also use Cmd+K.
-   To start with an empty part, type `/secret` and press Enter.
+   For an empty part, type `/secret` and press Enter.
 2. Choose **Main password** or **Its own**.
-   In a secret note, you can use **Note password**.
-   Enter a new password twice.
-3. Use **Add a hint** if needed.
-   Anyone who can read the note can read the hint.
-4. Select **Make secret**.
-   **This deletes older local versions of the whole note.**
-   Undo cannot restore the clear text.
+   In a secret note, the first choice is **Note password**.
+3. Select **Make secret**.
+   **This deletes older local versions of the whole note**, and undo cannot restore the clear text.
 
-Edit the part beside the thin line.
-The app saves after about three seconds and when you select **Close**.
-Opening another part in this vault closes the first.
-Select **Secret** and enter the password each time, even inside an unlocked note.
-A wrong try shows the hint.
+The app saves the part about three seconds after an edit and when you select **Close**.
+Opening another part closes the first.
+A part asks for its password each time, even inside an unlocked note.
 
-Select **Change password** in the open row to change only that part.
-Changing a note password also changes parts that use it.
-**Change main password** and **Move everything** include parts in ordinary notes.
-Check the list of skipped parts by note name.
-Select **Remove the lock** to put the text back in the note.
+**Change password** in the open row changes only that part.
+A new note password or main password also changes the parts that use the old one.
+Check the list of skipped parts.
+**Remove the lock** puts the text back in the note.
 
-Agents and scripts that can read the note see the hint and encrypted text.
-They can try password guesses offline.
-If another edit replaces the part, check the [recovery copy](#use-a-recovery-copy).
+Agents and scripts see the hint and the encrypted text, so they can guess passwords offline.
+If another edit replaces an open part, check the [recovery copy](#use-a-recovery-copy).
 
 ## Change a password
 

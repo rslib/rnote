@@ -77,6 +77,8 @@ fn make_secret_clears_both_undo_stacks(cx: &mut TestAppContext) {
     let d = dir_vault(&[("A.md", "rareword")], cx);
     std::fs::write(d.root.join("A.md"), "rareword").unwrap();
     fake_engine(&d, None, cx);
+    d.vault
+        .update(cx, |v, _| v.config.lock_after_ms = Some(300000));
     d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
     draw(d.w, cx);
     let previous = d.ws.read_with(cx, |w, _| w.focused_editor().unwrap());
@@ -121,6 +123,8 @@ fn slash_secret_asks_before_the_empty_part(cx: &mut TestAppContext) {
     let d = dir_vault(&[("A.md", "")], cx);
     std::fs::write(d.root.join("A.md"), "").unwrap();
     fake_engine(&d, None, cx);
+    d.vault
+        .update(cx, |v, _| v.config.lock_after_ms = Some(300000));
     d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
     draw(d.w, cx);
     let parent = d.ws.read_with(cx, |w, _| w.focused_editor().unwrap());
@@ -369,4 +373,24 @@ fn a_secret_note_asks_for_each_part_and_saves_both_layers(cx: &mut TestAppContex
                 .is_ok_and(|t| *t == "edited")
         );
     }
+}
+
+#[gpui_kit::test]
+fn without_encryption_no_way_to_make_a_part_shows(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "text")], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let parent = d.ws.read_with(cx, |w, _| w.focused_editor().unwrap());
+    d.w.update(cx, |_, window, cx| {
+        d.ws.update(cx, |w, cx| w.make_secret(window, cx));
+        window.focus(&parent.focus_handle(cx), cx)
+    })
+    .unwrap();
+    let mut vcx = gpui_kit::VisualTestContext::from_window(d.w.into(), cx);
+    vcx.simulate_keystrokes("enter");
+    vcx.simulate_input("/secret");
+    vcx.simulate_keystrokes("enter");
+    draw(d.w, cx);
+    d.ws.read_with(cx, |w, _| assert!(w.secrets.make.is_none()));
+    assert!(parent.read_with(cx, |e, _| e.text().contains("/secret")));
 }
