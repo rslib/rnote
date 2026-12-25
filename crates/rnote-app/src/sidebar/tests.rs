@@ -5,7 +5,7 @@ use gpui_kit::{TestAppContext, VisualTestContext};
 use super::*;
 use crate::engine::Engine;
 use crate::state::Saved;
-use crate::theme::{Palette, ThemeConfig};
+use crate::theme::Look;
 use crate::vault::EngineHandle;
 use rnote_client::proto::ChangeRecord;
 
@@ -20,11 +20,7 @@ fn setup(
     let data = tempfile::tempdir().unwrap().keep();
     cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.set_global(Look {
-            config: ThemeConfig::default(),
-            dark_window: false,
-            palette: Palette::LIGHT,
-        });
+        cx.set_global(Look::default());
         cx.set_global(Saved::load_from(data));
         cx.set_global(EngineHandle(Arc::new(Engine::new().unwrap())));
     });

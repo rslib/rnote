@@ -9,6 +9,7 @@ use rnote_ext::{
     HttpRequest, HttpResponse, KeyBindingSpec, ModuleSource, NoopHost, PaneSpec, PanelSide,
     PanelSpec, PointerEvent, RNOTE_DTS, StatusAlign, StatusSpec, SurfaceKind, UiNode, VaultConfig,
     WorkspaceAction, strip_typescript_module,
+    theme::{BASES, Kind, Setting, SizeName, TABLE, ThemeCall, ThemeValues},
 };
 use serde_json::{Value, json};
 
@@ -217,6 +218,15 @@ export default config(function* () {
     assert_eq!(done, CustomBlockOutput::Text("done".into()));
 }
 
+fn theme_call(line: u32, values: serde_json::Value) -> ThemeCall {
+    ThemeCall {
+        at: format!("__entry__.ts:{line}"),
+        global: false,
+        values,
+        problem: None,
+    }
+}
+
 #[tokio::test]
 async fn all_app_hooks_execute_and_return_typed_values() {
     let host = Arc::new(MockHost::default());
@@ -227,8 +237,9 @@ import { attachments, command, config, daily, key, on, slash, templates, theme, 
 export default config(function* () {
   yield* key("cmd-k", "new-note");
   yield* key("cmd-k", "ext:hello", { when: "editor" });
-  yield* theme({ paper: "#101010", accent: "#000000" });
-  yield* theme((input) => ({ accent: input.mode === "dark" ? "#ff9900" : "#0055ff" }));
+  yield* theme({ dark: { page: "#101010" } });
+  yield* theme((input) => ({ [input.mode]: { accent: input.palette.page } }));
+  yield* theme(() => {});
   yield* daily({ dir: "./journal/", format: "YYYY" });
   yield* daily({ format: "YYYY-MM" });
   yield* templates("tpl");
@@ -258,12 +269,15 @@ export default config(function* () {
     assert_eq!(m.hooks, vec!["note.before_save"]);
 
     let theme = rt
-        .eval_theme("dark", json!({ "bg": "#111" }))
+        .eval_theme("dark", json!({ "page": "#111111" }))
         .await
         .unwrap();
     assert_eq!(
         theme,
-        Some(json!({ "paper": "#101010", "accent": "#ff9900" }))
+        [
+            theme_call(7, json!({ "dark": { "page": "#101010" } })),
+            theme_call(8, json!({ "dark": { "accent": "#111111" } })),
+        ]
     );
     let settings = VaultConfig {
         daily_dir: "journal".into(),
@@ -352,7 +366,7 @@ async fn stage_then_swap_preserves_previous_config_on_error() {
 import { block, command, config, theme } from "rnote";
 
 export default config(function* () {
-  yield* theme(() => ({ accent: "#123456" }));
+  yield* theme(() => ({ base: "Ocean" }));
   yield* command("ping", () => {});
   yield* block("good", () => "v1");
 });
@@ -384,7 +398,7 @@ export default config(function* () {
     assert_eq!(out, CustomBlockOutput::Text("v1".into()));
     assert_eq!(
         rt.eval_theme("light", json!({})).await.unwrap(),
-        Some(json!({ "accent": "#123456" }))
+        [theme_call(5, json!({ "base": "Ocean" }))]
     );
 }
 
@@ -745,6 +759,7 @@ export default function* () {
         .into(),
         base_dir: None,
         files: None,
+        global: false,
     };
     let m2 = ModuleSource {
         name: "second.ts".into(),
@@ -759,6 +774,7 @@ export default function* () {
         .into(),
         base_dir: None,
         files: None,
+        global: false,
     };
 
     let manifest = rt.reload_modules(&[m1, m2]).await.unwrap();
@@ -2083,5 +2099,111 @@ async fn encryption_is_opt_in_and_needs_at_least_one_minute() {
                 .to_string()
                 .contains("1 minute")
         );
+    }
+}
+
+#[tokio::test]
+async fn a_theme_call_has_its_own_line_and_scope_and_any_value() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let module = |global, source: &str| ModuleSource {
+        name: "config.ts".into(),
+        source: source.into(),
+        global,
+        ..Default::default()
+    };
+    let own = module(
+        true,
+        r#"import type {
+  A,
+} from "rnote";
+import { theme } from "rnote";
+interface Colors {
+  page: string;
+}
+export default function* () {
+  yield* theme(5);
+}"#,
+    );
+    let vault = module(
+        false,
+        r#"import { theme } from "rnote";
+type Colors = {
+  page: string;
+};
+export default function* () {
+  const colors: {
+    page: string;
+  } = { page: "red" };
+  yield* theme({ light: colors, dark: undefined });
+  yield* theme(null);
+}"#,
+    );
+    rt.reload_modules(&[own.clone(), vault]).await.unwrap();
+    let calls = rt.eval_theme("light", json!({})).await.unwrap();
+    let call = |line: u32, global, values| ThemeCall {
+        at: format!("config.ts:{line}"),
+        global,
+        values,
+        problem: None,
+    };
+    assert_eq!(
+        calls,
+        [
+            call(9, true, json!(5)),
+            call(9, false, json!({ "light": { "page": "red" } })),
+            call(10, false, json!(null)),
+        ]
+    );
+
+    let fails = module(
+        false,
+        r#"import { theme } from "rnote";
+export default function* () {
+  yield* theme(() => { throw new Error("boom"); });
+  yield* theme({ textSize: 18 });
+}"#,
+    );
+    rt.reload_modules(&[fails]).await.unwrap();
+    let calls = rt.eval_theme("light", json!({})).await.unwrap();
+    let (values, problems) = ThemeValues::read(&calls);
+    assert_eq!(problems, ["config.ts:3: theme failed: boom"]);
+    assert_eq!(
+        values.size(SizeName::Text),
+        18.0,
+        "the next call still counts"
+    );
+}
+
+/// `rnote.d.ts` and the docs say the same as the table that the check reads.
+#[test]
+fn the_types_and_the_docs_have_every_name_of_the_theme() {
+    let names = |all: &[&str]| all.iter().map(|n| format!("{n:?}")).collect::<Vec<_>>();
+    let bases: Vec<_> = BASES.iter().map(|b| b.name).collect();
+    let mut colors = String::from("  export interface ThemeColors {\n");
+    let mut patch = String::from("  export interface ThemePatch {\n");
+    let docs = include_str!("../../../docs/keys.md");
+    for Setting { name, doc, kind } in TABLE {
+        let mut limits = String::new();
+        let (into, ty) = match kind {
+            Kind::Mode => (&mut patch, names(&["system", "light", "dark"]).join(" | ")),
+            Kind::Base => (&mut patch, names(&bases).join(" | ")),
+            Kind::Colors => (&mut patch, "ThemeColors".into()),
+            Kind::Font(..) => (&mut patch, "string".into()),
+            Kind::Size {
+                min, max, default, ..
+            } => {
+                limits = format!(" From {min} to {max}. The default is {default}.");
+                let row = format!("| `{name}` | {doc} | {min} to {max} | {default} |\n");
+                assert!(docs.contains(&row), "docs/keys.md has no {row}");
+                (&mut patch, "number".into())
+            }
+            Kind::Color(..) => (&mut colors, "string".into()),
+        };
+        let row = format!("| `{name}` | {doc} |");
+        assert!(docs.contains(&row), "docs/keys.md has no {row}");
+        into.push_str(&format!("    /** {doc}{limits} */\n    {name}?: {ty};\n"));
+    }
+    for part in [colors + "  }\n", patch + "  }\n"] {
+        assert!(RNOTE_DTS.contains(&part), "rnote.d.ts has no\n{part}");
     }
 }

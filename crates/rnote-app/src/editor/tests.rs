@@ -25,7 +25,7 @@ fn open<'a>(
         EditorView::new(
             &text,
             "h0".into(),
-            EditorStyle::default_light(),
+            EditorStyle::sample(),
             px(WIDTH),
             window,
             cx,
@@ -189,7 +189,7 @@ fn headings_use_the_heading_size() {
         cx.update(|_, cx| view.read(cx).font_size_of_line(ix))
             .expect("line in view")
     };
-    let s = EditorStyle::default_light();
+    let s = EditorStyle::sample();
     assert_eq!(size(0, cx), s.heading_sizes[0]);
     assert_eq!(size(1, cx), s.body_size);
     assert_eq!(size(2, cx), s.heading_sizes[1]);
@@ -728,7 +728,7 @@ fn styled_as(
     marked: Option<std::ops::Range<usize>>,
     show: layout::Show,
 ) -> Vec<(gpui_kit::Hsla, Option<gpui_kit::Hsla>, gpui_kit::Font)> {
-    let style = EditorStyle::default_light();
+    let style = EditorStyle::sample();
     let m = super::layout::line_marks(text, &show);
     let runs = super::layout::runs(text, false, &m, marked, &show, &style).runs;
     runs.iter()
@@ -743,7 +743,7 @@ fn styled_as(
 
 #[test]
 fn marks_are_muted_and_wiki_links_underlined() {
-    let s = EditorStyle::default_light();
+    let s = EditorStyle::sample();
     let text = "## A **bold** and *em* `code` [[Target|alias]]";
     let b = styled(text, None);
     assert_eq!(b.len(), text.len());
@@ -752,27 +752,27 @@ fn marks_are_muted_and_wiki_links_underlined() {
     for i in 0..3 {
         assert_eq!(color(i), s.muted, "heading mark {i}");
     }
-    assert_eq!(color(at("A")), s.ink);
+    assert_eq!(color(at("A")), s.text);
     let bold = at("**bold");
     assert_eq!(color(bold), s.muted);
-    assert_eq!(color(bold + 2), s.ink);
+    assert_eq!(color(bold + 2), s.text);
     assert_eq!(b[bold + 2].2.weight, s.strong_weight);
     let em = at("*em");
     assert_eq!(color(em), s.muted);
     assert_eq!(b[em + 1].2.style, gpui_kit::FontStyle::Italic);
     let code = at("`code");
     assert_eq!(color(code), s.muted);
-    assert_eq!(color(code + 1), s.ink);
+    assert_eq!(color(code + 1), s.text);
     let link = at("[[");
     assert_eq!((color(link), b[link].1), (s.muted, None));
-    assert_eq!((color(link + 2), b[link + 2].1), (s.ink, Some(s.link_line)));
+    assert_eq!((color(link + 2), b[link + 2].1), (s.text, Some(s.link)));
     let bar = at("|");
     assert_eq!((color(bar), b[bar].1), (s.muted, None));
-    assert_eq!(b[bar + 1].1, Some(s.link_line));
+    assert_eq!(b[bar + 1].1, Some(s.link));
     assert_eq!(color(text.len() - 1), s.muted);
 
     let marked = styled("abc", Some(1..2));
-    assert_eq!(marked[1].1, Some(s.ink));
+    assert_eq!(marked[1].1, Some(s.text));
     assert_eq!(marked[0].1, None);
 }
 
@@ -1618,6 +1618,64 @@ fn cmd_f_starts_with_the_selection_and_typing_selects_the_first_match(cx: &mut T
 }
 
 #[gpui_kit::test]
+fn a_block_wraps_its_text_at_the_width_of_a_thin_pane(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "text");
+    cx.simulate_resize(size(px(320.0), px(400.0)));
+    view.update(cx, |e, cx| e.set_wrap_width(px(660.0), cx));
+    draw(cx);
+    view.read_with(cx, |e, _| {
+        assert!(e.laid_width <= px(320.0));
+        let drawn = custom_blocks::line_cols(e.laid_width.into(), e.style.block_size.into());
+        assert_eq!(e.block_cols(), drawn);
+        assert!(drawn < 88);
+    });
+}
+
+#[gpui_kit::test]
+fn an_open_secret_part_follows_the_style_of_its_note(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "above");
+    let style = EditorStyle {
+        title: Some("Above".into()),
+        body_size: px(21.0),
+        ..EditorStyle::sample()
+    };
+    let part = cx.update(|window, cx| {
+        let part = cx.new(|cx| {
+            let sample = EditorStyle::sample();
+            EditorView::new("in", String::new(), sample, px(400.0), window, cx)
+        });
+        view.update(cx, |e, cx| {
+            e.live_part = Some(part.clone());
+            e.set_style(style, cx);
+        });
+        part
+    });
+    part.read_with(cx, |e, _| {
+        assert_eq!((e.style.body_size, &e.style.title), (px(21.0), &None));
+    });
+}
+
+#[gpui_kit::test]
+fn only_a_selected_match_paints_over_the_selection(cx: &mut TestAppContext) {
+    let (view, cx) = open_findable(cx, "alpha beta alpha gamma alpha");
+    let rects = |cx: &mut VisualTestContext| {
+        let (under, over) = cx.update(|_, cx| view.read(cx).match_rects(cx));
+        (under.len(), over.len())
+    };
+    assert_eq!(rects(cx), (0, 0));
+    cx.simulate_keystrokes("cmd-f");
+    cx.simulate_input("alpha");
+    draw(cx);
+    assert_eq!(rects(cx), (2, 1));
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_selections(Selections::new(vec![Selection::new(0, 28)]), cx)
+        })
+    });
+    assert_eq!(rects(cx), (3, 0));
+}
+
+#[gpui_kit::test]
 fn a_multi_line_selection_does_not_seed_the_field(cx: &mut TestAppContext) {
     let (view, cx) = open_findable(cx, "one\ntwo one");
     cx.update(|_, cx| {
@@ -1940,7 +1998,7 @@ fn a_heading_has_space_above_and_the_title_has_none() {
     let (view, cx) = open(&mut cx, "# Plan\n\n## Part\n\n# Other\n\n# Plan\n");
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
-            let mut style = EditorStyle::default_light();
+            let mut style = EditorStyle::sample();
             style.heading_space = [px(16.0), px(12.0), px(8.0)];
             style.title = Some("Plan".into());
             style.title_size = px(32.0);
@@ -2123,7 +2181,7 @@ fn only_the_focused_editor_reveals_its_caret_line() {
                 EditorView::new(
                     "## A\n## B",
                     "h0".into(),
-                    EditorStyle::default_light(),
+                    EditorStyle::sample(),
                     px(WIDTH),
                     window,
                     cx,
@@ -2186,7 +2244,7 @@ fn lines_in_a_code_fence_draw_as_typed() {
         );
     }
     assert_eq!(shown(&view, 11, cx), "\u{2022} z");
-    let s = EditorStyle::default_light();
+    let s = EditorStyle::sample();
     assert_eq!(
         cx.update(|_, cx| view.read(cx).font_size_of_line(8)),
         Some(s.body_size),
@@ -2357,11 +2415,11 @@ fn the_verbatim_scan_matches_a_walk_over_every_line() {
 
 #[test]
 fn a_verbatim_line_draws_its_list_and_quote_marks_in_ink() {
-    let s = EditorStyle::default_light();
+    let s = EditorStyle::sample();
     for text in ["- item", "> q", "# h **b**"] {
         let b = styled_as(text, None, layout::Show::Verbatim);
         assert_eq!(b.len(), text.len(), "{text}");
-        assert!(b.iter().all(|x| x.0 == s.ink), "{text}");
+        assert!(b.iter().all(|x| x.0 == s.text), "{text}");
     }
 }
 
@@ -2403,7 +2461,7 @@ fn a_one_line_code_span_of_three_backticks_is_no_fence() {
 
 #[test]
 fn a_thematic_break_draws_as_typed_and_muted() {
-    let s = EditorStyle::default_light();
+    let s = EditorStyle::sample();
     let breaks = ["***", "___", "****", "* * *", "- - -", "  ---", "_ _ _"];
     for text in breaks {
         for show in [layout::Show::Preview, layout::Show::Marks] {
@@ -2429,7 +2487,7 @@ fn an_indented_heading_hides_its_indent_and_marks_and_can_be_the_title() {
     let (view, cx) = open(&mut cx, "  # Plan\n   ## Part\nx");
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
-            let mut style = EditorStyle::default_light();
+            let mut style = EditorStyle::sample();
             style.title = Some("Plan".into());
             style.title_size = px(32.0);
             v.set_style(style, cx);
@@ -2492,7 +2550,7 @@ fn a_hidden_task_line_draws_a_box_for_its_mark() {
     // The hidden mark shows as an em space, as wide as the text size, so the box must be
     // narrower. The test text system draws it as narrow as a letter, so only real glyphs
     // can check the text itself.
-    let em = EditorStyle::default_light().body_size;
+    let em = EditorStyle::sample().body_size;
     assert!(b.size.width > px(8.0) && b.size.width < em, "{b:?}");
     #[cfg(target_os = "macos")]
     {
@@ -2501,11 +2559,11 @@ fn a_hidden_task_line_draws_a_box_for_its_mark() {
     }
     let y = laid.pad_top + laid.row_h / 2.0;
     assert_eq!(laid.hit(point(b.center().x, y), false).0, 6);
-    let s = EditorStyle::default_light();
+    let s = EditorStyle::sample();
     let done = styled_as("- [x] done", None, layout::Show::Preview);
     assert!(done.iter().all(|x| x.0 == s.muted), "checked text is muted");
     let open_task = styled_as("- [ ] buy", None, layout::Show::Preview);
-    assert_eq!(open_task.last().map(|x| x.0), Some(s.ink));
+    assert_eq!(open_task.last().map(|x| x.0), Some(s.text));
 }
 
 #[test]
@@ -2552,10 +2610,10 @@ fn the_caret_line_shows_the_raw_task_marks_muted() {
     let (view, cx) = open(&mut cx, "- [ ] a\nx");
     assert_eq!(shown(&view, 0, cx), "- [ ] a");
     assert_eq!(checked(&view, 0, cx), None);
-    let s = EditorStyle::default_light();
+    let s = EditorStyle::sample();
     let b = styled_as("- [ ] a", None, layout::Show::Marks);
     assert!(b[..6].iter().all(|x| x.0 == s.muted));
-    assert_eq!(b[6].0, s.ink);
+    assert_eq!(b[6].0, s.text);
 }
 
 #[test]
@@ -2575,7 +2633,7 @@ fn a_click_on_a_task_box_in_an_unfocused_editor_toggles_it() {
                 EditorView::new(
                     "x\n- [ ] a",
                     "h0".into(),
-                    EditorStyle::default_light(),
+                    EditorStyle::sample(),
                     px(WIDTH),
                     window,
                     cx,
@@ -2746,7 +2804,7 @@ fn a_task_with_no_text_after_it_is_a_task() {
 
 #[test]
 fn a_done_task_keeps_its_bold_and_italic() {
-    let s = EditorStyle::default_light();
+    let s = EditorStyle::sample();
     let text = "- [x] **b** *i*";
     let b = styled_as(text, None, layout::Show::Preview);
     let bold = b.len() - "b i".len();
@@ -2780,9 +2838,9 @@ fn a_box_on_a_wrapped_task_line_sits_on_the_first_row_and_toggles() {
 
 #[test]
 fn a_tab_before_dashes_makes_no_thematic_break() {
-    let s = EditorStyle::default_light();
+    let s = EditorStyle::sample();
     let b = styled_as("\t---", None, layout::Show::Preview);
-    assert!(b.iter().all(|x| x.0 == s.ink));
+    assert!(b.iter().all(|x| x.0 == s.text));
 }
 
 #[gpui_kit::test]
@@ -3475,7 +3533,7 @@ fn clipboard(cx: &mut VisualTestContext) -> Option<String> {
 #[test]
 fn a_code_line_draws_mono_with_syntax_colors_and_a_fence_line_muted() {
     use layout::Show;
-    let s = EditorStyle::default_light();
+    let s = EditorStyle::sample();
     let line = "let n = 42; // hi";
     let b = styled_as(line, None, Show::Code(Some("rust".into())));
     assert_eq!(b.len(), line.len());
@@ -3484,13 +3542,13 @@ fn a_code_line_draws_mono_with_syntax_colors_and_a_fence_line_muted() {
     assert_eq!(b[at("let")].0, s.code_keyword);
     assert_eq!(b[at("42")].0, s.code_number);
     assert_eq!(b[at("// hi")].0, s.code_comment);
-    assert_eq!(b[at("n =")].0, s.ink);
+    assert_eq!(b[at("n =")].0, s.text);
 
     let plain = styled_as(line, None, Show::Code(None));
     assert!(
         plain
             .iter()
-            .all(|x| x.0 == s.ink && x.2.family == s.mono_family)
+            .all(|x| x.0 == s.text && x.2.family == s.mono_family)
     );
     let fence = styled_as("```rust", None, Show::Code(Some("rust".into())));
     assert!(
@@ -3502,7 +3560,7 @@ fn a_code_line_draws_mono_with_syntax_colors_and_a_fence_line_muted() {
     assert!(
         front
             .iter()
-            .all(|x| x.0 == s.ink && x.2.family != s.mono_family)
+            .all(|x| x.0 == s.text && x.2.family != s.mono_family)
     );
 }
 
@@ -3583,13 +3641,13 @@ fn copy_puts_the_lines_inside_the_fence_on_the_clipboard(cx: &mut TestAppContext
 #[test]
 fn a_table_row_draws_mono_with_muted_pipes_and_a_muted_separator() {
     use layout::Show;
-    let s = EditorStyle::default_light();
+    let s = EditorStyle::sample();
     let row = "| a | b |";
     for show in [Show::Preview, Show::Marks] {
         let b = styled_as(row, None, show);
         assert!(b.iter().all(|x| x.2.family == s.mono_family));
         for (i, c) in row.char_indices() {
-            let want = if c == '|' { s.muted } else { s.ink };
+            let want = if c == '|' { s.muted } else { s.text };
             assert_eq!(b[i].0, want, "byte {i}");
         }
     }
@@ -3817,7 +3875,7 @@ fn an_extension_slash_command_is_offered_and_deletes_its_trigger(cx: &mut TestAp
 #[test]
 fn inline_math_hides_its_dollars_and_sets_the_inside_in_italic_mono() {
     use layout::Show;
-    let s = EditorStyle::default_light();
+    let s = EditorStyle::sample();
     let b = styled_as("a $x_1$ b", None, Show::Preview);
     assert_eq!(b.len(), "a x_1 b".len(), "the dollars hide");
     for (i, x) in b.iter().enumerate().take(5).skip(2) {
@@ -3849,7 +3907,7 @@ fn display_math_hides_its_source_off_the_caret_and_raw_lines_set_mono(cx: &mut T
     for ix in [1, 2, 3, 4] {
         assert_eq!(shown(&view, ix, cx), "", "line {ix} draws as an equation");
     }
-    let s = EditorStyle::default_light();
+    let s = EditorStyle::sample();
     let inside = styled_as("y = \\pi", None, layout::Show::Math { raw: false });
     assert!(inside.iter().all(|x| x.2.family == s.mono_family));
     assert!(
@@ -3879,7 +3937,7 @@ fn go_to(view: &Entity<EditorView>, line: usize, cx: &mut VisualTestContext) {
 #[test]
 fn a_callout_header_hides_its_tag_and_shows_the_label_in_bold() {
     use layout::Show;
-    let s = EditorStyle::default_light();
+    let s = EditorStyle::sample();
     let b = styled_as("> [!warning] Heads up", None, Show::Preview);
     assert_eq!(b.len(), "Heads up".len());
     assert!(
@@ -3902,7 +3960,7 @@ fn a_callout_header_hides_its_tag_and_shows_the_label_in_bold() {
     let on_caret = styled_as("> [!note] T", None, Show::Marks);
     assert_eq!(on_caret.len(), "> [!note] T".len());
     assert_eq!(
-        on_caret[0].0, s.ink,
+        on_caret[0].0, s.text,
         "the caret line shows a quote mark as typed"
     );
 
@@ -3929,18 +3987,21 @@ fn a_callout_header_draws_a_bar_and_names_its_kind(cx: &mut TestAppContext) {
 fn each_callout_kind_has_its_own_color_in_both_themes() {
     use blocks::CalloutKind::{Caution, Important, Note, Tip, Warning};
     use layout::Show;
-    for s in [EditorStyle::default_light(), EditorStyle::default_dark()] {
+    for s in [
+        EditorStyle::sample(),
+        EditorStyle::new(&Look::new(&Default::default(), true)),
+    ] {
         let colors = [Note, Tip, Important, Warning, Caution].map(|k| s.callout_color(k));
         for (i, a) in colors.iter().enumerate() {
             assert_ne!(*a, gpui_kit::Hsla::default());
-            assert_ne!(*a, s.ink);
+            assert_ne!(*a, s.text);
             assert_ne!(*a, s.muted);
             for b in &colors[i + 1..] {
                 assert_ne!(a, b);
             }
         }
     }
-    let s = EditorStyle::default_light();
+    let s = EditorStyle::sample();
     for (tag, kind) in [
         ("note", Note),
         ("tip", Tip),
@@ -4150,7 +4211,7 @@ fn tab_cycles_completion_inside_gpui_kit_root(cx: &mut TestAppContext) {
             EditorView::new(
                 "",
                 "h0".into(),
-                EditorStyle::default_light(),
+                EditorStyle::sample(),
                 px(WIDTH),
                 window,
                 cx,
@@ -4638,7 +4699,7 @@ fn a_mermaid_fence_off_the_caret_draws_its_diagram_under_the_closing_fence(
     assert_eq!(layout.nodes.len(), 2);
     assert_eq!(*fence_start, 1);
     let close = laid_of(&view, 4, cx);
-    let want = custom_blocks::rendered_height(block) + EMBED_GAP;
+    let want = custom_blocks::rendered_height(block, 88) + EMBED_GAP;
     assert_eq!(close.extra, px(want));
     assert_eq!(
         laid_of(&view, 3, cx).extra,
@@ -4918,7 +4979,7 @@ const MATH_NOTE: &str = "x\n$$\n\\frac{a}{b} + \\sqrt{x}\n$$\ny";
 
 /// The room a rendered block of `latex` reserves in the default style.
 fn math_room(latex: &str) -> Pixels {
-    let size = EditorStyle::default_light().body_size.as_f32();
+    let size = EditorStyle::sample().body_size.as_f32();
     px(math_render::math_block_height(&rnote_core::parse_math(latex), size).ceil())
 }
 
@@ -5284,7 +5345,7 @@ fn open_in_root<'a>(
     });
     let mut editor = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
-        let style = EditorStyle::default_light();
+        let style = EditorStyle::sample();
         let view = cx.new(|cx| EditorView::new(text, "h0".into(), style, px(WIDTH), window, cx));
         editor = Some(view.clone());
         // A window that is not active tells nothing of a lost focus.
@@ -5434,7 +5495,7 @@ fn show_all_grows_the_table_and_draws_only_the_rows_in_view(cx: &mut TestAppCont
     provide_notes(&view, notes, 1, cx);
     let height = |cx: &mut VisualTestContext| {
         let (_, block, _) = custom_blocks(&view, cx).remove(0);
-        custom_blocks::rendered_height(&block)
+        custom_blocks::rendered_height(&block, 88)
     };
     let small = height(cx);
     assert!(cx.debug_bounds("block-row-10").is_none());
@@ -5609,7 +5670,7 @@ fn an_empty_table_has_the_new_note_line_and_one_of_files_has_none(cx: &mut TestA
     let line = cx.debug_bounds("block-new").expect("the line");
     let (y, block, _) = custom_blocks(&view, cx).remove(0);
     let top = cx.update(|_, cx| view.read(cx).frame.bounds.origin.y) + y;
-    let end = top + px(custom_blocks::rendered_height(&block));
+    let end = top + px(custom_blocks::rendered_height(&block, 88));
     let gap = f32::from(end - line.bottom());
     assert!((0.0..2.0).contains(&gap), "the last thing in the block");
 

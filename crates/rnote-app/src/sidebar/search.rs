@@ -13,8 +13,8 @@ use rnote_client::proto::Op;
 use super::{Sidebar, View};
 use crate::engine::EngineError;
 use crate::finder::{EngineCall, Hit};
-use crate::style::{MEDIUM, ROW_H, SIDEBAR_PAD_X, SMALL_PX};
-use crate::theme::{Palette, fill, tint};
+use crate::style::{MEDIUM, SIDEBAR_PAD_X};
+use crate::theme::{Skin, fill, tint};
 use crate::vault::{EngineHandle, Vault};
 
 /// A pause in typing this long sends the search.
@@ -325,7 +325,7 @@ impl Sidebar {
     /// The tab body: the field over a summary line over the matches.
     pub(super) fn search_view(
         &mut self,
-        p: Palette,
+        p: Skin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -347,15 +347,15 @@ impl Sidebar {
                 .pt(px(8.0))
                 .pb(px(2.0))
                 .border_t_1()
-                .border_color(fill(p.hair_side))
+                .border_color(fill(p.line))
                 .cursor_pointer()
-                .hover(|d| d.bg(tint(p.ink, 0.04)))
+                .hover(|d| d.bg(tint(p.text, 0.04)))
                 .child(div().truncate().font_weight(MEDIUM).child(g.title.clone()))
                 .when(!g.folder.is_empty(), |d| {
                     d.child(
                         div()
                             .truncate()
-                            .text_size(px(SMALL_PX))
+                            .text_size(px(p.sizes.small()))
                             .text_color(fill(p.muted))
                             .child(g.folder.clone()),
                     )
@@ -375,13 +375,13 @@ impl Sidebar {
                         .gap(px(6.0))
                         .items_baseline()
                         .cursor_pointer()
-                        .hover(|d| d.bg(tint(p.ink, 0.04)))
+                        .hover(|d| d.bg(tint(p.text, 0.04)))
                         .child(
                             div()
                                 .flex_none()
                                 .min_w(px(NUMBER_W))
                                 .whitespace_nowrap()
-                                .text_size(px(SMALL_PX))
+                                .text_size(px(p.sizes.small()))
                                 .text_color(fill(p.muted))
                                 .child(l.label()),
                         )
@@ -410,23 +410,22 @@ impl Sidebar {
                     .flex_none()
                     .mx(px(SIDEBAR_PAD_X))
                     .border_b_1()
-                    .border_color(fill(p.rule))
+                    .border_color(fill(p.accent))
                     .child(
                         Input::new(&input)
                             .appearance(false)
                             .bordered(false)
                             .focus_bordered(false)
                             .w_full()
-                            .h(px(ROW_H)),
+                            .h(px(p.sizes.row_height)),
                     ),
             )
             .child(
                 div()
                     .flex_none()
                     .px(px(SIDEBAR_PAD_X))
-                    .py(px(6.0))
-                    .h(px(ROW_H - 8.0))
-                    .text_size(px(SMALL_PX))
+                    .pt(px(6.0))
+                    .text_size(px(p.sizes.small()))
                     .text_color(fill(p.muted))
                     .truncate()
                     .child(summary),

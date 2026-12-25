@@ -14,18 +14,9 @@ fn a_suggestion_has_five_words_and_a_common_password_fails() {
 #[cfg(target_os = "macos")]
 #[test]
 fn secret_page_pictures() {
-    use crate::{
-        engine::Engine,
-        shell::Shell,
-        state::Saved,
-        theme::{Mode, ThemeConfig},
-        vault::EngineHandle,
-    };
+    use crate::{engine::Engine, shell::Shell, state::Saved, theme::Mode, vault::EngineHandle};
     let output = std::env::var_os("RNOTE_SECRET_SHOTS").map(PathBuf::from);
-    for (theme, mode, palette) in [
-        ("light", Mode::Light, Palette::LIGHT),
-        ("dark", Mode::Dark, Palette::DARK),
-    ] {
+    for (theme, mode) in [("light", Mode::Light), ("dark", Mode::Dark)] {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().to_string_lossy().into_owned();
         let mut cx = gpui_kit::HeadlessAppContext::with_platform(
@@ -36,14 +27,9 @@ fn secret_page_pictures() {
         let vault = cx.update(|cx| {
             gpui_kit::init(cx);
             crate::fonts::register(cx);
-            cx.set_global(Look {
-                config: ThemeConfig {
-                    mode,
-                    ..Default::default()
-                },
-                dark_window: false,
-                palette,
-            });
+            let mut values = rnote_client::script::theme::ThemeValues::default();
+            values.mode = mode;
+            crate::theme::set_theme(cx, path.clone().into(), 0, values);
             cx.set_global(Saved::load_from(root.path().into()));
             cx.set_global(EngineHandle(Arc::new(Engine::new().unwrap())));
             let vault = cx.new(|cx| {

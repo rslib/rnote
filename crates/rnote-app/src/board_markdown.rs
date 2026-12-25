@@ -6,14 +6,13 @@ use std::ops::Range;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    FontStyle, FontWeight, Hsla, SharedString, StrikethroughStyle, StyledText, TextRun,
-    UnderlineStyle, div, font, px, relative,
+    FontStyle, FontWeight, Hsla, StrikethroughStyle, StyledText, TextRun, UnderlineStyle, div,
+    font, px, relative,
 };
 
 use crate::board_view::TEXT_MIN_PX;
 use crate::editor::blocks::heading_level;
-use crate::fonts::UI;
-use crate::theme::{Palette, fill, tint};
+use crate::theme::{Fonts, Skin, fill, tint};
 
 /// The most source lines a card previews, fence lines included.
 const MAX_LINES: usize = 24;
@@ -414,17 +413,23 @@ fn parse_line(line: &str) -> Row {
 }
 
 struct Base {
+    heading: bool,
     weight: FontWeight,
     color: Hsla,
     strike: bool,
 }
 
-fn runs(inline: &Inline, base: &Base, p: &Palette, mono: &SharedString) -> Vec<TextRun> {
+fn runs(inline: &Inline, base: &Base, p: &Skin, fonts: &Fonts) -> Vec<TextRun> {
     inline
         .runs
         .iter()
         .map(|(range, m)| {
-            let mut f = font(UI);
+            let family = if base.heading {
+                &fonts.heading
+            } else {
+                &fonts.text
+            };
+            let mut f = font(family.clone());
             f.weight = if m.has(Marks::BOLD) {
                 FontWeight::BOLD
             } else {
@@ -435,18 +440,18 @@ fn runs(inline: &Inline, base: &Base, p: &Palette, mono: &SharedString) -> Vec<T
             }
             let code = m.has(Marks::CODE);
             if code {
-                f.family = mono.clone();
+                f.family = fonts.code.clone();
             }
             let background_color = if code {
-                Some(tint(p.ink, CODE_BG))
+                Some(tint(p.text, CODE_BG))
             } else if m.has(Marks::HIGHLIGHT) {
-                Some(fill(p.highlighter))
+                Some(fill(p.highlight))
             } else {
                 None
             };
             let underline = m.has(Marks::LINK).then(|| UnderlineStyle {
                 thickness: px(1.0),
-                color: Some(fill(p.link_line)),
+                color: Some(fill(p.link)),
                 wavy: false,
             });
             let strikethrough = (base.strike || m.has(Marks::STRIKE)).then(|| StrikethroughStyle {
@@ -457,7 +462,7 @@ fn runs(inline: &Inline, base: &Base, p: &Palette, mono: &SharedString) -> Vec<T
                 len: range.len(),
                 font: f,
                 color: if code && !base.strike {
-                    tint(p.ink, CODE_INK)
+                    tint(p.text, CODE_INK)
                 } else {
                     base.color
                 },
@@ -469,12 +474,12 @@ fn runs(inline: &Inline, base: &Base, p: &Palette, mono: &SharedString) -> Vec<T
         .collect()
 }
 
-fn inline_el(src: &str, base: &Base, p: &Palette, mono: &SharedString) -> Option<gpui_kit::Div> {
+fn inline_el(src: &str, base: &Base, p: &Skin, fonts: &Fonts) -> Option<gpui_kit::Div> {
     let inline = parse_inline(src);
     if inline.text.is_empty() {
         return None;
     }
-    let runs = runs(&inline, base, p, mono);
+    let runs = runs(&inline, base, p, fonts);
     Some(
         div()
             .flex_1()
@@ -483,10 +488,11 @@ fn inline_el(src: &str, base: &Base, p: &Palette, mono: &SharedString) -> Option
     )
 }
 
-fn base(p: &Palette) -> Base {
+fn base(p: &Skin) -> Base {
     Base {
+        heading: false,
         weight: FontWeight::NORMAL,
-        color: fill(p.ink),
+        color: fill(p.text),
         strike: false,
     }
 }
@@ -498,17 +504,13 @@ fn marker(font_px: f32, size: f32, top_of_line: f32) -> gpui_kit::Div {
         .size(px(size))
 }
 
-fn row_el(row: &Row, font_px: f32, z: f32, p: &Palette, mono: &SharedString) -> gpui_kit::Div {
+fn row_el(row: &Row, font_px: f32, z: f32, p: &Skin, fonts: &Fonts) -> gpui_kit::Div {
     let text_row = || h_flex().w_full().items_start().gap(px(5.0 * z));
     let pad = px(row.indent as f32 * INDENT * z);
-    let body = |src: &str, b: &Base| inline_el(src, b, p, mono);
+    let body = |src: &str, b: &Base| inline_el(src, b, p, fonts);
     match &row.block {
         Block::Blank => div().h(px(font_px * 0.4)),
-        Block::Rule => div()
-            .w_full()
-            .my(px(4.0 * z))
-            .h(px(1.0))
-            .bg(fill(p.hairline)),
+        Block::Rule => div().w_full().my(px(4.0 * z)).h(px(1.0)).bg(fill(p.line)),
         Block::Heading { level, text } => {
             let scale = match level {
                 1 => 1.25,
@@ -516,6 +518,7 @@ fn row_el(row: &Row, font_px: f32, z: f32, p: &Palette, mono: &SharedString) -> 
                 _ => 1.05,
             };
             let b = Base {
+                heading: true,
                 weight: FontWeight::BOLD,
                 ..base(p)
             };
@@ -555,11 +558,11 @@ fn row_el(row: &Row, font_px: f32, z: f32, p: &Palette, mono: &SharedString) -> 
                 check = check
                     .bg(fill(p.muted))
                     .text_size(px(side * 0.8))
-                    .text_color(fill(p.paper))
+                    .text_color(fill(p.page))
                     .child("\u{2713}");
             }
             let b = Base {
-                color: if *done { fill(p.muted) } else { fill(p.ink) },
+                color: if *done { fill(p.muted) } else { fill(p.text) },
                 strike: *done,
                 ..base(p)
             };
@@ -576,16 +579,16 @@ fn row_el(row: &Row, font_px: f32, z: f32, p: &Palette, mono: &SharedString) -> 
                         .flex_none()
                         .self_stretch()
                         .w(px((2.0 * z).max(1.0)))
-                        .bg(tint(p.ink, BAR_INK)),
+                        .bg(tint(p.text, BAR_INK)),
                 )
                 .children(body(text, &b))
         }
         Block::Code(line) => div()
             .w_full()
             .whitespace_nowrap()
-            .font_family(mono.clone())
+            .font_family(fonts.code.clone())
             .text_size(px(font_px * CODE_SCALE))
-            .text_color(tint(p.ink, CODE_INK))
+            .text_color(tint(p.text, CODE_INK))
             .child(if line.is_empty() {
                 " ".to_string()
             } else {
@@ -596,13 +599,7 @@ fn row_el(row: &Row, font_px: f32, z: f32, p: &Palette, mono: &SharedString) -> 
 
 /// The Markdown in `src` as a column of rows at `font` px (zoom `z` scales gaps and indents).
 /// It draws nothing below `TEXT_MIN_PX`.
-pub fn render_markdown(
-    src: &str,
-    font: f32,
-    z: f32,
-    p: Palette,
-    mono: &SharedString,
-) -> gpui_kit::Div {
+pub fn render_markdown(src: &str, font: f32, z: f32, p: Skin, fonts: &Fonts) -> gpui_kit::Div {
     let col = v_flex()
         .w_full()
         .gap(px(GAP * z))
@@ -613,7 +610,7 @@ pub fn render_markdown(
     col.children(
         parse_rows(src)
             .iter()
-            .map(|row| row_el(row, font, z, &p, mono))
+            .map(|row| row_el(row, font, z, &p, fonts))
             .collect::<Vec<_>>(),
     )
 }
@@ -634,6 +631,24 @@ mod tests {
             .iter()
             .map(|(r, m)| (i.text[r.clone()].to_string(), *m))
             .collect()
+    }
+
+    #[test]
+    fn a_heading_has_the_heading_font() {
+        let (p, mut fonts) = (Skin::default(), crate::theme::Look::default().fonts);
+        fonts.heading = "Georgia".into();
+        let family = |heading| {
+            let b = Base {
+                heading,
+                ..base(&p)
+            };
+            runs(&parse_inline("Plan"), &b, &p, &fonts)[0]
+                .font
+                .family
+                .clone()
+        };
+        assert_eq!(family(true), "Georgia");
+        assert_eq!(family(false), fonts.text);
     }
 
     fn assert_covers(src: &str) {

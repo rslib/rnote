@@ -8,8 +8,8 @@ use gpui_kit::{AnyElement, App, SharedString, div, px};
 use rnote_client::proto::ChangeRecord;
 
 use crate::sidebar::{recent, tree};
-use crate::style::{MEDIUM, SEARCH_FILL, SMALL_PX, TITLE_LINE, UI_PX};
-use crate::theme::{Color, Palette, fill, tint};
+use crate::style::{MEDIUM, SEARCH_FILL, TITLE_LINE};
+use crate::theme::{Color, Skin, fill, tint};
 
 pub const HISTORY_PREFIX: &str = "@history/";
 
@@ -302,7 +302,7 @@ pub struct Page<'a> {
     /// The picked record and what shows for it.
     pub picked: Option<(&'a ChangeRecord, Shown)>,
     pub width: f32,
-    pub p: Palette,
+    pub p: Skin,
     pub mono: SharedString,
     pub pick: ActOn,
     pub open: Act,
@@ -321,7 +321,7 @@ fn link(id: (&'static str, usize), label: &'static str, act: Act) -> AnyElement 
         .into_any_element()
 }
 
-fn hint(text: impl Into<SharedString>, p: Palette) -> AnyElement {
+fn hint(text: impl Into<SharedString>, p: Skin) -> AnyElement {
     div()
         .p(px(16.0))
         .text_color(fill(p.muted))
@@ -340,7 +340,7 @@ pub fn render(page: Page<'_>) -> AnyElement {
         .px(px(16.0))
         .py(px(12.0))
         .border_b_1()
-        .border_color(fill(p.hairline))
+        .border_color(fill(p.line))
         .child(
             v_flex()
                 .flex_1()
@@ -348,14 +348,14 @@ pub fn render(page: Page<'_>) -> AnyElement {
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(UI_PX * 1.5))
+                        .text_size(px(p.sizes.ui_size * 1.5))
                         .line_height(gpui_kit::relative(TITLE_LINE))
                         .font_weight(MEDIUM)
                         .child(tree::title(page.note).to_string()),
                 )
                 .child(
                     div()
-                        .text_size(px(SMALL_PX))
+                        .text_size(px(p.sizes.small()))
                         .text_color(fill(p.muted))
                         .child("History"),
                 ),
@@ -375,7 +375,7 @@ pub fn render(page: Page<'_>) -> AnyElement {
                 .debug_selector(|| "history-list".into())
                 .flex_none()
                 .overflow_y_scroll()
-                .border_color(fill(p.hairline))
+                .border_color(fill(p.line))
                 .map(|d| {
                     if side {
                         d.w(px(LIST_W)).h_full().border_r_1()
@@ -411,8 +411,8 @@ pub fn render(page: Page<'_>) -> AnyElement {
                 .px(px(16.0))
                 .py(px(4.0))
                 .border_t_1()
-                .border_color(fill(p.hairline))
-                .text_size(px(SMALL_PX))
+                .border_color(fill(p.line))
+                .text_size(px(p.sizes.small()))
                 .text_color(fill(p.muted))
                 .child("Fast outside writes and changes while the engine was off can be missing."),
         )
@@ -437,10 +437,10 @@ fn list(page: &Page<'_>, records: &[ChangeRecord]) -> AnyElement {
                 .py(px(8.0))
                 .gap(px(2.0))
                 .border_b_1()
-                .border_color(fill(p.hairline))
+                .border_color(fill(p.line))
                 .cursor_pointer()
-                .hover(|d| d.bg(tint(p.ink, SEARCH_FILL)))
-                .when(picked == Some(id), |d| d.bg(tint(p.ink, SEARCH_FILL)))
+                .hover(|d| d.bg(tint(p.text, SEARCH_FILL)))
+                .when(picked == Some(id), |d| d.bg(tint(p.text, SEARCH_FILL)))
                 .child(
                     h_flex()
                         .gap(px(8.0))
@@ -458,7 +458,7 @@ fn list(page: &Page<'_>, records: &[ChangeRecord]) -> AnyElement {
                         .child(
                             div()
                                 .flex_none()
-                                .text_size(px(SMALL_PX))
+                                .text_size(px(p.sizes.small()))
                                 .text_color(fill(p.muted))
                                 .child(when(r.time_ms)),
                         ),
@@ -466,7 +466,7 @@ fn list(page: &Page<'_>, records: &[ChangeRecord]) -> AnyElement {
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(SMALL_PX))
+                        .text_size(px(p.sizes.small()))
                         .text_color(fill(p.muted))
                         .child(what),
                 )
@@ -496,7 +496,7 @@ fn detail(page: &Page<'_>) -> AnyElement {
         .px(px(16.0))
         .py(px(8.0))
         .border_b_1()
-        .border_color(fill(p.hairline))
+        .border_color(fill(p.line))
         .child(
             div()
                 .flex_1()
@@ -537,7 +537,7 @@ fn detail(page: &Page<'_>) -> AnyElement {
         .into_any_element()
 }
 
-fn diff(d: &Diff, p: Palette, mono: SharedString) -> AnyElement {
+fn diff(d: &Diff, p: Skin, mono: SharedString) -> AnyElement {
     let gutter = |n: Option<usize>| {
         div()
             .flex_none()
@@ -560,7 +560,7 @@ fn diff(d: &Diff, p: Palette, mono: SharedString) -> AnyElement {
             let (mark, back) = match l.kind {
                 DiffKind::Context => (" ", None),
                 DiffKind::Added => ("+", Some(tint(ADDED, LINE_TINT))),
-                DiffKind::Removed => ("-", Some(tint(p.rule, LINE_TINT))),
+                DiffKind::Removed => ("-", Some(tint(p.error, LINE_TINT))),
             };
             let text: String = l.text.chars().take(LINE_CHARS_MAX).collect();
             h_flex()
@@ -591,7 +591,7 @@ fn diff(d: &Diff, p: Palette, mono: SharedString) -> AnyElement {
         .w_full()
         .py(px(8.0))
         .font_family(mono)
-        .text_size(px(UI_PX))
+        .text_size(px(p.sizes.ui_size))
         .children(rows)
         .when(cut > 0, |v| {
             v.child(gap(format!("{cut} more rows not shown")))

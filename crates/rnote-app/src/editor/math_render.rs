@@ -42,7 +42,7 @@ pub fn math_block_height(expr: &MathExpr, base_px: f32) -> f32 {
 pub fn render_math_block(latex: &str, style: &EditorStyle) -> AnyElement {
     let eq = lay(&parse_math(latex), style.body_size.as_f32());
     let h = eq.height() + 2.0 * MATH_PAD;
-    let ink = style.ink;
+    let ink = style.text;
     div()
         .id("math-scroll")
         .flex()

@@ -17,8 +17,7 @@ use super::custom_blocks::{
     BlockStyle, CELL_PAD, FOOT_H, HEAD_H, OpenRow, ROW_H, TABLE_ROWS, TableAction, TableUi, Unread,
     cell_input, foot_line, foot_row, foot_text, one_line, shown_rows, small,
 };
-use crate::style::SMALL_PX;
-use crate::theme::{Palette, fill, tint};
+use crate::theme::{Skin, fill, tint};
 
 /// The most lanes a board draws.
 const MAX_LANES: usize = 20;
@@ -63,7 +62,7 @@ struct DraggedCard {
     from: (EntityId, usize),
     lane: String,
     card: Card,
-    p: Palette,
+    p: Skin,
 }
 
 impl Render for DraggedCard {
@@ -73,11 +72,11 @@ impl Render for DraggedCard {
             .py(px(CARD_PAD))
             .max_w(px(LANE_MIN_W * 1.5))
             .truncate()
-            .bg(fill(self.p.paper))
+            .bg(fill(self.p.page))
             .border_1()
-            .border_color(fill(self.p.hairline))
-            .text_size(px(SMALL_PX))
-            .text_color(fill(self.p.ink))
+            .border_color(fill(self.p.line))
+            .text_size(px(self.p.sizes.small()))
+            .text_color(fill(self.p.text))
             .child(one_line(&self.card.title))
     }
 }
@@ -247,7 +246,9 @@ impl LaneBoard {
             Some(ui) => foot_line(st, text, self.is_long(), expanded, &ui.act),
             None => foot_row(st, text),
         });
-        let frame = frame.font_family(st.ui.clone()).text_size(px(SMALL_PX));
+        let frame = frame
+            .font_family(st.ui.clone())
+            .text_size(px(st.p.sizes.small()));
         let n = self.lanes.len() as f32;
         let each = (f32::from(st.width) - LANE_GAP * (n - 1.0)) / n;
         let lane_w = each.max(LANE_MIN_W);
@@ -288,8 +289,8 @@ impl LaneBoard {
             .gap(px(CELL_PAD))
             .px(px(CELL_PAD))
             .border_b_1()
-            .border_color(fill(p.hairline))
-            .child(div().truncate().text_color(fill(p.ink)).child(name))
+            .border_color(fill(p.line))
+            .child(div().truncate().text_color(fill(p.text)).child(name))
             .child(lane.cards.len().to_string());
         let shown = shown_rows(lane.cards.len(), expanded);
         let at = |y: f32| ((y - HEAD_H - CARD_GAP) / self.step()).max(0.0) as usize;
@@ -322,7 +323,7 @@ impl LaneBoard {
                 _ => line
                     .child("+ New note")
                     .cursor(CursorStyle::PointingHand)
-                    .hover(move |d| d.text_color(fill(p.ink)))
+                    .hover(move |d| d.text_color(fill(p.text)))
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         act(TableAction::NewRow { lane: i }, window, cx);
                         cx.stop_propagation();
@@ -350,7 +351,7 @@ impl LaneBoard {
             let drag = drag.downcast_ref::<DraggedCard>();
             drag.is_some_and(|d| d.from == from && d.lane != value)
         })
-        .drag_over::<DraggedCard>(move |style, _, _, _| style.bg(tint(p.ink, 0.06)))
+        .drag_over::<DraggedCard>(move |style, _, _, _| style.bg(tint(p.text, 0.06)))
         .on_drop(move |drag: &DraggedCard, window, cx| {
             let action = TableAction::Move {
                 path: drag.card.path.clone(),
@@ -372,7 +373,13 @@ impl LaneBoard {
         open: &OpenRow,
     ) -> AnyElement {
         let p = st.p;
-        let line = |text: &str| div().h(px(CARD_LINE)).truncate().child(one_line(text));
+        let line = |text: &str| {
+            div()
+                .h(px(CARD_LINE))
+                .line_height(px(CARD_LINE))
+                .truncate()
+                .child(one_line(text))
+        };
         let (open, path) = (open.clone(), card.path.clone());
         let id = format!("rnote-card-{}-{i}-{j}", st.id);
         let el = div()
@@ -384,10 +391,10 @@ impl LaneBoard {
             .px(px(CELL_PAD))
             .py(px(CARD_PAD - 1.0))
             .border_1()
-            .border_color(fill(p.hairline))
+            .border_color(fill(p.line))
             .cursor(CursorStyle::PointingHand)
-            .hover(move |d| d.bg(tint(p.ink, 0.04)))
-            .text_color(fill(p.ink))
+            .hover(move |d| d.bg(tint(p.text, 0.04)))
+            .text_color(fill(p.text))
             .child(line(&card.title))
             .when(!card.detail.is_empty(), |d| {
                 d.child(line(&card.detail).text_color(fill(p.muted)))

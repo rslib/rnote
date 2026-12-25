@@ -1,270 +1,337 @@
-//! Colors: a light and a dark palette, the patch of a vault's extension theme, and the
-//! pick between light and dark from the window appearance.
+//! The look of the app: the colors, sizes and fonts that the front window's vault sets, and
+//! the pick between light and dark from the window appearance.
 
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
-use gpui_kit::{App, Global, Hsla, WindowAppearance, rgb};
-use serde::{Deserialize, Serialize};
+use gpui_kit::{App, AsyncApp, Global, Hsla, SharedString, WindowAppearance, rgb};
+use rnote_client::script::theme::{
+    COLOR_COUNT, ColorName, FontName, Kind, SizeName, TABLE, ThemeValues,
+};
+pub use rnote_client::script::theme::{Color, Mode};
 use serde_json::{Map, Value};
 
-/// An opaque color, `0xRRGGBB`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Color(pub u32);
-
-impl Color {
-    /// Parses `#RRGGBB` (the `#` is optional).
-    pub fn parse(s: &str) -> Option<Color> {
-        let h = s.strip_prefix('#').unwrap_or(s);
-        if h.len() != 6 || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        u32::from_str_radix(h, 16).ok().map(Color)
-    }
-
-    pub fn hex(self) -> String {
-        format!("#{:06X}", self.0)
-    }
-}
-
-/// Which palette the window uses.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Mode {
-    /// Follow the window appearance.
-    #[default]
-    System,
-    Light,
-    Dark,
-}
-
-/// The one ink of each mode: text and lines are this ink at a strength over the ground.
-const LIGHT_INK: u32 = 0x0A0B0D;
-const DARK_INK: u32 = 0xFFFFFF;
-
-/// `ink` at `pct` percent over `ground`, as an opaque color.
-const fn over(ink: u32, ground: u32, pct: i32) -> Color {
-    Color(
-        (chan(ink, ground, pct, 16) << 16)
-            | (chan(ink, ground, pct, 8) << 8)
-            | chan(ink, ground, pct, 0),
-    )
-}
-
-/// One channel of `over`, rounded.
-const fn chan(ink: u32, ground: u32, pct: i32, shift: u32) -> u32 {
-    let i = ((ink >> shift) & 0xFF) as i32;
-    let g = ((ground >> shift) & 0xFF) as i32;
-    (g * 100 + (i - g) * pct + 50).div_euclid(100) as u32
-}
+use crate::fonts;
+use crate::style::COLUMN_BODY;
 
 macro_rules! palette {
-    ($($field:ident: $doc:literal),* $(,)?) => {
-        /// Every color of the UI.
+    ($($field:ident $name:ident),* $(,)?) => {
+        /// Every color of the UI. `TABLE` of the client says what each one is for.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub struct Palette {
-            $(#[doc = $doc] pub $field: Color,)*
-        }
-
-        /// A palette by field name: each color is optional.
-        #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-        #[serde(default)]
-        struct PaletteFile {
-            $($field: Option<String>,)*
+            $(pub $field: Color,)*
         }
 
         impl Palette {
-            fn apply(&mut self, f: &PaletteFile) {
-                $(if let Some(c) = f.$field.as_deref().and_then(Color::parse) {
-                    self.$field = c;
-                })*
-            }
-
-            fn to_file(self) -> PaletteFile {
-                PaletteFile { $($field: Some(self.$field.hex()),)* }
+            fn new(colors: [Color; COLOR_COUNT]) -> Palette {
+                Palette { $($field: colors[ColorName::$name as usize],)* }
             }
         }
     };
 }
 
 palette! {
-    paper: "The page: the note and its tab strip.",
-    side: "The sidebar ground.",
-    ink: "Text, links and the main button.",
-    muted: "Secondary text, folder paths, counts and Markdown marks.",
-    hairline: "Lines under the title bar, the tab rows and between panes.",
-    hair_side: "The line between Recent rows.",
-    desk: "Behind popups and banners.",
-    rule: "The caret, the mark and errors.",
-    link_line: "The underline of a link, as ink at 35% (45% dark) over paper.",
-    agent: "The ink of the first agent: its badge and its change bars.",
-    callout: "Callout labels.",
-    highlighter: "Search matches and PDF highlights.",
+    page Page, sidebar Sidebar, text Text, accent Accent,
+    muted Muted, line Line, popup Popup, error Error, agent Agent,
+    link Link, selection Selection, highlight Highlight,
+    note Note, tip Tip, important Important, warning Warning, caution Caution,
+    keyword Keyword, string String, comment Comment, number Number, r#type Type,
 }
 
-impl Palette {
-    /// The light palette, the default.
-    pub const LIGHT: Palette = Palette::of(LIGHT_INK, 0xFFFFFF, 0xF5F5F6, false);
-    /// The dark palette.
-    pub const DARK: Palette = Palette::of(DARK_INK, 0x1E1E20, 0x171718, true);
+/// The sizes that a theme can set, in px. The other sizes are in `style.rs`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sizes {
+    /// The text of notes. Headings and the column scale with it.
+    pub text_size: f32,
+    /// A factor of `text_size`.
+    pub line_height: f32,
+    pub title_size: f32,
+    /// The text column at `COLUMN_BODY` px text. `column` gives the one in use.
+    pub line_width: f32,
+    /// Chrome text: tabs, tree and labels.
+    pub ui_size: f32,
+    /// A row of the sidebar, never lower than its text.
+    pub row_height: f32,
+    pub radius: f32,
+}
 
-    /// A palette from one ink over the page and sidebar grounds: text at 85
-    /// percent, secondary text at 55 and lines at 8 to 9.
-    const fn of(base: u32, paper: u32, side: u32, dark: bool) -> Palette {
-        let ink = over(base, paper, 85);
-        Palette {
-            paper: Color(paper),
-            side: Color(side),
-            ink,
-            muted: over(base, paper, 55),
-            hairline: over(base, paper, 9),
-            hair_side: over(base, paper, 8),
-            desk: if dark {
-                over(base, paper, 6)
-            } else {
-                over(base, paper, 3)
-            },
-            rule: Color(if dark { 0xF0716B } else { 0xD64545 }),
-            link_line: over(ink.0, paper, if dark { 45 } else { 35 }),
-            agent: Color(if dark { 0xA98BF0 } else { 0x6943C9 }),
-            callout: Color(if dark { 0x8FB0F0 } else { 0x2F5BB7 }),
-            highlighter: Color(if dark { 0x5C521F } else { 0xFBEFB0 }),
+/// The UI text that the fixed sizes of the views are made for.
+const DESIGN_UI: f32 = 13.0;
+const DESIGN_RADIUS: f32 = 6.0;
+/// The line height that GPUI gives text by default, as a factor of its size.
+const LINE: f32 = std::f32::consts::GOLDEN_RATIO;
+
+impl Sizes {
+    fn new(values: &ThemeValues) -> Sizes {
+        let ui_size = values.size(SizeName::Ui);
+        Sizes {
+            text_size: values.size(SizeName::Text),
+            line_height: values.size(SizeName::LineHeight),
+            title_size: values.size(SizeName::Title),
+            line_width: values.size(SizeName::LineWidth),
+            ui_size,
+            row_height: values.size(SizeName::Row).max((ui_size * LINE).ceil()),
+            radius: values.size(SizeName::Radius),
+        }
+    }
+
+    /// The widest that the text column gets.
+    pub fn column(self) -> f32 {
+        self.line_width * self.text_size / COLUMN_BODY
+    }
+
+    /// `px` of a design with corners of 6 px, scaled to the corners of the theme.
+    pub fn corner(self, px: f32) -> f32 {
+        px * self.radius / DESIGN_RADIUS
+    }
+
+    /// `px` of a design with 13 px UI text, moved as far as the UI text is.
+    pub fn ui(self, px: f32) -> f32 {
+        px + self.ui_size - DESIGN_UI
+    }
+
+    /// Small chrome text: key hints, counts and times.
+    pub fn small(self) -> f32 {
+        self.ui(11.0)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Fonts {
+    pub text: SharedString,
+    /// The titles and the headings.
+    pub heading: SharedString,
+    pub code: SharedString,
+    pub window: SharedString,
+}
+
+impl Fonts {
+    fn new(values: &ThemeValues) -> Fonts {
+        let of = |name| match values.font(name)? {
+            fonts::SYSTEM => Some(SharedString::new_static(fonts::UI)),
+            family => Some(family.to_string().into()),
+        };
+        let ui = || SharedString::new_static(fonts::UI);
+        let text = of(FontName::Text).unwrap_or_else(ui);
+        Fonts {
+            heading: of(FontName::Heading).unwrap_or_else(|| text.clone()),
+            text,
+            code: of(FontName::Code).unwrap_or(SharedString::new_static(fonts::MONO)),
+            window: of(FontName::Window).unwrap_or_else(ui),
         }
     }
 }
 
-/// The mode and both palettes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ThemeConfig {
-    pub mode: Mode,
-    pub light: Palette,
-    pub dark: Palette,
+/// The colors and the sizes of a `Look`, to hand down while a view renders.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Skin {
+    pub palette: Palette,
+    pub sizes: Sizes,
 }
 
-impl Default for ThemeConfig {
+impl std::ops::Deref for Skin {
+    type Target = Palette;
+
+    fn deref(&self) -> &Palette {
+        &self.palette
+    }
+}
+
+impl Default for Skin {
     fn default() -> Self {
-        ThemeConfig {
-            mode: Mode::System,
-            light: Palette::LIGHT,
-            dark: Palette::DARK,
-        }
+        Look::default().skin()
     }
 }
 
-impl ThemeConfig {
-    /// Whether the dark palette is in use; `dark_window` is the window appearance.
-    pub fn is_dark(&self, dark_window: bool) -> bool {
-        match self.mode {
-            Mode::Light => false,
-            Mode::Dark => true,
-            Mode::System => dark_window,
-        }
-    }
-
-    pub fn palette(&self, dark_window: bool) -> Palette {
-        if self.is_dark(dark_window) {
-            self.dark
-        } else {
-            self.light
-        }
-    }
-}
-
-/// The theme in use, as a global: the config and the palette it picked.
+/// The look in use, as a global.
+#[derive(Debug, Clone, PartialEq)]
 pub struct Look {
-    pub config: ThemeConfig,
+    dark: bool,
+    /// The appearance of the window, which the mode of a theme can overrule.
     pub dark_window: bool,
     pub palette: Palette,
+    pub sizes: Sizes,
+    pub fonts: Fonts,
 }
 
 impl Global for Look {}
 
+impl Default for Look {
+    fn default() -> Self {
+        Look::new(&ThemeValues::default(), false)
+    }
+}
+
 impl Look {
+    pub fn new(values: &ThemeValues, dark_window: bool) -> Look {
+        let dark = match values.mode {
+            Mode::Light => false,
+            Mode::Dark => true,
+            Mode::System => dark_window,
+        };
+        Look {
+            dark,
+            dark_window,
+            palette: Palette::new(values.colors(dark)),
+            sizes: Sizes::new(values),
+            fonts: Fonts::new(values),
+        }
+    }
+
     pub fn is_dark(&self) -> bool {
-        self.config.is_dark(self.dark_window)
+        self.dark
     }
 
-    /// Lays `patch` over the config's palette: `#RRGGBB` colors by field name and
-    /// `mode`. Unknown keys and bad values change nothing.
-    pub fn apply_ext_patch(&mut self, patch: &Map<String, Value>) {
-        if let Some(mode) = patch.get("mode").and_then(|v| Mode::deserialize(v).ok()) {
-            self.config.mode = mode;
-        }
-        self.palette = self.config.palette(self.dark_window);
-        let colors = patch.iter().filter(|(_, v)| v.is_string());
-        let colors = Value::Object(colors.map(|(k, v)| (k.clone(), v.clone())).collect());
-        if let Ok(file) = serde_json::from_value::<PaletteFile>(colors) {
-            self.palette.apply(&file);
+    pub fn skin(&self) -> Skin {
+        Skin {
+            palette: self.palette,
+            sizes: self.sizes,
         }
     }
-
-    /// The config's palette again. A patched `mode` is the caller's to restore.
-    pub fn clear_ext_patch(&mut self) {
-        self.palette = self.config.palette(self.dark_window);
-    }
 }
 
-/// The patch in use and the mode from before it, which the patch may override.
-struct ExtTheme {
-    patch: Map<String, Value>,
-    user_mode: Mode,
-    /// The vault whose patch is on.
-    owner: PathBuf,
+/// The font of the windows.
+pub fn window_font(cx: &App) -> SharedString {
+    cx.try_global::<Look>()
+        .map_or(SharedString::new_static(fonts::UI), |l| {
+            l.fonts.window.clone()
+        })
 }
 
-impl Global for ExtTheme {}
-
-fn user_config(cx: &App) -> ThemeConfig {
-    let mut config = cx.global::<Look>().config;
-    if let Some(ext) = cx.try_global::<ExtTheme>() {
-        config.mode = ext.user_mode;
-    }
-    config
+/// Which theme is on screen.
+#[derive(Debug, Default, PartialEq)]
+enum Front {
+    /// No window said yet that it is in front.
+    #[default]
+    Unknown,
+    /// The front window shows no vault.
+    NoVault,
+    Vault(PathBuf),
 }
 
-/// Puts the extension theme `patch` of the vault `owner` on screen.
-pub fn set_ext_patch(cx: &mut App, owner: PathBuf, patch: Map<String, Value>) {
-    let config = user_config(cx);
-    let look = cx.global_mut::<Look>();
-    look.config = config;
-    look.apply_ext_patch(&patch);
-    cx.set_global(ExtTheme {
-        patch,
-        user_mode: config.mode,
-        owner,
-    });
-    sync_components(cx);
+/// What the scripts of each open vault set.
+#[derive(Default)]
+struct Themes {
+    values: HashMap<PathBuf, ThemeValues>,
+    front: Front,
+    /// The last ticket given out, and the one of the run or the clear that each vault shows.
+    last: u64,
+    shown: HashMap<PathBuf, u64>,
 }
 
-/// Removes the patch on screen when it is the one of the vault `owner`.
-pub fn clear_ext_patch_for(cx: &mut App, owner: &Path) {
-    if cx.try_global::<ExtTheme>().is_none_or(|e| e.owner != owner) {
+impl Global for Themes {}
+
+/// A number for a run of the theme that starts now. Each window of a vault runs it, and
+/// the later run wins.
+pub fn next_run(cx: &mut App) -> u64 {
+    let themes = cx.default_global::<Themes>();
+    themes.last += 1;
+    themes.last
+}
+
+/// Takes the theme that `run` gave for the vault `owner`, unless a later one is there. It
+/// shows while a window of that vault is in front.
+pub fn set_theme(cx: &mut App, owner: PathBuf, run: u64, values: ThemeValues) {
+    let themes = cx.default_global::<Themes>();
+    if themes.shown.get(&owner).is_some_and(|&shown| shown > run) {
         return;
     }
-    let config = user_config(cx);
-    let look = cx.global_mut::<Look>();
-    look.config = config;
-    look.clear_ext_patch();
-    cx.remove_global::<ExtTheme>();
-    sync_components(cx);
-}
-
-/// The mode and palette without the patch, as `theme` reads them.
-pub fn ext_theme_input(cx: &App) -> (&'static str, Value) {
-    let config = user_config(cx);
-    let dark_window = cx.global::<Look>().dark_window;
-    let mode = if config.is_dark(dark_window) {
-        "dark"
-    } else {
-        "light"
-    };
-    let palette = serde_json::to_value(config.palette(dark_window).to_file()).unwrap_or_default();
-    (mode, palette)
-}
-
-fn reapply_ext_patch(cx: &mut App) {
-    if let Some(patch) = cx.try_global::<ExtTheme>().map(|e| e.patch.clone()) {
-        cx.global_mut::<Look>().apply_ext_patch(&patch);
+    themes.shown.insert(owner.clone(), run);
+    if themes.front == Front::Unknown {
+        themes.front = Front::Vault(owner.clone());
     }
+    themes.values.insert(owner, values);
+    show(cx);
+}
+
+/// Forgets the theme of the vault `owner`.
+pub fn clear_theme(cx: &mut App, owner: &Path) {
+    let run = next_run(cx);
+    let themes = cx.default_global::<Themes>();
+    themes.shown.insert(owner.into(), run);
+    if themes.values.remove(owner).is_some() {
+        show(cx);
+    }
+}
+
+/// Shows the theme of `vault`, whose window came to the front. `None` is a window with no vault.
+pub fn bring_to_front(cx: &mut App, vault: Option<PathBuf>) {
+    let front = vault.map_or(Front::NoVault, Front::Vault);
+    let themes = cx.default_global::<Themes>();
+    if themes.front != front {
+        themes.front = front;
+        show(cx);
+    }
+}
+
+/// True until a window came to the front.
+pub fn no_front(cx: &App) -> bool {
+    cx.try_global::<Themes>()
+        .is_none_or(|t| t.front == Front::Unknown)
+}
+
+/// Puts the theme of the front window on screen, if it is not there yet.
+fn show(cx: &mut App) {
+    let dark_window = dark_window(cx);
+    show_in(dark_window, cx);
+}
+
+fn show_in(dark_window: bool, cx: &mut App) {
+    let themes = cx.default_global::<Themes>();
+    let values = match &themes.front {
+        Front::Vault(root) => themes.values.get(root),
+        Front::Unknown | Front::NoVault => None,
+    };
+    let look = match values {
+        Some(values) => Look::new(values, dark_window),
+        None => Look::new(&ThemeValues::default(), dark_window),
+    };
+    if cx.try_global::<Look>() != Some(&look) {
+        cx.set_global(look);
+        sync_components(cx);
+    }
+}
+
+fn dark_window(cx: &App) -> bool {
+    cx.try_global::<Look>().is_some_and(|l| l.dark_window)
+}
+
+/// The mode of the window and the default colors in it, as the function of `theme` reads them.
+pub fn theme_input(cx: &App) -> (&'static str, Value) {
+    let dark = dark_window(cx);
+    let colors = ThemeValues::default().colors(dark);
+    let names = TABLE.iter().filter_map(|s| match s.kind {
+        Kind::Color(name, _) => Some((s.name.into(), colors[name as usize].hex().into())),
+        _ => None,
+    });
+    let mode = if dark { "dark" } else { "light" };
+    (mode, Value::Object(names.collect::<Map<_, _>>()))
+}
+
+struct Installed(Arc<HashSet<String>>);
+
+impl Global for Installed {}
+
+/// Leaves out the fonts that this device does not have, and says so.
+pub async fn check_fonts(values: &mut ThemeValues, cx: &AsyncApp) -> Vec<String> {
+    if !values.has_fonts() {
+        return Vec::new();
+    }
+    let known = cx.update(|cx| cx.try_global::<Installed>().map(|i| i.0.clone()));
+    let installed = match known {
+        Some(installed) => installed,
+        None => {
+            let text = cx.update(|cx| cx.text_system().clone());
+            let list = cx
+                .background_executor()
+                .spawn(async move { text.all_font_names() });
+            let installed: Arc<HashSet<_>> = Arc::new(list.await.into_iter().collect());
+            cx.update(|cx| cx.set_global(Installed(installed.clone())));
+            installed
+        }
+    };
+    values.drop_missing_fonts(|name| name == fonts::SYSTEM || installed.contains(name))
 }
 
 fn is_dark(a: WindowAppearance) -> bool {
@@ -273,26 +340,12 @@ fn is_dark(a: WindowAppearance) -> bool {
 
 /// Sets the theme global before the first window exists.
 pub fn install(cx: &mut App) {
-    let config = ThemeConfig::default();
-    let dark_window = is_dark(cx.window_appearance());
-    cx.set_global(Look {
-        palette: config.palette(dark_window),
-        config,
-        dark_window,
-    });
-    sync_components(cx);
+    show_in(is_dark(cx.window_appearance()), cx);
 }
 
 /// The window appearance changed; "follow the system" picks the other palette.
 pub fn window_appearance_changed(appearance: WindowAppearance, cx: &mut App) {
-    let dark_window = is_dark(appearance);
-    let look = cx.global_mut::<Look>();
-    if look.dark_window != dark_window {
-        look.dark_window = dark_window;
-        look.palette = look.config.palette(dark_window);
-        reapply_ext_patch(cx);
-        sync_components(cx);
-    }
+    show_in(is_dark(appearance), cx);
 }
 
 /// The color as GPUI draws it.
@@ -309,33 +362,34 @@ pub fn tint(c: Color, a: f32) -> Hsla {
 
 /// Paints the widgets of gpui-component (input, menus) with this palette.
 fn sync_components(cx: &mut App) {
-    let (p, dark) = {
-        let look = cx.global::<Look>();
-        (look.palette, look.is_dark())
+    let look = cx.global::<Look>().clone();
+    let p = look.palette;
+    let mode = if look.dark {
+        gpui_kit::component::ThemeMode::Dark
+    } else {
+        gpui_kit::component::ThemeMode::Light
     };
+    // A new mode loads its own colors over those of the same update, so it goes first.
+    gpui_kit::component::Theme::update(cx, |t| t.mode = mode);
     gpui_kit::component::Theme::update(cx, |t| {
-        t.mode = if dark {
-            gpui_kit::component::ThemeMode::Dark
-        } else {
-            gpui_kit::component::ThemeMode::Light
-        };
-        t.background = fill(p.paper);
-        t.foreground = fill(p.ink);
-        t.border = fill(p.hairline);
-        t.font_family = crate::fonts::UI.into();
-        t.font_size = gpui_kit::px(crate::style::UI_PX);
-        t.input = fill(p.hairline);
-        t.popover = fill(p.desk);
-        t.popover_foreground = fill(p.ink);
-        t.muted = fill(p.desk);
+        t.background = fill(p.page);
+        t.foreground = fill(p.text);
+        t.border = fill(p.line);
+        t.font_family = look.fonts.window.clone();
+        t.font_size = gpui_kit::px(look.sizes.ui_size);
+        t.radius = gpui_kit::px(look.sizes.radius);
+        t.input = fill(p.line);
+        t.popover = fill(p.popup);
+        t.popover_foreground = fill(p.text);
+        t.muted = fill(p.popup);
         t.muted_foreground = fill(p.muted);
-        t.accent = tint(p.ink, 0.07);
-        t.accent_foreground = fill(p.ink);
-        t.caret = fill(p.rule);
-        t.selection = tint(p.rule, 0.25);
-        t.ring = tint(p.ink, 0.0);
-        t.list_hover = tint(p.ink, 0.07);
-        t.list_active = tint(p.ink, 0.07);
+        t.accent = tint(p.text, 0.07);
+        t.accent_foreground = fill(p.text);
+        t.caret = fill(p.accent);
+        t.selection = fill(p.selection);
+        t.ring = tint(p.text, 0.0);
+        t.list_hover = tint(p.text, 0.07);
+        t.list_active = tint(p.text, 0.07);
     });
     cx.refresh_windows();
 }
@@ -354,84 +408,118 @@ pub fn open_path_in_editor(path: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use gpui_kit::TestAppContext;
+    use rnote_client::script::theme::ThemeCall;
+    use serde_json::json;
+
     use super::*;
 
-    #[test]
-    fn colors_parse_and_print() {
-        assert_eq!(Color::parse("#D64545"), Some(Color(0xD64545)));
-        assert_eq!(Color::parse("d64545"), Some(Color(0xD64545)));
-        assert_eq!(Color::parse(" #fff "), None);
-        assert_eq!(Color::parse("#12345"), None);
-        assert_eq!(Color::parse("#GG0000"), None);
-        assert_eq!(Color::parse(""), None);
-        assert_eq!(Color(0x00AB12).hex(), "#00AB12");
-    }
-
-    #[test]
-    fn built_in_colors_match_the_brief() {
-        let (l, d) = (Palette::LIGHT, Palette::DARK);
-        assert_eq!((l.paper, l.side), (Color(0xFFFFFF), Color(0xF5F5F6)));
-        assert_eq!((d.paper, d.side), (Color(0x1E1E20), Color(0x171718)));
-        assert_eq!((l.rule, d.rule), (Color(0xD64545), Color(0xF0716B)));
-        assert_eq!(l.highlighter, Color(0xFBEFB0));
-        assert_eq!((l.callout, d.callout), (Color(0x2F5BB7), Color(0x8FB0F0)));
-        assert_eq!((l.agent, d.agent), (Color(0x6943C9), Color(0xA98BF0)));
-    }
-
-    /// Text at 85 percent, secondary text at 55 and lines at 9, of one ink.
-    #[test]
-    fn text_and_lines_are_one_ink() {
-        assert_eq!(over(0x000000, 0xFFFFFF, 85), Color(0x262626));
-        assert_eq!(over(0xFFFFFF, 0x000000, 55), Color(0x8C8C8C));
-        assert_eq!(over(0x102030, 0x102030, 37), Color(0x102030));
-        let l = Palette::LIGHT;
-        assert_eq!(l.ink, over(LIGHT_INK, 0xFFFFFF, 85));
-        assert_eq!(l.muted, over(LIGHT_INK, 0xFFFFFF, 55));
-        assert_eq!(l.hairline, over(LIGHT_INK, 0xFFFFFF, 9));
-        let d = Palette::DARK;
-        assert_eq!(d.ink, over(DARK_INK, 0x1E1E20, 85));
-    }
-
-    /// `rgba(26,28,31,.35)` and `rgba(232,230,227,.45)` from the mockup, laid over paper.
-    #[test]
-    fn link_line_is_ink_over_paper() {
-        let over = |ink: u32, paper: u32, a: f32| {
-            let ch = |s: u32| {
-                let (i, p) = (((ink >> s) & 0xFF) as f32, ((paper >> s) & 0xFF) as f32);
-                ((p + (i - p) * a).round() as u32) << s
-            };
-            Color(ch(16) | ch(8) | ch(0))
+    fn values(values: Value) -> ThemeValues {
+        let call = ThemeCall {
+            at: "config.ts:1".into(),
+            global: false,
+            values,
+            problem: None,
         };
-        let (l, d) = (Palette::LIGHT, Palette::DARK);
-        assert_eq!(l.link_line, over(l.ink.0, l.paper.0, 0.35));
-        assert_eq!(d.link_line, over(d.ink.0, d.paper.0, 0.45));
+        let (values, problems) = ThemeValues::read(&[call]);
+        assert!(problems.is_empty(), "{problems:?}");
+        values
     }
 
     #[test]
-    fn an_extension_patch_sets_good_colors_and_mode_and_clears() {
-        let mut look = Look {
-            config: ThemeConfig::default(),
-            dark_window: false,
-            palette: Palette::LIGHT,
-        };
-        let patch = serde_json::json!({
-            "mode": "dark", "paper": "#102030", "ink": "nope", "muted": 7, "unknown": "#000000"
+    fn the_mode_wins_over_the_window() {
+        let dark = |mode: &str, window| Look::new(&values(json!({ "mode": mode })), window).dark;
+        assert!(dark("dark", false) && !dark("light", true));
+        assert!(dark("system", true) && !dark("system", false));
+        assert_ne!(
+            Look::new(&ThemeValues::default(), true).palette,
+            Look::default().palette
+        );
+    }
+
+    #[test]
+    fn the_heading_font_follows_the_text_font() {
+        let fonts = |v| Look::new(&values(v), false).fonts;
+        let f = fonts(json!({ "textFont": "Georgia", "windowFont": "System" }));
+        assert_eq!((f.text, f.heading), ("Georgia".into(), "Georgia".into()));
+        assert_eq!((f.window, f.code), (fonts::UI.into(), fonts::MONO.into()));
+        let f = fonts(json!({ "headingFont": "Georgia" }));
+        assert_eq!((f.text, f.heading), (fonts::UI.into(), "Georgia".into()));
+    }
+
+    #[test]
+    fn small_text_keeps_its_distance_and_a_row_holds_its_text() {
+        let sizes = |v| Look::new(&values(v), false).sizes;
+        let s = sizes(json!({}));
+        assert_eq!((s.ui_size, s.small(), s.row_height), (13.0, 11.0, 28.0));
+        assert_eq!(s.corner(10.0), 10.0);
+        assert_eq!(sizes(json!({ "radius": 0 })).corner(10.0), 0.0);
+        for (ui, row, small, got) in [
+            (12, 24, 10.0, 24.0),
+            (16, 24, 14.0, 26.0),
+            (16, 36, 14.0, 36.0),
+        ] {
+            let s = sizes(json!({ "uiSize": ui, "rowHeight": row }));
+            assert_eq!((s.small(), s.row_height), (small, got), "{ui} {row}");
+            assert!(s.row_height >= s.ui_size * LINE);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn the_menus_keep_our_colors_when_the_mode_changes(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            for dark in [false, true, false] {
+                show_in(dark, cx);
+                let p = cx.global::<Look>().palette;
+                let t = cx.global::<gpui_kit::component::Theme>();
+                assert_eq!(t.mode.is_dark(), dark);
+                assert_eq!((t.popover, t.caret), (fill(p.popup), fill(p.accent)));
+            }
         });
-        look.apply_ext_patch(patch.as_object().unwrap());
-        let want = Palette {
-            paper: Color(0x102030),
-            ..Palette::DARK
-        };
-        assert_eq!((look.palette, look.is_dark()), (want, true));
-        look.config.mode = Mode::System;
-        look.clear_ext_patch();
-        assert_eq!(look.palette, Palette::LIGHT);
     }
 
-    #[test]
-    fn system_mode_follows_the_window() {
-        let t = ThemeConfig::default();
-        assert_eq!(t.palette(false), Palette::LIGHT);
-        assert_eq!(t.palette(true), Palette::DARK);
+    #[gpui_kit::test]
+    fn the_app_has_the_theme_of_the_front_vault(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            install(cx);
+            let page = |cx: &App| cx.global::<Look>().palette.page.0;
+            let set = |cx: &mut App, root: &str, page: &str| {
+                let run = next_run(cx);
+                set_theme(
+                    cx,
+                    root.into(),
+                    run,
+                    values(json!({ "light": { "page": page } })),
+                );
+            };
+            set(cx, "/a", "#111111");
+            assert_eq!(page(cx), 0x111111, "no window is in front yet");
+            set(cx, "/b", "#222222");
+            assert_eq!(page(cx), 0x111111);
+            bring_to_front(cx, Some("/b".into()));
+            assert_eq!(page(cx), 0x222222);
+            bring_to_front(cx, Some("/plain".into()));
+            assert_eq!(page(cx), 0xFFFFFF);
+            bring_to_front(cx, Some("/a".into()));
+            clear_theme(cx, Path::new("/b"));
+            assert_eq!(page(cx), 0x111111);
+            clear_theme(cx, Path::new("/a"));
+            assert_eq!(page(cx), 0xFFFFFF);
+            bring_to_front(cx, None);
+            set(cx, "/a", "#111111");
+            assert_eq!(page(cx), 0xFFFFFF, "the front window has no vault");
+            bring_to_front(cx, Some("/a".into()));
+            let slow = next_run(cx);
+            set(cx, "/a", "#222222");
+            let old = || values(json!({ "light": { "page": "#333333" } }));
+            set_theme(cx, "/a".into(), slow, old());
+            assert_eq!(page(cx), 0x222222, "a slow run of another window is old");
+            let slow = next_run(cx);
+            clear_theme(cx, Path::new("/a"));
+            set_theme(cx, "/a".into(), slow, old());
+            assert_eq!(page(cx), 0xFFFFFF, "a slow run does not undo a clear");
+        });
     }
 }

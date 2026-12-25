@@ -25,9 +25,9 @@ use rnote_pdf::{
 };
 
 use crate::finder::SEARCH_PAUSE;
-use crate::fonts::UI;
-use crate::style::{RADIUS, SMALL_PX, UI_PX};
-use crate::theme::{Color, Look, Palette, fill, tint};
+
+use crate::style::SCROLL_LINE;
+use crate::theme::{Color, Look, Skin, fill, tint, window_font};
 
 pub const ZOOM_MIN: f32 = 0.5;
 pub const ZOOM_MAX: f32 = 3.0;
@@ -139,7 +139,7 @@ enum SearchStatus {
 }
 
 pub(crate) fn swatch(color: HighlightColor) -> Color {
-    Color::parse(color.hex()).unwrap_or(Palette::LIGHT.highlighter)
+    Color::parse(color.hex()).expect("each highlight color is #RRGGBB")
 }
 
 /// `at` as parts of the page at `bounds`, kept on the page.
@@ -174,13 +174,13 @@ fn rect_el([x, y, w, h]: [f32; 4]) -> gpui_kit::Div {
 }
 
 /// A text button of the highlight popover.
-fn action(id: &'static str, label: &'static str, p: Palette) -> Stateful<gpui_kit::Div> {
+fn action(id: &'static str, label: &'static str, p: Skin) -> Stateful<gpui_kit::Div> {
     div()
         .id(id)
         .debug_selector(move || id.to_string())
         .cursor(CursorStyle::PointingHand)
         .text_color(fill(p.muted))
-        .hover(move |s| s.text_color(fill(p.ink)))
+        .hover(move |s| s.text_color(fill(p.text)))
         .child(label)
 }
 
@@ -1255,7 +1255,7 @@ impl PdfView {
 
     fn on_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         if e.modifiers.platform {
-            let dy = e.delta.pixel_delta(px(UI_PX * 1.5)).y.as_f32();
+            let dy = e.delta.pixel_delta(px(SCROLL_LINE)).y.as_f32();
             self.set_zoom(self.zoom * (-dy / 200.0).exp(), cx);
             cx.stop_propagation();
         } else {
@@ -1269,10 +1269,10 @@ impl PdfView {
         id: &'static str,
         label: impl Into<SharedString>,
         active: bool,
-        p: Palette,
+        p: Skin,
     ) -> Stateful<gpui_kit::Div> {
         let (color, line) = if active {
-            (fill(p.ink), fill(p.ink))
+            (fill(p.text), fill(p.text))
         } else {
             (fill(p.muted), transparent_black())
         };
@@ -1286,7 +1286,7 @@ impl PdfView {
             .text_color(color)
             .border_b(px(1.5))
             .border_color(line)
-            .hover(move |s| s.text_color(fill(p.ink)))
+            .hover(move |s| s.text_color(fill(p.text)))
             .child(label.into())
     }
 
@@ -1305,8 +1305,8 @@ impl PdfView {
         )
     }
 
-    fn toolbar(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
-        let sep = || div().w(px(1.0)).h(px(14.0)).bg(fill(p.hairline));
+    fn toolbar(&self, p: Skin, cx: &mut Context<Self>) -> AnyElement {
+        let sep = || div().w(px(1.0)).h(px(14.0)).bg(fill(p.line));
         let pages = format!("Page {} / {}", self.current_page(), self.page_count());
         let pct = format!("{}%", (self.zoom * 100.0).round() as i32);
         let mut row = h_flex()
@@ -1317,8 +1317,8 @@ impl PdfView {
             .gap(px(TOOLBAR_GAP))
             .items_center()
             .border_b_1()
-            .border_color(fill(p.hairline))
-            .text_size(px(UI_PX))
+            .border_color(fill(p.line))
+            .text_size(px(p.sizes.ui_size))
             .child(self.act(
                 self.button("pdf-prev", "Prev", false, p),
                 |t, cx| t.step_page(-1, cx),
@@ -1382,7 +1382,7 @@ impl PdfView {
     }
 
     /// The highlights of `page` and the preview of a selection on it.
-    fn marks(&self, page: usize, p: Palette) -> Vec<AnyElement> {
+    fn marks(&self, page: usize, p: Skin) -> Vec<AnyElement> {
         let mut marks = Vec::new();
         let mut matches = Vec::new();
         for (idx, hit) in self.search_hits.iter().enumerate() {
@@ -1392,8 +1392,8 @@ impl PdfView {
             let active = idx == self.search_active;
             for (i, &rect) in hit.rects.iter().enumerate() {
                 let el = rect_el(rect)
-                    .bg(tint(p.highlighter, PREVIEW_ALPHA))
-                    .when(active, |d| d.border(px(1.5)).border_color(fill(p.ink)));
+                    .bg(tint(p.highlight, PREVIEW_ALPHA))
+                    .when(active, |d| d.border(px(1.5)).border_color(fill(p.text)));
                 matches.push(if i > 0 {
                     el.into_any_element()
                 } else if active {
@@ -1417,7 +1417,7 @@ impl PdfView {
                         .border(px(1.5))
                         .border_color(fill(color)),
                 };
-                let el = el.when(active, |d| d.border_2().border_color(fill(p.ink)));
+                let el = el.when(active, |d| d.border_2().border_color(fill(p.text)));
                 let id = hl.id.clone();
                 marks.push(if i == 0 {
                     el.debug_selector(move || format!("pdf-hl-{id}"))
@@ -1452,13 +1452,13 @@ impl PdfView {
         marks
     }
 
-    fn preview(kind: HighlightKind, rects: &[[f32; 4]], p: Palette) -> Vec<AnyElement> {
+    fn preview(kind: HighlightKind, rects: &[[f32; 4]], p: Skin) -> Vec<AnyElement> {
         rects
             .iter()
             .map(|&rect| {
                 let el = rect_el(rect);
                 match kind {
-                    HighlightKind::Text => el.bg(tint(p.highlighter, PREVIEW_ALPHA)),
+                    HighlightKind::Text => el.bg(tint(p.highlight, PREVIEW_ALPHA)),
                     HighlightKind::Area => {
                         el.border_1().border_dashed().border_color(fill(p.muted))
                     }
@@ -1473,7 +1473,7 @@ impl PdfView {
         &self,
         page: usize,
         (w, h): (f32, f32),
-        p: Palette,
+        p: Skin,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let popup = self.popup.as_ref()?;
@@ -1499,7 +1499,7 @@ impl PdfView {
                 .id(id)
                 .debug_selector(move || id.to_string())
                 .size(px(SWATCH))
-                .rounded(px(RADIUS))
+                .rounded(px(p.sizes.radius))
                 .border_1()
                 .border_color(fill(p.muted))
                 .bg(fill(swatch(color)))
@@ -1545,15 +1545,15 @@ impl PdfView {
                 .id("pdf-comment")
                 .debug_selector(|| "pdf-comment".to_string())
                 .border_b_1()
-                .border_color(fill(p.hairline))
+                .border_color(fill(p.line))
                 .child(
                     Input::new(&i.state)
                         .appearance(false)
                         .bordered(false)
                         .focus_bordered(false)
                         .p_0()
-                        .text_size(px(SMALL_PX))
-                        .text_color(fill(p.ink)),
+                        .text_size(px(p.sizes.small()))
+                        .text_color(fill(p.text)),
                 )
         });
         let card = v_flex()
@@ -1571,11 +1571,11 @@ impl PdfView {
             .w(px(POPUP_W))
             .p(px(10.0))
             .gap(px(8.0))
-            .bg(fill(p.paper))
+            .bg(fill(p.page))
             .border_1()
-            .border_color(fill(p.hairline))
-            .rounded(px(RADIUS))
-            .text_size(px(SMALL_PX))
+            .border_color(fill(p.line))
+            .rounded(px(p.sizes.radius))
+            .text_size(px(p.sizes.small()))
             .cursor(CursorStyle::Arrow)
             .occlude()
             // A press on the card must not start a drag on the page under it.
@@ -1589,7 +1589,7 @@ impl PdfView {
     }
 
     /// The find bar, over the top right of the pages.
-    fn find_el(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn find_el(&self, p: Skin, cx: &mut Context<Self>) -> Option<AnyElement> {
         let find = self.find.as_ref()?;
         let bar = h_flex()
             .id("pdf-find")
@@ -1601,13 +1601,13 @@ impl PdfView {
             .px(px(FIND_PAD))
             .gap(px(FIND_PAD))
             .items_center()
-            .bg(fill(p.paper))
+            .bg(fill(p.page))
             .border_b_1()
             .border_l_1()
             .border_r_1()
-            .border_color(fill(p.hairline))
-            .rounded_b(px(RADIUS))
-            .text_size(px(SMALL_PX))
+            .border_color(fill(p.line))
+            .rounded_b(px(p.sizes.radius))
+            .text_size(px(p.sizes.small()))
             .cursor(CursorStyle::Arrow)
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -1621,8 +1621,8 @@ impl PdfView {
                         .bordered(false)
                         .focus_bordered(false)
                         .p_0()
-                        .text_size(px(SMALL_PX))
-                        .text_color(fill(p.ink)),
+                        .text_size(px(p.sizes.small()))
+                        .text_color(fill(p.text)),
                 ),
             )
             .child(
@@ -1666,7 +1666,7 @@ impl PdfView {
         )
     }
 
-    fn page_el(&self, i: usize, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn page_el(&self, i: usize, p: Skin, cx: &mut Context<Self>) -> AnyElement {
         let [w, h] = self.meta.as_ref().map_or([0.0; 2], |m| m.page_sizes[i]);
         let (w, h) = (w * self.zoom, h * self.zoom);
         let page = i + 1;
@@ -1678,9 +1678,9 @@ impl PdfView {
             .w(px(w))
             .h(px(h))
             .mb(px(PAGE_GAP))
-            .bg(fill(p.paper))
+            .bg(fill(p.page))
             .border_1()
-            .border_color(fill(p.hairline))
+            .border_color(fill(p.line))
             .cursor(match self.mode {
                 HighlightKind::Text => CursorStyle::IBeam,
                 HighlightKind::Area => CursorStyle::Crosshair,
@@ -1711,7 +1711,7 @@ impl PdfView {
                     .items_center()
                     .justify_center()
                     .px(px(16.0))
-                    .text_size(px(SMALL_PX))
+                    .text_size(px(p.sizes.small()))
                     .text_color(fill(p.muted))
                     .child(msg)
             }
@@ -1722,7 +1722,7 @@ impl PdfView {
         .into_any_element()
     }
 
-    fn pages(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn pages(&self, p: Skin, cx: &mut Context<Self>) -> AnyElement {
         let n = self.tops.len();
         let shown = self.shown_range();
         let (first, last) = (*shown.start(), *shown.end());
@@ -1742,7 +1742,7 @@ impl PdfView {
             .into_any_element()
     }
 
-    fn error_page(&self, message: String, p: Palette) -> AnyElement {
+    fn error_page(&self, message: String, p: Skin) -> AnyElement {
         div()
             .flex()
             .flex_1()
@@ -1759,7 +1759,7 @@ impl Render for PdfView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx
             .try_global::<Look>()
-            .map_or(Palette::LIGHT, |l| l.palette);
+            .map_or_else(Skin::default, Look::skin);
         self.dpr = window.scale_factor();
         if !self.tint_chosen {
             self.apply_tint(tint_for_theme(is_dark(cx)), cx);
@@ -1767,13 +1767,13 @@ impl Render for PdfView {
         let root = v_flex()
             .id("rnote-pdf")
             .size_full()
-            .bg(fill(p.paper))
+            .bg(fill(p.page))
             .track_focus(&self.focus)
             .key_context("Pdf")
             .on_key_down(cx.listener(Self::on_key))
-            .font_family(UI)
-            .text_size(px(UI_PX))
-            .text_color(fill(p.ink))
+            .font_family(window_font(cx))
+            .text_size(px(p.sizes.ui_size))
+            .text_color(fill(p.text))
             .child(self.toolbar(p, cx));
         if let Some(e) = self.error.clone() {
             return root.child(self.error_page(e, p));

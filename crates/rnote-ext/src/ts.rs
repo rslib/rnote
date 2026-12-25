@@ -1046,7 +1046,20 @@ fn skip_ts_decl(tokens: &[Token], src: &str, tables: &BracketTables, start: usiz
     tokens.len()
 }
 
-/// Strips TypeScript annotations while preserving ES module imports and exports.
+/// The line ends of the tokens in `gone`, whose text is left out.
+fn line_ends<'a>(
+    src: &'a str,
+    tokens: &[Token],
+    gone: std::ops::Range<usize>,
+) -> impl Iterator<Item = char> + 'a {
+    let at = |i: usize| tokens.get(i).map_or(src.len(), |t| t.start);
+    src[at(gone.start)..at(gone.end)]
+        .chars()
+        .filter(|c| matches!(c, '\n' | '\r'))
+}
+
+/// Strips TypeScript annotations while preserving ES module imports and exports. Each line of
+/// code keeps its number.
 pub fn strip_typescript_module(src: &str) -> String {
     let src = src.strip_prefix('\u{feff}').unwrap_or(src);
     let tokens = lex(src);
@@ -1061,6 +1074,9 @@ pub fn strip_typescript_module(src: &str) -> String {
     let mut in_var_binding = false;
     let mut last_kept: Option<Token> = None;
     let mut specifier_brace_end: Option<usize> = None;
+    // The line ends of a type inside an expression wait for the next line end of the source,
+    // because a new line before `=>` is an error.
+    let mut owed = String::new();
     let mut i = 0;
 
     let ternary_active = |scopes: &[ScopeKind], root: usize| -> bool {
@@ -1104,6 +1120,9 @@ pub fn strip_typescript_module(src: &str) -> String {
                 at_stmt_start = true;
             }
             out.push_str(t.text(src));
+            if t.kind == TokKind::Newline {
+                out.push_str(&std::mem::take(&mut owed));
+            }
             i += 1;
             continue;
         }
@@ -1119,12 +1138,15 @@ pub fn strip_typescript_module(src: &str) -> String {
                     if after_type < tokens.len()
                         && !matches!(tokens[after_type].text(src), "from" | "," | "=")
                     {
-                        i = skip_import_stmt(&tokens, src, i);
+                        let end = skip_import_stmt(&tokens, src, i);
+                        out.extend(line_ends(src, &tokens, i..end));
+                        i = end;
                         at_stmt_start = true;
                         continue;
                     }
                 }
                 if let Some(after) = emit_filtered_import(&tokens, src, &tables, i, &mut out) {
+                    out.extend(line_ends(src, &tokens, i..after));
                     i = after;
                     at_stmt_start = true;
                     continue;
@@ -1140,12 +1162,16 @@ pub fn strip_typescript_module(src: &str) -> String {
                         if ntxt == "type" {
                             let after_type = next_sig(&tokens, next + 1);
                             if after_type < tokens.len() && tokens[after_type].text(src) == "*" {
-                                i = skip_import_stmt(&tokens, src, next);
+                                let end = skip_import_stmt(&tokens, src, next);
+                                out.extend(line_ends(src, &tokens, i..end));
+                                i = end;
                                 at_stmt_start = true;
                                 continue;
                             }
                         }
-                        i = skip_ts_decl(&tokens, src, &tables, next);
+                        let end = skip_ts_decl(&tokens, src, &tables, next);
+                        out.extend(line_ends(src, &tokens, i..end));
+                        i = end;
                         at_stmt_start = true;
                         continue;
                     }
@@ -1156,12 +1182,15 @@ pub fn strip_typescript_module(src: &str) -> String {
             } else if txt == "interface" {
                 let next = next_sig(&tokens, i + 1);
                 if next < tokens.len() && tokens[next].kind == TokKind::Ident {
-                    i = skip_ts_decl(&tokens, src, &tables, i);
+                    let end = skip_ts_decl(&tokens, src, &tables, i);
+                    out.extend(line_ends(src, &tokens, i..end));
+                    i = end;
                     at_stmt_start = true;
                     continue;
                 }
             } else if txt == "type" {
                 if let Some(end) = try_skip_type_alias(&tokens, src, &tables, i) {
+                    out.extend(line_ends(src, &tokens, i..end));
                     i = end;
                     at_stmt_start = true;
                     continue;
@@ -1186,7 +1215,9 @@ pub fn strip_typescript_module(src: &str) -> String {
                             | "async"
                     )
                 {
-                    i = skip_ts_decl(&tokens, src, &tables, i);
+                    let end = skip_ts_decl(&tokens, src, &tables, i);
+                    out.extend(line_ends(src, &tokens, i..end));
+                    i = end;
                     at_stmt_start = true;
                     continue;
                 }
@@ -1213,6 +1244,7 @@ pub fn strip_typescript_module(src: &str) -> String {
             {
                 let after = skip_type(&tokens, src, &tables, next, true, false);
                 if after > next {
+                    owed.extend(line_ends(src, &tokens, i..after));
                     i = after;
                     continue;
                 }
@@ -1235,6 +1267,7 @@ pub fn strip_typescript_module(src: &str) -> String {
         {
             if pending_fn_params {
                 if let Some(after) = skip_balanced_angles(&tables, i) {
+                    owed.extend(line_ends(src, &tokens, i..after));
                     i = after;
                     continue;
                 }
@@ -1260,6 +1293,7 @@ pub fn strip_typescript_module(src: &str) -> String {
                         )
                         .is_some()
                     {
+                        owed.extend(line_ends(src, &tokens, i..after));
                         i = after;
                         continue;
                     }
@@ -1272,6 +1306,7 @@ pub fn strip_typescript_module(src: &str) -> String {
                     && tokens[next].text(src) == "("
                     && looks_like_type_args(&tokens, src, &tables, i).is_some()
                 {
+                    owed.extend(line_ends(src, &tokens, i..end));
                     i = end;
                     continue;
                 }
@@ -1282,12 +1317,14 @@ pub fn strip_typescript_module(src: &str) -> String {
             if t.kind == TokKind::Punct && (txt == "!" || txt == "?") {
                 let next = next_sig(&tokens, i + 1);
                 if next < tokens.len() && tokens[next].text(src) == ":" {
+                    owed.extend(line_ends(src, &tokens, i..next));
                     i = next;
                     continue;
                 }
             }
             if t.kind == TokKind::Punct && txt == ":" {
                 let after = skip_type(&tokens, src, &tables, i + 1, false, false);
+                owed.extend(line_ends(src, &tokens, i..after));
                 i = after;
                 continue;
             }
@@ -1325,6 +1362,7 @@ pub fn strip_typescript_module(src: &str) -> String {
                 }
                 if t.kind == TokKind::Punct && txt == ":" {
                     let after = skip_type(&tokens, src, &tables, i + 1, false, false);
+                    owed.extend(line_ends(src, &tokens, i..after));
                     i = after;
                     continue;
                 }
@@ -1384,6 +1422,7 @@ pub fn strip_typescript_module(src: &str) -> String {
                         {
                             let after =
                                 skip_type(&tokens, src, &tables, next + 1, has_arrow, !has_arrow);
+                            owed.extend(line_ends(src, &tokens, i..after));
                             i = after;
                         }
                     }
@@ -1465,4 +1504,40 @@ pub fn strip_typescript_module(src: &str) -> String {
     }
 
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_after_a_removed_type_keeps_its_line() {
+        for src in [
+            "interface A {\n  a: string;\n}\nat4();",
+            "export interface A {\n  a: string;\n} at3();\nat4();",
+            "type A = {\n  a: string;\n};\nat4();",
+            "export type A =\n  | B\n  | C;\nat4();",
+            "import type {\n  A,\n} from \"rnote\";\nat4();",
+            "import {\n  type A,\n  b,\n} from \"rnote\";\nat5();",
+            "import {\r\n  type A,\r\n} from \"rnote\";\r\nat4();",
+            "export type {\n  A,\n} from \"rnote\";\nat4();",
+            "declare global {\n  /* a\n b */\n}\nat5();",
+            "const a: {\n  b: string;\n} = at3x();\nat4();",
+            "const a = (b: {\n  c: string;\n}): {\n  d: string;\n} => b;\nat6();",
+            "function a<\n  T,\n>(b: T) {}\nat4();",
+            "const a = b as {\n  c: string;\n};\nat4();",
+            "const a = b<{\n  c: string;\n}>(d);\nat4();",
+        ] {
+            let js = strip_typescript_module(src);
+            let line = js.lines().count();
+            let last = js.lines().last().unwrap();
+            assert_eq!(last.trim(), format!("at{line}();"), "{src}\n->\n{js}");
+        }
+    }
+
+    #[test]
+    fn a_type_over_many_lines_puts_no_line_end_before_an_arrow() {
+        let js = strip_typescript_module("const a = (b): {\n  c: string;\n} => b;\n");
+        assert_eq!(js.lines().next(), Some("const a = (b) => b;"));
+    }
 }

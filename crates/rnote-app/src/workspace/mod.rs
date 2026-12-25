@@ -57,11 +57,11 @@ use crate::panel::{PanelEvent, RightPanel};
 use crate::peek::{EDITOR_PEEK, Peek, card_place, peeker};
 use crate::sidebar;
 use crate::style::{
-    BANNER_GAP, BANNER_H, BODY_PX, BUTTON_GAP, FOCUS_DOT, HEADER_H, HINT, LATE_DOT, LATE_DOT_GAP,
-    MEDIUM, Page, RADIUS, SEARCH_FILL, SEARCH_H, SIDEBAR_W, SMALL_PX, TAB_GAP, TAB_LINE_UNFOCUSED,
-    TAB_MAX_W, TAB_MIN_W, TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, UNDERLINE, sidebar_docked, toggle_x,
+    BANNER_GAP, BANNER_H, BUTTON_GAP, FOCUS_DOT, HEADER_H, HINT, LATE_DOT, LATE_DOT_GAP, MEDIUM,
+    Page, SEARCH_FILL, SEARCH_H, SIDEBAR_W, TAB_GAP, TAB_LINE_UNFOCUSED, TAB_MAX_W, TAB_MIN_W,
+    TAB_PAD, TOGGLE_HIT, TOGGLE_ICON, UNDERLINE, sidebar_docked, toggle_x,
 };
-use crate::theme::{Look, Palette, fill, tint};
+use crate::theme::{Look, Skin, fill, tint};
 use crate::vault::{NOTICE_FOR, NoteBody, PathChange, PropOp, Save, Vault, VaultEvent, text_hash};
 use rnote_client::proto::{SuggestedAct, UiAction};
 use rnote_pdf::{PdfService, PdfTarget};
@@ -82,6 +82,7 @@ use layout::{Axis, Dir, Layout, Node, PaneId, Rect};
 use pdfs::PdfEntry;
 pub(crate) use pdfs::{find_highlight, resolve_vault_pdf};
 use props::{PropEdit, PropTree, TitleRename};
+use rnote_client::script::theme::ThemeValues;
 use rnote_client::script::{
     ExtError, ExtManifest, ExtUiCommand, Script, WorkspaceAction, validate_vault_path,
 };
@@ -114,7 +115,7 @@ struct PaneView {
 
 /// What the strips and pages of one frame share.
 struct Frame {
-    p: Palette,
+    p: Skin,
     style: EditorStyle,
     /// The sidebar is hidden: the strip at the window's left edge leaves room for the
     /// window buttons and shows the sidebar button.
@@ -136,14 +137,14 @@ pub fn sidebar_beside(window_w: f32, hidden: bool) -> bool {
 }
 
 /// The button that shows and hides the sidebar, after the window buttons.
-pub fn sidebar_button(p: Palette) -> impl IntoElement {
+pub fn sidebar_button(p: Skin) -> impl IntoElement {
     chrome_button("sidebar-button", IconName::PanelLeft, p, |window, cx| {
         window.dispatch_action(Box::new(ToggleSidebar), cx);
     })
 }
 
 /// The Search button beside the sidebar button while the sidebar is hidden.
-fn search_button(p: Palette) -> impl IntoElement {
+fn search_button(p: Skin) -> impl IntoElement {
     chrome_button("search-button", IconName::Search, p, |window, cx| {
         window.dispatch_action(Box::new(OpenFinder), cx);
     })
@@ -153,7 +154,7 @@ fn search_button(p: Palette) -> impl IntoElement {
 pub fn chrome_button(
     id: &'static str,
     icon: IconName,
-    p: Palette,
+    p: Skin,
     click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
@@ -164,10 +165,10 @@ pub fn chrome_button(
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(RADIUS))
+        .rounded(px(p.sizes.radius))
         .cursor_pointer()
         .text_color(fill(p.muted))
-        .hover(|d| d.text_color(fill(p.ink)).bg(tint(p.ink, SEARCH_FILL)))
+        .hover(|d| d.text_color(fill(p.text)).bg(tint(p.text, SEARCH_FILL)))
         .child(Icon::new(icon).size(px(TOGGLE_ICON)))
         .on_click(move |_, window, cx| click(window, cx))
 }
@@ -362,6 +363,8 @@ struct ExtState {
     ready: watch::Sender<bool>,
     /// The number of the newest theme run.
     theme_seq: u64,
+    /// What the last notice about the theme of this load said.
+    theme_problems: Vec<String>,
     /// The ids of the highlights last seen in each sidecar.
     highlights: HashMap<String, HashSet<String>>,
 }
@@ -390,7 +393,7 @@ fn shown_path(path: &str) -> Cow<'_, str> {
 pub struct DraggedTab {
     key: EdKey,
     name: String,
-    p: Palette,
+    p: Skin,
     from: WeakEntity<Workspace>,
 }
 
@@ -403,11 +406,11 @@ impl Render for TabGhost {
         div()
             .px(px(TAB_PAD))
             .py(px(6.0))
-            .rounded(px(RADIUS))
-            .bg(fill(p.paper))
+            .rounded(px(p.sizes.radius))
+            .bg(fill(p.page))
             .border_1()
-            .border_color(tint(p.ink, HINT))
-            .text_color(fill(p.ink))
+            .border_color(tint(p.text, HINT))
+            .text_color(fill(p.text))
             .child(self.0.name.clone())
     }
 }
@@ -1678,13 +1681,13 @@ impl Workspace {
     }
 
     /// The question about the vault's scripts, until the user answers it.
-    fn code_line(&self, p: Palette, text_x: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn code_line(&self, p: Skin, text_x: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.ext.waiting_code?;
         let button = |id: &'static str| {
             div()
                 .id(id)
                 .flex_none()
-                .text_color(fill(p.ink))
+                .text_color(fill(p.text))
                 .font_weight(MEDIUM)
                 .cursor_pointer()
                 .hover(|d| d.underline())
@@ -1700,7 +1703,7 @@ impl Workspace {
                 .pr(px(TAB_PAD))
                 .gap(px(BANNER_GAP))
                 .items_center()
-                .bg(fill(p.desk))
+                .bg(fill(p.popup))
                 .text_color(fill(p.muted))
                 .child(
                     div()
@@ -1746,6 +1749,7 @@ impl Workspace {
     fn take_manifest(&mut self, manifest: ExtManifest, cx: &mut Context<Self>) {
         let before = std::mem::replace(&mut self.ext_manifest, manifest);
         self.ext_gen += 1;
+        self.ext.theme_problems.clear();
         let (send, mut requests) = mpsc::unbounded_channel();
         let gen_now = self.ext_gen;
         let names = self.ext_manifest.blocks.iter().map(|n| n.to_lowercase());
@@ -1773,7 +1777,7 @@ impl Workspace {
             self.run_theme(cx);
         } else if before.has_theme {
             let root = self.vault_root(cx);
-            crate::theme::clear_ext_patch_for(cx, &root);
+            crate::theme::clear_theme(cx, &root);
         }
         let root = self.vault_root(cx);
         if self.ext_manifest.keys.is_empty() {
@@ -1827,28 +1831,51 @@ impl Workspace {
         let Some(script) = self.ext.script.clone() else {
             return;
         };
-        let (mode, palette) = crate::theme::ext_theme_input(cx);
+        let (mode, palette) = crate::theme::theme_input(cx);
         self.ext.theme_dark = cx.global::<Look>().dark_window;
         let gen_now = self.ext_gen;
-        self.ext.theme_seq += 1;
-        let seq = self.ext.theme_seq;
-        let theme = script.theme(mode, palette);
+        let run = crate::theme::next_run(cx);
+        self.ext.theme_seq = run;
+        let calls = script.theme(mode, palette);
         cx.spawn(async move |this, cx| {
-            let theme = theme.await;
-            this.update(cx, |w, cx| match theme {
-                _ if w.ext.left || w.ext_gen != gen_now || w.ext.theme_seq != seq => {}
-                Ok(patch) => {
-                    let root = w.vault_root(cx);
-                    match patch.and_then(|p| p.as_object().cloned()) {
-                        Some(patch) => crate::theme::set_ext_patch(cx, root, patch),
-                        None => crate::theme::clear_ext_patch_for(cx, &root),
-                    }
+            let read = match calls.await {
+                Ok(calls) => {
+                    let (mut values, mut problems) = ThemeValues::read(&calls);
+                    problems.extend(crate::theme::check_fonts(&mut values, cx).await);
+                    Ok((values, problems))
                 }
-                Err(e) => w.set_notice(format!("theme: {e}"), cx),
+                Err(e) => Err(vec![format!("theme: {e}")]),
+            };
+            this.update(cx, |w, cx| {
+                if w.ext.left || w.ext_gen != gen_now || w.ext.theme_seq != run {
+                    return;
+                }
+                let problems = match read {
+                    Ok((values, problems)) => {
+                        let root = w.vault_root(cx);
+                        crate::theme::set_theme(cx, root, run, values);
+                        problems
+                    }
+                    Err(problems) => problems,
+                };
+                w.tell_theme_problems(problems, cx);
             })
             .ok();
         })
         .detach();
+    }
+
+    /// Says what is wrong in the theme. A second run in the same load says only what is new.
+    fn tell_theme_problems(&mut self, problems: Vec<String>, cx: &mut Context<Self>) {
+        if problems.is_empty() || self.ext.theme_problems == problems {
+            return;
+        }
+        let more = match problems.len() - 1 {
+            0 => String::new(),
+            n => format!(" ({n} more)"),
+        };
+        self.set_notice(format!("{}{more}", problems[0]), cx);
+        self.ext.theme_problems = problems;
     }
 
     /// Runs the theme function again when the window turns light or dark.
@@ -1867,7 +1894,7 @@ impl Workspace {
             return;
         }
         let root = self.vault_root(cx);
-        crate::theme::clear_ext_patch_for(cx, &root);
+        crate::theme::clear_theme(cx, &root);
         crate::actions::clear_ext_keymap_for(cx, &root);
     }
 
@@ -2379,13 +2406,7 @@ impl Workspace {
     }
 
     /// The tabs of pane `v`, as plain text; the open one has the underline.
-    fn tabs(
-        &self,
-        v: &PaneView,
-        p: Palette,
-        lone: bool,
-        cx: &mut Context<Self>,
-    ) -> Vec<AnyElement> {
+    fn tabs(&self, v: &PaneView, p: Skin, lone: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let id = v.id;
         let me = cx.entity().downgrade();
         v.tabs
@@ -2415,9 +2436,9 @@ impl Workspace {
                 let late = self.eds.late.contains(&at) || self.secrets.is_late(&at);
                 let group_name = gpui_kit::SharedString::from(format!("tab-{id}-{i}"));
                 let line = if v.focused || lone {
-                    fill(p.ink)
+                    fill(p.text)
                 } else {
-                    tint(p.ink, TAB_LINE_UNFOCUSED)
+                    tint(p.text, TAB_LINE_UNFOCUSED)
                 };
                 div()
                     .id(("tab", id as usize * 1000 + i))
@@ -2428,7 +2449,7 @@ impl Workspace {
                     .max_w(px(TAB_MAX_W))
                     .h_full()
                     .items_center()
-                    .text_color(if active { fill(p.ink) } else { fill(p.muted) })
+                    .text_color(if active { fill(p.text) } else { fill(p.muted) })
                     .when(active, |d| {
                         d.font_weight(MEDIUM)
                             .border_b(px(UNDERLINE))
@@ -2466,11 +2487,11 @@ impl Workspace {
                             .ml(px(4.0))
                             .px(px(2.0))
                             .cursor_pointer()
-                            .text_size(px(SMALL_PX))
+                            .text_size(px(p.sizes.small()))
                             .text_color(fill(p.muted))
                             .opacity(if active { 0.55 } else { 0.0 })
                             .group_hover(group_name, |s| s.opacity(1.0))
-                            .hover(move |s| s.text_color(fill(p.ink)))
+                            .hover(move |s| s.text_color(fill(p.text)))
                             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
@@ -2549,7 +2570,7 @@ impl Workspace {
                         .id(("lock", key))
                         .flex()
                         .items_center()
-                        .text_size(px(12.))
+                        .text_size(px(p.sizes.ui(12.)))
                         .cursor_pointer()
                         .hover(|d| d.underline())
                         .child("Lock now")
@@ -2562,14 +2583,14 @@ impl Workspace {
                         .flex_none()
                         .flex()
                         .items_center()
-                        .child(div().size(px(FOCUS_DOT)).rounded_full().bg(fill(p.rule))),
+                        .child(div().size(px(FOCUS_DOT)).rounded_full().bg(fill(p.accent))),
                 )
             })
             .into_any_element()
     }
 
     /// A one-line message at the top of a page, such as a note that could not save.
-    fn notice_banner(&self, text: String, error: bool, p: Palette, text_x: f32) -> AnyElement {
+    fn notice_banner(&self, text: String, error: bool, p: Skin, text_x: f32) -> AnyElement {
         h_flex()
             .w_full()
             .flex_none()
@@ -2577,8 +2598,8 @@ impl Workspace {
             .pl(px(text_x))
             .pr(px(TAB_PAD))
             .items_center()
-            .bg(fill(p.desk))
-            .text_color(if error { fill(p.rule) } else { fill(p.muted) })
+            .bg(fill(p.popup))
+            .text_color(if error { fill(p.error) } else { fill(p.muted) })
             .child(div().flex_1().min_w_0().truncate().child(text))
             .into_any_element()
     }
@@ -2615,7 +2636,7 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .text_color(fill(c.muted))
-                .text_size(px(13.0))
+                .text_size(px(c.sizes.ui(13.)))
                 .child(format!(
                     "{path} is a binary file and cannot be edited here."
                 ))
@@ -2625,7 +2646,7 @@ impl Workspace {
             .flex()
             .flex_col()
             .size_full()
-            .bg(fill(c.paper))
+            .bg(fill(c.page))
             .child(body)
             .into_any_element()
     }
@@ -2746,7 +2767,7 @@ impl Workspace {
         {
             self.pending_caret.remove(&id);
         }
-        let page = Page::new(v.width, BODY_PX, f.split);
+        let page = Page::new(v.width, p.sizes, f.split);
         let body = if v
             .tabs
             .get(v.active)
@@ -2791,7 +2812,8 @@ impl Workspace {
                 }),
             };
             let quick_add = self.quick_add_input(window, cx);
-            crate::tasks_view::render(kind, &tasks, &today, p, page, actions, &quick_add)
+            let look = cx.global::<Look>();
+            crate::tasks_view::render(kind, &tasks, &today, look, page, actions, &quick_add)
         } else if let Some(note) = v
             .tabs
             .get(v.active)
@@ -2991,7 +3013,7 @@ impl Workspace {
         v_flex()
             .size_full()
             .overflow_hidden()
-            .bg(fill(p.paper))
+            .bg(fill(p.page))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| this.focus_pane(id, cx)),
@@ -3033,7 +3055,7 @@ impl Workspace {
     }
 
     /// The page of a pane with no note.
-    fn start_page(&self, page: Page, p: Palette, cx: &Context<Self>) -> AnyElement {
+    fn start_page(&self, page: Page, p: Skin, cx: &Context<Self>) -> AnyElement {
         let (agents, recent) =
             note_view::start_rows(&self.vault.read(cx).recent, sidebar::recent::now_ms());
         let me = cx.entity().downgrade();
@@ -3083,7 +3105,7 @@ impl Workspace {
                     Axis::Row => div().w(px(1.0)).h_full().flex_none(),
                     Axis::Column => div().h(px(1.0)).w_full().flex_none(),
                 }
-                .bg(fill(p.hairline));
+                .bg(fill(p.line));
                 match axis {
                     Axis::Row => div().flex().flex_row(),
                     Axis::Column => div().flex().flex_col(),
@@ -3213,8 +3235,8 @@ impl Render for Workspace {
             all.next_frame();
         }
         let look = cx.global::<Look>();
-        let p = look.palette;
-        let style = note_view::editor_style(look);
+        let p = look.skin();
+        let style = EditorStyle::new(look);
         let window_w = (window.viewport_size().width.as_f32() - self.left_inset).max(0.0);
         let view_h = window.viewport_size().height;
         let docked = sidebar_beside(window_w, self.sidebar_hidden);
@@ -3322,7 +3344,7 @@ impl Render for Workspace {
             .flex_1()
             .min_w_0()
             .h_full()
-            .bg(fill(p.paper))
+            .bg(fill(p.page))
             .capture_any_mouse_down(cx.listener(|this, _: &MouseDownEvent, _, _| {
                 this.drag_out = None;
             }))
@@ -3355,7 +3377,7 @@ impl Render for Workspace {
 }
 
 /// The Search field: a faint box with the placeholder and the key hint. A click opens Cmd+K.
-pub fn search_field(p: Palette) -> AnyElement {
+pub fn search_field(p: Skin) -> AnyElement {
     div()
         .w_full()
         .flex_none()
@@ -3369,15 +3391,15 @@ pub fn search_field(p: Palette) -> AnyElement {
                 .px(px(8.0))
                 .gap(px(8.0))
                 .items_center()
-                .rounded(px(RADIUS))
-                .bg(tint(p.ink, SEARCH_FILL))
+                .rounded(px(p.sizes.radius))
+                .bg(tint(p.text, SEARCH_FILL))
                 .cursor_pointer()
-                .text_color(tint(p.ink, HINT * 1.6))
+                .text_color(tint(p.text, HINT * 1.6))
                 .child(div().flex_1().child("Search"))
                 .child(
                     div()
-                        .text_size(px(SMALL_PX))
-                        .text_color(tint(p.ink, HINT))
+                        .text_size(px(p.sizes.small()))
+                        .text_color(tint(p.text, HINT))
                         .child("\u{2318}K"),
                 )
                 .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenFinder), cx)),

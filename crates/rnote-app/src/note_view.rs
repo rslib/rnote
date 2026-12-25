@@ -13,15 +13,13 @@ use gpui_kit::{
 };
 use rnote_core::{PropNode, PropScalar, PropStep, scalar_from_input};
 
-use crate::editor::{Decor, EditorStyle};
-use crate::fonts::UI;
+use crate::editor::Decor;
 use crate::sidebar::{recent, tree};
 use crate::style::{
-    AGENT_DOT, BACK_BOTTOM, BACK_GAP, BACK_MAX, BACK_ROW_H, BACK_TITLE_W, BACK_TOP, BODY_LINE,
-    BODY_PX, CRUMB_GAP, HEADING_BODY, HEADING_LINE, HEADING_SPACE, HEADINGS, MEDIUM, PAGE_TOP,
-    PARA_GAP, Page, SMALL_PX, START_TOP, TITLE_GAP, TITLE_LINE, TITLE_PX, UI_PX,
+    AGENT_DOT, BACK_BOTTOM, BACK_GAP, BACK_MAX, BACK_TITLE_W, BACK_TOP, BODY_LINE, CRUMB_GAP,
+    MEDIUM, PAGE_TOP, PARA_GAP, Page, START_TOP, TITLE_GAP, TITLE_LINE,
 };
-use crate::theme::{Look, Palette, fill, tint};
+use crate::theme::{Look, Skin, fill, tint};
 use crate::vault::{NoteBody, PropOp};
 
 /// What a note with bytes that are not valid UTF-8 shows above its text.
@@ -29,38 +27,6 @@ pub const LOSSY: &str = "This note is not valid UTF-8, so rnote opens it read-on
 
 /// Room right of the text column, so the caret at a line end is not cut off.
 const EDITOR_SLACK: f32 = 24.0;
-
-/// The editor's type and colors from the theme.
-pub fn editor_style(look: &Look) -> EditorStyle {
-    let p = look.palette;
-    let dark = look.is_dark();
-    let body = BODY_PX;
-    let base = if dark {
-        EditorStyle::default_dark()
-    } else {
-        EditorStyle::default_light()
-    };
-    let scale = body / HEADING_BODY;
-    EditorStyle {
-        text_family: UI.into(),
-        display_family: UI.into(),
-        ui_family: UI.into(),
-        body_size: px(body),
-        line_height: BODY_LINE,
-        heading_sizes: HEADINGS.map(|h| px((h * scale).round())),
-        heading_line_heights: [HEADING_LINE; 3],
-        heading_space: HEADING_SPACE.map(px),
-        title: None,
-        title_size: px(TITLE_PX),
-        title_line_height: TITLE_LINE,
-        ink: fill(p.ink),
-        muted: fill(p.muted),
-        rule: fill(p.rule),
-        selection: tint(p.rule, if dark { 0.28 } else { 0.18 }),
-        link_line: fill(p.link_line),
-        ..base
-    }
-}
 
 /// True when the note's first line (after any YAML front matter) is an H1 with
 /// the note's title, so the page shows that line as the title and no second one above it.
@@ -330,19 +296,19 @@ pub fn head(
     path: &str,
     title: Option<TitleHead>,
     props: PropsHead,
-    p: Palette,
+    p: Skin,
     reveal: RevealFolder,
 ) -> Decor {
     let crumb = crumb(path);
-    Rc::new(move |_, _| {
+    Rc::new(move |_, cx| {
+        let heading = cx.global::<Look>().fonts.heading.clone();
         v_flex()
             .w_full()
             .pt(px(PAGE_TOP))
-            .font_family(UI)
             .child(
                 h_flex()
-                    .h(px(UI_PX * BODY_LINE))
-                    .text_size(px(UI_PX))
+                    .h(px(p.sizes.ui_size * BODY_LINE))
+                    .text_size(px(p.sizes.ui_size))
                     .text_color(fill(p.muted))
                     .children(crumb.iter().enumerate().flat_map(|(i, (name, folder))| {
                         let reveal = reveal.clone();
@@ -354,7 +320,7 @@ pub fn head(
                             .flex_none()
                             .cursor_pointer()
                             .block_mouse_except_scroll()
-                            .hover(|d| d.text_color(fill(p.ink)).underline())
+                            .hover(|d| d.text_color(fill(p.text)).underline())
                             .child(name.clone())
                             .on_click(move |_, _, cx| reveal(&folder, cx))
                             .into_any_element();
@@ -370,10 +336,11 @@ pub fn head(
                         .id("note-title")
                         .cursor_text()
                         .block_mouse_except_scroll()
-                        .text_size(px(TITLE_PX))
-                        .line_height(px(TITLE_PX * TITLE_LINE))
+                        .font_family(heading)
+                        .text_size(px(p.sizes.title_size))
+                        .line_height(px(p.sizes.title_size * TITLE_LINE))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(fill(p.ink))
+                        .text_color(fill(p.text))
                         .child(t)
                         .on_click(move |_, window, cx| on_rename(window, cx))
                         .into_any_element(),
@@ -382,7 +349,7 @@ pub fn head(
                         .w_full()
                         .block_mouse_except_scroll()
                         .border_b_1()
-                        .border_color(fill(p.hairline))
+                        .border_color(fill(p.line))
                         .on_action(move |_: &Escape, window, cx| on_cancel(window, cx))
                         .child(Styled::h(
                             Input::new(&input)
@@ -390,12 +357,13 @@ pub fn head(
                                 .bordered(false)
                                 .focus_bordered(false)
                                 .p_0()
-                                .text_size(px(TITLE_PX))
-                                .line_height(px(TITLE_PX * TITLE_LINE))
+                                .font_family(heading)
+                                .text_size(px(p.sizes.title_size))
+                                .line_height(px(p.sizes.title_size * TITLE_LINE))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(fill(p.ink))
+                                .text_color(fill(p.text))
                                 .w_full(),
-                            px(TITLE_PX * TITLE_LINE),
+                            px(p.sizes.title_size * TITLE_LINE),
                         ))
                         .into_any_element(),
                 };
@@ -414,15 +382,15 @@ pub fn head(
 }
 
 /// The link above raw YAML that folds it back into the properties strip.
-fn properties_link(fold: TitleAction, p: Palette) -> AnyElement {
+fn properties_link(fold: TitleAction, p: Skin) -> AnyElement {
     div()
         .id("note-properties-fold")
         .mb(px(TITLE_GAP))
-        .text_size(px(SMALL_PX))
+        .text_size(px(p.sizes.small()))
         .text_color(fill(p.muted))
         .cursor_pointer()
         .block_mouse_except_scroll()
-        .hover(|d| d.text_color(fill(p.ink)))
+        .hover(|d| d.text_color(fill(p.text)))
         .child("Properties")
         .on_click(move |_, window, cx| fold(window, cx))
         .into_any_element()
@@ -463,7 +431,7 @@ fn path_id(prefix: &str, path: &[PropStep]) -> SharedString {
 /// under a left hairline.
 struct Rows<'a> {
     strip: &'a PropsStrip,
-    p: Palette,
+    p: Skin,
 }
 
 impl Rows<'_> {
@@ -498,7 +466,7 @@ impl Rows<'_> {
             .flex_none()
             .text_color(fill(p.muted))
             .cursor_pointer()
-            .hover(|d| d.text_color(fill(p.ink)))
+            .hover(|d| d.text_color(fill(p.text)))
             .child(text.to_string())
             .on_click(move |_, window, cx| act(intent.clone(), window, cx))
             .into_any_element()
@@ -519,10 +487,10 @@ impl Rows<'_> {
                 .bordered(false)
                 .focus_bordered(false)
                 .p_0()
-                .text_size(px(SMALL_PX))
-                .text_color(fill(self.p.ink))
+                .text_size(px(self.p.sizes.small()))
+                .text_color(fill(self.p.text))
                 .w_full(),
-            px(SMALL_PX * BODY_LINE),
+            px(self.p.sizes.small() * BODY_LINE),
         )
         .into_any_element()
     }
@@ -559,7 +527,7 @@ impl Rows<'_> {
                     div()
                         .id(path_id("prop-bool", &path))
                         .flex_none()
-                        .text_color(fill(p.ink))
+                        .text_color(fill(p.text))
                         .cursor_pointer()
                         .hover(|d| d.underline())
                         .child(b.to_string())
@@ -574,7 +542,7 @@ impl Rows<'_> {
             let (text, color) = if matches!(s, PropScalar::Null) {
                 ("\u{2014}".to_string(), p.muted)
             } else {
-                (current.clone(), p.ink)
+                (current.clone(), p.text)
             };
             let edit_path = path.clone();
             div()
@@ -621,7 +589,7 @@ impl Rows<'_> {
                 PropNode::Scalar(s) => s.to_text(),
                 _ => String::new(),
             };
-            let (color, rm) = (if tags { p.muted } else { p.ink }, self.remove(&at));
+            let (color, rm) = (if tags { p.muted } else { p.text }, self.remove(&at));
             h_flex()
                 .flex_none()
                 .gap(px(2.0))
@@ -685,7 +653,7 @@ impl Rows<'_> {
                     .truncate()
                     .text_color(fill(p.muted))
                     .cursor_pointer()
-                    .hover(|d| d.text_color(fill(p.ink)))
+                    .hover(|d| d.text_color(fill(p.text)))
                     .child(format!("{arrow} {label}"))
                     .on_click(move |_, window, cx| {
                         act(PropIntent::Toggle(toggle_path.clone()), window, cx)
@@ -727,7 +695,7 @@ impl Rows<'_> {
                 box_el = box_el
                     .pl(px(NEST_PAD))
                     .border_l_1()
-                    .border_color(fill(p.hairline));
+                    .border_color(fill(p.line));
                 v_flex()
                     .w_full()
                     .pl(px(4.0))
@@ -803,9 +771,9 @@ impl Rows<'_> {
             div()
                 .id(text)
                 .flex_none()
-                .text_color(fill(if k == kind { p.ink } else { p.muted }))
+                .text_color(fill(if k == kind { p.text } else { p.muted }))
                 .cursor_pointer()
-                .hover(|d| d.text_color(fill(p.ink)))
+                .hover(|d| d.text_color(fill(p.text)))
                 .child(text)
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     act(PropIntent::Kind(k), window, cx);
@@ -850,7 +818,7 @@ impl Rows<'_> {
                             .flex_none()
                             .cursor_pointer()
                             .text_color(fill(p.muted))
-                            .hover(|d| d.text_color(fill(p.ink)))
+                            .hover(|d| d.text_color(fill(p.text)))
                             .child("Add")
                             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                 commit(PropIntent::Commit, window, cx);
@@ -866,7 +834,7 @@ impl Rows<'_> {
 /// gray panels or pills). Every value shows by its type: a click edits a scalar,
 /// toggles a boolean, folds a map or adds to a list. The last row adds a property
 /// or shows the raw YAML.
-fn properties_strip(strip: &PropsStrip, p: Palette) -> AnyElement {
+fn properties_strip(strip: &PropsStrip, p: Skin) -> AnyElement {
     let rows = Rows { strip, p };
     let items: Vec<AnyElement> = strip
         .props
@@ -899,10 +867,9 @@ fn properties_strip(strip: &PropsStrip, p: Palette) -> AnyElement {
         .mb(px(TITLE_GAP))
         .border_t_1()
         .border_b_1()
-        .border_color(fill(p.hairline))
+        .border_color(fill(p.line))
         .gap(px(4.0))
-        .font_family(UI)
-        .text_size(px(SMALL_PX))
+        .text_size(px(p.sizes.small()))
         .block_mouse_except_scroll()
         .children(items)
         .children(adding_root)
@@ -919,7 +886,7 @@ fn properties_strip(strip: &PropsStrip, p: Palette) -> AnyElement {
                         .flex_none()
                         .text_color(fill(p.muted))
                         .cursor_pointer()
-                        .hover(|d| d.text_color(fill(p.ink)))
+                        .hover(|d| d.text_color(fill(p.text)))
                         .child("YAML")
                         .on_click(move |_, window, cx| raw(window, cx)),
                 ),
@@ -930,7 +897,7 @@ fn properties_strip(strip: &PropsStrip, p: Palette) -> AnyElement {
 /// The notes that link here, after the note: a 48 px gap, a hairline, "Linked from",
 /// then one line each, the title and the linking line. Past `BACK_MAX` the rest is a
 /// count. A click opens the note, Cmd+click in a split. None when nothing links here.
-pub fn foot(back: &[Backlink], p: Palette, open: OpenNote, peek: PeekFn) -> Option<Decor> {
+pub fn foot(back: &[Backlink], p: Skin, open: OpenNote, peek: PeekFn) -> Option<Decor> {
     if back.is_empty() {
         return None;
     }
@@ -946,7 +913,7 @@ pub fn foot(back: &[Backlink], p: Palette, open: OpenNote, peek: PeekFn) -> Opti
 }
 
 /// The backlinks list under a hairline: each note's title and the line that links here.
-fn backlinks(back: &[Backlink], p: Palette, open: &OpenNote, peek: &PeekFn) -> AnyElement {
+fn backlinks(back: &[Backlink], p: Skin, open: &OpenNote, peek: &PeekFn) -> AnyElement {
     let rows = back.iter().take(BACK_MAX).enumerate().map(|(i, b)| {
         let open = open.clone();
         let path = b.path.clone();
@@ -955,7 +922,7 @@ fn backlinks(back: &[Backlink], p: Palette, open: &OpenNote, peek: &PeekFn) -> A
             .id(("backlink", i))
             .hoverable_tooltip(move |_, cx| peek(&peek_path, cx))
             .tooltip_show_delay(LIST_PEEK)
-            .h(px(BACK_ROW_H))
+            .h(px(p.sizes.row_height))
             .items_center()
             .gap(px(BACK_GAP))
             .cursor_pointer()
@@ -966,7 +933,7 @@ fn backlinks(back: &[Backlink], p: Palette, open: &OpenNote, peek: &PeekFn) -> A
                     .max_w(px(BACK_TITLE_W))
                     .truncate()
                     .font_weight(MEDIUM)
-                    .text_color(fill(p.ink))
+                    .text_color(fill(p.text))
                     .child(b.title.clone()),
             )
             .child(
@@ -985,9 +952,8 @@ fn backlinks(back: &[Backlink], p: Palette, open: &OpenNote, peek: &PeekFn) -> A
         .w_full()
         .pt(px(16.0))
         .border_t_1()
-        .border_color(fill(p.hairline))
-        .font_family(UI)
-        .text_size(px(UI_PX))
+        .border_color(fill(p.line))
+        .text_size(px(p.sizes.ui_size))
         .block_mouse_except_scroll()
         .child(
             div()
@@ -999,10 +965,10 @@ fn backlinks(back: &[Backlink], p: Palette, open: &OpenNote, peek: &PeekFn) -> A
         .when(more > 0, |d| {
             d.child(
                 div()
-                    .h(px(BACK_ROW_H))
+                    .h(px(p.sizes.row_height))
                     .flex()
                     .items_center()
-                    .text_size(px(SMALL_PX))
+                    .text_size(px(p.sizes.small()))
                     .text_color(fill(p.muted))
                     .child(format!("{more} more")),
             )
@@ -1012,12 +978,11 @@ fn backlinks(back: &[Backlink], p: Palette, open: &OpenNote, peek: &PeekFn) -> A
 
 /// The page of one pane: the note in the editor in the text column. The editor
 /// scrolls the head and the foot with the text.
-pub fn render(body: &NoteBody, p: Palette, page: Page, editor: Option<AnyElement>) -> AnyElement {
+pub fn render(body: &NoteBody, p: Skin, page: Page, editor: Option<AnyElement>) -> AnyElement {
     let content = match (body, editor) {
         (NoteBody::Gone, _) => div()
             .pt(px(PAGE_TOP))
-            .font_family(UI)
-            .text_size(px(UI_PX))
+            .text_size(px(p.sizes.ui_size))
             .text_color(fill(p.muted))
             .child("This note is gone.")
             .into_any_element(),
@@ -1027,17 +992,16 @@ pub fn render(body: &NoteBody, p: Palette, page: Page, editor: Option<AnyElement
             .pt(px(PAGE_TOP))
             .overflow_y_scroll()
             .gap(px(PARA_GAP))
-            .font_family(UI)
             .child(
                 div()
-                    .text_size(px(UI_PX))
+                    .text_size(px(p.sizes.ui_size))
                     .text_color(fill(p.muted))
                     .child(LOSSY),
             )
             .child(
                 div()
                     .line_height(gpui_kit::relative(BODY_LINE))
-                    .text_color(fill(p.ink))
+                    .text_color(fill(p.text))
                     .whitespace_normal()
                     .child(text.clone()),
             )
@@ -1112,7 +1076,7 @@ pub type OnStart = Rc<dyn Fn(&StartAction, &mut Window, &mut App)>;
 /// (when any) and the notes changed last, in the text column 64 px from the top.
 pub fn start(
     page: Page,
-    p: Palette,
+    p: Skin,
     agents: &[StartRow],
     recent: &[StartRow],
     on: OnStart,
@@ -1121,7 +1085,7 @@ pub fn start(
         let on = on.clone();
         div()
             .id(label)
-            .text_color(fill(p.ink))
+            .text_color(fill(p.text))
             .cursor_pointer()
             .hover(|d| d.underline())
             .child(label)
@@ -1143,7 +1107,7 @@ pub fn start(
             .gap(px(12.0))
             .items_center()
             .cursor_pointer()
-            .hover(|d| d.bg(tint(p.ink, 0.04)))
+            .hover(|d| d.bg(tint(p.text, 0.04)))
             .when_some(r.agent.clone(), |d, who| {
                 d.child(
                     h_flex()
@@ -1160,7 +1124,7 @@ pub fn start(
                     .flex_none()
                     .max_w(px(page.text_w * 0.5))
                     .truncate()
-                    .text_color(fill(p.ink))
+                    .text_color(fill(p.text))
                     .child(r.title.clone()),
             )
             .child(
@@ -1174,7 +1138,7 @@ pub fn start(
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(SMALL_PX))
+                    .text_size(px(p.sizes.small()))
                     .text_color(fill(p.muted))
                     .child(r.when.clone()),
             )
@@ -1185,8 +1149,7 @@ pub fn start(
         .pb(px(START_TOP))
         .ml(px(page.text_x))
         .w(px(page.text_w))
-        .font_family(UI)
-        .text_size(px(UI_PX))
+        .text_size(px(p.sizes.ui_size))
         .child(
             h_flex()
                 .gap(px(24.0))
@@ -1219,22 +1182,16 @@ pub fn start(
 }
 
 /// A centered pair of lines: a large line and a muted hint.
-fn notice(p: Palette, line: &'static str, hint: &'static str) -> AnyElement {
+fn notice(p: Skin, line: &'static str, hint: &'static str) -> AnyElement {
     v_flex()
         .size_full()
         .items_center()
         .justify_center()
         .gap(px(6.0))
+        .child(div().text_size(px(p.sizes.title_size * 0.75)).child(line))
         .child(
             div()
-                .font_family(UI)
-                .text_size(px(TITLE_PX * 0.75))
-                .child(line),
-        )
-        .child(
-            div()
-                .font_family(UI)
-                .text_size(px(UI_PX))
+                .text_size(px(p.sizes.ui_size))
                 .text_color(fill(p.muted))
                 .child(hint),
         )
@@ -1242,7 +1199,7 @@ fn notice(p: Palette, line: &'static str, hint: &'static str) -> AnyElement {
 }
 
 /// What a window with no vault shows.
-pub fn welcome(p: Palette) -> AnyElement {
+pub fn welcome(p: Skin) -> AnyElement {
     notice(p, "Open a folder to start.", "Cmd+O opens a vault.")
 }
 
@@ -1430,20 +1387,5 @@ mod tests {
             ]
         );
         assert!(crumb("a.md").is_empty());
-    }
-
-    #[test]
-    fn a_dark_theme_on_a_light_window_styles_the_editor_dark() {
-        let config = crate::theme::ThemeConfig {
-            mode: crate::theme::Mode::Dark,
-            ..Default::default()
-        };
-        let look = Look {
-            config,
-            dark_window: false,
-            palette: config.palette(false),
-        };
-        let style = editor_style(&look);
-        assert_eq!(style.selection, tint(look.palette.rule, 0.28));
     }
 }

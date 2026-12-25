@@ -25,15 +25,14 @@ use crate::actions::{
     OpenVault, OpenVaultConfig, TREE, TreeDelete, TreeDown, TreeLeft, TreeRename, TreeRight,
     TreeToggle, TreeUndo, TreeUp,
 };
-use crate::fonts::UI;
 use crate::smoke;
 use crate::style::{
-    AGENT_DOT, BADGE, BADGE_GAP, BADGES_W, FOOT_H, HEADER_H, MEDIUM, RADIUS, RECENT_GAP,
-    RECENT_PAD_Y, ROW_H, ROW_INSET, ROW_PAD_RIGHT, SIDEBAR_PAD_X, SIDEBAR_TAB_GAP,
-    SIDEBAR_TAB_UNDER, SIDEBAR_W, SMALL_PX, TOGGLE_HIT, TOGGLE_ICON, TRIANGLE_PX, TRIANGLE_SLOT,
-    UNDERLINE, home_short, toggle_x, tree_guide_x, tree_slot_x, tree_text_x,
+    AGENT_DOT, BADGE, BADGE_GAP, BADGES_W, FOOT_H, HEADER_H, MEDIUM, RECENT_GAP, RECENT_PAD_Y,
+    ROW_INSET, ROW_PAD_RIGHT, SIDEBAR_PAD_X, SIDEBAR_TAB_GAP, SIDEBAR_TAB_UNDER, SIDEBAR_W,
+    TOGGLE_HIT, TOGGLE_ICON, TRIANGLE_PX, TRIANGLE_SLOT, UNDERLINE, home_short, toggle_x,
+    tree_guide_x, tree_slot_x, tree_text_x,
 };
-use crate::theme::{Look, Palette, fill, tint};
+use crate::theme::{Look, Skin, fill, tint};
 use crate::vault::{Vault, VaultEvent, followed};
 use crate::workspace::Workspace;
 use recent::Item;
@@ -373,7 +372,7 @@ impl Sidebar {
     fn render_row(
         &mut self,
         ix: usize,
-        p: Palette,
+        p: Skin,
         row_h: f32,
         open_path: Option<&str>,
         focused: bool,
@@ -392,7 +391,7 @@ impl Sidebar {
                 .bottom_0()
                 .left(px(tree_guide_x(level) - ROW_INSET))
                 .w(px(1.0))
-                .bg(fill(p.hairline))
+                .bg(fill(p.line))
         });
         if let Some(r) = self.renaming.as_ref().filter(|r| r.path == row.path) {
             return h_flex()
@@ -402,7 +401,7 @@ impl Sidebar {
                 .h(px(row_h))
                 .pl(px(text_x - 6.0))
                 .pr(px(10.0))
-                .text_color(fill(p.ink))
+                .text_color(fill(p.text))
                 .on_action(cx.listener(Self::on_escape))
                 .children(guides)
                 .child(
@@ -425,7 +424,7 @@ impl Sidebar {
             .relative()
             .w_full()
             .h(px(row_h))
-            .rounded(px(RADIUS))
+            .rounded(px(p.sizes.radius))
             .pl(px(if folder {
                 tree_slot_x(row.depth) - ROW_INSET
             } else {
@@ -434,10 +433,10 @@ impl Sidebar {
             .pr(px(ROW_PAD_RIGHT - ROW_INSET))
             .gap(px(4.0))
             .items_center()
-            .text_color(fill(p.ink))
-            .when(is_open, |d| d.font_weight(MEDIUM).bg(tint(p.ink, 0.06)))
-            .when(selected, |d| d.bg(tint(p.ink, 0.10)))
-            .hover(|d| d.bg(tint(p.ink, 0.04)))
+            .text_color(fill(p.text))
+            .when(is_open, |d| d.font_weight(MEDIUM).bg(tint(p.text, 0.06)))
+            .when(selected, |d| d.bg(tint(p.text, 0.10)))
+            .hover(|d| d.bg(tint(p.text, 0.04)))
             .children(guides)
             .when(folder, |d| {
                 d.child(
@@ -469,7 +468,7 @@ impl Sidebar {
                 })
                 .size(px(13.0))
                 .flex_none()
-                .text_color(fill(if is_open { p.ink } else { p.muted })),
+                .text_color(fill(if is_open { p.text } else { p.muted })),
             )
             .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
             .when(!folder && rnote_core::is_sealed_path(&row.path), |d| {
@@ -487,7 +486,7 @@ impl Sidebar {
                     d.child(
                         div()
                             .flex_none()
-                            .text_size(px(SMALL_PX))
+                            .text_size(px(p.sizes.small()))
                             .text_color(fill(p.muted))
                             .child(count.to_string()),
                     )
@@ -534,7 +533,7 @@ impl Sidebar {
 }
 
 /// A small round dot in an agent's ink.
-fn agent_dot(p: Palette) -> impl IntoElement {
+fn agent_dot(p: Skin) -> impl IntoElement {
     div()
         .flex_none()
         .size(px(AGENT_DOT))
@@ -544,7 +543,7 @@ fn agent_dot(p: Palette) -> impl IntoElement {
 
 impl Sidebar {
     /// Tasks: computed views (Today, Upcoming, Anytime, Backlog, Board, Agents).
-    fn tasks(&self, p: Palette, open: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
+    fn tasks(&self, p: Skin, open: Option<&str>, cx: &mut Context<Self>) -> AnyElement {
         let today = crate::tasks_view::today_ymd();
         let counts = crate::tasks_view::counts(&self.vault.read(cx).tasks, &today);
         let row = |kind: crate::tasks_view::TasksKind, count: Option<usize>| {
@@ -553,14 +552,14 @@ impl Sidebar {
             let ws = self.workspace.clone();
             h_flex()
                 .id(("tasks-nav", kind as usize))
-                .h(px(ROW_H))
+                .h(px(p.sizes.row_height))
                 .px(px(SIDEBAR_PAD_X))
                 .items_center()
                 .justify_between()
                 .cursor_pointer()
                 .relative()
                 .when(active, |d| {
-                    d.font_weight(MEDIUM).text_color(fill(p.ink)).child(
+                    d.font_weight(MEDIUM).text_color(fill(p.text)).child(
                         div()
                             .absolute()
                             .left(px(6.0))
@@ -568,18 +567,18 @@ impl Sidebar {
                             .bottom(px(6.0))
                             .w(px(2.0))
                             .rounded(px(1.0))
-                            .bg(fill(p.rule)),
+                            .bg(fill(p.accent)),
                     )
                 })
                 .when(!active, |d| {
                     d.text_color(fill(p.muted))
-                        .hover(|h| h.text_color(fill(p.ink)))
+                        .hover(|h| h.text_color(fill(p.text)))
                 })
                 .child(kind.sidebar_label())
                 .when_some(count, |d, n| {
                     d.child(
                         div()
-                            .text_size(px(SMALL_PX))
+                            .text_size(px(p.sizes.small()))
                             .text_color(fill(p.muted))
                             .child(n.to_string()),
                     )
@@ -610,7 +609,7 @@ impl Sidebar {
                     .mx(px(SIDEBAR_PAD_X))
                     .my(px(6.0))
                     .h(px(1.0))
-                    .bg(fill(p.hair_side)),
+                    .bg(fill(p.line)),
             )
             .child(row(crate::tasks_view::TasksKind::Board, None))
             .child(row(
@@ -627,7 +626,7 @@ impl Sidebar {
     }
 
     /// Recent: changes newest first under day headings, with the "Agents only" toggle.
-    fn recent(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn recent(&self, p: Skin, cx: &mut Context<Self>) -> AnyElement {
         let now = recent::now_ms();
         let offset = recent::local_offset(now);
         let today = recent::day_of(now, offset);
@@ -642,12 +641,12 @@ impl Sidebar {
             .px(px(SIDEBAR_PAD_X))
             .pb(px(8.0))
             .justify_end()
-            .text_size(px(SMALL_PX))
+            .text_size(px(p.sizes.small()))
             .child(
                 div()
                     .id("agents-only")
                     .cursor_pointer()
-                    .when(on, |d| d.font_weight(MEDIUM).text_color(fill(p.ink)))
+                    .when(on, |d| d.font_weight(MEDIUM).text_color(fill(p.text)))
                     .when(!on, |d| d.text_color(fill(p.muted)))
                     .child("Agents only")
                     .on_click(cx.listener(|this, _, _, cx| {
@@ -660,7 +659,7 @@ impl Sidebar {
                 .px(px(SIDEBAR_PAD_X))
                 .pt(px(10.0))
                 .pb(px(6.0))
-                .text_size(px(SMALL_PX))
+                .text_size(px(p.sizes.small()))
                 .text_color(fill(p.muted))
                 .child(label)
                 .into_any_element(),
@@ -697,7 +696,7 @@ impl Sidebar {
         e: &recent::Entry,
         undo: Option<&'static str>,
         offset: i64,
-        p: Palette,
+        p: Skin,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let path = e.path.clone();
@@ -713,9 +712,9 @@ impl Sidebar {
             .py(px(RECENT_PAD_Y))
             .gap(px(2.0))
             .border_t_1()
-            .border_color(fill(p.hair_side))
+            .border_color(fill(p.line))
             .cursor_pointer()
-            .hover(|d| d.bg(tint(p.ink, 0.04)))
+            .hover(|d| d.bg(tint(p.text, 0.04)))
             .child(
                 h_flex()
                     .gap(px(RECENT_GAP))
@@ -731,7 +730,7 @@ impl Sidebar {
                 h_flex()
                     .gap(px(6.0))
                     .items_center()
-                    .text_size(px(SMALL_PX))
+                    .text_size(px(p.sizes.small()))
                     .text_color(fill(p.muted))
                     .when(agent, |d| d.child(agent_dot(p)))
                     .child(div().flex_1().min_w_0().truncate().child(e.who()))
@@ -768,7 +767,6 @@ impl Sidebar {
                 d.child(
                     div()
                         .truncate()
-                        .font_family(UI)
                         .italic()
                         .text_color(fill(p.muted))
                         .child(reason),
@@ -788,7 +786,7 @@ impl Sidebar {
 
 /// The foot: the vault path or the state of the engine, a letter badge for each connected
 /// agent with its name on hover, and the settings button on the right.
-fn foot(status: String, agents: &[String], p: Palette) -> AnyElement {
+fn foot(status: String, agents: &[String], p: Skin) -> AnyElement {
     let tip = status.clone();
     let badges = h_flex()
         .flex_none()
@@ -804,8 +802,7 @@ fn foot(status: String, agents: &[String], p: Palette) -> AnyElement {
         .gap(px(8.0))
         .pl(px(SIDEBAR_PAD_X))
         .pr(px(SIDEBAR_PAD_X - (TOGGLE_HIT - TOGGLE_ICON) / 2.0))
-        .font_family(UI)
-        .text_size(px(SMALL_PX))
+        .text_size(px(p.sizes.small()))
         .child(
             div()
                 .id("vault-path")
@@ -851,7 +848,7 @@ pub fn initial(name: &str) -> String {
         .map_or_else(|| "?".to_string(), |c| c.to_uppercase().collect())
 }
 
-fn badge(i: usize, name: &str, p: Palette) -> AnyElement {
+fn badge(i: usize, name: &str, p: Skin) -> AnyElement {
     let tip = agent_name(name);
     let letter = initial(&tip);
     div()
@@ -874,7 +871,7 @@ fn tab(
     label: &'static str,
     view: View,
     on: bool,
-    p: Palette,
+    p: Skin,
     cx: &mut Context<Sidebar>,
 ) -> impl IntoElement {
     div()
@@ -883,7 +880,7 @@ fn tab(
         .when(on, |d| {
             d.font_weight(MEDIUM)
                 .border_b(px(UNDERLINE))
-                .border_color(fill(p.ink))
+                .border_color(fill(p.text))
         })
         .when(!on, |d| d.text_color(fill(p.muted)))
         .child(label)
@@ -899,7 +896,7 @@ fn tab(
 
 impl Sidebar {
     /// The left `panel`s, each a section that folds.
-    fn ext_sections(&self, p: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn ext_sections(&self, p: Skin, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let panels = self.workspace.read(cx).ext_panels(PanelSide::Left);
         panels
             .into_iter()
@@ -910,7 +907,7 @@ impl Sidebar {
                 v_flex()
                     .flex_none()
                     .border_t_1()
-                    .border_color(fill(p.hairline))
+                    .border_color(fill(p.line))
                     .child(
                         h_flex()
                             .id(("ext-section", i))
@@ -919,7 +916,7 @@ impl Sidebar {
                             .gap(px(4.0))
                             .items_center()
                             .cursor_pointer()
-                            .text_size(px(SMALL_PX))
+                            .text_size(px(p.sizes.small()))
                             .text_color(fill(p.muted))
                             .child(
                                 Icon::new(if open {
@@ -958,8 +955,8 @@ impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_rows(cx);
         let look = cx.global::<Look>();
-        let p = look.palette;
-        let row_h = ROW_H;
+        let p = look.skin();
+        let row_h = p.sizes.row_height;
         let (title, path, slow, fresh, open_path, count, agents, down) = {
             let v = self.vault.read(cx);
             (
@@ -1004,7 +1001,7 @@ impl Render for Sidebar {
             path
         };
         v_flex()
-            .bg(fill(p.side))
+            .bg(fill(p.sidebar))
             .when(self.view != View::Search, |d| d.key_context(TREE))
             .track_focus(&self.focus)
             .on_action(cx.listener(Self::on_up))
@@ -1018,7 +1015,7 @@ impl Render for Sidebar {
             .w(px(SIDEBAR_W))
             .flex_none()
             .h_full()
-            .text_color(fill(p.ink))
+            .text_color(fill(p.text))
             .line_height(gpui_kit::relative(crate::style::UI_LINE))
             .child(
                 h_flex()

@@ -337,7 +337,7 @@ fn creation_rechecks_the_password_file_before_sealing() {
 fn secret_window_draws_both_pages() {
     use crate::engine::Engine;
     use crate::state::Saved;
-    use crate::theme::ThemeConfig;
+    use crate::theme::Look;
     use crate::vault::EngineHandle;
     let root = tempfile::tempdir().unwrap();
     let mut cx = gpui_kit::HeadlessAppContext::with_platform(
@@ -348,11 +348,7 @@ fn secret_window_draws_both_pages() {
     let vault = cx.update(|cx| {
         gpui_kit::init(cx);
         crate::fonts::register(cx);
-        cx.set_global(Look {
-            config: ThemeConfig::default(),
-            dark_window: false,
-            palette: Palette::LIGHT,
-        });
+        cx.set_global(Look::default());
         cx.set_global(Saved::load_from(root.path().into()));
         cx.set_global(EngineHandle(Arc::new(Engine::new().unwrap())));
         let armor = seal(

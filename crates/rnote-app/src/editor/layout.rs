@@ -711,18 +711,13 @@ pub fn runs(
         }
         LineKind::Heading(l @ 1..=3) => {
             let i = usize::from(l - 1);
-            let family = if l <= 2 {
-                &style.display_family
-            } else {
-                &style.text_family
-            };
-            let mut f = font(family.clone());
+            let mut f = font(style.display_family.clone());
             f.weight = style.heading_weight;
             let size = style.heading_sizes[i];
             (size, size * style.heading_line_heights[i], f)
         }
         LineKind::Heading(_) => {
-            let mut f = font(style.text_family.clone());
+            let mut f = font(style.display_family.clone());
             f.weight = style.heading_weight;
             (style.body_size, style.body_line_height(), f)
         }
@@ -975,13 +970,13 @@ fn run(len: usize, a: Attr, base: &Font, style: &EditorStyle) -> TextRun {
     let underline = if a.marked {
         Some(UnderlineStyle {
             thickness: px(1.0),
-            color: Some(style.ink),
+            color: Some(style.text),
             wavy: false,
         })
     } else if a.link {
         Some(UnderlineStyle {
             thickness: px(1.0),
-            color: Some(style.link_line),
+            color: Some(style.link),
             wavy: false,
         })
     } else {
@@ -999,7 +994,7 @@ fn run(len: usize, a: Attr, base: &Font, style: &EditorStyle) -> TextRun {
                 Some(TokenKind::Comment) => style.code_comment,
                 Some(TokenKind::Number) => style.code_number,
                 Some(TokenKind::Type) => style.code_type,
-                None => a.accent.map_or(style.ink, |k| style.callout_color(k)),
+                None => a.accent.map_or(style.text, |k| style.callout_color(k)),
             }
         },
         background_color: a.highlight.then_some(style.highlight),
@@ -1405,7 +1400,7 @@ mod tests {
     use super::*;
 
     fn lay(text: &str, show: Show) -> (String, Vec<TextRun>) {
-        let style = EditorStyle::default_light();
+        let style = EditorStyle::sample();
         let m = line_marks(text, &show);
         let st = runs(text, false, &m, None, &show, &style);
         (
@@ -1434,7 +1429,7 @@ mod tests {
 
     #[test]
     fn strikethrough_hides_marks_and_strikes_the_inner_text() {
-        let s = EditorStyle::default_light();
+        let s = EditorStyle::sample();
         let (shown, runs) = lay("a ~~gone~~ b", Show::Preview);
         assert_eq!(shown, "a gone b");
         assert!(of(&shown, &runs, "gone").strikethrough.is_some());
@@ -1449,7 +1444,7 @@ mod tests {
 
     #[test]
     fn highlight_hides_marks_and_tints_the_inner_text() {
-        let s = EditorStyle::default_light();
+        let s = EditorStyle::sample();
         let (shown, runs) = lay("a ==key== b", Show::Preview);
         assert_eq!(shown, "a key b");
         assert_eq!(of(&shown, &runs, "key").background_color, Some(s.highlight));
@@ -1469,8 +1464,22 @@ mod tests {
     }
 
     #[test]
+    fn each_heading_has_the_heading_font() {
+        let s = EditorStyle {
+            display_family: "Georgia".into(),
+            ..EditorStyle::sample()
+        };
+        for level in 1..=6 {
+            let text = format!("{} Plan", "#".repeat(level));
+            let m = line_marks(&text, &Show::Preview);
+            let styled = runs(&text, false, &m, None, &Show::Preview, &s);
+            assert_eq!(styled.runs[0].font.family, "Georgia", "H{level}");
+        }
+    }
+
+    #[test]
     fn inline_code_uses_the_mono_family_and_hides_its_ticks() {
-        let s = EditorStyle::default_light();
+        let s = EditorStyle::sample();
         let (shown, runs) = lay("run `go test` now", Show::Preview);
         assert_eq!(shown, "run go test now");
         assert_eq!(of(&shown, &runs, "go test").font.family, s.mono_family);
@@ -1496,19 +1505,19 @@ mod tests {
 
     #[test]
     fn markdown_link_shows_only_the_underlined_label_off_the_caret_line() {
-        let s = EditorStyle::default_light();
+        let s = EditorStyle::sample();
         let text = "see [docs](https://example.com) ok";
         let (shown, runs) = lay(text, Show::Preview);
         assert_eq!(shown, "see docs ok");
         let label = of(&shown, &runs, "docs");
-        assert_eq!(label.underline.and_then(|u| u.color), Some(s.link_line));
-        assert_eq!(label.color, s.ink);
+        assert_eq!(label.underline.and_then(|u| u.color), Some(s.link));
+        assert_eq!(label.color, s.text);
 
         let (shown, runs) = lay(text, Show::Marks);
         assert_eq!(shown, text);
         assert_eq!(run_at(&runs, 4).color, s.muted);
         assert!(run_at(&runs, 4).underline.is_none());
-        assert_eq!(run_at(&runs, 5).color, s.ink);
+        assert_eq!(run_at(&runs, 5).color, s.text);
         assert!(run_at(&runs, 5).underline.is_some());
         let url = of(&shown, &runs, "](https://example.com)");
         assert_eq!(url.color, s.muted);
@@ -1539,7 +1548,7 @@ mod tests {
 
     #[test]
     fn bare_urls_are_underlined_and_never_hidden() {
-        let s = EditorStyle::default_light();
+        let s = EditorStyle::sample();
         let text = "go https://example.com/a, then (http://b.org/x_(y)).";
         let m = marks(text);
         let urls: Vec<&str> = m.urls.iter().map(|u| u.url.as_str()).collect();
@@ -1550,8 +1559,8 @@ mod tests {
         let (shown, runs) = lay(text, Show::Preview);
         assert_eq!(shown, text);
         let first = of(&shown, &runs, "https://example.com/a");
-        assert_eq!(first.underline.and_then(|u| u.color), Some(s.link_line));
-        assert_eq!(first.color, s.ink);
+        assert_eq!(first.underline.and_then(|u| u.color), Some(s.link));
+        assert_eq!(first.color, s.text);
     }
 
     #[test]
@@ -1565,7 +1574,7 @@ mod tests {
 
     #[test]
     fn ordered_list_prefix_is_muted_and_stays_visible() {
-        let s = EditorStyle::default_light();
+        let s = EditorStyle::sample();
         for (text, mark) in [("1. item", 3), ("  12. item", 6)] {
             for show in [Show::Preview, Show::Marks] {
                 let (shown, runs) = lay(text, show.clone());
@@ -1575,12 +1584,12 @@ mod tests {
                     s.muted,
                     "{text:?} {show:?}"
                 );
-                assert_eq!(run_at(&runs, mark).color, s.ink, "{text:?} {show:?}");
+                assert_eq!(run_at(&runs, mark).color, s.text, "{text:?} {show:?}");
             }
         }
         let (_, runs) = lay("1.item", Show::Preview);
         assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].color, s.ink);
+        assert_eq!(runs[0].color, s.text);
     }
 
     #[test]
@@ -1622,7 +1631,7 @@ mod tests {
 
     #[test]
     fn live_preview_hides_the_at_of_a_citation_and_keeps_its_brackets() {
-        let s = EditorStyle::default_light();
+        let s = EditorStyle::sample();
         let text = "As [see @smith2024, p. 3; -@{a--b}] says.";
         let m = marks(text);
         let shown = runs(text, false, &m, None, &Show::Preview, &s);
@@ -1633,7 +1642,7 @@ mod tests {
         let linked: usize = shown
             .runs
             .iter()
-            .filter(|r| r.underline.and_then(|u| u.color) == Some(s.link_line))
+            .filter(|r| r.underline.and_then(|u| u.color) == Some(s.link))
             .map(|r| r.len)
             .sum();
         assert_eq!(linked, "see smith2024, p. 3".len() + "-a--b".len());
@@ -1654,7 +1663,7 @@ mod tests {
 
     #[test]
     fn an_emphasis_mark_inside_a_key_stays_part_of_the_key() {
-        let s = EditorStyle::default_light();
+        let s = EditorStyle::sample();
         let text = "[@_a_] *b*";
         let shown = runs(text, false, &marks(text), None, &Show::Preview, &s);
         assert_eq!(shown.shown.expect("marks hide").text, "[_a_] b");

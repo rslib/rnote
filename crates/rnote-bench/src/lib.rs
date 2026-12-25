@@ -112,7 +112,7 @@ pub fn plot_note(lines: usize, marks: usize) -> String {
     };
     let plain = block("");
     let own = block(
-        ", *draw(box) { yield shape(box, { fill: gradient(box.color, \"#paper\"), round: 2 }); }",
+        ", *draw(box) { yield shape(box, { fill: gradient(box.color, \"#page\"), round: 2 }); }",
     );
     let mut text = String::new();
     for (i, line) in long_note(lines).lines().enumerate() {

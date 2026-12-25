@@ -39,7 +39,7 @@ impl Workspace {
         &mut self,
         body: AnyElement,
         v: &PaneView,
-        p: Palette,
+        p: Skin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Div {
@@ -89,12 +89,12 @@ impl Workspace {
         page
     }
 
-    pub(super) fn panel_head(&self, p: Palette, cx: &Context<Self>) -> Div {
+    pub(super) fn panel_head(&self, p: Skin, cx: &Context<Self>) -> Div {
         let secret = self.current().is_some_and(rnote_core::is_sealed_path);
         let mut choices = h_flex()
             .w_full()
-            .rounded(px(7.))
-            .bg(tint(p.ink, 0.07))
+            .rounded(px(p.sizes.corner(7.)))
+            .bg(tint(p.text, 0.07))
             .p(px(3.));
         for (own, title) in [(false, "Main password"), (true, "Its own password")] {
             let selected = self.secrets.form.as_ref().is_some_and(|f| f.own == own);
@@ -138,8 +138,8 @@ impl Workspace {
                 .flex_1()
                 .py(px(6.))
                 .text_center()
-                .rounded(px(5.))
-                .when(selected, |d| d.bg(fill(p.paper)).text_color(fill(p.ink))),
+                .rounded(px(p.sizes.corner(5.)))
+                .when(selected, |d| d.bg(fill(p.page)).text_color(fill(p.text))),
             );
         }
         v_flex()
@@ -160,7 +160,7 @@ impl Workspace {
     pub(super) fn panel_footer(
         &self,
         mut body: Div,
-        p: Palette,
+        p: Skin,
         main: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -171,7 +171,7 @@ impl Workspace {
         let close = me.clone();
         let esc = me.clone();
         if let Some(error) = f.error {
-            body = body.child(div().text_color(fill(p.rule)).child(error));
+            body = body.child(div().text_color(fill(p.error)).child(error));
         }
         let secret = self.current().is_some_and(rnote_core::is_sealed_path);
         if secret {
@@ -186,8 +186,8 @@ impl Workspace {
                             .size(px(13.))
                             .border_1()
                             .border_color(fill(p.muted))
-                            .rounded(px(3.))
-                            .when(f.purge, |d| d.bg(fill(p.ink))),
+                            .rounded(px(p.sizes.corner(3.)))
+                            .when(f.purge, |d| d.bg(fill(p.text))),
                     )
                     .child("Delete older versions on this device"),
                 move |_, cx| {
@@ -221,7 +221,7 @@ impl Workspace {
             ))
             .child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(px(p.sizes.ui(12.)))
                     .text_color(fill(p.muted))
                     .child("Old copies in git and backups stay readable."),
             )
@@ -235,15 +235,15 @@ impl Workspace {
             .max_h_full()
             .overflow_y_scroll()
             .occlude()
-            .bg(fill(p.paper))
+            .bg(fill(p.page))
             .border_1()
-            .border_color(fill(p.hairline))
-            .rounded(px(9.))
+            .border_color(fill(p.line))
+            .rounded(px(p.sizes.corner(9.)))
             .shadow_md()
             .p(px(16.))
-            .text_size(px(13.))
-            .line_height(px(18.))
-            .text_color(fill(p.ink))
+            .text_size(px(p.sizes.ui(13.)))
+            .line_height(px(p.sizes.ui(18.)))
+            .text_color(fill(p.text))
             .child(body.flex_none())
             .capture_key_down(move |e, _, cx| {
                 if e.keystroke.key == "escape" {

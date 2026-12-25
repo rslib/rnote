@@ -20,7 +20,7 @@ use tokio::sync::oneshot;
 use rnote_client::script::{
     AllowRule, DailyNoteSpec, EverySpec, ExtError, ExtManifest, HttpRequest, LogEntry,
     PointerEvent, Proposal, ProposedFile, Saved, SurfaceKind, ThemeInput, UiNode, Verdict,
-    WorkspaceAction,
+    WorkspaceAction, theme::ThemeCall,
 };
 
 use crate::host::ExtHost;
@@ -82,6 +82,8 @@ pub struct ModuleSource {
     pub base_dir: Option<PathBuf>,
     /// When set, imports come only from these and never from the disk.
     pub files: Option<Arc<ModuleFiles>>,
+    /// True for a script of the user, false for one of the vault.
+    pub global: bool,
 }
 
 /// Where the relative imports of one module come from.
@@ -1011,7 +1013,8 @@ impl ExtRuntime {
             } else {
                 strip_typescript_module(&module.source)
             };
-            prepared.push((format!("{MOD_PREFIX}{root_id}/{name}"), code));
+            let mod_name = format!("{MOD_PREFIX}{root_id}/{name}");
+            prepared.push((mod_name, code, module.global));
         }
 
         if let Some(files) = modules.iter().find_map(|m| m.files.as_ref()) {
@@ -1043,7 +1046,7 @@ impl ExtRuntime {
                         .get("stageModule")
                         .catch(&ctx)
                         .map_err(|e| format_js_error(&ctx, e))?;
-                    for (mod_name, js_source) in prepared {
+                    for (mod_name, js_source, global) in prepared {
                         let declared = Module::declare(ctx.clone(), mod_name.as_bytes(), js_source)
                             .catch(&ctx)
                             .map_err(|e| format_js_error(&ctx, e))?;
@@ -1062,7 +1065,7 @@ impl ExtRuntime {
                             .map_err(|e| format_js_error(&ctx, e))?;
                         let file = mod_name.rsplit('/').next().unwrap_or_default();
                         let staged: Promise = stage
-                            .call((default_export, file))
+                            .call((default_export, file, global))
                             .catch(&ctx)
                             .map_err(|e| format_js_error(&ctx, e))?;
                         staged
@@ -1141,6 +1144,7 @@ impl ExtRuntime {
             source: source.to_string(),
             base_dir: base_dir.map(Path::to_path_buf),
             files: None,
+            global: false,
         };
         self.reload_modules(&[module]).await
     }
@@ -1331,7 +1335,7 @@ impl ExtRuntime {
         &self,
         mode: &str,
         palette_json: JsonValue,
-    ) -> Result<Option<JsonValue>, ExtError> {
+    ) -> Result<Vec<ThemeCall>, ExtError> {
         let generation = self.active_generation().await;
         let input = serde_json::to_value(ThemeInput {
             mode: mode.to_string(),
@@ -1339,11 +1343,7 @@ impl ExtRuntime {
         })
         .map_err(|e| ExtError::Output(e.to_string()))?;
         let json = call_host_json_arg(&generation, "runTheme", input, DEFAULT_HOOK_TIMEOUT).await?;
-        if json.is_null() {
-            Ok(None)
-        } else {
-            Ok(Some(json))
-        }
+        serde_json::from_value(json).map_err(|e| ExtError::Output(e.to_string()))
     }
 
     /// What the rules of the config say about `change`.

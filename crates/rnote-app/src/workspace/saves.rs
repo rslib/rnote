@@ -13,7 +13,7 @@ use super::editors::{Ed, EdKey};
 use super::{Workspace, clamp_shown};
 use crate::editor::EditorView;
 use crate::style::{BANNER_GAP, BANNER_H, MEDIUM, TAB_PAD};
-use crate::theme::{Palette, fill};
+use crate::theme::{Skin, fill};
 use crate::vault::Save;
 
 /// One editor's unsaved edits, as a quit or a close names them.
@@ -195,7 +195,7 @@ impl Workspace {
     pub(super) fn banner(
         &self,
         key: &EdKey,
-        p: Palette,
+        p: Skin,
         text_x: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -220,7 +220,7 @@ impl Workspace {
                 div()
                     .id(way.label())
                     .flex_none()
-                    .text_color(fill(p.ink))
+                    .text_color(fill(p.text))
                     .font_weight(MEDIUM)
                     .cursor_pointer()
                     .hover(|d| d.underline())
@@ -265,9 +265,9 @@ impl Workspace {
         v_flex()
             .w_full()
             .flex_none()
-            .bg(fill(p.desk))
+            .bg(fill(p.popup))
             .border_b_1()
-            .border_color(fill(p.hairline))
+            .border_color(fill(p.line))
             .text_color(fill(p.muted))
             .child(top)
             .children(versions)

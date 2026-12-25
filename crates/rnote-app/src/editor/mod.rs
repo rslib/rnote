@@ -51,9 +51,9 @@ use rnote_editor::{Buffer, Conflict, Editor, Replace, Selection, Selections, cha
 use rnote_pdf::PdfService;
 
 use crate::style::{
-    FIND_CURRENT, FIND_GAP, FIND_INSET, FIND_MATCH, FIND_PAD_X, FIND_PAD_Y, FIND_PX, FIND_W,
+    FIND_CURRENT, FIND_GAP, FIND_INSET, FIND_MATCH, FIND_PAD_X, FIND_PAD_Y, FIND_W,
 };
-use crate::theme::{self, Look, Palette};
+use crate::theme::{self, Look, Skin};
 use blocks::{CalloutKind, EmbedKind};
 use completion::{CompletionItem, CompletionState};
 use custom_blocks::{BlockCache, BlockConfig, BlockContext, BlockRegistry, RenderedBlock};
@@ -216,6 +216,9 @@ struct MarginShape {
     mark: Bounds<Pixels>,
     badge: Option<Bounds<Pixels>>,
 }
+
+/// Where a part of a found text is, and its color.
+type MatchRect = (Bounds<Pixels>, gpui_kit::Hsla);
 
 struct FrameLine {
     ix: usize,
@@ -565,6 +568,14 @@ impl EditorView {
     /// Restyles the text; every line shapes again.
     pub fn set_style(&mut self, style: EditorStyle, cx: &mut Context<Self>) {
         if style != self.style {
+            if let Some(part) = &self.live_part {
+                let title = None;
+                let style = EditorStyle {
+                    title,
+                    ..style.clone()
+                };
+                part.update(cx, |e, cx| e.set_style(style, cx));
+            }
             self.style = style;
             self.cache.clear();
             cx.notify();
@@ -1264,6 +1275,15 @@ impl EditorView {
         (blocked || !self.reveals(open_at..close_at + close_text.len())).then_some(close_at)
     }
 
+    /// The chars of a line of text in a block, at the width that the block draws at.
+    fn block_cols(&self) -> usize {
+        let width = match self.laid_width {
+            w if w > px(0.0) => w,
+            _ => self.wrap_width,
+        };
+        custom_blocks::line_cols(width.into(), self.style.block_size.into())
+    }
+
     /// The rendered block of the fence `r` and the px of room it takes, when
     /// [`Self::block_close`] gives its closing line.
     fn custom_block(
@@ -1286,7 +1306,7 @@ impl EditorView {
                     && rnote_core::parse_query_spec(source).view.is_some()))
         {
             let block = RenderedBlock::Quiet("Scripts do not run in a secret note.");
-            let extra = (custom_blocks::rendered_height(&block) + EMBED_GAP) as u32;
+            let extra = (custom_blocks::rendered_height(&block, 0) + EMBED_GAP) as u32;
             return Some((block, extra));
         }
         let data = match (&self.query, self.blocks.uses_vault(lang, config_blocks)) {
@@ -1297,6 +1317,7 @@ impl EditorView {
                 truncated: Default::default(),
             },
         };
+        let cols = self.block_cols();
         let ctx = BlockContext {
             notes: &data.notes,
             rev: data.rev,
@@ -1307,7 +1328,7 @@ impl EditorView {
             config_rev: self.block_config.config_rev,
             canvases: self.block_config.canvases.clone(),
             highlights: self.highlights.clone(),
-            width: self.wrap_width.into(),
+            cols,
             adds_notes: !self.secret,
         };
         let mut block = self.block_cache.get(&self.blocks, lang, source, &ctx)?;
@@ -1316,7 +1337,7 @@ impl EditorView {
         {
             *expanded = self.tables.expanded.contains(source);
         }
-        let extra = (custom_blocks::rendered_height(&block) + EMBED_GAP) as u32;
+        let extra = (custom_blocks::rendered_height(&block, cols) + EMBED_GAP) as u32;
         Some((block, extra))
     }
 
@@ -1444,7 +1465,9 @@ impl EditorView {
             EmbedBlock::Image(_) => EMBED_IMAGE_H,
             EmbedBlock::Note { lines, .. } => lines.len() as f32 * EMBED_NOTE_ROW,
             EmbedBlock::Board { .. } => EMBED_BOARD_H,
-            EmbedBlock::Highlight { found } => pdf_embed::height(found.as_deref(), self.laid_width),
+            EmbedBlock::Highlight { found } => {
+                pdf_embed::height(found.as_deref(), self.laid_width, &self.style)
+            }
         };
         Some((h + EMBED_GAP) as u32)
     }
@@ -2013,8 +2036,8 @@ impl EditorView {
         if shapes.is_empty() {
             return;
         }
-        let p = Self::palette(cx);
-        let (agent, paper) = (theme::fill(p.agent), theme::fill(p.paper));
+        let p = Self::skin(cx);
+        let (agent, paper) = (theme::fill(p.agent), theme::fill(p.page));
         let gutter_mask = ContentMask {
             bounds: gutter(bounds),
         };
@@ -2447,14 +2470,28 @@ impl EditorView {
         let o = bounds.origin;
         let style = self.style.clone();
         let rects = self.selection_rects();
-        let found = self.match_rects(cx);
-        let paper = theme::fill(Self::palette(cx).paper);
+        let (under, over) = self.match_rects(cx);
+        let paper = theme::fill(Self::skin(cx).page);
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
-            for (r, c) in found {
+            // Under the selection, so a selected highlight still shows as selected.
+            for l in &self.frame.lines {
+                let _ = l.laid.wrapped.paint_background(
+                    point(o.x + l.laid.indent(), o.y + l.y + l.laid.pad_top),
+                    l.laid.row_h,
+                    TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                );
+            }
+            for (r, c) in under {
                 window.paint_quad(fill(r, c));
             }
             for r in rects {
                 window.paint_quad(fill(r, style.selection));
+            }
+            for (r, c) in over {
+                window.paint_quad(fill(r, c));
             }
             for l in &self.frame.lines {
                 let top = o.y + l.y + l.laid.pad_top;
@@ -2480,7 +2517,7 @@ impl EditorView {
             if focused && self.caret_on {
                 for s in self.editor.selections().iter() {
                     if let Some(b) = self.caret_rect(s.head, self.upstream) {
-                        window.paint_quad(fill(b, style.rule));
+                        window.paint_quad(fill(b, style.accent));
                     }
                 }
             }
@@ -2808,7 +2845,7 @@ impl Render for EditorView {
                                 )
                             });
                         let o = bounds.origin;
-                        let palette = Self::palette(cx);
+                        let palette = Self::skin(cx);
                         let overlays = window.with_content_mask(
                             Some(ContentMask {
                                 bounds: gutter(bounds),
@@ -2892,15 +2929,15 @@ impl Render for EditorView {
 
 impl EditorView {
     /// The palette of the app, or the light one where no theme is set (tests).
-    fn palette(cx: &App) -> Palette {
+    fn skin(cx: &App) -> Skin {
         cx.try_global::<Look>()
-            .map_or(Palette::LIGHT, |l| l.palette)
+            .map_or_else(Skin::default, Look::skin)
     }
 
     /// The find field: the query, then "i of N" or "No matches", over a hairline box.
     fn render_find(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
         let input = self.find_input.as_ref().filter(|_| self.find_open)?;
-        let p = Self::palette(cx);
+        let p = Self::skin(cx);
         Some(
             div()
                 .id("rnote-find")
@@ -2915,12 +2952,12 @@ impl EditorView {
                 .gap(px(FIND_GAP))
                 .px(px(FIND_PAD_X))
                 .py(px(FIND_PAD_Y))
-                .bg(theme::fill(p.paper))
+                .bg(theme::fill(p.page))
                 .border_1()
-                .border_color(theme::fill(p.hairline))
+                .border_color(theme::fill(p.line))
                 .font_family(self.style.ui_family.clone())
-                .text_size(px(FIND_PX))
-                .text_color(theme::fill(p.ink))
+                .text_size(px(p.sizes.ui_size))
+                .text_color(theme::fill(p.text))
                 .cursor(CursorStyle::Arrow)
                 .capture_action(cx.listener(Self::on_find_enter))
                 .capture_action(cx.listener(Self::on_find_escape))
@@ -2944,15 +2981,16 @@ impl EditorView {
         )
     }
 
-    /// The highlight boxes of the matches in view, the current one last, with their colors.
-    fn match_rects(&self, cx: &App) -> Vec<(Bounds<Pixels>, gpui_kit::Hsla)> {
+    /// The matches in view, under the selection and over it. Only a selected match goes over,
+    /// so a larger selection still covers its whole text.
+    fn match_rects(&self, cx: &App) -> (Vec<MatchRect>, Vec<MatchRect>) {
         let (Some(first), Some(last)) = (self.frame.lines.first(), self.frame.lines.last()) else {
-            return Vec::new();
+            return Default::default();
         };
         if !self.find_open {
-            return Vec::new();
+            return Default::default();
         }
-        let p = Self::palette(cx);
+        let p = Self::skin(cx);
         let (from, to) = (first.start, last.start + last.laid.len());
         let ms = &self.find.matches;
         let a = ms.partition_point(|m| m.end < from);
@@ -2962,13 +3000,16 @@ impl EditorView {
             if Some(i) == self.find.current {
                 continue;
             }
-            let c = theme::tint(p.highlighter, FIND_MATCH);
+            let c = theme::tint(p.highlight, FIND_MATCH);
             out.extend(self.range_rects(m).into_iter().map(|r| (r, c)));
         }
+        let mut over = Vec::new();
         if let Some(m) = self.find.current_range() {
-            let c = theme::tint(p.highlighter, FIND_CURRENT);
-            out.extend(self.range_rects(&m).into_iter().map(|r| (r, c)));
+            let c = theme::tint(p.highlight, FIND_CURRENT);
+            let selected = self.selection_range().as_ref() == Some(&m);
+            let into = if selected { &mut over } else { &mut out };
+            into.extend(self.range_rects(&m).into_iter().map(|r| (r, c)));
         }
-        out
+        (out, over)
     }
 }

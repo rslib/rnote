@@ -15,7 +15,7 @@ use super::*;
 use crate::engine::Engine;
 use crate::shell::{MOVE_UNSAVED, Shell, move_tab_to_window};
 use crate::state::{AppState, Saved};
-use crate::theme::{Look, Palette, ThemeConfig};
+use crate::theme::Look;
 use crate::vault::{self, EngineHandle, NoteBody, Vault, VaultEvent, text_hash};
 
 pub(crate) const VAULT: &str = "/vault";
@@ -40,11 +40,7 @@ pub(crate) fn setup_at(path: &str, cx: &mut TestAppContext) -> (Entity<Vault>, P
     let data = tempfile::tempdir().unwrap().keep();
     let v = cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.set_global(Look {
-            config: ThemeConfig::default(),
-            dark_window: false,
-            palette: Palette::LIGHT,
-        });
+        cx.set_global(Look::default());
         cx.set_global(Saved::load_from(data.clone()));
         cx.set_global(EngineHandle(Arc::new(Engine::new().unwrap())));
         let v = cx.new(|cx| {

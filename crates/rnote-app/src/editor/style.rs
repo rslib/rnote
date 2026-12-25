@@ -1,14 +1,10 @@
 use super::blocks::CalloutKind;
-use gpui_kit::{FontWeight, Hsla, Pixels, SharedString, px, rgb, rgba};
+use gpui_kit::{FontWeight, Hsla, Pixels, SharedString, px};
 
-#[cfg(target_os = "macos")]
-const MONO: &str = "Menlo";
-#[cfg(target_os = "windows")]
-const MONO: &str = "Consolas";
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-const MONO: &str = "DejaVu Sans Mono";
+use crate::style::{HEADING_BODY, HEADING_LINE, HEADING_SPACE, HEADINGS, TITLE_LINE};
+use crate::theme::{Look, fill, tint};
 
-/// How the editor sets the text. The caller passes it; nothing in the editor is hard-coded.
+/// How the editor sets the text. It comes from the `Look`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EditorStyle {
     /// The body text and H3.
@@ -16,6 +12,10 @@ pub struct EditorStyle {
     /// H1 and H2.
     pub display_family: SharedString,
     pub ui_family: SharedString,
+    /// Chrome text in the blocks of a note.
+    pub ui_size: Pixels,
+    /// The text inside the blocks of a note.
+    pub block_size: Pixels,
     /// Inline code, and code blocks.
     pub mono_family: SharedString,
     pub body_size: Pixels,
@@ -35,15 +35,15 @@ pub struct EditorStyle {
     pub heading_weight: FontWeight,
     /// The weight inside `**`.
     pub strong_weight: FontWeight,
-    pub ink: Hsla,
+    pub text: Hsla,
     /// Markdown marks such as `#`, `**` and `[[`.
     pub muted: Hsla,
     /// The caret.
-    pub rule: Hsla,
+    pub accent: Hsla,
     pub selection: Hsla,
     /// The thin underline of a wiki link.
-    pub link_line: Hsla,
-    /// The paper tint behind `==text==`.
+    pub link: Hsla,
+    /// Behind `==text==`.
     pub highlight: Hsla,
     /// Syntax colors of fenced code.
     pub code_keyword: Hsla,
@@ -61,86 +61,61 @@ pub struct EditorStyle {
 }
 
 impl EditorStyle {
-    /// The light mockup values.
-    pub fn default_light() -> Self {
+    /// The style of `look`, for a note with no title.
+    pub fn new(look: &Look) -> Self {
+        let (p, sizes, fonts) = (look.palette, look.sizes, &look.fonts);
+        let scale = sizes.text_size / HEADING_BODY;
+        // `==text==` is lighter than found text, which can be on top of it.
+        let highlight = tint(p.highlight, if look.is_dark() { 0.73 } else { 0.49 });
         EditorStyle {
-            ink: rgb(0x1A1C1F).into(),
-            muted: rgb(0x6E7279).into(),
-            rule: rgb(0xD64545).into(),
-            selection: rgba(0xD645452E).into(),
-            link_line: rgba(0x1A1C1F59).into(),
-            highlight: rgba(0xF2C94C38).into(),
-            code_keyword: rgb(0x7B4B94).into(),
-            code_string: rgb(0x3F7A55).into(),
-            code_comment: rgb(0x8A8F98).into(),
-            code_number: rgb(0xB0642B).into(),
-            code_type: rgb(0x2F6C8F).into(),
-            callout_note: rgb(0x4A6FA5).into(),
-            callout_tip: rgb(0x2E7D5B).into(),
-            callout_important: rgb(0x7B4B94).into(),
-            callout_warning: rgb(0xA8691E).into(),
-            callout_caution: rgb(0xB83C3C).into(),
-            ..Self::base()
-        }
-    }
-
-    /// The dark mockup values.
-    pub fn default_dark() -> Self {
-        EditorStyle {
-            ink: rgb(0xE8E6E3).into(),
-            muted: rgb(0x8E9196).into(),
-            rule: rgb(0xF0716B).into(),
-            selection: rgba(0xF0716B47).into(),
-            link_line: rgba(0xE8E6E373).into(),
-            highlight: rgba(0xE8A93538).into(),
-            code_keyword: rgb(0xC39BD8).into(),
-            code_string: rgb(0x8FC3A0).into(),
-            code_comment: rgb(0x7D828A).into(),
-            code_number: rgb(0xE0A070).into(),
-            code_type: rgb(0x7FB5D6).into(),
-            callout_note: rgb(0x8FAEDD).into(),
-            callout_tip: rgb(0x7FC49E).into(),
-            callout_important: rgb(0xB99BD6).into(),
-            callout_warning: rgb(0xE0B063).into(),
-            callout_caution: rgb(0xE8837C).into(),
-            ..Self::base()
-        }
-    }
-
-    fn base() -> Self {
-        EditorStyle {
-            text_family: crate::fonts::UI.into(),
-            display_family: crate::fonts::UI.into(),
-            ui_family: crate::fonts::UI.into(),
-            mono_family: MONO.into(),
-            body_size: px(15.5),
-            line_height: 1.6,
-            heading_sizes: [px(30.0), px(20.0), px(17.0)],
-            heading_line_heights: [1.15, 1.3, 1.3],
-            heading_space: [px(0.0); 3],
+            text_family: fonts.text.clone(),
+            display_family: fonts.heading.clone(),
+            ui_family: fonts.window.clone(),
+            ui_size: px(sizes.ui_size),
+            block_size: px(sizes.small()),
+            mono_family: fonts.code.clone(),
+            body_size: px(sizes.text_size),
+            line_height: sizes.line_height,
+            heading_sizes: HEADINGS.map(|h| px((h * scale).round())),
+            heading_line_heights: [HEADING_LINE; 3],
+            heading_space: HEADING_SPACE.map(px),
             title: None,
-            title_size: px(30.0),
-            title_line_height: 1.15,
+            title_size: px(sizes.title_size),
+            title_line_height: TITLE_LINE,
             body_weight: FontWeight::NORMAL,
             heading_weight: FontWeight::SEMIBOLD,
             strong_weight: FontWeight::BOLD,
-            ink: Hsla::default(),
-            muted: Hsla::default(),
-            rule: Hsla::default(),
-            selection: Hsla::default(),
-            link_line: Hsla::default(),
-            highlight: Hsla::default(),
-            code_keyword: Hsla::default(),
-            code_string: Hsla::default(),
-            code_comment: Hsla::default(),
-            code_number: Hsla::default(),
-            code_type: Hsla::default(),
-            callout_note: Hsla::default(),
-            callout_tip: Hsla::default(),
-            callout_important: Hsla::default(),
-            callout_warning: Hsla::default(),
-            callout_caution: Hsla::default(),
+            text: fill(p.text),
+            muted: fill(p.muted),
+            accent: fill(p.accent),
+            selection: fill(p.selection),
+            link: fill(p.link),
+            highlight,
+            code_keyword: fill(p.keyword),
+            code_string: fill(p.string),
+            code_comment: fill(p.comment),
+            code_number: fill(p.number),
+            code_type: fill(p.r#type),
+            callout_note: fill(p.note),
+            callout_tip: fill(p.tip),
+            callout_important: fill(p.important),
+            callout_warning: fill(p.warning),
+            callout_caution: fill(p.caution),
             caret_width: px(2.0),
+        }
+    }
+
+    /// The default colors with small, round sizes.
+    #[cfg(test)]
+    pub fn sample() -> Self {
+        EditorStyle {
+            body_size: px(15.5),
+            heading_sizes: [px(30.0), px(20.0), px(17.0)],
+            heading_line_heights: [1.15, 1.3, 1.3],
+            heading_space: [px(0.0); 3],
+            title_size: px(30.0),
+            title_line_height: 1.15,
+            ..Self::new(&Look::default())
         }
     }
 

@@ -18,8 +18,8 @@ use super::{
     EMBED_BOARD_H, EMBED_IMAGE_H, EMBED_NOTE_ROW, EditorEvent, EditorView, FOLD_GAP, FOLD_W,
     FrameLine, blocks, custom_blocks, math_render, pdf_embed,
 };
-use crate::style::{SMALL_PX, UI_PX};
-use crate::theme::{self, Palette};
+
+use crate::theme::{self, Skin};
 
 /// The inset of an embedded note and its bar, and of the label of a board, in px.
 const EMBED_NOTE_INSET: f32 = 10.0;
@@ -102,7 +102,7 @@ pub(super) fn build_overlays(
     o: Point<Pixels>,
     text_w: Pixels,
     style: &EditorStyle,
-    p: Palette,
+    p: Skin,
     window: &mut Window,
     cx: &mut App,
 ) -> Vec<AnyElement> {
@@ -114,7 +114,7 @@ pub(super) fn build_overlays(
             .items_center()
             .h(row_h)
             .font_family(style.ui_family.clone())
-            .text_size(px(SMALL_PX))
+            .text_size(px(p.sizes.small()))
             .text_color(theme::fill(p.muted))
     };
     view.update(cx, |this, _| this.previews.next_frame());
@@ -321,9 +321,9 @@ pub(super) fn build_overlays(
                             .h(px(lines.len() as f32 * EMBED_NOTE_ROW))
                             .pl(px(EMBED_NOTE_INSET))
                             .border_l(px(EMBED_NOTE_BAR))
-                            .border_color(theme::fill(p.hairline))
+                            .border_color(theme::fill(p.line))
                             .font_family(style.ui_family.clone())
-                            .text_size(px(UI_PX))
+                            .text_size(px(p.sizes.ui_size))
                             .text_color(theme::fill(p.muted))
                             .cursor(CursorStyle::PointingHand)
                             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
@@ -339,6 +339,7 @@ pub(super) fn build_overlays(
                             .children(lines.iter().map(|l| {
                                 div()
                                     .h(px(EMBED_NOTE_ROW))
+                                    .line_height(px(EMBED_NOTE_ROW))
                                     .flex()
                                     .items_center()
                                     .truncate()
@@ -355,7 +356,7 @@ pub(super) fn build_overlays(
                             .w(text_w)
                             .h(px(EMBED_BOARD_H))
                             .border_1()
-                            .border_color(theme::fill(p.hairline))
+                            .border_color(theme::fill(p.line))
                             .cursor(CursorStyle::PointingHand)
                             .on_mouse_down(MouseButton::Left, move |e, _, cx| {
                                 let target = target.clone();
@@ -383,7 +384,7 @@ pub(super) fn build_overlays(
                                     .top(px(EMBED_BOARD_LABEL))
                                     .left(px(EMBED_BOARD_LABEL))
                                     .font_family(style.ui_family.clone())
-                                    .text_size(px(SMALL_PX))
+                                    .text_size(px(p.sizes.small()))
                                     .text_color(theme::fill(p.muted))
                                     .child(name),
                             );

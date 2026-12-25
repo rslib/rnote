@@ -19,7 +19,7 @@ use crate::board_rough::{
     dash_polyline, hatch_polygon, hatch_rect, parse_color, rough_polyline, rounded_rect_polyline,
     seed_of,
 };
-use crate::theme::{Palette, fill, tint};
+use crate::theme::{Skin, fill, tint};
 
 /// The default width (in px) of a shape's line and of an edge, and of a picked edge.
 const SHAPE_LINE: f32 = 1.5;
@@ -207,30 +207,30 @@ pub(super) fn node_outline(n: &BoardNode) -> Vec<Vec<[f32; 2]>> {
 }
 
 /// The border pen of a card: a picked card keeps a color that its style sets.
-pub(super) fn card_pen(n: &BoardNode, selected: bool, p: Palette, z: f32) -> Pen {
-    let mut pen = Pen::of(&n.style, &n.color, fill(p.hairline), NODE_BORDER, false, z);
+pub(super) fn card_pen(n: &BoardNode, selected: bool, p: Skin, z: f32) -> Pen {
+    let mut pen = Pen::of(&n.style, &n.color, fill(p.line), NODE_BORDER, false, z);
     if selected {
         if n.style.stroke.is_none() {
-            pen.color = faded(fill(p.ink), n.style.opacity);
+            pen.color = faded(fill(p.text), n.style.opacity);
         }
         pen.px = pen.px.max(SELECT_BORDER);
     }
     pen
 }
 
-pub(super) fn shape_pen(n: &BoardNode, selected: bool, p: Palette, z: f32) -> Pen {
-    let mut pen = Pen::of(&n.style, &n.color, fill(p.ink), SHAPE_LINE, false, z);
+pub(super) fn shape_pen(n: &BoardNode, selected: bool, p: Skin, z: f32) -> Pen {
+    let mut pen = Pen::of(&n.style, &n.color, fill(p.text), SHAPE_LINE, false, z);
     if selected && n.style.stroke.is_none() {
-        pen.color = faded(fill(p.ink), n.style.opacity);
+        pen.color = faded(fill(p.text), n.style.opacity);
     }
     pen
 }
 
-pub(super) fn edge_pen(e: &BoardEdge, selected: bool, p: Palette, z: f32) -> Pen {
+pub(super) fn edge_pen(e: &BoardEdge, selected: bool, p: Skin, z: f32) -> Pen {
     let mut pen = Pen::of(&e.style, &e.color, fill(p.muted), EDGE_LINE, false, z);
     if selected {
         if e.style.stroke.is_none() {
-            pen.color = faded(fill(p.ink), e.style.opacity);
+            pen.color = faded(fill(p.text), e.style.opacity);
         }
         pen.px = pen.px.max(EDGE_SELECTED);
     }
@@ -278,7 +278,7 @@ pub(super) fn hatch_lines(n: &BoardNode) -> Vec<Vec<[f32; 2]>> {
 
 /// Paints a crisp miniature of `board` that fits `bounds`: node outlines, edges and
 /// strokes in hairlines, with no text.
-pub fn paint_miniature(board: &Board, bounds: Bounds<Pixels>, p: Palette, window: &mut Window) {
+pub fn paint_miniature(board: &Board, bounds: Bounds<Pixels>, p: Skin, window: &mut Window) {
     let Some((x0, y0, x1, y1)) = board_bounds(board) else {
         return;
     };
@@ -294,7 +294,7 @@ pub fn paint_miniature(board: &Board, bounds: Bounds<Pixels>, p: Palette, window
         MINI_PAD + (h - bh * zoom) / 2.0 - y0 * zoom,
     ];
     let o = bounds.origin;
-    let ink = tint(p.ink, 0.7);
+    let ink = tint(p.text, 0.7);
     let muted = fill(p.muted);
     window.with_content_mask(Some(ContentMask { bounds }), |window| {
         let width = |style: &BoardStyle, base: f32| {

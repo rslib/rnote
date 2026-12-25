@@ -249,10 +249,10 @@ pub struct Paint {
 /// The colors that a plot takes from the theme.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlotLook {
-    pub paper: u32,
-    pub ink: u32,
+    pub page: u32,
+    pub text: u32,
     pub muted: u32,
-    pub hairline: u32,
+    pub line: u32,
     /// One color per name, in this order.
     pub series: Vec<u32>,
     /// The colors that numbers run through, from low to high.
@@ -260,9 +260,9 @@ pub struct PlotLook {
 }
 
 impl PlotLook {
-    /// The colors for a page of `paper`. The lists keep neighbors apart for color blind
+    /// The colors for a page of `page`. The lists keep neighbors apart for color blind
     /// readers, so their order matters.
-    pub fn new(dark: bool, paper: u32, ink: u32, muted: u32, hairline: u32) -> Self {
+    pub fn new(dark: bool, page: u32, text: u32, muted: u32, line: u32) -> Self {
         let (series, ramp) = if dark {
             (
                 [
@@ -279,10 +279,10 @@ impl PlotLook {
             )
         };
         Self {
-            paper,
-            ink,
+            page,
+            text,
             muted,
-            hairline,
+            line,
             series: series.into(),
             ramp: ramp.into(),
         }
@@ -1096,10 +1096,10 @@ type Theme = [(&'static str, u32); 4];
 
 fn theme(look: &PlotLook) -> Theme {
     [
-        ("#ink", look.ink),
+        ("#text", look.text),
         ("#muted", look.muted),
-        ("#line", look.hairline),
-        ("#paper", look.paper),
+        ("#line", look.line),
+        ("#page", look.page),
     ]
 }
 
@@ -1392,7 +1392,7 @@ fn draw_axes(paint: &mut Painter, plot: &Plot, sx: &Scale, sy: &Scale) {
         for (t, text) in marks_of(sy) {
             let y = f.point(0.0, t)[1];
             if !band {
-                paint.line(wide(y), 1.0, look.hairline, 1.0);
+                paint.line(wide(y), 1.0, look.line, 1.0);
             }
             if (last - y).abs() < FONT * 1.2 {
                 continue;
@@ -1408,7 +1408,7 @@ fn draw_axes(paint: &mut Painter, plot: &Plot, sx: &Scale, sy: &Scale) {
         }
     }
     if shown(&set.x) {
-        paint.line(wide(y1), 1.0, look.hairline, 1.0);
+        paint.line(wide(y1), 1.0, look.line, 1.0);
         let marks = marks_of(sx);
         let band = matches!(sx, Scale::Band { .. });
         let room = f.w as f32 / marks.len().max(1) as f32;
@@ -1443,7 +1443,7 @@ fn polar_axes(paint: &mut Painter, plot: &Plot, sx: &Scale, sy: &Scale) {
         |t: f64| -> Vec<[f32; 2]> { (0..=90).map(|i| f.point(f64::from(i) / 90.0, t)).collect() };
     if shown(&plot.settings.y) && !matches!(sy, Scale::Band { .. }) {
         for (t, text) in marks_of(sy).into_iter().filter(|(t, _)| *t > 0.0) {
-            paint.line(ring(t), 1.0, look.hairline, 1.0);
+            paint.line(ring(t), 1.0, look.line, 1.0);
             let [x, y] = f.point(0.0, t);
             paint.text(
                 [x + 3.0, y + FONT / 2.0],
@@ -1537,9 +1537,9 @@ fn draw_mark(
     let look = paint.look;
     let f = paint.frame;
     let or = match m.kind {
-        MarkKind::Text => look.ink,
+        MarkKind::Text => look.text,
         MarkKind::Rule => look.muted,
-        _ => look.series.first().copied().unwrap_or(look.ink),
+        _ => look.series.first().copied().unwrap_or(look.text),
     };
     let fills = colors.colors(m.color(), or)?;
     let edges = match &m.stroke {
@@ -1574,12 +1574,12 @@ fn draw_mark(
                 let Some(form) = region.form() else {
                     continue;
                 };
-                // Neighbor wedges have no gap, so a line of paper keeps them apart.
-                let paper = Paint {
-                    rgb: look.paper,
+                // Neighbor wedges have no gap, so a line of the page keeps them apart.
+                let page = Paint {
+                    rgb: look.page,
                     alpha: 1.0,
                 };
-                let line = edge(row).or_else(|| f.polar.then_some(paper));
+                let line = edge(row).or_else(|| f.polar.then_some(page));
                 if m.draws {
                     paint.slot(at, vec![row as u32], region, rgb, line);
                 } else {
@@ -1613,7 +1613,7 @@ fn draw_mark(
                 let [x, y] = p;
                 paint.spot(Form::Dot { x, y, r: HIT + 2.0 }, at, row);
                 if let Some(text) = text(row) {
-                    paint.text([x, y - FONT], text, Anchor::Middle, look.ink, alpha);
+                    paint.text([x, y - FONT], text, Anchor::Middle, look.text, alpha);
                 }
             }
             for (rgb, mut points, rows) in lines {
@@ -1664,7 +1664,7 @@ fn draw_mark(
                 );
                 if let Some(text) = text(row) {
                     let above = [x, y - r - FONT * 0.8];
-                    paint.text(above, text, Anchor::Middle, look.ink, alpha);
+                    paint.text(above, text, Anchor::Middle, look.text, alpha);
                 }
             }
         }
@@ -1743,7 +1743,7 @@ fn label_area(
     text: String,
     [tx, ty]: [[f64; 2]; 2],
 ) {
-    let ink = paint.look.ink;
+    let color = paint.look.text;
     let f = paint.frame;
     match form {
         Form::Rect { x, y, w, h } if m.kind == MarkKind::Bar && !stacked(m) => {
@@ -1752,7 +1752,7 @@ fn label_area(
             } else {
                 ([x + w / 2.0, y - FONT * 0.7], Anchor::Middle)
             };
-            paint.text(at, text, anchor, ink, 1.0);
+            paint.text(at, text, anchor, color, 1.0);
         }
         Form::Rect { x, y, w, h } => {
             if *h < FONT {
@@ -2052,11 +2052,11 @@ mod tests {
         assert_eq!(own.hit(10.0, 250.0), plain.hit(10.0, 250.0));
         let again = own.slots.iter().zip(0..);
         let shapes = again.map(|(s, i)| drawn(s.region.clone(), i)).collect();
-        let colors = vec!["#ink".into()];
+        let colors = vec!["#text".into()];
         own.fill(Drawing { colors, shapes }, &look()).unwrap();
         for s in plain.shapes.iter_mut().take(4) {
             s.fill = Some(Paint {
-                rgb: look().ink,
+                rgb: look().text,
                 alpha: 1.0,
             });
         }
@@ -2136,11 +2136,11 @@ mod tests {
         let s = scene(mark.clone(), BARE);
         let fills: Vec<u32> = s.shapes.iter().map(|s| s.fill.unwrap().rgb).collect();
         assert_eq!(fills, [0x102030, 0xAABBCC, 0x102030, 0xAABBCC]);
-        mark.fill = text(&["#ink", "#muted", "#line", "#paper"]);
+        mark.fill = text(&["#text", "#muted", "#line", "#page"]);
         let s = scene(mark.clone(), BARE);
         let fills: Vec<u32> = s.shapes.iter().map(|s| s.fill.unwrap().rgb).collect();
         let l = look();
-        assert_eq!(fills, [l.ink, l.muted, l.hairline, l.paper]);
+        assert_eq!(fills, [l.text, l.muted, l.line, l.page]);
         mark.fill = text(&["#nope", "#abc", "#abc", "#abc"]);
         let plot = Plot {
             marks: vec![mark],

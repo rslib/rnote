@@ -18,11 +18,10 @@ use serde::Deserialize;
 
 use crate::actions::OpenGraph;
 use crate::engine::EngineError;
-use crate::fonts::UI;
 use crate::graph_view::{LOCAL_RADIUS, dot, label, local_graph, paint_edge};
 use crate::pdf_view::{PdfView, swatch};
-use crate::style::{HEADER_H, MEDIUM, SMALL_PX, UI_LINE, UI_PX, UNDERLINE};
-use crate::theme::{Look, Palette, fill, tint};
+use crate::style::{HEADER_H, MEDIUM, UI_LINE, UNDERLINE};
+use crate::theme::{Look, Skin, fill, tint, window_font};
 use crate::vault::{EngineHandle, NoteBody, Vault};
 use crate::workspace::Workspace;
 
@@ -489,7 +488,7 @@ impl RightPanel {
         label: &'static str,
         tab: PanelTab,
         shown: Option<PanelTab>,
-        p: Palette,
+        p: Skin,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let active = shown == Some(tab);
@@ -500,13 +499,13 @@ impl RightPanel {
             .flex()
             .items_center()
             .cursor_pointer()
-            .text_color(if active { fill(p.ink) } else { fill(p.muted) })
+            .text_color(if active { fill(p.text) } else { fill(p.muted) })
             .when(active, |d| {
                 d.font_weight(MEDIUM)
                     .border_b(px(UNDERLINE))
-                    .border_color(fill(p.ink))
+                    .border_color(fill(p.text))
             })
-            .when(!active, |d| d.hover(|h| h.text_color(fill(p.ink))))
+            .when(!active, |d| d.hover(|h| h.text_color(fill(p.text))))
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| this.set_tab(tab, cx)))
     }
@@ -515,7 +514,7 @@ impl RightPanel {
         &self,
         spec: &PanelSpec,
         active: bool,
-        p: Palette,
+        p: Skin,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let id = spec.id.clone();
@@ -528,13 +527,13 @@ impl RightPanel {
             .flex_none()
             .items_center()
             .cursor_pointer()
-            .text_color(if active { fill(p.ink) } else { fill(p.muted) })
+            .text_color(if active { fill(p.text) } else { fill(p.muted) })
             .when(active, |d| {
                 d.font_weight(MEDIUM)
                     .border_b(px(UNDERLINE))
-                    .border_color(fill(p.ink))
+                    .border_color(fill(p.text))
             })
-            .when(!active, |d| d.hover(|h| h.text_color(fill(p.ink))))
+            .when(!active, |d| d.hover(|h| h.text_color(fill(p.text))))
             .child(spec.title.clone())
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.commit_note(cx);
@@ -546,7 +545,7 @@ impl RightPanel {
     fn render_pdf_outline(
         &self,
         entries: Vec<OutlineEntry>,
-        p: Palette,
+        p: Skin,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if entries.is_empty() {
@@ -566,7 +565,7 @@ impl RightPanel {
                     .gap(px(8.0))
                     .pl(px(indent))
                     .py(px(4.0))
-                    .text_color(fill(if page.is_some() { p.ink } else { p.muted }))
+                    .text_color(fill(if page.is_some() { p.text } else { p.muted }))
                     .child(div().flex_1().min_w_0().truncate().child(e.title))
                     .children(page.map(|n| {
                         div()
@@ -577,7 +576,7 @@ impl RightPanel {
                 match page {
                     Some(n) => row
                         .cursor_pointer()
-                        .hover(move |d| d.bg(tint(p.ink, ROW_HOVER)))
+                        .hover(move |d| d.bg(tint(p.text, ROW_HOVER)))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.workspace
                                 .update(cx, |w, cx| w.jump_active_pdf_page(n, cx));
@@ -698,7 +697,7 @@ impl RightPanel {
         }
     }
 
-    fn render_highlights(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_highlights(&self, p: Skin, cx: &mut Context<Self>) -> AnyElement {
         let none = "No highlights yet. Drag on the PDF to highlight.";
         let Some(view) = self.workspace.read(cx).active_pdf() else {
             return empty_state(none, p);
@@ -720,18 +719,18 @@ impl RightPanel {
             .w_full()
             .flex_wrap()
             .gap(px(HIGHLIGHT_GAP))
-            .text_size(px(SMALL_PX))
+            .text_size(px(p.sizes.small()))
             .children(FILTERS.map(|(id, label, color)| self.filter(id, label, color, p, cx)));
         let export = div()
             .id("panel-highlights-export")
             .debug_selector(|| "panel-highlights-export".into())
             .py(px(HIGHLIGHT_GAP))
             .border_b_1()
-            .border_color(fill(p.hairline))
+            .border_color(fill(p.line))
             .cursor_pointer()
-            .text_size(px(SMALL_PX))
+            .text_size(px(p.sizes.small()))
             .text_color(fill(p.muted))
-            .hover(move |d| d.text_color(fill(p.ink)))
+            .hover(move |d| d.text_color(fill(p.text)))
             .child("Copy Markdown")
             .on_click(cx.listener({
                 let view = view.clone();
@@ -765,7 +764,7 @@ impl RightPanel {
         id: &'static str,
         label: &'static str,
         color: Option<HighlightColor>,
-        p: Palette,
+        p: Skin,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let active = self.color == color;
@@ -777,12 +776,12 @@ impl RightPanel {
             .cursor_pointer()
             .border_b_1()
             .border_color(if active {
-                fill(p.ink)
+                fill(p.text)
             } else {
                 transparent_black()
             })
-            .text_color(if active { fill(p.ink) } else { fill(p.muted) })
-            .hover(move |d| d.text_color(fill(p.ink)))
+            .text_color(if active { fill(p.text) } else { fill(p.muted) })
+            .hover(move |d| d.text_color(fill(p.text)))
             .children(color.map(|c| {
                 div()
                     .flex_none()
@@ -790,7 +789,7 @@ impl RightPanel {
                     .rounded_full()
                     .bg(fill(swatch(c)))
                     .border_1()
-                    .border_color(tint(p.ink, ROW_HOVER))
+                    .border_color(tint(p.text, ROW_HOVER))
             }))
             .child(label)
             .on_click(cx.listener(move |this, _, _, cx| {
@@ -808,7 +807,7 @@ impl RightPanel {
         i: usize,
         h: PdfHighlight,
         view: &Entity<PdfView>,
-        p: Palette,
+        p: Skin,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let area = h.kind == HighlightKind::Area && h.quote.is_empty();
@@ -822,7 +821,7 @@ impl RightPanel {
                 .id((id, i))
                 .debug_selector(move || format!("{id}-{i}"))
                 .cursor_pointer()
-                .hover(move |d| d.text_color(fill(p.ink)))
+                .hover(move |d| d.text_color(fill(p.text)))
                 .child(label)
         };
         let link = view.read(cx).highlight_link(&h.id);
@@ -857,7 +856,7 @@ impl RightPanel {
                     .debug_selector(move || format!("panel-highlight-field-{i}"))
                     .w_full()
                     .border_b_1()
-                    .border_color(fill(p.hairline))
+                    .border_color(fill(p.line))
                     // A click in the field must not jump to the highlight.
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .on_action(cx.listener(|this, _: &Escape, window, cx| {
@@ -869,7 +868,7 @@ impl RightPanel {
                             .bordered(false)
                             .focus_bordered(false)
                             .p_0()
-                            .text_color(fill(p.ink)),
+                            .text_color(fill(p.text)),
                     ),
             ),
             None => h.comment.map(|c| {
@@ -906,7 +905,7 @@ impl RightPanel {
                 h_flex()
                     .w_full()
                     .gap(px(HIGHLIGHT_GAP))
-                    .text_size(px(SMALL_PX))
+                    .text_size(px(p.sizes.small()))
                     .text_color(fill(p.muted))
                     .child(div().flex_1().child(format!("p. {}", h.page)))
                     .child(note)
@@ -920,9 +919,9 @@ impl RightPanel {
             .w_full()
             .py(px(HIGHLIGHT_GAP))
             .border_b_1()
-            .border_color(fill(p.hairline))
+            .border_color(fill(p.line))
             .cursor_pointer()
-            .hover(move |d| d.bg(tint(p.ink, ROW_HOVER)))
+            .hover(move |d| d.bg(tint(p.text, ROW_HOVER)))
             .child(body)
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.workspace
@@ -931,7 +930,7 @@ impl RightPanel {
             .into_any_element()
     }
 
-    fn render_outline(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_outline(&self, p: Skin, cx: &mut Context<Self>) -> AnyElement {
         if let Some(entries) = self.workspace.read(cx).active_pdf_outline(cx) {
             return self.render_pdf_outline(entries, p, cx);
         }
@@ -953,12 +952,7 @@ impl RightPanel {
             .into_any_element()
     }
 
-    fn render_links(
-        &mut self,
-        path: Option<&str>,
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_links(&mut self, path: Option<&str>, p: Skin, cx: &mut Context<Self>) -> AnyElement {
         let backlinks = match path {
             Some(path) => self.vault.update(cx, |v, cx| v.backlinks(path, cx)),
             None => Vec::new(),
@@ -1006,18 +1000,13 @@ impl RightPanel {
             .w_full()
             .child(section_label("Backlinks", p))
             .children(back_rows)
-            .child(div().my(px(10.0)).h(px(1.0)).w_full().bg(fill(p.hairline)))
+            .child(div().my(px(10.0)).h(px(1.0)).w_full().bg(fill(p.line)))
             .child(section_label("Outgoing links", p))
             .children(out_rows)
             .into_any_element()
     }
 
-    fn render_graph(
-        &mut self,
-        path: Option<&str>,
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn render_graph(&mut self, path: Option<&str>, p: Skin, cx: &mut Context<Self>) -> AnyElement {
         let graph = match path {
             Some(path) => self.local_canvas(path, p, cx),
             None => empty_state("No note.", p),
@@ -1032,7 +1021,7 @@ impl RightPanel {
                     .pt(px(8.0))
                     .cursor(CursorStyle::PointingHand)
                     .text_color(fill(p.muted))
-                    .hover(move |d| d.text_color(fill(p.ink)))
+                    .hover(move |d| d.text_color(fill(p.text)))
                     .child("Open full graph")
                     .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenGraph), cx)),
             )
@@ -1040,7 +1029,7 @@ impl RightPanel {
     }
 
     /// The note at `path` and the notes one link away from it.
-    fn local_canvas(&mut self, path: &str, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn local_canvas(&mut self, path: &str, p: Skin, cx: &mut Context<Self>) -> AnyElement {
         let mut back: Vec<String> = self
             .vault
             .update(cx, |v, cx| v.backlinks(path, cx))
@@ -1075,7 +1064,7 @@ impl RightPanel {
             graph.edges.iter().map(|e| (at[e.from], at[e.to])).collect();
         let mut nodes = Vec::with_capacity(2 * graph.nodes.len());
         for (i, (n, at)) in graph.nodes.into_iter().zip(at).enumerate() {
-            let color = if i == 0 { fill(p.ink) } else { fill(p.muted) };
+            let color = if i == 0 { fill(p.text) } else { fill(p.muted) };
             let node = dot(("local-node", i), at, n.degree, color);
             nodes.push(if i == 0 {
                 node.cursor(CursorStyle::Arrow).into_any_element()
@@ -1085,9 +1074,10 @@ impl RightPanel {
                 }))
                 .into_any_element()
             });
-            nodes.push(label(n.label, at, GRAPH_LABEL_W, color).into_any_element());
+            nodes
+                .push(label(n.label, at, GRAPH_LABEL_W, p.sizes.small(), color).into_any_element());
         }
-        let line_color = tint(p.ink, GRAPH_EDGE);
+        let line_color = tint(p.text, GRAPH_EDGE);
         v_flex()
             .w_full()
             .child(
@@ -1117,7 +1107,7 @@ impl RightPanel {
             .when(more > 0, |d| {
                 d.child(
                     div()
-                        .text_size(px(SMALL_PX))
+                        .text_size(px(p.sizes.small()))
                         .text_color(fill(p.muted))
                         .child(format!("{more} more in Links")),
                 )
@@ -1125,7 +1115,7 @@ impl RightPanel {
             .into_any_element()
     }
 
-    fn render_tags(&mut self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn render_tags(&mut self, p: Skin, cx: &mut Context<Self>) -> AnyElement {
         self.refresh_tags(cx);
         let tags = self.collect_tags(cx);
         if let (true, Some(e)) = (tags.is_empty(), &self.tags_error) {
@@ -1148,15 +1138,15 @@ impl RightPanel {
     }
 }
 
-fn section_label(label: &'static str, p: Palette) -> impl IntoElement {
+fn section_label(label: &'static str, p: Skin) -> impl IntoElement {
     div()
         .pb(px(4.0))
-        .text_size(px(SMALL_PX))
+        .text_size(px(p.sizes.small()))
         .text_color(fill(p.muted))
         .child(label)
 }
 
-fn empty_state(label: impl Into<String>, p: Palette) -> AnyElement {
+fn empty_state(label: impl Into<String>, p: Skin) -> AnyElement {
     div()
         .py(px(4.0))
         .text_color(fill(p.muted))
@@ -1169,7 +1159,7 @@ fn panel_row(
     label: String,
     indent: f32,
     muted: bool,
-    p: Palette,
+    p: Skin,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let (prefix, index) = id;
     div()
@@ -1180,14 +1170,14 @@ fn panel_row(
         .py(px(4.0))
         .truncate()
         .cursor_pointer()
-        .text_color(if muted { fill(p.muted) } else { fill(p.ink) })
-        .hover(move |d| d.text_color(fill(p.ink)).bg(tint(p.ink, ROW_HOVER)))
+        .text_color(if muted { fill(p.muted) } else { fill(p.text) })
+        .hover(move |d| d.text_color(fill(p.text)).bg(tint(p.text, ROW_HOVER)))
         .child(label)
 }
 
 impl Render for RightPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<Look>().palette;
+        let p = cx.global::<Look>().skin();
         self.watch_editor(cx);
         let path = self.active_path(cx);
         let pdf = self
@@ -1230,13 +1220,13 @@ impl Render for RightPanel {
             .w(px(PANEL_W))
             .flex_none()
             .h_full()
-            .bg(fill(p.paper))
+            .bg(fill(p.page))
             .border_l_1()
-            .border_color(fill(p.hairline))
-            .font_family(UI)
-            .text_size(px(UI_PX))
+            .border_color(fill(p.line))
+            .font_family(window_font(cx))
+            .text_size(px(p.sizes.ui_size))
             .line_height(gpui_kit::relative(UI_LINE))
-            .text_color(fill(p.ink))
+            .text_color(fill(p.text))
             .child(
                 h_flex()
                     .id("right-panel-tabs")
@@ -1248,7 +1238,7 @@ impl Render for RightPanel {
                     .gap(px(TAB_GAP))
                     .items_stretch()
                     .border_b_1()
-                    .border_color(fill(p.hairline))
+                    .border_color(fill(p.line))
                     .window_control_area(WindowControlArea::Drag)
                     .child(self.tab_button("Outline", PanelTab::Outline, mark, p, cx))
                     .children(
@@ -1287,7 +1277,6 @@ mod tests {
     use super::*;
     use crate::engine::Engine;
     use crate::state::Saved;
-    use crate::theme::{Palette, ThemeConfig};
     use crate::vault::text_hash;
 
     #[test]
@@ -1448,11 +1437,7 @@ Also [[Other#^block]] and [[#Local]] and [[Note#Heading|Ignored dup]].
         let data = tempfile::tempdir().unwrap().keep();
         cx.update(|cx| {
             gpui_kit::init(cx);
-            cx.set_global(Look {
-                config: ThemeConfig::default(),
-                dark_window: false,
-                palette: Palette::LIGHT,
-            });
+            cx.set_global(Look::default());
             cx.set_global(Saved::load_from(data));
             cx.set_global(EngineHandle(Arc::new(Engine::new().unwrap())));
         });
@@ -1604,11 +1589,7 @@ Also [[Other#^block]] and [[#Local]] and [[Note#Heading|Ignored dup]].
         let data = tempfile::tempdir().unwrap().keep();
         cx.update(|cx| {
             gpui_kit::init(cx);
-            cx.set_global(Look {
-                config: ThemeConfig::default(),
-                dark_window: false,
-                palette: Palette::LIGHT,
-            });
+            cx.set_global(Look::default());
             cx.set_global(Saved::load_from(data));
             cx.set_global(EngineHandle(Arc::new(Engine::new().unwrap())));
         });

@@ -14,6 +14,7 @@ use tokio::net::UnixStream;
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot};
 
+use super::theme::ThemeCall;
 use super::types::{
     DailyNoteSpec, ExtError, ExtUiCommand, PointerEvent, Proposal, ProposedFile, Saved,
     SurfaceKind, UiNode, Verdict,
@@ -235,7 +236,7 @@ impl Script {
         &self,
         mode: &str,
         palette: Value,
-    ) -> impl Future<Output = Result<Option<Value>, ExtError>> + Send + use<> {
+    ) -> impl Future<Output = Result<Vec<ThemeCall>, ExtError>> + Send + use<> {
         self.call(Call::Theme {
             mode: mode.into(),
             palette,

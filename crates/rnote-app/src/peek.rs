@@ -10,10 +10,9 @@ use gpui_kit::{
     point, px,
 };
 
-use crate::fonts::UI;
 use crate::sidebar::tree;
-use crate::style::{RADIUS, UI_PX};
-use crate::theme::{Look, fill};
+
+use crate::theme::{Look, fill, window_font};
 use crate::vault::{NoteBody, Vault};
 
 /// How long the pointer rests on a link in the editor, with Cmd held, before the card.
@@ -126,7 +125,7 @@ fn plain(line: &str) -> String {
 
 impl Render for Peek {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<Look>().palette;
+        let p = cx.global::<Look>().skin();
         let body = self.body(cx);
         let selector = format!("peek-{}", self.path);
         v_flex()
@@ -136,16 +135,16 @@ impl Render for Peek {
             .overflow_hidden()
             .p(px(12.0))
             .gap(px(6.0))
-            .rounded(px(RADIUS))
+            .rounded(px(p.sizes.radius))
             .border_1()
-            .border_color(fill(p.hairline))
-            .bg(fill(p.paper))
-            .font_family(UI)
-            .text_size(px(UI_PX))
+            .border_color(fill(p.line))
+            .bg(fill(p.page))
+            .font_family(window_font(cx))
+            .text_size(px(p.sizes.ui_size))
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(fill(p.ink))
+                    .text_color(fill(p.text))
                     .child(tree::title(&self.path).to_string()),
             )
             .child(div().text_color(fill(p.muted)).child(body))

@@ -1,18 +1,18 @@
-//! Sizes and spacing of the shell. The colors live in `theme.rs`.
+//! Sizes and spacing of the shell. The colors and the sizes of a theme live in `theme.rs`.
 
 use gpui_kit::FontWeight;
 
-/// Chrome text (tabs, tree, labels), in px.
-pub const UI_PX: f32 = 13.0;
-/// Small chrome text: key hints, counts and times.
-pub const SMALL_PX: f32 = 11.0;
+use crate::theme::Sizes;
+
 /// The line height of the sidebar, as a factor of the font size.
 pub const UI_LINE: f32 = 1.25;
+/// How far one line of a mouse wheel moves a graph, a board or a PDF, in px.
+pub const SCROLL_LINE: f32 = 19.5;
 /// Weight 500 of the UI font. font-kit reads SF Medium as 530, so a request for 500 gets Regular.
 pub const MEDIUM: FontWeight = FontWeight(530.0);
 /// A tab underline, in px.
 pub const UNDERLINE: f32 = 1.5;
-/// Hints (key hints, placeholders) as ink at this strength.
+/// Hints (key hints, placeholders) as text at this strength.
 pub const HINT: f32 = 0.3;
 
 /// The one strip of chrome above the page: the tabs of a pane, and Search.
@@ -20,7 +20,7 @@ pub const HEADER_H: f32 = 40.0;
 /// The tabs in a strip: space between them and at the row ends.
 pub const TAB_GAP: f32 = 24.0;
 pub const TAB_PAD: f32 = 16.0;
-/// The underline of the open tab in a pane without the focus, as ink at this strength.
+/// The underline of the open tab in a pane without the focus, as text at this strength.
 pub const TAB_LINE_UNFOCUSED: f32 = 0.24;
 /// The focus dot at the end of a pane's tab row.
 pub const FOCUS_DOT: f32 = 6.0;
@@ -35,7 +35,6 @@ pub const LATE_DOT: f32 = 5.0;
 pub const LATE_DOT_GAP: f32 = 6.0;
 /// The Search field: a faint box with the placeholder and the key hint.
 pub const SEARCH_H: f32 = 28.0;
-pub const RADIUS: f32 = 6.0;
 pub const SEARCH_FILL: f32 = 0.05;
 /// Where macOS puts the first window button, so its center is at (24, 20) in the strip.
 pub const TRAFFIC_LIGHTS: (f32, f32) = (17.0, 13.0);
@@ -117,8 +116,7 @@ pub fn tree_text_x(depth: usize, folder: bool) -> f32 {
     }
 }
 
-/// The text column: 660 px at 17 px text, scaled with the body size.
-pub const COLUMN: f32 = 660.0;
+/// The text size that the line width of a theme is for; the column scales with the text.
 pub const COLUMN_BODY: f32 = 17.0;
 /// The least space left and right of the column, alone and in a split.
 pub const SIDE_MIN: f32 = 32.0;
@@ -128,12 +126,12 @@ pub const PAGE_TOP: f32 = 48.0;
 pub const START_TOP: f32 = 64.0;
 
 pub const CRUMB_GAP: f32 = 8.0;
-/// The note title on the page, and the space under it.
-pub const TITLE_PX: f32 = 32.0;
+/// The line of the note title, and the space under it.
 pub const TITLE_LINE: f32 = 1.2;
 pub const TITLE_GAP: f32 = 24.0;
+/// The line height of UI text that can wrap.
 pub const BODY_LINE: f32 = 1.6;
-/// H1, H2 and H3 over a 16 px body; they scale with `BODY_PX`.
+/// H1, H2 and H3 over a 16 px body; they scale with the text size.
 pub const HEADINGS: [f32; 3] = [28.0, 22.0, 18.0];
 pub const HEADING_BODY: f32 = 16.0;
 pub const HEADING_LINE: f32 = 1.3;
@@ -143,11 +141,6 @@ pub const PARA_GAP: f32 = 16.0;
 
 /// Backlinks after the note: a 48 px gap, a hairline, then one row per note.
 pub const BACK_TOP: f32 = 48.0;
-pub const BACK_ROW_H: f32 = 28.0;
-/// The body text; headings and the column scale with it.
-pub const BODY_PX: f32 = 17.0;
-/// A sidebar row.
-pub const ROW_H: f32 = 28.0;
 pub const BACK_GAP: f32 = 16.0;
 pub const BACK_TITLE_W: f32 = 180.0;
 /// Past this many rows the list shows a count of the rest.
@@ -167,15 +160,14 @@ pub const BADGE_GAP: f32 = 4.0;
 /// The widest that the agent badges get in the foot of the sidebar.
 pub const BADGES_W: f32 = 80.0;
 
-/// The Cmd+F field at the top right of a note: its width, text and space.
+/// The Cmd+F field at the top right of a note: its width and space.
 pub const FIND_W: f32 = 280.0;
-pub const FIND_PX: f32 = 13.0;
 pub const FIND_PAD_X: f32 = 12.0;
 pub const FIND_PAD_Y: f32 = 6.0;
 pub const FIND_GAP: f32 = 10.0;
 /// The field's space from the top and right edges of the note.
 pub const FIND_INSET: f32 = 12.0;
-/// Every match, and the current one, as the highlighter color at this strength.
+/// Every match, and the current one, as the highlight color at this strength.
 pub const FIND_MATCH: f32 = 0.45;
 pub const FIND_CURRENT: f32 = 1.0;
 
@@ -189,13 +181,12 @@ pub struct Page {
 }
 
 impl Page {
-    /// The column in a pane `pane_w` px wide, centered, at most `COLUMN` scaled to
-    /// `body_px`, with at least `SIDE_MIN` (`SIDE_MIN_SPLIT` in a split) on each side.
+    /// The column in a pane `pane_w` px wide, centered, at most the line width of `sizes`
+    /// scaled to its text, with at least `SIDE_MIN` (`SIDE_MIN_SPLIT` in a split) on each side.
     /// A wider pane only widens the sides.
-    pub fn new(pane_w: f32, body_px: f32, split: bool) -> Page {
-        let col = COLUMN * body_px / COLUMN_BODY;
+    pub fn new(pane_w: f32, sizes: Sizes, split: bool) -> Page {
         let side = if split { SIDE_MIN_SPLIT } else { SIDE_MIN };
-        let text_w = col.min(pane_w - 2.0 * side).max(0.0);
+        let text_w = sizes.column().min(pane_w - 2.0 * side).max(0.0);
         Page {
             text_x: ((pane_w - text_w) / 2.0).max(0.0),
             text_w,
@@ -221,23 +212,29 @@ pub fn home_short(path: &str, home: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::theme::Look;
 
     #[test]
     fn the_column_is_centered_in_its_pane() {
-        let p = Page::new(1020.0, 17.0, false);
+        let sizes = Look::default().sizes;
+        let p = Page::new(1020.0, sizes, false);
         assert_eq!((p.text_x, p.text_w), (180.0, 660.0));
-        let p = Page::new(594.0, 17.0, false);
+        let p = Page::new(594.0, sizes, false);
         assert_eq!((p.text_x, p.text_w), (32.0, 530.0));
-        let p = Page::new(594.0, 17.0, true);
+        let p = Page::new(594.0, sizes, true);
         assert_eq!((p.text_x, p.text_w), (24.0, 546.0));
-        let p = Page::new(520.0, 17.0, true);
+        let p = Page::new(520.0, sizes, true);
         assert_eq!((p.text_x, p.text_w), (24.0, 472.0));
+        let small = Sizes {
+            text_size: 16.0,
+            ..sizes
+        };
         // 16 px text scales the column; a wider pane only widens the sides.
-        let p = Page::new(1020.0, 16.0, false);
+        let p = Page::new(1020.0, small, false);
         assert!((p.text_w - 660.0 * 16.0 / 17.0).abs() < 1e-3);
         assert!((p.text_x * 2.0 + p.text_w - 1020.0).abs() < 1e-3);
-        assert_eq!(Page::new(2000.0, 17.0, false).text_w, 660.0);
-        assert_eq!(Page::new(40.0, 17.0, false).text_w, 0.0);
+        assert_eq!(Page::new(2000.0, sizes, false).text_w, 660.0);
+        assert_eq!(Page::new(40.0, sizes, false).text_w, 0.0);
     }
 
     #[test]

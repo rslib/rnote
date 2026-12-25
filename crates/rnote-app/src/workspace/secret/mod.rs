@@ -389,16 +389,11 @@ impl Workspace {
                     }
                 };
                 w.secrets.prompts.remove(&key);
-                let style = note_view::editor_style(cx.global::<Look>());
+                let look = cx.global::<Look>();
+                let (style, column) = (EditorStyle::new(look), look.sizes.column());
                 let view = cx.new(|cx| {
-                    let mut e = EditorView::new(
-                        &text,
-                        hash.to_string(),
-                        style,
-                        px(crate::style::COLUMN),
-                        window,
-                        cx,
-                    );
+                    let mut e =
+                        EditorView::new(&text, hash.to_string(), style, px(column), window, cx);
                     e.make_secret();
                     e
                 });
@@ -510,10 +505,10 @@ impl Workspace {
             };
             view.update(cx, |e, cx| {
                 let title = sidebar::tree::title(&key.1).to_string();
-                let p = f.p;
+                let look = cx.global::<Look>().clone();
                 e.set_decor(
                     Some(Rc::new(move |_, _| {
-                        page::heading(title.clone(), p)
+                        page::title(title.clone(), &look)
                             .pt(px(44.))
                             .pb(px(22.))
                             .into_any_element()
@@ -583,7 +578,7 @@ impl Workspace {
     }
 }
 
-pub(crate) fn lock_icon(open: bool, p: Palette) -> gpui_kit::Div {
+pub(crate) fn lock_icon(open: bool, p: Skin) -> gpui_kit::Div {
     let stroke = fill(p.muted);
     div()
         .relative()
@@ -607,7 +602,7 @@ pub(crate) fn lock_icon(open: bool, p: Palette) -> gpui_kit::Div {
                     .left(px(7.))
                     .top(px(3.5))
                     .size(px(3.))
-                    .bg(fill(p.paper)),
+                    .bg(fill(p.page)),
             )
         })
         .child(
@@ -686,7 +681,7 @@ impl Workspace {
         &mut self,
         v: &PaneView,
         note: &str,
-        p: Palette,
+        p: Skin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {

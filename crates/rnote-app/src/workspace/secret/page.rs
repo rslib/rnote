@@ -6,6 +6,7 @@ pub(super) use rotate::Rotation;
 mod tests;
 use super::*;
 use crate::secret::valid_hint;
+use crate::style::TITLE_LINE;
 use gpui_kit::{Div, FontWeight};
 
 pub(super) struct Form {
@@ -39,21 +40,31 @@ pub(super) fn bare(input: &Entity<InputState>, size: f32) -> Input {
     )
 }
 
-pub(super) fn heading(text: String, p: Palette) -> Div {
+pub(super) fn heading(text: String, p: Skin) -> Div {
     div()
         .w_full()
-        .text_color(fill(p.ink))
+        .text_color(fill(p.text))
         .text_size(px(30.))
         .line_height(px(36.))
         .font_weight(FontWeight::BOLD)
         .child(text)
 }
 
-fn sub(text: &'static str, p: Palette) -> Div {
+/// The name of a secret note, set as that of each other note.
+pub(super) fn title(text: String, look: &Look) -> Div {
+    let size = look.sizes.title_size;
+    heading(text, look.skin())
+        .font_family(look.fonts.heading.clone())
+        .text_size(px(size))
+        .line_height(px(size * TITLE_LINE))
+        .font_weight(FontWeight::SEMIBOLD)
+}
+
+fn sub(text: &'static str, p: Skin) -> Div {
     div()
         .mt(px(6.))
         .mb(px(24.))
-        .line_height(px(19.5))
+        .line_height(px(p.sizes.ui(19.5)))
         .text_color(fill(p.muted))
         .child(text)
 }
@@ -64,7 +75,7 @@ fn label(text: &'static str) -> Div {
 
 pub(super) fn action(
     id: &'static str,
-    p: Palette,
+    p: Skin,
     content: impl IntoElement,
     run: impl Fn(&mut Window, &mut App) + 'static,
 ) -> gpui_kit::Stateful<Div> {
@@ -75,9 +86,9 @@ pub(super) fn action(
         .tab_stop(true)
         .focusable()
         .cursor_pointer()
-        .text_size(px(12.))
+        .text_size(px(p.sizes.ui(12.)))
         .text_color(fill(p.muted))
-        .hover(move |s| s.text_color(fill(p.ink)))
+        .hover(move |s| s.text_color(fill(p.text)))
         .focus_visible(|s| s.underline())
         .child(content)
         .on_key_down(move |ev, win, cx| {
@@ -91,7 +102,7 @@ pub(super) fn action(
 
 fn button(
     text: &'static str,
-    p: Palette,
+    p: Skin,
     enabled: bool,
     run: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -107,7 +118,7 @@ fn field(
     input: &Entity<InputState>,
     show: bool,
     again: Option<Entity<InputState>>,
-    p: Palette,
+    p: Skin,
     window: &Window,
     cx: &App,
 ) -> Div {
@@ -120,13 +131,13 @@ fn field(
         .px(px(12.))
         .gap(px(8.))
         .border_1()
-        .rounded(px(7.))
-        .border_color(fill(if focused { p.ink } else { p.hairline }))
+        .rounded(px(p.sizes.corner(7.)))
+        .border_color(fill(if focused { p.text } else { p.line }))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
-                .child(bare(input, 14.).text_color(fill(p.ink))),
+                .child(bare(input, 14.).text_color(fill(p.text))),
         )
         .when(show, |d| {
             d.child(action(
@@ -146,7 +157,7 @@ fn field(
 fn column(
     id: PaneId,
     locked: bool,
-    p: Palette,
+    p: Skin,
     cx: &mut Context<Workspace>,
 ) -> gpui_kit::Stateful<Div> {
     v_flex()
@@ -154,9 +165,9 @@ fn column(
         .size_full()
         .overflow_y_scroll()
         .items_center()
-        .text_size(px(13.))
-        .line_height(px(18.))
-        .text_color(fill(p.ink))
+        .text_size(px(p.sizes.ui(13.)))
+        .line_height(px(p.sizes.ui(18.)))
+        .text_color(fill(p.text))
         .pt(px(if locked { 84. } else { 44. }))
         .pb(px(40.))
         .px(px(24.))
@@ -215,7 +226,7 @@ impl Workspace {
         &self,
         key: EdKey,
         v: &PaneView,
-        p: Palette,
+        p: Skin,
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -249,9 +260,9 @@ impl Workspace {
             .w_full()
             .max_w(px(292.))
             .flex_none()
-            .child(heading(
+            .child(title(
                 sidebar::tree::title(note.unwrap_or(&key.1)).into(),
-                p,
+                cx.global::<Look>(),
             ))
             .child(sub(subtitle, p))
             .child(field(&input, true, None, p, window, cx))
@@ -259,8 +270,8 @@ impl Workspace {
                 d.child(
                     div()
                         .mt(px(7.))
-                        .text_size(px(12.))
-                        .text_color(fill(p.rule))
+                        .text_size(px(p.sizes.ui(12.)))
+                        .text_color(fill(p.error))
                         .child(msg),
                 )
             })
@@ -268,7 +279,7 @@ impl Workspace {
                 d.child(
                     div()
                         .mt(px(6.))
-                        .text_size(px(12.))
+                        .text_size(px(p.sizes.ui(12.)))
                         .text_color(fill(p.muted))
                         .child(format!("Hint: {h}")),
                 )
@@ -297,7 +308,7 @@ impl Workspace {
     pub(in crate::workspace) fn creation_page(
         &mut self,
         v: &PaneView,
-        p: Palette,
+        p: Skin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -392,9 +403,10 @@ impl Workspace {
             .w_full()
             .max_w(px(392.))
             .child(
-                bare(&form.name, 30.)
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(fill(p.ink)),
+                bare(&form.name, p.sizes.title_size)
+                    .font_family(cx.global::<Look>().fonts.heading.clone())
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(fill(p.text)),
             )
             .child(sub(
                 if form.setup {
@@ -469,17 +481,17 @@ impl Workspace {
                             .rounded_full()
                             .border(px(if selected { 4.5 } else { 1.4 }))
                             .border_color(if selected {
-                                fill(p.ink)
+                                fill(p.text)
                             } else {
-                                tint(p.ink, 0.4)
+                                tint(p.text, 0.4)
                             }),
                     )
                     .child(
                         v_flex()
                             .child(
                                 div()
-                                    .text_color(fill(p.ink))
-                                    .text_size(px(13.))
+                                    .text_color(fill(p.text))
+                                    .text_size(px(p.sizes.ui(13.)))
                                     .child(title),
                             )
                             .child(help),
@@ -536,7 +548,7 @@ impl Workspace {
             if pair {
                 let pass = form.pass.read(cx).value();
                 let again = form.again.read(cx).value();
-                let dark = p.paper.0 < 0x808080;
+                let dark = p.page.0 < 0x808080;
                 let ok = crate::theme::Color(if dark { 0x7cc79a } else { 0x2f7d4f });
                 let mid = crate::theme::Color(if dark { 0xd9b45b } else { 0x9a6b00 });
                 let (msg, color) = if pass.is_empty() {
@@ -553,7 +565,7 @@ impl Workspace {
                 } else if form.score == zxcvbn::Score::Three {
                     ("Almost. Add one more word", mid)
                 } else {
-                    ("Easy to guess. Add more words", p.rule)
+                    ("Easy to guess. Add more words", p.error)
                 };
                 let same = if again.is_empty() {
                     ""
@@ -571,7 +583,7 @@ impl Workspace {
                             .justify_between()
                             .mt(px(7.))
                             .mb(px(18.))
-                            .text_size(px(12.))
+                            .text_size(px(p.sizes.ui(12.)))
                             .text_color(fill(color))
                             .child(msg)
                             .child(action("suggest", p, "Suggest one", move |window, cx| {
@@ -602,7 +614,7 @@ impl Workspace {
                             .justify_between()
                             .mt(px(7.))
                             .min_h(px(17.))
-                            .text_size(px(12.))
+                            .text_size(px(p.sizes.ui(12.)))
                             .text_color(fill(if pass == again { ok } else { p.muted }))
                             .child(same)
                             .when(!form.hint_open, |d| {
@@ -629,8 +641,8 @@ impl Workspace {
                         .child(
                             div()
                                 .mt(px(7.))
-                                .text_size(px(12.))
-                                .text_color(fill(if valid { p.muted } else { p.rule }))
+                                .text_size(px(p.sizes.ui(12.)))
+                                .text_color(fill(if valid { p.muted } else { p.error }))
                                 .child(if valid {
                                     "Not secret. Anyone who has your notes can read it."
                                 } else if text.chars().count() > 100 {
@@ -657,17 +669,17 @@ impl Workspace {
                 "{first} If you lose the password, your secret notes are gone, so keep it in your password manager. {visible}"
             );
             let emphasis = gpui_kit::HighlightStyle {
-                color: Some(fill(p.ink)),
+                color: Some(fill(p.text)),
                 font_weight: Some(MEDIUM),
                 ..Default::default()
             };
             body = body.child(
                 div()
                     .border_t_1()
-                    .border_color(fill(p.hairline))
+                    .border_color(fill(p.line))
                     .pt(px(14.))
                     .mb(px(18.))
-                    .line_height(px(20.))
+                    .line_height(px(p.sizes.ui(20.)))
                     .text_color(fill(p.muted))
                     .child(
                         gpui_kit::StyledText::new(warning)
@@ -684,7 +696,7 @@ impl Workspace {
                 body = body.child(
                     div()
                         .mb(px(18.))
-                        .text_color(fill(p.rule))
+                        .text_color(fill(p.error))
                         .child("Existing secret notes still need their original passwords."),
                 );
             }
@@ -696,7 +708,7 @@ impl Workspace {
         }
         body = body
             .when_some(form.error, |d, msg| {
-                d.child(div().text_color(fill(p.rule)).mb(px(12.)).child(msg))
+                d.child(div().text_color(fill(p.error)).mb(px(12.)).child(msg))
             })
             .child(
                 h_flex()
@@ -741,17 +753,17 @@ fn suggest() -> String {
         .join("-")
 }
 
-pub(super) fn button_body(text: &'static str, p: Palette, enabled: bool) -> Div {
+pub(super) fn button_body(text: &'static str, p: Skin, enabled: bool) -> Div {
     h_flex()
         .justify_center()
         .h(px(34.))
         .px(px(16.))
-        .rounded(px(7.))
+        .rounded(px(p.sizes.corner(7.)))
         .font_weight(MEDIUM)
-        .text_size(px(13.))
+        .text_size(px(p.sizes.ui(13.)))
         .map(|d| match enabled {
-            true => d.bg(fill(p.ink)).text_color(fill(p.paper)),
-            false => d.bg(tint(p.ink, 0.08)).text_color(fill(p.muted)),
+            true => d.bg(fill(p.text)).text_color(fill(p.page)),
+            false => d.bg(tint(p.text, 0.08)).text_color(fill(p.muted)),
         })
         .child(text)
 }

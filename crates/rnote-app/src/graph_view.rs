@@ -15,11 +15,10 @@ use gpui_kit::{
 };
 
 use crate::board_view::{clamp_zoom, screen_to_world, world_to_screen};
-use crate::fonts::UI;
 use crate::paths::Paths;
 use crate::sidebar::tree;
-use crate::style::{MEDIUM, SMALL_PX, UI_PX};
-use crate::theme::{Look, Palette, fill, tint};
+use crate::style::{MEDIUM, SCROLL_LINE};
+use crate::theme::{Look, Skin, fill, tint, window_font};
 use crate::vault::{NoteBody, Vault};
 use crate::workspace::{is_note_path, read_vault_head};
 
@@ -333,7 +332,7 @@ pub fn dot(
 }
 
 /// A one-line node label of `width`, centered under `at`.
-pub fn label(text: String, at: [f32; 2], width: f32, color: Hsla) -> gpui_kit::Div {
+pub fn label(text: String, at: [f32; 2], width: f32, size: f32, color: Hsla) -> gpui_kit::Div {
     div()
         .absolute()
         .left(px(at[0] - width / 2.0))
@@ -341,7 +340,7 @@ pub fn label(text: String, at: [f32; 2], width: f32, color: Hsla) -> gpui_kit::D
         .w(px(width))
         .text_center()
         .truncate()
-        .text_size(px(SMALL_PX))
+        .text_size(px(size))
         .text_color(color)
         .child(text)
 }
@@ -548,7 +547,7 @@ impl GraphView {
     }
 
     fn on_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let d = e.delta.pixel_delta(px(UI_PX * 1.5));
+        let d = e.delta.pixel_delta(px(SCROLL_LINE));
         if e.modifiers.platform {
             let at = self.local(e.position);
             self.zoom_at(at, self.zoom * (-d.y.as_f32() / 200.0).exp(), cx);
@@ -599,7 +598,7 @@ impl GraphView {
     }
 
     /// The dots and labels of the nodes in view.
-    fn node_els(&self, p: Palette, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn node_els(&self, p: Skin, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let near: HashSet<usize> = match self.hover {
             Some(h) => self
                 .layout
@@ -619,7 +618,7 @@ impl GraphView {
                 continue;
             }
             let lit = near.contains(&i);
-            let color = if lit { fill(p.ink) } else { fill(p.muted) };
+            let color = if lit { fill(p.text) } else { fill(p.muted) };
             out.push(
                 dot(("graph-node", i), at, n.degree, color)
                     .on_hover(cx.listener(move |this, over: &bool, _, cx| {
@@ -629,29 +628,31 @@ impl GraphView {
                     .into_any_element(),
             );
             if all_labels || lit {
-                out.push(label(n.label.clone(), at, LABEL_W, color).into_any_element());
+                out.push(
+                    label(n.label.clone(), at, LABEL_W, p.sizes.small(), color).into_any_element(),
+                );
             }
         }
         out
     }
 
-    fn paint_edges(&self, origin: Point<Pixels>, p: Palette, window: &mut Window) {
+    fn paint_edges(&self, origin: Point<Pixels>, p: Skin, window: &mut Window) {
         let px_of = |n: &GraphNode| {
             let at = self.at(n);
             origin + point(px(at[0]), px(at[1]))
         };
         for e in &self.layout.edges {
             let color = match self.hover {
-                Some(h) if h == e.from || h == e.to => fill(p.ink),
-                Some(_) => tint(p.ink, EDGE_DIM),
-                None => tint(p.ink, EDGE_INK),
+                Some(h) if h == e.from || h == e.to => fill(p.text),
+                Some(_) => tint(p.text, EDGE_DIM),
+                None => tint(p.text, EDGE_INK),
             };
             let (a, b) = (&self.layout.nodes[e.from], &self.layout.nodes[e.to]);
             paint_edge(window, px_of(a), px_of(b), color);
         }
     }
 
-    fn bar(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn bar(&self, p: Skin, cx: &mut Context<Self>) -> AnyElement {
         let shown = self.layout.nodes.len();
         let mut notes = if shown < self.matched {
             format!("{shown} of {} notes", self.matched)
@@ -671,7 +672,7 @@ impl GraphView {
             .gap(px(BAR_GAP))
             .items_center()
             .border_b_1()
-            .border_color(fill(p.hairline))
+            .border_color(fill(p.line))
             .child(
                 div()
                     .debug_selector(|| "graph-filter".into())
@@ -693,7 +694,7 @@ impl GraphView {
                     .flex_none()
                     .cursor(CursorStyle::PointingHand)
                     .text_color(fill(p.muted))
-                    .hover(move |d| d.text_color(fill(p.ink)))
+                    .hover(move |d| d.text_color(fill(p.text)))
                     .child("Reset view")
                     .on_click(cx.listener(|this, _, _, cx| this.fit(cx))),
             )
@@ -705,7 +706,7 @@ impl Render for GraphView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = cx
             .try_global::<Look>()
-            .map_or(Palette::LIGHT, |l| l.palette);
+            .map_or_else(Skin::default, Look::skin);
         self.refresh(cx);
         let empty = match (self.layout.nodes.is_empty(), &self.scanning) {
             (false, _) => None,
@@ -751,17 +752,17 @@ impl Render for GraphView {
                         .absolute()
                         .left(px(BAR_GAP))
                         .bottom(px(BAR_GAP / 2.0))
-                        .bg(fill(p.paper))
+                        .bg(fill(p.page))
                         .font_weight(MEDIUM)
                         .child(path),
                 )
             });
         v_flex()
             .size_full()
-            .bg(fill(p.paper))
-            .font_family(UI)
-            .text_size(px(UI_PX))
-            .text_color(fill(p.ink))
+            .bg(fill(p.page))
+            .font_family(window_font(cx))
+            .text_size(px(p.sizes.ui_size))
+            .text_color(fill(p.text))
             .child(self.bar(p, cx))
             .child(area)
     }

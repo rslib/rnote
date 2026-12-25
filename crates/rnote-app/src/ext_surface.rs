@@ -19,8 +19,8 @@ use rnote_pdf::HighlightColor;
 use serde_json::Value;
 
 use crate::pdf_view::swatch;
-use crate::style::{MEDIUM, RADIUS, SMALL_PX, UI_PX};
-use crate::theme::{Color, Look, Palette, fill, tint};
+use crate::style::MEDIUM;
+use crate::theme::{Color, Look, Skin, fill, tint};
 
 /// The start of the tab path of a `pane`.
 pub const EXT_PANE_PREFIX: &str = "ext-pane:";
@@ -348,7 +348,7 @@ fn button_code(button: MouseButton) -> u8 {
 
 /// The state of one walk of a tree.
 struct Draw<'a> {
-    p: Palette,
+    p: Skin,
     mono: SharedString,
     images: std::slice::Iter<'a, Arc<RenderImage>>,
     inputs: &'a HashMap<String, Field>,
@@ -383,7 +383,7 @@ impl Draw<'_> {
                 .h(px(1.0))
                 .w_full()
                 .flex_none()
-                .bg(fill(p.hairline))
+                .bg(fill(p.line))
                 .into_any_element(),
             UiNode::Button {
                 label,
@@ -399,11 +399,11 @@ impl Draw<'_> {
                     .flex_none()
                     .px(px(8.0))
                     .py(px(2.0))
-                    .rounded(px(RADIUS))
+                    .rounded(px(p.sizes.radius))
                     .border_1()
-                    .border_color(fill(p.hairline))
+                    .border_color(fill(p.line))
                     .cursor_pointer()
-                    .hover(move |s| s.bg(fill(p.desk)))
+                    .hover(move |s| s.bg(fill(p.popup)))
                     .child(label.clone())
                     .on_click(cx.listener(move |_, _, _, cx| {
                         cx.emit(ExtSurfaceEvent::Action {
@@ -422,10 +422,10 @@ impl Draw<'_> {
                             .bordered(false)
                             .focus_bordered(false)
                             .p_0()
-                            .text_size(px(UI_PX))
-                            .text_color(fill(p.ink))
+                            .text_size(px(p.sizes.ui_size))
+                            .text_color(fill(p.text))
                             .w_full(),
-                        px(UI_PX * INPUT_LINE),
+                        px(p.sizes.ui_size * INPUT_LINE),
                     );
                     div()
                         .debug_selector(move || format!("ext-input-{name}"))
@@ -433,9 +433,9 @@ impl Draw<'_> {
                         .w(px(INPUT_W))
                         .px(px(6.0))
                         .py(px(2.0))
-                        .rounded(px(RADIUS))
+                        .rounded(px(p.sizes.radius))
                         .border_1()
-                        .border_color(fill(p.hairline))
+                        .border_color(fill(p.line))
                         .child(input)
                         .into_any_element()
                 }
@@ -482,7 +482,7 @@ impl Draw<'_> {
                 };
                 let head = cells(columns)
                     .border_b_1()
-                    .border_color(fill(p.hairline))
+                    .border_color(fill(p.line))
                     .text_color(fill(p.muted));
                 let body: Vec<AnyElement> = rows
                     .iter()
@@ -617,11 +617,11 @@ fn listen(mut d: Div, canvas_id: usize, area: CanvasArea, cx: &mut Context<ExtSu
     }))
 }
 
-fn badge(text: &str, tone: Option<&str>, p: Palette) -> Div {
+fn badge(text: &str, tone: Option<&str>, p: Skin) -> Div {
     let tone = match tone {
         Some("accent") => fill(p.agent),
         Some("warn") => fill(swatch(HighlightColor::Yellow)),
-        Some("error") => fill(p.rule),
+        Some("error") => fill(p.error),
         Some("ok") => fill(swatch(HighlightColor::Green)),
         _ => fill(p.muted),
     };
@@ -629,11 +629,11 @@ fn badge(text: &str, tone: Option<&str>, p: Palette) -> Div {
     div()
         .flex_none()
         .px(px(6.0))
-        .rounded(px(RADIUS))
+        .rounded(px(p.sizes.radius))
         .border_1()
         .border_color(faded(BADGE_LINE))
         .bg(faded(BADGE_GROUND))
-        .text_size(px(SMALL_PX))
+        .text_size(px(p.sizes.small()))
         .child(text.to_string())
 }
 
@@ -641,13 +641,13 @@ fn badge(text: &str, tone: Option<&str>, p: Palette) -> Div {
 fn link(
     id: (&'static str, usize),
     path: String,
-    p: Palette,
+    p: Skin,
     cx: &mut Context<ExtSurfaceView>,
 ) -> gpui_kit::Stateful<Div> {
     div()
         .id(id)
         .cursor_pointer()
-        .hover(move |s| s.bg(tint(p.ink, 0.04)))
+        .hover(move |s| s.bg(tint(p.text, 0.04)))
         .on_click(cx.listener(move |_, ev: &ClickEvent, _, cx| {
             cx.emit(ExtSurfaceEvent::OpenNote {
                 path: path.clone(),
@@ -661,13 +661,7 @@ fn color_or(hex: Option<&str>, or: Color) -> Hsla {
 }
 
 /// Paints one shape, in the canvas's own coordinates from the top left.
-fn paint(
-    shape: &CanvasShape,
-    bounds: Bounds<Pixels>,
-    p: Palette,
-    window: &mut Window,
-    cx: &mut App,
-) {
+fn paint(shape: &CanvasShape, bounds: Bounds<Pixels>, p: Skin, window: &mut Window, cx: &mut App) {
     let at = |x: f32, y: f32| bounds.origin + point(px(x), px(y));
     let mut boxed =
         |x, y, w, h, radius: f32, ground: &Option<String>, line: &Option<String>, lw| {
@@ -726,7 +720,7 @@ fn paint(
             line.line_to(at(*x2, *y2));
             // A path fails to build only for bad geometry; the other shapes still paint.
             if let Ok(path) = line.build() {
-                window.paint_path(path, color_or(stroke.as_deref(), p.ink));
+                window.paint_path(path, color_or(stroke.as_deref(), p.text));
             }
         }
         CanvasShape::Text {
@@ -736,13 +730,13 @@ fn paint(
             color,
             size,
         } => {
-            let size = size.unwrap_or(UI_PX);
+            let size = size.unwrap_or(p.sizes.ui_size);
             // A shaped line holds no newline.
             let text = SharedString::from(text.replace('\n', " "));
             let run = TextRun {
                 len: text.len(),
-                font: font(crate::fonts::UI),
-                color: color_or(color.as_deref(), p.ink),
+                font: font(crate::theme::window_font(cx)),
+                color: color_or(color.as_deref(), p.text),
                 background_color: None,
                 underline: None,
                 strikethrough: None,
@@ -760,8 +754,8 @@ impl Render for ExtSurfaceView {
         self.sync_inputs(window, cx);
         let look = cx.global::<Look>();
         let mut draw = Draw {
-            p: look.palette,
-            mono: crate::note_view::editor_style(look).mono_family,
+            p: look.skin(),
+            mono: look.fonts.code.clone(),
             images: self.gpu_images.iter(),
             inputs: &self.inputs,
             has_pointer: self.has_pointer,
@@ -795,7 +789,6 @@ mod tests {
     use gpui_kit::TestAppContext;
 
     use super::*;
-    use crate::theme::ThemeConfig;
 
     fn pixels() -> UiNode {
         UiNode::Canvas {
@@ -842,11 +835,7 @@ mod tests {
     fn init(cx: &mut TestAppContext) {
         cx.update(|cx| {
             gpui_kit::init(cx);
-            cx.set_global(Look {
-                config: ThemeConfig::default(),
-                dark_window: false,
-                palette: Palette::LIGHT,
-            });
+            cx.set_global(Look::default());
         });
     }
 

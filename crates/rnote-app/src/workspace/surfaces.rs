@@ -17,7 +17,7 @@ use super::layout::{Axis, Dir};
 use super::{PaneView, Workspace, WorkspaceEvent};
 use crate::ext_surface::{ExtSurfaceEvent, ExtSurfaceView, ext_pane_id, ext_pane_path};
 use crate::style::{PAGE_TOP, TAB_PAD};
-use crate::theme::{Palette, fill};
+use crate::theme::{Skin, fill};
 
 /// The view of one extension surface, with its events and, for a pane, its tick.
 pub(super) struct Surface {
@@ -400,7 +400,7 @@ impl Workspace {
         &mut self,
         v: &PaneView,
         path: &str,
-        p: Palette,
+        p: Skin,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
