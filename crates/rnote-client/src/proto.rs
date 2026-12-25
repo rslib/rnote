@@ -67,7 +67,8 @@ pub enum Op {
     SecretText {
         #[serde(rename = "read_id")]
         id: String,
-        text: SecretText,
+        /// None when the owner said no.
+        text: Option<SecretText>,
     },
     Search {
         query: String,

@@ -646,6 +646,13 @@ impl Server {
         Ok(client)
     }
 
+    /// The name on every request; a second name would end the approvals of the first.
+    fn agent_name(&self, client: Option<String>) -> String {
+        let client = client.filter(|n| !n.is_empty());
+        let named = self.agent.as_deref().map(str::to_string);
+        named.or(client).unwrap_or_else(|| "mcp".into())
+    }
+
     /// Sends one request and returns the engine's JSON result as the tool's text.
     async fn run(
         &self,
@@ -653,12 +660,8 @@ impl Server {
         op: Op,
         ctx: &RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let client_name = ctx.peer.peer_info().map(|i| i.client_info.name.clone());
-        let agent = self
-            .agent
-            .as_deref()
-            .or(client_name.as_deref())
-            .or(Some("mcp"));
+        let agent = self.agent_name(ctx.peer.peer_info().map(|i| i.client_info.name.clone()));
+        let agent = Some(agent.as_str());
         let mut conn = self.conn.lock().await;
         let conn = &mut *conn;
         let mut resent = false;
@@ -1119,12 +1122,8 @@ impl Server {
         vault: &Option<String>,
         ctx: &RequestContext<RoleServer>,
     ) -> Result<PathBuf, Box<CallToolResult>> {
-        let client_name = ctx.peer.peer_info().map(|i| i.client_info.name.clone());
-        let agent = self
-            .agent
-            .as_deref()
-            .or(client_name.as_deref())
-            .or(Some("mcp"));
+        let agent = self.agent_name(ctx.peer.peer_info().map(|i| i.client_info.name.clone()));
+        let agent = Some(agent.as_str());
         let mut conn = self.conn.lock().await;
         let conn = &mut *conn;
         let mut resent = false;
@@ -2092,10 +2091,7 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, ErrorData> {
         context.peer.set_peer_info(request.clone());
-        let agent = match &self.agent {
-            Some(a) => a.to_string(),
-            None => request.client_info.name.clone(),
-        };
+        let agent = self.agent_name(Some(request.client_info.name.clone()));
         // Connect in the background, so a slow engine start does not hold the handshake.
         let me = self.clone();
         tokio::spawn(async move {

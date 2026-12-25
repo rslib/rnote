@@ -1008,6 +1008,9 @@ fn agent_card_waits_for_unlock_and_stop_revokes_access(cx: &mut TestAppContext) 
     draw(win, cx);
     let vcx = &mut VisualTestContext::from_window(win.into(), cx);
     press("secret-allow", vcx);
+    assert!(vcx.debug_bounds("secret-allow").is_some());
+    vcx.executor().advance_clock(Duration::from_millis(500));
+    press("secret-allow", vcx);
     assert!(vcx.debug_bounds("secret-allow").is_none());
     press("secret-stop", vcx);
     assert!(vcx.debug_bounds("secret-stop").is_none());
@@ -1015,6 +1018,29 @@ fn agent_card_waits_for_unlock_and_stop_revokes_access(cx: &mut TestAppContext) 
     draw(win, cx);
     let vcx = &mut VisualTestContext::from_window(win.into(), cx);
     assert!(vcx.debug_bounds("secret-allow").is_some());
+}
+
+#[gpui_kit::test]
+fn the_card_shows_in_the_window_that_has_the_note_open(cx: &mut TestAppContext) {
+    use gpui_kit::VisualTestContext;
+    let (dir, win, ws) = desk(cx);
+    let vault = ws.read_with(cx, |w, _| w.vault.clone());
+    let (win2, ws2) = window_at(dir.path().to_str().unwrap(), cx);
+    ws2.update(cx, |w, cx| w.open_note(NOTE, cx));
+    draw(win2, cx);
+    ask(&vault, 1, cx);
+    let shown = |win: WindowHandle<Shell>, name, cx: &mut TestAppContext| {
+        draw(win, cx);
+        VisualTestContext::from_window(win.into(), cx)
+            .debug_bounds(name)
+            .is_some()
+    };
+    assert!(shown(win, "secret-unlock", cx) && !shown(win2, "secret-unlock", cx));
+    ws.update(cx, |w, cx| w.close_tab(cx));
+    opened(win2, &ws2, cx);
+    assert!(!shown(win, "secret-no", cx) && shown(win2, "secret-allow", cx));
+    ws2.update(cx, |w, cx| w.close_tab(cx));
+    assert!(shown(win, "secret-unlock", cx) && !shown(win2, "secret-no", cx));
 }
 
 #[gpui_kit::test]
@@ -1108,7 +1134,7 @@ fn only_the_allowed_connection_reads_unsaved_text_without_extending_idle(cx: &mu
     let request: rnote_client::proto::Request = serde_json::from_str(&line).unwrap();
     assert!(!line.contains("first") && !format!("{request:?}").contains("unsaved"));
     assert!(
-        matches!(request.op,rnote_client::proto::Op::SecretText{id,text} if id=="id-1" && *text.0=="unsaved one\n\ntwo\n")
+        matches!(request.op,rnote_client::proto::Op::SecretText{id,text:Some(text)} if id=="id-1" && *text.0=="unsaved one\n\ntwo\n")
     );
     writeln!(stream, "{{\"id\":{},\"ok\":{{}}}}", request.id).unwrap();
     cx.executor().advance_clock(Duration::from_secs(2));

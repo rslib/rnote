@@ -830,7 +830,10 @@ impl Workspace {
         self.surfaces.release(cx);
         self.ext.theme_seq = self.ext.theme_seq.wrapping_add(1);
         let id = self.id;
-        let next = self.vault.update(cx, |v, _| v.leave(id));
+        let next = self.vault.update(cx, |v, cx| {
+            cx.notify();
+            v.leave(id)
+        });
         if let Some(next) = next.and_then(|n| n.upgrade()) {
             next.update(cx, |w, cx| w.layout_changed(cx));
         }

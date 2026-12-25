@@ -522,12 +522,11 @@ fn validate_ui_action(v: &Vault, w: &Who, action: &UiAction) -> Result<()> {
         UiAction::OpenTab { path, split } => {
             validate_ui_path(&v.root, path)?;
             validate_split(split.as_deref())?;
-            w.check_access(&v.rules, path)?;
+            w.check_seen(&v.rules, path)?;
         }
         UiAction::CloseTab { path } => {
             if let Some(p) = path {
                 validate_ui_path(&v.root, p)?;
-                w.check_access(&v.rules, p)?;
             }
         }
         UiAction::Split { direction } => match direction.as_str() {
@@ -603,13 +602,6 @@ fn put_text(out: &mut Vec<u8>, path: &str, hash: Hash, bytes: &[u8]) -> Result<(
 fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result<()> {
     let w = who(&agent, None);
     let filter = w.read_filter(&v.rules)?;
-    if let Op::History {
-        path: Some(path), ..
-    }
-    | Op::Suggestions { path: Some(path) } = &op
-    {
-        w.check_access(&v.rules, path)?;
-    }
     let parse_hash = |path: &str, s: &str| -> Result<Hash> {
         s.parse().or_else(|_| {
             w.check_access(&v.rules, path)?;
@@ -618,7 +610,7 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
     };
     match op {
         Op::List { folder } => {
-            w.check_access(&v.rules, folder.trim_matches('/'))?;
+            w.check_seen(&v.rules, folder.trim_matches('/'))?;
             let mut rows = v.index.list(&folder)?;
             if let Some(f) = &filter {
                 rows.retain(|r| !f.hides(&r.path));
@@ -703,7 +695,7 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             put_outcome(out, v.delete_or_suggest(&path, base, &who(&agent, reason))?)
         }
         Op::Backlinks { path } => {
-            w.check_access(&v.rules, &path)?;
+            w.check_seen(&v.rules, &path)?;
             let mut rows = v.index.backlinks(&path)?;
             if let Some(f) = &filter {
                 rows.retain(|r| !f.hides(&r.src));
@@ -711,7 +703,7 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             put(out, rows)
         }
         Op::Outlinks { path } => {
-            w.check_access(&v.rules, &path)?;
+            w.check_seen(&v.rules, &path)?;
             let mut rows = v.index.outlinks(&path)?;
             if let Some(f) = &filter {
                 // The link text is in the readable note; only where it leads is hidden.
@@ -724,7 +716,7 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             put(out, rows)
         }
         Op::Nearby { path, depth } => {
-            w.check_access(&v.rules, &path)?;
+            w.check_seen(&v.rules, &path)?;
             let keep = filter.as_ref().map(|f| move |p: &str| !f.hides(p));
             let keep = keep.as_ref().map(|k| k as &dyn Fn(&str) -> bool);
             put(out, v.index.nearby_where(&path, depth.min(5), keep)?)

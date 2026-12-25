@@ -2257,21 +2257,12 @@ async fn sealed_read_only_returns_to_the_waiting_agent() {
     assert!(
         matches!(bot.call(vault,agent,&hidden).await,Err(CallError::Engine(e)) if e.message.contains("hidden from agents"))
     );
-    for op in [
-        Op::Backlinks { path: path.into() },
-        Op::Suggestions {
-            path: Some(path.into()),
-        },
-        Op::History {
-            path: Some(path.into()),
-            limit: 1,
-            after: None,
-        },
-    ] {
-        assert!(
-            matches!(bot.call(vault,agent,&op).await,Err(CallError::Engine(e)) if e.kind==ErrorKind::Denied)
-        );
-    }
+    let missing = Op::Read {
+        path: "Dairy.md.enc".into(),
+    };
+    assert!(
+        matches!(bot.call(vault,agent,&missing).await,Err(CallError::Engine(e)) if e.kind==ErrorKind::NotFound)
+    );
     let answer = async {
         let id = loop {
             let ev = tokio::time::timeout(WAIT, events.next())
@@ -2295,7 +2286,7 @@ async fn sealed_read_only_returns_to_the_waiting_agent() {
         };
         let op = Op::SecretText {
             id,
-            text: String::from("privateword").into(),
+            text: Some(String::from("privateword").into()),
         };
         assert!(!format!("{op:?}").contains("privateword"));
         assert!(
@@ -2361,6 +2352,24 @@ async fn sealed_read_only_returns_to_the_waiting_agent() {
             }
         }
     }
+    let refuse = async {
+        loop {
+            if let Some(Event::SecretRead { id, .. }) = events.next().await.unwrap()
+                && let op = (Op::SecretText { id, text: None })
+                && app.call(vault, None, &op).await.is_ok()
+            {
+                break;
+            }
+        }
+    };
+    let (r, ()) = tokio::join!(bot.call(vault, agent, &read), refuse);
+    assert!(
+        matches!(r,Err(CallError::Engine(e)) if e.kind==ErrorKind::Denied && e.message.contains("said no"))
+    );
+    call(&mut bot, None, Some("renamed"), Op::Status).await;
+    let left =
+        async { while !matches!(events.next().await.unwrap(), Some(Event::AgentLeft { .. })) {} };
+    tokio::time::timeout(WAIT, left).await.unwrap();
     use std::io::{Read, Seek};
     let mut log = log;
     log.rewind().unwrap();

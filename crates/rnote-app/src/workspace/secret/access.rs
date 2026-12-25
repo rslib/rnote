@@ -18,9 +18,8 @@ struct Reader {
 struct Card {
     id: String,
     reader: Reader,
-    window: EntityId,
-    /// When the owner first saw it.
-    shown: Cell<Option<Instant>>,
+    /// Whether it showed "Allow", and since when.
+    shown: Cell<Option<(bool, Instant)>>,
 }
 
 struct Grant {
@@ -51,27 +50,26 @@ impl Access {
         self.denied.insert(path, until);
     }
 
-    fn ask(&mut self, id: String, reader: Reader, window: EntityId, now: Instant) {
+    /// Adds a card, at most one for each connection. False when the owner said no before.
+    fn ask(&mut self, id: String, reader: Reader, now: Instant) -> bool {
         self.denied.retain(|_, until| until.is_none_or(|t| now < t));
         if self.denied.contains_key(fold(&reader.path).as_ref()) {
-            return;
+            return false;
         }
-        if self.grant(&reader).is_none() && !self.waiting.iter().any(|c| c.reader == reader) {
+        if self.grant(&reader).is_none()
+            && !self.waiting.iter().any(|c| c.reader.conn == reader.conn)
+        {
             self.waiting.push_back(Card {
                 id,
                 reader,
-                window,
                 shown: Cell::default(),
             });
         }
+        true
     }
 
     fn allow(&mut self, id: &str, window: EntityId, editor: EntityId) -> bool {
-        if self
-            .waiting
-            .front()
-            .is_none_or(|c| c.id != id || c.window != window)
-        {
+        if self.waiting.front().is_none_or(|c| c.id != id) {
             return false;
         }
         let Some(card) = self.waiting.pop_front() else {
@@ -85,13 +83,12 @@ impl Access {
         true
     }
 
-    pub(super) fn stop(&mut self, editor: EntityId) {
+    fn stop(&mut self, editor: EntityId) {
         self.grants.retain(|g| g.editor != editor);
     }
 
     fn leave(&mut self, window: EntityId) {
         self.grants.retain(|g| g.window != window);
-        self.waiting.retain(|c| c.window != window);
     }
 
     fn disconnect(&mut self, conn: u64) {
@@ -100,12 +97,14 @@ impl Access {
     }
 
     pub(super) fn forget(&mut self, change: &PathChange) {
-        let affected = |reader: &Reader| match change {
-            PathChange::Deleted(path) => rnote_core::is_at_or_in(&reader.path, path),
-            PathChange::Moved(from, to) => {
-                rnote_core::is_at_or_in(&reader.path, from)
-                    || rnote_core::is_at_or_in(&reader.path, to)
-            }
+        let (from, to) = match change {
+            PathChange::Deleted(path) => (path, path),
+            PathChange::Moved(from, to) => (from, to),
+        };
+        let (from, to) = (fold(from), fold(to));
+        let affected = |reader: &Reader| {
+            let path = fold(&reader.path);
+            rnote_core::is_at_or_in(&path, &from) || rnote_core::is_at_or_in(&path, &to)
         };
         self.grants.retain(|g| !affected(&g.reader));
         self.waiting.retain(|c| !affected(&c.reader));
@@ -133,6 +132,11 @@ impl Session {
 impl Vault {
     pub(crate) fn agent_left(&mut self, conn: u64, cx: &mut Context<Self>) {
         self.secrets.access.disconnect(conn);
+        cx.notify();
+    }
+
+    pub(super) fn stop_readers(&mut self, editor: EntityId, cx: &mut Context<Self>) {
+        self.secrets.access.stop(editor);
         cx.notify();
     }
 
@@ -170,20 +174,14 @@ impl Vault {
                 })?;
             return Some(Op::SecretText {
                 id,
-                text: note.view.read(cx).text().into(),
+                text: Some(note.view.read(cx).text().into()),
             });
         }
-        let window = self
-            .windows()
-            .find(|w| w.read(cx).is_unlocked(&reader.path))
-            .map(|w| w.entity_id())
-            .or_else(|| self.main_window());
-        if let Some(window) = window {
-            self.secrets
-                .access
-                .ask(id, reader, window, cx.background_executor().now());
-            cx.notify();
+        let now = cx.background_executor().now();
+        if !self.secrets.access.ask(id.clone(), reader, now) {
+            return Some(Op::SecretText { id, text: None });
         }
+        cx.notify();
         None
     }
 }
@@ -210,12 +208,12 @@ mod tests {
             path: "diary.md.enc".into(),
             ..reader(2)
         };
-        a.ask("a".into(), reader(1), window, now);
-        a.ask("b".into(), again.clone(), window, now);
+        assert!(a.ask("a".into(), reader(1), now));
+        assert!(a.ask("b".into(), again.clone(), now));
         a.deny("a", Some(now + Duration::from_secs(600)));
-        a.ask("c".into(), again.clone(), window, now);
+        assert!(!a.ask("c".into(), again.clone(), now));
         assert!(a.waiting.is_empty());
-        a.ask("d".into(), again, window, now + Duration::from_secs(600));
+        assert!(a.ask("d".into(), again, now + Duration::from_secs(600)));
         assert!(!a.allow("a", window, EntityId::from(2)));
         assert!(a.allow("d", window, EntityId::from(2)));
     }
@@ -228,9 +226,9 @@ mod tests {
             let mut request = reader(1);
             request.path = "Old.md/Diary.md.enc".into();
             let access = &mut v.secrets.access;
-            access.ask("one".into(), request.clone(), window, Instant::now());
+            access.ask("one".into(), request.clone(), Instant::now());
             assert!(access.allow("one", window, EntityId::from(2)));
-            let moved = crate::vault::tests::change(1, "move", "Old.md", Some("New"));
+            let moved = crate::vault::tests::change(1, "move", "OLD.md", Some("New"));
             v.on_change(moved, true, cx);
             assert!(v.secrets.access.grant(&request).is_none());
         });
@@ -243,8 +241,12 @@ mod tests {
         for end in 0..7 {
             let mut session = Session::default();
             let a = &mut session.access;
-            a.ask("one".into(), reader(1), window, Instant::now());
-            a.ask("two".into(), reader(1), window, Instant::now());
+            a.ask("one".into(), reader(1), Instant::now());
+            let other = Reader {
+                path: "Other.md.enc".into(),
+                ..reader(1)
+            };
+            a.ask("two".into(), other, Instant::now());
             assert_eq!(a.waiting.len(), 1);
             assert!(!a.allow("two", window, editor));
             assert!(a.allow("one", window, editor));

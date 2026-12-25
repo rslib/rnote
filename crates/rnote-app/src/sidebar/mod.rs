@@ -826,15 +826,21 @@ fn foot(status: String, agents: &[String], p: Palette) -> AnyElement {
         .into_any_element()
 }
 
-/// A single display line. Use the original name for access checks.
+/// `text` with no control or direction marks, for one display line.
+pub(crate) fn plain(text: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}' | '\u{feff}')
+    };
+    text.chars().filter(|c| !hidden(*c)).collect()
+}
+
+/// A short display name. Use the original name for access checks.
 pub(crate) fn agent_name(name: &str) -> String {
-    let name: String = name.chars().filter(|c| {
-        !c.is_control() && !matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}' | '\u{feff}')
-    }).take(32).collect();
-    if name.trim().is_empty() {
-        "Unknown agent".into()
-    } else {
-        name.trim().into()
+    let name: String = plain(name).chars().take(32).collect();
+    match name.trim() {
+        "" => "Unknown agent".into(),
+        name => name.into(),
     }
 }
 

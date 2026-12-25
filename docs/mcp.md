@@ -37,6 +37,7 @@ Call `read` with the full path, such as `Diary.md.enc`.
 If you get `needs_approval`, ask the owner to open rnote and select **Allow until it locks**.
 Then call `read` again on the same connection.
 The reply includes unsaved edits.
+If you get `denied`, the owner said no, so stop and tell them.
 Only `read` can request access.
 See [how to stop access](secret-notes.md#let-an-agent-read-one-note).
 

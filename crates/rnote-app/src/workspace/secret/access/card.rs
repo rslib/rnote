@@ -44,22 +44,30 @@ impl Workspace {
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let card = self
-            .vault
-            .read(cx)
-            .secrets
-            .access
-            .waiting
-            .front()
-            .filter(|c| c.window == self.id)?;
+        let vault = self.vault.read(cx);
+        let card = vault.secrets.access.waiting.front()?;
+        let open = self.is_unlocked(&card.reader.path);
+        // It moves to the window that has the note open, else to the main window.
+        let elsewhere = || {
+            vault.main_window() != Some(self.id)
+                || vault
+                    .windows()
+                    .any(|w| w.entity_id() != self.id && w.read(cx).is_unlocked(&card.reader.path))
+        };
+        if !open && elsewhere() {
+            return None;
+        }
         let now = cx.background_executor().now();
-        let shown = card.shown.get().unwrap_or(now);
-        card.shown.set(Some(shown));
         let reader = &card.reader;
         let name = agent_name(&reader.agent);
         let key = if reader.keyed { "" } else { " (no key)" };
-        let title = sidebar::tree::title(&reader.path);
-        let open = self.is_unlocked(&reader.path);
+        let note = rnote_core::strip_md(rnote_core::strip_enc(&reader.path));
+        let note = sidebar::plain(note);
+        let shown = match card.shown.get() {
+            Some((was, since)) if was == open => since,
+            _ => now,
+        };
+        card.shown.set(Some((open, shown)));
         let (selector, action) = if open {
             ("secret-allow", "Allow until it locks")
         } else {
@@ -86,8 +94,7 @@ impl Workspace {
                         .child(
                             div()
                                 .font_weight(MEDIUM)
-                                .truncate()
-                                .child(format!("{name}{key} wants to read {title}.")),
+                                .child(format!("{name}{key} wants to read {note}.")),
                         )
                         .child(div().text_color(fill(p.muted)).line_height(px(18.)).child(
                             "It can send the text to its AI service. rnote cannot take it back.",
@@ -192,10 +199,7 @@ impl Workspace {
                         .hover(|d| d.underline())
                         .child("Stop")
                         .on_click(cx.listener(move |w, _, _, cx| {
-                            w.vault.update(cx, |v, cx| {
-                                v.secrets.access.stop(editor);
-                                cx.notify();
-                            })
+                            w.vault.update(cx, |v, cx| v.stop_readers(editor, cx))
                         })),
                 )
                 .into_any_element(),

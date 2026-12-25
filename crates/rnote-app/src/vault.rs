@@ -1393,6 +1393,7 @@ impl Vault {
             }
             Event::Lagged => {
                 self.secrets.drop_readers();
+                cx.notify();
                 self.load_agents(cx);
                 self.load_suggestions(cx);
                 self.load_presence(cx);

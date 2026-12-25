@@ -163,7 +163,10 @@ impl Workspace {
     }
 
     fn close_secrets(&mut self, cx: &mut Context<Self>) {
-        self.vault.update(cx, |v, _| v.secrets.leave(self.id));
+        self.vault.update(cx, |v, cx| {
+            v.secrets.leave(self.id);
+            cx.notify();
+        });
         self.drop_peek(cx);
         self.secrets.form = None;
         self.secrets.checking = None;
@@ -219,7 +222,7 @@ impl Workspace {
                 continue;
             };
             self.vault
-                .update(cx, |v, _| v.secrets.access.stop(note.view.entity_id()));
+                .update(cx, |v, cx| v.stop_readers(note.view.entity_id(), cx));
             if let Some(pane) = self.layout.panes.iter().find(|p| {
                 p.tabs.contains(&key.1) && !self.secrets.open.contains_key(&(p.id, key.1.clone()))
             }) {
@@ -397,6 +400,7 @@ impl Workspace {
                         images: gpui_kit::RetainAllImageCache::new(cx),
                     },
                 );
+                w.vault.update(cx, |_, cx| cx.notify());
                 if !automatic {
                     w.vault
                         .update(cx, |v, cx| v.remember_password(key.1, password, check, cx));

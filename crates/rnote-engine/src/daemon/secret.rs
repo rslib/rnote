@@ -5,11 +5,16 @@ use tokio::sync::oneshot;
 #[derive(Default)]
 pub(super) struct Relay {
     pub(super) apps: Arc<()>,
-    replies: Mutex<HashMap<String, oneshot::Sender<SecretText>>>,
+    replies: Mutex<HashMap<String, oneshot::Sender<Option<SecretText>>>>,
 }
 
 impl Relay {
-    pub(super) fn answer(&self, id: String, text: SecretText, out: &mut Vec<u8>) -> Result<()> {
+    pub(super) fn answer(
+        &self,
+        id: String,
+        text: Option<SecretText>,
+        out: &mut Vec<u8>,
+    ) -> Result<()> {
         self.replies
             .lock()
             .unwrap()
@@ -44,7 +49,7 @@ impl ConnAgent<'_> {
                 || !crate::fsutil::is_spelled(&v.root, &path)
                 || !v.exists_exact(&path)?
             {
-                return Err(Error::Denied(rnote_client::proto::SEALED_DENIAL.into()));
+                return Err(Error::NotFound(path));
             }
             Ok((registry::new_id()?, path))
         })
@@ -72,7 +77,9 @@ impl ConnAgent<'_> {
                 Err(Error::NeedsApproval("The owner must say yes in rnote. Then read again.".into())),
         };
         slot.relay.replies.lock().unwrap().remove(&id);
-        let text = result?;
+        let text = result?.ok_or_else(|| {
+            Error::Denied("The owner said no. Do not ask again until they tell you to.".into())
+        })?;
         slot.vault.rules.check_seen(&path)?;
         let bytes = text.0.as_bytes();
         put_text(out, &path, rnote_core::hash(bytes), bytes)
