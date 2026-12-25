@@ -330,8 +330,10 @@ fn a_save_next_to_one_of_another_process_keeps_one_entry(cx: &mut TestAppContext
     cx.run_until_parked();
     let other = records.clone();
     vault.update(cx, |_, cx| {
-        cx.spawn(async move |_, cx| other.save(main, false, cx).await.unwrap())
-            .detach();
+        cx.spawn(async move |_, cx| {
+            assert_eq!(other.save(main, false, cx).await, Err(BUSY.into()));
+        })
+        .detach();
     });
     cx.run_until_parked();
     wait.send(()).unwrap();
@@ -386,29 +388,41 @@ fn a_lock_does_not_keep_a_record_with_no_entry(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_save_claims_the_record_before_it_deletes_the_entry_of_another_process(
-    cx: &mut TestAppContext,
-) {
+fn a_second_save_leaves_the_record_of_a_live_one(cx: &mut TestAppContext) {
     let (_root, fake, vault, main) = setup(cx);
     let records = vault.read_with(cx, |v, _| v.remember.records.clone().unwrap());
     let write = fake.wait();
     vault.update(cx, |v, cx| v.save_password(Some(main.clone()), cx));
     cx.run_until_parked();
-    let delete = fake.wait();
     let other = records.clone();
     vault.update(cx, |_, cx| {
-        cx.spawn(async move |_, cx| other.save(main, false, cx).await.unwrap())
-            .detach();
+        cx.spawn(async move |_, cx| {
+            assert_eq!(other.save(main, false, cx).await, Err(BUSY.into()));
+        })
+        .detach();
     });
     cx.run_until_parked();
     write.send(()).unwrap();
-    cx.run_until_parked();
-    delete.send(()).unwrap();
     cx.run_until_parked();
     let kept = records.load().unwrap().unwrap();
     assert!(kept.state == State::On);
     let entries = &fake.0.borrow().entries;
     assert!(entries.len() == 1 && entries.contains_key(&kept.id));
+}
+
+#[gpui_kit::test]
+fn a_password_that_changes_during_a_save_is_not_kept(cx: &mut TestAppContext) {
+    let (root, fake, vault, main) = setup(cx);
+    let records = vault.read_with(cx, |v, _| v.remember.records.clone().unwrap());
+    let write = fake.wait();
+    vault.update(cx, |v, cx| v.save_password(Some(main), cx));
+    cx.run_until_parked();
+    let other = MainPassword::prepare("other".into()).unwrap();
+    other.install(root.path()).unwrap();
+    write.send(()).unwrap();
+    cx.run_until_parked();
+    assert!(records.load().unwrap().is_none());
+    assert!(fake.0.borrow().entries.is_empty());
 }
 
 #[gpui_kit::test]

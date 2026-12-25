@@ -217,11 +217,12 @@ fn a_damaged_wrapped_key_keeps_the_saved_password_until_sync_finishes(cx: &mut T
 }
 
 #[gpui_kit::test]
-fn a_new_check_for_the_same_password_keeps_the_entry(cx: &mut TestAppContext) {
+fn a_new_check_for_the_same_password_opens_with_the_entry(cx: &mut TestAppContext) {
     let d = Desk::new(cx);
     let check = MainPassword::prepare("first".into()).unwrap().check;
     std::fs::write(d.dir.path().join(".rnote/secret-check.age"), check).unwrap();
     d.read(cx);
+    assert!(d.opened(cx));
     assert_eq!(d.fake.0.borrow().deletes, 0);
     assert!(d.vault.read_with(cx, |v, _| v.remember.on()));
 }
@@ -233,6 +234,8 @@ fn an_unknown_check_needs_a_verified_password_before_removal(cx: &mut TestAppCon
     std::fs::write(d.dir.path().join(".rnote/secret-check.age"), check).unwrap();
     d.read(cx);
     assert!(!d.opened(cx));
+    let notice = d.vault.read_with(cx, |v, _| v.notice.clone());
+    assert!(notice.is_some_and(|n| n.contains("did not work")));
     assert_eq!(d.fake.0.borrow().deletes, 0);
     external(&d.ws, "synced", "second", cx);
     draw(d.win, cx);

@@ -179,6 +179,7 @@ enum Work {
 }
 
 const SAVE_FAILED: &str = "Could not save the main password. Try again.";
+const BUSY: &str = "Another copy of rnote saves the main password now. Try again.";
 const REMOVE_FAILED: &str = "Could not remove it. Try again.";
 
 impl Remember {
@@ -440,17 +441,18 @@ impl Records {
     }
 
     async fn save(&self, main: MainPassword, replace: bool, cx: &AsyncApp) -> Result<(), String> {
-        let records = self.clone();
-        let kept = cx
-            .background_executor()
-            .spawn(async move { records.load() })
-            .await?;
-        if replace && kept.is_none() {
+        let load = || {
+            let records = self.clone();
+            cx.background_executor()
+                .spawn(async move { records.load() })
+        };
+        if replace && load().await?.is_none() {
             return Ok(());
         }
         let Some(_writer) = self.writer(cx).await? else {
-            return Ok(());
+            return Err(BUSY.into());
         };
+        let kept = load().await?;
         if let Some(rest) = kept.filter(|r| r.state == State::Adding && !replace) {
             self.remove(Some(rest), None, cx).await?;
         }
@@ -501,15 +503,21 @@ impl Records {
             }
             return Err(SAVE_FAILED.into());
         }
+        let root = PathBuf::from(&self.key);
         let kept = self
             .edit(cx, move |entry| {
-                if let Some(r) = entry
-                    && r.is_step(&record)
+                let Some(r) = entry.as_mut().filter(|r| r.is_step(&record)) else {
+                    return false;
+                };
+                // The password can change in another rnote while the store waits.
+                if crate::secret::read_check(&root)
+                    .is_none_or(|s| hash(s.as_bytes()) != record.check)
                 {
-                    r.state = State::On;
-                    return true;
+                    r.state = State::Removing;
+                    return false;
                 }
-                false
+                r.state = State::On;
+                true
             })
             .await;
         if !matches!(kept, Ok(true)) {
@@ -517,6 +525,12 @@ impl Records {
                 .await
                 .map_err(|_| REMOVE_FAILED.to_owned())?;
             kept?;
+            self.edit(cx, move |entry| {
+                if entry.is_some_and(|r| r.id == record.id && r.state == State::Removing) {
+                    *entry = None;
+                }
+            })
+            .await?;
             return Err(SAVE_FAILED.into());
         }
         Ok(())

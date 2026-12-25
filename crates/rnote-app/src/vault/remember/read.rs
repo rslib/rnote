@@ -2,10 +2,15 @@ use super::*;
 use crate::secret::read_check;
 use rnote_seal::{Error, SecretString};
 
+const ASK: &str = "The saved password did not work. Type the main password.";
+
 enum Answer {
     Open(MainPassword),
+    /// Another device made this check for the same password.
+    Follow(MainPassword),
     Forget(Work),
     Keep,
+    Ask,
 }
 
 impl Remember {
@@ -49,6 +54,11 @@ impl Vault {
             }
             this.update(cx, |v, cx| match result {
                 Ok(Answer::Open(main)) => v.use_remembered(main, cx),
+                Ok(Answer::Follow(main)) => {
+                    v.typed_main(&main, cx);
+                    v.use_remembered(main, cx)
+                }
+                Ok(Answer::Ask) => v.set_notice(ASK.into(), cx),
                 Ok(Answer::Forget(work)) => v.queue_password(work, cx),
                 Ok(Answer::Keep) => (),
                 Err(message) => v.set_notice(message, cx),
@@ -109,7 +119,7 @@ impl Records {
                     seen == record.check || crate::secret::installed_check(root) == Some(seen);
                 let forget = Answer::Forget(Work::Remove(record, Some(seen)));
                 let Ok(password) = std::str::from_utf8(&bytes) else {
-                    return if known { forget } else { Answer::Keep };
+                    return if known { forget } else { Answer::Ask };
                 };
                 let result = MainPassword::checked(check.clone(), SecretString::from(password));
                 if read_check(root).as_ref() != Some(&check) {
@@ -117,8 +127,9 @@ impl Records {
                 }
                 match result {
                     Ok(main) if seen == record.check => Answer::Open(main),
+                    Ok(main) => Answer::Follow(main),
                     Err(Error::WrongPassphrase) if known => forget,
-                    _ => Answer::Keep,
+                    Err(_) => Answer::Ask,
                 }
             })
             .await;
