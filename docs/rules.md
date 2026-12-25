@@ -69,6 +69,7 @@ In a rule, `yield* ask("...")` makes the change wait for you, and `yield* deny("
 Both end the rule, and the agent sees the text.
 Write `yield*` before each one, because rnote treats a rule without it as an error.
 When more than one rule speaks, `deny` wins over `ask`.
+With `ask("...", { to: "review-bot" })`, a [bot of yours](bots.md) may answer in your place.
 
 ## What a rule gets
 
@@ -138,5 +139,6 @@ When a note that you open does not pass a `check`, a line over the page says why
 
 ## What's next
 
+- [Let a bot answer and change your rules](bots.md) puts a program of yours in your place.
 - [Connect an AI agent to a vault](mcp.md) lists the tools that these rules apply to.
 - [Keys in the app](keys.md) shows the other parts of `config.ts`.

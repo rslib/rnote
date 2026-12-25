@@ -289,7 +289,7 @@ impl Vault {
                 return Err(e);
             }
         };
-        if let Answer::Given(s) = answer {
+        if let Answer::Given { card: s, .. } = answer {
             self.drop_suggestion(s.id);
         }
         self.rename_suggestions(old, new);

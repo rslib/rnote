@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use notify::Watcher;
+use rnote_client::trust::BotKeys;
 use rnote_core::Hash;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -104,6 +105,7 @@ pub struct Engine {
     /// The sorted, deduplicated names of `agents`, watched by each `subscribe` stream.
     agent_list: watch::Sender<Vec<String>>,
     next_conn: AtomicU64,
+    bots: BotKeys,
     /// Wakes the trimmer after work, so freed heap goes back once the engine is quiet.
     worked: Notify,
 }
@@ -133,6 +135,7 @@ impl Engine {
             agents: Mutex::new(HashMap::new()),
             agent_list: watch::Sender::new(Vec::new()),
             next_conn: AtomicU64::new(0),
+            bots: BotKeys::new(BotKeys::default_path()),
             worked: Notify::new(),
         }))
     }
@@ -777,6 +780,7 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             },
         ),
         Op::Suggestions { path } => put(out, v.suggestions(path.as_deref(), &w)?),
+        Op::Reviews => put(out, v.reviews(&w)?),
         Op::AcceptSuggestion { id } => put(out, v.accept_suggestion(id, &w)?),
         Op::RejectSuggestion { id } => {
             v.reject_suggestion(id, &w)?;
@@ -800,7 +804,7 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
         | Op::Shutdown
         | Op::Subscribe
         | Op::Script { .. }
-        | Op::Hello
+        | Op::Hello { .. }
         | Op::Agents => Err(Error::Bad("not a vault request".into())),
     }
 }
@@ -1082,6 +1086,8 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
     };
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
+    // The hash of the key that this connection gave.
+    let mut key = None;
     // One request line and one reply buffer per connection, reused for every request.
     // The result is serialized straight after the reply header, so it is never copied.
     let mut line = String::new();
@@ -1114,12 +1120,30 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
             Ok(req) => {
                 stop = matches!(req.op, Op::Shutdown);
                 quiet = matches!(req.op, Op::Agents);
-                if let Some(a) = &req.agent {
-                    conn.set(a);
+                if let Op::Hello { key: given } = &req.op {
+                    key = given.as_ref().map(|k| rnote_core::hash(k.as_bytes()));
                 }
+                let answers = matches!(
+                    req.op,
+                    Op::Reviews | Op::AcceptSuggestion { .. } | Op::RejectSuggestion { .. }
+                );
+                let allowed = match &req.agent {
+                    Some(a) => match engine.bots.check(a, key.as_ref()) {
+                        Ok(false) if answers => {
+                            Err(Error::Denied(format!("{a} needs a key to answer")))
+                        }
+                        Ok(_) => {
+                            conn.set(a);
+                            Ok(())
+                        }
+                        Err(why) => Err(Error::Denied(why)),
+                    },
+                    None => Ok(()),
+                };
                 match req.op {
+                    _ if allowed.is_err() => allowed,
                     // The agent is set above, from the request.
-                    Op::Hello => match req.agent {
+                    Op::Hello { .. } => match req.agent {
                         Some(_) => put(&mut reply, json!({})),
                         None => Err(Error::Bad("hello needs an agent".into())),
                     },

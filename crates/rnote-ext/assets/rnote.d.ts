@@ -423,8 +423,11 @@ declare module "rnote" {
    */
   export function stamp(query: string, run: Stamp): Part;
 
-  /** Ends the rule. The change waits for your answer. */
-  export function ask(reason: string): Effect.Effect<never, never, Judging>;
+  /**
+   * Ends the rule. The change waits for your answer. With `to`, the bot of that name may answer
+   * too. It needs a key, which `rnote bots add <name>` makes.
+   */
+  export function ask(reason: string, options?: { to?: string }): Effect.Effect<never, never, Judging>;
   /** Ends the rule. The change is refused and the agent sees the reason. */
   export function deny(reason: string): Effect.Effect<never, never, Judging>;
 

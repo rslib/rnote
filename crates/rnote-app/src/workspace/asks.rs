@@ -200,7 +200,13 @@ impl Workspace {
                 .text_color(fill(ink))
                 .child(format!("{mark} {text}"))
         });
-        let why = s.why.iter().map(|why| div().w_full().child(why.clone()));
+        let why = s.why.iter().map(|ask| {
+            let text = match &ask.to {
+                Some(bot) => format!("{} ({bot} may answer)", ask.text),
+                None => ask.text.clone(),
+            };
+            div().w_full().child(text)
+        });
         let name = if named {
             "away-strip"
         } else {

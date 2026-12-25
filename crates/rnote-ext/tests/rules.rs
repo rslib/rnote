@@ -11,6 +11,7 @@ use rnote_ext::{
 };
 
 use common::MockHost;
+use rnote_client::proto::Ask;
 
 const TIME: Duration = Duration::from_secs(2);
 
@@ -59,7 +60,7 @@ async fn judge(rt: &ExtRuntime, change: Proposal) -> Verdict {
 
 fn says(ask: &[&str], deny: &[&str]) -> Verdict {
     Verdict {
-        ask: ask.iter().map(|s| s.to_string()).collect(),
+        ask: ask.iter().map(|s| Ask::owner(*s)).collect(),
         deny: deny.iter().map(|s| s.to_string()).collect(),
         allowed: false,
     }
@@ -340,6 +341,32 @@ async fn stamped(
         agent: Some("codex".into()),
     };
     rt.stamp(&saved, TIME).await
+}
+
+#[tokio::test]
+async fn an_ask_can_name_a_bot() {
+    let (rt, _) = load(
+        r#"yield* guard("path:a.md", () => ask("Safe?", { to: "review-bot" }));
+        yield* guard("path:b.md", () => ask("Safe?", { to: 1 }));
+        yield* check("path:c.md", function* ({ text }) {
+          yield* ask("Safe?", { to: text === "old" ? "one" : "two" });
+        });"#,
+    )
+    .await
+    .unwrap();
+    let to = |bot: &str| {
+        vec![Ask {
+            text: "Safe?".into(),
+            to: Some(bot.into()),
+        }]
+    };
+    let said = judge(&rt, edit("a.md", "x", "y")).await;
+    assert_eq!(said.ask, to("review-bot"));
+    let e = rt.judge(&edit("b.md", "x", "y"), TIME).await.unwrap_err();
+    assert!(e.to_string().contains("ask to"), "{e}");
+    // The old text had the same question for another bot, so this one is new.
+    let said = judge(&rt, edit("c.md", "old", "new")).await;
+    assert_eq!(said.ask, to("two"));
 }
 
 #[tokio::test]

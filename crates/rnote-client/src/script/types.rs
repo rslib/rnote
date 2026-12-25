@@ -6,6 +6,8 @@ use rnote_core::VaultConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::proto::Ask;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "message", rename_all = "camelCase")]
 pub enum ExtError {
@@ -431,7 +433,7 @@ pub struct Saved {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Verdict {
-    pub ask: Vec<String>,
+    pub ask: Vec<Ask>,
     pub deny: Vec<String>,
     /// An `allow` covers it.
     pub allowed: bool,

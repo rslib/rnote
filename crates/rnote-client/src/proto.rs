@@ -119,8 +119,11 @@ pub enum Op {
     /// reply comes first; after it the connection takes no more requests.
     Subscribe,
     /// Names the request's `agent` as the agent of this connection, so `agents`
-    /// lists it while the connection stays open.
-    Hello,
+    /// lists it while the connection stays open. A name with a key needs it here.
+    Hello {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key: Option<String>,
+    },
     /// The agents with an open connection, sorted. A `subscribe` stream then
     /// sends `Event::Agents` on each change of this list.
     Agents,
@@ -129,12 +132,15 @@ pub enum Op {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         path: Option<String>,
     },
-    /// App-only: applies a pending suggestion with agent attribution.
+    /// The pending suggestions that wait for the request's `agent`.
+    Reviews,
+    /// For the app, or the bot that every rule asks: applies a pending suggestion with the
+    /// attribution of its agent.
     AcceptSuggestion {
         #[serde(rename = "suggestion")]
         id: u64,
     },
-    /// App-only: drops a pending suggestion.
+    /// For the app, or the bot that every rule asks: drops a pending suggestion.
     RejectSuggestion {
         #[serde(rename = "suggestion")]
         id: u64,
@@ -289,6 +295,23 @@ pub enum SuggestedAct {
     Delete,
 }
 
+/// What a rule asks about a change.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Ask {
+    pub text: String,
+    /// The bot that may answer in place of the owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+}
+
+impl Ask {
+    /// An ask that only the owner answers.
+    pub fn owner(text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self { text, to: None }
+    }
+}
+
 /// A queued agent change awaiting user approval or delayed by the typing guard.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Suggestion {
@@ -305,7 +328,7 @@ pub struct Suggestion {
     pub reason: Option<String>,
     /// What the rules of the vault ask about it.
     #[serde(default)]
-    pub why: Vec<String>,
+    pub why: Vec<Ask>,
     pub time_ms: i64,
     pub held: bool,
 }

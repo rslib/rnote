@@ -4,12 +4,12 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use rnote_client::proto::{Event, Presence, SuggestedAct, Suggestion};
+use rnote_client::proto::{Ask, Event, Presence, SuggestedAct, Suggestion};
 use rnote_core::Hash;
 
 use crate::history::{Writer, now_ms};
 use crate::rules::Judged;
-use crate::write::{Answer, Card, Change, Deleted, Outcome, Vault, Who};
+use crate::write::{Answer, Card, Change, Deleted, Outcome, Vault, Who, asks_only};
 use crate::{Error, Result};
 
 /// Presence entries older than this are pruned on read.
@@ -61,7 +61,7 @@ pub struct NewSuggestion<'a> {
     pub text: &'a str,
     pub agent: &'a str,
     pub reason: Option<&'a str>,
-    pub why: Vec<String>,
+    pub why: Vec<Ask>,
     pub time_ms: i64,
     pub held: bool,
 }
@@ -85,7 +85,8 @@ impl CollabState {
     pub fn new() -> Self {
         Self {
             suggestions: Vec::new(),
-            next_id: 1,
+            // Starts at the time, so an answer to a card of an engine that ended meets no new one.
+            next_id: now_ms().max(1).cast_unsigned(),
             presence: HashMap::new(),
             caret: None,
         }
@@ -269,6 +270,12 @@ pub(crate) fn hides_card(rules: &crate::rules::RuleSet, s: &Suggestion) -> bool 
     std::iter::once(&s.path).chain(to).any(|p| rules.hides(p))
 }
 
+/// True when `bot` may answer `s`: every rule asks this bot, and the change is not its own. A
+/// change that is held shows no question, as it waits for the owner to stop typing.
+fn waits_for(s: &Suggestion, bot: &str) -> bool {
+    !s.held && s.agent != bot && asks_only(&s.why, bot)
+}
+
 enum Applied {
     Change(Change),
     Delete(Deleted),
@@ -293,7 +300,7 @@ impl Vault {
         &self,
         card: Card<'_>,
         who: &Who,
-        why: Vec<String>,
+        why: Vec<Ask>,
         held: bool,
     ) -> Result<Suggestion> {
         let base = card.base.map(|base| base.to_string());
@@ -315,7 +322,7 @@ impl Vault {
 
     /// Shows the change of `old` as it is now, so the owner can answer again. The new ID keeps an
     /// answer to the old one, such as a second click, from counting for it.
-    pub(crate) fn renew_suggestion(&self, old: &Suggestion, card: Card<'_>, why: Vec<String>) {
+    pub(crate) fn renew_suggestion(&self, old: &Suggestion, card: Card<'_>, why: Vec<Ask>) {
         let mut c = self.lock_collab();
         let id = c.next_id;
         c.next_id += 1;
@@ -393,7 +400,13 @@ impl Vault {
         Ok(list)
     }
 
-    fn apply_edit(&self, j: &mut Judged<'_>, s: &Suggestion, author: &Who) -> Result<Change> {
+    fn apply_edit(
+        &self,
+        j: &mut Judged<'_>,
+        s: &Suggestion,
+        author: &Who,
+        by: Option<&str>,
+    ) -> Result<Change> {
         let base_hash = base_of(s)?;
         let cur = self
             .read_exact(&s.path)?
@@ -422,7 +435,22 @@ impl Vault {
             crate::write::merge_three_way(base_text, cur_text, &s.text)
                 .map_err(|why| Error::Conflict(format!("{}: {why}", s.path)))?
         };
-        self.suggest_edit(j, &s.path, &cur, &text, author, Answer::Given(s))?;
+        if by.is_some() && text != s.text {
+            self.snap(&cur.bytes)?;
+            let card = Card {
+                act: SuggestedAct::Edit,
+                path: &s.path,
+                base: Some(cur.hash),
+                text: &text,
+            };
+            self.renew_suggestion(s, card, s.why.clone());
+            return Err(Error::Conflict(format!(
+                "{}: the note changed after the agent asked; look at the change again",
+                s.path
+            )));
+        }
+        let answer = Answer::Given { card: s, by };
+        self.suggest_edit(j, &s.path, &cur, &text, author, answer)?;
         let bytes = text.as_bytes();
         let record = self.do_write(&s.path, cur.hash, bytes, false, None, author)?;
         Ok(Change {
@@ -436,10 +464,11 @@ impl Vault {
         j: &mut Judged<'_>,
         s: &Suggestion,
         author: &Who,
+        by: Option<&str>,
     ) -> Result<Applied> {
-        let answer = Answer::Given(s);
+        let answer = Answer::Given { card: s, by };
         Ok(match &s.act {
-            SuggestedAct::Edit => Applied::Change(self.apply_edit(j, s, author)?),
+            SuggestedAct::Edit => Applied::Change(self.apply_edit(j, s, author, by)?),
             SuggestedAct::Create => {
                 let text = s.text.as_bytes();
                 let done = self.create_locked(j, &s.path, text, author, answer)?;
@@ -459,20 +488,47 @@ impl Vault {
         })
     }
 
-    /// App-only: applies a pending suggestion with the proposing agent's attribution. The rules
-    /// judge it again, and only a reason that the suggestion does not show stops it.
-    pub fn accept_suggestion(&self, id: u64, who: &Who) -> Result<Change> {
-        if !matches!(who.writer, Writer::App) {
-            return Err(Error::Denied("accept_suggestion".into()));
-        }
+    /// The suggestions that wait for the bot `who`.
+    pub fn reviews(&self, who: &Who) -> Result<Vec<Suggestion>> {
+        let mut list = self.suggestions(None, who)?;
+        list.retain(|s| who.agent_name().is_some_and(|bot| waits_for(s, bot)));
+        Ok(list)
+    }
+
+    /// The suggestion `id` for `who` to answer.
+    fn to_answer(&self, id: u64, who: &Who) -> Result<Suggestion> {
         let s = self.lock_collab().get_suggestion(id);
         let s = s.ok_or_else(|| Error::NotFound(format!("suggestion {id}")))?;
+        let Some(bot) = who.agent_name() else {
+            return Ok(s);
+        };
+        let hidden = who.read_filter(&self.rules)?;
+        if hidden.is_some_and(|f| hides_card(&f, &s)) || !waits_for(&s, bot) {
+            return Err(Error::Denied(format!(
+                "suggestion {id} does not wait for {bot}"
+            )));
+        }
+        Ok(s)
+    }
+
+    /// Applies a pending suggestion with the proposing agent's attribution. The rules judge it
+    /// again, and only a question that the suggestion does not show stops it.
+    pub fn accept_suggestion(&self, id: u64, who: &Who) -> Result<Change> {
+        let s = self.to_answer(id, who)?;
+        let by = who.agent_name();
         let author = Who::agent(&s.agent, s.reason.as_deref());
+        let signed = match (by, &s.reason) {
+            (None, _) => author.clone(),
+            (Some(bot), None) => Who::agent(&s.agent, Some(&format!("accepted by {bot}"))),
+            (Some(bot), Some(why)) => {
+                Who::agent(&s.agent, Some(&format!("{why} (accepted by {bot})")))
+            }
+        };
         let done = self.judged(&author, |j| {
             let _w = self.lock();
             let s = self.lock_collab().get_suggestion(id);
             let s = s.ok_or_else(|| Error::NotFound(format!("suggestion {id}")))?;
-            let done = self.apply_suggestion(j, &s, &author)?;
+            let done = self.apply_suggestion(j, &s, &signed, by)?;
             // A delete drops it itself, and keeps it when the file could not go.
             if matches!(done, Applied::Change(_)) {
                 self.drop_suggestion(id);
@@ -487,12 +543,10 @@ impl Vault {
         Ok(change)
     }
 
-    /// App-only: drops a pending suggestion without writing to disk.
+    /// Drops a pending suggestion without writing to disk.
     pub fn reject_suggestion(&self, id: u64, who: &Who) -> Result<()> {
-        if !matches!(who.writer, Writer::App) {
-            return Err(Error::Denied("reject_suggestion".into()));
-        }
         let _w = self.lock();
+        self.to_answer(id, who)?;
         let mut c = self.lock_collab();
         let (removed, remaining) = c
             .remove_suggestion(id)
@@ -606,18 +660,18 @@ mod tests {
                 held: false,
             })
             .unwrap();
-        assert_eq!(s1.id, 1);
-        assert_eq!(s2.id, 2);
-        assert_eq!(s3.id, 3);
+        assert!(s1.id > 1);
+        assert_eq!(s2.id, s1.id + 1);
+        assert_eq!(s3.id, s1.id + 2);
         assert_eq!(list1.len(), 1);
         assert_eq!(list2.len(), 2);
         assert_eq!(st.suggestions_for(None).len(), 3);
         assert_eq!(st.suggestions_for(Some("b.md")).len(), 1);
 
         let (removed, remaining) = st.remove_suggestion(s1.id).unwrap();
-        assert_eq!(removed.id, 1);
+        assert_eq!(removed.id, s1.id);
         assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].id, 2);
+        assert_eq!(remaining[0].id, s2.id);
         assert!(st.remove_suggestion(999).is_none());
     }
 

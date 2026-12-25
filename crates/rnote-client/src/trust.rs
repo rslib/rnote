@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -310,6 +310,94 @@ impl CodeTrust {
     }
 }
 
+/// The names that only the holder of a key may use, for all vaults. A name with no hash is
+/// blocked, so nobody takes it over after its key is gone.
+#[derive(Debug, Clone)]
+pub struct BotKeys(Option<JsonStore>);
+
+type Bots = BTreeMap<String, Option<Hash>>;
+
+const KEY_PREFIX: &str = "rnote_";
+const MAX_BOT_NAME: usize = 64;
+
+impl BotKeys {
+    pub fn new(path: Option<PathBuf>) -> Self {
+        Self(path.map(|path| JsonStore { path }))
+    }
+
+    pub fn default_path() -> Option<PathBuf> {
+        default_config_dir().map(|dir| dir.join("bots.json"))
+    }
+
+    fn store(&self) -> Result<&JsonStore, ExtError> {
+        let store = self.0.as_ref();
+        store.ok_or_else(|| ExtError::Io("no config folder for the keys of the bots".into()))
+    }
+
+    /// Each name, and if it has a key.
+    pub fn list(&self) -> Result<Vec<(String, bool)>, ExtError> {
+        let bots = self.store()?.load::<Bots>()?;
+        Ok(bots
+            .into_iter()
+            .map(|(n, key)| (n, key.is_some()))
+            .collect())
+    }
+
+    /// Makes the key of `name`, which ends an older one. Only its hash is kept.
+    pub fn add(&self, name: &str) -> Result<String, ExtError> {
+        let fits = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
+        if name.is_empty() || name.len() > MAX_BOT_NAME || !name.chars().all(fits) {
+            return Err(ExtError::Io(format!(
+                "the name of a bot has 1 to {MAX_BOT_NAME} letters, digits, -, _ or ., not \"{name}\""
+            )));
+        }
+        let mut secret = [0u8; 32];
+        File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut secret))
+            .map_err(|e| ExtError::Io(e.to_string()))?;
+        let key = format!("{KEY_PREFIX}{}", Hash(secret));
+        let hash = rnote_core::hash(key.as_bytes());
+        self.store()?.update(|bots: &mut Bots| {
+            bots.insert(name.into(), Some(hash));
+            true
+        })?;
+        Ok(key)
+    }
+
+    /// Ends the key of `name` and keeps the name blocked. False when the name is not known.
+    pub fn block(&self, name: &str) -> Result<bool, ExtError> {
+        let mut known = false;
+        self.store()?.update(|bots: &mut Bots| {
+            let Some(key) = bots.get_mut(name) else {
+                return false;
+            };
+            known = true;
+            key.take().is_some()
+        })?;
+        Ok(known)
+    }
+
+    /// Checks the hash of the key that a client gave for `name`. Gives true for a bot with its
+    /// key and false for a name that needs none.
+    pub fn check(&self, name: &str, given: Option<&Hash>) -> Result<bool, String> {
+        let bots = match &self.0 {
+            Some(store) => store.load::<Bots>().map_err(|e| e.to_string())?,
+            None => Bots::new(),
+        };
+        match (bots.get(name), given) {
+            (None, None) => Ok(false),
+            (None, Some(_)) => Err(format!(
+                "{name} has no key here; make one with: rnote bots add {name}"
+            )),
+            (Some(Some(hash)), Some(given)) if hash == given => Ok(true),
+            (Some(Some(_)), None) => {
+                Err(format!("{name} is a bot with a key; set it in RNOTE_KEY"))
+            }
+            (Some(_), _) => Err(format!("this is not the key of {name}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +418,37 @@ mod tests {
 
         reloaded.untrust(vault.path()).unwrap();
         assert!(!reloaded.is_trusted(vault.path()));
+    }
+
+    #[test]
+    fn a_name_with_a_key_needs_the_newest_one_and_stays_blocked_without_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bots.json");
+        let keys = BotKeys::new(Some(path.clone()));
+        let hash = |key: &str| rnote_core::hash(key.as_bytes());
+        assert_eq!(keys.check("codex", None), Ok(false));
+        assert!(keys.check("codex", Some(&hash("x"))).is_err());
+
+        let old = keys.add("review-bot").unwrap();
+        assert_eq!(keys.check("review-bot", Some(&hash(&old))), Ok(true));
+        assert!(keys.check("review-bot", None).is_err());
+        assert!(keys.check("codex", Some(&hash(&old))).is_err());
+        assert!(!fs::read_to_string(&path).unwrap().contains(&old[10..]));
+        let new = keys.add("review-bot").unwrap();
+        assert!(keys.check("review-bot", Some(&hash(&old))).is_err());
+        assert_eq!(keys.check("review-bot", Some(&hash(&new))), Ok(true));
+
+        assert!(keys.block("review-bot").unwrap());
+        assert!(!keys.block("codex").unwrap());
+        assert_eq!(keys.list().unwrap(), [("review-bot".to_string(), false)]);
+        for given in [None, Some(&hash(&new))] {
+            assert!(keys.check("review-bot", given).is_err());
+        }
+        for bad in ["", "a b", "caf\u{e9}", &"x".repeat(65)] {
+            assert!(keys.add(bad).is_err(), "{bad}");
+        }
+        fs::write(&path, "not json").unwrap();
+        assert!(keys.check("codex", None).is_err());
     }
 
     #[test]
