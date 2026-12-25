@@ -315,11 +315,6 @@ impl Workspace {
     ) -> AnyElement {
         self.start_idle(cx);
         if let Some(note) = self.secrets.open.get(&key) {
-            let text_w = page.text_w.min(392.);
-            let page = Page {
-                text_w,
-                text_x: (v.width - text_w) / 2.,
-            };
             let view = note.view.clone();
             let images = note.images.clone();
             let query = self.query_provider(cx);

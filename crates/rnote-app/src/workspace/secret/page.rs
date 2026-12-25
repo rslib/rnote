@@ -92,13 +92,15 @@ fn button(
         .rounded(px(7.))
         .font_weight(MEDIUM)
         .text_size(px(13.))
-        .bg(fill(p.ink))
-        .text_color(fill(p.paper))
+        .map(|d| match enabled {
+            true => d.bg(fill(p.ink)).text_color(fill(p.paper)),
+            false => d.bg(tint(p.ink, 0.08)).text_color(fill(p.muted)),
+        })
         .child(text);
     if enabled {
         action("submit", p, body, run).into_any_element()
     } else {
-        body.opacity(0.3).into_any_element()
+        body.into_any_element()
     }
 }
 
