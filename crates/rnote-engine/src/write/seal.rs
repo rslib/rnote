@@ -269,7 +269,11 @@ impl Vault {
             return Err(conflict(&job.paths[0], "folder moved while locking"));
         }
         if lost && !purging {
-            return self.clear_marker();
+            self.clear_marker()?;
+            if !replay && commit {
+                return Err(conflict(&job.paths[0], "note changed while locking"));
+            }
+            return Ok(());
         }
         if let (Some(Swap { base, sealed }), [path, ..]) = (&job.swap, &job.paths[..])
             && !lost

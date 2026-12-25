@@ -530,7 +530,7 @@ fn a_change_holds_the_idle_lock_off_and_a_lock_tells_that_it_stopped(
     use crate::workspace::windows::draw;
     use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};
     let armor = seal("first", &"old".into()).unwrap();
-    let names = ["a.md.enc", "b.md.enc", "held.md.enc"];
+    let names = ["held1.md.enc", "held2.md.enc", "last.md.enc"];
     let notes = names.map(|n| (n, armor.as_str()));
     let d = dir_vault(&notes, cx);
     for name in names {
@@ -546,26 +546,34 @@ fn a_change_holds_the_idle_lock_off_and_a_lock_tells_that_it_stopped(
     d.ws.update(cx, |w, cx| w.change_main(cx));
     draw(d.w, cx);
     fill_change(&d, "old", "cedar-orbit-biscuit-meadow", cx);
+    d.ws.update(cx, |w, cx| w.create_secret(cx));
+    let at = |cx: &mut gpui_kit::TestAppContext| {
+        d.ws.read_with(cx, |w, _| {
+            w.secrets
+                .rotation
+                .as_ref()
+                .map_or((0, 0), |r| (r.done, r.total))
+        })
+    };
+    wait(&d, cx, "the first note", |cx| at(cx) == (0, 3));
     let old = std::time::SystemTime::now() - Duration::from_secs(200);
     d.vault
         .update(cx, |v, _| v.secrets.idle.as_mut().unwrap().wall = old);
-    d.ws.update(cx, |w, cx| w.create_secret(cx));
-    wait(&d, cx, "two notes", |cx| {
-        d.ws.read_with(cx, |w, _| {
-            w.secrets.rotation.as_ref().is_some_and(|r| r.done == 2)
-        })
-    });
+    std::fs::write(d.root.join("go-held1.md.enc"), "").unwrap();
+    wait(&d, cx, "the second note", |cx| at(cx) == (1, 3));
     d.vault.read_with(cx, |v, _| {
         assert!(v.secrets.idle.as_ref().unwrap().wall > old)
     });
     d.ws.update(cx, |w, cx| w.lock_windows(cx));
-    std::fs::write(d.root.join("go"), "").unwrap();
+    std::fs::write(d.root.join("go-held2.md.enc"), "").unwrap();
     wait(&d, cx, "notice", |cx| {
         d.ws.read_with(cx, |w, cx| {
             w.notice(cx)
                 .is_some_and(|n| n.0.contains("The change stopped"))
         })
     });
+    let last = std::fs::read_to_string(d.root.join("last.md.enc")).unwrap();
+    assert_eq!(last, armor);
 }
 
 #[gpui_kit::test]
@@ -592,7 +600,7 @@ fn a_lock_during_the_only_note_tells_that_the_change_stopped(cx: &mut gpui_kit::
         })
     });
     d.ws.update(cx, |w, cx| w.lock_windows(cx));
-    std::fs::write(d.root.join("go"), "").unwrap();
+    std::fs::write(d.root.join("go-held.md.enc"), "").unwrap();
     wait(&d, cx, "notice", |cx| {
         d.ws.read_with(cx, |w, cx| {
             w.notice(cx)

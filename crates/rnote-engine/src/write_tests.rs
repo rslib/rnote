@@ -2465,6 +2465,21 @@ fn a_folder_that_moves_during_a_lock_keeps_the_marker_for_the_next_try() {
 }
 
 #[test]
+fn a_lock_whose_folder_leaves_the_vault_is_an_error_and_blocks_nothing() {
+    for file in [false, true] {
+        let t = T::new(&[("sub/a.md", "age"), ("b.md", "two")]);
+        crash_on(&t, "sub/a.md", 6);
+        fs::remove_dir_all(t.path("sub")).unwrap();
+        if file {
+            fs::write(t.path("sub"), "").unwrap();
+        }
+        assert!(t.v.finish_live().is_err());
+        t.v.seal_note("b.md", t.h("b.md"), ARMOR, &Who::app())
+            .unwrap();
+    }
+}
+
+#[test]
 fn a_waiting_purge_of_versions_finishes_when_a_link_has_the_folder_name() {
     let t = T::new(&[("sub/a.md.enc", "older")]);
     let path = "sub/a.md.enc";
