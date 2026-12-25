@@ -200,12 +200,13 @@ impl Workspace {
                 .text_color(fill(ink))
                 .child(format!("{mark} {text}"))
         });
-        // One question for the owner makes the whole card the owner's.
-        let owner = s.why.iter().any(|ask| ask.to.is_none());
+        // As the engine has it: every question is for one bot, which did not ask for the change.
+        let bot = s.why.first().and_then(|ask| ask.to.as_ref());
+        let bot = bot.filter(|b| **b != s.agent && s.why.iter().all(|a| a.to.as_ref() == Some(b)));
         let why = s.why.iter().map(|ask| {
-            let text = match &ask.to {
-                Some(bot) if !owner => format!("{} ({bot} may answer)", ask.text),
-                _ => ask.text.clone(),
+            let text = match bot {
+                Some(bot) => format!("{} ({bot} may answer)", ask.text),
+                None => ask.text.clone(),
             };
             div().w_full().child(text)
         });
