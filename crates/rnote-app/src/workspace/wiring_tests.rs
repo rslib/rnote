@@ -1129,14 +1129,62 @@ fn a_query_block_shows_the_loaded_notes_first_and_the_disk_notes_after_the_backg
     d.ws.update(cx, |w, cx| w.open_note("Index.md", cx));
     frame_without_parking(&d, cx);
     let ed = editor(&d, 0, "Index.md", cx);
+    assert!(table(&ed, cx).is_empty(), "the first frame asks");
+    d.ws.update(cx, |_, cx| cx.notify());
+    frame_without_parking(&d, cx);
     assert_eq!(
         paths(&table(&ed, cx)),
         ["One.md"],
-        "the first frame reads no file"
+        "the next frame reads no file"
     );
     draw(d.w, cx);
     draw(d.w, cx);
     assert_eq!(paths(&table(&ed, cx)), ["Disk.md", "One.md"]);
+}
+
+#[gpui_kit::test]
+fn a_save_scans_the_vault_only_while_a_table_shows(cx: &mut TestAppContext) {
+    let open = "---\nstatus: open\n---\n# One\n";
+    let d = dir_vault(&[("Index.md", INDEX), ("One.md", open), ("Two.md", "")], cx);
+    let rev = |cx: &mut TestAppContext| {
+        for _ in 0..4 {
+            draw(d.w, cx);
+        }
+        d.ws.read_with(cx, |w, _| w.query.rev)
+    };
+    let save = |text: &str, cx: &mut TestAppContext| {
+        d.vault.update(cx, |v, cx| {
+            v.took_save("Two.md", text.into());
+            cx.notify();
+        });
+    };
+    d.ws.update(cx, |w, cx| w.open_note("One.md", cx));
+    save("a", cx);
+    assert_eq!(rev(cx), 0, "no table, no scan");
+
+    d.ws.update(cx, |w, cx| w.open_note("Index.md", cx));
+    let shown = rev(cx);
+    assert!(shown > 0);
+    save("---\nstatus: open\n---\n", cx);
+    let saved = rev(cx);
+    assert!(saved > shown);
+    assert_eq!(rev(cx), saved, "it settles");
+    let ed = editor(&d, 0, "Index.md", cx);
+    assert_eq!(paths(&table(&ed, cx)), ["One.md", "Two.md"]);
+
+    d.ws.update(cx, |w, cx| w.open_note("One.md", cx));
+    save("b", cx);
+    let last = rev(cx);
+    save("c", cx);
+    assert_eq!(rev(cx), last, "the table is gone");
+    d.ws.update(cx, |w, cx| w.open_note("Index.md", cx));
+    rev(cx);
+    let ed = editor(&d, 0, "Index.md", cx);
+    assert_eq!(
+        paths(&table(&ed, cx)),
+        ["One.md"],
+        "it comes back up to date"
+    );
 }
 
 #[gpui_kit::test]
@@ -1276,7 +1324,7 @@ fn the_query_scan_stops_at_its_cap_and_counts_the_notes_it_left_unread() {
         SharedString::from("---\nstatus: done\n---\n"),
     )]
     .into();
-    let (notes, truncated) = scan_query_notes(&root, &files, &loaded, 2);
+    let (notes, truncated) = super::query::scan_query_notes(&root, &files, &loaded, 2);
     let got: Vec<&str> = notes.iter().map(|n| n.path.as_str()).collect();
     assert_eq!(
         got,
@@ -1285,7 +1333,7 @@ fn the_query_scan_stops_at_its_cap_and_counts_the_notes_it_left_unread() {
     );
     assert_eq!(truncated, Some(5));
     assert_eq!(notes[2].props[0].1, "done", "loaded text wins over disk");
-    let (all, truncated) = scan_query_notes(&root, &files, &loaded, 10);
+    let (all, truncated) = super::query::scan_query_notes(&root, &files, &loaded, 10);
     assert_eq!((all.len(), truncated), (5, None));
 }
 

@@ -770,3 +770,40 @@ fn the_form_closes_on_an_edit_at_its_edge() {
         assert_eq!(make::moved("a\n\npin\n\nb", new, &(3..6)), None);
     }
 }
+
+#[gpui_kit::test]
+fn a_table_in_a_part_fills_and_follows_the_vault(cx: &mut TestAppContext) {
+    let query = "top\n\n```query\nprop:status=open\ncolumns: title\n```\n\nend";
+    let note = format!("{}\n\nend\n", part(query));
+    let (d, parent) = opened("A.md", &note, cx);
+    ask(&d, &parent, 0, cx);
+    keys(&d, "first", "enter", cx);
+    let view = live(&d, cx);
+    let save = |path: &str, cx: &mut TestAppContext| {
+        d.vault.update(cx, |v, cx| {
+            let files: Vec<String> = v.files.iter().map(str::to_string).collect();
+            v.files = Arc::new(files.iter().map(String::as_str).chain([path]).collect());
+            v.tree_rev += 1;
+            v.took_save(path, "---\nstatus: open\n---\n".into());
+            cx.notify();
+        });
+    };
+    let rows = |cx: &mut TestAppContext| {
+        for _ in 0..4 {
+            draw(d.w, cx);
+        }
+        view.read_with(cx, |e, _| e.query_table_in_view().unwrap_or_default().len())
+    };
+    save("One.md", cx);
+    assert_eq!(rows(cx), 1);
+    save("Two.md", cx);
+    assert_eq!(rows(cx), 2);
+
+    let before = d.ws.read_with(cx, |w, _| w.query.rev);
+    d.ws.update(cx, |w, _| w.query.reset());
+    assert_eq!(rows(cx), 2);
+    assert!(
+        d.ws.read_with(cx, |w, _| w.query.rev) > before,
+        "a drawn table never comes back"
+    );
+}

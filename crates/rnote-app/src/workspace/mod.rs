@@ -7,6 +7,7 @@ mod file_rows;
 mod history;
 pub mod layout;
 mod papers;
+mod query;
 mod scripts;
 mod secret;
 pub(crate) use secret::{Session, lock_icon};
@@ -40,12 +41,12 @@ use crate::actions::{NewNote, OpenFinder, ToggleSidebar};
 use crate::board_view::{BoardContext, BoardView, BoardViewEvent, DROP_STEP};
 use crate::editor::bench::bench_key;
 use crate::editor::canvas::{CanvasAsk, Canvases, source_hash};
-use crate::editor::custom_blocks::{BlockConfig, ScriptRequest, Scripts, Unread};
+use crate::editor::custom_blocks::{BlockConfig, ScriptRequest, Scripts};
 use crate::editor::highlights::Highlights;
 use crate::editor::papers::PaperItem;
 use crate::editor::{
     EditorEvent, EditorStyle, EditorView, HighlightEmbed, MarginKind, MarginMark, PeekHighlight,
-    PeekNote, QueryData, QueryProvider, author_letters,
+    PeekNote, author_letters,
 };
 use crate::ext_surface::{
     ExtSurfaceEvent, ExtSurfaceView, ext_pane_id, ext_pane_path, is_ext_pane_tab,
@@ -79,9 +80,6 @@ const EMBEDS_MAX: usize = 32;
 const PEEK_READ: usize = 256 * 1024;
 /// The most bytes read of a highlight sidecar.
 const SIDECAR_MAX_BYTES: usize = 4 << 20;
-/// The most notes a `query` block reads from disk, and the bytes it reads of each.
-const QUERY_SCAN_NOTES: usize = 5_000;
-const QUERY_HEAD: usize = 32 * 1024;
 /// How long after the last keystroke the typing counts as stopped.
 const TYPING_IDLE: Duration = Duration::from_secs(2);
 pub use editors::EdKey;
@@ -297,7 +295,7 @@ pub struct Workspace {
     highlights: Highlights,
     _highlight_reads: Task<()>,
     /// What the `query` blocks of every editor read, shared so they scan the vault once.
-    query: QueryState,
+    query: query::QueryState,
     /// The images that tabs show, by vault path, and the vault revision they were found at.
     image_files: ((u64, u64), HashMap<String, Option<PathBuf>>),
     ext: ExtState,
@@ -437,39 +435,6 @@ struct Completions {
     tasks: Arc<rnote_client::proto::TasksReply>,
     notes: Rc<[String]>,
     tags: Rc<[String]>,
-}
-
-/// The vault data that `query` blocks read. The notes come from a scan on the background
-/// executor, so a frame never reads a file; open editors' live text goes over them.
-#[derive(Default)]
-struct QueryState {
-    /// The tree, recent-change, and content revisions the newest scan was started for.
-    key: Option<(u64, Option<i64>, u64)>,
-    /// Which scan is newest, so the reply of an older one is dropped.
-    scan_gen: u64,
-    scan: Option<Task<()>>,
-    /// The notes of the last scan, sorted by path; before the first scan ends, the
-    /// loaded notes.
-    base: Rc<Vec<rnote_core::QueryNote>>,
-    /// The vault's note count when the scan stopped at its cap.
-    truncated: Option<usize>,
-    /// The notes of the open editors, with the editor and `edit_gen` each was read at. A
-    /// note that was replaced has the same key in a new editor.
-    live: HashMap<EdKey, (EntityId, u64, rnote_core::QueryNote)>,
-    /// The read of changed open editors. One runs at a time, so fast typing starts no pile.
-    live_read: Option<Task<()>>,
-    /// What the open editors' notes looked like when `diffs` was made; none to read again.
-    stamp: Option<u64>,
-    /// The live notes that differ from `base`.
-    diffs: Vec<rnote_core::QueryNote>,
-    files: file_rows::FileRows,
-    /// The file note of each file that has one, by the path of the file.
-    file_notes: HashMap<String, String>,
-    /// The edits of files whose file note is looked up or made, by the path of the file.
-    making: HashMap<String, Vec<PropOp>>,
-    /// `base` with `diffs` over it and `files` after it, and the number that changes with it.
-    merged: Rc<Vec<rnote_core::QueryNote>>,
-    rev: u64,
 }
 
 /// The window's connection to the scripts of the vault and what they registered.
@@ -616,39 +581,6 @@ fn keeps_all_highlights(text: &str) -> bool {
     text.trim().is_empty() || rnote_pdf::parse_highlights_strict(text).is_ok()
 }
 
-/// Each note of `files`, sorted by path: from its loaded text, else from the head of its
-/// file for at most `cap` files. The second value is the count of notes when the cap left
-/// some unread.
-fn scan_query_notes(
-    root: &std::path::Path,
-    files: &crate::paths::Paths,
-    loaded: &HashMap<String, SharedString>,
-    cap: usize,
-) -> (Vec<rnote_core::QueryNote>, Option<usize>) {
-    let (mut from_disk, mut unread, mut total) = (0, 0, 0);
-    let mut out = Vec::new();
-    for path in files.iter().filter(|p| is_note_path(p)) {
-        total += 1;
-        let text = match loaded.get(path) {
-            Some(t) => t.to_string(),
-            None if from_disk < cap => {
-                from_disk += 1;
-                match read_vault_head(root, path, QUERY_HEAD) {
-                    Some(t) => t,
-                    None => continue,
-                }
-            }
-            None => {
-                unread += 1;
-                continue;
-            }
-        };
-        out.push(rnote_core::QueryNote::read(path, &text));
-    }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    (out, (unread > 0).then_some(total))
-}
-
 /// A tab under a drag: a drop outside the window moves it to a new window.
 #[derive(Clone)]
 pub struct DraggedTab {
@@ -771,7 +703,7 @@ impl Workspace {
             graphs: HashMap::new(),
             jump: None,
             pending_caret: HashMap::new(),
-            query: QueryState::default(),
+            query: Default::default(),
             image_files: Default::default(),
             ext,
             ext_manifest: ExtManifest::default(),
@@ -2361,210 +2293,6 @@ impl Workspace {
             .map_or_else(Default::default, |c| (c.notes.clone(), c.tags.clone()))
     }
 
-    /// Where the `query` blocks of the editors read the vault's notes. A change of the file
-    /// list or of a loaded note starts a scan off the UI thread; until it ends the blocks
-    /// read the notes of the last scan, with the text of the open editors over them.
-    fn query_provider(&mut self, cx: &mut Context<Self>) -> QueryProvider {
-        let v = self.vault.read(cx);
-        let key = (v.tree_rev, v.recent.first().map(|r| r.id), v.content_rev());
-        if self.query.key != Some(key) {
-            self.query.key = Some(key);
-            self.start_query_scan(cx);
-        }
-        self.overlay_open_editors(cx);
-        let q = &self.query;
-        let (rev, notes) = (q.rev, q.merged.clone());
-        let truncated = Unread {
-            notes: q.truncated,
-            files: q.files.truncated,
-        };
-        Rc::new(move || QueryData {
-            rev,
-            notes: notes.clone(),
-            truncated,
-        })
-    }
-
-    /// Reads the notes of the vault on the background executor. The loaded notes are
-    /// copied first, so the scan sees one moment of the vault.
-    fn start_query_scan(&mut self, cx: &mut Context<Self>) {
-        let v = self.vault.read(cx);
-        let (root, files) = (PathBuf::from(&v.path), v.files.clone());
-        let loaded: HashMap<String, SharedString> = v
-            .notes
-            .iter()
-            .filter_map(|(path, body)| match body {
-                NoteBody::Text(t, _) => Some((path.clone(), t.clone())),
-                _ => None,
-            })
-            .collect();
-        if self.query.scan_gen == 0 {
-            let mut first: Vec<_> = loaded
-                .iter()
-                .filter(|(p, _)| is_note_path(p))
-                .take(32)
-                .map(|(p, t)| rnote_core::QueryNote::read(p, t))
-                .collect();
-            first.sort_by(|a, b| a.path.cmp(&b.path));
-            self.set_query_base(first, None, file_rows::FileRows::default());
-        }
-        self.query.scan_gen += 1;
-        let scan_gen = self.query.scan_gen;
-        let read = cx.background_executor().spawn(async move {
-            let rows = file_rows::FileRows::scan(&root, &files, file_rows::FILE_SCAN);
-            (
-                scan_query_notes(&root, &files, &loaded, QUERY_SCAN_NOTES),
-                rows,
-            )
-        });
-        self.query.scan = Some(cx.spawn(async move |this, cx| {
-            let ((notes, truncated), files) = read.await;
-            this.update(cx, |this, cx| {
-                if this.query.scan_gen != scan_gen {
-                    return;
-                }
-                this.query.scan = None;
-                this.set_query_base(notes, truncated, files);
-                this.overlay_open_editors(cx);
-                this.redraw_query_blocks(cx);
-            })
-            .ok();
-        }));
-    }
-
-    fn redraw_query_blocks(&self, cx: &mut Context<Self>) {
-        for ed in self.eds.open.values() {
-            ed.view.update(cx, |_, cx| cx.notify());
-        }
-        cx.notify();
-    }
-
-    fn set_query_base(
-        &mut self,
-        notes: Vec<rnote_core::QueryNote>,
-        truncated: Option<usize>,
-        files: file_rows::FileRows,
-    ) {
-        let q = &mut self.query;
-        q.base = Rc::new(notes);
-        q.truncated = truncated;
-        q.stamp = None;
-        q.diffs.clear();
-        q.files = files;
-        (q.merged, q.file_notes) = q.files.join(q.base.clone());
-        q.rev += 1;
-    }
-
-    /// Puts the notes of the open editors over the scanned notes, so an edit that is not
-    /// saved yet shows in the tables. An editor is read again only after it changed, off the
-    /// UI thread because a parse of a long note is slower than a frame. Until the read ends
-    /// the tables keep the editor's last note.
-    fn overlay_open_editors(&mut self, cx: &mut Context<Self>) -> bool {
-        let v = self.vault.read(cx);
-        let mut stamp = 0u64;
-        let mut open = Vec::new();
-        for ed in self.eds.open.values() {
-            let path = &ed.key.1;
-            if ed.orphan || ed.gone.is_some() || !is_note_path(path) || !v.has_note(path) {
-                continue;
-            }
-            let gen_ = ed.view.read(cx).edit_gen();
-            let mut h = DefaultHasher::new();
-            (&ed.key, ed.view.entity_id(), gen_).hash(&mut h);
-            stamp = stamp.wrapping_add(h.finish());
-            open.push((ed.key.clone(), gen_, ed.view.clone()));
-        }
-        if self.query.stamp == Some(stamp) {
-            return false;
-        }
-        let q = &mut self.query;
-        q.live.retain(|k, (id, ..)| {
-            open.iter()
-                .any(|(o, _, view)| o == k && view.entity_id() == *id)
-        });
-        let changed: Vec<_> = open
-            .iter()
-            .filter(|(key, gen_, _)| q.live.get(key).is_none_or(|(_, g, _)| g != gen_))
-            .cloned()
-            .collect();
-        q.stamp = changed.is_empty().then_some(stamp);
-        if !changed.is_empty() && q.live_read.is_none() {
-            self.start_live_read(changed, cx);
-        }
-        let q = &mut self.query;
-        let mut diffs = Vec::new();
-        for (key, ..) in &open {
-            let Some((_, _, note)) = q.live.get(key) else {
-                continue;
-            };
-            let in_base = q
-                .base
-                .binary_search_by(|n| n.path.as_str().cmp(&note.path))
-                .ok()
-                .map(|i| &q.base[i]);
-            if in_base != Some(note)
-                && !diffs
-                    .iter()
-                    .any(|d: &rnote_core::QueryNote| d.path == note.path)
-            {
-                diffs.push(note.clone());
-            }
-        }
-        if diffs == q.diffs {
-            return false;
-        }
-        let notes = if diffs.is_empty() {
-            q.base.clone()
-        } else {
-            let mut all: Vec<_> = q
-                .base
-                .iter()
-                .filter(|n| !diffs.iter().any(|d| d.path == n.path))
-                .cloned()
-                .collect();
-            all.extend(diffs.iter().cloned());
-            Rc::new(all)
-        };
-        (q.merged, q.file_notes) = q.files.join(notes);
-        q.diffs = diffs;
-        q.rev += 1;
-        true
-    }
-
-    /// Parses the text of the `changed` editors on the background executor.
-    fn start_live_read(
-        &mut self,
-        changed: Vec<(EdKey, u64, Entity<EditorView>)>,
-        cx: &mut Context<Self>,
-    ) {
-        let texts: Vec<_> = changed
-            .into_iter()
-            .map(|(key, gen_, view)| (key, gen_, view.entity_id(), view.read(cx).text()))
-            .collect();
-        let read = cx.background_executor().spawn(async move {
-            texts
-                .into_iter()
-                .map(|(key, gen_, id, text)| {
-                    let note = rnote_core::QueryNote::read(&key.1, &text);
-                    (key, gen_, id, note)
-                })
-                .collect::<Vec<_>>()
-        });
-        self.query.live_read = Some(cx.spawn(async move |this, cx| {
-            let notes = read.await;
-            this.update(cx, |this, cx| {
-                this.query.live_read = None;
-                for (key, gen_, id, note) in notes {
-                    this.query.live.insert(key, (id, gen_, note));
-                }
-                if this.overlay_open_editors(cx) {
-                    this.redraw_query_blocks(cx);
-                }
-            })
-            .ok();
-        }));
-    }
-
     /// The names of the `command`s.
     pub fn ext_commands(&self) -> &[String] {
         &self.ext_manifest.commands
@@ -3347,7 +3075,7 @@ impl Workspace {
                 return;
             };
             this.report_typing(&view, cx);
-            if this.overlay_open_editors(cx) {
+            if this.query_shown() && this.overlay_open_editors(cx) {
                 cx.notify();
             }
             let e = view.read(cx);
@@ -6250,6 +5978,7 @@ impl Render for Workspace {
             .flat_map(|v| v.tabs.iter().map(move |t| (v.id, t.clone())))
             .collect();
         self.sweep_secrets(cx);
+        self.follow_part_query(cx);
         self.sweep(&open, cx);
         self.sync_surfaces(&open, cx);
         let eds = &self.eds;
