@@ -221,10 +221,13 @@ impl Vault {
     fn renamed_folder(&self, job: &Job) -> Option<String> {
         let sealed = job.swap.as_ref()?.sealed;
         let path = &job.paths[0];
-        if parent(&self.full_any(path).ok()?).is_dir() {
+        let names = [TMP_PREFIX, MOVE_PREFIX].map(|p| format!("{p}{sealed}"));
+        // Another folder or a link can have the old name now, so only the files count.
+        if let Ok(full) = self.full(path)
+            && names.iter().any(|n| parent(&full).join(n).exists())
+        {
             return None;
         }
-        let names = [TMP_PREFIX, MOVE_PREFIX].map(|p| format!("{p}{sealed}"));
         let file = vault::named_files(&self.root, |n| names.iter().any(|w| w == n)).pop()?;
         let dir = parent(&file).strip_prefix(&self.root).ok()?;
         dir.join(name_of(path)).to_str().map(str::to_owned)
@@ -253,8 +256,11 @@ impl Vault {
         let committed = self.data.join("purging.json");
         let pending = self.data.join("sealing.json");
         let purging = committed.try_exists()?;
-        // A link or a file can now stand where the folder was.
-        let lost = purging && self.full(&job.paths[0]).is_err();
+        // A link or a file stands where the folder was, and no file of this job is left.
+        let lost = self.full(&job.paths[0]).is_err();
+        if lost && !purging {
+            return self.clear_marker();
+        }
         if let (Some(Swap { base, sealed }), [path, ..]) = (&job.swap, &job.paths[..])
             && !lost
         {

@@ -2385,28 +2385,38 @@ fn a_lock_keeps_the_records_of_other_notes_that_started_with_the_same_text() {
 #[test]
 fn a_moved_folder_never_blocks_the_next_lock_and_leaves_no_clear_text() {
     for stop in 1..=9 {
-        for gone in [false, true] {
+        for then in ["gone", "moved", "linked", "replaced"] {
+            let gone = then == "gone";
             let t = T::new(&[("sub/a.md", "age"), ("b.md", "two")]);
             crash_on(&t, "sub/a.md", stop);
             if gone {
                 fs::remove_dir_all(t.path("sub")).unwrap();
             } else {
                 fs::rename(t.path("sub"), t.path("new")).unwrap();
+                match then {
+                    "linked" => std::os::unix::fs::symlink(t.path("new"), t.path("sub")).unwrap(),
+                    "replaced" => fs::create_dir(t.path("sub")).unwrap(),
+                    _ => {}
+                }
             }
             let t = t.reopen();
             let (clear, sealed) = (t.path("new/a.md"), t.path("new/a.md.enc"));
-            assert_eq!(clear.exists() || sealed.exists(), !gone, "step {stop}");
-            assert!(!(clear.exists() && sealed.exists()), "step {stop}");
+            assert_eq!(
+                clear.exists() || sealed.exists(),
+                !gone,
+                "step {stop} {then}"
+            );
+            assert!(!(clear.exists() && sealed.exists()), "step {stop} {then}");
             for entry in fs::read_dir(t.path("new")).into_iter().flatten() {
                 let name = entry.unwrap().file_name();
                 assert!(
                     name == "a.md" || name == "a.md.enc",
-                    "{name:?} at step {stop}"
+                    "{name:?} at step {stop} {then}"
                 );
             }
             t.v.pass_quick().unwrap();
             if sealed.exists() {
-                assert!(!t.v.store.has(&hash(b"age")), "step {stop}");
+                assert!(!t.v.store.has(&hash(b"age")), "step {stop} {then}");
                 assert!(t.v.index.file("sub/a.md").unwrap().is_none());
                 assert!(t.v.history.list(Some("sub/a.md"), 9).unwrap().is_empty());
             }
