@@ -2,7 +2,9 @@
 //! binaries on it, prints each number against its limit and exits 1 on a miss.
 //!
 //! With `--app` it also runs the app in its bench mode on macOS: start time, memory,
-//! idle CPU, key to drawn frame and an agent edit of the open note.
+//! idle CPU, key to drawn frame and an agent edit of the open note. Then come cases with
+//! no limit: keys with the right panel, blocks, a secret part or agent marks, saves and
+//! peak memory.
 //!
 //! `cargo run --release -p rnote-bench -- --notes 100000 [--idle-secs 10] [--clients 32] [--app] [--slow-machine]`
 
@@ -28,6 +30,9 @@ const SLOW_MACHINE: f64 = 10.0;
 const LONG_NOTE: &str = "long.md";
 const PLOT_NOTE: &str = "plots.md";
 const LONG_LINES: usize = 10_000;
+/// The notes of the cases with no limit, written after the checks.
+const BLOCKS_NOTE: &str = "blocks.md";
+const SECRET_NOTE: &str = "secret.md";
 
 struct Args {
     notes: usize,
@@ -99,6 +104,37 @@ struct Check {
     unit: &'static str,
 }
 
+/// Measured numbers with no limit yet, or why the case has none. It never fails the run.
+struct Row {
+    name: &'static str,
+    /// The note that the case used.
+    note: &'static str,
+    unit: &'static str,
+    got: Result<Vec<f64>, String>,
+}
+
+impl Row {
+    fn print(&self) {
+        let head = format!("{:<28}", self.name);
+        let tail = format!("{:<2}  {:<10} no limit", self.unit, self.note);
+        match &self.got {
+            Ok(v) if v.len() == 1 => println!("{head} {:>8} {:>8} {:>8.2}{tail}", "", "", v[0]),
+            Ok(v) if !v.is_empty() => {
+                let mut v = v.clone();
+                v.sort_by(f64::total_cmp);
+                println!(
+                    "{head} {:>8.2} {:>8.2} {:>8.2}{tail}",
+                    pct(&v, 0.5),
+                    pct(&v, 0.95),
+                    v[v.len() - 1]
+                );
+            }
+            Ok(_) => println!("{head} ERROR: no number  {:<10} no limit", self.note),
+            Err(e) => println!("{head} ERROR: {e}  {:<10} no limit", self.note),
+        }
+    }
+}
+
 /// Builds the engine, `rnote-mcp` and with `app` the app, with this
 /// program's profile, next to it.
 fn build_bins(app: bool) -> (PathBuf, PathBuf) {
@@ -143,13 +179,13 @@ fn cpu_ns(pid: u32) -> u64 {
 }
 
 #[cfg(target_os = "macos")]
-fn rusage(pid: u32) -> libc::rusage_info_v2 {
-    let mut r: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
+fn rusage(pid: u32) -> libc::rusage_info_v4 {
+    let mut r: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
     let rc = unsafe {
         libc::proc_pid_rusage(
             pid as i32,
-            libc::RUSAGE_INFO_V2,
-            (&mut r as *mut libc::rusage_info_v2).cast(),
+            libc::RUSAGE_INFO_V4,
+            (&mut r as *mut libc::rusage_info_v4).cast(),
         )
     };
     assert_eq!(rc, 0, "proc_pid_rusage {pid}");
@@ -337,7 +373,7 @@ async fn agent(env: &Env, i: usize, note: &str) -> Result<(u64, u64), String> {
     Ok(mem)
 }
 
-async fn run(a: &Args, env: std::sync::Arc<Env>) -> Vec<Check> {
+async fn run(a: &Args, env: std::sync::Arc<Env>, rows: &mut Vec<Row>) -> Vec<Check> {
     let mut checks = Vec::new();
 
     let t = Instant::now();
@@ -345,10 +381,17 @@ async fn run(a: &Args, env: std::sync::Arc<Env>) -> Vec<Check> {
     let mut c = connect(&e.sock).await;
     open(&mut c, &env.vault).await;
     wait_hashed(&mut c).await;
+    let first = t.elapsed();
     println!(
         "first open, index and hash pass: {:.1} s",
-        t.elapsed().as_secs_f64()
+        first.as_secs_f64()
     );
+    rows.push(Row {
+        name: "first index and hash pass",
+        note: "all notes",
+        unit: "ms",
+        got: Ok(vec![first.as_secs_f64() * 1000.0]),
+    });
     stop(e, &mut c).await;
 
     // Start with a saved index: spawn to the first answered vault request.
@@ -504,8 +547,13 @@ fn main() {
         std::fs::create_dir(&env.vault).unwrap();
         rnote_bench::gen_vault(&env.vault, a.notes).unwrap();
     }
+    // A run before this one in the same `--dir` may have left them.
+    for note in [BLOCKS_NOTE, SECRET_NOTE] {
+        let _ = std::fs::remove_file(env.vault.join(note));
+    }
     let long = env.vault.join(LONG_NOTE);
-    if a.app && !long.exists() {
+    // The agent smoke needs the line that the run before this one replaced.
+    if a.app {
         std::fs::write(&long, rnote_bench::long_note(LONG_LINES)).unwrap();
     }
     if a.marks > 0 {
@@ -523,9 +571,10 @@ fn main() {
         .build()
         .unwrap();
     let env = std::sync::Arc::new(env);
-    let mut checks = rt.block_on(run(&a, env.clone()));
+    let mut rows = Vec::new();
+    let mut checks = rt.block_on(run(&a, env.clone(), &mut rows));
     if a.app {
-        checks.extend(app::run(&a, &env, &rt));
+        checks.extend(app::run(&a, &env, &rt, &mut rows));
     }
 
     let mut missed = 0;
@@ -542,6 +591,13 @@ fn main() {
             c.unit,
             if ok { "ok" } else { "MISS" }
         );
+    }
+    println!(
+        "\n{:<28} {:>8} {:>8} {:>8}    {:<10} result",
+        "measured", "p50", "p95", "max", "note"
+    );
+    for r in &rows {
+        r.print();
     }
     std::process::exit(i32::from(missed > 0));
 }

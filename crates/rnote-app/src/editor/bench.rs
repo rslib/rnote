@@ -1,6 +1,38 @@
 use gpui_kit::{App, Entity, Keystroke, Window};
 
-use super::EditorView;
+use super::custom_blocks::RenderedBlock;
+use super::{EditorView, MarginKind, Overlay};
+
+/// What the last frame of an editor drew.
+#[derive(Debug, Default)]
+pub struct Drawn {
+    pub equations: usize,
+    /// `query` tables with rows.
+    pub tables: usize,
+    /// Closed secret parts.
+    pub parts: usize,
+    /// Margin marks of agent edits.
+    pub changes: usize,
+}
+
+pub fn drawn(view: &EditorView) -> Drawn {
+    let mut out = Drawn::default();
+    for o in &view.frame.overlays {
+        match o {
+            Overlay::Math { .. } => out.equations += 1,
+            Overlay::Part { .. } => out.parts += 1,
+            Overlay::CustomBlock {
+                block: RenderedBlock::Table { rows, .. },
+                ..
+            } if !rows.is_empty() => out.tables += 1,
+            _ => {}
+        }
+    }
+    let shapes = view.margin_shapes();
+    let change = |ix: usize| view.margin_marks[ix].kind == MarginKind::Change;
+    out.changes = shapes.iter().filter(|s| change(s.ix)).count();
+    out
+}
 
 /// Sends one key, such as "a" or "cmd-z", to `view` through `Window::dispatch_keystroke`,
 /// as a typed key would arrive. It does not draw: the caller times

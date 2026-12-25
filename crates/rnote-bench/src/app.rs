@@ -1,8 +1,14 @@
 //! `--app`: runs the app in its bench mode on the vault with the note of the run open, reads
-//! its memory and idle CPU from outside and drives `rnote-mcp` for the agent smoke.
+//! its memory and idle CPU from outside and drives `rnote-mcp` for the agent smoke and
+//! the case with unseen agent edits.
 
 #[cfg(not(target_os = "macos"))]
-pub fn run(_: &crate::Args, _: &crate::Env, _: &tokio::runtime::Runtime) -> Vec<crate::Check> {
+pub fn run(
+    _: &crate::Args,
+    _: &crate::Env,
+    _: &tokio::runtime::Runtime,
+    _: &mut Vec<crate::Row>,
+) -> Vec<crate::Check> {
     println!("\napp bench: skipped, it runs on macOS only");
     Vec::new()
 }
@@ -20,10 +26,18 @@ mod mac {
 
     use serde_json::{Value, json};
 
-    use crate::{Args, Check, Env, call, cpu_ns, rss, rusage, start_mcp};
+    use crate::{
+        Args, BLOCKS_NOTE, Check, Env, LONG_LINES, Row, SECRET_NOTE, call, cpu_ns, rss, rusage,
+        start_mcp,
+    };
 
     /// The longest the app may take to print its next line.
     const LINE_WAIT: Duration = Duration::from_secs(120);
+    /// The lines that the agent edits before the keys with unseen edits.
+    const AGENT_LINES: [usize; 3] = [5000, 5100, 5200];
+    /// The saves whose CPU time is read, and for how long after each.
+    const CPU_SAVES: usize = 4;
+    const CPU_SPAN: Duration = Duration::from_secs(2);
 
     /// The app's state file with the vault as the last one and the long note open,
     /// in the shape of `rnote-app`'s `AppState`.
@@ -79,6 +93,30 @@ mod mac {
                 }
             }
         }
+
+        fn send(&mut self, line: &str) -> Result<(), String> {
+            let stdin = self.stdin.as_mut().ok_or("no app stdin")?;
+            writeln!(stdin, "{line}").map_err(|e| e.to_string())
+        }
+
+        /// Runs one case in the app and gives its times in ms.
+        fn case(&mut self, line: &str) -> Result<Vec<f64>, String> {
+            self.send(line)?;
+            let (_, out) = self.expect("case")?;
+            let out: Value = serde_json::from_str(&out).map_err(|e| e.to_string())?;
+            match (&out["error"], &out["ms"]) {
+                (Value::String(e), _) => Err(e.clone()),
+                (_, Value::Array(ms)) => Ok(ms.iter().filter_map(Value::as_f64).collect()),
+                _ => Err(format!("the app answered {out}")),
+            }
+        }
+
+        fn running(&mut self) -> Result<u32, String> {
+            match self.child.try_wait() {
+                Ok(None) => Ok(self.child.id()),
+                r => Err(format!("the app stopped: {r:?}")),
+            }
+        }
     }
 
     fn check(name: &'static str, value: f64, limit: f64, unit: &'static str) -> Check {
@@ -90,8 +128,89 @@ mod mac {
         }
     }
 
-    pub fn run(a: &Args, env: &Env, rt: &tokio::runtime::Runtime) -> Vec<Check> {
-        match measure(a, env, rt) {
+    /// Makes one agent edit in each of `AGENT_LINES` and times the keys after them.
+    fn marks(
+        app: &mut App,
+        a: &Args,
+        env: &Env,
+        rt: &tokio::runtime::Runtime,
+    ) -> Result<Vec<f64>, String> {
+        app.case("settle")?;
+        rt.block_on(async {
+            let agent = start_mcp(env, "bench-app").await?.0;
+            for i in AGENT_LINES {
+                let read = call(&agent, "read", json!({ "path": a.note() })).await?;
+                let old = format!("Line {i} of a long note");
+                let edit = json!({
+                    "path": a.note(),
+                    "base": read["hash"],
+                    "old": old,
+                    "new": format!("Agent {old}"),
+                    "reason": "app bench",
+                });
+                call(&agent, "edit", edit).await?;
+            }
+            agent.cancel().await.map_err(|e| e.to_string())
+        })?;
+        app.case(&format!("marks {}", AGENT_LINES.len()))
+    }
+
+    /// The app's CPU time in ms over `CPU_SPAN` after each of `CPU_SAVES` saves.
+    fn save_cpu(app: &mut App) -> Result<Vec<f64>, String> {
+        let mut out = Vec::new();
+        for _ in 0..CPU_SAVES {
+            app.case("save-once")?;
+            let before = cpu_ns(app.running()?);
+            std::thread::sleep(CPU_SPAN);
+            out.push((cpu_ns(app.running()?) - before) as f64 / 1e6);
+        }
+        Ok(out)
+    }
+
+    /// The cases with no limit, in an app that has done its checks.
+    fn cases(app: &mut App, a: &Args, env: &Env, rt: &tokio::runtime::Runtime) -> Vec<Row> {
+        let t = Instant::now();
+        let mut rows = Vec::new();
+        let mut row = |name, note, unit, got| {
+            rows.push(Row {
+                name,
+                note,
+                unit,
+                got,
+            })
+        };
+        let note = |name: &str, text: String| {
+            std::fs::write(env.vault.join(name), text).map_err(|e| e.to_string())
+        };
+        let blocks = note(BLOCKS_NOTE, rnote_bench::blocks_note());
+        let secret = note(SECRET_NOTE, rnote_bench::secret_note(LONG_LINES));
+        row("app key, panel open", a.note(), "ms", app.case("panel"));
+        let got = blocks.and_then(|()| app.case(&format!("blocks {BLOCKS_NOTE}")));
+        row("app key, math and tables", BLOCKS_NOTE, "ms", got);
+        let got = secret.and_then(|()| app.case(&format!("secret {SECRET_NOTE}")));
+        row("app key, secret part", SECRET_NOTE, "ms", got);
+        let got = marks(app, a, env, rt);
+        row("app key, unseen agent edits", a.note(), "ms", got);
+        row("app save to clean", a.note(), "ms", app.case("save"));
+        row("app CPU, 2 s after a save", a.note(), "ms", save_cpu(app));
+        let peak = app
+            .running()
+            .map(|pid| vec![rusage(pid).ri_lifetime_max_phys_footprint as f64 / 1e6]);
+        row("app peak footprint", "all notes", "MB", peak);
+        println!(
+            "app cases with no limit: {:.1} s",
+            t.elapsed().as_secs_f64()
+        );
+        rows
+    }
+
+    pub fn run(
+        a: &Args,
+        env: &Env,
+        rt: &tokio::runtime::Runtime,
+        rows: &mut Vec<Row>,
+    ) -> Vec<Check> {
+        match measure(a, env, rt, rows) {
             Ok(c) => c,
             Err(e) => {
                 eprintln!("app bench failed: {e}");
@@ -100,7 +219,12 @@ mod mac {
         }
     }
 
-    fn measure(a: &Args, env: &Env, rt: &tokio::runtime::Runtime) -> Result<Vec<Check>, String> {
+    fn measure(
+        a: &Args,
+        env: &Env,
+        rt: &tokio::runtime::Runtime,
+        rows: &mut Vec<Row>,
+    ) -> Result<Vec<Check>, String> {
         let app = env.engine.with_file_name("rnote");
         let vault = env.vault.to_str().ok_or("the vault path is not UTF-8")?;
         std::fs::write(
@@ -193,8 +317,7 @@ mod mac {
             .as_str()
             .ok_or("read gave no hash")?
             .to_string();
-        let stdin = app.stdin.as_mut().ok_or("no app stdin")?;
-        writeln!(stdin, "agent").map_err(|e| e.to_string())?;
+        app.send("agent")?;
         app.expect("local")?;
         rt.block_on(call(
             &agent,
@@ -212,8 +335,12 @@ mod mac {
         println!("agent edit in Recent after {recent} ms, then {outcome} ms");
         rt.block_on(agent.cancel()).map_err(|e| e.to_string())?;
 
+        app.expect("report")?;
+        rows.extend(cases(&mut app, a, env, rt));
+        // A case that took the app down shows in its row and does not fail the run.
+        let alive = app.running().is_ok() && app.send("end").is_ok();
         let status = app.child.wait().map_err(|e| e.to_string())?;
-        if !status.success() {
+        if alive && !status.success() {
             return Err(format!("the app bench run failed: {status}"));
         }
         let r: Value = std::fs::read(&report)
