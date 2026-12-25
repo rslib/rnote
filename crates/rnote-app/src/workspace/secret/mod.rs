@@ -634,6 +634,17 @@ impl Workspace {
                 *path = next;
             }
         }
+        let parts = self.secrets.part.iter_mut();
+        let paths = parts
+            .chain(self.secrets.closing_parts.values_mut())
+            .map(|p| &mut p.key.1)
+            .chain(self.secrets.part_prompt.iter_mut().map(|a| &mut a.path))
+            .chain(self.secrets.reopening.iter_mut().map(|r| &mut r.key.1));
+        for path in paths {
+            if let Some(next) = layout::renamed(path, from, to) {
+                *path = next;
+            }
+        }
         for ((pane, path), note) in std::mem::take(&mut self.secrets.open) {
             let next = layout::renamed(&path, from, to).unwrap_or(path);
             if let Some(old) = self.secrets.open.insert((pane, next.clone()), note) {

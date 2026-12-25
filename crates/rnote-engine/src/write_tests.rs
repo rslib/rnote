@@ -2561,6 +2561,27 @@ fn make_secret_replays_a_crash_between_write_and_purge() {
     }
 }
 
+#[test]
+fn a_link_in_place_of_the_note_ends_a_stopped_part() {
+    let t = T::new(&[("a.md", "old"), ("b.md", "other")]);
+    let note = format!("```secret\n{ARMOR}```");
+    crate::write::seal::STOP.set(1);
+    let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        t.v.seal_part("a.md", t.h("a.md"), &note, &Who::app())
+    }));
+    crate::write::seal::STOP.set(0);
+    assert!(crash.is_err());
+    let marker = t._dir.path().join("data/sealing.json");
+    assert!(marker.exists());
+    fs::remove_file(t.path("a.md")).unwrap();
+    std::os::unix::fs::symlink(t.path("b.md"), t.path("a.md")).unwrap();
+    let t = t.reopen();
+    assert!(!marker.exists());
+    assert_eq!(t.text("b.md"), "other");
+    t.v.write("b.md", t.h("b.md"), b"next", &Who::app())
+        .unwrap();
+}
+
 fn assert_data_omits(t: &T, rare: &str) {
     let mut dirs = vec![t._dir.path().join("data")];
     while let Some(dir) = dirs.pop() {

@@ -20,6 +20,7 @@ mod table;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -131,6 +132,9 @@ const FOLD_W: f32 = 16.0;
 const FOLD_GAP: f32 = 4.0;
 /// The gap between a folded heading's text and its `...`, in px.
 const FOLD_DOTS_GAP: f32 = 6.0;
+/// The height of the row over the text of an open part, in px.
+pub(crate) const PART_BAR: u32 = 32;
+
 /// The gap between the language tag and `Copy` over a code block, in px.
 const CODE_TAG_GAP: f32 = 10.0;
 
@@ -378,6 +382,8 @@ struct Frame {
     overlays: Vec<Overlay>,
 }
 
+type Ranges = Rc<[Range<usize>]>;
+
 /// The source editor of one note.
 pub struct EditorView {
     editor: Editor,
@@ -492,6 +498,10 @@ pub struct EditorView {
     new_part: Option<usize>,
     pub(crate) make_line: Option<(usize, u32, Decor)>,
     part_lines: HashMap<usize, Range<usize>>,
+    parts: RefCell<Option<(u64, Ranges)>>,
+    last_head: usize,
+    /// The top and the bottom of the caret of the live part, which this view must show.
+    show_part: Option<(Pixels, Pixels)>,
     source_mode: bool,
     blocks: BlockRegistry,
     highlights: Option<(Highlights, u64)>,
@@ -626,6 +636,9 @@ impl EditorView {
             new_part: None,
             make_line: None,
             part_lines: HashMap::new(),
+            parts: RefCell::default(),
+            last_head: 0,
+            show_part: None,
             source_mode: false,
             blocks: BlockRegistry::editor(),
             highlights: None,
@@ -2031,9 +2044,9 @@ impl EditorView {
                         .starts_with("```secret")
                 })
             {
-                for p in rnote_core::secret_parts(&self.text()) {
+                for range in self.parse_parts().iter().cloned() {
                     self.part_lines
-                        .insert(self.editor.buffer().byte_to_line(p.range.start), p.range);
+                        .insert(self.editor.buffer().byte_to_line(range.start), range);
                 }
             }
         }
@@ -2055,6 +2068,9 @@ impl EditorView {
         let min_line = self.first_visible_line();
         self.top_line = self.top_line.max(min_line).min(count.saturating_sub(1));
         let view_h = bounds.size.height;
+        if self.inside_part {
+            (self.top_line, self.offset) = (min_line, px(0.));
+        }
 
         while self.offset < px(0.0) && self.top_line > min_line {
             self.top_line -= 1;
@@ -2085,8 +2101,15 @@ impl EditorView {
             self.offset = px(0.0);
         }
 
-        if std::mem::take(&mut self.autoscroll) {
+        if !self.inside_part && std::mem::take(&mut self.autoscroll) {
             self.scroll_to_caret(view_h, window);
+        }
+        if let Some((top, bottom)) = self.show_part.take()
+            && let Some((at, _)) = self.part_room
+            && let Some(first) = self.part_lines.iter().find(|(_, r)| r.start == at)
+            && let Some(r) = self.verbatim_range(*first.0)
+        {
+            self.scroll_to_span(r.end - 1, top, bottom, view_h, window);
         }
 
         let mut lines = Vec::new();
@@ -2235,6 +2258,43 @@ impl EditorView {
         let laid = self.laid(c, window);
         let caret_top = laid.position_at(head - c_start, self.upstream).y;
         let caret_bottom = caret_top + laid.row_h;
+        self.scroll_to_span(c, caret_top, caret_bottom, view_h, window);
+    }
+
+    /// The height of the text of an open part and, after a move or an edit, where its caret
+    /// stands under the top of the part.
+    fn measure_part(&mut self, window: &Window) -> (Pixels, Option<(Pixels, Pixels)>) {
+        let row = Bounds::new(point(px(0.), px(0.)), size(self.wrap_width, px(1.)));
+        self.layout(row, window);
+        let head = self.head();
+        let c = self.editor.buffer().byte_to_line(head);
+        let (mut height, mut top) = (px(0.), px(0.));
+        for ix in 0..self.editor.buffer().line_count() {
+            if ix == c {
+                top = height;
+            }
+            height += self.line_h(ix, window);
+        }
+        let caret = std::mem::take(&mut self.autoscroll).then(|| {
+            let laid = self.laid(c, window);
+            let start = self.editor.buffer().line_to_byte(c);
+            let y = laid.position_at(head - start, self.upstream).y;
+            let top = px(PART_BAR as f32) + top + y;
+            (top, top + laid.row_h)
+        });
+        (height, caret)
+    }
+
+    /// Scrolls until the span from `caret_top` to `caret_bottom` of line `c` shows.
+    fn scroll_to_span(
+        &mut self,
+        c: usize,
+        caret_top: Pixels,
+        caret_bottom: Pixels,
+        view_h: Pixels,
+        window: &Window,
+    ) {
+        let min_line = self.first_visible_line();
         if c < self.top_line || (c == self.top_line && caret_top < self.offset) {
             self.top_line = c;
             self.offset = if c == min_line {
@@ -2506,6 +2566,7 @@ impl EditorView {
         self.text_changed();
         self.upstream = false;
         self.map_marks(edits);
+        self.last_head = self.head();
         self.clear_edited_marks(edits);
         self.clamp_selections();
         self.reveal_caret();
@@ -2522,6 +2583,7 @@ impl EditorView {
     /// A move leaves an IME composition open: only the input handler ends it, with a
     /// commit, an unmark or an edit over the marked text.
     fn after_move(&mut self, cx: &mut Context<Self>) {
+        self.skip_parts();
         self.reveal_caret();
         self.refresh_completion(false);
         self.upstream = false;
@@ -2598,17 +2660,59 @@ impl EditorView {
         out
     }
 
-    fn part_ranges(&self) -> Vec<Range<usize>> {
+    pub(crate) fn has_parts(&self) -> bool {
+        !self.part_lines.is_empty()
+    }
+
+    fn part_ranges(&self) -> Ranges {
         if self.part_lines.is_empty() {
-            vec![]
-        } else if self.verbatim.is_none() {
-            rnote_core::secret_parts(&self.text())
+            Rc::default()
+        } else {
+            self.parse_parts()
+        }
+    }
+
+    /// The secret parts of the text, read once per edit.
+    fn parse_parts(&self) -> Ranges {
+        let mut parts = self.parts.borrow_mut();
+        if parts.as_ref().is_none_or(|(at, _)| *at != self.edit_gen) {
+            let found = rnote_core::secret_parts(&self.text())
                 .into_iter()
                 .map(|p| p.range)
-                .collect()
-        } else {
-            self.part_lines.values().cloned().collect()
+                .collect();
+            *parts = Some((self.edit_gen, found));
         }
+        parts.as_ref().map(|(_, p)| p.clone()).unwrap_or_default()
+    }
+
+    /// Moves a caret off the hidden lines of a closed part, on to its far side.
+    fn skip_parts(&mut self) {
+        let head = self.head();
+        let was = std::mem::replace(&mut self.last_head, head);
+        let parts = self.part_ranges();
+        let hides = |at: usize| parts.iter().find(|r| r.start < at && at < r.end);
+        if !self
+            .editor
+            .selections()
+            .iter()
+            .any(|s| hides(s.head).is_some())
+        {
+            return;
+        }
+        let list = self
+            .editor
+            .selections()
+            .iter()
+            .map(|s| match hides(s.head) {
+                Some(r) => {
+                    let to = if was <= r.start { r.end } else { r.start };
+                    Selection::new(if s.is_empty() { to } else { s.anchor }, to)
+                }
+                None => *s,
+            })
+            .collect();
+        self.editor.set_selections(Selections::new(list));
+        self.last_head = self.head();
     }
 
     /// The caret when it stands right before or right after a secret part, and which.
@@ -2644,9 +2748,19 @@ impl EditorView {
     ) -> Option<Vec<Replace>> {
         if !self.part_lines.is_empty() {
             let cuts = |part: &Range<usize>| {
-                plan.iter().any(|(r, _)| {
+                plan.iter().any(|(r, len)| {
                     let covers = r.start <= part.start && part.end <= r.end;
-                    !covers && r.start <= part.end && part.start <= r.end
+                    let text = self.editor.buffer();
+                    let whole_lines = *len == 0
+                        && if r.end <= part.start {
+                            r.start == 0
+                                || text.slice(r.start - 1..r.start).as_deref() == Some("\n")
+                        } else {
+                            r.start >= part.end
+                                && (r.end == text.len()
+                                    || text.slice(r.end..r.end + 1).as_deref() == Some("\n"))
+                        };
+                    !covers && !whole_lines && r.start <= part.end && part.start <= r.end
                 })
             };
             if self.part_ranges().iter().any(cuts) {
@@ -3866,6 +3980,9 @@ impl EditorView {
     }
 
     fn on_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.inside_part {
+            return;
+        }
         let d = e.delta.pixel_delta(self.style.body_line_height());
         self.offset -= d.y;
         self.hover_at(None, false, cx);
@@ -4825,20 +4942,16 @@ impl Render for EditorView {
                     move |bounds, window, cx| {
                         let width = view.read(cx).wrap_width.min(bounds.size.width);
                         if let Some(child) = view.read(cx).live_part.clone() {
-                            let height = child.update(cx, |e, cx| {
+                            let (height, caret) = child.update(cx, |e, cx| {
                                 e.set_wrap_width((width - px(18.)).max(px(1.)), cx);
-                                e.layout(
-                                    Bounds::new(point(px(0.), px(0.)), size(e.wrap_width, px(1.))),
-                                    window,
-                                );
-                                (0..e.editor.buffer().line_count())
-                                    .map(|i| f32::from(e.line_h(i, window)))
-                                    .sum::<f32>()
-                                    .ceil() as u32
+                                e.measure_part(window)
                             });
                             view.update(cx, |e, _| {
                                 if let Some((_, h)) = &mut e.part_room {
-                                    *h = height + 50;
+                                    *h = f32::from(height).ceil() as u32 + PART_BAR + 18;
+                                }
+                                if caret.is_some() {
+                                    e.show_part = caret;
                                 }
                             });
                         }

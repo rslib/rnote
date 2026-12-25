@@ -1,7 +1,7 @@
 use super::*;
 use crate::workspace::{
     windows::draw,
-    wiring_tests::{dir_vault, fake_engine, wait},
+    wiring_tests::{Dir, dir_vault, fake_engine, wait},
 };
 use gpui_kit::TestAppContext;
 
@@ -393,4 +393,220 @@ fn without_encryption_no_way_to_make_a_part_shows(cx: &mut TestAppContext) {
     draw(d.w, cx);
     d.ws.read_with(cx, |w, _| assert!(w.secrets.make.is_none()));
     assert!(parent.read_with(cx, |e, _| e.text().contains("/secret")));
+}
+
+const FENCE: &str = "```secret";
+
+/// A window on `path` with `note` open and a fake engine.
+fn opened(path: &str, note: &str, cx: &mut TestAppContext) -> (Dir, Entity<EditorView>) {
+    cx.executor().allow_parking();
+    let d = dir_vault(&[(path, note)], cx);
+    std::fs::write(d.root.join(path), note).unwrap();
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| w.open_note(path, cx));
+    draw(d.w, cx);
+    let parent = d.ws.read_with(cx, |w, _| w.focused_editor().unwrap());
+    (d, parent)
+}
+
+fn ask(d: &Dir, parent: &Entity<EditorView>, nth: usize, cx: &mut TestAppContext) {
+    d.w.update(cx, |_, window, cx| {
+        let text = parent.read(cx).text();
+        let at = rnote_core::secret_parts(&text)[nth].range.start;
+        d.ws.update(cx, |w, cx| w.ask_part(parent.clone(), at, window, cx));
+    })
+    .unwrap();
+    draw(d.w, cx);
+}
+
+fn keys(d: &Dir, typed: &str, press: &str, cx: &mut TestAppContext) {
+    let mut vcx = gpui_kit::VisualTestContext::from_window(d.w.into(), cx);
+    vcx.simulate_input(typed);
+    vcx.simulate_keystrokes(press);
+    draw(d.w, cx);
+}
+
+fn live(d: &Dir, cx: &mut TestAppContext) -> Entity<EditorView> {
+    wait(d, cx, "live part", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        d.ws.read_with(cx, |w, _| w.secrets.part.is_some())
+    });
+    draw(d.w, cx);
+    d.ws.read_with(cx, |w, _| {
+        w.secrets.part.as_ref().unwrap().note.view.clone()
+    })
+}
+
+fn all_saved(d: &Dir, parent: &Entity<EditorView>, cx: &mut TestAppContext) {
+    wait(d, cx, "saves", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        !d.ws.read_with(cx, |w, cx| w.secrets.dirty(cx))
+            && !parent.read_with(cx, |e, _| e.is_dirty())
+    });
+}
+
+fn inside(disk: &str, nth: usize) -> String {
+    let parts = rnote_core::secret_parts(disk);
+    let text = rnote_seal::open(parts[nth].armor, &"first".into()).unwrap();
+    text.to_string()
+}
+
+fn part(text: &str) -> String {
+    make::fence(&seal(text, &"first".into()).unwrap(), "")
+}
+
+fn read(d: &Dir, path: &str) -> String {
+    std::fs::read_to_string(d.root.join(path)).unwrap()
+}
+
+#[gpui_kit::test]
+fn the_caret_of_a_long_open_part_stays_in_view(cx: &mut TestAppContext) {
+    let long = vec!["a line"; 120].join("\n");
+    let note = format!("above\n\n{}\n\nbelow", part(&long));
+    let (d, parent) = opened("A.md", &note, cx);
+    ask(&d, &parent, 0, cx);
+    keys(&d, "first", "enter", cx);
+    let view = live(&d, cx);
+    let height = |cx: &mut TestAppContext| {
+        d.w.update(cx, |_, window, _| window.viewport_size().height)
+            .unwrap()
+    };
+    let shown = |cx: &mut TestAppContext| {
+        let caret = view.read_with(cx, |e, _| {
+            e.caret_bounds(e.selection_range().unwrap().start).unwrap()
+        });
+        let high = height(cx);
+        assert!(caret.top() >= px(0.) && caret.bottom() <= high, "{caret:?}");
+        caret.top()
+    };
+    let start = shown(cx);
+    for _ in 0..119 {
+        keys(&d, "", "down", cx);
+        shown(cx);
+    }
+    keys(&d, "typed", "enter", cx);
+    assert!(shown(cx) > start);
+    assert!(view.read_with(cx, |e, _| e.text().contains("typed\n")));
+    for _ in 0..120 {
+        keys(&d, "", "up", cx);
+        shown(cx);
+    }
+}
+
+#[gpui_kit::test]
+fn a_part_saves_beside_a_change_of_its_note_on_disk(cx: &mut TestAppContext) {
+    let note = format!("above\n\n{}\n\nbelow\n", part("one"));
+    let (d, parent) = opened("once.md", &note, cx);
+    ask(&d, &parent, 0, cx);
+    keys(&d, "first", "enter", cx);
+    live(&d, cx);
+    keys(&d, "typed ", "right", cx);
+    d.ws.update(cx, |w, cx| w.close_part(cx));
+    all_saved(&d, &parent, cx);
+    let disk = read(&d, "once.md");
+    assert_eq!(inside(&disk, 0), "typed one");
+    assert!(disk.ends_with("below\nmeanwhile\n"));
+    assert!(!d.root.join("once.md.recovered.enc").exists());
+}
+
+#[gpui_kit::test]
+fn a_paragraph_under_a_saving_part_and_its_new_text_both_stay(cx: &mut TestAppContext) {
+    let note = format!("above\n\n{}\n", part("one"));
+    let (d, parent) = opened("held.md", &note, cx);
+    ask(&d, &parent, 0, cx);
+    keys(&d, "first", "enter", cx);
+    let view = live(&d, cx);
+    keys(&d, "typed ", "right", cx);
+    view.update(cx, |e, cx| e.flush_secret(cx));
+    cx.run_until_parked();
+    d.w.update(cx, |_, window, cx| {
+        parent.update(cx, |e, cx| {
+            let end = e.text().matches('\n').count();
+            e.go_to_line(end, cx);
+        });
+        window.focus(&parent.focus_handle(cx), cx)
+    })
+    .unwrap();
+    keys(&d, "next", "enter", cx);
+    parent.update(cx, |e, cx| e.flush(cx));
+    std::fs::write(d.root.join("go-held.md"), "").unwrap();
+    all_saved(&d, &parent, cx);
+    let disk = read(&d, "held.md");
+    assert_eq!(disk.matches(FENCE).count(), 1, "{disk}");
+    assert_eq!(inside(&disk, 0), "typed one");
+    assert!(disk.starts_with("above") && disk.contains("next"));
+    assert!(disk == parent.read_with(cx, |e, _| e.text()));
+}
+
+#[gpui_kit::test]
+fn a_prompt_stays_and_opens_the_newest_text_while_a_part_saves(cx: &mut TestAppContext) {
+    for nth in [0, 1] {
+        let note = format!("{}\n\n{}\n", part("one"), part("two"));
+        let (d, parent) = opened("held.md", &note, cx);
+        ask(&d, &parent, 0, cx);
+        keys(&d, "first", "enter", cx);
+        live(&d, cx);
+        keys(&d, "typed ", "right", cx);
+        ask(&d, &parent, nth, cx);
+        keys(&d, "first", "enter", cx);
+        std::fs::write(d.root.join("go-held.md"), "").unwrap();
+        let view = live(&d, cx);
+        all_saved(&d, &parent, cx);
+        let want = ["typed one", "two"][nth];
+        assert_eq!(view.read_with(cx, |e, _| e.text()), want);
+        let disk = read(&d, "held.md");
+        assert_eq!(
+            (inside(&disk, 0), inside(&disk, 1)),
+            ("typed one".into(), "two".into())
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn a_part_save_follows_a_rename_of_its_note(cx: &mut TestAppContext) {
+    let (d, parent) = opened("held.md", &format!("{}\n", part("one")), cx);
+    ask(&d, &parent, 0, cx);
+    keys(&d, "first", "enter", cx);
+    let view = live(&d, cx);
+    keys(&d, "typed ", "right", cx);
+    view.update(cx, |e, cx| e.flush_secret(cx));
+    cx.run_until_parked();
+    d.vault.update(cx, |v, cx| {
+        crate::vault::tests::sync(v);
+        v.rename_note("held.md", "B.md", cx);
+        assert!(v.holds_saves("held.md"));
+    });
+    std::fs::write(d.root.join("go-held.md"), "").unwrap();
+    wait(&d, cx, "rename", |_| d.root.join("B.md").exists());
+    d.vault.update(cx, |v, cx| {
+        let record = crate::vault::tests::change(1, "move", "held.md", Some("B.md"));
+        v.on_change(record, true, cx);
+    });
+    all_saved(&d, &parent, cx);
+    assert_eq!(inside(&read(&d, "B.md"), 0), "typed one");
+    assert!(!d.root.join("held.md").exists());
+    assert!(d.ws.read_with(cx, |w, _| w.secrets.part.is_some()));
+}
+
+#[gpui_kit::test]
+fn a_part_that_cannot_save_leaves_a_copy_when_it_closes(cx: &mut TestAppContext) {
+    for path in ["held.md", "raced.md"] {
+        let (d, parent) = opened(path, &format!("{}\n", part("one")), cx);
+        ask(&d, &parent, 0, cx);
+        keys(&d, "first", "enter", cx);
+        live(&d, cx);
+        keys(&d, "typed ", "right", cx);
+        d.ws.update(cx, |w, cx| w.close_part(cx));
+        // The two waits of a save, well inside the 5 s that a quit gives it.
+        for _ in 0..3 {
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_secs(1));
+        }
+        wait(&d, cx, "copy", |cx| {
+            !d.ws.read_with(cx, |w, cx| w.secrets.dirty(cx))
+        });
+        let copy = read(&d, &format!("{path}.recovered.enc"));
+        assert!(rnote_seal::open(&copy, &"first".into()).is_ok_and(|t| *t == "typed one"));
+        assert_eq!(inside(&read(&d, path), 0), "one");
+    }
 }

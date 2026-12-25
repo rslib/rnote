@@ -3323,7 +3323,8 @@ pub(super) fn fake_engine(
                         while arg("path").contains("held") && !go.exists() {
                             std::thread::sleep(Duration::from_millis(5));
                         }
-                        if arg("path").contains("raced") {
+                        let once = arg("path").contains("once") && !text.contains("meanwhile");
+                        if arg("path").contains("raced") || once {
                             std::fs::write(&path, format!("{text}meanwhile\n")).unwrap();
                         }
                         Ok(json!({"text": text, "hash": text_hash(&text)}))

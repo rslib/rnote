@@ -17,7 +17,7 @@ pub(super) struct Make {
 }
 
 pub(super) struct Reopen {
-    key: EdKey,
+    pub(super) key: EdKey,
     at: usize,
     armor: String,
     text: Zeroizing<String>,

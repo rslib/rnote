@@ -131,7 +131,10 @@ impl Vault {
                 .open
                 .values()
                 .chain(&w.eds.retiring)
-                .filter(|ed| path == Some(ed.key.1.as_str()))
+                .filter(|ed| match path {
+                    Some(path) => path == ed.key.1,
+                    None => ed.view.read(cx).has_parts(),
+                })
                 .map(|ed| ed.view.clone())
                 .collect::<Vec<_>>();
             let secrets = w
@@ -330,7 +333,7 @@ impl Vault {
         new: SecretString,
         main: Option<MainPassword>,
         cx: &mut Context<Self>,
-    ) -> Task<Result<(Option<String>, usize), &'static str>> {
+    ) -> Task<Result<(Option<String>, bool), &'static str>> {
         let sealed = rnote_core::is_sealed_path(&path);
         let read = self.call::<crate::engine::NoteText>(Op::Read { path: path.clone() });
         let root = PathBuf::from(&self.path);
@@ -340,7 +343,7 @@ impl Vault {
             let base = disk.hash;
             let pass = new.clone();
             let own = main.is_none();
-            let (armor, skipped) = cx
+            let (armor, all) = cx
                 .background_executor()
                 .spawn(async move {
                     let mut current = false;
@@ -360,7 +363,7 @@ impl Vault {
                             Err(_) => return Err("Damaged or unsupported file."),
                         }
                     };
-                    let mut skipped = 0;
+                    let mut all = true;
                     let mut replacements = vec![];
                     for part in rnote_core::secret_parts(&text) {
                         match serial(|| rnote_seal::open(part.armor, &old)) {
@@ -368,14 +371,17 @@ impl Vault {
                                 let armor = verified(&clear, &pass)?;
                                 replacements.push((part.range, make::fence(&armor, "")));
                             }
-                            Err(_) => skipped += 1,
+                            // A stopped change can have moved this part before.
+                            Err(_) => {
+                                all &= serial(|| rnote_seal::open(part.armor, &pass)).is_ok();
+                            }
                         }
                     }
                     if current && replacements.is_empty() {
                         return Err(SAME_PASSWORD);
                     }
                     if !sealed && replacements.is_empty() {
-                        return Ok((None, skipped));
+                        return Ok((None, all));
                     }
                     for (range, fence) in replacements.into_iter().rev() {
                         text.replace_range(range, &fence);
@@ -388,11 +394,11 @@ impl Vault {
                     if main.is_some_and(|m| m.current(&root).is_none()) {
                         return Err("The main password changed.");
                     }
-                    Ok((Some(armor), skipped))
+                    Ok((Some(armor), all))
                 })
                 .await?;
             let Some(armor) = armor else {
-                return Ok((None, skipped));
+                return Ok((None, all));
             };
             let closed = "Vault closed.";
             if lifetime.upgrade().is_none() {
@@ -428,7 +434,7 @@ impl Vault {
                     v.took_save(&path, armor);
                 }
                 cx.notify();
-                Ok((Some(hash), skipped))
+                Ok((Some(hash), all))
             })
             .map_err(|_| closed)?
         })

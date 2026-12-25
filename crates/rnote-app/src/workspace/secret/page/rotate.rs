@@ -15,6 +15,7 @@ pub(super) fn with_secrets(root: &std::path::Path, mut paths: Vec<String>) -> Ve
 #[derive(Default)]
 pub(in crate::workspace::secret) struct Rotation {
     pub(super) done: usize,
+    changed: usize,
     pub(super) total: usize,
     pub(super) skipped: Vec<(String, &'static str)>,
     pub(super) finished: bool,
@@ -167,14 +168,7 @@ impl Workspace {
             .child(if r.total == 0 && !done {
                 "Saving open notes...".into()
             } else {
-                let changed = r.done.saturating_sub(if done {
-                    r.skipped
-                        .iter()
-                        .filter(|(_, why)| *why != PART_PASSWORD)
-                        .count()
-                } else {
-                    0
-                });
+                let changed = if done { r.changed } else { r.done };
                 format!("{changed} of {} notes", r.total)
             });
         if !r.skipped.is_empty() {
@@ -393,9 +387,10 @@ impl Workspace {
                             r.done += 1;
                             match outcome {
                                 Err(reason) => r.skipped.push((path, reason)),
-                                Ok((_, skips)) => {
-                                    for _ in 0..skips {
-                                        r.skipped.push((path.clone(), PART_PASSWORD));
+                                Ok((hash, all)) => {
+                                    r.changed += usize::from(hash.is_some());
+                                    if !all {
+                                        r.skipped.push((path, PART_PASSWORD));
                                     }
                                 }
                             }

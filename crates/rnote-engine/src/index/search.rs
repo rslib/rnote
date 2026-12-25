@@ -7,7 +7,7 @@
 //! is also an FTS candidate.
 
 use std::collections::HashMap;
-use std::io::Read;
+use std::io::{Read, Seek};
 use std::path::Path;
 
 use rusqlite::Connection;
@@ -584,19 +584,53 @@ fn ascii_word_start(hay: &[u8], needle: &[u8]) -> bool {
 /// Calls `f` with each line of `file` (no `\n`) and its 1-based number until `f`
 /// returns false. Lines come from one reused buffer.
 fn each_line(
-    file: std::fs::File,
+    mut file: std::fs::File,
     chunk: &mut Vec<u8>,
     mut f: impl FnMut(usize, &[u8]) -> bool,
 ) -> std::io::Result<()> {
     chunk.clear();
-    chunk.reserve(CHUNK);
+    chunk.resize(CHUNK, 0);
+    let (mut start, mut end, mut n) = (0, 0, 0);
+    loop {
+        if let Some(i) = chunk[start..end].iter().position(|&b| b == b'\n') {
+            let line = &chunk[start..start + i];
+            if line.starts_with(b"```secret") {
+                break;
+            }
+            n += 1;
+            if !f(n, line) {
+                return Ok(());
+            }
+            start += i + 1;
+            continue;
+        }
+        if start > 0 {
+            chunk.copy_within(start..end, 0);
+            end -= start;
+            start = 0;
+        }
+        if end == chunk.len() {
+            chunk.resize(chunk.len() * 2, 0);
+        }
+        let got = file.read(&mut chunk[end..])?;
+        if got == 0 {
+            if end > 0 {
+                f(n + 1, &chunk[..end]);
+            }
+            return Ok(());
+        }
+        end += got;
+    }
+    // Only the whole note tells whether that fence is a secret part.
+    file.rewind()?;
+    chunk.clear();
     file.take(LARGE_FILE + 1).read_to_end(chunk)?;
     if chunk.len() as u64 > LARGE_FILE {
         return Err(std::io::Error::other("Note grew during search."));
     }
     let text = String::from_utf8_lossy(chunk);
     let clean = rnote_core::without_secret_parts(&text);
-    for (i, line) in clean.split_terminator('\n').enumerate() {
+    for (i, line) in clean.split_terminator('\n').enumerate().skip(n) {
         if !f(i + 1, line.as_bytes()) {
             break;
         }

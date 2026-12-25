@@ -5930,3 +5930,30 @@ fn typing_beside_a_part_starts_a_line_of_its_own(cx: &mut TestAppContext) {
         }
     }
 }
+
+#[gpui_kit::test]
+fn keys_step_over_a_closed_part_and_delete_the_lines_beside_it(cx: &mut TestAppContext) {
+    let fence = format!(
+        "```secret\n{}```",
+        include_str!("../../../rnote-seal/tests/armor_scrypt.txt")
+    );
+    let src = format!("above\n{fence}\nbelow");
+    let (start, end) = (6, 6 + fence.len());
+    let (view, cx) = open(cx, &src);
+    let head = |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).head());
+    cx.simulate_keystrokes("down down");
+    assert_eq!(head(cx), end);
+    cx.simulate_keystrokes("down");
+    assert!(head(cx) > end);
+    cx.simulate_keystrokes("up");
+    assert_eq!(head(cx), end);
+    cx.simulate_keystrokes("up");
+    assert_eq!(head(cx), start);
+    cx.simulate_keystrokes("up");
+    assert!(head(cx) < start);
+    cx.simulate_keystrokes("home shift-down backspace");
+    assert!(text(&view, cx) == format!("{fence}\nbelow"));
+    cx.simulate_keystrokes("secondary-z secondary-down shift-home backspace backspace");
+    assert!(text(&view, cx).starts_with(&format!("above\n{fence}")));
+    assert!(!text(&view, cx).contains("below"));
+}

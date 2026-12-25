@@ -841,3 +841,41 @@ fn a_change_counts_only_notes_with_something_secret() {
         ["part.md", "whole.md.enc", "gone.md"]
     );
 }
+
+#[gpui_kit::test]
+fn change_main_keeps_the_unsaved_text_of_a_clear_note_with_a_part(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::workspace::windows::{draw, type_in};
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine};
+    let pass = "cedar-orbit-biscuit-meadow";
+    let armor = seal("one", &"old".into()).unwrap();
+    let note = format!("above\n\n```secret\n{armor}```\n");
+    let d = dir_vault(&[("A.md", &note)], cx);
+    std::fs::write(d.root.join("A.md"), &note).unwrap();
+    MainPassword::setup(&d.root, "old".into()).unwrap();
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| {
+        (v.fresh, v.live) = (true, true);
+        v.config.lock_after_ms = Some(300000);
+    });
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let view = d.ws.read_with(cx, |w, _| w.focused_editor().unwrap());
+    type_in(&d.ws, "last ", cx);
+    d.ws.update(cx, |w, cx| w.change_main(cx));
+    draw(d.w, cx);
+    fill_change(&d, "old", pass, cx);
+    d.ws.update(cx, |w, cx| w.create_secret(cx));
+    crate::workspace::wiring_tests::wait(&d, cx, "main password", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        !view.read_with(cx, |e, _| e.is_dirty())
+            && d.ws
+                .read_with(cx, |w, _| !w.secrets.form.as_ref().unwrap().busy)
+    });
+    let disk = std::fs::read_to_string(d.root.join("A.md")).unwrap();
+    assert!(disk.starts_with("last above"), "{disk}");
+    let parts = rnote_core::secret_parts(&disk);
+    assert_eq!(parts.len(), 1);
+    assert!(rnote_seal::open(parts[0].armor, &pass.into()).is_ok_and(|s| *s == "one"));
+}

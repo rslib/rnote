@@ -416,8 +416,12 @@ impl Vault {
                         && r.new == Some(part.sealed)
                 });
             if !purging {
+                // Something else than a file can stand there after a crash.
+                let file = self
+                    .full(path)
+                    .is_ok_and(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()));
                 if !record.as_ref().is_some_and(|r| r.state == State::Done)
-                    && self.hash_exact(path)? != Some(part.sealed)
+                    && (!file || self.hash_exact(path)? != Some(part.sealed))
                 {
                     return self.clear_marker();
                 }

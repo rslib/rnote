@@ -2,11 +2,13 @@ use super::*;
 
 pub(super) struct Ask {
     parent: Entity<EditorView>,
-    at: usize,
-    armor: String,
+    pub(super) path: String,
+    spot: Spot,
     hint: Option<String>,
     pub(super) prompt: Prompt,
 }
+
+const PART_CHANGED: &str = "The secret part changed. Open it again.";
 
 impl Workspace {
     pub(super) fn dismiss_part_prompt(&mut self, cx: &mut Context<Self>) {
@@ -32,6 +34,13 @@ impl Workspace {
         else {
             return;
         };
+        let generation = parent.read(cx).edit_gen();
+        let (Some(spot), Some((_, path))) = (
+            Spot::new(&text, at, part.armor, generation),
+            self.part_key(&parent),
+        ) else {
+            return;
+        };
         self.close_part(cx);
         self.dismiss_part_prompt(cx);
         let input = cx.new(|cx| {
@@ -47,8 +56,8 @@ impl Workspace {
         input.update(cx, |i, cx| i.focus(window, cx));
         self.secrets.part_prompt = Some(Ask {
             parent,
-            at,
-            armor: part.armor.into(),
+            path,
+            spot,
             hint: part.hint,
             prompt: Prompt {
                 input,
@@ -72,43 +81,70 @@ impl Workspace {
             .input
             .update(cx, |i, cx| i.replace_all(String::new(), window, cx));
         ask.prompt.state = PromptState::Opening;
-        let armor = ask.armor.clone();
-        let job = cx
-            .background_executor()
-            .spawn(async move { (serial(|| rnote_seal::open(&armor, &password)), password) });
         cx.spawn_in(window, async move |this, cx| {
-            let (result, password) = job.await;
-            this.update_in(cx, |w, window, cx| {
-                if w.expire_secrets(cx) {
-                    return;
-                }
-                let Some(ask) = w
-                    .secrets
-                    .part_prompt
-                    .as_mut()
-                    .filter(|a| a.prompt.input.entity_id() == id)
-                else {
-                    return;
+            loop {
+                let ready = this.read_with(cx, |w, cx| w.part_to_open(id, cx));
+                let Ok(Some(ready)) = ready else { return };
+                let Some(armor) = ready else {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(50))
+                        .await;
+                    continue;
                 };
-                if let Ok(text) = result {
-                    let parent = ask.parent.clone();
-                    let at = ask.at;
-                    let armor = ask.armor.clone();
-                    w.dismiss_part_prompt(cx);
-                    w.open_part(parent, at, &armor, (&text, password), window, cx);
-                } else {
-                    ask.prompt.state = PromptState::WrongPassword(ask.hint.clone());
-                    ask.parent.update(cx, |e, cx| {
-                        e.part_room = Some((ask.at, 90));
-                        cx.notify();
-                    });
+                let (sealed, pass) = (armor.clone(), password.clone());
+                let text = cx
+                    .background_executor()
+                    .spawn(async move { serial(|| rnote_seal::open(&sealed, &pass)).ok() })
+                    .await;
+                let done = this.update_in(cx, |w, window, cx| {
+                    if w.expire_secrets(cx) {
+                        return true;
+                    }
+                    // A save of this part can land while its password opens.
+                    if w.part_to_open(id, cx) != Some(Some(armor.clone())) {
+                        return false;
+                    }
+                    let Some(ask) = w.secrets.part_prompt.as_mut() else {
+                        return true;
+                    };
+                    let (parent, at) = (ask.parent.clone(), ask.spot.at);
+                    if let Some(text) = text {
+                        w.dismiss_part_prompt(cx);
+                        w.open_part(parent, at, &armor, (&text, password.clone()), window, cx);
+                    } else {
+                        ask.prompt.state = PromptState::WrongPassword(ask.hint.clone());
+                        parent.update(cx, |e, cx| {
+                            e.part_room = Some((at, 90));
+                            cx.notify();
+                        });
+                    }
+                    cx.notify();
+                    true
+                });
+                if done.unwrap_or(true) {
+                    return;
                 }
-                cx.notify();
-            })
-            .ok();
+            }
         })
         .detach();
         cx.notify();
+    }
+
+    /// The armor that prompt `id` asks for, or an inner `None` while a save of it is on the
+    /// way. `None` when the prompt closed.
+    fn part_to_open(&self, id: EntityId, cx: &App) -> Option<Option<String>> {
+        let ask = self.secrets.part_prompt.as_ref()?;
+        if ask.prompt.input.entity_id() != id {
+            return None;
+        }
+        let armor = &ask.spot.anchor.armor;
+        let saving = self
+            .secrets
+            .closing_parts
+            .values()
+            .any(|p| p.key.1 == ask.path && p.spot.anchor.armor == *armor);
+        let there = ask.spot.anchor.find(&ask.parent.read(cx).text()).is_some();
+        Some((!saving && there).then(|| armor.clone()))
     }
 
     pub(crate) fn part_row(
@@ -123,7 +159,7 @@ impl Workspace {
             .secrets
             .part
             .as_ref()
-            .filter(|part| part.parent == parent && part.at == at)
+            .filter(|part| part.parent == parent && part.spot.at == at)
         {
             let view = part.note.view.clone();
             let state = if view.read(cx).is_dirty() {
@@ -145,7 +181,7 @@ impl Workspace {
                             return w.set_notice("Wait for the part to save.".into(), cx);
                         }
                         let text = part.parent.read(cx).text();
-                        let Some(old) = part.anchor.find(&text) else {
+                        let Some(old) = part.spot.anchor.find(&text) else {
                             return;
                         };
                         let password = part.note.password.clone();
@@ -213,7 +249,7 @@ impl Workspace {
             .secrets
             .part_prompt
             .as_ref()
-            .filter(|a| a.parent == parent && a.at == at)
+            .filter(|a| a.parent == parent && a.spot.at == at)
         {
             let input = div().flex_1().child(page::bare(&a.prompt.input, 14.));
             let open = if matches!(a.prompt.state, PromptState::Opening) {
@@ -302,14 +338,76 @@ impl Anchor {
     }
 }
 
+/// Where a part stands in its note, followed through edits and saves.
+struct Spot {
+    anchor: Anchor,
+    /// Older armor of the same part, which an editor can hold until it takes the save.
+    seen: Vec<Anchor>,
+    at: usize,
+    generation: u64,
+}
+
+impl Spot {
+    fn new(text: &str, at: usize, armor: &str, generation: u64) -> Option<Self> {
+        Some(Self {
+            anchor: Anchor::new(text, at, armor)?,
+            seen: vec![],
+            at,
+            generation,
+        })
+    }
+
+    fn find(&self, text: &str) -> Option<usize> {
+        std::iter::once(&self.anchor)
+            .chain(&self.seen)
+            .find_map(|a| a.find(text))
+            .map(|p| p.range.start)
+    }
+
+    /// Follows the edits of the note. False when the part is gone.
+    fn follow(&mut self, parent: &Entity<EditorView>, cx: &mut App) -> bool {
+        let generation = parent.read(cx).edit_gen();
+        if generation == self.generation {
+            return true;
+        }
+        self.generation = generation;
+        let text = parent.read(cx).text();
+        let Some(at) = self.find(&text) else {
+            return false;
+        };
+        if self.anchor.find(&text).is_some() {
+            self.seen.clear();
+        }
+        let old = std::mem::replace(&mut self.at, at);
+        parent.update(cx, |e, cx| {
+            if let Some((room, _)) = e.part_room.as_mut().filter(|(room, _)| *room == old) {
+                *room = at;
+            }
+            cx.notify();
+        });
+        true
+    }
+
+    fn saved_as(&mut self, old: &Anchor, next: &Anchor) {
+        if self.anchor.armor == old.armor && self.anchor.index == old.index {
+            self.seen
+                .push(std::mem::replace(&mut self.anchor, next.clone()));
+        }
+    }
+}
+
+enum Put {
+    Saved(rnote_seal::Zeroizing<String>, String, Anchor, String),
+    Failed,
+    Lost,
+}
+
 pub(super) struct Live {
     pub(super) key: EdKey,
     pub(super) note: Open,
     parent: Entity<EditorView>,
     outer: Option<SecretString>,
-    at: usize,
-    anchor: Anchor,
-    generation: u64,
+    spot: Spot,
 }
 
 impl Workspace {
@@ -335,8 +433,9 @@ impl Workspace {
         let Some(key) = self.part_key(&parent) else {
             return;
         };
-        let Some(anchor) = Anchor::new(&parent.read(cx).text(), at, armor) else {
-            return;
+        let generation = parent.read(cx).edit_gen();
+        let Some(spot) = Spot::new(&parent.read(cx).text(), at, armor, generation) else {
+            return self.set_notice(PART_CHANGED.into(), cx);
         };
         self.close_part(cx);
         for other in self
@@ -388,9 +487,7 @@ impl Workspace {
         window.focus(&view.focus_handle(cx), cx);
         self.secrets.part = Some(Live {
             key,
-            at,
-            anchor,
-            generation: parent.read(cx).edit_gen(),
+            spot,
             parent,
             outer,
             note: Open {
@@ -427,6 +524,12 @@ impl Workspace {
         if ask_closed {
             self.dismiss_part_prompt(cx);
         }
+        if let Some(ask) = &mut self.secrets.part_prompt
+            && !ask.spot.follow(&ask.parent, cx)
+        {
+            self.dismiss_part_prompt(cx);
+            self.set_notice(PART_CHANGED.into(), cx);
+        }
         let Some(p) = self.secrets.part.as_mut() else {
             return;
         };
@@ -434,20 +537,8 @@ impl Workspace {
             return self.close_part(cx);
         };
         p.key = key;
-        let generation = p.parent.read(cx).edit_gen();
-        if generation != p.generation {
-            p.generation = generation;
-            let text = p.parent.read(cx).text();
-            let Some(part) = p.anchor.find(&text) else {
-                return self.close_part(cx);
-            };
-            p.at = part.range.start;
-            p.parent.update(cx, |e, cx| {
-                if let Some((at, _)) = &mut e.part_room {
-                    *at = p.at;
-                }
-                cx.notify();
-            });
+        if !p.spot.follow(&p.parent, cx) {
+            self.close_part(cx);
         }
     }
 
@@ -478,7 +569,7 @@ impl Workspace {
         }
         let parent = part.parent.clone();
         let mut note = parent.read(cx).text();
-        let Some(old) = part.anchor.find(&note) else {
+        let Some(old) = part.spot.anchor.find(&note) else {
             return;
         };
         note.replace_range(old.range, &view.text());
@@ -493,106 +584,187 @@ impl Workspace {
         cx.notify();
     }
 
-    fn save_part(&mut self, view: Entity<EditorView>, cx: &mut Context<Self>) {
-        let id = view.entity_id();
-        let Some(p) = self
-            .secrets
+    fn is_live(&self, view: &Entity<EditorView>) -> bool {
+        self.secrets
             .part
             .as_ref()
-            .filter(|p| p.note.view == view)
-            .or_else(|| self.secrets.closing_parts.get(&id))
-        else {
-            return;
-        };
+            .is_some_and(|p| p.note.view == *view)
+    }
+
+    fn live_part(&mut self, view: &Entity<EditorView>) -> Option<&mut Live> {
+        if self.is_live(view) {
+            self.secrets.part.as_mut()
+        } else {
+            self.secrets.closing_parts.get_mut(&view.entity_id())
+        }
+    }
+
+    fn save_part(&mut self, view: Entity<EditorView>, cx: &mut Context<Self>) {
         let Some((text, _)) = view.read(cx).secret_save() else {
             return;
         };
-        let parent = p.parent.clone();
-        let original = p.anchor.clone();
-        let (anchor, pass, outer, path) = (
-            p.anchor.clone(),
-            p.note.password.clone(),
-            p.outer.clone(),
-            p.key.1.clone(),
-        );
-        let vault = self.vault.clone();
-        let read = vault
-            .read(cx)
-            .call::<crate::engine::NoteText>(rnote_client::proto::Op::Read { path: path.clone() });
+        let Some(password) = self.live_part(&view).map(|p| p.note.password.clone()) else {
+            return;
+        };
+        let job = cx
+            .background_executor()
+            .spawn(async move { convert::verified(&text, &password) });
         cx.spawn(async move |this, cx| {
-            let work = async {
-                let disk = read.await.ok()?;
-                let base = disk.hash;
-                let (updated, wire, next) = cx
-                    .background_executor()
-                    .spawn(async move {
-                        let mut note = match outer.as_ref() {
-                            Some(password) => {
-                                serial(|| rnote_seal::open(&disk.text, password)).ok()?
-                            }
-                            None => rnote_seal::Zeroizing::new(disk.text),
-                        };
-                        let part = anchor.find(&note)?;
-                        let start = part.range.start;
-                        let from = start + note[part.range].find(&anchor.armor)?;
-                        let armor = convert::verified(&text, &pass).ok()?;
-                        note.replace_range(from..from + anchor.armor.len(), &armor);
-                        let next = Anchor::new(&note, start, &armor)?;
-                        let wire = match outer {
-                            Some(password) => convert::verified(&note, &password).ok()?,
-                            None => note.to_string(),
-                        };
-                        Some((note, wire, next))
-                    })
-                    .await?;
-                if !parent.read_with(cx, |e, _| original.find(&e.text()).is_some()) {
-                    return None;
-                }
-                let save = vault.read_with(cx, |v, _| v.save(&path, wire.clone(), base));
-                let Save::Saved(hash) = save.await else {
-                    return None;
-                };
-                Some((updated, wire, next, hash))
-            };
-            let reply = tokio::select! {
-                result = work => result,
-                _ = cx.background_executor().timer(Duration::from_secs(30)) => None,
-            };
-            this.update(cx, |w, cx| {
-                let active = w.secrets.part.as_ref().is_some_and(|p| p.note.view == view);
-                if let Some((mut updated, wire, next, hash)) = reply {
-                    let p = if active {
-                        w.secrets.part.as_mut()
-                    } else {
-                        w.secrets.closing_parts.get_mut(&id)
-                    };
-                    let Some(p) = p else { return };
-                    let part_hash = text_hash(&next.armor);
-                    p.anchor = next;
-                    p.parent.update(cx, |e, cx| {
-                        e.disk_changed(std::mem::take(&mut updated), hash, cx)
-                    });
-                    view.update(cx, |e, cx| e.saved(part_hash, cx));
-                    if !view.read(cx).is_dirty() {
-                        w.secrets.closing_parts.remove(&id);
-                    }
-                    vault.update(cx, |v, cx| {
-                        v.took_save(&path, wire);
-                        v.read_note(&path, true, cx);
-                    });
-                } else {
-                    if active {
-                        w.close_part(cx);
-                    }
-                    if let Some(p) = w.secrets.closing_parts.remove(&id) {
-                        w.secrets.finishing.insert(id, (path.clone(), p.note));
-                        w.recover_secret(&path, view, None, cx);
+            let mut put = Put::Lost;
+            if let Ok(armor) = job.await {
+                // The note can change between the read and the write, so a few tries.
+                for _ in 0..8 {
+                    match put_part(&this, &view, &armor, cx).await {
+                        Some(done) => {
+                            put = done;
+                            break;
+                        }
+                        None => put = Put::Failed,
                     }
                 }
-                cx.notify();
-            })
-            .ok();
+            }
+            this.update(cx, |w, cx| w.part_put(view, put, cx)).ok();
         })
         .detach();
+    }
+
+    fn part_put(&mut self, view: Entity<EditorView>, put: Put, cx: &mut Context<Self>) {
+        let id = view.entity_id();
+        let live = self.is_live(&view);
+        let Some(p) = self.live_part(&view) else {
+            return;
+        };
+        let path = p.key.1.clone();
+        match put {
+            Put::Saved(mut updated, wire, next, hash) => {
+                let old = p.spot.anchor.clone();
+                p.spot.saved_as(&old, &next);
+                p.parent.update(cx, |e, cx| {
+                    e.disk_changed(std::mem::take(&mut updated), hash, cx)
+                });
+                if let Some(ask) = &mut self.secrets.part_prompt
+                    && ask.path == path
+                {
+                    ask.spot.saved_as(&old, &next);
+                }
+                view.update(cx, |e, cx| e.saved(text_hash(&next.armor), cx));
+                if !view.read(cx).is_dirty() {
+                    self.secrets.closing_parts.remove(&id);
+                }
+                self.vault.update(cx, |v, cx| {
+                    v.took_save(&path, wire);
+                    v.read_note(&path, true, cx);
+                });
+            }
+            Put::Failed if live => {
+                view.update(cx, |e, cx| e.save_failed(cx));
+                self.set_notice("Could not save this secret part. Trying again.".into(), cx);
+            }
+            _ => {
+                if live {
+                    self.close_part(cx);
+                }
+                if let Some(p) = self.secrets.closing_parts.remove(&id) {
+                    self.secrets.finishing.insert(id, (path.clone(), p.note));
+                    self.recover_secret(&path, view, None, cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+}
+
+/// Waits for `work`. `None` when it takes over 2 s and the part is not open any more.
+async fn while_live<T>(
+    this: &WeakEntity<Workspace>,
+    view: &Entity<EditorView>,
+    cx: &mut gpui::AsyncApp,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    let mut work = std::pin::pin!(work);
+    loop {
+        tokio::select! {
+            r = &mut work => return Some(r),
+            _ = cx.background_executor().timer(Duration::from_secs(2)) => {}
+        }
+        if !this.read_with(cx, |w, _| w.is_live(view)).unwrap_or(false) {
+            return None;
+        }
+    }
+}
+
+/// One try to write `armor` in the place of the part. `None` when the note changed or
+/// moved meanwhile.
+async fn put_part(
+    this: &WeakEntity<Workspace>,
+    view: &Entity<EditorView>,
+    armor: &str,
+    cx: &mut gpui::AsyncApp,
+) -> Option<Put> {
+    let spot = this.update(cx, |w, cx| {
+        let p = w.live_part(view)?;
+        let key = p.key.1.clone();
+        let (anchor, outer) = (p.spot.anchor.clone(), p.outer.clone());
+        p.spot.find(&p.parent.read(cx).text())?;
+        Some((key, anchor, outer, w.vault.clone()))
+    });
+    let Ok(Some((path, anchor, outer, vault))) = spot else {
+        return Some(Put::Lost);
+    };
+    let timer = cx.background_executor().clone();
+    let held = vault.clone();
+    let check = cx.clone();
+    let at = path.clone();
+    let free = async move {
+        while held.read_with(&check, |v, _| v.holds_saves(&at)) {
+            timer.timer(Duration::from_millis(50)).await;
+        }
+    };
+    if while_live(this, view, cx, free).await.is_none() {
+        return Some(Put::Failed);
+    }
+    let moved = |cx: &mut gpui::AsyncApp| {
+        this.update(cx, |w, cx| {
+            w.live_part(view).is_some_and(|p| p.key.1 != path)
+                || w.vault.read(cx).holds_saves(&path)
+        })
+        .unwrap_or(false)
+    };
+    let failed = |cx: &mut gpui::AsyncApp| (!moved(cx)).then_some(Put::Failed);
+    let read = vault.read_with(cx, |v, _| {
+        v.call::<crate::engine::NoteText>(rnote_client::proto::Op::Read { path: path.clone() })
+    });
+    let Some(Ok(disk)) = while_live(this, view, cx, read).await else {
+        return failed(cx);
+    };
+    let base = disk.hash;
+    let armor = armor.to_owned();
+    let spliced = cx
+        .background_executor()
+        .spawn(async move {
+            let mut note = match outer.as_ref() {
+                Some(password) => serial(|| rnote_seal::open(&disk.text, password)).ok()?,
+                None => rnote_seal::Zeroizing::new(disk.text),
+            };
+            let part = anchor.find(&note)?;
+            let start = part.range.start;
+            let from = start + note[part.range].find(&anchor.armor)?;
+            note.replace_range(from..from + anchor.armor.len(), &armor);
+            let next = Anchor::new(&note, start, &armor)?;
+            let wire = match outer {
+                Some(password) => convert::verified(&note, &password).ok()?,
+                None => note.to_string(),
+            };
+            Some((note, wire, next))
+        })
+        .await;
+    let Some((updated, wire, next)) = spliced else {
+        return Some(Put::Lost);
+    };
+    let save = vault.read_with(cx, |v, _| v.save(&path, wire.clone(), base));
+    match while_live(this, view, cx, save).await {
+        Some(Save::Saved(hash)) => Some(Put::Saved(updated, wire, next, hash)),
+        Some(Save::Conflict(..)) => None,
+        _ => failed(cx),
     }
 }
