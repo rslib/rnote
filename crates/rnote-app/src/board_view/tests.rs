@@ -1,9 +1,12 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use gpui_kit::TestAppContext;
-use gpui_kit::{Entity, Modifiers, MouseButton, MouseDownEvent, ScrollDelta, VisualTestContext};
+use gpui_kit::{
+    Entity, Modifiers, MouseButton, MouseDownEvent, ScrollDelta, TestAppContext, VisualTestContext,
+};
+use rnote_core::{BoardEdge, EdgeSide};
 
+use super::edit::id_prefix;
 use super::*;
 
 fn view_of(
