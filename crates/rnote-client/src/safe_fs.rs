@@ -367,6 +367,15 @@ pub fn default_config_dir() -> Option<PathBuf> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_in_vault_takes_a_name_of_255_letters() {
+        let d = tempfile::tempdir().unwrap();
+        let name = "\u{6f22}".repeat(255);
+        fs::write(d.path().join(&name), "a").unwrap();
+        assert!(open_in_vault(d.path(), &name).is_ok());
+    }
+
     #[test]
     fn open_in_vault_refuses_symlinks() {
         let d = tempfile::tempdir().unwrap();

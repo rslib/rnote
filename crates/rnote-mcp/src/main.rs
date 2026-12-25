@@ -3,7 +3,7 @@
 //! Usage: `rnote-mcp [--agent <id>] [--vault <path>]`. The agent ID falls back to
 //! `RNOTE_AGENT`, then to the MCP client's name. A name with a key needs it in `RNOTE_KEY`.
 
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -219,26 +219,31 @@ fn check_pdf_path(path: &str) -> Result<(), Box<CallToolResult>> {
 }
 
 fn read_pdf(vault_root: &Path, rel: &str) -> Result<Vec<u8>, Box<CallToolResult>> {
-    let io = |e: std::io::Error| match e.raw_os_error() {
-        Some(libc::ELOOP) => format!("denied: {rel} goes through a symlink"),
-        _ if e.kind() == std::io::ErrorKind::NotFound => format!("not_found: {rel}"),
-        _ => format!("io: {rel}: {e}"),
+    let refuse = |why: &str| Box::new(tool_error(bad(format!("{rel} {why}"))));
+    let failed = |e: std::io::Error| match (e.raw_os_error(), e.kind()) {
+        (Some(libc::ELOOP | libc::ENOTDIR), _) => {
+            Box::new(tool_error(format!("denied: {rel} goes through a symlink")))
+        }
+        (_, ErrorKind::InvalidInput) => refuse("is not a regular file"),
+        (_, ErrorKind::NotFound) if !vault_root.is_dir() => {
+            Box::new(tool_error(format!("io: vault root: {e}")))
+        }
+        (_, ErrorKind::NotFound) => Box::new(tool_error(format!("not_found: {rel}"))),
+        _ => Box::new(tool_error(format!("io: {rel}: {e}"))),
     };
-    let mut bytes = Vec::new();
-    open_in_vault(vault_root, rel)
-        .and_then(|f| {
-            bytes.reserve_exact(f.metadata()?.len().min(MAX_PDF_BYTES) as usize + 1);
-            f.take(MAX_PDF_BYTES + 1).read_to_end(&mut bytes)
-        })
-        .map_err(|e| Box::new(tool_error(io(e))))?;
-    if bytes.is_empty() {
-        return Err(Box::new(tool_error(bad(format!("{rel} is empty")))));
-    }
-    if bytes.len() as u64 > MAX_PDF_BYTES {
-        return Err(Box::new(tool_error(bad(format!(
-            "{rel} exceeds the {MAX_PDF_BYTES} byte PDF limit"
-        )))));
-    }
+    let check = |len: u64| match len {
+        0 => Err(refuse("is empty")),
+        1..=MAX_PDF_BYTES => Ok(len as usize),
+        _ => Err(refuse(&format!(
+            "exceeds the {MAX_PDF_BYTES} byte PDF limit"
+        ))),
+    };
+    let file = open_in_vault(vault_root, rel).map_err(failed)?;
+    let mut bytes = Vec::with_capacity(check(file.metadata().map_err(failed)?.len())?);
+    file.take(MAX_PDF_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(failed)?;
+    check(bytes.len() as u64)?;
     Ok(bytes)
 }
 
