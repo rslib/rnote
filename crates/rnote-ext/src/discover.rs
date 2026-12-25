@@ -59,9 +59,12 @@ const GITIGNORE: &str = "# Files that rnote makes on each computer.
 /effect.d.ts
 /rnote.d.ts
 /tsconfig.json
-/ext-state.json*
-/trusted-code.json*
-/trusted-vaults.json*
+/ext-state.json
+/ext-state.json.lock
+/trusted-code.json
+/trusted-code.json.lock
+/trusted-vaults.json
+/trusted-vaults.json.lock
 ";
 
 /// Extension modules discovered across global and vault directories in override order.
@@ -942,6 +945,7 @@ mod tests {
             "config.ts",
             "ext-state.json",
             "ext-state.json.lock",
+            "ext-state.json.ts",
             "extensions/tree/tsconfig.json",
         ] {
             fs::write(rnote.join(name), "{}").unwrap();
@@ -957,6 +961,7 @@ mod tests {
         let new = git(&["status", "--porcelain", "--untracked-files=all"]);
         let want = [
             "?? .rnote/config.ts",
+            "?? .rnote/ext-state.json.ts",
             "?? .rnote/extensions/tree/tsconfig.json",
             "?? mine/config.ts",
         ];
