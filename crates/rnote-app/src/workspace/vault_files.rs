@@ -258,6 +258,7 @@ pub(super) fn store_unique(root: &Path, dir: &str, name: &str, bytes: &[u8]) -> 
         .file
         .write_all(bytes)
         .and_then(|()| made.file.sync_all())
+        .and_then(|()| File::open(made.disk.parent().unwrap_or(root))?.sync_all())
     {
         drop(made.file);
         std::fs::remove_file(&made.disk).ok();

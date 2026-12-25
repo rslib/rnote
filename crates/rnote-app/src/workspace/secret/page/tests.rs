@@ -216,6 +216,8 @@ fn secret_page_pictures() {
                             r.total = 12;
                             r.done = if r.finished { 12 } else { 3 };
                             if r.finished {
+                                r.changed = 10;
+                                r.skipped.push(("Ideas.md".into(), convert::PARTLY_CHANGED));
                                 r.skipped.push((
                                     "Journal/April.md.enc".into(),
                                     crate::workspace::secret::convert::OTHER_PASSWORD,
@@ -799,6 +801,43 @@ fn lock_panel_saves_edits_and_reopens_with_an_own_password(cx: &mut gpui_kit::Te
 }
 
 #[gpui_kit::test]
+fn change_main_keeps_history_and_reports_a_damaged_part(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::draw;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine};
+    let good = seal("one", &"old".into()).unwrap();
+    let bad = "-----BEGIN AGE ENCRYPTED FILE-----\nAAAA\n-----END AGE ENCRYPTED FILE-----\n";
+    let note = format!("```secret\n{good}```\n\n```secret\n{bad}```");
+    assert_eq!(rnote_core::secret_parts(&note).len(), 2);
+    let nested = seal(&note, &"old".into()).unwrap();
+    let notes = [("a.md", note.as_str()), ("b.md.enc", nested.as_str())];
+    let d = dir_vault(&notes, cx);
+    for (path, text) in notes {
+        std::fs::write(d.root.join(path), text).unwrap();
+    }
+    MainPassword::setup(&d.root, "old".into()).unwrap();
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| {
+        (v.fresh, v.live) = (true, true);
+        v.config.lock_after_ms = Some(300000);
+        v.notes.clear();
+    });
+    d.ws.update(cx, |w, cx| w.change_main(cx));
+    draw(d.w, cx);
+    submit_change(&d, "old", "cedar-orbit-biscuit-meadow", cx);
+    assert!(!d.root.join("purged.json").exists());
+    for (path, text) in notes {
+        assert_eq!(std::fs::read_to_string(d.root.join(path)).unwrap(), text);
+        d.ws.read_with(cx, |w, _| {
+            let report = w.secrets.rotation.as_ref().unwrap();
+            assert!(report.finished);
+            assert!(report.skipped.iter().any(|(name, why)| name == path
+                && why.contains("damaged")
+                && why.contains("part")));
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn change_main_includes_clear_and_nested_parts(cx: &mut gpui_kit::TestAppContext) {
     use crate::workspace::windows::draw;
     use crate::workspace::wiring_tests::{dir_vault, fake_engine};
@@ -827,6 +866,18 @@ fn change_main_includes_clear_and_nested_parts(cx: &mut gpui_kit::TestAppContext
     d.ws.update(cx, |w, cx| w.change_main(cx));
     draw(d.w, cx);
     submit_change(&d, "old", pass, cx);
+    assert!(!d.root.join("purged.json").exists());
+    d.ws.read_with(cx, |w, _| {
+        let report = w.secrets.rotation.as_ref().unwrap();
+        assert_eq!(report.changed, 0);
+        assert_eq!(report.skipped.len(), notes.len());
+        for (_, reason) in &report.skipped {
+            assert_eq!(
+                *reason,
+                "Partly changed. A part did not open. rnote kept older versions."
+            );
+        }
+    });
     for (name, _) in notes {
         let disk = std::fs::read_to_string(d.root.join(name)).unwrap();
         let clear = if name.ends_with(".enc") {

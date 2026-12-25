@@ -12,6 +12,8 @@ pub(super) fn verified(text: &str, password: &SecretString) -> Result<String, &'
 }
 
 pub(super) const PART_PASSWORD: &str = "A part did not open with that password.";
+pub(super) const PARTLY_CHANGED: &str =
+    "Partly changed. A part did not open. rnote kept older versions.";
 pub(super) const OTHER_PASSWORD: &str = "It has another password.";
 pub(super) const SAME_PASSWORD: &str =
     "It has the main password already. Older versions can still use the old one.";
@@ -67,7 +69,7 @@ impl Workspace {
         self.eds.late.retain(|k| k.1 != path);
         self.eds.stuck.retain(|k| k.1 != path);
         self.eds.shown.retain(|k, _| k.1 != path);
-        if self.secrets.offer.as_ref().is_some_and(|key| key.1 == path) {
+        if self.secrets.offered().is_some_and(|(key, _)| key.1 == path) {
             self.secrets.offer = None;
         }
         self.secrets.open.retain(|k, _| k.1 != path);
@@ -366,17 +368,21 @@ impl Vault {
                     let mut all = true;
                     let mut replacements = vec![];
                     for part in rnote_core::secret_parts(&text) {
-                        match serial(|| rnote_seal::open(part.armor, &old)) {
-                            Ok(clear) => {
-                                let armor = verified(&clear, &pass)?;
-                                replacements.push((part.range, make::fence(&armor, "")));
+                        let open = |password: &SecretString| {
+                            match serial(|| rnote_seal::open(part.armor, password)) {
+                                Ok(text) => Ok(Some(text)),
+                                Err(rnote_seal::Error::WrongPassphrase) => Ok(None),
+                                Err(_) => Err("A secret part is damaged or unsupported. rnote kept older versions."),
                             }
+                        };
+                        if let Some(clear) = open(&old)? {
+                            let armor = verified(&clear, &pass)?;
+                            replacements.push((part.range, make::fence(&armor, "")));
+                        } else {
                             // A stopped change can have moved this part before.
-                            Err(_) => {
-                                let moved = serial(|| rnote_seal::open(part.armor, &pass)).is_ok();
-                                all &= moved;
-                                current |= moved && !sealed;
-                            }
+                            let moved = open(&pass)?.is_some();
+                            all &= moved;
+                            current |= moved && !sealed;
                         }
                     }
                     if replacements.is_empty() && (current || !sealed) {

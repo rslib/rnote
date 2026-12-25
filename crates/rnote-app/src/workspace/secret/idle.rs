@@ -99,7 +99,7 @@ impl Workspace {
                     return;
                 }
                 if setup {
-                    w.focus_note = w.layout.current() == Some(NEW);
+                    w.focus_note = matches!(w.layout.current(), Some(NEW | CHANGE));
                     w.secrets.setup_check = Some(check);
                     w.secrets.checking = None;
                 }

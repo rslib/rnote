@@ -238,6 +238,26 @@ fn a_secret_lock_retries_only_ciphertext_when_the_folder_is_read_only(cx: &mut T
 }
 
 #[gpui_kit::test]
+fn a_secret_recovery_waits_until_the_folder_can_sync(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, win, ws) = desk(cx);
+    let ed = opened(win, &ws, cx);
+    ed.update(cx, |e, cx| e.insert("A", cx));
+    let path = dir.path();
+    let perms = path.metadata().unwrap().permissions();
+    // Allow file creation but deny opening the folder for sync.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o300)).unwrap();
+    ws.update(cx, |w, cx| w.lock(cx));
+    draw(win, cx);
+    std::fs::set_permissions(path, perms).unwrap();
+    assert!(ws.read_with(cx, |w, cx| w.has_drafts(cx)));
+    cx.executor().advance_clock(Duration::from_secs(5));
+    draw(win, cx);
+    recovered(path, "Aone\n\ntwo\n");
+    assert!(!ws.read_with(cx, |w, cx| w.has_drafts(cx)));
+}
+
+#[gpui_kit::test]
 fn a_conflict_or_different_password_preserves_both_versions(cx: &mut TestAppContext) {
     for pass in ["first", "other"] {
         let (dir, win, ws) = desk(cx);
@@ -483,6 +503,30 @@ fn secret_recovery_preserves_utf8_across_the_seal_limit() {
         }
     }
     assert!(joined == text);
+}
+
+#[gpui_kit::test]
+fn closing_a_split_keeps_edits_when_the_other_pane_is_opening(cx: &mut TestAppContext) {
+    let (_dir, win, ws) = desk(cx);
+    let ed = opened(win, &ws, cx);
+    ed.update(cx, |e, cx| e.insert("A", cx));
+    win.update(cx, |_, window, cx| {
+        ws.update(cx, |w, cx| {
+            let pane = w.layout.focused;
+            w.layout.split(Axis::Row);
+            let key = (w.layout.focused, NOTE.into());
+            w.password_prompt(&key, window, cx);
+            w.unlock(key, "first".into(), true, window, cx);
+            w.close_tab_in(pane, NOTE, cx);
+        });
+    })
+    .unwrap();
+    draw(win, cx);
+    ws.read_with(cx, |w, cx| {
+        let view = w.secrets.view(&(w.layout.focused, NOTE.into())).unwrap();
+        assert_eq!(view.read(cx).text(), "Aone\n\ntwo\n");
+        assert_eq!(view, ed);
+    });
 }
 
 #[gpui_kit::test]
@@ -1371,7 +1415,7 @@ fn password_write_drops_agent_cards_and_grants(cx: &mut TestAppContext) {
     opened(win, &ws, cx);
     let vault = ws.read_with(cx, |w, _| w.vault.clone());
     ws.update(cx, |w, _| {
-        w.secrets.offer = w.secrets.open.keys().next().cloned()
+        w.secrets.offer = w.secrets.open.values().next().map(|n| n.view.entity_id())
     });
     assert!(ws.read_with(cx, |w, _| w.secrets.offer.is_some()));
     ask(&vault, 1, cx);

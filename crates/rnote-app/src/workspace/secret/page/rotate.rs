@@ -1,6 +1,8 @@
 use super::*;
 use crate::secret::{read_check, replace_hint};
-use crate::workspace::secret::convert::{OTHER_PASSWORD, PART_PASSWORD, SAME_PASSWORD};
+use crate::workspace::secret::convert::{
+    OTHER_PASSWORD, PART_PASSWORD, PARTLY_CHANGED, SAME_PASSWORD,
+};
 
 /// Leaves out each clear note that has no secret part.
 pub(super) fn with_secrets(root: &std::path::Path, mut paths: Vec<String>) -> Vec<String> {
@@ -15,7 +17,7 @@ pub(super) fn with_secrets(root: &std::path::Path, mut paths: Vec<String>) -> Ve
 #[derive(Default)]
 pub(in crate::workspace::secret) struct Rotation {
     pub(super) done: usize,
-    changed: usize,
+    pub(super) changed: usize,
     pub(super) total: usize,
     pub(super) skipped: Vec<(String, &'static str)>,
     pub(super) finished: bool,
@@ -24,21 +26,24 @@ pub(in crate::workspace::secret) struct Rotation {
 }
 
 impl Workspace {
-    pub(in crate::workspace::secret) fn move_offer(&self, p: Skin, cx: &Context<Self>) -> Div {
+    pub(super) fn move_offer(&self, p: Skin, cx: &Context<Self>) -> Div {
         let me = cx.weak_entity();
         let dismiss = me.clone();
         h_flex()
             .gap(px(14.))
             .px(px(18.))
             .py(px(10.))
-            .child(action(
-                "move-all",
-                p,
-                "Move everything this password opens to my main password",
-                move |_, cx| {
-                    me.update(cx, |w, cx| w.move_everything(cx)).ok();
-                },
-            ))
+            .child(
+                action(
+                    "move-all",
+                    p,
+                    "Move everything this password opens to my main password",
+                    move |_, cx| {
+                        me.update(cx, |w, cx| w.move_everything(cx)).ok();
+                    },
+                )
+                .debug_selector(|| "move-all".into()),
+            )
             .child(action("dismiss", p, "Dismiss", move |_, cx| {
                 dismiss
                     .update(cx, |w, cx| {
@@ -50,12 +55,11 @@ impl Workspace {
     }
 
     pub(super) fn move_everything(&mut self, cx: &mut Context<Self>) {
-        let Some(key) = self.secrets.offer.take() else {
+        let Some((_, note)) = self.secrets.offered() else {
             return;
         };
-        let Some(old) = self.secrets.open.get(&key).map(|n| n.password.clone()) else {
-            return;
-        };
+        let old = note.password.clone();
+        self.secrets.offer = None;
         if self.secrets.rotation.is_some() {
             self.set_notice("Finish the current password change first.".into(), cx);
             return;
@@ -108,7 +112,7 @@ impl Workspace {
         } else {
             f.password_ready(false, cx) && !f.old.read(cx).value().is_empty()
         };
-        let warning = "If no note fails, rnote deletes their old local versions. Old copies in git, sync and backups still open with the old password. Keep it until all devices are up to date.";
+        let warning = "If no note fails, rnote deletes old local versions of notes changed in full. Old copies in git, sync and backups still open with the old password. Keep it until all devices are up to date.";
         let submit = if moving {
             "Move everything"
         } else {
@@ -160,14 +164,15 @@ impl Workspace {
                 .into(),
                 p,
             ))
-            .child(if r.total == 0 && !done {
+            .child(if done {
+                format!("{} of {} notes changed in full", r.changed, r.total)
+            } else if r.total == 0 {
                 "Saving open notes...".into()
             } else {
-                let changed = if done { r.changed } else { r.done };
-                format!("{changed} of {} notes", r.total)
+                format!("{} of {} notes", r.done, r.total)
             });
         if !r.skipped.is_empty() {
-            body = body.child(div().font_weight(MEDIUM).child("Not changed"));
+            body = body.child(div().font_weight(MEDIUM).child("Check these notes"));
             for (path, why) in &r.skipped {
                 body = body.child(
                     v_flex()
@@ -251,7 +256,7 @@ impl Workspace {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let closed =
-                "The change stopped. Open a remaining note with the old password to continue.";
+                "The change stopped. Open a note or part with the old password to continue.";
             let active = |w: &Workspace| {
                 lifetime.upgrade().is_some()
                     && w.secrets.rotation.is_some()
@@ -323,6 +328,7 @@ impl Workspace {
                     .spawn(async move { with_secrets(&folder, paths) })
                     .await;
                 let mut changed = Vec::new();
+                let mut can_purge = true;
                 this.update(cx, |w, cx| {
                     if active(w)
                         && let Some(r) = &mut w.secrets.rotation
@@ -366,8 +372,7 @@ impl Workspace {
                             )
                         })
                         .await;
-                    if let Ok((Some(hash), _)) = &outcome {
-                        changed.push((path.clone(), hash.clone()));
+                    if let Ok((Some(_), _)) = &outcome {
                         let root = root.clone();
                         let name = path.clone();
                         if rnote_core::is_sealed_path(&path)
@@ -388,13 +393,18 @@ impl Workspace {
                         {
                             r.done += 1;
                             match outcome {
-                                Err(reason) => r.skipped.push((path, reason)),
-                                Ok((hash, all)) => {
-                                    r.changed += usize::from(hash.is_some());
-                                    if !all {
-                                        r.skipped.push((path, PART_PASSWORD));
-                                    }
+                                Err(reason) => {
+                                    can_purge &= matches!(reason, OTHER_PASSWORD | SAME_PASSWORD);
+                                    r.skipped.push((path, reason));
                                 }
+                                Ok((Some(hash), true)) => {
+                                    changed.push((path, hash));
+                                    r.changed += 1;
+                                }
+                                // A damaged key can look like a different password.
+                                Ok((Some(_), false)) => r.skipped.push((path, PARTLY_CHANGED)),
+                                Ok((None, false)) => r.skipped.push((path, PART_PASSWORD)),
+                                Ok((None, true)) => {}
                             }
                             cx.notify();
                         }
@@ -404,19 +414,7 @@ impl Workspace {
                 if !this.read_with(cx, |w, _| active(w)).unwrap_or(false) {
                     return Err(closed);
                 }
-                if this
-                    .read_with(cx, |w, _| {
-                        active(w)
-                            && w.secrets.rotation.as_ref().is_some_and(|r| {
-                                r.skipped.iter().all(|s| {
-                                    [OTHER_PASSWORD, SAME_PASSWORD, PART_PASSWORD].contains(&s.1)
-                                })
-                            })
-                    })
-                    .unwrap_or(false)
-                    && !changed.is_empty()
-                    && lifetime.upgrade().is_some()
-                {
+                if can_purge && !changed.is_empty() {
                     vault.update(cx, |v, cx| v.purge(changed, cx)).await;
                 }
                 Ok(())

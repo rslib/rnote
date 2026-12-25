@@ -819,6 +819,35 @@ fn a_table_in_a_part_fills_and_follows_the_vault(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_part_in_a_plain_note_can_resume_an_interrupted_password_change(cx: &mut TestAppContext) {
+    let (d, parent) = opened("A.md", &part("before"), cx);
+    let main = MainPassword::setup(&d.root, "new".into()).unwrap();
+    d.vault.update(cx, |v, _| {
+        (v.fresh, v.live) = (true, true);
+        v.config.lock_after_ms = Some(300000);
+    });
+    ask(&d, &parent, 0, cx);
+    keys(&d, "first", "enter", cx);
+    live(&d, cx);
+    assert!(d.ws.read_with(cx, |w, _| w.secrets.offer.is_some()));
+    crate::workspace::wiring_tests::press(
+        "move-all",
+        &mut gpui_kit::VisualTestContext::from_window(d.w.into(), cx),
+    );
+    draw(d.w, cx);
+    assert!(d.ws.read_with(cx, |w, _| w.current() == Some(CHANGE)));
+    keys(&d, "new", "enter", cx);
+    wait(&d, cx, "the part to move", |_| {
+        d.root.join("purged.json").exists()
+    });
+    assert!(main.current(&d.root).is_some());
+    let disk = read(&d, "A.md");
+    let parts = rnote_core::secret_parts(&disk);
+    assert_eq!(parts.len(), 1);
+    assert!(rnote_seal::open(parts[0].armor, &main.password).is_ok_and(|s| *s == "before"));
+}
+
+#[gpui_kit::test]
 fn the_main_password_typed_for_a_part_ends_a_lock_now(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let config = tempfile::tempdir().unwrap();
@@ -863,5 +892,6 @@ fn the_main_password_typed_for_a_part_ends_a_lock_now(cx: &mut TestAppContext) {
     ask(&d, &parent, 0, cx);
     keys(&d, "first", "enter", cx);
     live(&d, cx);
+    assert!(d.ws.read_with(cx, |w, _| w.secrets.offer.is_none()));
     wait(&d, cx, "the end of the second mark", |_| !marked());
 }
