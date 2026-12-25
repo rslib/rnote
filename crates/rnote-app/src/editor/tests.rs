@@ -5995,6 +5995,8 @@ fn word_edits_move_the_parts_as_a_full_parse_does() {
         "===\n",
         "[a b]: cd\n",
         "[a b]:\n",
+        "[a]: b \"c\n",
+        "d\" x\n",
         "end %% x\n",
         "end %% ```secre\n",
         "a b\r```secre\n",

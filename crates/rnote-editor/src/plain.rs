@@ -30,9 +30,10 @@ pub fn word_edit(old: &Rope, new: &Rope) -> Option<Replace> {
             .is_none_or(|l| l.chars().all(char::is_whitespace))
     };
     let alone = ix == 0 || blank(ix - 1) || blank(ix + 1);
-    // The address of a link can stand on the line after its name.
-    let address = ix > 0 && old.line(ix - 1).to_string().trim_end().ends_with("]:");
-    let plain = !address
+    // A link can go on over the lines after its name, and a word can break it.
+    let mut above = (0..ix).rev().take_while(|&ix| !blank(ix));
+    let in_link = above.any(|ix| old.line(ix).to_string().contains("]:"));
+    let plain = !in_link
         && (alone || a.contains(' ') && b.contains(' '))
         && is_plain(&a, cut.clone())
         && is_plain(&b, cut.start..cut.start + len);
@@ -128,6 +129,7 @@ mod tests {
             ("a b\r```c\n", "a b\r```cd\n"),
             ("[a b]: cd\n", "[a b]: c d\n"),
             ("[a b]:\ncd\n", "[a b]:\nc d\n"),
+            ("[a]: b \"c\nd\" x\n", "[a]: b \"c\nd\" \n"),
             ("x\nab\ny\n", "x\nabc\ny\n"),
             ("x\na b\ny\n", "x\nab\ny\n"),
             ("- ab\n", "- cab\n"),
