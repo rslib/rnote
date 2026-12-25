@@ -6,7 +6,7 @@ page-type: reference
 
 Every key and click that the rnote app binds, as of piece 2.
 The keys are the macOS ones.
-The code that binds them is `crates/rnote-app/src/actions.rs`, the editor's `on_key` and `handle_key` in `crates/rnote-app/src/editor/mod.rs`, `crates/rnote-app/src/finder/mod.rs` and `crates/rnote-app/src/pdf_view.rs`.
+The code that binds them is `crates/rnote-app/src/actions.rs`, the editor's `on_key` and `handle_key` in `crates/rnote-app/src/editor/keys.rs`, `crates/rnote-app/src/finder/mod.rs` and `crates/rnote-app/src/pdf_view.rs`.
 
 ## From a terminal
 
