@@ -713,21 +713,6 @@ impl History {
             )
         })
     }
-
-    /// Every hash a kept record uses as parent or new text.
-    pub fn referenced(&self) -> Result<std::collections::HashSet<Hash>> {
-        self.with(|c| {
-            let mut st = c.prepare("SELECT parent FROM changes UNION SELECT new FROM changes")?;
-            let rows = st.query_map([], |r| r.get::<_, Option<Vec<u8>>>(0))?;
-            let mut out = std::collections::HashSet::new();
-            for r in rows {
-                if let Some(h) = hash_col(r?) {
-                    out.insert(h);
-                }
-            }
-            Ok(out)
-        })
-    }
 }
 
 #[cfg(test)]

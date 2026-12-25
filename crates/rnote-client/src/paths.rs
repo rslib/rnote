@@ -1,8 +1,24 @@
-//! Where the engine's socket and lock live.
+//! Where rnote keeps its data, and the engine's socket and lock.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+/// The data folder: `RNOTE_DATA_DIR`, else the platform's app data folder.
+pub fn data_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("RNOTE_DATA_DIR") {
+        return PathBuf::from(d);
+    }
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
+    if cfg!(target_os = "macos") {
+        home.join("Library/Application Support/rnote")
+    } else {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/share"))
+            .join("rnote")
+    }
+}
 
 /// The runtime folder for the socket and the lock: `RNOTE_RUNTIME_DIR`, else a
 /// per-user folder. Socket paths are short on macOS (104 bytes), so it stays near `/`.

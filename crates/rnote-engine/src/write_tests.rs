@@ -912,7 +912,7 @@ fn a_write_over_bytes_that_are_not_utf8_needs_lossy() {
         Err(Error::Bad(_))
     ));
     assert_eq!(fs::read(t.path("a.md")).unwrap(), b"one \xff\n");
-    t.v.write_lossy("a.md", base, b"one ?\n", &Who::app())
+    t.v.write_or_suggest("a.md", base, "one ?\n", true, &Who::app())
         .unwrap();
     assert_eq!(t.text("a.md"), "one ?\n");
 }

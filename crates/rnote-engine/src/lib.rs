@@ -1,22 +1,22 @@
 //! The rnote engine: one process that owns the vaults, their index and their history.
 
-pub mod bib;
-pub mod collab;
+mod bib;
+mod collab;
 pub mod daemon;
-pub mod fsutil;
+mod fsutil;
 mod gate;
-pub mod history;
+mod history;
 pub mod index;
-pub mod passes;
-pub mod recover;
-pub mod registry;
-pub mod rename;
-pub mod rules;
+mod passes;
+mod recover;
+mod registry;
+mod rename;
+mod rules;
 mod script;
 mod stamp;
-pub mod store;
-pub mod vault;
-pub mod write;
+mod store;
+mod vault;
+mod write;
 
 pub use write::{Change, Vault, Who};
 

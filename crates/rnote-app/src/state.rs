@@ -15,23 +15,6 @@ use crate::workspace::layout::Layout;
 /// How many recent vaults the File menu lists.
 pub const MAX_RECENT: usize = 10;
 
-/// The data folder: `RNOTE_DATA_DIR`, else the platform's app data folder.
-/// The same rule as the engine's, so the two share one folder.
-pub fn data_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("RNOTE_DATA_DIR") {
-        return PathBuf::from(d);
-    }
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
-    if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/rnote")
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local/share"))
-            .join("rnote")
-    }
-}
-
 /// What the app remembers about one vault.
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -178,7 +161,7 @@ impl gpui_kit::Global for Saved {}
 
 impl Saved {
     pub fn load() -> Saved {
-        Saved::load_from(data_dir())
+        Saved::load_from(rnote_client::paths::data_dir())
     }
 
     /// The files in `dir` in place of the data folder.

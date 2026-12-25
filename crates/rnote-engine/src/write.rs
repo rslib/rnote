@@ -668,12 +668,6 @@ impl Vault {
         Ok(done.applied())
     }
 
-    /// Like `write`, but also replaces bytes that are not valid UTF-8.
-    pub fn write_lossy(&self, rel: &str, base: Hash, text: &[u8], who: &Who) -> Result<Change> {
-        let done = self.write_inner(rel, base, text, true, who, Answer::None)?;
-        Ok(done.applied())
-    }
-
     /// Whole-file write for daemon ops: queues a `Suggestion` when a rule asks or when an
     /// active user caret overlaps the edited lines.
     pub fn write_or_suggest(

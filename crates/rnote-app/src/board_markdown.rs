@@ -281,8 +281,8 @@ pub struct Row {
     pub block: Block,
 }
 
-/// True for a line of three or more backticks or tildes, up to three spaces in. The
-/// editor's `is_fence_line` is private to its module.
+/// True for a line of three or more backticks or tildes, up to three spaces in. In
+/// the editor a tab counts as one of the three.
 fn is_fence_line(line: &str) -> bool {
     let rest = line.trim_start_matches(' ');
     if line.len() - rest.len() > 3 {

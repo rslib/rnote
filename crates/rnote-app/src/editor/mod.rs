@@ -4583,7 +4583,7 @@ fn clipboard_text(item: &ClipboardItem) -> Option<String> {
 }
 
 /// The file extension for a clipboard image format.
-fn image_ext(format: gpui_kit::ImageFormat) -> &'static str {
+pub(crate) fn image_ext(format: gpui_kit::ImageFormat) -> &'static str {
     use gpui_kit::ImageFormat as F;
     match format {
         F::Png => "png",
