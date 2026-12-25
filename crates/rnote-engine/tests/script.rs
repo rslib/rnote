@@ -255,3 +255,40 @@ fn own_password_pipe_handles_escaped_text() {
         .unwrap();
     assert!(result.success());
 }
+
+#[tokio::test]
+async fn vault_password_stops_the_group_when_the_app_dies() {
+    use rnote_client::command::{password_command, run_password};
+    use rnote_client::trust::CommandTrust;
+
+    if let Some(home) = std::env::var_os("RNOTE_TEST_APP_HOME") {
+        let home = Path::new(&home);
+        let vault = home.join("vault");
+        let args = serde_json::from_str::<Vec<String>>(&std::env::var("RNOTE_TEST_ARGS").unwrap())
+            .unwrap();
+        let ask = password_command(&vault, home, "/bin/sh", &args).unwrap();
+        let trust = CommandTrust::default();
+        trust.allow(&vault, &ask.password_key()).unwrap();
+        let _ = run_password(&vault, &trust, &ask).await;
+        panic!("the command ended before the app");
+    }
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("vault")).unwrap();
+    let mut held = held::Held::new(home.path());
+    let mut app = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "vault_password_stops_the_group_when_the_app_dies",
+        ])
+        .env("RNOTE_TEST_APP_HOME", home.path())
+        .env(
+            "RNOTE_TEST_ARGS",
+            serde_json::to_string(&held.args(true)).unwrap(),
+        )
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    held.started().await;
+    app.kill().await.unwrap();
+    held.ended().await;
+}

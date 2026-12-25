@@ -177,11 +177,23 @@ pub fn start(
     dirs: &[PathBuf],
     private: bool,
 ) -> io::Result<Child> {
+    command(program, args, folder, dirs, private)?
+        .process_group(0)
+        .spawn()
+}
+
+fn command(
+    program: &str,
+    args: &[String],
+    folder: &str,
+    dirs: &[PathBuf],
+    private: bool,
+) -> io::Result<Command> {
     let known = VARIABLES
         .iter()
         .filter_map(|name| Some((OsString::from(name), std::env::var_os(name)?)));
-    Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .current_dir(folder)
         .env_clear()
         .envs(known)
@@ -196,9 +208,8 @@ pub fn start(
         } else {
             Stdio::piped()
         })
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    Ok(cmd)
 }
 
 /// Kills all processes of the groups.
@@ -372,12 +383,26 @@ pub async fn run_password(
     if folder != ask.folder || program != ask.program || !trust.allows(root, &ask.password_key()) {
         return Err(Reason::NotAllowed);
     }
-    let mut child =
-        start(&program, &ask.args, &folder, &dirs, true).map_err(|_| Reason::NotFound)?;
-    let mut group = Group(child.id());
+    // The guard leads the group and sees EOF even if the app crashes.
+    let mut guard = Command::new("/bin/sh")
+        .args(["-c", "read -r line; kill -KILL 0"])
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|_| Reason::Failed)?;
+    let pid = guard.id().ok_or(Reason::Failed)?;
+    let mut group = Group(Some(pid));
+    let mut child = command(&program, &ask.args, &folder, &dirs, true)
+        .and_then(|mut cmd| cmd.process_group(pid as i32).spawn())
+        .map_err(|_| Reason::NotFound)?;
     let done = output(&program, &mut child, || kill_groups(group.0.take()), true);
-    tokio::time::timeout(PASSWORD_TIME, done)
-        .await
+    let result = tokio::time::timeout(PASSWORD_TIME, done).await;
+    drop(group);
+    let _ = guard.wait().await;
+    result
         .map_err(|_| Reason::TimedOut)?
         .map(Zeroizing::new)
         .map_err(|e| e.reason)
