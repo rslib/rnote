@@ -229,7 +229,6 @@ async fn an_agent_works_a_vault_over_mcp() {
             "write",
             json!({"path": sealed, "text": "x", "base": "unknown"}),
         ),
-        ("read", json!({"path": sealed})),
         ("create", json!({"path": sealed, "text": "new"})),
         ("write", json!({"path": sealed, "text": "new", "base": h0})),
         (
@@ -248,6 +247,8 @@ async fn an_agent_works_a_vault_over_mcp() {
             "{tool}"
         );
     }
+    let e = a.err("read", json!({"path": sealed})).await;
+    assert!(e.starts_with("not_found"), "{e}");
     assert!(!root.join(sealed).exists());
 
     let hits = a.ok("search", json!({ "query": "gamma" })).await;
@@ -335,6 +336,48 @@ async fn an_agent_works_a_vault_over_mcp() {
         .map(|r| &r["writer"])
         .collect();
     assert!(writers.iter().all(|w| *w == "agent:e2e"), "{writers:?}");
+
+    std::fs::write(root.join(sealed), "armor").unwrap();
+    for (tool, args) in [
+        ("note_set_property", json!({"path":sealed,"key":"title"})),
+        ("task_set_status", json!({"path":sealed,"status":"done"})),
+    ] {
+        assert_eq!(
+            a.err(tool, args).await,
+            "denied: Only the app can access encrypted notes."
+        );
+    }
+    assert!(
+        a.err("read", json!({"path":sealed}))
+            .await
+            .starts_with("needs_approval:")
+    );
+    let mut app = Client::connect_to(&sock).await.unwrap();
+    let op = Op::OpenVault {
+        path: root.to_str().unwrap().into(),
+    };
+    let vault: Value = app.call_as(None, None, &op).await.unwrap();
+    let vault = vault["name"].as_str().unwrap();
+    let events = Client::connect_to(&sock).await.unwrap();
+    let mut events = events.subscribe(vault, None).await.unwrap();
+    let mut first = None;
+    for text in [None, Some("dear diary")] {
+        let answer = async {
+            loop {
+                if let Some(Event::SecretRead { id, conn, .. }) = events.next().await.unwrap() {
+                    let text = text.map(|t| t.to_string().into());
+                    app.call(Some(vault), None, &Op::SecretText { id, text })
+                        .await
+                        .unwrap();
+                    break conn;
+                }
+            }
+        };
+        let (reply, conn) = tokio::join!(a.call("read", json!({"path":sealed})), answer);
+        assert_eq!(*first.get_or_insert(conn), conn, "one connection per agent");
+        assert!(text_of(&reply).contains(text.unwrap_or("The owner said no")));
+    }
+    assert_eq!(disk(&root, sealed), "armor");
 
     a.mcp.cancel().await.unwrap();
     let mut c = Client::connect_to(&sock).await.unwrap();
@@ -869,6 +912,9 @@ async fn paper_tools_read_the_bib_file_and_keep_folder_rules() {
         denied.contains("denied") && !denied.contains("Smith.pdf"),
         "{denied}"
     );
+    let mut c = Client::connect_to(&run.path().join("engine.sock"))
+        .await
+        .unwrap();
     let app: Value = c.call_as(Some(name), None, &op).await.unwrap();
     assert_eq!(app["path"].as_str(), pdf.to_str());
 }

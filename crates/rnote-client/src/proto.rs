@@ -10,6 +10,23 @@ pub const PROTOCOL_VERSION: u32 = 1;
 /// Also used by tools that check paths before sending a request.
 pub const SEALED_DENIAL: &str = "Only the app can access encrypted notes.";
 
+/// A single read reply. Keep the plaintext out of diagnostics.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretText(pub zeroize::Zeroizing<String>);
+
+impl From<String> for SecretText {
+    fn from(text: String) -> Self {
+        Self(zeroize::Zeroizing::new(text))
+    }
+}
+
+impl std::fmt::Debug for SecretText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
 /// The part of the `status` reply that a client reads. An engine from before the
 /// check sends no `protocol`, which reads as 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
@@ -45,6 +62,13 @@ pub enum Op {
     },
     Read {
         path: String,
+    },
+    /// Only an app can answer an outstanding read.
+    SecretText {
+        #[serde(rename = "read_id")]
+        id: String,
+        /// None when the owner said no.
+        text: Option<SecretText>,
     },
     Search {
         query: String,
@@ -267,6 +291,16 @@ pub enum UiAction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
+    /// App only. The id expires with this read.
+    SecretRead {
+        id: String,
+        conn: u64,
+        agent: String,
+        keyed: bool,
+        path: String,
+    },
+    /// A connection can no longer use its approvals.
+    AgentLeft { conn: u64 },
     /// A change record became final.
     Change { record: Box<ChangeRecord> },
     /// The subscriber fell behind and lost events; read `history` with `after`.

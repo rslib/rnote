@@ -137,6 +137,7 @@ async fn serves_a_vault_over_the_socket() {
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
+    let mut agent_conn = Client::connect_to(&e.sock).await.unwrap();
     let vault = Some(name.as_str());
 
     let status = call(&mut c, None, None, Op::Status).await;
@@ -187,7 +188,7 @@ async fn serves_a_vault_over_the_socket() {
         new: "edited".into(),
         reason: Some("test".into()),
     };
-    call(&mut c, vault, Some("codex"), op).await;
+    call(&mut agent_conn, vault, Some("codex"), op).await;
     assert_eq!(
         std::fs::read_to_string(d.vault.path().join("b.md")).unwrap(),
         "# B\n\nedited text\n"
@@ -348,11 +349,12 @@ async fn read_rules_hide_notes_from_every_query() {
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
+    let mut agent_conn = Client::connect_to(&e.sock).await.unwrap();
     let vault = Some(name.as_str());
     let agent = Some("codex");
 
     let list = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         agent,
         Op::List {
@@ -366,14 +368,14 @@ async fn read_rules_hide_notes_from_every_query() {
         limit: 1,
     };
     assert!(
-        call(&mut c, vault, agent, q)
+        call(&mut agent_conn, vault, agent, q)
             .await
             .as_array()
             .unwrap()
             .is_empty()
     );
     let back = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         agent,
         Op::Backlinks {
@@ -383,7 +385,7 @@ async fn read_rules_hide_notes_from_every_query() {
     .await;
     assert_eq!(paths(&back, "src"), ["a.md"]);
     let near = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         agent,
         Op::Nearby {
@@ -394,7 +396,7 @@ async fn read_rules_hide_notes_from_every_query() {
     .await;
     // far.md is two steps away, but only through the hidden note.
     assert_eq!(near, serde_json::json!(["a.md"]));
-    let tags = call(&mut c, vault, agent, Op::Tags).await;
+    let tags = call(&mut agent_conn, vault, agent, Op::Tags).await;
     assert_eq!(tags, serde_json::json!([{ "tag": "topic", "count": 1 }]));
 
     let op = Op::Rename {
@@ -402,7 +404,7 @@ async fn read_rules_hide_notes_from_every_query() {
         to: "b2.md".into(),
         reason: None,
     };
-    let r = call(&mut c, vault, agent, op).await;
+    let r = call(&mut agent_conn, vault, agent, op).await;
     assert_eq!(r["updated"], serde_json::json!(["a.md"]));
     let secret = std::fs::read_to_string(root.join("Secret/s.md")).unwrap();
     assert!(secret.contains("[[b2]]"), "{secret}");
@@ -503,6 +505,8 @@ async fn next_change(s: &mut Subscription, secs: u64) -> ChangeRecord {
             Event::Agents { .. }
             | Event::Suggestions { .. }
             | Event::Presence { .. }
+            | Event::SecretRead { .. }
+            | Event::AgentLeft { .. }
             | Event::UiCommand { .. } => {}
         }
     }
@@ -514,6 +518,7 @@ async fn a_subscriber_gets_one_event_per_write() {
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
+    let mut agent_conn = Client::connect_to(&e.sock).await.unwrap();
     let vault = Some(name.as_str());
     until("the hash pass", async || {
         let s = call(&mut c, None, None, Op::Status).await;
@@ -528,7 +533,7 @@ async fn a_subscriber_gets_one_event_per_write() {
         text: "c\n".into(),
         reason: Some("test".into()),
     };
-    call(&mut c, vault, Some("bot"), op).await;
+    call(&mut agent_conn, vault, Some("bot"), op).await;
     let r = next_change(&mut sub, 5).await;
     assert_eq!(r.path, "c.md");
     assert_eq!(r.writer, "agent:bot");
@@ -823,6 +828,7 @@ async fn ask_rule_queues_suggestions_for_app_accept_and_reject() {
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
+    let mut agent_conn = Client::connect_to(&e.sock).await.unwrap();
     let vault = Some(name.as_str());
     let mut sub = Client::connect_to(&e.sock)
         .await
@@ -832,7 +838,7 @@ async fn ask_rule_queues_suggestions_for_app_accept_and_reject() {
         .unwrap();
 
     let read = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot"),
         Op::Read {
@@ -843,7 +849,7 @@ async fn ask_rule_queues_suggestions_for_app_accept_and_reject() {
     let base = read["hash"].as_str().unwrap().to_string();
 
     // Stale hash still conflicts even under Rule::Ask.
-    let stale = c
+    let stale = agent_conn
         .call_as::<Value>(
             vault,
             Some("bot"),
@@ -864,7 +870,7 @@ async fn ask_rule_queues_suggestions_for_app_accept_and_reject() {
 
     // Valid base under Rule::Ask queues a suggestion instead of writing.
     let queued = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot"),
         Op::Write {
@@ -911,7 +917,7 @@ async fn ask_rule_queues_suggestions_for_app_accept_and_reject() {
     .await;
     let secret_base = secret_read["hash"].as_str().unwrap().to_string();
     let _ = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot"),
         Op::Write {
@@ -925,14 +931,20 @@ async fn ask_rule_queues_suggestions_for_app_accept_and_reject() {
     .await;
     d.rules(&format!(r#"{drafts} yield* hide("Secret/");"#));
     let agent_list = until("the new rules", async || {
-        let list = call(&mut c, vault, Some("bot"), Op::Suggestions { path: None }).await;
+        let list = call(
+            &mut agent_conn,
+            vault,
+            Some("bot"),
+            Op::Suggestions { path: None },
+        )
+        .await;
         (list.as_array().unwrap().len() == 1).then_some(list)
     })
     .await;
     assert_eq!(agent_list[0]["path"], "Drafts/note.md");
 
     // Agents are denied AcceptSuggestion and RejectSuggestion.
-    let err = c
+    let err = agent_conn
         .call_as::<Value>(vault, Some("bot"), &Op::AcceptSuggestion { id: sid })
         .await
         .unwrap_err();
@@ -940,7 +952,7 @@ async fn ask_rule_queues_suggestions_for_app_accept_and_reject() {
         matches!(&err, CallError::Engine(b) if b.kind == ErrorKind::Denied),
         "unexpected error: {err:?}"
     );
-    let err = c
+    let err = agent_conn
         .call_as::<Value>(vault, Some("bot"), &Op::RejectSuggestion { id: sid })
         .await
         .unwrap_err();
@@ -973,7 +985,7 @@ async fn ask_rule_queues_suggestions_for_app_accept_and_reject() {
     // Queue another via Op::Edit under Rule::Ask and reject it.
     let new_base = accepted["hash"].as_str().unwrap().to_string();
     let queued2 = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot"),
         Op::Edit {
@@ -1011,10 +1023,11 @@ async fn caret_holds_overlapping_agent_edits_and_allows_disjoint_ones() {
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
+    let mut agent_conn = Client::connect_to(&e.sock).await.unwrap();
     let vault = Some(name.as_str());
 
     // Agents cannot call Op::Caret.
-    let err = c
+    let err = agent_conn
         .call_as::<Value>(
             vault,
             Some("bot"),
@@ -1043,7 +1056,7 @@ async fn caret_holds_overlapping_agent_edits_and_allows_disjoint_ones() {
     .await;
 
     let read = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot"),
         Op::Read {
@@ -1055,7 +1068,7 @@ async fn caret_holds_overlapping_agent_edits_and_allows_disjoint_ones() {
 
     // Agent edit overlapping line 1 is held as a suggestion.
     let held = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot"),
         Op::Write {
@@ -1076,7 +1089,7 @@ async fn caret_holds_overlapping_agent_edits_and_allows_disjoint_ones() {
 
     // Non-overlapping edit on line 5 applies immediately.
     let applied = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot"),
         Op::Write {
@@ -1104,6 +1117,7 @@ async fn agent_read_and_write_record_presence_with_read_filtering() {
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
+    let mut agent_conn = Client::connect_to(&e.sock).await.unwrap();
     let vault = Some(name.as_str());
     let mut sub = Client::connect_to(&e.sock)
         .await
@@ -1113,7 +1127,7 @@ async fn agent_read_and_write_record_presence_with_read_filtering() {
         .unwrap();
 
     call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("reader"),
         Op::Read {
@@ -1138,7 +1152,7 @@ async fn agent_read_and_write_record_presence_with_read_filtering() {
     }
 
     call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("writer"),
         Op::Create {
@@ -1155,7 +1169,7 @@ async fn agent_read_and_write_record_presence_with_read_filtering() {
 
     d.rules(r#"yield* hide("Secret/");"#);
     let agent_presence = until("the new rules", async || {
-        let list = call(&mut c, vault, Some("reader"), Op::Presence).await;
+        let list = call(&mut agent_conn, vault, Some("reader"), Op::Presence).await;
         (list.as_array().unwrap().len() == 1).then_some(list)
     })
     .await;
@@ -1178,6 +1192,7 @@ async fn accept_suggestion_rebases_cleanly_and_conflicts_on_overlap() {
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
+    let mut agent_conn = Client::connect_to(&e.sock).await.unwrap();
     let vault = Some(name.as_str());
 
     // Held edit on line 5 after user edits line 0.
@@ -1192,7 +1207,7 @@ async fn accept_suggestion_rebases_cleanly_and_conflicts_on_overlap() {
     )
     .await;
     let read_doc = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot"),
         Op::Read {
@@ -1202,7 +1217,7 @@ async fn accept_suggestion_rebases_cleanly_and_conflicts_on_overlap() {
     .await;
     let doc_base = read_doc["hash"].as_str().unwrap().to_string();
     let held = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot"),
         Op::Edit {
@@ -1238,7 +1253,7 @@ async fn accept_suggestion_rebases_cleanly_and_conflicts_on_overlap() {
 
     // Accepting two non-overlapping suggestions on the same note rebases the second.
     let read_multi = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot1"),
         Op::Read {
@@ -1248,7 +1263,7 @@ async fn accept_suggestion_rebases_cleanly_and_conflicts_on_overlap() {
     .await;
     let multi_base = read_multi["hash"].as_str().unwrap().to_string();
     let s1 = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot1"),
         Op::Edit {
@@ -1263,7 +1278,7 @@ async fn accept_suggestion_rebases_cleanly_and_conflicts_on_overlap() {
         .as_u64()
         .unwrap();
     let s2 = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot2"),
         Op::Edit {
@@ -1288,7 +1303,7 @@ async fn accept_suggestion_rebases_cleanly_and_conflicts_on_overlap() {
 
     // Overlapping edit conflicts and keeps the suggestion queued.
     let s3 = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot1"),
         Op::Edit {
@@ -1357,10 +1372,11 @@ async fn same_agent_supersedes_and_cap_rejects_excess() {
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
+    let mut agent_conn = Client::connect_to(&e.sock).await.unwrap();
     let vault = Some(name.as_str());
 
     let base = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("a0"),
         Op::Read {
@@ -1375,7 +1391,7 @@ async fn same_agent_supersedes_and_cap_rejects_excess() {
     for i in 0..64 {
         let agent = format!("a{i}");
         call(
-            &mut c,
+            &mut agent_conn,
             vault,
             Some(&agent),
             Op::Write {
@@ -1391,7 +1407,7 @@ async fn same_agent_supersedes_and_cap_rejects_excess() {
 
     // Same agent supersedes its own pending suggestion even at the 64 cap.
     call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("a0"),
         Op::Write {
@@ -1415,7 +1431,7 @@ async fn same_agent_supersedes_and_cap_rejects_excess() {
     assert_eq!(list.as_array().unwrap().len(), 64);
 
     // 65th distinct (agent, path) fails with ErrorKind::Bad.
-    let err = c
+    let err = agent_conn
         .call_as::<Value>(
             vault,
             Some("a64"),
@@ -1450,6 +1466,7 @@ async fn rename_delete_and_rollback_update_or_clear_suggestions() {
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
+    let mut agent_conn = Client::connect_to(&e.sock).await.unwrap();
     let vault = Some(name.as_str());
     let mut sub = Client::connect_to(&e.sock)
         .await
@@ -1473,7 +1490,7 @@ async fn rename_delete_and_rollback_update_or_clear_suggestions() {
         };
 
     let base_x = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot"),
         Op::Read {
@@ -1485,7 +1502,7 @@ async fn rename_delete_and_rollback_update_or_clear_suggestions() {
         .unwrap()
         .to_string();
     call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot"),
         Op::Write {
@@ -1503,7 +1520,7 @@ async fn rename_delete_and_rollback_update_or_clear_suggestions() {
 
     // Rename moves the pending suggestion and broadcasts empty on old + updated on new.
     call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot"),
         Op::Rename {
@@ -1523,7 +1540,7 @@ async fn rename_delete_and_rollback_update_or_clear_suggestions() {
 
     // Delete clears the pending suggestion and broadcasts empty.
     call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot"),
         Op::Delete {
@@ -1566,7 +1583,7 @@ async fn rename_delete_and_rollback_update_or_clear_suggestions() {
     let change_id = app_write["record"].as_i64().unwrap();
     let base_r2 = app_write["hash"].as_str().unwrap().to_string();
     call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot"),
         Op::Write {
@@ -1600,6 +1617,7 @@ async fn ui_command_broadcasts_and_enforces_rules_and_validation() {
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
+    let mut agent_conn = Client::connect_to(&e.sock).await.unwrap();
     let vault = Some(name.as_str());
     let mut sub = Client::connect_to(&e.sock)
         .await
@@ -1628,7 +1646,7 @@ async fn ui_command_broadcasts_and_enforces_rules_and_validation() {
         split: Some("right".into()),
     };
     let reply = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot"),
         Op::UiCommand {
@@ -1640,7 +1658,7 @@ async fn ui_command_broadcasts_and_enforces_rules_and_validation() {
     assert_eq!(reply["delivered"], 1);
     assert_eq!(next_ui(&mut sub).await, action);
 
-    let err = c
+    let err = agent_conn
         .call_as::<Value>(
             vault,
             Some("bot"),
@@ -1744,7 +1762,7 @@ async fn ui_command_broadcasts_and_enforces_rules_and_validation() {
         },
     ];
     for action in invalid {
-        let err = c
+        let err = agent_conn
             .call_as::<Value>(
                 vault,
                 Some("bot"),
@@ -1760,7 +1778,7 @@ async fn ui_command_broadcasts_and_enforces_rules_and_validation() {
         );
     }
 
-    let denied_cmd = c
+    let denied_cmd = agent_conn
         .call_as::<Value>(
             vault,
             Some("bot"),
@@ -1778,7 +1796,7 @@ async fn ui_command_broadcasts_and_enforces_rules_and_validation() {
     );
 
     let ok_open = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         Some("bot"),
         Op::UiCommand {
@@ -1812,6 +1830,7 @@ async fn the_script_program_starts_again_until_it_crashed_three_times() {
     let e = d.wait(child);
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
+    let mut agent_conn = Client::connect_to(&e.sock).await.unwrap();
     let vault = Some(name.as_str());
     let count = || std::fs::read_to_string(&starts).unwrap().lines().count();
     let stop = |code: &str| {
@@ -1825,7 +1844,9 @@ async fn the_script_program_starts_again_until_it_crashed_three_times() {
     };
     let start = |again| Op::Script { again };
 
-    let err = c.call_as::<Value>(vault, Some("bot"), &start(false)).await;
+    let err = agent_conn
+        .call_as::<Value>(vault, Some("bot"), &start(false))
+        .await;
     assert!(matches!(err, Err(CallError::Engine(e)) if e.kind == ErrorKind::Denied));
 
     let first = call(&mut c, vault, None, start(false)).await;
@@ -1914,14 +1935,17 @@ async fn agents_can_do_nothing_until_the_rules_are_known() {
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
+    let mut agent_conn = Client::connect_to(&e.sock).await.unwrap();
     let vault = Some(name.as_str());
     let read = Op::Read {
         path: "a.md".into(),
     };
-    let refused = async |c: &mut Client, want: &str| {
+    let mut refused = async |agent_conn: &mut Client, want: &str| {
         until(want, async || {
-            let tags = c.call_as::<Value>(vault, Some("bot"), &Op::Tags).await;
-            let read = c.call_as::<Value>(vault, Some("bot"), &read).await;
+            let tags = agent_conn
+                .call_as::<Value>(vault, Some("bot"), &Op::Tags)
+                .await;
+            let read = agent_conn.call_as::<Value>(vault, Some("bot"), &read).await;
             let (Err(tags), Err(read)) = (tags, read) else {
                 return None;
             };
@@ -1929,24 +1953,29 @@ async fn agents_can_do_nothing_until_the_rules_are_known() {
             both.iter().all(|e| e.contains(want)).then_some(())
         })
         .await;
-        call(c, vault, None, read.clone()).await;
+        call(&mut c, vault, None, read.clone()).await;
     };
 
-    call(&mut c, vault, Some("bot"), read.clone()).await;
+    call(&mut agent_conn, vault, Some("bot"), read.clone()).await;
     let config = "export default function* () {}";
     std::fs::write(rnote.join("config.ts"), config).unwrap();
-    refused(&mut c, "waits for its owner").await;
+    refused(&mut agent_conn, "waits for its owner").await;
     d.rules("yield* hide('*');");
-    refused(&mut c, "hide takes folders").await;
+    refused(&mut agent_conn, "hide takes folders").await;
     d.rules("yield* hide('b.md');");
     until("the rules to load", async || {
-        c.call_as::<Value>(vault, Some("bot"), &read).await.ok()
+        agent_conn
+            .call_as::<Value>(vault, Some("bot"), &read)
+            .await
+            .ok()
     })
     .await;
     let hidden = Op::Read {
         path: "b.md".into(),
     };
-    let e = c.call_as::<Value>(vault, Some("bot"), &hidden).await;
+    let e = agent_conn
+        .call_as::<Value>(vault, Some("bot"), &hidden)
+        .await;
     assert!(e.unwrap_err().to_string().contains("hidden from agents"));
 }
 
@@ -1964,13 +1993,16 @@ async fn the_rules_judge_an_agent_with_no_window_open() {
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
+    let mut agent_conn = Client::connect_to(&e.sock).await.unwrap();
     let vault = Some(name.as_str());
     let delete = Op::Delete {
         path: "a.md".into(),
         base: None,
         reason: None,
     };
-    let refused = c.call_as::<Value>(vault, Some("bot"), &delete).await;
+    let refused = agent_conn
+        .call_as::<Value>(vault, Some("bot"), &delete)
+        .await;
     let refused = refused.unwrap_err().to_string();
     assert!(
         refused.contains("delete a.md: bot, a is mine."),
@@ -1982,14 +2014,14 @@ async fn the_rules_judge_an_agent_with_no_window_open() {
         reason: None,
     };
     let bad = create("p.md", "#paper\n");
-    let asked = call(&mut c, vault, Some("bot"), bad.clone()).await;
+    let asked = call(&mut agent_conn, vault, Some("bot"), bad.clone()).await;
     assert_eq!(
         asked["suggestion"]["why"][0]["text"],
         "A paper needs a year."
     );
     assert_eq!(asked["suggestion"]["act"]["kind"], "create");
     let good = create("q.md", "---\nyear: 1843\n---\n#paper\n");
-    assert!(call(&mut c, vault, Some("bot"), good).await["record"].is_i64());
+    assert!(call(&mut agent_conn, vault, Some("bot"), good).await["record"].is_i64());
     // No rule binds the app.
     assert!(call(&mut c, vault, None, bad).await["record"].is_i64());
 }
@@ -2041,6 +2073,7 @@ async fn a_bot_changes_the_rules_through_a_note() {
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
+    let mut agent_conn = Client::connect_to(&e.sock).await.unwrap();
     let vault = Some(name.as_str());
     let create = |path: &str| Op::Create {
         path: path.into(),
@@ -2050,7 +2083,7 @@ async fn a_bot_changes_the_rules_through_a_note() {
     let list = Op::Read {
         path: "Closed.md".into(),
     };
-    let hash = call(&mut c, vault, Some("codex"), list).await["hash"].clone();
+    let hash = call(&mut agent_conn, vault, Some("codex"), list).await["hash"].clone();
     let close_legal = Op::Edit {
         path: "Closed.md".into(),
         base: hash.as_str().unwrap().into(),
@@ -2063,15 +2096,23 @@ async fn a_bot_changes_the_rules_through_a_note() {
         let e: rnote_client::CallError = r.unwrap_err();
         assert!(e.to_string().contains(why), "{e}");
     };
-    let r = c
+    let r = agent_conn
         .call_as(vault, Some("codex"), &create("Finance/a.md"))
         .await;
     refused(r, "Finance/ is closed.");
-    let r = c.call_as(vault, Some("codex"), &close_legal).await;
+    let r = agent_conn.call_as(vault, Some("codex"), &close_legal).await;
     refused(r, "Only boss-bot changes this list.");
-    call(&mut c, vault, Some("boss-bot"), close_legal).await;
-    call(&mut c, vault, Some("codex"), create("Finance/a.md")).await;
-    let r = c.call_as(vault, Some("codex"), &create("Legal/a.md")).await;
+    call(&mut agent_conn, vault, Some("boss-bot"), close_legal).await;
+    call(
+        &mut agent_conn,
+        vault,
+        Some("codex"),
+        create("Finance/a.md"),
+    )
+    .await;
+    let r = agent_conn
+        .call_as(vault, Some("codex"), &create("Legal/a.md"))
+        .await;
     refused(r, "Legal/ is closed.");
 }
 
@@ -2082,6 +2123,7 @@ async fn a_stamp_comes_after_the_save_of_the_owner() {
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
+    let mut agent_conn = Client::connect_to(&e.sock).await.unwrap();
     let vault = Some(name.as_str());
     let write = |base: &Value, text: &str| Op::Write {
         path: "a.md".into(),
@@ -2106,24 +2148,25 @@ async fn a_stamp_comes_after_the_save_of_the_owner() {
     assert!(text.starts_with("---\nupdated: 20"), "{text}");
     assert!(text.ends_with("\n---\nmine\n"), "{text}");
     let old = "---\nupdated: 2001-01-01\n---\nbot\n";
-    let done = call(&mut c, vault, Some("bot"), write(&note, old)).await;
+    let done = call(&mut agent_conn, vault, Some("bot"), write(&note, old)).await;
     let note = call(&mut c, vault, None, read()).await;
     assert_eq!(done["hash"], note["hash"]);
     assert_eq!(note["text"], text.replace("mine", "bot"));
 }
 
 #[tokio::test]
-async fn sealed_paths_are_listed_but_never_searched_or_read_by_agents() {
+async fn sealed_paths_are_listed_but_never_searched_or_read_without_approval() {
     let d = Dirs::new();
     let path = "0.md.sync-conflict-1.ENC";
     std::fs::write(d.vault.path().join(path), "privateword").unwrap();
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
+    let mut agent_conn = Client::connect_to(&e.sock).await.unwrap();
     let vault = Some(name.as_str());
     let agent = Some("test");
     let list = call(
-        &mut c,
+        &mut agent_conn,
         vault,
         agent,
         Op::List {
@@ -2138,7 +2181,7 @@ async fn sealed_paths_are_listed_but_never_searched_or_read_by_agents() {
         ("privateword", vec![]),
     ] {
         let rows = call(
-            &mut c,
+            &mut agent_conn,
             vault,
             agent,
             Op::Search {
@@ -2155,6 +2198,182 @@ async fn sealed_paths_are_listed_but_never_searched_or_read_by_agents() {
         "privateword"
     );
     assert!(
-        matches!(c.call(vault, agent, &read).await, Err(CallError::Engine(e)) if e.kind == ErrorKind::Denied && e.message.contains("encrypted"))
+        matches!(agent_conn.call(vault, agent, &read).await, Err(CallError::Engine(e)) if e.kind == ErrorKind::NeedsApproval && e.message.contains("Open rnote"))
     );
+}
+
+#[tokio::test]
+async fn first_role_sticks_and_only_the_app_can_shut_down() {
+    let d = Dirs::new();
+    let e = d.start();
+    let mut app = Client::connect_to(&e.sock).await.unwrap();
+    let mut bot = Client::connect_to(&e.sock).await.unwrap();
+    let agent = Some("bot");
+    call(&mut bot, None, agent, Op::Hello { key: None }).await;
+    call(&mut app, None, None, Op::Status).await;
+    for (client, role, op) in [(&mut app, agent, Op::Status), (&mut bot, None, Op::Status)] {
+        assert!(
+            matches!(client.call(None, role, &op).await, Err(CallError::Engine(e)) if e.kind == ErrorKind::Denied)
+        );
+    }
+    assert!(
+        matches!(bot.call(None, agent, &Op::Shutdown).await, Err(CallError::Engine(e)) if e.kind == ErrorKind::Denied)
+    );
+    call(&mut app, None, None, Op::Status).await;
+}
+
+#[tokio::test]
+async fn sealed_read_only_returns_to_the_waiting_agent() {
+    let d = Dirs::new();
+    let path = "Diary.md.enc";
+    std::fs::write(d.vault.path().join(path), "armor").unwrap();
+    d.rules(r#"yield* hide("Hidden");"#);
+    let log = tempfile::tempfile().unwrap();
+    let mut command = d.command();
+    command.stderr(log.try_clone().unwrap());
+    let e = d.wait(command.spawn().unwrap());
+    let mut app = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut app, &d).await;
+    let vault = Some(name.as_str());
+    let mut events = Client::connect_to(&e.sock)
+        .await
+        .unwrap()
+        .subscribe(&name, None)
+        .await
+        .unwrap();
+    let mut observer = Client::connect_to(&e.sock)
+        .await
+        .unwrap()
+        .subscribe(&name, None)
+        .await
+        .unwrap();
+    let mut bot = Client::connect_to(&e.sock).await.unwrap();
+    let agent = Some("reader");
+    let mut other = Client::connect_to(&e.sock).await.unwrap();
+    let read = Op::Read { path: path.into() };
+    let hidden = Op::Read {
+        path: "Hidden/Diary.md.enc".into(),
+    };
+    assert!(
+        matches!(bot.call(vault,agent,&hidden).await,Err(CallError::Engine(e)) if e.message.contains("hidden from agents"))
+    );
+    let missing = Op::Read {
+        path: "Dairy.md.enc".into(),
+    };
+    assert!(
+        matches!(bot.call(vault,agent,&missing).await,Err(CallError::Engine(e)) if e.kind==ErrorKind::NotFound)
+    );
+    let answer = async {
+        let id = loop {
+            let ev = tokio::time::timeout(WAIT, events.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            if let Event::SecretRead {
+                id,
+                path: asked,
+                agent: who,
+                keyed,
+                ..
+            } = ev
+            {
+                assert_eq!(asked, path);
+                assert_eq!(who, "reader");
+                assert!(!keyed);
+                break id;
+            }
+        };
+        let op = Op::SecretText {
+            id,
+            text: Some(String::from("privateword").into()),
+        };
+        assert!(!format!("{op:?}").contains("privateword"));
+        assert!(
+            matches!(other.call(vault,agent,&op).await,Err(CallError::Engine(e)) if e.kind==ErrorKind::Denied)
+        );
+        let mut fake = Client::connect_to(&e.sock).await.unwrap();
+        assert!(
+            fake.call(vault, None, &read)
+                .await
+                .is_ok_and(|r| !r.contains("privateword"))
+        );
+        assert_eq!(
+            call(&mut app, vault, None, op.clone()).await,
+            serde_json::json!({})
+        );
+        assert!(
+            fake.call(vault, None, &op)
+                .await
+                .is_err_and(|e| !e.to_string().contains("privateword"))
+        );
+    };
+    let (r, ()) = tokio::join!(bot.call_as::<Value>(vault, agent, &read), answer);
+    assert!(r.is_ok_and(|r| r["text"] == "privateword" && r["lossy"] == false));
+    assert!(call(&mut app, vault, None, read.clone()).await["text"] == "armor");
+    for op in [
+        Op::Search {
+            query: "privateword".into(),
+            limit: 5,
+        },
+        Op::Presence,
+        Op::History {
+            path: Some(path.into()),
+            limit: 10,
+            after: None,
+        },
+    ] {
+        assert!(
+            !app.call(vault, None, &op)
+                .await
+                .unwrap()
+                .contains("privateword")
+        );
+    }
+    let now = Instant::now();
+    assert!(
+        matches!(other.call(vault,agent,&read).await,Err(CallError::Engine(e)) if e.kind==ErrorKind::NeedsApproval && e.message.contains("owner"))
+    );
+    assert!(now.elapsed() >= Duration::from_secs(2));
+    for _ in 0..2 {
+        loop {
+            let event = tokio::time::timeout(WAIT, observer.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(
+                !serde_json::to_string(&event)
+                    .unwrap()
+                    .contains("privateword")
+            );
+            if matches!(event, Event::SecretRead { .. }) {
+                break;
+            }
+        }
+    }
+    let refuse = async {
+        loop {
+            if let Some(Event::SecretRead { id, .. }) = events.next().await.unwrap()
+                && let op = (Op::SecretText { id, text: None })
+                && app.call(vault, None, &op).await.is_ok()
+            {
+                break;
+            }
+        }
+    };
+    let (r, ()) = tokio::join!(bot.call(vault, agent, &read), refuse);
+    assert!(
+        matches!(r,Err(CallError::Engine(e)) if e.kind==ErrorKind::Denied && e.message.contains("said no"))
+    );
+    call(&mut bot, None, Some("renamed"), Op::Status).await;
+    let left =
+        async { while !matches!(events.next().await.unwrap(), Some(Event::AgentLeft { .. })) {} };
+    tokio::time::timeout(WAIT, left).await.unwrap();
+    use std::io::{Read, Seek};
+    let mut log = log;
+    log.rewind().unwrap();
+    let mut contents = String::new();
+    log.read_to_string(&mut contents).unwrap();
+    assert!(!contents.contains("privateword"));
 }

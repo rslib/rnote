@@ -77,7 +77,7 @@ pub enum Item {
 /// How the Recent view names a writer.
 pub fn who(writer: &str) -> String {
     match writer.strip_prefix("agent:") {
-        Some(id) if !id.is_empty() => id.to_string(),
+        Some(id) if !id.is_empty() => super::agent_name(id),
         _ if writer == "app" => "You".to_string(),
         _ => "Another app".to_string(),
     }

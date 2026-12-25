@@ -31,6 +31,18 @@ claude mcp add rnote -- ~/.cargo/bin/rnote-mcp --agent claude-code --vault ~/Not
 5. Ask the agent for the history, then to roll back one of its changes.
    A rollback of a rename also puts back each link that the rename changed.
 
+## Read a secret note
+
+Call `read` with the full path, such as `Diary.md.enc`.
+If you get `needs_approval`, ask the owner to open rnote and select **Allow until it locks**.
+Then call `read` again on the same connection.
+The reply includes unsaved edits.
+The owner sees one request at a time from you, so wait for one note before you ask for the next.
+If you get `denied`, the owner or a rule said no.
+The message says which one, so stop and tell the owner.
+Only `read` can request access.
+See [how to stop access](secret-notes.md#let-an-agent-read-one-note).
+
 ## Task and property tools
 
 Besides the note tools (`list`, `read`, `search`, `create`, `write`, `edit`, `rename`, `delete`, `backlinks`, `outlinks`, `nearby`, `tags`, `history`, `rollback`), the server has four tools that edit tasks and front matter without a whole-note write.

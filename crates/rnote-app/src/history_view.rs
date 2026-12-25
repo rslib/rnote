@@ -255,8 +255,15 @@ impl ViewState {
 }
 
 /// How the history names a writer: `you`, `outside` or `agent:<id>`.
-fn writer_label(writer: &str) -> &str {
-    if writer == "app" { "you" } else { writer }
+fn writer_label(writer: &str) -> String {
+    if let Some(agent) = writer.strip_prefix("agent:") {
+        return format!("agent:{}", crate::sidebar::agent_name(agent));
+    }
+    if writer == "app" {
+        "you".into()
+    } else {
+        writer.into()
+    }
 }
 
 fn when(time_ms: i64) -> String {
@@ -435,7 +442,7 @@ fn list(page: &Page<'_>, records: &[ChangeRecord]) -> AnyElement {
                                 .when(r.writer.starts_with("agent:"), |d| {
                                     d.text_color(fill(p.agent))
                                 })
-                                .child(writer_label(&r.writer).to_string()),
+                                .child(writer_label(&r.writer)),
                         )
                         .child(
                             div()

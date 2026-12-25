@@ -60,6 +60,27 @@ Sync the hidden file `.rnote/secret-check.age` with your vault so another device
 If the file is missing, set up the main password again when you make a new note.
 This does not change the password of an existing note.
 
+## Let an agent read one note
+
+When an [MCP agent](mcp.md) calls `read` on a secret note, rnote shows a card with the agent and note names.
+A rule that hides the note prevents the request.
+**No key** means that rnote did not verify the name.
+The agent can send your text to its AI service.
+You cannot take that copy back.
+
+1. If the note is locked, select **Unlock first** and unlock the note on its usual page.
+   Keep your password out of the chat.
+2. Select **Allow until it locks** to open the tab and let this connection read the whole note, including unsaved edits.
+   The agent must call `read` again.
+   It cannot change the note or unlock a secret part inside it.
+3. Select **Stop** beside the agent name to end access for that tab.
+   Closing the tab or window, locking, renaming or deleting the note also ends access.
+   The agent must ask again if it disconnects or the app loses its link to the engine.
+
+Agent reads do not reset the lock timer.
+Select **No** to block all agents for this note until the next lock, or for ten minutes if it is already locked.
+After that, an agent must make a new request.
+
 ## Restore a version
 
 Press Cmd+K and choose **Open Note History**.
@@ -84,10 +105,15 @@ The original file keeps the version on disk.
 
 ## Keep the text private
 
-- Search, scripts and agents cannot read the body through rnote.
+- Search and scripts cannot read the body through rnote.
+  Agents need your approval for each secret note.
   Links inside the note do not appear in backlinks or update when you rename a target.
 - Images in the vault stay public.
   You cannot paste images or drop files into a secret note.
+- A program on your account can act as the app on the local socket.
+  It can see requests, block a read or send a false answer.
+  The socket gives it no way to grant access, get your password or collect another connection's reply.
+  Copies of the text can remain in memory.
 - Your clipboard and input method can see text you copy or type.
   Other programs on your account can read the screen or memory and can delete files.
 - Anyone with a copy can try to guess a weak password.

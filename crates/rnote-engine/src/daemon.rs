@@ -1,6 +1,8 @@
 //! The engine process: the lock, the socket, the open vaults, their file watch
 //! and their start passes, in the design's start order.
 
+mod secret;
+
 use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io;
@@ -61,6 +63,7 @@ struct Slot {
     closed: watch::Sender<bool>,
     script: tokio::sync::Mutex<Script>,
     gate_of_agents: Gate,
+    relay: secret::Relay,
 }
 
 pub(crate) fn closing() -> Error {
@@ -187,6 +190,7 @@ impl Engine {
         let script = Script::new(v.root.clone(), name.clone(), &entry.id);
         let closed = watch::Sender::new(false);
         let slot = Arc::new(Slot {
+            relay: secret::Relay::default(),
             gate_of_agents: Gate::new(v.clone(), closed.subscribe()),
             vault: v,
             script: tokio::sync::Mutex::new(script),
@@ -573,6 +577,28 @@ fn validate_ui_action(v: &Vault, w: &Who, action: &UiAction) -> Result<()> {
     Ok(())
 }
 
+fn put_text(out: &mut Vec<u8>, path: &str, hash: Hash, bytes: &[u8]) -> Result<()> {
+    #[derive(serde::Serialize)]
+    struct Text<'a> {
+        path: &'a str,
+        hash: Hash,
+        text: std::borrow::Cow<'a, str>,
+        /// True when bytes that are not valid UTF-8 became U+FFFD, so `text`
+        /// does not hash to `hash`.
+        lossy: bool,
+    }
+    let text = String::from_utf8_lossy(bytes);
+    put(
+        out,
+        Text {
+            path,
+            hash,
+            lossy: matches!(text, std::borrow::Cow::Owned(_)),
+            text,
+        },
+    )
+}
+
 fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result<()> {
     let w = who(&agent, None);
     let filter = w.read_filter(&v.rules)?;
@@ -609,25 +635,7 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             if let Some(a) = &agent {
                 v.record_presence(a, &path, "read", None);
             }
-            #[derive(serde::Serialize)]
-            struct Text<'a> {
-                path: &'a str,
-                hash: Hash,
-                text: std::borrow::Cow<'a, str>,
-                /// True when bytes that are not valid UTF-8 became U+FFFD, so `text`
-                /// does not hash to `hash`.
-                lossy: bool,
-            }
-            let text = String::from_utf8_lossy(&bytes);
-            put(
-                out,
-                Text {
-                    path: &path,
-                    hash,
-                    lossy: matches!(text, std::borrow::Cow::Owned(_)),
-                    text,
-                },
-            )
+            put_text(out, &path, hash, &bytes)
         }
         Op::Search { query, limit } => {
             let keep = filter.as_ref().map(|f| move |p: &str| !f.hides(p));
@@ -807,6 +815,7 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             put(out, json!({ "ok": true, "delivered": delivered }))
         }
         Op::OpenVault { .. }
+        | Op::SecretText { .. }
         | Op::Status
         | Op::Shutdown
         | Op::Subscribe
@@ -864,10 +873,21 @@ struct ConnAgent<'a> {
 }
 
 impl ConnAgent<'_> {
+    fn left(&self) {
+        for slot in self.engine.vaults.lock().unwrap().values() {
+            let _ = slot
+                .vault
+                .collab_events
+                .send(Event::AgentLeft { conn: self.conn });
+        }
+    }
+
     fn set(&self, agent: &str) {
         let mut a = self.engine.agents.lock().unwrap();
         if a.get(&self.conn).map(String::as_str) != Some(agent) {
-            a.insert(self.conn, agent.to_string());
+            if a.insert(self.conn, agent.to_string()).is_some() {
+                self.left();
+            }
             self.engine.publish_agents(&a);
         }
     }
@@ -877,6 +897,7 @@ impl Drop for ConnAgent<'_> {
     fn drop(&mut self) {
         let mut a = self.engine.agents.lock().unwrap();
         if a.remove(&self.conn).is_some() {
+            self.left();
             self.engine.publish_agents(&a);
         }
     }
@@ -910,6 +931,7 @@ const AGENTS_QUIET: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// A `subscribe` stream, made before its reply is sent so it misses no record.
 struct Stream {
+    app: Option<Arc<()>>,
     slot: Arc<Slot>,
     agent: Option<String>,
     rx: tokio::sync::broadcast::Receiver<i64>,
@@ -921,6 +943,7 @@ struct Stream {
 impl Stream {
     fn new(slot: Arc<Slot>, agent: Option<String>, engine: &Engine) -> Stream {
         Stream {
+            app: agent.is_none().then(|| slot.relay.apps.clone()),
             rx: slot.vault.history.events(),
             collab: slot.vault.collab_events(),
             closed: slot.closed.subscribe(),
@@ -937,6 +960,7 @@ fn filter_collab_event(v: &Vault, who: &Who, ev: Event) -> Option<Event> {
     }
     let filter = who.read_filter(&v.rules).ok()?;
     match ev {
+        Event::SecretRead { .. } | Event::AgentLeft { .. } => None,
         Event::Suggestions {
             path,
             mut suggestions,
@@ -1000,6 +1024,7 @@ async fn stream_events(
     use tokio::sync::broadcast::error::RecvError;
     let Stream {
         slot: s,
+        app: _app,
         agent,
         mut rx,
         mut collab,
@@ -1105,6 +1130,7 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
     let mut reader = BufReader::new(r);
     // The hash of the key that this connection gave.
     let mut key = None;
+    let mut agent_role = None;
     // One request line and one reply buffer per connection, reused for every request.
     // The result is serialized straight after the reply header, so it is never copied.
     let mut line = String::new();
@@ -1131,6 +1157,11 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
         let mut quiet = false;
         let mut stream = None;
         let req = serde_json::from_str::<Request>(&line);
+        let sensitive = req.as_ref().map_or(true, |r| match &r.op {
+            Op::SecretText { .. } => true,
+            Op::Read { path } => vault::is_sealed(path),
+            _ => false,
+        });
         let id = req.as_ref().map_or(0, |r| r.id);
         let _ = write!(reply, "{{\"id\":{id},\"ok\":");
         let outcome = match req {
@@ -1144,6 +1175,12 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
                     Op::Reviews | Op::AcceptSuggestion { .. } | Op::RejectSuggestion { .. }
                 );
                 let allowed = match &req.agent {
+                    _ if *agent_role.get_or_insert(req.agent.is_some()) != req.agent.is_some() => {
+                        Err(Error::Denied("the connection cannot change roles".into()))
+                    }
+                    Some(_) if matches!(req.op, Op::Shutdown) => {
+                        Err(Error::Denied("only the app can stop the engine".into()))
+                    }
                     Some(a) => match engine.bots.check(a, key.as_ref()) {
                         Ok(false) if answers => {
                             Err(Error::Denied(format!("{a} needs a key to answer")))
@@ -1171,10 +1208,27 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
                         }
                         Err(e) => Err(e),
                     },
+                    Op::SecretText { .. } if req.agent.is_some() => {
+                        Err(Error::Denied("only the app can answer this read".into()))
+                    }
+                    Op::SecretText { id, text } => match engine.slot(req.vault.as_deref()).await {
+                        Ok(s) => s.relay.answer(id, text, &mut reply),
+                        Err(e) => Err(e),
+                    },
+                    Op::Read { path } if req.agent.is_some() && vault::is_sealed(&path) => {
+                        conn.read_secret(
+                            req.vault.as_deref(),
+                            req.agent.unwrap_or_default(),
+                            key.is_some(),
+                            path,
+                            &mut reply,
+                        )
+                        .await
+                    }
                     _ => engine.handle(req, &mut reply).await,
                 }
             }
-            Err(e) => Err(Error::Bad(format!("bad request: {e}"))),
+            Err(_) => Err(Error::Bad("invalid request".into())),
         };
         if let Err(e) = outcome {
             reply.clear();
@@ -1182,7 +1236,12 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
             let _ = serde_json::to_writer(&mut reply, &ErrorBody::from(&e));
         }
         reply.extend_from_slice(b"}\n");
-        if w.write_all(&reply).await.is_err() {
+        let sent = w.write_all(&reply).await;
+        if sensitive {
+            zeroize::Zeroize::zeroize(&mut line);
+            zeroize::Zeroize::zeroize(&mut reply);
+        }
+        if sent.is_err() {
             break;
         }
         if !quiet {
@@ -1298,6 +1357,22 @@ mod tests {
             "a change before the stream starts still wakes it"
         );
         assert_eq!(*rx.borrow_and_update(), ["a"]);
+    }
+
+    #[test]
+    fn agents_never_receive_secret_requests() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let v = Vault::open(root.path(), data.path()).unwrap();
+        let event = Event::SecretRead {
+            id: "read".into(),
+            conn: 1,
+            agent: "reader".into(),
+            keyed: false,
+            path: "a.md.enc".into(),
+        };
+        assert!(filter_collab_event(&v, &Who::agent("reader", None), event.clone()).is_none());
+        assert!(filter_collab_event(&v, &Who::app(), event).is_some());
     }
 
     #[test]

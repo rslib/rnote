@@ -1,3 +1,4 @@
+mod access;
 mod idle;
 mod page;
 pub(super) const NEW: &str = "@secret/New secret note";
@@ -15,6 +16,8 @@ mod tests;
 
 #[derive(Default)]
 pub(super) struct Keys {
+    /// The agent card that this window shows, whether it says "Allow", and since when.
+    card: Option<(String, bool, std::time::Instant)>,
     restore: Option<(EdKey, SharedString)>,
     form: Option<page::Form>,
     checking: Option<Task<()>>,
@@ -27,6 +30,7 @@ pub(super) struct Keys {
 
 #[derive(Default)]
 pub(crate) struct Session {
+    access: access::Access,
     idle: Option<idle::Idle>,
     lifetime: Rc<()>,
     main: Option<MainPassword>,
@@ -51,6 +55,7 @@ impl Keys {
 
 impl Session {
     pub(crate) fn follow(&mut self, change: &PathChange) {
+        self.access.forget(change);
         for (path, password) in std::mem::take(&mut self.own) {
             if let Some(next) = crate::vault::followed(&path, std::slice::from_ref(change)) {
                 self.own.insert(next, password);
@@ -81,10 +86,6 @@ impl Session {
         if self.own.get(path).is_some_and(same) {
             self.own.remove(path);
         }
-    }
-
-    fn lock(&mut self) {
-        *self = Self::default();
     }
 }
 
@@ -164,6 +165,10 @@ impl Workspace {
     }
 
     fn close_secrets(&mut self, cx: &mut Context<Self>) {
+        self.vault.update(cx, |v, cx| {
+            v.secrets.leave(self.id);
+            cx.notify();
+        });
         self.drop_peek(cx);
         self.secrets.form = None;
         self.secrets.checking = None;
@@ -218,6 +223,8 @@ impl Workspace {
             let Some(note) = self.secrets.open.remove(&key) else {
                 continue;
             };
+            self.vault
+                .update(cx, |v, cx| v.stop_readers(note.view.entity_id(), cx));
             if let Some(pane) = self.layout.panes.iter().find(|p| {
                 p.tabs.contains(&key.1) && !self.secrets.open.contains_key(&(p.id, key.1.clone()))
             }) {
@@ -395,6 +402,7 @@ impl Workspace {
                         images: gpui_kit::RetainAllImageCache::new(cx),
                     },
                 );
+                w.vault.update(cx, |_, cx| cx.notify());
                 if !automatic {
                     w.vault
                         .update(cx, |v, cx| v.remember_password(key.1, password, check, cx));
@@ -597,6 +605,18 @@ impl Workspace {
         cx.notify();
     }
 
+    fn saving_secret(&self, path: &str, cx: &App) -> bool {
+        self.secrets
+            .open
+            .iter()
+            .any(|(k, n)| k.1 == path && n.view.read(cx).is_dirty())
+            || self
+                .secrets
+                .finishing
+                .values()
+                .any(|(name, _)| name == path)
+    }
+
     pub(super) fn restore_page(
         &mut self,
         v: &PaneView,
@@ -608,6 +628,12 @@ impl Workspace {
         let key = (v.id, history_view::history_path(note));
         self.secrets.restore.as_ref().filter(|(k, _)| k == &key)?;
         self.password_prompt(&key, window, cx);
+        if !self.saving_secret(note, cx)
+            && let Some(prompt) = self.secrets.prompts.get_mut(&key)
+            && matches!(prompt.state, PromptState::Saving)
+        {
+            prompt.state = PromptState::Locked;
+        }
         if v.focused && self.focus_note {
             self.secrets.prompts[&key]
                 .input
@@ -676,14 +702,9 @@ impl Workspace {
                         return None;
                     }
                 };
-                if w.secrets
-                    .open
-                    .iter()
-                    .any(|(k, n)| k.1 == path && n.view.read(cx).is_dirty())
-                    || w.secrets.finishing.values().any(|(name, _)| name == &path)
-                {
+                if w.saving_secret(&path, cx) {
                     let p = w.secrets.prompts.get_mut(&key)?;
-                    p.state = PromptState::Failed("Wait for the note to save first.");
+                    p.state = PromptState::Saving;
                     cx.notify();
                     return None;
                 }

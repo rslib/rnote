@@ -826,7 +826,24 @@ fn foot(status: String, agents: &[String], p: Palette) -> AnyElement {
         .into_any_element()
 }
 
-/// An agent's first letter in agent ink on a faint disc.
+/// `text` with no control or direction marks, for one display line.
+pub(crate) fn plain(text: &str) -> String {
+    let hidden = |c: char| {
+        c.is_control()
+            || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}' | '\u{feff}')
+    };
+    text.chars().filter(|c| !hidden(*c)).collect()
+}
+
+/// A short display name. Use the original name for access checks.
+pub(crate) fn agent_name(name: &str) -> String {
+    let name: String = plain(name).chars().take(32).collect();
+    match name.trim() {
+        "" => "Unknown agent".into(),
+        name => name.into(),
+    }
+}
+
 /// The letter that stands for an agent: its first letter or number, in capitals.
 pub fn initial(name: &str) -> String {
     name.chars()
@@ -835,8 +852,8 @@ pub fn initial(name: &str) -> String {
 }
 
 fn badge(i: usize, name: &str, p: Palette) -> AnyElement {
-    let letter = initial(name);
-    let tip = name.to_string();
+    let tip = agent_name(name);
+    let letter = initial(&tip);
     div()
         .id(("agent", i))
         .flex_none()

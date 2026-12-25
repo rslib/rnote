@@ -618,7 +618,9 @@ impl Server {
         agent: Option<&str>,
     ) -> Result<&'a mut Client, CallError> {
         if conn.client.is_none() {
-            let mut c = Client::connect_or_spawn().await?;
+            // The version probe uses the app role.
+            drop(Client::connect_or_spawn().await?);
+            let mut c = Client::connect().await?;
             if agent.is_some() {
                 let key = self.key.as_deref().map(str::to_string);
                 c.call(None, agent, &Op::Hello { key }).await?;
@@ -632,7 +634,7 @@ impl Server {
             let op = Op::OpenVault {
                 path: path.to_string(),
             };
-            match client.call_as::<serde_json::Value>(None, None, &op).await {
+            match client.call_as::<serde_json::Value>(None, agent, &op).await {
                 Ok(v) => {
                     conn.vault = v["name"].as_str().map(str::to_string);
                     conn.open_error = None;
@@ -644,6 +646,13 @@ impl Server {
         Ok(client)
     }
 
+    /// The name on every request; a second name would end the approvals of the first.
+    fn agent_name(&self, client: Option<String>) -> String {
+        let client = client.filter(|n| !n.is_empty());
+        let named = self.agent.as_deref().map(str::to_string);
+        named.or(client).unwrap_or_else(|| "mcp".into())
+    }
+
     /// Sends one request and returns the engine's JSON result as the tool's text.
     async fn run(
         &self,
@@ -651,8 +660,8 @@ impl Server {
         op: Op,
         ctx: &RequestContext<RoleServer>,
     ) -> CallToolResult {
-        let client_name = ctx.peer.peer_info().map(|i| i.client_info.name.clone());
-        let agent = self.agent.as_deref().or(client_name.as_deref());
+        let agent = self.agent_name(ctx.peer.peer_info().map(|i| i.client_info.name.clone()));
+        let agent = Some(agent.as_str());
         let mut conn = self.conn.lock().await;
         let conn = &mut *conn;
         let mut resent = false;
@@ -737,6 +746,9 @@ impl Server {
         ctx: &RequestContext<RoleServer>,
         edit: impl FnOnce(&str) -> Result<Option<String>, String>,
     ) -> CallToolResult {
+        if let Err(error) = check_unsealed(&path) {
+            return *error;
+        }
         let (base, text) = match self.read_note(&vault, &path, ctx).await {
             Ok(n) => n,
             Err(r) => return *r,
@@ -1110,8 +1122,8 @@ impl Server {
         vault: &Option<String>,
         ctx: &RequestContext<RoleServer>,
     ) -> Result<PathBuf, Box<CallToolResult>> {
-        let client_name = ctx.peer.peer_info().map(|i| i.client_info.name.clone());
-        let agent = self.agent.as_deref().or(client_name.as_deref());
+        let agent = self.agent_name(ctx.peer.peer_info().map(|i| i.client_info.name.clone()));
+        let agent = Some(agent.as_str());
         let mut conn = self.conn.lock().await;
         let conn = &mut *conn;
         let mut resent = false;
@@ -1314,7 +1326,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Read a note. Returns its text and the hash to pass to edit, write or delete."
+        description = "Read a note. Returns its text and hash. A secret note is read-only. After needs_approval, wait for the owner to allow access in rnote and read again."
     )]
     async fn read(
         &self,
@@ -2079,10 +2091,7 @@ impl ServerHandler for Server {
         context: RequestContext<RoleServer>,
     ) -> Result<InitializeResult, ErrorData> {
         context.peer.set_peer_info(request.clone());
-        let agent = match &self.agent {
-            Some(a) => a.to_string(),
-            None => request.client_info.name.clone(),
-        };
+        let agent = self.agent_name(Some(request.client_info.name.clone()));
         // Connect in the background, so a slow engine start does not hold the handshake.
         let me = self.clone();
         tokio::spawn(async move {

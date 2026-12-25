@@ -106,7 +106,7 @@ impl Vault {
             || self.windows().any(|w| !w.read(cx).secrets.open.is_empty())
     }
 
-    fn remaining(&self, cx: &App) -> Duration {
+    pub(super) fn remaining(&self, cx: &App) -> Duration {
         let Some(idle) = &self.secrets.idle else {
             return Duration::ZERO;
         };
