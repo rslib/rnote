@@ -73,6 +73,7 @@ pub(super) enum Control {
         on: bool,
         act: Act,
     },
+    Password,
     Field(&'static Setting),
     Choice {
         setting: &'static Setting,
@@ -96,6 +97,8 @@ pub(super) enum Act {
     Code(ConfigScope, Option<usize>),
     ShowAll,
     ChangePassword,
+    Remember(bool),
+    Disabled,
     Review,
     StopScripts,
     Internet(bool),
@@ -123,7 +126,7 @@ enum Said {
 }
 
 impl Row {
-    fn new(
+    pub(super) fn new(
         id: &'static str,
         name: impl Into<SharedString>,
         help: impl Into<SharedString>,
@@ -353,6 +356,7 @@ impl SettingsView {
             }
             Page::Secret => {
                 self.add_group(page, "", settings(""), out);
+                let mut rows = Vec::new();
                 if self.open.is_some() && self.facts.config.lock_after_ms.is_some() {
                     let password = Row::new(
                         "password",
@@ -360,8 +364,14 @@ impl SettingsView {
                         "Opens each secret note that has no password of its own.",
                         Control::Button("Change...".into(), Act::ChangePassword),
                     );
-                    self.add_group(page, "Main password", vec![password], out);
+                    rows.push(password);
                 }
+                if self.scope == ConfigScope::Vault
+                    && let Some(open) = &self.open
+                {
+                    self.remember_rows(&open.vault.read(cx).remember, &mut rows);
+                }
+                self.add_group(page, "Main password", rows, out);
             }
             Page::Agents => {
                 if self.open.is_some() {

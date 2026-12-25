@@ -117,6 +117,8 @@ impl Workspace {
                     ask.spot.follow(&ask.parent, cx);
                     let (parent, at) = (ask.parent.clone(), ask.spot.at);
                     if let Some(text) = text {
+                        w.vault
+                            .update(cx, |v, cx| v.typed_password(password.clone(), cx));
                         w.dismiss_part_prompt(cx);
                         w.open_part(parent, at, &armor, (&text, password.clone()), window, cx);
                     } else {

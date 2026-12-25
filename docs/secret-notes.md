@@ -41,6 +41,26 @@ Existing notes open without this setting.
 Later notes can use separate passwords.
 The app saves after about three seconds and on lock.
 
+## Remember on this Mac
+
+In **Settings**, select **This vault** and **Secret notes**.
+Turn on **Remember on this Mac** to save the main password in your Keychain.
+On Linux, **Remember on this computer** uses the system keyring.
+The switch starts off.
+It never saves a separate password for a note or part.
+
+Select a secret note or press Return in the empty password field to use the saved password.
+After a lock, type the password again.
+**Lock now** also stops automatic opening after a restart until you type the main password.
+A moved or copied vault asks again.
+Turn the switch off to remove the saved password.
+
+Other programs on your account can ask for the password.
+On Linux they can often read it without asking you.
+macOS can ask for permission again after an update.
+A program on your account can edit `remembered.json` and clear the lock.
+rnote cannot erase all copies of the password from memory.
+
 ## Lock an existing note
 
 Select the top right lock or press Cmd+K and choose **Encrypt note**.

@@ -31,6 +31,7 @@ use crate::workspace::{Workspace, is_note_path};
 
 mod offers;
 mod papers;
+pub(crate) mod remember;
 mod sealing;
 pub(crate) use offers::offer_title;
 pub use papers::{PaperRefresh, refreshed_paper};
@@ -567,6 +568,7 @@ struct RenameUndo {
 
 pub struct Vault {
     pub(crate) sealing: HashSet<String>,
+    pub(crate) remember: remember::Remember,
     pub(crate) secrets: crate::workspace::Session,
     hint_job: Option<Task<()>>,
     /// The vault's real folder path, with links resolved.
@@ -754,6 +756,7 @@ impl Vault {
         let files = saved.tree.trees.get(&path).cloned().unwrap_or_default();
         let mut v = Vault {
             sealing: HashSet::new(),
+            remember: remember::Remember::new(&path, cx),
             secrets: Default::default(),
             hint_job: None,
             path,
@@ -806,6 +809,7 @@ impl Vault {
             reads: Reads::default(),
             peeked: VecDeque::new(),
         };
+        v.recover_password(cx);
         for p in v.state.layout.paths() {
             let p = history_view::note_path_of(p).unwrap_or(p);
             if !crate::tasks_view::is_tasks_tab(p) && !is_graph_tab(p) {
@@ -918,6 +922,11 @@ impl Vault {
         self.windows
             .retain(|w| w.entity_id() != id && w.upgrade().is_some());
         if self.windows.is_empty() {
+            if self.secrets.has_password() {
+                self.remember.block();
+            } else {
+                self.remember.cancel_read();
+            }
             self.secrets = Default::default();
         }
         main.then(|| self.windows.first().cloned()).flatten()

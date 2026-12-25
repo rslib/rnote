@@ -8,9 +8,17 @@ use gpui_kit::TestAppContext;
 #[gpui_kit::test]
 fn part_saves_only_armor_and_survives_lock(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
+    let config = tempfile::tempdir().unwrap();
+    let fake = crate::vault::remember::store::Fake::default();
+    cx.update(|cx| {
+        cx.set_global(fake.clone());
+        cx.set_global(crate::settings_view::OwnDir(config.path().into()));
+    });
     let armor = seal("old", &"first".into()).unwrap();
     let note = format!("above\n```secret hint=\"home\"\n{}```\nbelow", armor);
     let d = dir_vault(&[("A.md", &note)], cx);
+    let main = MainPassword::setup(&d.root, "first".into()).unwrap();
+    d.vault.update(cx, |v, cx| v.save_password(Some(main), cx));
     std::fs::write(d.root.join("A.md"), &note).unwrap();
     fake_engine(&d, None, cx);
     d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
@@ -36,6 +44,8 @@ fn part_saves_only_armor_and_survives_lock(cx: &mut TestAppContext) {
             });
         }
     }
+    assert_eq!(fake.0.borrow().reads, 0);
+    assert_eq!(fake.0.borrow().writes, 1);
     let view = d.ws.read_with(cx, |w, _| {
         w.secrets.part.as_ref().unwrap().note.view.clone()
     });
@@ -806,4 +816,52 @@ fn a_table_in_a_part_fills_and_follows_the_vault(cx: &mut TestAppContext) {
         d.ws.read_with(cx, |w, _| w.query.rev) > before,
         "a drawn table never comes back"
     );
+}
+
+#[gpui_kit::test]
+fn the_main_password_typed_for_a_part_ends_a_lock_now(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let config = tempfile::tempdir().unwrap();
+    cx.update(|cx| {
+        cx.set_global(crate::settings_view::OwnDir(config.path().into()));
+        cx.set_global(crate::vault::remember::store::Fake::default());
+    });
+    let d = dir_vault(&[("A.md", "rareword")], cx);
+    std::fs::write(d.root.join("A.md"), "rareword").unwrap();
+    let main = MainPassword::setup(&d.root, "first".into()).unwrap();
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, cx| {
+        v.config.lock_after_ms = Some(300000);
+        v.save_password(Some(main), cx);
+    });
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    d.ws.update(cx, |w, cx| w.lock_windows(cx));
+    let marked = || {
+        std::fs::read_to_string(config.path().join("remembered.json"))
+            .is_ok_and(|t| t.contains("\"locked\":true"))
+    };
+    wait(&d, cx, "the mark", |_| marked());
+    d.w.update(cx, |_, window, cx| {
+        d.ws.update(cx, |w, cx| {
+            w.make_secret(window, cx);
+            let form = w.secrets.make.as_mut().unwrap();
+            form.pass
+                .update(cx, |i, cx| i.replace_all("first", window, cx));
+            w.submit_make(window, cx);
+        })
+    })
+    .unwrap();
+    wait(&d, cx, "the secret part", |cx| {
+        d.ws.read_with(cx, |w, _| w.secrets.part.is_some())
+    });
+    wait(&d, cx, "the end of the mark", |_| !marked());
+    d.ws.update(cx, |w, cx| w.lock_windows(cx));
+    wait(&d, cx, "the second mark", |_| marked());
+    draw(d.w, cx);
+    let parent = d.ws.read_with(cx, |w, _| w.focused_editor().unwrap());
+    ask(&d, &parent, 0, cx);
+    keys(&d, "first", "enter", cx);
+    live(&d, cx);
+    wait(&d, cx, "the end of the second mark", |_| !marked());
 }

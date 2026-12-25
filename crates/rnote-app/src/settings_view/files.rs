@@ -99,13 +99,13 @@ pub(super) enum EditKind {
 }
 
 #[cfg(not(test))]
-pub(super) fn own_config_dir(_: &App) -> Option<PathBuf> {
+pub(crate) fn own_config_dir(_: &App) -> Option<PathBuf> {
     rnote_client::safe_fs::default_config_dir()
 }
 
 /// Tests never touch the config of the person who runs them.
 #[cfg(test)]
-pub(super) fn own_config_dir(cx: &App) -> Option<PathBuf> {
+pub(crate) fn own_config_dir(cx: &App) -> Option<PathBuf> {
     cx.try_global::<super::tests::OwnDir>()
         .map(|dir| dir.0.clone())
 }
@@ -136,6 +136,12 @@ impl SettingsView {
             return;
         }
         self.reading = true;
+        if let Some(open) = &self.open {
+            open.vault
+                .read(cx)
+                .remember
+                .refresh(open.vault.downgrade(), cx);
+        }
         let (writes, own_dir) = (self.writes, self.own_dir.clone());
         let vault = self.open.as_ref().map(|open| {
             let (code, network) = open.workspace.read(cx).trust_stores();

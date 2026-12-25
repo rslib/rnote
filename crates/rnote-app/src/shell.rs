@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex};
@@ -104,6 +104,7 @@ pub struct Shell {
 /// How long a quit, a window close or a tab move waits for unsaved edits to reach the disk.
 const SAVE_WAIT: Duration = Duration::from_secs(5);
 const SAVE_POLL: Duration = Duration::from_millis(50);
+const SAVE_POLLS: u128 = SAVE_WAIT.as_millis() / SAVE_POLL.as_millis();
 
 /// What a tab move shows when the tab's edits cannot save first.
 pub const MOVE_UNSAVED: &str = "Move the tab after its edits are saved.";
@@ -646,24 +647,21 @@ pub fn quit(cx: &mut App) {
     attempt.busy = true;
     let warned = attempt.warned.clone();
     let shells: Vec<WeakEntity<Shell>> = cx.default_global::<Shells>().0.clone();
-    for s in &shells {
-        s.update(cx, |s, cx| {
-            s.with_workspace(cx, Workspace::lock_windows);
-            s.flush(cx)
-        })
-        .ok();
-    }
+    lock_for_quit(&shells, cx);
     cx.spawn(async move |cx| {
-        cx.update(|cx| {
-            for shell in shells.iter().filter_map(|s| s.upgrade()) {
-                let window = shell.read(cx).window;
-                let save = |_, window: &mut Window, cx: &mut App| {
-                    shell.update(cx, |s, cx| s.save_settings(window, cx));
-                };
-                window.update(cx, save).ok();
-            }
-        });
-        let saved = settle(cx, |cx| edits_in(&shells, cx)).await;
+        let mut shells = shells;
+        cx.update(|cx| save_all_settings(&shells, cx));
+        let mut saved = settle(cx, |cx| edits_in(&shells, cx)).await;
+        if cx.update(|cx| crate::vault::remember::writes_pending(cx)) {
+            finish_passwords(cx).await;
+            // The user can have typed or opened a window since.
+            cx.update(|cx| {
+                shells = cx.default_global::<Shells>().0.clone();
+                lock_for_quit(&shells, cx);
+                save_all_settings(&shells, cx);
+            });
+            saved = settle(cx, |cx| edits_in(&shells, cx)).await;
+        }
         let refused = cx.update(|cx| {
             let refused = shells.iter().filter_map(|s| s.upgrade());
             let refused = refused.into_iter().any(|s| s.read(cx).was_refused(cx));
@@ -702,6 +700,37 @@ pub fn quit(cx: &mut App) {
     .detach();
 }
 
+fn save_all_settings(shells: &[WeakEntity<Shell>], cx: &mut App) {
+    for shell in shells.iter().filter_map(|s| s.upgrade()) {
+        let window = shell.read(cx).window;
+        let save = |_, window: &mut Window, cx: &mut App| {
+            shell.update(cx, |s, cx| s.save_settings(window, cx));
+        };
+        window.update(cx, save).ok();
+    }
+}
+
+fn lock_for_quit(shells: &[WeakEntity<Shell>], cx: &mut App) {
+    for s in shells {
+        s.update(cx, |s, cx| {
+            s.with_workspace(cx, Workspace::lock_for_quit);
+            s.flush(cx)
+        })
+        .ok();
+    }
+}
+
+/// Gives the Keychain up to `SAVE_WAIT`, as its question can stay open for good. The next
+/// start removes what is half done.
+async fn finish_passwords(cx: &mut AsyncApp) {
+    for _ in 0..SAVE_POLLS {
+        if !cx.update(|cx| crate::vault::remember::writes_pending(cx)) {
+            return;
+        }
+        cx.background_executor().timer(SAVE_POLL).await;
+    }
+}
+
 /// The drafts of `shells`.
 fn drafts_in(shells: &[WeakEntity<Shell>], cx: &App) -> Vec<Draft> {
     shells
@@ -725,17 +754,14 @@ fn edits_in(shells: &[WeakEntity<Shell>], cx: &App) -> (bool, bool) {
 /// whether some edit is not on disk and whether some can still reach it. True when
 /// every edit is saved; false when some wait on a conflict or did not save in time.
 async fn settle(cx: &mut AsyncApp, edits: impl Fn(&App) -> (bool, bool)) -> bool {
-    let start = Instant::now();
-    loop {
+    for _ in 0..SAVE_POLLS {
         let (drafts, saving) = cx.update(|cx| edits(cx));
-        if !drafts {
-            return true;
-        }
-        if !saving || start.elapsed() >= SAVE_WAIT {
-            return false;
+        if !drafts || !saving {
+            return !drafts;
         }
         cx.background_executor().timer(SAVE_POLL).await;
     }
+    !cx.update(|cx| edits(cx)).0
 }
 
 /// True when the window can close now. Else its edits save first, and then it closes.
@@ -751,7 +777,8 @@ fn may_close(me: &WeakEntity<Shell>, window: &mut Window, cx: &mut App) -> bool 
         return false;
     }
     shell.update(cx, |s, cx| s.with_workspace(cx, Workspace::lock_window));
-    if !shell.read(cx).has_drafts(cx) {
+    let waits = |cx: &App| cx.windows().len() <= 1 && crate::vault::remember::writes_pending(cx);
+    if !(shell.read(cx).has_drafts(cx) || waits(cx)) {
         save_closing(&shell, cx);
         return true;
     }
@@ -763,7 +790,22 @@ fn may_close(me: &WeakEntity<Shell>, window: &mut Window, cx: &mut App) -> bool 
     let win = window.window_handle();
     let me = me.clone();
     cx.spawn(async move |cx| {
-        let saved = settle(cx, |cx| edits_in(std::slice::from_ref(&me), cx)).await;
+        let edits = |cx: &App| edits_in(std::slice::from_ref(&me), cx);
+        let mut saved = settle(cx, edits).await;
+        // Read after that wait, as another window can have closed since.
+        if cx.update(|cx| waits(cx)) {
+            finish_passwords(cx).await;
+            let save = |_, window: &mut Window, cx: &mut App| {
+                let save = |s: &mut Shell, cx: &mut Context<Shell>| {
+                    s.save_settings(window, cx);
+                    s.with_workspace(cx, Workspace::lock_window);
+                    s.flush(cx);
+                };
+                me.update(cx, save).ok();
+            };
+            win.update(cx, save).ok();
+            saved = settle(cx, edits).await;
+        }
         let left = cx.update(|cx| drafts_in(std::slice::from_ref(&me), cx));
         let refused = me.update(cx, |s, cx| {
             let refused = s.was_refused(cx);

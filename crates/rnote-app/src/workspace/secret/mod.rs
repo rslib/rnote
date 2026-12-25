@@ -9,6 +9,7 @@ pub(super) const CHANGE: &str = "@secret/Change main password";
 pub(super) const NEW: &str = "@secret/New secret note";
 #[cfg(target_os = "macos")]
 mod mac;
+mod remember;
 mod save;
 use super::*;
 use crate::secret::{MainPassword, seal, serial};
@@ -138,6 +139,7 @@ impl Vault {
                     v.secrets
                         .own
                         .retain(|_, pass| pass.expose_secret() != main.password.expose_secret());
+                    v.typed_main(&main, cx);
                     v.secrets.main = Some(main);
                     cx.refresh_windows();
                 })
@@ -174,7 +176,14 @@ struct Open {
 
 impl Workspace {
     fn lock(&mut self, cx: &mut Context<Self>) {
-        self.vault.update(cx, |v, _| v.secrets.lock());
+        self.vault.update(cx, |v, _| {
+            if self.has_secrets() || v.secrets.has_password() {
+                v.remember.block();
+            } else {
+                v.remember.cancel_read();
+            }
+            v.secrets.lock();
+        });
         self.close_secrets(cx);
     }
 
@@ -279,6 +288,16 @@ impl Workspace {
     ) {
         if history_view::is_history_tab(&key.1) {
             return self.restore_secret(key, password, cx);
+        }
+        if !automatic {
+            if password.expose_secret().is_empty() && self.vault.read(cx).can_open_alone() {
+                if let Some(prompt) = self.secrets.prompts.get_mut(&key) {
+                    prompt.state = PromptState::Locked;
+                }
+                self.try_remembered(&key.1, cx);
+                return;
+            }
+            self.vault.read(cx).remember.cancel_read();
         }
         let Some(prompt) = self.secrets.prompts.get_mut(&key) else {
             return;
@@ -458,17 +477,24 @@ impl Workspace {
     }
 
     fn password_prompt(&mut self, key: &EdKey, window: &mut Window, cx: &mut Context<Self>) {
-        self.secrets.prompts.entry(key.clone()).or_insert_with(|| {
+        let remembered =
+            self.vault.read(cx).remember.can_read() && !history_view::is_history_tab(&key.1);
+        const USUAL: [&str; 2] = ["Password", "Press Return, or type the password"];
+        let placeholder = USUAL[usize::from(remembered)];
+        let prompt = self.secrets.prompts.entry(key.clone()).or_insert_with(|| {
             let input = cx.new(|cx| {
                 InputState::new(window, cx)
                     .masked(true)
-                    .placeholder("Password")
+                    .placeholder(placeholder)
             });
             let at = key.clone();
             let submit = cx.subscribe_in(
                 &input,
                 window,
                 move |w, input, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::Change) {
+                        w.vault.read(cx).remember.cancel_read();
+                    }
                     if matches!(ev, InputEvent::PressEnter { .. }) {
                         let pass = input.read(cx).value().to_string();
                         w.unlock(at.clone(), pass.into(), false, window, cx);
@@ -481,6 +507,16 @@ impl Workspace {
                 state: PromptState::Locked,
             }
         });
+        let input = prompt.input.read(cx).presentation();
+        let shown = input.placeholder().as_str();
+        if matches!(prompt.state, PromptState::Locked)
+            && shown != placeholder
+            && USUAL.contains(&shown)
+        {
+            prompt
+                .input
+                .update(cx, |i, cx| i.set_placeholder(placeholder, window, cx));
+        }
     }
 
     pub(super) fn secret_page(
@@ -726,6 +762,7 @@ impl Workspace {
         };
         let base = base.to_string();
         let armor = armor.to_string();
+        let typed = password.clone();
         let root = PathBuf::from(&self.vault.read(cx).path);
         let note = path.clone();
         let id = prompt.input.entity_id();
@@ -763,6 +800,7 @@ impl Workspace {
                         return None;
                     }
                 };
+                w.vault.update(cx, |v, cx| v.typed_password(typed, cx));
                 if w.saving_secret(&path, cx) {
                     let p = w.secrets.prompts.get_mut(&key)?;
                     p.state = PromptState::Saving;

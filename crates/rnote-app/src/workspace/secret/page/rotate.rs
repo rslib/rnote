@@ -240,6 +240,7 @@ impl Workspace {
         } else {
             typed.clone()
         };
+        let main_typed = !moving || v.secrets.main.is_none();
         let old = from.unwrap_or(typed);
         let new: SecretString = f.pass.read(cx).value().to_string().into();
         let clue = f.hint.read(cx).value().to_string();
@@ -268,6 +269,9 @@ impl Workspace {
                     .spawn(async move { MainPassword::verify(&verify, checked) })
                     .await
                     .ok_or("That password does not open the check file.")?;
+                if main_typed && lifetime.upgrade().is_some() {
+                    vault.update(cx, |v, cx| v.typed_main(&before, cx));
+                }
                 if old.expose_secret() == new.expose_secret() {
                     return Err("Choose a different main password.");
                 }
@@ -294,6 +298,9 @@ impl Workspace {
                         Ok((main, replace_hint(&folder, None, &clue).is_err()))
                     })
                     .await?;
+                if !moving {
+                    vault.update(cx, |v, cx| v.replace_password(main.clone(), cx));
+                }
                 started.set(true);
                 if lifetime.upgrade().is_none() {
                     return Err(closed);

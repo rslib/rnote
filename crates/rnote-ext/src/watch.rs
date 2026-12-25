@@ -26,6 +26,7 @@ fn is_ignored_watch_name(name: &str) -> bool {
             | EXT_STATE_FILE
             | "trusted-vaults.json"
             | "trusted-code.json"
+            | "remembered.json"
     ) || name.ends_with(".lock")
         || name.ends_with(".tmp")
 }
@@ -207,6 +208,8 @@ mod tests {
         fs::write(rnote.join(".gitignore"), "").unwrap();
         fs::write(rnote.join("tsconfig.json"), "{}").unwrap();
         fs::write(rnote.join("ext-state.json.lock"), "").unwrap();
+        fs::write(rnote.join("remembered.json"), "{}").unwrap();
+        fs::write(rnote.join("remembered.json.lock"), "").unwrap();
         let ignored = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await;
         assert!(ignored.is_err(), "state files must not trigger watcher");
 

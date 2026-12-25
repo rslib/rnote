@@ -113,7 +113,7 @@ impl Workspace {
                                 .front()
                                 .is_some_and(|c| c.id == id)
                             {
-                                w.open_note(&path, cx);
+                                w.open_from_list(&path, false, cx);
                             }
                         })),
                 )

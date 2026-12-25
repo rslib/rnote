@@ -408,17 +408,21 @@ impl Workspace {
                     })
                     .ok_or(changed)?;
                 let outer_pass = outer.clone();
-                let (wire, part) = cx
+                let (wire, part, typed) = cx
                     .background_executor()
                     .spawn(async move {
+                        let mut typed = None;
                         let password = if own {
                             pass
                         } else if let Some(p) = outer_pass.as_ref() {
                             p.clone()
                         } else {
-                            main.or_else(|| MainPassword::verify(&root, pass))
-                                .and_then(|m| m.current(&root))
-                                .ok_or("Check the main password.")?
+                            main.or_else(|| {
+                                typed = MainPassword::verify(&root, pass);
+                                typed.clone()
+                            })
+                            .and_then(|m| m.current(&root))
+                            .ok_or("Check the main password.")?
                         };
                         if hint.contains('`')
                             || !crate::secret::valid_hint(password.expose_secret(), &hint)
@@ -473,9 +477,15 @@ impl Workspace {
                                 text: clear,
                                 pass: password,
                             },
+                            typed,
                         ))
                     })
                     .await?;
+                if let Some(main) = typed
+                    && lifetime.upgrade().is_some()
+                {
+                    vault.update(cx, |v, cx| v.typed_main(&main, cx));
+                }
                 if lifetime.upgrade().is_none()
                     || !this
                         .read_with(cx, |w, _| {

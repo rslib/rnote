@@ -659,6 +659,11 @@ fn a_lock_during_the_only_note_tells_that_the_change_stopped(cx: &mut gpui_kit::
 fn move_everything_after_interrupted_password_change(cx: &mut gpui_kit::TestAppContext) {
     use crate::workspace::windows::draw;
     use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};
+    let config = tempfile::tempdir().unwrap();
+    cx.update(|cx| {
+        cx.set_global(crate::settings_view::OwnDir(config.path().into()));
+        cx.set_global(crate::vault::remember::store::Fake::default());
+    });
     let old = seal("before", &"old".into()).unwrap();
     let new = seal("after", &"new".into()).unwrap();
     let path = "before.md.enc";
@@ -676,6 +681,15 @@ fn move_everything_after_interrupted_password_change(cx: &mut gpui_kit::TestAppC
             NoteBody::Sealed(old.clone().into(), text_hash(&old).into()),
         );
     });
+    d.vault
+        .update(cx, |v, cx| v.save_password(Some(check.clone()), cx));
+    draw(d.w, cx);
+    d.ws.update(cx, |w, cx| w.lock_windows(cx));
+    let marked = || {
+        let text = std::fs::read_to_string(config.path().join("remembered.json")).unwrap();
+        text.contains("\"locked\":true")
+    };
+    wait(&d, cx, "the mark", |_| marked());
     d.ws.update(cx, |w, cx| w.open_note(path, cx));
     draw(d.w, cx);
     d.w.update(cx, |_, window, cx| {
@@ -713,6 +727,7 @@ fn move_everything_after_interrupted_password_change(cx: &mut gpui_kit::TestAppC
         let reason = crate::workspace::secret::convert::SAME_PASSWORD;
         assert_eq!(skipped[..], [("after.md.enc".to_string(), reason)]);
     });
+    assert!(!marked(), "the user typed the main password");
     assert!(check.current(&d.root).is_some());
     assert!(std::fs::read_to_string(d.root.join("after.md.enc")).is_ok_and(|a| a == new));
     let moved = std::fs::read_to_string(d.root.join(path)).unwrap();
@@ -881,4 +896,53 @@ fn change_main_keeps_the_unsaved_text_of_a_clear_note_with_a_part(
     });
     let mixed = cx.foreground_executor().block_test(mixed);
     assert_eq!(mixed, Ok((None, false)));
+}
+
+#[gpui_kit::test]
+fn remember_after_change_even_when_the_store_fails(cx: &mut gpui_kit::TestAppContext) {
+    use crate::vault::remember::store::Fake;
+    use crate::workspace::windows::draw;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine};
+    for fail in [false, true] {
+        let config = tempfile::tempdir().unwrap();
+        let fake = Fake::default();
+        cx.update(|cx| {
+            cx.set_global(crate::settings_view::OwnDir(config.path().into()));
+            cx.set_global(fake.clone());
+        });
+        let d = dir_vault(&[("a.md", "plain")], cx);
+        let main = MainPassword::setup(&d.root, "old".into()).unwrap();
+        fake_engine(&d, None, cx);
+        d.vault.update(cx, |v, cx| {
+            (v.fresh, v.live) = (true, true);
+            v.config.lock_after_ms = Some(300000);
+            v.save_password(Some(main), cx);
+        });
+        draw(d.w, cx);
+        fake.0.borrow_mut().fail_write = fail;
+        d.ws.update(cx, |w, cx| w.change_main(cx));
+        draw(d.w, cx);
+        let pass = "cedar-orbit-biscuit-meadow";
+        submit_change(&d, "old", pass, cx);
+        draw(d.w, cx);
+        assert!(MainPassword::verify(&d.root, pass.into()).is_some());
+        let calls = fake.0.borrow();
+        assert_eq!(calls.reads, 0);
+        assert_eq!(calls.writes, 2);
+        if fail {
+            assert!(calls.entries.is_empty());
+            assert!(
+                d.vault
+                    .read_with(cx, |v, _| !v.remember.on() && v.notice.is_some())
+            );
+        } else {
+            assert!(
+                calls.entries.len() == 1
+                    && calls
+                        .entries
+                        .values()
+                        .all(|p| p.as_slice() == pass.as_bytes())
+            );
+        }
+    }
 }

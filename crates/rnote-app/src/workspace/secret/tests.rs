@@ -1,4 +1,5 @@
 use super::*;
+mod remember;
 
 #[test]
 fn a_changed_or_deleted_check_forgets_the_main_password() {
