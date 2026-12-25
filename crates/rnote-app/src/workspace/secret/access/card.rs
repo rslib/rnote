@@ -40,21 +40,20 @@ impl Workspace {
     }
 
     pub(in crate::workspace) fn reader_card(
-        &self,
+        &mut self,
         p: Palette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let last = self.secrets.card.take();
         let vault = self.vault.read(cx);
         let card = vault.secrets.access.waiting.front()?;
         let open = self.is_unlocked(&card.reader.path);
-        // It moves to the window that has the note open, else to the main window.
-        let elsewhere = || {
-            vault.main_window() != Some(self.id)
-                || vault
-                    .windows()
-                    .any(|w| w.entity_id() != self.id && w.read(cx).is_unlocked(&card.reader.path))
-        };
-        if !open && elsewhere() {
+        // A window with the note open answers it, else every window can.
+        if !open
+            && vault
+                .windows()
+                .any(|w| w.entity_id() != self.id && w.read(cx).is_unlocked(&card.reader.path))
+        {
             return None;
         }
         let now = cx.background_executor().now();
@@ -63,11 +62,11 @@ impl Workspace {
         let key = if reader.keyed { "" } else { " (no key)" };
         let note = rnote_core::strip_md(rnote_core::strip_enc(&reader.path));
         let note = sidebar::plain(note);
-        let shown = match card.shown.get() {
-            Some((was, since)) if was == open => since,
+        let shown = match last {
+            Some((id, was, since)) if id == card.id && was == open => since,
             _ => now,
         };
-        card.shown.set(Some((open, shown)));
+        self.secrets.card = Some((card.id.clone(), open, shown));
         let (selector, action) = if open {
             ("secret-allow", "Allow until it locks")
         } else {
@@ -142,8 +141,7 @@ impl Workspace {
                                 let until = (!open).then(|| {
                                     cx.background_executor().now() + Duration::from_secs(600)
                                 });
-                                v.secrets.access.deny(&no, until);
-                                cx.notify();
+                                v.deny_reader(&no, until, cx);
                             })
                         })),
                 )

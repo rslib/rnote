@@ -2,7 +2,6 @@ mod card;
 use super::*;
 use rnote_client::proto::{Event, Op};
 use rnote_core::fold;
-use std::cell::Cell;
 use std::collections::VecDeque;
 use std::time::Instant;
 
@@ -18,8 +17,6 @@ struct Reader {
 struct Card {
     id: String,
     reader: Reader,
-    /// Whether it showed "Allow", and since when.
-    shown: Cell<Option<(bool, Instant)>>,
 }
 
 struct Grant {
@@ -40,30 +37,30 @@ impl Access {
         self.grants.iter().find(|g| &g.reader == reader)
     }
 
-    fn deny(&mut self, id: &str, until: Option<Instant>) {
+    /// Gives the reads to refuse.
+    fn deny(&mut self, id: &str, until: Option<Instant>) -> Vec<String> {
         let Some(card) = self.waiting.front().filter(|c| c.id == id) else {
-            return;
+            return Vec::new();
         };
         let path = fold(&card.reader.path).into_owned();
-        self.waiting.retain(|c| fold(&c.reader.path) != path);
+        let (refused, waiting): (VecDeque<_>, _) = std::mem::take(&mut self.waiting)
+            .into_iter()
+            .partition(|c| fold(&c.reader.path) == path);
+        self.waiting = waiting;
         self.grants.retain(|g| fold(&g.reader.path) != path);
         self.denied.insert(path, until);
+        refused.into_iter().map(|c| c.id).collect()
     }
 
-    /// Adds a card, at most one for each connection. False when the owner said no before.
+    /// Adds a card, the last ask of each connection only. False when the owner said no before.
     fn ask(&mut self, id: String, reader: Reader, now: Instant) -> bool {
         self.denied.retain(|_, until| until.is_none_or(|t| now < t));
         if self.denied.contains_key(fold(&reader.path).as_ref()) {
             return false;
         }
-        if self.grant(&reader).is_none()
-            && !self.waiting.iter().any(|c| c.reader.conn == reader.conn)
-        {
-            self.waiting.push_back(Card {
-                id,
-                reader,
-                shown: Cell::default(),
-            });
+        if self.grant(&reader).is_none() && !self.waiting.iter().any(|c| c.reader == reader) {
+            self.waiting.retain(|c| c.reader.conn != reader.conn);
+            self.waiting.push_back(Card { id, reader });
         }
         true
     }
@@ -113,10 +110,13 @@ impl Access {
 
 impl Session {
     pub(super) fn lock(&mut self) {
-        let mut denied = std::mem::take(&mut self.access.denied);
-        denied.retain(|_, until| until.is_some());
-        *self = Self::default();
-        self.access.denied = denied;
+        let mut access = std::mem::take(&mut self.access);
+        access.denied.retain(|_, until| until.is_some());
+        access.grants.clear();
+        *self = Self {
+            access,
+            ..Self::default()
+        };
     }
 
     pub(crate) fn drop_readers(&mut self) {
@@ -132,6 +132,13 @@ impl Session {
 impl Vault {
     pub(crate) fn agent_left(&mut self, conn: u64, cx: &mut Context<Self>) {
         self.secrets.access.disconnect(conn);
+        cx.notify();
+    }
+
+    fn deny_reader(&mut self, id: &str, until: Option<Instant>, cx: &mut Context<Self>) {
+        for id in self.secrets.access.deny(id, until) {
+            drop(self.call::<serde::de::IgnoredAny>(Op::SecretText { id, text: None }));
+        }
         cx.notify();
     }
 
@@ -210,7 +217,8 @@ mod tests {
         };
         assert!(a.ask("a".into(), reader(1), now));
         assert!(a.ask("b".into(), again.clone(), now));
-        a.deny("a", Some(now + Duration::from_secs(600)));
+        let until = Some(now + Duration::from_secs(600));
+        assert_eq!(a.deny("a", until), ["a", "b"]);
         assert!(!a.ask("c".into(), again.clone(), now));
         assert!(a.waiting.is_empty());
         assert!(a.ask("d".into(), again, now + Duration::from_secs(600)));
@@ -241,12 +249,13 @@ mod tests {
         for end in 0..7 {
             let mut session = Session::default();
             let a = &mut session.access;
-            a.ask("one".into(), reader(1), Instant::now());
             let other = Reader {
                 path: "Other.md.enc".into(),
                 ..reader(1)
             };
-            a.ask("two".into(), other, Instant::now());
+            a.ask("zero".into(), other, Instant::now());
+            a.ask("one".into(), reader(1), Instant::now());
+            a.ask("two".into(), reader(1), Instant::now());
             assert_eq!(a.waiting.len(), 1);
             assert!(!a.allow("two", window, editor));
             assert!(a.allow("one", window, editor));

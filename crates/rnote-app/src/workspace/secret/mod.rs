@@ -16,6 +16,8 @@ mod tests;
 
 #[derive(Default)]
 pub(super) struct Keys {
+    /// The agent card that this window shows, whether it says "Allow", and since when.
+    card: Option<(String, bool, std::time::Instant)>,
     restore: Option<(EdKey, SharedString)>,
     form: Option<page::Form>,
     checking: Option<Task<()>>,

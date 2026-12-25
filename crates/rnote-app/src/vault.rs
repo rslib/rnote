@@ -823,7 +823,7 @@ impl Vault {
             .to_string()
     }
 
-    fn call<T>(&self, op: Op) -> impl Future<Output = Result<T, EngineError>> + use<T>
+    pub(crate) fn call<T>(&self, op: Op) -> impl Future<Output = Result<T, EngineError>> + use<T>
     where
         T: serde::de::DeserializeOwned + Send + 'static,
     {

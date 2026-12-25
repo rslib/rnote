@@ -1035,12 +1035,21 @@ fn the_card_shows_in_the_window_that_has_the_note_open(cx: &mut TestAppContext) 
             .debug_bounds(name)
             .is_some()
     };
-    assert!(shown(win, "secret-unlock", cx) && !shown(win2, "secret-unlock", cx));
+    assert!(shown(win, "secret-unlock", cx) && shown(win2, "secret-unlock", cx));
     ws.update(cx, |w, cx| w.close_tab(cx));
     opened(win2, &ws2, cx);
     assert!(!shown(win, "secret-no", cx) && shown(win2, "secret-allow", cx));
-    ws2.update(cx, |w, cx| w.close_tab(cx));
-    assert!(shown(win, "secret-unlock", cx) && !shown(win2, "secret-no", cx));
+    cx.executor().advance_clock(Duration::from_millis(500));
+    ws.update(cx, |w, cx| w.open_note(NOTE, cx));
+    opened(win, &ws, cx);
+    let vcx = &mut VisualTestContext::from_window(win.into(), cx);
+    crate::workspace::wiring_tests::press("secret-allow", vcx);
+    assert!(
+        shown(win, "secret-allow", cx),
+        "a click right after it came"
+    );
+    ws.update(cx, |w, cx| w.lock_windows(cx));
+    assert!(shown(win, "secret-unlock", cx) && shown(win2, "secret-unlock", cx));
 }
 
 #[gpui_kit::test]
