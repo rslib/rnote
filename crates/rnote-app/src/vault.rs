@@ -30,6 +30,7 @@ use crate::workspace::layout::{Layout, renamed};
 use crate::workspace::{Workspace, is_note_path};
 
 mod papers;
+mod sealing;
 pub use papers::{PaperRefresh, refreshed_paper};
 
 /// How long the "Starting" mark waits for the engine before it shows.
@@ -564,6 +565,7 @@ struct RenameUndo {
 }
 
 pub struct Vault {
+    pub(crate) sealing: HashSet<String>,
     pub(crate) secrets: crate::workspace::Session,
     hint_job: Option<Task<()>>,
     /// The vault's real folder path, with links resolved.
@@ -744,6 +746,7 @@ impl Vault {
             .unwrap_or_default();
         let files = saved.tree.trees.get(&path).cloned().unwrap_or_default();
         let mut v = Vault {
+            sealing: HashSet::new(),
             secrets: Default::default(),
             hint_job: None,
             path,
@@ -1640,14 +1643,14 @@ impl Vault {
         r: Result<Read, EngineError>,
         cx: &mut Context<Self>,
     ) {
+        let Some(to_editors) = self.reads.finish(path, id) else {
+            return;
+        };
         if let Ok(n) = &r
             && !is_lossy(n)
         {
             self.texts.keep(&n.hash, &n.text);
         }
-        let Some(to_editors) = self.reads.finish(path, id) else {
-            return;
-        };
         let body = match r {
             Ok(n) if rnote_core::is_sealed_path(path) => {
                 if to_editors {
@@ -2532,7 +2535,10 @@ impl Vault {
                     b.loading = false;
                     match found {
                         Some(rows) => {
-                            b.rows = rows;
+                            b.rows = rows
+                                .into_iter()
+                                .filter(|row| v.files.contains(&row.path))
+                                .collect();
                             cx.notify();
                         }
                         // The next frame asks again. A notify would make that frame now,
@@ -2620,7 +2626,9 @@ impl Vault {
         cx.spawn(async move |this, cx| {
             let reply = fut.await;
             let _ = this.update(cx, |v, cx| {
-                v.snaps_pending.remove(&key);
+                if !v.snaps_pending.remove(&key) {
+                    return;
+                }
                 match reply {
                     Ok(rnote_client::proto::SnapshotReply { text: Some(t) })
                         if t.len() <= TEXT_MAX =>

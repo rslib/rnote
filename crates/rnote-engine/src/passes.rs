@@ -111,6 +111,7 @@ impl Vault {
     /// Saves the text of `p` when it still has hash `h`. A failure only costs the
     /// rollback of this note's first outside edit, so it is logged and not raised.
     fn save_first_copy(&self, p: &str, h: &rnote_core::Hash) {
+        let _guard = self.lock();
         let mut bytes = Vec::new();
         let read = open_in_vault(&self.root, p).and_then(|mut f| f.read_to_end(&mut bytes));
         if read.is_err() || rnote_core::hash(&bytes) != *h {

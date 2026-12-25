@@ -288,6 +288,9 @@ impl Layout {
         {
             saved.remove_path(super::secret::NEW);
         }
+        if self.paths().contains(&super::secret::CHANGE) {
+            saved.remove_path(super::secret::CHANGE);
+        }
         saved
     }
 

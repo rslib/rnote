@@ -2,6 +2,8 @@
 //! design sets: snapshot, pending change record, temp file, hash check, rename,
 //! done. One lock per vault keeps the writes in one order.
 
+pub(crate) mod seal;
+
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
@@ -156,6 +158,7 @@ pub(crate) struct Deleted {
 
 pub struct Vault {
     pub root: PathBuf,
+    data: PathBuf,
     pub index: Index,
     pub history: History,
     pub store: Store,
@@ -192,7 +195,8 @@ impl Vault {
     /// Opens a vault at `root` with its index, history and store under `data`.
     pub fn open(root: &Path, data: &Path) -> Result<Vault> {
         fs::create_dir_all(data)?;
-        Ok(Vault {
+        let vault = Vault {
+            data: data.to_owned(),
             root: root.to_path_buf(),
             index: Index::open(&data.join("index.db"))?,
             history: History::open(&data.join("history.db"))?,
@@ -204,7 +208,12 @@ impl Vault {
             collab: Mutex::new(CollabState::new()),
             collab_events: tokio::sync::broadcast::channel(1024).0,
             stamps: Stamps::default(),
-        })
+        };
+        // The marker stays after a failure, so the next open or seal tries again.
+        if let Err(e) = vault.resume_seal() {
+            eprintln!("rnote-engine: finish a purge: {e}");
+        }
+        Ok(vault)
     }
 
     /// Holds the vault's writer; a rename keeps it for its whole group.

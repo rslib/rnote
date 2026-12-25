@@ -3,10 +3,12 @@ use crate::secret::{read_check, set_hint};
 
 impl Form {
     pub(super) fn ready(&self, main: bool, cx: &App) -> bool {
-        let name = self.name.read(cx).value();
+        sidebar::tree::renamed_path("new.md.enc", &self.name.read(cx).value()).is_some()
+            && self.password_ready(main, cx)
+    }
+    pub(super) fn password_ready(&self, main: bool, cx: &App) -> bool {
         let pass = self.pass.read(cx).value();
         !self.busy
-            && sidebar::tree::renamed_path("new.md.enc", &name).is_some()
             && if self.setup || self.own {
                 valid_hint(&pass, &self.hint.read(cx).value())
                     && self.score == zxcvbn::Score::Four
@@ -19,24 +21,45 @@ impl Form {
 
 impl Workspace {
     pub(super) fn create_secret(&mut self, cx: &mut Context<Self>) {
+        if self.secrets.rotation.is_some() {
+            self.run_change(cx);
+            return;
+        }
         let v = self.vault.read(cx);
         if v.config.lock_after_ms.is_none() {
             return;
         }
         let root = PathBuf::from(&v.path);
         let held = v.secrets.main.clone();
-        let Some(f) = self
-            .secrets
-            .form
-            .as_mut()
-            .filter(|f| f.ready(held.is_some(), cx))
+        let panel = self.secrets.panel.clone();
+        let old = panel
+            .as_ref()
+            .and_then(|k| self.secrets.open.get(k))
+            .map(|n| n.password.clone());
+        let Some(f) = self.secrets.form.as_mut().filter(|f| {
+            if panel.is_some() {
+                f.password_ready(held.is_some(), cx)
+            } else {
+                f.ready(held.is_some(), cx)
+            }
+        }) else {
+            return;
+        };
+        let Some(path) = panel
+            .as_ref()
+            .map(|k| {
+                if old.is_some() {
+                    k.1.clone()
+                } else {
+                    format!("{}.enc", k.1)
+                }
+            })
+            .or_else(|| sidebar::tree::renamed_path("new.md.enc", &f.name.read(cx).value()))
         else {
             return;
         };
-        let Some(path) = sidebar::tree::renamed_path("new.md.enc", &f.name.read(cx).value()) else {
-            return;
-        };
-        if v.has_note(&path) {
+        let purge = f.purge;
+        if old.is_none() && v.has_note(&path) {
             f.error = Some("That name is in use.");
             cx.notify();
             return;
@@ -45,7 +68,8 @@ impl Workspace {
         let pane = self.layout.focused;
         let clue = f.hint.read(cx).value().to_string();
         let hint_root = root.clone();
-        let (setup, own) = (f.setup, f.own);
+        let (setup, own) = (f.setup && !f.own, f.own);
+        let existing = panel.is_some();
         let check = f.check.clone();
         let password = if setup || own {
             None
@@ -86,7 +110,9 @@ impl Workspace {
                     Err(_) => return Ok(None),
                 }
             };
-            let armor = if !setup && let Some(main) = &main {
+            let armor = if existing {
+                String::new()
+            } else if !setup && let Some(main) = &main {
                 main.seal_new(&root, "")?
             } else {
                 serial(|| seal("", &password)).map_err(|_| "Could not encrypt the note.")?
@@ -133,22 +159,44 @@ impl Workspace {
                 }
                 if main.is_some() {
                     w.vault.update(cx, |v, cx| {
-                        v.secrets.main = main;
+                        v.secrets.main = main.clone();
                         cx.refresh_windows();
                     });
                     form.setup = false
                 }
-                Some((
-                    w.vault.update(cx, |v, cx| v.create(path, armor, cx)),
-                    password,
-                    hint_failed,
-                    clue,
-                ))
+                let made = w.vault.update(cx, |v, cx| {
+                    if let Some((_, source)) = panel {
+                        let job = if let Some(old) = old {
+                            v.change_one(source, old, password.clone(), main, purge, cx)
+                        } else {
+                            v.encrypt_existing(source, password.clone(), main, cx)
+                        };
+                        cx.spawn(async move |_, _| job.await.map(|()| path))
+                    } else {
+                        let job = v.create(path, armor, cx);
+                        cx.spawn(async move |_, _| {
+                            job.await.ok_or("Could not create the note. Try again.")
+                        })
+                    }
+                });
+                Some((made, password, hint_failed, clue))
             }) else {
                 return;
             };
             let made = made.await;
-            let hint_failed = if own && let Some(path) = made.clone() {
+            let hint_failed = if existing && let Ok(path) = made.clone() {
+                cx.background_executor()
+                    .spawn(async move {
+                        crate::secret::replace_hint(
+                            &hint_root,
+                            Some(&path),
+                            if own { &clue } else { "" },
+                        )
+                        .is_err()
+                    })
+                    .await
+                    || hint_failed
+            } else if own && let Ok(path) = made.clone() {
                 cx.background_executor()
                     .spawn(async move { set_hint(&hint_root, Some(&path), &clue).is_err() })
                     .await
@@ -162,17 +210,24 @@ impl Workspace {
                 let Some(f) = w.secrets.form.as_mut().filter(|f| f.name.entity_id() == id) else {
                     return;
                 };
-                let Some(path) = made else {
-                    f.busy = false;
-                    f.error = Some("Could not create the note. Try again.");
-                    cx.notify();
-                    return;
+                let path = match made {
+                    Ok(p) => p,
+                    Err(msg) => {
+                        f.busy = false;
+                        f.error = Some(msg);
+                        cx.notify();
+                        return;
+                    }
                 };
                 if hint_failed {
                     w.set_notice("Could not save the hint.".into(), cx)
                 }
-                w.close_tab_in(pane, NEW, cx);
-                w.open_note(&path, cx);
+                if existing {
+                    w.dismiss_panel(cx);
+                } else {
+                    w.close_tab_in(pane, NEW, cx);
+                    w.open_note(&path, cx);
+                }
                 if own {
                     w.vault.update(cx, |v, cx| {
                         v.secrets.own.insert(path, password);

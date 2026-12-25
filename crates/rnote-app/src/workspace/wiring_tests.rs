@@ -3326,6 +3326,16 @@ pub(super) fn fake_engine(
                     }
                     None => fail("not_found"),
                 },
+                "seal_note" if disk.as_ref().is_some_and(|t| text_hash(t) == arg("base")) => {
+                    std::fs::write(root.join(format!("{}.enc", arg("path"))), arg("armor"))
+                        .unwrap();
+                    std::fs::remove_file(&path).unwrap();
+                    Ok(json!({"hash":text_hash(&arg("armor"))}))
+                }
+                "purge_versions" => {
+                    std::fs::write(root.join("purged.json"), req["notes"].to_string()).unwrap();
+                    Ok(json!({"kept": []}))
+                }
                 "create" if disk.is_none() => written(arg("text")),
                 "write" if disk.is_some_and(|t| text_hash(&t) == arg("base")) => {
                     written(arg("text"))

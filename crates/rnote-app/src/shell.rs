@@ -1412,6 +1412,11 @@ impl Shell {
         let ws = o.workspace.read(cx);
         let mut commands = commands(ws.current().is_some(), ws.ext_commands());
         if v.config.lock_after_ms.is_some() {
+            commands.push(Command {
+                name: "Change main password".into(),
+                key_hint: "".into(),
+                action: Box::new(actions::ChangeMainPassword),
+            });
             commands.insert(
                 1,
                 Command {
@@ -1420,6 +1425,22 @@ impl Shell {
                     action: Box::new(actions::NewSecretNote),
                 },
             );
+        }
+        if v.config.lock_after_ms.is_some()
+            && ws
+                .current()
+                .is_some_and(|p| crate::workspace::is_note_path(p) || ws.is_unlocked(p))
+        {
+            commands.push(Command {
+                name: if ws.current().is_some_and(rnote_core::is_sealed_path) {
+                    "Change note password"
+                } else {
+                    "Encrypt note"
+                }
+                .into(),
+                key_hint: "".into(),
+                action: Box::new(actions::NotePassword),
+            });
         }
         if v.can_lock(cx) {
             commands.push(Command {
@@ -1772,6 +1793,16 @@ impl Render for Shell {
             .on_action(cx.listener(|this, _: &NewNote, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.new_note(cx));
+            }))
+            .on_action(
+                cx.listener(|this, _: &actions::ChangeMainPassword, window, cx| {
+                    this.close_finder(window, cx);
+                    this.with_workspace(cx, Workspace::change_main);
+                }),
+            )
+            .on_action(cx.listener(|this, _: &actions::NotePassword, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, Workspace::note_password);
             }))
             .on_action(cx.listener(|this, _: &actions::NewSecretNote, window, cx| {
                 this.close_finder(window, cx);

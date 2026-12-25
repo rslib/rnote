@@ -475,6 +475,11 @@ impl Index {
         Ok(())
     }
 
+    pub(crate) fn scrub(&self) -> Result<()> {
+        self.optimize()?;
+        crate::history::scrub_db(&self.writer.lock().unwrap())
+    }
+
     /// Merges the full-text index into one segment. A bulk index leaves many,
     /// and each query then reads and holds a doclist from every one.
     pub fn optimize(&self) -> Result<()> {

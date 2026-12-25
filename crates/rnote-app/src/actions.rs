@@ -13,6 +13,8 @@ gpui_kit::actions!(
         Quit,
         NewNote,
         NewSecretNote,
+        NotePassword,
+        ChangeMainPassword,
         LockSecretNotes,
         NewBoard,
         ImportBoard,

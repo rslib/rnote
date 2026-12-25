@@ -642,6 +642,19 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             let keep = keep.as_ref().map(|k| k as &dyn Fn(&str) -> bool);
             put(out, v.index.search_where(&v.root, &query, limit, keep)?)
         }
+        Op::PurgeVersions { notes } => {
+            let notes = notes
+                .into_iter()
+                .map(|(path, base)| Ok((parse_hash(&path, &base)?, path)))
+                .map(|r: Result<_>| r.map(|(base, path)| (path, base)))
+                .collect::<Result<_>>()?;
+            put(out, json!({"kept": v.purge_versions(notes, &w)?}))
+        }
+        Op::SealNote { path, base, armor } => {
+            let (hash, purge_pending) =
+                v.seal_note(&path, parse_hash(&path, &base)?, &armor.0, &w)?;
+            put(out, json!({"hash": hash,"purge_pending":purge_pending}))
+        }
         Op::Create { path, text, reason } => {
             let outcome = v.create_or_suggest(&path, &text, &who(&agent, reason))?;
             if let Some(a) = &agent {

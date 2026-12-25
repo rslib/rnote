@@ -10,6 +10,15 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::Result;
 
+pub(crate) fn scrub_db(c: &Connection) -> Result<()> {
+    c.execute_batch("PRAGMA secure_delete=ON; VACUUM;")?;
+    let busy: i64 = c.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+    if busy != 0 {
+        return Err(std::io::Error::other("Checkpoint busy. Reopen to finish the purge.").into());
+    }
+    Ok(())
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS changes(
     id INTEGER PRIMARY KEY,
@@ -661,6 +670,10 @@ impl History {
             })?
             .collect()
         })
+    }
+
+    pub(crate) fn scrub(&self) -> Result<()> {
+        scrub_db(&self.conn.lock().unwrap())
     }
 
     pub fn delete_records(&self, ids: &[i64]) -> Result<()> {

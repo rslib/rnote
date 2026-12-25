@@ -75,6 +75,16 @@ pub enum Op {
         #[serde(default = "default_limit")]
         limit: usize,
     },
+    /// Only the app can drop older versions. Each note goes with the hash it must still have.
+    PurgeVersions {
+        notes: Vec<(String, String)>,
+    },
+    /// Only the app can replace a clear note with verified armor.
+    SealNote {
+        path: String,
+        base: String,
+        armor: SecretText,
+    },
     Create {
         path: String,
         text: String,

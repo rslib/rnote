@@ -2273,6 +2273,7 @@ impl Workspace {
     fn remember_current(&mut self, cx: &mut Context<Self>) {
         let note = self.layout.current().filter(|p| {
             *p != secret::NEW
+                && *p != secret::CHANGE
                 && !history_view::is_history_tab(p)
                 && !is_graph_tab(p)
                 && !is_ext_pane_tab(p)
@@ -4902,7 +4903,9 @@ impl Workspace {
                             .border_color(line)
                     })
                     .when(
-                        path == secret::NEW || rnote_core::is_sealed_path(path),
+                        path == secret::NEW
+                            || path == secret::CHANGE
+                            || rnote_core::is_sealed_path(path),
                         |d| d.child(lock_icon(self.is_unlocked(path), p).mr(px(6.))),
                     )
                     .child(
@@ -5618,7 +5621,17 @@ impl Workspace {
             self.pending_caret.remove(&id);
         }
         let page = Page::new(v.width, BODY_PX, f.split);
-        let body = if v.tabs.get(v.active).is_some_and(|p| p == secret::NEW) {
+        let body = if v
+            .tabs
+            .get(v.active)
+            .is_some_and(|p| self.vault.read(cx).sealing.contains(p))
+        {
+            div().p_4().child("Locking note...").into_any_element()
+        } else if v
+            .tabs
+            .get(v.active)
+            .is_some_and(|p| p == secret::NEW || p == secret::CHANGE)
+        {
             self.creation_page(v, p, window, cx)
         } else if let Some(path) = v.tabs.get(v.active).filter(|p| is_ext_pane_tab(p)) {
             self.ext_pane(v, path, p, window, cx)
@@ -5869,7 +5882,7 @@ impl Workspace {
             .children(away)
             .children(suggestion)
             .children(problems)
-            .child(div().flex_1().min_h_0().child(body))
+            .child(self.with_note_lock(body, v, p, window, cx))
             .into_any_element()
     }
 
