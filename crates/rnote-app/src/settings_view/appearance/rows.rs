@@ -155,7 +155,7 @@ impl SettingsView {
 
     fn link(&self, part: Part) -> Option<Link> {
         match self.look.source(part) {
-            Source::Code(scope, line) => Some((self.code_text(scope, line), scope)),
+            Source::Code(scope, line) => Some((self.code_text(scope, line), scope, line)),
             _ => None,
         }
     }

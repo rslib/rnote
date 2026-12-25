@@ -12,6 +12,7 @@ use crate::menus;
 use crate::settings_view::DOCS;
 use crate::sidebar::tree;
 use crate::workspace::is_note_path;
+use rnote_client::script::ConfigScope;
 use rnote_client::script::settings::Page;
 
 const RELEASES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
@@ -375,8 +376,9 @@ impl Shell {
             .on_command(
                 &can,
                 cx.listener(|this, _: &OpenVaultConfig, window, cx| {
-                    this.show_notes(window, cx);
-                    this.with_workspace(cx, |w, cx| w.open_vault_config(cx));
+                    this.show_settings(window, cx, |view, window, cx| {
+                        view.go_to_code(ConfigScope::Vault, None, window, cx);
+                    });
                 }),
             )
             .on_command(
@@ -529,13 +531,9 @@ impl Shell {
             .on_command(
                 &can,
                 cx.listener(|this, _: &KeyboardShortcuts, window, cx| {
-                    if this.settings.is_none() {
-                        this.toggle_settings(window, cx);
-                    }
-                    this.close_finder(window, cx);
-                    if let Some((view, ..)) = &this.settings {
-                        view.update(cx, |view, cx| view.go_to(Page::Keyboard, window, cx));
-                    }
+                    this.show_settings(window, cx, |view, window, cx| {
+                        view.go_to(Page::Keyboard, window, cx);
+                    });
                 }),
             )
             .on_command(&can, |_: &MinimizeWindow, window, _| {

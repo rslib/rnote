@@ -69,7 +69,7 @@ fn change_vault(
     compile(&change.text)?;
 
     let from = (!scripts.files.is_empty()).then(|| hash_scripts(root, &scripts));
-    if from.is_none_or(|from| code.allows(root, &from)) {
+    if from.map_or(change.is_new, |from| code.allows(root, &from)) {
         scripts.files.insert(path, change.text.clone());
         let new = hash_scripts(root, &scripts);
         code.follow(root, &new, from.as_ref().map(slice::from_ref), since)
@@ -230,6 +230,7 @@ mod tests {
         ConfigChange {
             scope: ConfigScope::Vault,
             base: base.map(|text| rnote_core::hash(text.as_bytes())),
+            is_new: base.is_none(),
             text: text.into(),
         }
     }
@@ -298,6 +299,17 @@ mod tests {
             p.put("config.ts", OLD);
             assert!(!p.runs());
         }
+    }
+
+    #[test]
+    fn a_text_of_someone_else_is_not_a_first_config() {
+        let p = Place::new(&[]);
+        let change = ConfigChange {
+            is_new: false,
+            ..vault(None, NEW)
+        };
+        change_config(&p.config, &change).unwrap();
+        assert_eq!((p.text().as_str(), p.runs()), (NEW, false));
     }
 
     #[test]

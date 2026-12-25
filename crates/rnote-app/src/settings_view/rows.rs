@@ -1,11 +1,11 @@
 //! The rows of the settings: what each one says and what its control does.
 
 use gpui_kit::{App, SharedString};
-use rnote_client::script::ConfigScope;
 use rnote_client::script::config_edit::{Call, Current, Found};
 use rnote_client::script::settings::{
     ATTACHMENTS, ENCRYPTION, HIDE, Kind, LOCK_AFTER, Page, SETTINGS, Setting, setting,
 };
+use rnote_client::script::{ConfigScope, EXT_CONFIG_FILE};
 use serde_json::{Map, Value};
 
 use super::SettingsView;
@@ -34,8 +34,8 @@ pub(super) enum Item {
     Nothing(SharedString),
 }
 
-/// "Set by code" with the file that has the code.
-pub(super) type Link = (SharedString, ConfigScope);
+/// "Set by code" with the file that has the code and its line.
+pub(super) type Link = (SharedString, ConfigScope, Option<usize>);
 
 impl Item {
     /// The keyboard can stop at it.
@@ -92,7 +92,8 @@ pub(super) enum Control {
 #[derive(Clone)]
 pub(super) enum Act {
     Set(&'static Setting, Option<Value>),
-    OpenFile(ConfigScope),
+    /// Shows the text of the file at a line.
+    Code(ConfigScope, Option<usize>),
     ShowAll,
     ChangePassword,
     Review,
@@ -284,7 +285,7 @@ impl SettingsView {
                 self.add_page(page, &mut out, cx);
             }
         }
-        if out.len() == start {
+        if out.len() == start && !self.shows_code() {
             let text = match self.query.is_empty() {
                 true => "Open a vault to see its scripts.".into(),
                 false => format!(
@@ -298,6 +299,16 @@ impl SettingsView {
     }
 
     fn add_problems(&self, out: &mut Vec<Item>) {
+        if self.shows_code() {
+            // The page says the rest at the line that it is about.
+            let file = self.file(self.scope);
+            let why = file.and_then(|file| file.text.as_ref().err());
+            out.extend(why.map(|why| Item::Problem(why.clone().into())));
+            if self.facts.waits && self.scope == ConfigScope::Vault {
+                out.push(Item::Waits);
+            }
+            return;
+        }
         let of_file = |scope| {
             let file = self.file(scope)?;
             let refused = file.config.refused.as_ref().map(|why| &why.0);
@@ -362,6 +373,16 @@ impl SettingsView {
                 if self.open.is_some() {
                     self.add_group(page, "On this Mac", self.script_rows(), out);
                 }
+            }
+            Page::Code if self.query.is_empty() => {}
+            Page::Code => {
+                let text = Row::new(
+                    "code",
+                    EXT_CONFIG_FILE,
+                    "The text of all settings, with your own code.",
+                    Control::Link("Open Configuration".into(), Act::Code(self.scope, None)),
+                );
+                self.add_group(page, "", vec![text], out);
             }
             Page::About => {
                 let about = Row::new(
@@ -468,7 +489,7 @@ impl SettingsView {
     }
 
     fn code_link(&self, scope: ConfigScope, line: Option<usize>) -> Control {
-        Control::Link(self.code_text(scope, line), Act::OpenFile(scope))
+        Control::Link(self.code_text(scope, line), Act::Code(scope, line))
     }
 
     pub(super) fn code_text(&self, scope: ConfigScope, line: Option<usize>) -> SharedString {
@@ -533,16 +554,17 @@ impl SettingsView {
 
     fn rules_row(&self) -> Row {
         let mut rules = self.calls(self.scope, &["allow", "check", "guard", "stamp"]);
-        let text = match (rules.next(), rules.count()) {
+        let first = rules.next().map(|rule| rule.line);
+        let text = match (first, rules.count()) {
             (None, _) => "No rules yet. Write one".to_string(),
-            (Some(one), 0) => format!("1 rule, line {}", one.line),
-            (Some(first), more) => format!("{} rules, line {}", more + 1, first.line),
+            (Some(line), 0) => format!("1 rule, line {line}"),
+            (Some(line), more) => format!("{} rules, line {line}", more + 1),
         };
         Row::new(
             "rules",
             "Your rules",
             "Checks that run before an agent changes a note.",
-            Control::Link(text.into(), Act::OpenFile(self.scope)),
+            Control::Link(text.into(), Act::Code(self.scope, first)),
         )
     }
 

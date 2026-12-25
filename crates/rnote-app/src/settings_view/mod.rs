@@ -17,10 +17,13 @@ use serde_json::Value;
 use crate::vault::Vault;
 use crate::workspace::{ScriptFacts, Workspace, WorkspaceEvent};
 use appearance::Appearance;
+use code::Code;
+pub use code::{kept_texts, vault_of};
 use files::{Edit, EditKind, Files, own_config_dir};
 use rows::{Act, Item, Shown};
 
 mod appearance;
+mod code;
 mod draw;
 mod files;
 mod rows;
@@ -88,6 +91,7 @@ pub struct SettingsView {
     /// The search text in lower case.
     query: String,
     look: Appearance,
+    code: Code,
     files: Option<Files>,
     facts: ScriptFacts,
     agents: Vec<String>,
@@ -212,6 +216,7 @@ impl SettingsView {
             search,
             query: String::new(),
             look: Appearance::new(cx),
+            code: Code::default(),
             files: None,
             facts: ScriptFacts::default(),
             agents: Vec::new(),
@@ -247,7 +252,8 @@ impl SettingsView {
         if let Some(toast) = self.toast.take_if(|toast| toast.refused && !toast.seen) {
             cx.emit(SettingsEvent::Refused(toast.text));
         }
-        self.commit_all(window, cx);
+        self.save_all(window, cx);
+        self.keep_conflicts(cx);
         self._reads = Task::ready(());
         self._events.clear();
     }
@@ -361,6 +367,13 @@ impl SettingsView {
             self.commit(setting, window, cx);
         }
         self.commit_colors(window, cx);
+        self.save_code(false, window, cx);
+    }
+
+    /// Also tries again to write a text that was refused.
+    pub fn save_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.commit_all(window, cx);
+        self.save_code(true, window, cx);
     }
 
     /// Writes `value`, or takes the value out with `None`. The control shows it at once.
@@ -435,6 +448,7 @@ impl SettingsView {
     }
 
     pub fn go_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        self.code.asks = false;
         self.commit_all(window, cx);
         self.page = page;
         cx.set_global(LastPage(page));
@@ -451,6 +465,7 @@ impl SettingsView {
     }
 
     fn set_scope(&mut self, scope: ConfigScope, window: &mut Window, cx: &mut Context<Self>) {
+        self.code.asks = false;
         self.commit_all(window, cx);
         self.scope = scope;
         self.drop_saved();
@@ -485,13 +500,14 @@ impl SettingsView {
             self.fields[i].shown = text;
         }
         self.show_controls(window, cx);
+        self.show_code(window, cx);
         cx.notify();
     }
 
     fn act(&mut self, act: &Act, window: &mut Window, cx: &mut Context<Self>) {
         match act {
             Act::Set(setting, value) => self.change(setting, value.clone(), window, cx),
-            Act::OpenFile(scope) => self.open_file(*scope, window, cx),
+            Act::Code(scope, line) => self.go_to_code(*scope, *line, window, cx),
             Act::ShowAll => self.set_scope(ConfigScope::Global, window, cx),
             Act::ChangePassword => cx.emit(SettingsEvent::ChangePassword),
             Act::Review => cx.emit(SettingsEvent::Review),
@@ -531,6 +547,7 @@ impl SettingsView {
             .chain(self.look.inputs())
             .any(|input| input.focus_handle(cx).is_focused(window))
             || self.look.searches_fonts(window, cx)
+            || self.code_has_focus(window, cx)
     }
 
     /// The focus of the item `i`. `None` for a title.
@@ -573,6 +590,7 @@ impl SettingsView {
                 self.scroll_to_focus(window, cx);
             }
             None if !down => self.focus_search(window, cx),
+            None if self.shows_code() => self.focus_code(window, cx),
             None => {}
         }
         cx.notify();
@@ -593,6 +611,24 @@ impl SettingsView {
     fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let (key, mods) = (ev.keystroke.key.as_str(), ev.keystroke.modifiers);
         let plain = !mods.modified();
+        let in_code = self.code_focus(cx);
+        if in_code.is_some_and(|text| text.is_focused(window)) {
+            if self.code_key(ev, window, cx) {
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if key == "s" && self.shows_code() && self.code_key(ev, window, cx) {
+            return cx.stop_propagation();
+        }
+        // The find panel of the text.
+        if self.code_has_focus(window, cx) && matches!(key, "up" | "down" | "f" | "/") {
+            return;
+        }
+        if self.code.asks && self.shows_code() && plain && key == "escape" {
+            self.keep_editing(window, cx);
+            return cx.stop_propagation();
+        }
         if !plain && self.menu.take().is_some() {
             cx.notify();
         }

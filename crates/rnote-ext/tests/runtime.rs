@@ -2175,6 +2175,21 @@ export default function* () {
     );
 }
 
+#[tokio::test]
+async fn a_failed_load_names_the_file_and_its_line() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let module = |global| ModuleSource {
+        name: "config.ts".into(),
+        source: "export default function* () {\n  nothing();\n}\n".into(),
+        global,
+        ..Default::default()
+    };
+    for (global, file) in [(false, "(config.ts:2:"), (true, "(global:config.ts:2:")] {
+        let err = rt.reload_modules(&[module(global)]).await.unwrap_err();
+        assert!(err.to_string().contains(file), "{err}");
+    }
+}
+
 /// `rnote.d.ts` and the docs say the same as the table that the check reads.
 #[test]
 fn the_types_and_the_docs_have_every_name_of_the_theme() {

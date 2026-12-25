@@ -25,7 +25,7 @@ use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::tabular;
 use crate::graph_view::GRAPH_PATH;
 use crate::panel::{PANEL_W, RightPanel, RightPanelEvent};
-use crate::settings_view::{SettingsEvent, SettingsView};
+use crate::settings_view::{SettingsEvent, SettingsView, kept_texts, vault_of};
 use crate::sidebar::Sidebar;
 use crate::smoke;
 use crate::state::{Saved, SavedWindow};
@@ -690,13 +690,13 @@ pub fn quit(cx: &mut App) {
         cx.update(|cx| {
             let attempt = &mut cx.default_global::<QuitAttempt>().0;
             attempt.warned = Some(left.iter().map(|d| d.id).collect());
-            attempt.busy = false;
             for s in &shells {
                 s.update(cx, |s, cx| {
                     s.warn_unsaved("Press Cmd+Q again to quit without them.", cx)
                 })
                 .ok();
             }
+            cx.default_global::<QuitAttempt>().0.busy = false;
         });
     })
     .detach();
@@ -916,7 +916,9 @@ impl Shell {
     }
 
     fn has_drafts(&self, cx: &App) -> bool {
-        self.saves_settings(cx) || self.workspaces().any(|w| w.read(cx).has_drafts(cx))
+        self.saves_settings(cx)
+            || self.unsaved_code(cx).next().is_some()
+            || self.workspaces().any(|w| w.read(cx).has_drafts(cx))
     }
 
     fn panes(&self) -> impl Iterator<Item = &Entity<SettingsView>> {
@@ -924,6 +926,23 @@ impl Shell {
             .iter()
             .map(|s| &s.0)
             .chain(self.leaving.iter().map(|s| &s.0))
+    }
+
+    /// The texts of `config.ts` that are typed and not in their file. The end of the app loses
+    /// the kept ones of all vaults too, and it comes with a quit or with the last window.
+    fn unsaved_code(&self, cx: &App) -> impl Iterator<Item = Draft> {
+        let quits = cx.try_global::<QuitAttempt>().is_some_and(|q| q.0.busy);
+        let ends = quits || cx.windows().len() <= 1;
+        let kept = kept_texts(cx).filter(move |_| ends);
+        let kept = kept.map(|(path, id)| Draft {
+            id,
+            name: vault_of(path).map_or("config.ts".into(), |v| format!("config.ts of {v}")),
+        });
+        let typed = self.panes().flat_map(|pane| pane.read(cx).unsaved_code());
+        kept.chain(typed.map(|id| Draft {
+            id,
+            name: "config.ts".into(),
+        }))
     }
 
     fn saves_settings(&self, cx: &App) -> bool {
@@ -934,7 +953,7 @@ impl Shell {
     fn save_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leaving.retain(|(pane, _)| pane.read(cx).is_saving());
         if let Some((view, ..)) = &self.settings {
-            view.update(cx, |view, cx| view.commit_all(window, cx));
+            view.update(cx, |view, cx| view.save_all(window, cx));
         }
     }
 
@@ -957,7 +976,7 @@ impl Shell {
                 name: "the settings".into(),
             })
         });
-        notes.chain(settings).collect()
+        notes.chain(settings).chain(self.unsaved_code(cx)).collect()
     }
 
     /// Names what has unsaved edits in this window's notice line.
@@ -1666,6 +1685,22 @@ impl Shell {
         cx.notify();
     }
 
+    /// Shows the settings, at the page that `go` opens.
+    fn show_settings(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        go: impl FnOnce(&mut SettingsView, &mut Window, &mut Context<SettingsView>),
+    ) {
+        if self.settings.is_none() {
+            self.toggle_settings(window, cx);
+        }
+        self.close_finder(window, cx);
+        if let Some((view, ..)) = &self.settings {
+            view.update(cx, |view, cx| go(view, window, cx));
+        }
+    }
+
     /// Closes the settings, unless they refuse a typed text.
     fn leave_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.save_settings(window, cx);
@@ -1673,6 +1708,7 @@ impl Shell {
             Some((view, ..)) if view.read(cx).has_failed() => {
                 view.update(cx, |view, _| view.mark_seen());
             }
+            Some((view, ..)) if view.update(cx, |view, cx| view.holds_close(window, cx)) => {}
             _ => self.close_settings(window, cx),
         }
     }
@@ -1691,7 +1727,7 @@ impl Shell {
     }
 
     /// Closes what is over the notes, for an action that works on them.
-    fn show_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn show_notes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_finder(window, cx);
         self.close_settings(window, cx);
     }

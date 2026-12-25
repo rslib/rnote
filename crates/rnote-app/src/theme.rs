@@ -413,11 +413,15 @@ fn sync_components(cx: &mut App) {
         t.ring = tint(p.text, 0.0);
         t.list_hover = tint(p.text, 0.07);
         t.list_active = tint(p.text, 0.07);
+        let code = &mut std::sync::Arc::make_mut(&mut t.highlight_theme).style;
+        code.editor_gutter_background = Some(fill(p.page));
+        code.editor_active_line = None;
     });
     cx.refresh_windows();
 }
 
 /// Opens `path` in the system's text editor.
+#[cfg(not(test))]
 pub fn open_path_in_editor(path: &Path) {
     let (cmd, args): (&str, &[&str]) = if cfg!(target_os = "macos") {
         ("open", &["-t"])

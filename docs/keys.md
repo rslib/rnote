@@ -64,7 +64,7 @@ To open a vault folder named `ctl`, run `rnote ./ctl`.
 | Ctrl+Cmd+F | Enter or leave full screen |
 | Cmd+H | Hide rnote |
 | Cmd+Option+H | Hide the other apps |
-| Cmd+K, Open Config | Open `.rnote/config.ts` in the system editor, made first when it is not there |
+| Cmd+K, Open Config | Open `.rnote/config.ts` on the [Configuration page](#the-configuration-page) |
 | Cmd+Q | Quit after the open edits save |
 
 Cmd+K also lists "Open pane: <title>" for each `pane` of the extensions, and "Toggle Bottom Panel" when an extension has a bottom panel.
@@ -362,7 +362,7 @@ You can edit the same file by hand, and the settings follow.
 
 A dot marks a value that the file changes, and **Reset** takes it out.
 "Set by code" means that a script makes the value, such as with a function, a variable or an extension.
-The settings do not change such a value, and a click opens the file.
+The settings do not change such a value, and a click goes to its line on the **Configuration** page.
 
 | Key in the settings | Action |
 |---|---|
@@ -373,6 +373,28 @@ The settings do not change such a value, and a click opens the file.
 | Left and Right | Move a slider or a color |
 | Cmd+Z | Undo the last change on the Appearance page |
 | Escape | Close an open list, clear the search, then close the settings |
+
+### The Configuration page
+
+The **Configuration** page of the settings is an editor for `config.ts`.
+A list shows what can come next while you type, and an item that needs an `import` adds it.
+
+| Key in the editor | Action |
+|---|---|
+| Cmd+S | Save |
+| Ctrl+Space | Open the list |
+| Up and Down | Go through the list |
+| Return or Tab | Take the item of the list |
+| Tab and Shift+Tab | Move the lines right or left when no list is open |
+| Cmd+/ | Make the lines a comment, or code again |
+| Cmd+F | Find in the text |
+| Cmd+Z and Cmd+Shift+Z | Undo and redo |
+| Escape | Close the list, then leave the text |
+
+The text also saves when you go to another page or close the settings.
+A text that does not compile is not saved: the page marks the line, says why and keeps your text.
+When the file changes while you type, **Take the new text** and **Keep mine** ask which one stays.
+**Open in your editor** opens the file in the editor of your system.
 
 ### The config file
 

@@ -57,6 +57,7 @@ fn page_icon(page: Page) -> &'static str {
             r#"<rect x="1.8" y="4" width="12.4" height="8" rx="1.6"/><path d="M4.5 7h.1M7 7h.1M9.5 7h.1M12 7h.1M5.5 9.6h5"/>"#
         ),
         Page::Scripts => icon!(r#"<path d="M6 4.5 2.5 8 6 11.5M10 4.5 13.5 8 10 11.5"/>"#),
+        Page::Code => icon!(r#"<path d="M3 13l.6-2.8L10.8 3l2.2 2.2-7.2 7.2z"/>"#),
         Page::About => {
             icon!(r#"<circle cx="8" cy="8" r="5.5"/><path d="M8 7.4v3.4M8 5.2v.1"/>"#)
         }
@@ -104,7 +105,7 @@ impl SettingsView {
         let pages = Page::ALL.map(|page| {
             let on = page == self.page && self.query.is_empty();
             let item = nav_item(page.title(), page_icon(page), on, narrow, p, tones);
-            let item = item.when(page == Page::About, |d| d.mt(px(14.)));
+            let item = item.when(page == Page::Code, |d| d.mt(px(14.)));
             press(item, cx, move |this, window, cx| {
                 this.go_to(page, window, cx);
             })
@@ -169,7 +170,7 @@ impl SettingsView {
         let scoped = searching
             || matches!(
                 self.page,
-                Page::Appearance | Page::Notes | Page::Secret | Page::Agents
+                Page::Appearance | Page::Notes | Page::Secret | Page::Agents | Page::Code
             );
         let scopes = [
             ("This vault", ConfigScope::Vault, self.open.is_some()),
@@ -716,7 +717,12 @@ impl Render for SettingsView {
             .key_context("Settings")
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_key))
-            .on_action(cx.listener(|this, _: &Search, window, cx| this.focus_search(window, cx)))
+            .on_action(cx.listener(|this, _: &Search, window, cx| {
+                // The find panel of the text is open there.
+                if !this.code_has_focus(window, cx) {
+                    this.focus_search(window, cx);
+                }
+            }))
             .when(self.takes_undo(window, cx) && self.can_undo(), |d| {
                 d.on_action(cx.listener(|this, _: &Undo, window, cx| this.undo(window, cx)))
             })
@@ -734,7 +740,9 @@ impl Render for SettingsView {
                     .h_full()
                     .child(bar)
                     .children(sample)
-                    .child(
+                    .child(if self.shows_code() {
+                        self.code_page(items, p, tones, cx).into_any_element()
+                    } else {
                         v_flex()
                             .id(self.page.title())
                             .flex_1()
@@ -745,8 +753,9 @@ impl Render for SettingsView {
                             .px(px(20.))
                             .pt(px(top))
                             .pb(px(44.))
-                            .children(items),
-                    ),
+                            .children(items)
+                            .into_any_element()
+                    }),
             )
             .children(toast)
             .children(cover)

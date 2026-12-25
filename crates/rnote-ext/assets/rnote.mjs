@@ -259,9 +259,14 @@ function createRegistry() {
 }
 
 /** The first line of a script of the user in the stack, such as `config.ts:4`. */
-function callerLine() {
+function scriptLine() {
   const at = /rnote-mod:\/[^/\s]+\/([^():\n]+:\d+)/.exec(new Error().stack ?? "");
   return at ? at[1] : "the config";
+}
+
+/** The same, with `global:` before a file that all vaults use. */
+function callerLine() {
+  return (loading?.global ? "global:" : "") + scriptLine();
 }
 
 /**
@@ -454,7 +459,7 @@ function named(what, name, run) {
 
 /** Takes any value, because one that is wrong must not stop the load. The app checks it. */
 export function theme(values) {
-  const call = { values, at: callerLine(), global: false };
+  const call = { values, at: scriptLine(), global: false };
   const add = themes.add(call);
   return Effect.flatMap(Registry, (reg) => {
     call.global = reg.global;

@@ -362,7 +362,7 @@ impl<'a> File<'a> {
     }
 
     /// Imports `name` from "rnote", in the list that is there or in a new line.
-    fn add_import(&self, name: &str) -> Vec<Edit> {
+    pub(super) fn add_import(&self, name: &str) -> Vec<Edit> {
         let mut lists = self.imports.iter().filter(|i| i.of_rnote);
         let list = lists.find_map(|i| Some((i.names?, &i.specs)));
         if let Some((open, specs)) = list {

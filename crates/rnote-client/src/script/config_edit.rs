@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use serde_json::{Map, Value};
 
-use super::lex::{MAX_NESTING_DEPTH, TokKind, Token, lex};
+use super::lex::{MAX_NESTING_DEPTH, TokKind, Token, closes, lex};
 use file::File;
 
 mod change;
@@ -294,6 +294,24 @@ pub fn change(src: &str, changes: &[Change]) -> Result<String, Refused> {
     changes.iter().try_fold(src.to_string(), one)
 }
 
+/// The edit that imports `name` from "rnote" in `src`, or `None` when it is there or when the
+/// imports are not clear. What comes after them can be half typed.
+pub fn import(src: &str, name: &str) -> Option<Edit> {
+    let tokens: Vec<Token> = lex(src).into_iter().filter(|t| !t.is_trivia()).collect();
+    let is = |i: usize, word: &str| tokens.get(i).is_some_and(|t| t.text(src) == word);
+    let end = (0..tokens.len()).find(|i| is(*i, "export") && is(i + 1, "default"));
+    let head = &src[..end.map_or(src.len(), |i| tokens[i].start)];
+    let file = File::read(head).ok()?;
+    if file.imported(name).is_some() {
+        return None;
+    }
+    let edits = file.add_import(name);
+    let start = edits.first()?.0.start;
+    let end = edits.last()?.0.end;
+    let out = apply(&src[..end], edits);
+    Some((start..end, out[start..].into()))
+}
+
 /// Refuses `out` when it does not say `want` at `path` or changes another setting.
 fn check(old: &File, out: &str, path: &Path, want: Option<&Value>) -> Result<(), Refused> {
     let (old, new) = (old.config(), read(out));
@@ -320,7 +338,7 @@ fn check(old: &File, out: &str, path: &Path, want: Option<&Value>) -> Result<(),
     ))
 }
 
-type Edit = (Range<usize>, String);
+pub type Edit = (Range<usize>, String);
 
 fn apply(src: &str, mut edits: Vec<Edit>) -> String {
     edits.sort_by_key(|(range, _)| range.start);
