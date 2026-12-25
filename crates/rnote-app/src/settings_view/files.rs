@@ -5,16 +5,17 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use gpui_kit::{App, Context, Window};
-use rnote_client::script::config_edit::{self, Config, Current};
+use rnote_client::script::config_edit::{self, Change, Config, Current};
 use rnote_client::script::settings::Setting;
+use rnote_client::script::theme::Part;
 use rnote_client::script::{
-    ConfigAnswer, ConfigChange, ConfigScope, Script, read_global_config, read_vault_config,
-    write_global_config,
+    ConfigAnswer, ConfigChange, ConfigHashes, ConfigScope, Script, read_global_config,
+    read_vault_config, write_global_config,
 };
 use rnote_core::Hash;
-use serde_json::Value;
 
 use super::SettingsView;
+use super::appearance::Undo;
 use crate::style::home_short;
 use crate::workspace::ensure_config;
 
@@ -22,6 +23,7 @@ use crate::workspace::ensure_config;
 pub(super) struct ConfigText {
     pub text: Result<Option<String>, String>,
     pub config: Config,
+    hash: Option<Hash>,
 }
 
 impl ConfigText {
@@ -30,7 +32,11 @@ impl ConfigText {
             Ok(Some(text)) => config_edit::read(text),
             _ => Config::default(),
         };
-        Self { text, config }
+        let hash = match &text {
+            Ok(Some(text)) => Some(rnote_core::hash(text.as_bytes())),
+            _ => None,
+        };
+        Self { text, config, hash }
     }
 
     /// `old` again when it has the same text, which saves the work to read its settings.
@@ -39,11 +45,6 @@ impl ConfigText {
             Some(old) if old.text == text => old,
             _ => Arc::new(Self::new(text)),
         }
-    }
-
-    fn hash(&self) -> Option<Hash> {
-        let text = self.text.as_ref().ok()?.as_ref()?;
-        Some(rnote_core::hash(text.as_bytes()))
     }
 }
 
@@ -57,13 +58,33 @@ pub(super) struct Files {
     pub network: bool,
 }
 
+impl Files {
+    pub fn hashes(&self) -> ConfigHashes {
+        ConfigHashes {
+            vault: self.vault.hash,
+            global: self.global.hash,
+        }
+    }
+}
+
+/// One write.
 pub(super) struct Edit {
     pub scope: ConfigScope,
-    pub setting: &'static Setting,
-    /// `None` takes the value out.
-    pub value: Option<Value>,
+    pub changes: Vec<Change>,
+    pub kind: EditKind,
     /// Writes it, also after the window left the vault.
     pub script: Option<Script>,
+}
+
+pub(super) enum EditKind {
+    Setting(&'static Setting),
+    /// A change of the theme, with what to say after it and what takes it back.
+    Theme {
+        said: String,
+        undo: Option<Undo>,
+    },
+    /// Takes the last change of the theme back. It gets its changes when it is next.
+    Undo,
 }
 
 #[cfg(not(test))]
@@ -168,11 +189,15 @@ impl SettingsView {
         let same = old.as_ref().is_some_and(|old| {
             !vault && !global && (old.always, old.network) == (new.always, new.network)
         });
+        let scopes = [(vault, ConfigScope::Vault), (global, ConfigScope::Global)];
         let settled = facts || (self.settled && !vault && !global);
         if same && settled == self.settled {
             return;
         }
         self.settled = settled;
+        for (_, scope) in scopes.into_iter().filter(|(changed, _)| *changed) {
+            self.forget_undo(scope);
+        }
         self.show(window, cx);
         if global && linked {
             cx.defer(crate::shell::reload_scripts);
@@ -185,10 +210,18 @@ impl SettingsView {
         if self.writes % 2 == 1 || self.reading {
             return;
         }
+        if self.files.is_none() {
+            return;
+        }
+        self.fill_undo();
         let Some(edit) = self.edits.front() else {
             return;
         };
-        let (scope, path) = (edit.scope, edit.setting.path);
+        // An undo with no step left.
+        if edit.changes.is_empty() {
+            return self.wrote(Ok(None), window, cx);
+        }
+        let scope = edit.scope;
         let Some(file) = self.file(scope) else {
             return;
         };
@@ -199,10 +232,9 @@ impl SettingsView {
                 return self.wrote(Err(why), window, cx);
             }
         };
-        let new = match &edit.value {
-            Some(value) => config_edit::set(text.unwrap_or(config_edit::STARTER), path, value),
-            None => config_edit::unset(text.unwrap_or_default(), path),
-        };
+        let adds = edit.changes.iter().any(|(_, value)| value.is_some());
+        let start = if adds { config_edit::STARTER } else { "" };
+        let new = config_edit::change(text.unwrap_or(start), &edit.changes);
         let new = match new {
             Ok(new) if Some(new.as_str()) == text => return self.wrote(Ok(None), window, cx),
             Ok(new) => new,
@@ -210,11 +242,15 @@ impl SettingsView {
         };
         let change = ConfigChange {
             scope,
-            base: file.hash(),
+            base: file.hash,
             text: new.clone(),
         };
-        self.writes += 1;
         let script = edit.script.clone().or_else(|| self.script(cx));
+        let back = Undo::new(scope, &file.config, &edit.changes);
+        if let Some(EditKind::Theme { undo, .. }) = self.edits.front_mut().map(|e| &mut e.kind) {
+            *undo = Some(back);
+        }
+        self.writes += 1;
         let write = self.write(change, script, cx);
         // The view must live until the answer comes, also when the pane closes.
         let me = cx.entity();
@@ -276,36 +312,71 @@ impl SettingsView {
         let Some(edit) = self.edits.pop_front() else {
             return;
         };
+        let is_setting = matches!(edit.kind, EditKind::Setting(_));
+        let sets_mode = edit.changes.iter().any(|c| c.0 == Part::Mode.path());
         match done {
             Ok(None) => self.show(window, cx),
             Ok(Some(text)) => {
                 let file = Arc::new(ConfigText::new(Ok(Some(text))));
-                let line = match file.config.get(edit.setting.path) {
-                    Current::Plain { line, .. } if edit.value.is_some() => {
-                        format!(", line {line}")
-                    }
-                    _ => String::new(),
-                };
                 // A read may have seen this text before the answer came.
                 self.settled &= self
                     .file(edit.scope)
                     .is_some_and(|old| old.text == file.text);
+                let config = file.clone();
                 if let Some(files) = &mut self.files {
                     match edit.scope {
                         ConfigScope::Vault => files.vault = file,
                         ConfigScope::Global => files.global = file,
                     }
                 }
-                let saved = format!("Saved in {}{line}", self.place(edit.scope));
+                let said = match edit.kind {
+                    EditKind::Setting(setting) => {
+                        let line = match config.config.get(setting.path) {
+                            Current::Plain { line, .. }
+                                if edit.changes.iter().any(|(_, v)| v.is_some()) =>
+                            {
+                                format!(", line {line}")
+                            }
+                            _ => String::new(),
+                        };
+                        format!("Saved in {}{line}", self.place(edit.scope))
+                    }
+                    EditKind::Theme { said, undo } => {
+                        undo.into_iter().for_each(|undo| self.keep_undo(undo));
+                        said
+                    }
+                    EditKind::Undo => {
+                        // The change shows where it was made.
+                        self.scope = edit.scope;
+                        "Undone".into()
+                    }
+                };
+                let offers_undo = !is_setting && self.can_undo();
                 self.show(window, cx);
-                self.say(saved, false, cx);
+                if sets_mode {
+                    self.follow_mode(window, cx);
+                }
+                self.say_with(said, false, offers_undo, cx);
                 if edit.scope == ConfigScope::Global {
                     cx.defer(crate::shell::reload_scripts);
                 }
             }
             Err(why) => {
                 self.show(window, cx);
-                self.put_back(edit.setting, window, cx);
+                if sets_mode {
+                    self.follow_mode(window, cx);
+                }
+                match edit.kind {
+                    EditKind::Setting(setting) => self.put_back(setting, window, cx),
+                    EditKind::Theme { .. } => {
+                        // The undo behind it was for this change, not for the one before.
+                        (self.edits).pop_front_if(|next| matches!(next.kind, EditKind::Undo));
+                    }
+                    EditKind::Undo => self.keep_undo(Undo {
+                        scope: edit.scope,
+                        changes: edit.changes,
+                    }),
+                }
                 self.refuse(why, cx);
                 // The edits that wait go on after it.
                 return self.read(false, window, cx);

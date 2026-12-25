@@ -1,6 +1,7 @@
 //! The window's side of the vault's scripts: the connection to the script program, the answers
 //! about which code may run and the canvas blocks.
 
+use rnote_client::script::theme::ThemeValues;
 use rnote_client::script::{KeyBindingSpec, ScriptEvent, ScriptState, ToScript};
 
 use super::*;
@@ -24,6 +25,8 @@ pub(super) use in_process::trust;
 pub struct ScriptFacts {
     /// The rest is what the files give now. False when the last load failed or none ran.
     pub loaded: bool,
+    /// The texts of the settings that the last load read.
+    pub configs: ConfigHashes,
     /// Why the last load failed.
     pub problem: Option<String>,
     pub config: VaultConfig,
@@ -33,6 +36,8 @@ pub struct ScriptFacts {
     pub hidden: Vec<String>,
     pub keys: Vec<KeyBindingSpec>,
     pub commands: Vec<String>,
+    /// The theme of the last load. `None` while its functions run.
+    pub theme: Option<ThemeValues>,
     /// The scripts of the vault wait for the answer of the user.
     pub waits: bool,
     /// The vault has scripts that may run.
@@ -179,6 +184,7 @@ impl Workspace {
 
     fn on_script_state(&mut self, state: ScriptState, cx: &mut Context<Self>) {
         self.ext.loaded = !state.failed;
+        self.ext.configs = state.configs;
         let problem = state.notice.clone().filter(|_| state.failed);
         self.ext.problem = problem.clone();
         if let Some(notice) = state.notice {
@@ -237,6 +243,7 @@ impl Workspace {
         let manifest = &self.ext_manifest;
         ScriptFacts {
             loaded: self.ext.loaded,
+            configs: self.ext.configs,
             problem: self.ext.problem.clone(),
             config: self.vault.read(cx).config.clone(),
             daily_by_code: manifest.has_daily_note,
@@ -244,6 +251,10 @@ impl Workspace {
             hidden: manifest.rules.hide.clone(),
             keys: manifest.keys.clone(),
             commands: manifest.commands.clone(),
+            theme: match manifest.has_theme {
+                true => crate::theme::given_theme(cx, &self.vault_root(cx), self.ext.theme_seq),
+                false => Some(ThemeValues::default()),
+            },
             waits: self.ext.waiting_code.is_some(),
             runs: self.ext.code.is_some(),
         }

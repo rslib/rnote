@@ -866,3 +866,70 @@ fn random_edits_change_one_value_and_no_other_text() {
         }
     }
 }
+
+#[test]
+fn many_changes_are_one_text_or_none() {
+    let src = with(
+        "  yield* theme({ base: \"Paper\", light: { page: \"#111111\", text: \"#222222\" } });\n",
+    );
+    let to = |path: &str, value: Option<Value>| (path.to_string(), value);
+    let forest = [
+        to("theme.base", Some(json!("Forest"))),
+        to("theme.light.page", None),
+        to("theme.light.text", None),
+    ];
+    let new = change(&src, &forest).unwrap();
+    assert_eq!(new, with("  yield* theme({ base: \"Forest\" });\n"));
+    let back = [
+        to("theme.base", Some(json!("Paper"))),
+        to("theme.light.page", Some(json!("#111111"))),
+        to("theme.light.text", Some(json!("#222222"))),
+    ];
+    assert_eq!(change(&new, &back), Ok(src.clone()));
+    assert_eq!(change(&src, &[]), Ok(src.clone()));
+
+    let code = with("  yield* theme({ base: \"Paper\", textSize: big });\n");
+    let two = [
+        to("theme.base", Some(json!("Forest"))),
+        to("theme.textSize", None),
+    ];
+    assert!(why(change(&code, &two)).starts_with("Line 4 sets `theme.textSize` with code"));
+}
+
+#[test]
+fn a_pasted_call_is_read_from_lines_and_from_a_whole_config() {
+    let call = "yield* theme({ base: \"Forest\", light: { page: \"#111111\" } });";
+    let fields = |pasted: &Pasted| match &pasted.found {
+        Found::Fields(fields) => fields.iter().map(|f| f.path.clone()).collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    for (text, left_out) in [
+        (call.to_string(), &[][..]),
+        (call.trim_end_matches(';').to_string(), &[]),
+        (format!("// Mine\n{call}\n"), &[]),
+        (with(call), &[]),
+        (
+            format!("{call}\nyield* daily({{ dir: \"x\" }});\nyield* encryption();\n"),
+            &["daily", "encryption"],
+        ),
+        (with(&format!("yield* daily({{}});\n{call}")), &["daily"]),
+        (format!("evil();\n{call}"), &["other code"]),
+        (
+            format!("{call}\n}});\nevil(function* () {{"),
+            &["other code"],
+        ),
+        (
+            format!("{call}\nyield* theme({{ textSize: 20 }});"),
+            &["theme"],
+        ),
+    ] {
+        let pasted = read_pasted(&text, "theme").expect(&text);
+        assert_eq!(fields(&pasted), ["base", "light.page"], "{text}");
+        assert_eq!(pasted.left_out, left_out, "{text}");
+    }
+    let function = read_pasted("yield* theme(() => ({ base: \"Forest\" }));", "theme");
+    assert_eq!(function.unwrap().found, Found::Function);
+    for none in ["", "hello", "theme({})", "yield* daily({});", "}}} yield*"] {
+        assert_eq!(read_pasted(none, "theme"), None, "{none}");
+    }
+}

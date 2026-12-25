@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use rnote_client::trust::{CodeTrust, TrustStore};
 use rnote_ext::{
-    CanvasAct, CanvasEvent, ChangeAction, ConfigAnswer, ConfigChange, ConfigScope, ExtError,
-    ExtUiCommand, HostFuture, MAX_PANE_ID_BYTES, Proposal, ProposedFile, Script, ScriptEvent,
-    ScriptState, Server, ServerConfig, SurfaceKind, ToScript, UiNode, VaultBackend,
+    CanvasAct, CanvasEvent, ChangeAction, ConfigAnswer, ConfigChange, ConfigHashes, ConfigScope,
+    ExtError, ExtUiCommand, HostFuture, MAX_PANE_ID_BYTES, Proposal, ProposedFile, Script,
+    ScriptEvent, ScriptState, Server, ServerConfig, SurfaceKind, ToScript, UiNode, VaultBackend,
     WorkspaceAction, config_edit,
 };
 use serde_json::{Value, json};
@@ -796,11 +796,16 @@ async fn a_changed_setting_loads_at_once() {
     // The user's own config, and a reset in the vault that shows its value.
     let own = config_edit::set(config_edit::STARTER, "daily.dir", &json!("mine")).unwrap();
     let own = change(ConfigScope::Global, None, own);
-    a.script.change_config(own).await.unwrap();
     let reset = config_edit::unset(&second, "daily.dir").unwrap();
     let reset = change(ConfigScope::Vault, Some(&second), reset);
+    let configs = ConfigHashes {
+        vault: Some(rnote_core::hash(reset.text.as_bytes())),
+        global: Some(rnote_core::hash(own.text.as_bytes())),
+    };
+    a.script.change_config(own).await.unwrap();
     a.script.change_config(reset).await.unwrap();
     let state = a.state(|s| dir(s) == "mine").await;
+    assert_eq!(state.configs, configs);
     assert_eq!((state.waiting, state.notice), (None, None));
 }
 

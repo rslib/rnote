@@ -81,6 +81,14 @@ pub struct DiscoveredExtensions {
 }
 
 impl DiscoveredExtensions {
+    /// The hash of the `config.ts` in `dir`.
+    pub fn config_hash(&self, dir: &Path) -> Option<Hash> {
+        let is_it =
+            |m: &&ModuleSource| m.name == EXT_CONFIG_FILE && m.base_dir.as_deref() == Some(dir);
+        let config = self.modules.iter().find(is_it)?;
+        Some(rnote_core::hash(config.source.as_bytes()))
+    }
+
     /// Leaves out the vault's own scripts.
     pub fn hold_vault_code(&mut self) {
         self.modules.truncate(self.global);

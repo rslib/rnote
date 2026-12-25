@@ -5,6 +5,7 @@ use serde_json::Value;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Page {
+    Appearance,
     Notes,
     Secret,
     Agents,
@@ -14,7 +15,8 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 6] = [
+    pub const ALL: [Page; 7] = [
+        Self::Appearance,
         Self::Notes,
         Self::Secret,
         Self::Agents,
@@ -25,6 +27,7 @@ impl Page {
 
     pub fn title(self) -> &'static str {
         match self {
+            Self::Appearance => "Appearance",
             Self::Notes => "Notes",
             Self::Secret => "Secret notes",
             Self::Agents => "Agents",

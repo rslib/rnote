@@ -12,7 +12,7 @@ use rnote_client::script::settings::{
 use rnote_client::trust::CodeTrust;
 
 use super::rows::{Control, Item, Row};
-use super::{Page, READ_EVERY, SettingsView};
+use super::{LastPage, Page, READ_EVERY, SettingsView};
 use crate::shell::Shell;
 use crate::workspace::in_process;
 use crate::workspace::windows::{draw, setup, type_in};
@@ -27,7 +27,7 @@ impl Global for OpenedFile {}
 fn write_config(dir: &Path, calls: &str) {
     std::fs::create_dir_all(dir).unwrap();
     let text = format!(
-        "import {{ attachments, config, daily, encryption, hide, key, templates }} from \"rnote\";\n\nexport default config(function* () {{\n{calls}}});\n"
+        "import {{ attachments, config, daily, encryption, hide, key, templates, theme }} from \"rnote\";\n\nexport default config(function* () {{\n{calls}}});\n"
     );
     std::fs::write(dir.join("config.ts"), text).unwrap();
 }
@@ -62,7 +62,13 @@ fn open(calls: &str, global: &str, cx: &mut TestAppContext) -> (Dir, Entity<Sett
     (d, view)
 }
 
+/// The settings open on the page of the last time, or on the notes when no test says one.
 fn open_pane(w: WindowHandle<Shell>, cx: &mut TestAppContext) -> Entity<SettingsView> {
+    cx.update(|cx| {
+        if !cx.has_global::<LastPage>() {
+            cx.set_global(LastPage(Page::Notes));
+        }
+    });
     w.update(cx, |_, window, _| window.activate_window())
         .unwrap();
     keys(w, "secondary-,", cx);
@@ -796,5 +802,6 @@ fn a_small_window_shows_icons_and_the_search_on_demand(cx: &mut TestAppContext) 
     assert!(view.read_with(cx, |v, _| v.scope == ConfigScope::Vault));
 }
 
+mod appearance;
 #[cfg(target_os = "macos")]
 mod pictures;
