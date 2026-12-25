@@ -1,3 +1,4 @@
+mod commands;
 mod convert;
 mod modules;
 mod polyfills;
@@ -23,11 +24,14 @@ use rnote_client::script::{
     Verdict, WorkspaceAction, theme::ThemeCall,
 };
 
+use crate::command::Commands;
 use crate::host::ExtHost;
 use crate::ts::strip_typescript_module;
+use commands::Caller;
+pub(crate) use commands::LoadTime;
 use convert::{parse_block_output, parse_optional_typed, parse_ui_node};
 pub(crate) use modules::matches_disk_case;
-pub(crate) use modules::{ModLoader, ModResolver};
+pub(crate) use modules::{ModLoader, ModResolver, OwnFiles};
 use modules::{is_js_module_name, module_candidates, open_safe_module_file, read_module_handle};
 pub(crate) use polyfills::install_polyfills;
 use rules::{RuleNote, check_rules, matching, prop_node};
@@ -87,10 +91,20 @@ pub struct ModuleSource {
 }
 
 /// Where the relative imports of one module come from.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct ModuleRoot {
     dir: PathBuf,
     files: Option<Arc<ModuleFiles>>,
+    /// Set for a script of the user, and not for one of the vault.
+    own: Option<OwnRoot>,
+}
+
+/// What an import of the user's own scripts must keep to.
+#[derive(Clone)]
+struct OwnRoot {
+    /// Notes each file that is read.
+    files: Arc<OwnFiles>,
+    commands: Option<Arc<Commands>>,
 }
 
 impl ModuleRoot {
@@ -99,13 +113,21 @@ impl ModuleRoot {
         Self {
             dir: files.lib.clone(),
             files: Some(files.clone()),
+            own: None,
         }
     }
 
     /// The path of the file that the import `rel` names, from this root.
     fn find(&self, rel: &str) -> Option<String> {
         let found = match &self.files {
-            None => open_safe_module_file(&self.dir, rel).ok()?.0,
+            None => {
+                let found = open_safe_module_file(&self.dir, rel).ok();
+                let found = found.map(|(target, _)| target);
+                if let Some(own) = &self.own {
+                    own.files.look(&self.dir, rel, found.as_deref());
+                }
+                found?
+            }
             Some(files) => (module_candidates(rel).ok()?.into_iter())
                 .find(|rel| files.files.contains_key(&self.dir.join(rel)))?,
         };
@@ -118,6 +140,18 @@ impl ModuleRoot {
         let Some(files) = &self.files else {
             let (target, file) = open_safe_module_file(&self.dir, rel)?;
             let source = read_module_handle(file, &target)?;
+            if let Some(own) = &self.own {
+                own.files.read(&self.dir, &target, &source);
+                // A folder in the vault made all its scripts count as those of the vault.
+                let enters = |c: &Arc<Commands>| {
+                    c.is_in_vault(&self.dir.join(&target)) && !c.is_in_vault(&self.dir)
+                };
+                if own.commands.as_ref().is_some_and(enters) {
+                    return Err(ExtError::Security(format!(
+                        "your own script cannot import {rel}, because it is in the vault"
+                    )));
+                }
+            }
             return Ok((target, source));
         };
         module_candidates(rel)?
@@ -136,12 +170,14 @@ fn now_monotonic_ms() -> u64 {
 
 pub(crate) struct CallCancel {
     tx: tokio::sync::watch::Sender<bool>,
+    /// The user started the call with a command of a script.
+    by_user: bool,
 }
 
 impl Default for CallCancel {
     fn default() -> Self {
         let (tx, _rx) = tokio::sync::watch::channel(false);
-        Self { tx }
+        Self { tx, by_user: false }
     }
 }
 
@@ -203,23 +239,31 @@ impl DeadlineState {
             self.interrupted.store(false, Ordering::Release);
         }
         self.deadline_ms.store(last, Ordering::Release);
-        DeadlineGuard {
-            state: self,
-            id,
-            target_ms,
+        DeadlineGuard { state: self, id }
+    }
+
+    /// Gives the deadline `id` this much time from now.
+    fn move_to(&self, id: u64, left: Duration) {
+        let mut active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, ms)) = active.1.iter_mut().find(|(of, _)| *of == id) {
+            *ms = now_monotonic_ms().saturating_add(left.as_millis() as u64);
         }
+        let last = active.1.iter().map(|(_, ms)| *ms).max().unwrap_or(0);
+        self.deadline_ms.store(last, Ordering::Release);
     }
 }
 
 struct DeadlineGuard<'a> {
     state: &'a DeadlineState,
     id: u64,
-    target_ms: u64,
 }
 
 impl DeadlineGuard<'_> {
     fn was_interrupted(&self) -> bool {
-        self.state.interrupted.load(Ordering::Acquire) && now_monotonic_ms() >= self.target_ms
+        let active = self.state.active.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = active.1.iter().find(|(id, _)| *id == self.id);
+        self.state.interrupted.load(Ordering::Acquire)
+            && mine.is_some_and(|(_, ms)| now_monotonic_ms() >= *ms)
     }
 }
 
@@ -253,6 +297,7 @@ struct Generation {
     retired: AtomicBool,
     /// Newer scripts read what these saved, so a call that still runs saves no state.
     closed: Arc<AtomicBool>,
+    caller: Arc<Caller>,
 }
 
 /// Opens the scripts again when the ones after them do not load.
@@ -282,6 +327,7 @@ impl Generation {
         self.retired.store(true, Ordering::Release);
         self.ticks.send_modify(|n| *n += self.manifest.every.len());
         self.back.cancel();
+        self.caller.end();
     }
 }
 
@@ -305,6 +351,7 @@ impl Drop for Generation {
         self.deadlines.deadline_ms.store(0, Ordering::Release);
         self.front.cancel();
         self.back.cancel();
+        self.caller.end();
         let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
         for (_, tx) in timers.drain() {
             let _ = tx.send(());
@@ -318,12 +365,15 @@ impl Generation {
         logs: LogBuffer,
         roots: HashMap<String, ModuleRoot>,
         start: Instant,
+        commands: Option<Arc<Commands>>,
+        mixed: bool,
     ) -> Result<Self, ExtError> {
         let runtime = AsyncRuntime::new().map_err(|e| ExtError::Js(e.to_string()))?;
         runtime.set_memory_limit(JS_MEMORY_LIMIT).await;
         runtime.set_max_stack_size(JS_STACK_LIMIT).await;
 
         let deadlines = Arc::new(DeadlineState::new());
+        let caller = Arc::new(Caller::new(commands, deadlines.clone()));
         {
             let deadline_ms = deadlines.deadline_ms.clone();
             let interrupted = deadlines.interrupted.clone();
@@ -351,6 +401,7 @@ impl Generation {
         };
         let loader = ModLoader {
             roots,
+            mixed: caller.mixed.clone(),
             sdk: vec![(VIRTUAL_EFFECT, EFFECT_BUNDLE), (VIRTUAL_RNOTE, RNOTE_SDK)],
         };
         runtime.set_loader(resolver, loader).await;
@@ -367,6 +418,8 @@ impl Generation {
         let cancelled_for_js = cancelled.clone();
         let (front_calls, back_calls) = (front.active.clone(), back.active.clone());
         let closed_for_js = closed.clone();
+        let caller_for_js = caller.clone();
+        let vault = mixed.then(|| caller.mixed.clone());
         let boot_guard = deadlines.arm(RELOAD_TIMEOUT);
         let boot_res = tokio::time::timeout(
             RELOAD_TIMEOUT + TIMEOUT_GRACE,
@@ -376,10 +429,26 @@ impl Generation {
                     &ctx,
                     "__rnote_native",
                     host.clone(),
-                    front_calls,
+                    front_calls.clone(),
                     closed_for_js.clone(),
+                    vault.clone(),
                 )?;
-                install_host_bridge(&ctx, "__rnote_back", host, back_calls, closed_for_js)?;
+                install_host_bridge(
+                    &ctx,
+                    "__rnote_back",
+                    host,
+                    back_calls.clone(),
+                    closed_for_js,
+                    vault,
+                )?;
+                for (bridge, calls) in [
+                    ("__rnote_native", front_calls),
+                    ("__rnote_back", back_calls),
+                ] {
+                    caller_for_js
+                        .bind(&ctx, bridge, calls)
+                        .map_err(|e| ExtError::Js(e.to_string()))?;
+                }
                 let (_module, promise) =
                     Module::declare(ctx.clone(), "rnote-boot.mjs", r#"import "rnote";"#)
                         .catch(&ctx)
@@ -420,6 +489,7 @@ impl Generation {
             ticks: tokio::sync::watch::Sender::new(0),
             retired: AtomicBool::new(false),
             closed,
+            caller,
         })
     }
 }
@@ -427,6 +497,7 @@ impl Generation {
 enum ErrorKind {
     Timeout,
     Host,
+    NotAllowed,
     Js,
 }
 
@@ -437,6 +508,15 @@ fn classify_js_exception(val: &Value<'_>) -> ErrorKind {
     match tag.as_deref() {
         Some("HostError") => ErrorKind::Host,
         Some("TimeoutError") => ErrorKind::Timeout,
+        Some("CommandError") => {
+            let reason = val
+                .as_object()
+                .and_then(|o| o.get::<_, String>("reason").ok());
+            match reason.as_deref() {
+                Some("NotAllowed") => ErrorKind::NotAllowed,
+                _ => ErrorKind::Host,
+            }
+        }
         _ => ErrorKind::Js,
     }
 }
@@ -447,6 +527,7 @@ pub(crate) fn format_js_error<'js>(_: &Ctx<'js>, err: rquickjs::CaughtError<'js>
         return match classify_js_exception(&val) {
             ErrorKind::Timeout => ExtError::Timeout(text),
             ErrorKind::Host => ExtError::Host(text),
+            ErrorKind::NotAllowed => ExtError::NotAllowed(text),
             ErrorKind::Js => ExtError::Js(text),
         };
     }
@@ -466,6 +547,7 @@ fn name_files(err: ExtError, modules: &[ModuleSource]) -> ExtError {
     match err {
         ExtError::Js(text) => ExtError::Js(name(text)),
         ExtError::Host(text) => ExtError::Host(name(text)),
+        ExtError::NotAllowed(text) => ExtError::NotAllowed(name(text)),
         err => err,
     }
 }
@@ -543,14 +625,17 @@ where
     })
 }
 
-/// Puts the host calls in the global `name`. They end with the call in `active_call`.
+/// Puts the host calls in the global `name`. They end with the call in `active_call`. `vault` is
+/// there for what the vault can hold, and a read of a value that the vault can save sets it.
 pub(crate) fn install_host_bridge<'js>(
     ctx: &Ctx<'js>,
     name: &str,
     host: Arc<dyn ExtHost>,
     active_call: ActiveCallCancel,
     closed: Arc<AtomicBool>,
+    vault: Option<Arc<AtomicBool>>,
 ) -> Result<(), ExtError> {
+    let mixed = vault.is_some();
     let bridge = Object::new(ctx.clone()).map_err(|e| ExtError::Js(e.to_string()))?;
     let tree = Function::new(ctx.clone(), crate::canvas::make_tree);
     tree.and_then(|tree| bridge.set("tree", tree))
@@ -722,7 +807,10 @@ pub(crate) fn install_host_bridge<'js>(
         let ac = active_call.clone();
         bind_host!("storageGet", move |ctx: Ctx<'js>, key: String| {
             let h = h.clone();
-            wrap_host_result(&ctx, &ac, async move { h.storage_get(key).await })
+            if let Some(mixed) = &vault {
+                mixed.store(true, Ordering::Release);
+            }
+            wrap_host_result(&ctx, &ac, async move { h.storage_get(mixed, key).await })
         });
     }
     {
@@ -737,7 +825,7 @@ pub(crate) fn install_host_bridge<'js>(
                     if key.starts_with("state:") && closed.load(Ordering::Acquire) {
                         return Err(ExtError::Host("newer scripts are loaded".into()));
                     }
-                    h.storage_set(key, json).await
+                    h.storage_set(mixed, key, json).await
                 })
             }
         );
@@ -747,7 +835,7 @@ pub(crate) fn install_host_bridge<'js>(
         let ac = active_call.clone();
         bind_host!("storageDelete", move |ctx: Ctx<'js>, key: String| {
             let h = h.clone();
-            wrap_host_result(&ctx, &ac, async move { h.storage_delete(key).await })
+            wrap_host_result(&ctx, &ac, async move { h.storage_delete(mixed, key).await })
         });
     }
     {
@@ -820,11 +908,13 @@ async fn run_with_deadline<T, F>(
 where
     F: std::future::Future<Output = Result<T, ExtError>>,
 {
-    run_in(&generation.front, generation, method, timeout, fut).await
+    let call = CallCancel::default();
+    run_in(&generation.front, call, generation, method, timeout, fut).await
 }
 
 async fn run_in<T, F>(
     lane: &Lane,
+    call: CallCancel,
     generation: &Generation,
     method: &str,
     timeout: Duration,
@@ -834,7 +924,7 @@ where
     F: std::future::Future<Output = Result<T, ExtError>>,
 {
     let _turn = lane.turn.lock().await;
-    let call_cancel = Arc::new(CallCancel::default());
+    let call_cancel = Arc::new(call);
     {
         let mut slot = lane.active.lock().unwrap_or_else(|e| e.into_inner());
         *slot = call_cancel.clone();
@@ -878,8 +968,21 @@ async fn call_host_async<A>(
 where
     A: for<'js> rquickjs::function::IntoArgs<'js> + Send + 'static,
 {
+    let fut = call_host(generation, method, args);
+    run_with_deadline(generation, method, timeout, fut).await
+}
+
+/// Calls `method` of the SDK. The caller gives the deadline.
+fn call_host<A>(
+    generation: &Generation,
+    method: &str,
+    args: A,
+) -> impl Future<Output = Result<JsonValue, ExtError>>
+where
+    A: for<'js> rquickjs::function::IntoArgs<'js> + Send + 'static,
+{
     let method_name = method.to_string();
-    let fut = generation
+    generation
         .context
         .async_with(async move |ctx| -> Result<JsonValue, ExtError> {
             let api = host_api(&ctx)?;
@@ -897,8 +1000,7 @@ where
                 .catch(&ctx)
                 .map_err(|e| format_js_error(&ctx, e))?;
             js_to_json(&ctx, val)
-        });
-    run_with_deadline(generation, method, timeout, fut).await
+        })
 }
 
 async fn call_host_json_arg(
@@ -976,7 +1078,8 @@ impl Every {
         );
         let lane = &self.generation.back;
         let fut = async move { if retired() { Ok(None) } else { fut.await } };
-        let done = run_in(lane, &self.generation, "it", timeout, fut).await;
+        let call = CallCancel::default();
+        let done = run_in(lane, call, &self.generation, "it", timeout, fut).await;
         let why = match done {
             _ if retired() => return Ok(()),
             Ok(None) => return Ok(()),
@@ -996,16 +1099,28 @@ pub struct ExtRuntime {
     reload_lock: tokio::sync::Mutex<()>,
     manifest: Mutex<ExtManifest>,
     start: Instant,
+    commands: Option<Arc<Commands>>,
+    own_files: Mutex<Arc<OwnFiles>>,
 }
 
 impl ExtRuntime {
+    /// Its scripts can run no command.
     pub async fn new(host: Arc<dyn ExtHost>) -> Result<Self, ExtError> {
+        Self::with_commands(host, None).await
+    }
+
+    pub(crate) async fn with_commands(
+        host: Arc<dyn ExtHost>,
+        commands: Option<Arc<Commands>>,
+    ) -> Result<Self, ExtError> {
         let logs: LogBuffer = Arc::new(Mutex::new(LogState {
             entries: VecDeque::new(),
             total_bytes: 0,
         }));
         let start = Instant::now();
-        let initial = Generation::new(host.clone(), logs.clone(), HashMap::new(), start).await?;
+        let roots = HashMap::new();
+        let initial =
+            Generation::new(host.clone(), logs.clone(), roots, start, None, false).await?;
         Ok(Self {
             host,
             logs,
@@ -1013,22 +1128,33 @@ impl ExtRuntime {
             reload_lock: tokio::sync::Mutex::new(()),
             manifest: Mutex::new(ExtManifest::default()),
             start,
+            commands,
+            own_files: Mutex::default(),
         })
+    }
+
+    /// The files that the user's own scripts imported in the last load, also in one that failed.
+    pub(crate) fn own_files(&self) -> Arc<OwnFiles> {
+        let files = self.own_files.lock().unwrap_or_else(|e| e.into_inner());
+        files.clone()
     }
 
     /// Evaluates modules in a fresh isolated generation and swaps it in only on success.
     pub async fn reload_modules(&self, modules: &[ModuleSource]) -> Result<ExtManifest, ExtError> {
-        let scripts = modules.iter().find_map(|m| m.files.as_ref());
-        self.reload_with_library(modules, scripts).await
+        self.reload_in(modules, &mut LoadTime::new()).await
     }
 
-    pub(crate) async fn reload_with_library(
+    pub(crate) async fn reload_in(
         &self,
         modules: &[ModuleSource],
-        scripts: Option<&Arc<ModuleFiles>>,
+        load: &mut LoadTime,
     ) -> Result<ExtManifest, ExtError> {
         let mut roots = HashMap::new();
         let mut prepared = Vec::with_capacity(modules.len());
+        let own = OwnRoot {
+            files: Arc::default(),
+            commands: self.commands.clone(),
+        };
         for (idx, module) in modules.iter().enumerate() {
             if module.source.len() > MAX_MODULE_BYTES {
                 return Err(ExtError::Io(format!(
@@ -1041,6 +1167,7 @@ impl ExtRuntime {
                 let root = ModuleRoot {
                     dir: dir.clone(),
                     files: module.files.clone(),
+                    own: module.global.then(|| own.clone()),
                 };
                 roots.insert(root_id.clone(), root);
             }
@@ -1055,111 +1182,126 @@ impl ExtRuntime {
                 strip_typescript_module(&module.source)
             };
             let mod_name = format!("{MOD_PREFIX}{root_id}/{name}");
-            prepared.push((mod_name, code, module.global));
+            prepared.push((mod_name, code, module.global, self.is_of_vault(module)));
         }
 
-        if let Some(files) = scripts {
+        if let Some(files) = modules.iter().find_map(|m| m.files.as_ref()) {
             roots.insert(LIB_ROOT.into(), ModuleRoot::lib(files));
         }
 
         let _reload_guard = self.reload_lock.lock().await;
-        let mut next_gen =
-            Generation::new(self.host.clone(), self.logs.clone(), roots, self.start).await?;
+        *self.own_files.lock().unwrap_or_else(|e| e.into_inner()) = own.files;
+        let mut next_gen = Generation::new(
+            self.host.clone(),
+            self.logs.clone(),
+            roots,
+            self.start,
+            self.commands.clone(),
+            prepared.iter().any(|(.., of_vault)| *of_vault),
+        )
+        .await?;
 
         let current = self.current.clone();
+        let caller = next_gen.caller.clone();
         let guard = next_gen.deadlines.arm(RELOAD_TIMEOUT);
-        let stage_res = tokio::time::timeout(
-            RELOAD_TIMEOUT + TIMEOUT_GRACE,
-            next_gen
-                .context
-                .async_with(async move |ctx| -> Result<_, ExtError> {
-                    let api = host_api(&ctx)?;
-                    let begin: Function = api
-                        .get("beginStaging")
-                        .catch(&ctx)
-                        .map_err(|e| format_js_error(&ctx, e))?;
-                    let _: () = begin
-                        .call(())
-                        .catch(&ctx)
-                        .map_err(|e| format_js_error(&ctx, e))?;
+        caller.begin_load(load, RELOAD_TIMEOUT, guard.id);
+        let mixed = caller.mixed.clone();
+        let stage = next_gen
+            .context
+            .async_with(async move |ctx| -> Result<_, ExtError> {
+                let api = host_api(&ctx)?;
+                let begin: Function = api
+                    .get("beginStaging")
+                    .catch(&ctx)
+                    .map_err(|e| format_js_error(&ctx, e))?;
+                let _: () = begin
+                    .call(())
+                    .catch(&ctx)
+                    .map_err(|e| format_js_error(&ctx, e))?;
 
-                    let stage: Function = api
-                        .get("stageModule")
-                        .catch(&ctx)
-                        .map_err(|e| format_js_error(&ctx, e))?;
-                    for (mod_name, js_source, global) in prepared {
-                        let declared = Module::declare(ctx.clone(), mod_name.as_bytes(), js_source)
-                            .catch(&ctx)
-                            .map_err(|e| format_js_error(&ctx, e))?;
-                        let (module, promise) = declared
-                            .eval()
-                            .catch(&ctx)
-                            .map_err(|e| format_js_error(&ctx, e))?;
-                        let _: Value = promise
-                            .into_future()
-                            .await
-                            .catch(&ctx)
-                            .map_err(|e| format_js_error(&ctx, e))?;
-                        let default_export: Value = module
-                            .get("default")
-                            .catch(&ctx)
-                            .map_err(|e| format_js_error(&ctx, e))?;
-                        let file = mod_name.rsplit('/').next().unwrap_or_default();
-                        let file = format!("{}{file}", if global { "global:" } else { "" });
-                        let staged: Promise = stage
-                            .call((default_export, file, global))
-                            .catch(&ctx)
-                            .map_err(|e| format_js_error(&ctx, e))?;
-                        staged
-                            .into_future::<()>()
-                            .await
-                            .catch(&ctx)
-                            .map_err(|e| format_js_error(&ctx, e))?;
+                let stage: Function = api
+                    .get("stageModule")
+                    .catch(&ctx)
+                    .map_err(|e| format_js_error(&ctx, e))?;
+                for (mod_name, js_source, global, of_vault) in prepared {
+                    if of_vault {
+                        mixed.store(true, Ordering::Release);
                     }
-
-                    // From here on calls wait for the new scripts, which take over what the
-                    // old ones saved last.
-                    let current = current.write_owned().await;
-                    let (front, back) = (current.front.turn.clone(), current.back.turn.clone());
-                    let last = async { (front.lock_owned().await, back.lock_owned().await) };
-                    let turns = tokio::time::timeout(LAST_CALLS, last).await.ok();
-                    let closed = Closed::new(current.clone());
-
-                    let commit: Function = api
-                        .get("commitStaging")
+                    let declared = Module::declare(ctx.clone(), mod_name.as_bytes(), js_source)
                         .catch(&ctx)
                         .map_err(|e| format_js_error(&ctx, e))?;
-                    let committed: Promise = commit
-                        .call(())
+                    let (module, promise) = declared
+                        .eval()
                         .catch(&ctx)
                         .map_err(|e| format_js_error(&ctx, e))?;
-                    let manifest_val: Value = committed
+                    let _: Value = promise
                         .into_future()
                         .await
                         .catch(&ctx)
                         .map_err(|e| format_js_error(&ctx, e))?;
-                    let manifest_json = js_to_json(&ctx, manifest_val)?;
-                    let mut manifest: ExtManifest = serde_json::from_value(manifest_json)
-                        .map_err(|e| ExtError::Output(format!("invalid manifest: {e}")))?;
-                    manifest.settings.normalize().map_err(ExtError::Output)?;
-                    check_rules(&manifest.rules)?;
-                    Ok((manifest, current, turns, closed))
-                }),
-        )
-        .await;
+                    let default_export: Value = module
+                        .get("default")
+                        .catch(&ctx)
+                        .map_err(|e| format_js_error(&ctx, e))?;
+                    let file = mod_name.rsplit('/').next().unwrap_or_default();
+                    let file = format!("{}{file}", if global { "global:" } else { "" });
+                    let staged: Promise = stage
+                        .call((default_export, file, global))
+                        .catch(&ctx)
+                        .map_err(|e| format_js_error(&ctx, e))?;
+                    staged
+                        .into_future::<()>()
+                        .await
+                        .catch(&ctx)
+                        .map_err(|e| format_js_error(&ctx, e))?;
+                }
+
+                // From here on calls wait for the new scripts, which take over what the
+                // old ones saved last.
+                let current = current.write_owned().await;
+                let (front, back) = (current.front.turn.clone(), current.back.turn.clone());
+                let last = async { (front.lock_owned().await, back.lock_owned().await) };
+                let turns = tokio::time::timeout(LAST_CALLS, last).await.ok();
+                let closed = Closed::new(current.clone());
+
+                let commit: Function = api
+                    .get("commitStaging")
+                    .catch(&ctx)
+                    .map_err(|e| format_js_error(&ctx, e))?;
+                let committed: Promise = commit
+                    .call(())
+                    .catch(&ctx)
+                    .map_err(|e| format_js_error(&ctx, e))?;
+                let manifest_val: Value = committed
+                    .into_future()
+                    .await
+                    .catch(&ctx)
+                    .map_err(|e| format_js_error(&ctx, e))?;
+                let manifest_json = js_to_json(&ctx, manifest_val)?;
+                let mut manifest: ExtManifest = serde_json::from_value(manifest_json)
+                    .map_err(|e| ExtError::Output(format!("invalid manifest: {e}")))?;
+                manifest.settings.normalize().map_err(ExtError::Output)?;
+                check_rules(&manifest.rules)?;
+                Ok((manifest, current, turns, closed))
+            });
+        let stage_res = tokio::select! {
+            staged = stage => Some(staged),
+            () = caller.load_is_over() => None,
+        };
         let interrupted = guard.was_interrupted();
         drop(guard);
 
+        caller.end_load(load);
         let (manifest, mut current, turns, closed) = match stage_res {
-            Ok(Ok(staged)) => staged,
-            Ok(Err(_)) if interrupted => {
+            Some(Ok(staged)) => staged,
+            Some(Err(_)) if interrupted => {
                 return Err(ExtError::Timeout(format!(
                     "reload timed out after {} ms",
                     RELOAD_TIMEOUT.as_millis()
                 )));
             }
-            Ok(Err(err)) => return Err(name_files(err, modules)),
-            Err(_) => {
+            Some(Err(err)) => return Err(name_files(err, modules)),
+            None => {
                 return Err(ExtError::Timeout(format!(
                     "reload timed out after {} ms",
                     RELOAD_TIMEOUT.as_millis()
@@ -1174,6 +1316,16 @@ impl ExtRuntime {
         drop(turns);
         *self.manifest.lock().unwrap_or_else(|e| e.into_inner()) = manifest.clone();
         Ok(manifest)
+    }
+
+    /// A script of the user counts as one of the vault when its file or its folder is there.
+    fn is_of_vault(&self, module: &ModuleSource) -> bool {
+        let is_inside = |path: &Path| {
+            let commands = self.commands.as_ref();
+            commands.is_some_and(|commands| commands.is_in_vault(path))
+        };
+        let dir = module.base_dir.as_deref();
+        !module.global || dir.is_some_and(|d| is_inside(d) || is_inside(&d.join(&module.name)))
     }
 
     pub async fn reload_from_source(
@@ -1276,6 +1428,7 @@ impl ExtRuntime {
         run_with_deadline(&generation, "runBlock", timeout, fut).await
     }
 
+    /// Runs a command of a script that the user started.
     pub async fn run_command(
         &self,
         name: &str,
@@ -1283,12 +1436,20 @@ impl ExtRuntime {
         timeout: Duration,
     ) -> Result<(), ExtError> {
         let generation = self.active_generation().await;
+        let call = CallCancel {
+            by_user: true,
+            ..CallCancel::default()
+        };
         let timeout_ms = timeout.as_millis() as f64;
-        let _ = call_host_async(
+        let args = (name.to_string(), note_path.to_string(), timeout_ms);
+        let fut = call_host(&generation, "runCommand", args);
+        run_in(
+            &generation.front,
+            call,
             &generation,
             "runCommand",
-            (name.to_string(), note_path.to_string(), timeout_ms),
             timeout,
+            fut,
         )
         .await?;
         Ok(())

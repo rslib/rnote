@@ -1,15 +1,17 @@
 //! The files that a script can import, and how QuickJS finds and loads them.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[cfg(unix)]
 use rnote_client::safe_fs::openat_nofollow;
 use rnote_client::script::ExtError;
+use rnote_core::Hash;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{Ctx, Module};
 
@@ -23,6 +25,41 @@ const INTERNAL_PREFIX: &str = "rnote:";
 const MARKS: &str = "rnote:marks";
 const STATE: &str = "rnote:state";
 const LIB_PREFIX: &str = "lib/";
+
+/// The files that the user's own scripts import, as the last load saw them.
+#[derive(Default)]
+pub(crate) struct OwnFiles(Mutex<BTreeMap<(PathBuf, PathBuf), Option<Hash>>>);
+
+impl OwnFiles {
+    /// The import `rel` took `found`. The better names for it can come later.
+    pub(super) fn look(&self, dir: &Path, rel: &str, found: Option<&Path>) {
+        let mut files = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        for name in module_candidates(rel).unwrap_or_default() {
+            if found == Some(name.as_path()) {
+                // A file that loads once is found again by each import.
+                files.entry((dir.into(), name)).or_default();
+                return;
+            }
+            files.insert((dir.into(), name), None);
+        }
+    }
+
+    pub(super) fn read(&self, dir: &Path, rel: &Path, text: &str) {
+        let mut files = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let text = rnote_core::hash(text.as_bytes());
+        files.insert((dir.into(), rel.into()), Some(text));
+    }
+
+    /// True when a load now would read something else.
+    pub(crate) fn changed(&self) -> bool {
+        let files = self.0.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        files.iter().any(|((dir, rel), old)| {
+            let file = open_first(dir, &rel.to_string_lossy(), vec![rel.clone()]).ok();
+            let text = file.and_then(|(rel, file)| read_module_handle(file, &rel).ok());
+            text.map(|text| rnote_core::hash(text.as_bytes())) != *old
+        })
+    }
+}
 
 /// Names each module by the file that is found, so its own imports start from the right folder.
 pub(crate) struct ModResolver {
@@ -53,11 +90,20 @@ impl Resolver for ModResolver {
             let (root_id, rel_base) = rest
                 .split_once('/')
                 .ok_or_else(|| rquickjs::Error::new_resolving(base, name))?;
+            let from = root_id;
             let (root_id, base_dir) = match (in_lib, rel_base.rsplit_once('/')) {
                 (Some(_), _) => (LIB_ROOT, ""),
                 (None, Some((dir, _))) => (root_id, dir),
                 (None, None) => (root_id, ""),
             };
+            // The scripts of a vault may only run once `cmd` asks for each command.
+            if in_lib.is_some() && self.roots.get(from).is_some_and(|r| r.own.is_some()) {
+                return Err(rquickjs::Error::new_resolving_message(
+                    base,
+                    name,
+                    "your own scripts cannot import 'lib/', which is a folder of the vault",
+                ));
+            }
             let mut segments: Vec<&str> = if base_dir.is_empty() {
                 Vec::new()
             } else {
@@ -100,6 +146,8 @@ pub(crate) struct ModLoader {
     pub(crate) roots: Arc<HashMap<String, ModuleRoot>>,
     /// The name and the code of each module of the app itself.
     pub(crate) sdk: Vec<(&'static str, &'static str)>,
+    /// Set before the first script of the vault, as `cmd` asks for each command from then on.
+    pub(crate) mixed: Arc<AtomicBool>,
 }
 
 impl Loader for ModLoader {
@@ -132,6 +180,10 @@ impl Loader for ModLoader {
             };
             rquickjs::Error::new_loading_message(name, why)
         })?;
+        if root.own.is_none() && !self.mixed.load(Ordering::Acquire) {
+            let why = "a script of the vault cannot load here";
+            return Err(rquickjs::Error::new_loading_message(name, why));
+        }
         let (target, source) = root.read(rel).map_err(|e| {
             let message = match e {
                 ExtError::NotFound(why) => {
@@ -233,8 +285,15 @@ pub(super) fn open_safe_module_file(
     base_dir: &Path,
     rel: &str,
 ) -> Result<(PathBuf, std::fs::File), ExtError> {
-    let candidates = module_candidates(rel)?;
+    open_first(base_dir, rel, module_candidates(rel)?)
+}
 
+/// Opens the first of `candidates` that is a file. `rel` is for the errors.
+fn open_first(
+    base_dir: &Path,
+    rel: &str,
+    candidates: Vec<PathBuf>,
+) -> Result<(PathBuf, std::fs::File), ExtError> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;

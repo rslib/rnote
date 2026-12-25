@@ -4,6 +4,7 @@
 mod asks;
 mod boards;
 mod collab;
+mod command_asks;
 mod editors;
 mod file_rows;
 mod history;
@@ -84,10 +85,10 @@ pub(crate) use pdfs::{find_highlight, resolve_vault_pdf};
 use props::{PropEdit, PropTree, TitleRename};
 use rnote_client::script::theme::ThemeValues;
 use rnote_client::script::{
-    ConfigHashes, ExtError, ExtManifest, ExtUiCommand, KeyBindingSpec, Script, WorkspaceAction,
-    validate_vault_path,
+    CommandAsk, ConfigHashes, ExtError, ExtManifest, ExtUiCommand, KeyBindingSpec, Script,
+    WorkspaceAction, validate_vault_path,
 };
-use rnote_client::trust::{CodeTrust, TrustStore};
+use rnote_client::trust::{CodeTrust, CommandTrust, TrustStore};
 use rnote_core::{TemplateContext, VaultConfig};
 pub use saves::Draft;
 use saves::saves_alone;
@@ -353,6 +354,11 @@ struct ExtState {
     code_trust: CodeTrust,
     /// The version of the vault's scripts that waits for the user's answer.
     waiting_code: Option<rnote_core::Hash>,
+    /// Which commands the scripts may run.
+    command_trust: CommandTrust,
+    /// The command that waits for the user's answer.
+    command: Option<CommandAsk>,
+    command_card: Option<command_asks::Shown>,
     /// The note and the panes that the window shows, as the scripts know them.
     note: Option<String>,
     panes: Value,
@@ -470,7 +476,7 @@ impl Workspace {
         let mut history = History::default();
         history.track(&layout);
         let root_path = PathBuf::from(&vault.read(cx).path);
-        let (code_trust, trust_store) = scripts::trust(&root_path, cx);
+        let (code_trust, command_trust, trust_store) = scripts::trust(&root_path, cx);
         let (canvas_send, mut asks) = mpsc::unbounded_channel();
         let canvas_asks = cx.spawn(async move |this, cx| {
             while let Some(ask) = asks.recv().await {
@@ -482,6 +488,7 @@ impl Workspace {
         let ext = ExtState {
             trust_store,
             code_trust,
+            command_trust,
             sidebar_open: true,
             blocks: BlockConfig {
                 canvases: Some(Canvases::new(canvas_send)),
@@ -881,7 +888,9 @@ impl Workspace {
             UiAction::ToggleRightPanel { open } => WorkspaceAction::ToggleRightPanel { open },
             UiAction::ToggleBottomPanel { open } => WorkspaceAction::ToggleBottomPanel { open },
             UiAction::OpenPane { id, split } => WorkspaceAction::OpenPane { id, split },
-            UiAction::ReloadExtensions => return self.reload_extensions(cx),
+            UiAction::ReloadExtensions { by_agent } => {
+                return self.load_scripts(!by_agent, !by_agent, cx);
+            }
             UiAction::RunCommand { name } => {
                 return if name.is_empty()
                     || name.chars().count() > 128
@@ -3066,12 +3075,14 @@ impl Workspace {
             (None, None)
         };
         // From the top down, as each one needs to know what is over it.
-        let over = [
+        let lines = [
             stuck.is_some(),
             notice.is_some(),
             code.is_some(),
             prompt.is_some(),
         ];
+        let command = self.ext.command.as_ref().map(CommandAsk::key);
+        let over = (lines, self.secrets.reader_since(), command);
         let offer = (v.focused).then(|| self.offer_strip(id, over, p, page.text_x, cx));
         let away = (v.focused).then(|| self.away_strip(id, over, p, page.text_x, cx));
         let path = v.tabs.get(v.active).filter(|_| editable);
@@ -3387,6 +3398,9 @@ impl Render for Workspace {
             split: lone.is_none(),
         };
         let header = lone.map(|v| self.strip(Some(v), &f, cx));
+        // The cards of the page must know what is over them.
+        let reader = self.reader_card(p, cx);
+        let command = self.command_card(p, cx);
         let body = match lone {
             Some(v) => self.pane(v, &f, window, cx),
             None => self.node(&root, &panes, &f, window, cx),
@@ -3405,7 +3419,8 @@ impl Render for Workspace {
             .min_w_0()
             .h_full()
             .children(header)
-            .children(self.reader_card(p, cx))
+            .children(reader)
+            .children(command)
             .child(div().flex_1().min_h_0().child(body));
         h_flex()
             .track_focus(&self.focus)

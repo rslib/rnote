@@ -1,0 +1,301 @@
+//! The commands that the vault's scripts want to run and what the user says about them.
+
+use std::cell::Cell;
+
+use rnote_client::script::theme::{ColorName, FontName, readable};
+use rnote_client::script::{CommandAsk, ToScript};
+
+use super::asks::settled;
+use super::*;
+use crate::style::home_short;
+
+/// The card tells the length of a command that can be longer than its box, also in a
+/// narrow window with large text.
+const LONG: usize = 60;
+const SHOWN_LINES: f32 = 4.;
+
+/// The commands that the user refused since the app started, by the root of the vault.
+#[derive(Default)]
+struct Refused(HashMap<PathBuf, Vec<rnote_core::Hash>>);
+
+impl gpui_kit::Global for Refused {}
+
+impl Workspace {
+    /// Takes the command that waits now.
+    pub(crate) fn take_command(&mut self, command: Option<CommandAsk>, cx: &mut Context<Self>) {
+        if self.ext.command != command {
+            self.ext.command = command;
+            cx.notify();
+        }
+    }
+
+    /// A program that starts again knows nothing of what the user refused.
+    pub(super) fn tell_refused(&self, cx: &mut Context<Self>) {
+        let root = self.vault_root(cx);
+        if let Some(refused) = cx.default_global::<Refused>().0.get(&root).cloned() {
+            self.tell(ToScript::CommandsRefused(refused));
+        }
+    }
+}
+
+type Placed = Cell<Option<(Bounds<Pixels>, Instant)>>;
+
+/// The card that shows now.
+pub(super) struct Shown {
+    ask: CommandAsk,
+    /// Where its buttons are, and since when. A click must not hit a card that just moved.
+    placed: Rc<Placed>,
+}
+
+/// `text` with a code for each letter that nobody sees.
+fn seen(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        let is_odd_space = c.is_whitespace() && c != ' ';
+        match rnote_client::is_hidden_char(c) || is_odd_space {
+            true => out.extend(c.escape_default()),
+            false => out.push(c),
+        }
+    }
+    out
+}
+
+/// The command with quotes, so the end of each argument is clear.
+fn command_text(ask: &CommandAsk) -> String {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || "_-+./:=@%,".contains(c);
+    let quoted = |text: &String| match !text.is_empty() && text.chars().all(is_plain) {
+        true => text.clone(),
+        false => {
+            let text = text.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{}\"", seen(&text))
+        }
+    };
+    let parts: Vec<_> = [&ask.program].into_iter().chain(&ask.args).collect();
+    parts.into_iter().map(quoted).collect::<Vec<_>>().join(" ")
+}
+
+/// What the user must know before the answer.
+fn terms(ask: &CommandAsk, length: usize, home: Option<&str>) -> String {
+    let folder = match home_short(&ask.folder, home) {
+        folder if folder == "~" => "your home folder".into(),
+        folder => format!("the folder {}", seen(&folder)),
+    };
+    let computer = match cfg!(target_os = "macos") {
+        true => "this Mac",
+        false => "this computer",
+    };
+    let long = match length > LONG {
+        true => format!("The command has {length} characters, so make sure that you see its end. "),
+        false => String::new(),
+    };
+    format!(
+        "{long}It runs in {folder} and can do anything that you can do on {computer}. If you \
+         allow it, this exact command never asks again, and all scripts of this vault can run it \
+         and read what it prints."
+    )
+}
+
+impl Workspace {
+    pub(super) fn command_card(&mut self, p: Skin, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let last = self.ext.command_card.take();
+        let ask = self.ext.command.clone()?;
+        let placed = match last {
+            Some(last) if last.ask == ask => last.placed,
+            _ => Rc::default(),
+        };
+        self.ext.command_card = Some(Shown {
+            ask: ask.clone(),
+            placed: placed.clone(),
+        });
+        let (for_yes, for_no) = (placed.clone(), placed.clone());
+        let is_settled =
+            |at: &Placed, cx: &App| at.get().is_some_and(|(_, since)| settled(since, cx));
+        let text = command_text(&ask);
+        let home = std::env::var("HOME").ok();
+        let terms = terms(&ask, text.chars().count(), home.as_deref());
+        // A new command starts at its first line.
+        let id = SharedString::from(ask.key().to_string());
+        let refused = ask.clone();
+        let line = p.sizes.ui(18.);
+        // A theme of the vault must not hide what the user agrees to, so the fonts are fixed too.
+        let on_page = readable(ColorName::Text, p.text, p.page);
+        let on_popup = readable(ColorName::Text, p.text, p.popup);
+        let muted = readable(ColorName::Muted, p.muted, p.popup);
+        let command = div()
+            .id(id)
+            .debug_selector(|| "command-text".into())
+            .w_full()
+            .max_h(px(line * SHOWN_LINES + 16.))
+            .overflow_y_scroll()
+            .px(px(10.))
+            .py(px(7.))
+            .rounded(px(p.sizes.corner(7.)))
+            .border_1()
+            .border_color(fill(p.line))
+            .bg(fill(p.page))
+            .text_color(fill(on_page))
+            .font_family(FontName::Code.default_name())
+            .text_size(px(p.sizes.ui(12.)))
+            .line_height(px(line))
+            .child(text);
+        let allow = div()
+            .id("command-allow")
+            .debug_selector(|| "command-allow".into())
+            .flex_none()
+            .h(px(28.))
+            .px(px(11.))
+            .flex()
+            .items_center()
+            .rounded(px(p.sizes.corner(7.)))
+            .border_1()
+            .border_color(fill(p.line))
+            .bg(fill(p.page))
+            .text_color(fill(on_page))
+            .cursor_pointer()
+            .hover(move |d| d.border_color(fill(p.muted)))
+            .child("Always allow this command")
+            .on_click(cx.listener(move |w, _, _, cx| {
+                if is_settled(&for_yes, cx) {
+                    w.allow_command(&ask, cx);
+                }
+            }));
+        let refuse = div()
+            .id("command-refuse")
+            .debug_selector(|| "command-refuse".into())
+            .flex_none()
+            .cursor_pointer()
+            .text_color(fill(muted))
+            .hover(move |d| d.text_color(fill(on_popup)))
+            .child("Don't run")
+            .on_click(cx.listener(move |w, _, _, cx| {
+                if is_settled(&for_no, cx) {
+                    w.refuse_command(&refused, cx);
+                }
+            }));
+        let card = v_flex()
+            .font_family(crate::fonts::UI)
+            .w_full()
+            .flex_none()
+            .px(px(TAB_PAD))
+            .py(px(12.))
+            .gap(px(8.))
+            .border_b_1()
+            .border_color(fill(p.line))
+            .bg(fill(p.popup))
+            .text_color(fill(on_popup))
+            .child(
+                div()
+                    .font_weight(MEDIUM)
+                    .child("A script wants to run a command"),
+            )
+            .child(command)
+            .child(
+                div()
+                    .text_color(fill(muted))
+                    .line_height(px(p.sizes.ui(18.)))
+                    .child(terms),
+            )
+            .child(
+                h_flex()
+                    .on_children_prepainted(move |all, _, cx| {
+                        let Some(at) = all.first().copied() else {
+                            return;
+                        };
+                        if placed.get().is_none_or(|(old, _)| old != at) {
+                            placed.set(Some((at, cx.background_executor().now())));
+                        }
+                    })
+                    .mt(px(3.))
+                    .flex_wrap()
+                    .gap(px(BANNER_GAP))
+                    .items_center()
+                    .child(allow)
+                    .child(refuse),
+            );
+        Some(card.into_any_element())
+    }
+}
+
+/// Only the buttons of the card call these. No action, script or agent does.
+impl Workspace {
+    /// Lets the scripts of this vault run `ask` from now on. `ask` is what the user saw, as
+    /// another command can wait by now.
+    pub(super) fn allow_command(&mut self, ask: &CommandAsk, cx: &mut Context<Self>) {
+        // The trust can be gone since the card was drawn.
+        if self.ext.command.as_ref() != Some(ask) {
+            return;
+        }
+        let root = self.vault_root(cx);
+        let key = ask.key();
+        if let Err(e) = self.ext.command_trust.allow(&root, &key) {
+            return self.set_notice(format!("Could not save the answer: {e}"), cx);
+        }
+        let done = match ask.by_user {
+            true => "Allowed. Run it again.",
+            false => "Allowed.",
+        };
+        self.set_notice(done.into(), cx);
+        self.answered(ask, cx);
+        self.tell_program(ToScript::CommandAllowed(key), cx);
+    }
+
+    /// `ask` asks no more until the app starts again.
+    pub(super) fn refuse_command(&mut self, ask: &CommandAsk, cx: &mut Context<Self>) {
+        let (root, key) = (self.vault_root(cx), ask.key());
+        let refused = cx.default_global::<Refused>().0.entry(root).or_default();
+        if !refused.contains(&key) {
+            refused.push(key);
+        }
+        self.answered(ask, cx);
+        self.each_window(cx, |w, cx| w.tell_refused(cx));
+    }
+
+    fn answered(&mut self, ask: &CommandAsk, cx: &mut Context<Self>) {
+        self.each_window(cx, |w, cx| {
+            if w.ext.command.as_ref() == Some(ask) {
+                w.take_command(None, cx);
+            }
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ask(program: &str, args: &[&str]) -> CommandAsk {
+        CommandAsk {
+            program: program.into(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            folder: "/Users/me/Notes".into(),
+            by_user: false,
+        }
+    }
+
+    #[test]
+    fn the_card_shows_where_each_argument_ends_and_hides_no_letter() {
+        let git = ask("/usr/bin/git", &["status", "--short"]);
+        assert_eq!(command_text(&git), "/usr/bin/git status --short");
+        let odd = ask(
+            "/a b",
+            &["", "a \"b\" \\u{202e}", "x\ny\u{202e}\u{a0}z", "a;b"],
+        );
+        assert_eq!(
+            command_text(&odd),
+            r#""/a b" "" "a \"b\" \\u{202e}" "x\ny\u{202e}\u{a0}z" "a;b""#
+        );
+    }
+
+    #[test]
+    fn the_card_tells_the_folder_and_the_length_of_a_long_command() {
+        let mut git = ask("/usr/bin/git", &[]);
+        let home = Some("/Users/me");
+        assert!(terms(&git, 12, home).starts_with("It runs in the folder ~/Notes and can"));
+        git.folder = "/Users/me".into();
+        assert!(terms(&git, 12, home).starts_with("It runs in your home folder and can"));
+        let long = terms(&git, 61, home);
+        assert!(
+            long.starts_with("The command has 61 characters, so make sure that you see its end. ")
+        );
+    }
+}

@@ -157,7 +157,7 @@ mod tests {
     use std::sync::Arc;
 
     use rnote_client::script::MAX_MODULE_BYTES;
-    use rnote_client::trust::CodeTrust;
+    use rnote_client::trust::{CodeTrust, CommandTrust};
     use tempfile::TempDir;
 
     use super::*;
@@ -183,6 +183,9 @@ mod tests {
                 global_dir: Some(dir.path().join("mine")),
                 code: CodeTrust::new(Some(dir.path().join("code.json"))),
                 network: None,
+                commands: CommandTrust::default(),
+                home: None,
+                state_dir: None,
                 vault: Arc::new(EngineVault::new("v".into())),
             };
             let place = Self { dir, config };

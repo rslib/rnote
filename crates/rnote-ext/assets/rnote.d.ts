@@ -16,6 +16,7 @@ declare module "rnote" {
     | UiService
     | StorageService
     | WorkspaceService
+    | CommandsService
     | Loaded;
 
   export interface HttpRequestOptions {
@@ -54,6 +55,24 @@ declare module "rnote" {
       url: string,
       opts?: HttpRequestOptions,
     ): Effect.Effect<T, Error>;
+  }
+
+  /** Why a command gave no text. Catch it with `Effect.catchTag("CommandError", ...)`. */
+  export class CommandError extends Error {
+    readonly _tag: "CommandError";
+    /**
+     * `NotAllowed` waits for your answer, `Failed` has a `code` and `NotText` is not UTF-8.
+     * `TooMuch` means the output, arguments or saved setup results exceed the limit.
+     */
+    readonly reason: "NotAllowed" | "NotFound" | "Failed" | "TimedOut" | "TooMuch" | "NotText";
+    /** What the program ended with, or null when it was stopped. */
+    readonly code: number | null;
+    /** The end of what it said about the error. */
+    readonly stderr: string;
+  }
+
+  export interface CommandsService {
+    run(program: string, ...args: string[]): Effect.Effect<string, CommandError>;
   }
 
   export interface UiService {
@@ -109,6 +128,17 @@ declare module "rnote" {
   export const Editor: Context.Service<EditorService, EditorService>;
   /** Gets data from the internet, when you allow it. */
   export const Http: Context.Service<HttpService, HttpService>;
+  /** Runs programs. `cmd` uses it. */
+  export const Commands: Context.Service<CommandsService, CommandsService>;
+  /**
+   * Runs a program and gives the text that it prints, such as `yield* cmd("git", "status")`.
+   * There is no shell, and it ends after 10 seconds, or 2 in most functions that draw or fill in. While the config loads it runs in your home
+   * folder and then in the vault. It does not work in a rule, a theme or a canvas block.
+   */
+  export function cmd(
+    program: string,
+    ...args: string[]
+  ): Effect.Effect<string, CommandError, CommandsService>;
   /** Shows a notice. */
   export const Ui: Context.Service<UiService, UiService>;
   /** Keeps values of your scripts. */

@@ -338,7 +338,11 @@ pub enum UiAction {
         #[serde(default)]
         split: Option<String>,
     },
-    ReloadExtensions,
+    ReloadExtensions {
+        /// The engine sets it for each agent.
+        #[serde(default)]
+        by_agent: bool,
+    },
     RunCommand {
         name: String,
     },

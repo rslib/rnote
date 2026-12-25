@@ -19,9 +19,11 @@ pub trait ExtHost: Send + Sync {
     fn editor_active_note(&self, window: u64) -> HostFuture<'_, Option<String>>;
     fn http_request(&self, req: HttpRequest) -> HostFuture<'_, HttpResponse>;
     fn ui_notice(&self, window: u64, message: String) -> HostFuture<'_, ()>;
-    fn storage_get(&self, key: String) -> HostFuture<'_, Option<Value>>;
-    fn storage_set(&self, key: String, value: Value) -> HostFuture<'_, ()>;
-    fn storage_delete(&self, key: String) -> HostFuture<'_, ()>;
+    /// `mixed` is true for a canvas block and for a load with scripts of the vault. They have
+    /// values of their own, because a value can steer a command that runs with no question.
+    fn storage_get(&self, mixed: bool, key: String) -> HostFuture<'_, Option<Value>>;
+    fn storage_set(&self, mixed: bool, key: String, value: Value) -> HostFuture<'_, ()>;
+    fn storage_delete(&self, mixed: bool, key: String) -> HostFuture<'_, ()>;
     /// The state of the scripts changed, so what shows it is old.
     fn refresh(&self) {}
     fn workspace_state(&self, _window: u64) -> HostFuture<'_, Value> {
@@ -87,15 +89,15 @@ impl ExtHost for NoopHost {
         Box::pin(async { Ok(()) })
     }
 
-    fn storage_get(&self, _key: String) -> HostFuture<'_, Option<Value>> {
+    fn storage_get(&self, _mixed: bool, _key: String) -> HostFuture<'_, Option<Value>> {
         Box::pin(async { Ok(None) })
     }
 
-    fn storage_set(&self, _key: String, _value: Value) -> HostFuture<'_, ()> {
+    fn storage_set(&self, _mixed: bool, _key: String, _value: Value) -> HostFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
 
-    fn storage_delete(&self, _key: String) -> HostFuture<'_, ()> {
+    fn storage_delete(&self, _mixed: bool, _key: String) -> HostFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
 

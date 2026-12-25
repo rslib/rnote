@@ -1,6 +1,6 @@
 //! The scripts of one vault and the windows that use them.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
@@ -12,7 +12,7 @@ use rnote_client::script::{
     FromScript, HttpRequest, HttpResponse, ScriptState, ToScript, WorkspaceAction, read_line,
     validate_vault_path, validate_workspace_action, write_lines,
 };
-use rnote_client::trust::{CodeTrust, TrustStore};
+use rnote_client::trust::{CodeTrust, CommandTrust, TrustStore};
 use rnote_core::Hash;
 use serde_json::{Value, json};
 use tokio::io::BufReader;
@@ -22,12 +22,13 @@ use tokio::task::JoinSet;
 
 use crate::canvas::CanvasRuntime;
 use crate::change::change_config;
+use crate::command::Commands;
 use crate::discover::{
     DiscoveredExtensions, discover_extensions, ensure_user_ext_types, ensure_vault_ext_types,
 };
 use crate::host::{ExtHost, HostFuture};
 use crate::http::HttpPolicy;
-use crate::runtime::{Every, ExtRuntime, ModuleFiles, WINDOW};
+use crate::runtime::{Every, ExtRuntime, LoadTime, ModuleFiles, ModuleSource, OwnFiles, WINDOW};
 use crate::storage::ExtStorage;
 use crate::vault::VaultBackend;
 use crate::watch::ExtWatcher;
@@ -36,6 +37,8 @@ const MAX_NOTICE_BYTES: usize = 1024;
 const MAX_INSERT_BYTES: usize = 256 * 1024;
 /// How long the first load waits for the watch of the files.
 const WATCH_WAIT: Duration = Duration::from_millis(500);
+/// The time to the next try when the watch cannot start.
+const WATCH_AGAIN: Duration = Duration::from_secs(5);
 /// The time of a call that the window waits for.
 const EVENT_TIMEOUT: Duration = Duration::from_secs(2);
 /// The time of a call that the user started, which can use the network.
@@ -53,6 +56,12 @@ pub struct ServerConfig {
     pub code: CodeTrust,
     /// Which vaults may use `Http`. With none, no vault may.
     pub network: Option<TrustStore>,
+    /// Which commands the scripts may run once one of them is from the vault.
+    pub commands: CommandTrust,
+    /// Where the commands of a load run.
+    pub home: Option<PathBuf>,
+    /// The folder with the values that scripts keep. With none, they keep none.
+    pub state_dir: Option<PathBuf>,
     pub vault: Arc<dyn VaultBackend>,
 }
 
@@ -67,17 +76,24 @@ struct Window {
     send: mpsc::UnboundedSender<FromScript>,
     note: Option<String>,
     state: Value,
+    /// The commands that its user refused.
+    refused: Vec<Hash>,
 }
 
 /// Why the scripts are looked at again.
 enum Ask {
-    /// A file changed, which can also be one that the user's own scripts import.
+    /// A file changed, which can also be one that is no script.
     Files,
     /// The answers of the user changed.
     Trust,
     /// The app wrote a config.
     Written,
-    Reload,
+    Reload {
+        /// The commands of the load run again too.
+        fresh: bool,
+    },
+    /// The user allowed a command that these scripts want to run.
+    Command,
 }
 
 #[derive(Default)]
@@ -90,6 +106,8 @@ struct Loaded {
     files: Option<(Arc<ModuleFiles>, Hash)>,
     /// The fingerprint of the scripts that were tried last.
     tried: Option<u64>,
+    /// What the user's own scripts imported then.
+    own: Arc<OwnFiles>,
 }
 
 impl Loaded {
@@ -104,7 +122,9 @@ impl Loaded {
 
 struct Shared {
     config: ServerConfig,
-    storage: ExtStorage,
+    /// The values of the user's own scripts alone, and those that the vault can change.
+    storage: [ExtStorage; 2],
+    commands: Arc<Commands>,
     loaded: Mutex<Loaded>,
     /// `None` until the first load ended.
     state: watch::Sender<Option<Box<ScriptState>>>,
@@ -132,8 +152,12 @@ impl Server {
     /// Starts the first load. Needs a tokio runtime.
     pub fn start(config: ServerConfig) -> Self {
         let (asks, asked) = mpsc::unbounded_channel();
+        let (root, home) = (config.root.clone(), config.home.clone());
+        let commands = Commands::new(root, home, config.commands.clone());
         let shared = Arc::new(Shared {
-            storage: ExtStorage::new(config.root.clone()),
+            storage: [false, true]
+                .map(|mixed| ExtStorage::new(config.state_dir.as_deref(), &config.root, mixed)),
+            commands: Arc::new(commands),
             config,
             loaded: Mutex::default(),
             state: watch::Sender::new(None),
@@ -152,6 +176,7 @@ impl Server {
         tasks.spawn(watch_files(shared.clone()));
         tasks.spawn(shared.clone().run_timers());
         tasks.spawn(shared.clone().refresh_windows());
+        tasks.spawn(shared.clone().tell_commands());
         Self {
             shared,
             _tasks: tasks,
@@ -166,23 +191,37 @@ impl Server {
         serving.spawn(self.shared.clone().serve(stream));
     }
 
-    /// Ends when no window was here for `time`.
+    /// Ends when no window was here and no command ran for `time`.
     pub async fn idle(&self, time: Duration) {
         let mut open = self.shared.open.subscribe();
+        let mut commands = self.shared.commands.open();
         loop {
             let _ = open.wait_for(|n| *n == 0).await;
-            if tokio::time::timeout(time, open.wait_for(|n| *n > 0))
-                .await
-                .is_err()
-            {
-                return;
+            let _ = commands.wait_for(|n| *n == 0).await;
+            tokio::select! {
+                () = tokio::time::sleep(time) => return,
+                _ = open.wait_for(|n| *n > 0) => {}
+                _ = commands.wait_for(|n| *n > 0) => {}
             }
         }
+    }
+
+    /// Kills the commands that run. It comes before each exit of the process, because the
+    /// commands would go on without it.
+    pub fn end(&self) {
+        self.shared.commands.end();
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.end();
     }
 }
 
 /// Asks for a look at the scripts when one of their files changes.
 async fn watch_files(shared: Arc<Shared>) {
+    let mut failed = false;
     loop {
         let (root, global) = (&shared.config.root, shared.config.global_dir.as_deref());
         // macOS can take seconds to start a watch when it is busy.
@@ -196,10 +235,16 @@ async fn watch_files(shared: Arc<Shared>) {
         let (watcher, mut changes) = match started {
             Ok(started) => started,
             Err(e) => {
-                let _ = shared.asks.send(Ask::Files);
-                return eprintln!("rnote-engine script: cannot watch the scripts: {e}");
+                if !std::mem::replace(&mut failed, true) {
+                    let _ = shared.asks.send(Ask::Files);
+                    eprintln!("rnote-engine script: cannot watch the scripts: {e}");
+                }
+                // The disk of the vault can come back.
+                tokio::time::sleep(WATCH_AGAIN).await;
+                continue;
             }
         };
+        failed = false;
         let _ = shared.asks.send(Ask::Files);
         while !watcher.is_stale(root, global) {
             if changes.recv().await.is_none() {
@@ -215,7 +260,7 @@ impl Shared {
         // The watch comes first, so the first look misses no change. A busy system can start it
         // late, and then its `Ask::Files` looks again.
         let _ = tokio::time::timeout(WATCH_WAIT, asked.recv()).await;
-        let mut ask = Ask::Reload;
+        let mut ask = Ask::Reload { fresh: true };
         loop {
             self.look(&ask).await;
             ask = match asked.recv().await {
@@ -230,6 +275,10 @@ impl Shared {
         let (root, global) = (self.config.root.clone(), self.config.global_dir.clone());
         let code = self.config.code.clone();
         let answers = self.answers.subscribe();
+        if let Ask::Reload { fresh: true } = ask {
+            self.commands.forget_results();
+        }
+        let own = lock(&self.loaded).own.clone();
         let read = tokio::task::spawn_blocking(move || {
             let mut found = discover_extensions(&root, global.as_deref())?;
             let waiting = found.vault_code.filter(|hash| !code.allows(&root, hash));
@@ -244,12 +293,12 @@ impl Shared {
             }
             let notice = types.err();
             let notice = notice.map(|e| format!("Could not update extension types: {e}"));
-            Ok::<_, ExtError>((found, waiting, notice))
+            Ok::<_, ExtError>((found, waiting, notice, own.changed()))
         });
         let read = read
             .await
             .unwrap_or_else(|e| Err(ExtError::Io(e.to_string())));
-        let (found, waiting, notice) = match read {
+        let (found, waiting, notice, own_changed) = match read {
             Ok(read) => read,
             Err(e) => {
                 // The scripts keep running, but only while the user allows them.
@@ -265,9 +314,8 @@ impl Shared {
             }
         };
         let force = match ask {
-            Ask::Files => found.global > 0,
-            Ask::Trust | Ask::Written => false,
-            Ask::Reload => true,
+            Ask::Files | Ask::Trust | Ask::Written => own_changed,
+            Ask::Reload { .. } | Ask::Command => true,
         };
         let was_waiting = self.state.borrow().as_ref().and_then(|s| s.waiting);
         // A reload can drop the state of the scripts, so late file events must not cause one.
@@ -286,6 +334,7 @@ impl Shared {
         mut notice: Option<String>,
         mut answers: watch::Receiver<u64>,
     ) {
+        self.commands.begin_load();
         let configs = ConfigHashes {
             vault: found.config_hash(&self.config.root.join(RNOTE_DIR)),
             global: (self.config.global_dir.as_ref()).and_then(|dir| found.config_hash(dir)),
@@ -309,36 +358,32 @@ impl Shared {
         let mut failed = false;
         if !found.modules.is_empty() {
             self.stamp_failed.store(false, Ordering::Relaxed);
-            let old = lock(&self.loaded).runtime.as_ref().map(|r| r.0.clone());
-            let loaded = async {
-                let runtime = match old {
-                    Some(runtime) => runtime,
-                    None => Arc::new(ExtRuntime::new(self.host(None)).await?),
-                };
-                let manifest = runtime
-                    .reload_with_library(&found.modules, found.scripts.as_ref())
-                    .await?;
-                let every = runtime.every().await;
-                Ok::<_, ExtError>((runtime, manifest, every))
+            let mut time = LoadTime::new();
+            let Some(mut done) = self
+                .run(&found.modules, &codes, &mut answers, &mut time)
+                .await
+            else {
+                return self.drop_code(lock(&self.loaded));
             };
-            tokio::pin!(loaded);
-            // A script can work while it loads, so the load ends when the user takes the
-            // answer back.
-            let loaded = loop {
-                tokio::select! {
-                    // An answer that is already here comes before any code runs.
-                    biased;
-                    _ = answers.changed() => {
-                        if !self.allows(codes.clone()).await {
-                            return self.drop_code(lock(&self.loaded));
-                        }
-                    }
-                    loaded = &mut loaded => break loaded,
+            let mut runs = code;
+            if let Err(e @ ExtError::NotAllowed(_)) = &done
+                && code.is_some()
+                && found.global > 0
+            {
+                // A question about the vault must not take the user's own config away. The
+                // rules of the vault are not there, so agents still wait.
+                notice = Some(format!("The scripts of this vault did not load: {e}"));
+                (failed, runs) = (true, None);
+                let own = &found.modules[..found.global];
+                self.commands.settle_load().await;
+                match self.run(own, &codes, &mut answers, &mut time).await {
+                    Some(own) => done = own,
+                    None => return self.drop_code(lock(&self.loaded)),
                 }
-            };
-            match loaded {
+            }
+            match done {
                 Ok((rt, new, timers)) => {
-                    (runtime, manifest, every) = (Some((rt, code)), Some(new), timers);
+                    (runtime, manifest, every) = (Some((rt, runs)), Some(new), timers);
                 }
                 Err(e) => {
                     notice = Some(format!("Extensions did not load: {e}"));
@@ -346,6 +391,7 @@ impl Shared {
                 }
             }
         }
+        self.commands.settle_load().await;
         let mut loaded = loop {
             answers.borrow_and_update();
             let allowed = self.allows(codes.clone()).await;
@@ -363,14 +409,92 @@ impl Shared {
         }
         loaded.files = found.scripts.zip(code);
         loaded.tried = Some(found.fingerprint);
+        if self.commands.end_load() {
+            // It can have written a script, and a busy macOS tells of a change late.
+            let _ = self.asks.send(Ask::Files);
+        }
         self.tell(|state| {
             (state.notice, state.waiting, state.code) = (notice, waiting, code);
+            state.command = self.commands.asked().borrow().clone();
             (state.failed, state.configs) = (failed, configs);
             if let Some(manifest) = manifest {
                 state.load += 1;
                 state.manifest = manifest;
             }
         });
+    }
+
+    /// Runs `modules` in place of the scripts that run now. `None` when the user took the
+    /// answer about `codes` back.
+    async fn run(
+        self: &Arc<Self>,
+        modules: &[ModuleSource],
+        codes: &[Hash],
+        answers: &mut watch::Receiver<u64>,
+        time: &mut LoadTime,
+    ) -> Option<Result<(Arc<ExtRuntime>, ExtManifest, Vec<Every>), ExtError>> {
+        let old = lock(&self.loaded).runtime.as_ref().map(|r| r.0.clone());
+        let loaded = async {
+            let runtime = match old {
+                Some(runtime) => runtime,
+                None => {
+                    let commands = Some(self.commands.clone());
+                    Arc::new(ExtRuntime::with_commands(self.host(None), commands).await?)
+                }
+            };
+            let manifest = runtime.reload_in(modules, time).await;
+            lock(&self.loaded).own = runtime.own_files();
+            let every = runtime.every().await;
+            Ok::<_, ExtError>((runtime, manifest?, every))
+        };
+        tokio::pin!(loaded);
+        // A script can work while it loads, so the load ends when the user takes the answer
+        // back.
+        loop {
+            tokio::select! {
+                // An answer that is already here comes before any code runs.
+                biased;
+                _ = answers.changed() => {
+                    if !self.allows(codes.to_vec()).await {
+                        return None;
+                    }
+                }
+                loaded = &mut loaded => return Some(loaded),
+            }
+        }
+    }
+
+    fn storage(&self, mixed: bool) -> &ExtStorage {
+        &self.storage[usize::from(mixed)]
+    }
+
+    /// Tells the windows which command waits for an answer.
+    async fn tell_commands(self: Arc<Self>) {
+        let mut asked = self.commands.asked();
+        while asked.changed().await.is_ok() {
+            self.state.send_if_modified(|state| {
+                // The end of the first load tells it.
+                let Some(state) = state else { return false };
+                let command = asked.borrow_and_update().clone();
+                let is_new = state.command != command;
+                state.command = command;
+                is_new
+            });
+        }
+    }
+
+    /// The user allowed the command `key`.
+    async fn command_allowed(&self, key: Hash) {
+        if self.commands.may_run(key).await && self.commands.allowed(key) {
+            let _ = self.asks.send(Ask::Command);
+        }
+    }
+
+    /// All windows of one app know the same refused commands, and other apps have their own.
+    fn commands_refused(&self) {
+        let windows = lock(&self.windows);
+        let refused: HashSet<Hash> = windows.values().flat_map(|w| w.refused.clone()).collect();
+        self.commands.refuse(refused);
     }
 
     /// Changes what the windows know. A caller that changes `loaded` too holds its lock, so
@@ -410,10 +534,11 @@ impl Shared {
     fn drop_code(&self, mut loaded: MutexGuard<'_, Loaded>) {
         *loaded = Loaded::default();
         self.stops.send_modify(|n| *n += 1);
+        self.commands.stop();
         self.tell(|state| {
             state.load += 1;
             state.manifest = ExtManifest::default();
-            state.code = None;
+            (state.code, state.command) = (None, None);
             // The rules went away too, so agents must not take this for a vault with none.
             state.failed = true;
         });
@@ -436,6 +561,7 @@ impl Shared {
             send: send.clone(),
             note: None,
             state: Value::Null,
+            refused: Vec::new(),
         };
         lock(&self.windows).insert(id, window);
         self.open.send_modify(|n| *n += 1);
@@ -478,14 +604,22 @@ impl Shared {
                 Ok(Some(ToScript::Trust { revoked })) => {
                     self.refuse().await;
                     if revoked {
+                        self.commands.stop();
                         for (_, other) in lock(&self.windows).iter().filter(|(of, _)| **of != id) {
                             let _ = other.send.send(FromScript::Revoked);
                         }
                     }
                     let _ = self.asks.send(Ask::Trust);
                 }
-                Ok(Some(ToScript::Reload)) => {
-                    let _ = self.asks.send(Ask::Reload);
+                Ok(Some(ToScript::Reload { fresh })) => {
+                    let _ = self.asks.send(Ask::Reload { fresh });
+                }
+                Ok(Some(ToScript::CommandAllowed(key))) => self.command_allowed(key).await,
+                Ok(Some(ToScript::CommandsRefused(refused))) => {
+                    if let Some(window) = lock(&self.windows).get_mut(&id) {
+                        window.refused = refused;
+                    }
+                    self.commands_refused();
                 }
                 Ok(Some(ToScript::Canvas { run, act })) => canvas.act(run, act, &mut tasks),
                 Ok(None) => break,
@@ -496,6 +630,7 @@ impl Shared {
             }
         }
         lock(&self.windows).remove(&id);
+        self.commands_refused();
         self.open.send_modify(|n| *n -= 1);
     }
 
@@ -837,16 +972,16 @@ impl ExtHost for Host {
         })
     }
 
-    fn storage_get(&self, key: String) -> HostFuture<'_, Option<Value>> {
-        Box::pin(async move { self.shared()?.storage.get(key).await })
+    fn storage_get(&self, mixed: bool, key: String) -> HostFuture<'_, Option<Value>> {
+        Box::pin(async move { self.shared()?.storage(mixed).get(key).await })
     }
 
-    fn storage_set(&self, key: String, value: Value) -> HostFuture<'_, ()> {
-        Box::pin(async move { self.shared()?.storage.set(key, value).await })
+    fn storage_set(&self, mixed: bool, key: String, value: Value) -> HostFuture<'_, ()> {
+        Box::pin(async move { self.shared()?.storage(mixed).set(key, value).await })
     }
 
-    fn storage_delete(&self, key: String) -> HostFuture<'_, ()> {
-        Box::pin(async move { self.shared()?.storage.delete(key).await })
+    fn storage_delete(&self, mixed: bool, key: String) -> HostFuture<'_, ()> {
+        Box::pin(async move { self.shared()?.storage(mixed).delete(key).await })
     }
 
     fn refresh(&self) {

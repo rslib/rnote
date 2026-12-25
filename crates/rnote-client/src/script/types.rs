@@ -18,6 +18,8 @@ pub enum ExtError {
     Host(String),
     NotFound(String),
     Output(String),
+    /// A command waits for the answer of the user.
+    NotAllowed(String),
 }
 
 impl fmt::Display for ExtError {
@@ -29,7 +31,8 @@ impl fmt::Display for ExtError {
             | Self::Timeout(msg)
             | Self::Host(msg)
             | Self::NotFound(msg)
-            | Self::Output(msg) => f.write_str(msg),
+            | Self::Output(msg)
+            | Self::NotAllowed(msg) => f.write_str(msg),
         }
     }
 }

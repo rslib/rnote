@@ -1618,7 +1618,7 @@ async fn workspace_control_forwards_ui_commands_and_denies_restricted_open_tab()
         ),
         (
             json!({ "action": "reload_extensions" }),
-            UiAction::ReloadExtensions,
+            UiAction::ReloadExtensions { by_agent: true },
         ),
     ] {
         let r = a.ok("workspace_control", args).await;

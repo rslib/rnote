@@ -582,7 +582,10 @@ export default config(function* () {
 
 Panels, panes and status items draw again when a `state` changes.
 Set a list or an object to a new one, because a change inside it is refused or not seen.
-A `state` starts anew when the scripts load again, unless `save` gives it a name to keep it under in the vault.
+A `state` starts anew when the scripts load again, unless `save` gives it a name to keep it under.
+The saved values are in `~/.config/rnote/state/`, with one file for each vault.
+What the vault can change is in a second file: all values while the vault has scripts that run, and those of a `canvas` block.
+So neither can change what your own scripts saved alone.
 Two states cannot have the same name.
 
 | `every` | Rule |
@@ -595,6 +598,75 @@ Two states cannot have the same name.
 
 A `guard` or a `check` can read a `state` too, and it waits up to 10 seconds for the first runs of the timers.
 [Rules for agents](rules.md) shows one that uses a list from the web.
+
+### Commands
+
+`cmd` runs a program and gives the text that it prints.
+This one shows how many files of the vault changed since the last commit.
+
+```ts
+import { cmd, config, every, state, status } from "rnote";
+
+const git = state({ changed: 0 });
+
+export default config(function* () {
+  yield* every("1 minute", function* () {
+    const text = yield* cmd("git", "status", "--short");
+    git.changed = text ? text.split("\n").length : 0;
+  });
+  yield* status("git", { render: () => `${git.changed} changed` });
+});
+```
+
+Each argument is a text of its own, and there is no shell, so `*`, `~`, `|` and `$HOME` mean nothing.
+
+| `cmd` | Rule |
+|---|---|
+| Where it works | In the setup of a config, `command`, `slash`, `variable`, `daily`, `attachments`, `on`, `block`, `every`, panels, panes and status items |
+| Where it does not | In a rule for agents, a function of `theme` and a `canvas` block |
+| The folder | Your home folder while the config loads, and the vault after that |
+| The program | A name from `/opt/homebrew/bin`, `/usr/local/bin`, `~/.local/bin`, `/usr/bin`, `/bin`, `/usr/sbin` or `/sbin`, or a full path |
+| The environment | `HOME`, `USER`, `PATH`, the language and a few more, so a key in a variable of your shell is not there |
+| Longest run | 10 seconds in a load, a `command`, an `every` or an `onAction`, 2 seconds in all others, and 12 seconds for all commands of a load |
+| Most text | 1 MiB that it prints, and 64 KiB of arguments |
+| At the same time | 4, and the next one waits |
+
+A command stops when its script stops.
+A command that starts during setup stops when the load ends, even if you detach it.
+When you change a script, rnote uses the command results it kept from setup.
+It also remembers a setup command that was stopped and does not start it again.
+Your scripts and the vault's scripts each have 8 MiB for these results.
+If a result does not fit, new setup commands in that part fail with `TooMuch`.
+Use Cmd+K, Reload extensions to clear the results and run the commands again.
+
+A command that does not work gives a `CommandError` with a `reason`.
+
+```ts
+import { cmd, Effect } from "rnote";
+
+const branch = cmd("git", "branch", "--show-current").pipe(
+  Effect.catchTag("CommandError", (e) => Effect.succeed(e.reason === "NotFound" ? "no git" : "?")),
+);
+```
+
+| `reason` | Why |
+|---|---|
+| `NotAllowed` | It waits for [your answer](#commands-of-a-vault-ask-too) |
+| `NotFound` | There is no such program, or it is in the vault |
+| `Failed` | The program ended with an error; `code` and `stderr` say which |
+| `TimedOut` | It took too long or was stopped |
+| `TooMuch` | The output, arguments or saved setup results exceed the limit |
+| `NotText` | It printed something that is not text |
+
+Be careful with these three things.
+
+- `git` in the folder of a vault can start programs that the file `.git/config` names.
+  So do not run your own `git` command in a vault that you got from someone else.
+- The text, the name and the properties of a note can come from someone else or from an agent.
+  Put `--` before the name of a note, so the program does not read it as an option.
+  Your own `block` also runs for a code block that an agent wrote.
+- When a vault has scripts, they can see what your own scripts read with `cmd`.
+  Do not read a password there.
 
 ### Extensions
 
@@ -638,18 +710,16 @@ The app loads extensions from `~/.config/rnote/extensions/`, `~/.config/rnote/co
 Each `extensions/` folder accepts single scripts (`.ts`, `.mts`, `.mjs`, `.js`) and plugin folders with an optional `manifest.json` (`id`, `name`, `version`, `entry`, `enabled`).
 
 A script can import its own files, so `import { colors } from "./theme"` takes `theme.ts`, or `theme/index.ts` when there is no such file.
-The same holds for `lib/theme`.
+The same holds for `lib/theme` in a script of the vault.
 Use `./theme/` to select the folder even when `theme.ts` exists.
 Match the case of each folder and file name, even on a disk that ignores case.
-
-Your own `~/.config/rnote/config.ts` can import `lib/theme` from the open vault once you allow its scripts.
-The vault needs no config or extension of its own.
+Your own scripts cannot import from `lib/`, because it is a folder of the vault.
 
 Your editor knows the types of `"rnote"` and `"effect"` with no install, because the app writes `rnote.d.ts`, `effect.d.ts` and `tsconfig.json` next to `config.ts`.
 It also writes a `.gitignore` for them there when there is none, so git shows only your own scripts.
 It makes these files again when they are gone, but it keeps your changes to `tsconfig.json` and `.gitignore`.
 
-The app watches those folders and reloads automatically on file changes when content changes.
+The app watches those folders and loads the scripts again when the text of one changes, also of a file that your own scripts import.
 Cmd+K, Reload extensions forces a full reload including imports.
 A load that fails shows why and keeps what was loaded before.
 Agents can do nothing in the vault until a load works again, because [the rules for agents](rules.md) are in the config too.
@@ -677,6 +747,28 @@ The answers are in `~/.config/rnote/trusted-code.json`, which is not part of the
 The files in `.rnote/lib` count as scripts too, also with no extension in the vault.
 Scripts in `node_modules` and in folders that start with a dot do not load.
 The `Http` service is off by default; use Cmd+K, "Trust vault for network (Http)" or "Revoke vault network trust" to toggle it per vault.
+
+#### Commands of a vault ask too
+
+In a vault with no scripts, your own scripts run a [command](#commands) with no question.
+This also holds for a vault from someone else, so read the three warnings there.
+Once the scripts of the vault run, each `cmd` needs your answer first, also one of your own scripts.
+"Always allow this vault" does not count for commands.
+For this rule a script in the vault that your own `~/.config/rnote` links to is a script of the vault.
+
+The question shows over the page with the whole command and its folder.
+Click "Always allow this command" or "Don't run".
+"Don't run" holds until rnote starts again, and after three of them only a command that you start with Cmd+K or a key still asks.
+
+An answer is for one vault, one folder, one program and exactly these arguments.
+Until you give it, the command gives `NotAllowed`, so run it again after a yes.
+An answer is not about the text of the files that the command reads.
+So do not allow one that runs a file of the vault, such as `sh build.sh`.
+When you did not start it with Cmd+K or a key, rnote loads the scripts again after a yes, so a `state` with no `save` starts anew.
+When a command of the vault waits while the config loads, your own `config.ts` loads alone and agents can do nothing.
+Cmd+K, Stop trusting this vault's scripts takes these answers back too and stops the commands that run.
+The answers are in `~/.config/rnote/trusted-commands.json`, which has no program or argument in plain text.
+A vault keeps the last 200.
 
 ## Mouse in a note
 

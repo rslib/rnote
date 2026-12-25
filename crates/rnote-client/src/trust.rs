@@ -1,21 +1,26 @@
 //! What the user allowed the scripts of each vault. The app writes the answers and
 //! the script program reads them.
 
+mod command;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rnote_core::Hash;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::safe_fs::{
-    default_config_dir, lock_file_in_dir, read_file_capped_in_dir, write_file_atomic_in_dir,
+    STATE_DIR, default_config_dir, ensure_gitignore, lock_file_in_dir, read_file_capped_in_dir,
+    write_file_atomic_in_dir,
 };
 use crate::script::ExtError;
+
+pub use command::{CommandKind, CommandTrust, command_key};
 
 const MAX_STORE_BYTES: usize = 1024 * 1024;
 const MAX_ALLOWED_CODE: usize = 5000;
@@ -32,15 +37,12 @@ impl JsonStore {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .zip(self.path.file_name().and_then(|n| n.to_str()))
-            .ok_or_else(|| {
-                ExtError::Io(format!("invalid trust store path: {}", self.path.display()))
-            })
+            .ok_or_else(|| ExtError::Io(format!("invalid file path: {}", self.path.display())))
     }
 
     fn parse<T: DeserializeOwned + Default>(bytes: Option<Vec<u8>>) -> Result<T, ExtError> {
         bytes.map_or(Ok(T::default()), |b| {
-            serde_json::from_slice(&b)
-                .map_err(|e| ExtError::Io(format!("invalid trust store JSON: {e}")))
+            serde_json::from_slice(&b).map_err(|e| ExtError::Io(format!("invalid JSON: {e}")))
         })
     }
 
@@ -84,6 +86,14 @@ impl JsonStore {
         {
             let dir_file = File::open(dir).map_err(|e| ExtError::Io(e.to_string()))?;
             let dir_fd = std::os::fd::OwnedFd::from(dir_file);
+            if dir.ends_with(STATE_DIR)
+                && let Some(parent) = dir.parent()
+            {
+                let config = File::open(parent).map_err(|e| ExtError::Io(e.to_string()))?;
+                ensure_gitignore(&config.into())?;
+            } else {
+                ensure_gitignore(&dir_fd)?;
+            }
             let _flock = lock_file_in_dir(&dir_fd, &format!("{name}.lock"))?;
             let display = self.path.display().to_string();
             let mut value = Self::parse(read_file_capped_in_dir(
@@ -97,9 +107,9 @@ impl JsonStore {
             }
             let bytes = serde_json::to_vec(&value).map_err(|e| ExtError::Io(e.to_string()))?;
             if bytes.len() > MAX_STORE_BYTES {
-                return Err(ExtError::Io("config file too large".into()));
+                return Err(ExtError::Io(format!("{display} is too large")));
             }
-            write_file_atomic_in_dir(&dir_fd, name, "trust", &bytes)
+            write_file_atomic_in_dir(&dir_fd, name, "json", &bytes)
         }
         #[cfg(not(unix))]
         {
@@ -123,6 +133,40 @@ impl JsonStore {
                 let _ = fs::remove_file(&tmp);
                 ExtError::Io(e.to_string())
             })
+        }
+    }
+}
+
+/// Answers in a file, or in memory for this session when there is none.
+#[derive(Debug, Clone, Default)]
+struct Answers<T> {
+    store: Option<JsonStore>,
+    session: Arc<Mutex<T>>,
+}
+
+impl<T: Clone + Default + Serialize + DeserializeOwned> Answers<T> {
+    fn new(path: Option<PathBuf>) -> Self {
+        Self {
+            store: path.map(|path| JsonStore { path }),
+            session: Arc::default(),
+        }
+    }
+
+    fn load(&self) -> Result<T, ExtError> {
+        match &self.store {
+            Some(store) => store.load(),
+            None => Ok(self.session.lock().unwrap().clone()),
+        }
+    }
+
+    /// Saves the value when `change` returns true.
+    fn update(&self, change: impl FnOnce(&mut T) -> bool) -> Result<(), ExtError> {
+        match &self.store {
+            Some(store) => store.update(change),
+            None => {
+                change(&mut self.session.lock().unwrap());
+                Ok(())
+            }
         }
     }
 }
@@ -193,18 +237,16 @@ pub struct Since {
 /// Which code of which vault may run. Code that is not here does not run.
 #[derive(Debug, Clone, Default)]
 pub struct CodeTrust {
-    /// `None` keeps the answers for this session only.
-    store: Option<JsonStore>,
-    session: Arc<std::sync::Mutex<CodeGrants>>,
+    grants: Answers<CodeGrants>,
     /// Goes up when the answers that were read before count no more.
     epoch: Arc<AtomicU64>,
 }
 
 impl CodeTrust {
+    /// With no `path` the answers are for this session only.
     pub fn new(path: Option<PathBuf>) -> Self {
         Self {
-            store: path.map(|path| JsonStore { path }),
-            session: Arc::default(),
+            grants: Answers::new(path),
             epoch: Arc::default(),
         }
     }
@@ -235,10 +277,7 @@ impl CodeTrust {
     }
 
     fn grant(&self, key: &str) -> Result<Option<CodeGrant>, ExtError> {
-        match &self.store {
-            Some(store) => Ok(store.load::<CodeGrants>()?.remove(key)),
-            None => Ok(self.session.lock().unwrap().get(key).cloned()),
-        }
+        Ok(self.grants.load()?.remove(key))
     }
 
     /// Allows the version `code`.
@@ -320,7 +359,7 @@ impl CodeTrust {
         change: impl FnOnce(&mut CodeGrant),
     ) -> Result<(), ExtError> {
         let key = vault_key(vault_root)?;
-        let edit = |grants: &mut CodeGrants| {
+        self.grants.update(|grants| {
             let before = grants.get(&key).cloned().unwrap_or_default();
             let mut grant = before.clone();
             change(&mut grant);
@@ -333,14 +372,7 @@ impl CodeTrust {
                 grants.insert(key, grant);
             }
             true
-        };
-        match &self.store {
-            Some(store) => store.update(edit),
-            None => {
-                edit(&mut self.session.lock().unwrap());
-                Ok(())
-            }
-        }
+        })
     }
 }
 

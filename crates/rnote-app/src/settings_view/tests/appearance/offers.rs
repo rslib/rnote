@@ -557,6 +557,17 @@ fn a_line_that_comes_under_the_pointer_takes_no_second_click(cx: &mut TestAppCon
     click(d.w, "offer-discard", cx);
     assert!(answers.lock().unwrap().is_empty(), "it moved");
     settle(&d, cx);
+    let run = rnote_client::script::CommandAsk {
+        program: "/bin/echo".into(),
+        args: Vec::new(),
+        folder: "/".into(),
+        by_user: false,
+    };
+    ws.update(cx, |w, cx| w.take_command(Some(run), cx));
+    click(d.w, "offer-discard", cx);
+    let none = answers.lock().unwrap().is_empty();
+    assert!(none, "a command asks over it");
+    settle(&d, cx);
     click(d.w, "offer-discard", cx);
     answered(&d, &answers, &[(1, "discarded")], cx);
 }

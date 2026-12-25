@@ -973,13 +973,13 @@ async fn user_error_containing_timed_out_is_not_classified_as_timeout() {
         fn ui_notice(&self, _window: u64, _: String) -> HostFuture<'_, ()> {
             Box::pin(async { Ok(()) })
         }
-        fn storage_get(&self, _: String) -> HostFuture<'_, Option<Value>> {
+        fn storage_get(&self, _mixed: bool, _: String) -> HostFuture<'_, Option<Value>> {
             Box::pin(async { Ok(None) })
         }
-        fn storage_set(&self, _: String, _: Value) -> HostFuture<'_, ()> {
+        fn storage_set(&self, _mixed: bool, _: String, _: Value) -> HostFuture<'_, ()> {
             Box::pin(async { Ok(()) })
         }
-        fn storage_delete(&self, _: String) -> HostFuture<'_, ()> {
+        fn storage_delete(&self, _mixed: bool, _: String) -> HostFuture<'_, ()> {
             Box::pin(async { Ok(()) })
         }
     }
@@ -1138,13 +1138,18 @@ impl ExtHost for SlowWriteHost {
     fn ui_notice(&self, _window: u64, _message: String) -> HostFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
-    fn storage_get(&self, _key: String) -> HostFuture<'_, Option<serde_json::Value>> {
+    fn storage_get(&self, _mixed: bool, _key: String) -> HostFuture<'_, Option<serde_json::Value>> {
         Box::pin(async { Ok(None) })
     }
-    fn storage_set(&self, _key: String, _value: serde_json::Value) -> HostFuture<'_, ()> {
+    fn storage_set(
+        &self,
+        _mixed: bool,
+        _key: String,
+        _value: serde_json::Value,
+    ) -> HostFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
-    fn storage_delete(&self, _key: String) -> HostFuture<'_, ()> {
+    fn storage_delete(&self, _mixed: bool, _key: String) -> HostFuture<'_, ()> {
         Box::pin(async { Ok(()) })
     }
 }
