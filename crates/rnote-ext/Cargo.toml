@@ -15,6 +15,7 @@ rquickjs = { version = "0.14", features = ["futures", "loader", "array-buffer", 
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net", "io-util", "io-std"] }
+zstd = "0.14.5"
 
 [dev-dependencies]
 tempfile = "3.27.0"

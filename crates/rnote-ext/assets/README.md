@@ -7,41 +7,17 @@
 - `views.mjs`: `flamegraph` and `sunburst`, made from `partition`, `rect` and `state`.
 - `canvas.mjs`: the script side of canvas blocks: their fibers and `canvas.plot`.
 - `rnote.d.ts`: TypeScript declarations for `"rnote"`.
+- `effect.d.ts.zst`: TypeScript declarations for `"effect"`, only of what `effect-entry.js` exports.
 
-## Rebuilding `effect.mjs`
+## Rebuilding the Effect files
 
-Write `entry.js` in an empty directory:
-
-```js
-export {
-  Cause,
-  Context,
-  Data,
-  Deferred,
-  Duration,
-  Effect,
-  Exit,
-  Fiber,
-  Layer,
-  Option,
-  Queue,
-  Ref,
-  Result,
-  Schedule,
-  Scheduler,
-  Scope,
-  Stream,
-  SubscriptionRef,
-  flow,
-  pipe,
-} from "effect";
-```
-
-Then install and bundle:
+Copy `effect-entry.js` and `effect-types.mjs` to an empty directory. Then install and build:
 
 ```sh
-npm install effect@4.2.2 esbuild@0.28.2
-npx esbuild entry.js --bundle --minify --format=esm --target=es2022 --outfile=effect.mjs
+npm install effect@4.2.2 esbuild@0.28.2 typescript@5.9
+npx esbuild effect-entry.js --bundle --minify --format=esm --target=es2022 --outfile=effect.mjs
+node effect-types.mjs
+zstd --ultra -22 effect.d.ts
 ```
 
 Current pinned artifact: `effect@4.2.2` (224,595 bytes), built with `esbuild 0.28.2`.

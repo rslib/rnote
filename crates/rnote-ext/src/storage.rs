@@ -11,6 +11,9 @@ use rnote_client::script::ExtError;
 use serde_json::{Map, Value};
 use tokio::sync::Mutex;
 
+#[cfg(unix)]
+use crate::discover::ensure_gitignore;
+
 pub(crate) const EXT_STATE_FILE: &str = "ext-state.json";
 const EXT_STATE_LOCK_FILE: &str = "ext-state.json.lock";
 const MAX_STORAGE_KEY_BYTES: usize = 256;
@@ -200,6 +203,7 @@ impl ExtStorage {
                 }
                 map.insert(key, value);
                 let bytes = serialize_storage_map(&map)?;
+                ensure_gitignore(&dir_fd)?;
                 write_file_atomic_in_dir(&dir_fd, EXT_STATE_FILE, "ext-state", &bytes)
             }
             #[cfg(not(unix))]
