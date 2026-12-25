@@ -47,6 +47,41 @@ pub fn openat_nofollow(
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// Opens the regular file `rel` inside `root` for reading without following a
+/// symlink at any step, so a link swapped in after the walk cannot lead outside the vault.
+#[cfg(unix)]
+pub fn open_in_vault(root: &Path, rel: &str) -> io::Result<File> {
+    let bad = || io::Error::new(io::ErrorKind::InvalidInput, "bad vault path");
+    if rel.is_empty() {
+        return Err(bad());
+    }
+    let mut dir = std::os::fd::OwnedFd::from(File::open(root)?);
+    let mut parts = rel.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(bad());
+        }
+        if parts.peek().is_some() {
+            dir = openat_nofollow(&dir, part, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+            continue;
+        }
+        let file = File::from(openat_nofollow(
+            &dir,
+            part,
+            libc::O_RDONLY | libc::O_NONBLOCK,
+            0,
+        )?);
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        return Ok(file);
+    }
+    Err(bad())
+}
+
 #[cfg(unix)]
 pub fn is_symlink_in_dir(dir: &std::os::fd::OwnedFd, name: &str) -> io::Result<bool> {
     use std::os::fd::AsRawFd;
@@ -326,4 +361,36 @@ pub fn default_config_dir() -> Option<PathBuf> {
         }
     };
     Some(base.join("rnote"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn open_in_vault_takes_a_name_of_255_letters() {
+        let d = tempfile::tempdir().unwrap();
+        let name = "\u{6f22}".repeat(255);
+        fs::write(d.path().join(&name), "a").unwrap();
+        assert!(open_in_vault(d.path(), &name).is_ok());
+    }
+
+    #[test]
+    fn open_in_vault_refuses_symlinks() {
+        let d = tempfile::tempdir().unwrap();
+        let out = tempfile::tempdir().unwrap();
+        fs::write(out.path().join("secret.md"), "s").unwrap();
+        fs::create_dir(d.path().join("f")).unwrap();
+        fs::write(d.path().join("f/a.md"), "a").unwrap();
+        std::os::unix::fs::symlink(out.path().join("secret.md"), d.path().join("l.md")).unwrap();
+        std::os::unix::fs::symlink(out.path(), d.path().join("ld")).unwrap();
+        let mut s = String::new();
+        io::Read::read_to_string(&mut open_in_vault(d.path(), "f/a.md").unwrap(), &mut s).unwrap();
+        assert_eq!(s, "a");
+        assert!(open_in_vault(d.path(), "l.md").is_err());
+        assert!(open_in_vault(d.path(), "ld/secret.md").is_err());
+        assert!(open_in_vault(d.path(), "f").is_err());
+        assert!(open_in_vault(d.path(), "../x").is_err());
+    }
 }

@@ -3,11 +3,10 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 #[cfg(target_os = "macos")]
 use std::os::fd::AsRawFd;
-use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use rnote_client::safe_fs::openat_nofollow;
+pub use rnote_client::safe_fs::open_in_vault;
 
 /// Makes a rename or unlink inside `dir` durable.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -79,40 +78,6 @@ pub fn rename_synced(from: &Path, to: &Path, noreplace: bool) -> io::Result<()> 
     Ok(())
 }
 
-/// Opens the regular file `rel` inside `root` for reading without following a
-/// symlink at any step, so a link swapped in after the walk cannot lead outside the vault.
-pub fn open_in_vault(root: &Path, rel: &str) -> io::Result<File> {
-    let bad = || io::Error::new(io::ErrorKind::InvalidInput, "bad vault path");
-    if rel.is_empty() {
-        return Err(bad());
-    }
-    let mut dir = OwnedFd::from(File::open(root)?);
-    let mut parts = rel.split('/').peekable();
-    while let Some(part) = parts.next() {
-        if part.is_empty() || part == "." || part == ".." {
-            return Err(bad());
-        }
-        if parts.peek().is_some() {
-            dir = openat_nofollow(&dir, part, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
-            continue;
-        }
-        let file = File::from(openat_nofollow(
-            &dir,
-            part,
-            libc::O_RDONLY | libc::O_NONBLOCK,
-            0,
-        )?);
-        if !file.metadata()?.is_file() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "not a regular file",
-            ));
-        }
-        return Ok(file);
-    }
-    Err(bad())
-}
-
 /// True when the kernel names the open file `name`. On a case-insensitive disk an
 /// open of `note.md` finds `Note.md`. `false` can also mean a hard link under
 /// another name, so callers fall back to the folder listing.
@@ -175,23 +140,5 @@ mod tests {
         fs::remove_file(&b).unwrap();
         rename_synced(&a, &b, true).unwrap();
         assert_eq!(fs::read_to_string(&b).unwrap(), "a");
-    }
-
-    #[test]
-    fn open_in_vault_refuses_symlinks() {
-        let d = tempfile::tempdir().unwrap();
-        let out = tempfile::tempdir().unwrap();
-        fs::write(out.path().join("secret.md"), "s").unwrap();
-        fs::create_dir(d.path().join("f")).unwrap();
-        fs::write(d.path().join("f/a.md"), "a").unwrap();
-        std::os::unix::fs::symlink(out.path().join("secret.md"), d.path().join("l.md")).unwrap();
-        std::os::unix::fs::symlink(out.path(), d.path().join("ld")).unwrap();
-        let mut s = String::new();
-        io::Read::read_to_string(&mut open_in_vault(d.path(), "f/a.md").unwrap(), &mut s).unwrap();
-        assert_eq!(s, "a");
-        assert!(open_in_vault(d.path(), "l.md").is_err());
-        assert!(open_in_vault(d.path(), "ld/secret.md").is_err());
-        assert!(open_in_vault(d.path(), "f").is_err());
-        assert!(open_in_vault(d.path(), "../x").is_err());
     }
 }
