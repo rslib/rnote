@@ -4465,7 +4465,7 @@ fn restore_secret_requires_the_old_password_and_writes_fresh_armor(cx: &mut Test
     draw(d.w, cx);
     for pass in ["after", "before"] {
         let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
-        vcx.simulate_keystrokes("cmd-a");
+        vcx.simulate_keystrokes("secondary-a");
         vcx.simulate_input(pass);
         vcx.simulate_keystrokes("enter");
         draw(d.w, cx);
