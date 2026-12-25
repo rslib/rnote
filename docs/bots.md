@@ -54,7 +54,7 @@ These changes wait for you alone.
 - A change that the bot itself asks for.
 - A change with a second question that is for you or for another bot.
 - A rename or a delete, unless an `allow` covers it.
-  Write `allow("path:Inbox/", "delete")` next to the rule, and the bot decides.
+  With `yield* allow("path:Finance/", "delete");` in the config and `allow` in its import, the bot decides about a delete there.
 - A change that waits because you type at that place.
 
 ## Let a bot change the rules
@@ -74,6 +74,7 @@ export default config(function* () {
     for (const line of list.split("\n")) {
       if (!line.startsWith("- ")) continue;
       const folder = line.slice(2).trim();
+      if (!folder) continue;
       for (const file of [before, after]) {
         if (file?.path.startsWith(folder)) yield* deny(`${folder} is closed.`);
       }
@@ -91,6 +92,7 @@ When the note is gone, the rule fails and every change is refused.
 | Case | What happens |
 |---|---|
 | The note changes before the bot answers | The bot gets a conflict, and the change is in `reviews_list` again as it is now. |
+| Someone else changes the same lines first | The change no longer fits, and each yes is a conflict. The bot says no, and the agent asks again. |
 | You lose a key | `rnote bots add` with the same name makes a new key and ends the old one. |
 | A bot must stop | `rnote bots remove` ends its key. The name stays blocked, so no other agent takes it. |
 | A program runs as your user, with a shell | The key does not stop it. It can edit your files or act as the app. Run it as another user or in a sandbox. |

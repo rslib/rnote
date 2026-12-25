@@ -984,6 +984,8 @@ fn change_line(
 /// Sends one `Event` line for each final change record that the stream's agent
 /// may read, until the client leaves or the vault closes.
 async fn stream_events(
+    engine: &Engine,
+    key: Option<&Hash>,
     st: Stream,
     reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     w: &mut tokio::net::unix::OwnedWriteHalf,
@@ -998,6 +1000,11 @@ async fn stream_events(
         mut agents,
     } = st;
     let agent_stream = agent.is_some();
+    // A key that ended also ends the stream that it opened.
+    let known = || match &agent {
+        Some(a) => engine.bots.check(a, key).is_ok(),
+        None => true,
+    };
     let who = who(&agent, None);
     let mut line = Vec::new();
     let mut sink = [0u8; 64];
@@ -1069,6 +1076,9 @@ async fn stream_events(
                 }
                 continue;
             }
+        }
+        if !known() {
+            break;
         }
         // A client that stops reading must not hold a closed vault open.
         tokio::select! {
@@ -1175,7 +1185,7 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
             engine.shutdown.notify_one();
         }
         if let Some(st) = stream {
-            stream_events(st, &mut reader, &mut w).await;
+            stream_events(&engine, key.as_ref(), st, &mut reader, &mut w).await;
             break;
         }
     }

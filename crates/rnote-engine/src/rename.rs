@@ -202,8 +202,9 @@ impl Vault {
             // With no ruling yet, the links go on, so one round judges all of it.
             if let Some(ruling) = j.ruling(ChangeAction::Rename, Some(from), Some(to)) {
                 let act = SuggestedAct::Rename { to: new.into() };
-                // The owner agrees to the names, so the text can change until then.
-                let base = None;
+                // The owner agrees to the names, so the text can change until then. A bot
+                // agrees to the text too.
+                let base = Some(cur.hash);
                 let (path, text) = (old, "");
                 let card = Card {
                     act,

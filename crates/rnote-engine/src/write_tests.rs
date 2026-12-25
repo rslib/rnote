@@ -1146,6 +1146,22 @@ fn the_yes_of_a_bot_holds_for_what_it_saw() {
     let s = ask("uno");
     t.v.accept_suggestion(s.id, &reviewer()).unwrap();
     assert_eq!(t.text("a.md"), "uno\n\n\ndue\n");
+
+    rule(&t, |change| Verdict {
+        allowed: true,
+        ask: match change.action {
+            ChangeAction::Rename => asks_bot("Public?").ask,
+            _ => Vec::new(),
+        },
+        ..Default::default()
+    });
+    let rename = suggested(t.v.rename_or_suggest("a.md", "Public/a.md", &agent()));
+    t.v.edit("a.md", t.h("a.md"), "uno", "secret", &agent())
+        .unwrap();
+    let shown = conflict(rename.id);
+    assert!(t.path("a.md").exists());
+    t.v.accept_suggestion(shown.id, &reviewer()).unwrap();
+    assert_eq!(t.text("Public/a.md"), "secret\n\n\ndue\n");
 }
 
 #[test]

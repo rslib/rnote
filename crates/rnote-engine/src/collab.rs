@@ -435,20 +435,6 @@ impl Vault {
             crate::write::merge_three_way(base_text, cur_text, &s.text)
                 .map_err(|why| Error::Conflict(format!("{}: {why}", s.path)))?
         };
-        if by.is_some() && text != s.text {
-            self.snap(&cur.bytes)?;
-            let card = Card {
-                act: SuggestedAct::Edit,
-                path: &s.path,
-                base: Some(cur.hash),
-                text: &text,
-            };
-            self.renew_suggestion(s, card, s.why.clone());
-            return Err(Error::Conflict(format!(
-                "{}: the note changed after the agent asked; look at the change again",
-                s.path
-            )));
-        }
         let answer = Answer::Given { card: s, by };
         self.suggest_edit(j, &s.path, &cur, &text, author, answer)?;
         let bytes = text.as_bytes();

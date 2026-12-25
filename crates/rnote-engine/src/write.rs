@@ -694,6 +694,17 @@ impl Vault {
                 Err(Error::NeedsApproval(what.collect::<Vec<_>>().join(": ")))
             }
             Answer::Later => self.queue_suggestion(card, who, why, false).map(Some),
+            // The yes of a bot is for the file as the bot saw it.
+            Answer::Given {
+                card: shown,
+                by: Some(_),
+            } if shown.base != card.base.map(|b| b.to_string()).unwrap_or_default() => {
+                self.renew_suggestion(shown, card, why);
+                Err(conflict(
+                    &shown.path,
+                    "the file changed after the agent asked; look at the change again",
+                ))
+            }
             Answer::Given { card: shown, by }
                 if why.iter().all(|w| shown.why.contains(w))
                     && by.is_none_or(|bot| asks_only(&why, bot)) =>

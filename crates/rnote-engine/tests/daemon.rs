@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use rnote_client::trust::CodeTrust;
+use rnote_client::trust::{BotKeys, CodeTrust};
 use rnote_engine::client::{CallError, Client, Subscription};
 use rnote_engine::proto::{ChangeRecord, ErrorKind, Event, Op, PROTOCOL_VERSION, UiAction};
 use serde_json::Value;
@@ -1992,6 +1992,31 @@ async fn the_rules_judge_an_agent_with_no_window_open() {
     assert!(call(&mut c, vault, Some("bot"), good).await["record"].is_i64());
     // No rule binds the app.
     assert!(call(&mut c, vault, None, bad).await["record"].is_i64());
+}
+
+#[tokio::test]
+async fn the_stream_of_a_bot_ends_with_its_key() {
+    let d = Dirs::new();
+    let keys = BotKeys::new(Some(d.data.path().join("config/rnote/bots.json")));
+    let key = Some(keys.add("review-bot").unwrap());
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    let mut bot = Client::connect_to(&e.sock).await.unwrap();
+    call(&mut bot, None, Some("review-bot"), Op::Hello { key }).await;
+    let mut events = bot.subscribe(&name, Some("review-bot")).await.unwrap();
+    let create = |path: &str| Op::Create {
+        path: path.into(),
+        text: "x\n".into(),
+        reason: None,
+    };
+    call(&mut c, vault, None, create("n.md")).await;
+    assert_eq!(next_change(&mut events, 5).await.path, "n.md");
+    keys.block("review-bot").unwrap();
+    call(&mut c, vault, None, create("m.md")).await;
+    let end = tokio::time::timeout(WAIT, events.next()).await.unwrap();
+    assert!(end.unwrap().is_none());
 }
 
 #[tokio::test]
