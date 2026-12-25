@@ -356,7 +356,7 @@ async fn stamps_set_properties_and_each_sees_the_one_before() {
     .unwrap();
     assert_eq!(
         stamped(&rt, None, "Body\n").await.unwrap().unwrap(),
-        "---\nn: 23\npeople: Ada\nseen: [1, true, x]\n---\nBody\n"
+        "---\npeople: Ada\nn: 23\nseen: [1, true, x]\n---\nBody\n"
     );
     assert_eq!(stamped(&rt, Some("old"), "Body\n").await.unwrap(), None);
 }
