@@ -9,9 +9,9 @@ Names, sizes, save times and hints stay visible.
 
 ## Turn on secret notes
 
-Press Cmd+, to open `.rnote/config.ts`.
-Add `encryption` to the import and `yield* encryption()` inside your config.
-For an empty config, use this example.
+Turn on **Secret notes** in the settings (Cmd+,).
+Or add `encryption` to the import of `.rnote/config.ts` and `yield* encryption()` inside your config.
+An empty config needs this.
 
 ```ts
 import { config, encryption } from "rnote"
@@ -22,9 +22,9 @@ export default config(function* () {
 ```
 
 The default idle lock is five minutes.
-Use `yield* encryption({ lockAfter: "10 minutes" })` to change it.
+Change it with **Lock after** or `yield* encryption({ lockAfter: "10 minutes" })`.
 The minimum is one minute.
-Existing notes still open without this setting.
+Existing notes open without this setting.
 
 ## Make a note
 

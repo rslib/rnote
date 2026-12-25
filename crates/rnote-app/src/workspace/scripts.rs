@@ -1,7 +1,7 @@
 //! The window's side of the vault's scripts: the connection to the script program, the answers
 //! about which code may run and the canvas blocks.
 
-use rnote_client::script::{ScriptEvent, ScriptState, ToScript};
+use rnote_client::script::{KeyBindingSpec, ScriptEvent, ScriptState, ToScript};
 
 use super::*;
 use crate::editor::canvas::CanvasRuntime;
@@ -18,6 +18,26 @@ pub(super) fn trust(_root: &std::path::Path, _cx: &mut App) -> (CodeTrust, Optio
 
 #[cfg(test)]
 pub(super) use in_process::trust;
+
+/// What the loaded scripts gave, for the settings.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ScriptFacts {
+    /// The rest is what the files give now. False when the last load failed or none ran.
+    pub loaded: bool,
+    /// Why the last load failed.
+    pub problem: Option<String>,
+    pub config: VaultConfig,
+    pub daily_by_code: bool,
+    pub attachments_by_code: bool,
+    /// The folders that agents cannot see.
+    pub hidden: Vec<String>,
+    pub keys: Vec<KeyBindingSpec>,
+    pub commands: Vec<String>,
+    /// The scripts of the vault wait for the answer of the user.
+    pub waits: bool,
+    /// The vault has scripts that may run.
+    pub runs: bool,
+}
 
 impl Workspace {
     /// Connects to the scripts of the vault, once the engine knows its name. `again` also
@@ -49,6 +69,7 @@ impl Workspace {
         self.ext.code_read = false;
         self.ext.down = None;
         self.ext.script = None;
+        self.ext.loaded = false;
         self.ext.link = Some(cx.spawn(async move |this, cx| {
             let _watch = watch;
             while let Some(told) = feed.recv().await {
@@ -133,6 +154,7 @@ impl Workspace {
                 self.ext.load = None;
                 self.ext.code = None;
                 self.ext.code_read = false;
+                self.ext.loaded = false;
                 self.stop_canvases();
                 self.ext.ready.send_replace(false);
             }
@@ -141,16 +163,24 @@ impl Workspace {
                 self.ext.load = None;
                 self.ext.waiting_code = None;
                 self.clear_ext(cx);
-                self.set_notice(format!("Scripts do not run: {why}"), cx);
+                let problem = format!("Scripts do not run: {why}");
+                self.set_notice(problem.clone(), cx);
                 self.ext.down = Some(why);
                 self.ext.code_read = false;
+                self.ext.loaded = false;
                 self.take_code(None, cx);
                 self.ext.ready.send_replace(true);
+                let problem = Some(problem);
+                self.ext.problem = problem.clone();
+                cx.emit(WorkspaceEvent::Scripts { problem });
             }
         }
     }
 
     fn on_script_state(&mut self, state: ScriptState, cx: &mut Context<Self>) {
+        self.ext.loaded = !state.failed;
+        let problem = state.notice.clone().filter(|_| state.failed);
+        self.ext.problem = problem.clone();
         if let Some(notice) = state.notice {
             self.set_notice(notice, cx);
         }
@@ -167,6 +197,7 @@ impl Workspace {
             }
         }
         self.ext.ready.send_replace(true);
+        cx.emit(WorkspaceEvent::Scripts { problem });
     }
 
     fn clear_ext(&mut self, cx: &mut Context<Self>) {
@@ -202,6 +233,38 @@ impl Workspace {
         cx.notify();
     }
 
+    pub fn script_facts(&self, cx: &App) -> ScriptFacts {
+        let manifest = &self.ext_manifest;
+        ScriptFacts {
+            loaded: self.ext.loaded,
+            problem: self.ext.problem.clone(),
+            config: self.vault.read(cx).config.clone(),
+            daily_by_code: manifest.has_daily_note,
+            attachments_by_code: manifest.has_attachments_dir,
+            hidden: manifest.rules.hide.clone(),
+            keys: manifest.keys.clone(),
+            commands: manifest.commands.clone(),
+            waits: self.ext.waiting_code.is_some(),
+            runs: self.ext.code.is_some(),
+        }
+    }
+
+    /// The connection to the scripts, or why there is none.
+    pub fn script(&self) -> Result<Script, String> {
+        match (&self.ext.script, &self.ext.down) {
+            (Some(script), _) => Ok(script.clone()),
+            (None, Some(why)) => Err(format!("Scripts do not run: {why}")),
+            (None, None) => {
+                Err("The scripts of this vault are not ready yet. Try it again.".into())
+            }
+        }
+    }
+
+    /// What says which scripts of the vault may run and if they may use the network.
+    pub fn trust_stores(&self) -> (CodeTrust, Option<TrustStore>) {
+        (self.ext.code_trust.clone(), self.ext.trust_store.clone())
+    }
+
     /// True once the scripts of the vault registered something.
     #[cfg(test)]
     pub fn has_extensions(&self) -> bool {
@@ -215,16 +278,17 @@ impl Workspace {
         store.is_some_and(|store| store.is_trusted(&root))
     }
 
-    /// Lets the scripts of this vault use the network (`Http`).
-    pub fn trust_vault_network(&mut self, cx: &mut Context<Self>) {
+    /// Lets the scripts of this vault use the network (`Http`). False when the answer is not
+    /// saved.
+    pub fn trust_vault_network(&mut self, cx: &mut Context<Self>) -> bool {
         let done = "Network access (Http) enabled for this vault.";
-        self.set_network(TrustStore::trust, done, cx);
+        self.set_network(TrustStore::trust, done, cx)
     }
 
     /// Takes the network (`Http`) away from the scripts of this vault.
-    pub fn untrust_vault_network(&mut self, cx: &mut Context<Self>) {
+    pub fn untrust_vault_network(&mut self, cx: &mut Context<Self>) -> bool {
         let done = "Network access (Http) disabled for this vault.";
-        self.set_network(TrustStore::untrust, done, cx);
+        self.set_network(TrustStore::untrust, done, cx)
     }
 
     fn set_network(
@@ -232,17 +296,19 @@ impl Workspace {
         change: impl FnOnce(&TrustStore, &std::path::Path) -> Result<(), ExtError>,
         done: &str,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let root = self.vault_root(cx);
         let saved = match &self.ext.trust_store {
             // The script program reads the file for each request.
             Some(store) => change(store, &root),
             None => Err(ExtError::Io("there is no config folder".into())),
         };
+        let is_saved = saved.is_ok();
         match saved {
             Ok(()) => self.set_notice(done.into(), cx),
             Err(e) => self.set_notice(format!("Could not save the answer: {e}"), cx),
         }
+        is_saved
     }
 
     #[cfg(test)]
@@ -263,14 +329,16 @@ impl Workspace {
     }
 
     /// Stops the vault's scripts until the user allows them again.
-    pub fn revoke_vault_code(&mut self, cx: &mut Context<Self>) {
+    pub fn revoke_vault_code(&mut self, cx: &mut Context<Self>) -> bool {
         let root = self.vault_root(cx);
         self.each_window(cx, |w, _| w.ext.code_trust.end_epoch());
         let saved = self.ext.code_trust.revoke(&root);
-        if saved.is_ok() {
+        let is_saved = saved.is_ok();
+        if is_saved {
             self.each_window(cx, Self::forget_code);
         }
         self.after_code_answer(saved, "This vault's scripts no longer run.", true, cx);
+        is_saved
     }
 
     fn forget_code(&mut self, cx: &mut Context<Self>) {

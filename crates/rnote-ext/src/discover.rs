@@ -11,21 +11,19 @@ use rnote_client::safe_fs::{
     read_file_capped_in_dir, read_nested_file_capped_in_dir, read_regular_file_capped,
     write_file_atomic_in_dir,
 };
-use rnote_client::script::{ExtError, validate_vault_path};
+use rnote_client::script::{EXT_CONFIG_FILE, ExtError, MAX_MODULE_BYTES, validate_vault_path};
 use rnote_core::Hash;
 use serde::Deserialize;
 
 use crate::runtime::{ModuleFiles, ModuleSource, RNOTE_DTS};
 
 pub(crate) const EXTENSIONS_DIR: &str = "extensions";
-pub(crate) const EXT_CONFIG_FILE: &str = "config.ts";
 pub(crate) const MANIFEST_FILE: &str = "manifest.json";
 pub(crate) const RNOTE_DTS_FILE: &str = "rnote.d.ts";
 pub(crate) const EFFECT_DTS_FILE: &str = "effect.d.ts";
 pub(crate) const TSCONFIG_FILE: &str = "tsconfig.json";
 pub(crate) const GITIGNORE_FILE: &str = ".gitignore";
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
-pub(crate) const MAX_MODULE_BYTES: usize = 1024 * 1024;
 const MAX_TYPES_BYTES: usize = 4 * 1024 * 1024;
 /// The types of what `import ... from "effect"` gives.
 const EFFECT_DTS: &[u8] = include_bytes!("../assets/effect.d.ts.zst");

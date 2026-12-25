@@ -19,8 +19,8 @@ use tokio::sync::oneshot;
 
 use rnote_client::script::{
     AllowRule, DailyNoteSpec, EverySpec, ExtError, ExtManifest, HttpRequest, LogEntry,
-    PointerEvent, Proposal, ProposedFile, Saved, SurfaceKind, ThemeInput, UiNode, Verdict,
-    WorkspaceAction, theme::ThemeCall,
+    MAX_MODULE_BYTES, PointerEvent, Proposal, ProposedFile, Saved, SurfaceKind, ThemeInput, UiNode,
+    Verdict, WorkspaceAction, theme::ThemeCall,
 };
 
 use crate::host::ExtHost;
@@ -37,7 +37,6 @@ pub const RNOTE_DTS: &str = include_str!("../assets/rnote.d.ts");
 
 pub(crate) const JS_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
 pub(crate) const JS_STACK_LIMIT: usize = 512 * 1024;
-const MAX_MODULE_BYTES: usize = 1024 * 1024;
 const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(2);
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(5);
 const TIMEOUT_GRACE: Duration = Duration::from_millis(250);

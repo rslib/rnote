@@ -22,6 +22,7 @@ mod pdf_view;
 mod peek;
 mod rules_check;
 pub mod secret;
+mod settings_view;
 mod shell;
 mod shot;
 mod sidebar;

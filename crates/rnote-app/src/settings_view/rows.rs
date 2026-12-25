@@ -1,0 +1,562 @@
+//! The rows of the settings: what each one says and what its control does.
+
+use gpui_kit::{App, SharedString};
+use rnote_client::script::ConfigScope;
+use rnote_client::script::config_edit::{Call, Current, Found};
+use rnote_client::script::settings::{
+    ATTACHMENTS, ENCRYPTION, HIDE, Kind, LOCK_AFTER, Page, SETTINGS, Setting, setting,
+};
+use serde_json::{Map, Value};
+
+use super::SettingsView;
+use super::files::ConfigText;
+use crate::actions::key_list;
+use crate::sidebar::agent_name;
+
+/// One child of the page, so the scroll can find it.
+pub(super) enum Item {
+    Title(SharedString),
+    /// The scripts of the vault wait for an answer.
+    Waits,
+    /// A file cannot be read or changed.
+    Problem(SharedString),
+    Row(Row),
+    /// The search found nothing.
+    Nothing(SharedString),
+}
+
+pub(super) struct Row {
+    /// The path of the setting, or a name that no other row has.
+    pub id: &'static str,
+    pub name: SharedString,
+    pub help: SharedString,
+    pub changed: bool,
+    /// The setting that Reset takes out.
+    pub reset: Option<&'static Setting>,
+    pub control: Control,
+    pub first: bool,
+    pub last: bool,
+}
+
+pub(super) enum Control {
+    Switch {
+        on: bool,
+        act: Act,
+    },
+    Field(&'static Setting),
+    Choice {
+        setting: &'static Setting,
+        value: SharedString,
+        values: Vec<SharedString>,
+    },
+    Button(SharedString, Act),
+    /// Quiet text that a click follows.
+    Link(SharedString, Act),
+    Text(SharedString),
+    Keys(Vec<SharedString>),
+    /// Text, then a button.
+    State(SharedString, SharedString, Act),
+    None,
+}
+
+#[derive(Clone)]
+pub(super) enum Act {
+    Set(&'static Setting, Option<Value>),
+    OpenFile(ConfigScope),
+    ShowAll,
+    ChangePassword,
+    Review,
+    StopScripts,
+    Internet(bool),
+    Docs,
+}
+
+/// The value of a setting in the scope that shows.
+pub(super) enum Shown {
+    Text {
+        text: String,
+        /// The file of the scope sets it.
+        own: bool,
+        /// The value without the file of the scope.
+        base: String,
+    },
+    /// Code gives it, in the file of the scope and in the line when it is known.
+    Code(ConfigScope, Option<usize>),
+}
+
+/// What one file says about a setting.
+enum Said {
+    Nothing,
+    Text(String),
+    Code(Option<usize>),
+}
+
+impl Row {
+    fn new(
+        id: &'static str,
+        name: impl Into<SharedString>,
+        help: impl Into<SharedString>,
+        control: Control,
+    ) -> Self {
+        Self {
+            id,
+            name: name.into(),
+            help: help.into(),
+            changed: false,
+            reset: None,
+            control,
+            first: false,
+            last: false,
+        }
+    }
+
+    pub fn has_control(&self) -> bool {
+        !matches!(
+            self.control,
+            Control::Text(_) | Control::Keys(_) | Control::None
+        )
+    }
+
+    /// The setting whose text field the row has.
+    pub fn field(&self) -> Option<&'static str> {
+        match self.control {
+            Control::Field(setting) => Some(setting.path),
+            _ => None,
+        }
+    }
+
+    pub fn choice(&self) -> Option<(&'static Setting, &[SharedString])> {
+        match &self.control {
+            Control::Choice {
+                setting, values, ..
+            } => Some((setting, values)),
+            _ => None,
+        }
+    }
+}
+
+impl SettingsView {
+    /// What the file of `scope` says, with the edits that are not written yet.
+    fn said(&self, scope: ConfigScope, setting: &Setting) -> Said {
+        let edits = self.edits.iter().rev();
+        let mut same = edits.filter(|e| e.scope == scope && e.setting.path == setting.path);
+        let current = match (same.next(), self.file(scope)) {
+            (Some(edit), _) => match &edit.value {
+                Some(value) => Current::Plain {
+                    value: value.clone(),
+                    line: 0,
+                },
+                None => Current::Unset,
+            },
+            (None, Some(file)) => match file.config.get(setting.path) {
+                Current::Unset if is_unclear(file) => return Said::Code(None),
+                current => current,
+            },
+            (None, None) => Current::Unset,
+        };
+        match current {
+            Current::Unset => Said::Nothing,
+            Current::Code { line } => Said::Code(Some(line)),
+            // The call alone turns this one on.
+            Current::Plain { .. } if setting.kind == Kind::Switch => Said::Text("on".into()),
+            Current::Plain { value, line } => match setting.show(&value) {
+                Some(text) => Said::Text(text),
+                None => Said::Code(Some(line)),
+            },
+        }
+    }
+
+    pub(super) fn shown(&self, setting: &Setting) -> Shown {
+        // A call of `encryption` in the vault takes the place of the one for all vaults.
+        let alone = setting.path == LOCK_AFTER && !matches!(self.encryption(), Said::Nothing);
+        let base = if self.scope == ConfigScope::Vault && !alone {
+            self.said(ConfigScope::Global, setting)
+        } else {
+            Said::Nothing
+        };
+        let (text, own, base) = match (self.said(self.scope, setting), base) {
+            (Said::Code(line), _) => return Shown::Code(self.scope, line),
+            (Said::Nothing, Said::Code(line)) => return Shown::Code(ConfigScope::Global, line),
+            (Said::Nothing, Said::Text(base)) => (base.clone(), false, base),
+            (Said::Nothing, Said::Nothing) => {
+                (setting.default.to_string(), false, setting.default.into())
+            }
+            (Said::Text(text), Said::Text(base)) => (text, true, base),
+            (Said::Text(text), _) => (text, true, setting.default.into()),
+        };
+        if self.agrees_with_facts(setting, &text) {
+            Shown::Text { text, own, base }
+        } else {
+            Shown::Code(self.scope, None)
+        }
+    }
+
+    /// The call of `encryption` in the scope that shows.
+    fn encryption(&self) -> Said {
+        let encryption = setting(ENCRYPTION).expect("it is in the list");
+        self.said(self.scope, encryption)
+    }
+
+    /// False when the scripts gave something else than the text of the files says, such as
+    /// the value of an extension.
+    fn agrees_with_facts(&self, setting: &Setting, text: &str) -> bool {
+        let known = self.scope == ConfigScope::Vault
+            && self.open.is_some()
+            && self.settled
+            && self.edits.is_empty()
+            && self.facts.loaded
+            && !self.facts.waits;
+        if !known {
+            return true;
+        }
+        let by_code = match setting.path {
+            ATTACHMENTS => self.facts.attachments_by_code,
+            path => path.starts_with("daily.") && self.facts.daily_by_code,
+        };
+        !by_code && setting.agrees(text, &self.facts.config)
+    }
+
+    /// Secret notes are on in the scope that shows, and if it is the other scope that says so.
+    fn secrets(&self) -> (bool, bool) {
+        let own = !matches!(self.encryption(), Said::Nothing);
+        let encryption = setting(ENCRYPTION).expect("it is in the list");
+        let all = self.scope == ConfigScope::Vault
+            && matches!(self.said(ConfigScope::Global, encryption), Said::Text(_));
+        (own || all, !own && all)
+    }
+
+    pub(super) fn make_items(&self, cx: &App) -> Vec<Item> {
+        let mut out = Vec::new();
+        if self.files.is_none() {
+            return out;
+        }
+        self.add_problems(&mut out);
+        let start = out.len();
+        for page in Page::ALL {
+            if !self.query.is_empty() || page == self.page {
+                self.add_page(page, &mut out, cx);
+            }
+        }
+        if out.len() == start {
+            let text = match self.query.is_empty() {
+                true => "Open a vault to see its scripts.".into(),
+                false => format!(
+                    "Nothing found for \"{}\"",
+                    self.search.read(cx).value().trim()
+                ),
+            };
+            out.push(Item::Nothing(text.into()));
+        }
+        out
+    }
+
+    fn add_problems(&self, out: &mut Vec<Item>) {
+        let of_file = |scope| {
+            let file = self.file(scope)?;
+            let refused = file.config.refused.as_ref().map(|why| &why.0);
+            file.text.as_ref().err().or(refused)
+        };
+        if let Some(why) = of_file(self.scope) {
+            out.push(Item::Problem(why.clone().into()));
+        }
+        if self.scope == ConfigScope::Vault {
+            if let Some(why) = of_file(ConfigScope::Global) {
+                out.push(Item::Problem(format!("All vaults: {why}").into()));
+            }
+            if out.is_empty()
+                && let Some(why) = &self.facts.problem
+            {
+                out.push(Item::Problem(why.clone().into()));
+            }
+        }
+        let by_scripts = self.page != Page::Scripts && self.page != Page::About;
+        if self.facts.waits && self.scope == ConfigScope::Vault && by_scripts {
+            out.push(Item::Waits);
+        }
+    }
+
+    fn add_page(&self, page: Page, out: &mut Vec<Item>, cx: &App) {
+        let settings = |section: &'static str| {
+            let of = SETTINGS
+                .iter()
+                .filter(move |s| s.page == page && s.section == section);
+            of.filter_map(|s| self.setting_row(s)).collect::<Vec<_>>()
+        };
+        match page {
+            Page::Notes => {
+                for section in ["Daily note", "Files"] {
+                    self.add_group(page, section, settings(section), out);
+                }
+            }
+            Page::Secret => {
+                self.add_group(page, "", settings(""), out);
+                if self.open.is_some() && self.facts.config.lock_after_ms.is_some() {
+                    let password = Row::new(
+                        "password",
+                        "Password",
+                        "Opens each secret note that has no password of its own.",
+                        Control::Button("Change...".into(), Act::ChangePassword),
+                    );
+                    self.add_group(page, "Main password", vec![password], out);
+                }
+            }
+            Page::Agents => {
+                if self.open.is_some() {
+                    self.add_group(page, "Connected now", self.agent_rows(), out);
+                }
+                let section = "What agents may do";
+                let mut rows = settings(section);
+                rows.push(self.rules_row());
+                self.add_group(page, section, rows, out);
+            }
+            Page::Keyboard => self.add_group(page, "", self.key_rows(cx), out),
+            Page::Scripts => {
+                if self.open.is_some() {
+                    self.add_group(page, "On this Mac", self.script_rows(), out);
+                }
+            }
+            Page::About => {
+                let about = Row::new(
+                    "about",
+                    concat!("rnote ", env!("CARGO_PKG_VERSION")),
+                    "A native app for Markdown notes.",
+                    Control::Button("Open the docs".into(), Act::Docs),
+                );
+                self.add_group(page, "", vec![about], out);
+            }
+        }
+    }
+
+    /// Adds the rows that the search finds, under their title.
+    fn add_group(
+        &self,
+        page: Page,
+        section: &'static str,
+        mut rows: Vec<Row>,
+        out: &mut Vec<Item>,
+    ) {
+        let query = self.query.as_str();
+        rows.retain(|row| {
+            let of_page = || {
+                [&row.name, &row.help]
+                    .iter()
+                    .any(|text| text.to_lowercase().contains(query))
+                    || section.to_lowercase().contains(query)
+                    || page.title().to_lowercase().contains(query)
+            };
+            query.is_empty()
+                || match setting(row.id) {
+                    Some(setting) => setting.matches(query),
+                    None => of_page(),
+                }
+        });
+        let Some(first) = rows.first_mut() else {
+            return;
+        };
+        first.first = true;
+        if let Some(last) = rows.last_mut() {
+            last.last = true;
+        }
+        let title = match (query.is_empty(), section) {
+            (true, "") => None,
+            (true, section) => Some(section.into()),
+            (false, "") => Some(page.title().into()),
+            (false, section) => Some(format!("{} / {section}", page.title()).into()),
+        };
+        out.extend(title.map(Item::Title));
+        out.extend(rows.into_iter().map(Item::Row));
+    }
+
+    /// `None` for a setting that means nothing now.
+    fn setting_row(&self, setting: &'static Setting) -> Option<Row> {
+        let row = |control| Row::new(setting.path, setting.name, setting.help, control);
+        if setting.path == HIDE {
+            return Some(self.hide_row(setting));
+        }
+        let (secrets, for_all) = self.secrets();
+        if setting.path == LOCK_AFTER && !secrets {
+            return None;
+        }
+        if setting.kind == Kind::Switch && for_all {
+            let link = Control::Link("On in All vaults".into(), Act::ShowAll);
+            return Some(row(link));
+        }
+        let (text, own, base) = match self.shown(setting) {
+            Shown::Text { text, own, base } => (text, own, base),
+            Shown::Code(scope, line) => return Some(row(self.code_link(scope, line))),
+        };
+        let control = match setting.kind {
+            Kind::Switch => {
+                let value = (!own).then(|| Value::Object(Map::new()));
+                return Some(row(Control::Switch {
+                    on: own,
+                    act: Act::Set(setting, value),
+                }));
+            }
+            Kind::Choice(all) => {
+                let mut values: Vec<SharedString> = all.iter().map(|v| (*v).into()).collect();
+                let value = SharedString::from(&text);
+                if !values.contains(&value) {
+                    values.insert(0, value.clone());
+                }
+                Control::Choice {
+                    setting,
+                    value,
+                    values,
+                }
+            }
+            Kind::Text { .. } | Kind::Folders => Control::Field(setting),
+        };
+        let changed = own && text != base;
+        Some(Row {
+            changed,
+            reset: changed.then_some(setting),
+            ..row(control)
+        })
+    }
+
+    fn code_link(&self, scope: ConfigScope, line: Option<usize>) -> Control {
+        let mut text = String::from("Set by code");
+        if scope != self.scope {
+            text.push_str(" in All vaults");
+        }
+        if let Some(line) = line {
+            text.push_str(&format!(", line {line}"));
+        }
+        Control::Link(text.into(), Act::OpenFile(scope))
+    }
+
+    /// The calls of the file of `scope` with one of these names.
+    fn calls<'a>(
+        &'a self,
+        scope: ConfigScope,
+        names: &'a [&str],
+    ) -> impl Iterator<Item = &'a Call> {
+        let file = self.file(scope).into_iter();
+        file.flat_map(|file| &file.config.calls)
+            .filter(|call| names.contains(&call.name.as_str()))
+    }
+
+    fn hide_row(&self, setting: &'static Setting) -> Row {
+        let vault = self.scope == ConfigScope::Vault;
+        let folders: Vec<String> =
+            if vault && self.settled && self.facts.loaded && !self.facts.waits {
+                self.facts.hidden.clone()
+            } else {
+                let own = self.calls(self.scope, &[HIDE]);
+                let all = vault.then(|| self.calls(ConfigScope::Global, &[HIDE]));
+                let texts = all.into_iter().flatten().chain(own).flat_map(|call| {
+                    let values = match &call.found {
+                        Found::Values(values) => values.as_slice(),
+                        _ => &[],
+                    };
+                    values.iter().filter_map(Value::as_str)
+                });
+                texts.map(|f| f.trim_matches('/').to_string()).collect()
+            };
+        let folders = folders.join(", ");
+        let mut own = self.calls(self.scope, &[HIDE]);
+        let by_code = match (own.next(), own.last()) {
+            (Some(_), Some(last)) => Some(last.line),
+            (Some(one), None) if !matches!(one.found, Found::Values(_)) => Some(one.line),
+            _ => None,
+        };
+        let (help, control) = match by_code {
+            Some(line) if folders.is_empty() => {
+                (setting.help.into(), self.code_link(self.scope, Some(line)))
+            }
+            Some(line) => (
+                format!("Agents cannot see {folders}."),
+                self.code_link(self.scope, Some(line)),
+            ),
+            None if folders.is_empty() => (setting.help.into(), Control::Text("None".into())),
+            None => (setting.help.into(), Control::Text(folders.into())),
+        };
+        Row::new(setting.path, setting.name, help, control)
+    }
+
+    fn rules_row(&self) -> Row {
+        let mut rules = self.calls(self.scope, &["allow", "check", "guard", "stamp"]);
+        let text = match (rules.next(), rules.count()) {
+            (None, _) => "No rules yet. Write one".to_string(),
+            (Some(one), 0) => format!("1 rule, line {}", one.line),
+            (Some(first), more) => format!("{} rules, line {}", more + 1, first.line),
+        };
+        Row::new(
+            "rules",
+            "Your rules",
+            "Checks that run before an agent changes a note.",
+            Control::Link(text.into(), Act::OpenFile(self.scope)),
+        )
+    }
+
+    fn agent_rows(&self) -> Vec<Row> {
+        if self.agents.is_empty() {
+            return vec![Row::new(
+                "agent",
+                "No agent",
+                "An agent shows here while it is connected to rnote.",
+                Control::None,
+            )];
+        }
+        let row = |name: &String| {
+            let help = "Reads and changes notes.";
+            Row::new("agent", agent_name(name), help, Control::None)
+        };
+        self.agents.iter().map(row).collect()
+    }
+
+    fn key_rows(&self, cx: &App) -> Vec<Row> {
+        let keys = key_list(&self.facts.commands, &self.facts.keys, cx);
+        let row = |key: crate::actions::KeyLine| {
+            let control = match key.keys.is_empty() {
+                true => Control::Text("No key".into()),
+                false => Control::Keys(key.keys),
+            };
+            Row {
+                changed: key.changed,
+                ..Row::new("key", key.name, "", control)
+            }
+        };
+        keys.into_iter().map(row).collect()
+    }
+
+    fn script_rows(&self) -> Vec<Row> {
+        let Some(files) = &self.files else {
+            return Vec::new();
+        };
+        let control = if self.facts.waits {
+            Control::State("Not allowed".into(), "Review...".into(), Act::Review)
+        } else if self.facts.runs {
+            let state = match files.always {
+                true => "Always allowed",
+                false => "Allowed",
+            };
+            Control::State(state.into(), "Stop".into(), Act::StopScripts)
+        } else {
+            Control::Text("No scripts".into())
+        };
+        vec![
+            Row::new(
+                "scripts",
+                "Scripts of this vault",
+                "They can read and change your notes.",
+                control,
+            ),
+            Row::new(
+                "internet",
+                "Internet",
+                "Lets the scripts of this vault use the internet.",
+                Control::Switch {
+                    on: files.network,
+                    act: Act::Internet(!files.network),
+                },
+            ),
+        ]
+    }
+}
+
+/// The file has settings that the reader cannot see.
+fn is_unclear(file: &ConfigText) -> bool {
+    file.text.is_err() || file.config.refused.is_some()
+}

@@ -1,0 +1,195 @@
+//! Reads the `config.ts` of a vault or of the user, and writes a changed one.
+
+use std::fs::{self, File};
+use std::io;
+use std::os::fd::OwnedFd;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+
+use super::types::ExtError;
+use super::wire::ConfigChange;
+use crate::safe_fs::{
+    open_rnote_dir_nofollow, openat_nofollow, read_file_capped_in_dir, replace_file_in_dir,
+};
+
+pub const EXT_CONFIG_FILE: &str = "config.ts";
+/// The largest script that loads.
+pub const MAX_MODULE_BYTES: usize = 1024 * 1024;
+/// Why a write is refused when the file is not what the change starts from.
+pub const CONFIG_CHANGED: &str =
+    "config.ts changed since rnote read it, so nothing was written. Try it again.";
+
+/// The text of the config of the vault at `root`. `None` when there is no file.
+pub fn read_vault_config(root: &Path) -> Result<Option<String>, String> {
+    match open_rnote_dir_nofollow(root, false).map_err(no_read)? {
+        Some(dir) => read(&dir, EXT_CONFIG_FILE),
+        None => Ok(None),
+    }
+}
+
+/// The text of the user's own config in `folder`, which can be a link.
+pub fn read_global_config(folder: &Path) -> Result<Option<String>, String> {
+    match global_target(folder)? {
+        Some((dir, name)) => read(&dir, &name),
+        None => Ok(None),
+    }
+}
+
+fn read(dir: &OwnedFd, name: &str) -> Result<Option<String>, String> {
+    let bytes = read_file_capped_in_dir(dir, name, EXT_CONFIG_FILE, MAX_MODULE_BYTES);
+    let text = bytes.map_err(no_read)?.map(String::from_utf8);
+    text.transpose()
+        .map_err(|_| "config.ts is not plain text.".into())
+}
+
+/// Refuses a text that is too large to load.
+pub fn check_config_size(text: &str) -> Result<(), String> {
+    if text.len() > MAX_MODULE_BYTES {
+        return Err(format!(
+            "config.ts is larger than {MAX_MODULE_BYTES} bytes."
+        ));
+    }
+    Ok(())
+}
+
+/// Writes the user's own config in `folder`. The target of a link gets the text. It does not
+/// check that the text compiles.
+pub fn write_global_config(folder: &Path, change: &ConfigChange) -> Result<(), String> {
+    check_config_size(&change.text)?;
+    match global_target(folder)? {
+        Some((dir, name)) => write_config(&dir, &name, change),
+        None => {
+            let dir = fs::create_dir_all(folder).and_then(|()| File::open(folder));
+            write_config(&dir.map_err(io)?.into(), EXT_CONFIG_FILE, change)
+        }
+    }
+}
+
+/// The folder and the name of the file that the user's own config is. `None` when there is none.
+fn global_target(folder: &Path) -> Result<Option<(OwnedFd, String)>, String> {
+    let path = folder.join(EXT_CONFIG_FILE);
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io(e)),
+    }
+    let path = fs::canonicalize(&path).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => {
+            "Your config.ts is a link to a file that is not there.".to_string()
+        }
+        _ => io(e),
+    })?;
+    let name = path.file_name().and_then(|n| n.to_str());
+    let (Some(name), Some(dir)) = (name, path.parent()) else {
+        return Err("The name of your config.ts is not plain text.".into());
+    };
+    Ok(Some((File::open(dir).map_err(io)?.into(), name.into())))
+}
+
+/// Replaces the file `name` of `dir`, when it still is what the change starts from.
+pub fn write_config(dir: &OwnedFd, name: &str, change: &ConfigChange) -> Result<(), String> {
+    check_config_base(dir, name, change).map_err(no_config_write)?;
+    // A rename does not look at the permissions of the file that it replaces.
+    let flags = libc::O_WRONLY | libc::O_NONBLOCK;
+    let mode = match openat_nofollow(dir, name, flags, 0).map(File::from) {
+        Ok(file) => Some(file.metadata().map_err(io)?.permissions().mode() & 0o777),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) if is_read_only(&e) => {
+            return Err("config.ts is read-only, so nothing was written.".into());
+        }
+        Err(e) => return Err(io(e)),
+    };
+    let bytes = change.text.as_bytes();
+    replace_file_in_dir(dir, name, "config", bytes, mode, || {
+        check_config_base(dir, name, change)
+    })
+    .map_err(no_config_write)
+}
+
+fn is_read_only(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+/// Fails when the file `name` of `dir` is not what the change starts from.
+pub fn check_config_base(dir: &OwnedFd, name: &str, change: &ConfigChange) -> Result<(), ExtError> {
+    let now = read_file_capped_in_dir(dir, name, EXT_CONFIG_FILE, MAX_MODULE_BYTES)?;
+    if now.map(|bytes| rnote_core::hash(&bytes)) != change.base {
+        return Err(ExtError::Host(CONFIG_CHANGED.into()));
+    }
+    Ok(())
+}
+
+/// The sentence for the user when a write failed.
+pub fn no_config_write(e: ExtError) -> String {
+    match e {
+        ExtError::Host(why) if why == CONFIG_CHANGED => why,
+        e => format!("rnote cannot write config.ts: {e}."),
+    }
+}
+
+fn no_read(e: ExtError) -> String {
+    format!("rnote cannot read config.ts: {e}.")
+}
+
+fn io(e: io::Error) -> String {
+    no_config_write(ExtError::Io(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+    use crate::script::ConfigScope;
+
+    fn change(base: Option<&str>, text: &str) -> ConfigChange {
+        ConfigChange {
+            scope: ConfigScope::Global,
+            base: base.map(|text| rnote_core::hash(text.as_bytes())),
+            text: text.into(),
+        }
+    }
+
+    #[test]
+    fn the_own_config_is_read_and_written_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("mine");
+        assert_eq!(read_global_config(&folder), Ok(None));
+        write_global_config(&folder, &change(None, "one")).unwrap();
+        assert_eq!(read_global_config(&folder), Ok(Some("one".into())));
+
+        let target = dir.path().join("dotfiles.ts");
+        fs::rename(folder.join(EXT_CONFIG_FILE), &target).unwrap();
+        symlink(&target, folder.join(EXT_CONFIG_FILE)).unwrap();
+        assert_eq!(read_global_config(&folder), Ok(Some("one".into())));
+        write_global_config(&folder, &change(Some("one"), "two")).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), "two");
+        let late = write_global_config(&folder, &change(Some("one"), "three"));
+        assert_eq!(late, Err(CONFIG_CHANGED.into()));
+
+        fs::remove_file(&target).unwrap();
+        let why = "Your config.ts is a link to a file that is not there.";
+        assert_eq!(read_global_config(&folder), Err(why.into()));
+    }
+
+    #[test]
+    fn the_config_of_a_vault_is_read_and_never_through_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("vault");
+        assert_eq!(read_vault_config(&root), Ok(None));
+        fs::create_dir_all(root.join(".rnote")).unwrap();
+        assert_eq!(read_vault_config(&root), Ok(None));
+        let config = root.join(".rnote").join(EXT_CONFIG_FILE);
+        fs::write(&config, "one").unwrap();
+        assert_eq!(read_vault_config(&root), Ok(Some("one".into())));
+        fs::write(&config, [0xff, 0xfe]).unwrap();
+        assert!(read_vault_config(&root).is_err());
+        fs::remove_file(&config).unwrap();
+        fs::write(dir.path().join("out.ts"), "two").unwrap();
+        symlink(dir.path().join("out.ts"), &config).unwrap();
+        assert!(read_vault_config(&root).is_err());
+    }
+}

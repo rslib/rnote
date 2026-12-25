@@ -22,7 +22,7 @@ pub(crate) mod vault_files;
 #[cfg(test)]
 pub(crate) mod windows;
 #[cfg(test)]
-mod wiring_tests;
+pub(crate) mod wiring_tests;
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -90,13 +90,17 @@ use rnote_client::trust::{CodeTrust, TrustStore};
 use rnote_core::{TemplateContext, VaultConfig};
 pub use saves::Draft;
 use saves::saves_alone;
+pub use scripts::ScriptFacts;
+#[cfg(test)]
+pub(crate) use scripts::in_process;
 use serde_json::{Value, json};
 use surfaces::Surfaces;
 use templates::PromptBar;
 use tokio::sync::{mpsc, watch};
+pub use vault_files::ensure_config;
 use vault_files::{LinkJump, Stamp};
 
-pub(crate) use secret::{Session, lock_icon};
+pub(crate) use secret::{Session, bare, lock_icon};
 
 /// What one pane needs to draw, copied out of the vault.
 struct PaneView {
@@ -183,6 +187,8 @@ pub enum WorkspaceEvent {
     SetRightPanel(Option<bool>),
     /// Show, hide, or toggle the bottom drawer.
     SetBottomPanel(Option<bool>),
+    /// The scripts told their state, with the reason when the last load failed.
+    Scripts { problem: Option<String> },
 }
 
 /// One window's panes on a vault. Each window has its own layout; the vault's main
@@ -348,6 +354,10 @@ struct ExtState {
     /// The version of the vault's scripts that may run, once `code_read`.
     code: Option<rnote_core::Hash>,
     code_read: bool,
+    /// The last load of the scripts worked.
+    loaded: bool,
+    /// Why it did not.
+    problem: Option<String>,
     /// Answers the canvas blocks.
     _canvas_asks: Option<Task<()>>,
     /// Counts the stops of the canvas blocks. An answer from before the last one is old.

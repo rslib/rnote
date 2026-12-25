@@ -2,7 +2,13 @@
 
 use std::path::{Path, PathBuf};
 
-use gpui_kit::{Action, App, Global, KeyBinding, KeyBindingContextPredicate, Menu, MenuItem};
+use std::collections::HashMap;
+
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::{
+    Action, App, Global, KeyBinding, KeyBindingContextPredicate, Keystroke, Menu, MenuItem,
+    SharedString,
+};
 use rnote_client::script::KeyBindingSpec;
 
 use crate::state::AppState;
@@ -48,6 +54,7 @@ gpui_kit::actions!(
         RefreshPaperNotes,
         CopyPaperPdf,
         OpenVaultConfig,
+        ToggleSettings,
         MoveTabToWindow,
         GoBack,
         GoForward,
@@ -103,7 +110,6 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-alt-1", FocusSidebar, None),
         KeyBinding::new("cmd-alt-2", FocusEditor, None),
         KeyBinding::new("cmd-alt-3", FocusRightPanel, None),
-        KeyBinding::new("cmd-,", OpenVaultConfig, None),
         KeyBinding::new("cmd-n", NewNote, None),
         KeyBinding::new("cmd-o", OpenVault, None),
         KeyBinding::new("cmd-w", CloseTab, None),
@@ -138,6 +144,15 @@ pub fn bind_keys(cx: &mut App) {
         ]
         .map(|(k, n)| KeyBinding::new(k, SelectTab(n), None)),
     );
+    let settings = Box::new(ToggleSettings);
+    keys.extend(KeyBinding::load(
+        "secondary-,",
+        settings,
+        None,
+        false,
+        None,
+        cx,
+    ));
     cx.bind_keys(keys);
     crate::editor::bind_keys(cx);
     crate::finder::bind_keys(cx);
@@ -214,6 +229,78 @@ fn ext_binding(spec: &KeyBindingSpec, cx: &App) -> Option<KeyBinding> {
         )),
     };
     KeyBinding::load(key, action, when, false, None, cx).ok()
+}
+
+/// One command and the keys that run it now.
+pub struct KeyLine {
+    pub name: SharedString,
+    pub keys: Vec<SharedString>,
+    /// `config.ts` gave it a key.
+    pub changed: bool,
+}
+
+/// The commands of the app and of the scripts: the common ones first, the ones with no key last.
+pub fn key_list(commands: &[String], set: &[KeyBindingSpec], cx: &App) -> Vec<KeyLine> {
+    let more: [(&str, Box<dyn Action>); 12] = [
+        ("Open Tasks", Box::new(OpenTasks)),
+        ("Toggle Sidebar", Box::new(ToggleSidebar)),
+        ("Go to the sidebar", Box::new(FocusSidebar)),
+        ("Go to the note", Box::new(FocusEditor)),
+        ("Go to the right panel", Box::new(FocusRightPanel)),
+        ("Go to the pane on the left", Box::new(FocusLeft)),
+        ("Go to the pane on the right", Box::new(FocusRight)),
+        ("Go to the pane above", Box::new(FocusUp)),
+        ("Go to the pane below", Box::new(FocusDown)),
+        ("First tab", Box::new(SelectTab(1))),
+        ("Last tab", Box::new(SelectTab(9))),
+        ("Quit", Box::new(Quit)),
+    ];
+    let more = more.map(|(name, action)| (name.into(), action));
+    let open: (SharedString, Box<dyn Action>) = ("Open anything".into(), Box::new(OpenFinder));
+    let all = crate::shell::commands(true, commands).into_iter();
+    let all = all.map(|c| (c.name, c.action));
+    let all = std::iter::once(open).chain(all).chain(more);
+
+    let set: Vec<KeyBinding> = set.iter().filter_map(|b| ext_binding(b, cx)).collect();
+    let map = cx.key_bindings();
+    let map = map.borrow();
+    let mut live = HashMap::new();
+    for (i, binding) in map.bindings().enumerate() {
+        live.insert(
+            (
+                stroke_text(binding),
+                binding.predicate().map(|p| p.to_string()),
+            ),
+            i,
+        );
+    }
+    let mut lines: Vec<KeyLine> = all
+        .map(|(name, action)| {
+            let runs = |b: &KeyBinding| b.action().partial_eq(&*action);
+            let keys = map.bindings().enumerate().filter(|(i, b)| {
+                let key = (stroke_text(b), b.predicate().map(|p| p.to_string()));
+                runs(b) && live.get(&key) == Some(i)
+            });
+            KeyLine {
+                name,
+                keys: keys.map(|(_, b)| stroke_text(b).into()).collect(),
+                changed: set.iter().any(runs),
+            }
+        })
+        .collect();
+    lines.sort_by_key(|line| line.keys.is_empty());
+    lines
+}
+
+fn stroke_text(binding: &KeyBinding) -> String {
+    let strokes = binding.keystrokes().iter().map(|key| {
+        Kbd::format(&Keystroke {
+            modifiers: *key.modifiers(),
+            key: key.key().into(),
+            key_char: None,
+        })
+    });
+    strokes.collect::<Vec<_>>().join(" ")
 }
 
 /// Sets the menu bar. Call it again when the recent list changes.

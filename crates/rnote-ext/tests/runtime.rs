@@ -4,6 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use rnote_client::script::settings::SETTINGS;
 use rnote_ext::{
     CanvasShape, CustomBlockOutput, DailyNoteSpec, ExtError, ExtHost, ExtRuntime, HostFuture,
     HttpRequest, HttpResponse, KeyBindingSpec, ModuleSource, NoopHost, PaneSpec, PanelSide,
@@ -2268,6 +2269,23 @@ async fn an_edit_of_the_text_gives_the_scripts_the_same_value() {
                 Value::Null,
                 "{path} in\n{text}"
             );
+        }
+    }
+}
+
+#[test]
+fn each_setting_is_in_the_types() {
+    for setting in &SETTINGS {
+        let (call, field) = match setting.path.split_once('.') {
+            Some((call, field)) => (call, Some(field)),
+            None => (setting.path, None),
+        };
+        let start = RNOTE_DTS.find(&format!("export function {call}("));
+        let text = &RNOTE_DTS[start.unwrap_or_else(|| panic!("no {call}"))..];
+        let text = &text[..text.find("): Part;").unwrap()];
+        if let Some(field) = field {
+            let names = text.contains(&format!("{field}?:"));
+            assert!(names, "{call} has no {field}: {text}");
         }
     }
 }
