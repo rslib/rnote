@@ -6007,6 +6007,7 @@ fn word_edits_move_the_parts_as_a_full_parse_does() {
         "---\n",
         "title: x\n",
         "a | b\n",
+        "a | \n",
         "-- | --\n",
         "[^1]: foot\n",
         "ab ```\n",

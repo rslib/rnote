@@ -40,9 +40,9 @@ pub fn word_edit(old: &Rope, new: &Rope) -> Option<Replace> {
 }
 
 /// True when `line` has only words in `cut` and right beside it and starts with a letter.
-/// Marks of a list, a quote, a heading or a table can come first when there is a letter
-/// between them and `cut`. No line passes that can close a comment, define a link or hold
-/// HTML or a line end of its own, because the text after it can then start a block.
+/// Marks of a list, a quote or a heading can come first when there is a letter between them
+/// and `cut`. No line passes that can close a comment, define a link, be the head of a table
+/// or hold HTML or a line end of its own, because it can change the blocks after it.
 fn is_plain(line: &str, cut: Range<usize>) -> bool {
     let line = line.strip_suffix('\n').unwrap_or(line);
     let line = line.strip_suffix('\r').unwrap_or(line);
@@ -51,7 +51,7 @@ fn is_plain(line: &str, cut: Range<usize>) -> bool {
     };
     let first = line.find(char::is_alphabetic).unwrap_or(line.len());
     let lead = &line[..first];
-    let marks = |c: char| c.is_ascii_digit() || " \t-*+>#|.)[]".contains(c);
+    let marks = |c: char| c.is_ascii_digit() || " \t-*+>#.)[]".contains(c);
     let word = |c: char| c.is_alphanumeric() || c == ' ';
     (if first == 0 {
         first < line.len()
@@ -59,7 +59,7 @@ fn is_plain(line: &str, cut: Range<usize>) -> bool {
         first < cut.start
     }) && lead.chars().all(marks)
         && !lead.contains("--")
-        && !line.contains(['<', '\r'])
+        && !line.contains(['<', '|', '\r'])
         && !line.contains("%%")
         && !line.contains("]:")
         && changed.chars().all(word)
@@ -107,7 +107,7 @@ mod tests {
         assert_eq!(edit("x\na b cd", "x\na b"), Some((5..8, 0)));
         assert_eq!(edit("x\n\nab\ny", "x\n\nabc\ny"), Some((5..5, 1)));
         assert_eq!(edit("a b\r\nx", "a bc\r\nx"), Some((3..3, 1)));
-        for line in ["- ab", "  1. ab", "> # ab", "| ab | c |", "- [x] ab"] {
+        for line in ["- ab", "  1. ab", "> # ab", "- [x] ab"] {
             let at = line.find("ab").unwrap() + 1;
             let new = format!("{}c{}", &line[..at], &line[at..]);
             assert_eq!(edit(line, &new), Some((at..at, 1)), "{line}");
@@ -124,6 +124,7 @@ mod tests {
             ("a --b\n", "a -- b\n"),
             ("a %%\n", "a %b%\n"),
             ("a %% b\n", "a %% \n"),
+            ("a | \n", "a | b\n"),
             ("a b\r```c\n", "a b\r```cd\n"),
             ("[a b]: cd\n", "[a b]: c d\n"),
             ("[a b]:\ncd\n", "[a b]:\nc d\n"),
