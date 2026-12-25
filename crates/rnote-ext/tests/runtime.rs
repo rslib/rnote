@@ -780,7 +780,7 @@ async fn imports_must_match_the_case_of_each_folder_and_file() {
     for name in ["Theme/index.ts", "theme/Index.ts"] {
         let cfg = format!("import './theme'; import './{name}'; export default function* () {{}}");
         let err = out_of(&files, &cfg).await.unwrap_err().to_string();
-        assert!(err.contains(name) && err.contains("case"), "{err}");
+        assert!(err.contains(name) && err.contains("on the disk"), "{err}");
     }
 }
 

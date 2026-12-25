@@ -15,7 +15,7 @@ use rnote_client::script::{EXT_CONFIG_FILE, ExtError, MAX_MODULE_BYTES, validate
 use rnote_core::Hash;
 use serde::Deserialize;
 
-use crate::runtime::{ModuleFiles, ModuleSource, RNOTE_DTS};
+use crate::runtime::{ModuleFiles, ModuleSource, RNOTE_DTS, matches_disk_case};
 
 pub(crate) const EXTENSIONS_DIR: &str = "extensions";
 pub(crate) const MANIFEST_FILE: &str = "manifest.json";
@@ -257,6 +257,12 @@ fn discover_global_dir(global_dir: &Path, out: &mut Vec<ModuleSource>) -> Result
                 if let Some(bytes) =
                     read_regular_file_capped(&entry_path, &display, MAX_MODULE_BYTES)?
                 {
+                    // Its imports use the name on the disk, so another spelling would load it twice.
+                    if !matches_disk_case(&path, Path::new(entry))? {
+                        return Err(ExtError::NotFound(format!(
+                            "{display} (write each folder and file name as it is on the disk)"
+                        )));
+                    }
                     out.push(ModuleSource {
                         name: entry.to_string(),
                         source: decode_utf8(bytes, &display)?,
@@ -780,6 +786,22 @@ mod tests {
         assert!(!found());
         fs::write(extensions.join("a.ts"), "").unwrap();
         assert!(found());
+    }
+
+    #[test]
+    fn the_entry_of_an_own_plugin_must_have_the_name_on_the_disk() {
+        let (global, vault) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let plugin = global.path().join("extensions/plugin");
+        fs::create_dir_all(plugin.join("src")).unwrap();
+        fs::write(plugin.join("src/main.ts"), "").unwrap();
+        for (entry, loads) in [("Src/main.ts", 0), ("src/main.ts", 1)] {
+            let manifest = format!(r#"{{"id":"plugin","entry":"{entry}"}}"#);
+            fs::write(plugin.join("manifest.json"), manifest).unwrap();
+            let found = discover_extensions(vault.path(), Some(global.path()));
+            // On a disk where the case counts, there is no such file.
+            let modules = found.map_or(0, |found| found.modules.len());
+            assert_eq!(modules, loads, "{entry}");
+        }
     }
 
     #[test]

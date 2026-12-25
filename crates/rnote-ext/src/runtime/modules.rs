@@ -135,7 +135,7 @@ impl Loader for ModLoader {
         let (target, source) = root.read(rel).map_err(|e| {
             let message = match e {
                 ExtError::NotFound(why) => {
-                    format!("{why} (check the case of each folder and file name)")
+                    format!("{why} (write each folder and file name as it is on the disk)")
                 }
                 other => other.to_string(),
             };
@@ -210,11 +210,17 @@ pub(super) fn module_candidates(rel: &str) -> Result<Vec<PathBuf>, ExtError> {
     Ok(candidates)
 }
 
-fn matches_disk_case(base_dir: &Path, candidate: &Path) -> Result<bool, ExtError> {
+pub(crate) fn matches_disk_case(base_dir: &Path, candidate: &Path) -> Result<bool, ExtError> {
     let mut dir = base_dir.to_path_buf();
     for part in candidate {
-        let entries = std::fs::read_dir(&dir)
-            .map_err(|e| ExtError::Io(format!("failed to list {}: {e}", dir.display())))?;
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                let why = format!("failed to list {}: {e}", dir.display());
+                return Err(ExtError::Io(why));
+            }
+        };
         if !entries.flatten().any(|entry| entry.file_name() == part) {
             return Ok(false);
         }

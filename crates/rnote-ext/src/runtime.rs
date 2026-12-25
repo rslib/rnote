@@ -26,6 +26,7 @@ use rnote_client::script::{
 use crate::host::ExtHost;
 use crate::ts::strip_typescript_module;
 use convert::{parse_block_output, parse_optional_typed, parse_ui_node};
+pub(crate) use modules::matches_disk_case;
 pub(crate) use modules::{ModLoader, ModResolver};
 use modules::{is_js_module_name, module_candidates, open_safe_module_file, read_module_handle};
 pub(crate) use polyfills::install_polyfills;
