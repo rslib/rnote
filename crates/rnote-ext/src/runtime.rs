@@ -1263,13 +1263,14 @@ pub(crate) fn install_host_bridge<'js>(
         bind_host!(
             "storageSet",
             move |ctx: Ctx<'js>, key: String, value: Value<'js>| {
-                if key.starts_with("state:") && closed.load(Ordering::Acquire) {
-                    let e = ExtError::Host("newer scripts are loaded".into());
-                    return Err(js_err_from_ext(&ctx, e));
-                }
                 let json = js_to_json(&ctx, value).map_err(|e| js_err_from_ext(&ctx, e))?;
-                let h = h.clone();
-                wrap_host_result(&ctx, &ac, async move { h.storage_set(key, json).await })
+                let (h, closed) = (h.clone(), closed.clone());
+                wrap_host_result(&ctx, &ac, async move {
+                    if key.starts_with("state:") && closed.load(Ordering::Acquire) {
+                        return Err(ExtError::Host("newer scripts are loaded".into()));
+                    }
+                    h.storage_set(key, json).await
+                })
             }
         );
     }

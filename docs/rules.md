@@ -109,8 +109,9 @@ export default config(function* () {
   });
   yield* guard("type:any", function* ({ before, after }) {
     if (!policy.closed) return yield* deny("The list of closed folders is not here yet.");
-    const { path } = after ?? before;
-    if (policy.closed.some((folder) => path.startsWith(folder))) yield* deny("This folder is closed.");
+    for (const file of [before, after]) {
+      if (policy.closed.some((folder) => file?.path.startsWith(folder))) yield* deny("This folder is closed.");
+    }
   });
 });
 ```

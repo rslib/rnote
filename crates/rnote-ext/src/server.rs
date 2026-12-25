@@ -479,9 +479,13 @@ impl Shared {
             stops.borrow_and_update();
             let load = states.borrow_and_update().as_ref().map_or(0, |s| s.load);
             if load != now {
-                now = load;
                 timers.shutdown().await;
-                let new = std::mem::take(&mut lock(&self.loaded).every);
+                // A load that ended meanwhile changed both under this lock.
+                let new = {
+                    let mut loaded = lock(&self.loaded);
+                    now = states.borrow_and_update().as_ref().map_or(0, |s| s.load);
+                    std::mem::take(&mut loaded.every)
+                };
                 for every in new {
                     let timer = self.clone().repeat(every);
                     timers.spawn(WINDOW.scope(ALL_WINDOWS, timer));
