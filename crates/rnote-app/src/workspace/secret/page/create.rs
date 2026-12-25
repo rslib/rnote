@@ -6,7 +6,7 @@ impl Form {
         let name = self.name.read(cx).value();
         let pass = self.pass.read(cx).value();
         !self.busy
-            && sidebar::tree::renamed_path("new.md", &name).is_some()
+            && sidebar::tree::renamed_path("new.md.enc", &name).is_some()
             && if self.setup || self.own {
                 valid_hint(&pass, &self.hint.read(cx).value())
                     && self.score == zxcvbn::Score::Four
@@ -33,10 +33,9 @@ impl Workspace {
         else {
             return;
         };
-        let Some(name) = sidebar::tree::renamed_path("new.md", &f.name.read(cx).value()) else {
+        let Some(path) = sidebar::tree::renamed_path("new.md.enc", &f.name.read(cx).value()) else {
             return;
         };
-        let path = format!("{name}.enc");
         if v.has_note(&path) {
             f.error = Some("That name is in use.");
             cx.notify();

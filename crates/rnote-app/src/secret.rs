@@ -6,6 +6,8 @@ use rnote_client::safe_fs::{
 };
 use rnote_seal::SecretString;
 
+use crate::vault::{PathChange, followed};
+
 const CHECK: &str = "secret-check.age";
 
 pub(crate) fn read_check(root: &Path) -> Option<String> {
@@ -104,14 +106,18 @@ fn hints_are_public_short_and_follow_a_note() {
     assert!(valid_hint("abc-def", &"a".repeat(100)));
     set_hint(root, None, "main").unwrap();
     set_hint(root, Some("a.enc"), "own").unwrap();
-    move_hint(root, "a.enc", Some("b.enc")).unwrap();
-    assert_eq!(hint(root, "b.enc").as_deref(), Some("own"));
+    let moved = |from: &str, to: &str| PathChange::Moved(from.into(), to.into());
+    follow_hints(root, &moved("a.enc", "in/b.enc")).unwrap();
+    assert_eq!(hint(root, "in/b.enc").as_deref(), Some("own"));
     assert_eq!(hint(root, "a.enc").as_deref(), Some("main"));
-    move_hint(root, "b.enc", None).unwrap();
-    assert_eq!(hint(root, "b.enc").as_deref(), Some("main"));
+    follow_hints(root, &moved("in", "out")).unwrap();
+    assert_eq!(hint(root, "out/b.enc").as_deref(), Some("own"));
+    follow_hints(root, &PathChange::Deleted("out".into())).unwrap();
+    assert_eq!(hint(root, "out/b.enc").as_deref(), Some("main"));
 }
 
 const HINTS: &str = "secret-hints.json";
+static HINTS_FILE: Mutex<()> = Mutex::new(());
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -166,6 +172,7 @@ pub(crate) fn set_hint(root: &Path, path: Option<&str>, hint: &str) -> Result<()
     if hint.is_empty() {
         return Ok(());
     }
+    let _guard = HINTS_FILE.lock().unwrap_or_else(|e| e.into_inner());
     let mut hints = read_hints(root)?;
     if let Some(path) = path {
         hints.notes.insert(path.into(), hint.into());
@@ -175,16 +182,17 @@ pub(crate) fn set_hint(root: &Path, path: Option<&str>, hint: &str) -> Result<()
     write_hints(root, hints)
 }
 
-pub(crate) fn move_hint(root: &Path, from: &str, to: Option<&str>) -> Result<(), ()> {
-    if !rnote_core::is_sealed_path(from) {
-        return Ok(());
-    }
+pub(crate) fn follow_hints(root: &Path, change: &PathChange) -> Result<(), ()> {
+    let _guard = HINTS_FILE.lock().unwrap_or_else(|e| e.into_inner());
     let mut hints = read_hints(root)?;
-    let Some(text) = hints.notes.remove(from) else {
+    let old = std::mem::take(&mut hints.notes);
+    for (path, text) in &old {
+        if let Some(next) = followed(path, std::slice::from_ref(change)) {
+            hints.notes.insert(next, text.clone());
+        }
+    }
+    if hints.notes == old {
         return Ok(());
-    };
-    if let Some(to) = to {
-        hints.notes.insert(to.into(), text);
     }
     write_hints(root, hints)
 }

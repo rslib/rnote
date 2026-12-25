@@ -835,3 +835,97 @@ fn new_secret_tab_never_enters_the_saved_session(cx: &mut TestAppContext) {
         assert_ne!(state.last_note.as_deref(), Some(NEW));
     });
 }
+
+#[gpui_kit::test]
+fn closing_one_window_keeps_the_lock_of_the_others(cx: &mut TestAppContext) {
+    let (dir, win, ws) = desk(cx);
+    opened(win, &ws, cx);
+    ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(win, cx);
+    let (other, _second) = window_at(dir.path().to_str().unwrap(), cx);
+    draw(other, cx);
+    let mut closing = gpui_kit::VisualTestContext::from_window(other.into(), cx);
+    assert!(closing.simulate_close());
+    ws.read_with(cx, |w, cx| {
+        assert!(w.is_unlocked(NOTE));
+        assert!(w.vault.read(cx).secrets.idle.is_some());
+    });
+    cx.executor().advance_clock(Duration::from_secs(301));
+    cx.run_until_parked();
+    assert!(!ws.read_with(cx, |w, _| w.is_unlocked(NOTE)));
+}
+
+#[gpui_kit::test]
+fn a_slow_save_leaves_an_open_note_alone_until_it_closes(cx: &mut TestAppContext) {
+    let (dir, win, ws) = desk(cx);
+    let ed = opened(win, &ws, cx);
+    let socket = dir.path().join("s");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let engine = Arc::new(crate::engine::Engine::connected_to(&socket));
+    let vault = ws.read_with(cx, |w, _| w.vault.clone());
+    vault.update(cx, |v, _| v.use_engine(engine));
+    ed.update(cx, |e, cx| {
+        e.insert("A", cx);
+        e.flush(cx);
+    });
+    cx.executor().advance_clock(Duration::from_secs(9));
+    draw(win, cx);
+    ed.read_with(cx, |e, _| {
+        assert!(
+            e.secret_save()
+                .is_some_and(|(text, _)| text.starts_with('A'))
+        )
+    });
+    ws.update(cx, |w, cx| {
+        assert!(w.notice.is_none());
+        let key = (w.layout.focused, NOTE.to_string());
+        assert_eq!(w.tab_state(&key, cx), Some((true, true)));
+        w.lock(cx);
+        assert_eq!(w.tab_state(&key, cx), Some((true, false)));
+    });
+    cx.executor().advance_clock(Duration::from_secs(3));
+    draw(win, cx);
+    recovered(dir.path(), "Aone\n\ntwo\n");
+}
+
+#[gpui_kit::test]
+fn a_secret_save_waits_for_a_rename_to_land(cx: &mut TestAppContext) {
+    for lock in [false, true] {
+        let d = dir_vault(&[(NOTE, "")], cx);
+        let armor = seal("before", &"first".into()).unwrap();
+        d.vault.update(cx, |v, _| v.took_save(NOTE, armor.clone()));
+        std::fs::write(d.root.join(NOTE), armor).unwrap();
+        fake_engine(&d, None, cx);
+        d.ws.update(cx, |w, cx| w.open_note(NOTE, cx));
+        draw(d.w, cx);
+        let view = opened(d.w, &d.ws, cx);
+        let next = "Later.md.enc";
+        d.vault.update(cx, |v, cx| {
+            crate::vault::tests::sync(v);
+            v.rename_note(NOTE, next, cx)
+        });
+        view.update(cx, |e, cx| {
+            e.insert("A", cx);
+            e.flush(cx);
+        });
+        if lock {
+            d.ws.update(cx, |w, cx| w.lock(cx));
+        }
+        wait(&d, cx, "rename", |_| d.root.join(next).exists());
+        cx.executor().advance_clock(Duration::from_secs(3));
+        draw(d.w, cx);
+        assert!(d.ws.read_with(cx, |w, cx| w.has_drafts(cx)));
+        d.vault.update(cx, |v, cx| {
+            let record = crate::vault::tests::change(1, "move", NOTE, Some(next));
+            v.on_change(record, true, cx);
+        });
+        wait(&d, cx, "save after rename", |cx| {
+            !d.ws.read_with(cx, |w, cx| w.has_drafts(cx))
+        });
+        let saved = std::fs::read_to_string(d.root.join(next)).unwrap();
+        assert!(rnote_seal::open(&saved, &"first".into()).is_ok_and(|s| *s == "Abefore"));
+        assert_eq!(d.ws.read_with(cx, |w, _| w.is_unlocked(next)), !lock);
+        assert!(!d.root.join("Diary.md.recovered.enc").exists());
+        assert!(!d.root.join("Later.md.recovered.enc").exists());
+    }
+}

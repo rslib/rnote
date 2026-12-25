@@ -3331,6 +3331,10 @@ pub(super) fn fake_engine(
                     written(arg("text"))
                 }
                 "write" => fail("conflict"),
+                "rename" => {
+                    std::fs::rename(root.join(arg("from")), root.join(arg("to"))).unwrap();
+                    Ok(json!({"group": 1, "updated": []}))
+                }
                 "paper_pdf" => Ok(json!({"path": pdf})),
                 // The backlinks of a note fail, for the test of that case.
                 "backlinks" if !arg("path").ends_with(".md") => {

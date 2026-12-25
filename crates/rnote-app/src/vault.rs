@@ -565,6 +565,7 @@ struct RenameUndo {
 
 pub struct Vault {
     pub(crate) secrets: crate::workspace::Session,
+    hint_job: Option<Task<()>>,
     /// The vault's real folder path, with links resolved.
     pub path: String,
     /// The engine's name for the vault, once it has opened it.
@@ -744,6 +745,7 @@ impl Vault {
         let files = saved.tree.trees.get(&path).cloned().unwrap_or_default();
         let mut v = Vault {
             secrets: Default::default(),
+            hint_job: None,
             path,
             name: None,
             files,
@@ -1929,6 +1931,31 @@ impl Vault {
         .detach();
     }
 
+    /// Moves or drops the password and the hint of `from`, or of the notes in it.
+    fn follow_secret(&mut self, from: &str, change: &PathChange, cx: &mut Context<Self>) {
+        if rnote_core::strip_md(from) != from {
+            return;
+        }
+        self.secrets.follow(change);
+        let (root, change) = (std::path::PathBuf::from(&self.path), change.clone());
+        let before = self.hint_job.take();
+        self.hint_job = Some(cx.spawn(async move |this, cx| {
+            if let Some(job) = before {
+                job.await;
+            }
+            let moved = cx
+                .background_executor()
+                .spawn(async move { crate::secret::follow_hints(&root, &change) })
+                .await;
+            if moved.is_err() {
+                this.update(cx, |v, cx| {
+                    v.set_notice("Could not update the password hint.".into(), cx)
+                })
+                .ok();
+            }
+        }));
+    }
+
     fn move_loaded(&mut self, from: &str, to: &str, read: bool, cx: &mut Context<Self>) {
         self.reads.forget(from);
         // A move of a note that is not loaded over a card's note leaves that entry.
@@ -1951,11 +1978,8 @@ impl Vault {
     /// Follows a move in the loaded notes and the tree, and tells the windows. A read
     /// of the old path is dropped; with `read` an open note is read at the new path.
     fn moved(&mut self, from: &str, to: &str, read: bool, cx: &mut Context<Self>) {
-        if crate::secret::move_hint(std::path::Path::new(&self.path), from, Some(to)).is_err() {
-            self.set_notice("Could not move the password hint.".into(), cx);
-        }
         let change = PathChange::Moved(from.to_string(), to.to_string());
-        self.secrets.follow(&change);
+        self.follow_secret(from, &change, cx);
         cx.emit(VaultEvent::Path(change));
         if let Some(last) = &mut self.state.last_note
             && let Some(next) = renamed(last, from, to)
@@ -2051,11 +2075,8 @@ impl Vault {
     /// Drops a deleted note from the loaded notes and the tree, and tells the windows.
     /// Its editors go with their tabs; one with unsaved edits keeps them.
     fn forget(&mut self, path: &str, cx: &mut Context<Self>) {
-        if crate::secret::move_hint(std::path::Path::new(&self.path), path, None).is_err() {
-            self.set_notice("Could not remove the password hint.".into(), cx);
-        }
         let change = PathChange::Deleted(path.to_string());
-        self.secrets.follow(&change);
+        self.follow_secret(path, &change, cx);
         cx.emit(VaultEvent::Path(change));
         self.reads.forget(path);
         self.notes.remove(path);
@@ -2866,6 +2887,10 @@ pub(crate) mod tests {
         assert_eq!(seqs(&play), [Some(99), Some(100), Some(102)]);
         let play = to_play(Vec::new(), vec![rec(Some(91)), rec(Some(95))], true, 90);
         assert!(play.is_empty(), "history ended at the cursor");
+    }
+
+    pub(crate) fn sync(v: &mut Vault) {
+        (v.live, v.synced, v.start) = (true, true, Baseline::Known(0));
     }
 
     pub(crate) fn change(seq: i64, kind: &str, path: &str, path2: Option<&str>) -> ChangeRecord {

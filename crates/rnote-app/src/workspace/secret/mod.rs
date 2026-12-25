@@ -37,6 +37,12 @@ impl Keys {
     pub(super) fn view(&self, key: &EdKey) -> Option<Entity<EditorView>> {
         self.open.get(key).map(|note| note.view.clone())
     }
+
+    pub(super) fn forget_hover(&self, cx: &mut App) {
+        for note in self.open.values() {
+            note.view.update(cx, |e, _| e.forget_hover());
+        }
+    }
 }
 
 impl Session {
@@ -138,12 +144,13 @@ struct Open {
 }
 
 impl Workspace {
-    pub(crate) fn lock(&mut self, cx: &mut Context<Self>) {
+    fn lock(&mut self, cx: &mut Context<Self>) {
         self.vault.update(cx, |v, _| v.secrets.lock());
         self.close_secrets(cx);
     }
 
-    pub(super) fn close_secrets(&mut self, cx: &mut Context<Self>) {
+    fn close_secrets(&mut self, cx: &mut Context<Self>) {
+        self.drop_peek(cx);
         self.secrets.form = None;
         self.secrets.checking = None;
         self.secrets.setup_check = None;
@@ -280,22 +287,28 @@ impl Workspace {
                 let v = w.vault.read(cx);
                 let disk = v.notes.get(&key.1);
                 if !matches!(disk, Some(NoteBody::Sealed(_,h)) if *h == hash) {
-                    p.state = PromptState::Failed("The file changed. Try again.");
+                    p.state = if automatic {
+                        PromptState::Locked
+                    } else {
+                        PromptState::Failed("The file changed. Try again.")
+                    };
                     return;
                 }
                 let text = match result {
                     Ok(t) => t,
                     Err(err) => {
+                        let own = automatic
+                            && w.vault
+                                .update(cx, |v, _| v.secrets.own.remove(&key.1).is_some());
                         if automatic {
-                            w.vault.update(cx, |v, _| {
-                                v.secrets.own.remove(&key.1);
-                            });
                             p.input.update(cx, |i, cx| {
                                 i.set_placeholder("Password for this note", window, cx)
                             });
                         }
                         p.state = if err != rnote_seal::Error::WrongPassphrase {
                             PromptState::Failed("rnote cannot open this file.")
+                        } else if own {
+                            PromptState::Locked
                         } else if automatic {
                             PromptState::MainRejected
                         } else {

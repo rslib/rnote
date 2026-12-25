@@ -443,6 +443,10 @@ mod tests {
 #[test]
 fn secret_names_hide_both_suffixes_and_keep_them_on_rename() {
     assert_eq!(title("book/Diary.md.enc"), "Diary");
+    for typed in ["Diary", "Diary.md", "Diary.enc", "Diary.md.enc"] {
+        let path = renamed_path("new.md.enc", typed);
+        assert_eq!(path.as_deref(), Some("Diary.md.enc"));
+    }
     assert_eq!(
         renamed_path("book/Diary.md.enc", "Letters").as_deref(),
         Some("book/Letters.md.enc")

@@ -600,7 +600,11 @@ pub fn quit(cx: &mut App) {
     let warned = attempt.warned.clone();
     let shells: Vec<WeakEntity<Shell>> = cx.default_global::<Shells>().0.clone();
     for s in &shells {
-        s.update(cx, |s, cx| s.flush(cx)).ok();
+        s.update(cx, |s, cx| {
+            s.with_workspace(cx, Workspace::lock_windows);
+            s.flush(cx)
+        })
+        .ok();
     }
     cx.spawn(async move |cx| {
         let saved = settle(cx, |cx| edits_in(&shells, cx)).await;
@@ -716,7 +720,7 @@ impl Shell {
             let Some(shell) = me.upgrade() else {
                 return true;
             };
-            shell.update(cx, |s, cx| s.with_workspace(cx, Workspace::lock));
+            shell.update(cx, |s, cx| s.with_workspace(cx, Workspace::lock_window));
             if !shell.read(cx).has_drafts(cx) {
                 save_closing(&shell, cx);
                 return true;

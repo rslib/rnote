@@ -12,6 +12,17 @@ pub(super) struct Idle {
 }
 
 impl Workspace {
+    /// Closes the secret notes of this window. The last window of a vault also locks it.
+    pub(crate) fn lock_window(&mut self, cx: &mut Context<Self>) {
+        let vault = self.vault.clone();
+        let shared = vault.read(cx).windows().any(|w| w.entity_id() != self.id);
+        if shared {
+            self.close_secrets(cx);
+        } else {
+            self.lock(cx);
+        }
+    }
+
     pub(crate) fn lock_windows(&mut self, cx: &mut Context<Self>) {
         let others = self
             .vault

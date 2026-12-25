@@ -2065,6 +2065,7 @@ impl Workspace {
         for ed in self.eds.open.values() {
             ed.view.update(cx, |e, _| e.forget_hover());
         }
+        self.secrets.forget_hover(cx);
     }
 
     /// Cmd+click on a link: opens its note in a new tab, or in a new pane with `split`,
@@ -4314,16 +4315,7 @@ impl Workspace {
 
     /// Sends every unsaved edit now, open tabs and closed ones.
     pub fn flush_all(&mut self, cx: &mut Context<Self>) {
-        if self
-            .vault
-            .read(cx)
-            .windows()
-            .any(|w| w.entity_id() != self.id)
-        {
-            self.close_secrets(cx);
-        } else {
-            self.lock(cx);
-        }
+        self.lock_window(cx);
         for ed in self.eds.open.values().chain(&self.eds.retiring) {
             ed.view.update(cx, |e, cx| e.flush(cx));
         }

@@ -78,8 +78,15 @@ impl Workspace {
             let e = note.view.read(cx);
             return Some((
                 e.is_dirty(),
-                e.is_dirty() && !e.is_save_late(cx) && !e.needs_attention() && !e.is_stopped(),
+                e.is_dirty()
+                    && !e.needs_attention()
+                    && !e.is_stopped()
+                    && (e.secret_save().is_some() || !e.is_save_late(cx)),
             ));
+        }
+        let mut leaving = self.secrets.finishing.values().map(|(p, _)| p);
+        if leaving.any(|p| *p == key.1) || self.secrets.pending.values().any(|d| d.name == key.1) {
+            return Some((true, false));
         }
         if let Some(b) = self.boards.get(key) {
             let b = b.view.read(cx);
@@ -180,9 +187,19 @@ impl Workspace {
             }) else {
                 return;
             };
-            let reply = tokio::select! {
-                r = save => r,
-                _ = cx.background_executor().timer(Duration::from_secs(2)) => Save::Failed,
+            let mut save = std::pin::pin!(save);
+            let reply = loop {
+                tokio::select! {
+                    r = &mut save => break r,
+                    _ = cx.background_executor().timer(Duration::from_secs(2)) => {}
+                }
+                // An open editor keeps its text, so only a closing one stops the wait.
+                if !this
+                    .read_with(cx, |w, _| w.secrets.open.values().any(|n| n.view == view))
+                    .unwrap_or(false)
+                {
+                    break Save::Failed;
+                }
             };
             this.update(cx, |w, cx| {
                 if w.secrets.note(&view).is_none_or(|n| n.recovering) {
