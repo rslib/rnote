@@ -1603,20 +1603,21 @@ async fn the_stamp_of_the_owner_never_lands_on_the_text_of_another() {
 
 #[tokio::test(start_paused = true)]
 async fn an_owner_who_takes_back_the_text_of_an_agent_gets_a_stamp() {
-    let t = T::new(&[("a.md", "one\n"), ("b.md", "one\n")]);
+    let t = T::new(&[("a.md", "one\n"), ("b.md", "one\n"), ("c.md", "two\n")]);
     owner_writes(&t, "a.md", "two\n");
     t.v.write("a.md", t.h("a.md"), b"agent\n", &agent())
         .unwrap();
+    t.v.write("a.md", t.h("a.md"), b"two\n", &agent()).unwrap();
     owner_writes(&t, "a.md", "one\n");
     owner_writes(&t, "b.md", "two\n");
     t.v.delete("b.md", None, &Who::app()).unwrap();
-    t.v.create("b.md", b"two\n", &agent()).unwrap();
+    t.v.rename("c.md", "b.md", &Who::app()).unwrap();
     let seen = log_stamps(&t);
     stamp_due(&t).await;
     assert_eq!(t.text("a.md"), "one\nstamp\n");
     assert_eq!(t.text("b.md"), "two\n");
     let before = seen.lock().unwrap()[0].before.clone();
-    assert_eq!(before.as_deref(), Some("agent\n"));
+    assert_eq!(before.as_deref(), Some("two\n"));
 }
 
 #[tokio::test(start_paused = true)]

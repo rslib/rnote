@@ -425,6 +425,9 @@ impl Vault {
         } else {
             fsutil::rename_synced(&tmp, &full, false)?;
         }
+        if who.agent_name().is_some() || who.reason.is_some() {
+            self.stamps.forget(rel);
+        }
         self.finish(id, State::Done, || self.reindex(rel))?;
         Ok(id)
     }
@@ -503,6 +506,7 @@ impl Vault {
             return Err(e.into());
         }
         sync_dir(parent(&full))?;
+        self.stamps.forget(rel);
         self.finish(id, State::Done, || self.index.remove(&[rel.to_string()]))?;
         Ok(id)
     }

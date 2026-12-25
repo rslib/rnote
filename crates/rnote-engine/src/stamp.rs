@@ -40,7 +40,7 @@ impl Stamps {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `path` is a new file, so nothing of an old one waits.
+    /// Another file or the text of another writer is at `path` now.
     pub(crate) fn forget(&self, path: &str) {
         self.lock().remove(path);
     }
