@@ -27,8 +27,8 @@ pub fn openat_nofollow(
 ) -> io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    // A name fits NAME_MAX (255), so it goes in a stack buffer, not a CString.
-    let (name, mut buf) = (name.as_ref(), [0u8; 256]);
+    // NAME_MAX is 255 bytes on Linux and 255 letters on macOS, so any name fits this buffer.
+    let (name, mut buf) = (name.as_ref(), [0u8; 1024]);
     if name.len() >= buf.len() || name.contains(&0) {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad file name"));
     }
