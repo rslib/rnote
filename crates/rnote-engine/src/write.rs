@@ -74,10 +74,11 @@ impl Who {
     }
 
     pub(crate) fn check_access(&self, rules: &Rules, path: &str) -> Result<()> {
+        self.check_seen(rules, path)?;
         if self.agent_name().is_some() && vault::is_sealed(path) {
             return Err(Error::Denied(rnote_client::proto::SEALED_DENIAL.into()));
         }
-        self.check_seen(rules, path)
+        Ok(())
     }
 
     /// The rules that filter what this writer sees, or `None` when it sees every file.
@@ -342,7 +343,7 @@ impl Vault {
             _ => return self.index.remove(&[rel.to_string()]),
         };
         let meta = FileMeta::of(&f.metadata()?);
-        let up = if vault::has_text_history(rel) {
+        let up = if vault::reads_bytes(rel, meta.size) {
             Update::prepare(rel, meta, &read_all(&f)?)
         } else {
             Update::attachment(rel, meta)
@@ -622,7 +623,10 @@ impl Vault {
     /// Reads a file. A small text also goes in the store, so a later edit with
     /// this hash can rebase on it.
     pub fn read(&self, rel: &str, who: &Who) -> Result<(Vec<u8>, Hash)> {
-        self.reach(rel, who)?;
+        let full = self.reach(rel, who)?;
+        if vault::is_sealed(rel) && fs::metadata(&full).is_ok_and(|m| m.len() > vault::MAX_SEALED) {
+            return Err(Error::Bad("rnote cannot open this file.".into()));
+        }
         let d = self
             .read_exact(rel)?
             .ok_or_else(|| Error::NotFound(rel.to_string()))?;
@@ -1228,12 +1232,10 @@ impl Vault {
                 .iter()
                 .flat_map(|r| std::iter::once(&r.path).chain(&r.path2))
             {
-                who.check_access(&self.rules, path)?;
-                if vault::is_sealed(path) {
-                    return Err(Error::Denied(
-                        "Restore encrypted notes from a snapshot in the app.".into(),
-                    ));
+                if who.check_seen(&self.rules, path).is_err() {
+                    return Err(Error::Denied(format!("change {id} is hidden from agents")));
                 }
+                who.check_access(&self.rules, path)?;
             }
             self.check_later(id, &recs, group)?;
             self.check_undo(&recs)?;
@@ -1466,6 +1468,7 @@ impl Vault {
         let outside = Writer::Outside;
         let text = vault::has_text_history(rel);
         let indexed = row.as_ref().map(|r| r.hash);
+        let indexed = indexed.filter(|h| *h != Hash([0; 32]));
         let known = || -> Result<Option<Hash>> { Ok(self.recorded(rel)?.unwrap_or(indexed)) };
         let file = match open_in_vault(&self.root, rel) {
             Ok(f) if fsutil::has_name(&f, name_of(rel).as_ref()) || self.exists_exact(rel)? => f,
@@ -1501,7 +1504,7 @@ impl Vault {
             }
         };
         let meta = FileMeta::of(&file.metadata()?);
-        if !text {
+        if !vault::reads_bytes(rel, meta.size) {
             if row
                 .as_ref()
                 .is_none_or(|r| r.size != meta.size || r.mtime_ns != meta.mtime_ns)

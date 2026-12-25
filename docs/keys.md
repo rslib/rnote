@@ -270,6 +270,7 @@ columns: preview, title, status, modified
 | Word | Lists |
 |---|---|
 | `type:note`, `type:pdf`, `type:image` or `type:board` | Files of that kind; commas join more than one |
+| `type:sealed` | Files whose name ends in `.enc`, such as a secret note; only the name shows |
 | `type:file` | Every file that is not a note |
 | `type:any` | Notes and files |
 

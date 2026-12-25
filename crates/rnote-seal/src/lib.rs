@@ -11,6 +11,7 @@ pub use zeroize::Zeroizing;
 
 const WORK_FACTOR: u8 = 18;
 const MAX_WORK_FACTOR: u8 = 19;
+const HEADER: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
 const MAX_TEXT: usize = 16 << 20;
 const MAX_ARMOR: usize = 24 << 20;
 
@@ -54,9 +55,6 @@ pub fn seal(text: &str, passphrase: &SecretString) -> Result<String, Error> {
         .finish()
         .and_then(|armor| armor.finish())
         .map_err(|_| Error::Encryption)?;
-    if bytes.len() > MAX_ARMOR {
-        return Err(Error::TooLarge);
-    }
     String::from_utf8(bytes).map_err(|_| Error::Encryption)
 }
 
@@ -64,6 +62,9 @@ pub fn seal(text: &str, passphrase: &SecretString) -> Result<String, Error> {
 pub fn open(armor: &str, passphrase: &SecretString) -> Result<Zeroizing<String>, Error> {
     if armor.len() > MAX_ARMOR {
         return Err(Error::TooLarge);
+    }
+    if !armor.trim_start().starts_with(HEADER) {
+        return Err(Error::NotPassphrase);
     }
     let decryptor = Decryptor::new_buffered(ArmoredReader::new(armor.as_bytes()))
         .map_err(|_| Error::Damaged)?;

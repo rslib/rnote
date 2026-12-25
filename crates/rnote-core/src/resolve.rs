@@ -53,9 +53,11 @@ pub fn strip_enc(path: &str) -> &str {
     }
 }
 
-/// Includes conflict copies and files with unknown inner formats.
+/// Includes conflict copies and files with unknown inner formats. FAT ignores trailing dots
+/// and spaces, so a name with them can open the sealed file.
 pub fn is_sealed_path(path: &str) -> bool {
-    strip_enc(path).len() != path.len()
+    let name = path.trim_end_matches(['.', ' ']);
+    strip_enc(name).len() != name.len()
 }
 
 /// The lookup key of a link target, such as `Folder/Note` or `paper.pdf`.
@@ -75,11 +77,17 @@ pub fn link_matches(key: &str, path: &str) -> bool {
 }
 
 /// Picks the target of a link among `found`, the files it can mean, sorted by path.
-/// Only an explicit .enc link prefers a sealed file over an ordinary file.
+/// An ordinary file goes before a sealed one, except for a link with .enc or the full path.
 pub fn pick(target: &str, found: &[&str]) -> Resolution {
     let want = target.trim().trim_start_matches('/');
     let explicit = is_sealed_path(want).then(|| want.to_lowercase());
-    let only_sealed = found.iter().all(|p| is_sealed_path(p));
+    let key = note_key(want);
+    let exact = |sealed| {
+        let mut same = found.iter().filter(|p| is_sealed_path(p) == sealed);
+        same.any(|p| note_key(p) == key)
+    };
+    let any_kind = found.iter().all(|p| is_sealed_path(p))
+        || (want.contains('/') && exact(true) && !exact(false));
     let candidates = found.iter().copied().filter(|p| {
         if let Some(key) = &explicit {
             return p
@@ -87,7 +95,7 @@ pub fn pick(target: &str, found: &[&str]) -> Resolution {
                 .strip_suffix(key)
                 .is_some_and(|s| s.is_empty() || s.ends_with('/'));
         }
-        only_sealed || !is_sealed_path(p)
+        any_kind || !is_sealed_path(p)
     });
     let want = strip_md(strip_enc(want));
     let mut matches = 0;
@@ -137,7 +145,7 @@ mod tests {
     #[test]
     fn sealed_paths_strip_only_the_final_suffix() {
         for path in ["Diary.md.enc", "A/Diary.md.sync-conflict-1.EnC", ".ENC"] {
-            assert!(is_sealed_path(path));
+            assert!(is_sealed_path(path) && is_sealed_path(&format!("{path}. .")));
             assert_eq!(strip_enc(path), &path[..path.len() - 4]);
         }
         for path in ["", "a.enc/x", "A.enc.md", "a\u{e9}ab"] {
@@ -155,6 +163,13 @@ mod tests {
         assert_eq!(pick("Diary.md.enc", &[sealed, plain]), found(sealed));
         assert_eq!(pick("Diary.md.enc", &[plain]), Resolution::Missing);
         assert_eq!(pick("Diary.enc", &[sealed]), Resolution::Missing);
+        let both = ["Private/Diary.md.enc", "old/Private/Diary.md"];
+        let ambiguous = |path: &str| Resolution::Ambiguous {
+            path: path.into(),
+            matches: 2,
+        };
+        assert_eq!(pick("private/diary", &both), ambiguous(both[0]));
+        assert_eq!(pick("Diary", &both), found(both[1]));
     }
 
     #[test]

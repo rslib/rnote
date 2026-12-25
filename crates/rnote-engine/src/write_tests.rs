@@ -1864,12 +1864,17 @@ async fn sealed_history_keeps_armor_without_parsing_or_stamping() {
     v.rename(path, "new.md.enc", &app).unwrap();
     assert_eq!(t.text("new.md.enc"), "new armor");
     assert_eq!(v.index.backlinks("new.md.enc").unwrap().len(), 1);
+    assert_eq!(t.text("ref.md"), "[[new]]");
+    v.create("other.md", b"plain", &app).unwrap();
+    v.rename("new.md.enc", "other.md.enc", &app).unwrap();
+    assert_eq!(t.text("ref.md"), "[[other.md.enc]]");
+    v.rename("other.md.enc", "new.md.enc", &app).unwrap();
     v.delete("new.md.enc", None, &app).unwrap();
     assert!(!t.path("new.md.enc").exists());
 }
 
 #[test]
-fn sealed_large_saves_do_not_require_a_snapshot() {
+fn sealed_large_saves_roll_back_without_a_snapshot() {
     let t = T::new(&[]);
     let app = Who::app();
     let path = "Diary.md.enc";
@@ -1877,7 +1882,31 @@ fn sealed_large_saves_do_not_require_a_snapshot() {
     let hash = t.v.create(path, &body, &app).unwrap().hash.unwrap();
     assert_eq!(t.v.read(path, &app).unwrap().0, body);
     assert_eq!(t.v.snapshot(&hash.to_string(), &app).unwrap(), None);
-    t.v.write(path, hash, b"small", &app).unwrap();
+    let small = t.v.write(path, hash, b"small", &app).unwrap();
+    t.v.rollback(small.record, &app).unwrap();
+    assert_eq!(t.v.read(path, &app).unwrap().0, body);
+    let gone = t.v.delete(path, None, &app).unwrap();
+    t.v.rollback(gone.record, &app).unwrap();
+    assert_eq!(t.v.read(path, &app).unwrap().0, body);
+}
+
+#[test]
+fn a_huge_sealed_file_is_listed_and_never_read() {
+    let t = T::new(&[]);
+    let path = "backup.tar.enc";
+    let huge = std::fs::File::create(t.path(path)).unwrap();
+    huge.set_len(crate::vault::MAX_SEALED + 1).unwrap();
+    assert_eq!(t.v.observe(path).unwrap(), None);
+    let row = t.v.index.file(path).unwrap().unwrap();
+    assert_eq!(row.hash, rnote_core::Hash([0; 32]));
+    assert!(matches!(t.v.read(path, &Who::app()), Err(Error::Bad(_))));
+    huge.set_len(5).unwrap();
+    assert!(t.v.observe(path).unwrap().is_some());
+    huge.set_len(crate::vault::MAX_SEALED + 1).unwrap();
+    assert_eq!(t.v.observe(path).unwrap(), None);
+    std::fs::remove_file(t.path(path)).unwrap();
+    t.v.observe(path).unwrap();
+    assert!(t.v.index.file(path).unwrap().is_none());
 }
 
 #[test]
@@ -1907,7 +1936,6 @@ fn sealed_agent_operations_never_reach_rules_or_cards() {
     denied(v.rename_or_suggest(path, "a.md", &a).unwrap_err());
     denied(v.delete_or_suggest(path, None, &a).unwrap_err());
     denied(v.rollback(change.record, &a).unwrap_err());
-    denied(v.rollback(change.record, &app).unwrap_err());
     assert!(matches!(
         v.snapshot(&base.to_string(), &a),
         Err(Error::Denied(_))
@@ -1916,7 +1944,7 @@ fn sealed_agent_operations_never_reach_rules_or_cards() {
     let group = v.history.group(moved.group).unwrap();
     assert_eq!(group.len(), 2);
     denied(v.rollback(group[1].id, &a).unwrap_err());
-    denied(v.rollback(group[1].id, &app).unwrap_err());
-    assert_eq!(t.text("other.enc"), "armor");
+    v.rollback(group[1].id, &app).unwrap();
+    assert_eq!(t.text(path), "armor");
     assert!(v.suggestions(None, &app).unwrap().is_empty());
 }

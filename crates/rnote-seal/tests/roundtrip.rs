@@ -12,6 +12,7 @@ fn standard_passphrase_file() {
         open(include_str!("armor_x25519.txt"), &password),
         Err(Error::NotPassphrase)
     );
+    assert_eq!(open("not age", &password), Err(Error::NotPassphrase));
     assert_eq!(
         open(&FIXTURE.replace("IDEw", "IDIz"), &password),
         Err(Error::TooMuchWork)
