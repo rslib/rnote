@@ -200,10 +200,12 @@ impl Workspace {
                 .text_color(fill(ink))
                 .child(format!("{mark} {text}"))
         });
+        // One question for the owner makes the whole card the owner's.
+        let owner = s.why.iter().any(|ask| ask.to.is_none());
         let why = s.why.iter().map(|ask| {
             let text = match &ask.to {
-                Some(bot) => format!("{} ({bot} may answer)", ask.text),
-                None => ask.text.clone(),
+                Some(bot) if !owner => format!("{} ({bot} may answer)", ask.text),
+                _ => ask.text.clone(),
             };
             div().w_full().child(text)
         });

@@ -1135,17 +1135,25 @@ fn the_yes_of_a_bot_holds_for_what_it_saw() {
     assert_eq!(conflict(merged.id).id, merged.id);
     t.v.set_caret(None, None, &Who::app()).unwrap();
 
+    // A change that needs no answer now is still not the one that the bot saw.
+    rule(&t, |_| Verdict::default());
+    t.v.edit("a.md", t.h("a.md"), "due", "DUE", &Who::app())
+        .unwrap();
+    let merged = conflict(merged.id);
+    assert_eq!(merged.text, "uno\n\n\nDUE\n");
+    assert_eq!(t.v.reviews(&reviewer()).unwrap().len(), 1);
+
     // The same words, but now for the owner.
     rule(&t, |_| asks("Safe?"));
     let shown = conflict(merged.id);
     assert_eq!(shown.why, [Ask::owner("Safe?")]);
     not_for_the_bot(&t, shown.id);
-    assert_eq!(t.text("a.md"), "one\n\n\ndue\n");
+    assert_eq!(t.text("a.md"), "one\n\n\nDUE\n");
 
     rule(&t, |_| asks_bot("Safe?"));
     let s = ask("uno");
     t.v.accept_suggestion(s.id, &reviewer()).unwrap();
-    assert_eq!(t.text("a.md"), "uno\n\n\ndue\n");
+    assert_eq!(t.text("a.md"), "uno\n\n\nDUE\n");
 
     rule(&t, |change| Verdict {
         allowed: true,
@@ -1161,7 +1169,7 @@ fn the_yes_of_a_bot_holds_for_what_it_saw() {
     let shown = conflict(rename.id);
     assert!(t.path("a.md").exists());
     t.v.accept_suggestion(shown.id, &reviewer()).unwrap();
-    assert_eq!(t.text("Public/a.md"), "secret\n\n\ndue\n");
+    assert_eq!(t.text("Public/a.md"), "secret\n\n\nDUE\n");
 }
 
 #[test]

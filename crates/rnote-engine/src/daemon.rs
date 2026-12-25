@@ -1128,7 +1128,6 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
         let _ = write!(reply, "{{\"id\":{id},\"ok\":");
         let outcome = match req {
             Ok(req) => {
-                stop = matches!(req.op, Op::Shutdown);
                 quiet = matches!(req.op, Op::Agents);
                 if let Op::Hello { key: given } = &req.op {
                     key = given.as_ref().map(|k| rnote_core::hash(k.as_bytes()));
@@ -1150,6 +1149,7 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
                     },
                     None => Ok(()),
                 };
+                stop = allowed.is_ok() && matches!(req.op, Op::Shutdown);
                 match req.op {
                     _ if allowed.is_err() => allowed,
                     // The agent is set above, from the request.

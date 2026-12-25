@@ -677,10 +677,22 @@ impl Vault {
         who: &Who,
     ) -> Result<Option<Suggestion>> {
         let why = match ruling {
-            Ruling::Allow => return Ok(None),
+            Ruling::Allow => None,
             Ruling::Deny(why) => return Err(Error::Denied(why)),
-            Ruling::Ask(why) => why,
+            Ruling::Ask(why) => Some(why),
         };
+        // The yes of a bot is for the file as the bot saw it, also when no rule asks now.
+        if let Answer::Given { card: s, by } = answer
+            && by.is_some()
+            && s.base != card.base.map(|b| b.to_string()).unwrap_or_default()
+        {
+            self.renew_suggestion(s, card, why.unwrap_or_else(|| s.why.clone()));
+            return Err(conflict(
+                &s.path,
+                "the file changed after the agent asked; look at the change again",
+            ));
+        }
+        let Some(why) = why else { return Ok(None) };
         match answer {
             Answer::None => {
                 let what = match card.act {
@@ -694,17 +706,6 @@ impl Vault {
                 Err(Error::NeedsApproval(what.collect::<Vec<_>>().join(": ")))
             }
             Answer::Later => self.queue_suggestion(card, who, why, false).map(Some),
-            // The yes of a bot is for the file as the bot saw it.
-            Answer::Given {
-                card: shown,
-                by: Some(_),
-            } if shown.base != card.base.map(|b| b.to_string()).unwrap_or_default() => {
-                self.renew_suggestion(shown, card, why);
-                Err(conflict(
-                    &shown.path,
-                    "the file changed after the agent asked; look at the change again",
-                ))
-            }
             Answer::Given { card: shown, by }
                 if why.iter().all(|w| shown.why.contains(w))
                     && by.is_none_or(|bot| asks_only(&why, bot)) =>
@@ -751,7 +752,7 @@ impl Vault {
             base: Some(cur.hash),
             text: &new,
         };
-        if matches!(ruling, Ruling::Ask(_)) {
+        if matches!(ruling, Ruling::Ask(_)) || matches!(answer, Answer::Given { .. }) {
             self.snap(&cur.bytes)?;
         }
         if let Some(s) = self.answer_ruling(ruling, answer, card, who)? {
@@ -1053,7 +1054,7 @@ impl Vault {
                 let why = match ruling {
                     Ruling::Deny(why) => return Err(Error::Denied(why)),
                     Ruling::Ask(why) => why,
-                    Ruling::Allow => Vec::new(),
+                    Ruling::Allow => s.why.clone(),
                 };
                 self.renew_suggestion(s, card, why);
                 return Err(conflict(
