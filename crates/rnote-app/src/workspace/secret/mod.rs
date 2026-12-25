@@ -1,6 +1,8 @@
 mod access;
+mod convert;
 mod idle;
 mod page;
+pub(super) const CHANGE: &str = "@secret/Change main password";
 pub(super) const NEW: &str = "@secret/New secret note";
 #[cfg(target_os = "macos")]
 mod mac;
@@ -19,6 +21,9 @@ pub(super) struct Keys {
     /// The agent card that this window shows, whether it says "Allow", and since when.
     card: Option<(String, bool, std::time::Instant)>,
     restore: Option<(EdKey, SharedString)>,
+    offer: Option<EdKey>,
+    rotation: Option<page::Rotation>,
+    panel: Option<EdKey>,
     form: Option<page::Form>,
     checking: Option<Task<()>>,
     setup_check: Option<Option<String>>,
@@ -30,6 +35,7 @@ pub(super) struct Keys {
 
 #[derive(Default)]
 pub(crate) struct Session {
+    changing: bool,
     access: access::Access,
     idle: Option<idle::Idle>,
     lifetime: Rc<()>,
@@ -170,6 +176,9 @@ impl Workspace {
             cx.notify();
         });
         self.drop_peek(cx);
+        self.secrets.offer = None;
+        self.secrets.rotation = None;
+        self.secrets.panel = None;
         self.secrets.form = None;
         self.secrets.checking = None;
         self.secrets.setup_check = None;
@@ -198,15 +207,27 @@ impl Workspace {
                 .pane(*pane)
                 .is_some_and(|p| p.tabs.contains(path))
         };
-        if !self
-            .layout
-            .panes
-            .iter()
-            .any(|p| p.tabs.iter().any(|t| t == NEW))
+        if self
+            .secrets
+            .panel
+            .as_ref()
+            .is_some_and(|k| !open(k) || self.layout.current() != Some(&k.1))
+        {
+            self.secrets.panel = None;
+        }
+        if self.secrets.panel.is_none()
+            && !self
+                .layout
+                .panes
+                .iter()
+                .any(|p| p.tabs.iter().any(|t| t == NEW || t == CHANGE))
         {
             self.secrets.form = None;
             self.secrets.checking = None;
             self.secrets.setup_check = None;
+        }
+        if !self.layout.paths().contains(&CHANGE) {
+            self.secrets.rotation = None;
         }
         if self.secrets.restore.as_ref().is_some_and(|(k, _)| !open(k)) {
             self.secrets.restore = None;
@@ -276,10 +297,18 @@ impl Workspace {
                 None
             };
             let check = crate::secret::read_check(&root);
-            (text, password, check, hint)
+            let offer = !automatic
+                && text.is_ok()
+                && check.as_ref().is_some_and(|s| {
+                    matches!(
+                        serial(|| rnote_seal::open(s, &password)),
+                        Err(rnote_seal::Error::WrongPassphrase)
+                    )
+                });
+            (text, password, check, hint, offer)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (result, password, check, hint) = job.await;
+            let (result, password, check, hint, offer) = job.await;
             this.update_in(cx, |w, window, cx| {
                 if w.expire_secrets(cx)
                     || w.secrets
@@ -403,7 +432,11 @@ impl Workspace {
                     },
                 );
                 w.vault.update(cx, |_, cx| cx.notify());
+                if offer {
+                    w.secrets.offer = Some(key.clone());
+                }
                 if !automatic {
+                    let check = check.filter(|_| !offer);
                     w.vault
                         .update(cx, |v, cx| v.remember_password(key.1, password, check, cx));
                 }
@@ -486,6 +519,12 @@ impl Workspace {
             }
             return v_flex()
                 .size_full()
+                .when(
+                    self.secrets.panel.is_none()
+                        && self.secrets.offer.as_ref() == Some(&key)
+                        && self.vault.read(cx).config.lock_after_ms.is_some(),
+                    |d| d.child(self.move_offer(f.p, cx)),
+                )
                 .child(
                     div().flex_1().min_h_0().w_full().child(note_view::render(
                         &NoteBody::Loading,

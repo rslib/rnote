@@ -1,4 +1,7 @@
 mod create;
+mod panel;
+mod rotate;
+pub(super) use rotate::Rotation;
 #[cfg(test)]
 mod tests;
 use super::*;
@@ -10,6 +13,8 @@ pub(super) struct Form {
     check: Option<String>,
     score: zxcvbn::Score,
     own: bool,
+    purge: bool,
+    old: Entity<InputState>,
     name: Entity<InputState>,
     pass: Entity<InputState>,
     again: Entity<InputState>,
@@ -178,6 +183,19 @@ impl Workspace {
         if self.vault.read(cx).config.lock_after_ms.is_none() {
             return;
         }
+        if self.secrets.rotation.is_some() {
+            if self.secrets.form.as_ref().is_some_and(|f| f.busy) {
+                self.layout.open(CHANGE);
+                self.layout_changed(cx);
+                return;
+            }
+            self.layout.remove_path(CHANGE);
+            self.secrets.rotation = None;
+            self.secrets.form = None;
+        }
+        if self.secrets.panel.is_some() {
+            self.dismiss_panel(cx);
+        }
         if self.secrets.form.is_none() {
             self.load_check(true, cx);
         }
@@ -288,6 +306,11 @@ impl Workspace {
             return div().child("Secret notes are off.").into_any_element();
         }
         self.start_idle(cx);
+        let changing = v.tabs.get(v.active).is_some_and(|s| s == CHANGE);
+        if changing {
+            self.secrets.rotation.get_or_insert_default();
+        }
+        let panel = self.secrets.panel.is_some();
         let vault = self.vault.read(cx);
         let main = vault.secrets.main.is_some();
         if self.secrets.form.is_none() {
@@ -297,11 +320,12 @@ impl Workspace {
                 }
                 return div().into_any_element();
             };
-            let setup = check.as_deref().is_none_or(|s| {
-                !s.trim_start()
-                    .starts_with("-----BEGIN AGE ENCRYPTED FILE-----")
-                    || !s.trim_end().ends_with("-----END AGE ENCRYPTED FILE-----")
-            });
+            let setup = changing
+                || check.as_deref().is_none_or(|s| {
+                    !s.trim_start()
+                        .starts_with("-----BEGIN AGE ENCRYPTED FILE-----")
+                        || !s.trim_end().ends_with("-----END AGE ENCRYPTED FILE-----")
+                });
             let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
             let pass = cx.new(|cx| {
                 InputState::new(window, cx)
@@ -315,7 +339,8 @@ impl Workspace {
             let again = cx.new(|cx| InputState::new(window, cx).masked(true));
             let hint = cx
                 .new(|cx| InputState::new(window, cx).placeholder("Something only you understand"));
-            let events = [&name, &pass, &again, &hint]
+            let old = cx.new(|cx| InputState::new(window, cx).masked(true));
+            let events = [&name, &pass, &again, &hint, &old]
                 .into_iter()
                 .map(|i| {
                     cx.subscribe_in(i, window, |w, input, ev: &InputEvent, _, cx| {
@@ -339,6 +364,8 @@ impl Workspace {
                 hint,
                 hint_open: false,
                 own: false,
+                old,
+                purge: false,
                 name,
                 pass,
                 again,
@@ -349,7 +376,14 @@ impl Workspace {
         }
         let form = self.secrets.form.as_ref().unwrap();
         if v.focused && self.focus_note {
-            form.name.update(cx, |i, cx| i.focus(window, cx));
+            let first = if changing {
+                &form.old
+            } else if panel {
+                &form.pass
+            } else {
+                &form.name
+            };
+            first.update(cx, |i, cx| i.focus(window, cx));
             self.focus_note = false;
         }
         let name = form.name.read(cx).value();
@@ -370,7 +404,47 @@ impl Workspace {
                 },
                 p,
             ));
-        if !form.setup {
+        if changing {
+            if form.busy || self.secrets.rotation.as_ref().is_some_and(|r| r.finished) {
+                return self.progress_page(v.id, p, cx);
+            }
+            if self
+                .secrets
+                .rotation
+                .as_ref()
+                .is_some_and(|r| r.moving.is_some())
+            {
+                body = v_flex()
+                    .flex_none()
+                    .w_full()
+                    .max_w(px(392.))
+                    .child(heading("Move to main password".into(), p))
+                    .child(sub(
+                        "Move everything this password opens to my main password",
+                        p,
+                    ))
+                    .when(!main, |d| {
+                        d.child(label("Main password"))
+                            .child(field(&form.old, false, None, p, window, cx))
+                    })
+                    .child(div().h(px(20.)));
+                return self.change_footer(body, v.id, p, cx);
+            }
+            body = v_flex()
+                .flex_none()
+                .w_full()
+                .max_w(px(392.))
+                .child(heading("Change main password".into(), p))
+                .child(sub(
+                    "Use a new password for all the notes the old one opens.",
+                    p,
+                ))
+                .child(label("Old password"))
+                .child(field(&form.old, false, None, p, window, cx))
+                .child(div().h(px(18.)));
+        } else if panel {
+            body = self.panel_head(p, cx);
+        } else if !form.setup {
             for (own, title, help) in [
                 (
                     false,
@@ -442,7 +516,9 @@ impl Workspace {
         let pair = form.setup || form.own;
         if pair || !main {
             body = body
-                .child(label(if form.own {
+                .child(label(if changing {
+                    "New password"
+                } else if form.own {
                     "Password for this note"
                 } else if form.setup {
                     "Password"
@@ -567,7 +643,10 @@ impl Workspace {
             }
             body = body.child(div().h(px(22.)));
         }
-        if form.setup {
+        if changing {
+            return self.change_footer(body, v.id, p, cx);
+        }
+        if form.setup && !panel {
             let visible = if name.is_empty() {
                 "The name stays visible.".into()
             } else {
@@ -612,6 +691,9 @@ impl Workspace {
         }
         let me = cx.weak_entity();
         let cancel = me.clone();
+        if panel {
+            return self.panel_footer(body, p, main, cx);
+        }
         body = body
             .when_some(form.error, |d, msg| {
                 d.child(div().text_color(fill(p.rule)).mb(px(12.)).child(msg))
@@ -661,6 +743,7 @@ fn suggest() -> String {
 
 pub(super) fn button_body(text: &'static str, p: Palette, enabled: bool) -> Div {
     h_flex()
+        .justify_center()
         .h(px(34.))
         .px(px(16.))
         .rounded(px(7.))

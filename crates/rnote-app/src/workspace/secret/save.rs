@@ -251,6 +251,9 @@ impl Workspace {
         hash: &str,
         cx: &mut Context<Self>,
     ) {
+        if self.vault.read(cx).secrets.main.is_some() {
+            self.load_check(false, cx);
+        }
         let views = self
             .secrets
             .open

@@ -46,14 +46,35 @@ impl Workspace {
 
     pub(super) fn load_check(&mut self, setup: bool, cx: &mut Context<Self>) {
         let root = PathBuf::from(&self.vault.read(cx).path);
+        let before = self
+            .vault
+            .read(cx)
+            .secrets
+            .main
+            .as_ref()
+            .map(|m| m.check.clone());
         let job = cx
             .background_executor()
             .spawn(async move { crate::secret::read_check(&root) });
         let task = cx.spawn(async move |this, cx| {
             let check = job.await;
             this.update(cx, |w, cx| {
-                w.vault
-                    .update(cx, |v, _| v.secrets.check_main(check.as_deref()));
+                let v = w.vault.read(cx);
+                if !v.secrets.changing
+                    && before.is_some()
+                    && before != check
+                    && v.secrets.main.as_ref().map(|m| &m.check) == before.as_ref()
+                {
+                    w.lock_windows(cx);
+                    w.vault.update(cx, |v, cx| {
+                        v.set_notice(
+                            "The main password was changed on another device. Type the new one."
+                                .into(),
+                            cx,
+                        )
+                    });
+                    return;
+                }
                 if setup {
                     w.focus_note = w.layout.current() == Some(NEW);
                     w.secrets.setup_check = Some(check);
@@ -74,12 +95,7 @@ impl Workspace {
         if self.expire_secrets(cx) {
             cx.stop_propagation();
         } else if self.vault.read(cx).secrets.idle.is_some() {
-            self.vault.update(cx, |v, cx| {
-                if let Some(idle) = &mut v.secrets.idle {
-                    idle.wall = std::time::SystemTime::now();
-                    idle.last = cx.background_executor().now();
-                }
-            });
+            self.vault.update(cx, |v, cx| v.touch_idle(cx));
         }
     }
 
@@ -104,6 +120,13 @@ impl Vault {
         self.secrets.main.is_some()
             || !self.secrets.own.is_empty()
             || self.windows().any(|w| !w.read(cx).secrets.open.is_empty())
+    }
+
+    pub(super) fn touch_idle(&mut self, cx: &App) {
+        if let Some(idle) = &mut self.secrets.idle {
+            idle.wall = std::time::SystemTime::now();
+            idle.last = cx.background_executor().now();
+        }
     }
 
     pub(super) fn remaining(&self, cx: &App) -> Duration {
@@ -148,6 +171,9 @@ impl Vault {
                     cx.background_executor()
                         .timer(wait.min(Duration::from_secs(60)))
                         .await;
+                    if let Ok(Some(w)) = this.read_with(cx, |v, _| v.windows().next()) {
+                        w.update(cx, |w, cx| w.secret_focus(cx));
+                    }
                 }
             }),
         });

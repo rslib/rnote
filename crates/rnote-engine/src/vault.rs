@@ -104,6 +104,11 @@ pub fn join(root: &Path, rel: &str) -> Option<PathBuf> {
 
 /// Every `.rnote-tmp-*` file in the vault, for recovery to delete.
 pub fn temp_files(root: &Path) -> Vec<PathBuf> {
+    named_files(root, |name| name.starts_with(TMP_PREFIX))
+}
+
+/// Every file whose name `wanted` takes, the ignored ones of rnote included.
+pub(crate) fn named_files(root: &Path, wanted: impl Fn(&str) -> bool) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
@@ -114,7 +119,7 @@ pub fn temp_files(root: &Path) -> Vec<PathBuf> {
             let Ok(ft) = e.file_type() else { continue };
             if ft.is_dir() && !matches!(&*name, ".rnote" | ".obsidian" | ".git" | ".trash") {
                 stack.push(e.path());
-            } else if ft.is_file() && name.starts_with(TMP_PREFIX) {
+            } else if ft.is_file() && wanted(&name) {
                 out.push(e.path());
             }
         }

@@ -2377,3 +2377,34 @@ async fn sealed_read_only_returns_to_the_waiting_agent() {
     log.read_to_string(&mut contents).unwrap();
     assert!(!contents.contains("privateword"));
 }
+
+#[tokio::test]
+async fn seal_note_and_purge_over_the_socket_are_app_only() {
+    let d = Dirs::new();
+    std::fs::write(d.vault.path().join("a.md"), "age").unwrap();
+    let e = d.start();
+    let mut app = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut app, &d).await;
+    let vault = Some(name.as_str());
+    let mut agent = Client::connect_to(&e.sock).await.unwrap();
+    let armor = include_str!("../../rnote-seal/tests/armor_scrypt.txt");
+    let base = rnote_core::hash(armor.as_bytes()).to_string();
+    for op in [
+        Op::SealNote {
+            path: "a.md".into(),
+            base: rnote_core::hash(b"age").to_string(),
+            armor: armor.to_owned().into(),
+        },
+        Op::PurgeVersions {
+            notes: vec![("a.md.enc".into(), base.clone())],
+        },
+    ] {
+        assert!(
+            matches!(agent.call(vault,Some("test"),&op).await,Err(CallError::Engine(e)) if e.kind==ErrorKind::Denied)
+        );
+        let result = call(&mut app, vault, None, op).await;
+        assert!(result.is_object());
+    }
+    assert!(!d.vault.path().join("a.md").exists());
+    assert!(std::fs::read_to_string(d.vault.path().join("a.md.enc")).is_ok_and(|a| a == armor));
+}

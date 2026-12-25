@@ -1959,3 +1959,538 @@ fn sealed_rename_keeps_trailing_dots_and_spaces_in_links() {
         assert_eq!(t.text("ref.md"), format!("[[{name}]]"));
     }
 }
+
+const ARMOR: &str = include_str!("../../rnote-seal/tests/armor_scrypt.txt");
+
+#[test]
+fn seal_note_checks_source_target_and_owner() {
+    let t = T::new(&[("a.md", "first")]);
+    let seal = |who: &Who| t.v.seal_note("a.md", hash(b"first"), ARMOR, who);
+    assert!(seal(&Who::agent("bot", None)).is_err());
+    t.put("a.md", "outside");
+    assert!(seal(&Who::app()).is_err());
+    assert!(!t.path("a.md.enc").exists());
+    assert_eq!(t.text("a.md"), "outside");
+    t.put("a.md", "first");
+    t.put("a.md.enc", "taken");
+    assert!(seal(&Who::app()).is_err());
+    assert_eq!(t.text("a.md.enc"), "taken");
+    assert_eq!(t.text("a.md"), "first");
+    fs::remove_file(t.path("a.md.enc")).unwrap();
+    seal(&Who::app()).unwrap();
+    assert_eq!(t.text("a.md.enc"), ARMOR);
+    assert!(!t.path("a.md").exists());
+    assert!(t.v.index.file("a.md").unwrap().is_none());
+    assert!(t.v.index.file("a.md.enc").unwrap().is_some());
+}
+
+#[test]
+fn seal_note_purges_only_unshared_bytes() {
+    let rare = "rarequokka7283";
+    let t = T::new(&[("a.md", "shared"), ("b.md", "shared")]);
+    t.v.write("a.md", hash(b"shared"), rare.as_bytes(), &Who::app())
+        .unwrap();
+    t.v.record_presence("bot", "a.md", "read", None);
+    let data = t._dir.path().join("data");
+    fs::write(data.join("store/pack.db.bad-123"), rare).unwrap();
+    t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+        .unwrap();
+    assert!(t.v.presence(&Who::app()).unwrap().is_empty());
+    assert!(t.v.history.list(Some("a.md"), 100).unwrap().is_empty());
+    assert_eq!(t.v.store.get(&hash(b"shared")).unwrap(), b"shared");
+    assert!(!t.v.store.has(&hash(rare.as_bytes())));
+    let mut dirs = vec![data];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                assert!(
+                    !fs::read(&path)
+                        .unwrap()
+                        .windows(rare.len())
+                        .any(|b| b == rare.as_bytes()),
+                    "{path:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn seal_note_recovers_at_every_step() {
+    for stop in 1..=16 {
+        let t = T::new(&[("a.md", "age")]);
+        crate::write::seal::STOP.set(stop);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+                .unwrap();
+        }));
+        crate::write::seal::STOP.set(0);
+        assert!(result.is_err(), "step {stop}");
+        let t = t.reopen();
+        assert_ne!(t.path("a.md").exists(), t.path("a.md.enc").exists());
+        if t.path("a.md").exists() {
+            assert_eq!(t.text("a.md"), "age");
+        } else {
+            assert_eq!(t.text("a.md.enc"), ARMOR);
+            assert!(!t.v.store.has(&hash(b"age")));
+        }
+        assert!(crate::vault::temp_files(&t.v.root).is_empty());
+    }
+}
+
+#[test]
+fn purge_versions_requires_current_armor_and_owner() {
+    let t = T::new(&[("x.md.enc", "older"), ("y.md.enc", "other")]);
+    let purge = |base, who: &Who| t.v.purge_versions(vec![("x.md.enc".into(), base)], who);
+    assert_eq!(purge(t.h("x.md.enc"), &Who::app()).unwrap(), ["x.md.enc"]);
+    t.v.write("x.md.enc", hash(b"older"), ARMOR.as_bytes(), &Who::app())
+        .unwrap();
+    let current = t.h("x.md.enc");
+    assert!(purge(current, &Who::agent("bot", None)).is_err());
+    assert_eq!(purge(hash(b"older"), &Who::app()).unwrap(), ["x.md.enc"]);
+    assert!(t.v.store.has(&hash(b"older")));
+    assert!(purge(current, &Who::app()).unwrap().is_empty());
+    assert!(t.v.store.has(&current) && t.v.store.has(&hash(b"other")));
+    assert!(!t.v.store.has(&hash(b"older")));
+}
+
+#[test]
+fn seal_note_drops_approvals_for_the_source_and_destination() {
+    let t = T::new(&[("a.md", "one"), ("b.md", "two")]);
+    rule(&t, |_| asks("Review?"));
+    let card = suggested(t.v.edit_or_suggest("a.md", t.h("a.md"), "one", "three", &agent()));
+    let other = suggested(t.v.edit_or_suggest("b.md", t.h("b.md"), "two", "four", &agent()));
+    t.v.queue_suggestion(
+        crate::write::Card {
+            act: SuggestedAct::Rename { to: "a.md".into() },
+            path: "b.md",
+            base: Some(t.h("b.md")),
+            text: "",
+        },
+        &agent(),
+        vec![],
+        false,
+    )
+    .unwrap();
+    t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+        .unwrap();
+    assert!(t.v.accept_suggestion(card.id, &Who::app()).is_err());
+    assert_eq!(t.v.suggestions(None, &Who::app()).unwrap().len(), 1);
+    assert!(t.v.lock_collab().get_suggestion(other.id).is_some());
+}
+
+#[test]
+fn seal_note_replay_keeps_a_new_file_at_the_old_path() {
+    let t = T::new(&[("a.md", "age")]);
+    crate::write::seal::STOP.set(9);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+                .unwrap();
+        }))
+        .is_err()
+    );
+    crate::write::seal::STOP.set(0);
+    assert!(!t.path("a.md").exists());
+    t.put("a.md", "another file");
+    t.v.observe("a.md").unwrap();
+    let t = t.reopen();
+    assert!(t.v.index.file("a.md").unwrap().is_some());
+    assert_eq!(t.text("a.md"), "another file");
+    assert_eq!(t.text("a.md.enc"), ARMOR);
+    assert!(!t.v.store.has(&hash(b"age")));
+}
+
+#[test]
+fn seal_note_restores_the_source_when_the_index_refuses() {
+    let t = T::new(&[("a.md", "age")]);
+    let db = rusqlite::Connection::open(t._dir.path().join("data/index.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER stuck BEFORE DELETE ON files BEGIN SELECT RAISE(ABORT,'stuck'); END",
+    )
+    .unwrap();
+    assert!(
+        t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+            .is_err()
+    );
+    assert_eq!(t.text("a.md"), "age");
+    assert!(!t.path("a.md.enc").exists());
+    assert!(t.v.store.has(&hash(b"age")));
+    assert!(t.v.index.file("a.md").unwrap().is_some());
+}
+
+#[test]
+fn seal_note_reports_a_pending_purge_and_finishes_on_reopen() {
+    let t = T::new(&[("a.md", "age")]);
+    let db = stuck_purge(&t);
+    let result = t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app());
+    assert_eq!(result.unwrap(), (hash(ARMOR.as_bytes()), true));
+    assert_eq!(t.text("a.md.enc"), ARMOR);
+    db.execute_batch("DROP TRIGGER stuck").unwrap();
+    drop(db);
+    let t = t.reopen();
+    assert!(!t.v.store.has(&hash(b"age")));
+}
+
+#[test]
+fn seal_note_follows_renames_and_unpublished_writes_but_stops_at_reuse() {
+    let t = T::new(&[("first.md", "oldest")]);
+    t.v.rename("first.md", "a.md", &Who::app()).unwrap();
+    t.v.create("first.md", b"unrelated", &Who::app()).unwrap();
+    unpublished_write(&t, "a.md", "age");
+    t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+        .unwrap();
+    assert!(t.v.history.list(Some("a.md"), 100).unwrap().is_empty());
+    assert_eq!(t.v.history.list(Some("first.md"), 100).unwrap().len(), 1);
+    assert!(t.v.store.has(&hash(b"unrelated")));
+    assert!(!t.v.store.has(&hash(b"oldest")));
+}
+
+fn stuck_purge(t: &T) -> rusqlite::Connection {
+    let db = rusqlite::Connection::open(t._dir.path().join("data/history.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER stuck BEFORE DELETE ON changes BEGIN SELECT RAISE(ABORT,'stuck'); END",
+    )
+    .unwrap();
+    db
+}
+
+#[test]
+fn a_pending_purge_finishes_after_the_new_note_changed_or_went_away() {
+    for gone in [false, true] {
+        let t = T::new(&[("a.md", "age")]);
+        let db = stuck_purge(&t);
+        let (sealed, pending) =
+            t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+                .unwrap();
+        assert!(pending);
+        db.execute_batch("DROP TRIGGER stuck").unwrap();
+        drop(db);
+        if gone {
+            fs::remove_file(t.path("a.md.enc")).unwrap();
+        } else {
+            t.v.write("a.md.enc", sealed, b"edited", &Who::app())
+                .unwrap();
+        }
+        let t = t.reopen();
+        assert!(!t.v.store.has(&hash(b"age")));
+        assert!(!t._dir.path().join("data/purging.json").exists());
+        assert_eq!(t.path("a.md.enc").exists(), !gone);
+        assert!(!t.path("a.md").exists());
+    }
+}
+
+#[test]
+fn a_pending_purge_of_versions_finishes_after_an_edit() {
+    let t = T::new(&[("x.md.enc", "older")]);
+    t.v.write("x.md.enc", hash(b"older"), ARMOR.as_bytes(), &Who::app())
+        .unwrap();
+    let db = stuck_purge(&t);
+    let current = t.h("x.md.enc");
+    assert!(
+        t.v.purge_versions(vec![("x.md.enc".into(), current)], &Who::app())
+            .is_err()
+    );
+    db.execute_batch("DROP TRIGGER stuck").unwrap();
+    drop(db);
+    t.v.write("x.md.enc", current, b"edited", &Who::app())
+        .unwrap();
+    let t = t.reopen();
+    assert!(!t.v.store.has(&hash(b"older")));
+    assert_eq!(t.text("x.md.enc"), "edited");
+}
+
+#[test]
+fn the_next_seal_finishes_a_pending_purge() {
+    let t = T::new(&[("a.md", "age"), ("b.md", "two")]);
+    let db = stuck_purge(&t);
+    t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+        .unwrap();
+    assert!(
+        t.v.seal_note("b.md", t.h("b.md"), ARMOR, &Who::app())
+            .is_err()
+    );
+    assert_eq!(t.text("b.md"), "two");
+    db.execute_batch("DROP TRIGGER stuck").unwrap();
+    t.v.seal_note("b.md", t.h("b.md"), ARMOR, &Who::app())
+        .unwrap();
+    assert!(!t.v.store.has(&hash(b"age")) && !t.v.store.has(&hash(b"two")));
+}
+
+#[test]
+fn a_damaged_purge_marker_does_not_close_the_vault() {
+    let t = T::new(&[("a.md", "age")]);
+    let marker = t._dir.path().join("data/purging.json");
+    fs::write(&marker, "{").unwrap();
+    let t = t.reopen();
+    assert_eq!(t.text("a.md"), "age");
+    assert!(marker.exists());
+    assert!(
+        t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+            .is_err()
+    );
+    assert_eq!(t.text("a.md"), "age");
+}
+
+#[test]
+fn one_purge_drops_the_versions_of_many_notes_and_names_those_it_kept() {
+    let names = ["a.md.enc", "b.md.enc", "c.md.enc"];
+    let t = T::new(&[
+        ("a.md.enc", "old a"),
+        ("b.md.enc", "old b"),
+        ("c.md.enc", "old c"),
+    ]);
+    let mut notes = vec![];
+    for name in names {
+        t.v.write(name, t.h(name), ARMOR.as_bytes(), &Who::app())
+            .unwrap();
+        notes.push((name.to_owned(), t.h(name)));
+    }
+    t.v.write("c.md.enc", t.h("c.md.enc"), b"edited", &Who::app())
+        .unwrap();
+    assert_eq!(
+        t.v.purge_versions(notes, &Who::app()).unwrap(),
+        ["c.md.enc"]
+    );
+    assert!(!t.v.store.has(&hash(b"old a")) && !t.v.store.has(&hash(b"old b")));
+    assert!(t.v.store.has(&hash(b"old c")));
+}
+
+fn crash_at(t: &T, stop: usize) {
+    crash_on(t, "a.md", stop);
+}
+
+fn crash_on(t: &T, path: &str, stop: usize) {
+    crate::write::seal::STOP.set(stop);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        t.v.seal_note(path, t.h(path), ARMOR, &Who::app()).unwrap();
+    }));
+    crate::write::seal::STOP.set(0);
+    assert!(result.is_err(), "step {stop}");
+}
+
+#[test]
+fn a_delete_outside_during_a_crashed_lock_never_blocks_the_next_lock() {
+    for stop in 1..=5 {
+        for new_note in [false, true] {
+            let t = T::new(&[("a.md", "age"), ("b.md", "two")]);
+            crash_at(&t, stop);
+            fs::remove_file(t.path("a.md")).unwrap();
+            let linked = t.path("a.md.enc").exists();
+            if new_note {
+                t.put("a.md", "another");
+            }
+            let t = t.reopen();
+            assert_eq!(t.path("a.md.enc").exists(), linked, "step {stop}");
+            assert_eq!(t.path("a.md").exists(), new_note);
+            if linked && !new_note {
+                assert!(!t.v.store.has(&hash(b"age")));
+            }
+            t.v.seal_note("b.md", t.h("b.md"), ARMOR, &Who::app())
+                .unwrap();
+            assert!(crate::vault::temp_files(&t.v.root).is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_moved_note_comes_back_beside_a_new_one_when_the_sealed_file_is_gone() {
+    let t = T::new(&[("a.md", "age")]);
+    crash_at(&t, 6);
+    assert!(!t.path("a.md").exists());
+    fs::remove_file(t.path("a.md.enc")).unwrap();
+    t.put("a.md", "another");
+    let t = t.reopen();
+    assert_eq!(t.text("a.md"), "another");
+    assert_eq!(t.text("a (recovered 1).md"), "age");
+    assert!(!t._dir.path().join("data/sealing.json").exists());
+}
+
+#[test]
+fn a_lock_purges_versions_from_before_an_undone_delete() {
+    let t = T::new(&[("a.md", "oldest")]);
+    t.v.write("a.md", hash(b"oldest"), b"age", &Who::app())
+        .unwrap();
+    t.v.delete("a.md", None, &Who::app()).unwrap();
+    let id = t.v.history.last_at("a.md").unwrap().unwrap().id;
+    t.v.rollback(id, &Who::app()).unwrap();
+    assert_eq!(t.text("a.md"), "age");
+    t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+        .unwrap();
+    assert!(!t.v.store.has(&hash(b"age")) && !t.v.store.has(&hash(b"oldest")));
+    assert!(t.v.history.list(Some("a.md"), 100).unwrap().is_empty());
+}
+
+#[test]
+fn a_lock_purges_unclear_records_and_keeps_an_earlier_note_with_the_name() {
+    let t = T::new(&[("a.md", "first note")]);
+    t.v.delete("a.md", None, &Who::app()).unwrap();
+    t.v.create("a.md", b"one", &Who::app()).unwrap();
+    for (text, state) in [("two", State::Kept), ("three", State::Aborted)] {
+        t.v.write("a.md", t.h("a.md"), text.as_bytes(), &Who::app())
+            .unwrap();
+        let id = t.v.history.last_at("a.md").unwrap().unwrap().id;
+        t.v.history.set_state(id, state).unwrap();
+    }
+    t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+        .unwrap();
+    for gone in ["one", "two", "three"] {
+        assert!(!t.v.store.has(&hash(gone.as_bytes())), "{gone}");
+    }
+    assert!(t.v.store.has(&hash(b"first note")));
+}
+
+#[test]
+fn a_waiting_purge_retries_without_a_restart_and_takes_the_late_delete() {
+    let t = T::new(&[("a.md", "age")]);
+    let db = stuck_purge(&t);
+    t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+        .unwrap();
+    t.v.observe("a.md").unwrap();
+    db.execute_batch("DROP TRIGGER stuck").unwrap();
+    t.v.after_write();
+    assert!(t.v.store.has(&hash(b"age")));
+    t.v.retry_purge(true);
+    assert!(!t.v.store.has(&hash(b"age")));
+    assert!(t.v.history.list(Some("a.md"), 100).unwrap().is_empty());
+}
+
+#[test]
+fn a_lock_keeps_the_records_of_other_notes_that_started_with_the_same_text() {
+    let t = T::new(&[]);
+    let start = |text: &str| {
+        t.v.create("a.md", b"", &Who::app()).unwrap();
+        t.v.write("a.md", hash(b""), text.as_bytes(), &Who::app())
+            .unwrap();
+    };
+    start("moved note");
+    t.v.rename("a.md", "b.md", &Who::app()).unwrap();
+    start("");
+    t.v.delete("a.md", None, &Who::app()).unwrap();
+    start("deleted note");
+    t.v.delete("a.md", None, &Who::app()).unwrap();
+    start("locked note");
+    let before = t.v.history.list(None, 100).unwrap().len();
+    t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+        .unwrap();
+    assert!(t.v.store.has(&hash(b"moved note")) && t.v.store.has(&hash(b"deleted note")));
+    assert!(!t.v.store.has(&hash(b"locked note")));
+    // Its create and its first write go, and the sealed file gets one record.
+    assert_eq!(t.v.history.list(None, 100).unwrap().len(), before - 2 + 1);
+}
+
+#[test]
+fn a_moved_folder_never_blocks_the_next_lock_and_leaves_no_clear_text() {
+    for stop in 1..=9 {
+        for then in ["gone", "moved", "linked", "replaced"] {
+            let gone = then == "gone";
+            let t = T::new(&[("sub/a.md", "age"), ("b.md", "two")]);
+            crash_on(&t, "sub/a.md", stop);
+            if gone {
+                fs::remove_dir_all(t.path("sub")).unwrap();
+            } else {
+                fs::rename(t.path("sub"), t.path("new")).unwrap();
+                match then {
+                    "linked" => std::os::unix::fs::symlink(t.path("new"), t.path("sub")).unwrap(),
+                    "replaced" => fs::create_dir(t.path("sub")).unwrap(),
+                    _ => {}
+                }
+            }
+            let t = t.reopen();
+            let (clear, sealed) = (t.path("new/a.md"), t.path("new/a.md.enc"));
+            assert_eq!(
+                clear.exists() || sealed.exists(),
+                !gone,
+                "step {stop} {then}"
+            );
+            assert!(!(clear.exists() && sealed.exists()), "step {stop} {then}");
+            for entry in fs::read_dir(t.path("new")).into_iter().flatten() {
+                let name = entry.unwrap().file_name();
+                assert!(
+                    name == "a.md" || name == "a.md.enc",
+                    "{name:?} at step {stop} {then}"
+                );
+            }
+            t.v.pass_quick().unwrap();
+            if sealed.exists() {
+                assert!(!t.v.store.has(&hash(b"age")), "step {stop} {then}");
+                assert!(t.v.index.file("sub/a.md").unwrap().is_none());
+                assert!(t.v.history.list(Some("sub/a.md"), 9).unwrap().is_empty());
+            }
+            t.v.seal_note("b.md", t.h("b.md"), ARMOR, &Who::app())
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_waiting_purge_finishes_after_its_folder_is_gone() {
+    let t = T::new(&[("sub/a.md", "age")]);
+    let db = stuck_purge(&t);
+    let (_, pending) =
+        t.v.seal_note("sub/a.md", t.h("sub/a.md"), ARMOR, &Who::app())
+            .unwrap();
+    assert!(pending);
+    db.execute_batch("DROP TRIGGER stuck").unwrap();
+    fs::rename(t.path("sub"), t.path("new")).unwrap();
+    std::os::unix::fs::symlink(t.path("new"), t.path("sub")).unwrap();
+    t.v.retry_purge(true);
+    assert!(!t.v.store.has(&hash(b"age")));
+    assert!(t.path("new/a.md.enc").exists());
+}
+
+#[test]
+fn a_folder_that_moves_during_a_lock_keeps_the_marker_for_the_next_try() {
+    for then in ["gone", "linked", "replaced"] {
+        let t = T::new(&[("sub/a.md", "age")]);
+        crash_on(&t, "sub/a.md", 6);
+        fs::rename(t.path("sub"), t.path("new")).unwrap();
+        match then {
+            "linked" => std::os::unix::fs::symlink(t.path("new"), t.path("sub")).unwrap(),
+            "replaced" => fs::create_dir(t.path("sub")).unwrap(),
+            _ => {}
+        }
+        assert!(t.v.finish_live().is_err());
+        t.v.retry_purge(true);
+        let names: Vec<_> = fs::read_dir(t.path("new"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["a.md.enc"]);
+        assert!(!t.v.store.has(&hash(b"age")));
+    }
+}
+
+#[test]
+fn a_lock_whose_folder_leaves_the_vault_is_an_error_and_blocks_nothing() {
+    for file in [false, true] {
+        let t = T::new(&[("sub/a.md", "age"), ("b.md", "two")]);
+        crash_on(&t, "sub/a.md", 6);
+        fs::remove_dir_all(t.path("sub")).unwrap();
+        if file {
+            fs::write(t.path("sub"), "").unwrap();
+        }
+        assert!(t.v.finish_live().is_err());
+        t.v.seal_note("b.md", t.h("b.md"), ARMOR, &Who::app())
+            .unwrap();
+    }
+}
+
+#[test]
+fn a_waiting_purge_of_versions_finishes_when_a_link_has_the_folder_name() {
+    let t = T::new(&[("sub/a.md.enc", "older")]);
+    let path = "sub/a.md.enc";
+    t.v.write(path, hash(b"older"), ARMOR.as_bytes(), &Who::app())
+        .unwrap();
+    let db = stuck_purge(&t);
+    let notes = vec![(path.to_owned(), t.h(path))];
+    assert!(t.v.purge_versions(notes, &Who::app()).is_err());
+    db.execute_batch("DROP TRIGGER stuck").unwrap();
+    fs::rename(t.path("sub"), t.path("new")).unwrap();
+    std::os::unix::fs::symlink(t.path("new"), t.path("sub")).unwrap();
+    t.v.retry_purge(true);
+    assert!(!t.v.store.has(&hash(b"older")));
+}

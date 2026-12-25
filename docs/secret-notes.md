@@ -4,8 +4,8 @@ page-type: howto
 
 # Write a secret note
 
-Use a secret note to keep its text private when you share or back up a vault.
-Anyone with the files can see the name, size, time of each save and any hint you add.
+Secret notes hide text in shared vaults and backups.
+Names, sizes, save times and hints stay visible.
 
 ## Turn on secret notes
 
@@ -21,87 +21,111 @@ export default config(function* () {
 })
 ```
 
-The app locks after five minutes without input.
-To change this time, use `yield* encryption({ lockAfter: "10 minutes" })` instead.
+The default idle lock is five minutes.
+Use `yield* encryption({ lockAfter: "10 minutes" })` to change it.
 The minimum is one minute.
-If you remove the setting, you can still open existing secret notes.
+Existing notes still open without this setting.
 
 ## Make a note
 
-1. Choose **File > New secret note** or press Cmd+K and find **New secret note**.
-2. Type a name such as `Diary`.
-   The file name is `Diary.md.enc`.
-3. For your first note, choose a strong main password or select **Suggest one**.
-   Save it in your password manager and type it again.
+1. Choose **New secret note** from **File** or Cmd+K.
+2. Name it, for example `Diary` for `Diary.md.enc`.
+3. Choose a strong main password or select **Suggest one**.
+   Save it in your password manager and repeat it.
    Nobody can reset it.
-4. To add a reminder, select **Add a hint**.
-   Use one line of at most 100 characters.
-   Leave out the password and its words.
-   Anyone with the vault can read the hint in `.rnote/secret-hints.json`.
+4. **Add a hint** accepts one line of up to 100 characters.
+   Omit the password and its words.
+   Anyone can read `.rnote/secret-hints.json`.
 5. Select **Create secret note**.
 
-For later notes, use the main password or give a note its own password.
-Keep each password you choose.
-The app saves edits after about three seconds and when you lock the note.
+Later notes can use separate passwords.
+The app saves after about three seconds and on lock.
+
+## Lock an existing note
+
+Select the top right lock or press Cmd+K and choose **Encrypt note**.
+Choose **Main password** or **Its own password**.
+Enter any new password twice.
+Select **Lock note**.
+
+The app saves edits and verifies the encrypted copy before replacing `Diary.md` with `Diary.md.enc`.
+It clears the original from local history and search.
+Shared text stays in other notes.
+An earlier note with the same name keeps its own history.
+If the file changes or the target exists, check both before retrying.
+
+**Old copies in Git, sync and backups stay readable.**
+
+## Change a password
+
+Select the lock in an open secret note.
+Choose a password and select **Change password**.
+Earlier versions still use the old password unless you select **Delete older versions on this device**.
+Locking or changing passwords ends agent access.
+
+For the vault, press Cmd+K and choose **Change main password**.
+Enter the old password once and the new one twice.
+Keep both until all devices update.
+The app saves edits and changes the main password first.
+Use **Stop** and **Continue** between notes.
+At the end, check the notes under **Not changed**.
+A note with its own password keeps it.
+rnote deletes the older local versions of the changed notes, unless a note fails for another reason.
+
+After an interruption or offline save, open a remaining note with its old password.
+Select **Move everything this password opens to my main password**.
+This includes other notes with that password.
+If another device changes your main password, pending edits use the opening password.
+Type the new password when prompted.
 
 ## Lock and open notes
 
-Select **Lock now** to lock all secret notes in every window of the vault.
-You can also choose **File > Lock secret notes** or press Cmd+K and find **Lock secret notes**.
-Use this command even after you close the last secret tab.
-All windows of the vault share one idle timer.
-Input in any of them starts the timer again.
-To open a locked note, select it, type its password and press Enter.
-After a wrong try, the app shows the hint if you set one.
+Select **Lock now** or choose **Lock secret notes** from **File** or Cmd+K, even after closing all secret tabs.
+All windows share passwords and one idle timer until lock.
+Input in any window resets the timer.
+Select a locked note, type its password and press Enter.
+A wrong try reveals any hint.
 
-The app remembers the main password in all windows of the vault until you lock it.
-A note with its own password opens with that password in each window.
-Sync the hidden file `.rnote/secret-check.age` with your vault so another device can check that password.
-If the file is missing, set up the main password again when you make a new note.
-This does not change the password of an existing note.
+Sync `.rnote/secret-check.age` so other devices can check the main password.
+If missing, set it up again on a new note.
+Existing passwords stay unchanged.
 
 ## Let an agent read one note
 
-When an [MCP agent](mcp.md) calls `read` on a secret note, rnote shows a card with the agent and note names.
-A rule that hides the note prevents the request.
-**No key** means that rnote did not verify the name.
-The agent can send your text to its AI service.
-You cannot take that copy back.
+An [MCP agent](mcp.md) request shows the agent and note names unless a rule hides the note.
+**No key** means an unverified name.
+The agent can send text to its AI service.
+You cannot recall it.
 
-1. If the note is locked, select **Unlock first** and unlock the note on its usual page.
-   Keep your password out of the chat.
-2. Select **Allow until it locks** to open the tab and let this connection read the whole note, including unsaved edits.
-   The agent must call `read` again.
-   It cannot change the note or unlock a secret part inside it.
-3. Select **Stop** beside the agent name to end access for that tab.
-   Closing the tab or window, locking, renaming or deleting the note also ends access.
-   The agent must ask again if it disconnects or the app loses its link to the engine.
+1. Select **Unlock first** if locked.
+   Never enter passwords in chat.
+2. Select **Allow until it locks**.
+   This connection must call `read` again to see the whole note including unsaved edits.
+   It cannot edit or unlock secret parts.
+3. Select **Stop** to revoke access.
+   Closing the tab or window, renaming, deleting or disconnecting either side also ends access.
 
-Agent reads do not reset the lock timer.
-Select **No** to block all agents for this note until the next lock, or for ten minutes if it is already locked.
-After that, an agent must make a new request.
+Reads never reset the timer.
+**No** blocks all agents for this note until lock, or ten minutes if already locked.
+They must ask again.
 
 ## Restore a version
 
 Press Cmd+K and choose **Open Note History**.
-Select a version, choose **Restore** and enter the password for that version.
-The app saves it as a new version without showing a text comparison.
-Restore works for versions up to 1 MiB of encrypted data, including the text that wraps it (armor).
-This holds about 700 KB of note text.
-You can still open and save larger notes.
+Select a version, choose **Restore** and enter its password.
+The app saves a new version without a text comparison.
+Restore accepts 1 MiB including the encrypted wrapper, about 700 KB of text.
+Larger notes still open and save.
 
 ## Use a recovery copy
 
-If the app cannot save your edits when it locks or closes a note, it saves an encrypted recovery copy beside the note.
-It also makes a copy if it cannot combine your edits with an outside change.
-The original file keeps the version on disk.
+If a save fails on lock or close, or outside edits conflict, the app saves an encrypted copy beside the unchanged original.
 
-1. Find the file named in the notice, such as `Diary.md.recovered.enc`.
-2. Open it with the password you used to open the note before the failed save.
-3. If you see numbered parts, open each one in order, such as `Diary.md.recovered-1-of-2.enc` and `Diary.md.recovered-2-of-2.enc`.
-   Join the text in that order without adding spaces or line breaks.
-4. Compare your edits with the original note and copy the changes you want to keep.
-   If the text is too large for one note, keep it in separate secret notes.
+1. Find the file in the notice, such as `Diary.md.recovered.enc`.
+2. Use the password from before the failed save.
+3. Join numbered parts in order without extra spaces or line breaks.
+4. Compare with the original and copy your changes.
+   Split large texts across secret notes.
 
 ## Keep the text private
 

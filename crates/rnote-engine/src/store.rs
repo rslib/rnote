@@ -658,6 +658,25 @@ impl Store {
         Some((m.len(), m.modified().ok()?))
     }
 
+    pub(crate) fn scrub(&self) -> crate::Result<()> {
+        let mut pack = self.pack.lock().unwrap_or_else(|e| e.into_inner());
+        pack.set_sync(true)?;
+        crate::history::scrub_db(&pack.conn)?;
+        for file in fs::read_dir(&self.dir)? {
+            let file = file?;
+            if file
+                .file_name()
+                .to_string_lossy()
+                .starts_with("pack.db.bad-")
+                && file.file_type()?.is_file()
+            {
+                fs::remove_file(file.path())?;
+            }
+        }
+        crate::fsutil::sync_dir(&self.dir)?;
+        Ok(())
+    }
+
     /// Deletes a text and returns the bytes freed.
     pub fn remove(&self, h: &Hash) -> io::Result<u64> {
         let mut freed = self
@@ -667,8 +686,11 @@ impl Store {
             .remove(h)?;
         let p = self.path(h);
         let n = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
-        match fs::remove_file(p) {
-            Ok(()) => freed += n,
+        match fs::remove_file(&p) {
+            Ok(()) => {
+                crate::fsutil::sync_dir(parent_of(&p))?;
+                freed += n
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }

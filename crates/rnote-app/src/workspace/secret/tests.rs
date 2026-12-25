@@ -1190,6 +1190,36 @@ fn restore_leaves_saving_after_the_editor_finishes(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_expired_grant_gives_no_text_and_keeps_the_card_of_another_agent(cx: &mut TestAppContext) {
+    use rnote_client::proto::{Event, Op};
+    let (_dir, win, ws) = desk(cx);
+    let vault = ws.read_with(cx, |w, _| w.vault.clone());
+    opened(win, &ws, cx);
+    ask(&vault, 1, cx);
+    ws.update(cx, |w, cx| w.allow_reader("id-1", cx));
+    ask(&vault, 2, cx);
+    let read = |conn| Event::SecretRead {
+        id: format!("again-{conn}"),
+        conn,
+        agent: "claude".into(),
+        keyed: false,
+        path: NOTE.into(),
+    };
+    vault.update(cx, |v, cx| {
+        assert!(matches!(
+            v.secret_read(read(1), cx),
+            Some(Op::SecretText { text: Some(_), .. })
+        ));
+        v.secrets.idle.as_mut().unwrap().wall -= Duration::from_secs(301);
+        assert!(v.secret_read(read(1), cx).is_none());
+        v.secrets.idle.as_mut().unwrap().wall += Duration::from_secs(301);
+    });
+    ws.update(cx, |w, cx| w.allow_reader("id-2", cx));
+    let reply = vault.update(cx, |v, cx| v.secret_read(read(2), cx));
+    assert!(matches!(reply, Some(Op::SecretText { text: Some(_), .. })));
+}
+
+#[gpui_kit::test]
 fn closing_the_approved_tab_ends_access_even_if_a_split_keeps_the_editor(cx: &mut TestAppContext) {
     let (_dir, win, ws) = desk(cx);
     let vault = ws.read_with(cx, |w, _| w.vault.clone());
@@ -1236,4 +1266,135 @@ fn a_reader_must_ask_again_when_its_connection_or_the_engine_ends(cx: &mut TestA
         assert!(vcx.debug_bounds("secret-stop").is_none());
         assert!(vcx.debug_bounds("secret-allow").is_some());
     }
+}
+
+#[gpui_kit::test]
+fn typing_in_another_window_stops_a_lock(cx: &mut TestAppContext) {
+    let vault = crate::workspace::windows::setup(cx);
+    let (a, one) = crate::workspace::windows::window(cx);
+    let (b, two) = crate::workspace::windows::window(cx);
+    for (win, w) in [(a, &one), (b, &two)] {
+        w.update(cx, |w, cx| w.open_note("A.md", cx));
+        draw(win, cx);
+    }
+    let base = vault.read_with(cx, |v, _| match &v.notes["A.md"] {
+        NoteBody::Text(_, h) => h.to_string(),
+        _ => unreachable!(),
+    });
+    crate::workspace::windows::type_in(&two, "extra", cx);
+    assert!(!vault.update(cx, |v, cx| v.reserve_note("A.md", &base, cx)));
+    assert!(two.read_with(cx, |w, cx| {
+        w.focused_editor()
+            .unwrap()
+            .read(cx)
+            .text()
+            .contains("extra")
+    }));
+}
+
+#[gpui_kit::test]
+fn sealing_replaces_both_windows(cx: &mut TestAppContext) {
+    let vault = crate::workspace::windows::setup(cx);
+    let (a, one) = crate::workspace::windows::window(cx);
+    let (b, two) = crate::workspace::windows::window(cx);
+    for (win, w) in [(a, &one), (b, &two)] {
+        w.update(cx, |w, cx| w.open_note("A.md", cx));
+        draw(win, cx);
+    }
+    let base = text_hash("# A\n\nalpha\n");
+    let armor = convert::verified("# A\n\nalpha\n", &"key".into()).unwrap();
+    assert!(rnote_seal::open(&armor, &"key".into()).is_ok_and(|t| *t == "# A\n\nalpha\n"));
+    vault.update(cx, |v, cx| {
+        assert!(v.reserve_note("A.md", &base, cx));
+        v.files = Arc::new(v.files.with_inserted("A.md.enc"));
+        v.finish_conversion("A.md", armor, cx);
+        assert_eq!(v.files.iter().filter(|p| *p == "A.md.enc").count(), 1);
+        assert!(v.text_of(&base).is_none());
+        assert!(!v.notes.contains_key("A.md"));
+    });
+    for w in [one, two] {
+        w.read_with(cx, |w, _| {
+            assert_eq!(w.current(), Some("A.md.enc"));
+            assert!(w.eds.open.is_empty() && w.eds.retiring.is_empty());
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn another_device_saves_edits_with_the_opening_password(cx: &mut TestAppContext) {
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};
+    let armor = seal("first", &"old".into()).unwrap();
+    let d = dir_vault(&[(NOTE, &armor)], cx);
+    std::fs::write(d.root.join(NOTE), &armor).unwrap();
+    let main = MainPassword::setup(&d.root, "old".into()).unwrap();
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| {
+        v.config.lock_after_ms = Some(300000);
+        v.secrets.main = Some(main);
+        v.notes.insert(
+            NOTE.into(),
+            NoteBody::Sealed(armor.clone().into(), text_hash(&armor).into()),
+        );
+    });
+    d.ws.update(cx, |w, cx| w.open_note(NOTE, cx));
+    wait(&d, cx, "open", |cx| {
+        d.ws.read_with(cx, |w, _| w.is_unlocked(NOTE))
+    });
+    d.ws.update(cx, |w, cx| {
+        w.secrets
+            .open
+            .values()
+            .next()
+            .unwrap()
+            .view
+            .update(cx, |e, cx| e.insert("extra", cx))
+    });
+    MainPassword::setup(&d.root, "new".into()).unwrap();
+    d.ws.update(cx, |w, cx| w.secret_focus(cx));
+    draw(d.w, cx);
+    assert!(d.ws.read_with(cx, |w, _| !w.is_unlocked(NOTE)));
+    wait(&d, cx, "old save", |cx| {
+        d.ws.read_with(cx, |w, cx| !w.has_drafts(cx))
+    });
+    let after = std::fs::read_to_string(d.root.join(NOTE)).unwrap();
+    assert!(rnote_seal::open(&after, &"old".into()).is_ok_and(|t| *t == "extrafirst"));
+    assert!(d.ws.read_with(cx, |w, cx| {
+        w.notice(cx)
+            .is_some_and(|(s, _)| s.contains("another device"))
+    }));
+}
+
+#[gpui_kit::test]
+fn password_write_drops_agent_cards_and_grants(cx: &mut TestAppContext) {
+    let (_dir, win, ws) = desk(cx);
+    opened(win, &ws, cx);
+    let vault = ws.read_with(cx, |w, _| w.vault.clone());
+    ws.update(cx, |w, _| {
+        w.secrets.offer = w.secrets.open.keys().next().cloned()
+    });
+    assert!(ws.read_with(cx, |w, _| w.secrets.offer.is_some()));
+    ask(&vault, 1, cx);
+    ws.update(cx, |w, cx| w.allow_reader("id-1", cx));
+    ask(&vault, 2, cx);
+    let request = || rnote_client::proto::Event::SecretRead {
+        id: "more".into(),
+        conn: 1,
+        agent: "claude".into(),
+        keyed: false,
+        path: NOTE.into(),
+    };
+    vault.update(cx, |v, cx| {
+        assert!(matches!(
+            v.secret_read(request(), cx),
+            Some(rnote_client::proto::Op::SecretText { text: Some(_), .. })
+        ));
+        assert!(v.reserve_note(NOTE, "base", cx));
+        assert!(v.secret_read(request(), cx).is_none());
+        v.sealing.remove(NOTE);
+    });
+    assert!(ws.read_with(cx, |w, _| w.secrets.offer.is_none()));
+    draw(win, cx);
+    let vcx = &mut gpui_kit::VisualTestContext::from_window(win.into(), cx);
+    assert!(vcx.debug_bounds("secret-allow").is_none());
+    assert!(vcx.debug_bounds("secret-unlock").is_none());
 }

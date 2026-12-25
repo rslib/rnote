@@ -166,6 +166,14 @@ impl Vault {
         else {
             return None;
         };
+        if self.sealing.contains(&path)
+            || path
+                .strip_suffix(".enc")
+                .is_some_and(|p| self.sealing.contains(p))
+        {
+            // No answer: the engine tells the agent to read again.
+            return None;
+        }
         let reader = Reader {
             conn,
             agent,

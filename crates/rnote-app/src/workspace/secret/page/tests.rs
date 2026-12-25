@@ -94,6 +94,13 @@ fn secret_page_pictures() {
             "open",
             "ask-open",
             "allowed",
+            "panel-secret",
+            "panel-main",
+            "panel-own",
+            "change-empty",
+            "change-ready",
+            "change-working",
+            "change-done",
         ] {
             cx.run_until_parked();
             cx.update_window(win.into(), |_, window, cx| window.draw(cx).clear(cx))
@@ -173,6 +180,39 @@ fn secret_page_pictures() {
                             w.close_tab(cx);
                             w.lock(cx);
                             w.open_note(note, cx);
+                        }
+                        "panel-secret" => {
+                            vault.update(cx, |v, cx| v.agent_left(1, cx));
+                            w.note_password(cx);
+                        }
+                        "panel-main" => {
+                            w.dismiss_panel(cx);
+                            w.open_note("Ideas.md", cx);
+                            w.note_password(cx);
+                        }
+                        "panel-own" => {
+                            let f = w.secrets.form.as_mut().unwrap();
+                            f.own = true;
+                        }
+                        "change-empty" => w.change_main(cx),
+                        "change-ready" => {
+                            let f = w.secrets.form.as_mut().unwrap();
+                            set(&f.old, "another", window, cx);
+                            set(&f.pass, pass, window, cx);
+                            set(&f.again, pass, window, cx);
+                        }
+                        "change-working" | "change-done" => {
+                            let r = w.secrets.rotation.as_mut().unwrap();
+                            r.finished = label == "change-done";
+                            w.secrets.form.as_mut().unwrap().busy = !r.finished;
+                            r.total = 12;
+                            r.done = if r.finished { 12 } else { 3 };
+                            if r.finished {
+                                r.skipped.push((
+                                    "Journal/April.md.enc".into(),
+                                    crate::workspace::secret::convert::OTHER_PASSWORD,
+                                ));
+                            }
                         }
                         "allowed" => w.allow_reader("picture", cx),
                         "wrong" => {
@@ -275,4 +315,402 @@ fn damaged_hints_allow_setup_and_creation_with_an_own_password(cx: &mut gpui_kit
             == Some("Could not save the hint.")));
         assert!(std::fs::read_to_string(&hints).is_ok_and(|s| s == "broken"));
     }
+}
+
+#[gpui_kit::test]
+fn lock_panel_converts_a_loaded_note(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::draw;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};
+    let d = dir_vault(&[("A.md", "first")], cx);
+    std::fs::write(d.root.join("A.md"), "first").unwrap();
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| {
+        w.open_note("A.md", cx);
+        w.note_password(cx);
+        assert!(w.secrets.panel.is_none());
+    });
+    d.vault
+        .update(cx, |v, _| v.config.lock_after_ms = Some(300000));
+    d.ws.update(cx, |w, cx| w.note_password(cx));
+    draw(d.w, cx);
+    let pass = "cedar-orbit-biscuit-meadow";
+    d.w.update(cx, |_, window, cx| {
+        d.ws.update(cx, |w, cx| {
+            let f = w.secrets.form.as_mut().unwrap();
+            assert!(f.setup);
+            for i in [&f.pass, &f.again] {
+                i.update(cx, |i, cx| i.replace_all(pass, window, cx));
+            }
+        })
+    })
+    .unwrap();
+    draw(d.w, cx);
+    d.ws.update(cx, |w, cx| w.create_secret(cx));
+    wait(&d, cx, "conversion", |cx| {
+        d.ws.read_with(cx, |w, _| w.is_unlocked("A.md.enc"))
+    });
+    let armor = std::fs::read_to_string(d.root.join("A.md.enc")).unwrap();
+    assert!(rnote_seal::open(&armor, &pass.into()).is_ok_and(|t| *t == "first"));
+    assert!(!d.root.join("A.md").exists());
+}
+
+#[gpui_kit::test]
+fn change_one_password_keeps_older_armor_by_default(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::draw;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};
+    let path = "Diary.md.enc";
+    let old = seal("first", &"old".into()).unwrap();
+    let d = dir_vault(&[(path, &old)], cx);
+    std::fs::write(d.root.join(path), &old).unwrap();
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| {
+        v.config.lock_after_ms = Some(300000);
+        v.notes.insert(
+            path.into(),
+            NoteBody::Sealed(old.clone().into(), text_hash(&old).into()),
+        );
+        v.secrets.own.insert(path.into(), "old".into());
+    });
+    d.ws.update(cx, |w, cx| w.open_note(path, cx));
+    wait(&d, cx, "open", |cx| {
+        d.ws.read_with(cx, |w, _| w.is_unlocked(path))
+    });
+    d.ws.update(cx, |w, cx| w.note_password(cx));
+    draw(d.w, cx);
+    let pass = "cedar-orbit-biscuit-meadow";
+    d.w.update(cx, |_, window, cx| {
+        d.ws.update(cx, |w, cx| {
+            let f = w.secrets.form.as_mut().unwrap();
+            assert!(!f.purge);
+            f.own = true;
+            for i in [&f.pass, &f.again] {
+                i.update(cx, |i, cx| i.replace_all(pass, window, cx));
+            }
+        })
+    })
+    .unwrap();
+    draw(d.w, cx);
+    d.ws.update(cx, |w, cx| w.create_secret(cx));
+    wait(&d, cx, "change password", |cx| {
+        d.ws.read_with(cx, |w, _| w.secrets.panel.is_none() && w.is_unlocked(path))
+    });
+    let armor = std::fs::read_to_string(d.root.join(path)).unwrap();
+    assert!(rnote_seal::open(&armor, &pass.into()).is_ok_and(|t| *t == "first"));
+    assert!(rnote_seal::open(&armor, &"old".into()).is_err());
+    assert!(rnote_seal::open(&old, &"old".into()).is_ok());
+    assert!(!d.root.join("purged.json").exists());
+}
+
+fn fill_change(
+    d: &crate::workspace::wiring_tests::Dir,
+    old: &str,
+    new: &str,
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::workspace::windows::draw;
+    d.w.update(cx, |_, window, cx| {
+        d.ws.update(cx, |w, cx| {
+            let f = w.secrets.form.as_mut().unwrap();
+            for (i, s) in [(&f.old, old), (&f.pass, new), (&f.again, new)] {
+                i.update(cx, |i, cx| i.replace_all(s, window, cx));
+            }
+        })
+    })
+    .unwrap();
+    draw(d.w, cx);
+}
+
+fn submit_change(
+    d: &crate::workspace::wiring_tests::Dir,
+    old: &str,
+    new: &str,
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    fill_change(d, old, new, cx);
+    d.ws.update(cx, |w, cx| w.create_secret(cx));
+    crate::workspace::wiring_tests::wait(d, cx, "main password", |cx| {
+        d.ws.read_with(cx, |w, _| !w.secrets.form.as_ref().unwrap().busy)
+    });
+}
+
+#[gpui_kit::test]
+fn change_main_purges_once_beside_a_note_with_its_own_password(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::draw;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine};
+    let first = seal("first", &"old".into()).unwrap();
+    let own = seal("private", &"own".into()).unwrap();
+    let notes = [
+        ("a.md.enc", first.as_str()),
+        ("b.md.enc", first.as_str()),
+        ("c.md.enc", own.as_str()),
+    ];
+    let d = dir_vault(&notes, cx);
+    for (name, armor) in notes {
+        std::fs::write(d.root.join(name), armor).unwrap();
+    }
+    MainPassword::setup(&d.root, "old".into()).unwrap();
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| {
+        (v.fresh, v.live) = (true, true);
+        v.config.lock_after_ms = Some(300000);
+        v.notes.clear();
+    });
+    d.ws.update(cx, |w, cx| w.change_main(cx));
+    draw(d.w, cx);
+    d.vault.update(cx, |v, _| v.live = false);
+    submit_change(&d, "old", "cedar-orbit-biscuit-meadow", cx);
+    assert!(MainPassword::verify(&d.root, "old".into()).is_some());
+    d.vault.update(cx, |v, _| v.live = true);
+    submit_change(&d, "old", "cedar-orbit-biscuit-meadow", cx);
+    let sent = std::fs::read_to_string(d.root.join("purged.json")).unwrap();
+    let sent: Vec<(String, String)> = serde_json::from_str(&sent).unwrap();
+    let paths: Vec<_> = sent.iter().map(|n| n.0.as_str()).collect();
+    assert_eq!(paths, ["a.md.enc", "b.md.enc"]);
+    d.ws.read_with(cx, |w, _| {
+        let skipped = &w.secrets.rotation.as_ref().unwrap().skipped;
+        assert!(matches!(&skipped[..], [(p, _)] if p == "c.md.enc"));
+    });
+}
+
+#[gpui_kit::test]
+fn change_main_checks_old_and_reports_each_skip(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::draw;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine};
+    let first = seal("first", &"old".into()).unwrap();
+    let own = seal("private", &"own".into()).unwrap();
+    let notes = [
+        ("a.md.enc", first.as_str()),
+        ("b.md.enc", "damaged"),
+        ("c.md.enc", own.as_str()),
+        ("raced.md.enc", first.as_str()),
+    ];
+    let d = dir_vault(&notes, cx);
+    for (name, armor) in notes {
+        std::fs::write(d.root.join(name), armor).unwrap();
+    }
+    let old = MainPassword::setup(&d.root, "old".into()).unwrap();
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| {
+        (v.fresh, v.live) = (true, true);
+        v.config.lock_after_ms = Some(300000);
+        v.notes.clear();
+    });
+    d.ws.update(cx, |w, cx| w.change_main(cx));
+    draw(d.w, cx);
+    let pass = "cedar-orbit-biscuit-meadow";
+    for current in ["wrong", "old"] {
+        submit_change(&d, current, pass, cx);
+        if current == "wrong" {
+            assert!(old.current(&d.root).is_some());
+            for (name, armor) in notes {
+                assert!(std::fs::read_to_string(d.root.join(name)).is_ok_and(|a| a == armor));
+            }
+        }
+    }
+    assert!(MainPassword::verify(&d.root, pass.into()).is_some());
+    let armor = std::fs::read_to_string(d.root.join("a.md.enc")).unwrap();
+    assert!(rnote_seal::open(&armor, &pass.into()).is_ok_and(|t| *t == "first"));
+    assert!(std::fs::read_to_string(d.root.join("c.md.enc")).is_ok_and(|a| a == own));
+    assert!(
+        std::fs::read_to_string(d.root.join("raced.md.enc"))
+            .is_ok_and(|a| a.ends_with("meanwhile\n"))
+    );
+    d.ws.read_with(cx, |w, _| {
+        let r = w.secrets.rotation.as_ref().unwrap();
+        assert_eq!(r.done, 4);
+        assert_eq!(r.skipped.len(), 3);
+    });
+    assert!(!d.root.join("purged.json").exists());
+}
+
+#[gpui_kit::test]
+fn a_change_holds_the_idle_lock_off_and_a_lock_tells_that_it_stopped(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::workspace::windows::draw;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};
+    let armor = seal("first", &"old".into()).unwrap();
+    let names = ["held1.md.enc", "held2.md.enc", "last.md.enc"];
+    let notes = names.map(|n| (n, armor.as_str()));
+    let d = dir_vault(&notes, cx);
+    for name in names {
+        std::fs::write(d.root.join(name), &armor).unwrap();
+    }
+    MainPassword::setup(&d.root, "old".into()).unwrap();
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| {
+        (v.fresh, v.live) = (true, true);
+        v.config.lock_after_ms = Some(300000);
+        v.notes.clear();
+    });
+    d.ws.update(cx, |w, cx| w.change_main(cx));
+    draw(d.w, cx);
+    fill_change(&d, "old", "cedar-orbit-biscuit-meadow", cx);
+    d.ws.update(cx, |w, cx| w.create_secret(cx));
+    let at = |cx: &mut gpui_kit::TestAppContext| {
+        d.ws.read_with(cx, |w, _| {
+            w.secrets
+                .rotation
+                .as_ref()
+                .map_or((0, 0), |r| (r.done, r.total))
+        })
+    };
+    wait(&d, cx, "the first note", |cx| at(cx) == (0, 3));
+    let old = std::time::SystemTime::now() - Duration::from_secs(200);
+    d.vault
+        .update(cx, |v, _| v.secrets.idle.as_mut().unwrap().wall = old);
+    std::fs::write(d.root.join("go-held1.md.enc"), "").unwrap();
+    wait(&d, cx, "the second note", |cx| at(cx) == (1, 3));
+    d.vault.read_with(cx, |v, _| {
+        assert!(v.secrets.idle.as_ref().unwrap().wall > old)
+    });
+    d.ws.update(cx, |w, cx| w.lock_windows(cx));
+    std::fs::write(d.root.join("go-held2.md.enc"), "").unwrap();
+    wait(&d, cx, "notice", |cx| {
+        d.ws.read_with(cx, |w, cx| {
+            w.notice(cx)
+                .is_some_and(|n| n.0.contains("The change stopped"))
+        })
+    });
+    let last = std::fs::read_to_string(d.root.join("last.md.enc")).unwrap();
+    assert_eq!(last, armor);
+}
+
+#[gpui_kit::test]
+fn a_lock_during_the_only_note_tells_that_the_change_stopped(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::draw;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};
+    let armor = seal("first", &"old".into()).unwrap();
+    let d = dir_vault(&[("held.md.enc", &armor)], cx);
+    std::fs::write(d.root.join("held.md.enc"), &armor).unwrap();
+    MainPassword::setup(&d.root, "old".into()).unwrap();
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| {
+        (v.fresh, v.live) = (true, true);
+        v.config.lock_after_ms = Some(300000);
+        v.notes.clear();
+    });
+    d.ws.update(cx, |w, cx| w.change_main(cx));
+    draw(d.w, cx);
+    fill_change(&d, "old", "cedar-orbit-biscuit-meadow", cx);
+    d.ws.update(cx, |w, cx| w.create_secret(cx));
+    wait(&d, cx, "the note starts", |cx| {
+        d.ws.read_with(cx, |w, _| {
+            w.secrets.rotation.as_ref().is_some_and(|r| r.total == 1)
+        })
+    });
+    d.ws.update(cx, |w, cx| w.lock_windows(cx));
+    std::fs::write(d.root.join("go-held.md.enc"), "").unwrap();
+    wait(&d, cx, "notice", |cx| {
+        d.ws.read_with(cx, |w, cx| {
+            w.notice(cx)
+                .is_some_and(|n| n.0.contains("The change stopped"))
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn move_everything_after_interrupted_password_change(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::draw;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};
+    let old = seal("before", &"old".into()).unwrap();
+    let new = seal("after", &"new".into()).unwrap();
+    let path = "before.md.enc";
+    let d = dir_vault(&[(path, &old), ("after.md.enc", &new)], cx);
+    std::fs::write(d.root.join(path), &old).unwrap();
+    std::fs::write(d.root.join("after.md.enc"), &new).unwrap();
+    let check = MainPassword::setup(&d.root, "new".into()).unwrap();
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| {
+        (v.fresh, v.live) = (true, true);
+        v.config.lock_after_ms = Some(300000);
+        v.notes.clear();
+        v.notes.insert(
+            path.into(),
+            NoteBody::Sealed(old.clone().into(), text_hash(&old).into()),
+        );
+    });
+    d.ws.update(cx, |w, cx| w.open_note(path, cx));
+    draw(d.w, cx);
+    d.w.update(cx, |_, window, cx| {
+        d.ws.update(cx, |w, cx| {
+            w.unlock(
+                (w.layout.focused, path.into()),
+                "old".into(),
+                false,
+                window,
+                cx,
+            )
+        })
+    })
+    .unwrap();
+    wait(&d, cx, "offer", |cx| {
+        d.ws.read_with(cx, |w, _| w.secrets.offer.is_some())
+    });
+    d.ws.update(cx, |w, cx| w.move_everything(cx));
+    draw(d.w, cx);
+    d.w.update(cx, |_, window, cx| {
+        d.ws.update(cx, |w, cx| {
+            let f = w.secrets.form.as_mut().unwrap();
+            f.old.update(cx, |i, cx| i.replace_all("new", window, cx));
+        })
+    })
+    .unwrap();
+    d.ws.update(cx, |w, cx| w.run_change(cx));
+    wait(&d, cx, "move", |cx| {
+        d.ws.read_with(cx, |w, _| {
+            w.secrets.rotation.as_ref().is_some_and(|r| r.finished)
+        })
+    });
+    d.ws.read_with(cx, |w, _| {
+        let skipped = &w.secrets.rotation.as_ref().unwrap().skipped;
+        let reason = crate::workspace::secret::convert::SAME_PASSWORD;
+        assert_eq!(skipped[..], [("after.md.enc".to_string(), reason)]);
+    });
+    assert!(check.current(&d.root).is_some());
+    assert!(std::fs::read_to_string(d.root.join("after.md.enc")).is_ok_and(|a| a == new));
+    let moved = std::fs::read_to_string(d.root.join(path)).unwrap();
+    assert!(rnote_seal::open(&moved, &"new".into()).is_ok_and(|t| *t == "before"));
+}
+
+#[gpui_kit::test]
+fn lock_panel_saves_edits_and_reopens_with_an_own_password(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::{draw, type_in};
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};
+    let d = dir_vault(&[("A.md", "first")], cx);
+    std::fs::write(d.root.join("A.md"), "first").unwrap();
+    fake_engine(&d, None, cx);
+    d.vault
+        .update(cx, |v, _| v.config.lock_after_ms = Some(300000));
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    type_in(&d.ws, "last ", cx);
+    d.ws.update(cx, |w, cx| w.note_password(cx));
+    draw(d.w, cx);
+    let pass = "cedar-orbit-biscuit-meadow";
+    d.w.update(cx, |_, window, cx| {
+        d.ws.update(cx, |w, cx| {
+            let f = w.secrets.form.as_mut().unwrap();
+            f.own = true;
+            for i in [&f.pass, &f.again] {
+                i.update(cx, |i, cx| i.replace_all(pass, window, cx));
+            }
+        })
+    })
+    .unwrap();
+    draw(d.w, cx);
+    d.ws.update(cx, |w, cx| w.create_secret(cx));
+    wait(&d, cx, "lock dirty note", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        d.ws.read_with(cx, |w, _| {
+            assert!(
+                w.secrets.form.as_ref().is_none_or(|f| f.error.is_none()),
+                "{:?}",
+                w.secrets.form.as_ref().and_then(|f| f.error)
+            );
+            w.is_unlocked("A.md.enc")
+        })
+    });
+    let armor = std::fs::read_to_string(d.root.join("A.md.enc")).unwrap();
+    assert!(rnote_seal::open(&armor, &pass.into()).is_ok_and(|t| *t == "last first"));
 }

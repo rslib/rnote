@@ -3319,6 +3319,10 @@ pub(super) fn fake_engine(
             let reply: Result<serde_json::Value, serde_json::Value> = match arg("op").as_str() {
                 "read" => match disk {
                     Some(text) => {
+                        let go = root.join(format!("go-{}", arg("path")));
+                        while arg("path").contains("held") && !go.exists() {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
                         if arg("path").contains("raced") {
                             std::fs::write(&path, format!("{text}meanwhile\n")).unwrap();
                         }
@@ -3326,6 +3330,16 @@ pub(super) fn fake_engine(
                     }
                     None => fail("not_found"),
                 },
+                "seal_note" if disk.as_ref().is_some_and(|t| text_hash(t) == arg("base")) => {
+                    std::fs::write(root.join(format!("{}.enc", arg("path"))), arg("armor"))
+                        .unwrap();
+                    std::fs::remove_file(&path).unwrap();
+                    Ok(json!({"hash":text_hash(&arg("armor"))}))
+                }
+                "purge_versions" => {
+                    std::fs::write(root.join("purged.json"), req["notes"].to_string()).unwrap();
+                    Ok(json!({"kept": []}))
+                }
                 "create" if disk.is_none() => written(arg("text")),
                 "write" if disk.is_some_and(|t| text_hash(&t) == arg("base")) => {
                     written(arg("text"))

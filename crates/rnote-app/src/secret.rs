@@ -169,12 +169,23 @@ fn write_hints(root: &Path, hints: Hints) -> Result<(), ()> {
 }
 
 pub(crate) fn set_hint(root: &Path, path: Option<&str>, hint: &str) -> Result<(), ()> {
-    if hint.is_empty() {
-        return Ok(());
-    }
+    let saved = replace_hint(root, path, hint);
+    if hint.is_empty() { Ok(()) } else { saved }
+}
+
+pub(crate) fn replace_hint(root: &Path, path: Option<&str>, hint: &str) -> Result<(), ()> {
     let _guard = HINTS_FILE.lock().unwrap_or_else(|e| e.into_inner());
     let mut hints = read_hints(root)?;
-    if let Some(path) = path {
+    if hint.is_empty() {
+        let removed = if let Some(path) = path {
+            hints.notes.remove(path)
+        } else {
+            hints.main.take()
+        };
+        if removed.is_none() {
+            return Ok(());
+        }
+    } else if let Some(path) = path {
         hints.notes.insert(path.into(), hint.into());
     } else {
         hints.main = Some(hint.into());

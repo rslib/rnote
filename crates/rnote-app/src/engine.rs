@@ -63,6 +63,8 @@ pub struct NoteText {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Written {
     pub hash: Option<String>,
+    #[serde(default)]
+    pub purge_pending: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
