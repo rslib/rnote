@@ -2441,3 +2441,39 @@ fn a_waiting_purge_finishes_after_its_folder_is_gone() {
     assert!(!t.v.store.has(&hash(b"age")));
     assert!(t.path("new/a.md.enc").exists());
 }
+
+#[test]
+fn a_folder_that_moves_during_a_lock_keeps_the_marker_for_the_next_try() {
+    for linked in [false, true] {
+        let t = T::new(&[("sub/a.md", "age")]);
+        crash_on(&t, "sub/a.md", 6);
+        fs::rename(t.path("sub"), t.path("new")).unwrap();
+        if linked {
+            std::os::unix::fs::symlink(t.path("new"), t.path("sub")).unwrap();
+        }
+        assert!(t.v.finish_live().is_err());
+        t.v.retry_purge(true);
+        let names: Vec<_> = fs::read_dir(t.path("new"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["a.md.enc"]);
+        assert!(!t.v.store.has(&hash(b"age")));
+    }
+}
+
+#[test]
+fn a_waiting_purge_of_versions_finishes_when_a_link_has_the_folder_name() {
+    let t = T::new(&[("sub/a.md.enc", "older")]);
+    let path = "sub/a.md.enc";
+    t.v.write(path, hash(b"older"), ARMOR.as_bytes(), &Who::app())
+        .unwrap();
+    let db = stuck_purge(&t);
+    let notes = vec![(path.to_owned(), t.h(path))];
+    assert!(t.v.purge_versions(notes, &Who::app()).is_err());
+    db.execute_batch("DROP TRIGGER stuck").unwrap();
+    fs::rename(t.path("sub"), t.path("new")).unwrap();
+    std::os::unix::fs::symlink(t.path("new"), t.path("sub")).unwrap();
+    t.v.retry_purge(true);
+    assert!(!t.v.store.has(&hash(b"older")));
+}

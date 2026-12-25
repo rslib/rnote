@@ -233,6 +233,12 @@ impl Vault {
         dir.join(name_of(path)).to_str().map(str::to_owned)
     }
 
+    #[cfg(test)]
+    pub(crate) fn finish_live(&self) -> Result<()> {
+        let job = fs::read(self.data.join("sealing.json"))?;
+        self.finish_seal(&serde_json::from_slice(&job).unwrap(), true, false)
+    }
+
     /// Finishes a purge that failed. After a write it tries at most once a minute.
     pub(crate) fn retry_purge(&self, now: bool) {
         let at = self.purge_at.load(Ordering::Relaxed);
@@ -257,7 +263,12 @@ impl Vault {
         let pending = self.data.join("sealing.json");
         let purging = committed.try_exists()?;
         // A link or a file stands where the folder was, and no file of this job is left.
-        let lost = self.full(&job.paths[0]).is_err();
+        let folder = self.full(&job.paths[0]);
+        let lost = job.swap.is_some() && folder.is_err();
+        if job.swap.is_some() && !replay && !purging && !folder.is_ok_and(|p| parent(&p).is_dir()) {
+            // The folder moved during the lock. The next try looks for the files.
+            return Err(conflict(&job.paths[0], "folder moved while locking"));
+        }
         if lost && !purging {
             return self.clear_marker();
         }
