@@ -1335,7 +1335,7 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match ev {
-            WorkspaceEvent::Scripts { .. } => {}
+            WorkspaceEvent::Scripts { .. } | WorkspaceEvent::Theme => {}
             WorkspaceEvent::RevealFolder(folder) => {
                 self.show_sidebar(window, cx);
                 if let Some(o) = &self.open {

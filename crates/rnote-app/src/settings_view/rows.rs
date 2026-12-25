@@ -9,6 +9,7 @@ use rnote_client::script::settings::{
 use serde_json::{Map, Value};
 
 use super::SettingsView;
+use super::appearance::rows::{PartRow, Side};
 use super::files::ConfigText;
 use crate::actions::key_list;
 use crate::sidebar::agent_name;
@@ -21,8 +22,37 @@ pub(super) enum Item {
     /// A file cannot be read or changed.
     Problem(SharedString),
     Row(Row),
+    /// A title with a control at its end.
+    Head(SharedString, Side),
+    /// The built-in themes, or the link to the code that picks one.
+    Themes(Option<Link>),
+    Part(PartRow),
+    /// Shows or hides the colors that follow from the main ones.
+    More,
+    Share,
     /// The search found nothing.
     Nothing(SharedString),
+}
+
+/// "Set by code" with the file that has the code.
+pub(super) type Link = (SharedString, ConfigScope);
+
+impl Item {
+    /// The keyboard can stop at it.
+    pub fn is_row(&self) -> bool {
+        !matches!(
+            self,
+            Self::Title(_) | Self::Head(..) | Self::Waits | Self::Problem(_) | Self::Nothing(_)
+        )
+    }
+
+    /// It is of the Appearance page.
+    pub fn is_theme(&self) -> bool {
+        matches!(
+            self,
+            Self::Head(..) | Self::Themes(_) | Self::Part(_) | Self::More | Self::Share
+        )
+    }
 }
 
 pub(super) struct Row {
@@ -136,23 +166,32 @@ impl Row {
 }
 
 impl SettingsView {
-    /// What the file of `scope` says, with the edits that are not written yet.
-    fn said(&self, scope: ConfigScope, setting: &Setting) -> Said {
-        let edits = self.edits.iter().rev();
-        let mut same = edits.filter(|e| e.scope == scope && e.setting.path == setting.path);
-        let current = match (same.next(), self.file(scope)) {
-            (Some(edit), _) => match &edit.value {
+    /// What the file of `scope` says about `path`, with the edits that are not written yet.
+    /// `None` when the file has settings that the reader cannot see.
+    pub(super) fn current(&self, scope: ConfigScope, path: &str) -> Option<Current> {
+        let edits = self.edits.iter().rev().filter(|e| e.scope == scope);
+        let mut changes = edits.flat_map(|e| e.changes.iter().rev());
+        if let Some((_, value)) = changes.find(|(p, _)| p == path) {
+            return Some(match value {
                 Some(value) => Current::Plain {
                     value: value.clone(),
                     line: 0,
                 },
                 None => Current::Unset,
-            },
-            (None, Some(file)) => match file.config.get(setting.path) {
-                Current::Unset if is_unclear(file) => return Said::Code(None),
-                current => current,
-            },
-            (None, None) => Current::Unset,
+            });
+        }
+        let Some(file) = self.file(scope) else {
+            return Some(Current::Unset);
+        };
+        match file.config.get(path) {
+            Current::Unset if is_unclear(file) => None,
+            current => Some(current),
+        }
+    }
+
+    fn said(&self, scope: ConfigScope, setting: &Setting) -> Said {
+        let Some(current) = self.current(scope, setting.path) else {
+            return Said::Code(None);
         };
         match current {
             Current::Unset => Said::Nothing,
@@ -197,16 +236,24 @@ impl SettingsView {
         self.said(self.scope, encryption)
     }
 
-    /// False when the scripts gave something else than the text of the files says, such as
-    /// the value of an extension.
-    fn agrees_with_facts(&self, setting: &Setting, text: &str) -> bool {
-        let known = self.scope == ConfigScope::Vault
+    /// The facts are those of the values that show.
+    pub(super) fn knows_facts(&self) -> bool {
+        self.scope == ConfigScope::Vault
             && self.open.is_some()
             && self.settled
             && self.edits.is_empty()
             && self.facts.loaded
-            && !self.facts.waits;
-        if !known {
+            && self
+                .files
+                .as_ref()
+                .is_some_and(|f| f.hashes() == self.facts.configs)
+            && !self.facts.waits
+    }
+
+    /// False when the scripts gave something else than the text of the files says, such as
+    /// the value of an extension.
+    fn agrees_with_facts(&self, setting: &Setting, text: &str) -> bool {
+        if !self.knows_facts() {
             return true;
         }
         let by_code = match setting.path {
@@ -283,6 +330,7 @@ impl SettingsView {
             of.filter_map(|s| self.setting_row(s)).collect::<Vec<_>>()
         };
         match page {
+            Page::Appearance => self.add_appearance(out),
             Page::Notes => {
                 for section in ["Daily note", "Files"] {
                     self.add_group(page, section, settings(section), out);
@@ -357,14 +405,18 @@ impl SettingsView {
         if let Some(last) = rows.last_mut() {
             last.last = true;
         }
-        let title = match (query.is_empty(), section) {
+        out.extend(self.title(page, section).map(Item::Title));
+        out.extend(rows.into_iter().map(Item::Row));
+    }
+
+    /// The title over a group. In the results it says the page too.
+    pub(super) fn title(&self, page: Page, section: &'static str) -> Option<SharedString> {
+        match (self.query.is_empty(), section) {
             (true, "") => None,
             (true, section) => Some(section.into()),
             (false, "") => Some(page.title().into()),
             (false, section) => Some(format!("{} / {section}", page.title()).into()),
-        };
-        out.extend(title.map(Item::Title));
-        out.extend(rows.into_iter().map(Item::Row));
+        }
     }
 
     /// `None` for a setting that means nothing now.
@@ -416,6 +468,10 @@ impl SettingsView {
     }
 
     fn code_link(&self, scope: ConfigScope, line: Option<usize>) -> Control {
+        Control::Link(self.code_text(scope, line), Act::OpenFile(scope))
+    }
+
+    pub(super) fn code_text(&self, scope: ConfigScope, line: Option<usize>) -> SharedString {
         let mut text = String::from("Set by code");
         if scope != self.scope {
             text.push_str(" in All vaults");
@@ -423,7 +479,7 @@ impl SettingsView {
         if let Some(line) = line {
             text.push_str(&format!(", line {line}"));
         }
-        Control::Link(text.into(), Act::OpenFile(scope))
+        text.into()
     }
 
     /// The calls of the file of `scope` with one of these names.

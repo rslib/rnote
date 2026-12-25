@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui_kit::prelude::*;
-use gpui_kit::{HeadlessAppContext, Window, WindowHandle, px, size};
-use rnote_client::script::theme::{ThemeCall, ThemeValues};
+use gpui_kit::{HeadlessAppContext, Window, WindowHandle, point, px, size};
+use rnote_client::script::theme::{ColorName, FontName, ThemeCall, ThemeValues};
 use serde_json::json;
 
 use super::*;
@@ -35,10 +35,14 @@ struct Pictures {
 }
 
 impl Pictures {
-    fn new(theme: &'static str, (width, height): (f32, f32)) -> Self {
+    fn new(theme: &'static str, size: (f32, f32)) -> Self {
+        Self::with(CONFIG, theme, size)
+    }
+
+    fn with(config: &str, theme: &'static str, (width, height): (f32, f32)) -> Self {
         let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
         std::fs::create_dir_all(root.join(".rnote")).unwrap();
-        std::fs::write(root.join(".rnote/config.ts"), CONFIG).unwrap();
+        std::fs::write(root.join(".rnote/config.ts"), config).unwrap();
         let path = root.to_str().unwrap().to_string();
         let mut cx = HeadlessAppContext::with_platform(
             Arc::new(gpui_apple::AppleTextSystem::new()),
@@ -179,9 +183,101 @@ fn take_all(theme: &'static str) {
     let mut small = Pictures::new(theme, (760., 600.));
     small.pages("760");
     let mut icons = Pictures::new(theme, (640., 600.));
+    icons.change(|view, window, cx| view.go_to(Page::Notes, window, cx));
     icons.take("notes-640");
     icons.search("folder");
     icons.take("search-640");
+}
+
+const LOOK: &str = r##"import { config, theme } from "rnote";
+
+export default config(function* () {
+  yield* theme({
+    light: { muted: "#b9b9bd" },
+    dark: { muted: "#55555a" },
+    textFont: "Georgia",
+    codeFont: "No Such Font",
+    textSize: 20,
+  });
+});
+"##;
+
+/// The Appearance page, with each part of it that opens.
+fn take_look(theme: &'static str, size: (f32, f32)) {
+    let mut p = Pictures::new(theme, size);
+    let width = size.0;
+    let take = |p: &mut Pictures, name: &str| p.take(&format!("look-{name}-{width}"));
+    let scroll = |p: &mut Pictures, y: f32| {
+        p.change(|view, _, cx| {
+            view.scroll.set_offset(point(px(0.), px(-y)));
+            cx.notify();
+        });
+    };
+    let dark = theme == "dark";
+    p.change(|view, window, cx| view.show_mode(dark, window, cx));
+    take(&mut p, "top");
+    p.change(|view, window, cx| view.open_picker(ColorName::Accent, window, cx));
+    take(&mut p, "picker");
+    p.change(|view, window, cx| {
+        view.close_popup(window, cx);
+        view.go_to_color(ColorName::Muted, window, cx);
+    });
+    take(&mut p, "more");
+    scroll(&mut p, 900.);
+    take(&mut p, "more2");
+    p.change(|view, window, cx| {
+        view.look.all_colors = false;
+        view.show(window, cx);
+    });
+    scroll(&mut p, 5000.);
+    take(&mut p, "sizes");
+    scroll(&mut p, 380.);
+    p.change(|view, window, cx| view.open_fonts(FontName::Text, window, cx));
+    take(&mut p, "fonts");
+    p.change(|view, window, cx| {
+        view.close_popup(window, cx);
+        view.look.code = Some(view.shown_code());
+        view.show(window, cx);
+        view.say_with("Saved".into(), false, true, cx);
+    });
+    scroll(&mut p, 5000.);
+    take(&mut p, "code");
+    p.search("size");
+    take(&mut p, "search");
+
+    let config = LOOK.replace("textFont", &format!("mode: \"{theme}\",\n    textFont"));
+    let mut own = Pictures::with(&config, theme, size);
+    own.change(|view, window, cx| {
+        view.show_mode(dark, window, cx);
+        view.go_to_color(ColorName::Muted, window, cx);
+    });
+    take(&mut own, "own-colors");
+    own.change(|view, window, cx| {
+        view.look.all_colors = false;
+        view.show(window, cx);
+    });
+    scroll(&mut own, 380.);
+    take(&mut own, "own-fonts");
+}
+
+#[test]
+fn light_look_wide() {
+    take_look("light", (1100., 860.));
+}
+
+#[test]
+fn light_look_small() {
+    take_look("light", (760., 700.));
+}
+
+#[test]
+fn dark_look_wide() {
+    take_look("dark", (1100., 860.));
+}
+
+#[test]
+fn dark_look_small() {
+    take_look("dark", (760., 700.));
 }
 
 #[test]

@@ -84,7 +84,7 @@ pub(crate) use pdfs::{find_highlight, resolve_vault_pdf};
 use props::{PropEdit, PropTree, TitleRename};
 use rnote_client::script::theme::ThemeValues;
 use rnote_client::script::{
-    ExtError, ExtManifest, ExtUiCommand, Script, WorkspaceAction, validate_vault_path,
+    ConfigHashes, ExtError, ExtManifest, ExtUiCommand, Script, WorkspaceAction, validate_vault_path,
 };
 use rnote_client::trust::{CodeTrust, TrustStore};
 use rnote_core::{TemplateContext, VaultConfig};
@@ -189,6 +189,8 @@ pub enum WorkspaceEvent {
     SetBottomPanel(Option<bool>),
     /// The scripts told their state, with the reason when the last load failed.
     Scripts { problem: Option<String> },
+    /// The functions of the theme are done.
+    Theme,
 }
 
 /// One window's panes on a vault. Each window has its own layout; the vault's main
@@ -356,6 +358,8 @@ struct ExtState {
     code_read: bool,
     /// The last load of the scripts worked.
     loaded: bool,
+    /// The texts that it read.
+    configs: ConfigHashes,
     /// Why it did not.
     problem: Option<String>,
     /// Answers the canvas blocks.
@@ -1864,6 +1868,7 @@ impl Workspace {
                     Ok((values, problems)) => {
                         let root = w.vault_root(cx);
                         crate::theme::set_theme(cx, root, run, values);
+                        cx.emit(WorkspaceEvent::Theme);
                         problems
                     }
                     Err(problems) => problems,

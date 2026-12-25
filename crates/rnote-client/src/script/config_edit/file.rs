@@ -843,7 +843,7 @@ impl<'a> File<'a> {
         )
     }
 
-    fn found(&self, site: &Site) -> Found {
+    pub(super) fn found(&self, site: &Site) -> Found {
         if site.is_function() {
             return Found::Function;
         }

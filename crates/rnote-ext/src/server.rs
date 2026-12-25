@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
+use rnote_client::safe_fs::RNOTE_DIR;
 use rnote_client::script::{
-    Call, CanvasAct, ConfigAnswer, ConfigChange, ExtError, ExtManifest, ExtUiCommand, FromScript,
-    HttpRequest, HttpResponse, ScriptState, ToScript, WorkspaceAction, read_line,
+    Call, CanvasAct, ConfigAnswer, ConfigChange, ConfigHashes, ExtError, ExtManifest, ExtUiCommand,
+    FromScript, HttpRequest, HttpResponse, ScriptState, ToScript, WorkspaceAction, read_line,
     validate_vault_path, validate_workspace_action, write_lines,
 };
 use rnote_client::trust::{CodeTrust, TrustStore};
@@ -285,6 +286,10 @@ impl Shared {
         mut notice: Option<String>,
         mut answers: watch::Receiver<u64>,
     ) {
+        let configs = ConfigHashes {
+            vault: found.config_hash(&self.config.root.join(RNOTE_DIR)),
+            global: (self.config.global_dir.as_ref()).and_then(|dir| found.config_hash(dir)),
+        };
         // `None` keeps the manifest.
         let mut manifest = None;
         // A load that fails keeps the code before it, which may be the vault's.
@@ -358,7 +363,7 @@ impl Shared {
         loaded.tried = Some(found.fingerprint);
         self.tell(|state| {
             (state.notice, state.waiting, state.code) = (notice, waiting, code);
-            state.failed = failed;
+            (state.failed, state.configs) = (failed, configs);
             if let Some(manifest) = manifest {
                 state.load += 1;
                 state.manifest = manifest;

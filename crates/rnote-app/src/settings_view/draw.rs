@@ -9,6 +9,7 @@ use gpui_kit::{
 use rnote_client::script::ConfigScope;
 use rnote_client::script::settings::Page;
 
+use super::appearance::PAGE_W;
 use super::rows::{Act, Control, Item, Row};
 use super::{SettingsEvent, SettingsView};
 use crate::style::{LIGHTS_END, MEDIUM};
@@ -37,10 +38,13 @@ macro_rules! icon {
 
 const BACK: &str = icon!(r#"<path d="M9.5 3.5 5 8l4.5 4.5"/>"#);
 
-const OPEN: &str = icon!(r#"<path fill="black" stroke="none" d="M3.5 5.8h9L8 10.8z"/>"#);
+pub(super) const OPEN: &str = icon!(r#"<path fill="black" stroke="none" d="M3.5 5.8h9L8 10.8z"/>"#);
 
 fn page_icon(page: Page) -> &'static str {
     match page {
+        Page::Appearance => icon!(
+            r#"<circle cx="8" cy="8" r="5.5"/><path fill="black" stroke="none" d="M8 2.5a5.5 5.5 0 0 1 0 11z"/>"#
+        ),
         Page::Notes => icon!(r#"<path d="M4 2.5h5.5L12 5v8.5H4z"/><path d="M6 8h4M6 10.5h4"/>"#),
         Page::Secret => icon!(
             r#"<path d="M5 7V5a3 3 0 0 1 6 0v2"/><rect x="3.2" y="7" width="9.6" height="6.6" rx="1.6"/>"#
@@ -60,10 +64,10 @@ fn page_icon(page: Page) -> &'static str {
 
 /// The colors that the theme has no name for.
 #[derive(Clone, Copy)]
-struct Tones {
+pub(super) struct Tones {
     /// The ground of the search and of the open page.
-    on: Color,
-    card: Color,
+    pub on: Color,
+    pub card: Color,
     /// The knob of a switch that is on.
     knob: Color,
 }
@@ -85,7 +89,7 @@ fn is_light(color: Color) -> bool {
 }
 
 /// Runs `run` on a click, and on Space and Return.
-fn press(
+pub(super) fn press(
     el: Stateful<Div>,
     cx: &mut Context<SettingsView>,
     run: impl Fn(&mut SettingsView, &mut Window, &mut Context<SettingsView>) + 'static,
@@ -161,41 +165,23 @@ impl SettingsView {
         };
         let finds = narrow && (searching || self.search.focus_handle(cx).is_focused(window));
         // The rows of the other pages are the same in both.
-        let scoped = searching || matches!(self.page, Page::Notes | Page::Secret | Page::Agents);
+        let scoped = searching
+            || matches!(
+                self.page,
+                Page::Appearance | Page::Notes | Page::Secret | Page::Agents
+            );
         let scopes = [
             ("This vault", ConfigScope::Vault, self.open.is_some()),
             ("All vaults", ConfigScope::Global, true),
         ];
         let scopes = scopes.into_iter().filter(|s| s.2).map(|(name, scope, _)| {
             let on = scope == self.scope;
-            let button = div()
-                .id(name)
-                .debug_selector(move || format!("settings-{name}"))
-                .tab_stop(true)
-                .focusable()
-                .h(px(24.))
-                .px(px(11.))
-                .flex()
-                .items_center()
-                .rounded(px(p.sizes.corner(5.)))
-                .text_size(px(p.sizes.ui(12.)))
-                .border_1()
-                .border_color(tint(p.line, 0.))
-                .text_color(fill(if on { p.text } else { p.muted }))
-                .when(on, |d| d.bg(fill(p.page)).border_color(fill(p.line)))
-                .hover(|d| d.text_color(fill(p.text)))
-                .focus_visible(|d| d.border_color(fill(p.text)))
-                .child(name);
+            let button = segment(name, move || format!("settings-{name}"), on, p);
             press(button, cx, move |this, window, cx| {
                 this.set_scope(scope, window, cx)
             })
         });
-        let scopes = h_flex()
-            .flex_none()
-            .p(px(2.))
-            .rounded(px(p.sizes.corner(7.)))
-            .bg(fill(tones.on))
-            .children(scopes);
+        let scopes = segments(p, tones).children(scopes);
         h_flex()
             .flex_none()
             .h(px(BAR_H))
@@ -556,6 +542,19 @@ impl SettingsView {
                 .text_color(fill(p.muted))
                 .child(text.clone())
                 .into_any_element(),
+            _ => {
+                let item = self.theme_item(i, p, tones, window, cx);
+                let item = item.flex_none().w_full().max_w(px(self.width()));
+                // The row number keeps the ids of two rows apart.
+                item.id(("theme", i)).into_any_element()
+            }
+        }
+    }
+
+    fn width(&self) -> f32 {
+        match self.page == Page::Appearance && self.query.is_empty() {
+            true => PAGE_W,
+            false => COLUMN_W,
         }
     }
 }
@@ -597,8 +596,43 @@ fn nav_item(
         .when(!narrow, |d| d.child(name))
 }
 
+/// The box around buttons of which one is on.
+pub(super) fn segments(p: Skin, tones: Tones) -> Div {
+    h_flex()
+        .flex_none()
+        .p(px(2.))
+        .rounded(px(p.sizes.corner(7.)))
+        .bg(fill(tones.on))
+}
+
+pub(super) fn segment(
+    name: &'static str,
+    id: impl FnOnce() -> String + 'static,
+    on: bool,
+    p: Skin,
+) -> Stateful<Div> {
+    div()
+        .id(name)
+        .debug_selector(id)
+        .tab_stop(true)
+        .focusable()
+        .h(px(24.))
+        .px(px(11.))
+        .flex()
+        .items_center()
+        .rounded(px(p.sizes.corner(5.)))
+        .text_size(px(p.sizes.ui(12.)))
+        .border_1()
+        .border_color(tint(p.line, 0.))
+        .text_color(fill(if on { p.text } else { p.muted }))
+        .when(on, |d| d.bg(fill(p.page)).border_color(fill(p.line)))
+        .hover(|d| d.text_color(fill(p.text)))
+        .focus_visible(|d| d.border_color(fill(p.text)))
+        .child(name)
+}
+
 /// A button with a line around it.
-fn boxed(button: Stateful<Div>, text: &SharedString, p: Skin) -> Stateful<Div> {
+pub(super) fn boxed(button: Stateful<Div>, text: &SharedString, p: Skin) -> Stateful<Div> {
     button
         .h(px(30.))
         .px(px(12.))
@@ -616,11 +650,17 @@ fn boxed(button: Stateful<Div>, text: &SharedString, p: Skin) -> Stateful<Div> {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.draws += 1;
+        }
         let look = cx.global::<Look>();
         let (p, tones) = (look.skin(), Tones::new(look.skin(), look.is_dark()));
         let narrow = window.viewport_size().width.as_f32() < NARROW;
         let nav = self.nav(narrow, p, tones, cx);
         let bar = self.bar(narrow, p, tones, window, cx);
+        let sample = self.sample(self.width());
+        let top = if sample.is_some() { 16. } else { 24. };
         let mut items = Vec::with_capacity(self.items.len());
         for i in 0..self.items.len() {
             items.push(self.item(i, p, tones, window, cx));
@@ -630,7 +670,18 @@ impl Render for SettingsView {
                 true => (p.popup, p.error),
                 false => (p.text, p.page),
             };
-            div()
+            let undo = toast.undo.then(|| {
+                let undo = div()
+                    .id("undo")
+                    .debug_selector(|| "undo".into())
+                    .flex_none()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Undo");
+                press(undo, cx, |this, window, cx| this.undo(window, cx))
+            });
+            h_flex()
+                .gap(px(12.))
+                .occlude()
                 .debug_selector(|| "settings-toast".into())
                 .absolute()
                 .right(px(18.))
@@ -644,14 +695,17 @@ impl Render for SettingsView {
                 .text_color(fill(text))
                 .text_size(px(p.sizes.ui(12.)))
                 .line_height(px(p.sizes.ui(17.)))
-                .child(toast.text.clone())
+                .child(div().min_w_0().child(toast.text.clone()))
+                .children(undo)
         });
         // Under the open list, so a click beside it only closes it.
-        let cover = self.menu.as_ref().map(|_| {
+        let has_list = self.menu.is_some() || self.look.has_popup();
+        let cover = has_list.then(|| {
             let cover = div().absolute().inset_0().occlude().on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
                     this.menu = None;
+                    this.close_popup(window, cx);
                     cx.notify();
                 }),
             );
@@ -669,19 +723,25 @@ impl Render for SettingsView {
             .text_color(fill(p.text))
             .child(nav)
             .child(
-                v_flex().flex_1().min_w_0().h_full().child(bar).child(
-                    v_flex()
-                        .id(self.page.title())
-                        .flex_1()
-                        .min_h_0()
-                        .items_center()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll)
-                        .px(px(20.))
-                        .pt(px(24.))
-                        .pb(px(44.))
-                        .children(items),
-                ),
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .child(bar)
+                    .children(sample)
+                    .child(
+                        v_flex()
+                            .id(self.page.title())
+                            .flex_1()
+                            .min_h_0()
+                            .items_center()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .px(px(20.))
+                            .pt(px(top))
+                            .pb(px(44.))
+                            .children(items),
+                    ),
             )
             .children(toast)
             .children(cover)

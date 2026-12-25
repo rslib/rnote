@@ -7,7 +7,7 @@ use std::time::Duration;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, KeyDownEvent, ScrollHandle,
+    App, Context, Entity, EventEmitter, FocusHandle, Focusable, Global, KeyDownEvent, ScrollHandle,
     Subscription, Task, Window,
 };
 use rnote_client::script::ConfigScope;
@@ -16,9 +16,11 @@ use serde_json::Value;
 
 use crate::vault::Vault;
 use crate::workspace::{ScriptFacts, Workspace, WorkspaceEvent};
-use files::{Edit, Files, own_config_dir};
+use appearance::Appearance;
+use files::{Edit, EditKind, Files, own_config_dir};
 use rows::{Act, Item, Shown};
 
+mod appearance;
 mod draw;
 mod files;
 mod rows;
@@ -28,6 +30,8 @@ mod tests;
 /// How often the files are read while the pane is open. No watch sees the target of a link.
 const READ_EVERY: Duration = Duration::from_secs(1);
 const SAVED_FOR: Duration = Duration::from_secs(3);
+/// A note with a button stays longer.
+const UNDO_FOR: Duration = Duration::from_secs(6);
 const DOCS: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/tree/HEAD/docs");
 
 pub enum SettingsEvent {
@@ -39,6 +43,11 @@ pub enum SettingsEvent {
     /// A pane that closed could not save a change, for this reason.
     Refused(String),
 }
+
+/// The page that was open last in this run of the app.
+struct LastPage(Page);
+
+impl Global for LastPage {}
 
 struct Field {
     setting: &'static Setting,
@@ -53,6 +62,7 @@ struct Toast {
     refused: bool,
     /// The pane stayed open with it, so it need not show again after the close.
     seen: bool,
+    undo: bool,
     _gone: Option<Task<()>>,
 }
 
@@ -77,6 +87,7 @@ pub struct SettingsView {
     search: Entity<InputState>,
     /// The search text in lower case.
     query: String,
+    look: Appearance,
     files: Option<Files>,
     facts: ScriptFacts,
     agents: Vec<String>,
@@ -102,6 +113,11 @@ pub struct SettingsView {
     scroll: ScrollHandle,
     _events: Vec<Subscription>,
     _reads: Task<()>,
+    #[cfg(test)]
+    draws: usize,
+    /// How often the rows were made.
+    #[cfg(test)]
+    built: usize,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -134,6 +150,10 @@ impl SettingsView {
                 }
             },
         )];
+        // A button such as Reset goes away with its click, and no key works without a focus.
+        events.push(cx.on_focus_lost(window, |this, window, cx| {
+            window.focus(&this.focus, cx);
+        }));
         events.push(cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.read(false, window, cx);
@@ -186,9 +206,12 @@ impl SettingsView {
             },
             open,
             own_dir: own_config_dir(cx),
-            page: Page::Notes,
+            page: cx
+                .try_global::<LastPage>()
+                .map_or(Page::Appearance, |last| last.0),
             search,
             query: String::new(),
+            look: Appearance::new(cx),
             files: None,
             facts: ScriptFacts::default(),
             agents: Vec::new(),
@@ -208,6 +231,10 @@ impl SettingsView {
             scroll: ScrollHandle::new(),
             _events: events,
             _reads: reads,
+            #[cfg(test)]
+            draws: 0,
+            #[cfg(test)]
+            built: 0,
         };
         this.take_facts(window, cx);
         this.read(true, window, cx);
@@ -232,8 +259,10 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let WorkspaceEvent::Scripts { problem } = ev else {
-            return;
+        let problem = match ev {
+            WorkspaceEvent::Scripts { problem } => problem,
+            WorkspaceEvent::Theme => return self.take_facts(window, cx),
+            _ => return,
         };
         self.settled = false;
         self.take_facts(window, cx);
@@ -331,6 +360,7 @@ impl SettingsView {
         for setting in SETTINGS.iter() {
             self.commit(setting, window, cx);
         }
+        self.commit_colors(window, cx);
     }
 
     /// Writes `value`, or takes the value out with `None`. The control shows it at once.
@@ -341,13 +371,17 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let scope = self.scope;
-        self.edits.push_back(Edit {
+        let edit = Edit {
+            scope: self.scope,
+            changes: vec![(setting.path.into(), value)],
+            kind: EditKind::Setting(setting),
             script: self.script(cx),
-            scope,
-            setting,
-            value,
-        });
+        };
+        self.push_edit(edit, window, cx);
+    }
+
+    fn push_edit(&mut self, edit: Edit, window: &mut Window, cx: &mut Context<Self>) {
+        self.edits.push_back(edit);
         self.toast = None;
         self.show(window, cx);
         if self.edits.len() == 1 {
@@ -357,9 +391,15 @@ impl SettingsView {
 
     /// Shows `text` at the bottom. A refusal stays until the next change.
     pub fn say(&mut self, text: String, refused: bool, cx: &mut Context<Self>) {
+        self.say_with(text, refused, false, cx);
+    }
+
+    /// `undo` adds the button that takes the last change of the theme back.
+    fn say_with(&mut self, text: String, refused: bool, undo: bool, cx: &mut Context<Self>) {
         let gone = (!refused).then(|| {
+            let time = if undo { UNDO_FOR } else { SAVED_FOR };
             cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(SAVED_FOR).await;
+                cx.background_executor().timer(time).await;
                 this.update(cx, |this, cx| {
                     this.toast = None;
                     cx.notify();
@@ -371,6 +411,7 @@ impl SettingsView {
             seen: false,
             text,
             refused,
+            undo,
             _gone: gone,
         });
         cx.notify();
@@ -391,6 +432,7 @@ impl SettingsView {
     fn go_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_all(window, cx);
         self.page = page;
+        cx.set_global(LastPage(page));
         self.drop_saved();
         self.clear_search(window, cx);
         self.scroll = ScrollHandle::new();
@@ -412,6 +454,11 @@ impl SettingsView {
 
     /// Makes the rows again after something that they show changed.
     fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        {
+            self.built += 1;
+        }
+        self.read_theme();
         self.items = self.make_items(cx);
         while self.handles.len() < self.items.len() {
             self.handles.push(cx.focus_handle());
@@ -432,6 +479,7 @@ impl SettingsView {
             }
             self.fields[i].shown = text;
         }
+        self.show_controls(window, cx);
         cx.notify();
     }
 
@@ -475,13 +523,18 @@ impl SettingsView {
         let inputs = self.fields.iter().map(|f| &f.input);
         inputs
             .chain([&self.search])
+            .chain(self.look.inputs())
             .any(|input| input.focus_handle(cx).is_focused(window))
+            || self.look.searches_fonts(window, cx)
     }
 
     /// The focus of the item `i`. `None` for a title.
     fn handle(&self, i: usize, cx: &App) -> Option<FocusHandle> {
-        let Item::Row(row) = self.items.get(i)? else {
-            return None;
+        let item = self.items.get(i)?;
+        let Item::Row(row) = item else {
+            let own = self.look.handle(item, cx);
+            let plain = || self.handles[i].clone().tab_stop(true);
+            return item.is_row().then(|| own.unwrap_or_else(plain));
         };
         let field = row
             .field()
@@ -496,12 +549,13 @@ impl SettingsView {
         (0..self.items.len()).find(|&i| {
             self.handle(i, cx)
                 .is_some_and(|handle| handle.is_focused(window))
+                || self.look.holds_focus(&self.items[i], window, cx)
         })
     }
 
     /// Moves the keyboard to the row above or below. Above the first row is the search.
     fn step(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let mut rows = (0..self.items.len()).filter(|&i| matches!(self.items[i], Item::Row(_)));
+        let mut rows = (0..self.items.len()).filter(|&i| self.items[i].is_row());
         let next = match (self.focused_item(window, cx), down) {
             (Some(now), true) => rows.find(|&i| i > now),
             (Some(now), false) => rows.rfind(|&i| i < now),
@@ -526,6 +580,7 @@ impl SettingsView {
     }
 
     fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_popup(window, cx);
         window.focus(&self.search.focus_handle(cx), cx);
         cx.notify();
     }
@@ -537,6 +592,9 @@ impl SettingsView {
             cx.notify();
         }
         if self.menu.is_some() && plain && self.menu_key(key, window, cx) {
+            return cx.stop_propagation();
+        }
+        if self.theme_key(ev, window, cx) {
             return cx.stop_propagation();
         }
         match key {

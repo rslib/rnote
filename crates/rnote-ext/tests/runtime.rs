@@ -2183,7 +2183,10 @@ fn the_types_and_the_docs_have_every_name_of_the_theme() {
     let mut colors = String::from("  export interface ThemeColors {\n");
     let mut patch = String::from("  export interface ThemePatch {\n");
     let docs = include_str!("../../../docs/keys.md");
-    for Setting { name, doc, kind } in TABLE {
+    for Setting {
+        name, doc, kind, ..
+    } in TABLE
+    {
         let mut limits = String::new();
         let (into, ty) = match kind {
             Kind::Mode => (&mut patch, names(&["system", "light", "dark"]).join(" | ")),

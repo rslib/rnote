@@ -1,9 +1,8 @@
 //! The look of the app: the colors, sizes and fonts that the front window's vault sets, and
 //! the pick between light and dark from the window appearance.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use gpui_kit::{App, AsyncApp, Global, Hsla, SharedString, WindowAppearance, rgb};
 use rnote_client::script::theme::{
@@ -245,6 +244,13 @@ pub fn set_theme(cx: &mut App, owner: PathBuf, run: u64, values: ThemeValues) {
     show(cx);
 }
 
+/// The theme that the scripts of the vault `owner` gave in `run` or later.
+pub fn given_theme(cx: &App, owner: &Path, run: u64) -> Option<ThemeValues> {
+    let themes = cx.try_global::<Themes>()?;
+    let is_there = themes.shown.get(owner).is_some_and(|&shown| shown >= run);
+    is_there.then(|| themes.values.get(owner).cloned().unwrap_or_default())
+}
+
 /// Forgets the theme of the vault `owner`.
 pub fn clear_theme(cx: &mut App, owner: &Path) {
     let run = next_run(cx);
@@ -309,29 +315,13 @@ pub fn theme_input(cx: &App) -> (&'static str, Value) {
     (mode, Value::Object(names.collect::<Map<_, _>>()))
 }
 
-struct Installed(Arc<HashSet<String>>);
-
-impl Global for Installed {}
-
 /// Leaves out the fonts that this device does not have, and says so.
 pub async fn check_fonts(values: &mut ThemeValues, cx: &AsyncApp) -> Vec<String> {
     if !values.has_fonts() {
         return Vec::new();
     }
-    let known = cx.update(|cx| cx.try_global::<Installed>().map(|i| i.0.clone()));
-    let installed = match known {
-        Some(installed) => installed,
-        None => {
-            let text = cx.update(|cx| cx.text_system().clone());
-            let list = cx
-                .background_executor()
-                .spawn(async move { text.all_font_names() });
-            let installed: Arc<HashSet<_>> = Arc::new(list.await.into_iter().collect());
-            cx.update(|cx| cx.set_global(Installed(installed.clone())));
-            installed
-        }
-    };
-    values.drop_missing_fonts(|name| name == fonts::SYSTEM || installed.contains(name))
+    let names = fonts::list(cx).await;
+    values.drop_missing_fonts(|name| names.has(name))
 }
 
 fn is_dark(a: WindowAppearance) -> bool {

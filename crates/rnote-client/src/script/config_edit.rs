@@ -11,6 +11,9 @@ use file::File;
 
 mod change;
 mod file;
+mod paste;
+
+pub use paste::{Pasted, read_pasted};
 
 /// The text of a new `config.ts`, for the first [`set`].
 pub const STARTER: &str =
@@ -279,6 +282,18 @@ pub fn unset(src: &str, path: &str) -> Result<String, Refused> {
     Ok(out)
 }
 
+/// A path with its new value, or `None` to take the value out.
+pub type Change = (String, Option<Value>);
+
+/// The text of `src` with all `changes`, in their order. One refused change refuses them all.
+pub fn change(src: &str, changes: &[Change]) -> Result<String, Refused> {
+    let one = |text: String, (path, value): &Change| match value {
+        Some(value) => set(&text, path, value),
+        None => unset(&text, path),
+    };
+    changes.iter().try_fold(src.to_string(), one)
+}
+
 /// Refuses `out` when it does not say `want` at `path` or changes another setting.
 fn check(old: &File, out: &str, path: &Path, want: Option<&Value>) -> Result<(), Refused> {
     let (old, new) = (old.config(), read(out));
@@ -346,7 +361,7 @@ fn number(n: f64) -> Option<Value> {
     serde_json::Number::from_f64(n).map(Value::Number)
 }
 
-fn literal(value: &Value) -> String {
+pub(super) fn literal(value: &Value) -> String {
     match value {
         Value::Array(all) => {
             let all: Vec<String> = all.iter().map(literal).collect();

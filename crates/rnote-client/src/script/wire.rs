@@ -178,6 +178,15 @@ pub struct ScriptState {
     pub notice: Option<String>,
     /// The last load failed, so `manifest` is not what the files say.
     pub failed: bool,
+    /// The texts that the last load read.
+    pub configs: ConfigHashes,
+}
+
+/// The hash of each `config.ts`, or `None` where there is none.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConfigHashes {
+    pub vault: Option<Hash>,
+    pub global: Option<Hash>,
 }
 
 /// What a canvas block did.

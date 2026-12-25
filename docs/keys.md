@@ -332,7 +332,9 @@ The settings do not change such a value, and a click opens the file.
 | Up and Down | Go to the row above or below |
 | Tab and Shift+Tab | Go to the next or the last control |
 | Space or Return | Use the control, or save the text of a field |
-| Escape | Clear the search, then close the settings |
+| Left and Right | Move a slider or a color |
+| Cmd+Z | Undo the last change on the Appearance page |
+| Escape | Close an open list, clear the search, then close the settings |
 
 ### The config file
 
@@ -449,6 +451,16 @@ The last call that sets a name wins, and a vault wins over your own `config.ts`.
 A `base` in a vault also drops the colors of your own `config.ts`.
 A wrong name or value is left out, and a notice says where it is.
 The app has one theme at a time, which is the one of the vault in the front window.
+
+The **Appearance** page of [the settings](#the-settings) writes this call for you.
+
+- The sample at the top shows a value while you move it.
+  The file changes when you let go.
+- A click on a part of the sample goes to its color.
+- A built-in theme takes the place of the colors in the file, and **Undo** brings them back.
+- "Hard to read" marks a color that is too close to the page, and **Fix** moves it away.
+- **Copy theme** copies the call, and **Paste theme** reads one from the clipboard.
+  Paste takes only plain values and never runs the text.
 
 ### Properties set on save
 
