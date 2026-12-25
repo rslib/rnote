@@ -52,7 +52,7 @@ use crate::ext_surface::{
     ExtSurfaceEvent, ExtSurfaceView, ext_pane_id, ext_pane_path, is_ext_pane_tab,
 };
 use crate::graph_view::{GraphView, GraphViewEvent, is_graph_tab};
-use crate::history_view::{self, DiffKind, DiffLine, line_diff};
+use crate::history_view::{self, DiffKind, DiffLine, line_steps};
 use crate::note_view::{
     self, AddKind, PropEditView, PropIntent, PropsHead, PropsStrip, StartAction, TitleHead,
 };
@@ -362,7 +362,11 @@ struct Collab {
     key: (String, (u64, u64), u64),
     /// The first changed lines of the oldest suggestion.
     preview: Vec<DiffLine>,
+    changed: Changed,
 }
+
+/// The lines that each unseen edit changed in its own new text, by its id.
+type Changed = HashMap<i64, Option<(usize, usize)>>;
 
 /// What a template is expanded into once its prompts are answered.
 enum TemplateTarget {
@@ -3152,11 +3156,17 @@ impl Workspace {
             self.vault.update(cx, |v, cx| v.ensure_snapshot(hash, cx));
         }
         let ed = view.read(cx);
-        let (marks, preview) = collab_of(self.vault.read(cx), path, ed);
+        let known = self.collab.get(&id).map(|c| &c.changed);
+        let (marks, preview, changed) = collab_of(self.vault.read(cx), path, ed, known);
         if marks != ed.margin_marks() {
             view.update(cx, |e, cx| e.set_margin_marks(marks, cx));
         }
-        self.collab.insert(id, Collab { key, preview });
+        let collab = Collab {
+            key,
+            preview,
+            changed,
+        };
+        self.collab.insert(id, collab);
     }
 
     /// Where `view` is now, open or closing.
@@ -5826,8 +5836,14 @@ fn writer_name(writer: Option<&str>) -> String {
 }
 
 /// The margin marks of `path` over the text of `ed`, and the first changed lines of
-/// its oldest suggestion.
-fn collab_of(vault: &Vault, path: &str, ed: &EditorView) -> (Vec<MarginMark>, Vec<DiffLine>) {
+/// its oldest suggestion. `known` saves the diff of an edit, which never changes.
+fn collab_of(
+    vault: &Vault,
+    path: &str,
+    ed: &EditorView,
+    known: Option<&Changed>,
+) -> (Vec<MarginMark>, Vec<DiffLine>, Changed) {
+    let mut changed = Changed::new();
     let mark = |(line, end_line), name: &str, kind, change_id| {
         let author = name.strip_prefix("agent:").unwrap_or(name);
         MarginMark {
@@ -5850,7 +5866,7 @@ fn collab_of(vault: &Vault, path: &str, ed: &EditorView) -> (Vec<MarginMark>, Ve
     let pending = vault.suggestions_for(path);
     let mut edits = vault.unseen_edits(path).peekable();
     if pending.is_empty() && edits.peek().is_none() {
-        return (marks, Vec::new());
+        return (marks, Vec::new(), changed);
     }
     let text = ed.text();
     for s in pending.iter().filter(|s| s.held) {
@@ -5866,8 +5882,10 @@ fn collab_of(vault: &Vault, path: &str, ed: &EditorView) -> (Vec<MarginMark>, Ve
         let (Some(before), Some(after)) = (before, after) else {
             continue;
         };
-        let now =
-            changed_lines(&before, &after).and_then(|r| lines_now(&line_diff(&after, &text), r));
+        let known = known.and_then(|k| k.get(&e.id)).copied();
+        let lines = known.unwrap_or_else(|| changed_lines(&before, &after));
+        changed.insert(e.id, lines);
+        let now = lines.and_then(|r| lines_now(&line_steps(&after, &text), r));
         if let Some(lines) = now {
             marks.push(mark(lines, &e.writer, MarginKind::Change, Some(e.id)));
         }
@@ -5876,7 +5894,7 @@ fn collab_of(vault: &Vault, path: &str, ed: &EditorView) -> (Vec<MarginMark>, Ve
         .first()
         .filter(|s| s.act == SuggestedAct::Edit)
         .map_or_else(Vec::new, |s| asks::preview(&text, &s.text));
-    (marks, preview)
+    (marks, preview, changed)
 }
 
 /// The 0-based first and last line of `after` that differ from `before`; lines that
@@ -5884,7 +5902,7 @@ fn collab_of(vault: &Vault, path: &str, ed: &EditorView) -> (Vec<MarginMark>, Ve
 fn changed_lines(before: &str, after: &str) -> Option<(usize, usize)> {
     let mut at = 0;
     let mut range: Option<(usize, usize)> = None;
-    for l in line_diff(before, after) {
+    for l in line_steps(before, after) {
         if l.kind != DiffKind::Context {
             range = Some((range.map_or(at, |r| r.0), at));
         }
@@ -5898,7 +5916,7 @@ fn changed_lines(before: &str, after: &str) -> Option<(usize, usize)> {
 
 /// Where lines `a..=b` of the old side of `diff` are on its new side; none once one of
 /// them changed or a line went in between them.
-fn lines_now(diff: &[DiffLine], (a, b): (usize, usize)) -> Option<(usize, usize)> {
+fn lines_now(diff: &[DiffLine<&str>], (a, b): (usize, usize)) -> Option<(usize, usize)> {
     let new: Vec<usize> = diff
         .iter()
         .filter(|l| l.old.is_some_and(|n| n > a && n <= b + 1))

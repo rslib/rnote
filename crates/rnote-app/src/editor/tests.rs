@@ -5970,3 +5970,91 @@ fn keys_step_over_a_closed_part_and_delete_the_lines_beside_it(cx: &mut TestAppC
     assert!(text(&view, cx).starts_with(&format!("above\n{fence}")));
     assert!(!text(&view, cx).contains("below"));
 }
+
+#[test]
+fn word_edits_move_the_parts_as_a_full_parse_does() {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    let armor = include_str!("../../../rnote-seal/tests/armor_scrypt.txt");
+    let fence = format!("```secret\n{armor}```\n");
+    let lines = [
+        "plain words here\n",
+        "a %% b\n",
+        "%% note\n",
+        "end --> of it\n",
+        "<!-- open\n",
+        "<div>\n",
+        "<script>\n",
+        "let x </script> y\n",
+        "- item\n",
+        "- [ ] do it\n",
+        "1. one two\n",
+        "# Head here\n",
+        "word\n",
+        "    code of it\n",
+        "<b>\n",
+        "===\n",
+        "[a b]: cd\n",
+        "[a b]:\n",
+        "[a]: b \"c\n",
+        "d\" x\n",
+        "end %% x\n",
+        "end %% ```secre\n",
+        "a b\r```secre\n",
+        "a b\r\n",
+        "  more of it\n",
+        "> quote\n",
+        "```\n",
+        "~~~ js\n",
+        "$$\n",
+        "---\n",
+        "title: x\n",
+        "a | b\n",
+        "a | \n",
+        "-- | --\n",
+        "[^1]: foot\n",
+        "ab ```\n",
+        "\n",
+        "\n",
+        "caf\u{e9} na\u{ef}ve\n",
+        &fence,
+        &fence,
+    ];
+    let typed = [
+        "a", "t", " ", "\u{e9}", "-", "%", ">", "<", "`", "\n", "1", "$", "",
+    ];
+    let mut rng = StdRng::seed_from_u64(7);
+    let (mut quick, mut kept) = (0, 0);
+    for _ in 0..8000 {
+        let n = rng.random_range(2..9);
+        let mut text: String = (0..n)
+            .map(|_| lines[rng.random_range(0..lines.len())])
+            .chain(["\n", &fence, "last words\n"])
+            .collect();
+        let rope = |s: &str| rnote_editor::Buffer::new(s).snapshot();
+        for _ in 0..4 {
+            let last = Parts {
+                edit_gen: 0,
+                text: rope(&text),
+                ranges: read_parts(&rope(&text)),
+            };
+            let line = rng.random_range(0..last.text.len_lines());
+            let line = last.text.line_to_char(line) + rng.random_range(0..8);
+            let from = last.text.char_to_byte(line.min(last.text.len_chars()));
+            let cut = text[from..].chars().next().map_or(0, char::len_utf8);
+            let to = from + if rng.random_bool(0.3) { cut } else { 0 };
+            text.replace_range(from..to, typed[rng.random_range(0..typed.len())]);
+            let new = rope(&text);
+            if let Some(ranges) = moved_parts(&last, &new) {
+                assert_eq!(
+                    ranges,
+                    read_parts(&new),
+                    "{:?} -> {text:?}",
+                    last.text.to_string()
+                );
+                quick += 1;
+                kept += usize::from(!ranges.is_empty());
+            }
+        }
+    }
+    assert!(quick > 1000 && kept > 200, "{quick} {kept}");
+}
