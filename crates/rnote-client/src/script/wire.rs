@@ -28,6 +28,8 @@ pub enum ToScript {
     /// Loads the scripts again, their imports included. With `fresh` the commands of the load
     /// run again too, which only the user may ask for.
     Reload { fresh: bool },
+    /// The app wrote the user's own config. Loads only what changed. Only the app sends it.
+    ConfigWritten,
     /// The user allowed the command with this [`CommandAsk::key`]. Only the app sends it.
     CommandAllowed(Hash),
     /// All commands of this vault that the user refused since the app started. They ask no more
@@ -47,7 +49,16 @@ pub enum ConfigScope {
     Global,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+impl std::fmt::Debug for ConfigChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConfigChange")
+            .field("scope", &self.scope)
+            .field("base", &self.base)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct ConfigChange {
     pub scope: ConfigScope,
     /// The hash of the bytes that the change starts from. `None` when there was no file.
@@ -209,7 +220,16 @@ pub struct CommandAsk {
 impl CommandAsk {
     /// What an answer is about, made from the parts that the user saw.
     pub fn key(&self) -> Hash {
-        command_key(CommandKind::Script, &self.folder, &self.program, &self.args)
+        self.key_of(CommandKind::Script)
+    }
+
+    /// The same for a command that gives the main password.
+    pub fn password_key(&self) -> Hash {
+        self.key_of(CommandKind::Password)
+    }
+
+    fn key_of(&self, kind: CommandKind) -> Hash {
+        command_key(kind, &self.folder, &self.program, &self.args)
     }
 }
 

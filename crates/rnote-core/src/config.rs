@@ -4,10 +4,22 @@ use std::path::{Component, Path};
 
 use serde::{Deserialize, Serialize};
 
+/// The source of an unlock attempt. Only a vault command needs its arguments in the app.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum PasswordSource {
+    Text,
+    Effect,
+    Command { program: String },
+    Vault { program: String, args: Vec<String> },
+}
+
 /// The folders and names that `.rnote/config.ts` can set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct VaultConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub password: Option<PasswordSource>,
     pub lock_after_ms: Option<u64>,
     pub daily_dir: String,
     pub daily_format: String,
@@ -19,6 +31,7 @@ pub struct VaultConfig {
 impl Default for VaultConfig {
     fn default() -> Self {
         Self {
+            password: None,
             lock_after_ms: None,
             daily_dir: "daily".into(),
             daily_format: "YYYY-MM-DD".into(),

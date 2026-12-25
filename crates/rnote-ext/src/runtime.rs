@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use rnote_core::config::PasswordSource;
 use rnote_core::{CustomBlockOutput, parse_query_spec, set_props};
 use rquickjs::function::Opt;
 use rquickjs::{
@@ -373,6 +374,7 @@ impl Generation {
         runtime.set_max_stack_size(JS_STACK_LIMIT).await;
 
         let deadlines = Arc::new(DeadlineState::new());
+        let password_only = commands.as_ref().is_some_and(|c| c.password_only);
         let caller = Arc::new(Caller::new(commands, deadlines.clone()));
         {
             let deadline_ms = deadlines.deadline_ms.clone();
@@ -425,22 +427,31 @@ impl Generation {
             RELOAD_TIMEOUT + TIMEOUT_GRACE,
             context.async_with(async move |ctx| -> Result<(), ExtError> {
                 install_polyfills(&ctx, timers_for_js, cancelled_for_js, logs, start)?;
-                install_host_bridge(
-                    &ctx,
-                    "__rnote_native",
-                    host.clone(),
-                    front_calls.clone(),
-                    closed_for_js.clone(),
-                    vault.clone(),
-                )?;
-                install_host_bridge(
-                    &ctx,
-                    "__rnote_back",
-                    host,
-                    back_calls.clone(),
-                    closed_for_js,
-                    vault,
-                )?;
+                if password_only {
+                    ctx.eval::<(), _>(
+                        "globalThis.__rnote_native = { passwordOnly: true };
+                         globalThis.__rnote_back = {};
+                         __rnote_polyfills.log = () => {};",
+                    )
+                    .map_err(|e| ExtError::Js(e.to_string()))?;
+                } else {
+                    install_host_bridge(
+                        &ctx,
+                        "__rnote_native",
+                        host.clone(),
+                        front_calls.clone(),
+                        closed_for_js.clone(),
+                        vault.clone(),
+                    )?;
+                    install_host_bridge(
+                        &ctx,
+                        "__rnote_back",
+                        host,
+                        back_calls.clone(),
+                        closed_for_js,
+                        vault,
+                    )?;
+                }
                 for (bridge, calls) in [
                     ("__rnote_native", front_calls),
                     ("__rnote_back", back_calls),
@@ -550,6 +561,60 @@ fn name_files(err: ExtError, modules: &[ModuleSource]) -> ExtError {
         ExtError::NotAllowed(text) => ExtError::NotAllowed(name(text)),
         err => err,
     }
+}
+
+/// The files and lines in the stack of an error, such as `global:config.ts:3`.
+fn places(text: &str) -> Vec<&str> {
+    fn place(line: &str) -> Option<&str> {
+        let at = line.trim_start().strip_prefix("at ")?;
+        // The name of an own file can have a bracket too.
+        let own = at.find("global:").map(|own| &at[own..]);
+        let at = own.unwrap_or_else(|| at.rsplit_once('(').map_or(at, |(_, at)| at));
+        let ends = [".ts:", ".mts:", ".tsx:", ".js:", ".mjs:"];
+        let ends = ends
+            .iter()
+            .filter_map(|end| Some(at.find(end)? + end.len()));
+        let name = ends.min()?;
+        let line = at[name..].bytes().take_while(u8::is_ascii_digit).count();
+        Some(&at[..name + line])
+    }
+    text.lines().filter_map(place).collect()
+}
+
+/// True for an error that rnote itself makes and that quotes only names of parts and files.
+/// One of `cmd` is not here, because it quotes what the user gave as the program.
+fn is_of_rnote(text: &str) -> bool {
+    let starts = [
+        "Error: encryption.",
+        "Error: not added: ",
+        "Error: two ",
+        "Error: Error loading module",
+        "Error: Error resolving module",
+    ];
+    let first = text.lines().next().unwrap_or_default();
+    starts.iter().any(|start| text.starts_with(start))
+        || first.contains(" must export one function*, such as: ")
+}
+
+/// `err` with only its places when it comes from the user's own scripts and they can hold a
+/// password, because the text of a wrong script can quote it. Agents and the log get it too.
+fn hide_text(err: ExtError, own: &OwnFiles, in_vault: bool) -> ExtError {
+    let (ExtError::Js(text) | ExtError::Host(text)) = &err else {
+        return err;
+    };
+    let places = places(text);
+    let of_vault =
+        (in_vault || !places.is_empty()) && !places.iter().any(|at| at.starts_with("global:"));
+    if of_vault || is_of_rnote(text) || !own.is_private() {
+        return err;
+    }
+    let at = match places.is_empty() {
+        true => String::new(),
+        false => format!(" at {}", places.join(", ")),
+    };
+    ExtError::Js(format!(
+        "There is an error{at}. rnote does not show its text, because your own scripts can hold a password."
+    ))
 }
 
 fn json_to_js<'js>(ctx: &Ctx<'js>, val: &JsonValue) -> Result<Value<'js>, ExtError> {
@@ -1182,9 +1247,19 @@ impl ExtRuntime {
                 strip_typescript_module(&module.source)
             };
             let mod_name = format!("{MOD_PREFIX}{root_id}/{name}");
-            prepared.push((mod_name, code, module.global, self.is_of_vault(module)));
+            let of_vault = self.is_of_vault(module);
+            if module.global {
+                own.files.runs(&module.source);
+            }
+            // Only the user's own scripts can give the password.
+            if of_vault && self.commands.as_ref().is_some_and(|c| c.password_only) {
+                continue;
+            }
+            prepared.push((mod_name, code, !of_vault, of_vault));
         }
 
+        // An own file that is a link into the vault runs after the ones that are not.
+        prepared.sort_by_key(|(.., of_vault)| *of_vault);
         if let Some(files) = modules.iter().find_map(|m| m.files.as_ref()) {
             roots.insert(LIB_ROOT.into(), ModuleRoot::lib(files));
         }
@@ -1203,9 +1278,17 @@ impl ExtRuntime {
 
         let current = self.current.clone();
         let caller = next_gen.caller.clone();
-        let guard = next_gen.deadlines.arm(RELOAD_TIMEOUT);
-        caller.begin_load(load, RELOAD_TIMEOUT, guard.id);
+        let limit = if self.commands.as_ref().is_some_and(|c| c.password_only) {
+            crate::command::PASSWORD_TIME
+        } else {
+            RELOAD_TIMEOUT
+        };
+        let guard = next_gen.deadlines.arm(limit);
+        caller.begin_load(load, limit, guard.id);
         let mixed = caller.mixed.clone();
+        // True while a script of the vault loads.
+        let in_vault = Arc::new(AtomicBool::new(false));
+        let turn = in_vault.clone();
         let stage = next_gen
             .context
             .async_with(async move |ctx| -> Result<_, ExtError> {
@@ -1223,7 +1306,9 @@ impl ExtRuntime {
                     .get("stageModule")
                     .catch(&ctx)
                     .map_err(|e| format_js_error(&ctx, e))?;
+                let mut own_password: Option<PasswordSource> = None;
                 for (mod_name, js_source, global, of_vault) in prepared {
+                    turn.store(of_vault, Ordering::Release);
                     if of_vault {
                         mixed.store(true, Ordering::Release);
                     }
@@ -1249,12 +1334,18 @@ impl ExtRuntime {
                         .call((default_export, file, global))
                         .catch(&ctx)
                         .map_err(|e| format_js_error(&ctx, e))?;
-                    staged
-                        .into_future::<()>()
+                    let password: Value = staged
+                        .into_future()
                         .await
                         .catch(&ctx)
                         .map_err(|e| format_js_error(&ctx, e))?;
+                    if !mixed.load(Ordering::Acquire) {
+                        own_password = serde_json::from_value(js_to_json(&ctx, password)?)
+                            .map_err(|e| ExtError::Output(format!("invalid manifest: {e}")))?;
+                    }
                 }
+
+                turn.store(false, Ordering::Release);
 
                 // From here on calls wait for the new scripts, which take over what the
                 // old ones saved last.
@@ -1281,6 +1372,15 @@ impl ExtRuntime {
                 let mut manifest: ExtManifest = serde_json::from_value(manifest_json)
                     .map_err(|e| ExtError::Output(format!("invalid manifest: {e}")))?;
                 manifest.settings.normalize().map_err(ExtError::Output)?;
+                // A script of the vault can change what the check in JS reads, so only what was
+                // there before the first of them counts as the user's own.
+                let source = &manifest.settings.password;
+                if !matches!(source, None | Some(PasswordSource::Vault { .. }))
+                    && *source != own_password
+                {
+                    let why = "encryption.password in a vault needs a plain cmd(...)";
+                    return Err(ExtError::Output(why.into()));
+                }
                 check_rules(&manifest.rules)?;
                 Ok((manifest, current, turns, closed))
             });
@@ -1300,7 +1400,13 @@ impl ExtRuntime {
                     RELOAD_TIMEOUT.as_millis()
                 )));
             }
-            Some(Err(err)) => return Err(name_files(err, modules)),
+            Some(Err(err)) => {
+                return Err(hide_text(
+                    name_files(err, modules),
+                    &self.own_files(),
+                    in_vault.load(Ordering::Acquire),
+                ));
+            }
             None => {
                 return Err(ExtError::Timeout(format!(
                     "reload timed out after {} ms",
@@ -1326,6 +1432,11 @@ impl ExtRuntime {
         };
         let dir = module.base_dir.as_deref();
         !module.global || dir.is_some_and(|d| is_inside(d) || is_inside(&d.join(&module.name)))
+    }
+
+    pub(crate) async fn password(&self) -> Result<JsonValue, ExtError> {
+        let generation = self.active_generation().await;
+        call_host_async(&generation, "password", (), crate::command::PASSWORD_TIME).await
     }
 
     pub async fn reload_from_source(

@@ -45,6 +45,13 @@ The app saves after about three seconds and on lock.
 
 [Save your main password](remember.md).
 
+## Use a password manager
+
+You can [set a command in config.ts](keys.md#get-the-main-password-from-a-command) to open notes with your main password.
+rnote then leaves the saved Keychain or keyring entry unread.
+After a lock or an error, run the command again or type the password.
+Every program on your account can read a plain text password in your own config.
+
 ## Lock an existing note
 
 Select the top right lock or press Cmd+K and choose **Encrypt note**.

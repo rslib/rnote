@@ -9,21 +9,100 @@ impl Workspace {
         {
             return;
         }
+        if !*self.ext.ready.borrow() {
+            let mut ready = self.ext.ready.subscribe();
+            let path = path.to_owned();
+            let vault = self.vault.clone();
+            let generation = vault.read(cx).remember.generation();
+            cx.spawn(async move |this, cx| {
+                if ready.wait_for(|ready| *ready).await.is_ok() {
+                    this.update(cx, |w, cx| {
+                        if !w.ext.left
+                            && w.layout.current() == Some(path.as_str())
+                            && w.vault == vault
+                            && vault.read(cx).remember.generation() == generation
+                        {
+                            w.try_remembered(&path, cx);
+                        }
+                    })
+                    .ok();
+                }
+            })
+            .detach();
+            return;
+        }
         let vault = self.vault.read(cx);
         if vault.can_open_alone()
             && !vault.secrets.own.contains_key(path)
             && !vault.secrets.changing
         {
-            self.start_idle(cx);
-            self.vault.update(cx, Vault::read_password);
+            if vault.config.password.is_some() {
+                self.retry_password(cx);
+            } else {
+                self.start_idle(cx);
+                self.vault.update(cx, Vault::read_password);
+            }
         }
+    }
+
+    pub(in crate::workspace) fn retry_password(&mut self, cx: &mut Context<Self>) {
+        self.run_source(None, cx);
+    }
+
+    fn run_source(
+        &mut self,
+        approved: Option<&rnote_client::script::CommandAsk>,
+        cx: &mut Context<Self>,
+    ) {
+        let v = self.vault.read(cx);
+        if v.config.password.is_none()
+            || v.secrets.main.is_some()
+            || v.secrets.changing
+            || self.expire_secrets(cx)
+        {
+            return;
+        }
+        self.start_idle(cx);
+        let trust = self.ext.command_trust.clone();
+        self.vault
+            .update(cx, |v, cx| v.read_source(self.id, trust, approved, cx));
+    }
+
+    pub(in crate::workspace) fn answer_password(
+        &mut self,
+        ask: &rnote_client::script::CommandAsk,
+        yes: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let v = self.vault.read(cx);
+        if v.remember.source_ask().as_ref() != Some(ask) {
+            return;
+        }
+        if !yes {
+            v.remember.cancel_read();
+            cx.refresh_windows();
+            return;
+        }
+        if let Err(e) = self
+            .ext
+            .command_trust
+            .allow(&self.vault_root(cx), &ask.password_key())
+        {
+            return self.set_notice(format!("Could not save the answer: {e}"), cx);
+        }
+        self.run_source(Some(ask), cx);
     }
 }
 
 impl Vault {
     /// The saved password is not in memory yet, and a click may read it.
     pub(super) fn can_open_alone(&self) -> bool {
-        self.secrets.main.is_none() && self.remember.can_read()
+        self.secrets.main.is_none()
+            && if self.config.password.is_some() {
+                self.remember.can_source()
+            } else {
+                self.remember.can_read()
+            }
     }
 
     pub(crate) fn use_remembered(&mut self, main: MainPassword, cx: &mut Context<Self>) {

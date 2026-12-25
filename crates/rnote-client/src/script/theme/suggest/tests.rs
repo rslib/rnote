@@ -123,6 +123,10 @@ fn a_wrong_name_or_value_gives_the_reason_and_the_nearest_name() {
             "Only the owner can change it",
         ),
         (json!({ "daily.dir": "x" }), "Not a name"),
+        (
+            json!({ "encryption.password": "private-value" }),
+            "Not a name",
+        ),
         (json!({ "encryption.lockAfter": "1 hour" }), "Not a name"),
         (json!({ "hide": ["x"] }), "Not a name"),
         (json!({}), "all of these values now"),

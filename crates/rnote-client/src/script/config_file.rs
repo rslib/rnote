@@ -9,7 +9,8 @@ use std::path::Path;
 use super::types::ExtError;
 use super::wire::ConfigChange;
 use crate::safe_fs::{
-    open_rnote_dir_nofollow, openat_nofollow, read_file_capped_in_dir, replace_file_in_dir,
+    lock_dir, open_rnote_dir_nofollow, openat_nofollow, read_file_capped_in_dir,
+    replace_file_in_dir,
 };
 
 pub const EXT_CONFIG_FILE: &str = "config.ts";
@@ -52,6 +53,36 @@ pub fn check_config_size(text: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Fails with the place and the reason when the user's own config does not compile. The check runs
+/// in a process that has no script socket, because the text can hold a password.
+pub fn check_own_config(text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    check_config_size(text)?;
+    let mut child = Command::new(crate::client::engine_exe())
+        .arg("check-config")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(io)?;
+    // The other side reads all of it before it prints.
+    let written = child
+        .stdin
+        .take()
+        .expect("piped stdin")
+        .write_all(text.as_bytes());
+    let output = child.wait_with_output().map_err(io)?;
+    written.map_err(io)?;
+    if !output.status.success() {
+        return Err("rnote cannot check config.ts.".into());
+    }
+    match String::from_utf8_lossy(&output.stdout) {
+        why if why.is_empty() => Ok(()),
+        why => Err(why.into()),
+    }
+}
+
 /// Writes the user's own config in `folder`. The target of a link gets the text. It does not
 /// check that the text compiles.
 pub fn write_global_config(folder: &Path, change: &ConfigChange) -> Result<(), String> {
@@ -88,6 +119,8 @@ fn global_target(folder: &Path) -> Result<Option<(OwnedFd, String)>, String> {
 
 /// Replaces the file `name` of `dir`, when it still is what the change starts from.
 pub fn write_config(dir: &OwnedFd, name: &str, change: &ConfigChange) -> Result<(), String> {
+    // Some network disks have no locks, and there only the checks are left.
+    let _one = lock_dir(dir);
     check_config_base(dir, name, change).map_err(no_config_write)?;
     // A rename does not look at the permissions of the file that it replaces.
     let flags = libc::O_WRONLY | libc::O_NONBLOCK;
@@ -140,7 +173,7 @@ fn io(e: io::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     use super::*;
     use crate::script::ConfigScope;
@@ -155,6 +188,31 @@ mod tests {
     }
 
     #[test]
+    fn only_one_of_many_writes_from_the_same_text_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut now = "start".to_string();
+        write_global_config(dir.path(), &change(None, &now)).unwrap();
+        for round in 0..30 {
+            let won = std::sync::Mutex::new(Vec::new());
+            std::thread::scope(|scope| {
+                for n in 0..4 {
+                    let (won, now, dir) = (&won, &now, dir.path());
+                    scope.spawn(move || {
+                        let text = format!("{round} {n}");
+                        if write_global_config(dir, &change(Some(now), &text)).is_ok() {
+                            won.lock().unwrap().push(text);
+                        }
+                    });
+                }
+            });
+            let won = won.into_inner().unwrap();
+            assert_eq!(won.len(), 1, "{won:?}");
+            now = won[0].clone();
+            assert_eq!(read_global_config(dir.path()), Ok(Some(now.clone())));
+        }
+    }
+
+    #[test]
     fn the_own_config_is_read_and_written_through_a_link() {
         let dir = tempfile::tempdir().unwrap();
         let folder = dir.path().join("mine");
@@ -164,16 +222,23 @@ mod tests {
 
         let target = dir.path().join("dotfiles.ts");
         fs::rename(folder.join(EXT_CONFIG_FILE), &target).unwrap();
-        symlink(&target, folder.join(EXT_CONFIG_FILE)).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+        symlink("../dotfiles.ts", folder.join(EXT_CONFIG_FILE)).unwrap();
         assert_eq!(read_global_config(&folder), Ok(Some("one".into())));
         write_global_config(&folder, &change(Some("one"), "two")).unwrap();
         assert_eq!(fs::read_to_string(&target).unwrap(), "two");
+        let link = fs::symlink_metadata(folder.join(EXT_CONFIG_FILE)).unwrap();
+        assert!(link.is_symlink());
+        let mode = fs::metadata(&target).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
         let late = write_global_config(&folder, &change(Some("one"), "three"));
         assert_eq!(late, Err(CONFIG_CHANGED.into()));
 
         fs::remove_file(&target).unwrap();
         let why = "Your config.ts is a link to a file that is not there.";
         assert_eq!(read_global_config(&folder), Err(why.into()));
+        let lost = write_global_config(&folder, &change(None, "three"));
+        assert_eq!(lost, Err(why.into()));
     }
 
     #[test]

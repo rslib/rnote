@@ -43,6 +43,7 @@ type Placed = Cell<Option<(Bounds<Pixels>, Instant)>>;
 /// The card that shows now.
 pub(super) struct Shown {
     ask: CommandAsk,
+    password: bool,
     /// Where its buttons are, and since when. A click must not hit a card that just moved.
     placed: Rc<Placed>,
 }
@@ -75,7 +76,7 @@ fn command_text(ask: &CommandAsk) -> String {
 }
 
 /// What the user must know before the answer.
-fn terms(ask: &CommandAsk, length: usize, home: Option<&str>) -> String {
+fn terms(ask: &CommandAsk, length: usize, home: Option<&str>, password: bool) -> String {
     let folder = match home_short(&ask.folder, home) {
         folder if folder == "~" => "your home folder".into(),
         folder => format!("the folder {}", seen(&folder)),
@@ -88,6 +89,11 @@ fn terms(ask: &CommandAsk, length: usize, home: Option<&str>) -> String {
         true => format!("The command has {length} characters, so make sure that you see its end. "),
         false => String::new(),
     };
+    if password {
+        return format!(
+            "{long}rnote runs it when you open a secret note. It can do anything that you can do on {computer}. Allow it only if you wrote it yourself."
+        );
+    }
     format!(
         "{long}It runs in {folder} and can do anything that you can do on {computer}. If you \
          allow it, this exact command never asks again, and all scripts of this vault can run it \
@@ -98,12 +104,15 @@ fn terms(ask: &CommandAsk, length: usize, home: Option<&str>) -> String {
 impl Workspace {
     pub(super) fn command_card(&mut self, p: Skin, cx: &mut Context<Self>) -> Option<AnyElement> {
         let last = self.ext.command_card.take();
-        let ask = self.ext.command.clone()?;
+        let source = self.vault.read(cx).remember.source_ask();
+        let password = source.is_some();
+        let ask = source.or_else(|| self.ext.command.clone())?;
         let placed = match last {
-            Some(last) if last.ask == ask => last.placed,
+            Some(last) if last.password == password && last.ask == ask => last.placed,
             _ => Rc::default(),
         };
         self.ext.command_card = Some(Shown {
+            password,
             ask: ask.clone(),
             placed: placed.clone(),
         });
@@ -112,9 +121,14 @@ impl Workspace {
             |at: &Placed, cx: &App| at.get().is_some_and(|(_, since)| settled(since, cx));
         let text = command_text(&ask);
         let home = std::env::var("HOME").ok();
-        let terms = terms(&ask, text.chars().count(), home.as_deref());
+        let terms = terms(&ask, text.chars().count(), home.as_deref(), password);
         // A new command starts at its first line.
-        let id = SharedString::from(ask.key().to_string());
+        let key = if password {
+            ask.password_key()
+        } else {
+            ask.key()
+        };
+        let id = SharedString::from(key.to_string());
         let refused = ask.clone();
         let line = p.sizes.ui(18.);
         // A theme of the vault must not hide what the user agrees to, so the fonts are fixed too.
@@ -156,7 +170,11 @@ impl Workspace {
             .child("Always allow this command")
             .on_click(cx.listener(move |w, _, _, cx| {
                 if is_settled(&for_yes, cx) {
-                    w.allow_command(&ask, cx);
+                    if password {
+                        w.answer_password(&ask, true, cx);
+                    } else {
+                        w.allow_command(&ask, cx);
+                    }
                 }
             }));
         let refuse = div()
@@ -166,10 +184,18 @@ impl Workspace {
             .cursor_pointer()
             .text_color(fill(muted))
             .hover(move |d| d.text_color(fill(on_popup)))
-            .child("Don't run")
+            .child(if password {
+                "Type the password instead"
+            } else {
+                "Don't run"
+            })
             .on_click(cx.listener(move |w, _, _, cx| {
                 if is_settled(&for_no, cx) {
-                    w.refuse_command(&refused, cx);
+                    if password {
+                        w.answer_password(&refused, false, cx);
+                    } else {
+                        w.refuse_command(&refused, cx);
+                    }
                 }
             }));
         let card = v_flex()
@@ -183,11 +209,11 @@ impl Workspace {
             .border_color(fill(p.line))
             .bg(fill(p.popup))
             .text_color(fill(on_popup))
-            .child(
-                div()
-                    .font_weight(MEDIUM)
-                    .child("A script wants to run a command"),
-            )
+            .child(div().font_weight(MEDIUM).child(if password {
+                "This vault wants to get your main password with a command"
+            } else {
+                "A script wants to run a command"
+            }))
             .child(command)
             .child(
                 div()
@@ -290,10 +316,10 @@ mod tests {
     fn the_card_tells_the_folder_and_the_length_of_a_long_command() {
         let mut git = ask("/usr/bin/git", &[]);
         let home = Some("/Users/me");
-        assert!(terms(&git, 12, home).starts_with("It runs in the folder ~/Notes and can"));
+        assert!(terms(&git, 12, home, false).starts_with("It runs in the folder ~/Notes and can"));
         git.folder = "/Users/me".into();
-        assert!(terms(&git, 12, home).starts_with("It runs in your home folder and can"));
-        let long = terms(&git, 61, home);
+        assert!(terms(&git, 12, home, false).starts_with("It runs in your home folder and can"));
+        let long = terms(&git, 61, home, false);
         assert!(
             long.starts_with("The command has 61 characters, so make sure that you see its end. ")
         );

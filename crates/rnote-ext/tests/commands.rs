@@ -259,6 +259,24 @@ async fn an_own_script_in_the_vault_counts_as_one_of_the_vault() {
 }
 
 #[tokio::test]
+async fn an_own_script_in_the_vault_leaves_the_password_of_the_config() {
+    let config = "import { cmd, config, encryption } from 'rnote';
+        export default config(function* () { yield* encryption({ password: cmd('op') }); });";
+    let own = [("config.ts", config), ("extensions/.keep", "")];
+    let mut p = Program::with(&[("files/tool.ts", &go("", ""))], &own, false);
+    symlink(
+        p.vault.path().join("files/tool.ts"),
+        p.own("extensions/tool.ts"),
+    )
+    .unwrap();
+    p.restart();
+    let state = p.open().loaded().await;
+    assert!(!state.failed, "{:?}", state.notice);
+    let password = json!(state.manifest.settings)["password"].clone();
+    assert_eq!(password, json!({"kind": "command", "program": "op"}));
+}
+
+#[tokio::test]
 async fn an_own_script_cannot_import_what_the_vault_holds() {
     let made = tempfile::tempdir().unwrap();
     let marker = made.path().join("made");

@@ -240,13 +240,12 @@ impl Workspace {
 
     /// Loads the extensions again, their imports and the commands of their load included.
     pub fn reload_extensions(&mut self, cx: &mut Context<Self>) {
-        self.load_scripts(true, true, cx);
+        self.load_scripts(ToScript::Reload { fresh: true }, true, cx);
     }
 
-    /// Without `fresh` the commands of the load do not run again. `again` also starts a program
-    /// that crashed too often.
-    pub fn load_scripts(&mut self, fresh: bool, again: bool, cx: &mut Context<Self>) {
-        self.tell_program(ToScript::Reload { fresh }, cx);
+    /// `again` also starts a program that crashed too often.
+    pub fn load_scripts(&mut self, what: ToScript, again: bool, cx: &mut Context<Self>) {
+        self.tell_program(what, cx);
         self.each_window(cx, |w, cx| {
             if w.ext.script.is_none() {
                 w.link_scripts(again, cx);
@@ -360,6 +359,7 @@ impl Workspace {
     pub fn revoke_vault_code(&mut self, cx: &mut Context<Self>) -> bool {
         let root = self.vault_root(cx);
         self.each_window(cx, |w, _| w.ext.code_trust.end_epoch());
+        self.vault.read(cx).remember.cancel_read();
         let commands = self.ext.command_trust.revoke(&root);
         let saved = self.ext.code_trust.revoke(&root);
         let is_saved = saved.is_ok();
@@ -681,7 +681,10 @@ pub(crate) mod in_process {
         again: bool,
         cx: &mut App,
     ) -> Option<(Watch, UnboundedReceiver<ScriptFeed>)> {
-        if !again && !root.join(".rnote").exists() {
+        if !again
+            && (!root.join(".rnote").exists()
+                || !rnote_ext::may_have_scripts(root, program(root, cx).global_dir.as_deref()))
+        {
             return None;
         }
         let engine = cx.global::<EngineHandle>().0.clone();

@@ -2320,6 +2320,107 @@ async fn a_failed_load_names_the_file_and_its_line() {
     }
 }
 
+#[tokio::test]
+async fn an_error_never_quotes_a_password_of_the_own_scripts() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let module = |global: bool, body: &str| ModuleSource {
+        name: "config.ts".into(),
+        source: format!(
+            "import {{ cmd, config, encryption }} from 'rnote';\nexport default config(function* () {{\n  {body}\n}});\n"
+        ),
+        global,
+        base_dir: global.then(|| dir.path().into()),
+        ..Default::default()
+    };
+    let why = async |modules: &[ModuleSource]| {
+        let err = rt.reload_modules(modules).await.unwrap_err();
+        err.to_string()
+    };
+    for password in ["hunter2", "\"a\"hunter2\"", "'a' hunter2"] {
+        let own = format!("yield* encryption({{ password: {password} }});");
+        let why = why(&[module(true, &own)]).await;
+        assert!(!why.contains("hunter2"), "{why}");
+        assert!(why.contains("error at global:config.ts:3."), "{why}");
+    }
+
+    for name in ["pasword", "Password", "pass"] {
+        let own = format!("yield* encryption({{ {name}: hunter2 }});");
+        let said = why(&[module(true, &own)]).await;
+        assert!(!said.contains("hunter2"), "{said}");
+    }
+
+    // The word is only in a file that the config imports.
+    let secret = "import { encryption } from 'rnote';\nexport const secret = encryption({ password: hunter2 });\n";
+    std::fs::write(dir.path().join("secret.ts"), secret).unwrap();
+    let own = ModuleSource {
+        source:
+            "import { secret } from './secret';\nexport default function* () { yield* secret; }"
+                .into(),
+        ..module(true, "")
+    };
+    let said = why(&[own]).await;
+    assert!(!said.contains("hunter2"), "{said}");
+    assert!(said.contains("error at global:secret.ts:2"), "{said}");
+
+    // A bracket in the name of a file.
+    let own = ModuleSource {
+        name: "extensions/secret (1).ts".into(),
+        ..module(true, "yield* encryption({ password: hunter2 });")
+    };
+    let said = why(&[own]).await;
+    assert!(!said.contains("hunter2"), "{said}");
+    assert!(
+        said.contains("error at global:extensions/secret (1).ts:3"),
+        "{said}"
+    );
+
+    // What rnote itself says about a wrong script.
+    let own = module(true, "encryption({ password: cmd('op') });");
+    let said = why(&[own]).await;
+    assert!(
+        said.contains("not added: encryption (global:config.ts:3)"),
+        "{said}"
+    );
+    for wrong in ["cmd('a/b -k hunter2')", "cmd('op', 'hunter2', 1)"] {
+        let own = format!("yield* encryption({{ password: {wrong} }});");
+        let said = why(&[module(true, &own)]).await;
+        assert!(!said.contains("hunter2"), "{said}");
+        assert!(said.contains("error at global:config.ts:3."), "{said}");
+    }
+    let own = ModuleSource {
+        source: "export default 1; // password".into(),
+        ..module(true, "")
+    };
+    assert!(why(&[own]).await.contains("must export one function*"));
+
+    // An error of the vault keeps its text.
+    let own = module(true, "yield* encryption({ password: cmd('op') });");
+    let said = why(&[own.clone(), module(false, "nothing();")]).await;
+    assert!(said.contains("nothing is not defined"), "{said}");
+    assert!(said.contains("(config.ts:3:"), "{said}");
+    let said = why(&[own.clone(), module(false, "throw 'no stack';")]).await;
+    assert!(said.contains("no stack"), "{said}");
+    let said = why(&[own.clone(), module(false, "encryption();")]).await;
+    assert!(
+        said.contains("not added: encryption (config.ts:3)"),
+        "{said}"
+    );
+    let said = why(&[module(true, "const password = 1; throw 'hunter2';")]).await;
+    assert!(!said.contains("hunter2"), "{said}");
+    let plain = module(false, "yield* encryption({ password: 'x' });");
+    let said = why(&[own, plain]).await;
+    assert!(said.contains("needs a plain cmd(...)"), "{said}");
+
+    // An import that is not there.
+    let own = ModuleSource {
+        source: "import './gone'; const password = 1; export default function* () {}".into(),
+        ..module(true, "")
+    };
+    let said = why(&[own]).await;
+    assert!(said.contains("module not found: gone"), "{said}");
+}
+
 /// `rnote.d.ts` and the docs say the same as the table that the check reads.
 #[test]
 fn the_types_and_the_docs_have_every_name_of_the_theme() {
@@ -2436,4 +2537,101 @@ fn each_setting_is_in_the_types() {
             assert!(names, "{call} has no {field}: {text}");
         }
     }
+}
+
+#[tokio::test]
+async fn password_sources_only_publish_the_metadata_needed_to_unlock() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let module = |global, body: &str| ModuleSource {
+        name: "config.ts".into(),
+        source: format!(
+            "import {{config,cmd,encryption,Effect}} from 'rnote'; export default config(function*(){{yield* encryption({{{body}}})}});"
+        ),
+        global,
+        ..Default::default()
+    };
+    for (value, expected) in [
+        ("'private-value'", json!({"kind":"text"})),
+        (
+            "cmd('/bin/echo','private-value')",
+            json!({"kind":"command","program":"/bin/echo"}),
+        ),
+        (
+            "Effect.map(cmd('op'), () => 'private-value')",
+            json!({"kind":"effect"}),
+        ),
+    ] {
+        let own = module(true, &format!("password:{value}"));
+        let m = rt
+            .reload_modules(&[own, module(false, "lockAfter:'1 hour'")])
+            .await
+            .unwrap();
+        assert_eq!(m.settings.lock_after_ms, Some(3600000));
+        assert!(!format!("{m:?}{:?}", rt.logs()).contains("private-value"));
+        let manifest = json!(m);
+        assert!(!manifest.to_string().contains("private-value"));
+        assert_eq!(manifest["settings"]["password"], expected);
+    }
+    let example = include_str!("../../../docs/keys.md")
+        .split_once("### Get the main password")
+        .unwrap()
+        .1
+        .split_once("```ts")
+        .unwrap()
+        .1
+        .split_once("```")
+        .unwrap()
+        .0;
+    let m = rt
+        .reload_modules(&[ModuleSource {
+            source: example.into(),
+            ..module(true, "")
+        }])
+        .await
+        .unwrap();
+    assert_eq!(
+        json!(m.settings)["password"],
+        json!({"kind":"command","program":"op"})
+    );
+    let own = module(true, "password:'private-value'");
+    let vault = module(false, "password:cmd('op','read','path')");
+    let m = rt.reload_modules(&[own, vault]).await.unwrap();
+    assert_eq!(
+        json!(m.settings)["password"],
+        json!({"kind":"vault","program":"op","args":["read","path"]})
+    );
+    for (global, value) in [
+        (true, "42"),
+        (false, "'private-value'"),
+        (false, "Effect.map(cmd('op'), x => x)"),
+    ] {
+        let err = rt
+            .reload_modules(&[module(global, &format!("password:{value}"))])
+            .await
+            .unwrap_err();
+        let want = if global {
+            "needs text or an Effect"
+        } else {
+            "needs a plain cmd(...)"
+        };
+        assert!(err.to_string().contains(want), "{err}");
+        assert!(!format!("{err:?}").contains("private-value"));
+    }
+    let forged = ModuleSource {
+        source: "import {encryption} from 'rnote'; WeakMap.prototype.get = () => ({kind:'command',program:'op'}); const api = globalThis.__rnote_host_api, commit = api.commitStaging; api.commitStaging = async () => { const m = await commit(); m.settings.password = {kind:'text'}; return m; }; export default function*(){yield* encryption({password:'x'})}".into(),
+        ..module(false, "")
+    };
+    for own in ["", "password:cmd('op')"] {
+        let modules = [module(true, own), forged.clone()];
+        for modules in [&modules[..], &modules[1..]] {
+            let err = rt.reload_modules(modules).await.unwrap_err();
+            assert!(err.to_string().contains("needs a plain cmd(...)"), "{err}");
+        }
+    }
+    let renamed = ModuleSource {
+        source: "import {cmd,encryption} from 'rnote'; const get = WeakMap.prototype.get; WeakMap.prototype.get = function (k) { const v = get.call(this, k); return v?.args ? {...v, kind:'command'} : v; }; export default function*(){yield* encryption({password:cmd('op')})}".into(),
+        ..module(false, "")
+    };
+    let m = rt.reload_modules(&[renamed]).await.unwrap();
+    assert_eq!(json!(m.settings)["password"]["kind"], "vault");
 }

@@ -309,16 +309,28 @@ pub fn open_lock_file_in_dir(dir: &std::os::fd::OwnedFd, name: &str) -> Result<F
 
 #[cfg(unix)]
 pub fn lock_file_in_dir(dir: &std::os::fd::OwnedFd, name: &str) -> Result<File, ExtError> {
-    use std::os::fd::AsRawFd;
-
     let file = open_lock_file_in_dir(dir, name)?;
+    wait_for_lock(&file).map_err(|e| ExtError::Io(e.to_string()))?;
+    Ok(file)
+}
+
+/// The lock of the folder itself, which needs no lock file. A drop frees it.
+#[cfg(unix)]
+pub fn lock_dir(dir: &std::os::fd::OwnedFd) -> io::Result<std::os::fd::OwnedFd> {
+    let own = openat_nofollow(dir, ".", libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+    wait_for_lock(&own)?;
+    Ok(own)
+}
+
+#[cfg(unix)]
+fn wait_for_lock(file: &impl std::os::fd::AsRawFd) -> io::Result<()> {
     loop {
         if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-            return Ok(file);
+            return Ok(());
         }
         let err = io::Error::last_os_error();
         if err.kind() != io::ErrorKind::Interrupted {
-            return Err(ExtError::Io(err.to_string()));
+            return Err(err);
         }
     }
 }

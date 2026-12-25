@@ -75,6 +75,7 @@ pub const DAILY_TEMPLATE: &str = "daily.template";
 pub const TEMPLATES: &str = "templates";
 pub const ATTACHMENTS: &str = "attachments";
 pub const ENCRYPTION: &str = "encryption";
+pub const PASSWORD: &str = "encryption.password";
 pub const LOCK_AFTER: &str = "encryption.lockAfter";
 pub const HIDE: &str = "hide";
 

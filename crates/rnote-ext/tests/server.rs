@@ -4,6 +4,7 @@ mod program;
 
 use std::time::Duration;
 
+use rnote_client::script::write_global_config;
 use rnote_ext::{
     CanvasAct, CanvasEvent, ChangeAction, ConfigAnswer, ConfigChange, ConfigHashes, ConfigScope,
     ExtUiCommand, MAX_PANE_ID_BYTES, Proposal, ProposedFile, Script, ScriptEvent, ScriptState,
@@ -663,9 +664,14 @@ async fn a_changed_setting_loads_at_once() {
         vault: Some(rnote_core::hash(reset.text.as_bytes())),
         global: Some(rnote_core::hash(own.text.as_bytes())),
     };
-    a.script.change_config(own).await.unwrap();
+    let answer = a.script.change_config(own.clone()).await.unwrap();
+    assert!(matches!(answer, ConfigAnswer::Refused { .. }));
+    write_global_config(&p.dir.path().join("own"), &own).unwrap();
     a.script.change_config(reset).await.unwrap();
     let state = a.state(|s| dir(s) == "mine").await;
+    a.script.tell(ToScript::ConfigWritten);
+    let same = a.state(|_| true).await;
+    assert_eq!(same.load, state.load, "the watch loaded it already");
     assert_eq!(state.configs, configs);
     assert_eq!((state.waiting, state.notice), (None, None));
 }

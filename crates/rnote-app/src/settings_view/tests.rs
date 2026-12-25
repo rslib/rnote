@@ -28,8 +28,9 @@ impl Global for OpenedFile {}
 
 fn write_config(dir: &Path, calls: &str) {
     std::fs::create_dir_all(dir).unwrap();
+    let cmd = if calls.contains("cmd(") { "cmd, " } else { "" };
     let text = format!(
-        "import {{ attachments, config, daily, encryption, hide, key, templates, theme }} from \"rnote\";\n\nexport default config(function* () {{\n{calls}}});\n"
+        "import {{ attachments, {cmd}config, daily, encryption, hide, key, templates, theme }} from \"rnote\";\n\nexport default config(function* () {{\n{calls}}});\n"
     );
     std::fs::write(dir.join("config.ts"), text).unwrap();
 }

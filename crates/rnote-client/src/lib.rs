@@ -3,6 +3,7 @@
 //! alone loads hundreds of system libraries into each process).
 
 pub mod client;
+pub mod command;
 pub mod paths;
 pub mod proto;
 pub mod safe_fs;

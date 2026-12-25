@@ -192,6 +192,17 @@ impl Pictures {
     }
 }
 
+#[test]
+fn configured_password_picture() {
+    let mut pic = Pictures::with(
+        "import {cmd,encryption} from 'rnote'; export default function*(){yield* encryption({password:cmd('op','read','path')})}",
+        "light",
+        (900., 640.),
+    );
+    pic.change(|view, window, cx| view.go_to(Page::Secret, window, cx));
+    pic.take("password");
+}
+
 fn take_all(theme: &'static str) {
     let mut wide = Pictures::new(theme, (1100., 760.));
     wide.pages("1100");

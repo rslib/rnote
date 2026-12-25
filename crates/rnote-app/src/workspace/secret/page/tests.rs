@@ -74,6 +74,8 @@ fn secret_page_pictures() {
             "main",
             "own",
             "locked",
+            "password-ask",
+            "password-error",
             "ask-locked",
             "wrong",
             "other",
@@ -92,6 +94,12 @@ fn secret_page_pictures() {
             cx.update_window(win.into(), |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
             win.update(&mut cx, |_, window, cx| {
+                if label == "ask-locked" {
+                    vault.update(cx, |v, _| {
+                        v.config.password = None;
+                        v.remember.reset_source();
+                    });
+                }
                 if matches!(label, "ask-locked" | "ask-open") {
                     vault.update(cx, |v, cx| {
                         v.on_event(
@@ -166,6 +174,20 @@ fn secret_page_pictures() {
                             w.close_tab(cx);
                             w.lock(cx);
                             w.open_note(note, cx);
+                        }
+                        "password-ask" => {
+                            vault.update(cx, |v, _| {
+                                v.config.password =
+                                    Some(rnote_core::config::PasswordSource::Vault {
+                                        program: "/bin/sh".into(),
+                                        args: vec!["-c".into(), "exit 1".into()],
+                                    })
+                            });
+                            w.retry_password(cx);
+                        }
+                        "password-error" => {
+                            let ask = vault.read(cx).remember.source_ask().unwrap();
+                            w.answer_password(&ask, true, cx);
                         }
                         "panel-secret" => {
                             vault.update(cx, |v, cx| v.agent_left(1, cx));

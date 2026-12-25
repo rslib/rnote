@@ -37,7 +37,7 @@ use crate::theme::{self, Color, Look, Skin, fill, tint, window_font};
 use crate::vault::{self, EngineHandle, Vault};
 use crate::workspace::layout::{Axis, Dir, Layout, PANE_MIN_W};
 use crate::workspace::{Draft, EdKey, Walk, Workspace, WorkspaceEvent, sidebar_beside};
-use rnote_client::script::{KeyBindingSpec, PaneSpec, PanelSide, StatusAlign};
+use rnote_client::script::{KeyBindingSpec, PaneSpec, PanelSide, StatusAlign, ToScript};
 
 mod run;
 
@@ -561,7 +561,7 @@ fn save_closing(closing: &Entity<Shell>, cx: &mut App) {
     save_session(others.then_some(closing), cx);
 }
 
-/// Loads the scripts of all open vaults again, after a change of the config of all vaults.
+/// Loads the scripts of all open vaults after a change of the config of all vaults.
 pub fn reload_scripts(cx: &mut App) {
     let mut seen = HashSet::new();
     for shell in cx.default_global::<Shells>().0.clone() {
@@ -572,7 +572,9 @@ pub fn reload_scripts(cx: &mut App) {
         if let Some((vault, workspace)) = open
             && seen.insert(vault)
         {
-            workspace.update(cx, |w, cx| w.load_scripts(false, true, cx));
+            workspace.update(cx, |w, cx| {
+                w.load_scripts(ToScript::ConfigWritten, true, cx)
+            });
         }
     }
 }

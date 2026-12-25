@@ -232,6 +232,7 @@ impl Caller {
             false => LoadPart::Own,
         });
         let time = match load {
+            _ if commands.password_only => Some(crate::command::PASSWORD_TIME),
             Some(_) => self.clock.begin(),
             None => Some(COMMAND_TIME),
         };
@@ -246,7 +247,7 @@ impl Caller {
         let turn = Turn {
             caller: self.clone(),
             id,
-            in_load: load.is_some(),
+            in_load: load.is_some() && !commands.password_only,
         };
         let ask = Request {
             program,

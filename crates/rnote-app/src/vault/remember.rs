@@ -16,6 +16,22 @@ use super::Vault;
 use crate::secret::MainPassword;
 
 mod read;
+mod source;
+
+pub(crate) fn source_name(source: &rnote_core::config::PasswordSource) -> String {
+    use rnote_core::config::PasswordSource;
+    match source {
+        PasswordSource::Command { program } | PasswordSource::Vault { program, .. } => {
+            let name = program.rsplit('/').next().unwrap_or(program);
+            name.chars()
+                .filter(|c| !rnote_client::is_hidden_char(*c))
+                .take(48)
+                .collect()
+        }
+        _ => "config.ts".into(),
+    }
+}
+
 pub(crate) mod store;
 #[cfg(test)]
 mod tests;
@@ -134,6 +150,7 @@ impl Global for Runs {}
 
 #[derive(Default)]
 struct Run {
+    source: RefCell<source::Source>,
     reading: Cell<bool>,
     failed: Cell<bool>,
     blocked: Cell<bool>,
@@ -231,11 +248,15 @@ impl Vault {
     }
 
     pub(crate) fn save_password(&mut self, main: Option<MainPassword>, cx: &mut Context<Self>) {
-        self.queue_password(main.map_or(Work::Off, Work::Save), cx);
+        if main.is_none() || self.config.password.is_none() {
+            self.queue_password(main.map_or(Work::Off, Work::Save), cx);
+        }
     }
 
     pub(crate) fn replace_password(&mut self, main: MainPassword, cx: &mut Context<Self>) {
-        self.queue_password(Work::Replace(main), cx);
+        if self.config.password.is_none() {
+            self.queue_password(Work::Replace(main), cx);
+        }
     }
 
     fn queue_password(&mut self, work: Work, cx: &mut Context<Self>) {

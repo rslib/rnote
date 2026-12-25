@@ -197,7 +197,10 @@ fn fingerprint_modules(modules: &[ModuleSource], vault_code: Option<&Hash>) -> u
     hash
 }
 
-fn discover_global_dir(global_dir: &Path, out: &mut Vec<ModuleSource>) -> Result<(), ExtError> {
+pub(crate) fn discover_global_dir(
+    global_dir: &Path,
+    out: &mut Vec<ModuleSource>,
+) -> Result<(), ExtError> {
     let ext_dir = global_dir.join(EXTENSIONS_DIR);
     for name in sorted_dir_names(&ext_dir)? {
         if name.starts_with('.') {

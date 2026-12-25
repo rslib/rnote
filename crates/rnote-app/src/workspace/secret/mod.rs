@@ -275,7 +275,13 @@ impl Workspace {
             return self.restore_secret(key, password, cx);
         }
         if !automatic {
-            if password.expose_secret().is_empty() && self.vault.read(cx).can_open_alone() {
+            let is_empty = password.expose_secret().is_empty();
+            if is_empty && self.vault.read(cx).remember.source_pending() {
+                return;
+            }
+            // Before the scripts are ready, rnote does not know yet if the config gives one.
+            let may_open = !*self.ext.ready.borrow() || self.vault.read(cx).can_open_alone();
+            if is_empty && may_open {
                 if let Some(prompt) = self.secrets.prompts.get_mut(&key) {
                     prompt.state = PromptState::Locked;
                 }
@@ -464,8 +470,9 @@ impl Workspace {
     }
 
     fn password_prompt(&mut self, key: &EdKey, window: &mut Window, cx: &mut Context<Self>) {
-        let remembered =
-            self.vault.read(cx).remember.can_read() && !history_view::is_history_tab(&key.1);
+        let remembered = self.vault.read(cx).config.password.is_none()
+            && self.vault.read(cx).remember.can_read()
+            && !history_view::is_history_tab(&key.1);
         const USUAL: [&str; 2] = ["Password", "Press Return, or type the password"];
         let placeholder = USUAL[usize::from(remembered)];
         let prompt = self.secrets.prompts.entry(key.clone()).or_insert_with(|| {
