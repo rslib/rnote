@@ -1,5 +1,6 @@
 //! Tells when a script of a vault or of the user changes.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -88,10 +89,11 @@ fn follow(path: &Path, links: &mut Vec<Link>) -> PathBuf {
             .collect()
     };
     let mut rest = parts(path);
+    let most = links.len() + MAX_LINKS;
     let mut at = PathBuf::new();
     while let Some(part) = rest.pop() {
         at.push(&part);
-        if links.len() < MAX_LINKS
+        if links.len() < most
             && let Ok(to) = at.read_link()
         {
             at.pop();
@@ -139,9 +141,8 @@ struct Folders {
     /// The real path of the user's own folder, which may not be there.
     own: Option<PathBuf>,
     global: Option<(PathBuf, FolderId)>,
-    /// The file that the user's own config is a link to.
-    config: Option<PathBuf>,
-    config_dir: Option<(PathBuf, FolderId)>,
+    targets: BTreeSet<PathBuf>,
+    target_dirs: BTreeMap<PathBuf, FolderId>,
     links: Vec<Link>,
 }
 
@@ -150,18 +151,26 @@ impl Folders {
         let rnote = fs::symlink_metadata(vault_root.join(RNOTE_DIR));
         let mut links = Vec::new();
         let global = global_dir.map(|dir| follow(dir, &mut links));
-        let config = global.as_ref().and_then(|dir| {
-            let file = dir.join(EXT_CONFIG_FILE);
-            file.is_symlink().then(|| follow(&file, &mut links))
-        });
+        let mut files = Vec::new();
+        if let Some(dir) = &global {
+            files.push(dir.join(EXT_CONFIG_FILE));
+            let entries = fs::read_dir(dir.join(EXTENSIONS_DIR)).into_iter().flatten();
+            let scripts = entries
+                .flatten()
+                .filter(|e| e.file_name().to_str().is_some_and(is_ext_script_name));
+            files.extend(scripts.map(|e| e.path()));
+        }
+        files.retain(|file| file.is_symlink());
+        files.sort_unstable();
+        let targets: BTreeSet<_> = files.iter().map(|f| follow(f, &mut links)).collect();
         Self {
             rnote: rnote.ok().and_then(FolderId::new),
             global: global.as_deref().and_then(nearest_dir),
-            config_dir: config
-                .as_deref()
-                .and_then(Path::parent)
-                .and_then(nearest_dir),
-            config,
+            target_dirs: targets
+                .iter()
+                .filter_map(|p| nearest_dir(p.parent()?))
+                .collect(),
+            targets,
             own: global,
             links,
         }
@@ -196,7 +205,7 @@ impl ExtWatcher {
 
         let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (tx, rx) = mpsc::channel::<()>(1);
-        let (links, config) = (folders.links.clone(), folders.config.clone());
+        let (links, targets) = (folders.links.clone(), folders.targets.clone());
         let lost = Arc::new(AtomicBool::new(false));
         let has_lost = lost.clone();
         let filter_rnote = rnote_root.clone();
@@ -214,10 +223,9 @@ impl ExtWatcher {
                 return;
             }
             if ev.paths.iter().any(|p| {
-                let is_config = config.as_ref() == Some(p);
                 let is_near = links.iter().any(|(link, _)| link.starts_with(p))
-                    || config.as_ref().is_some_and(|config| config.starts_with(p));
-                if is_config || (is_near && is_stale()) {
+                    || targets.iter().any(|target| target.starts_with(p));
+                if targets.contains(p) || (is_near && is_stale()) {
                     return true;
                 }
                 is_relevant_ext_path(p, &filter_rnote, filter_global.as_deref(), &is_stale)
@@ -247,12 +255,13 @@ impl ExtWatcher {
                 let _ = watcher.watch(global, RecursiveMode::NonRecursive);
             }
         }
-        let config_dir = folders.config_dir.as_ref().map(|(dir, _)| dir.as_path());
-        let config_dir = config_dir.filter(|dir| !is_too_wide(dir, None));
+        let target_dirs = folders.target_dirs.keys().map(PathBuf::as_path);
+        let target_dirs = target_dirs.filter(|dir| !is_too_wide(dir, None));
         let home = std::env::var_os("HOME").map(|home| real_path(Path::new(&home)));
         let parents = folders.links.iter().filter_map(|(link, _)| link.parent());
         let parents = parents.filter(|dir| !is_too_wide(dir, home.as_deref()));
-        for dir in parents.chain(config_dir) {
+        let dirs: BTreeSet<_> = parents.chain(target_dirs).collect();
+        for dir in dirs {
             // A second watch on a folder would take the place of the first.
             if !whole.iter().any(|whole| dir.starts_with(whole)) {
                 let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
@@ -444,6 +453,13 @@ mod tests {
         point(&current, &own);
         fires(&|| point(Path::new("../one"), &current), true).await;
         fires(&|| fs::write(own.join("sub.ts"), "1").unwrap(), false).await;
+        fs::remove_file(&own).unwrap();
+        fs::create_dir_all(own.join("extensions")).unwrap();
+        let tool = own.join("extensions/tool.ts");
+        symlink(at("files/a.ts"), &tool).unwrap();
+        fires(&|| fs::write(at("files/a.ts"), "4").unwrap(), false).await;
+        fires(&|| point(&at("files/b.ts"), &tool), true).await;
+        fires(&|| fs::write(at("files/b.ts"), "5").unwrap(), false).await;
     }
 
     #[tokio::test]
