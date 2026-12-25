@@ -33,6 +33,7 @@ impl VaultConfig {
     /// Makes each path relative to the vault and plain. Fails for one that leaves the vault.
     pub fn normalize(&mut self) -> Result<(), String> {
         self.daily_dir = normalize_rel_path("daily dir", &self.daily_dir)?;
+        self.daily_format = normalize_rel_path("daily format", &self.daily_format)?;
         self.templates_dir = normalize_rel_path("templates", &self.templates_dir)?;
         self.attachments_dir = normalize_rel_path("attachments", &self.attachments_dir)?;
         if let Some(template) = &mut self.daily_template {
@@ -157,6 +158,11 @@ mod tests {
                 ..VaultConfig::default()
             };
             assert!(cfg.normalize().is_err(), "{bad:?}");
+            let mut cfg = VaultConfig {
+                daily_format: bad.into(),
+                ..VaultConfig::default()
+            };
+            assert!(cfg.normalize().is_err(), "format {bad:?}");
         }
     }
 }

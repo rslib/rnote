@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use gpui_kit::{App, Context, EntityId, Window};
+use rnote_client::proto::{SettingsOutcome, SettingsSuggestion};
 use rnote_client::script::config_edit::{self, Change, Config, Current};
 use rnote_client::script::settings::Setting;
 use rnote_client::script::theme::Part;
@@ -82,6 +83,8 @@ pub(super) enum EditKind {
     Theme {
         said: String,
         undo: Option<Undo>,
+        /// The suggestion of an agent that it writes.
+        offer: Option<SettingsSuggestion>,
     },
     /// Takes the last change of the theme back. It gets its changes when it is next.
     Undo,
@@ -330,6 +333,16 @@ impl SettingsView {
         let Some(edit) = self.edits.pop_front() else {
             return;
         };
+        if let EditKind::Theme {
+            offer: Some(offer), ..
+        } = &edit.kind
+        {
+            let outcome = match done {
+                Ok(_) => SettingsOutcome::Kept,
+                Err(_) => SettingsOutcome::Failed,
+            };
+            self.answer_offer(offer, outcome, cx);
+        }
         let is_setting = matches!(edit.kind, EditKind::Setting(_) | EditKind::Code { .. });
         let sets_mode = edit.changes.iter().any(|c| c.0 == Part::Mode.path());
         match done {
@@ -359,7 +372,7 @@ impl SettingsView {
                         };
                         format!("Saved in {}{line}", self.place(edit.scope))
                     }
-                    EditKind::Theme { said, undo } => {
+                    EditKind::Theme { said, undo, .. } => {
                         undo.into_iter().for_each(|undo| self.keep_undo(undo));
                         said
                     }

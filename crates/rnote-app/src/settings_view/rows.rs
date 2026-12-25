@@ -238,9 +238,13 @@ impl SettingsView {
     }
 
     /// The facts are those of the values that show.
-    pub(super) fn knows_facts(&self) -> bool {
-        self.scope == ConfigScope::Vault
-            && self.open.is_some()
+    fn knows_facts(&self) -> bool {
+        self.scope == ConfigScope::Vault && self.knows_vault_facts()
+    }
+
+    /// The facts are those of the open vault as its files are now.
+    pub(super) fn knows_vault_facts(&self) -> bool {
+        self.open.is_some()
             && self.settled
             && self.edits.is_empty()
             && self.facts.loaded

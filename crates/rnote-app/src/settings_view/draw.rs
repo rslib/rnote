@@ -661,6 +661,7 @@ impl Render for SettingsView {
         let narrow = window.viewport_size().width.as_f32() < NARROW;
         let nav = self.nav(narrow, p, tones, cx);
         let bar = self.bar(narrow, p, tones, window, cx);
+        let offer = self.offer_card(p, cx);
         let sample = self.sample(self.width());
         let top = if sample.is_some() { 16. } else { 24. };
         let mut items = Vec::with_capacity(self.items.len());
@@ -739,6 +740,7 @@ impl Render for SettingsView {
                     .min_w_0()
                     .h_full()
                     .child(bar)
+                    .children(offer)
                     .children(sample)
                     .child(if self.shows_code() {
                         self.code_page(items, p, tones, cx).into_any_element()

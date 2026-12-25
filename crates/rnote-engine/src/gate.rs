@@ -2,18 +2,19 @@
 //! judges the changes, and it also runs with no window open while an agent works.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::Duration;
 
 use rnote_client::safe_fs::default_config_dir;
-use rnote_client::script::{ExtError, Script, ScriptEvent, ScriptState};
+use rnote_client::script::theme::ThemeValues;
+use rnote_client::script::{ConfigHashes, ExtError, Script, ScriptEvent, ScriptState, VaultConfig};
 use tokio::runtime::Handle;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, OnceCell, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::daemon::closing;
-use crate::rules::{Judge, RuleSet, Stamper};
+use crate::rules::{Judge, RuleSet, Rules, Stamper};
 use crate::write::Vault;
 use crate::{Error, Result, script};
 
@@ -39,6 +40,38 @@ struct Link {
     used: Instant,
     /// Each request that uses the rules holds a clone.
     busy: Arc<()>,
+    script: Script,
+    /// The last state, without what only a window needs.
+    state: Arc<std::sync::Mutex<Loaded>>,
+}
+
+/// What the loaded scripts say about the settings.
+#[derive(Clone, Default)]
+pub(crate) struct Loaded {
+    pub configs: ConfigHashes,
+    pub settings: VaultConfig,
+    pub has_theme: bool,
+    pub daily_by_code: bool,
+    pub attachments_by_code: bool,
+    /// The rules of the same load.
+    pub rules: Arc<Rules>,
+    /// What the theme functions gave, once an agent asked.
+    pub theme: Arc<OnceCell<ThemeValues>>,
+}
+
+impl Loaded {
+    fn of(state: &ScriptState, rules: Rules) -> Self {
+        let manifest = &state.manifest;
+        Self {
+            configs: state.configs,
+            settings: manifest.settings.clone(),
+            has_theme: manifest.has_theme,
+            daily_by_code: manifest.has_daily_note,
+            attachments_by_code: manifest.has_attachments_dir,
+            rules: Arc::new(rules),
+            theme: Arc::default(),
+        }
+    }
 }
 
 impl Drop for Link {
@@ -84,6 +117,19 @@ impl Gate {
         }
     }
 
+    /// The scripts with what they say about the settings. `None` when the vault has none.
+    pub(crate) async fn loaded(&self) -> Option<(Script, Loaded)> {
+        let link = self.link.lock().await;
+        let link = link.as_ref()?;
+        let state = link.state.lock().unwrap_or_else(PoisonError::into_inner);
+        Some((link.script.clone(), state.clone()))
+    }
+
+    /// The folder with the user's own config.
+    pub(crate) fn global(&self) -> Option<PathBuf> {
+        self.global.clone()
+    }
+
     async fn connect(
         &self,
         link: &mut Option<Link>,
@@ -113,11 +159,18 @@ impl Gate {
         let (script, mut events) = Script::connect(socket).await?;
         let (first, loaded) = watch::channel(false);
         let (vault, closed) = (self.vault.clone(), self.closed.clone());
+        let state = Arc::new(std::sync::Mutex::new(Loaded::default()));
+        let (last, judge) = (state.clone(), script.clone());
         let pump = tokio::spawn(async move {
             while let Some(event) = events.recv().await {
                 match event {
                     ScriptEvent::State(state) => {
-                        vault.rules.set(rules_of(&state, &script, &closed));
+                        let rules = rules_of(&state, &judge, &closed).map(Arc::new);
+                        vault.rules.share(rules.clone());
+                        let own = Rules::default();
+                        own.share(rules);
+                        let state = Loaded::of(&state, own);
+                        *last.lock().unwrap_or_else(PoisonError::into_inner) = state;
                         first.send_replace(true);
                     }
                     ScriptEvent::Revoked => vault.rules.set(Err(WAITING.into())),
@@ -133,6 +186,8 @@ impl Gate {
             loaded,
             used: Instant::now(),
             busy: Arc::default(),
+            script,
+            state,
         })
     }
 

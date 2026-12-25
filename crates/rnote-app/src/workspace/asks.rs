@@ -2,9 +2,11 @@
 //! the config say about the open note.
 
 use gpui_kit::{Div, Stateful};
-use rnote_client::proto::Suggestion;
+use rnote_client::proto::{SettingsOutcome, Suggestion};
+use rnote_client::script::theme::FontName;
 
 use super::*;
+use crate::vault::offer_title;
 
 /// The most changed lines a suggestion previews, and characters of one.
 const PREVIEW_LINES: usize = 4;
@@ -13,6 +15,69 @@ const PREVIEW_CHARS: usize = 200;
 const SHOWN_PROBLEMS: usize = 3;
 /// How long the typing must rest before the checks run.
 const CHECK_AFTER: Duration = Duration::from_millis(400);
+/// A double click on one card must not also answer the next card in its place.
+const SETTLE: Duration = Duration::from_millis(500);
+
+/// A card that shows since `shown` takes an answer.
+pub(crate) fn settled(shown: Instant, cx: &App) -> bool {
+    cx.background_executor().now().duration_since(shown) >= SETTLE
+}
+
+/// The suggested theme over the page.
+pub(super) struct Offered {
+    pane: PaneId,
+    over: Over,
+    id: u64,
+    agent: String,
+    /// Since when it shows this one.
+    since: Instant,
+    /// Since when it shows one of this agent.
+    agent_since: Instant,
+}
+
+/// The other lines over the cards that show now. A card moves when one of them goes.
+pub(super) type Over = [bool; 4];
+
+/// Stays the same when an agent changes what it suggested.
+#[derive(Clone, PartialEq)]
+struct Who {
+    agent: String,
+    path: String,
+    act: std::mem::Discriminant<SuggestedAct>,
+}
+
+impl Who {
+    fn of(s: &Suggestion) -> Self {
+        Self {
+            agent: s.agent.clone(),
+            path: s.path.clone(),
+            act: std::mem::discriminant(&s.act),
+        }
+    }
+}
+
+/// The card of a note change and what is over it.
+#[derive(PartialEq)]
+struct Place {
+    who: Who,
+    over: Over,
+    offer: bool,
+    away: Option<Who>,
+}
+
+pub(super) struct Asked {
+    place: Place,
+    id: u64,
+    since: Since,
+}
+
+#[derive(Clone, Copy)]
+struct Since {
+    /// Since when the card shows this very change.
+    change: Instant,
+    /// Since when it shows one of the same agent for the same note.
+    place: Instant,
+}
 
 pub(super) struct Checked {
     /// The note, the load of the config, the editor's edit count and the state of the vault, whose
@@ -25,6 +90,7 @@ pub(super) struct Checked {
 pub(super) struct Away {
     /// The suggestion and the vault's margin revision it came from.
     key: (u64, (u64, u64)),
+    who: Who,
     preview: Vec<DiffLine>,
 }
 
@@ -63,18 +129,47 @@ struct Card<'a> {
     count: usize,
     named: bool,
     preview: &'a [DiffLine],
+    since: Since,
 }
 
 impl Workspace {
+    /// Since when the card of the note change `id` shows at `place`.
+    fn asked_since(&mut self, card: (PaneId, bool), id: u64, place: Place, cx: &App) -> Since {
+        let now = cx.background_executor().now();
+        let last = self.asked.get(&card).filter(|last| last.place == place);
+        let since = Since {
+            change: last
+                .filter(|last| last.id == id)
+                .map_or(now, |last| last.since.change),
+            place: last.map_or(now, |last| last.since.place),
+        };
+        self.asked.insert(card, Asked { place, id, since });
+        since
+    }
+
     /// The oldest pending suggestion of `path` in pane `pane`, over its page.
     pub(super) fn suggestion_strip(
-        &self,
+        &mut self,
         pane: PaneId,
-        path: &str,
+        path: Option<&String>,
+        (focused, over): (bool, Over),
         p: Skin,
-        at: (f32, SharedString),
+        text_x: f32,
         cx: &App,
     ) -> Option<AnyElement> {
+        let first = path.and_then(|path| self.vault.read(cx).suggestions_for(path).first());
+        let (Some((id, who)), Some(path)) = (first.map(|s| (s.id, Who::of(s))), path) else {
+            self.asked.remove(&(pane, false));
+            return None;
+        };
+        let away = self.away.as_ref().filter(|_| focused);
+        let place = Place {
+            who,
+            over,
+            offer: focused && self.offer.is_some(),
+            away: away.map(|away| away.who.clone()),
+        };
+        let since = self.asked_since((pane, false), id, place, cx);
         let ed = self.eds.open.get(&(pane, path.to_string()))?;
         let preview = &self.collab.get(&ed.view.entity_id())?.preview;
         let pending = self.vault.read(cx).suggestions_for(path);
@@ -84,16 +179,18 @@ impl Workspace {
             count: pending.len(),
             named: false,
             preview,
+            since,
         };
-        Some(self.card(card, p, at, None))
+        Some(self.card(card, p, text_x, None))
     }
 
     /// The oldest pending suggestion of a file that no pane shows with its own strip.
     pub(super) fn away_strip(
         &mut self,
         pane: PaneId,
+        over: Over,
         p: Skin,
-        at: (f32, SharedString),
+        text_x: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let shown: Vec<&str> = (self.layout.panes.iter())
@@ -101,9 +198,15 @@ impl Workspace {
             .map(String::as_str)
             .filter(|path| is_note_path(path))
             .collect();
+        // It shows in one pane only, so the next one starts anew.
+        self.asked.retain(|(at, away), _| !away || *at == pane);
         let vault = self.vault.read(cx);
-        let Some((s, count)) = vault.suggestion_away_from(&shown) else {
+        // A newer change of the agent there does not bring another card in its place.
+        let last = self.away.as_ref().map(|away| &away.who);
+        let stays = |s: &Suggestion| last.is_some_and(|last| *last == Who::of(s));
+        let Some((s, count)) = vault.suggestion_away_from(&shown, stays) else {
             self.away = None;
+            self.asked.remove(&(pane, true));
             return None;
         };
         let (s, key) = (s.clone(), (s.id, vault.margin_rev()));
@@ -121,6 +224,7 @@ impl Workspace {
             }
             self.away = Some(Away {
                 key,
+                who: Who::of(&s),
                 preview: lines,
             });
         }
@@ -130,34 +234,106 @@ impl Workspace {
                 .on_click(cx.listener(move |w, _, _, cx| w.open_note(&path, cx)))
                 .into_any_element()
         });
+        let place = Place {
+            who: Who::of(&s),
+            over,
+            offer: self.offer.is_some(),
+            away: None,
+        };
+        let since = self.asked_since((pane, true), s.id, place, cx);
         let card = Card {
             pane,
             s: &s,
             count,
             named: true,
             preview: &self.away.as_ref()?.preview,
+            since,
         };
-        Some(self.card(card, p, at, open))
+        Some(self.card(card, p, text_x, open))
     }
 
-    fn card(
-        &self,
-        card: Card<'_>,
+    /// The theme that an agent suggests, with the way to look at it in the settings.
+    pub(super) fn offer_strip(
+        &mut self,
+        pane: PaneId,
+        over: Over,
         p: Skin,
-        (text_x, mono): (f32, SharedString),
-        open: Option<AnyElement>,
-    ) -> AnyElement {
+        text_x: f32,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let last = self.offer.take();
+        if self.vault.read(cx).offers().is_empty() {
+            return None;
+        }
+        let now = cx.background_executor().now();
+        let offer = self.vault.read(cx).offer_over_notes(now)?.clone();
+        let id = offer.id;
+        let last =
+            last.filter(|last| last.agent == offer.agent && (last.pane, last.over) == (pane, over));
+        // Discard answers the agent, so a newer one of the same agent does not put it off.
+        let agent_since = last.as_ref().map_or(now, |last| last.agent_since);
+        let since = last.filter(|last| last.id == id);
+        let since = since.map_or(now, |last| last.since);
+        self.offer = Some(Offered {
+            pane,
+            over,
+            id,
+            agent: offer.agent.clone(),
+            since,
+            agent_since,
+        });
+        let title = div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_color(fill(p.agent))
+            .child(offer_title(&offer));
+        let look = link("Look", pane, p)
+            .debug_selector(|| "offer-look".into())
+            .on_click(cx.listener(move |_, _, _, cx| {
+                if settled(since, cx) {
+                    cx.emit(WorkspaceEvent::LookAtOffer(id));
+                }
+            }));
+        let discard = link("Discard", pane, p)
+            .debug_selector(|| "offer-discard".into())
+            .on_click(cx.listener(move |w, _, _, cx| {
+                if settled(agent_since, cx) {
+                    w.vault.update(cx, |v, cx| {
+                        v.answer_offer(&offer, SettingsOutcome::Discarded, cx);
+                    });
+                }
+            }));
+        let line = h_flex().w_full().gap(px(BANNER_GAP));
+        Some(
+            strip(text_x, p)
+                .id("offer-strip")
+                .debug_selector(|| "offer-strip".into())
+                .child(line.child(title).child(look).child(discard))
+                .into_any_element(),
+        )
+    }
+
+    fn card(&self, card: Card<'_>, p: Skin, text_x: f32, open: Option<AnyElement>) -> AnyElement {
         let Card {
             pane,
             s,
             count,
             named,
             preview,
+            since,
         } = card;
-        let decide = |label: &'static str, decide: fn(&mut Vault, u64, &mut Context<Vault>)| {
+        let decide = |label: &'static str,
+                      since: Instant,
+                      decide: fn(&mut Vault, u64, &mut Context<Vault>)| {
             let (vault, id) = (self.vault.clone(), s.id);
             link(label, pane, p)
-                .on_click(move |_, _, cx| vault.update(cx, |v, cx| decide(v, id, cx)))
+                .debug_selector(move || format!("{label}-{named}"))
+                .on_click(move |_, _, cx| {
+                    if settled(since, cx) {
+                        vault.update(cx, |v, cx| decide(v, id, cx));
+                    }
+                })
         };
         let head = h_flex()
             .w_full()
@@ -186,8 +362,8 @@ impl Workspace {
                 d.child(div().flex_none().child(format!("1 of {count}")))
             })
             .children(open)
-            .child(decide("Accept", Vault::accept_suggestion))
-            .child(decide("Dismiss", Vault::reject_suggestion));
+            .child(decide("Accept", since.change, Vault::accept_suggestion))
+            .child(decide("Dismiss", since.place, Vault::reject_suggestion));
         let lines = preview.iter().map(|l| {
             let (mark, ink) = match l.kind {
                 DiffKind::Removed => ('-', p.muted),
@@ -223,7 +399,8 @@ impl Workspace {
             .child(
                 v_flex()
                     .w_full()
-                    .font_family(mono)
+                    // Not the code font of the theme, which an agent can suggest.
+                    .font_family(FontName::Code.default_name())
                     .text_size(px(p.sizes.small()))
                     .children(lines),
             )

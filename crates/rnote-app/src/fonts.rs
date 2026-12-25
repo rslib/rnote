@@ -5,21 +5,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use gpui_kit::{App, AsyncApp, FontFeatures, Global, SharedString};
+pub use rnote_client::script::theme::{MONO, SYSTEM};
 
 #[cfg(target_os = "macos")]
 pub const UI: &str = ".SystemUIFont";
 #[cfg(not(target_os = "macos"))]
 pub const UI: &str = "Inter";
-
-#[cfg(target_os = "macos")]
-pub const MONO: &str = "Menlo";
-#[cfg(target_os = "windows")]
-pub const MONO: &str = "Consolas";
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-pub const MONO: &str = "DejaVu Sans Mono";
-
-/// The name in a config that means `UI`.
-pub const SYSTEM: &str = "System";
 
 /// The fonts of this device.
 #[derive(Debug, Default)]

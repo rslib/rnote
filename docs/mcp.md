@@ -125,6 +125,36 @@ A rule sees a change of the highlights with the path of the PDF.
 | `pdf_highlights` | Reads and parses `.<name>.pdf.highlights.json`. Returns `{ path, sidecar_path, highlights: [{ id, page, kind, color, rects, quote, comment }] }`, or an empty list when no sidecar exists. |
 | `pdf_add_highlight` | Validates `page`, `kind` (`text` default or `area`), `color` (`yellow` default, `green`, `blue` or `red`) and normalized `[x, y, w, h]` `rects` in `0.0..=1.0`. Appends a highlight to `.<name>.pdf.highlights.json` through the engine and returns `status: "pending_suggestion"` when a rule asks for approval. |
 
+## Settings tools
+
+An agent can read the theme of the vault and offer you another one.
+Nothing changes until you press **Keep** in rnote.
+
+| Tool | What it does |
+|---|---|
+| `settings_read` | Returns `{ settings, last_suggestion }`. Each setting has its `name`, `value`, `default`, `set_by`, limits and `can_suggest`. A color for text also has its `contrast` with the page. `names` picks some, such as `theme.light` or `theme.textSize`. |
+| `settings_suggest` | Takes a `name` of 1 to 60 characters and `changes`, a map such as `{ "theme.light.page": "#fbf3e4" }`. A `null` takes the value out of the config of the vault. Returns `{ id, state, changes, low_contrast }`. |
+
+`last_suggestion` has the `state` of the agent's last suggestion.
+
+| State | What happened |
+|---|---|
+| `waiting` | You did not answer yet. |
+| `kept` | The config of the vault has the changes. |
+| `discarded` | You pressed **Discard**. |
+| `failed` | rnote could not write the config. |
+
+- Both tools need the [rules](rules.md) of the vault to be known, and they refuse until then.
+- Only the theme can be suggested, and only for this vault.
+  `theme.windowFont` and the folder settings are read only.
+- A value that code sets has `by_code` and cannot be suggested.
+- Text that nobody could read is refused.
+  Other colors that are hard to read come back in `low_contrast` with a color that works.
+- A new suggestion takes the place of the agent's last one, after a wait of 3 seconds.
+- A vault holds at most 4 suggestions.
+  An agent with a key can push out one from an agent without, which then has no `last_suggestion`.
+- A folder that your rules hide shows as `hidden`, with no name.
+
 ## Workspace control
 
 `workspace_control` sends a live UI command to app windows subscribed to the vault and returns `{ ok, delivered }`.

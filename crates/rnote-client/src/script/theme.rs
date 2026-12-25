@@ -4,8 +4,24 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+mod in_use;
 mod parts;
+mod suggest;
+pub use in_use::*;
 pub use parts::*;
+pub use suggest::*;
+
+/// The code font of the system.
+#[cfg(target_os = "macos")]
+pub const MONO: &str = "Menlo";
+#[cfg(target_os = "windows")]
+pub const MONO: &str = "Consolas";
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub const MONO: &str = "DejaVu Sans Mono";
+/// The name that stands for the font of the system.
+pub const SYSTEM: &str = "System";
+/// The heading font while the config names none.
+pub const SAME: &str = "Same as text";
 
 /// An opaque color, `0xRRGGBB`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,6 +107,17 @@ pub enum FontName {
 
 pub const FONT_COUNT: usize = FontName::Window as usize + 1;
 const LONGEST_FONT: usize = 200;
+
+impl FontName {
+    /// The name that stands for no font in the config.
+    pub fn default_name(self) -> &'static str {
+        match self {
+            Self::Heading => SAME,
+            Self::Code => MONO,
+            Self::Text | Self::Window => SYSTEM,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SizeName {
@@ -539,14 +566,14 @@ fn show(value: &Value) -> String {
 }
 
 /// ` Did you mean "page"?` for the closest of `names`, or nothing when none is close.
-fn nearest(name: &str, names: impl Iterator<Item = &'static str>) -> String {
+pub fn nearest<N: AsRef<str>>(name: &str, names: impl Iterator<Item = N>) -> String {
     let len = name.chars().count();
     let most = (len / 3).max(2).min(len.saturating_sub(1));
     let near = names
-        .map(|n| (distance(name, n), n))
+        .map(|n| (distance(name, n.as_ref()), n))
         .min_by_key(|(d, _)| *d);
     match near {
-        Some((d, near)) if d <= most => format!(" Did you mean {near:?}?"),
+        Some((d, near)) if d <= most => format!(" Did you mean {:?}?", near.as_ref()),
         _ => String::new(),
     }
 }

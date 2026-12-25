@@ -29,8 +29,10 @@ use crate::state::{Saved, VaultState};
 use crate::workspace::layout::{Layout, renamed};
 use crate::workspace::{Workspace, is_note_path};
 
+mod offers;
 mod papers;
 mod sealing;
+pub(crate) use offers::offer_title;
 pub use papers::{PaperRefresh, refreshed_paper};
 
 /// How long the "Starting" mark waits for the engine before it shows.
@@ -640,6 +642,7 @@ pub struct Vault {
     /// Live events so far: a reply that one overtook is read again.
     suggestion_events: u64,
     presence_events: u64,
+    offers: offers::Offers,
     /// The carets `report_caret` took.
     #[cfg(test)]
     pub(crate) carets: Vec<(Option<String>, Option<usize>)>,
@@ -797,6 +800,7 @@ impl Vault {
             collab_rev: 0,
             suggestion_events: 0,
             presence_events: 0,
+            offers: Default::default(),
             #[cfg(test)]
             carets: Vec::new(),
             reads: Reads::default(),
@@ -1397,6 +1401,7 @@ impl Vault {
                 self.set_presence(presence, cx);
                 return;
             }
+            Event::SettingsCards { cards } => return self.offers_came(cards, cx),
             Event::UiCommand { action } => {
                 cx.emit(VaultEvent::UiCommand(action));
                 return;
@@ -1407,6 +1412,7 @@ impl Vault {
                 self.load_agents(cx);
                 self.load_suggestions(cx);
                 self.load_presence(cx);
+                self.load_offers(cx);
             }
             Event::Change { .. } => {}
         }
@@ -1421,6 +1427,7 @@ impl Vault {
                 | Event::Agents { .. }
                 | Event::Suggestions { .. }
                 | Event::Presence { .. }
+                | Event::SettingsCards { .. }
                 | Event::UiCommand { .. } => {}
             }
             return;
@@ -1433,6 +1440,7 @@ impl Vault {
             | Event::Agents { .. }
             | Event::Suggestions { .. }
             | Event::Presence { .. }
+            | Event::SettingsCards { .. }
             | Event::UiCommand { .. } => {}
         }
     }
@@ -2352,15 +2360,24 @@ impl Vault {
         self.suggestions.get(path).map_or(&[], Vec::as_slice)
     }
 
-    /// The oldest pending suggestion of a file that is not in `shown`, and how many there are.
-    pub fn suggestion_away_from(&self, shown: &[&str]) -> Option<(&Suggestion, usize)> {
+    /// A pending suggestion of a file that is not in `shown`, and how many there are. It is one
+    /// that `stays`, else the oldest.
+    pub fn suggestion_away_from(
+        &self,
+        shown: &[&str],
+        stays: impl Fn(&Suggestion) -> bool,
+    ) -> Option<(&Suggestion, usize)> {
         let away = || {
             let lists = self.suggestions.iter();
             lists
                 .filter(|(path, _)| !shown.contains(&path.as_str()))
                 .flat_map(|(_, list)| list)
         };
-        Some((away().min_by_key(|s| s.id)?, away().count()))
+        let first = away().find(|s| stays(s));
+        Some((
+            first.or_else(|| away().min_by_key(|s| s.id))?,
+            away().count(),
+        ))
     }
 
     /// The agents whose last read or write was of `path`.

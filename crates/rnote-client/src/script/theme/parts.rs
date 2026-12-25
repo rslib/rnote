@@ -78,7 +78,7 @@ impl ColorName {
     }
 
     /// The contrast with the page that eyes need. `None` for a color that is no text or mark.
-    fn need(self) -> Option<f64> {
+    pub fn need(self) -> Option<f64> {
         match self {
             Self::Page
             | Self::Sidebar

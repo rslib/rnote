@@ -871,21 +871,11 @@ fn foot(status: String, agents: &[String], p: Skin) -> AnyElement {
 
 /// `text` with no control or direction marks, for one display line.
 pub(crate) fn plain(text: &str) -> String {
-    let hidden = |c: char| {
-        c.is_control()
-            || matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{206f}' | '\u{feff}')
-    };
-    text.chars().filter(|c| !hidden(*c)).collect()
+    let is_shown = |c: &char| !rnote_client::is_hidden_char(*c);
+    text.chars().filter(is_shown).collect()
 }
 
-/// A short display name. Use the original name for access checks.
-pub(crate) fn agent_name(name: &str) -> String {
-    let name: String = plain(name).chars().take(32).collect();
-    match name.trim() {
-        "" => "Unknown agent".into(),
-        name => name.into(),
-    }
-}
+pub(crate) use rnote_client::agent_label as agent_name;
 
 /// The letter that stands for an agent: its first letter or number, in capitals.
 pub fn initial(name: &str) -> String {

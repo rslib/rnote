@@ -205,6 +205,10 @@ impl Setting {
                 DAILY_TEMPLATE => {
                     "The template must be a note in the vault, such as templates/Daily.md.".into()
                 }
+                DAILY_FORMAT => format!(
+                    "{} must stay in the folder of the daily notes, such as {}.",
+                    self.name, self.default
+                ),
                 _ => format!(
                     "{} must be a folder in the vault, such as {}.",
                     self.name, self.default
@@ -323,6 +327,15 @@ mod tests {
         let template = setting(DAILY_TEMPLATE).unwrap();
         assert!(template.check("/x.md").is_err());
         assert_eq!(template.check("t/Day.md"), Ok("t/Day.md".into()));
+        let format = setting(DAILY_FORMAT).unwrap();
+        assert_eq!(format.check("YYYY/MM-DD"), Ok("YYYY/MM-DD".into()));
+        for bad in ["../x", "/YYYY", "YYYY/../../x"] {
+            assert_eq!(
+                format.check(bad),
+                Err("Name must stay in the folder of the daily notes, such as YYYY-MM-DD.".into()),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

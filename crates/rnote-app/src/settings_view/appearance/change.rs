@@ -4,17 +4,15 @@ use gpui_kit::{ClipboardItem, Context, SharedString, Window};
 use rnote_client::script::ConfigScope;
 use rnote_client::script::config_edit::{self, Change};
 use rnote_client::script::theme::{
-    BASES, Color, ColorName, FontName, Part, ThemeValues, readable, size_value,
+    BASES, Color, ColorName, FontName, Part, SAME, SYSTEM, Source, ThemeValues, readable,
 };
 use serde_json::Value;
 
 use super::super::SettingsView;
 use super::super::files::{Edit, EditKind};
-use super::font_list::{SAME, default_name};
-use super::{ColorField, Source};
-use crate::fonts;
+use super::ColorField;
 
-const SAVED: &str = "Saved";
+pub(super) const SAVED: &str = "Saved";
 const COPIED: &str = "Copied. Paste it in rnote or send it to a friend.";
 const NO_CODE: &str = "// Nothing changed: rnote's own look.";
 const WRONG_COLOR: &str = "Use a code such as #1b6ca8";
@@ -76,6 +74,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.look.stop_look();
         if changes.is_empty() {
             return self.show(window, cx);
         }
@@ -94,7 +93,11 @@ impl SettingsView {
             last.changes = changes;
             return self.show(window, cx);
         }
-        let kind = EditKind::Theme { said, undo: None };
+        let kind = EditKind::Theme {
+            said,
+            undo: None,
+            offer: None,
+        };
         self.push_edit(
             Edit {
                 scope,
@@ -109,17 +112,7 @@ impl SettingsView {
 
     /// The value of `part` with no line for it in the file of the scope.
     fn value_below(&self, part: Part) -> Value {
-        let values = self.theme(Some(part)).0;
-        match part {
-            Part::Mode => values.get(part).unwrap_or_else(|| "system".into()),
-            Part::Base => values.base().name.into(),
-            Part::Color { dark, name } => values.colors(dark)[name as usize].hex().into(),
-            Part::Font(name) => match values.font(name) {
-                Some(font) => font.into(),
-                None => default_name(name).into(),
-            },
-            Part::Size(name) => size_value(values.size(name)),
-        }
+        self.theme(Some(part)).values.shown(part)
     }
 
     /// Writes `value`, or takes the line out when the value is there without it.
@@ -130,7 +123,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let is_own = self.look.source(part) == Source::Own;
+        let is_own = self.look.now.source(part) == Source::Own;
         let value = (value != self.value_below(part)).then_some(value);
         let changes = match (is_own, &value) {
             (false, None) => Vec::new(),
@@ -146,7 +139,7 @@ impl SettingsView {
 
     /// The parts that the file of the scope sets with plain values.
     fn own_parts(&self) -> impl Iterator<Item = Part> {
-        let own = self.look.sources.iter();
+        let own = self.look.now.sources.iter();
         own.filter(|(_, source)| *source == Source::Own)
             .map(|(part, _)| *part)
     }
@@ -161,7 +154,7 @@ impl SettingsView {
                     said != Some(config_edit::Current::Unset)
                 });
         let is_there = self.value_below(Part::Base) == base && !has_colors_below;
-        let is_own = self.look.source(Part::Base) == Source::Own;
+        let is_own = self.look.now.source(Part::Base) == Source::Own;
         match (is_there, is_own) {
             (true, false) => None,
             (true, true) => Some((Part::Base.path(), None)),
@@ -203,7 +196,7 @@ impl SettingsView {
         cx: &mut Context<Self>,
     ) {
         let dark = self.look.dark;
-        let colors = self.look.values.colors(dark);
+        let colors = self.look.now.values.colors(dark);
         let page = colors[ColorName::Page as usize];
         let color = readable(name, colors[name as usize], page);
         let part = Part::Color { dark, name };
@@ -292,8 +285,8 @@ impl SettingsView {
 
     /// The name that the button of `font` has.
     pub(super) fn font_label(&self, font: FontName) -> String {
-        let name = self.look.values.font(font);
-        name.unwrap_or(default_name(font)).to_string()
+        let name = self.look.now.values.font(font);
+        name.unwrap_or(font.default_name()).to_string()
     }
 
     /// What the config gets for a name of the list.
@@ -301,21 +294,21 @@ impl SettingsView {
         // No name says "as the text", so a vault names the font of the text over the heading
         // font of all vaults.
         if picked == SAME && self.value_below(Part::Font(font)) != SAME {
-            let text = self.look.values.font(FontName::Text);
-            return text.unwrap_or(fonts::SYSTEM).into();
+            let text = self.look.now.values.font(FontName::Text);
+            return text.unwrap_or(SYSTEM).into();
         }
         picked.into()
     }
 
     /// The code of the values that show.
     pub fn shown_code(&self) -> SharedString {
-        let code = self.look.values.code();
+        let code = self.look.now.values.code();
         code.map_or(SharedString::new_static(NO_CODE), Into::into)
     }
 
     pub(super) fn copy_theme(&mut self, cx: &mut Context<Self>) {
         let own_look = || format!("yield* theme({{ base: \"{}\" }});", BASES[0].name);
-        let code = self.look.values.code().unwrap_or_else(own_look);
+        let code = self.look.now.values.code().unwrap_or_else(own_look);
         cx.write_to_clipboard(ClipboardItem::new_string(code));
         self.say(COPIED.into(), false, cx);
     }
@@ -333,7 +326,7 @@ impl SettingsView {
         };
         let base = pasted.values.iter().find(|(part, _)| *part == Part::Base);
         let base = base.and_then(|(_, name)| name.as_str());
-        let by_code = |part: &Part| matches!(self.look.source(*part), Source::Code(..));
+        let by_code = |part: &Part| self.look.now.is_by_code(*part);
         let mut left_out = pasted.left_out.clone();
         let mut changes: Vec<Change> = Vec::new();
         for (part, value) in &pasted.values {
