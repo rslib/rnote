@@ -222,6 +222,7 @@ impl Workspace {
                 (Some("That is not the password. Try again."), None)
             }
             PromptState::Failed(msg) => (Some(*msg), None),
+            PromptState::Saving => (Some("Wait for the note to save first."), None),
             _ => (None, None),
         };
         let note = history_view::note_path_of(&key.1);

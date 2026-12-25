@@ -136,6 +136,7 @@ impl Vault {
 enum PromptState {
     Locked,
     Opening,
+    Saving,
     MainRejected,
     WrongPassword(Option<String>),
     Failed(&'static str),
@@ -243,7 +244,7 @@ impl Workspace {
         };
         if self.secrets.finishing.values().any(|(p, _)| *p == key.1) {
             if !automatic {
-                prompt.state = PromptState::Failed("Wait for the note to save first.");
+                prompt.state = PromptState::Saving;
                 cx.notify();
             }
             return;
@@ -493,6 +494,12 @@ impl Workspace {
                 .into_any_element();
         }
         self.password_prompt(&key, window, cx);
+        if !self.secrets.finishing.values().any(|(p, _)| *p == key.1)
+            && let Some(p) = self.secrets.prompts.get_mut(&key)
+            && matches!(p.state, PromptState::Saving)
+        {
+            p.state = PromptState::Locked;
+        }
         if matches!(v.body, Some(NoteBody::Sealed(..)))
             && self.secrets.prompts.get(&key).is_some_and(|p| {
                 (matches!(p.state, PromptState::Locked)

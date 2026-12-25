@@ -884,9 +884,18 @@ fn a_slow_save_leaves_an_open_note_alone_until_it_closes(cx: &mut TestAppContext
         w.lock(cx);
         assert_eq!(w.tab_state(&key, cx), Some((true, false)));
     });
+    draw(win, cx);
+    unlock(win, &ws, "first", cx);
+    let saving = |w: &Workspace| {
+        let mut prompts = w.secrets.prompts.values();
+        prompts.any(|p| matches!(p.state, PromptState::Saving))
+    };
+    assert!(ws.read_with(cx, |w, _| saving(w)));
     cx.executor().advance_clock(Duration::from_secs(3));
     draw(win, cx);
     recovered(dir.path(), "Aone\n\ntwo\n");
+    draw(win, cx);
+    assert!(!ws.read_with(cx, |w, _| saving(w)));
 }
 
 #[gpui_kit::test]
