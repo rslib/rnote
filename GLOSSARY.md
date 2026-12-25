@@ -136,10 +136,11 @@ One entry in the note history for one write, create, delete or move of one file,
 The records of one rename share a group and roll back together.
 _Avoid_: Commit, revision, event
 
-**Folder rule**:
-A setting that allows, asks for or denies one action by MCP clients in one folder of a vault.
+**Rule**:
+A part of `.rnote/config.ts` that says what agents may see and change, or what a note must be.
+The kinds are `hide`, `allow`, `check` and `guard`.
 It guards against accidents and is not a security boundary.
-_Avoid_: Permission, ACL
+_Avoid_: Permission, ACL, folder rule
 
 **Conflict**:
 A write that the engine refuses because the note on disk changed since the writer read it.

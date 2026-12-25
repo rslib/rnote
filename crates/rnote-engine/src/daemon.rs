@@ -17,11 +17,13 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{Notify, OwnedRwLockReadGuard, mpsc, watch};
 
+use crate::collab::hides_card;
+use crate::gate::Gate;
 use crate::history::{Record, Writer};
 use crate::proto::{ErrorBody, Event, Op, Request, ScriptReply, UiAction};
 use crate::registry::{self, Entry, Registry};
 use crate::script::Script;
-use crate::write::{Vault, Who, WriteOutcome};
+use crate::write::{Outcome, Vault, Who};
 use crate::{Error, Result, vault};
 
 /// Threads for the hash pass, kept low so the pass never slows a reply.
@@ -57,9 +59,10 @@ struct Slot {
     /// Turns true at `close`, which ends each `subscribe` stream of the vault.
     closed: watch::Sender<bool>,
     script: tokio::sync::Mutex<Script>,
+    gate_of_agents: Gate,
 }
 
-fn closing() -> Error {
+pub(crate) fn closing() -> Error {
     Error::Io(io::Error::other("the vault is closing; try again"))
 }
 
@@ -81,6 +84,7 @@ impl Slot {
         self.closed.send_replace(true);
         self.watcher.lock().unwrap().take();
         drop(self.gate.write().await);
+        self.gate_of_agents.close().await;
         self.script.lock().await.stop().await;
     }
 }
@@ -133,7 +137,7 @@ impl Engine {
         }))
     }
 
-    /// Opens every vault in `vaults.toml`. Each one runs its start in the background.
+    /// Opens every vault in `vaults.json`. Each one runs its start in the background.
     pub async fn open_registered(self: &Arc<Self>) {
         let entries: Vec<(String, Entry)> = {
             let r = self.registry.lock().unwrap();
@@ -178,7 +182,9 @@ impl Engine {
         w.watch(&v.root, notify::RecursiveMode::Recursive)
             .map_err(|e| Error::Io(io::Error::other(e.to_string())))?;
         let script = Script::new(v.root.clone(), name.clone(), &entry.id);
+        let closed = watch::Sender::new(false);
         let slot = Arc::new(Slot {
+            gate_of_agents: Gate::new(v.clone(), closed.subscribe()),
             vault: v,
             script: tokio::sync::Mutex::new(script),
             state: watch::Sender::new(State::Starting),
@@ -187,7 +193,7 @@ impl Engine {
             gate: Arc::new(tokio::sync::RwLock::new(())),
             stop: Arc::new(AtomicBool::new(false)),
             pdf_notify: Arc::new(Notify::new()),
-            closed: watch::Sender::new(false),
+            closed,
         });
         self.vaults
             .lock()
@@ -390,9 +396,14 @@ impl Engine {
                 let s = self.slot(req.vault.as_deref()).await?;
                 let agent = req.agent;
                 let guard = s.enter(&self.stopping).await?;
+                let ruled = agent.is_some() || matches!(op, Op::AcceptSuggestion { .. });
+                let busy = match ruled {
+                    true => s.gate_of_agents.ready(&s.script).await?,
+                    false => None,
+                };
                 let mut buf = std::mem::take(out);
                 let (buf, r) = tokio::task::spawn_blocking(move || {
-                    let _guard = guard;
+                    let _guard = (guard, busy);
                     let r = run_op(&s.vault, agent, op, &mut buf);
                     (buf, r)
                 })
@@ -434,10 +445,10 @@ fn put<T: serde::Serialize>(out: &mut Vec<u8>, v: T) -> Result<()> {
     serde_json::to_writer(out, &v).map_err(|e| Error::Io(io::Error::other(e)))
 }
 
-fn put_write_outcome(out: &mut Vec<u8>, outcome: WriteOutcome) -> Result<()> {
+fn put_outcome(out: &mut Vec<u8>, outcome: Outcome<impl serde::Serialize>) -> Result<()> {
     match outcome {
-        WriteOutcome::Applied(change) => put(out, change),
-        WriteOutcome::Suggested(suggestion) => {
+        Outcome::Applied(change) => put(out, change),
+        Outcome::Suggested(suggestion) => {
             if suggestion.held {
                 put(out, json!({ "suggestion": suggestion, "held": true }))
             } else {
@@ -470,12 +481,11 @@ fn validate_split(split: Option<&str>) -> Result<()> {
 }
 
 fn validate_ui_action(v: &Vault, w: &Who, action: &UiAction) -> Result<()> {
-    use crate::rules::Action;
     match action {
         UiAction::OpenTab { path, split } => {
             validate_ui_path(&v.root, path)?;
             validate_split(split.as_deref())?;
-            w.check(&v.rules, path, Action::Read)?;
+            w.check_seen(&v.rules, path)?;
         }
         UiAction::CloseTab { path } => {
             if let Some(p) = path {
@@ -531,15 +541,14 @@ fn validate_ui_action(v: &Vault, w: &Who, action: &UiAction) -> Result<()> {
 }
 
 fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result<()> {
-    use crate::rules::{Action, Rule};
     let w = who(&agent, None);
     let filter = w.read_filter(&v.rules)?;
     match op {
         Op::List { folder } => {
-            w.check(&v.rules, folder.trim_matches('/'), Action::Read)?;
+            w.check_seen(&v.rules, folder.trim_matches('/'))?;
             let mut rows = v.index.list(&folder)?;
             if let Some(f) = &filter {
-                rows.retain(|r| f.rule(&r.path, Action::Read) == Rule::Allow);
+                rows.retain(|r| !f.hides(&r.path));
             }
             #[derive(serde::Serialize)]
             struct Row<'a> {
@@ -582,22 +591,16 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             )
         }
         Op::Search { query, limit } => {
-            w.check(&v.rules, "", Action::Search)?;
-            let keep = filter.as_ref().map(|f| {
-                move |p: &str| {
-                    f.rule(p, Action::Search) == Rule::Allow
-                        && f.rule(p, Action::Read) == Rule::Allow
-                }
-            });
+            let keep = filter.as_ref().map(|f| move |p: &str| !f.hides(p));
             let keep = keep.as_ref().map(|k| k as &dyn Fn(&str) -> bool);
             put(out, v.index.search_where(&v.root, &query, limit, keep)?)
         }
         Op::Create { path, text, reason } => {
-            let change = v.create(&path, text.as_bytes(), &who(&agent, reason))?;
+            let outcome = v.create_or_suggest(&path, &text, &who(&agent, reason))?;
             if let Some(a) = &agent {
                 v.record_presence(a, &path, "edit", None);
             }
-            put(out, change)
+            put_outcome(out, outcome)
         }
         Op::Write {
             path,
@@ -616,7 +619,7 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             if let Some(a) = &agent {
                 v.record_presence(a, &path, "edit", None);
             }
-            put_write_outcome(out, outcome)
+            put_outcome(out, outcome)
         }
         Op::Edit {
             path,
@@ -630,39 +633,30 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             if let Some(a) = &agent {
                 v.record_presence(a, &path, "edit", None);
             }
-            put_write_outcome(out, outcome)
+            put_outcome(out, outcome)
         }
         Op::Rename { from, to, reason } => {
-            let mut r = v.rename(&from, &to, &who(&agent, reason))?;
-            if let Some(f) = &filter {
-                // Links in hidden notes are still updated; the agent only does not see where.
-                r.updated.retain(|p| f.rule(p, Action::Read) == Rule::Allow);
-                r.stale.retain(|p| f.rule(p, Action::Read) == Rule::Allow);
-            }
-            put(out, r)
+            put_outcome(out, v.rename_or_suggest(&from, &to, &who(&agent, reason))?)
         }
         Op::Delete { path, base, reason } => {
             let base = base.as_deref().map(parse_hash).transpose()?;
-            put(out, v.delete(&path, base, &who(&agent, reason))?)
+            put_outcome(out, v.delete_or_suggest(&path, base, &who(&agent, reason))?)
         }
         Op::Backlinks { path } => {
-            w.check(&v.rules, &path, Action::Read)?;
+            w.check_seen(&v.rules, &path)?;
             let mut rows = v.index.backlinks(&path)?;
             if let Some(f) = &filter {
-                rows.retain(|r| f.rule(&r.src, Action::Read) == Rule::Allow);
+                rows.retain(|r| !f.hides(&r.src));
             }
             put(out, rows)
         }
         Op::Outlinks { path } => {
-            w.check(&v.rules, &path, Action::Read)?;
+            w.check_seen(&v.rules, &path)?;
             let mut rows = v.index.outlinks(&path)?;
             if let Some(f) = &filter {
                 // The link text is in the readable note; only where it leads is hidden.
                 for r in &mut rows {
-                    if r.resolved
-                        .as_ref()
-                        .is_some_and(|p| f.rule(p, Action::Read) != Rule::Allow)
-                    {
+                    if r.resolved.as_ref().is_some_and(|p| f.hides(p)) {
                         r.resolved = None;
                     }
                 }
@@ -670,10 +664,8 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             put(out, rows)
         }
         Op::Nearby { path, depth } => {
-            w.check(&v.rules, &path, Action::Read)?;
-            let keep = filter
-                .as_ref()
-                .map(|f| move |p: &str| f.rule(p, Action::Read) == Rule::Allow);
+            w.check_seen(&v.rules, &path)?;
+            let keep = filter.as_ref().map(|f| move |p: &str| !f.hides(p));
             let keep = keep.as_ref().map(|k| k as &dyn Fn(&str) -> bool);
             put(out, v.index.nearby_where(&path, depth.min(5), keep)?)
         }
@@ -688,7 +680,7 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
                 Some(f) => {
                     let mut tags: Vec<(String, u32)> = Vec::new();
                     for (tag, p) in v.index.tag_paths()? {
-                        if f.rule(&p, Action::Read) != Rule::Allow {
+                        if f.hides(&p) {
                             continue;
                         }
                         match tags.last_mut() {
@@ -705,28 +697,14 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             )
         }
         Op::Papers => {
-            w.check(&v.rules, "", Action::Search)?;
-            let reads = |p: &str| {
-                filter
-                    .as_ref()
-                    .is_none_or(|f| f.rule(p, Action::Read) == Rule::Allow)
-            };
-            let finds = |p: &str| {
-                reads(p)
-                    && filter
-                        .as_ref()
-                        .is_none_or(|f| f.rule(p, Action::Search) == Rule::Allow)
-            };
+            let reads = |p: &str| filter.as_ref().is_none_or(|f| !f.hides(p));
+            let finds = |p: &str| reads(p) && filter.as_ref().is_none_or(|f| !f.hides(p));
             put(out, v.papers(&finds, &reads)?)
         }
         Op::CitedBy { key } => {
-            w.check(&v.rules, "", Action::Search)?;
             let mut rows = v.index.cited_by(&key)?;
             if let Some(f) = &filter {
-                rows.retain(|r| {
-                    f.rule(&r.src, Action::Search) == Rule::Allow
-                        && f.rule(&r.src, Action::Read) == Rule::Allow
-                });
+                rows.retain(|r| !f.hides(&r.src));
             }
             put(out, rows)
         }
@@ -743,9 +721,7 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             )
         }
         Op::Tasks => {
-            let keep = filter
-                .as_ref()
-                .map(|f| move |p: &str| f.rule(p, Action::Read) == Rule::Allow);
+            let keep = filter.as_ref().map(|f| move |p: &str| !f.hides(p));
             let keep = keep.as_ref().map(|k| k as &dyn Fn(&str) -> bool);
             put(out, v.index.tasks(keep)?)
         }
@@ -911,21 +887,26 @@ impl Stream {
 }
 
 fn filter_collab_event(v: &Vault, who: &Who, ev: Event) -> Option<Event> {
-    use crate::rules::{Action, Rule};
     if matches!(who.writer, Writer::App) {
         return Some(ev);
     }
     let filter = who.read_filter(&v.rules).ok()?;
     match ev {
-        Event::Suggestions { path, suggestions } => {
-            let allowed = filter
-                .as_ref()
-                .is_none_or(|f| f.rule(&path, Action::Read) == Rule::Allow);
-            allowed.then_some(Event::Suggestions { path, suggestions })
+        Event::Suggestions {
+            path,
+            mut suggestions,
+        } => {
+            if let Some(f) = &filter {
+                if f.hides(&path) {
+                    return None;
+                }
+                suggestions.retain(|s| !hides_card(f, s));
+            }
+            Some(Event::Suggestions { path, suggestions })
         }
         Event::Presence { mut presence } => {
             if let Some(f) = filter {
-                presence.retain(|p| f.rule(&p.path, Action::Read) == Rule::Allow);
+                presence.retain(|p| !f.hides(&p.path));
             }
             Some(Event::Presence { presence })
         }
@@ -935,11 +916,7 @@ fn filter_collab_event(v: &Vault, who: &Who, ev: Event) -> Option<Event> {
                 UiAction::CloseTab { path } => path.as_deref(),
                 _ => None,
             };
-            let allowed = path.is_none_or(|p| {
-                filter
-                    .as_ref()
-                    .is_none_or(|f| f.rule(p, Action::Read) == Rule::Allow)
-            });
+            let allowed = path.is_none_or(|p| filter.as_ref().is_none_or(|f| !f.hides(p)));
             allowed.then_some(Event::UiCommand { action })
         }
         other => Some(other),
@@ -982,6 +959,7 @@ async fn stream_events(
         mut closed,
         mut agents,
     } = st;
+    let agent_stream = agent.is_some();
     let who = who(&agent, None);
     let mut line = Vec::new();
     let mut sink = [0u8; 64];
@@ -990,6 +968,9 @@ async fn stream_events(
         tokio::select! {
             r = rx.recv() => match r {
                 Ok(id) => {
+                    if agent_stream && s.gate_of_agents.ready(&s.script).await.is_err() {
+                        break;
+                    }
                     let (v, who) = (s.vault.clone(), who.clone());
                     let rec = tokio::task::spawn_blocking(move || -> Result<_> {
                         let Some(r) = v.history.get(id)? else { return Ok(None) };
@@ -1006,6 +987,9 @@ async fn stream_events(
             },
             r = collab.recv() => match r {
                 Ok(ev) => {
+                    if agent_stream && s.gate_of_agents.ready(&s.script).await.is_err() {
+                        break;
+                    }
                     let Some(ev) = filter_collab_event(&s.vault, &who, ev) else {
                         continue;
                     };
@@ -1245,9 +1229,8 @@ mod tests {
     fn filter_collab_event_fails_closed_when_rules_invalid() {
         let root = tempfile::tempdir().unwrap();
         let data = tempfile::tempdir().unwrap();
-        std::fs::create_dir(root.path().join(".rnote")).unwrap();
-        std::fs::write(root.path().join(".rnote/rules.toml"), "[default\n").unwrap();
         let v = Vault::open(root.path(), data.path()).unwrap();
+        v.rules.set(Err("the config did not load".into()));
 
         let presence_ev = Event::Presence {
             presence: vec![rnote_client::proto::Presence {

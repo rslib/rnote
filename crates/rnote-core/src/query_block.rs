@@ -142,6 +142,57 @@ pub struct QueryNote {
     pub holds: Vec<String>,
 }
 
+impl QueryNote {
+    /// The note at `path` with the text `text`.
+    pub fn read(path: &str, text: &str) -> QueryNote {
+        let note = crate::parse(text);
+        QueryNote {
+            holds: file_note_targets(&note),
+            tags: note.tags,
+            props: note
+                .properties
+                .into_iter()
+                .map(|p| (p.key, p.value.to_text()))
+                .collect(),
+            ..QueryNote::named(path)
+        }
+    }
+
+    /// Only what the path tells.
+    pub fn named(path: &str) -> QueryNote {
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let kind = FileKind::of(path);
+        QueryNote {
+            path: path.to_string(),
+            title: match crate::strip_md(name) {
+                "" => name.into(),
+                title => title.into(),
+            },
+            file: (kind != FileKind::Note).then(|| QueryFile {
+                kind,
+                size: 0,
+                modified: String::new(),
+                modified_ns: 0,
+            }),
+            ..Default::default()
+        }
+    }
+}
+
+impl QuerySpec {
+    pub fn names_kind(&self) -> bool {
+        let is_kind = |f: &QueryFilter| matches!(f, QueryFilter::Kind(..));
+        self.filters.iter().any(is_kind)
+    }
+
+    /// True when `note` passes each filter. Without a `type:` filter only a note does, or any
+    /// file with `any_kind`.
+    pub fn matches(&self, note: &QueryNote, any_kind: bool) -> bool {
+        (any_kind || note.file.is_none() || self.names_kind())
+            && self.filters.iter().all(|f| matches_filter(note, f))
+    }
+}
+
 /// One projected result row produced by [`evaluate_query`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryRow {
@@ -272,14 +323,9 @@ pub fn evaluate_query_counted(spec: &QuerySpec, notes: &[QueryNote]) -> (Vec<Que
         .sort_by
         .as_ref()
         .map_or(("title", true), |(col, asc)| (col.as_str(), *asc));
-    let any_kind = spec
-        .filters
-        .iter()
-        .any(|f| matches!(f, QueryFilter::Kind(..)));
     let mut matched: Vec<(Option<SortKey>, &QueryNote)> = notes
         .iter()
-        .filter(|note| any_kind || note.file.is_none())
-        .filter(|note| spec.filters.iter().all(|f| matches_filter(note, f)))
+        .filter(|note| spec.matches(note, false))
         .map(|note| {
             let key = match &note.file {
                 Some(f) if sort_col.eq_ignore_ascii_case("size") => {
@@ -856,7 +902,7 @@ fn matches_filter(note: &QueryNote, filter: &QueryFilter) -> bool {
             })
         }
         QueryFilter::PathPrefix(prefix, _) => {
-            note.path.to_lowercase().starts_with(&prefix.to_lowercase())
+            crate::fold(&note.path).starts_with(&*crate::fold(prefix))
         }
         QueryFilter::Kind(kinds, _) => {
             let kind = note.file.as_ref().map_or(FileKind::Note, |f| f.kind);

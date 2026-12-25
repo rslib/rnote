@@ -25,22 +25,9 @@ claude mcp add rnote -- ~/.cargo/bin/rnote-mcp --agent claude-code --vault ~/Not
    The first call starts the engine, which indexes the vault.
    A vault of 100,000 notes takes about a minute the first time and under a second after that.
 3. Ask the agent to rename or delete a note.
-   It gets a `needs approval` error, because the default rules let an agent read, search, create and edit, but not rename or delete.
-4. To let it rename and delete, write `.rnote/rules.toml` in the vault:
-
-   ```toml
-   [default]
-   rename = "allow"
-   delete = "allow"
-
-   [folders."Journal"]
-   edit = "deny"
-   ```
-
-   Each action is `allow`, `ask` or `deny`.
-   The longest folder that matches a note sets an action, and an action it leaves out comes from a shorter folder, then `[default]`.
-   A rule of `deny` on `read` also hides the notes from search, links and tags.
-   The engine reads the file again when it changes.
+   The agent hears that the change waits, and a line over your page shows it with **Accept** and **Dismiss**.
+4. To change what waits, write [rules in the vault's config](rules.md).
+   A rule can hide a folder, let the agent rename in it or say what a note must be.
 5. Ask the agent for the history, then to roll back one of its changes.
    A rollback of a rename also puts back each link that the rename changed.
 
@@ -61,8 +48,7 @@ Each takes an optional `reason` for the history.
 
 Two tools let an agent find a paper and see where it is cited.
 The papers come from the `.bib` files in the vault, and rnote never writes to those files.
-An agent sees a `.bib` file, a paper's note and a citing note only when the folder rules let it `read` them.
-`papers_search` and `paper_cited_by` also need `search` for the vault, the `.bib` file and the citing note.
+An agent sees a `.bib` file, a paper's note and a citing note only when no `hide` rule covers them.
 No reply holds the path of a PDF outside the vault.
 
 | Tool | What it does |
@@ -76,7 +62,7 @@ An agent cites a paper in a note as `[@key]` or `[@key, p. 3]`.
 
 A `.rboard` file is a diagram of nodes, edges and pen strokes.
 Five tools let an agent read, build, edit and arrange one without writing the JSON by hand.
-Each tool checks the board before it saves, and goes through the engine, so the vault's `read`, `create` and `edit` rules and the history apply as they do for a note.
+Each tool checks the board before it saves, and goes through the engine, so the rules of the vault and its history apply as they do for a note.
 A `path` that does not end in `.rboard` is a `bad` error, so these tools never change a Markdown note.
 `board_add_nodes`, `board_add_edges`, `board_remove` and `board_layout` write the board back against the hash they read.
 Pass the `hash` from `board_read` as `base_hash` to make a change made since a `conflict`.
@@ -96,7 +82,7 @@ An `id` is unique across the nodes, edges and strokes of a board.
 It also rejects a `parent` that is not a `group` node on the board or in the same call.
 With `create: true` and a `base_hash`, a board that does not exist is a `conflict`.
 
-When a folder rule is `ask`, a write does not change the board.
+When a rule says `ask`, a write does not change the board.
 The reply holds `status: "pending_suggestion"` and a `suggestion`, and no new `hash`.
 Wait for the user to approve it before you send edits that depend on it.
 
@@ -104,8 +90,9 @@ Wait for the user to approve it before you send edits that depend on it.
 
 Five tools let an agent inspect, search and highlight `.pdf` files inside a vault.
 Each tool rejects empty, absolute, `.`/`..`, symlink and non-`.pdf` paths.
-Before reading a PDF from disk, the server checks that the engine's `list` shows it, so `read` rules hide restricted PDFs.
-Highlights live in the hidden `.<name>.pdf.highlights.json` sidecar next to the PDF and go through the engine for read rules, conflicts, suggestions and history.
+Before reading a PDF from disk, the server checks that the engine's `list` shows it, so `hide` rules cover PDFs too.
+Highlights live in the hidden `.<name>.pdf.highlights.json` sidecar next to the PDF and go through the engine for rules, conflicts, suggestions and history.
+A rule sees a change of the highlights with the path of the PDF.
 
 | Tool | What it does |
 |---|---|
@@ -120,7 +107,7 @@ Highlights live in the hidden `.<name>.pdf.highlights.json` sidecar next to the 
 `workspace_control` sends a live UI command to app windows subscribed to the vault and returns `{ ok, delivered }`.
 `delivered` is the number of active subscribers that got the event.
 The engine validates paths, split/focus directions, pane IDs, command names and notice lengths before broadcasting.
-`open_tab` also checks the vault's `read` rules, so an agent cannot open a restricted note in the UI.
+`open_tab` also checks the `hide` rules, so an agent cannot open a hidden note in the UI.
 
 | Argument | What it does |
 |---|---|

@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use rnote_core::CustomBlockOutput;
+use rnote_core::{
+    CustomBlockOutput, FileKind, PropValue, QueryNote, parse_front_matter, parse_query_spec,
+};
 use rquickjs::function::Opt;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::{
@@ -19,8 +21,9 @@ use serde_json::Value as JsonValue;
 use tokio::sync::oneshot;
 
 use rnote_client::script::{
-    CanvasShape, DailyNoteSpec, ExtError, ExtManifest, HttpRequest, LogEntry, LogLevel,
-    PointerEvent, SurfaceKind, ThemeInput, UiNode, WorkspaceAction,
+    AllowRule, CanvasShape, DailyNoteSpec, ExtError, ExtManifest, HttpRequest, LogEntry, LogLevel,
+    PointerEvent, Proposal, ProposedFile, RuleList, SurfaceKind, ThemeInput, UiNode, Verdict,
+    WorkspaceAction,
 };
 
 use crate::host::ExtHost;
@@ -2194,6 +2197,80 @@ async fn call_host_json_arg(
     run_with_deadline(generation, method, timeout, fut).await
 }
 
+/// A file as a rule sees it.
+struct RuleNote {
+    row: QueryNote,
+    shown: JsonValue,
+}
+
+impl RuleNote {
+    fn new(file: &ProposedFile) -> Self {
+        let kind = FileKind::of(&file.path);
+        let text = file.text.as_deref();
+        let is_note = kind == FileKind::Note;
+        let row = match text.filter(|_| is_note) {
+            Some(text) => QueryNote::read(&file.path, text),
+            None => QueryNote::named(&file.path),
+        };
+        let props = text.filter(|_| is_note).map(parse_front_matter);
+        let props: serde_json::Map<String, JsonValue> = props
+            .into_iter()
+            .flatten()
+            .map(|p| (p.key, prop_json(p.value)))
+            .collect();
+        let shown = serde_json::json!({
+            "path": row.path,
+            "title": row.title,
+            "type": kind.as_str(),
+            "props": props,
+            "tags": row.tags,
+            "text": text.unwrap_or_default(),
+        });
+        Self { row, shown }
+    }
+}
+
+fn prop_json(value: PropValue) -> JsonValue {
+    match value {
+        PropValue::Text(text) => text.into(),
+        PropValue::Number(text) => match serde_json::from_str::<serde_json::Number>(&text) {
+            Ok(number) => number.into(),
+            Err(_) => text.into(),
+        },
+        PropValue::Bool(on) => on.into(),
+        PropValue::List(items) => items.into(),
+        PropValue::Null => JsonValue::Null,
+    }
+}
+
+/// The numbers of the `queries` for which `test` holds.
+fn matching(queries: &[String], test: impl Fn(&String) -> bool) -> Vec<usize> {
+    let all = queries.iter().enumerate();
+    all.filter(|(_, query)| test(query))
+        .map(|(n, _)| n)
+        .collect()
+}
+
+/// A rule whose query has no filter would match everything, so it must be an error.
+fn check_rules(rules: &RuleList) -> Result<(), ExtError> {
+    let allows = rules.allows.iter().map(|rule| &rule.query);
+    for query in allows.chain(&rules.checks).chain(&rules.guards) {
+        if parse_query_spec(query).filters.is_empty() {
+            return Err(ExtError::Output(format!(
+                "\"{query}\" is not a query, such as \"path:Inbox/\", \"tag:paper\" or \"type:any\""
+            )));
+        }
+    }
+    for query in &rules.checks {
+        if parse_query_spec(query).names_kind() {
+            return Err(ExtError::Output(format!(
+                "\"{query}\" has a type, and check takes notes only: leave the type out, or use guard for files"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Async QuickJS runtime with embedded Effect-TS and the `rnote` SDK.
 pub struct ExtRuntime {
     host: Arc<dyn ExtHost>,
@@ -2323,6 +2400,7 @@ impl ExtRuntime {
                     let mut manifest: ExtManifest = serde_json::from_value(manifest_json)
                         .map_err(|e| ExtError::Output(format!("invalid manifest: {e}")))?;
                     manifest.settings.normalize().map_err(ExtError::Output)?;
+                    check_rules(&manifest.rules)?;
                     Ok(manifest)
                 }),
         )
@@ -2560,6 +2638,73 @@ impl ExtRuntime {
         } else {
             Ok(Some(json))
         }
+    }
+
+    /// What the rules of the config say about `change`.
+    pub async fn judge(&self, change: &Proposal, timeout: Duration) -> Result<Verdict, ExtError> {
+        let generation = self.active_generation().await;
+        let rules = &generation.manifest.rules;
+        let before = change.before.as_ref().map(RuleNote::new);
+        let after = change.after.as_ref().map(RuleNote::new);
+        let either = |query: &String| {
+            let spec = parse_query_spec(query);
+            let mut sides = [&before, &after].into_iter().flatten();
+            sides.any(|note| spec.matches(&note.row, true))
+        };
+        let both = |query: &String| {
+            let spec = parse_query_spec(query);
+            let mut sides = [&before, &after].into_iter().flatten();
+            sides.all(|note| spec.matches(&note.row, true))
+        };
+        let allows = |rule: &AllowRule| rule.actions.contains(&change.action) && both(&rule.query);
+        let checks_of = |note: &Option<RuleNote>| match note {
+            Some(note) => matching(&rules.checks, |query| {
+                parse_query_spec(query).matches(&note.row, false)
+            }),
+            None => Vec::new(),
+        };
+        let allowed = rules.allows.iter().any(allows);
+        let guards = matching(&rules.guards, either);
+        let checks = checks_of(&after);
+        if guards.is_empty() && checks.is_empty() {
+            return Ok(Verdict {
+                allowed,
+                ..Default::default()
+            });
+        }
+        let input = serde_json::json!({
+            "found": { "guards": guards, "checks": checks, "before": checks_of(&before) },
+            "change": {
+                "action": change.action,
+                "agent": change.agent,
+                "reason": change.reason,
+                "before": before.map(|note| note.shown),
+                "after": after.map(|note| note.shown),
+            },
+        });
+        let said = call_host_json_arg(&generation, "judge", input, timeout).await?;
+        let verdict: Verdict =
+            serde_json::from_value(said).map_err(|e| ExtError::Output(e.to_string()))?;
+        Ok(Verdict { allowed, ..verdict })
+    }
+
+    /// What the checks of the config say about `file` as it is.
+    pub async fn problems(
+        &self,
+        file: &ProposedFile,
+        timeout: Duration,
+    ) -> Result<Vec<String>, ExtError> {
+        let generation = self.active_generation().await;
+        let note = RuleNote::new(file);
+        let found = matching(&generation.manifest.rules.checks, |query| {
+            parse_query_spec(query).matches(&note.row, false)
+        });
+        if found.is_empty() {
+            return Ok(Vec::new());
+        }
+        let input = serde_json::json!({ "note": note.shown, "found": found });
+        let said = call_host_json_arg(&generation, "problems", input, timeout).await?;
+        serde_json::from_value(said).map_err(|e| ExtError::Output(e.to_string()))
     }
 
     pub async fn eval_daily_note(

@@ -5,8 +5,9 @@ rnote owns its visual board format (`.rboard`) and its vault configuration forma
 - A **Board** is one `.rboard` JSON file that holds spatial cards (notes, PDFs, links, text and groups), edges, vector shapes and freehand strokes in one unified pan/zoom pane and embeds inline in notes via `![[name.rboard]]`.
 - Vault configuration and custom template variables live in one optional `.rnote/config.ts` file (TypeScript, type-stripped and run in a headless QuickJS sandbox).
   Built-in template placeholders (`{{date}}`, `{{date:...}}`, `{{time}}`, `{{title}}`, `{{folder}}`, `{{uuid}}`, `{{cursor}}`, `{{?prompt}}`) work with zero config file.
-- `.rnote/vault.toml` remains a 1-line internal vault UUID so engine startup never boots JS to read an ID.
-  Agent rules live in `.rnote/rules.toml` until `config.ts` can hold them.
+- `.rnote/vault.json` holds only the internal ID of the vault, so the engine starts without a run of JS.
+- The rules for agents are in `config.ts` too, as `hide`, `allow`, `check` and `guard`.
+  The script process judges each change, also with no window open, and agents can do nothing while the config waits for its owner or fails to load.
 - `config.ts` has one form, `export default config(function* () { ... })`, and each part is added with `yield*`.
   A plain `export default { ... }` was dropped because settings, scripts and extensions then needed three engines and three sets of merge rules.
 
@@ -22,5 +23,5 @@ rnote owns its visual board format (`.rboard`) and its vault configuration forma
 ## Consequences
 
 - Agents can read and edit both spatial note boards and diagram shapes in one plain JSON file.
-- Users get one TypeScript file for vault paths, computed template variables and later agent rules, without needing Node or external tooling.
+- Users get one TypeScript file for vault paths, computed template variables and agent rules, without needing Node or external tooling.
 - Existing Obsidian `.canvas`, `.excalidraw` and `.excalidraw.md` files are supported via a built-in importer into `.rboard` rather than round-trip editing.

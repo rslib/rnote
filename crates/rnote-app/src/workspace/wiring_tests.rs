@@ -12,7 +12,7 @@ use gpui_kit::{
     Bounds, Entity, Focusable, Modifiers, MouseButton, MouseDownEvent, Pixels, TestAppContext,
     VisualTestContext, WindowHandle,
 };
-use rnote_client::proto::{ChangeRecord, Event, Presence, Suggestion, UiAction};
+use rnote_client::proto::{ChangeRecord, Event, Presence, SuggestedAct, Suggestion, UiAction};
 use rnote_client::script::{PanelSide, StatusAlign, ToScript};
 
 use super::scripts::in_process;
@@ -622,6 +622,8 @@ fn suggestions(path: &str, list: &[(u64, bool, &str)]) -> Event {
             .iter()
             .map(|&(id, held, text)| Suggestion {
                 id,
+                act: SuggestedAct::Edit,
+                why: Vec::new(),
                 path: path.into(),
                 base: text_hash(NEW),
                 text: text.into(),
@@ -682,6 +684,7 @@ fn a_change_mark_follows_its_block_when_lines_go_in_above(cx: &mut TestAppContex
 
 #[gpui_kit::test]
 fn suggestions_and_presence_mark_the_margin_only_when_they_change_it(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
     let d = dir_vault(&[("A.md", NEW), ("B.md", B)], cx);
     d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
     draw(d.w, cx);
@@ -2255,7 +2258,7 @@ fn write_ext_config(root: &Path, setup: &str) {
     std::fs::create_dir_all(root.join(".rnote")).unwrap();
     let config = format!(
         r#"import {{ Effect }} from "effect";
-        import {{ attachments, block, command, config, daily, Editor, key, on, pane, slash, theme, Ui, variable }} from "rnote";
+        import {{ ask, attachments, block, check, command, config, daily, Editor, key, on, pane, slash, theme, Ui, variable }} from "rnote";
         export default config(function* () {{
             {setup}
         }});"#
@@ -4311,4 +4314,65 @@ fn an_untold_answer_stays_when_its_window_closes(cx: &mut TestAppContext) {
         ws2.read(cx).ext.untold
     });
     assert_eq!(untold, Some(true));
+}
+
+#[gpui_kit::test]
+fn a_change_of_a_note_out_of_view_waits_over_the_focused_page(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", NEW), ("B.md", B)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let shows = |cx: &mut TestAppContext| {
+        let mut w = VisualTestContext::from_window(d.w.into(), cx);
+        let away = w.debug_bounds("away-strip").is_some();
+        (away, w.debug_bounds("suggestion-strip").is_some())
+    };
+    assert_eq!(shows(cx), (false, false));
+    let asks = |path: &str, act| {
+        let Event::Suggestions {
+            path,
+            mut suggestions,
+        } = suggestions(path, &[(1, false, "")])
+        else {
+            unreachable!()
+        };
+        suggestions[0].act = act;
+        Event::Suggestions { path, suggestions }
+    };
+    event(&d, asks("B.md", SuggestedAct::Delete), cx);
+    assert_eq!(shows(cx), (true, false));
+
+    d.ws.update(cx, |w, cx| w.open_note("B.md", cx));
+    draw(d.w, cx);
+    assert_eq!(shows(cx), (false, true), "its own page shows it");
+    event(&d, suggestions("B.md", &[]), cx);
+    event(&d, asks("New.md", SuggestedAct::Create), cx);
+    assert_eq!(shows(cx), (true, false));
+}
+
+#[gpui_kit::test]
+fn the_checks_of_the_config_tell_the_owner_what_is_wrong(cx: &mut TestAppContext) {
+    let setup = r#"yield* check("path:A", function* (note) {
+        if (note.text.includes("TODO")) yield* ask("It has a TODO.");
+    });"#;
+    let d = ext_vault(&[("A.md", "TODO one\n")], setup, cx);
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    let said = |cx: &mut TestAppContext| {
+        d.ws.read_with(cx, |w, _| w.problems_of(ed.entity_id()).to_vec())
+    };
+    let rest = |cx: &mut TestAppContext| cx.executor().advance_clock(Duration::from_millis(500));
+    wait(&d, cx, "the problem", |cx| {
+        rest(cx);
+        said(cx) == ["It has a TODO."]
+    });
+    draw(d.w, cx);
+    let mut w = VisualTestContext::from_window(d.w.into(), cx);
+    assert!(w.debug_bounds("problem-strip").is_some());
+    ed.update(cx, |e, cx| {
+        e.disk_changed("done\n".into(), text_hash("done\n"), cx)
+    });
+    wait(&d, cx, "no problem", |cx| {
+        rest(cx);
+        said(cx).is_empty()
+    });
 }

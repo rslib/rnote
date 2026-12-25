@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use rnote_client::trust::CodeTrust;
 use rnote_engine::client::{CallError, Client, Subscription};
 use rnote_engine::proto::{ChangeRecord, ErrorKind, Event, Op, PROTOCOL_VERSION, UiAction};
 use serde_json::Value;
@@ -48,10 +49,24 @@ impl Dirs {
         d
     }
 
+    /// Writes a config with `rules` that its owner allowed.
+    fn rules(&self, rules: &str) {
+        let root = self.vault.path();
+        std::fs::create_dir_all(root.join(".rnote")).unwrap();
+        let config = format!(
+            "import {{ allow, ask, check, config, deny, guard, hide }} from \"rnote\";
+            export default config(function* () {{ {rules} }});"
+        );
+        std::fs::write(root.join(".rnote/config.ts"), config).unwrap();
+        let trust = self.data.path().join("config/rnote/trusted-code.json");
+        CodeTrust::new(Some(trust)).allow_always(root).unwrap();
+    }
+
     fn command(&self) -> Command {
         let mut c = Command::new(env!("CARGO_BIN_EXE_rnote-engine"));
         c.env("RNOTE_DATA_DIR", self.data.path())
             .env("RNOTE_RUNTIME_DIR", self.run.path())
+            .env("XDG_CONFIG_HOME", self.data.path().join("config"))
             .stdin(Stdio::null())
             .stdout(Stdio::null());
         c
@@ -326,12 +341,10 @@ async fn read_rules_hide_notes_from_every_query() {
     )
     .unwrap();
     std::fs::write(root.join("far.md"), "only the secret note links here\n").unwrap();
-    std::fs::create_dir(root.join(".rnote")).unwrap();
-    std::fs::write(
-        root.join(".rnote/rules.toml"),
-        "[default]\nrename = \"allow\"\n[folders.secret]\nread = \"deny\"\n",
-    )
-    .unwrap();
+    d.rules(
+        r#"yield* allow("type:any", "rename");
+        yield* hide("secret");"#,
+    );
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
@@ -394,7 +407,7 @@ async fn read_rules_hide_notes_from_every_query() {
     let secret = std::fs::read_to_string(root.join("Secret/s.md")).unwrap();
     assert!(secret.contains("[[b2]]"), "{secret}");
 
-    // The app is not bound by folder rules.
+    // The app is not bound by the rules.
     let tags = call(&mut c, vault, None, Op::Tags).await;
     assert_eq!(tags.as_array().unwrap().len(), 2);
 }
@@ -804,12 +817,9 @@ async fn ask_rule_queues_suggestions_for_app_accept_and_reject() {
     std::fs::write(root.join("Drafts/note.md"), "one\n").unwrap();
     std::fs::create_dir(root.join("Secret")).unwrap();
     std::fs::write(root.join("Secret/s.md"), "secret\n").unwrap();
-    std::fs::create_dir(root.join(".rnote")).unwrap();
-    std::fs::write(
-        root.join(".rnote/rules.toml"),
-        "[folders.Drafts]\nedit = \"ask\"\n[folders.Secret]\nread = \"deny\"\nedit = \"ask\"\n",
-    )
-    .unwrap();
+    let drafts = r#"yield* guard("path:Drafts/", function* ({ action }) { if (action === "edit") yield* ask("Drafts are mine."); });"#;
+    let secret = r#"yield* guard("path:Secret/", function* () { yield* ask("It is secret."); });"#;
+    d.rules(&format!("{drafts} {secret}"));
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
@@ -889,7 +899,7 @@ async fn ask_rule_queues_suggestions_for_app_accept_and_reject() {
         }
     }
 
-    // Secret suggestion (queued as app? No, read is denied to agent) is hidden from agent Suggestions.
+    // A suggestion of a file that the owner hides later is hidden too.
     let secret_read = call(
         &mut c,
         vault,
@@ -913,8 +923,12 @@ async fn ask_rule_queues_suggestions_for_app_accept_and_reject() {
         },
     )
     .await;
-    let agent_list = call(&mut c, vault, Some("bot"), Op::Suggestions { path: None }).await;
-    assert_eq!(agent_list.as_array().unwrap().len(), 1);
+    d.rules(&format!(r#"{drafts} yield* hide("Secret/");"#));
+    let agent_list = until("the new rules", async || {
+        let list = call(&mut c, vault, Some("bot"), Op::Suggestions { path: None }).await;
+        (list.as_array().unwrap().len() == 1).then_some(list)
+    })
+    .await;
     assert_eq!(agent_list[0]["path"], "Drafts/note.md");
 
     // Agents are denied AcceptSuggestion and RejectSuggestion.
@@ -1087,12 +1101,6 @@ async fn agent_read_and_write_record_presence_with_read_filtering() {
     let root = d.vault.path();
     std::fs::create_dir(root.join("Secret")).unwrap();
     std::fs::write(root.join("Secret/s.md"), "hidden\n").unwrap();
-    std::fs::create_dir(root.join(".rnote")).unwrap();
-    std::fs::write(
-        root.join(".rnote/rules.toml"),
-        "[folders.Secret]\nread = \"deny\"\n",
-    )
-    .unwrap();
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
@@ -1145,7 +1153,12 @@ async fn agent_read_and_write_record_presence_with_read_filtering() {
     let app_presence = call(&mut c, vault, None, Op::Presence).await;
     assert_eq!(app_presence.as_array().unwrap().len(), 2);
 
-    let agent_presence = call(&mut c, vault, Some("reader"), Op::Presence).await;
+    d.rules(r#"yield* hide("Secret/");"#);
+    let agent_presence = until("the new rules", async || {
+        let list = call(&mut c, vault, Some("reader"), Op::Presence).await;
+        (list.as_array().unwrap().len() == 1).then_some(list)
+    })
+    .await;
     let arr = agent_presence.as_array().unwrap();
     assert_eq!(arr.len(), 1);
     assert_eq!(arr[0]["agent"], "reader");
@@ -1159,12 +1172,9 @@ async fn accept_suggestion_rebases_cleanly_and_conflicts_on_overlap() {
     std::fs::write(root.join("doc.md"), "l0\nl1\nl2\nl3\nl4\nl5\n").unwrap();
     std::fs::create_dir(root.join("Drafts")).unwrap();
     std::fs::write(root.join("Drafts/multi.md"), "l0\nl1\nl2\nl3\nl4\nl5\n").unwrap();
-    std::fs::create_dir(root.join(".rnote")).unwrap();
-    std::fs::write(
-        root.join(".rnote/rules.toml"),
-        "[folders.Drafts]\nedit = \"ask\"\n",
-    )
-    .unwrap();
+    d.rules(
+        r#"yield* guard("path:Drafts/", function* ({ action }) { if (action === "edit") yield* ask("Drafts are mine."); });"#,
+    );
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
@@ -1341,12 +1351,9 @@ async fn same_agent_supersedes_and_cap_rejects_excess() {
     let root = d.vault.path();
     std::fs::create_dir(root.join("Drafts")).unwrap();
     std::fs::write(root.join("Drafts/note.md"), "init\n").unwrap();
-    std::fs::create_dir(root.join(".rnote")).unwrap();
-    std::fs::write(
-        root.join(".rnote/rules.toml"),
-        "[folders.Drafts]\nedit = \"ask\"\n",
-    )
-    .unwrap();
+    d.rules(
+        r#"yield* guard("path:Drafts/", function* ({ action }) { if (action === "edit") yield* ask("Drafts are mine."); });"#,
+    );
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
@@ -1435,12 +1442,11 @@ async fn rename_delete_and_rollback_update_or_clear_suggestions() {
     std::fs::create_dir(root.join("Drafts")).unwrap();
     std::fs::write(root.join("Drafts/x.md"), "one\n").unwrap();
     std::fs::write(root.join("Drafts/r.md"), "r1\n").unwrap();
-    std::fs::create_dir(root.join(".rnote")).unwrap();
-    std::fs::write(
-        root.join(".rnote/rules.toml"),
-        "[folders.Drafts]\nedit = \"ask\"\nrename = \"allow\"\ndelete = \"allow\"\n",
-    )
-    .unwrap();
+    d.rules(
+        r#"yield* guard("path:Drafts/", function* ({ action }) { if (action === "edit") yield* ask("Drafts are mine."); });
+        yield* allow("path:Drafts/", "rename");
+        yield* allow("path:Drafts/", "delete");"#,
+    );
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
@@ -1590,12 +1596,7 @@ async fn ui_command_broadcasts_and_enforces_rules_and_validation() {
     let root = d.vault.path();
     std::fs::create_dir(root.join("Secret")).unwrap();
     std::fs::write(root.join("Secret/s.md"), "hidden\n").unwrap();
-    std::fs::create_dir(root.join(".rnote")).unwrap();
-    std::fs::write(
-        root.join(".rnote/rules.toml"),
-        "[folders.Secret]\nread = \"deny\"\n",
-    )
-    .unwrap();
+    d.rules(r#"yield* hide("Secret");"#);
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut c, &d).await;
@@ -1903,4 +1904,89 @@ async fn the_engine_runs_the_scripts_with_its_own_file() {
 
     let typo = d.command().arg("scripts").stderr(Stdio::null()).status();
     assert_eq!(typo.unwrap().code(), Some(2));
+}
+
+#[tokio::test]
+async fn agents_can_do_nothing_until_the_rules_are_known() {
+    let d = Dirs::new();
+    let rnote = d.vault.path().join(".rnote");
+    std::fs::create_dir(&rnote).unwrap();
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    let read = Op::Read {
+        path: "a.md".into(),
+    };
+    let refused = async |c: &mut Client, want: &str| {
+        until(want, async || {
+            let tags = c.call_as::<Value>(vault, Some("bot"), &Op::Tags).await;
+            let read = c.call_as::<Value>(vault, Some("bot"), &read).await;
+            let (Err(tags), Err(read)) = (tags, read) else {
+                return None;
+            };
+            let both = [tags.to_string(), read.to_string()];
+            both.iter().all(|e| e.contains(want)).then_some(())
+        })
+        .await;
+        call(c, vault, None, read.clone()).await;
+    };
+
+    call(&mut c, vault, Some("bot"), read.clone()).await;
+    let config = "export default function* () {}";
+    std::fs::write(rnote.join("config.ts"), config).unwrap();
+    refused(&mut c, "waits for its owner").await;
+    d.rules("yield* hide('*');");
+    refused(&mut c, "hide takes folders").await;
+    d.rules("yield* hide('b.md');");
+    until("the rules to load", async || {
+        c.call_as::<Value>(vault, Some("bot"), &read).await.ok()
+    })
+    .await;
+    let hidden = Op::Read {
+        path: "b.md".into(),
+    };
+    let e = c.call_as::<Value>(vault, Some("bot"), &hidden).await;
+    assert!(e.unwrap_err().to_string().contains("hidden from agents"));
+}
+
+#[tokio::test]
+async fn the_rules_judge_an_agent_with_no_window_open() {
+    let d = Dirs::new();
+    d.rules(
+        r#"yield* guard("path:a.md", function* ({ agent, before }) {
+            yield* deny(`${agent}, ${before.title} is mine.`);
+        });
+        yield* check("tag:paper", function* (note) {
+            if (!note.props.year) yield* ask("A paper needs a year.");
+        });"#,
+    );
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    let delete = Op::Delete {
+        path: "a.md".into(),
+        base: None,
+        reason: None,
+    };
+    let refused = c.call_as::<Value>(vault, Some("bot"), &delete).await;
+    let refused = refused.unwrap_err().to_string();
+    assert!(
+        refused.contains("delete a.md: bot, a is mine."),
+        "{refused}"
+    );
+    let create = |path: &str, text: &str| Op::Create {
+        path: path.into(),
+        text: text.into(),
+        reason: None,
+    };
+    let bad = create("p.md", "#paper\n");
+    let asked = call(&mut c, vault, Some("bot"), bad.clone()).await;
+    assert_eq!(asked["suggestion"]["why"][0], "A paper needs a year.");
+    assert_eq!(asked["suggestion"]["act"]["kind"], "create");
+    let good = create("q.md", "---\nyear: 1843\n---\n#paper\n");
+    assert!(call(&mut c, vault, Some("bot"), good).await["record"].is_i64());
+    // No rule binds the app.
+    assert!(call(&mut c, vault, None, bad).await["record"].is_i64());
 }

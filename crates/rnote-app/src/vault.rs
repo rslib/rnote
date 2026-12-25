@@ -2228,6 +2228,17 @@ impl Vault {
         self.suggestions.get(path).map_or(&[], Vec::as_slice)
     }
 
+    /// The oldest pending suggestion of a file that is not in `shown`, and how many there are.
+    pub fn suggestion_away_from(&self, shown: &[&str]) -> Option<(&Suggestion, usize)> {
+        let away = || {
+            let lists = self.suggestions.iter();
+            lists
+                .filter(|(path, _)| !shown.contains(&path.as_str()))
+                .flat_map(|(_, list)| list)
+        };
+        Some((away().min_by_key(|s| s.id)?, away().count()))
+    }
+
     /// The agents whose last read or write was of `path`.
     pub fn presence_for(&self, path: &str) -> Vec<&Presence> {
         self.presence.iter().filter(|p| p.path == path).collect()
@@ -2524,7 +2535,7 @@ impl Vault {
     }
 
     /// Undo on an agent row of Recent: rolls back that change. The engine's error,
-    /// such as a later edit on top or a folder rule that asks first, shows as the notice.
+    /// such as a later edit on top or a rule that asks first, shows as the notice.
     pub fn undo_change(&mut self, id: i64, cx: &mut Context<Self>) {
         self.roll_back(
             id,

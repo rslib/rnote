@@ -233,6 +233,7 @@ impl Shared {
                 (loaded.files, loaded.tried) = (None, None);
                 self.tell(|state| {
                     state.notice = Some(format!("Extensions did not load: {e}"));
+                    state.failed = true;
                     state.code = None;
                 });
                 return;
@@ -272,6 +273,7 @@ impl Shared {
         let code = found.vault_code.filter(|_| found.scripts.is_some());
         let codes: Vec<Hash> = code.into_iter().collect();
         let mut runtime = None;
+        let mut failed = false;
         if !found.modules.is_empty() {
             let old = lock(&self.loaded).runtime.as_ref().map(|r| r.0.clone());
             let loaded = async {
@@ -299,7 +301,10 @@ impl Shared {
             };
             match loaded {
                 Ok((rt, new)) => (runtime, manifest) = (Some((rt, code)), Some(new)),
-                Err(e) => notice = Some(format!("Extensions did not load: {e}")),
+                Err(e) => {
+                    notice = Some(format!("Extensions did not load: {e}"));
+                    failed = true;
+                }
             }
         }
         let mut loaded = loop {
@@ -321,6 +326,7 @@ impl Shared {
         loaded.tried = Some(found.fingerprint);
         self.tell(|state| {
             (state.notice, state.waiting, state.code) = (notice, waiting, code);
+            state.failed = failed;
             if let Some(manifest) = manifest {
                 state.load += 1;
                 state.manifest = manifest;
@@ -369,6 +375,8 @@ impl Shared {
             state.load += 1;
             state.manifest = ExtManifest::default();
             state.code = None;
+            // The rules went away too, so agents must not take this for a vault with none.
+            state.failed = true;
         });
         // The user's own scripts load again.
         let _ = self.asks.send(Ask::Trust);
@@ -489,6 +497,8 @@ async fn run(rt: &ExtRuntime, call: Call) -> Result<Value, ExtError> {
                 .await?,
         ),
         Call::Tick { id, ms } => json(rt.tick_surface(&id, ms, EVENT_TIMEOUT).await?),
+        Call::Judge(change) => json(rt.judge(&change, COMMAND_TIMEOUT).await?),
+        Call::Problems(file) => json(rt.problems(&file, COMMAND_TIMEOUT).await?),
     }
 }
 

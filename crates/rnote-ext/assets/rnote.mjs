@@ -1,4 +1,4 @@
-import { Effect, Context, Layer, Duration, Scope } from "effect";
+import { Cause, Effect, Context, Layer, Duration, Scope } from "effect";
 
 export { Effect, Context, Layer, Scope };
 export { bar, rect, line, dot, text, rule, partition, shape, gradient } from "rnote:marks";
@@ -460,6 +460,97 @@ export function status(name, spec) {
   return statuses.add({ id, align, render: spec.render, onAction, at: callerLine() });
 }
 
+const hides = slot("hide");
+const allows = slot("allow");
+const checks = slot("check");
+const guards = slot("guard");
+
+export function hide(...paths) {
+  if (paths.length === 0) throw new TypeError('hide needs a path, such as hide("Private/")');
+  return hides.add(
+    paths.map((path) => {
+      const name = ensureName("hide", path);
+      const parts = name.split("/").filter((part) => part !== "");
+      if (parts.length === 0 || name.startsWith("path:") || parts.some((p) => /^\.\.?$|\*/.test(p))) {
+        throw new TypeError(`hide takes folders and files, such as "Private/", not "${name}"`);
+      }
+      return parts.join("/");
+    }),
+  );
+}
+
+export function allow(query, ...actions) {
+  const at = ensureName("allow", query);
+  for (const action of actions) {
+    if (action !== "rename" && action !== "delete") {
+      throw new TypeError(`allow(${at}) takes "rename" and "delete"; agents may create and edit`);
+    }
+  }
+  if (actions.length === 0) throw new TypeError(`allow(${at}) needs "rename" or "delete"`);
+  return allows.add({ query: at, actions });
+}
+
+const ruleOf = (what, query, run) => {
+  const { id, at } = named(what, query, run);
+  return { query: id, run, at };
+};
+export const check = (query, run) => checks.add(ruleOf("check", query, run));
+export const guard = (query, run) => guards.add(ruleOf("guard", query, run));
+
+/** Holds what the rule that runs now said. */
+const Verdicts = Context.Service("rnote/Verdicts");
+/** The verdicts made and not yielded in the rule that runs now, or null when none runs. */
+let unsaid = null;
+
+const verdict = (kind) => (reason) => {
+  const part = { kind, reason: ensureName(kind, reason), at: callerLine() };
+  unsaid?.add(part);
+  // It is kept before the stop, so nothing that the rule catches can lose it.
+  return Effect.flatMap(Verdicts, (said) =>
+    Effect.suspend(() => {
+      unsaid?.delete(part);
+      said.push(part);
+      return Effect.die(new Error(`${kind}: ${part.reason}`));
+    }),
+  );
+};
+export const ask = verdict("ask");
+export const deny = verdict("deny");
+
+const noWrite = () => Effect.fail(toHostError("Vault", "a rule cannot write"));
+const rulesVault = { ...liveVault, write: noWrite, create: noWrite };
+
+function freeze(value) {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    Object.values(value).forEach(freeze);
+  }
+  return value;
+}
+
+/** What `rule` says about `arg`. It fails when the rule fails and said nothing. */
+const judgeOne = (rule, arg) =>
+  Effect.gen(function* () {
+    const said = [];
+    unsaid = new Set();
+    const services = Context.make(Vault, rulesVault).pipe(
+      Context.add(Http, liveHttp),
+      Context.add(Registry, activeRegistry),
+      Context.add(Verdicts, said),
+    );
+    const failed = yield* toEffect(rule.run, arg).pipe(
+      Effect.provideContext(services),
+      Effect.as(null),
+      Effect.catchCause((cause) => Effect.succeed(Cause.squash(cause))),
+    );
+    const lost = [...unsaid].map((part) => `${part.kind} (${part.at})`).join(", ");
+    unsaid = null;
+    if (said.length > 0) return said;
+    if (lost) throw new Error(`write yield* before ${lost}`);
+    if (failed) throw new Error(`${failed.message ?? failed} (${rule.at})`);
+    return said;
+  });
+
 const readActive = (from) => from[READ](activeRegistry);
 
 function buildManifest() {
@@ -485,6 +576,12 @@ function buildManifest() {
     hasTheme: readActive(themes).length > 0,
     hasDailyNote: lastFn(readActive(dailies)) !== null,
     hasAttachmentsDir: lastFn(readActive(attachmentDirs)) !== null,
+    rules: {
+      hide: readActive(hides).flat(),
+      allows: readActive(allows),
+      checks: readActive(checks).map((c) => c.query),
+      guards: readActive(guards).map((g) => g.query),
+    },
     settings: {
       dailyDir: day.dir,
       dailyFormat: day.format,
@@ -497,8 +594,8 @@ function buildManifest() {
 
 const withRegistry = (reg) => Context.add(servicesOf(hostApi.window), Registry, reg);
 
-function runEffect(eff, timeoutMs) {
-  let runnable = eff.pipe(Effect.provideContext(withRegistry(activeRegistry)));
+function runEffect(eff, timeoutMs, services = withRegistry(activeRegistry)) {
+  let runnable = eff.pipe(Effect.provideContext(services));
   if (typeof timeoutMs === "number" && timeoutMs > 0) {
     runnable = runnable.pipe(Effect.timeout(Duration.millis(timeoutMs)));
   }
@@ -596,6 +693,47 @@ const hostApi = {
       return result;
     });
     return runEffect(eff, timeoutMs);
+  },
+  /** `found` has the numbers of the rules whose queries match the change. */
+  judge({ change, found }, timeoutMs) {
+    freeze(change);
+    const eff = Effect.gen(function* () {
+      const out = [];
+      for (const n of found.guards) {
+        out.push(...(yield* judgeOne(readActive(guards)[n], change)));
+      }
+      for (const n of found.checks) {
+        const rule = readActive(checks)[n];
+        const now = yield* judgeOne(rule, change.after);
+        // A note that was already wrong can still change.
+        const was =
+          now.length > 0 && found.before.includes(n)
+            ? yield* judgeOne(rule, change.before).pipe(Effect.catchCause(() => Effect.succeed([])))
+            : [];
+        for (const old of was) {
+          const at = now.findIndex((v) => v.kind === old.kind && v.reason === old.reason);
+          if (at >= 0) now.splice(at, 1);
+        }
+        out.push(...now);
+      }
+      const of = (kind) => out.filter((v) => v.kind === kind).map((v) => v.reason);
+      return { ask: of("ask"), deny: of("deny") };
+    });
+    return runEffect(eff, timeoutMs, Context.empty());
+  },
+  problems({ note, found }, timeoutMs) {
+    freeze(note);
+    const eff = Effect.gen(function* () {
+      const out = [];
+      for (const n of found) {
+        const said = yield* judgeOne(readActive(checks)[n], note).pipe(
+          Effect.catchCause((cause) => Effect.succeed([{ reason: Cause.squash(cause).message }])),
+        );
+        out.push(...said.map((v) => v.reason));
+      }
+      return out;
+    });
+    return runEffect(eff, timeoutMs, Context.empty());
   },
   runTheme(input, timeoutMs) {
     const eff = Effect.gen(function* () {

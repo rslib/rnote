@@ -1,7 +1,7 @@
 //! Where the engine keeps things, and the map from vault IDs to vault paths.
 //!
-//! `vaults.toml` in the data folder maps each vault name to its ID and the path
-//! it was last seen at. Each vault keeps its own ID in `.rnote/vault.toml`, so a
+//! `vaults.json` in the data folder maps each vault name to its ID and the path
+//! it was last seen at. Each vault keeps its own ID in `.rnote/vault.json`, so a
 //! moved vault keeps its history and a copied one gets a fresh ID.
 
 use std::collections::BTreeMap;
@@ -63,7 +63,7 @@ fn bad(e: impl std::fmt::Display) -> io::Error {
 
 /// Writes `text` to `path` through a temp file and a rename, so a crash leaves the old file.
 fn write_atomic(path: &Path, text: &str) -> io::Result<()> {
-    let tmp = path.with_extension("toml.tmp");
+    let tmp = path.with_extension("json.tmp");
     let _ = fs::remove_file(&tmp);
     crate::fsutil::write_new(&tmp, text.as_bytes())?;
     crate::fsutil::rename_synced(&tmp, path, false)
@@ -74,14 +74,16 @@ fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
+const VAULT_FILE: &str = ".rnote/vault.json";
+
 fn vault_id(root: &Path) -> io::Result<Option<String>> {
     let mut s = String::new();
-    match crate::fsutil::open_in_vault(root, ".rnote/vault.toml") {
+    match crate::fsutil::open_in_vault(root, VAULT_FILE) {
         Ok(mut f) => f.read_to_string(&mut s)?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let id = toml::from_str::<VaultFile>(&s).map_err(bad)?.id;
+    let id = serde_json::from_str::<VaultFile>(&s).map_err(bad)?.id;
     if !valid_id(&id) {
         return Err(bad(format!("{}: bad vault id", root.display())));
     }
@@ -97,37 +99,32 @@ fn set_vault_id(root: &Path, id: &str) -> io::Result<()> {
     if !fs::symlink_metadata(&dir)?.is_dir() {
         return Err(bad(format!("{} is not a folder", dir.display())));
     }
-    let text = toml::to_string(&VaultFile { id: id.to_string() }).map_err(bad)?;
-    write_atomic(&root.join(".rnote/vault.toml"), &text)
+    let text = serde_json::to_string(&VaultFile { id: id.to_string() }).map_err(bad)?;
+    write_atomic(&root.join(VAULT_FILE), &text)
 }
 
 impl Registry {
     pub fn load(data: &Path) -> io::Result<Registry> {
         fs::create_dir_all(data)?;
-        let file = data.join("vaults.toml");
-        let map = match fs::read_to_string(&file) {
-            Ok(s) => {
-                let mut v = toml::from_str::<MapFile>(&s).map_err(bad)?.vaults;
-                v.retain(|name, e| {
-                    let ok = valid_id(&e.id);
-                    if !ok {
-                        eprintln!("rnote-engine: vaults.toml: {name} has a bad id, skipped");
-                    }
-                    ok
-                });
-                v
-            }
+        let file = data.join("vaults.json");
+        let mut map = match fs::read_to_string(&file) {
+            Ok(s) => serde_json::from_str::<MapFile>(&s).map_err(bad)?.vaults,
             Err(e) if e.kind() == io::ErrorKind::NotFound => BTreeMap::new(),
             Err(e) => return Err(e),
         };
+        map.retain(|name, e| {
+            let ok = valid_id(&e.id);
+            if !ok {
+                eprintln!("rnote-engine: vaults.json: {name} has a bad id, skipped");
+            }
+            ok
+        });
         Ok(Registry { file, map })
     }
 
     fn save(&self) -> io::Result<()> {
-        let text = toml::to_string(&MapFile {
-            vaults: self.map.clone(),
-        })
-        .map_err(bad)?;
+        let vaults = self.map.clone();
+        let text = serde_json::to_string_pretty(&MapFile { vaults }).map_err(bad)?;
         write_atomic(&self.file, &text)
     }
 
@@ -207,7 +204,7 @@ mod tests {
 
         let copy = d.path().join("Copy");
         fs::create_dir_all(copy.join(".rnote")).unwrap();
-        fs::copy(a.join(".rnote/vault.toml"), copy.join(".rnote/vault.toml")).unwrap();
+        fs::copy(a.join(VAULT_FILE), copy.join(VAULT_FILE)).unwrap();
         let (cname, ce) = r.open(&copy).unwrap();
         assert_eq!(cname, "Copy");
         assert_ne!(ce.id, e.id);
@@ -228,8 +225,10 @@ mod tests {
         let mut r = Registry::load(&d.path().join("data")).unwrap();
         let v = d.path().join("V");
         fs::create_dir_all(v.join(".rnote")).unwrap();
-        fs::write(v.join(".rnote/vault.toml"), "id = \"../../etc\"\n").unwrap();
-        assert!(r.open(&v).is_err());
+        for bad in [r#"{"id":"../../etc"}"#, r#"{"id":3}"#, ""] {
+            fs::write(v.join(VAULT_FILE), bad).unwrap();
+            assert!(r.open(&v).is_err(), "{bad}");
+        }
 
         let w = d.path().join("W");
         fs::create_dir(&w).unwrap();
@@ -237,8 +236,8 @@ mod tests {
         assert!(r.open(&w).is_err());
 
         fs::write(
-            d.path().join("data/vaults.toml"),
-            "[vaults.x]\nid = \"..\"\npath = \"/tmp\"\n",
+            d.path().join("data/vaults.json"),
+            r#"{"vaults":{"x":{"id":"..","path":"/tmp"}}}"#,
         )
         .unwrap();
         assert_eq!(

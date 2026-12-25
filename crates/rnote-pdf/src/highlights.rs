@@ -109,6 +109,16 @@ pub fn is_highlights_sidecar(path: &str) -> bool {
     pdf_name.len() > 4 && is_pdf_path(pdf_name)
 }
 
+/// The PDF whose highlights the file at `path` holds.
+pub fn pdf_of_sidecar(path: &str) -> Option<String> {
+    if !is_highlights_sidecar(path) {
+        return None;
+    }
+    let (dir, name) = path.split_at(path.rfind('/').map_or(0, |i| i + 1));
+    let pdf = name.strip_prefix('.')?.strip_suffix(".highlights.json")?;
+    Some(format!("{dir}{pdf}"))
+}
+
 pub fn next_highlight_id(highlights: &[PdfHighlight]) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     loop {
@@ -572,7 +582,7 @@ mod tests {
         assert!(!is_highlights_sidecar(".paper.pdf.highlights.md"));
         assert!(!is_highlights_sidecar("paper.pdf"));
         assert!(!is_highlights_sidecar(".obsidian"));
-        assert!(!is_highlights_sidecar(".rnote/rules.toml"));
+        assert!(!is_highlights_sidecar(".rnote/config.ts"));
         assert!(!is_highlights_sidecar(".a.pdf.highlights.json/"));
     }
 

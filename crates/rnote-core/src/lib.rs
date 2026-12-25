@@ -50,7 +50,9 @@ pub use query_block::{
     file_note, file_note_targets, is_property_column, lanes, new_row, parse_query_spec,
     set_query_sort,
 };
-pub use resolve::{Resolution, link_key, link_matches, name_key, note_key, pick, strip_md};
+pub use resolve::{
+    Resolution, fold, is_at_or_in, link_key, link_matches, name_key, note_key, pick, strip_md,
+};
 pub use scan::split_alias;
 pub use task::{
     RepeatKind, RepeatUnit, Repeater, TaskItem, TaskPriority, TaskStatus, date_from_unix_days,

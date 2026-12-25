@@ -18,10 +18,10 @@ pub struct StatusReply {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Request {
     pub id: u64,
-    /// The vault name from `vaults.toml`; not needed for `open_vault`, `status` and `shutdown`.
+    /// The vault name from `vaults.json`; not needed for `open_vault`, `status` and `shutdown`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vault: Option<String>,
-    /// The agent ID of an MCP client; none for the app. Folder rules bind agents only.
+    /// The agent ID of an MCP client; none for the app. The rules of a vault bind agents only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
     #[serde(flatten)]
@@ -276,16 +276,36 @@ pub enum Event {
     UiCommand { action: UiAction },
 }
 
-/// A queued agent edit awaiting user approval or delayed by the typing guard.
+/// What a [`Suggestion`] does when the user accepts it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SuggestedAct {
+    #[default]
+    Edit,
+    Create,
+    Rename {
+        to: String,
+    },
+    Delete,
+}
+
+/// A queued agent change awaiting user approval or delayed by the typing guard.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Suggestion {
     pub id: u64,
+    #[serde(default)]
+    pub act: SuggestedAct,
     pub path: String,
+    /// The hash of the file that the agent saw; empty for a create.
     pub base: String,
+    /// The new text; empty for a rename and a delete.
     pub text: String,
     pub agent: String,
     #[serde(default)]
     pub reason: Option<String>,
+    /// What the rules of the vault ask about it.
+    #[serde(default)]
+    pub why: Vec<String>,
     pub time_ms: i64,
     pub held: bool,
 }

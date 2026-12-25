@@ -3,7 +3,7 @@
 rnote tracks tasks in plain Markdown files without a separate task database or proprietary format, so git, Obsidian and MCP agents read and edit the same notes.
 
 - A **Task note** is any note whose YAML front matter has a `status` key (`backlog`, `todo`, `in-progress`, `done`, `canceled`).
-  These five defaults map to Linear's five workflow categories (`backlog`, `unstarted`, `started`, `completed`, `canceled`); later a vault may map custom status names in `.rnote/tasks.toml`.
+  These five defaults map to Linear's five workflow categories (`backlog`, `unstarted`, `started`, `completed`, `canceled`); later a vault may map custom status names in `.rnote/config.ts`.
 - Core optional front matter keys: `priority` (`urgent`, `high`, `medium`, `low`), `scheduled` (`YYYY-MM-DD`), `deadline` (`YYYY-MM-DD`), `closed` (auto-stamped when moved to `done` or `canceled`), `repeat` (`+Nd/w/m/y`, `.+Nd/w/m/y`, `++Nd/w/m/y`), `assignee` (`<user>` or `agent:<name>`), `effort` (`30m`, `2h`), and `blocked_by` (wiki links).
 - A **Task item** is a `- [ ]` or `- [x]` checkbox line inside any note; undated checkboxes stay subtasks in the note body, while checkboxes with an inline `(due YYYY-MM-DD)` or `(sched YYYY-MM-DD)` marker are indexed so a project or meeting note can hold several dated action items without creating a file for each one.
 - Views (`Today`, `Upcoming`, `Anytime`, `Backlog`, `Board`, `Assigned to agents`) are computed from `status`, `scheduled` and `deadline`, never stored by hand, and render on flat paper with hairlines inside normal rnote panes. `Backlog` tasks stay out of `Today` and `Upcoming` until moved to an active status.

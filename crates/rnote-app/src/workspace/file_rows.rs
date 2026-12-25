@@ -230,7 +230,7 @@ mod tests {
     use super::*;
 
     fn note(path: &str, text: &str) -> QueryNote {
-        super::super::query_note(path, text)
+        QueryNote::read(path, text)
     }
 
     #[test]

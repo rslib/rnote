@@ -2,12 +2,14 @@
 
 use std::collections::HashSet;
 
+use rnote_client::proto::SuggestedAct;
+use rnote_client::script::ChangeAction;
 use rnote_core::Resolution;
 
 use crate::history::{Journal, JournalNote, JournalState, Kind, State, Writer};
-use crate::rules::Action;
+use crate::rules::{Judged, Ruling};
 use crate::vault;
-use crate::write::{Vault, Who};
+use crate::write::{Answer, Card, Outcome, Vault, Who};
 use crate::{Error, Result};
 
 /// Characters a wiki link cannot carry in a file name, as in Obsidian.
@@ -16,10 +18,13 @@ const LINK_RESERVED: &[char] = &['#', '|', '[', ']', '^'];
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Renamed {
     pub group: i64,
+    /// The change record of the move.
+    #[serde(skip)]
+    pub record: i64,
     /// Notes whose links now name the new path.
     pub updated: Vec<String>,
     /// Notes whose links still name the old path: they changed while the rename
-    /// ran, or a folder rule keeps the agent from editing them.
+    /// ran, or a rule keeps the agent from editing them.
     pub stale: Vec<String>,
 }
 
@@ -140,8 +145,39 @@ impl Vault {
 
     /// Renames a file and updates every wiki link to it in other notes.
     pub fn rename(&self, old: &str, new: &str, who: &Who) -> Result<Renamed> {
-        who.check(&self.rules, old, Action::Rename)?;
-        who.check(&self.rules, new, Action::Rename)?;
+        Ok(self.rename_inner(old, new, who, Answer::None)?.applied())
+    }
+
+    /// Like `rename`, and queues a `Suggestion` when a rule asks.
+    pub fn rename_or_suggest(&self, old: &str, new: &str, who: &Who) -> Result<Outcome<Renamed>> {
+        self.rename_inner(old, new, who, Answer::Later)
+    }
+
+    fn rename_inner(
+        &self,
+        old: &str,
+        new: &str,
+        who: &Who,
+        answer: Answer<'_>,
+    ) -> Result<Outcome<Renamed>> {
+        let done = self.judged(who, |j| {
+            let _w = self.lock();
+            self.rename_locked(j, old, new, who, answer)
+        })?;
+        let _ = self.prune();
+        Ok(done)
+    }
+
+    pub(crate) fn rename_locked(
+        &self,
+        j: &mut Judged<'_>,
+        old: &str,
+        new: &str,
+        who: &Who,
+        answer: Answer<'_>,
+    ) -> Result<Outcome<Renamed>> {
+        self.reach(old, who)?;
+        self.reach(new, who)?;
         if old == new {
             return Err(Error::Bad("the new path is the old path".into()));
         }
@@ -151,62 +187,95 @@ impl Vault {
                 "{new}: a file name with # | [ ] or ^ cannot be linked"
             )));
         }
-        self.full(old)?;
-        self.full(new)?;
-        let out = {
-            let _w = self.lock();
-            self.refresh()?;
-            let sidecar_move = if rnote_pdf::is_pdf_path(old) && rnote_pdf::is_pdf_path(new) {
-                let old_side = rnote_pdf::sidecar_path(old);
-                if self.exists_exact(&old_side)? {
-                    let new_side = rnote_pdf::sidecar_path(new);
-                    who.check(&self.rules, &old_side, Action::Rename)?;
-                    who.check(&self.rules, &new_side, Action::Rename)?;
-                    self.full(&old_side)?;
-                    self.full(&new_side)?;
-                    let side_case_only =
-                        old_side != new_side && old_side.to_lowercase() == new_side.to_lowercase();
-                    if let Some(other) =
-                        self.clash(&new_side, side_case_only.then_some(old_side.as_str()))?
-                    {
-                        return Err(Error::Conflict(format!(
-                            "{new_side}: {other} already exists"
-                        )));
-                    }
-                    Some((old_side, new_side))
-                } else {
-                    None
+        self.refresh()?;
+        let mut judged = None;
+        if j.binds() {
+            let case_only = old.to_lowercase() == new.to_lowercase();
+            if let Some(other) = self.clash(new, case_only.then_some(old))? {
+                return Err(Error::Conflict(format!("{new}: {other} already exists")));
+            }
+            let cur = self
+                .read_exact(old)?
+                .ok_or_else(|| Error::NotFound(old.to_string()))?;
+            judged = Some(cur.hash);
+            let (from, to) = (j.file(old, Some(&cur.bytes)), j.file(new, Some(&cur.bytes)));
+            // With no ruling yet, the links go on, so one round judges all of it.
+            if let Some(ruling) = j.ruling(ChangeAction::Rename, Some(from), Some(to)) {
+                let act = SuggestedAct::Rename { to: new.into() };
+                // The owner agrees to the names, so the text can change until then.
+                let base = None;
+                let (path, text) = (old, "");
+                let card = Card {
+                    act,
+                    path,
+                    base,
+                    text,
+                };
+                if let Some(s) = self.answer_ruling(ruling, answer, card, who)? {
+                    return Ok(Outcome::Suggested(s));
                 }
+            }
+        }
+        let sidecar_move = if rnote_pdf::is_pdf_path(old) && rnote_pdf::is_pdf_path(new) {
+            let old_side = rnote_pdf::sidecar_path(old);
+            if self.exists_exact(&old_side)? {
+                let new_side = rnote_pdf::sidecar_path(new);
+                self.full(&old_side)?;
+                self.full(&new_side)?;
+                let side_case_only =
+                    old_side != new_side && old_side.to_lowercase() == new_side.to_lowercase();
+                if let Some(other) =
+                    self.clash(&new_side, side_case_only.then_some(old_side.as_str()))?
+                {
+                    return Err(Error::Conflict(format!(
+                        "{new_side}: {other} already exists"
+                    )));
+                }
+                Some((old_side, new_side))
             } else {
                 None
-            };
-            let mut stale = Vec::new();
-            let mut updates = Vec::new();
-            for u in self.link_updates(old, new)? {
-                let at = if u.0 == new { old } else { u.0.as_str() };
-                if who.allowed(&self.rules, at, Action::Edit)? {
-                    updates.push(u);
-                } else {
-                    stale.push(u.0);
-                }
             }
-            let group = self.history.new_group()?;
-            let mut notes = Vec::new();
-            for (path, before, after) in &updates {
-                notes.push(JournalNote {
-                    path: path.clone(),
-                    before: rnote_core::hash(before),
-                    after: self.keep(after)?,
-                });
+        } else {
+            None
+        };
+        let mut stale = Vec::new();
+        let mut updates = Vec::new();
+        let mut rulings = Vec::new();
+        for u in self.link_updates(old, new)? {
+            // The engine keeps the links of a hidden note whole; the agent does not hear of it.
+            if j.hides(&u.0) {
+                rulings.push((Some(Ruling::Allow), u));
+                continue;
             }
-            self.history.journal_begin(&Journal {
-                group,
-                old: old.to_string(),
-                new: new.to_string(),
-                notes,
-                state: JournalState::Running,
-            })?;
-            if let Err(e) = self.do_move(old, new, None, Some(group), who) {
+            let (before, after) = (j.file(&u.0, Some(&u.1)), j.file(&u.0, Some(&u.2)));
+            rulings.push((j.ruling(ChangeAction::Edit, Some(before), Some(after)), u));
+        }
+        j.settled()?;
+        for (ruling, u) in rulings {
+            match ruling {
+                Some(Ruling::Allow) => updates.push(u),
+                _ => stale.push(u.0),
+            }
+        }
+        let group = self.history.new_group()?;
+        let mut notes = Vec::new();
+        for (path, before, after) in &updates {
+            notes.push(JournalNote {
+                path: path.clone(),
+                before: rnote_core::hash(before),
+                after: self.keep(after)?,
+            });
+        }
+        self.history.journal_begin(&Journal {
+            group,
+            old: old.to_string(),
+            new: new.to_string(),
+            notes,
+            state: JournalState::Running,
+        })?;
+        let record = match self.do_move(old, new, judged, Some(group), who) {
+            Ok(record) => record,
+            Err(e) => {
                 // A move record still pending means the file may have moved;
                 // recovery settles it and then this journal.
                 let pending = self
@@ -219,35 +288,39 @@ impl Vault {
                 }
                 return Err(e);
             }
-            self.rename_suggestions(old, new);
-            if let Some((old_side, new_side)) = &sidecar_move {
-                self.do_move(old_side, new_side, None, Some(group), who)?;
-                self.rename_suggestions(old_side, new_side);
-            }
-            let mut r = Renamed {
-                group,
-                updated: Vec::new(),
-                stale,
-            };
-            for (path, before, after) in &updates {
-                match self.do_write(
-                    path,
-                    rnote_core::hash(before),
-                    after,
-                    false,
-                    Some(group),
-                    who,
-                ) {
-                    Ok(_) => r.updated.push(path.clone()),
-                    Err(Error::Conflict(_) | Error::NotFound(_)) => r.stale.push(path.clone()),
-                    Err(e) => return Err(e),
-                }
-            }
-            self.history.journal_set(group, JournalState::Done)?;
-            r
         };
-        let _ = self.prune();
-        Ok(out)
+        if let Answer::Given(s) = answer {
+            self.drop_suggestion(s.id);
+        }
+        self.rename_suggestions(old, new);
+        if let Some((old_side, new_side)) = &sidecar_move {
+            self.do_move(old_side, new_side, None, Some(group), who)?;
+            self.rename_suggestions(old_side, new_side);
+        }
+        let mut r = Renamed {
+            group,
+            record,
+            updated: Vec::new(),
+            stale,
+        };
+        for (path, before, after) in &updates {
+            match self.do_write(
+                path,
+                rnote_core::hash(before),
+                after,
+                false,
+                Some(group),
+                who,
+            ) {
+                Ok(_) => r.updated.push(path.clone()),
+                Err(Error::Conflict(_) | Error::NotFound(_)) => r.stale.push(path.clone()),
+                Err(e) => return Err(e),
+            }
+        }
+        self.history.journal_set(group, JournalState::Done)?;
+        r.updated.retain(|path| !j.hides(path));
+        r.stale.retain(|path| !j.hides(path));
+        Ok(Outcome::Applied(r))
     }
 
     /// Finishes or aborts each rename a crash left running. Runs after pending

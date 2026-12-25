@@ -344,6 +344,30 @@ fn highlight_json(h: &PdfHighlight) -> Value {
     })
 }
 
+/// The reply to `op`, which says so when the change waits for the owner.
+fn told(op: &Op, json: &str) -> String {
+    let changes = matches!(
+        op,
+        Op::Create { .. }
+            | Op::Write { .. }
+            | Op::Edit { .. }
+            | Op::Rename { .. }
+            | Op::Delete { .. }
+    );
+    if !changes {
+        return json.to_string();
+    }
+    match serde_json::from_str(json) {
+        Ok(Value::Object(mut out)) if out.contains_key("suggestion") => {
+            out.insert("status".into(), "pending_suggestion".into());
+            let note = "queued as a suggestion, not written to disk; wait for approval before dependent edits";
+            out.insert("note".into(), note.into());
+            Value::Object(out).to_string()
+        }
+        _ => json.to_string(),
+    }
+}
+
 fn finish_write_reply(
     r: CallToolResult,
     path: String,
@@ -356,16 +380,6 @@ fn finish_write_reply(
         return tool_error("engine: unexpected reply".into());
     };
     out.insert("path".into(), Value::String(path));
-    if out.contains_key("suggestion") {
-        out.insert("status".into(), Value::String("pending_suggestion".into()));
-        out.insert(
-            "note".into(),
-            Value::String(
-                "queued as a suggestion, not written to disk; wait for approval before dependent edits"
-                    .into(),
-            ),
-        );
-    }
     out.extend(extra);
     CallToolResult::success(vec![ContentBlock::text(Value::Object(out).to_string())])
 }
@@ -639,7 +653,7 @@ impl Server {
             };
             let client = conn.client.as_mut().expect("ready connected");
             return match client.call(Some(&vault), agent, &op).await {
-                Ok(json) => CallToolResult::success(vec![ContentBlock::text(json)]),
+                Ok(json) => CallToolResult::success(vec![ContentBlock::text(told(&op, json))]),
                 Err(CallError::Engine(e)) => {
                     let kind = serde_json::to_value(e.kind).unwrap_or_default();
                     tool_error(format!(
@@ -1339,7 +1353,9 @@ impl Server {
         self.run(a.vault, op, &ctx).await
     }
 
-    #[tool(description = "Rename or move a note and update every wiki link to it.")]
+    #[tool(
+        description = "Rename or move a note and update every wiki link to it. It waits for the owner unless a rule allows it."
+    )]
     async fn rename(
         &self,
         Parameters(a): Parameters<RenameArgs>,
@@ -1353,7 +1369,9 @@ impl Server {
         self.run(a.vault, op, &ctx).await
     }
 
-    #[tool(description = "Delete a note. History keeps its text for rollback.")]
+    #[tool(
+        description = "Delete a note. History keeps its text for rollback. It waits for the owner unless a rule allows it."
+    )]
     async fn delete(
         &self,
         Parameters(a): Parameters<DeleteArgs>,
@@ -1993,7 +2011,7 @@ impl Server {
 impl ServerHandler for Server {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build()).with_instructions(
-            "Notes in Markdown vaults. Read a note first: edit, write and delete need the hash that read returns.",
+            "Notes in Markdown vaults. Read a note first: edit, write and delete need the hash that read returns. The owner sets rules in the vault. A change that needs approval returns status pending_suggestion and is not on disk yet. A denied error says why, so change the text or stop.",
         )
     }
 

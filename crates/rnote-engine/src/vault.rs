@@ -249,7 +249,7 @@ mod tests {
             "a.md",
             "f/b.md",
             ".obsidian/x.json",
-            ".rnote/rules.toml",
+            ".rnote/config.ts",
             "f/.rnote-tmp-1",
             "p.pdf",
         ] {

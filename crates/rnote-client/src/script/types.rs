@@ -356,6 +356,64 @@ pub struct ExtManifest {
     /// The folders and names that need no script to run.
     #[serde(default)]
     pub settings: VaultConfig,
+    #[serde(default)]
+    pub rules: RuleList,
+}
+
+/// The rules of the config for agents. A `query` has the form of a query block.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuleList {
+    /// Folders and files that agents cannot see, with no `/` at the ends.
+    pub hide: Vec<String>,
+    pub allows: Vec<AllowRule>,
+    pub checks: Vec<String>,
+    pub guards: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AllowRule {
+    pub query: String,
+    pub actions: Vec<ChangeAction>,
+}
+
+/// What a change does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeAction {
+    Create,
+    Edit,
+    Rename,
+    Delete,
+}
+
+/// A change that an agent wants to make, for the rules to judge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proposal {
+    pub action: ChangeAction,
+    pub agent: String,
+    pub reason: Option<String>,
+    /// `None` for a create.
+    pub before: Option<ProposedFile>,
+    /// `None` for a delete.
+    pub after: Option<ProposedFile>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposedFile {
+    pub path: String,
+    /// `None` for a file that is not text.
+    pub text: Option<String>,
+}
+
+/// What the rules say about a [`Proposal`]. One `deny` stops it, else one `ask` needs the owner.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Verdict {
+    pub ask: Vec<String>,
+    pub deny: Vec<String>,
+    /// An `allow` covers it.
+    pub allowed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

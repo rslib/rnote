@@ -6,7 +6,9 @@ use rnote_core::plot::{Drawing, Plot, Slot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::types::{ExtError, ExtManifest, ExtUiCommand, PointerEvent, SurfaceKind};
+use super::types::{
+    ExtError, ExtManifest, ExtUiCommand, PointerEvent, Proposal, ProposedFile, SurfaceKind,
+};
 
 /// From the window to the scripts.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -81,6 +83,9 @@ pub enum Call {
         id: String,
         ms: f64,
     },
+    Judge(Proposal),
+    /// What the checks say about the note as it is.
+    Problems(ProposedFile),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -140,6 +145,8 @@ pub struct ScriptState {
     pub code: Option<Hash>,
     /// What went wrong in the last load.
     pub notice: Option<String>,
+    /// The last load failed, so `manifest` is not what the files say.
+    pub failed: bool,
 }
 
 /// What a canvas block did.

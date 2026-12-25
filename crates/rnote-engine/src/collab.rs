@@ -4,12 +4,12 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-use rnote_client::proto::{Event, Presence, Suggestion};
+use rnote_client::proto::{Event, Presence, SuggestedAct, Suggestion};
 use rnote_core::Hash;
 
 use crate::history::{Writer, now_ms};
-use crate::rules::Action;
-use crate::write::{Change, Vault, Who};
+use crate::rules::Judged;
+use crate::write::{Answer, Card, Change, Deleted, Outcome, Vault, Who};
 use crate::{Error, Result};
 
 /// Presence entries older than this are pruned on read.
@@ -55,11 +55,13 @@ pub fn edits_overlap_line(old: &str, new: &str, line: usize) -> bool {
 /// Fields needed to enqueue a new suggestion.
 #[derive(Debug, Clone)]
 pub struct NewSuggestion<'a> {
+    pub act: SuggestedAct,
     pub path: &'a str,
     pub base: &'a str,
     pub text: &'a str,
     pub agent: &'a str,
     pub reason: Option<&'a str>,
+    pub why: Vec<String>,
     pub time_ms: i64,
     pub held: bool,
 }
@@ -99,9 +101,13 @@ impl CollabState {
         let mut replaced_count = 0usize;
         let mut replaced_bytes = 0usize;
         let mut total_bytes = 0usize;
+        let replaces = |s: &Suggestion| {
+            let same_act = std::mem::discriminant(&s.act) == std::mem::discriminant(&new.act);
+            s.agent == new.agent && s.path == new.path && same_act
+        };
         for s in &self.suggestions {
             total_bytes += s.text.len();
-            if s.agent == new.agent && s.path == new.path {
+            if replaces(s) {
                 replaced_count += 1;
                 replaced_bytes += s.text.len();
             }
@@ -111,29 +117,25 @@ impl CollabState {
         if next_count > MAX_PENDING_SUGGESTIONS || next_bytes > MAX_TOTAL_SUGGESTION_BYTES {
             return Err(Error::Bad("too many pending suggestions".into()));
         }
-        self.suggestions
-            .retain(|s| !(s.agent == new.agent && s.path == new.path));
+        self.suggestions.retain(|s| !replaces(s));
         let id = self.next_id;
         self.next_id += 1;
         let path = new.path.to_string();
         let s = Suggestion {
             id,
+            act: new.act,
             path: path.clone(),
             base: new.base.to_string(),
             text: new.text.to_string(),
             agent: new.agent.to_string(),
             reason: new.reason.map(str::to_string),
+            why: new.why,
             time_ms: new.time_ms,
             held: new.held,
         };
         self.suggestions.push(s.clone());
         let list = self.suggestions_for(Some(&path));
         Ok((s, list))
-    }
-
-    pub fn restore_suggestion(&mut self, s: Suggestion) {
-        let pos = self.suggestions.partition_point(|x| x.id < s.id);
-        self.suggestions.insert(pos, s);
     }
 
     pub fn get_suggestion(&self, id: u64) -> Option<Suggestion> {
@@ -161,9 +163,12 @@ impl CollabState {
             return None;
         }
         self.suggestions
-            .retain(|s| !(s.path == to && moved_agents.iter().any(|a| a == &s.agent)));
+            .retain(|s| !(s.path == to && moved_agents.contains(&s.agent)));
         for s in &mut self.suggestions {
             if s.path == from {
+                // The owner saw the old name, so an answer to that card no longer counts.
+                s.id = self.next_id;
+                self.next_id += 1;
                 s.path = to.to_string();
             }
         }
@@ -255,6 +260,25 @@ impl CollabState {
     }
 }
 
+/// True when `s` names a path that agents cannot see.
+pub(crate) fn hides_card(rules: &crate::rules::RuleSet, s: &Suggestion) -> bool {
+    let to = match &s.act {
+        SuggestedAct::Rename { to } => Some(to),
+        _ => None,
+    };
+    std::iter::once(&s.path).chain(to).any(|p| rules.hides(p))
+}
+
+enum Applied {
+    Change(Change),
+    Delete(Deleted),
+}
+
+fn base_of(s: &Suggestion) -> Result<Hash> {
+    let base = s.base.parse();
+    base.map_err(|e: String| Error::Bad(format!("hash: {e}")))
+}
+
 impl Vault {
     pub(crate) fn lock_collab(&self) -> std::sync::MutexGuard<'_, CollabState> {
         self.collab.lock().unwrap_or_else(|e| e.into_inner())
@@ -267,29 +291,57 @@ impl Vault {
 
     pub(crate) fn queue_suggestion(
         &self,
-        path: &str,
-        base: Hash,
-        text: &str,
-        agent: &str,
-        reason: Option<&str>,
+        card: Card<'_>,
+        who: &Who,
+        why: Vec<String>,
         held: bool,
     ) -> Result<Suggestion> {
-        let base_hex = base.to_string();
+        let base = card.base.map(|base| base.to_string());
         let mut c = self.lock_collab();
         let (s, list) = c.push_suggestion(NewSuggestion {
-            path,
-            base: &base_hex,
-            text,
-            agent,
-            reason,
+            act: card.act,
+            path: card.path,
+            base: base.as_deref().unwrap_or_default(),
+            text: card.text,
+            agent: who.agent_name().unwrap_or_default(),
+            reason: who.reason.as_deref(),
+            why,
             time_ms: now_ms(),
             held,
         })?;
-        let _ = self.collab_events.send(Event::Suggestions {
-            path: path.to_string(),
-            suggestions: list,
-        });
+        self.tell_suggestions(card.path, list);
         Ok(s)
+    }
+
+    /// Shows the change of `old` as it is now, so the owner can answer again. The new ID keeps an
+    /// answer to the old one, such as a second click, from counting for it.
+    pub(crate) fn renew_suggestion(&self, old: &Suggestion, card: Card<'_>, why: Vec<String>) {
+        let mut c = self.lock_collab();
+        let id = c.next_id;
+        c.next_id += 1;
+        if let Some(s) = c.suggestions.iter_mut().find(|s| s.id == old.id) {
+            s.id = id;
+            s.base = card.base.map(|b| b.to_string()).unwrap_or_default();
+            s.text = card.text.into();
+            s.why = why;
+            s.held = false;
+        }
+        let list = c.suggestions_for(Some(&old.path));
+        self.tell_suggestions(&old.path, list);
+    }
+
+    pub(crate) fn drop_suggestion(&self, id: u64) {
+        let mut c = self.lock_collab();
+        if let Some((gone, list)) = c.remove_suggestion(id) {
+            self.tell_suggestions(&gone.path, list);
+        }
+    }
+
+    fn tell_suggestions(&self, path: &str, suggestions: Vec<Suggestion>) {
+        let path = path.to_string();
+        let _ = self
+            .collab_events
+            .send(Event::Suggestions { path, suggestions });
     }
 
     pub(crate) fn rename_suggestions(&self, from: &str, to: &str) {
@@ -336,21 +388,18 @@ impl Vault {
         let filter = who.read_filter(&self.rules)?;
         let mut list = self.lock_collab().suggestions_for(path);
         if let Some(f) = filter {
-            list.retain(|s| f.rule(&s.path, Action::Read) == crate::rules::Rule::Allow);
+            list.retain(|s| !hides_card(&f, s));
         }
         Ok(list)
     }
 
-    fn apply_suggestion(&self, s: &Suggestion) -> Result<(i64, Hash)> {
-        let base_hash: Hash = s
-            .base
-            .parse()
-            .map_err(|e: String| Error::Bad(format!("hash: {e}")))?;
+    fn apply_edit(&self, j: &mut Judged<'_>, s: &Suggestion, author: &Who) -> Result<Change> {
+        let base_hash = base_of(s)?;
         let cur = self
             .read_exact(&s.path)?
             .ok_or_else(|| Error::NotFound(s.path.clone()))?;
-        let (expect, bytes) = if cur.hash == base_hash {
-            (base_hash, s.text.as_bytes().to_vec())
+        let text = if cur.hash == base_hash {
+            s.text.clone()
         } else {
             let base_bytes = match self.store.get(&base_hash) {
                 Ok(b) => b,
@@ -362,61 +411,80 @@ impl Vault {
                 }
                 Err(e) => return Err(e.into()),
             };
-            let base_text = std::str::from_utf8(&base_bytes).map_err(|_| {
+            let not_text = |_| {
                 Error::Conflict(format!(
                     "{}: the note is not valid UTF-8; cannot rebase suggestion",
                     s.path
                 ))
-            })?;
-            let cur_text = std::str::from_utf8(&cur.bytes).map_err(|_| {
-                Error::Conflict(format!(
-                    "{}: the note is not valid UTF-8; cannot rebase suggestion",
-                    s.path
-                ))
-            })?;
-            let merged = crate::write::merge_three_way(base_text, cur_text, &s.text)
-                .map_err(|why| Error::Conflict(format!("{}: {why}", s.path)))?;
-            (cur.hash, merged.into_bytes())
+            };
+            let base_text = std::str::from_utf8(&base_bytes).map_err(not_text)?;
+            let cur_text = std::str::from_utf8(&cur.bytes).map_err(not_text)?;
+            crate::write::merge_three_way(base_text, cur_text, &s.text)
+                .map_err(|why| Error::Conflict(format!("{}: {why}", s.path)))?
         };
-        let author = Who::agent(&s.agent, s.reason.as_deref());
-        let record = self.do_write(&s.path, expect, &bytes, false, None, &author)?;
-        Ok((record, rnote_core::hash(&bytes)))
+        self.suggest_edit(j, &s.path, &cur, &text, author, Answer::Given(s))?;
+        let bytes = text.as_bytes();
+        let record = self.do_write(&s.path, cur.hash, bytes, false, None, author)?;
+        Ok(Change {
+            record,
+            hash: Some(rnote_core::hash(bytes)),
+        })
     }
 
-    /// App-only: applies a pending suggestion with the proposing agent's attribution.
+    fn apply_suggestion(
+        &self,
+        j: &mut Judged<'_>,
+        s: &Suggestion,
+        author: &Who,
+    ) -> Result<Applied> {
+        let answer = Answer::Given(s);
+        Ok(match &s.act {
+            SuggestedAct::Edit => Applied::Change(self.apply_edit(j, s, author)?),
+            SuggestedAct::Create => {
+                let text = s.text.as_bytes();
+                let done = self.create_locked(j, &s.path, text, author, answer)?;
+                Applied::Change(done.applied())
+            }
+            SuggestedAct::Rename { to } => {
+                let done = self.rename_locked(j, &s.path, to, author, answer)?;
+                Applied::Change(Change {
+                    record: done.applied().record,
+                    hash: None,
+                })
+            }
+            SuggestedAct::Delete => {
+                let done = self.delete_locked(j, &s.path, None, author, answer)?;
+                Applied::Delete(done.applied())
+            }
+        })
+    }
+
+    /// App-only: applies a pending suggestion with the proposing agent's attribution. The rules
+    /// judge it again, and only a reason that the suggestion does not show stops it.
     pub fn accept_suggestion(&self, id: u64, who: &Who) -> Result<Change> {
         if !matches!(who.writer, Writer::App) {
             return Err(Error::Denied("accept_suggestion".into()));
         }
-        let (record, hash) = {
+        let s = self.lock_collab().get_suggestion(id);
+        let s = s.ok_or_else(|| Error::NotFound(format!("suggestion {id}")))?;
+        let author = Who::agent(&s.agent, s.reason.as_deref());
+        let done = self.judged(&author, |j| {
             let _w = self.lock();
-            let s = {
-                let mut c = self.lock_collab();
-                let (s, _) = c
-                    .remove_suggestion(id)
-                    .ok_or_else(|| Error::NotFound(format!("suggestion {id}")))?;
-                s
-            };
-            let (record, hash) = match self.apply_suggestion(&s) {
-                Ok(res) => res,
-                Err(e) => {
-                    self.lock_collab().restore_suggestion(s);
-                    return Err(e);
-                }
-            };
-            let c = self.lock_collab();
-            let remaining = c.suggestions_for(Some(&s.path));
-            let _ = self.collab_events.send(Event::Suggestions {
-                path: s.path,
-                suggestions: remaining,
-            });
-            (record, hash)
+            let s = self.lock_collab().get_suggestion(id);
+            let s = s.ok_or_else(|| Error::NotFound(format!("suggestion {id}")))?;
+            let done = self.apply_suggestion(j, &s, &author)?;
+            // A delete drops it itself, and keeps it when the file could not go.
+            if matches!(done, Applied::Change(_)) {
+                self.drop_suggestion(id);
+            }
+            Ok(done)
+        })?;
+        let change = match done {
+            Applied::Change(change) => change,
+            Applied::Delete(done) => self.finish_delete(Outcome::Applied(done))?.applied(),
         };
         self.after_write();
-        Ok(Change {
-            record,
-            hash: Some(hash),
-        })
+        Ok(change)
     }
 
     /// App-only: drops a pending suggestion without writing to disk.
@@ -449,7 +517,7 @@ impl Vault {
         let filter = who.read_filter(&self.rules)?;
         let mut list = self.lock_collab().active_presence(now_ms());
         if let Some(f) = filter {
-            list.retain(|p| f.rule(&p.path, Action::Read) == crate::rules::Rule::Allow);
+            list.retain(|p| !f.hides(&p.path));
         }
         Ok(list)
     }
@@ -501,6 +569,8 @@ mod tests {
         let mut st = CollabState::new();
         let (s1, list1) = st
             .push_suggestion(NewSuggestion {
+                act: SuggestedAct::Edit,
+                why: Vec::new(),
                 path: "a.md",
                 base: "h1",
                 text: "t1",
@@ -512,6 +582,8 @@ mod tests {
             .unwrap();
         let (s2, list2) = st
             .push_suggestion(NewSuggestion {
+                act: SuggestedAct::Edit,
+                why: Vec::new(),
                 path: "a.md",
                 base: "h1",
                 text: "t2",
@@ -523,6 +595,8 @@ mod tests {
             .unwrap();
         let (s3, _) = st
             .push_suggestion(NewSuggestion {
+                act: SuggestedAct::Edit,
+                why: Vec::new(),
                 path: "b.md",
                 base: "h2",
                 text: "t3",
@@ -553,6 +627,8 @@ mod tests {
         let oversized = "x".repeat(MAX_SUGGESTION_BYTES + 1);
         assert!(matches!(
             st.push_suggestion(NewSuggestion {
+                act: SuggestedAct::Edit,
+                why: Vec::new(),
                 path: "a.md",
                 base: "h",
                 text: &oversized,
@@ -566,6 +642,8 @@ mod tests {
 
         let (s1, _) = st
             .push_suggestion(NewSuggestion {
+                act: SuggestedAct::Edit,
+                why: Vec::new(),
                 path: "a.md",
                 base: "h1",
                 text: "first",
@@ -577,6 +655,8 @@ mod tests {
             .unwrap();
         let (s2, list) = st
             .push_suggestion(NewSuggestion {
+                act: SuggestedAct::Edit,
+                why: Vec::new(),
                 path: "a.md",
                 base: "h2",
                 text: "second",
@@ -593,6 +673,8 @@ mod tests {
         for i in 1..MAX_PENDING_SUGGESTIONS {
             let path = format!("n{i}.md");
             st.push_suggestion(NewSuggestion {
+                act: SuggestedAct::Edit,
+                why: Vec::new(),
                 path: &path,
                 base: "h",
                 text: "ok",
@@ -604,17 +686,19 @@ mod tests {
             .unwrap();
         }
         assert!(matches!(
-            st.push_suggestion(NewSuggestion {
-                path: "overflow.md",
-                base: "h",
-                text: "ok",
-                agent: "bot",
-                reason: None,
-                time_ms: 4,
-                held: false,
-            }),
-            Err(Error::Bad(msg)) if msg.contains("too many pending suggestions")
-        ));
+                   st.push_suggestion(NewSuggestion {
+        act: SuggestedAct::Edit,
+        why: Vec::new(),
+                       path: "overflow.md",
+                       base: "h",
+                       text: "ok",
+                       agent: "bot",
+                       reason: None,
+                       time_ms: 4,
+                       held: false,
+                   }),
+                   Err(Error::Bad(msg)) if msg.contains("too many pending suggestions")
+               ));
 
         // 16 MiB total bytes cap across 17 suggestions of 1 MiB each.
         let mut st_bytes = CollabState::new();
@@ -623,6 +707,8 @@ mod tests {
             let path = format!("b{i}.md");
             st_bytes
                 .push_suggestion(NewSuggestion {
+                    act: SuggestedAct::Edit,
+                    why: Vec::new(),
                     path: &path,
                     base: "h",
                     text: &one_mib,
@@ -634,17 +720,19 @@ mod tests {
                 .unwrap();
         }
         assert!(matches!(
-            st_bytes.push_suggestion(NewSuggestion {
-                path: "b16.md",
-                base: "h",
-                text: "a",
-                agent: "bot",
-                reason: None,
-                time_ms: 2,
-                held: false,
-            }),
-            Err(Error::Bad(msg)) if msg.contains("too many pending suggestions")
-        ));
+                   st_bytes.push_suggestion(NewSuggestion {
+        act: SuggestedAct::Edit,
+        why: Vec::new(),
+                       path: "b16.md",
+                       base: "h",
+                       text: "a",
+                       agent: "bot",
+                       reason: None,
+                       time_ms: 2,
+                       held: false,
+                   }),
+                   Err(Error::Bad(msg)) if msg.contains("too many pending suggestions")
+               ));
     }
 
     #[test]
@@ -679,6 +767,8 @@ mod tests {
     fn rename_and_clear_path_update_suggestions() {
         let mut st = CollabState::new();
         st.push_suggestion(NewSuggestion {
+            act: SuggestedAct::Edit,
+            why: Vec::new(),
             path: "a.md",
             base: "h",
             text: "t",
@@ -740,7 +830,17 @@ mod tests {
 
         let missing_base = rnote_core::hash(b"missing base");
         let s = v
-            .queue_suggestion("n.md", missing_base, "prop\n", "bot", None, false)
+            .queue_suggestion(
+                Card {
+                    act: SuggestedAct::Edit,
+                    path: "n.md",
+                    base: Some(missing_base),
+                    text: "prop\n",
+                },
+                &Who::agent("bot", None),
+                Vec::new(),
+                false,
+            )
             .unwrap();
         assert!(matches!(rx.try_recv(), Ok(Event::Suggestions { .. })));
 

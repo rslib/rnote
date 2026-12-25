@@ -150,6 +150,32 @@ pub fn has_name(f: &File, name: &std::ffi::OsStr) -> bool {
     }
 }
 
+/// False when the disk has the folder `rel` of `root` under another spelling, as a disk that
+/// ignores case does. The part of `rel` that is not there yet has no other spelling.
+pub fn is_spelled(root: &Path, rel: &str) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let mut rel = rel;
+        loop {
+            if let Ok(dir) = File::open(root.join(rel)) {
+                let mut buf = [0u8; libc::PATH_MAX as usize];
+                let rc = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) };
+                let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                return rc != -1 && buf[..end].ends_with(format!("/{rel}").as_bytes());
+            }
+            match rel.rsplit_once('/') {
+                Some((up, _)) => rel = up,
+                None => return true,
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (root, rel);
+        true
+    }
+}
+
 /// The bytes of a file and its hard link count, from one open file.
 pub fn read_with_links(path: &Path) -> io::Result<(Vec<u8>, u64)> {
     let f = File::open(path)?;

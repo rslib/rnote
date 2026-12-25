@@ -217,15 +217,16 @@ async fn a_change_loads_and_a_broken_one_keeps_the_code_before_it() {
         (broken.load, &broken.manifest),
         (first.load, &first.manifest)
     );
+    assert_eq!((first.failed, broken.failed), (false, true));
     w.script.command("one", "").await.unwrap();
     // A window that opens later hears why, also after an answer that changes nothing.
     w.script.tell(ToScript::Trust { revoked: false });
     w.state(|s| s.notice.is_some()).await;
     let late = p.open().state(|_| true).await;
-    assert_eq!(late.notice, broken.notice);
+    assert_eq!((late.notice, late.failed), (broken.notice, true));
     write(p.vault.path(), "config.ts", &command("two", ""));
     let next = w.state(|s| s.load > first.load).await;
-    assert_eq!(next.notice, None);
+    assert_eq!((next.notice, next.failed), (None, false));
     w.script.command("two", "").await.unwrap();
     assert!(w.script.command("one", "").await.is_err());
 
@@ -250,6 +251,8 @@ async fn an_answer_taken_back_stops_scripts_that_cannot_be_read() {
     w.script.tell(ToScript::Trust { revoked: false });
     let stopped = w.state(|s| s.load > first.load).await;
     assert!(stopped.manifest.commands.is_empty());
+    // Agents must not take it for a vault with no rules.
+    assert!(stopped.failed || stopped.waiting.is_some());
     assert!(w.script.command("one", "").await.is_err());
 }
 
@@ -288,6 +291,8 @@ async fn an_answer_taken_back_does_not_wait_for_a_load() {
     let stopped = timeout(Duration::from_millis(500), w.state(|s| s.load > first.load)).await;
     let stopped = stopped.expect("the old scripts stop at once");
     assert!(stopped.manifest.commands.is_empty());
+    // Agents must not take it for a vault with no rules.
+    assert!(stopped.failed || stopped.waiting.is_some());
     // A slow window can get both changes as one state.
     let after = match stopped.waiting {
         Some(_) => stopped,

@@ -14,6 +14,7 @@ mod vault;
 mod watch;
 
 pub use canvas::CanvasRuntime;
+pub use discover::may_have_scripts;
 pub use host::{ExtHost, HostFuture, NoopHost};
 pub use rnote_client::script::*;
 pub use runtime::{EFFECT_BUNDLE, ExtRuntime, ModuleFiles, ModuleSource, RNOTE_DTS, RNOTE_SDK};

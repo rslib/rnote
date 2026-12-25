@@ -55,7 +55,8 @@ Each change goes to the vault's history, so you can roll it back.
 
 ## Learn more
 
-- [Connect an AI agent to a vault](docs/mcp.md): the tools, folder rules and history.
+- [Connect an AI agent to a vault](docs/mcp.md): the tools and the history.
+- [Set rules for the agents](docs/rules.md): what they may see and change, and what a note must be.
 - [Cite papers and keep a note for each one](docs/papers.md): `.bib` files, paper notes and PDF highlights.
 - [Draw a plot in a note](docs/canvas.md): charts, flamegraphs and your own plots in TypeScript.
 - [Keys in the app](docs/keys.md): every key and click the app knows.
