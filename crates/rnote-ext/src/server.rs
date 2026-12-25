@@ -297,6 +297,7 @@ impl Shared {
         let mut every = Vec::new();
         let mut failed = false;
         if !found.modules.is_empty() {
+            self.stamp_failed.store(false, Ordering::Relaxed);
             let old = lock(&self.loaded).runtime.as_ref().map(|r| r.0.clone());
             let loaded = async {
                 let runtime = match old {

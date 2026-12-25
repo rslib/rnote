@@ -6,10 +6,11 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use rnote_client::script::Saved;
+use rnote_core::Hash;
 use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use crate::write::{Outcome, Vault, Who};
+use crate::write::{Vault, Who};
 use crate::{Error, Result, vault};
 
 /// The app saves about 1 s after the last key, so a shorter pause would stamp while the owner
@@ -17,13 +18,17 @@ use crate::{Error, Result, vault};
 const PAUSE: Duration = Duration::from_secs(5);
 const REASON: &str = "stamp";
 
-struct Waiting {
+/// A note that waits for its stamps.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Waiting {
     due: Instant,
     /// The first save since the last stamp. Its record knows the text before.
-    first: i64,
+    pub(crate) first: i64,
+    /// The text of the last save. With another text on the disk, another writer had the last word.
+    last: Hash,
 }
 
-/// The notes that wait for their stamps.
+/// The notes that wait, by path. They change only under the lock of the vault.
 #[derive(Default)]
 pub(crate) struct Stamps {
     waiting: Mutex<HashMap<String, Waiting>>,
@@ -33,14 +38,6 @@ pub(crate) struct Stamps {
 impl Stamps {
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Waiting>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn saved(&self, path: &str, record: i64) {
-        let due = Instant::now() + PAUSE;
-        let mut waiting = self.lock();
-        let first = Waiting { due, first: record };
-        waiting.entry(path.into()).or_insert(first).due = due;
-        self.changed.notify_one();
     }
 
     /// The note or the folder `from` is now `to`.
@@ -54,7 +51,9 @@ impl Stamps {
             .filter_map(|path| Some((path.clone(), under(path)?)))
             .collect();
         for (old, new) in moved {
-            if let Some(of) = waiting.remove(&old) {
+            if let Some(of) = waiting.remove(&old)
+                && vault::is_note(&new)
+            {
                 waiting.insert(new, of);
             }
         }
@@ -72,46 +71,78 @@ impl Stamps {
         }
     }
 
-    pub(crate) fn due(&self) -> Vec<(String, i64)> {
+    /// The notes that are due. They wait on until `stamp_saved` ends with them.
+    pub(crate) fn due(&self) -> Vec<(String, Waiting)> {
         let now = Instant::now();
-        let due = self
-            .lock()
-            .extract_if(|_, w| w.due <= now)
-            .collect::<Vec<_>>();
-        due.into_iter().map(|(path, w)| (path, w.first)).collect()
+        let waiting = self.lock();
+        let due = waiting.iter().filter(|(_, w)| w.due <= now);
+        due.map(|(path, w)| (path.clone(), *w)).collect()
+    }
+
+    /// Ends the wait of `path`. False when it was saved again or moved since `of`.
+    fn end(&self, path: &str, of: &Waiting) -> bool {
+        let mut waiting = self.lock();
+        let same = waiting.get(path) == Some(of);
+        if same {
+            waiting.remove(path);
+        }
+        same
     }
 }
 
 impl Vault {
-    /// Notes a save of the owner. A write with a reason is no such save: it is a rollback, a
-    /// script or a stamp.
-    pub(crate) fn await_stamp(&self, rel: &str, who: &Who, done: &Outcome) {
-        if let Outcome::Applied(change) = done
-            && who.agent_name().is_none()
-            && who.reason.is_none()
-            && vault::is_note(rel)
-        {
-            self.stamps.saved(rel, change.record);
+    /// Notes a save of the owner, under the lock of the vault. A write with a reason is no such
+    /// save: it is a rollback, a script or a stamp.
+    pub(crate) fn await_stamp(&self, rel: &str, who: &Who, record: i64, last: Hash, new: bool) {
+        if who.agent_name().is_some() || who.reason.is_some() || !vault::is_note(rel) {
+            return;
+        }
+        let mut waiting = self.stamps.lock();
+        let old = waiting.get(rel).filter(|_| !new);
+        let now = Waiting {
+            due: Instant::now() + PAUSE,
+            first: old.map_or(record, |w| w.first),
+            last,
+        };
+        waiting.insert(rel.into(), now);
+        self.stamps.changed.notify_one();
+    }
+
+    /// Stamps `rel`, unless it changed since `of`.
+    pub(crate) fn stamp_saved(&self, rel: &str, of: &Waiting) -> Result<()> {
+        let stamped = self.stamped(rel, of);
+        let _w = self.lock();
+        if !self.stamps.end(rel, of) {
+            return Ok(());
+        }
+        let Some(new) = stamped? else { return Ok(()) };
+        let who = Who {
+            reason: Some(REASON.into()),
+            ..Who::app()
+        };
+        match self.do_write(rel, of.last, new.as_bytes(), true, None, &who) {
+            Ok(_) | Err(Error::Conflict(_) | Error::NotFound(_)) => Ok(()),
+            Err(e) => Err(e),
         }
     }
 
-    /// Stamps `rel`, which the owner saved first with the record `first`.
-    pub(crate) fn stamp_saved(&self, rel: &str, first: i64) -> Result<()> {
+    /// The text of `rel` with its stamps, or `None` when there is nothing to write.
+    fn stamped(&self, rel: &str, of: &Waiting) -> Result<Option<String>> {
         // The app shows why a config does not load or waits for its owner.
         let Some(stamper) = self.rules.now().ok().and_then(|r| r.stamper.clone()) else {
-            return Ok(());
+            return Ok(None);
         };
-        let Some(cur) = self.read_exact(rel)? else {
-            return Ok(());
+        let Some(cur) = self.read_exact(rel)?.filter(|cur| cur.hash == of.last) else {
+            return Ok(None);
         };
         let Ok(text) = String::from_utf8(cur.bytes) else {
-            return Ok(());
+            return Ok(None);
         };
-        let before = self.history.get(first)?.and_then(|r| r.parent);
+        let before = self.history.get(of.first)?.and_then(|r| r.parent);
         let before = before.map(|hash| self.store.get(&hash)).transpose()?;
         let before = before.map(|b| String::from_utf8_lossy(&b).into_owned());
         if before.as_ref() == Some(&text) {
-            return Ok(());
+            return Ok(None);
         }
         let saved = Saved {
             path: rel.into(),
@@ -120,24 +151,6 @@ impl Vault {
             agent: None,
         };
         // The script program tells the windows of a stamp that fails.
-        let Ok(Some(new)) = stamper(&saved) else {
-            return Ok(());
-        };
-        let who = Who {
-            reason: Some(REASON.into()),
-            ..Who::app()
-        };
-        let done = {
-            let _w = self.lock();
-            self.do_write(rel, cur.hash, new.as_bytes(), true, None, &who)
-        };
-        match done {
-            Ok(_) => self.after_write(),
-            // It changed while the script ran, so its stamps start from the new text.
-            Err(Error::Conflict(_)) => self.stamps.saved(rel, first),
-            Err(Error::NotFound(_)) => {}
-            Err(e) => return Err(e),
-        }
-        Ok(())
+        Ok(stamper(&saved).ok().flatten())
     }
 }

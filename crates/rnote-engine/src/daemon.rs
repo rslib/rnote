@@ -221,7 +221,6 @@ impl Engine {
                 _ = closed.wait_for(|closed| *closed) => return,
                 _ = s.vault.stamps.pause() => {}
             }
-            let due = s.vault.stamps.due();
             let Ok(guard) = s.enter(&self.stopping).await else {
                 return;
             };
@@ -231,15 +230,17 @@ impl Engine {
             let v = s.vault.clone();
             let done = blocking(move || {
                 let _guard = (guard, busy);
-                for (path, first) in due {
-                    if let Err(e) = v.stamp_saved(&path, first) {
+                for (path, of) in v.stamps.due() {
+                    if let Err(e) = v.stamp_saved(&path, &of) {
                         eprintln!("rnote-engine: stamp of {path}: {e}");
                     }
                 }
+                v.after_write();
                 Ok(())
             });
             if let Err(e) = done.await {
-                eprintln!("rnote-engine: stamps: {e}");
+                // The notes still wait, so another round would fail at once again.
+                return eprintln!("rnote-engine: stamps: {e}");
             }
             self.worked.notify_one();
         }

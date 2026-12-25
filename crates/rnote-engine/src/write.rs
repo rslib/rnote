@@ -650,9 +650,7 @@ impl Vault {
         lossy: bool,
         who: &Who,
     ) -> Result<Outcome> {
-        let done = self.write_inner(rel, base, text.as_bytes(), lossy, who, Answer::Later)?;
-        self.await_stamp(rel, who, &done);
-        Ok(done)
+        self.write_inner(rel, base, text.as_bytes(), lossy, who, Answer::Later)
     }
 
     /// Stops a change that a rule denies or asks about. It gives the suggestion when the
@@ -780,9 +778,11 @@ impl Vault {
                 }
             }
             let id = self.do_write(rel, base, &text, !lossy, None, who)?;
+            let hash = rnote_core::hash(&text);
+            self.await_stamp(rel, who, id, hash, false);
             Ok(Outcome::Applied(Change {
                 record: id,
-                hash: Some(rnote_core::hash(&text)),
+                hash: Some(hash),
             }))
         })?;
         self.after_write();
@@ -807,9 +807,7 @@ impl Vault {
         new: &str,
         who: &Who,
     ) -> Result<Outcome> {
-        let done = self.edit_inner(rel, base, old, new, who, Answer::Later)?;
-        self.await_stamp(rel, who, &done);
-        Ok(done)
+        self.edit_inner(rel, base, old, new, who, Answer::Later)
     }
 
     fn edit_inner(
@@ -856,9 +854,11 @@ impl Vault {
                 Outcome::Applied(text) => text,
             };
             let id = self.do_write(rel, cur.hash, text.as_bytes(), false, None, who)?;
+            let hash = rnote_core::hash(text.as_bytes());
+            self.await_stamp(rel, who, id, hash, false);
             Ok(Outcome::Applied(Change {
                 record: id,
-                hash: Some(rnote_core::hash(text.as_bytes())),
+                hash: Some(hash),
             }))
         })?;
         self.after_write();
@@ -871,9 +871,7 @@ impl Vault {
 
     /// Like `create`, and queues a `Suggestion` when a rule asks.
     pub fn create_or_suggest(&self, rel: &str, text: &str, who: &Who) -> Result<Outcome> {
-        let done = self.create_inner(rel, text.as_bytes(), who, Answer::Later)?;
-        self.await_stamp(rel, who, &done);
-        Ok(done)
+        self.create_inner(rel, text.as_bytes(), who, Answer::Later)
     }
 
     fn create_inner(
@@ -924,9 +922,12 @@ impl Vault {
                 return Ok(Outcome::Suggested(s));
             }
         }
+        let id = self.do_create(rel, &text, None, who)?;
+        let hash = rnote_core::hash(&text);
+        self.await_stamp(rel, who, id, hash, true);
         Ok(Outcome::Applied(Change {
-            record: self.do_create(rel, &text, None, who)?,
-            hash: Some(rnote_core::hash(&text)),
+            record: id,
+            hash: Some(hash),
         }))
     }
 

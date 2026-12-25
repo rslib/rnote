@@ -104,7 +104,9 @@ pub fn set_prop_at(text: &str, path: &[PropStep], value: PropNode) -> String {
 
 /// Sets each property of `props`, or takes it out for `None`. Fails when the front matter
 /// cannot take one.
-pub fn set_props(text: &str, props: Vec<(String, Option<PropNode>)>) -> Result<String, String> {
+pub fn set_props(text: &str, mut props: Vec<(String, Option<PropNode>)>) -> Result<String, String> {
+    // Without its last property the block goes, and then a set would read the body as one.
+    props.sort_by_key(|(_, value)| value.is_none());
     let mut text = text.to_string();
     for (key, value) in props {
         let now = parse_front_matter_tree(&text);
@@ -880,6 +882,14 @@ mod tests {
         assert_eq!(
             set("---\na: 1\n---\nBody\n", &[("a", None)]).unwrap(),
             "Body\n"
+        );
+        assert_eq!(
+            set(
+                "---\na: 1\n---\n---\nb: 1\n---\n",
+                &[("a", None), ("b", text("c"))]
+            )
+            .unwrap(),
+            "---\nb: c\n---\n---\nb: 1\n---\n"
         );
         assert!(set("---\na: [\n---\nBody\n", &[("a", text("b"))]).is_err());
         assert!(set("Body\n", &[(" ", text("c"))]).is_err());

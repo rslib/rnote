@@ -373,7 +373,7 @@ A `null` in what it returns takes a property out.
 |---|---|
 | Yours | Your text goes to the disk at once, and the properties follow 5 seconds after your last save |
 | Of an agent | The properties are in the same write, and the [rules](rules.md) see them |
-| Of another app or a script | Nothing |
+| Of another app or a script | Nothing, and it drops the properties that still wait for your save |
 | A stamp fails on your save | A notice says why, once until a stamp works again |
 | A stamp fails on the save of an agent | The agent's change is refused |
 
