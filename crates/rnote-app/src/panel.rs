@@ -103,13 +103,17 @@ pub struct OutgoingLink {
     pub target: String,
 }
 
-/// Extracts headings with 0-based line numbers from Markdown source. Lines end at `\n`
-/// alone, as in the editor's buffer.
-pub fn extract_outline(text: &str) -> Vec<OutlineItem> {
+/// The headings of a note with 0-based line numbers, and its outgoing links. Lines end at
+/// `\n` alone, as in the editor's buffer.
+fn outline_and_links(text: &str) -> (Vec<OutlineItem>, Vec<OutgoingLink>) {
+    let note = rnote_core::parse(text);
+    (outline(text, note.headings), outgoing(note.links))
+}
+
+fn outline(text: &str, headings: Vec<rnote_core::Heading>) -> Vec<OutlineItem> {
     let bytes = text.as_bytes();
     let (mut at, mut line) = (0, 0);
-    rnote_core::parse(text)
-        .headings
+    headings
         .into_iter()
         .map(|h| {
             let end = h.range.start.min(bytes.len());
@@ -127,11 +131,11 @@ pub fn extract_outline(text: &str) -> Vec<OutlineItem> {
         .collect()
 }
 
-/// Extracts unique wiki links in order of appearance, keeping any `#subpath`.
-pub fn extract_outgoing_links(text: &str) -> Vec<OutgoingLink> {
+/// Each wiki link once, in order of appearance, with any `#subpath`.
+fn outgoing(links: Vec<rnote_core::Link>) -> Vec<OutgoingLink> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for link in rnote_core::parse(text).links {
+    for link in links {
         let target = match link.subpath {
             Some(rnote_core::Subpath::Heading(h)) => format!("{}#{h}", link.target),
             Some(rnote_core::Subpath::Block(b)) => format!("{}#^{b}", link.target),
@@ -172,6 +176,8 @@ pub struct RightPanel {
     last_tree_rev: u64,
     last_recent_id: Option<i64>,
     parsed: Option<Parsed>,
+    /// The one parse of the open note that runs in the background.
+    parsing: Option<gpui_kit::Task<()>>,
     editor_sub: Option<(EntityId, Subscription)>,
     resolved: Option<Resolved>,
     _obs: Vec<Subscription>,
@@ -241,6 +247,7 @@ impl RightPanel {
             last_tree_rev,
             last_recent_id,
             parsed: None,
+            parsing: None,
             editor_sub: None,
             resolved: None,
             _obs: vec![vault_sub, ws_sub],
@@ -320,29 +327,60 @@ impl RightPanel {
         self.parsed.as_ref().map(|(p, _, g, ..)| (p.clone(), *g))
     }
 
-    /// Parses the active note when its path, editor instance, or edit stamp changed.
-    fn refresh_parsed(&mut self, cx: &App) {
+    /// Parses the active note when its path, editor instance, or edit stamp changed. After an
+    /// edit the old outline stays until a background parse ends, so a key never waits for it.
+    fn refresh_parsed(&mut self, cx: &mut Context<Self>) {
         let key = self
             .active_path(cx)
             .and_then(|_| self.workspace.read(cx).active_note_key(cx));
         let Some((path, ed_id, stamp)) = key else {
-            self.parsed = None;
+            (self.parsed, self.parsing) = (None, None);
             return;
         };
-        if matches!(&self.parsed, Some((p, id, g, ..)) if *p == path && *id == ed_id && *g == stamp)
-        {
-            return;
+        match &self.parsed {
+            Some((p, id, g, ..)) if *p == path && *id == ed_id => {
+                if *g == stamp || self.parsing.is_some() {
+                    return;
+                }
+                if let Some(ed) = self.workspace.read(cx).focused_editor() {
+                    let note = ed.read(cx).editor().buffer().clone();
+                    let parse = cx
+                        .background_executor()
+                        .spawn(async move { outline_and_links(&note.text()) });
+                    self.parsing = Some(cx.spawn(async move |this, cx| {
+                        let found = parse.await;
+                        this.update(cx, |this, cx| this.take_parsed(stamp, found, cx))
+                            .ok();
+                    }));
+                    return;
+                }
+            }
+            _ => self.parsing = None,
         }
         let text = self.workspace.read(cx).active_note_text(cx);
         self.parsed = text.map(|t| {
-            (
-                path,
-                ed_id,
-                stamp,
-                extract_outline(&t),
-                extract_outgoing_links(&t),
-            )
+            let (outline, links) = outline_and_links(&t);
+            (path, ed_id, stamp, outline, links)
         });
+    }
+
+    fn take_parsed(
+        &mut self,
+        stamp: u64,
+        found: (Vec<OutlineItem>, Vec<OutgoingLink>),
+        cx: &mut Context<Self>,
+    ) {
+        self.parsing = None;
+        let Some((_, _, at, outline, links)) = &mut self.parsed else {
+            return;
+        };
+        *at = stamp;
+        if (&*outline, &*links) != (&found.0, &found.1) {
+            (*outline, *links) = found;
+            cx.notify();
+        }
+        // The note can have newer edits, whose redraw found this parse running.
+        self.refresh_parsed(cx);
     }
 
     fn refresh_tags(&mut self, cx: &mut Context<Self>) {
@@ -1253,7 +1291,7 @@ Intro café — résumé 日本語
 ##### Heading 5
 ###### Heading 6
 ";
-        let items = extract_outline(doc);
+        let items = outline_and_links(doc).0;
         assert_eq!(
             items,
             vec![
@@ -1293,10 +1331,10 @@ Intro café — résumé 日本語
 
     #[test]
     fn extract_outline_handles_empty_and_multibyte_lines() {
-        assert!(extract_outline("").is_empty());
+        assert!(outline_and_links("").0.is_empty());
         let doc = "αβγ\nδ\n## Café\n";
         assert_eq!(
-            extract_outline(doc),
+            outline_and_links(doc).0,
             vec![OutlineItem {
                 level: 2,
                 text: "Café".into(),
@@ -1312,7 +1350,7 @@ See [[Note]] and [[Note#Heading]] and [[Note|Alias]].
 Also [[Other#^block]] and [[#Local]] and [[Note#Heading|Ignored dup]].
 ```\n[[CodeFence]]\n```
 ";
-        let links = extract_outgoing_links(doc);
+        let links = outline_and_links(doc).1;
         assert_eq!(
             links,
             vec![
@@ -1338,8 +1376,8 @@ Also [[Other#^block]] and [[#Local]] and [[Note#Heading|Ignored dup]].
 
     #[test]
     fn extract_outgoing_links_uses_alias_and_handles_empty() {
-        assert!(extract_outgoing_links("").is_empty());
-        let links = extract_outgoing_links("[[Note|Custom Label]] and [[Second#Sec|Sec Alias]]");
+        assert!(outline_and_links("").1.is_empty());
+        let links = outline_and_links("[[Note|Custom Label]] and [[Second#Sec|Sec Alias]]").1;
         assert_eq!(
             links,
             vec![
@@ -1364,14 +1402,14 @@ Also [[Other#^block]] and [[#Local]] and [[Note#Heading|Ignored dup]].
                 line,
             }]
         };
-        assert_eq!(extract_outline("a\r\nb\r\n# H\r\n"), heading(2));
-        assert_eq!(extract_outline("a\rb\n# H\n"), heading(1));
+        assert_eq!(outline_and_links("a\r\nb\r\n# H\r\n").0, heading(2));
+        assert_eq!(outline_and_links("a\rb\n# H\n").0, heading(1));
     }
 
     #[test]
     fn extract_outline_numbers_many_headings_in_one_pass() {
         let doc: String = (0..2000).map(|i| format!("# H{i}\n\ntext\n")).collect();
-        let items = extract_outline(&doc);
+        let items = outline_and_links(&doc).0;
         assert_eq!(items.len(), 2000);
         assert!(items.iter().enumerate().all(|(i, h)| h.line == i * 3));
     }

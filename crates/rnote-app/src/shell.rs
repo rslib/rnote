@@ -2732,6 +2732,19 @@ mod tests {
             "the heading shows with no other change"
         );
         assert_ne!(panel.read_with(cx, |p, _| p.parsed_key()).unwrap(), before);
+
+        // The second edit comes while the parse of the first one runs.
+        for _ in 0..2 {
+            view.update(cx, |e, cx| e.insert_at(0, "## More\n", cx));
+            cx.update_window(win.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        }
+        cx.run_until_parked();
+        draw(win, cx);
+        let stamp = view.read_with(cx, |e, _| e.edit_gen());
+        assert_eq!(panel.read_with(cx, |p, _| p.parsed_key()).unwrap().1, stamp);
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        assert!(vcx.debug_bounds("outline-item-3").is_some());
     }
 
     #[gpui_kit::test]
