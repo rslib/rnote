@@ -1,5 +1,6 @@
 //! How the settings look.
 
+use gpui_kit::component::input::{Search, Undo};
 use gpui_kit::component::{Icon, IconName, h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -715,6 +716,10 @@ impl Render for SettingsView {
             .key_context("Settings")
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(Self::on_key))
+            .on_action(cx.listener(|this, _: &Search, window, cx| this.focus_search(window, cx)))
+            .when(self.takes_undo(window, cx) && self.can_undo(), |d| {
+                d.on_action(cx.listener(|this, _: &Undo, window, cx| this.undo(window, cx)))
+            })
             .debug_selector(|| "settings".into())
             .relative()
             .size_full()

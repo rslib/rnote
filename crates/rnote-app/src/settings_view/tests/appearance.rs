@@ -1,5 +1,6 @@
 //! The Appearance page.
 
+use gpui_kit::component::input::{Search, Undo};
 use gpui_kit::{ClipboardItem, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, point};
 use rnote_client::script::theme::{ColorName, FontName, Part};
 use serde_json::{Value, json};
@@ -214,6 +215,34 @@ fn a_theme_drops_the_own_colors_and_one_undo_brings_them_back(cx: &mut TestAppCo
         config(&d).contains("theme({ textSize: 20 })"),
         "the default needs no text"
     );
+}
+
+#[gpui_kit::test]
+fn the_edit_menu_undoes_a_color_and_finds_a_setting(cx: &mut TestAppContext) {
+    let (d, view) = open_look("", "", cx);
+    let menu = |action: &dyn gpui_kit::Action, cx: &mut TestAppContext| {
+        let action = action.boxed_clone();
+        d.w.update(cx, |_, window, cx| {
+            let can = window.is_action_available(&*action, cx);
+            window.dispatch_action(action, cx);
+            can
+        })
+        .unwrap()
+    };
+    focus_pane(&d, &view, cx);
+    assert!(!menu(&Undo, cx), "nothing to undo");
+    type_hex(&d, &view, ColorName::Accent, "#1b6ca8", cx);
+    written(&d, &view, cx);
+    keys(d.w, "down", cx);
+    focus_pane(&d, &view, cx);
+    assert!(menu(&Undo, cx));
+    written(&d, &view, cx);
+    assert_eq!(part(&view, "accent", cx), "#d64545");
+    assert!(menu(&Search, cx));
+    cx.run_until_parked();
+    let typing =
+        d.w.update(cx, |_, window, cx| view.read(cx).typing(window, cx));
+    assert!(typing.unwrap(), "the search has the keyboard");
 }
 
 #[gpui_kit::test]

@@ -84,7 +84,8 @@ pub(crate) use pdfs::{find_highlight, resolve_vault_pdf};
 use props::{PropEdit, PropTree, TitleRename};
 use rnote_client::script::theme::ThemeValues;
 use rnote_client::script::{
-    ConfigHashes, ExtError, ExtManifest, ExtUiCommand, Script, WorkspaceAction, validate_vault_path,
+    ConfigHashes, ExtError, ExtManifest, ExtUiCommand, KeyBindingSpec, Script, WorkspaceAction,
+    validate_vault_path,
 };
 use rnote_client::trust::{CodeTrust, TrustStore};
 use rnote_core::{TemplateContext, VaultConfig};
@@ -902,6 +903,16 @@ impl Workspace {
         }
     }
 
+    /// What a second window on a vault opens. The windows share the passwords, so a secret
+    /// note would open there in plain text.
+    pub fn open_first_plain(&mut self, cx: &mut Context<Self>) {
+        let v = self.vault.read(cx);
+        let first = v.first_note().filter(|p| !rnote_core::is_sealed_path(p));
+        if let Some(p) = first.or_else(|| v.first_plain_note()) {
+            self.open_note(&p, cx);
+        }
+    }
+
     /// Opens `path` in the focused pane; a highlights sidecar opens its PDF.
     pub fn open_note(&mut self, path: &str, cx: &mut Context<Self>) {
         let path = &shown_path(path);
@@ -1572,6 +1583,34 @@ impl Workspace {
         self.remember_current(cx);
     }
 
+    pub fn can_walk(&self, way: Walk) -> bool {
+        self.history.can_walk(self.layout.focused, way)
+    }
+
+    pub fn pane_count(&self) -> usize {
+        self.layout.panes.len()
+    }
+
+    /// The pane that has the keyboard.
+    pub fn focused_pane(&self) -> PaneId {
+        self.layout.focused
+    }
+
+    /// How many tabs the focused pane has.
+    pub fn tab_count(&self) -> usize {
+        self.layout.focused_pane().tabs.len()
+    }
+
+    /// Shows the next or the previous tab of the focused pane, round the ends.
+    pub fn step_tab(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let pane = self.layout.focused_pane();
+        let (id, count) = (pane.id, pane.tabs.len());
+        if count > 0 {
+            let step = if forward { 1 } else { count - 1 };
+            self.focus_tab(id, (pane.active + step) % count, cx);
+        }
+    }
+
     pub fn select_tab(&mut self, n: usize, cx: &mut Context<Self>) {
         self.focus_note = true;
         self.layout.select_tab(n);
@@ -1692,6 +1731,11 @@ impl Workspace {
     /// The names of the `command`s.
     pub fn ext_commands(&self) -> &[String] {
         &self.ext_manifest.commands
+    }
+
+    /// The keys that the scripts set.
+    pub fn ext_keys(&self) -> &[KeyBindingSpec] {
+        &self.ext_manifest.keys
     }
 
     /// The question about the vault's scripts, until the user answers it.

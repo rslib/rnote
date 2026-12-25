@@ -73,6 +73,8 @@ pub struct Command {
     pub name: SharedString,
     /// The key as the user reads it, such as "Cmd+\\".
     pub key_hint: SharedString,
+    /// Other words that find it.
+    pub words: SharedString,
     pub action: Box<dyn Action>,
 }
 
@@ -253,20 +255,19 @@ impl Finder {
         self.selected = 0;
         self.search_task = None;
         self.hits.clear();
-        let names: Vec<&str> = self.commands.iter().map(|c| c.name.as_ref()).collect();
         if self.mode == Mode::Templates {
             self.cmds.clear();
             (self.notes, self.note_total) = self.ranker.notes(&self.paths, &query, NOTE_LIMIT);
         } else if let Some(rest) = query.strip_prefix('>') {
             self.notes.clear();
             self.note_total = 0;
-            self.cmds = self.ranker.names(&names, rest);
+            self.cmds = self.rank_commands(rest);
         } else {
             (self.notes, self.note_total) = self.ranker.notes(&self.paths, &query, NOTE_LIMIT);
             if query.trim().is_empty() {
                 self.cmds.clear();
             } else {
-                self.cmds = self.ranker.names(&names, &query);
+                self.cmds = self.rank_commands(&query);
                 self.cmds.truncate(MIXED_COMMANDS);
                 self.search_task = Some(self.search(query.clone(), started, cx));
             }
@@ -274,6 +275,17 @@ impl Finder {
         self.query = query;
         self.set_status(started.elapsed());
         self.after_select(cx);
+    }
+
+    /// The commands that match `query` by name, then the ones that match by their words.
+    fn rank_commands(&mut self, query: &str) -> Vec<usize> {
+        let names: Vec<&str> = self.commands.iter().map(|c| c.name.as_ref()).collect();
+        let words: Vec<&str> = self.commands.iter().map(|c| c.words.as_ref()).collect();
+        let mut found = self.ranker.names(&names, query);
+        let more = self.ranker.names(&words, query);
+        let more: Vec<usize> = more.into_iter().filter(|i| !found.contains(i)).collect();
+        found.extend(more);
+        found
     }
 
     fn set_status(&mut self, took: Duration) {

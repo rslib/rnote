@@ -37,8 +37,9 @@ impl Paths {
         (0..self.len()).map(|i| &self[i])
     }
 
+    /// The list must be sorted by bytes, as the engine lists it.
     pub fn contains(&self, path: &str) -> bool {
-        self.iter().any(|p| p == path)
+        self.find(path).is_some()
     }
 
     pub fn push(&mut self, path: &str) {
@@ -314,9 +315,9 @@ mod tests {
 
     #[test]
     fn keeps_each_path_and_its_order() {
-        let ps = p(&["b.md", "", "d/a.md"]);
+        let ps = p(&["", "b.md", "d/a.md"]);
         assert_eq!(ps.len(), 3);
-        assert_eq!(ps.iter().collect::<Vec<_>>(), ["b.md", "", "d/a.md"]);
+        assert_eq!(ps.iter().collect::<Vec<_>>(), ["", "b.md", "d/a.md"]);
         assert_eq!(&ps[2], "d/a.md");
         assert_eq!(ps.get(3), None);
         assert!(ps.contains("d/a.md") && !ps.contains("d/a"));

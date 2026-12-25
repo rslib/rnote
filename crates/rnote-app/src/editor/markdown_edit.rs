@@ -34,17 +34,17 @@ pub struct Trigger {
     pub query: String,
 }
 
-enum PrefixKind<'a> {
+pub enum PrefixKind<'a> {
     Task { bullet: u8 },
     Bullet { bullet: u8 },
     Ordered { next: u64 },
     Quote { prefix: &'a str },
 }
 
-struct LinePrefix<'a> {
+pub struct LinePrefix<'a> {
     indent: &'a str,
-    len: usize,
-    kind: PrefixKind<'a>,
+    pub len: usize,
+    pub kind: PrefixKind<'a>,
 }
 
 fn split_indent(line: &str) -> (&str, &str) {
@@ -55,7 +55,7 @@ fn split_indent(line: &str) -> (&str, &str) {
     (&line[..indent_len], &line[indent_len..])
 }
 
-fn parse_line_prefix(line: &str) -> Option<LinePrefix<'_>> {
+pub fn parse_line_prefix(line: &str) -> Option<LinePrefix<'_>> {
     let (indent, rest) = split_indent(line);
     let rb = rest.as_bytes();
 

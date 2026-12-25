@@ -17,14 +17,10 @@ use gpui_kit::{
 };
 
 use crate::actions::{
-    self, AllowVaultCode, ApplyHeldEdit, CloseTab, CopyPaperPdf, FocusDown, FocusEditor, FocusLeft,
-    FocusRight, FocusRightPanel, FocusSidebar, FocusUp, GoBack, GoForward, ImportBoard,
-    InsertTemplate, MoveTabToWindow, NewBoard, NewNote, OpenDailyNote, OpenExtPane, OpenFinder,
-    OpenGraph, OpenHistory, OpenRecent, OpenSearch, OpenTasks, OpenVault, OpenVaultConfig,
-    RefreshPaperNotes, ReloadExtensions, RevokeVaultCode, RunExtCommand, SelectTab, SplitDown,
-    SplitRight, ToggleBottomPanel, ToggleRightPanel, ToggleSettings, ToggleSidebar,
-    ToggleSourceMode, ToggleVaultRail, TrustVaultNetwork, UntrustVaultNetwork,
+    self, FocusEditor, FocusRightPanel, FocusSidebar, ImportBoard, InsertTemplate, MoveTabToWindow,
+    OpenExtPane, OpenRecent, OpenSearch, OpenVault, RunExtCommand, ToggleSettings,
 };
+use crate::commands::{self, When};
 use crate::finder::{Command, Finder, FinderEvent};
 use crate::fonts::tabular;
 use crate::graph_view::GRAPH_PATH;
@@ -41,7 +37,12 @@ use crate::theme::{self, Color, Look, Skin, fill, tint, window_font};
 use crate::vault::{self, EngineHandle, Vault};
 use crate::workspace::layout::{Axis, Dir, Layout, PANE_MIN_W};
 use crate::workspace::{Draft, EdKey, Walk, Workspace, WorkspaceEvent, sidebar_beside};
-use rnote_client::script::{PaneSpec, PanelSide, StatusAlign};
+use rnote_client::script::{KeyBindingSpec, PaneSpec, PanelSide, StatusAlign};
+
+mod run;
+
+pub use run::on_actions;
+use run::templates;
 
 const DRAWER_H: f32 = 220.0;
 const STATUS_H: f32 = 24.0;
@@ -87,6 +88,8 @@ pub struct Shell {
     vault_rail_override: Option<bool>,
     /// The note open when the overlay opened: picking another one closes it.
     overlay_note: Option<String>,
+    /// The template files of the vault, for the File menu.
+    templates: Vec<String>,
     /// The window's place on its display, kept for the next start.
     bounds: Bounds<Pixels>,
     /// The uuid of the window's display.
@@ -138,6 +141,28 @@ fn window_options(
             WindowKind::Normal
         },
         ..Default::default()
+    }
+}
+
+/// The size of a window that no other one gives a size.
+pub const FRESH_SIZE: (f32, f32) = (1280.0, 820.0);
+
+/// A window of `size` in the middle of the main display.
+pub fn fresh_bounds((w, h): (f32, f32), cx: &App) -> Bounds<Pixels> {
+    Bounds::centered(None, size(px(w), px(h)), cx)
+}
+
+/// Asks for the folder of a vault. None when the user cancels.
+fn ask_vault(cx: &App) -> impl Future<Output = Option<String>> + use<> {
+    let picked = cx.prompt_for_paths(PathPromptOptions {
+        files: false,
+        directories: true,
+        multiple: false,
+        prompt: Some("Open".into()),
+    });
+    async move {
+        let paths = picked.await.ok()?.ok()??;
+        Some(paths.first()?.to_string_lossy().into_owned())
     }
 }
 
@@ -713,6 +738,63 @@ async fn settle(cx: &mut AsyncApp, edits: impl Fn(&App) -> (bool, bool)) -> bool
     }
 }
 
+/// True when the window can close now. Else its edits save first, and then it closes.
+fn may_close(me: &WeakEntity<Shell>, window: &mut Window, cx: &mut App) -> bool {
+    let Some(shell) = me.upgrade() else {
+        return true;
+    };
+    if shell.read(cx).close.busy {
+        return false;
+    }
+    shell.update(cx, |s, cx| s.save_settings(window, cx));
+    if shell.read(cx).was_refused(cx) {
+        return false;
+    }
+    shell.update(cx, |s, cx| s.with_workspace(cx, Workspace::lock_window));
+    if !shell.read(cx).has_drafts(cx) {
+        save_closing(&shell, cx);
+        return true;
+    }
+    let warned = shell.update(cx, |s, cx| {
+        s.close.busy = true;
+        s.flush(cx);
+        s.close.warned.clone()
+    });
+    let win = window.window_handle();
+    let me = me.clone();
+    cx.spawn(async move |cx| {
+        let saved = settle(cx, |cx| edits_in(std::slice::from_ref(&me), cx)).await;
+        let left = cx.update(|cx| drafts_in(std::slice::from_ref(&me), cx));
+        let refused = me.update(cx, |s, cx| {
+            let refused = s.was_refused(cx);
+            s.close.busy &= !refused;
+            refused
+        });
+        if refused.unwrap_or(false) {
+            return;
+        }
+        if saved || warned_of(&left, warned.as_ref()) {
+            cx.update(|cx| {
+                if let Some(s) = me.upgrade() {
+                    save_closing(&s, cx);
+                }
+            });
+            win.update(cx, |_, window, _| window.remove_window()).ok();
+        } else {
+            me.update(cx, |s, cx| {
+                s.close = Attempt {
+                    warned: Some(left.iter().map(|d| d.id).collect()),
+                    busy: false,
+                };
+                s.warn_unsaved("Close the window again to close without them.", cx);
+            })
+            .ok();
+        }
+    })
+    .detach();
+    false
+}
+
 impl Focusable for Shell {
     fn focus_handle(&self, _: &gpui_kit::App) -> FocusHandle {
         self.focus.clone()
@@ -730,9 +812,15 @@ impl Shell {
             theme::window_appearance_changed(window.appearance(), cx);
         });
         theme::window_appearance_changed(window.appearance(), cx);
-        let moved = cx.observe_window_bounds(window, |this, window, cx| {
+        let mut shown = None;
+        let moved = cx.observe_window_bounds(window, move |this, window, cx| {
             this.bounds = window.bounds();
             this.display = display_uuid(window, cx);
+            let now = Some((window.is_fullscreen(), this.shows_sidebar(window, cx)));
+            if shown != now {
+                shown = now;
+                this.sync_menus(window, cx);
+            }
         });
         // macOS tells of a new display apart from the move, in either order.
         let moved_screen = cx.observe_window_display(window, |this, window, cx| {
@@ -744,11 +832,7 @@ impl Shell {
                 let vault = this.vault_root(cx);
                 theme::bring_to_front(cx, vault);
                 this.with_workspace(cx, Workspace::secret_focus);
-                let enabled = this
-                    .open
-                    .as_ref()
-                    .is_some_and(|o| o.vault.read(cx).config.lock_after_ms.is_some());
-                actions::set_menus(&cx.global::<Saved>().app.clone(), enabled, cx);
+                this.sync_menus(window, cx);
             }
             if !window.is_window_active()
                 && let Some(ws) = this.workspace().cloned()
@@ -760,61 +844,7 @@ impl Shell {
         let shells = &mut cx.default_global::<Shells>().0;
         shells.retain(|s| s.upgrade().is_some());
         shells.push(me.clone());
-        window.on_window_should_close(cx, move |window, cx| {
-            let Some(shell) = me.upgrade() else {
-                return true;
-            };
-            if shell.read(cx).close.busy {
-                return false;
-            }
-            shell.update(cx, |s, cx| s.save_settings(window, cx));
-            if shell.read(cx).was_refused(cx) {
-                return false;
-            }
-            shell.update(cx, |s, cx| s.with_workspace(cx, Workspace::lock_window));
-            if !shell.read(cx).has_drafts(cx) {
-                save_closing(&shell, cx);
-                return true;
-            }
-            let warned = shell.update(cx, |s, cx| {
-                s.close.busy = true;
-                s.flush(cx);
-                s.close.warned.clone()
-            });
-            let win = window.window_handle();
-            let me = me.clone();
-            cx.spawn(async move |cx| {
-                let saved = settle(cx, |cx| edits_in(std::slice::from_ref(&me), cx)).await;
-                let left = cx.update(|cx| drafts_in(std::slice::from_ref(&me), cx));
-                let refused = me.update(cx, |s, cx| {
-                    let refused = s.was_refused(cx);
-                    s.close.busy &= !refused;
-                    refused
-                });
-                if refused.unwrap_or(false) {
-                    return;
-                }
-                if saved || warned_of(&left, warned.as_ref()) {
-                    cx.update(|cx| {
-                        if let Some(s) = me.upgrade() {
-                            save_closing(&s, cx);
-                        }
-                    });
-                    win.update(cx, |_, window, _| window.remove_window()).ok();
-                } else {
-                    me.update(cx, |s, cx| {
-                        s.close = Attempt {
-                            warned: Some(left.iter().map(|d| d.id).collect()),
-                            busy: false,
-                        };
-                        s.warn_unsaved("Close the window again to close without them.", cx);
-                    })
-                    .ok();
-                }
-            })
-            .detach();
-            false
-        });
+        window.on_window_should_close(cx, move |window, cx| may_close(&me, window, cx));
         let mut shell = Shell {
             open: None,
             finder: None,
@@ -830,6 +860,7 @@ impl Shell {
             overlay: false,
             vault_rail_override: None,
             overlay_note: None,
+            templates: Vec::new(),
             bounds: window.bounds(),
             display: display_uuid(window, cx),
             _appearance: appearance,
@@ -988,7 +1019,7 @@ impl Shell {
                 // The vault's first tree came before this window; the main one keeps its layout.
                 w.update(cx, |w, cx| match note {
                     Some(note) => w.open_note(&note, cx),
-                    None if !w.is_main(cx) => w.open_first(cx),
+                    None if !w.is_main(cx) => w.open_first_plain(cx),
                     None => {}
                 });
                 w
@@ -998,28 +1029,39 @@ impl Shell {
         let vault = workspace.read(cx).vault().clone();
         vault.update(cx, |v, cx| v.touch_recent(cx));
         let sidebar = cx.new(|cx| Sidebar::new(vault.clone(), workspace.clone(), cx));
-        let mut enabled = vault.read(cx).config.lock_after_ms.is_some();
-        let title = cx.observe_in(&vault, window, move |_, v, window, cx| {
-            let now = v.read(cx).config.lock_after_ms.is_some();
-            if now != enabled && window.is_window_active() {
-                actions::set_menus(&cx.global::<Saved>().app.clone(), now, cx);
+        let mut files = None;
+        let title = cx.observe_in(&vault, window, move |this, v, window, cx| {
+            let now = v.read(cx);
+            window.set_window_title(&now.title());
+            let dir = &now.config.templates_dir;
+            if files
+                .as_ref()
+                .is_none_or(|(rev, was)| *rev != now.tree_rev || was != dir)
+            {
+                files = Some((now.tree_rev, dir.clone()));
+                this.templates = templates(now);
+                this.sync_menus(window, cx);
             }
-            enabled = now;
-            window.set_window_title(&v.read(cx).title());
         });
-        let note = cx.observe_in(&workspace, window, |this, w, _, cx| {
-            let now = w.read(cx).current().map(str::to_string);
-            if this.overlay && now != this.overlay_note {
+        let (mut shown, mut pane) = (None, workspace.read(cx).focused_pane());
+        let note = cx.observe_in(&workspace, window, move |this, w, window, cx| {
+            let w = w.read(cx);
+            let now = w.current();
+            if now == shown.as_deref() && w.focused_pane() == pane {
+                return;
+            }
+            (shown, pane) = (now.map(str::to_string), w.focused_pane());
+            if this.overlay && shown != this.overlay_note {
                 this.overlay = false;
                 cx.notify();
             }
+            this.sync_menus(window, cx);
         });
         let reveal = cx.subscribe_in(&workspace, window, Self::on_workspace_event);
         let right_panel = cx.new(|cx| RightPanel::new(vault.clone(), workspace.clone(), cx));
         let panel_events = cx.subscribe_in(&right_panel, window, Self::on_panel_event);
         window.set_window_title(&vault.read(cx).title());
-        let app = cx.global::<Saved>().app.clone();
-        actions::set_menus(&app, enabled, cx);
+        self.templates = templates(vault.read(cx));
         crate::shot::start(vault.clone(), workspace.clone(), cx);
         self.open = Some(Open {
             vault,
@@ -1182,14 +1224,18 @@ impl Shell {
 
     fn sync_panel_state(&self, window: &Window, cx: &mut Context<Self>) {
         if let Some(o) = &self.open {
-            let avail_w = window.viewport_size().width.as_f32() - self.vault_rail_width(cx);
-            let docked = sidebar_beside(avail_w, o.workspace.read(cx).sidebar_hidden());
-            let sidebar_open = docked || self.overlay;
+            let sidebar_open = self.shows_sidebar(window, cx);
             let right_panel_open = self.right_panel_open;
             o.workspace.update(cx, |w, _| {
                 w.set_panel_state(sidebar_open, right_panel_open);
             });
         }
+        self.sync_menus(window, cx);
+    }
+
+    fn shows_sidebar(&self, window: &Window, cx: &App) -> bool {
+        let avail_w = window.viewport_size().width.as_f32() - self.vault_rail_width(cx);
+        self.overlay || sidebar_beside(avail_w, self.sidebar_hidden(cx))
     }
 
     /// True when the user hid the sidebar of this window on a wide window.
@@ -1531,57 +1577,12 @@ impl Shell {
         let paths = std::sync::Arc::new(v.files.without_folder(&v.config.attachments_dir));
         let call = self.engine_call(cx);
         let ws = o.workspace.read(cx);
-        let mut commands = commands(ws.current().is_some(), ws.ext_commands());
+        let mut commands = listed(|when| self.can(when, cx), ws.ext_commands());
         if self.settings.is_some() {
             commands.retain(|c| !c.action.partial_eq(&ToggleSettings));
         }
-        if v.config.lock_after_ms.is_some() {
-            commands.push(Command {
-                name: "Change main password".into(),
-                key_hint: "".into(),
-                action: Box::new(actions::ChangeMainPassword),
-            });
-            commands.insert(
-                1,
-                Command {
-                    name: "New secret note".into(),
-                    key_hint: "".into(),
-                    action: Box::new(actions::NewSecretNote),
-                },
-            );
-        }
-        if v.config.lock_after_ms.is_some()
-            && ws
-                .current()
-                .is_some_and(|p| crate::workspace::is_note_path(p) || ws.is_unlocked(p))
-        {
-            commands.push(Command {
-                name: "Make secret".into(),
-                key_hint: "".into(),
-                action: Box::new(actions::MakeSecret),
-            });
-            commands.push(Command {
-                name: if ws.current().is_some_and(rnote_core::is_sealed_path) {
-                    "Change note password"
-                } else {
-                    "Encrypt note"
-                }
-                .into(),
-                key_hint: "".into(),
-                action: Box::new(actions::NotePassword),
-            });
-        }
-        if v.can_lock(cx) {
-            commands.push(Command {
-                name: "Lock secret notes".into(),
-                key_hint: "".into(),
-                action: Box::new(actions::LockSecretNotes),
-            });
-        }
-        commands.extend(surface_commands(
-            ws.ext_pane_specs(),
-            !ws.ext_panels(PanelSide::Bottom).is_empty(),
-        ));
+        hint_set_keys(&mut commands, ws.ext_keys(), cx);
+        commands.extend(pane_commands(ws.ext_pane_specs()));
         let finder = cx.new(|cx| Finder::new(paths, commands, call, window, cx));
         self.show_finder(finder, window, cx);
     }
@@ -1744,17 +1745,9 @@ impl Shell {
 
     fn on_open_vault(&mut self, _: &OpenVault, window: &mut Window, cx: &mut Context<Self>) {
         self.show_notes(window, cx);
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Open".into()),
-        });
+        let picked = ask_vault(cx);
         cx.spawn_in(window, async move |this, cx| {
-            if let Ok(Ok(Some(paths))) = picked.await
-                && let Some(p) = paths.first()
-            {
-                let path = p.to_string_lossy().into_owned();
+            if let Some(path) = picked.await {
                 this.update_in(cx, |this, window, cx| {
                     this.open_vault(path, None, window, cx)
                 })
@@ -1796,103 +1789,53 @@ impl Shell {
     }
 }
 
-/// The commands Cmd+K lists, with the keys `actions::bind_keys` gives them. Move tab
-/// to new window shows only when the focused pane has a tab.
+/// Every command Cmd+K can list. Move tab to new window shows only when the focused pane has
+/// a tab.
+#[cfg(test)]
 pub(crate) fn commands(has_tab: bool, ext: &[String]) -> Vec<Command> {
-    let c = |name: &'static str, key: &'static str, action: Box<dyn gpui_kit::Action>| Command {
-        name: name.into(),
-        key_hint: key.into(),
-        action,
-    };
-    let mut list = vec![
-        c("New note", "Cmd+N", Box::new(NewNote)),
-        c("New Board", "", Box::new(NewBoard)),
-        c("Import Canvas or Excalidraw", "", Box::new(ImportBoard)),
-        c("Split right", "Cmd+\\", Box::new(SplitRight)),
-        c("Split down", "Cmd+Shift+\\", Box::new(SplitDown)),
-        c("Close tab", "Cmd+W", Box::new(CloseTab)),
-        c("Back", "Cmd+[", Box::new(GoBack)),
-        c("Forward", "Cmd+]", Box::new(GoForward)),
-    ];
-    if has_tab {
-        list.push(c("Move tab to new window", "", Box::new(MoveTabToWindow)));
-    }
-    list.push(c(
-        "Toggle Source Mode",
-        "Cmd+Shift+E",
-        Box::new(ToggleSourceMode),
-    ));
-    list.push(c(
-        "Open Daily Note",
-        "Cmd+Option+T",
-        Box::new(OpenDailyNote),
-    ));
-    list.push(c("Search in Vault", "Cmd+Shift+F", Box::new(OpenSearch)));
-    list.push(c("Open Graph View", "Cmd+Option+G", Box::new(OpenGraph)));
-    list.push(c(
-        "Toggle Right Panel",
-        "Cmd+Option+\\",
-        Box::new(ToggleRightPanel),
-    ));
-    list.push(c("Open Note History", "", Box::new(OpenHistory)));
-    list.push(c(
-        "Apply Agent Suggestion",
-        "Cmd+Option+J",
-        Box::new(ApplyHeldEdit),
-    ));
-    list.push(c("Insert Template", "", Box::new(InsertTemplate)));
-    list.push(c("Refresh paper notes", "", Box::new(RefreshPaperNotes)));
-    list.push(c(
-        "Copy paper's PDF into the vault",
-        "",
-        Box::new(CopyPaperPdf),
-    ));
-    list.push(c("Open vault", "Cmd+O", Box::new(OpenVault)));
-    list.push(c("Toggle Vault Rail", "", Box::new(ToggleVaultRail)));
-    list.push(c("Settings", "Cmd+,", Box::new(ToggleSettings)));
-    list.push(c("Open Config", "", Box::new(OpenVaultConfig)));
-    list.push(c("Reload extensions", "", Box::new(ReloadExtensions)));
-    list.push(c(
-        "Trust vault for network (Http)",
-        "",
-        Box::new(TrustVaultNetwork),
-    ));
-    list.push(c(
-        "Revoke vault network trust",
-        "",
-        Box::new(UntrustVaultNetwork),
-    ));
-    list.push(c(
-        "Always allow this vault's scripts",
-        "",
-        Box::new(AllowVaultCode),
-    ));
-    list.push(c(
-        "Stop trusting this vault's scripts",
-        "",
-        Box::new(RevokeVaultCode),
-    ));
-    list.extend(ext.iter().map(|name| Command {
-        name: name.clone().into(),
-        key_hint: "".into(),
-        action: Box::new(RunExtCommand(name.clone())),
-    }));
-    list
+    listed(|when| when != When::Tab || has_tab, ext)
 }
 
-/// The Cmd+K entries of the extension panes and of the bottom drawer.
-fn surface_commands(panes: &[PaneSpec], drawer: bool) -> Vec<Command> {
-    let toggle = drawer.then(|| Command {
-        name: "Toggle Bottom Panel".into(),
-        key_hint: "".into(),
-        action: Box::new(ToggleBottomPanel),
+/// The commands Cmd+K lists that can run, and the ones of the extensions.
+fn listed(can: impl Fn(When) -> bool, ext: &[String]) -> Vec<Command> {
+    let own = commands::in_finder().filter(|row| can(row.when));
+    let own = own.map(|row| Command {
+        name: row.name.into(),
+        key_hint: row
+            .keys
+            .first()
+            .map_or("".into(), |key| commands::spell(key).into()),
+        words: row.search_words().into(),
+        action: (row.action)(),
     });
-    let open = panes.iter().map(|p| Command {
+    let ext = ext.iter().map(|name| Command {
+        name: name.clone().into(),
+        key_hint: "".into(),
+        words: "".into(),
+        action: Box::new(RunExtCommand(name.clone())),
+    });
+    own.chain(ext).collect()
+}
+
+/// Puts the keys that `config.ts` sets into the hints of `commands`.
+fn hint_set_keys(commands: &mut [Command], set: &[KeyBindingSpec], cx: &gpui_kit::App) {
+    for command in commands {
+        if let Some(key) = actions::set_key(&*command.action, set, cx) {
+            command.key_hint = key.into();
+        } else if actions::takes_key(&command.key_hint, set, cx) {
+            command.key_hint = "".into();
+        }
+    }
+}
+
+/// The Cmd+K entries of the extension panes.
+fn pane_commands(panes: &[PaneSpec]) -> impl Iterator<Item = Command> {
+    panes.iter().map(|p| Command {
         name: format!("Open pane: {}", p.title).into(),
         key_hint: "".into(),
+        words: "".into(),
         action: Box::new(OpenExtPane(p.id.clone())),
-    });
-    toggle.into_iter().chain(open).collect()
+    })
 }
 
 fn vault_monogram(path: &Path) -> String {
@@ -1991,244 +1934,6 @@ impl Render for Shell {
             .font_family(window_font(cx))
             .font_features(tabular())
             .text_size(px(p.sizes.ui_size))
-            .on_action(cx.listener(Self::on_open_vault))
-            .on_action(cx.listener(Self::on_open_recent))
-            .on_action(cx.listener(|this, _: &NewNote, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.new_note(cx));
-            }))
-            .on_action(
-                cx.listener(|this, _: &actions::ChangeMainPassword, window, cx| {
-                    this.show_notes(window, cx);
-                    this.with_workspace(cx, Workspace::change_main);
-                }),
-            )
-            .on_action(cx.listener(|this, _: &actions::MakeSecret, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.make_secret(window, cx));
-            }))
-            .on_action(cx.listener(|this, _: &actions::NotePassword, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, Workspace::note_password);
-            }))
-            .on_action(cx.listener(|this, _: &actions::NewSecretNote, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, Workspace::new_secret);
-            }))
-            .when(
-                self.open
-                    .as_ref()
-                    .is_some_and(|o| o.vault.read(cx).can_lock(cx)),
-                |root| {
-                    root.on_action(
-                        cx.listener(|this, _: &actions::LockSecretNotes, window, cx| {
-                            this.show_notes(window, cx);
-                            this.with_workspace(cx, Workspace::lock_windows);
-                        }),
-                    )
-                },
-            )
-            .on_action(cx.listener(|this, _: &NewBoard, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.new_board(cx));
-            }))
-            .on_action(cx.listener(Self::on_import_board))
-            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                if this.settings.is_some() {
-                    this.close_finder(window, cx);
-                    return this.leave_settings(window, cx);
-                }
-                this.close_finder(window, cx);
-                this.with_workspace(cx, |w, cx| w.close_tab(cx));
-                this.restore_focus(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &GoBack, window, cx| {
-                this.show_notes(window, cx);
-                let mut moved = false;
-                this.with_workspace(cx, |w, cx| {
-                    w.walk(Walk::Back, cx);
-                    moved = w.focus_note;
-                });
-                if moved {
-                    this.restore_focus(window, cx);
-                }
-            }))
-            .on_action(cx.listener(|this, _: &GoForward, window, cx| {
-                this.show_notes(window, cx);
-                let mut moved = false;
-                this.with_workspace(cx, |w, cx| {
-                    w.walk(Walk::Forward, cx);
-                    moved = w.focus_note;
-                });
-                if moved {
-                    this.restore_focus(window, cx);
-                }
-            }))
-            .on_mouse_down(
-                MouseButton::Navigate(NavigationDirection::Back),
-                |_, window, cx| window.dispatch_action(Box::new(GoBack), cx),
-            )
-            .on_mouse_down(
-                MouseButton::Navigate(NavigationDirection::Forward),
-                |_, window, cx| window.dispatch_action(Box::new(GoForward), cx),
-            )
-            .on_action(cx.listener(|this, _: &SplitRight, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| {
-                    w.split(Axis::Row, cx);
-                });
-            }))
-            .on_action(cx.listener(|this, _: &SplitDown, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| {
-                    w.split(Axis::Column, cx);
-                });
-            }))
-            .on_action(cx.listener(|this, _: &FocusLeft, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.move_focus(Dir::Left, cx));
-                this.restore_focus(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &FocusRight, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.move_focus(Dir::Right, cx));
-                this.restore_focus(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &FocusUp, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.move_focus(Dir::Up, cx));
-                this.restore_focus(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &FocusDown, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.move_focus(Dir::Down, cx));
-                this.restore_focus(window, cx);
-            }))
-            .on_action(cx.listener(|this, a: &SelectTab, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.select_tab(a.0, cx));
-                this.restore_focus(window, cx);
-            }))
-            .on_action(cx.listener(Self::on_move_tab))
-            .on_action(cx.listener(|this, _: &OpenFinder, window, cx| {
-                this.open_finder(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &OpenTasks, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| {
-                    w.open_note(crate::tasks_view::TasksKind::Today.path(), cx);
-                });
-                this.restore_focus(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &OpenGraph, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.open_note(GRAPH_PATH, cx));
-                this.restore_focus(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &OpenHistory, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.open_current_history(cx));
-                this.restore_focus(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &ApplyHeldEdit, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.apply_held_suggestion(cx));
-                this.restore_focus(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
-                this.show_notes(window, cx);
-                this.toggle_sidebar(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &ToggleVaultRail, window, cx| {
-                this.show_notes(window, cx);
-                this.vault_rail_override = Some(!this.vault_rail_visible(cx));
-                this.sync_panel_state(window, cx);
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ToggleSourceMode, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.toggle_source_mode(cx));
-            }))
-            .on_action(cx.listener(|this, _: &OpenDailyNote, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.open_daily_note(window, cx));
-            }))
-            .on_action(cx.listener(Self::on_insert_template))
-            .on_action(cx.listener(Self::on_open_search))
-            .on_action(cx.listener(|this, _: &ToggleRightPanel, window, cx| {
-                this.show_notes(window, cx);
-                this.right_panel_open = !this.right_panel_open;
-                if !this.right_panel_open {
-                    this.restore_focus(window, cx);
-                }
-                this.sync_panel_state(window, cx);
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ToggleBottomPanel, window, cx| {
-                this.show_notes(window, cx);
-                let open = !this.bottom_panel_open;
-                this.set_bottom_panel(open, window, cx);
-            }))
-            .on_action(cx.listener(|this, a: &OpenExtPane, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.open_ext_pane(&a.0, None, cx));
-            }))
-            .on_action(cx.listener(Self::on_focus_sidebar))
-            .on_action(cx.listener(Self::on_focus_editor))
-            .on_action(cx.listener(Self::on_focus_right_panel))
-            .on_action(cx.listener(|this, _: &OpenVaultConfig, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.open_vault_config(cx));
-            }))
-            .on_action(cx.listener(|this, _: &ToggleSettings, window, cx| {
-                this.toggle_settings(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &RefreshPaperNotes, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.refresh_paper_notes(cx));
-                this.restore_focus(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &CopyPaperPdf, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.copy_paper_pdf(cx));
-                this.restore_focus(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &ReloadExtensions, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.reload_extensions(cx));
-                this.restore_focus(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &TrustVaultNetwork, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| {
-                    w.trust_vault_network(cx);
-                });
-                this.restore_focus(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &UntrustVaultNetwork, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| {
-                    w.untrust_vault_network(cx);
-                });
-                this.restore_focus(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &AllowVaultCode, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.allow_vault_code(true, cx));
-                this.restore_focus(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &RevokeVaultCode, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| {
-                    w.revoke_vault_code(cx);
-                });
-                this.restore_focus(window, cx);
-            }))
-            .on_action(cx.listener(|this, a: &RunExtCommand, window, cx| {
-                this.show_notes(window, cx);
-                this.with_workspace(cx, |w, cx| w.run_ext_command(a.0.clone(), cx));
-                this.restore_focus(window, cx);
-            }))
             .capture_any_mouse_down(
                 cx.listener(|this, _, _, cx| this.with_workspace(cx, Workspace::secret_input)),
             )
@@ -2255,6 +1960,7 @@ impl Render for Shell {
                 }),
             )
             .relative();
+        let root = self.with_commands(root, cx);
         let main = |o: &Open| match drawer {
             Some(drawer) => v_flex()
                 .flex_1()

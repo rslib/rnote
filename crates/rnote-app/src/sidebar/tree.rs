@@ -39,7 +39,7 @@ fn stem(name: &str) -> &str {
     if s.is_empty() { name } else { s }
 }
 
-fn parent(path: &str) -> &str {
+pub fn parent(path: &str) -> &str {
     path.rsplit_once('/').map_or("", |(d, _)| d)
 }
 

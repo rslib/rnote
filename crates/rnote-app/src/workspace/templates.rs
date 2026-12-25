@@ -1,7 +1,6 @@
 //! Daily notes and templates, with the prompts that a template asks.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
 
 use gpui_kit::component::h_flex;
 use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
@@ -22,8 +21,10 @@ use crate::theme::{Skin, fill};
 pub(super) enum TemplateTarget {
     /// The caret of this editor.
     Insert(Entity<EditorView>),
-    /// A new daily note at this vault path.
-    Daily(String),
+    /// A new note at this vault path.
+    New(String),
+    /// A new note with the first free name.
+    Untitled,
 }
 
 /// A template that waits for the answers to its `{{?name}}` prompts, one at a time.
@@ -153,7 +154,7 @@ impl Workspace {
             move |w, vars, _, cx| {
                 let prompts = vault_files::prompt_defaults(&src);
                 let rendered = vault_files::render_with(&src, &ctx, &prompts, &vars);
-                w.create_daily(path, rendered, cx);
+                w.create_from(path, rendered, cx);
             },
         );
     }
@@ -176,7 +177,7 @@ impl Workspace {
         let title = at.format(&cfg.daily_format);
         let ctx = at.context(&title, cfg.daily_dir.trim_matches('/'));
         if !rnote_core::find_prompts(&src).is_empty() {
-            self.ask_template(TemplateTarget::Daily(path), src, ctx, window, cx);
+            self.ask_template(TemplateTarget::New(path), src, ctx, window, cx);
             return;
         }
         let note = path.clone();
@@ -201,10 +202,10 @@ impl Workspace {
             let name = cfg.daily_template.as_deref().unwrap_or_default();
             self.set_notice(format!("No readable daily template {name}."), cx);
         }
-        self.create_daily(path, daily.text, cx);
+        self.create_from(path, daily.text, cx);
     }
 
-    fn create_daily(&mut self, path: String, rendered: RenderedTemplate, cx: &mut Context<Self>) {
+    fn create_from(&mut self, path: String, rendered: RenderedTemplate, cx: &mut Context<Self>) {
         // A second press can land while a `variable` still runs for the first.
         if self.vault.read(cx).files.contains(&path) {
             self.open_note(&path, cx);
@@ -250,18 +251,33 @@ impl Workspace {
         let Some(view) = self.focused_editor() else {
             return;
         };
-        let root = PathBuf::from(&self.vault.read(cx).path);
-        let src = match vault_files::read_in_vault(&root, path) {
-            Ok(s) => s,
-            Err(e) => {
-                self.set_notice(format!("Cannot read {path}: {e}"), cx);
-                return;
-            }
+        let Some(src) = self.read_template(path, cx) else {
+            return;
         };
         let note = self.layout.current().unwrap_or_default();
         let folder = note.rsplit_once('/').map_or("", |(d, _)| d);
         let ctx = Stamp::now().context(sidebar::tree::title(note), folder);
         self.ask_template(TemplateTarget::Insert(view), src, ctx, window, cx);
+    }
+
+    /// Makes a note in the root of the vault from the template file `path` (a vault path).
+    pub fn new_from_template(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(src) = self.read_template(path, cx) else {
+            return;
+        };
+        let note = self.untitled(cx);
+        let ctx = Stamp::now().context(sidebar::tree::title(&note), "");
+        self.ask_template(TemplateTarget::Untitled, src, ctx, window, cx);
+    }
+
+    fn untitled(&self, cx: &gpui_kit::App) -> String {
+        sidebar::tree::untitled(&self.vault.read(cx).files)
+    }
+
+    fn read_template(&mut self, path: &str, cx: &mut Context<Self>) -> Option<String> {
+        let read = vault_files::read_in_vault(&self.vault_root(cx), path);
+        read.inspect_err(|e| self.set_notice(format!("Cannot read {path}: {e}"), cx))
+            .ok()
     }
 
     /// Expands `src` into `target` now, or after the user answers its prompts.
@@ -343,9 +359,10 @@ impl Workspace {
     ) {
         let note_path = match &target {
             TemplateTarget::Insert(view) => self.ed_of(view).map(|ed| ed.key.1.clone()),
-            TemplateTarget::Daily(path) => Some(path.clone()),
+            TemplateTarget::New(path) => Some(path.clone()),
+            TemplateTarget::Untitled => Some(self.untitled(cx)),
         };
-        let (owned, ctx_owned, answers) = (src.to_string(), ctx.clone(), answers.clone());
+        let (owned, mut ctx_owned, answers) = (src.to_string(), ctx.clone(), answers.clone());
         self.with_ext_vars(
             src,
             ctx,
@@ -353,6 +370,9 @@ impl Workspace {
             window,
             cx,
             move |w, vars, window, cx| {
+                if matches!(target, TemplateTarget::Untitled) {
+                    ctx_owned.title = sidebar::tree::title(&w.untitled(cx)).into();
+                }
                 let rendered = vault_files::render_with(&owned, &ctx_owned, &answers, &vars);
                 w.put_template(target, rendered, window, cx);
             },
@@ -382,7 +402,9 @@ impl Workspace {
                 });
                 window.focus(&view.focus_handle(cx), cx);
             }
-            TemplateTarget::Daily(path) => self.create_daily(path, rendered, cx),
+            TemplateTarget::New(path) => self.create_from(path, rendered, cx),
+            // The name of the start can be taken by now.
+            TemplateTarget::Untitled => self.create_from(self.untitled(cx), rendered, cx),
         }
     }
 

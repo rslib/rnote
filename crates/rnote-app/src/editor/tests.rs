@@ -14,6 +14,8 @@ use super::layout::LaidLine;
 use super::parts::{Parts, moved_parts, read_parts};
 use super::*;
 
+mod commands;
+
 const WIDTH: f32 = 640.0;
 
 fn open<'a>(
@@ -22,6 +24,7 @@ fn open<'a>(
 ) -> (Entity<EditorView>, &'a mut VisualTestContext) {
     let text = text.to_string();
     let (view, cx) = cx.add_window_view(|window, cx| {
+        crate::actions::bind_keys(cx);
         EditorView::new(
             &text,
             "h0".into(),

@@ -28,7 +28,7 @@ Existing notes open without this setting.
 
 ## Make a note
 
-1. Choose **New secret note** from **File** or Cmd+K.
+1. Choose **New Secret Note** from **File**, or **New secret note** from Cmd+K.
 2. Name it, for example `Diary` for `Diary.md.enc`.
 3. Choose a strong main password or select **Suggest one**.
    Save it in your password manager and repeat it.
@@ -97,7 +97,7 @@ Type the new password when prompted.
 
 ## Lock and open notes
 
-Select **Lock now** or choose **Lock secret notes** from **File** or Cmd+K, even after closing all secret tabs.
+Select **Lock now**, or choose **Lock Secret Notes** from **View** or **Lock secret notes** from Cmd+K, even after closing all secret tabs.
 All windows share passwords and one idle timer until lock.
 Input in any window resets the timer.
 Select a locked note, type its password and press Enter.

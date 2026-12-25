@@ -8,6 +8,7 @@ mod bench;
 mod board_markdown;
 mod board_rough;
 mod board_view;
+mod commands;
 mod editor;
 mod engine;
 mod ext_surface;
@@ -15,6 +16,7 @@ mod finder;
 mod fonts;
 mod graph_view;
 mod history_view;
+mod menus;
 mod note_view;
 mod panel;
 mod paths;
@@ -39,12 +41,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gpui_kit::{Bounds, px, size};
 use rnote_client::Client;
 use rnote_client::proto::{Op, PROTOCOL_VERSION, UiAction};
 use rnote_client::trust::BotKeys;
 
-use crate::actions::Quit;
 use crate::engine::Engine;
 use crate::state::Saved;
 use crate::vault::EngineHandle;
@@ -414,12 +414,19 @@ fn main() -> ExitCode {
             gpui_kit::init(cx);
             fonts::register(cx);
             let saved = Saved::load();
-            actions::set_menus(&saved.app, false, cx);
+            let recent = saved.app.recent.clone();
             cx.set_global(saved);
             cx.set_global(EngineHandle(engine.clone()));
             theme::install(cx);
             actions::bind_keys(cx);
-            cx.on_action(|_: &Quit, cx| shell::quit(cx));
+            shell::on_actions(cx);
+            menus::show(
+                menus::Shown {
+                    recent,
+                    ..Default::default()
+                },
+                cx,
+            );
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -438,18 +445,18 @@ fn main() -> ExitCode {
             if let Some(report) = args.bench.clone() {
                 bench::arm(start, engine.clone(), report, cx);
             }
-            let (w, h) = match args.shot {
+            let size = match args.shot {
                 Some(layout) => {
                     shot::arm(layout, cx);
                     shot::size_from(std::env::var("RNOTE_SHOT_SIZE").ok().as_deref())
-                        .unwrap_or((1280.0, 820.0))
+                        .unwrap_or(shell::FRESH_SIZE)
                 }
-                None => (1280.0, 820.0),
+                None => shell::FRESH_SIZE,
             };
             if args.scripted() {
                 cx.set_global(shell::Scripted);
             }
-            let fresh = Bounds::centered(None, size(px(w), px(h)), cx);
+            let fresh = shell::fresh_bounds(size, cx);
             let screens = shell::screens(cx);
             let plan = shell::plan_start(args.vault.clone(), cx.global::<Saved>(), &screens, fresh);
             shell::open_planned(plan, cx).detach();

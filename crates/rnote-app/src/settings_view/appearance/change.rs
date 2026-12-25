@@ -395,11 +395,7 @@ impl SettingsView {
 
     /// Goes back one change of the theme, after the changes that still wait.
     pub(in super::super) fn undo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let waits = self
-            .edits
-            .iter()
-            .any(|e| matches!(e.kind, EditKind::Theme { .. }));
-        if self.look.undo.is_empty() && !waits {
+        if !self.can_undo() {
             return;
         }
         self.look.wrong.clear();
@@ -426,7 +422,8 @@ impl SettingsView {
     }
 
     pub(in super::super) fn can_undo(&self) -> bool {
-        !self.look.undo.is_empty()
+        let waits = |e: &Edit| matches!(e.kind, EditKind::Theme { .. });
+        !self.look.undo.is_empty() || self.edits.iter().any(waits)
     }
 
     /// Someone else changed the file of `scope`, so what it said before is no step back.

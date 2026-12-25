@@ -1,6 +1,5 @@
 //! The keys of a note and the edits they make.
 
-use std::ops::Range;
 use std::time::Instant;
 
 use gpui_kit::{Context, KeyDownEvent, Window};
@@ -8,7 +7,7 @@ use rnote_editor::motion::{self, Motion};
 use rnote_editor::{Editor, Replace, Selection, Selections};
 
 use super::markdown_edit::EnterAction;
-use super::{EditorEvent, EditorView, clipboard_text, image_ext, markdown_edit};
+use super::{EditorView, markdown_edit};
 
 /// What Tab inserts; spaces shape the same in every font.
 const TAB: &str = "    ";
@@ -43,7 +42,7 @@ impl EditorView {
 
     /// The lines that the selections span, from the first visible one, once each. A
     /// selection that ends at a line start leaves that line out.
-    fn spanned_lines(&self) -> Vec<usize> {
+    pub(super) fn spanned_lines(&self) -> Vec<usize> {
         let buf = self.editor.buffer();
         let min = self.first_visible_line();
         let mut lines: Vec<usize> = Vec::new();
@@ -86,39 +85,9 @@ impl EditorView {
         if plan.is_empty() {
             return None;
         }
-        let mut moved = self.editor.selections().clone();
-        for (r, len) in plan.iter().rev() {
-            moved.map_edit(r.clone(), *len);
-        }
         let text = if outdent { "" } else { unit };
-        let edits: Vec<(Range<usize>, String)> = plan
-            .iter()
-            .map(|(r, _)| (r.clone(), text.to_string()))
-            .collect();
-        self.edit_with(plan, |ed| ed.apply_edits(edits, Some(moved), now))
-    }
-
-    /// Cmd+B, Cmd+I, Cmd+E and the like: wraps the selection in `mark`, or unwraps it.
-    fn wrap_edit(&mut self, mark: &str, now: Instant) -> Option<Vec<Replace>> {
-        let sel = self.single_selection()?;
-        let w = markdown_edit::toggle_wrap(&self.editor.text(), sel, mark);
-        self.replace_select(w.replace, &w.text, w.select, now)
-    }
-
-    /// Cmd+Shift+K: turns the selection into a Markdown link.
-    fn link_edit(&mut self, now: Instant) -> Option<Vec<Replace>> {
-        let sel = self.single_selection()?;
-        let w = markdown_edit::wrap_link(&self.editor.text(), sel);
-        self.replace_select(w.replace, &w.text, w.select, now)
-    }
-
-    /// Cmd+Enter: cycles the task box of the caret line, or makes the line a task.
-    fn task_line_edit(&mut self, now: Instant) -> Option<Vec<Replace>> {
-        let (at, _, start, line) = self.caret_in_prose()?;
-        let new = markdown_edit::toggle_task_prefix(&line);
-        let tail = line.len() - (at - start);
-        let caret = start + new.len().saturating_sub(tail);
-        self.replace_select(start..start + line.len(), &new, caret..caret, now)
+        let edits = plan.into_iter().map(|(r, _)| (r, text.to_string()));
+        self.apply_line_edits(edits.collect(), now)
     }
 
     /// Backspace between an empty pair such as `()` deletes both.
@@ -170,28 +139,31 @@ impl EditorView {
         true
     }
 
+    /// Makes the secret part that the note asks a password for. True when it asks for one.
+    pub(super) fn submits_part(&self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.make_line.is_none() || !self.focus.is_focused(window) {
+            return false;
+        }
+        let Some(host) = self.part_host.clone() else {
+            return false;
+        };
+        window.defer(cx, move |window, cx| {
+            host.update(cx, |w, cx| w.submit_make(window, cx)).ok();
+        });
+        true
+    }
+
     pub(super) fn on_key(&mut self, e: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         // A key can move the text under the pointer; the next Cmd press names it again.
         self.hover_at(None, false, cx);
         let k = &e.keystroke;
         let m = &k.modifiers;
         let cmd_only = m.platform && !m.control && !m.alt && !m.function;
-        if self.make_line.is_some()
-            && self.focus.is_focused(window)
-            && matches!(k.key.as_str(), "enter" | "return")
-            && let Some(host) = self.part_host.clone()
-        {
-            window.defer(cx, move |window, cx| {
-                host.update(cx, |w, cx| w.submit_make(window, cx)).ok();
-            });
+        if matches!(k.key.as_str(), "enter" | "return") && self.submits_part(window, cx) {
             cx.stop_propagation();
             return;
         }
         let done = match k.key.as_str() {
-            "f" if cmd_only && !m.shift => {
-                self.open_find(window, cx);
-                true
-            }
             "g" if cmd_only => {
                 self.find_step(!m.shift, cx);
                 true
@@ -252,13 +224,7 @@ impl EditorView {
                 self.edit_with(plan, |ed| ed.insert(TAB, now))
             }
         };
-        match edits {
-            Some(edits) => {
-                self.after_edit(&edits, cx);
-                self.composition_ended(cx);
-            }
-            None => self.after_move(cx),
-        }
+        self.edited(edits, cx);
     }
 
     fn handle_key(&mut self, e: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
@@ -386,13 +352,6 @@ impl EditorView {
             }
             res
         };
-        let insert = |this: &mut Self, text: &str| {
-            if this.part_edge().is_some() {
-                return this.type_beside_part(text, now);
-            }
-            let plan = this.planned_edits(None, text.len());
-            this.edit_with(plan, |ed| ed.insert(text, now))
-        };
         self.clamp_selections();
         let edits = match e.keystroke.key.as_str() {
             "backspace" if cmd => {
@@ -405,89 +364,10 @@ impl EditorView {
                 .or_else(|| backspace(self, Motion::CharLeft, Editor::backspace)),
             "delete" if alt => delete(self, Motion::WordRight, Editor::delete_word_forward),
             "delete" => delete(self, Motion::CharRight, Editor::delete_forward),
-            "enter" if cmd && !shift => self.task_line_edit(now),
             "enter" if !cmd => self.enter_edit(now),
-            "b" if cmd && !shift => self.wrap_edit("**", now),
-            "i" if cmd && !shift => self.wrap_edit("*", now),
-            "e" if cmd && !shift => self.wrap_edit("`", now),
-            "x" if cmd && shift => self.wrap_edit("~~", now),
-            "h" if cmd && shift => self.wrap_edit("==", now),
-            "k" if cmd && shift => self.link_edit(now),
-            "a" if cmd && !shift => {
-                let min = self.first_visible_byte();
-                if min > 0 {
-                    self.editor
-                        .set_selections(Selections::new(vec![Selection::new(
-                            min,
-                            self.editor.buffer().len(),
-                        )]));
-                } else {
-                    self.editor.select_all();
-                }
-                self.after_move(cx);
-                return true;
-            }
-            "c" if cmd && !shift => {
-                let text = self.editor.copy();
-                if !text.is_empty() {
-                    self.write_clip(text, cx);
-                }
-                return true;
-            }
-            "x" if cmd && !shift => {
-                let plan = self.planned_edits(None, 0);
-                let mut text = String::new();
-                let edits = self.edit_with(plan, |ed| {
-                    text = ed.cut(now);
-                    !text.is_empty()
-                });
-                if text.is_empty() {
-                    return true;
-                }
-                self.write_clip(text, cx);
-                edits
-            }
-            "v" if cmd && !shift => {
-                let Some(item) = cx.read_from_clipboard() else {
-                    return true;
-                };
-                let files = item.entries().iter().find_map(|e| match e {
-                    gpui_kit::ClipboardEntry::ExternalPaths(p) if !p.paths().is_empty() => {
-                        Some(p.paths().to_vec())
-                    }
-                    _ => None,
-                });
-                // Finder puts the file names on the clipboard as text beside the paths.
-                if let Some(paths) = files {
-                    cx.emit(EditorEvent::DropFiles { paths });
-                    return true;
-                }
-                if let Some(t) = clipboard_text(&item) {
-                    insert(self, &t)
-                } else {
-                    if let Some(img) = item.entries().iter().find_map(|e| match e {
-                        gpui_kit::ClipboardEntry::Image(img) => Some(img),
-                        _ => None,
-                    }) {
-                        cx.emit(EditorEvent::PasteImage {
-                            bytes: img.bytes().to_vec(),
-                            ext: image_ext(img.format()).into(),
-                        });
-                    }
-                    return true;
-                }
-            }
-            "z" if cmd && shift => self.history_edit(true),
-            "z" if cmd => self.history_edit(false),
             _ => return false,
         };
-        match edits {
-            Some(edits) => {
-                self.after_edit(&edits, cx);
-                self.composition_ended(cx);
-            }
-            None => self.after_move(cx),
-        }
+        self.edited(edits, cx);
         true
     }
 }

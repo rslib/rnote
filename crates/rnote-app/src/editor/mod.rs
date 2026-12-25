@@ -5,6 +5,7 @@
 pub mod bench;
 pub(crate) mod blocks;
 pub(crate) mod canvas;
+mod commands;
 mod completion;
 pub(crate) mod custom_blocks;
 mod find;
@@ -13,6 +14,7 @@ mod ime;
 mod keys;
 mod lanes;
 mod layout;
+mod line_marks;
 mod markdown_edit;
 pub(crate) mod math_render;
 mod mouse;
@@ -55,6 +57,7 @@ use crate::style::{
 };
 use crate::theme::{self, Look, Skin};
 use blocks::{CalloutKind, EmbedKind};
+pub use commands::{Format, PastePlain};
 use completion::{CompletionItem, CompletionState};
 use custom_blocks::{BlockCache, BlockConfig, BlockContext, BlockRegistry, RenderedBlock};
 use find::Find;
@@ -75,7 +78,8 @@ const BLINK: Duration = Duration::from_millis(500);
 const BLINK_FOR: Duration = Duration::from_secs(5);
 gpui_kit::actions!(rnote_editor, [Tab, ShiftTab]);
 
-const EDITOR_CONTEXT: &str = "Editor";
+/// The key context of a note.
+pub const EDITOR_CONTEXT: &str = "Editor";
 
 /// Binds Tab and Shift+Tab inside `"Editor"` so `gpui_kit::Root`'s focus traversal
 /// does not steal them from completion cycling, tables, and list indentation.
@@ -2755,7 +2759,9 @@ impl Render for EditorView {
         let body = div()
             .id("rnote-editor")
             .track_focus(&self.focus)
-            .key_context(EDITOR_CONTEXT)
+            .key_context(EDITOR_CONTEXT);
+        let body = self
+            .with_commands(body, window, cx)
             .on_action(cx.listener(|this, _: &Tab, window, cx| this.on_tab(false, window, cx)))
             .on_action(cx.listener(|this, _: &ShiftTab, window, cx| this.on_tab(true, window, cx)))
             .relative()

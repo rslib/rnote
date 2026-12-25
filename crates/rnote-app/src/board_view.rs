@@ -11,7 +11,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{
+    Input, InputEvent, InputState, Paste, Redo, Textarea, TextareaState, Undo,
+};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -1921,6 +1923,21 @@ impl BoardView {
         cx.stop_propagation();
     }
 
+    /// Handles the items of the Edit menu. The keys come in `on_key`.
+    fn with_commands(
+        &self,
+        root: Stateful<gpui_kit::Div>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<gpui_kit::Div> {
+        root.when(!self.undo.is_empty(), |d| {
+            d.on_action(cx.listener(|this, _: &Undo, _, cx| this.undo(cx)))
+        })
+        .when(!self.redo.is_empty(), |d| {
+            d.on_action(cx.listener(|this, _: &Redo, _, cx| this.redo(cx)))
+        })
+        .on_action(cx.listener(|this, _: &Paste, _, cx| this.paste(cx)))
+    }
+
     fn skin(cx: &App) -> Skin {
         cx.try_global::<Look>()
             .map_or_else(Skin::default, Look::skin)
@@ -3008,6 +3025,9 @@ impl Render for BoardView {
             .track_focus(&self.focus)
             .key_context("Board")
             .on_key_down(cx.listener(Self::on_key))
+            .when(self.focus.is_focused(window) && self.error.is_none(), |d| {
+                self.with_commands(d, cx)
+            })
             .font_family(window_font(cx))
             .text_size(px(p.sizes.ui_size))
             .text_color(fill(p.text))

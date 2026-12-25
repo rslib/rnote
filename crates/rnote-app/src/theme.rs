@@ -1,6 +1,7 @@
 //! The look of the app: the colors, sizes and fonts that the front window's vault sets, and
 //! the pick between light and dark from the window appearance.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -61,6 +62,9 @@ const DESIGN_RADIUS: f32 = 6.0;
 /// The line height that GPUI gives text by default, as a factor of its size.
 const LINE: f32 = std::f32::consts::GOLDEN_RATIO;
 
+/// The smallest and the biggest text of notes that the View menu gives, in px.
+const TEXT_LIMITS: (f32, f32) = (9.0, 48.0);
+
 impl Sizes {
     fn new(values: &ThemeValues) -> Sizes {
         let ui_size = values.size(SizeName::Ui);
@@ -73,6 +77,13 @@ impl Sizes {
             row_height: values.size(SizeName::Row).max((ui_size * LINE).ceil()),
             radius: values.size(SizeName::Radius),
         }
+    }
+
+    /// Adds `by` px to the text of notes. The title keeps its share.
+    fn enlarge(&mut self, by: f32) {
+        let size = (self.text_size + by).clamp(TEXT_LIMITS.0, TEXT_LIMITS.1);
+        self.title_size *= size / self.text_size;
+        self.text_size = size;
     }
 
     /// The widest that the text column gets.
@@ -217,9 +228,22 @@ struct Themes {
     /// The last ticket given out, and the one of the run or the clear that each vault shows.
     last: u64,
     shown: HashMap<PathBuf, u64>,
+    /// The px that Bigger Text and Smaller Text add to the text of notes in this run.
+    enlarged: f32,
 }
 
 impl Global for Themes {}
+
+impl Themes {
+    /// The theme of the front window, before the View menu makes its text bigger.
+    fn front_values(&self) -> Cow<'_, ThemeValues> {
+        let values = match &self.front {
+            Front::Vault(root) => self.values.get(root),
+            Front::Unknown | Front::NoVault => None,
+        };
+        values.map_or_else(|| Cow::Owned(ThemeValues::default()), Cow::Borrowed)
+    }
+}
 
 /// A number for a run of the theme that starts now. Each window of a vault runs it, and
 /// the later run wins.
@@ -277,6 +301,21 @@ pub fn no_front(cx: &App) -> bool {
         .is_none_or(|t| t.front == Front::Unknown)
 }
 
+/// Makes the text of notes `by` px bigger until the app quits, up to `TEXT_LIMITS`.
+pub fn step_text(by: f32, cx: &mut App) {
+    let size = cx.default_global::<Look>().sizes.text_size;
+    let themes = cx.default_global::<Themes>();
+    let own = themes.front_values().size(SizeName::Text);
+    themes.enlarged = (size + by).clamp(TEXT_LIMITS.0, TEXT_LIMITS.1) - own;
+    show(cx);
+}
+
+/// Gives the text of notes the size of the theme again.
+pub fn reset_text(cx: &mut App) {
+    cx.default_global::<Themes>().enlarged = 0.0;
+    show(cx);
+}
+
 /// Puts the theme of the front window on screen, if it is not there yet.
 fn show(cx: &mut App) {
     let dark_window = dark_window(cx);
@@ -285,14 +324,8 @@ fn show(cx: &mut App) {
 
 fn show_in(dark_window: bool, cx: &mut App) {
     let themes = cx.default_global::<Themes>();
-    let values = match &themes.front {
-        Front::Vault(root) => themes.values.get(root),
-        Front::Unknown | Front::NoVault => None,
-    };
-    let look = match values {
-        Some(values) => Look::new(values, dark_window),
-        None => Look::new(&ThemeValues::default(), dark_window),
-    };
+    let mut look = Look::new(&themes.front_values(), dark_window);
+    look.sizes.enlarge(themes.enlarged);
     if cx.try_global::<Look>() != Some(&look) {
         cx.set_global(look);
         sync_components(cx);
@@ -510,6 +543,29 @@ mod tests {
             clear_theme(cx, Path::new("/a"));
             set_theme(cx, "/a".into(), slow, old());
             assert_eq!(page(cx), 0xFFFFFF, "a slow run does not undo a clear");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_step_of_the_text_shows_after_a_change_of_vault(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            install(cx);
+            let size = |cx: &App| cx.global::<Look>().sizes.text_size;
+            let own = size(cx);
+            let run = next_run(cx);
+            let big = values(json!({ "textSize": 22 }));
+            set_theme(cx, "/a".into(), run, big);
+            for _ in 0..20 {
+                step_text(-1.0, cx);
+            }
+            assert_eq!(size(cx), TEXT_LIMITS.0);
+            bring_to_front(cx, Some("/plain".into()));
+            assert_eq!(size(cx), TEXT_LIMITS.0);
+            step_text(1.0, cx);
+            assert_eq!(size(cx), TEXT_LIMITS.0 + 1.0);
+            reset_text(cx);
+            assert_eq!(size(cx), own);
         });
     }
 }
