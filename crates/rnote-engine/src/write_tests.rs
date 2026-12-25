@@ -2260,10 +2260,13 @@ fn one_purge_drops_the_versions_of_many_notes_and_names_those_it_kept() {
 }
 
 fn crash_at(t: &T, stop: usize) {
+    crash_on(t, "a.md", stop);
+}
+
+fn crash_on(t: &T, path: &str, stop: usize) {
     crate::write::seal::STOP.set(stop);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
-            .unwrap();
+        t.v.seal_note(path, t.h(path), ARMOR, &Who::app()).unwrap();
     }));
     crate::write::seal::STOP.set(0);
     assert!(result.is_err(), "step {stop}");
@@ -2353,4 +2356,71 @@ fn a_waiting_purge_retries_without_a_restart_and_takes_the_late_delete() {
     t.v.retry_purge(true);
     assert!(!t.v.store.has(&hash(b"age")));
     assert!(t.v.history.list(Some("a.md"), 100).unwrap().is_empty());
+}
+
+#[test]
+fn a_lock_keeps_the_records_of_other_notes_that_started_with_the_same_text() {
+    let t = T::new(&[]);
+    let start = |text: &str| {
+        t.v.create("a.md", b"", &Who::app()).unwrap();
+        t.v.write("a.md", hash(b""), text.as_bytes(), &Who::app())
+            .unwrap();
+    };
+    start("moved note");
+    t.v.rename("a.md", "b.md", &Who::app()).unwrap();
+    start("");
+    t.v.delete("a.md", None, &Who::app()).unwrap();
+    start("deleted note");
+    t.v.delete("a.md", None, &Who::app()).unwrap();
+    start("locked note");
+    let before = t.v.history.list(None, 100).unwrap().len();
+    t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+        .unwrap();
+    assert!(t.v.store.has(&hash(b"moved note")) && t.v.store.has(&hash(b"deleted note")));
+    assert!(!t.v.store.has(&hash(b"locked note")));
+    // Its create and its first write go, and the sealed file gets one record.
+    assert_eq!(t.v.history.list(None, 100).unwrap().len(), before - 2 + 1);
+}
+
+#[test]
+fn a_moved_folder_never_blocks_the_next_lock_and_leaves_no_clear_text() {
+    for stop in 1..=9 {
+        for gone in [false, true] {
+            let t = T::new(&[("sub/a.md", "age"), ("b.md", "two")]);
+            crash_on(&t, "sub/a.md", stop);
+            if gone {
+                fs::remove_dir_all(t.path("sub")).unwrap();
+            } else {
+                fs::rename(t.path("sub"), t.path("new")).unwrap();
+            }
+            let t = t.reopen();
+            let (clear, sealed) = (t.path("new/a.md"), t.path("new/a.md.enc"));
+            assert_eq!(clear.exists() || sealed.exists(), !gone, "step {stop}");
+            assert!(!(clear.exists() && sealed.exists()), "step {stop}");
+            for entry in fs::read_dir(t.path("new")).into_iter().flatten() {
+                let name = entry.unwrap().file_name();
+                assert!(
+                    name == "a.md" || name == "a.md.enc",
+                    "{name:?} at step {stop}"
+                );
+            }
+            t.v.seal_note("b.md", t.h("b.md"), ARMOR, &Who::app())
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_waiting_purge_finishes_after_its_folder_is_gone() {
+    let t = T::new(&[("sub/a.md", "age")]);
+    let db = stuck_purge(&t);
+    let (_, pending) =
+        t.v.seal_note("sub/a.md", t.h("sub/a.md"), ARMOR, &Who::app())
+            .unwrap();
+    assert!(pending);
+    db.execute_batch("DROP TRIGGER stuck").unwrap();
+    fs::rename(t.path("sub"), t.path("new")).unwrap();
+    t.v.retry_purge(true);
+    assert!(!t.v.store.has(&hash(b"age")));
+    assert!(t.path("new/a.md.enc").exists());
 }

@@ -9,6 +9,14 @@ fn is_armor(bytes: &[u8]) -> bool {
             .ends_with(b"-----END AGE ENCRYPTED FILE-----")
 }
 
+/// Syncs a folder that another program may have removed.
+fn sync_kept_dir(dir: &Path) -> io::Result<()> {
+    match sync_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        r => r,
+    }
+}
+
 impl Vault {
     pub(crate) fn seal_note(
         &self,
@@ -108,6 +116,7 @@ impl Vault {
         let mut job = Job {
             paths,
             swap,
+            last: self.history.last_id()?,
             ids: vec![],
             hashes: vec![],
         };
@@ -175,7 +184,8 @@ impl Vault {
                 hashes.extend(r.parent);
                 hashes.extend(r.new);
                 if r.kind == Kind::Create {
-                    created = r.new;
+                    // Any two empty notes match, so that tells nothing.
+                    created = r.new.filter(|h| *h != rnote_core::hash(b""));
                     created_seen = true;
                 }
                 if r.kind == Kind::Move {
@@ -199,9 +209,25 @@ impl Vault {
         if !marker.try_exists()? {
             return Ok(());
         }
-        let job: Job = serde_json::from_slice(&fs::read(marker)?)
+        let mut job: Job = serde_json::from_slice(&fs::read(marker)?)
             .map_err(|_| Error::Bad("Unreadable purge marker".into()))?;
+        if let Some(path) = self.renamed_folder(&job) {
+            job.paths[0] = path;
+        }
         self.finish_seal(&job, true, true)
+    }
+
+    /// The new path of a note whose lock stopped before the end and whose folder then moved.
+    fn renamed_folder(&self, job: &Job) -> Option<String> {
+        let sealed = job.swap.as_ref()?.sealed;
+        let path = &job.paths[0];
+        if parent(&self.full_any(path).ok()?).is_dir() {
+            return None;
+        }
+        let names = [TMP_PREFIX, MOVE_PREFIX].map(|p| format!("{p}{sealed}"));
+        let file = vault::named_files(&self.root, |n| names.iter().any(|w| w == n)).pop()?;
+        let dir = parent(&file).strip_prefix(&self.root).ok()?;
+        dir.join(name_of(path)).to_str().map(str::to_owned)
     }
 
     /// Finishes a purge that failed. After a write it tries at most once a minute.
@@ -267,7 +293,7 @@ impl Vault {
                 if tmp.try_exists()? {
                     fs::remove_file(&tmp)?;
                 }
-                sync_dir(dir)?;
+                sync_kept_dir(dir)?;
                 if staged && self.index.file(&to)?.is_none() {
                     self.reindex(&to)?;
                 }
@@ -290,12 +316,12 @@ impl Vault {
             if staged {
                 fs::remove_file(&moved)?;
             }
-            sync_dir(dir)?;
+            sync_kept_dir(dir)?;
             step();
             if tmp.try_exists()? {
                 fs::remove_file(&tmp)?;
             }
-            sync_dir(dir)?;
+            sync_kept_dir(dir)?;
             step();
             self.observe_locked(&target)?;
         }
@@ -305,12 +331,17 @@ impl Vault {
         step();
         let mut ids = job.ids.clone();
         if job.swap.is_some() {
-            // Before a second try, the file watch can record a change that names the clear text.
-            let late = self.history.list(Some(&job.paths[0]), usize::MAX)?;
-            ids.extend(late.iter().filter_map(|r| {
-                (r.kind != Kind::Move && r.parent.is_some_and(|h| job.hashes.contains(&h)))
-                    .then_some(r.id)
-            }));
+            // Before a second try, the file watch can record what came after the clear text.
+            let next = self.history.list(Some(&job.paths[0]), usize::MAX)?;
+            let next = next
+                .into_iter()
+                .filter(|r| r.id > job.last)
+                .min_by_key(|r| r.id);
+            ids.extend(
+                next.filter(|r| r.kind != Kind::Move)
+                    .filter(|r| r.parent.is_some_and(|h| job.hashes.contains(&h)))
+                    .map(|r| r.id),
+            );
         }
         self.history.delete_records(&ids)?;
         step();
@@ -375,6 +406,8 @@ struct Job {
     paths: Vec<String>,
     /// Set when a clear note becomes a sealed one. Then `paths` holds only that note.
     swap: Option<Swap>,
+    /// The newest history record when the job began.
+    last: i64,
     ids: Vec<i64>,
     hashes: Vec<Hash>,
 }

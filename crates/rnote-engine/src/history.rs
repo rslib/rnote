@@ -672,6 +672,11 @@ impl History {
         })
     }
 
+    /// The ID of the newest record, 0 with none.
+    pub(crate) fn last_id(&self) -> Result<i64> {
+        self.with(|c| c.query_row("SELECT ifnull(max(id), 0) FROM changes", [], |r| r.get(0)))
+    }
+
     pub(crate) fn scrub(&self) -> Result<()> {
         scrub_db(&self.conn.lock().unwrap())
     }

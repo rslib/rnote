@@ -376,6 +376,9 @@ impl Workspace {
                     })
                     .map_err(|_| closed)?;
                 }
+                if !this.read_with(cx, |w, _| active(w)).unwrap_or(false) {
+                    return Err(closed);
+                }
                 if this
                     .read_with(cx, |w, _| {
                         active(w)

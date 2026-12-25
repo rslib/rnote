@@ -569,6 +569,38 @@ fn a_change_holds_the_idle_lock_off_and_a_lock_tells_that_it_stopped(
 }
 
 #[gpui_kit::test]
+fn a_lock_during_the_only_note_tells_that_the_change_stopped(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::draw;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};
+    let armor = seal("first", &"old".into()).unwrap();
+    let d = dir_vault(&[("a.md.enc", &armor)], cx);
+    std::fs::write(d.root.join("a.md.enc"), &armor).unwrap();
+    MainPassword::setup(&d.root, "old".into()).unwrap();
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| {
+        (v.fresh, v.live) = (true, true);
+        v.config.lock_after_ms = Some(300000);
+        v.notes.clear();
+    });
+    d.ws.update(cx, |w, cx| w.change_main(cx));
+    draw(d.w, cx);
+    fill_change(&d, "old", "cedar-orbit-biscuit-meadow", cx);
+    d.ws.update(cx, |w, cx| w.create_secret(cx));
+    wait(&d, cx, "the note starts", |cx| {
+        d.ws.read_with(cx, |w, _| {
+            w.secrets.rotation.as_ref().is_some_and(|r| r.total == 1)
+        })
+    });
+    d.ws.update(cx, |w, cx| w.lock_windows(cx));
+    wait(&d, cx, "notice", |cx| {
+        d.ws.read_with(cx, |w, cx| {
+            w.notice(cx)
+                .is_some_and(|n| n.0.contains("The change stopped"))
+        })
+    });
+}
+
+#[gpui_kit::test]
 fn move_everything_after_interrupted_password_change(cx: &mut gpui_kit::TestAppContext) {
     use crate::workspace::windows::draw;
     use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};
