@@ -883,4 +883,16 @@ fn change_main_keeps_the_unsaved_text_of_a_clear_note_with_a_part(
     });
     let again = cx.foreground_executor().block_test(again);
     assert_eq!(again.err(), Some(convert::SAME_PASSWORD));
+
+    let own = seal("two", &"own".into()).unwrap();
+    std::fs::write(
+        d.root.join("A.md"),
+        format!("{disk}\n```secret\n{own}```\n"),
+    )
+    .unwrap();
+    let mixed = d.vault.update(cx, |v, cx| {
+        v.rekey_file("A.md".into(), "old".into(), pass.into(), None, cx)
+    });
+    let mixed = cx.foreground_executor().block_test(mixed);
+    assert_eq!(mixed, Ok((None, false)));
 }

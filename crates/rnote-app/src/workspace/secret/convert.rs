@@ -379,11 +379,12 @@ impl Vault {
                             }
                         }
                     }
-                    if current && replacements.is_empty() {
-                        return Err(SAME_PASSWORD);
-                    }
-                    if !sealed && replacements.is_empty() {
-                        return Ok((None, all));
+                    if replacements.is_empty() && (current || !sealed) {
+                        return if current && all {
+                            Err(SAME_PASSWORD)
+                        } else {
+                            Ok((None, all))
+                        };
                     }
                     for (range, fence) in replacements.into_iter().rev() {
                         text.replace_range(range, &fence);

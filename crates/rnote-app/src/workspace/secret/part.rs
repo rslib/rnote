@@ -356,7 +356,7 @@ impl Anchor {
         let parts = rnote_core::secret_parts(text);
         let matches = parts.into_iter().filter(|p| p.armor == self.armor);
         let mut matches = matches.collect::<Vec<_>>();
-        if matches.len() != self.copies {
+        if matches.len() != self.copies || self.index >= self.copies {
             return None;
         }
         Some(matches.swap_remove(self.index))
@@ -417,7 +417,7 @@ impl Spot {
         if self.anchor.armor == old.armor && self.anchor.index == old.index {
             self.seen
                 .push(std::mem::replace(&mut self.anchor, next.clone()));
-        } else if self.anchor.armor == old.armor {
+        } else if self.anchor.armor == old.armor && self.anchor.copies == old.copies {
             // One copy less of the same armor.
             self.seen.push(self.anchor.clone());
             self.anchor.copies -= 1;
@@ -568,7 +568,7 @@ impl Workspace {
         }
     }
 
-    fn close_other_parts(&self, cx: &mut Context<Self>) {
+    pub(super) fn close_other_parts(&self, cx: &mut Context<Self>) {
         for other in self.other_windows(cx) {
             other.update(cx, |w, cx| w.close_part(cx));
         }

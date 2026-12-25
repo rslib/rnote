@@ -6,8 +6,8 @@ pub(super) struct Make {
     pub(super) parent: Entity<EditorView>,
     generation: u64,
     range: Range<usize>,
-    /// The chosen text, and which one it is of how many equal ones.
-    chosen: (Zeroizing<String>, usize, usize),
+    /// The note that `range` belongs to.
+    text: Zeroizing<String>,
     pub(super) own: bool,
     pub(super) pass: Entity<InputState>,
     pub(super) again: Entity<InputState>,
@@ -38,11 +38,14 @@ pub(super) fn fence(armor: &str, hint: &str) -> String {
 
 const CHANGED: &str = "The note changed. Try again.";
 
-/// Which one of how many equal texts stands at `range`.
-fn which(text: &str, range: &Range<usize>) -> Option<(usize, usize)> {
-    let all = text.match_indices(text.get(range.clone())?);
-    let nth = all.clone().position(|(at, _)| at == range.start)?;
-    Some((nth, all.count()))
+/// Where `range` of `old` stands in `new`. `None` when the change touches it.
+fn moved(old: &str, new: &str, range: &Range<usize>) -> Option<Range<usize>> {
+    let (cut, len) = rnote_editor::changed_range(old, new);
+    if range.end <= cut.start {
+        return Some(range.clone());
+    }
+    let shift = |at: usize| at - cut.end + cut.start + len;
+    (cut.end <= range.start).then(|| shift(range.start)..shift(range.end))
 }
 
 impl Workspace {
@@ -58,13 +61,11 @@ impl Workspace {
         }
         f.generation = generation;
         let text = Zeroizing::new(f.parent.read(cx).text());
-        let (chosen, nth, copies) = &f.chosen;
-        let found = text.match_indices(chosen.as_str());
-        let Some((at, _)) = found.clone().nth(*nth).filter(|_| found.count() == *copies) else {
+        let Some(range) = moved(&f.text, &text, &f.range) else {
             self.cancel_make(cx);
             return self.set_notice(CHANGED.into(), cx);
         };
-        f.range = at..at + chosen.len();
+        (f.text, f.range) = (text, range);
         let end = f.range.end;
         f.parent.update(cx, |e, cx| {
             let line = e.editor().buffer().byte_to_line(end);
@@ -134,13 +135,12 @@ impl Workspace {
     ) {
         self.cancel_make(cx);
         self.close_part(cx);
+        self.close_other_parts(cx);
         self.dismiss_part_prompt(cx);
         let text = Zeroizing::new(parent.read(cx).text());
-        let (Some(key), Some((nth, copies))) = (self.part_key(&parent), which(&text, &range))
-        else {
+        let Some(key) = self.part_key(&parent) else {
             return;
         };
-        let chosen = Zeroizing::new(text[range.clone()].to_owned());
         let own = !self.secrets.open.contains_key(&key)
             && self.vault.read(cx).secrets.main.is_none()
             && crate::secret::read_check(std::path::Path::new(&self.vault.read(cx).path)).is_none();
@@ -192,7 +192,7 @@ impl Workspace {
             parent,
             generation,
             range,
-            chosen: (chosen, nth, copies),
+            text,
             own,
             pass,
             again,
@@ -367,8 +367,21 @@ impl Workspace {
             let result = async {
                 save.await?;
                 let changed = CHANGED;
+                // After the save of a part, each editor takes the new note in its own time.
+                let late = |w: &Self, cx: &App| {
+                    let hash = match w.vault.read(cx).notes.get(&path) {
+                        Some(NoteBody::Text(_, hash) | NoteBody::Sealed(_, hash)) => hash.clone(),
+                        _ => return false,
+                    };
+                    parent.read(cx).secret_base() != hash.as_ref()
+                };
+                let mut tries = 0;
                 while this
-                    .read_with(cx, |w, cx| w.part_saves(&path, None, cx))
+                    .read_with(cx, |w, cx| {
+                        let saves = w.part_saves(&path, None, cx);
+                        tries = if saves { 0 } else { tries + 1 };
+                        saves || (tries < 100 && late(w, cx))
+                    })
                     .unwrap_or(false)
                 {
                     cx.background_executor()
