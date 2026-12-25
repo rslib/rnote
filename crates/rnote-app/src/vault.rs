@@ -85,15 +85,14 @@ struct Texts {
 }
 
 impl Texts {
-    fn keep(&mut self, hash: &str, text: &str) {
+    fn keep(&mut self, hash: &str, text: SharedString) {
         if text.len() > TEXT_MAX || self.by_hash.contains_key(hash) {
             return;
         }
         self.kept += 1;
         self.bytes += text.len();
         self.order.push_back(hash.to_string());
-        self.by_hash
-            .insert(hash.to_string(), text.to_string().into());
+        self.by_hash.insert(hash.to_string(), text);
         while self.bytes > TEXTS_MAX
             && let Some(old) = self.order.pop_front()
         {
@@ -1646,11 +1645,6 @@ impl Vault {
         let Some(to_editors) = self.reads.finish(path, id) else {
             return;
         };
-        if let Ok(n) = &r
-            && !is_lossy(n)
-        {
-            self.texts.keep(&n.hash, &n.text);
-        }
         let body = match r {
             Ok(n) if rnote_core::is_sealed_path(path) => {
                 if to_editors {
@@ -1675,6 +1669,9 @@ impl Vault {
             }
             Err(_) => NoteBody::Gone,
         };
+        if let NoteBody::Text(text, hash) | NoteBody::Sealed(text, hash) = &body {
+            self.texts.keep(hash, text.clone());
+        }
         if let Some(slot) = self.notes.get_mut(path) {
             *slot = body;
             self.content_rev += 1;
@@ -1757,7 +1754,7 @@ impl Vault {
             self.content_rev += 1;
             return;
         }
-        self.texts.keep(&hash, &text);
+        self.texts.keep(&hash, text.clone());
         self.notes
             .insert(path.to_string(), NoteBody::Text(text, hash));
         self.content_rev += 1;
@@ -2416,7 +2413,7 @@ impl Vault {
     /// Stands in for a note read that keeps a text for diffs.
     #[cfg(test)]
     pub(crate) fn keep_text(&mut self, hash: &str, text: &str) {
-        self.texts.keep(hash, text);
+        self.texts.keep(hash, text.to_string().into());
     }
 
     /// The stream was live and has dropped: the engine stopped or restarts.
@@ -2633,7 +2630,7 @@ impl Vault {
                     Ok(rnote_client::proto::SnapshotReply { text: Some(t) })
                         if t.len() <= TEXT_MAX =>
                     {
-                        v.texts.keep(&key, &t);
+                        v.texts.keep(&key, t.into());
                         cx.notify();
                     }
                     _ => {
@@ -3020,12 +3017,12 @@ pub(crate) mod tests {
     #[test]
     fn the_oldest_texts_leave_once_the_cache_is_full() {
         let mut t = Texts::default();
-        t.keep("big", &"x".repeat(TEXT_MAX + 1));
+        t.keep("big", "x".repeat(TEXT_MAX + 1).into());
         assert!(t.by_hash.is_empty(), "a huge note is not kept");
-        let one = "x".repeat(TEXT_MAX);
+        let one = SharedString::from("x".repeat(TEXT_MAX));
         for i in 0..=TEXTS_MAX / TEXT_MAX {
-            t.keep(&i.to_string(), &one);
-            t.keep(&i.to_string(), &one);
+            t.keep(&i.to_string(), one.clone());
+            t.keep(&i.to_string(), one.clone());
         }
         assert!(t.bytes <= TEXTS_MAX, "{}", t.bytes);
         assert!(!t.by_hash.contains_key("0"));
