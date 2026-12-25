@@ -13,6 +13,7 @@ use rnote_core::Hash;
 use rusqlite::{Connection, ErrorCode, OptionalExtension, params};
 
 use crate::fsutil::{rename_noreplace, rename_synced, sync_dir, write_new};
+use crate::history::now_ms;
 
 /// zstd level for snapshots: fast, and notes compress well at it.
 const LEVEL: i32 = 3;
@@ -36,12 +37,6 @@ fn is_corrupt(e: &rusqlite::Error) -> bool {
         e.sqlite_error_code(),
         Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase)
     )
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis() as i64)
 }
 
 fn time_from_ms(ms: i64) -> SystemTime {

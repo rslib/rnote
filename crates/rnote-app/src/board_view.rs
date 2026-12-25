@@ -34,7 +34,7 @@ use crate::editor::canvas;
 use crate::editor::custom_blocks::{
     self, BlockCache, BlockConfig, BlockContext, BlockRegistry, BlockStyle, EditSource, OpenRow,
 };
-use crate::editor::{EditorStyle, PeekNote, QueryData, QueryProvider};
+use crate::editor::{EditorStyle, PeekNote, QueryData, QueryProvider, image_ext};
 use crate::fonts::UI;
 use crate::paths::Paths;
 use crate::pdf_view::render_image;
@@ -1213,20 +1213,6 @@ fn preset_color(c: &str) -> Option<Color> {
         _ => return Color::parse(c),
     };
     Some(Color(hex))
-}
-
-fn image_ext(format: gpui_kit::ImageFormat) -> &'static str {
-    use gpui_kit::ImageFormat as F;
-    match format {
-        F::Png => "png",
-        F::Jpeg => "jpeg",
-        F::Webp => "webp",
-        F::Gif => "gif",
-        F::Svg => "svg",
-        F::Bmp => "bmp",
-        F::Tiff => "tiff",
-        _ => "png",
-    }
 }
 
 fn stem(path: &str) -> &str {

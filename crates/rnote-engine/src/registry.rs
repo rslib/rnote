@@ -11,23 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// The data folder: `RNOTE_DATA_DIR`, else the platform's app data folder.
-pub fn data_dir() -> PathBuf {
-    if let Some(d) = std::env::var_os("RNOTE_DATA_DIR") {
-        return PathBuf::from(d);
-    }
-    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_else(|| "/".into()));
-    if cfg!(target_os = "macos") {
-        home.join("Library/Application Support/rnote")
-    } else {
-        std::env::var_os("XDG_DATA_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".local/share"))
-            .join("rnote")
-    }
-}
-
-pub use rnote_client::paths::{ensure_runtime_dir, runtime_dir, socket_path};
+pub use rnote_client::paths::{data_dir, ensure_runtime_dir, socket_path};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {

@@ -579,16 +579,6 @@ impl Index {
         Ok(())
     }
 
-    /// Paths equal to `path` when case is ignored, `path` itself included.
-    pub fn same_fold(&self, path: &str) -> Result<Vec<String>> {
-        self.read(|c| {
-            let mut st =
-                c.prepare_cached("SELECT path FROM files WHERE path_fold = ?1 ORDER BY path")?;
-            let rows = st.query_map([path.to_lowercase()], |r| r.get(0))?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        })
-    }
-
     /// Files whose last name segment, case-folded and without `.md`, is `name`.
     pub fn named(&self, name: &str) -> Result<Vec<String>> {
         self.read(|c| {

@@ -17,21 +17,26 @@ pub fn tmp_name(prefix: &str) -> String {
     format!(".{prefix}.{}.{seq}.tmp", std::process::id())
 }
 
+/// Opens the entry `name` of `dir`, which must not be a link. `mode` is for `O_CREAT`.
 #[cfg(unix)]
 pub fn openat_nofollow(
     dir: &std::os::fd::OwnedFd,
-    name: &str,
+    name: impl AsRef<[u8]>,
     flags: libc::c_int,
     mode: libc::c_uint,
 ) -> io::Result<std::os::fd::OwnedFd> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-    let c_name = CString::new(name)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "name contains NUL"))?;
+    // NAME_MAX is 255 bytes on Linux and 255 letters on macOS, so any name fits this buffer.
+    let (name, mut buf) = (name.as_ref(), [0u8; 1024]);
+    if name.len() >= buf.len() || name.contains(&0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad file name"));
+    }
+    buf[..name.len()].copy_from_slice(name);
     let fd = unsafe {
         libc::openat(
             dir.as_raw_fd(),
-            c_name.as_ptr(),
+            buf.as_ptr().cast(),
             flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             mode,
         )

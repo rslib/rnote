@@ -3,9 +3,8 @@
 //! Usage: `rnote-mcp [--agent <id>] [--vault <path>]`. The agent ID falls back to
 //! `RNOTE_AGENT`, then to the MCP client's name. A name with a key needs it in `RNOTE_KEY`.
 
-use std::ffi::CString;
 use std::fs::File;
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -22,6 +21,7 @@ use rmcp::{
     ErrorData, RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router,
 };
 use rnote_client::proto::{Op, PapersReply, TasksReply, UiAction};
+use rnote_client::safe_fs::openat_nofollow;
 use rnote_client::{CallError, Client};
 use rnote_core::{
     Board, BoardEdge, BoardLayoutMode, BoardNode, BoardNodeKind, PropNode, PropScalar, PropStep,
@@ -221,22 +221,6 @@ fn check_pdf_path(path: &str) -> Result<(), Box<CallToolResult>> {
     }
 }
 
-fn openat_nofollow(dir: &OwnedFd, name: &str, flags: libc::c_int) -> std::io::Result<OwnedFd> {
-    let c_name = CString::new(name)
-        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad path"))?;
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            c_name.as_ptr(),
-            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
 fn open_pdf_no_symlink(vault_root: &Path, rel: &str) -> Result<Vec<u8>, Box<CallToolResult>> {
     use std::io::Read;
 
@@ -253,7 +237,7 @@ fn open_pdf_no_symlink(vault_root: &Path, rel: &str) -> Result<Vec<u8>, Box<Call
         } else {
             libc::O_RDONLY | libc::O_NONBLOCK
         };
-        let fd = match openat_nofollow(&dir, part, flags) {
+        let fd = match openat_nofollow(&dir, part, flags, 0) {
             Ok(fd) => fd,
             Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
                 return Err(Box::new(tool_error(format!(

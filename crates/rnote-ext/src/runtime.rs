@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Read;
 #[cfg(unix)]
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -21,6 +21,8 @@ use serde::de::DeserializeOwned;
 use serde_json::Value as JsonValue;
 use tokio::sync::oneshot;
 
+#[cfg(unix)]
+use rnote_client::safe_fs::openat_nofollow;
 use rnote_client::script::{
     AllowRule, CanvasShape, DailyNoteSpec, EverySpec, ExtError, ExtManifest, HttpRequest, LogEntry,
     LogLevel, PointerEvent, Proposal, ProposedFile, RuleList, Saved, SurfaceKind, ThemeInput,
@@ -569,40 +571,11 @@ fn read_module_handle(file: std::fs::File, label: &Path) -> Result<String, ExtEr
     String::from_utf8(bytes).map_err(|e| ExtError::Io(format!("module is not valid UTF-8: {e}")))
 }
 
-fn read_module_file(path: &Path) -> Result<String, ExtError> {
-    let file = std::fs::File::open(path)
-        .map_err(|e| ExtError::Io(format!("failed to open {}: {e}", path.display())))?;
-    read_module_handle(file, path)
-}
-
 fn is_js_module_name(name: &str) -> bool {
     matches!(
         Path::new(name).extension().and_then(|s| s.to_str()),
         Some("js" | "mjs")
     )
-}
-
-#[cfg(unix)]
-fn openat_nofollow(dir: &OwnedFd, name: &[u8], flags: libc::c_int) -> std::io::Result<OwnedFd> {
-    let mut buf = [0u8; 256];
-    if name.len() >= buf.len() || name.contains(&0) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "bad file name",
-        ));
-    }
-    buf[..name.len()].copy_from_slice(name);
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            buf.as_ptr().cast(),
-            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
 /// The paths that the import `rel` can mean, best first.
@@ -670,7 +643,7 @@ fn open_safe_module_file(base_dir: &Path, rel: &str) -> Result<(PathBuf, std::fs
                 } else {
                     libc::O_RDONLY | libc::O_DIRECTORY
                 };
-                match openat_nofollow(dir_ref, part.as_bytes(), flags) {
+                match openat_nofollow(dir_ref, part.as_bytes(), flags, 0) {
                     Ok(fd) => {
                         if is_last {
                             let file = std::fs::File::from(fd);
@@ -2651,30 +2624,6 @@ impl ExtRuntime {
             files: None,
         };
         self.reload_modules(&[module]).await
-    }
-
-    pub async fn reload_file(&self, path: &Path) -> Result<ExtManifest, ExtError> {
-        let source = read_module_file(path)?;
-        let name = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(ENTRY_NAME)
-            .to_string();
-        let module = ModuleSource {
-            name,
-            source,
-            base_dir: path.parent().map(Path::to_path_buf),
-            files: None,
-        };
-        self.reload_modules(&[module]).await
-    }
-
-    pub async fn reload_config(
-        &self,
-        source: &str,
-        base_dir: Option<&Path>,
-    ) -> Result<ExtManifest, ExtError> {
-        self.reload_from_source(source, base_dir).await
     }
 
     pub fn manifest(&self) -> ExtManifest {

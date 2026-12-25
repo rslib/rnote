@@ -25,7 +25,7 @@ async fn load(body: &str) -> Result<(ExtRuntime, ExtManifest), ExtError> {
         import {{ allow, ask, check, config, deny, every, guard, hide, stamp, state, Ui, Vault }} from \"rnote\";
         export default config(function* () {{ {body} }});"
     );
-    let manifest = rt.reload_config(&config, None).await?;
+    let manifest = rt.reload_from_source(&config, None).await?;
     Ok((rt, manifest))
 }
 
@@ -322,7 +322,7 @@ async fn a_rule_that_waits_goes_on_with_the_new_config() {
         export default config(function* () { yield* guard('path:a.md', () => deny('new')); });";
     let reload = async {
         tokio::time::sleep(Duration::from_millis(50)).await;
-        rt.reload_config(new, None).await.unwrap();
+        rt.reload_from_source(new, None).await.unwrap();
     };
     let judged = async { tokio::join!(judge(&rt, edit("a.md", "one", "two")), reload).0 };
     let judged = tokio::time::timeout(Duration::from_secs(5), judged).await;

@@ -1,10 +1,13 @@
 use std::ffi::CString;
 use std::fs::{self, File};
 use std::io::{self, Write};
-use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+#[cfg(target_os = "macos")]
+use std::os::fd::AsRawFd;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
+
+use rnote_client::safe_fs::openat_nofollow;
 
 /// Makes a rename or unlink inside `dir` durable.
 pub fn sync_dir(dir: &Path) -> io::Result<()> {
@@ -76,26 +79,6 @@ pub fn rename_synced(from: &Path, to: &Path, noreplace: bool) -> io::Result<()> 
     Ok(())
 }
 
-fn openat(dir: &OwnedFd, name: &[u8], flags: libc::c_int) -> io::Result<OwnedFd> {
-    // A name segment fits NAME_MAX (255), so it goes in a stack buffer, not a CString.
-    let mut buf = [0u8; 256];
-    if name.len() >= buf.len() || name.contains(&0) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "bad file name"));
-    }
-    buf[..name.len()].copy_from_slice(name);
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            buf.as_ptr().cast(),
-            flags | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
-}
-
 /// Opens the regular file `rel` inside `root` for reading without following a
 /// symlink at any step, so a link swapped in after the walk cannot lead outside the vault.
 pub fn open_in_vault(root: &Path, rel: &str) -> io::Result<File> {
@@ -110,13 +93,14 @@ pub fn open_in_vault(root: &Path, rel: &str) -> io::Result<File> {
             return Err(bad());
         }
         if parts.peek().is_some() {
-            dir = openat(&dir, part.as_bytes(), libc::O_RDONLY | libc::O_DIRECTORY)?;
+            dir = openat_nofollow(&dir, part, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
             continue;
         }
-        let file = File::from(openat(
+        let file = File::from(openat_nofollow(
             &dir,
-            part.as_bytes(),
+            part,
             libc::O_RDONLY | libc::O_NONBLOCK,
+            0,
         )?);
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
@@ -174,15 +158,6 @@ pub fn is_spelled(root: &Path, rel: &str) -> bool {
         let _ = (root, rel);
         true
     }
-}
-
-/// The bytes of a file and its hard link count, from one open file.
-pub fn read_with_links(path: &Path) -> io::Result<(Vec<u8>, u64)> {
-    let f = File::open(path)?;
-    let nlink = f.metadata()?.nlink();
-    let mut bytes = Vec::new();
-    io::Read::read_to_end(&mut &f, &mut bytes)?;
-    Ok((bytes, nlink))
 }
 
 #[cfg(test)]

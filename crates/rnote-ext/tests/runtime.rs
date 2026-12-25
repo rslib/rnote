@@ -82,7 +82,7 @@ export default config(function* () {
   });
 });
 "#;
-    let manifest = rt.reload_config(cfg, None).await.unwrap();
+    let manifest = rt.reload_from_source(cfg, None).await.unwrap();
     assert_eq!(manifest.blocks, vec!["greet"]);
     let out = rt
         .eval_block("greet", "", "index.md", Duration::from_secs(2))
@@ -123,7 +123,7 @@ export default config(function* () {
   });
 });
 "#;
-    rt.reload_config(cfg, None).await.unwrap();
+    rt.reload_from_source(cfg, None).await.unwrap();
     let out = rt
         .eval_block("arxiv", "1706.03762\n", "papers.md", Duration::from_secs(2))
         .await
@@ -159,7 +159,7 @@ export default config(function* () {
   });
 });
 "#;
-    rt.reload_config(cfg, None).await.unwrap();
+    rt.reload_from_source(cfg, None).await.unwrap();
     let ok = rt
         .eval_block("sleep_ok", "", "a.md", Duration::from_secs(2))
         .await
@@ -197,7 +197,7 @@ export default config(function* () {
   });
 });
 "#;
-    rt.reload_config(cfg, None).await.unwrap();
+    rt.reload_from_source(cfg, None).await.unwrap();
     let start = Instant::now();
     let err = rt
         .eval_block("spin", "", "a.md", Duration::from_secs(2))
@@ -248,7 +248,7 @@ export default config(function* () {
   }));
 });
 "##;
-    let m = rt.reload_config(cfg, None).await.unwrap();
+    let m = rt.reload_from_source(cfg, None).await.unwrap();
     assert!(m.has_theme);
     assert!(m.has_daily_note);
     assert!(m.has_attachments_dir);
@@ -328,7 +328,7 @@ export default config(function* () {
   yield* block("ok", () => "still alive");
 });
 "#;
-    rt.reload_config(cfg, None).await.unwrap();
+    rt.reload_from_source(cfg, None).await.unwrap();
     let err = rt
         .eval_block("net", "", "a.md", Duration::from_secs(2))
         .await
@@ -357,7 +357,7 @@ export default config(function* () {
   yield* block("good", () => "v1");
 });
 "##;
-    rt.reload_config(good, None).await.unwrap();
+    rt.reload_from_source(good, None).await.unwrap();
 
     let broken = r#"
 import { block, config } from "rnote";
@@ -366,11 +366,11 @@ export default config(function* () {
   yield* block("mermaid", () => "illegal override");
 });
 "#;
-    let err = rt.reload_config(broken, None).await.unwrap_err();
+    let err = rt.reload_from_source(broken, None).await.unwrap_err();
     assert!(err.to_string().contains("mermaid"), "unexpected: {err}");
 
     let syntax_err = r#"export default config(function* () { syntax error here"#;
-    assert!(rt.reload_config(syntax_err, None).await.is_err());
+    assert!(rt.reload_from_source(syntax_err, None).await.is_err());
 
     let m = rt.manifest();
     assert_eq!(m.blocks, vec!["good"]);
@@ -410,7 +410,9 @@ export default config(function* () {
   yield* block("up", (src: string) => shout(src));
 });
 "#;
-    rt.reload_config(ok_cfg, Some(dir.path())).await.unwrap();
+    rt.reload_from_source(ok_cfg, Some(dir.path()))
+        .await
+        .unwrap();
     let out = rt
         .eval_block("up", "hello", "a.md", Duration::from_secs(2))
         .await
@@ -425,7 +427,7 @@ export default config(function* () {
 });
 "#;
     assert!(
-        rt.reload_config(escape_cfg, Some(dir.path()))
+        rt.reload_from_source(escape_cfg, Some(dir.path()))
             .await
             .is_err()
     );
@@ -441,7 +443,11 @@ export default config(function* () {
   yield* block("x", () => secret);
 });
 "#;
-        assert!(rt.reload_config(sym_cfg, Some(dir.path())).await.is_err());
+        assert!(
+            rt.reload_from_source(sym_cfg, Some(dir.path()))
+                .await
+                .is_err()
+        );
     }
 }
 
@@ -1856,7 +1862,7 @@ export default config(function* () {
   });
 });
 "#;
-    rt.reload_config(cfg, None).await.unwrap();
+    rt.reload_from_source(cfg, None).await.unwrap();
     let out = rt
         .eval_block("order", "", "a.md", Duration::from_secs(2))
         .await
@@ -1893,7 +1899,7 @@ export default config(function* () {
   yield* block("late", function* () { yield* linters.add(() => false); });
 });
 "#;
-    rt.reload_config(cfg, None).await.unwrap();
+    rt.reload_from_source(cfg, None).await.unwrap();
     let run =
         |name: &'static str| rt.eval_block(name, "TODO tabs dogs", "a.md", Duration::from_secs(2));
     assert_eq!(
@@ -1937,7 +1943,7 @@ async fn a_timer_or_a_state_that_cannot_work_stops_the_load() {
             "import {{ config, every, state }} from 'rnote';
              export default config(function* () {{ {body} }});"
         );
-        let e = rt.reload_config(&config, None).await.unwrap_err();
+        let e = rt.reload_from_source(&config, None).await.unwrap_err();
         assert!(e.to_string().contains(want), "{body}: {e}");
     }
 }
@@ -1953,7 +1959,7 @@ async fn a_timer_ends_in_time() {
           yield* every('5 minutes', () => { for (;;); });
           yield* command('go', () => {});
         });";
-    let manifest = rt.reload_config(config, None).await.unwrap();
+    let manifest = rt.reload_from_source(config, None).await.unwrap();
     assert!(manifest.every.iter().all(|every| every.ms == 300_000));
     let time = Duration::from_millis(200);
     for (n, every) in rt.every().await.into_iter().enumerate() {
@@ -1983,7 +1989,7 @@ async fn a_timer_that_runs_out_of_time_stops_no_call_that_runs() {
             while (Date.now() < end) {}
           });
         });";
-    rt.reload_config(config, None).await.unwrap();
+    rt.reload_from_source(config, None).await.unwrap();
     let every = rt.every().await.remove(0);
     let timer = every.run(Duration::from_millis(100));
     let calls = async {
@@ -2008,7 +2014,7 @@ async fn a_slow_save_of_a_timer_does_not_undo_a_newer_one() {
           yield* every('5 minutes', () => { slow.n = 1; s.n = 1; });
           yield* command('go', () => { s.n = 2; });
         });";
-    rt.reload_config(config, None).await.unwrap();
+    rt.reload_from_source(config, None).await.unwrap();
     let every = rt.every().await.remove(0);
     let calls = async {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2030,13 +2036,13 @@ async fn a_call_of_old_scripts_saves_no_state_over_the_new_ones() {
           yield* command('late', function* () { yield* Effect.sleep('3 seconds'); s.n = 1; });
           yield* command('go', () => { s.n = 2; });
         });";
-    rt.reload_config(config, None).await.unwrap();
+    rt.reload_from_source(config, None).await.unwrap();
     let limit = Duration::from_secs(5);
     let new = async {
         tokio::time::sleep(Duration::from_millis(50)).await;
         let bad = config.replace("'go'", "'late'");
-        rt.reload_config(&bad, None).await.unwrap_err();
-        rt.reload_config(config, None).await.unwrap();
+        rt.reload_from_source(&bad, None).await.unwrap_err();
+        rt.reload_from_source(config, None).await.unwrap();
         rt.run_command("go", "a.md", limit).await.unwrap();
     };
     let (late, ()) = tokio::join!(rt.run_command("late", "a.md", limit), new);
@@ -2060,7 +2066,7 @@ async fn encryption_is_opt_in_and_needs_at_least_one_minute() {
         let cfg = format!(
             "import {{config,encryption}} from 'rnote'; export default config(function*(){{{body}}});"
         );
-        let m = rt.reload_config(&cfg, None).await.unwrap();
+        let m = rt.reload_from_source(&cfg, None).await.unwrap();
         assert_eq!(
             serde_json::to_value(m.settings).unwrap()["lockAfterMs"],
             json!(ms)
@@ -2071,7 +2077,7 @@ async fn encryption_is_opt_in_and_needs_at_least_one_minute() {
             "import {{config,encryption}} from 'rnote'; export default config(function*(){{ yield* encryption({{lockAfter:{value}}}) }});"
         );
         assert!(
-            rt.reload_config(&cfg, None)
+            rt.reload_from_source(&cfg, None)
                 .await
                 .unwrap_err()
                 .to_string()

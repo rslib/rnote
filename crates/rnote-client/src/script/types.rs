@@ -83,12 +83,6 @@ pub struct ThemeInput {
     pub palette: Value,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct ThemePatch {
-    #[serde(flatten)]
-    pub values: serde_json::Map<String, Value>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum WorkspaceAction {
