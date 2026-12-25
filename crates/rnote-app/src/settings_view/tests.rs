@@ -113,16 +113,24 @@ fn input(
     text: &str,
     cx: &mut TestAppContext,
 ) {
-    w.update(cx, |_, window, cx| {
-        view.update(cx, |v, cx| {
-            let field = v.fields.iter().find(|f| f.setting.path == path).unwrap();
-            let input = field.input.clone();
-            window.focus(&input.focus_handle(cx), cx);
-            input.update(cx, |i, cx| i.replace_all(text.to_owned(), window, cx));
-        })
-    })
-    .unwrap();
+    w.update(cx, |_, window, cx| fill_in(view, path, text, window, cx))
+        .unwrap();
     draw(w, cx);
+}
+
+fn fill_in(
+    view: &Entity<SettingsView>,
+    path: &str,
+    text: &str,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    view.update(cx, |v, cx| {
+        let field = v.fields.iter().find(|f| f.setting.path == path).unwrap();
+        let input = field.input.clone();
+        window.focus(&input.focus_handle(cx), cx);
+        input.update(cx, |i, cx| i.replace_all(text.to_owned(), window, cx));
+    });
 }
 
 fn row<R>(
@@ -385,6 +393,35 @@ fn a_refusal_after_the_close_shows_with_no_vault(cx: &mut TestAppContext) {
         keys(w, "escape", cx);
         assert!(pane(w, cx).is_none(), "{refuse}");
     }
+}
+
+#[gpui_kit::test]
+async fn a_quit_takes_the_text_of_a_field_in_a_window_of_the_app(cx: &mut TestAppContext) {
+    let _vault = setup(cx);
+    let own = tempfile::tempdir().unwrap().keep();
+    cx.update(|cx| {
+        crate::actions::bind_keys(cx);
+        cx.set_global(OwnDir(own.clone()));
+        cx.set_global(LastPage(Page::Notes));
+    });
+    // The other tests have no `Root` around the view, and the app has.
+    let opening = cx.update(|cx| {
+        gpui_kit::open_window(Default::default(), cx, |window, cx| {
+            gpui_kit::AppContext::new(cx, |cx| Shell::new(None, None, window, cx))
+        })
+    });
+    let (w, shell) = opening.await.unwrap();
+    let mut vcx = VisualTestContext::from_window(w, cx);
+    vcx.simulate_keystrokes("secondary-,");
+    vcx.run_until_parked();
+    let view = shell.read_with(cx, |s, _| s.settings().cloned()).unwrap();
+    w.update(cx, |_, window, cx| {
+        fill_in(&view, DAILY_DIR, "../out", window, cx)
+    })
+    .unwrap();
+    cx.update(crate::shell::quit);
+    cx.run_until_parked();
+    assert!(toast(&view, cx).unwrap().1, "a wrong text stops the quit");
 }
 
 #[gpui_kit::test]

@@ -63,6 +63,7 @@ struct Open {
 }
 
 pub struct Shell {
+    window: AnyWindowHandle,
     open: Option<Open>,
     /// The Cmd+K box while it is open, and where the keyboard was before it.
     finder: Option<(Entity<Finder>, Subscription, Option<FocusHandle>)>,
@@ -654,13 +655,12 @@ pub fn quit(cx: &mut App) {
     }
     cx.spawn(async move |cx| {
         cx.update(|cx| {
-            for handle in cx.windows() {
+            for shell in shells.iter().filter_map(|s| s.upgrade()) {
+                let window = shell.read(cx).window;
                 let save = |_, window: &mut Window, cx: &mut App| {
-                    if let Some(shell) = window.root::<Shell>().flatten() {
-                        shell.update(cx, |s, cx| s.save_settings(window, cx));
-                    }
+                    shell.update(cx, |s, cx| s.save_settings(window, cx));
                 };
-                handle.update(cx, save).ok();
+                window.update(cx, save).ok();
             }
         });
         let saved = settle(cx, |cx| edits_in(&shells, cx)).await;
@@ -846,6 +846,7 @@ impl Shell {
         shells.push(me.clone());
         window.on_window_should_close(cx, move |window, cx| may_close(&me, window, cx));
         let mut shell = Shell {
+            window: window.window_handle(),
             open: None,
             finder: None,
             settings: None,
