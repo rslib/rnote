@@ -21,6 +21,7 @@ similar = "3.3.0"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "net", "io-util", "sync", "macros", "time", "process", "signal"] }
 xattr = "1.7.0"
+zeroize = "1"
 zstd = "0.14.5"
 
 [dev-dependencies]

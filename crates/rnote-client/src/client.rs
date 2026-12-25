@@ -199,10 +199,11 @@ impl Client {
         };
         serde_json::to_writer(&mut self.req, &req).map_err(io::Error::other)?;
         self.req.push(b'\n');
-        self.w
-            .write_all(&self.req)
-            .await
-            .map_err(CallError::Unsent)?;
+        let sent = self.w.write_all(&self.req).await;
+        if matches!(op, Op::SecretText { .. }) {
+            zeroize::Zeroize::zeroize(&mut self.req);
+        }
+        sent.map_err(CallError::Unsent)?;
         if self.r.read_line(&mut self.reply).await? == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,

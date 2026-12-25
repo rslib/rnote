@@ -81,12 +81,39 @@ fn secret_page_pictures() {
             w.new_secret(cx)
         });
         for label in [
-            "empty", "weak", "ready", "hint", "main", "own", "locked", "wrong", "other", "open",
+            "empty",
+            "weak",
+            "ready",
+            "hint",
+            "main",
+            "own",
+            "locked",
+            "ask-locked",
+            "wrong",
+            "other",
+            "open",
+            "ask-open",
+            "allowed",
         ] {
             cx.run_until_parked();
             cx.update_window(win.into(), |_, window, cx| window.draw(cx).clear(cx))
                 .unwrap();
             win.update(&mut cx, |_, window, cx| {
+                if matches!(label, "ask-locked" | "ask-open") {
+                    vault.update(cx, |v, cx| {
+                        v.on_event(
+                            rnote_client::proto::Event::SecretRead {
+                                id: "picture".into(),
+                                conn: 1,
+                                agent: "claude".into(),
+                                keyed: false,
+                                path: note.into(),
+                            },
+                            cx,
+                        )
+                    });
+                    return;
+                }
                 ws.update(cx, |w, cx| {
                     let set = |i: &Entity<InputState>,
                                value: &str,
@@ -147,7 +174,9 @@ fn secret_page_pictures() {
                             w.lock(cx);
                             w.open_note(note, cx);
                         }
+                        "allowed" => w.allow_reader("picture", cx),
                         "wrong" => {
+                            vault.update(cx, |v, cx| v.agent_left(1, cx));
                             set_hint(root.path(), None, "the street, the dog and two more")
                                 .unwrap();
                             let key = (w.layout.focused, note.into());

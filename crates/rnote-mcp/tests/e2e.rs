@@ -336,6 +336,23 @@ async fn an_agent_works_a_vault_over_mcp() {
         .collect();
     assert!(writers.iter().all(|w| *w == "agent:e2e"), "{writers:?}");
 
+    std::fs::write(root.join(sealed), "armor").unwrap();
+    for (tool, args) in [
+        ("note_set_property", json!({"path":sealed,"key":"title"})),
+        ("task_set_status", json!({"path":sealed,"status":"done"})),
+    ] {
+        assert_eq!(
+            a.err(tool, args).await,
+            "denied: Only the app can access encrypted notes."
+        );
+    }
+    assert!(
+        a.err("read", json!({"path":sealed}))
+            .await
+            .starts_with("needs_approval:")
+    );
+    assert_eq!(disk(&root, sealed), "armor");
+
     a.mcp.cancel().await.unwrap();
     let mut c = Client::connect_to(&sock).await.unwrap();
     c.call(None, None, &Op::Shutdown).await.unwrap();
@@ -869,6 +886,9 @@ async fn paper_tools_read_the_bib_file_and_keep_folder_rules() {
         denied.contains("denied") && !denied.contains("Smith.pdf"),
         "{denied}"
     );
+    let mut c = Client::connect_to(&run.path().join("engine.sock"))
+        .await
+        .unwrap();
     let app: Value = c.call_as(Some(name), None, &op).await.unwrap();
     assert_eq!(app["path"].as_str(), pdf.to_str());
 }

@@ -897,6 +897,7 @@ impl Vault {
     /// Window `id` no longer shows the vault. Gives the new main window when the
     /// main window left and another stays.
     pub fn leave(&mut self, id: EntityId) -> Option<WeakEntity<Workspace>> {
+        self.secrets.leave(id);
         // A window leaves while it is released, so its own entry no longer upgrades.
         let main = self
             .windows
@@ -1344,7 +1345,11 @@ impl Vault {
         .detach();
     }
 
-    fn on_feed(&mut self, feed: Feed, cx: &mut Context<Self>) {
+    pub(crate) fn on_feed(&mut self, feed: Feed, cx: &mut Context<Self>) {
+        if matches!(feed, Feed::Dropped) {
+            self.secrets.drop_readers();
+            cx.notify();
+        }
         let live = live_after(self.live, &feed);
         if live != self.live {
             self.live = live;
@@ -1359,6 +1364,13 @@ impl Vault {
     pub(crate) fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
         // The stream sends `Lagged` each time it registers, the first time included.
         match ev {
+            Event::SecretRead { .. } => {
+                if let Some(answer) = self.secret_read(ev, cx) {
+                    drop(self.call::<serde::de::IgnoredAny>(answer));
+                }
+                return;
+            }
+            Event::AgentLeft { conn } => return self.agent_left(conn, cx),
             Event::Agents { agents } => {
                 if self.agents.event(agents) {
                     cx.notify();
@@ -1380,6 +1392,7 @@ impl Vault {
                 return;
             }
             Event::Lagged => {
+                self.secrets.drop_readers();
                 self.load_agents(cx);
                 self.load_suggestions(cx);
                 self.load_presence(cx);
@@ -1392,7 +1405,9 @@ impl Vault {
             match ev {
                 Event::Lagged => *lagged = true,
                 Event::Change { record } => held.push(*record),
-                Event::Agents { .. }
+                Event::SecretRead { .. }
+                | Event::AgentLeft { .. }
+                | Event::Agents { .. }
                 | Event::Suggestions { .. }
                 | Event::Presence { .. }
                 | Event::UiCommand { .. } => {}
@@ -1402,7 +1417,9 @@ impl Vault {
         match ev {
             Event::Lagged => self.catch_up(cx),
             Event::Change { record } => self.on_change(*record, false, cx),
-            Event::Agents { .. }
+            Event::SecretRead { .. }
+            | Event::AgentLeft { .. }
+            | Event::Agents { .. }
             | Event::Suggestions { .. }
             | Event::Presence { .. }
             | Event::UiCommand { .. } => {}
@@ -1933,10 +1950,10 @@ impl Vault {
 
     /// Moves or drops the password and the hint of `from`, or of the notes in it.
     fn follow_secret(&mut self, from: &str, change: &PathChange, cx: &mut Context<Self>) {
+        self.secrets.follow(change);
         if rnote_core::strip_md(from) != from {
             return;
         }
-        self.secrets.follow(change);
         let (root, change) = (std::path::PathBuf::from(&self.path), change.clone());
         let sealed = rnote_core::is_sealed_path(from);
         let before = self.hint_job.take();

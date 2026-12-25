@@ -618,7 +618,9 @@ impl Server {
         agent: Option<&str>,
     ) -> Result<&'a mut Client, CallError> {
         if conn.client.is_none() {
-            let mut c = Client::connect_or_spawn().await?;
+            // The version probe uses the app role.
+            drop(Client::connect_or_spawn().await?);
+            let mut c = Client::connect().await?;
             if agent.is_some() {
                 let key = self.key.as_deref().map(str::to_string);
                 c.call(None, agent, &Op::Hello { key }).await?;
@@ -632,7 +634,7 @@ impl Server {
             let op = Op::OpenVault {
                 path: path.to_string(),
             };
-            match client.call_as::<serde_json::Value>(None, None, &op).await {
+            match client.call_as::<serde_json::Value>(None, agent, &op).await {
                 Ok(v) => {
                     conn.vault = v["name"].as_str().map(str::to_string);
                     conn.open_error = None;
@@ -652,7 +654,11 @@ impl Server {
         ctx: &RequestContext<RoleServer>,
     ) -> CallToolResult {
         let client_name = ctx.peer.peer_info().map(|i| i.client_info.name.clone());
-        let agent = self.agent.as_deref().or(client_name.as_deref());
+        let agent = self
+            .agent
+            .as_deref()
+            .or(client_name.as_deref())
+            .or(Some("mcp"));
         let mut conn = self.conn.lock().await;
         let conn = &mut *conn;
         let mut resent = false;
@@ -737,6 +743,9 @@ impl Server {
         ctx: &RequestContext<RoleServer>,
         edit: impl FnOnce(&str) -> Result<Option<String>, String>,
     ) -> CallToolResult {
+        if let Err(error) = check_unsealed(&path) {
+            return *error;
+        }
         let (base, text) = match self.read_note(&vault, &path, ctx).await {
             Ok(n) => n,
             Err(r) => return *r,
@@ -1111,7 +1120,11 @@ impl Server {
         ctx: &RequestContext<RoleServer>,
     ) -> Result<PathBuf, Box<CallToolResult>> {
         let client_name = ctx.peer.peer_info().map(|i| i.client_info.name.clone());
-        let agent = self.agent.as_deref().or(client_name.as_deref());
+        let agent = self
+            .agent
+            .as_deref()
+            .or(client_name.as_deref())
+            .or(Some("mcp"));
         let mut conn = self.conn.lock().await;
         let conn = &mut *conn;
         let mut resent = false;
@@ -1314,7 +1327,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Read a note. Returns its text and the hash to pass to edit, write or delete."
+        description = "Read a note. Returns its text and hash. A secret note is read-only. After needs_approval, wait for the owner to allow access in rnote and read again."
     )]
     async fn read(
         &self,

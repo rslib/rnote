@@ -39,7 +39,7 @@ pub(super) fn preview(before: &str, after: &str) -> Vec<DiffLine> {
 
 /// What the agent wants, for the page of the note itself or, with `named`, for any page.
 fn asked(s: &Suggestion, named: bool) -> String {
-    let agent = s.agent.strip_prefix("agent:").unwrap_or(&s.agent);
+    let agent = sidebar::agent_name(s.agent.strip_prefix("agent:").unwrap_or(&s.agent));
     let pdf = rnote_pdf::pdf_of_sidecar(&s.path);
     let note = match &pdf {
         Some(pdf) => format!("the highlights of {pdf}"),
@@ -205,7 +205,7 @@ impl Workspace {
         let bot = bot.filter(|b| **b != s.agent && s.why.iter().all(|a| a.to.as_ref() == Some(b)));
         let why = s.why.iter().map(|ask| {
             let text = match bot {
-                Some(bot) => format!("{} ({bot} may answer)", ask.text),
+                Some(bot) => format!("{} ({} may answer)", ask.text, sidebar::agent_name(bot)),
                 None => ask.text.clone(),
             };
             div().w_full().child(text)

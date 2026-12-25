@@ -90,17 +90,7 @@ fn button(
     enabled: bool,
     run: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let body = h_flex()
-        .h(px(34.))
-        .px(px(16.))
-        .rounded(px(7.))
-        .font_weight(MEDIUM)
-        .text_size(px(13.))
-        .map(|d| match enabled {
-            true => d.bg(fill(p.ink)).text_color(fill(p.paper)),
-            false => d.bg(tint(p.ink, 0.08)).text_color(fill(p.muted)),
-        })
-        .child(text);
+    let body = button_body(text, p, enabled);
     if enabled {
         action("submit", p, body, run).into_any_element()
     } else {
@@ -667,4 +657,18 @@ fn suggest() -> String {
         .map(|b| words[usize::from(u16::from_le_bytes(*b)) % words.len()])
         .collect::<Vec<_>>()
         .join("-")
+}
+
+pub(super) fn button_body(text: &'static str, p: Palette, enabled: bool) -> Div {
+    h_flex()
+        .h(px(34.))
+        .px(px(16.))
+        .rounded(px(7.))
+        .font_weight(MEDIUM)
+        .text_size(px(13.))
+        .map(|d| match enabled {
+            true => d.bg(fill(p.ink)).text_color(fill(p.paper)),
+            false => d.bg(tint(p.ink, 0.08)).text_color(fill(p.muted)),
+        })
+        .child(text)
 }

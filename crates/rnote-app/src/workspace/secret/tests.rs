@@ -891,11 +891,14 @@ fn a_slow_save_leaves_an_open_note_alone_until_it_closes(cx: &mut TestAppContext
         prompts.any(|p| matches!(p.state, PromptState::Saving))
     };
     assert!(ws.read_with(cx, |w, _| saving(w)));
+    vault.update(cx, |v, _| v.secrets.own.insert(NOTE.into(), "first".into()));
     cx.executor().advance_clock(Duration::from_secs(3));
     draw(win, cx);
     recovered(dir.path(), "Aone\n\ntwo\n");
     draw(win, cx);
     assert!(!ws.read_with(cx, |w, _| saving(w)));
+    draw(win, cx);
+    assert!(ws.read_with(cx, |w, _| w.is_unlocked(NOTE)));
 }
 
 #[gpui_kit::test]
@@ -965,4 +968,237 @@ fn a_failed_automatic_try_keeps_a_newer_own_password(cx: &mut TestAppContext) {
         v.secrets.forget_own(NOTE, &"first".into());
         assert!(!v.secrets.own.contains_key(NOTE));
     });
+}
+
+fn ask(vault: &Entity<Vault>, conn: u64, cx: &mut TestAppContext) {
+    vault.update(cx, |v, cx| {
+        v.on_event(
+            rnote_client::proto::Event::SecretRead {
+                id: format!("id-{conn}"),
+                conn,
+                agent: "claude".into(),
+                keyed: false,
+                path: NOTE.into(),
+            },
+            cx,
+        )
+    });
+}
+
+#[gpui_kit::test]
+fn agent_card_waits_for_unlock_and_stop_revokes_access(cx: &mut TestAppContext) {
+    use crate::workspace::wiring_tests::press;
+    use gpui_kit::VisualTestContext;
+    let (_dir, win, ws) = desk(cx);
+    let vault = ws.read_with(cx, |w, _| w.vault.clone());
+    ws.update(cx, |w, cx| w.close_tab(cx));
+    draw(win, cx);
+    let focus = win.update(cx, |_, w, cx| w.focused(cx)).unwrap();
+    ask(&vault, 1, cx);
+    ask(&vault, 1, cx);
+    draw(win, cx);
+    assert_eq!(win.update(cx, |_, w, cx| w.focused(cx)).unwrap(), focus);
+    assert!(!ws.read_with(cx, |w, _| w.is_unlocked(NOTE)));
+    cx.executor().advance_clock(Duration::from_millis(500));
+    press(
+        "secret-unlock",
+        &mut VisualTestContext::from_window(win.into(), cx),
+    );
+    unlock(win, &ws, "first", cx);
+    draw(win, cx);
+    let vcx = &mut VisualTestContext::from_window(win.into(), cx);
+    press("secret-allow", vcx);
+    assert!(vcx.debug_bounds("secret-allow").is_none());
+    press("secret-stop", vcx);
+    assert!(vcx.debug_bounds("secret-stop").is_none());
+    ask(&vault, 1, cx);
+    draw(win, cx);
+    let vcx = &mut VisualTestContext::from_window(win.into(), cx);
+    assert!(vcx.debug_bounds("secret-allow").is_some());
+}
+
+#[gpui_kit::test]
+fn a_double_click_allows_one_agent_only(cx: &mut TestAppContext) {
+    use crate::workspace::wiring_tests::press;
+    use gpui_kit::VisualTestContext;
+    let (_dir, win, ws) = desk(cx);
+    let vault = ws.read_with(cx, |w, _| w.vault.clone());
+    opened(win, &ws, cx);
+    ask(&vault, 1, cx);
+    ask(&vault, 2, cx);
+    draw(win, cx);
+    cx.executor().advance_clock(Duration::from_millis(500));
+    let vcx = &mut VisualTestContext::from_window(win.into(), cx);
+    press("secret-allow", vcx);
+    press("secret-allow", vcx);
+    assert!(vcx.debug_bounds("secret-allow").is_some());
+    vcx.executor().advance_clock(Duration::from_millis(500));
+    press("secret-allow", vcx);
+    assert!(vcx.debug_bounds("secret-allow").is_none());
+}
+
+#[gpui_kit::test]
+fn no_hides_every_reader_until_a_new_ask_after_expiry_or_lock(cx: &mut TestAppContext) {
+    use crate::workspace::wiring_tests::press;
+    use gpui_kit::VisualTestContext;
+    let (_dir, win, ws) = desk(cx);
+    let vault = ws.read_with(cx, |w, _| w.vault.clone());
+    let shown = |cx: &mut TestAppContext| {
+        draw(win, cx);
+        VisualTestContext::from_window(win.into(), cx)
+            .debug_bounds("secret-no")
+            .is_some()
+    };
+    for open in [false, true] {
+        if open {
+            opened(win, &ws, cx);
+        }
+        ask(&vault, 1, cx);
+        ask(&vault, 2, cx);
+        assert!(shown(cx));
+        cx.executor().advance_clock(Duration::from_millis(500));
+        press(
+            "secret-no",
+            &mut VisualTestContext::from_window(win.into(), cx),
+        );
+        assert!(!shown(cx));
+        ask(&vault, 3, cx);
+        assert!(!shown(cx));
+        if open {
+            ws.update(cx, |w, cx| w.lock_windows(cx));
+        } else {
+            cx.executor().advance_clock(Duration::from_secs(599));
+            ask(&vault, 3, cx);
+            assert!(!shown(cx));
+            cx.executor().advance_clock(Duration::from_secs(1));
+        }
+        assert!(!shown(cx));
+        ask(&vault, 4, cx);
+        assert!(shown(cx));
+        vault.update(cx, |v, cx| v.agent_left(4, cx));
+    }
+}
+
+#[gpui_kit::test]
+fn only_the_allowed_connection_reads_unsaved_text_without_extending_idle(cx: &mut TestAppContext) {
+    use std::io::{BufRead, Write};
+    let (dir, win, ws) = desk(cx);
+    let ed = opened(win, &ws, cx);
+    let vault = ws.read_with(cx, |w, _| w.vault.clone());
+    ask(&vault, 1, cx);
+    ws.update(cx, |w, cx| w.allow_reader("id-1", cx));
+    let socket = dir.path().join("relay");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let engine = Arc::new(crate::engine::Engine::connected_to(&socket));
+    vault.update(cx, |v, _| v.use_engine(engine));
+    let (mut stream, _) = listener.accept().unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(299));
+    ed.update(cx, |e, cx| e.insert("unsaved ", cx));
+    ask(&vault, 2, cx);
+    ask(&vault, 1, cx);
+    let mut line = String::new();
+    assert!(
+        std::io::BufReader::new(&stream)
+            .read_line(&mut line)
+            .is_ok_and(|n| n > 0)
+    );
+    let request: rnote_client::proto::Request = serde_json::from_str(&line).unwrap();
+    assert!(!line.contains("first") && !format!("{request:?}").contains("unsaved"));
+    assert!(
+        matches!(request.op,rnote_client::proto::Op::SecretText{id,text} if id=="id-1" && *text.0=="unsaved one\n\ntwo\n")
+    );
+    writeln!(stream, "{{\"id\":{},\"ok\":{{}}}}", request.id).unwrap();
+    cx.executor().advance_clock(Duration::from_secs(2));
+    draw(win, cx);
+    assert!(!ws.read_with(cx, |w, _| w.is_unlocked(NOTE)));
+}
+
+#[gpui_kit::test]
+fn restore_leaves_saving_after_the_editor_finishes(cx: &mut TestAppContext) {
+    let d = dir_vault(&[(NOTE, "")], cx);
+    let old = seal("old", &"first".into()).unwrap();
+    let armor = seal("current", &"first".into()).unwrap();
+    std::fs::write(d.root.join(NOTE), &armor).unwrap();
+    d.vault.update(cx, |v, _| v.took_save(NOTE, armor));
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| w.open_note(NOTE, cx));
+    draw(d.w, cx);
+    let ed = opened(d.w, &d.ws, cx);
+    d.ws.update(cx, |w, cx| {
+        w.open_history(NOTE, None, cx);
+        w.ask_restore(w.layout.focused, NOTE, old.into(), cx);
+    });
+    draw(d.w, cx);
+    ed.update(cx, |e, cx| e.insert("edit ", cx));
+    let key = d.ws.update(cx, |w, cx| {
+        let key = w.secrets.restore.as_ref().unwrap().0.clone();
+        w.restore_secret(key.clone(), "first".into(), cx);
+        key
+    });
+    draw(d.w, cx);
+    assert!(d.ws.read_with(cx, |w, _| matches!(
+        w.secrets.prompts[&key].state,
+        PromptState::Saving
+    )));
+    ed.update(cx, |e, cx| e.flush(cx));
+    wait(&d, cx, "editor save", |cx| {
+        !ed.read_with(cx, |e, _| e.is_dirty())
+    });
+    draw(d.w, cx);
+    assert!(d.ws.read_with(cx, |w, _| matches!(
+        w.secrets.prompts[&key].state,
+        PromptState::Locked
+    )));
+}
+
+#[gpui_kit::test]
+fn closing_the_approved_tab_ends_access_even_if_a_split_keeps_the_editor(cx: &mut TestAppContext) {
+    let (_dir, win, ws) = desk(cx);
+    let vault = ws.read_with(cx, |w, _| w.vault.clone());
+    opened(win, &ws, cx);
+    ask(&vault, 1, cx);
+    ws.update(cx, |w, cx| {
+        w.allow_reader("id-1", cx);
+        let pane = w.layout.focused;
+        w.layout.split(Axis::Row);
+        w.close_tab_in(pane, NOTE, cx);
+        assert!(w.is_unlocked(NOTE));
+    });
+    draw(win, cx);
+    assert!(
+        gpui_kit::VisualTestContext::from_window(win.into(), cx)
+            .debug_bounds("secret-stop")
+            .is_none()
+    );
+}
+
+#[gpui_kit::test]
+fn a_reader_must_ask_again_when_its_connection_or_the_engine_ends(cx: &mut TestAppContext) {
+    use crate::engine::Feed;
+    use gpui_kit::VisualTestContext;
+    let (_dir, win, ws) = desk(cx);
+    let vault = ws.read_with(cx, |w, _| w.vault.clone());
+    opened(win, &ws, cx);
+    ask(&vault, 1, cx);
+    for end in [
+        Feed::Event(rnote_client::proto::Event::AgentLeft { conn: 1 }),
+        Feed::Dropped,
+    ] {
+        ws.update(cx, |w, cx| w.allow_reader("id-1", cx));
+        draw(win, cx);
+        assert!(
+            VisualTestContext::from_window(win.into(), cx)
+                .debug_bounds("secret-stop")
+                .is_some()
+        );
+        vault.update(cx, |v, cx| v.on_feed(end, cx));
+        ask(&vault, 1, cx);
+        draw(win, cx);
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        assert!(vcx.debug_bounds("secret-stop").is_none());
+        assert!(vcx.debug_bounds("secret-allow").is_some());
+    }
 }

@@ -5004,6 +5004,7 @@ impl Workspace {
                     .gap(px(TAB_GAP))
                     .children(tabs),
             )
+            .children(v.and_then(|v| self.reader_label(v, p, cx)))
             .when(v.is_some_and(|v| self.secret_open(v)), |d| {
                 d.child(
                     div()
@@ -6072,7 +6073,7 @@ fn tab_menu(
 /// writer as another app.
 fn writer_name(writer: Option<&str>) -> String {
     match writer.and_then(|w| w.strip_prefix("agent:")) {
-        Some(id) if !id.is_empty() => id.to_string(),
+        Some(id) if !id.is_empty() => sidebar::agent_name(id),
         _ => "Another app".to_string(),
     }
 }
@@ -6085,7 +6086,7 @@ fn collab_of(vault: &Vault, path: &str, ed: &EditorView) -> (Vec<MarginMark>, Ve
         MarginMark {
             line,
             end_line,
-            author: author.to_string(),
+            author: sidebar::agent_name(author),
             letters: author_letters(author),
             kind,
             change_id,
@@ -6277,6 +6278,7 @@ impl Render for Workspace {
             .min_w_0()
             .h_full()
             .children(header)
+            .children(self.reader_card(p, cx))
             .child(div().flex_1().min_h_0().child(body));
         h_flex()
             .track_focus(&self.focus)

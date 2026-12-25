@@ -1671,7 +1671,7 @@ fn redraw(vcx: &mut VisualTestContext) {
     vcx.update(|window, cx| window.draw(cx).clear(cx));
 }
 
-fn press(selector: &'static str, vcx: &mut VisualTestContext) {
+pub(super) fn press(selector: &'static str, vcx: &mut VisualTestContext) {
     let at = vcx
         .debug_bounds(selector)
         .unwrap_or_else(|| panic!("no {selector}"));

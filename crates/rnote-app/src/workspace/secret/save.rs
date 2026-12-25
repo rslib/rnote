@@ -321,6 +321,8 @@ impl Workspace {
                     }
                     Err(_) if view.read(cx).is_dirty() => w.recover_secret(&path, view, None, cx),
                     Err(_) => {
+                        w.vault
+                            .update(cx, |v, _| v.secrets.access.stop(view.entity_id()));
                         let gone = w.secrets.open.extract_if(|_, n| n.view == view);
                         for (_, note) in gone.collect::<Vec<_>>() {
                             w.vault
@@ -357,6 +359,7 @@ impl Workspace {
             .map(|(k, _)| k.clone())
             && let Some(n) = self.secrets.open.remove(&key)
         {
+            self.vault.update(cx, |v, _| v.secrets.access.stop(id));
             self.secrets.finishing.insert(id, (path.into(), n));
         }
         let Some((_, note)) = self.secrets.finishing.get_mut(&id) else {
