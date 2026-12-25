@@ -21,9 +21,9 @@ use serde_json::Value as JsonValue;
 use tokio::sync::oneshot;
 
 use rnote_client::script::{
-    AllowRule, CanvasShape, DailyNoteSpec, ExtError, ExtManifest, HttpRequest, LogEntry, LogLevel,
-    PointerEvent, Proposal, ProposedFile, RuleList, SurfaceKind, ThemeInput, UiNode, Verdict,
-    WorkspaceAction,
+    AllowRule, CanvasShape, DailyNoteSpec, EverySpec, ExtError, ExtManifest, HttpRequest, LogEntry,
+    LogLevel, PointerEvent, Proposal, ProposedFile, RuleList, SurfaceKind, ThemeInput, UiNode,
+    Verdict, WorkspaceAction,
 };
 
 use crate::host::ExtHost;
@@ -32,6 +32,7 @@ use crate::ts::strip_typescript_module;
 pub const EFFECT_BUNDLE: &str = include_str!("../assets/effect.mjs");
 pub const RNOTE_SDK: &str = include_str!("../assets/rnote.mjs");
 const MARKS_MODULE: &str = include_str!("../assets/marks.mjs");
+const STATE_MODULE: &str = include_str!("../assets/state.mjs");
 pub const RNOTE_DTS: &str = include_str!("../assets/rnote.d.ts");
 
 pub(crate) const JS_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
@@ -49,6 +50,7 @@ const VIRTUAL_RNOTE: &str = "rnote";
 /// The modules that only the SDK itself imports start with this.
 const INTERNAL_PREFIX: &str = "rnote:";
 const MARKS: &str = "rnote:marks";
+const STATE: &str = "rnote:state";
 pub(crate) const MOD_PREFIX: &str = "rnote-mod:/";
 const LIB_PREFIX: &str = "lib/";
 /// The root of the modules that an import of `lib/` gives.
@@ -245,18 +247,32 @@ struct Generation {
     timers: TimerMap,
     cancelled: Arc<AtomicBool>,
     deadlines: Arc<DeadlineState>,
-    call_lock: tokio::sync::Mutex<()>,
-    active_call: ActiveCallCancel,
+    /// The calls that a window or an agent waits for.
+    front: Lane,
+    /// The timers of the config, which must not hold up the others while they wait.
+    back: Lane,
+}
+
+/// Runs one call at a time.
+#[derive(Default)]
+struct Lane {
+    turn: tokio::sync::Mutex<()>,
+    active: ActiveCallCancel,
+}
+
+impl Lane {
+    fn cancel(&self) {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.cancel();
+    }
 }
 
 impl Drop for Generation {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::SeqCst);
         self.deadlines.deadline_ms.store(0, Ordering::Release);
-        self.active_call
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cancel();
+        self.front.cancel();
+        self.back.cancel();
         let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
         for (_, tx) in timers.drain() {
             let _ = tx.send(());
@@ -302,17 +318,18 @@ impl Generation {
             .map_err(|e| ExtError::Js(e.to_string()))?;
         let timers: TimerMap = Arc::new(Mutex::new(HashMap::new()));
         let cancelled = Arc::new(AtomicBool::new(false));
-        let active_call: ActiveCallCancel = Arc::new(Mutex::new(Arc::new(CallCancel::default())));
+        let (front, back) = (Lane::default(), Lane::default());
 
         let timers_for_js = timers.clone();
         let cancelled_for_js = cancelled.clone();
-        let active_call_for_js = active_call.clone();
+        let (front_calls, back_calls) = (front.active.clone(), back.active.clone());
         let boot_guard = deadlines.arm(RELOAD_TIMEOUT);
         let boot_res = tokio::time::timeout(
             RELOAD_TIMEOUT + TIMEOUT_GRACE,
             context.async_with(async move |ctx| -> Result<(), ExtError> {
                 install_polyfills(&ctx, timers_for_js, cancelled_for_js, logs, start)?;
-                install_host_bridge(&ctx, host, active_call_for_js)?;
+                install_host_bridge(&ctx, "__rnote_native", host.clone(), front_calls)?;
+                install_host_bridge(&ctx, "__rnote_back", host, back_calls)?;
                 let (_module, promise) =
                     Module::declare(ctx.clone(), "rnote-boot.mjs", r#"import "rnote";"#)
                         .catch(&ctx)
@@ -348,8 +365,8 @@ impl Generation {
             timers,
             cancelled,
             deadlines,
-            call_lock: tokio::sync::Mutex::new(()),
-            active_call,
+            front,
+            back,
         })
     }
 }
@@ -436,6 +453,9 @@ impl Loader for ModLoader {
     ) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
         if name == MARKS {
             return Module::declare(ctx.clone(), name, MARKS_MODULE);
+        }
+        if name == STATE {
+            return Module::declare(ctx.clone(), name, STATE_MODULE);
         }
         if let Some((_, code)) = self.sdk.iter().find(|(sdk, _)| *sdk == name) {
             return Module::declare(ctx.clone(), name, *code);
@@ -991,8 +1011,10 @@ pub(crate) fn install_polyfills<'js>(
     Ok(())
 }
 
+/// Puts the host calls in the global `name`. They end with the call in `active_call`.
 pub(crate) fn install_host_bridge<'js>(
     ctx: &Ctx<'js>,
+    name: &str,
     host: Arc<dyn ExtHost>,
     active_call: ActiveCallCancel,
 ) -> Result<(), ExtError> {
@@ -1223,8 +1245,10 @@ pub(crate) fn install_host_bridge<'js>(
         );
     }
 
+    bind_host!("refresh", move || host.refresh());
+
     ctx.globals()
-        .set("__rnote_native", bridge)
+        .set(name, bridge)
         .map_err(|e| ExtError::Js(e.to_string()))?;
 
     Ok(())
@@ -2101,13 +2125,23 @@ async fn run_with_deadline<T, F>(
 where
     F: std::future::Future<Output = Result<T, ExtError>>,
 {
-    let _call_guard = generation.call_lock.lock().await;
+    run_in(&generation.front, generation, method, timeout, fut).await
+}
+
+async fn run_in<T, F>(
+    lane: &Lane,
+    generation: &Generation,
+    method: &str,
+    timeout: Duration,
+    fut: F,
+) -> Result<T, ExtError>
+where
+    F: std::future::Future<Output = Result<T, ExtError>>,
+{
+    let _turn = lane.turn.lock().await;
     let call_cancel = Arc::new(CallCancel::default());
     {
-        let mut slot = generation
-            .active_call
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut slot = lane.active.lock().unwrap_or_else(|e| e.into_inner());
         *slot = call_cancel.clone();
     }
     let _cancel_guard = CancelGuard(call_cancel);
@@ -2271,6 +2305,40 @@ fn check_rules(rules: &RuleList) -> Result<(), ExtError> {
     Ok(())
 }
 
+/// An `every` of the config.
+pub struct Every {
+    generation: Arc<Generation>,
+    n: usize,
+    pub time: Duration,
+}
+
+impl Every {
+    pub async fn run(&self, timeout: Duration) -> Result<(), ExtError> {
+        let (n, timeout_ms) = (self.n as f64, timeout.as_millis() as f64);
+        let fut = self.generation.context.async_with(
+            async move |ctx| -> Result<Option<String>, ExtError> {
+                let api = host_api(&ctx)?;
+                let run = async {
+                    let run: Function = api.get("runEvery")?;
+                    let done: Promise = run.call((n, timeout_ms))?;
+                    done.into_future::<Option<String>>().await
+                };
+                let done = run.await;
+                done.catch(&ctx).map_err(|e| format_js_error(&ctx, e))
+            },
+        );
+        let lane = &self.generation.back;
+        let done = run_in(lane, &self.generation, "it", timeout, fut).await;
+        let why = match done {
+            Ok(None) => return Ok(()),
+            Ok(Some(why)) => why,
+            Err(e) => e.to_string(),
+        };
+        let at = &self.generation.manifest.every[self.n].at;
+        Err(ExtError::Host(format!("every ({at}): {why}")))
+    }
+}
+
 /// Async QuickJS runtime with embedded Effect-TS and the `rnote` SDK.
 pub struct ExtRuntime {
     host: Arc<dyn ExtHost>,
@@ -2392,8 +2460,13 @@ impl ExtRuntime {
                         .get("commitStaging")
                         .catch(&ctx)
                         .map_err(|e| format_js_error(&ctx, e))?;
-                    let manifest_val: Value = commit
+                    let committed: Promise = commit
                         .call(())
+                        .catch(&ctx)
+                        .map_err(|e| format_js_error(&ctx, e))?;
+                    let manifest_val: Value = committed
+                        .into_future()
+                        .await
                         .catch(&ctx)
                         .map_err(|e| format_js_error(&ctx, e))?;
                     let manifest_json = js_to_json(&ctx, manifest_val)?;
@@ -2488,6 +2561,18 @@ impl ExtRuntime {
 
     async fn active_generation(&self) -> Arc<Generation> {
         self.current.read().await.clone()
+    }
+
+    /// The timers of the scripts that run now. They keep to these scripts after a reload.
+    pub async fn every(&self) -> Vec<Every> {
+        let generation = self.active_generation().await;
+        let times = generation.manifest.every.iter().enumerate();
+        let of = |(n, spec): (usize, &EverySpec)| Every {
+            generation: generation.clone(),
+            n,
+            time: Duration::from_millis(spec.ms),
+        };
+        times.map(of).collect()
     }
 
     pub async fn eval_block(

@@ -623,12 +623,12 @@ async fn a_sunburst_goes_in_by_a_part_and_out_by_the_middle() {
 }
 
 #[tokio::test]
-async fn an_extension_can_use_lib_and_its_marks_but_not_state() {
+async fn an_extension_can_use_lib_and_its_marks_but_not_a_live_plot() {
     let files = Arc::new(files(&[(
         "sum.ts",
-        r#"import { bar, state } from "rnote";
+        r#"import { bar, flamegraph } from "rnote";
         export const kind = (): string => bar([{ a: 1 }], { x: "a", y: "a" }).kind;
-        export const keep = () => state({ a: 1 });"#,
+        export const keep = () => flamegraph([]);"#,
     )]));
     let module = |source: &str| ModuleSource {
         name: "config.ts".into(),

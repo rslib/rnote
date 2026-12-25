@@ -1,20 +1,22 @@
-// `state` of a canvas block: an object that draws the plot again when a field changes.
+// `state`: an object that tells who shows it when a field changes.
 
 import { Effect, SubscriptionRef } from "effect";
 
 const REF = Symbol("ref");
 
-const freeze = (value) => {
+/** Freezes `value` and its lists, so a change must make a new one. */
+export const seal = (value) => {
   for (const v of Object.values(value)) if (Array.isArray(v)) Object.freeze(v);
   return Object.freeze(value);
 };
 
 /** An object whose fields draw again when they change. */
-export function state(init) {
+export function state(init, options) {
+  if (options?.save !== undefined) throw new Error("save works only in the state of a config");
   if (init === null || typeof init !== "object" || Array.isArray(init)) {
     throw new TypeError("state needs an object, such as state({ picked: null })");
   }
-  const ref = Effect.runSync(SubscriptionRef.make(freeze({ ...init })));
+  const ref = Effect.runSync(SubscriptionRef.make(seal({ ...init })));
   const now = () => SubscriptionRef.getUnsafe(ref);
   return new Proxy(Object.create(null), {
     get: (_, key) => (key === REF ? ref : now()[key]),
@@ -33,7 +35,7 @@ export function state(init) {
         );
       }
       if (!Object.is(old[key], value)) {
-        Effect.runSync(SubscriptionRef.set(ref, freeze({ ...old, [key]: value })));
+        Effect.runSync(SubscriptionRef.set(ref, seal({ ...old, [key]: value })));
       }
       return true;
     },

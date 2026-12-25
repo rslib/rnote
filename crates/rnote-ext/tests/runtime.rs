@@ -1906,3 +1906,67 @@ export default config(function* () {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn a_timer_or_a_state_that_cannot_work_stops_the_load() {
+    let rt = ExtRuntime::new(Arc::new(MockHost::default()))
+        .await
+        .unwrap();
+    for (body, want) in [
+        (
+            "yield* every('soon', () => {});",
+            "such as \"5 minutes\", not \"soon\"",
+        ),
+        ("yield* every('10 millis', () => {});", "1 second or more"),
+        ("yield* every(Infinity, () => {});", "1 second or more"),
+        (
+            "yield* every('5 minutes');",
+            "every handler must be a function",
+        ),
+        (
+            "every('5 minutes', () => {});",
+            "not added: every (__entry__.ts:2)",
+        ),
+        ("state([]);", "state needs an object"),
+        (
+            "state({}, { save: 'a' }); state({}, { save: 'a' });",
+            "two states save as \"a\" (__entry__.ts:2 and __entry__.ts:2)",
+        ),
+    ] {
+        let config = format!(
+            "import {{ config, every, state }} from 'rnote';
+             export default config(function* () {{ {body} }});"
+        );
+        let e = rt.reload_config(&config, None).await.unwrap_err();
+        assert!(e.to_string().contains(want), "{body}: {e}");
+    }
+}
+
+#[tokio::test]
+async fn a_timer_ends_in_time() {
+    let rt = ExtRuntime::new(Arc::new(MockHost::default()))
+        .await
+        .unwrap();
+    let config = "import { command, config, Effect, every } from 'rnote';
+        export default config(function* () {
+          yield* every('5 minutes', () => Effect.sleep('1 hour'));
+          yield* every('5 minutes', () => { for (;;); });
+          yield* command('go', () => {});
+        });";
+    let manifest = rt.reload_config(config, None).await.unwrap();
+    assert!(manifest.every.iter().all(|every| every.ms == 300_000));
+    let time = Duration::from_millis(200);
+    for (n, every) in rt.every().await.into_iter().enumerate() {
+        let start = std::time::Instant::now();
+        let e = every.run(time).await.unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let line = 3 + n;
+        assert_eq!(
+            e.to_string(),
+            format!("every (__entry__.ts:{line}): it timed out after 200 ms")
+        );
+    }
+    rt.run_command("go", "a.md", Duration::from_secs(1))
+        .await
+        .unwrap();
+}

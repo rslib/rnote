@@ -2258,7 +2258,7 @@ fn write_ext_config(root: &Path, setup: &str) {
     std::fs::create_dir_all(root.join(".rnote")).unwrap();
     let config = format!(
         r#"import {{ Effect }} from "effect";
-        import {{ ask, attachments, block, check, command, config, daily, Editor, key, on, pane, slash, theme, Ui, variable }} from "rnote";
+        import {{ ask, attachments, block, check, command, config, daily, Editor, key, on, pane, slash, state, status, theme, Ui, variable }} from "rnote";
         export default config(function* () {{
             {setup}
         }});"#
@@ -2437,6 +2437,30 @@ fn saves_and_new_highlights_run_their_hooks(cx: &mut TestAppContext) {
     wait(&d, cx, "pdf.highlighted", |cx| {
         notice(&d, cx).as_deref() == Some("marked d.pdf hl-2")
     });
+}
+
+#[gpui_kit::test]
+fn a_status_item_shows_the_state_that_a_command_changes(cx: &mut TestAppContext) {
+    let d = ext_vault(
+        &[("A.md", "# A\n")],
+        r#"const s = state({ n: 1 });
+        yield* status("n", { render: () => `n is ${s.n}` });
+        yield* command("add", () => { s.n += 1; });"#,
+        cx,
+    );
+    let shows = |want: &str, cx: &mut TestAppContext| {
+        wait(&d, cx, want, |cx| {
+            d.ws.read_with(cx, |w, cx| {
+                w.ext_statuses().iter().any(|(_, view)| {
+                    let node = format!("{:?}", view.read(cx).node());
+                    node.contains(want)
+                })
+            })
+        });
+    };
+    shows("n is 1", cx);
+    d.ws.update(cx, |w, cx| w.run_ext_command("add".into(), cx));
+    shows("n is 2", cx);
 }
 
 #[gpui_kit::test]

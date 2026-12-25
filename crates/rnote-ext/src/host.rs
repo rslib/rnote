@@ -22,6 +22,8 @@ pub trait ExtHost: Send + Sync {
     fn storage_get(&self, key: String) -> HostFuture<'_, Option<Value>>;
     fn storage_set(&self, key: String, value: Value) -> HostFuture<'_, ()>;
     fn storage_delete(&self, key: String) -> HostFuture<'_, ()>;
+    /// The state of the scripts changed, so what shows it is old.
+    fn refresh(&self) {}
     fn workspace_state(&self, _window: u64) -> HostFuture<'_, Value> {
         Box::pin(async {
             Ok(serde_json::json!({

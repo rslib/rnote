@@ -93,6 +93,31 @@ A `check` gets a note, and a `guard` gets a change.
 A rule can also read other notes with `Vault` and ask a web service with `Http`, when you trust the vault for network.
 A rule cannot write.
 
+## Use a list from the web
+
+A web service can take long to answer, so get its list on a timer and let the rule read what is there.
+
+```ts
+import { config, deny, every, guard, Http, state } from "rnote";
+
+const policy = state({ closed: null as string[] | null }, { save: "policy" });
+
+export default config(function* () {
+  yield* every("5 minutes", function* () {
+    const http = yield* Http;
+    policy.closed = yield* http.json<string[]>("https://example.com/closed.json");
+  });
+  yield* guard("type:any", function* ({ before, after }) {
+    if (!policy.closed) return yield* deny("The list of closed folders is not here yet.");
+    const { path } = after ?? before;
+    if (policy.closed.some((folder) => path.startsWith(folder))) yield* deny("This folder is closed.");
+  });
+});
+```
+
+The list of the last run stays when the service is down, also after a restart.
+A `guard` on a list that never came must refuse, as the first line of this one does.
+
 ## Your own edits
 
 No rule stops you.

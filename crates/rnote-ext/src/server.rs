@@ -16,14 +16,14 @@ use rnote_core::Hash;
 use serde_json::{Value, json};
 use tokio::io::BufReader;
 use tokio::net::UnixStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::canvas::CanvasRuntime;
 use crate::discover::{DiscoveredExtensions, discover_extensions, ensure_vault_ext_types};
 use crate::host::{ExtHost, HostFuture};
 use crate::http::HttpPolicy;
-use crate::runtime::{ExtRuntime, ModuleFiles, WINDOW};
+use crate::runtime::{Every, ExtRuntime, ModuleFiles, WINDOW};
 use crate::storage::ExtStorage;
 use crate::vault::VaultBackend;
 use crate::watch::ExtWatcher;
@@ -36,6 +36,10 @@ const WATCH_WAIT: Duration = Duration::from_millis(500);
 const EVENT_TIMEOUT: Duration = Duration::from_secs(2);
 /// The time of a call that the user started, which can use the network.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+/// The shortest time between two draws that a change of a state asks for.
+const REFRESH: Duration = Duration::from_millis(100);
+/// Stands for all windows, in the calls of a timer.
+const ALL_WINDOWS: u64 = u32::MAX as u64;
 
 /// What the scripts of a vault may use.
 pub struct ServerConfig {
@@ -105,6 +109,9 @@ struct Shared {
     open: watch::Sender<usize>,
     next: AtomicU64,
     asks: mpsc::UnboundedSender<Ask>,
+    /// The number of the last load whose timers all ran once.
+    ticked: watch::Sender<u64>,
+    stale: Notify,
 }
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -126,10 +133,14 @@ impl Server {
             open: watch::Sender::new(0),
             next: AtomicU64::new(1),
             asks,
+            ticked: watch::Sender::new(0),
+            stale: Notify::new(),
         });
         let mut tasks = JoinSet::new();
         tasks.spawn(shared.clone().load_all(asked));
         tasks.spawn(watch_files(shared.clone()));
+        tasks.spawn(shared.clone().run_timers());
+        tasks.spawn(shared.clone().refresh_windows());
         Self {
             shared,
             _tasks: tasks,
@@ -452,7 +463,83 @@ impl Shared {
         self.open.send_modify(|n| *n -= 1);
     }
 
+    /// Runs each `every` of the scripts that are loaded, until the next load.
+    async fn run_timers(self: Arc<Self>) {
+        let mut states = self.state.subscribe();
+        let mut timers = JoinSet::new();
+        let mut now = 0;
+        loop {
+            let load = states.borrow_and_update().as_ref().map_or(0, |s| s.load);
+            if load != now {
+                now = load;
+                timers.shutdown().await;
+                let rt = lock(&self.loaded).runtime.as_ref().map(|r| r.0.clone());
+                if let Some(rt) = rt {
+                    let (first, mut firsts) = mpsc::channel::<()>(1);
+                    for every in rt.every().await {
+                        let timer = self.clone().repeat(every, first.clone());
+                        timers.spawn(WINDOW.scope(ALL_WINDOWS, timer));
+                    }
+                    drop(first);
+                    let ticked = self.clone();
+                    timers.spawn(async move {
+                        firsts.recv().await;
+                        ticked.ticked.send_replace(load);
+                    });
+                }
+            }
+            if states.changed().await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Drops `first` after the first run.
+    async fn repeat(self: Arc<Self>, every: Every, first: mpsc::Sender<()>) {
+        let mut first = Some(first);
+        let mut failed = false;
+        loop {
+            let done = every.run(COMMAND_TIMEOUT).await;
+            if let Err(e) = &done
+                && !failed
+            {
+                eprintln!("rnote-engine script: {e}");
+                self.tell_all(ExtUiCommand::Notice(e.to_string()));
+            }
+            failed = done.is_err();
+            first.take();
+            tokio::time::sleep(every.time).await;
+        }
+    }
+
+    /// Lets the rules see what the timers of this load got, or that they got nothing.
+    async fn first_ticks(&self) {
+        let load = match self.state.borrow().as_ref() {
+            Some(state) if !state.manifest.every.is_empty() => state.load,
+            _ => return,
+        };
+        let mut ticked = self.ticked.subscribe();
+        let _ = tokio::time::timeout(COMMAND_TIMEOUT, ticked.wait_for(|n| *n >= load)).await;
+    }
+
+    async fn refresh_windows(self: Arc<Self>) {
+        loop {
+            self.stale.notified().await;
+            self.tell_all(ExtUiCommand::Refresh);
+            tokio::time::sleep(REFRESH).await;
+        }
+    }
+
+    fn tell_all(&self, command: ExtUiCommand) {
+        for window in lock(&self.windows).values() {
+            let _ = window.send.send(FromScript::Ui(command.clone()));
+        }
+    }
+
     async fn call(&self, call: Call) -> Result<Value, ExtError> {
+        if matches!(call, Call::Judge(_)) {
+            self.first_ticks().await;
+        }
         let mut stops = self.stops.subscribe();
         let Some((rt, _)) = lock(&self.loaded).runtime.clone() else {
             return Err(ExtError::Host("no script is loaded".into()));
@@ -698,6 +785,10 @@ impl ExtHost for Host {
                     "notice must be 1..={MAX_NOTICE_BYTES} bytes"
                 )));
             }
+            if window == ALL_WINDOWS && self.window.is_none() {
+                self.shared()?.tell_all(ExtUiCommand::Notice(message));
+                return Ok(());
+            }
             self.tell(window, ExtUiCommand::Notice(message))
         })
     }
@@ -712,6 +803,12 @@ impl ExtHost for Host {
 
     fn storage_delete(&self, key: String) -> HostFuture<'_, ()> {
         Box::pin(async move { self.shared()?.storage.delete(key).await })
+    }
+
+    fn refresh(&self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.stale.notify_one();
+        }
     }
 
     fn workspace_state(&self, window: u64) -> HostFuture<'_, Value> {

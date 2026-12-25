@@ -7,8 +7,9 @@ use std::time::Duration;
 
 use rnote_client::trust::{CodeTrust, TrustStore};
 use rnote_ext::{
-    CanvasAct, CanvasEvent, ExtError, ExtUiCommand, HostFuture, MAX_PANE_ID_BYTES, Script,
-    ScriptEvent, ScriptState, Server, ServerConfig, ToScript, VaultBackend, WorkspaceAction,
+    CanvasAct, CanvasEvent, ChangeAction, ExtError, ExtUiCommand, HostFuture, MAX_PANE_ID_BYTES,
+    Proposal, ProposedFile, Script, ScriptEvent, ScriptState, Server, ServerConfig, SurfaceKind,
+    ToScript, UiNode, VaultBackend, WorkspaceAction,
 };
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -450,4 +451,197 @@ fn workspace_actions_are_checked() {
     }
     let good = open("outline_1-a", Some("right"));
     rnote_client::script::validate_workspace_action(&good).unwrap();
+}
+
+fn live(body: &str) -> String {
+    format!(
+        "import {{ block, command, config, deny, Effect, every, guard, state, status, Storage, Ui }} from 'rnote';\n{body}"
+    )
+}
+
+async fn shown(window: &Window) -> UiNode {
+    let status = window.script.render(SurfaceKind::Status, "n", json!({}));
+    status.await.unwrap()
+}
+
+fn text(node: &UiNode) -> &str {
+    match node {
+        UiNode::Text { text, .. } => text,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn agent_edit() -> Proposal {
+    let file = |text: &str| {
+        Some(ProposedFile {
+            path: "a.md".into(),
+            text: Some(text.into()),
+        })
+    };
+    Proposal {
+        action: ChangeAction::Edit,
+        agent: "bot".into(),
+        reason: None,
+        before: file("one"),
+        after: file("two"),
+    }
+}
+
+#[tokio::test]
+async fn a_timer_fills_a_state_that_panels_show_and_rules_read() {
+    let p = Program::new(
+        &live(
+            "const policy = state({ n: 0, closed: null });
+             export default config(function* () {
+               yield* every('1 second', function* () {
+                 yield* Effect.sleep('300 millis');
+                 policy.closed = ['bot'];
+                 policy.n += 1;
+                 if (policy.n === 1) yield* (yield* Ui).notice('first');
+               });
+               yield* status('n', { render: () => `${policy.n}` });
+               yield* guard('path:a.md', function* ({ agent }) {
+                 if (policy.closed.includes(agent)) yield* deny('closed');
+               });
+             });",
+        ),
+        true,
+    );
+    let (mut a, mut b) = (p.open(), p.open());
+    a.loaded().await;
+    // The first run is not over yet, and a rule waits for it.
+    let verdict = a.script.judge(agent_edit()).await.unwrap();
+    assert_eq!(verdict.deny, ["closed"]);
+    for window in [&mut a, &mut b] {
+        let mut told = Vec::new();
+        while told.len() < 2 {
+            if let ScriptEvent::Ui(command) = window.next().await {
+                told.push(command);
+            }
+        }
+        assert!(told.contains(&ExtUiCommand::Notice("first".into())));
+        assert!(told.contains(&ExtUiCommand::Refresh));
+    }
+    assert_eq!(text(&shown(&a).await), "1");
+    while a.next().await != ScriptEvent::Ui(ExtUiCommand::Refresh) {}
+    assert_eq!(text(&shown(&a).await), "2");
+}
+
+#[tokio::test]
+async fn a_slow_timer_holds_up_no_call_and_ends_with_its_config() {
+    let config = |n: u32| {
+        live(&format!(
+            "export default config(function* () {{
+               yield* every('1 hour', function* () {{
+                 yield* (yield* Ui).notice('start {n}');
+                 yield* Effect.sleep('3 seconds');
+                 yield* (yield* Ui).notice('end {n}');
+               }});
+               yield* command('go', () => {{}});
+             }});"
+        ))
+    };
+    let p = Program::new(&config(1), true);
+    let mut a = p.open();
+    let notice = |text: &str| ScriptEvent::Ui(ExtUiCommand::Notice(text.into()));
+    while a.next().await != notice("start 1") {}
+    let quick = timeout(Duration::from_secs(1), a.script.command("go", "a.md"));
+    quick.await.expect("no wait for the timer").unwrap();
+    write(p.vault.path(), "config.ts", &config(2));
+    loop {
+        let event = a.next().await;
+        assert_ne!(event, notice("end 1"));
+        if event == notice("end 2") {
+            break;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_timer_that_fails_says_so_once_and_goes_on() {
+    let p = Program::new(
+        &live(
+            "const runs = state({ n: 0 });
+             export default config(function* () {
+               yield* every('1 second', function* () {
+                 runs.n += 1;
+                 if (runs.n < 3) throw new Error('no net');
+                 yield* (yield* Ui).notice('back');
+               });
+               yield* guard('path:a.md', function* () { yield* deny(`run ${runs.n}`); });
+             });",
+        ),
+        true,
+    );
+    let mut a = p.open();
+    a.loaded().await;
+    // A rule judges with what is there when the first run fails.
+    let verdict = a.script.judge(agent_edit()).await.unwrap();
+    assert_eq!(verdict.deny, ["run 1"]);
+    let mut notices = Vec::new();
+    while notices.last().is_none_or(|n| n != "back") {
+        if let ScriptEvent::Ui(ExtUiCommand::Notice(text)) = a.next().await {
+            notices.push(text);
+        }
+    }
+    assert_eq!(notices, ["every (config.ts:4): no net", "back"]);
+}
+
+#[tokio::test]
+async fn a_saved_state_outlives_its_program() {
+    let config = |init: &str| {
+        live(&format!(
+            "import {{ SubscriptionRef }} from 'effect';
+             const seen = state({init}, {{ save: 'seen' }});
+             const lost = state({{ n: 0 }});
+             export default config(function* () {{
+               yield* command('add', function* () {{
+                 lost.n += 1;
+                 yield* SubscriptionRef.update(state.ref(seen), (s) => ({{ ...s, n: s.n + 1 }}));
+               }});
+               yield* status('n', {{ render: () => `${{seen.n}} ${{lost.n}} ${{Object.keys(seen)}}` }});
+             }});"
+        ))
+    };
+    let mut p = Program::new(&config("{ n: 0, old: 1 }"), true);
+    let mut a = p.open();
+    a.loaded().await;
+    for _ in 0..2 {
+        a.script.command("add", "a.md").await.unwrap();
+        while a.next().await != ScriptEvent::Ui(ExtUiCommand::Refresh) {}
+    }
+    assert_eq!(text(&shown(&a).await), "2 2 n,old");
+    drop(a);
+    write(p.vault.path(), "config.ts", &config("{ n: 0, fresh: 1 }"));
+    p.server = Server::start(ServerConfig {
+        root: p.vault.path().canonicalize().unwrap(),
+        global_dir: None,
+        code: p.trust.clone(),
+        network: None,
+        vault: Arc::new(Notes::default()),
+    });
+    let mut a = p.open();
+    a.loaded().await;
+    assert_eq!(text(&shown(&a).await), "2 0 n,fresh");
+}
+
+#[tokio::test]
+async fn a_render_that_changes_a_state_asks_for_no_other() {
+    let p = Program::new(
+        &live(
+            "const s = state({ n: 0 });
+             export default config(function* () {
+               yield* status('n', { render: () => `${(s.n += 1)}` });
+               yield* command('go', () => { s.n = 10; });
+             });",
+        ),
+        true,
+    );
+    let mut a = p.open();
+    a.loaded().await;
+    assert_eq!(text(&shown(&a).await), "1");
+    let quiet = timeout(Duration::from_millis(400), a.events.recv());
+    assert!(quiet.await.is_err());
+    a.script.command("go", "a.md").await.unwrap();
+    assert_eq!(a.next().await, ScriptEvent::Ui(ExtUiCommand::Refresh));
 }

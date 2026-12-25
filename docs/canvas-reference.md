@@ -133,6 +133,7 @@ canvas.plot(s, (now) => ({
 ## State
 
 `state` takes an object, and you set its fields.
+Each block has its own, and `save` works only in [the config](keys.md#timers-and-shared-values).
 Set a list to a new list, because a change inside a list is refused.
 `state.ref(s)` gives the `SubscriptionRef` behind it, for code that uses streams.
 `canvas.plot` also takes a `SubscriptionRef` of your own.
