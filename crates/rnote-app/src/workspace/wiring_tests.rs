@@ -3319,6 +3319,9 @@ pub(super) fn fake_engine(
             let reply: Result<serde_json::Value, serde_json::Value> = match arg("op").as_str() {
                 "read" => match disk {
                     Some(text) => {
+                        while arg("path").contains("held") && !root.join("go").exists() {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
                         if arg("path").contains("raced") {
                             std::fs::write(&path, format!("{text}meanwhile\n")).unwrap();
                         }

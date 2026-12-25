@@ -530,10 +530,10 @@ fn a_change_holds_the_idle_lock_off_and_a_lock_tells_that_it_stopped(
     use crate::workspace::windows::draw;
     use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};
     let armor = seal("first", &"old".into()).unwrap();
-    let names: Vec<String> = (0..6).map(|i| format!("n{i}.md.enc")).collect();
-    let notes: Vec<_> = names.iter().map(|n| (n.as_str(), armor.as_str())).collect();
+    let names = ["a.md.enc", "b.md.enc", "held.md.enc"];
+    let notes = names.map(|n| (n, armor.as_str()));
     let d = dir_vault(&notes, cx);
-    for name in &names {
+    for name in names {
         std::fs::write(d.root.join(name), &armor).unwrap();
     }
     MainPassword::setup(&d.root, "old".into()).unwrap();
@@ -546,20 +546,20 @@ fn a_change_holds_the_idle_lock_off_and_a_lock_tells_that_it_stopped(
     d.ws.update(cx, |w, cx| w.change_main(cx));
     draw(d.w, cx);
     fill_change(&d, "old", "cedar-orbit-biscuit-meadow", cx);
-    d.ws.update(cx, |w, cx| w.create_secret(cx));
-    let done = |cx: &mut gpui_kit::TestAppContext| {
-        d.ws.read_with(cx, |w, _| w.secrets.rotation.as_ref().map_or(0, |r| r.done))
-    };
-    wait(&d, cx, "first note", |cx| done(cx) >= 1);
-    let at = done(cx);
-    let old = std::time::SystemTime::now() - Duration::from_secs(290);
+    let old = std::time::SystemTime::now() - Duration::from_secs(200);
     d.vault
         .update(cx, |v, _| v.secrets.idle.as_mut().unwrap().wall = old);
-    wait(&d, cx, "next notes", |cx| done(cx) >= at + 2);
+    d.ws.update(cx, |w, cx| w.create_secret(cx));
+    wait(&d, cx, "two notes", |cx| {
+        d.ws.read_with(cx, |w, _| {
+            w.secrets.rotation.as_ref().is_some_and(|r| r.done == 2)
+        })
+    });
     d.vault.read_with(cx, |v, _| {
         assert!(v.secrets.idle.as_ref().unwrap().wall > old)
     });
     d.ws.update(cx, |w, cx| w.lock_windows(cx));
+    std::fs::write(d.root.join("go"), "").unwrap();
     wait(&d, cx, "notice", |cx| {
         d.ws.read_with(cx, |w, cx| {
             w.notice(cx)
@@ -573,8 +573,8 @@ fn a_lock_during_the_only_note_tells_that_the_change_stopped(cx: &mut gpui_kit::
     use crate::workspace::windows::draw;
     use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};
     let armor = seal("first", &"old".into()).unwrap();
-    let d = dir_vault(&[("a.md.enc", &armor)], cx);
-    std::fs::write(d.root.join("a.md.enc"), &armor).unwrap();
+    let d = dir_vault(&[("held.md.enc", &armor)], cx);
+    std::fs::write(d.root.join("held.md.enc"), &armor).unwrap();
     MainPassword::setup(&d.root, "old".into()).unwrap();
     fake_engine(&d, None, cx);
     d.vault.update(cx, |v, _| {
@@ -592,6 +592,7 @@ fn a_lock_during_the_only_note_tells_that_the_change_stopped(cx: &mut gpui_kit::
         })
     });
     d.ws.update(cx, |w, cx| w.lock_windows(cx));
+    std::fs::write(d.root.join("go"), "").unwrap();
     wait(&d, cx, "notice", |cx| {
         d.ws.read_with(cx, |w, cx| {
             w.notice(cx)
