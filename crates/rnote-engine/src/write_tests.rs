@@ -12,6 +12,7 @@ use crate::Error;
 use crate::history::{Journal, JournalNote, JournalState, Kind, NewRecord, State, Writer};
 use crate::rules::RuleSet;
 use crate::write::{Outcome, Vault, Who};
+use rnote_client::proto::Ask;
 
 struct T {
     _dir: tempfile::TempDir,
@@ -100,7 +101,7 @@ fn rule(t: &T, judge: impl Fn(&Proposal) -> Verdict + Send + Sync + 'static) {
 
 fn asks(why: &str) -> Verdict {
     Verdict {
-        ask: vec![why.into()],
+        ask: vec![Ask::owner(why)],
         ..Default::default()
     }
 }
@@ -961,7 +962,7 @@ fn each_kind_of_change_waits_for_the_owner_and_then_lands_as_the_agent() {
     for s in [&edit, &create, &rename, &delete] {
         assert_eq!(
             (s.why.as_slice(), s.held),
-            (["Sure?".to_string()].as_slice(), false)
+            ([Ask::owner("Sure?")].as_slice(), false)
         );
     }
     let untouched = t.records();
@@ -1012,6 +1013,165 @@ fn with_no_rules_a_rename_and_a_delete_ask_and_the_rest_goes_on() {
     assert!(!t.path("b.md").exists());
 }
 
+fn asks_bot(why: &str) -> Verdict {
+    Verdict {
+        ask: vec![Ask {
+            text: why.into(),
+            to: Some("review-bot".into()),
+        }],
+        ..Default::default()
+    }
+}
+
+fn reviewer() -> Who {
+    Who::agent("review-bot", None)
+}
+
+/// Fails unless the bot may neither see `id` as its own nor answer it.
+fn not_for_the_bot(t: &T, id: u64) {
+    let list = t.v.reviews(&reviewer()).unwrap();
+    assert!(list.iter().all(|s| s.id != id));
+    for e in [
+        t.v.accept_suggestion(id, &reviewer()).map(drop),
+        t.v.reject_suggestion(id, &reviewer()),
+    ] {
+        assert!(matches!(&e, Err(Error::Denied(_))), "{e:?}");
+    }
+}
+
+#[test]
+fn a_bot_answers_what_the_rules_ask_it() {
+    let t = T::new(&[("a.md", "one\n"), ("b.md", "b\n")]);
+    rule(&t, |change| Verdict {
+        allowed: change.action == ChangeAction::Delete,
+        ..asks_bot("Safe?")
+    });
+    let who = Who::agent("codex", Some("tidy"));
+    let edit = suggested(t.v.edit_or_suggest("a.md", t.h("a.md"), "one", "two", &who));
+    let delete = suggested(t.v.delete_or_suggest("b.md", None, &Who::agent("codex", None)));
+    let create = suggested(t.v.create_or_suggest("n.md", "n\n", &agent()));
+    let list = t.v.reviews(&reviewer()).unwrap();
+    assert_eq!(list, [edit.clone(), delete.clone(), create.clone()]);
+    assert!(t.v.reviews(&agent()).unwrap().is_empty());
+    let e = t.v.accept_suggestion(edit.id, &agent()).unwrap_err();
+    assert!(matches!(e, Error::Denied(_)), "{e}");
+
+    let first = t.records().len();
+    t.v.accept_suggestion(edit.id, &reviewer()).unwrap();
+    t.v.accept_suggestion(delete.id, &reviewer()).unwrap();
+    t.v.reject_suggestion(create.id, &reviewer()).unwrap();
+    assert_eq!(t.text("a.md"), "two\n");
+    assert!(!t.path("b.md").exists() && !t.path("n.md").exists());
+    let records = t.records();
+    assert_eq!(records.len(), first + 2);
+    let signed = |why: &str| {
+        let mut found = records.iter().filter(|r| r.reason.as_deref() == Some(why));
+        found.next().map(|r| r.writer.as_str())
+    };
+    let by = Some("agent:codex");
+    assert_eq!(signed("tidy (accepted by review-bot)"), by);
+    assert_eq!(signed("accepted by review-bot"), by);
+}
+
+#[test]
+fn a_bot_cannot_answer_for_the_owner() {
+    let t = T::new(&[("a.md", "one\n"), ("Private/p.md", "p\n")]);
+    rule(&t, |_| asks_bot("Safe?"));
+    // No `allow` covers this delete, so the owner has a say too.
+    let delete = suggested(t.v.delete_or_suggest("a.md", None, &agent()));
+    assert_eq!(delete.why[1], Ask::owner("A delete needs the owner."));
+    not_for_the_bot(&t, delete.id);
+    let own = suggested(t.v.create_or_suggest("own.md", "x", &reviewer()));
+    not_for_the_bot(&t, own.id);
+
+    rule(&t, |_| Verdict {
+        ask: [asks("Mine.").ask, asks_bot("Safe?").ask].concat(),
+        ..Default::default()
+    });
+    let both = suggested(t.v.create_or_suggest("both.md", "x", &agent()));
+    not_for_the_bot(&t, both.id);
+
+    rule(&t, |_| Verdict::default());
+    let built_in = suggested(t.v.rename_or_suggest("a.md", "z.md", &agent()));
+    not_for_the_bot(&t, built_in.id);
+    t.v.set_caret(Some("a.md".into()), Some(0), &Who::app())
+        .unwrap();
+    let edit =
+        t.v.edit_or_suggest("a.md", t.h("a.md"), "one", "two", &agent());
+    let held = suggested(edit);
+    assert!(held.held);
+    not_for_the_bot(&t, held.id);
+
+    rule(&t, |_| asks_bot("Safe?"));
+    let hidden = suggested(t.v.create_or_suggest("Private/n.md", "x", &agent()));
+    t.v.rules
+        .set(Ok(RuleSet::new(&["Private".to_string()], None)));
+    not_for_the_bot(&t, hidden.id);
+    // The owner can answer each of them.
+    t.v.accept_suggestion(both.id, &Who::app()).unwrap();
+    assert_eq!(t.text("both.md"), "x");
+}
+
+#[test]
+fn the_yes_of_a_bot_holds_for_what_it_saw() {
+    let t = T::new(&[("a.md", "one\n\n\ntwo\n")]);
+    rule(&t, |_| asks_bot("Safe?"));
+    let ask = |new| suggested(t.v.edit_or_suggest("a.md", t.h("a.md"), "one", new, &agent()));
+    let conflict = |id| {
+        let e = t.v.accept_suggestion(id, &reviewer()).unwrap_err();
+        assert!(matches!(e, Error::Conflict(_)), "{e}");
+        t.v.suggestions(None, &Who::app()).unwrap().remove(0)
+    };
+    let s = ask("uno");
+    t.v.edit("a.md", t.h("a.md"), "two", "due", &Who::app())
+        .unwrap();
+    let merged = conflict(s.id);
+    assert_eq!(merged.text, "uno\n\n\ndue\n");
+    assert_ne!(merged.id, s.id);
+
+    // The owner now types in the line that the change is about.
+    t.v.set_caret(Some("a.md".into()), Some(0), &Who::app())
+        .unwrap();
+    assert_eq!(conflict(merged.id).id, merged.id);
+    t.v.set_caret(None, None, &Who::app()).unwrap();
+
+    // A change that needs no answer now is still not the one that the bot saw.
+    rule(&t, |_| Verdict::default());
+    t.v.edit("a.md", t.h("a.md"), "due", "DUE", &Who::app())
+        .unwrap();
+    let merged = conflict(merged.id);
+    assert_eq!(merged.text, "uno\n\n\nDUE\n");
+    assert_eq!(t.v.reviews(&reviewer()).unwrap().len(), 1);
+
+    // The same words, but now for the owner.
+    rule(&t, |_| asks("Safe?"));
+    let shown = conflict(merged.id);
+    assert_eq!(shown.why, [Ask::owner("Safe?")]);
+    not_for_the_bot(&t, shown.id);
+    assert_eq!(t.text("a.md"), "one\n\n\nDUE\n");
+
+    rule(&t, |_| asks_bot("Safe?"));
+    let s = ask("uno");
+    t.v.accept_suggestion(s.id, &reviewer()).unwrap();
+    assert_eq!(t.text("a.md"), "uno\n\n\nDUE\n");
+
+    rule(&t, |change| Verdict {
+        allowed: true,
+        ask: match change.action {
+            ChangeAction::Rename => asks_bot("Public?").ask,
+            _ => Vec::new(),
+        },
+        ..Default::default()
+    });
+    let rename = suggested(t.v.rename_or_suggest("a.md", "Public/a.md", &agent()));
+    t.v.edit("a.md", t.h("a.md"), "uno", "secret", &agent())
+        .unwrap();
+    let shown = conflict(rename.id);
+    assert!(t.path("a.md").exists());
+    t.v.accept_suggestion(shown.id, &reviewer()).unwrap();
+    assert_eq!(t.text("Public/a.md"), "secret\n\n\nDUE\n");
+}
+
 #[test]
 fn an_accept_covers_only_the_reasons_that_the_owner_saw() {
     let t = T::new(&[("a.md", "one\n\n\ntwo\n")]);
@@ -1030,14 +1190,14 @@ fn an_accept_covers_only_the_reasons_that_the_owner_saw() {
         t.v.edit_or_suggest("a.md", t.h("a.md"), "one", new, &agent())
     };
     let s = suggested(edit("uno"));
-    assert_eq!(s.why, ["Papers are mine."]);
+    assert_eq!(s.why, [Ask::owner("Papers are mine.")]);
     // The owner writes at the other end, and the merged note breaks another rule.
     t.v.edit("a.md", t.h("a.md"), "two", "TODO", &Who::app())
         .unwrap();
     let e = t.v.accept_suggestion(s.id, &Who::app()).unwrap_err();
     assert!(matches!(e, Error::Conflict(_)), "{e}");
     let shown = t.v.suggestions(None, &Who::app()).unwrap().remove(0);
-    assert_eq!(shown.why, ["A TODO is open."]);
+    assert_eq!(shown.why, [Ask::owner("A TODO is open.")]);
     assert_eq!(shown.text, "uno\n\n\nTODO\n");
     t.v.edit("a.md", t.h("a.md"), "TODO", "deny", &Who::app())
         .unwrap();
@@ -1378,11 +1538,11 @@ fn a_changed_file_shows_the_reasons_that_hold_for_it_now() {
         }
     });
     let s = suggested(t.v.delete_or_suggest("a.md", None, &agent()));
-    assert_eq!(s.why, ["one"]);
+    assert_eq!(s.why, [Ask::owner("one")]);
     t.put("a.md", "two\n");
     t.v.accept_suggestion(s.id, &Who::app()).unwrap_err();
     let shown = t.v.suggestions(None, &Who::app()).unwrap().remove(0);
-    assert_eq!(shown.why, ["two"]);
+    assert_eq!(shown.why, [Ask::owner("two")]);
     t.put("a.md", "deny\n");
     let e = t.v.accept_suggestion(shown.id, &Who::app()).unwrap_err();
     assert!(

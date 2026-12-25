@@ -40,6 +40,7 @@ use std::time::Instant;
 use gpui_kit::{Bounds, px, size};
 use rnote_client::Client;
 use rnote_client::proto::{Op, PROTOCOL_VERSION, UiAction};
+use rnote_client::trust::BotKeys;
 
 use crate::actions::Quit;
 use crate::engine::Engine;
@@ -61,7 +62,7 @@ pub fn write_heap_profile() {
     drop(HEAP.lock().map(|mut h| h.take()));
 }
 
-const USAGE: &str = "usage: rnote [--smoke | --smoke-edit | --smoke-restore | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|moved|start>] [<vault folder>]\n       rnote ctl <vault> <open <path> [--split right|down] | close [path] | split <right|down> | focus <left|right|up|down> | sidebar [on|off|toggle] | right-panel [on|off|toggle] | drawer [on|off|toggle] | pane <id> [--split right|down] | reload | run <command> | notice <message...>>\n       rnote rules check <vault folder>";
+const USAGE: &str = "usage: rnote [--smoke | --smoke-edit | --smoke-restore | --bench --report <file> | --shot <one|end|tasks|menu|preview|split|split3|narrow|peek|moved|start>] [<vault folder>]\n       rnote ctl <vault> <open <path> [--split right|down] | close [path] | split <right|down> | focus <left|right|up|down> | sidebar [on|off|toggle] | right-panel [on|off|toggle] | drawer [on|off|toggle] | pane <id> [--split right|down] | reload | run <command> | notice <message...>>\n       rnote rules check <vault folder>\n       rnote bots <list | add <name> | remove <name>>";
 
 struct Args {
     smoke: bool,
@@ -316,6 +317,49 @@ fn rules(args: &[String]) -> ExitCode {
     }
 }
 
+/// `bots list`, `bots add <name>` and `bots remove <name>`.
+fn bots(args: &[String]) -> ExitCode {
+    let keys = BotKeys::new(BotKeys::default_path());
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    let done = match words.as_slice() {
+        ["list"] => keys.list().map(|bots| {
+            for (name, has_key) in bots {
+                println!("{name}{}", if has_key { "" } else { " (blocked, no key)" });
+            }
+        }),
+        ["add", name] => keys.add(name).map(|key| {
+            println!("{key}");
+            eprintln!(
+                "This is the key of {name}. It is not shown again. Give it to the bot as RNOTE_KEY."
+            );
+        }),
+        ["remove", name] => match keys.block(name) {
+            Ok(true) => {
+                eprintln!(
+                    "The key of {name} no longer works. The name stays blocked until: rnote bots add {name}"
+                );
+                Ok(())
+            }
+            Ok(false) => {
+                eprintln!("rnote: no bot has the name {name}");
+                return ExitCode::FAILURE;
+            }
+            Err(e) => Err(e),
+        },
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("rnote: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     #[cfg(target_os = "macos")]
     rnote_client::no_large_cache("rnote");
@@ -324,6 +368,9 @@ fn main() -> ExitCode {
     }
     if std::env::args().nth(1).as_deref() == Some("rules") {
         return rules(&std::env::args().skip(2).collect::<Vec<_>>());
+    }
+    if std::env::args().nth(1).as_deref() == Some("bots") {
+        return bots(&std::env::args().skip(2).collect::<Vec<_>>());
     }
     let start = Instant::now();
     #[cfg(feature = "dhat")]

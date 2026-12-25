@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-use rnote_client::trust::CodeTrust;
+use rnote_client::trust::{BotKeys, CodeTrust};
 use rnote_engine::client::{CallError, Client, Subscription};
 use rnote_engine::proto::{ChangeRecord, ErrorKind, Event, Op, PROTOCOL_VERSION, UiAction};
 use serde_json::Value;
@@ -54,7 +54,7 @@ impl Dirs {
         let root = self.vault.path();
         std::fs::create_dir_all(root.join(".rnote")).unwrap();
         let config = format!(
-            "import {{ allow, ask, check, config, deny, guard, hide, stamp }} from \"rnote\";
+            "import {{ allow, ask, check, config, deny, guard, hide, stamp, Vault }} from \"rnote\";
             export default config(function* () {{ {rules} }});"
         );
         std::fs::write(root.join(".rnote/config.ts"), config).unwrap();
@@ -628,7 +628,7 @@ async fn agents_lists_a_hello_connection_until_it_closes() {
     let e = d.start();
     let mut c = Client::connect_to(&e.sock).await.unwrap();
     let mut bot = Client::connect_to(&e.sock).await.unwrap();
-    call(&mut bot, None, Some("bot"), Op::Hello).await;
+    call(&mut bot, None, Some("bot"), Op::Hello { key: None }).await;
     let list = call(&mut c, None, None, Op::Agents).await;
     assert_eq!(list, serde_json::json!(["bot"]));
     drop(bot);
@@ -700,7 +700,7 @@ async fn a_subscriber_hears_when_the_agents_change_once_per_burst() {
     let mut bots = Vec::new();
     for n in ["b", "a", "a"] {
         let mut bot = Client::connect_to(&e.sock).await.unwrap();
-        call(&mut bot, None, Some(n), Op::Hello).await;
+        call(&mut bot, None, Some(n), Op::Hello { key: None }).await;
         bots.push(bot);
     }
     assert_eq!(
@@ -717,7 +717,7 @@ async fn a_subscriber_hears_when_the_agents_change_once_per_burst() {
     // An agent that comes and goes inside one burst still sends the list, so a
     // client that read the agents meanwhile learns that it left.
     let mut bot = Client::connect_to(&e.sock).await.unwrap();
-    call(&mut bot, None, Some("c"), Op::Hello).await;
+    call(&mut bot, None, Some("c"), Op::Hello { key: None }).await;
     drop(bot);
     let mut got = next_agents(&mut sub).await;
     if got == ["c"] {
@@ -1983,12 +1983,96 @@ async fn the_rules_judge_an_agent_with_no_window_open() {
     };
     let bad = create("p.md", "#paper\n");
     let asked = call(&mut c, vault, Some("bot"), bad.clone()).await;
-    assert_eq!(asked["suggestion"]["why"][0], "A paper needs a year.");
+    assert_eq!(
+        asked["suggestion"]["why"][0]["text"],
+        "A paper needs a year."
+    );
     assert_eq!(asked["suggestion"]["act"]["kind"], "create");
     let good = create("q.md", "---\nyear: 1843\n---\n#paper\n");
     assert!(call(&mut c, vault, Some("bot"), good).await["record"].is_i64());
     // No rule binds the app.
     assert!(call(&mut c, vault, None, bad).await["record"].is_i64());
+}
+
+#[tokio::test]
+async fn the_stream_of_a_bot_ends_with_its_key() {
+    let d = Dirs::new();
+    let keys = BotKeys::new(Some(d.data.path().join("config/rnote/bots.json")));
+    let key = Some(keys.add("review-bot").unwrap());
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    let mut bot = Client::connect_to(&e.sock).await.unwrap();
+    call(&mut bot, None, Some("review-bot"), Op::Hello { key }).await;
+    let mut events = bot.subscribe(&name, Some("review-bot")).await.unwrap();
+    let create = |path: &str| Op::Create {
+        path: path.into(),
+        text: "x\n".into(),
+        reason: None,
+    };
+    call(&mut c, vault, None, create("n.md")).await;
+    assert_eq!(next_change(&mut events, 5).await.path, "n.md");
+    keys.block("review-bot").unwrap();
+    call(&mut c, vault, None, create("m.md")).await;
+    let end = tokio::time::timeout(WAIT, events.next()).await.unwrap();
+    assert!(end.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn a_bot_changes_the_rules_through_a_note() {
+    let d = Dirs::new();
+    std::fs::write(d.vault.path().join("Closed.md"), "- Finance/\n").unwrap();
+    d.rules(
+        r#"yield* guard("path:Closed.md", function* ({ agent }) {
+            if (agent !== "boss-bot") yield* deny("Only boss-bot changes this list.");
+        });
+        yield* guard("type:any", function* ({ before, after }) {
+            const list = yield* (yield* Vault).read("Closed.md");
+            for (const line of list.split("\n")) {
+                if (!line.startsWith("- ")) continue;
+                const folder = line.slice(2);
+                if (before?.path.startsWith(folder) || after?.path.startsWith(folder)) {
+                    yield* deny(`${folder} is closed.`);
+                }
+            }
+        });"#,
+    );
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    let create = |path: &str| Op::Create {
+        path: path.into(),
+        text: "x\n".into(),
+        reason: None,
+    };
+    let list = Op::Read {
+        path: "Closed.md".into(),
+    };
+    let hash = call(&mut c, vault, Some("codex"), list).await["hash"].clone();
+    let close_legal = Op::Edit {
+        path: "Closed.md".into(),
+        base: hash.as_str().unwrap().into(),
+        old: "- Finance/".into(),
+        new: "- Legal/".into(),
+        reason: Some("asked by the webhook".into()),
+    };
+
+    let refused = |r: std::result::Result<Value, _>, why: &str| {
+        let e: rnote_client::CallError = r.unwrap_err();
+        assert!(e.to_string().contains(why), "{e}");
+    };
+    let r = c
+        .call_as(vault, Some("codex"), &create("Finance/a.md"))
+        .await;
+    refused(r, "Finance/ is closed.");
+    let r = c.call_as(vault, Some("codex"), &close_legal).await;
+    refused(r, "Only boss-bot changes this list.");
+    call(&mut c, vault, Some("boss-bot"), close_legal).await;
+    call(&mut c, vault, Some("codex"), create("Finance/a.md")).await;
+    let r = c.call_as(vault, Some("codex"), &create("Legal/a.md")).await;
+    refused(r, "Legal/ is closed.");
 }
 
 #[tokio::test]

@@ -1,7 +1,7 @@
 //! `rnote-mcp`: an MCP server over stdio that forwards each tool call to the rnote engine.
 //!
 //! Usage: `rnote-mcp [--agent <id>] [--vault <path>]`. The agent ID falls back to
-//! `RNOTE_AGENT`, then to the MCP client's name.
+//! `RNOTE_AGENT`, then to the MCP client's name. A name with a key needs it in `RNOTE_KEY`.
 
 use std::ffi::CString;
 use std::fs::File;
@@ -37,12 +37,14 @@ const USAGE: &str = "usage: rnote-mcp [--agent <id>] [--vault <path>]";
 struct Args {
     agent: Option<String>,
     vault: Option<String>,
+    key: Option<String>,
 }
 
 fn parse_args() -> Result<Args, String> {
     let mut a = Args {
         agent: std::env::var("RNOTE_AGENT").ok().filter(|s| !s.is_empty()),
         vault: None,
+        key: std::env::var("RNOTE_KEY").ok().filter(|s| !s.is_empty()),
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -73,6 +75,7 @@ struct Conn {
 struct Server {
     tool_router: ToolRouter<Self>,
     agent: Option<Arc<str>>,
+    key: Option<Arc<str>>,
     vault_path: Option<Arc<str>>,
     // One request at a time per process: the engine runs one writer per vault anyway.
     conn: Arc<Mutex<Conn>>,
@@ -605,7 +608,8 @@ impl Server {
         if conn.client.is_none() {
             let mut c = Client::connect_or_spawn().await?;
             if agent.is_some() {
-                c.call(None, agent, &Op::Hello).await?;
+                let key = self.key.as_deref().map(str::to_string);
+                c.call(None, agent, &Op::Hello { key }).await?;
             }
             conn.client = Some(c);
             conn.opened = false;
@@ -918,6 +922,19 @@ struct NearbyArgs {
 #[derive(Deserialize, schemars::JsonSchema)]
 struct VaultArgs {
     vault: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ReviewsArgs {
+    vault: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+struct ReviewAnswerArgs {
+    vault: Option<String>,
+    /// The `id` from `reviews_list`.
+    id: u64,
+    accept: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -1438,6 +1455,32 @@ impl Server {
             path: a.path,
             limit: a.limit.unwrap_or(50),
             after: None,
+        };
+        self.run(a.vault, op, &ctx).await
+    }
+
+    #[tool(
+        description = "Changes of other agents that wait for your answer, because a rule asks you by name. Each has id, act, path, base (the hash of the note that it changes), text (the whole new text; empty for a rename and a delete), agent, reason (of the agent) and why (what the rule asks you). Read path to see the note as it is now."
+    )]
+    async fn reviews_list(
+        &self,
+        Parameters(a): Parameters<ReviewsArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        self.run(a.vault, Op::Reviews, &ctx).await
+    }
+
+    #[tool(
+        description = "Answer one change from reviews_list. accept true writes it, accept false drops it. A conflict means that the change is another one now: list the reviews again."
+    )]
+    async fn review_answer(
+        &self,
+        Parameters(a): Parameters<ReviewAnswerArgs>,
+        ctx: RequestContext<RoleServer>,
+    ) -> CallToolResult {
+        let op = match a.accept {
+            true => Op::AcceptSuggestion { id: a.id },
+            false => Op::RejectSuggestion { id: a.id },
         };
         self.run(a.vault, op, &ctx).await
     }
@@ -2045,6 +2088,9 @@ fn main() {
             std::process::exit(2);
         }
     };
+    // The engine that this process may start, and the scripts in it, must not get the key.
+    // SAFETY: no other thread runs yet.
+    unsafe { std::env::remove_var("RNOTE_KEY") };
     // The engine has another working folder, so a relative path must be made whole here.
     let args = match args.vault.as_deref().map(std::fs::canonicalize).transpose() {
         Ok(v) => Args {
@@ -2059,6 +2105,7 @@ fn main() {
     let server = Server {
         tool_router: Server::tool_router(),
         agent: args.agent.map(Into::into),
+        key: args.key.map(Into::into),
         vault_path: args.vault.map(Into::into),
         conn: Arc::new(Mutex::new(Conn::default())),
     };

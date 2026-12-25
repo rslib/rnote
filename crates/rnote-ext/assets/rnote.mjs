@@ -585,8 +585,9 @@ const Verdicts = Context.Service("rnote/Verdicts");
 /** The verdicts made and not yielded in the rule that runs now, or null when none runs. */
 let unsaid = null;
 
-const verdict = (kind) => (reason) => {
-  const part = { kind, reason: ensureName(kind, reason), at: callerLine() };
+const verdict = (kind) => (reason, options) => {
+  const to = options?.to === undefined ? null : ensureName(`${kind} to`, options.to);
+  const part = { kind, reason: ensureName(kind, reason), to, at: callerLine() };
   unsaid?.add(part);
   // It is kept before the stop, so nothing that the rule catches can lose it.
   const say = Effect.flatMap(Verdicts, (said) =>
@@ -601,7 +602,8 @@ const verdict = (kind) => (reason) => {
   });
 };
 export const ask = verdict("ask");
-export const deny = verdict("deny");
+const refuse = verdict("deny");
+export const deny = (reason) => refuse(reason);
 
 const noWrite = () => Effect.fail(toHostError("Vault", "a rule cannot write"));
 const rulesVault = { ...vaultOf(nativeBridge), write: noWrite, create: noWrite };
@@ -832,13 +834,16 @@ const hostApi = {
             ? yield* judgeOne(rule, change.before).pipe(Effect.catchCause(() => Effect.succeed([])))
             : [];
         for (const old of was) {
-          const at = now.findIndex((v) => v.kind === old.kind && v.reason === old.reason);
+          const at = now.findIndex((v) => v.kind === old.kind && v.reason === old.reason && v.to === old.to);
           if (at >= 0) now.splice(at, 1);
         }
         out.push(...now);
       }
-      const of = (kind) => out.filter((v) => v.kind === kind).map((v) => v.reason);
-      return { ask: of("ask"), deny: of("deny") };
+      const of = (kind) => out.filter((v) => v.kind === kind);
+      return {
+        ask: of("ask").map(({ reason, to }) => ({ text: reason, to })),
+        deny: of("deny").map((v) => v.reason),
+      };
     });
     return runEffect(eff, timeoutMs, { services: Context.empty(), judges: true });
   },

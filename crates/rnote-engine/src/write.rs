@@ -11,7 +11,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use rnote_client::proto::{Event, SuggestedAct, Suggestion};
+use rnote_client::proto::{Ask, Event, SuggestedAct, Suggestion};
 use rnote_client::script::ChangeAction;
 use rnote_core::Hash;
 
@@ -119,8 +119,17 @@ pub(crate) enum Answer<'a> {
     None,
     /// The change becomes a suggestion.
     Later,
-    /// The owner accepted this suggestion, and so the reasons that it shows.
-    Given(&'a Suggestion),
+    /// The owner, or the bot `by`, accepted this suggestion, and so what it asks.
+    Given {
+        card: &'a Suggestion,
+        by: Option<&'a str>,
+    },
+}
+
+/// True when all of `asks` are for `bot`, so that it may answer them. An empty list is the
+/// built-in question to the owner.
+pub(crate) fn asks_only(asks: &[Ask], bot: &str) -> bool {
+    !asks.is_empty() && asks.iter().all(|a| a.to.as_deref() == Some(bot))
 }
 
 /// A change as a suggestion keeps it.
@@ -668,10 +677,22 @@ impl Vault {
         who: &Who,
     ) -> Result<Option<Suggestion>> {
         let why = match ruling {
-            Ruling::Allow => return Ok(None),
+            Ruling::Allow => None,
             Ruling::Deny(why) => return Err(Error::Denied(why)),
-            Ruling::Ask(why) => why,
+            Ruling::Ask(why) => Some(why),
         };
+        // The yes of a bot is for the file as the bot saw it, also when no rule asks now.
+        if let Answer::Given { card: s, by } = answer
+            && by.is_some()
+            && s.base != card.base.map(|b| b.to_string()).unwrap_or_default()
+        {
+            self.renew_suggestion(s, card, why.unwrap_or_else(|| s.why.clone()));
+            return Err(conflict(
+                &s.path,
+                "the file changed after the agent asked; look at the change again",
+            ));
+        }
+        let Some(why) = why else { return Ok(None) };
         match answer {
             Answer::None => {
                 let what = match card.act {
@@ -680,12 +701,18 @@ impl Vault {
                     SuggestedAct::Rename { .. } => "rename",
                     SuggestedAct::Delete => "delete",
                 };
-                let what = std::iter::once(format!("{what} {}", card.path)).chain(why);
+                let what = std::iter::once(format!("{what} {}", card.path));
+                let what = what.chain(why.into_iter().map(|w| w.text));
                 Err(Error::NeedsApproval(what.collect::<Vec<_>>().join(": ")))
             }
             Answer::Later => self.queue_suggestion(card, who, why, false).map(Some),
-            Answer::Given(shown) if why.iter().all(|w| shown.why.contains(w)) => Ok(None),
-            Answer::Given(shown) => {
+            Answer::Given { card: shown, by }
+                if why.iter().all(|w| shown.why.contains(w))
+                    && by.is_none_or(|bot| asks_only(&why, bot)) =>
+            {
+                Ok(None)
+            }
+            Answer::Given { card: shown, .. } => {
                 self.renew_suggestion(shown, card, why);
                 Err(conflict(
                     &shown.path,
@@ -711,7 +738,7 @@ impl Vault {
         }
         let new = match answer {
             // The suggestion has its stamps already.
-            Answer::Given(_) => typed.into(),
+            Answer::Given { .. } => typed.into(),
             _ => j.stamp(rel, Some(&cur.bytes), typed)?,
         };
         let (before, after) = (
@@ -725,17 +752,21 @@ impl Vault {
             base: Some(cur.hash),
             text: &new,
         };
-        if matches!(ruling, Ruling::Ask(_)) {
+        if matches!(ruling, Ruling::Ask(_)) || matches!(answer, Answer::Given { .. }) {
             self.snap(&cur.bytes)?;
         }
         if let Some(s) = self.answer_ruling(ruling, answer, card, who)? {
             return Ok(Outcome::Suggested(s));
         }
         let cur_text = String::from_utf8_lossy(&cur.bytes);
-        let typing = matches!(answer, Answer::Later)
+        let by_bot = matches!(answer, Answer::Given { by: Some(_), .. });
+        let typing = (by_bot || matches!(answer, Answer::Later))
             && self.lock_collab().caret_overlaps(rel, &cur_text, typed);
         if !typing {
             return Ok(Outcome::Applied(new));
+        }
+        if by_bot {
+            return Err(conflict(rel, "the owner types there now; try again"));
         }
         self.snap(&cur.bytes)?;
         let card = Card {
@@ -909,7 +940,7 @@ impl Vault {
             if let Some(other) = self.clash(rel, None)? {
                 return Err(conflict(rel, &format!("{other} already exists")));
             }
-            if !matches!(answer, Answer::Given(_))
+            if !matches!(answer, Answer::Given { .. })
                 && let Ok(typed) = std::str::from_utf8(given)
                 && let Cow::Owned(new) = j.stamp(rel, None, typed)?
             {
@@ -1017,13 +1048,13 @@ impl Vault {
                 base: Some(both),
                 text: "",
             };
-            if let Answer::Given(s) = answer
+            if let Answer::Given { card: s, .. } = answer
                 && s.base != both.to_string()
             {
                 let why = match ruling {
                     Ruling::Deny(why) => return Err(Error::Denied(why)),
                     Ruling::Ask(why) => why,
-                    Ruling::Allow => Vec::new(),
+                    Ruling::Allow => s.why.clone(),
                 };
                 self.renew_suggestion(s, card, why);
                 return Err(conflict(

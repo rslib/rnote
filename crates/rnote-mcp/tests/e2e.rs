@@ -10,7 +10,7 @@ use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
 use rnote_client::Client;
 use rnote_client::proto::{Event, Op, UiAction};
-use rnote_client::trust::CodeTrust;
+use rnote_client::trust::{BotKeys, CodeTrust};
 use serde_json::{Value, json};
 
 /// Builds `rnote-engine` next to `rnote-mcp`, where `rnote-mcp` looks for it.
@@ -39,7 +39,7 @@ fn build_engine() -> PathBuf {
 fn rules(root: &Path, data: &Path, rules: &str) {
     std::fs::create_dir_all(root.join(".rnote")).unwrap();
     let config = format!(
-        "import {{ allow, config, hide }} from 'rnote';
+        "import {{ allow, ask, config, guard, hide }} from 'rnote';
         export default config(function* () {{ {rules} }});"
     );
     std::fs::write(root.join(".rnote/config.ts"), config).unwrap();
@@ -677,6 +677,74 @@ fn assert_no_overlap(board: &Value) {
             assert!(apart, "{} overlaps {}", a.0, b.0);
         }
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bot_with_its_key_answers_for_the_owner() {
+    let engine = engine_exe();
+    let data = tempfile::tempdir().unwrap();
+    let run = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    std::fs::write(root.join("a.md"), "one\n").unwrap();
+    rules(
+        &root,
+        data.path(),
+        "yield* guard('path:a.md', () => ask('Safe?', { to: 'review-bot' }));",
+    );
+    let keys = BotKeys::new(Some(data.path().join("config/rnote/bots.json")));
+    let key = keys.add("review-bot").unwrap();
+    let _stop = StopEngine(run.path().to_path_buf());
+    let start = async |agent: &str, key: Option<&str>| {
+        let cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_rnote-mcp")).configure(|c| {
+            c.args(["--agent", agent, "--vault", root.to_str().unwrap()])
+                .env("PATH", engine.parent().unwrap())
+                .env("RNOTE_DATA_DIR", data.path())
+                .env("RNOTE_RUNTIME_DIR", run.path())
+                .env("XDG_CONFIG_HOME", data.path().join("config"));
+            if let Some(key) = key {
+                c.env("RNOTE_KEY", key);
+            }
+        });
+        Agent {
+            mcp: ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap(),
+        }
+    };
+    let (codex, bot) = (
+        start("codex", None).await,
+        start("review-bot", Some(&key)).await,
+    );
+    let note = codex.ok("read", json!({ "path": "a.md" })).await;
+    let edit = json!({ "path": "a.md", "base": note["hash"], "old": "one", "new": "two" });
+    let asked = codex.ok("edit", edit.clone()).await;
+    assert_eq!(asked["status"], "pending_suggestion");
+
+    let list = bot.ok("reviews_list", json!({})).await;
+    assert_eq!(
+        (&list[0]["text"], &list[0]["why"][0]["text"]),
+        (&json!("two\n"), &json!("Safe?"))
+    );
+    let answer = |accept: bool| json!({ "id": list[0]["id"], "accept": accept });
+    let e = codex.err("review_answer", answer(true)).await;
+    assert!(e.contains("codex needs a key"), "{e}");
+    for (key, why) in [(None, "set it in RNOTE_KEY"), (Some("x"), "not the key")] {
+        let thief = start("review-bot", key).await;
+        for (tool, args) in [
+            ("review_answer", answer(true)),
+            ("read", json!({ "path": "a.md" })),
+        ] {
+            let e = thief.err(tool, args).await;
+            assert!(e.contains(why), "{e}");
+        }
+    }
+    assert_eq!(disk(&root, "a.md"), "one\n");
+    bot.ok("review_answer", answer(true)).await;
+    assert_eq!(disk(&root, "a.md"), "two\n");
+
+    // An open connection ends with its key.
+    keys.block("review-bot").unwrap();
+    let e = bot.err("reviews_list", json!({})).await;
+    assert!(e.contains("not the key"), "{e}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

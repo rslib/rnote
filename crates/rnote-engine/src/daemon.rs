@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use notify::Watcher;
+use rnote_client::trust::BotKeys;
 use rnote_core::Hash;
 use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -104,6 +105,7 @@ pub struct Engine {
     /// The sorted, deduplicated names of `agents`, watched by each `subscribe` stream.
     agent_list: watch::Sender<Vec<String>>,
     next_conn: AtomicU64,
+    bots: BotKeys,
     /// Wakes the trimmer after work, so freed heap goes back once the engine is quiet.
     worked: Notify,
 }
@@ -133,6 +135,7 @@ impl Engine {
             agents: Mutex::new(HashMap::new()),
             agent_list: watch::Sender::new(Vec::new()),
             next_conn: AtomicU64::new(0),
+            bots: BotKeys::new(BotKeys::default_path()),
             worked: Notify::new(),
         }))
     }
@@ -777,6 +780,7 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             },
         ),
         Op::Suggestions { path } => put(out, v.suggestions(path.as_deref(), &w)?),
+        Op::Reviews => put(out, v.reviews(&w)?),
         Op::AcceptSuggestion { id } => put(out, v.accept_suggestion(id, &w)?),
         Op::RejectSuggestion { id } => {
             v.reject_suggestion(id, &w)?;
@@ -800,7 +804,7 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
         | Op::Shutdown
         | Op::Subscribe
         | Op::Script { .. }
-        | Op::Hello
+        | Op::Hello { .. }
         | Op::Agents => Err(Error::Bad("not a vault request".into())),
     }
 }
@@ -980,6 +984,8 @@ fn change_line(
 /// Sends one `Event` line for each final change record that the stream's agent
 /// may read, until the client leaves or the vault closes.
 async fn stream_events(
+    engine: &Engine,
+    key: Option<&Hash>,
     st: Stream,
     reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
     w: &mut tokio::net::unix::OwnedWriteHalf,
@@ -994,6 +1000,11 @@ async fn stream_events(
         mut agents,
     } = st;
     let agent_stream = agent.is_some();
+    // A key that ended also ends the stream that it opened.
+    let known = || match &agent {
+        Some(a) => engine.bots.check(a, key).is_ok(),
+        None => true,
+    };
     let who = who(&agent, None);
     let mut line = Vec::new();
     let mut sink = [0u8; 64];
@@ -1066,6 +1077,9 @@ async fn stream_events(
                 continue;
             }
         }
+        if !known() {
+            break;
+        }
         // A client that stops reading must not hold a closed vault open.
         tokio::select! {
             r = w.write_all(&line) => if r.is_err() { break },
@@ -1082,6 +1096,8 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
     };
     let (r, mut w) = stream.into_split();
     let mut reader = BufReader::new(r);
+    // The hash of the key that this connection gave.
+    let mut key = None;
     // One request line and one reply buffer per connection, reused for every request.
     // The result is serialized straight after the reply header, so it is never copied.
     let mut line = String::new();
@@ -1112,14 +1128,32 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
         let _ = write!(reply, "{{\"id\":{id},\"ok\":");
         let outcome = match req {
             Ok(req) => {
-                stop = matches!(req.op, Op::Shutdown);
                 quiet = matches!(req.op, Op::Agents);
-                if let Some(a) = &req.agent {
-                    conn.set(a);
+                if let Op::Hello { key: given } = &req.op {
+                    key = given.as_ref().map(|k| rnote_core::hash(k.as_bytes()));
                 }
+                let answers = matches!(
+                    req.op,
+                    Op::Reviews | Op::AcceptSuggestion { .. } | Op::RejectSuggestion { .. }
+                );
+                let allowed = match &req.agent {
+                    Some(a) => match engine.bots.check(a, key.as_ref()) {
+                        Ok(false) if answers => {
+                            Err(Error::Denied(format!("{a} needs a key to answer")))
+                        }
+                        Ok(_) => {
+                            conn.set(a);
+                            Ok(())
+                        }
+                        Err(why) => Err(Error::Denied(why)),
+                    },
+                    None => Ok(()),
+                };
+                stop = allowed.is_ok() && matches!(req.op, Op::Shutdown);
                 match req.op {
+                    _ if allowed.is_err() => allowed,
                     // The agent is set above, from the request.
-                    Op::Hello => match req.agent {
+                    Op::Hello { .. } => match req.agent {
                         Some(_) => put(&mut reply, json!({})),
                         None => Err(Error::Bad("hello needs an agent".into())),
                     },
@@ -1151,7 +1185,7 @@ async fn serve(engine: Arc<Engine>, stream: UnixStream) {
             engine.shutdown.notify_one();
         }
         if let Some(st) = stream {
-            stream_events(st, &mut reader, &mut w).await;
+            stream_events(&engine, key.as_ref(), st, &mut reader, &mut w).await;
             break;
         }
     }

@@ -200,7 +200,16 @@ impl Workspace {
                 .text_color(fill(ink))
                 .child(format!("{mark} {text}"))
         });
-        let why = s.why.iter().map(|why| div().w_full().child(why.clone()));
+        // As the engine has it: every question is for one bot, which did not ask for the change.
+        let bot = s.why.first().and_then(|ask| ask.to.as_ref());
+        let bot = bot.filter(|b| **b != s.agent && s.why.iter().all(|a| a.to.as_ref() == Some(b)));
+        let why = s.why.iter().map(|ask| {
+            let text = match bot {
+                Some(bot) => format!("{} ({bot} may answer)", ask.text),
+                None => ask.text.clone(),
+            };
+            div().w_full().child(text)
+        });
         let name = if named {
             "away-strip"
         } else {

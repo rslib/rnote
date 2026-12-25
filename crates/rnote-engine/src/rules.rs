@@ -4,6 +4,7 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use rnote_client::proto::Ask;
 use rnote_client::script::{ChangeAction, Proposal, ProposedFile, Saved, Verdict};
 use rnote_core::{fold, is_at_or_in};
 
@@ -94,8 +95,8 @@ impl Rules {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Ruling {
     Allow,
-    /// The owner must answer. It holds the reasons of the rules, none for a built-in `ask`.
-    Ask(Vec<String>),
+    /// Someone must answer. It holds what the rules ask, nothing for a built-in `ask`.
+    Ask(Vec<Ask>),
     Deny(String),
 }
 
@@ -209,11 +210,17 @@ impl Judged<'_> {
             Verdict::default()
         };
         let asks = matches!(action, ChangeAction::Rename | ChangeAction::Delete);
+        let owner = asks && !verdict.allowed;
+        let mut ask = verdict.ask;
+        if owner && !ask.is_empty() && ask.iter().all(|a| a.to.is_some()) {
+            // A bot answers what a rule asks it, not what every agent must ask the owner.
+            ask.push(Ask::owner(format!("A {} needs the owner.", verb(action))));
+        }
         Some(if !verdict.deny.is_empty() {
             let what = what.unwrap_or_default();
             Ruling::Deny(format!("{what}: {}", verdict.deny.join(" ")))
-        } else if !verdict.ask.is_empty() || (asks && !verdict.allowed) {
-            Ruling::Ask(verdict.ask)
+        } else if owner || !ask.is_empty() {
+            Ruling::Ask(ask)
         } else {
             Ruling::Allow
         })

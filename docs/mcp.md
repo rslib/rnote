@@ -44,6 +44,16 @@ Each takes an optional `reason` for the history.
 | `task_toggle_item` | Checks or unchecks one checkbox. Pass the `line` and `expected_text` that `tasks_list` returned, plus its `scheduled` and `deadline` when it has them. A line that no longer holds that item is an error. |
 | `note_set_property` | Sets one top-level front matter key to a string, number, bool, list or map, or removes it when `value` is left out or null. Setting `status` to a task status follows the rules of `task_set_status`. |
 
+## Review tools
+
+A rule can ask a bot by name, as [Let a bot answer and change your rules](bots.md) shows.
+That bot has a key and answers with these tools.
+
+| Tool | What it does |
+|---|---|
+| `reviews_list` | Returns the changes that wait for this bot. Each has an `id`, `act`, `path`, `base`, the new `text`, the `agent`, its `reason` and the question in `why`. |
+| `review_answer` | Takes `id` and `accept`. With `true` the engine writes the change, and with `false` it drops it. |
+
 ## Paper tools
 
 Two tools let an agent find a paper and see where it is cited.
@@ -124,6 +134,7 @@ The engine validates paths, split/focus directions, pane IDs, command names and 
 
 Another MCP client takes the same command and arguments.
 When you leave out `--agent`, `rnote-mcp` uses `RNOTE_AGENT`, then the name that the client gives itself.
+A name that has a key works only with the key in `RNOTE_KEY`.
 When you leave out `--vault`, each tool call must name a vault.
 
 ## Edge cases
