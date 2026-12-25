@@ -212,7 +212,7 @@ impl Vault {
         let mut job: Job = serde_json::from_slice(&fs::read(marker)?)
             .map_err(|_| Error::Bad("Unreadable purge marker".into()))?;
         if let Some(path) = self.renamed_folder(&job) {
-            job.paths[0] = path;
+            job.paths.insert(0, path);
         }
         self.finish_seal(&job, true, true)
     }
@@ -253,7 +253,11 @@ impl Vault {
         let committed = self.data.join("purging.json");
         let pending = self.data.join("sealing.json");
         let purging = committed.try_exists()?;
-        if let (Some(Swap { base, sealed }), [path]) = (&job.swap, &job.paths[..]) {
+        // A link or a file can now stand where the folder was.
+        let lost = purging && self.full(&job.paths[0]).is_err();
+        if let (Some(Swap { base, sealed }), [path, ..]) = (&job.swap, &job.paths[..])
+            && !lost
+        {
             let (base, sealed) = (*base, *sealed);
             let source = self.full(path)?;
             let dir = parent(&source);
@@ -305,7 +309,7 @@ impl Vault {
             }
             // A second try must not touch a new note at the old path.
             if !purging {
-                self.index.remove(std::slice::from_ref(path))?;
+                self.index.remove(&job.paths)?;
                 self.drop_collab(&job.paths);
             }
             step();
@@ -330,9 +334,9 @@ impl Vault {
         }
         step();
         let mut ids = job.ids.clone();
-        if job.swap.is_some() {
+        for path in job.paths.iter().filter(|_| job.swap.is_some()) {
             // Before a second try, the file watch can record what came after the clear text.
-            let next = self.history.list(Some(&job.paths[0]), usize::MAX)?;
+            let next = self.history.list(Some(path), usize::MAX)?;
             let next = next
                 .into_iter()
                 .filter(|r| r.id > job.last)
@@ -404,7 +408,7 @@ impl Vault {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Job {
     paths: Vec<String>,
-    /// Set when a clear note becomes a sealed one. Then `paths` holds only that note.
+    /// Set when a clear note becomes a sealed one. `paths` starts with where it is now.
     swap: Option<Swap>,
     /// The newest history record when the job began.
     last: i64,

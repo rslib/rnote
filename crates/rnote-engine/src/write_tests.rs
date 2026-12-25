@@ -2404,6 +2404,12 @@ fn a_moved_folder_never_blocks_the_next_lock_and_leaves_no_clear_text() {
                     "{name:?} at step {stop}"
                 );
             }
+            t.v.pass_quick().unwrap();
+            if sealed.exists() {
+                assert!(!t.v.store.has(&hash(b"age")), "step {stop}");
+                assert!(t.v.index.file("sub/a.md").unwrap().is_none());
+                assert!(t.v.history.list(Some("sub/a.md"), 9).unwrap().is_empty());
+            }
             t.v.seal_note("b.md", t.h("b.md"), ARMOR, &Who::app())
                 .unwrap();
         }
@@ -2420,6 +2426,7 @@ fn a_waiting_purge_finishes_after_its_folder_is_gone() {
     assert!(pending);
     db.execute_batch("DROP TRIGGER stuck").unwrap();
     fs::rename(t.path("sub"), t.path("new")).unwrap();
+    std::os::unix::fs::symlink(t.path("new"), t.path("sub")).unwrap();
     t.v.retry_purge(true);
     assert!(!t.v.store.has(&hash(b"age")));
     assert!(t.path("new/a.md.enc").exists());
