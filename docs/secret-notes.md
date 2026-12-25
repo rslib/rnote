@@ -96,7 +96,8 @@ For the vault, choose **Change main password** (Cmd+K).
 Enter the old password once and the new one twice.
 Keep both until all devices update.
 rnote saves edits and changes the main password first.
-Use **Stop** and **Continue** between notes.
+Use **Stop** and **Continue** between notes or between secret parts of a note.
+If you close the tab while paused, rnote leaves the unfinished note unchanged.
 
 Under **Check these notes**, **Partly changed** means a part did not open.
 rnote skips notes with separate passwords or damaged parts.
@@ -167,6 +168,7 @@ If a save fails on lock or close, or outside edits conflict, the app saves an en
   The socket gives it no way to grant access, get your password or collect another connection's reply.
   Copies of the text can remain in memory.
 - Your clipboard and input method can see text you copy or type.
+  On Linux, clipboard managers can save copied passwords and secret text because rnote cannot set the KDE password hint.
   Other programs on your account can read the screen or memory and can delete files.
 - Anyone with a copy can try to guess a weak password.
   Old copies in backups and Git keep their original protection.

@@ -238,6 +238,15 @@ impl Sidebar {
         self.search.as_mut().expect("made above")
     }
 
+    /// Discards old snippets and any pending reply when a note becomes secret.
+    pub(crate) fn clear_search_results(&mut self, cx: &mut Context<Self>) {
+        if let Some(search) = &mut self.search {
+            search.task = None;
+            search.results.begin("");
+            cx.notify();
+        }
+    }
+
     /// Searches for the text in the field: at once with `now`, else after a pause in typing.
     fn run_search(&mut self, now: bool, cx: &mut Context<Self>) {
         let Some(s) = self.search.as_mut() else {

@@ -18,6 +18,22 @@ pub(super) const OTHER_PASSWORD: &str = "It has another password.";
 pub(super) const SAME_PASSWORD: &str =
     "It has the main password already. Older versions can still use the old one.";
 
+pub(super) async fn wait_for_resume(
+    paused: &mut Option<watch::Receiver<bool>>,
+) -> Result<(), &'static str> {
+    if let Some(paused) = paused {
+        let stopped = "The change stopped.";
+        paused
+            .wait_for(|paused| !*paused)
+            .await
+            .map_err(|_| stopped)?;
+        if paused.is_closed() {
+            return Err(stopped);
+        }
+    }
+    Ok(())
+}
+
 impl Workspace {
     pub(crate) fn replace_clear_note(&mut self, path: &str, target: &str, cx: &mut Context<Self>) {
         let history = history_view::history_path(path);
@@ -32,6 +48,21 @@ impl Workspace {
         self.collapsed_props.remove(path);
         self.raw_yaml.remove(path);
         self.query.reset();
+        self.highlights.clear();
+        for view in self
+            .eds
+            .open
+            .values()
+            .chain(&self.eds.retiring)
+            .map(|e| &e.view)
+            .chain(self.secrets.open.values().map(|n| &n.view))
+        {
+            view.update(cx, |e, _| e.forget_previews());
+        }
+        for board in self.boards.values() {
+            board.view.update(cx, |b, _| b.forget_previews());
+        }
+        cx.emit(WorkspaceEvent::Sealed);
         self.completions = None;
         self.away = None;
         self.drop_peek(cx);
@@ -316,7 +347,9 @@ impl Vault {
                 return Err("The vault was locked.");
             }
             let (base, _) = this
-                .update(cx, |v, cx| v.rekey_file(path.clone(), old, new, main, cx))
+                .update(cx, |v, cx| {
+                    v.rekey_file(path.clone(), old, new, main, None, cx)
+                })
                 .map_err(|_| "Vault closed.")?
                 .await?;
             if purge && let Some(base) = base {
@@ -334,8 +367,11 @@ impl Vault {
         old: SecretString,
         new: SecretString,
         main: Option<MainPassword>,
+        mut paused: Option<watch::Receiver<bool>>,
         cx: &mut Context<Self>,
     ) -> Task<Result<(Option<String>, bool), &'static str>> {
+        #[cfg(test)]
+        let pause_after_part = self.secrets.pause_after_part.clone();
         let sealed = rnote_core::is_sealed_path(&path);
         let read = self.call::<crate::engine::NoteText>(Op::Read { path: path.clone() });
         let root = PathBuf::from(&self.path);
@@ -345,6 +381,7 @@ impl Vault {
             let base = disk.hash;
             let pass = new.clone();
             let own = main.is_none();
+            let mut parts = paused.clone();
             let (armor, all) = cx
                 .background_executor()
                 .spawn(async move {
@@ -368,6 +405,7 @@ impl Vault {
                     let mut all = true;
                     let mut replacements = vec![];
                     for part in rnote_core::secret_parts(&text) {
+                        wait_for_resume(&mut parts).await?;
                         let open = |password: &SecretString| {
                             match serial(|| rnote_seal::open(part.armor, password)) {
                                 Ok(text) => Ok(Some(text)),
@@ -383,6 +421,10 @@ impl Vault {
                             let moved = open(&pass)?.is_some();
                             all &= moved;
                             current |= moved && !sealed;
+                        }
+                        #[cfg(test)]
+                        if let Some(pause) = &pause_after_part {
+                            pause.send_replace(true);
                         }
                     }
                     if replacements.is_empty() && (current || !sealed) {
@@ -400,15 +442,27 @@ impl Vault {
                     } else {
                         std::mem::take(&mut *text)
                     };
-                    if main.is_some_and(|m| m.current(&root).is_none()) {
-                        return Err("The main password changed.");
-                    }
                     Ok((Some(armor), all))
                 })
                 .await?;
             let Some(armor) = armor else {
                 return Ok((None, all));
             };
+            loop {
+                wait_for_resume(&mut paused).await?;
+                let Some(main) = main.clone() else { break };
+                let root = root.clone();
+                let current = cx.background_executor().spawn(async move {
+                    main.current(&root).is_some()
+                }).await;
+                if !current {
+                    return Err("The main password changed.");
+                }
+                // A pause during the check makes the answer stale too.
+                if paused.as_ref().is_none_or(|p| matches!(p.has_changed(), Ok(false))) {
+                    break;
+                }
+            }
             let closed = "Vault closed.";
             if lifetime.upgrade().is_none() {
                 return Err("The vault was locked.");

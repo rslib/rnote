@@ -182,6 +182,8 @@ pub fn chrome_button(
 
 /// What the workspace asks of the window around it.
 pub enum WorkspaceEvent {
+    /// Drop search results that can still show the old text.
+    Sealed,
     /// Show this folder in the sidebar's tree.
     RevealFolder(String),
     /// Show, hide, or toggle the sidebar.

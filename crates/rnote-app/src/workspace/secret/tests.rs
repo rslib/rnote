@@ -289,10 +289,21 @@ fn only_owner_input_extends_a_deadline_and_a_late_key_cannot_revive_it(cx: &mut 
 fn a_draw_after_idle_and_a_quit_clear_the_editor(cx: &mut TestAppContext) {
     let (_dir, win, ws) = desk(cx);
     let weak = opened(win, &ws, cx).downgrade();
+    let highlights = ws.read_with(cx, |w, _| w.highlights.clone());
+    highlights.get(0, NOTE, "private source");
     cx.executor().advance_clock(Duration::from_secs(300));
     draw(win, cx);
     ws.read_with(cx, |w, _| assert!(w.secrets.open.is_empty()));
     assert!(weak.upgrade().is_none());
+    use crate::editor::highlights::{HighlightKey, HighlightRequest, HighlightsData};
+    let late = HighlightRequest {
+        key: HighlightKey {
+            note_path: NOTE.into(),
+            source: "private source".into(),
+        },
+        rev: 0,
+    };
+    assert!(!highlights.finish(&late, HighlightsData::NoPdf));
     let ed = opened(win, &ws, cx);
     ed.update(cx, |e, cx| e.insert("z", cx));
     ws.update(cx, |w, cx| w.flush_all(cx));
@@ -1464,7 +1475,13 @@ fn a_hidden_password_never_reaches_the_clipboard(cx: &mut TestAppContext) {
         })
         .unwrap();
         draw(win, cx);
-        cx.simulate_keystrokes(win.into(), "secondary-a secondary-c secondary-x");
+        cx.simulate_keystrokes(win.into(), "secondary-a secondary-c");
+        let copy = cx.read_from_clipboard().unwrap();
+        assert_eq!(copy.text().as_deref(), Some(want));
+        assert_eq!(copy.metadata().is_some(), !masked);
+        assert_eq!(input.read_with(cx, |i, _| i.value()), "first");
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
+        cx.simulate_keystrokes(win.into(), "secondary-x");
         for action in [
             SelectAll.boxed_clone(),
             Copy.boxed_clone(),
@@ -1474,7 +1491,12 @@ fn a_hidden_password_never_reaches_the_clipboard(cx: &mut TestAppContext) {
                 .unwrap();
             cx.run_until_parked();
         }
-        let clip = cx.read_from_clipboard().and_then(|item| item.text());
+        let item = cx.read_from_clipboard().unwrap();
+        if !masked {
+            assert_eq!(item.metadata().map(String::as_str), Some("concealed"));
+            assert!(input.read_with(cx, |i, _| i.value().is_empty()));
+        }
+        let clip = item.text();
         assert_eq!(clip.as_deref(), Some(want), "masked: {masked}");
     }
 }

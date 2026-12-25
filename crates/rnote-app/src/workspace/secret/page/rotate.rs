@@ -22,7 +22,7 @@ pub(in crate::workspace::secret) struct Rotation {
     pub(super) skipped: Vec<(String, &'static str)>,
     pub(super) finished: bool,
     pub(super) moving: Option<SecretString>,
-    paused: bool,
+    paused: watch::Sender<bool>,
 }
 
 impl Workspace {
@@ -184,7 +184,7 @@ impl Workspace {
         body = body.child(h_flex().child(button(
             if done {
                 "Done"
-            } else if r.paused {
+            } else if *r.paused.borrow() {
                 "Continue"
             } else {
                 "Stop"
@@ -196,7 +196,7 @@ impl Workspace {
                     if done {
                         w.close_tab(cx);
                     } else if let Some(r) = &mut w.secrets.rotation {
-                        r.paused = !r.paused;
+                        r.paused.send_modify(|paused| *paused = !*paused);
                         cx.notify();
                     }
                 })
@@ -212,11 +212,11 @@ impl Workspace {
         };
         let vault = self.vault.clone();
         let v = vault.read(cx);
-        let from = self
-            .secrets
-            .rotation
-            .as_ref()
-            .and_then(|r| r.moving.clone());
+        let Some(rotation) = &self.secrets.rotation else {
+            return;
+        };
+        let mut paused = Some(rotation.paused.subscribe());
+        let from = rotation.moving.clone();
         let moving = from.is_some();
         if v.config.lock_after_ms.is_none()
             || f.busy
@@ -339,22 +339,9 @@ impl Workspace {
                 })
                 .map_err(|_| closed)?;
                 for path in paths {
-                    loop {
-                        let paused = this
-                            .read_with(cx, |w, _| {
-                                active(w)
-                                    .then(|| w.secrets.rotation.as_ref().is_some_and(|r| r.paused))
-                            })
-                            .ok()
-                            .flatten()
-                            .ok_or(closed)?;
-                        if !paused {
-                            break;
-                        }
-                        cx.background_executor()
-                            .timer(Duration::from_millis(100))
-                            .await;
-                    }
+                    convert::wait_for_resume(&mut paused)
+                        .await
+                        .map_err(|_| closed)?;
                     // A long change is work the user started, so it holds the idle lock off.
                     vault.update(cx, |v, cx| {
                         if !v.remaining(cx).is_zero() {
@@ -368,6 +355,7 @@ impl Workspace {
                                 old.clone(),
                                 main.password.clone(),
                                 Some(main.clone()),
+                                paused.clone(),
                                 cx,
                             )
                         })

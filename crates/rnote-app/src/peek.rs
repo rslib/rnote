@@ -158,6 +158,14 @@ mod tests {
     #[gpui_kit::test]
     fn a_secret_card_does_not_load_the_note(cx: &mut gpui_kit::TestAppContext) {
         let vault = crate::workspace::windows::setup(cx);
+        let before = cx.new(|cx| Peek::new(vault.clone(), "A.md", cx));
+        assert_eq!(before.read_with(cx, |card, cx| card.body(cx)), "alpha");
+        vault.update(cx, |v, cx| v.finish_conversion("A.md", "armor".into(), cx));
+        assert!(
+            !before
+                .read_with(cx, |card, cx| card.body(cx))
+                .contains("alpha")
+        );
         let path = "Diary.md.enc";
         let card = cx.new(|cx| Peek::new(vault.clone(), path, cx));
         vault.read_with(cx, |v, _| assert!(!v.notes.contains_key(path)));

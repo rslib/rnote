@@ -501,6 +501,44 @@ fn editor_focused(
 }
 
 #[gpui_kit::test]
+fn sealing_drops_finder_previews_and_search_snippets(cx: &mut TestAppContext) {
+    let (win, ws) = window_at(1280.0, cx);
+    let vault = ws.read_with(cx, |w, _| w.vault().clone());
+    let sidebar = sidebar_of(win, cx);
+    let call: crate::finder::EngineCall = Rc::new(|_| {
+        Box::pin(async { Ok(serde_json::json!([{"path":"A.md", "line":3, "snippet":"alpha"}])) })
+    });
+    win.update(cx, |_, window, cx| {
+        sidebar.update(cx, |s, cx| {
+            s.use_search_call(call, window, cx);
+            s.open_search(Some("alpha"), window, cx);
+        });
+    })
+    .unwrap();
+    draw(win, cx);
+    let snippet = |cx: &mut TestAppContext| {
+        VisualTestContext::from_window(win.into(), cx)
+            .debug_bounds("search-line-0")
+            .is_some()
+    };
+    assert!(snippet(cx));
+    win.update(cx, |shell, window, cx| {
+        let paths = Arc::new(["A.md"].iter().collect());
+        let read: crate::finder::EngineCall =
+            Rc::new(|_| Box::pin(async { Ok(serde_json::json!({"text":"alpha","hash":"base"})) }));
+        let finder = cx.new(|cx| Finder::new(paths, vec![], read, window, cx));
+        shell.show_finder(finder, window, cx);
+    })
+    .unwrap();
+    draw(win, cx);
+    assert!(win.read_with(cx, |s, _| s.finder.is_some()).unwrap());
+    vault.update(cx, |v, cx| v.finish_conversion("A.md", "armor".into(), cx));
+    draw(win, cx);
+    assert!(win.read_with(cx, |s, _| s.finder.is_none()).unwrap());
+    assert!(!snippet(cx));
+}
+
+#[gpui_kit::test]
 fn open_search_shows_a_hidden_sidebar_on_the_search_tab(cx: &mut TestAppContext) {
     let (win, ws) = window_at(1280.0, cx);
     hide_sidebar(win, &ws, cx);

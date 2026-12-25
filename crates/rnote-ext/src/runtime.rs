@@ -581,6 +581,8 @@ fn places(text: &str) -> Vec<&str> {
     text.lines().filter_map(place).collect()
 }
 
+const VAULT_PASSWORD_ERROR: &str = "encryption.password in a vault needs a plain cmd(...)";
+
 /// True for an error that rnote itself makes and that quotes only names of parts and files.
 /// One of `cmd` is not here, because it quotes what the user gave as the program.
 fn is_of_rnote(text: &str) -> bool {
@@ -592,14 +594,15 @@ fn is_of_rnote(text: &str) -> bool {
         "Error: Error resolving module",
     ];
     let first = text.lines().next().unwrap_or_default();
-    starts.iter().any(|start| text.starts_with(start))
+    text == VAULT_PASSWORD_ERROR
+        || starts.iter().any(|start| text.starts_with(start))
         || first.contains(" must export one function*, such as: ")
 }
 
 /// `err` with only its places when it comes from the user's own scripts and they can hold a
 /// password, because the text of a wrong script can quote it. Agents and the log get it too.
 fn hide_text(err: ExtError, own: &OwnFiles, in_vault: bool) -> ExtError {
-    let (ExtError::Js(text) | ExtError::Host(text)) = &err else {
+    let (ExtError::Js(text) | ExtError::Host(text) | ExtError::Output(text)) = &err else {
         return err;
     };
     let places = places(text);
@@ -1378,8 +1381,7 @@ impl ExtRuntime {
                 if !matches!(source, None | Some(PasswordSource::Vault { .. }))
                     && *source != own_password
                 {
-                    let why = "encryption.password in a vault needs a plain cmd(...)";
-                    return Err(ExtError::Output(why.into()));
+                    return Err(ExtError::Output(VAULT_PASSWORD_ERROR.into()));
                 }
                 check_rules(&manifest.rules)?;
                 Ok((manifest, current, turns, closed))

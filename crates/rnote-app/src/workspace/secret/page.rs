@@ -116,9 +116,15 @@ fn button(
     }
 }
 
+enum Field {
+    Hint,
+    Password,
+    Reveal,
+}
+
 fn field(
     input: &Entity<InputState>,
-    show: bool,
+    kind: Field,
     again: Option<Entity<InputState>>,
     p: Skin,
     window: &Window,
@@ -141,7 +147,10 @@ fn field(
                 .min_w_0()
                 .child(bare(input, 14.).text_color(fill(p.text))),
         )
-        .when(show, |d| {
+        .when(!matches!(kind, Field::Hint), |d| {
+            crate::editor::password_clipboard(d, input)
+        })
+        .when(matches!(kind, Field::Reveal), |d| {
             d.child(action(
                 "show",
                 p,
@@ -296,7 +305,7 @@ impl Workspace {
                 ))
                 .child(sub(subtitle, p))
             })
-            .child(field(&input, true, None, p, window, cx))
+            .child(field(&input, Field::Reveal, None, p, window, cx))
             .when_some(error, |d, msg| {
                 d.child(
                     div()
@@ -362,6 +371,7 @@ impl Workspace {
                                         let input = prompt.input.clone();
                                         input.update(cx, |i, cx| i.set_value("", window, cx));
                                     }
+                                    w.secrets.wait_for_click.remove(key);
                                     w.retry_password(cx);
                                 })
                                 .ok();
@@ -504,8 +514,14 @@ impl Workspace {
                         p,
                     ))
                     .when(!main, |d| {
-                        d.child(label("Main password"))
-                            .child(field(&form.old, false, None, p, window, cx))
+                        d.child(label("Main password")).child(field(
+                            &form.old,
+                            Field::Password,
+                            None,
+                            p,
+                            window,
+                            cx,
+                        ))
                     })
                     .child(div().h(px(20.)));
                 return self.change_footer(body, v.id, p, cx);
@@ -520,7 +536,7 @@ impl Workspace {
                     p,
                 ))
                 .child(label("Old password"))
-                .child(field(&form.old, false, None, p, window, cx))
+                .child(field(&form.old, Field::Password, None, p, window, cx))
                 .child(div().h(px(18.)));
         } else if panel {
             body = self.panel_head(p, cx);
@@ -607,7 +623,7 @@ impl Workspace {
                 }))
                 .child(field(
                     &form.pass,
-                    true,
+                    Field::Reveal,
                     pair.then(|| form.again.clone()),
                     p,
                     window,
@@ -676,7 +692,7 @@ impl Workspace {
                             })),
                     )
                     .child(label("Again"))
-                    .child(field(&form.again, false, None, p, window, cx))
+                    .child(field(&form.again, Field::Password, None, p, window, cx))
                     .child(
                         h_flex()
                             .justify_between()
@@ -705,7 +721,7 @@ impl Workspace {
                     body = body
                         .child(div().h(px(18.)))
                         .child(label("Hint"))
-                        .child(field(&form.hint, false, None, p, window, cx))
+                        .child(field(&form.hint, Field::Hint, None, p, window, cx))
                         .child(
                             div()
                                 .mt(px(7.))

@@ -13,7 +13,7 @@ use rnote_client::script::{
 use serde_json::{Value, json};
 
 use super::editors::EdKey;
-use super::layout::{Axis, Dir};
+use super::layout::Dir;
 use super::{PaneView, Workspace, WorkspaceEvent};
 use crate::ext_surface::{ExtSurfaceEvent, ExtSurfaceView, ext_pane_id, ext_pane_path};
 use crate::style::{PAGE_TOP, TAB_PAD};
@@ -67,7 +67,10 @@ impl Workspace {
         }
         match command {
             ExtUiCommand::OpenNote(path) => match validate_vault_path(&path) {
-                Ok(()) => self.open_note(&path, cx),
+                Ok(()) => {
+                    self.open_note(&path, cx);
+                    self.require_click();
+                }
                 Err(e) => self.set_notice(e.to_string(), cx),
             },
             ExtUiCommand::InsertText(text) => match self.focused_editor() {
@@ -92,6 +95,7 @@ impl Workspace {
                     }
                     if self.split_to(split.as_deref(), cx) {
                         self.open_note(&path, cx);
+                        self.require_click();
                     }
                 }
                 WorkspaceAction::CloseTab { path } => match path {
@@ -104,15 +108,11 @@ impl Workspace {
                     },
                     None => self.close_tab(cx),
                 },
-                WorkspaceAction::Split { direction } => match direction.as_str() {
-                    "right" => {
-                        self.split(Axis::Row, cx);
+                WorkspaceAction::Split { direction } => {
+                    if self.split_to(Some(&direction), cx) {
+                        self.require_click();
                     }
-                    "down" => {
-                        self.split(Axis::Column, cx);
-                    }
-                    other => self.set_notice(format!("Invalid split direction \"{other}\"."), cx),
-                },
+                }
                 WorkspaceAction::FocusPane { direction } => match direction.as_str() {
                     "left" => self.move_focus(Dir::Left, cx),
                     "right" => self.move_focus(Dir::Right, cx),

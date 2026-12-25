@@ -2350,6 +2350,14 @@ async fn an_error_never_quotes_a_password_of_the_own_scripts() {
         assert!(!said.contains("hunter2"), "{said}");
     }
 
+    let own = module(
+        true,
+        "Object.prototype.toJSON = function () { return this.settings ? 'hunter2' : this; };",
+    );
+    let said = why(&[own]).await;
+    assert!(!said.contains("hunter2"), "{said}");
+    assert!(said.contains("does not show"), "{said}");
+
     // The word is only in a file that the config imports.
     let secret = "import { encryption } from 'rnote';\nexport const secret = encryption({ password: hunter2 });\n";
     std::fs::write(dir.path().join("secret.ts"), secret).unwrap();

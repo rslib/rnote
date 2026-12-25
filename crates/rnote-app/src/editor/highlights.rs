@@ -55,6 +55,11 @@ impl Highlights {
         }
     }
 
+    /// Drops block sources and rejects answers still on the way.
+    pub(crate) fn clear(&self) {
+        self.cache.borrow_mut().clear();
+    }
+
     /// What the block shows at revision `rev`; asks for a read when that is newer.
     pub fn get(&self, rev: u64, note_path: &str, source: &str) -> Arc<HighlightsData> {
         let key = HighlightKey {

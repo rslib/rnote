@@ -45,6 +45,7 @@ impl Workspace {
         self.close_part(cx);
         self.close_other_parts(cx);
         self.dismiss_part_prompt(cx);
+        self.start_idle(cx);
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
@@ -291,7 +292,8 @@ impl Workspace {
             .as_ref()
             .filter(|a| a.parent == parent && a.spot.at == at)
         {
-            let input = div().flex_1().child(page::bare(&a.prompt.input, 14.));
+            let input = crate::editor::password_clipboard(div().flex_1(), &a.prompt.input)
+                .child(page::bare(&a.prompt.input, 14.));
             let open = if matches!(a.prompt.state, PromptState::Opening) {
                 "Opening..."
             } else {

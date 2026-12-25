@@ -433,6 +433,25 @@ fn ask(d: &Dir, parent: &Entity<EditorView>, nth: usize, cx: &mut TestAppContext
     draw(d.w, cx);
 }
 
+#[gpui_kit::test]
+fn idle_drops_each_part_password_form(cx: &mut TestAppContext) {
+    let armor = include_str!("../../../../../rnote-seal/tests/armor_scrypt.txt");
+    let (d, parent) = opened("A.md", &format!("text\n{FENCE}\n{armor}```"), cx);
+    ask(&d, &parent, 0, cx);
+    assert!(d.ws.read_with(cx, |w, _| w.secrets.part_prompt.is_some()));
+    cx.executor().advance_clock(Duration::from_secs(301));
+    draw(d.w, cx);
+    assert!(d.ws.read_with(cx, |w, _| w.secrets.part_prompt.is_none()));
+    d.w.update(cx, |_, window, cx| {
+        d.ws.update(cx, |w, cx| w.begin_make(parent, 0..4, window, cx))
+    })
+    .unwrap();
+    assert!(d.ws.read_with(cx, |w, _| w.secrets.make.is_some()));
+    cx.executor().advance_clock(Duration::from_secs(301));
+    draw(d.w, cx);
+    assert!(d.ws.read_with(cx, |w, _| w.secrets.make.is_none()));
+}
+
 fn keys(d: &Dir, typed: &str, press: &str, cx: &mut TestAppContext) {
     let mut vcx = gpui_kit::VisualTestContext::from_window(d.w.into(), cx);
     vcx.simulate_input(typed);

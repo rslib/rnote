@@ -761,6 +761,15 @@ impl EditorView {
         self.embed_boards.clear();
     }
 
+    /// Drops snapshots even when a hidden tab will not draw again after sealing.
+    pub(crate) fn forget_previews(&mut self) {
+        self.set_embed_context(None, String::new(), None);
+        self.query = None;
+        self.block_cache = BlockCache::default();
+        self.frame.overlays.clear();
+        self.frame.stale = true;
+    }
+
     /// Sets what `![[file.pdf#hl-x]]` lines draw from: the finder of the highlight a
     /// target names and the service that renders an area. The next frame draws them.
     pub fn set_pdf_embeds(&mut self, pdf: Option<(PdfService, PeekHighlight)>) {
@@ -1630,12 +1639,11 @@ impl EditorView {
     }
 
     fn write_clip(&self, text: String, cx: &mut App) {
-        #[cfg(target_os = "macos")]
         if self.secret {
-            concealed_copy(&objc2_app_kit::NSPasteboard::generalPasteboard(), &text);
-            return;
+            copy_secret(text, cx);
+        } else {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
     }
 
     /// Puts the lines inside the code fence that opens at line `fence` on the clipboard.
@@ -2569,13 +2577,52 @@ fn excerpt(text: &str) -> Option<Rc<[String]>> {
     (!lines.is_empty()).then_some(lines)
 }
 
+/// Keeps Copy and Cut on the secret clipboard path even when the password shows.
+pub(crate) fn password_clipboard(
+    field: gpui_kit::Div,
+    input: &Entity<InputState>,
+) -> gpui_kit::Div {
+    use gpui_kit::component::input::{Copy, Cut};
+    let input = input.clone();
+    let copy = move |cut: bool, window: &mut Window, cx: &mut App| {
+        cx.stop_propagation();
+        input.update(cx, |i, cx| {
+            if i.is_copyable() {
+                copy_secret(i.selected_text().to_string(), cx);
+                if cut {
+                    i.replace("", window, cx);
+                }
+            }
+        });
+    };
+    let cut = copy.clone();
+    field
+        .capture_action(move |_: &Copy, window, cx| copy(false, window, cx))
+        .capture_action(move |_: &Cut, window, cx| cut(true, window, cx))
+}
+
+fn copy_secret(text: String, _cx: &mut App) {
+    #[cfg(all(target_os = "macos", not(test)))]
+    concealed_copy(&objc2_app_kit::NSPasteboard::generalPasteboard(), &text);
+    #[cfg(all(not(target_os = "macos"), not(test)))]
+    _cx.write_to_clipboard(ClipboardItem::new_string(text));
+    #[cfg(test)]
+    _cx.write_to_clipboard(ClipboardItem::new_string_with_metadata(
+        text,
+        "concealed".into(),
+    ));
+}
+
 #[cfg(target_os = "macos")]
 fn concealed_copy(board: &objc2_app_kit::NSPasteboard, text: &str) {
     use objc2_foundation::{NSArray, NSString, ns_string};
     let concealed = ns_string!("org.nspasteboard.ConcealedType");
     let plain = unsafe { objc2_app_kit::NSPasteboardTypeString };
+    board.prepareForNewContentsWithOptions(
+        objc2_app_kit::NSPasteboardContentsOptions::CurrentHostOnly,
+    );
     unsafe {
-        board.declareTypes_owner(&NSArray::from_slice(&[concealed, plain]), None);
+        board.addTypes_owner(&NSArray::from_slice(&[concealed, plain]), None);
     }
     if board.setString_forType(ns_string!(""), concealed) {
         board.setString_forType(&NSString::from_str(text), plain);

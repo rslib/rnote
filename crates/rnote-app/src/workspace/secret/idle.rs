@@ -131,7 +131,7 @@ impl Workspace {
         false
     }
 
-    pub(super) fn start_idle(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn start_idle(&mut self, cx: &mut Context<Self>) {
         if self.vault.read(cx).secrets.idle.is_none() {
             self.vault.update(cx, Vault::start_idle);
         }
