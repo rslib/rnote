@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -60,7 +60,8 @@ const GITIGNORE: &str = "# Files that rnote makes on each computer.
 /rnote.d.ts
 /tsconfig.json
 /ext-state.json*
-/trusted-*.json*
+/trusted-code.json*
+/trusted-vaults.json*
 ";
 
 /// Extension modules discovered across global and vault directories in override order.
@@ -657,7 +658,7 @@ fn ensure_types(dir: &std::os::fd::OwnedFd, tsconfig: &str) -> Result<(), ExtErr
             write_file_atomic_in_dir(dir, name, tmp, bytes)?;
         }
     }
-    write_missing(dir, TSCONFIG_FILE, "tsconfig", tsconfig)?;
+    write_missing(dir, TSCONFIG_FILE, tsconfig)?;
     ensure_gitignore(dir)
 }
 
@@ -690,21 +691,16 @@ fn unpack_effect_types() -> Result<Vec<u8>, ExtError> {
 /// Keeps the files that rnote makes in `dir` out of git, unless the user has a file for it.
 #[cfg(unix)]
 pub(crate) fn ensure_gitignore(dir: &std::os::fd::OwnedFd) -> Result<(), ExtError> {
-    write_missing(dir, GITIGNORE_FILE, "gitignore", GITIGNORE)
+    write_missing(dir, GITIGNORE_FILE, GITIGNORE)
 }
 
 #[cfg(unix)]
-fn write_missing(
-    dir: &std::os::fd::OwnedFd,
-    name: &str,
-    tmp: &str,
-    text: &str,
-) -> Result<(), ExtError> {
-    match openat_nofollow(dir, name, libc::O_RDONLY | libc::O_NONBLOCK, 0) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            write_file_atomic_in_dir(dir, name, tmp, text.as_bytes())
-        }
+fn write_missing(dir: &std::os::fd::OwnedFd, name: &str, text: &str) -> Result<(), ExtError> {
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+    let made = openat_nofollow(dir, name, flags, 0o600);
+    match made.and_then(|fd| fs::File::from(fd).write_all(text.as_bytes())) {
         // Whatever is there is the user's, also a link or a file that cannot be read.
+        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(ExtError::Io(e.to_string())),
         _ => Ok(()),
     }
 }

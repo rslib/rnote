@@ -389,7 +389,7 @@ A second argument of `slot` is a function that makes one value of all of them, a
 The app loads extensions from `~/.config/rnote/extensions/`, `~/.config/rnote/config.ts`, `.rnote/extensions/` and `.rnote/config.ts` in that order.
 Each `extensions/` folder accepts single scripts (`.ts`, `.mts`, `.mjs`, `.js`) and plugin folders with an optional `manifest.json` (`id`, `name`, `version`, `entry`, `enabled`).
 Your editor knows the types of `"rnote"` and `"effect"` with no install, because the app writes `rnote.d.ts`, `effect.d.ts` and `tsconfig.json` next to `config.ts`.
-It also writes a `.gitignore` for them there, so git shows only your own scripts.
+It also writes a `.gitignore` for them there when there is none, so git shows only your own scripts.
 It makes these files again when they are gone, but it keeps your changes to `tsconfig.json` and `.gitignore`.
 The app watches those folders and reloads automatically on file changes when content changes.
 Cmd+K, Reload extensions forces a full reload including imports.
