@@ -54,7 +54,7 @@ jobs:
 
   app-bench:
     # The app's start, memory and key timing on the full 100,000-note vault.
-    # The runner is slow and shared, so --slow-machine loosens the start and search limits.
+    # The runner is slow and shared, so --slow-machine loosens the start, search and key limits.
     # macOS only: the runner has a window server, and the targets are set for macOS first.
     runs-on: macos-latest
     timeout-minutes: 60

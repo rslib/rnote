@@ -44,7 +44,7 @@ struct Args {
     app: bool,
     /// Opens a note with canvas blocks of this many marks in the app.
     marks: usize,
-    /// For shared CI runners: only a very large slowdown of a start or a search is a miss.
+    /// For shared CI runners, with looser limits for the times of a start, a search and a key.
     slow_machine: bool,
 }
 
