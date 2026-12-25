@@ -378,6 +378,7 @@ pub struct RuleList {
     pub allows: Vec<AllowRule>,
     pub checks: Vec<String>,
     pub guards: Vec<String>,
+    pub stamps: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -413,6 +414,17 @@ pub struct ProposedFile {
     pub path: String,
     /// `None` for a file that is not text.
     pub text: Option<String>,
+}
+
+/// A save of a note, for the stamps of the config.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Saved {
+    pub path: String,
+    /// `None` for a new note.
+    pub before: Option<String>,
+    pub text: String,
+    /// `None` for a save of the owner.
+    pub agent: Option<String>,
 }
 
 /// What the rules say about a [`Proposal`]. One `deny` stops it, else one `ask` needs the owner.

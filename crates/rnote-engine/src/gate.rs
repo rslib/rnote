@@ -6,14 +6,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rnote_client::safe_fs::default_config_dir;
-use rnote_client::script::{Script, ScriptEvent, ScriptState};
+use rnote_client::script::{ExtError, Script, ScriptEvent, ScriptState};
 use tokio::runtime::Handle;
 use tokio::sync::{Mutex, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::daemon::closing;
-use crate::rules::{Judge, RuleSet};
+use crate::rules::{Judge, RuleSet, Stamper};
 use crate::write::Vault;
 use crate::{Error, Result, script};
 
@@ -161,20 +161,27 @@ fn rules_of(
     let judges = !(rules.allows.is_empty() && rules.checks.is_empty() && rules.guards.is_empty());
     let judge = judges.then(|| -> Judge {
         let (script, closed) = (script.clone(), closed.clone());
-        Arc::new(move |change| {
-            let judged = script.judge(change.clone());
-            let mut closed = closed.clone();
-            // Requests run on the blocking threads of the runtime.
-            Handle::current().block_on(async {
-                tokio::select! {
-                    judged = judged => judged.map_err(|e| e.to_string()),
-                    // The rule may wait for a note that the closing vault no longer gives.
-                    _ = closed.wait_for(|closed| *closed) => Err("the vault is closing".into()),
-                }
-            })
-        })
+        Arc::new(move |change| wait(script.judge(change.clone()), closed.clone()))
     });
-    Ok(RuleSet::new(&rules.hide, judge))
+    let stamper = (!rules.stamps.is_empty()).then(|| -> Stamper {
+        let (script, closed) = (script.clone(), closed.clone());
+        Arc::new(move |saved| wait(script.stamp(saved.clone()), closed.clone()))
+    });
+    Ok(RuleSet::new(&rules.hide, judge).with_stamper(stamper))
+}
+
+/// Waits for an answer of the scripts. Requests run on the blocking threads of the runtime.
+fn wait<T>(
+    answer: impl Future<Output = std::result::Result<T, ExtError>>,
+    mut closed: watch::Receiver<bool>,
+) -> std::result::Result<T, String> {
+    Handle::current().block_on(async {
+        tokio::select! {
+            answer = answer => answer.map_err(|e| e.to_string()),
+            // The script may wait for a note that the closing vault no longer gives.
+            _ = closed.wait_for(|closed| *closed) => Err("the vault is closing".into()),
+        }
+    })
 }
 
 /// Ends the connection when no agent worked for a while, so the program can end.

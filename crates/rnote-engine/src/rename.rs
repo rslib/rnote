@@ -150,7 +150,11 @@ impl Vault {
 
     /// Like `rename`, and queues a `Suggestion` when a rule asks.
     pub fn rename_or_suggest(&self, old: &str, new: &str, who: &Who) -> Result<Outcome<Renamed>> {
-        self.rename_inner(old, new, who, Answer::Later)
+        let done = self.rename_inner(old, new, who, Answer::Later)?;
+        if matches!(done, Outcome::Applied(_)) {
+            self.stamps.moved(old, new);
+        }
+        Ok(done)
     }
 
     fn rename_inner(

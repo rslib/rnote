@@ -102,6 +102,29 @@ pub fn set_prop_at(text: &str, path: &[PropStep], value: PropNode) -> String {
     doc.render_spliced(root_key)
 }
 
+/// Sets each property of `props`, or takes it out for `None`. Fails when the front matter
+/// cannot take one.
+pub fn set_props(text: &str, props: Vec<(String, Option<PropNode>)>) -> Result<String, String> {
+    let mut text = text.to_string();
+    for (key, value) in props {
+        let now = parse_front_matter_tree(&text);
+        let now = now.into_iter().find(|(k, _)| *k == key).map(|(_, v)| v);
+        if now == value {
+            continue;
+        }
+        let path = [PropStep::Key(key.clone())];
+        let new = match value {
+            Some(value) => set_prop_at(&text, &path, value),
+            None => remove_prop_at(&text, &path),
+        };
+        if new == text {
+            return Err(format!("the front matter cannot take \"{key}\""));
+        }
+        text = new;
+    }
+    Ok(text)
+}
+
 /// Removes the key or list item at `path`. Drops the `---` block when the
 /// root mapping becomes empty.
 pub fn remove_prop_at(text: &str, path: &[PropStep]) -> String {
@@ -836,6 +859,31 @@ fn quote_yaml_str(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_props_touches_only_what_changes() {
+        let text = |s: &str| Some(PropNode::Scalar(PropScalar::Text(s.into())));
+        let set = |note: &str, props: &[(&str, Option<PropNode>)]| {
+            let props = props.iter().map(|(k, v)| (k.to_string(), v.clone()));
+            set_props(note, props.collect())
+        };
+        let note = "---\ntags:   [a, b] # mine\nupdated: 2026-12-23\n---\nBody\n";
+        assert_eq!(
+            set(note, &[("updated", text("2026-12-24")), ("gone", None)]).unwrap(),
+            note.replace("23", "24")
+        );
+        assert_eq!(set(note, &[("updated", text("2026-12-23"))]).unwrap(), note);
+        assert_eq!(
+            set("Body\n", &[("updated", text("2026-12-24"))]).unwrap(),
+            "---\nupdated: 2026-12-24\n---\nBody\n"
+        );
+        assert_eq!(
+            set("---\na: 1\n---\nBody\n", &[("a", None)]).unwrap(),
+            "Body\n"
+        );
+        assert!(set("---\na: [\n---\nBody\n", &[("a", text("b"))]).is_err());
+        assert!(set("Body\n", &[(" ", text("c"))]).is_err());
+    }
 
     fn p_text(s: &str) -> PropNode {
         PropNode::Scalar(PropScalar::Text(s.into()))

@@ -390,6 +390,39 @@ declare module "rnote" {
   export function check(query: string, rule: Rule<Note>): Part;
   /** Says what may happen to the files that `query` matches, before or after the change. */
   export function guard(query: string, rule: Rule<Change>): Part;
+  /** A note that was saved. `before` is null for a new note. */
+  export interface Saved {
+    readonly before: Note | null;
+    readonly after: Note;
+    /** The agent that saves, or null for you. */
+    readonly agent: string | null;
+    /** Today, such as `"2026-12-24"`. */
+    readonly date: string;
+  }
+  type PropValue =
+    | string
+    | number
+    | boolean
+    | Date
+    | null
+    | undefined
+    | readonly PropValue[]
+    | { readonly [key: string]: PropValue };
+  type Props = { readonly [key: string]: PropValue } | void;
+  /** In a stamp, `Vault` reads and does not write. */
+  export type Stamp = (
+    saved: Saved,
+  ) =>
+    | Props
+    | Promise<Props>
+    | Generator<any, Props, any>
+    | Effect.Effect<Props, unknown, VaultService | HttpService | Loaded>;
+  /**
+   * Sets properties in the front matter of a note after you or an agent save it, such as
+   * `stamp("type:note", ({ date }) => ({ updated: date }))`. A `null` takes the property out.
+   */
+  export function stamp(query: string, run: Stamp): Part;
+
   /** Ends the rule. The change waits for your answer. */
   export function ask(reason: string): Effect.Effect<never, never, Judging>;
   /** Ends the rule. The change is refused and the agent sees the reason. */

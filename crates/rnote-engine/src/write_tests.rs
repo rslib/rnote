@@ -2,9 +2,10 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
+use std::time::Duration;
 
 use rnote_client::proto::{SuggestedAct, Suggestion};
-use rnote_client::script::{ChangeAction, Proposal, ProposedFile, Verdict};
+use rnote_client::script::{ChangeAction, Proposal, ProposedFile, Saved, Verdict};
 use rnote_core::{Hash, hash};
 
 use crate::Error;
@@ -1434,4 +1435,140 @@ fn a_delete_of_a_pdf_names_its_folder_as_the_disk_does() {
     t.v.delete("papers/p.pdf", None, &Who::app()).unwrap_err();
     assert!(t.path("Papers/p.pdf").exists());
     assert_eq!(t.text("Papers/.p.pdf.highlights.json"), "[]");
+}
+
+/// Counts the stamps of a note, and asks about an edit.
+fn stamps(t: &T, judge: Option<crate::rules::Judge>) {
+    let n = AtomicUsize::new(0);
+    let stamper = move |saved: &Saved| {
+        let n = n.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(format!("{}stamp {n}\n", saved.text)))
+    };
+    let rules = RuleSet::new(&[], judge).with_stamper(Some(Arc::new(stamper)));
+    t.v.rules.set(Ok(rules));
+}
+
+#[test]
+fn an_agent_writes_the_stamped_text_and_the_rules_see_it() {
+    let t = T::new(&[("a.md", "one\n"), ("b.txt", "one\n")]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let judge = move |change: &Proposal| {
+        log.lock().unwrap().push(change.after.clone().unwrap().text);
+        Ok(Verdict::default())
+    };
+    stamps(&t, Some(Arc::new(judge)));
+    let c = t.v.write("a.md", t.h("a.md"), b"two\n", &agent()).unwrap();
+    assert_eq!(t.text("a.md"), "two\nstamp 0\n");
+    assert_eq!(c.hash, Some(t.h("a.md")));
+    let c = t.v.create("n.md", b"new\n", &agent()).unwrap();
+    assert_eq!(t.text("n.md"), "new\nstamp 1\n");
+    assert_eq!(c.hash, Some(t.h("n.md")));
+    t.v.edit("a.md", t.h("a.md"), "two", "three", &agent())
+        .unwrap();
+    assert_eq!(t.text("a.md"), "three\nstamp 0\nstamp 2\n");
+    t.v.write("b.txt", t.h("b.txt"), b"two\n", &agent())
+        .unwrap();
+    assert_eq!(t.text("b.txt"), "two\n");
+    assert_eq!(
+        seen.lock().unwrap().iter().flatten().collect::<Vec<_>>(),
+        [
+            "two\nstamp 0\n",
+            "new\nstamp 1\n",
+            "three\nstamp 0\nstamp 2\n",
+            "two\n"
+        ]
+    );
+}
+
+#[test]
+fn an_accepted_suggestion_lands_as_the_owner_saw_it() {
+    let t = T::new(&[("a.md", "one\n")]);
+    stamps(&t, Some(Arc::new(|_: &Proposal| Ok(asks("Mine.")))));
+    let done =
+        t.v.write_or_suggest("a.md", t.h("a.md"), "two\n", false, &agent());
+    let Outcome::Suggested(s) = done.unwrap() else {
+        panic!("the rule asks");
+    };
+    assert_eq!(s.text, "two\nstamp 0\n");
+    t.v.accept_suggestion(s.id, &Who::app()).unwrap();
+    assert_eq!(t.text("a.md"), "two\nstamp 0\n");
+    let done = t.v.create_or_suggest("n.md", "new\n", &agent());
+    let Outcome::Suggested(s) = done.unwrap() else {
+        panic!("the rule asks");
+    };
+    t.v.accept_suggestion(s.id, &Who::app()).unwrap();
+    assert_eq!(t.text("n.md"), "new\nstamp 1\n");
+}
+
+#[test]
+fn a_stamp_that_fails_stops_the_agent() {
+    let t = T::new(&[("a.md", "one\n")]);
+    let rules = RuleSet::new(&[], None).with_stamper(Some(Arc::new(|_| Err("broken".into()))));
+    t.v.rules.set(Ok(rules));
+    let done = t.v.write("a.md", t.h("a.md"), b"two\n", &agent());
+    assert!(matches!(done, Err(Error::Denied(why)) if why.contains("broken")));
+    assert_eq!(t.text("a.md"), "one\n");
+}
+
+#[test]
+fn the_owner_gets_the_stamps_in_a_second_write() {
+    let t = T::new(&[("a.md", "one\n")]);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = seen.clone();
+    let stamper = move |saved: &Saved| {
+        log.lock().unwrap().push(saved.clone());
+        Ok(Some(format!("{}stamp\n", saved.text)))
+    };
+    let rules = RuleSet::new(&[], None).with_stamper(Some(Arc::new(stamper)));
+    t.v.rules.set(Ok(rules));
+    let app = Who::app();
+    let c = t.v.write("a.md", t.h("a.md"), b"two\n", &app).unwrap();
+    t.v.write("a.md", t.h("a.md"), b"three\n", &app).unwrap();
+    assert_eq!(t.text("a.md"), "three\n");
+    t.v.stamp_saved("a.md", c.record).unwrap();
+    assert_eq!(t.text("a.md"), "three\nstamp\n");
+    let last = &t.records()[0];
+    assert_eq!(
+        (last.writer.as_str(), last.reason.as_deref()),
+        ("app", Some("stamp"))
+    );
+    let saved = seen.lock().unwrap()[0].clone();
+    assert_eq!(
+        (saved.before.as_deref(), saved.agent),
+        (Some("one\n"), None)
+    );
+
+    // The text is what it was before the saves.
+    t.v.write("a.md", t.h("a.md"), b"one\n", &app).unwrap();
+    t.v.stamp_saved("a.md", c.record).unwrap();
+    assert_eq!(t.text("a.md"), "one\n");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_stamps_wait_for_a_pause_and_follow_a_rename() {
+    let t = T::new(&[("d/a.md", "one\n"), ("b.md", "one\n")]);
+    let app = Who::app();
+    let write = |rel: &str, text: &str, who: &Who| {
+        t.v.write_or_suggest(rel, t.h(rel), text, false, who)
+            .unwrap();
+    };
+    write("d/a.md", "two\n", &app);
+    tokio::time::advance(Duration::from_secs(4)).await;
+    write("d/a.md", "three\n", &app);
+    tokio::time::advance(Duration::from_secs(4)).await;
+    assert!(t.v.stamps.due().is_empty());
+    t.v.rename_or_suggest("d/a.md", "d/c.md", &app).unwrap();
+    let script = Who {
+        reason: Some("extension".into()),
+        ..Who::app()
+    };
+    write("b.md", "two\n", &script);
+    write("b.md", "three\n", &agent());
+    t.v.stamps.pause().await;
+    let records = t.records();
+    let mine = records.iter().filter(|r| r.writer == "app");
+    let first = mine.map(|r| r.id).min().unwrap();
+    assert_eq!(t.v.stamps.due(), [("d/c.md".to_string(), first)]);
+    assert!(t.v.stamps.due().is_empty());
 }

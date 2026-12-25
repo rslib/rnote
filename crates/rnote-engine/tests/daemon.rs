@@ -54,7 +54,7 @@ impl Dirs {
         let root = self.vault.path();
         std::fs::create_dir_all(root.join(".rnote")).unwrap();
         let config = format!(
-            "import {{ allow, ask, check, config, deny, guard, hide }} from \"rnote\";
+            "import {{ allow, ask, check, config, deny, guard, hide, stamp }} from \"rnote\";
             export default config(function* () {{ {rules} }});"
         );
         std::fs::write(root.join(".rnote/config.ts"), config).unwrap();
@@ -1989,4 +1989,41 @@ async fn the_rules_judge_an_agent_with_no_window_open() {
     assert!(call(&mut c, vault, Some("bot"), good).await["record"].is_i64());
     // No rule binds the app.
     assert!(call(&mut c, vault, None, bad).await["record"].is_i64());
+}
+
+#[tokio::test]
+async fn a_stamp_comes_after_the_save_of_the_owner() {
+    let d = Dirs::new();
+    d.rules(r#"yield* stamp("type:note", ({ date }) => ({ updated: date }));"#);
+    let e = d.start();
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    let vault = Some(name.as_str());
+    let write = |base: &Value, text: &str| Op::Write {
+        path: "a.md".into(),
+        base: base["hash"].as_str().unwrap().into(),
+        text: text.into(),
+        reason: None,
+        lossy: false,
+    };
+    let read = || Op::Read {
+        path: "a.md".into(),
+    };
+    let base = call(&mut c, vault, None, read()).await;
+    call(&mut c, vault, None, write(&base, "mine\n")).await;
+    let at = Instant::now();
+    let note = until("the stamp", async || {
+        let note = call(&mut c, vault, None, read()).await;
+        (note["text"] != "mine\n").then_some(note)
+    })
+    .await;
+    assert!(at.elapsed() > Duration::from_secs(4));
+    let text = note["text"].as_str().unwrap();
+    assert!(text.starts_with("---\nupdated: 20"), "{text}");
+    assert!(text.ends_with("\n---\nmine\n"), "{text}");
+    let old = "---\nupdated: 2001-01-01\n---\nbot\n";
+    let done = call(&mut c, vault, Some("bot"), write(&note, old)).await;
+    let note = call(&mut c, vault, None, read()).await;
+    assert_eq!(done["hash"], note["hash"]);
+    assert_eq!(note["text"], text.replace("mine", "bot"));
 }

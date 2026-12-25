@@ -344,11 +344,38 @@ A part made in the `function*` without `yield*` is an error that names its line.
 | `panel(id, spec)`, `pane(id, spec)`, `status(id, spec)` | Add a panel, a tab and an item of the status bar |
 | `on("note.saved", fn)` | Runs after a note saves |
 | `on("pdf.highlighted", fn)` | Runs after a new highlight |
+| `stamp(query, fn)` | Sets properties of a note after a save |
 | `every(time, fn)` | Runs when the config loads and then after each `time`, such as `"5 minutes"` |
 
 When two places set the same color, key or `daily` field, the last one wins.
 The same goes for a folder and a function, so `attachments("media")` turns off an `attachments(fn)` before it.
 Two commands, blocks or other parts with one name are an error that shows both lines.
+
+### Properties set on save
+
+`stamp` sets properties in the front matter of each note that you or an agent save.
+This one keeps the day of the last change and the day when the note was made.
+
+```ts
+import { config, stamp } from "rnote";
+
+export default config(function* () {
+  yield* stamp("type:note", ({ before, date }) => (before ? { updated: date } : { created: date }));
+});
+```
+
+The query picks the notes, such as `path:Journal/` or `tag:paper`.
+The function gets the note `before` and `after` the save, the name of the `agent` and today's `date`.
+`before` is `null` for a new note, and `agent` is `null` when you save.
+A `null` in what it returns takes a property out.
+
+| Save | What `stamp` does |
+|---|---|
+| Yours | Your text goes to the disk at once, and the properties follow 5 seconds after your last save |
+| Of an agent | The properties are in the same write, and the [rules](rules.md) see them |
+| Of another app or a script | Nothing |
+| A stamp fails on your save | A notice says why, once until a stamp works again |
+| A stamp fails on the save of an agent | The agent's change is refused |
 
 ### Timers and shared values
 

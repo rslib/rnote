@@ -13,6 +13,7 @@ pub mod registry;
 pub mod rename;
 pub mod rules;
 mod script;
+mod stamp;
 pub mod store;
 pub mod vault;
 pub mod write;

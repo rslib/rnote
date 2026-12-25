@@ -209,7 +209,40 @@ impl Engine {
             }
         });
         tokio::spawn(self.clone().run_pdf_indexer(slot.clone()));
+        tokio::spawn(self.clone().run_stamps(slot.clone()));
         Ok(slot)
+    }
+
+    /// Stamps the notes that the owner saved, each when its saves pause.
+    async fn run_stamps(self: Arc<Self>, s: Arc<Slot>) {
+        let mut closed = s.closed.subscribe();
+        loop {
+            tokio::select! {
+                _ = closed.wait_for(|closed| *closed) => return,
+                _ = s.vault.stamps.pause() => {}
+            }
+            let due = s.vault.stamps.due();
+            let Ok(guard) = s.enter(&self.stopping).await else {
+                return;
+            };
+            let Ok(busy) = s.gate_of_agents.ready(&s.script).await else {
+                return;
+            };
+            let v = s.vault.clone();
+            let done = blocking(move || {
+                let _guard = (guard, busy);
+                for (path, first) in due {
+                    if let Err(e) = v.stamp_saved(&path, first) {
+                        eprintln!("rnote-engine: stamp of {path}: {e}");
+                    }
+                }
+                Ok(())
+            });
+            if let Err(e) = done.await {
+                eprintln!("rnote-engine: stamps: {e}");
+            }
+            self.worked.notify_one();
+        }
     }
 
     async fn run_pdf_indexer(self: Arc<Self>, s: Arc<Slot>) {

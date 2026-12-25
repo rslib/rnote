@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rnote_client::script::{ChangeAction, Proposal, ProposedFile, Verdict};
+use rnote_client::script::{ChangeAction, Proposal, ProposedFile, Saved, Verdict};
 use rnote_core::{fold, is_at_or_in};
 
 use crate::write::{Vault, Who};
@@ -13,6 +13,8 @@ use crate::{Error, Result};
 /// More rounds mean that the files or the rules change faster than the rules answer.
 const MAX_ROUNDS: usize = 8;
 
+/// Gives the text of a saved note with its stamps, or `None` when they change nothing.
+pub type Stamper = Arc<dyn Fn(&Saved) -> std::result::Result<Option<String>, String> + Send + Sync>;
 pub type Judge = Arc<dyn Fn(&Proposal) -> std::result::Result<Verdict, String> + Send + Sync>;
 
 /// The rules of one load of the config.
@@ -21,13 +23,23 @@ pub struct RuleSet {
     hide: Vec<String>,
     /// `None` when the config has no rule for a change.
     judge: Option<Judge>,
+    /// `None` when the config has no stamp.
+    pub(crate) stamper: Option<Stamper>,
 }
 
 impl RuleSet {
     /// `hide` has folders and files with no `/` at the ends.
     pub fn new(hide: &[String], judge: Option<Judge>) -> Self {
         let hide = hide.iter().map(|path| fold(path).into_owned()).collect();
-        Self { hide, judge }
+        Self {
+            hide,
+            judge,
+            stamper: None,
+        }
+    }
+
+    pub fn with_stamper(self, stamper: Option<Stamper>) -> Self {
+        Self { stamper, ..self }
     }
 
     /// True when agents cannot see `path`. The highlights of a PDF go with the PDF.
@@ -106,6 +118,8 @@ pub(crate) struct Judged<'a> {
     rules: Option<Arc<RuleSet>>,
     known: Vec<(Proposal, Verdict)>,
     missing: Vec<Proposal>,
+    stamped: Vec<(Saved, std::result::Result<Option<String>, String>)>,
+    unstamped: Option<Saved>,
 }
 
 impl Judged<'_> {
@@ -125,6 +139,34 @@ impl Judged<'_> {
         ProposedFile {
             path: shown(path).into_owned(),
             text: bytes.map(|b| String::from_utf8_lossy(b).into_owned()),
+        }
+    }
+
+    /// `text` with the stamps of the config, for a save of an agent. They run before the rules,
+    /// so the rules and the owner see what lands. Like a verdict, one holds for one change.
+    pub(crate) fn stamp<'t>(
+        &mut self,
+        path: &str,
+        before: Option<&[u8]>,
+        text: &'t str,
+    ) -> Result<Cow<'t, str>> {
+        let stamps = self.rules.as_ref().is_some_and(|r| r.stamper.is_some());
+        if !stamps || !crate::vault::is_note(path) || crate::vault::is_ignored(path) {
+            return Ok(text.into());
+        }
+        let saved = Saved {
+            path: path.into(),
+            before: before.map(|b| String::from_utf8_lossy(b).into_owned()),
+            text: text.into(),
+            agent: self.who.agent_name().map(str::to_string),
+        };
+        match self.stamped.iter().find(|(known, _)| *known == saved) {
+            Some((_, Ok(new))) => Ok(new.clone().map_or(text.into(), Cow::Owned)),
+            Some((_, Err(e))) => Err(Error::Denied(format!("a stamp of this vault failed: {e}"))),
+            None => {
+                self.unstamped = Some(saved);
+                Err(Error::Unjudged)
+            }
         }
     }
 
@@ -209,6 +251,8 @@ impl Vault {
             rules: None,
             known: Vec::new(),
             missing: Vec::new(),
+            stamped: Vec::new(),
+            unstamped: None,
         };
         for _ in 0..MAX_ROUNDS {
             if who.agent_name().is_some() {
@@ -219,12 +263,18 @@ impl Vault {
                     .is_some_and(|old| Arc::ptr_eq(old, &now))
                 {
                     judged.known.clear();
+                    judged.stamped.clear();
                     judged.rules = Some(now);
                 }
             }
             match run(&mut judged) {
                 Err(Error::Unjudged) => {}
                 done => return done,
+            }
+            let stamper = judged.rules.as_ref().and_then(|r| r.stamper.clone());
+            if let (Some(saved), Some(stamper)) = (judged.unstamped.take(), stamper) {
+                let stamped = stamper(&saved);
+                judged.stamped.push((saved, stamped));
             }
             let judge = judged.rules.as_ref().and_then(|r| r.judge.clone());
             for change in std::mem::take(&mut judged.missing) {

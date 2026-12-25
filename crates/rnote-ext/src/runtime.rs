@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use rnote_core::{
-    CustomBlockOutput, FileKind, PropValue, QueryNote, parse_front_matter, parse_query_spec,
+    CustomBlockOutput, FileKind, PropNode, PropScalar, PropValue, QueryNote, parse_front_matter,
+    parse_query_spec, set_props,
 };
 use rquickjs::function::Opt;
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
@@ -22,8 +23,8 @@ use tokio::sync::oneshot;
 
 use rnote_client::script::{
     AllowRule, CanvasShape, DailyNoteSpec, EverySpec, ExtError, ExtManifest, HttpRequest, LogEntry,
-    LogLevel, PointerEvent, Proposal, ProposedFile, RuleList, SurfaceKind, ThemeInput, UiNode,
-    Verdict, WorkspaceAction,
+    LogLevel, PointerEvent, Proposal, ProposedFile, RuleList, Saved, SurfaceKind, ThemeInput,
+    UiNode, Verdict, WorkspaceAction,
 };
 
 use crate::host::ExtHost;
@@ -2353,6 +2354,22 @@ fn prop_json(value: PropValue) -> JsonValue {
     }
 }
 
+fn prop_node(value: JsonValue) -> PropNode {
+    PropNode::Scalar(match value {
+        JsonValue::Null => PropScalar::Null,
+        JsonValue::Bool(on) => PropScalar::Bool(on),
+        JsonValue::Number(n) => PropScalar::Number(n.to_string()),
+        JsonValue::String(text) => PropScalar::Text(text),
+        JsonValue::Array(items) => {
+            return PropNode::List(items.into_iter().map(prop_node).collect());
+        }
+        JsonValue::Object(map) => {
+            let entries = map.into_iter().map(|(k, v)| (k, prop_node(v)));
+            return PropNode::Map(entries.collect());
+        }
+    })
+}
+
 /// The numbers of the `queries` for which `test` holds.
 fn matching(queries: &[String], test: impl Fn(&String) -> bool) -> Vec<usize> {
     let all = queries.iter().enumerate();
@@ -2364,7 +2381,8 @@ fn matching(queries: &[String], test: impl Fn(&String) -> bool) -> Vec<usize> {
 /// A rule whose query has no filter would match everything, so it must be an error.
 fn check_rules(rules: &RuleList) -> Result<(), ExtError> {
     let allows = rules.allows.iter().map(|rule| &rule.query);
-    for query in allows.chain(&rules.checks).chain(&rules.guards) {
+    let all = allows.chain(&rules.checks).chain(&rules.guards);
+    for query in all.chain(&rules.stamps) {
         if parse_query_spec(query).filters.is_empty() {
             return Err(ExtError::Output(format!(
                 "\"{query}\" is not a query, such as \"path:Inbox/\", \"tag:paper\" or \"type:any\""
@@ -2375,6 +2393,13 @@ fn check_rules(rules: &RuleList) -> Result<(), ExtError> {
         if parse_query_spec(query).names_kind() {
             return Err(ExtError::Output(format!(
                 "\"{query}\" has a type, and check takes notes only: leave the type out, or use guard for files"
+            )));
+        }
+    }
+    for query in &rules.stamps {
+        if parse_query_spec(query).never_takes(FileKind::Note) {
+            return Err(ExtError::Output(format!(
+                "\"{query}\" matches no note, and stamp takes notes only"
             )));
         }
     }
@@ -2899,6 +2924,42 @@ impl ExtRuntime {
         let verdict: Verdict =
             serde_json::from_value(said).map_err(|e| ExtError::Output(e.to_string()))?;
         Ok(Verdict { allowed, ..verdict })
+    }
+
+    /// The text of `saved` with the properties that the stamps give, or `None` when that is the
+    /// text it has. Each stamp sees what the ones before it set.
+    pub async fn stamp(
+        &self,
+        saved: &Saved,
+        timeout: Duration,
+    ) -> Result<Option<String>, ExtError> {
+        let generation = self.ready_generation().await;
+        let note = |text: &str| {
+            RuleNote::new(&ProposedFile {
+                path: saved.path.clone(),
+                text: Some(text.into()),
+            })
+        };
+        let before = saved.before.as_deref().map(|text| note(text).shown);
+        let mut text = saved.text.clone();
+        for (n, query) in generation.manifest.rules.stamps.iter().enumerate() {
+            let after = note(&text);
+            if !parse_query_spec(query).matches(&after.row, false) {
+                continue;
+            }
+            let input = serde_json::json!({
+                "n": n,
+                "saved": { "before": before, "after": after.shown, "agent": saved.agent },
+            });
+            let props = call_host_json_arg(&generation, "stamp", input, timeout).await?;
+            let props = props.as_object().cloned().unwrap_or_default();
+            let props = props
+                .into_iter()
+                .map(|(key, value)| (key, (!value.is_null()).then(|| prop_node(value))));
+            text = set_props(&text, props.collect())
+                .map_err(|why| ExtError::Output(format!("{}: {why}", saved.path)))?;
+        }
+        Ok((text != saved.text).then_some(text))
     }
 
     /// What the checks of the config say about `file` as it is.

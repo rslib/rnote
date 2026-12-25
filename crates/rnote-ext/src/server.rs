@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::Duration;
 
@@ -114,6 +114,8 @@ struct Shared {
     next: AtomicU64,
     asks: mpsc::UnboundedSender<Ask>,
     stale: Notify,
+    /// The last stamp after a save of the owner failed, and the windows know it.
+    stamp_failed: AtomicBool,
 }
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -136,6 +138,7 @@ impl Server {
             next: AtomicU64::new(1),
             asks,
             stale: Notify::new(),
+            stamp_failed: AtomicBool::new(false),
         });
         let mut tasks = JoinSet::new();
         tasks.spawn(shared.clone().load_all(asked));
@@ -538,10 +541,22 @@ impl Shared {
         let Some((rt, _)) = lock(&self.loaded).runtime.clone() else {
             return Err(ExtError::Host("no script is loaded".into()));
         };
-        tokio::select! {
+        let of_owner = matches!(&call, Call::Stamp(saved) if saved.agent.is_none());
+        let result = tokio::select! {
             result = run(&rt, call) => result,
-            _ = stops.changed() => Err(ExtError::Host("the scripts were stopped".into())),
+            _ = stops.changed() => return Err(ExtError::Host("the scripts were stopped".into())),
+        };
+        // The save of the owner is done, so nobody waits for this answer.
+        if of_owner {
+            let failed = result.is_err();
+            let told = self.stamp_failed.swap(failed, Ordering::Relaxed);
+            if let Err(e) = &result
+                && !told
+            {
+                self.tell_all(ExtUiCommand::Notice(e.to_string()));
+            }
         }
+        result
     }
 }
 
@@ -579,6 +594,7 @@ async fn run(rt: &ExtRuntime, call: Call) -> Result<Value, ExtError> {
         ),
         Call::Tick { id, ms } => json(rt.tick_surface(&id, ms, EVENT_TIMEOUT).await?),
         Call::Judge(change) => json(rt.judge(&change, COMMAND_TIMEOUT).await?),
+        Call::Stamp(saved) => json(rt.stamp(&saved, COMMAND_TIMEOUT).await?),
         Call::Problems(file) => json(rt.problems(&file, COMMAND_TIMEOUT).await?),
     }
 }
