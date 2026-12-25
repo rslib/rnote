@@ -1,10 +1,21 @@
 use super::*;
 use crate::secret::{read_check, replace_hint};
-use crate::workspace::secret::convert::{OTHER_PASSWORD, SAME_PASSWORD};
+use crate::workspace::secret::convert::{OTHER_PASSWORD, PART_PASSWORD, SAME_PASSWORD};
+
+/// Leaves out each clear note that has no secret part.
+pub(super) fn with_secrets(root: &std::path::Path, mut paths: Vec<String>) -> Vec<String> {
+    paths.retain(|p| {
+        rnote_core::is_sealed_path(p)
+            || std::fs::read_to_string(root.join(p))
+                .map_or(true, |text| !rnote_core::secret_parts(&text).is_empty())
+    });
+    paths
+}
 
 #[derive(Default)]
 pub(in crate::workspace::secret) struct Rotation {
     pub(super) done: usize,
+    changed: usize,
     pub(super) total: usize,
     pub(super) skipped: Vec<(String, &'static str)>,
     pub(super) finished: bool,
@@ -157,7 +168,7 @@ impl Workspace {
             .child(if r.total == 0 && !done {
                 "Saving open notes...".into()
             } else {
-                let changed = r.done - if done { r.skipped.len() } else { 0 };
+                let changed = if done { r.changed } else { r.done };
                 format!("{changed} of {} notes", r.total)
             });
         if !r.skipped.is_empty() {
@@ -300,10 +311,15 @@ impl Workspace {
                     cx.refresh_windows();
                     v.files
                         .iter()
-                        .filter(|p| rnote_core::is_sealed_path(p))
+                        .filter(|p| rnote_core::is_sealed_path(p) || is_note_path(p))
                         .map(str::to_owned)
                         .collect::<Vec<_>>()
                 });
+                let folder = root.clone();
+                let paths = cx
+                    .background_executor()
+                    .spawn(async move { with_secrets(&folder, paths) })
+                    .await;
                 let mut changed = Vec::new();
                 this.update(cx, |w, cx| {
                     if active(w)
@@ -348,15 +364,16 @@ impl Workspace {
                             )
                         })
                         .await;
-                    if let Ok(hash) = &outcome {
+                    if let Ok((Some(hash), _)) = &outcome {
                         changed.push((path.clone(), hash.clone()));
                         let root = root.clone();
                         let name = path.clone();
-                        if cx
-                            .background_executor()
-                            .spawn(async move { replace_hint(&root, Some(&name), "") })
-                            .await
-                            .is_err()
+                        if rnote_core::is_sealed_path(&path)
+                            && cx
+                                .background_executor()
+                                .spawn(async move { replace_hint(&root, Some(&name), "") })
+                                .await
+                                .is_err()
                         {
                             vault.update(cx, |v, cx| {
                                 v.set_notice("Could not remove an older hint.".into(), cx)
@@ -368,8 +385,14 @@ impl Workspace {
                             && let Some(r) = &mut w.secrets.rotation
                         {
                             r.done += 1;
-                            if let Err(reason) = outcome {
-                                r.skipped.push((path, reason));
+                            match outcome {
+                                Err(reason) => r.skipped.push((path, reason)),
+                                Ok((hash, all)) => {
+                                    r.changed += usize::from(hash.is_some());
+                                    if !all {
+                                        r.skipped.push((path, PART_PASSWORD));
+                                    }
+                                }
                             }
                             cx.notify();
                         }
@@ -383,9 +406,9 @@ impl Workspace {
                     .read_with(cx, |w, _| {
                         active(w)
                             && w.secrets.rotation.as_ref().is_some_and(|r| {
-                                r.skipped
-                                    .iter()
-                                    .all(|s| [OTHER_PASSWORD, SAME_PASSWORD].contains(&s.1))
+                                r.skipped.iter().all(|s| {
+                                    [OTHER_PASSWORD, SAME_PASSWORD, PART_PASSWORD].contains(&s.1)
+                                })
                             })
                     })
                     .unwrap_or(false)

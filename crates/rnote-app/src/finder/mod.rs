@@ -697,6 +697,8 @@ fn highlighted(text: String, words: &[String], p: &Palette) -> StyledText {
 /// The paragraphs the preview shows: from a little above `line`, without a leading
 /// `# Title` line (the title is shown above), cut to `PREVIEW_BYTES`.
 fn excerpt(text: &str, line: Option<usize>) -> Vec<String> {
+    let filtered = rnote_core::without_secret_parts(text);
+    let text = filtered.as_ref();
     let from = line.map_or(0, |l| l.saturating_sub(1 + PREVIEW_CONTEXT));
     let mut lines = text.lines().skip(from).peekable();
     if from == 0 && lines.peek().is_some_and(|l| l.starts_with("# ")) {

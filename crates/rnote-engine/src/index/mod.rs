@@ -1041,7 +1041,7 @@ fn write_note(tx: &Connection, id: u32, path: &str, p: &Parsed) -> rusqlite::Res
             .trim_end_matches(".md");
         tx.execute(
             "INSERT INTO fts(rowid, title, body) VALUES (?1, ?2, ?3)",
-            params![id, title, body],
+            params![id, title, rnote_core::without_secret_parts(body).as_ref()],
         )?;
     }
     Ok(())

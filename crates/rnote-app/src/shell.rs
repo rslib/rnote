@@ -1432,6 +1432,11 @@ impl Shell {
                 .is_some_and(|p| crate::workspace::is_note_path(p) || ws.is_unlocked(p))
         {
             commands.push(Command {
+                name: "Make secret".into(),
+                key_hint: "".into(),
+                action: Box::new(actions::MakeSecret),
+            });
+            commands.push(Command {
                 name: if ws.current().is_some_and(rnote_core::is_sealed_path) {
                     "Change note password"
                 } else {
@@ -1800,6 +1805,10 @@ impl Render for Shell {
                     this.with_workspace(cx, Workspace::change_main);
                 }),
             )
+            .on_action(cx.listener(|this, _: &actions::MakeSecret, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, |w, cx| w.make_secret(window, cx));
+            }))
             .on_action(cx.listener(|this, _: &actions::NotePassword, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, Workspace::note_password);

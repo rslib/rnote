@@ -14,6 +14,7 @@ gpui_kit::actions!(
         NewNote,
         NewSecretNote,
         NotePassword,
+        MakeSecret,
         ChangeMainPassword,
         LockSecretNotes,
         NewBoard,

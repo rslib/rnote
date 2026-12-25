@@ -119,7 +119,9 @@ impl Vault {
     pub(crate) fn can_lock(&self, cx: &App) -> bool {
         self.secrets.main.is_some()
             || !self.secrets.own.is_empty()
-            || self.windows().any(|w| !w.read(cx).secrets.open.is_empty())
+            || self
+                .windows()
+                .any(|w| w.read(cx).secrets.part.is_some() || !w.read(cx).secrets.open.is_empty())
     }
 
     pub(super) fn touch_idle(&mut self, cx: &App) {

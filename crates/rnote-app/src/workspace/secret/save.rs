@@ -49,6 +49,16 @@ impl Keys {
                 id: (n.view.entity_id(), n.view.read(cx).edit_gen()),
                 name: path.clone(),
             })
+            .chain(
+                self.part
+                    .iter()
+                    .chain(self.closing_parts.values())
+                    .filter(|p| p.note.view.read(cx).is_dirty())
+                    .map(|p| Draft {
+                        id: (p.note.view.entity_id(), p.note.view.read(cx).edit_gen()),
+                        name: p.key.1.clone(),
+                    }),
+            )
             .chain(self.pending.values().cloned())
     }
 
@@ -60,6 +70,10 @@ impl Keys {
 impl Workspace {
     /// Sends the unsaved edits of tab `key` now.
     pub fn flush_tab(&mut self, key: &EdKey, cx: &mut Context<Self>) {
+        if let Some(part) = self.secrets.part.as_ref().filter(|p| p.key == *key) {
+            let view = part.note.view.clone();
+            view.update(cx, |e, cx| e.flush_secret(cx));
+        }
         if let Some(view) = self.secrets.view(key) {
             view.update(cx, |e, cx| e.flush_secret(cx));
         } else if let Some(ed) = self.eds.open.get(key) {
@@ -73,6 +87,20 @@ impl Workspace {
     /// Whether tab `key` has edits not on disk, and whether they can still reach it
     /// without the user. None when the tab closed or took another path.
     pub fn tab_state(&self, key: &EdKey, cx: &App) -> Option<(bool, bool)> {
+        let (dirty, saving) = self.note_state(key, cx)?;
+        let mut parts = self
+            .secrets
+            .part
+            .iter()
+            .chain(self.secrets.closing_parts.values())
+            .filter(|p| p.key.1 == key.1 && p.note.view.read(cx).is_dirty());
+        Some(match parts.next() {
+            Some(_) => (true, saving || !dirty),
+            None => (dirty, saving),
+        })
+    }
+
+    fn note_state(&self, key: &EdKey, cx: &App) -> Option<(bool, bool)> {
         self.move_target(Some(key.clone()))?;
         if let Some(note) = self.secrets.open.get(key) {
             let e = note.view.read(cx);
@@ -343,7 +371,7 @@ impl Workspace {
         .detach();
     }
 
-    fn recover_secret(
+    pub(super) fn recover_secret(
         &mut self,
         path: &str,
         view: Entity<EditorView>,

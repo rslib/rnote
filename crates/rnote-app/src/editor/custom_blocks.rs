@@ -549,6 +549,9 @@ impl BlockRegistry {
     }
 
     fn find(&self, lang: &str, config_blocks: &[String]) -> Option<&dyn BlockRenderer> {
+        if lang.eq_ignore_ascii_case("secret") {
+            return None;
+        }
         self.renderers
             .iter()
             .find(|r| r.lang_matches(lang, config_blocks))

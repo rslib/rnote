@@ -261,6 +261,66 @@ fn secret_page_pictures() {
             }
         }
         assert!(ws.read_with(&cx, |w, _| w.is_unlocked(note)));
+        let body = "The network\n\n```mermaid\nflowchart LR\nRouter --> Vault --> Backup\n```\n\n| Host | Port |\n| --- | --- |\n| Vault | 443 |\n| Backup | 22 |";
+        let encoded = seal(body, &pass.into()).unwrap();
+        let before = "This is how the network is wired.\n\n";
+        let page = format!(
+            "{before}{}\n\nKeep the backup offline.",
+            super::super::make::fence(&encoded, "the street and the dog")
+        );
+        vault.update(&mut cx, |v, _| v.took_save("Ideas.md", page.clone()));
+        ws.update(&mut cx, |w, cx| {
+            w.close_tab(cx);
+            w.open_note("Ideas.md", cx);
+            w.follow_disk("Ideas.md", &page, &text_hash(&page), cx);
+        });
+        for label in ["closed", "asks", "wrong", "open", "make"] {
+            for _ in 0..2 {
+                cx.run_until_parked();
+                cx.update_window(win.into(), |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+            }
+            win.update(&mut cx, |_, window, cx| {
+                ws.update(cx, |w, cx| {
+                    let parent = w.focused_editor().unwrap();
+                    match label {
+                        "closed" => {}
+                        "asks" => w.ask_part(parent, before.len(), window, cx),
+                        "wrong" | "open" => {
+                            let ask = w.secrets.part_prompt.as_ref().unwrap();
+                            let value = if label == "wrong" { "wrong" } else { pass };
+                            ask.prompt
+                                .input
+                                .update(cx, |i, cx| i.replace_all(value, window, cx));
+                            w.unlock_part(window, cx);
+                        }
+                        "make" => {
+                            assert!(w.secrets.part.is_some());
+                            w.close_part(cx);
+                            let text = format!("{before}{body}");
+                            parent.update(cx, |e, cx| {
+                                e.disk_changed(text.clone(), text_hash(&text), cx)
+                            });
+                            w.make_at(parent, before.len() + 20, window, cx);
+                        }
+                        _ => unreachable!(),
+                    }
+                })
+            })
+            .unwrap();
+            for _ in 0..3 {
+                cx.run_until_parked();
+                cx.update_window(win.into(), |_, window, cx| window.draw(cx).clear(cx))
+                    .unwrap();
+            }
+            let image = cx.capture_screenshot(win.into()).unwrap();
+            assert!(image.width() > 0);
+            if let Some(out) = &output {
+                image
+                    .save(out.join(format!("{theme}-part-{label}.png")))
+                    .unwrap();
+            }
+        }
     }
 }
 
@@ -713,4 +773,126 @@ fn lock_panel_saves_edits_and_reopens_with_an_own_password(cx: &mut gpui_kit::Te
     });
     let armor = std::fs::read_to_string(d.root.join("A.md.enc")).unwrap();
     assert!(rnote_seal::open(&armor, &pass.into()).is_ok_and(|t| *t == "last first"));
+}
+
+#[gpui_kit::test]
+fn change_main_includes_clear_and_nested_parts(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::draw;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine};
+    let pass = "cedar-orbit-biscuit-meadow";
+    let first = seal("one", &"old".into()).unwrap();
+    let own = seal("two", &"own".into()).unwrap();
+    let note = format!("```secret\n{first}```\n\n```secret\n{own}```");
+    let sealed = seal(&note, &"old".into()).unwrap();
+    let moved = seal(&note, &pass.into()).unwrap();
+    let notes = [
+        ("a.md", note.as_str()),
+        ("b.md.enc", sealed.as_str()),
+        ("c.md.enc", moved.as_str()),
+    ];
+    let d = dir_vault(&notes, cx);
+    for (name, text) in notes {
+        std::fs::write(d.root.join(name), text).unwrap();
+    }
+    MainPassword::setup(&d.root, "old".into()).unwrap();
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| {
+        (v.fresh, v.live) = (true, true);
+        v.config.lock_after_ms = Some(300000);
+        v.notes.clear();
+    });
+    d.ws.update(cx, |w, cx| w.change_main(cx));
+    draw(d.w, cx);
+    submit_change(&d, "old", pass, cx);
+    for (name, _) in notes {
+        let disk = std::fs::read_to_string(d.root.join(name)).unwrap();
+        let clear = if name.ends_with(".enc") {
+            rnote_seal::open(&disk, &pass.into()).unwrap().to_string()
+        } else {
+            disk
+        };
+        let parts = rnote_core::secret_parts(&clear);
+        assert_eq!(parts.len(), 2);
+        assert!(rnote_seal::open(parts[0].armor, &pass.into()).is_ok_and(|s| *s == "one"));
+        assert!(parts[1].armor == own);
+        d.ws.read_with(cx, |w, _| {
+            assert!(
+                w.secrets
+                    .rotation
+                    .as_ref()
+                    .unwrap()
+                    .skipped
+                    .iter()
+                    .any(|(path, _)| path == name)
+            )
+        });
+    }
+}
+
+#[test]
+fn a_change_counts_only_notes_with_something_secret() {
+    let d = tempfile::tempdir().unwrap();
+    let armor = seal("text", &"old".into()).unwrap();
+    std::fs::write(d.path().join("plain.md"), "```secret\nnot armor\n```").unwrap();
+    std::fs::write(d.path().join("part.md"), format!("```secret\n{armor}```")).unwrap();
+    let all = ["plain.md", "part.md", "whole.md.enc", "gone.md"].map(String::from);
+    assert_eq!(
+        rotate::with_secrets(d.path(), all.to_vec()),
+        ["part.md", "whole.md.enc", "gone.md"]
+    );
+}
+
+#[gpui_kit::test]
+fn change_main_keeps_the_unsaved_text_of_a_clear_note_with_a_part(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::workspace::windows::{draw, type_in};
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine};
+    let pass = "cedar-orbit-biscuit-meadow";
+    let armor = seal("one", &"old".into()).unwrap();
+    let note = format!("above\n\n```secret\n{armor}```\n");
+    let d = dir_vault(&[("A.md", &note)], cx);
+    std::fs::write(d.root.join("A.md"), &note).unwrap();
+    MainPassword::setup(&d.root, "old".into()).unwrap();
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| {
+        (v.fresh, v.live) = (true, true);
+        v.config.lock_after_ms = Some(300000);
+    });
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let view = d.ws.read_with(cx, |w, _| w.focused_editor().unwrap());
+    type_in(&d.ws, "last ", cx);
+    d.ws.update(cx, |w, cx| w.change_main(cx));
+    draw(d.w, cx);
+    fill_change(&d, "old", pass, cx);
+    d.ws.update(cx, |w, cx| w.create_secret(cx));
+    crate::workspace::wiring_tests::wait(&d, cx, "main password", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(50));
+        !view.read_with(cx, |e, _| e.is_dirty())
+            && d.ws
+                .read_with(cx, |w, _| !w.secrets.form.as_ref().unwrap().busy)
+    });
+    let disk = std::fs::read_to_string(d.root.join("A.md")).unwrap();
+    assert!(disk.starts_with("last above"), "{disk}");
+    let parts = rnote_core::secret_parts(&disk);
+    assert_eq!(parts.len(), 1);
+    assert!(rnote_seal::open(parts[0].armor, &pass.into()).is_ok_and(|s| *s == "one"));
+    let again = d.vault.update(cx, |v, cx| {
+        v.rekey_file("A.md".into(), "old".into(), pass.into(), None, cx)
+    });
+    let again = cx.foreground_executor().block_test(again);
+    assert_eq!(again.err(), Some(convert::SAME_PASSWORD));
+
+    let own = seal("two", &"own".into()).unwrap();
+    std::fs::write(
+        d.root.join("A.md"),
+        format!("{disk}\n```secret\n{own}```\n"),
+    )
+    .unwrap();
+    let mixed = d.vault.update(cx, |v, cx| {
+        v.rekey_file("A.md".into(), "old".into(), pass.into(), None, cx)
+    });
+    let mixed = cx.foreground_executor().block_test(mixed);
+    assert_eq!(mixed, Ok((None, false)));
 }

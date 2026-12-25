@@ -2382,6 +2382,7 @@ async fn sealed_read_only_returns_to_the_waiting_agent() {
 async fn seal_note_and_purge_over_the_socket_are_app_only() {
     let d = Dirs::new();
     std::fs::write(d.vault.path().join("a.md"), "age").unwrap();
+    std::fs::write(d.vault.path().join("b.md"), "old").unwrap();
     let e = d.start();
     let mut app = Client::connect_to(&e.sock).await.unwrap();
     let name = open(&mut app, &d).await;
@@ -2389,7 +2390,17 @@ async fn seal_note_and_purge_over_the_socket_are_app_only() {
     let mut agent = Client::connect_to(&e.sock).await.unwrap();
     let armor = include_str!("../../rnote-seal/tests/armor_scrypt.txt");
     let base = rnote_core::hash(armor.as_bytes()).to_string();
+    let part = format!("before\n```secret\n{armor}```");
+    let saved = rnote_core::hash(part.as_bytes()).to_string();
     for op in [
+        Op::SealPart {
+            path: "b.md".into(),
+            base: rnote_core::hash(b"old").to_string(),
+            text: part.clone().into(),
+        },
+        Op::PurgeVersions {
+            notes: vec![("b.md".into(), saved.clone())],
+        },
         Op::SealNote {
             path: "a.md".into(),
             base: rnote_core::hash(b"age").to_string(),
@@ -2402,7 +2413,12 @@ async fn seal_note_and_purge_over_the_socket_are_app_only() {
         assert!(
             matches!(agent.call(vault,Some("test"),&op).await,Err(CallError::Engine(e)) if e.kind==ErrorKind::Denied)
         );
+        let sealing = matches!(op, Op::SealPart { .. });
         let result = call(&mut app, vault, None, op).await;
+        if sealing {
+            assert_eq!(result["hash"], saved);
+            assert!(std::fs::read_to_string(d.vault.path().join("b.md")).is_ok_and(|a| a == part));
+        }
         assert!(result.is_object());
     }
     assert!(!d.vault.path().join("a.md").exists());

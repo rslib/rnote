@@ -1,5 +1,6 @@
 //! A 3-way merge over the Markdown blocks of a note.
 
+use std::borrow::Cow;
 use std::ops::Range;
 
 use similar::{Algorithm, DiffTag, capture_diff_slices};
@@ -46,6 +47,10 @@ struct Hunk {
 /// Merges two edits of `base`. A block is one unit with the text that follows it, up
 /// to the next block. The text before the first block is a unit too.
 pub fn merge3(base: &str, mine: &str, theirs: &str) -> Merged {
+    let (base, mine, theirs) = (Cow::from(base), Cow::from(mine), Cow::from(theirs));
+    let (base, mine) = rnote_core::carry_parts(base, mine, &theirs);
+    let (base, theirs) = rnote_core::carry_parts(base, theirs, &mine);
+    let (base, mine, theirs) = (base.as_ref(), mine.as_ref(), theirs.as_ref());
     let (b, m, t) = (units(base), units(mine), units(theirs));
     let mut hunks = hunks_of(&b, &m, Side::Mine);
     hunks.extend(hunks_of(&b, &t, Side::Theirs));
@@ -97,6 +102,10 @@ pub fn merge3(base: &str, mine: &str, theirs: &str) -> Merged {
             text.push_str(&mu_mid.concat());
         } else if mu_mid == bu_mid {
             text.push_str(&tu_mid.concat());
+        } else if !rnote_core::secret_parts(&mu_mid.concat()).is_empty()
+            && !rnote_core::secret_parts(&tu_mid.concat()).is_empty()
+        {
+            text.push_str(&both(&mu_mid.concat(), &tu_mid.concat(), base));
         } else {
             let start = text.len();
             let mine = mu_mid.concat();
@@ -253,4 +262,36 @@ fn side_end(group: &[Hunk], side: Side, at: usize, lo: usize, hi: usize) -> usiz
         Some(h) => h.new.end + (hi - h.base.end),
         None => at + (hi - lo),
     }
+}
+
+#[test]
+fn secret_fences_merge_as_units() {
+    let part = |s: &str| {
+        format!(
+            "```secret\n-----BEGIN AGE ENCRYPTED FILE-----\n{s}\n-----END AGE ENCRYPTED FILE-----\n```"
+        )
+    };
+    let (a, b, c) = (part("YWJj"), part("YmNk"), part("Y2Rl"));
+    let merged = merge3(&a, &b, &c);
+    assert!(merged.conflicts.is_empty());
+    assert!(merged.text.contains(&b) && merged.text.contains(&c));
+    assert_eq!(rnote_core::secret_parts(&merged.text).len(), 2);
+
+    for tail in ["", "\n", "\n\nend"] {
+        let (base, theirs) = (format!("{a}{tail}"), format!("{b}{tail}"));
+        for mine in [
+            format!("{a}\n\nnew{tail}"),
+            format!("top\n\n{a}{tail}"),
+            format!("{a}\nnew{tail}"),
+        ] {
+            for (x, y) in [(&mine, &theirs), (&theirs, &mine)] {
+                let merged = merge3(&base, x, y);
+                assert!(merged.conflicts.is_empty());
+                assert_eq!(merged.text, mine.replace(&a, &b));
+            }
+        }
+    }
+    let (x, y) = (format!("{a}\n\n{c}"), format!("{b}\n\n{c}"));
+    let merged = merge3(&x, &format!("{a}\n\n{b}"), &y);
+    assert_eq!(rnote_core::secret_parts(&merged.text).len(), 2);
 }

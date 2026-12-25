@@ -656,6 +656,10 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
                 .collect::<Result<_>>()?;
             put(out, json!({"kept": v.purge_versions(notes, &w)?}))
         }
+        Op::SealPart { path, base, text } => {
+            let hash = v.seal_part(&path, parse_hash(&path, &base)?, &text.0, &w)?;
+            put(out, json!({"hash":hash}))
+        }
         Op::SealNote { path, base, armor } => {
             let (hash, purge_pending) =
                 v.seal_note(&path, parse_hash(&path, &base)?, &armor.0, &w)?;

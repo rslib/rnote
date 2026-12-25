@@ -20,6 +20,7 @@ mod table;
 #[cfg(test)]
 mod tests;
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -28,6 +29,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
+use gpui_kit::component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AvailableSpace, BorderStyle, Bounds, ClipboardItem, ContentMask, Context,
@@ -130,6 +132,9 @@ const FOLD_W: f32 = 16.0;
 const FOLD_GAP: f32 = 4.0;
 /// The gap between a folded heading's text and its `...`, in px.
 const FOLD_DOTS_GAP: f32 = 6.0;
+/// The height of the row over the text of an open part, in px.
+pub(crate) const PART_BAR: u32 = 32;
+
 /// The gap between the language tag and `Copy` over a code block, in px.
 const CODE_TAG_GAP: f32 = 10.0;
 
@@ -294,6 +299,13 @@ enum EmbedBlock {
 /// A control or block drawn over the text, placed from the frame.
 #[derive(Debug, Clone)]
 enum Overlay {
+    Part {
+        at: usize,
+        y: Pixels,
+    },
+    Make {
+        y: Pixels,
+    },
     /// The opening fence of a code block: the language tag and `Copy`.
     Code {
         fence: usize,
@@ -310,7 +322,10 @@ enum Overlay {
         end: Point<Pixels>,
     },
     /// An embedded image or note, from `y` to the end of its room.
-    Embed { y: Pixels, block: EmbedBlock },
+    Embed {
+        y: Pixels,
+        block: EmbedBlock,
+    },
     /// The rendered block of the fence that opens on line `fence_start`, from `y` to the
     /// end of its room.
     CustomBlock {
@@ -366,6 +381,8 @@ struct Frame {
     hitbox: Option<Hitbox>,
     overlays: Vec<Overlay>,
 }
+
+type Ranges = Rc<[Range<usize>]>;
 
 /// The source editor of one note.
 pub struct EditorView {
@@ -473,6 +490,18 @@ pub struct EditorView {
     previews: Previews,
     hide_front_matter: bool,
     secret: bool,
+    pub(crate) part_host: Option<gpui_kit::WeakEntity<crate::workspace::Workspace>>,
+    pub(crate) part_room: Option<(usize, u32)>,
+    pub(crate) live_part: Option<Entity<EditorView>>,
+    pub(crate) inside_part: bool,
+    can_make_part: bool,
+    new_part: Option<usize>,
+    pub(crate) make_line: Option<(usize, u32, Decor)>,
+    part_lines: HashMap<usize, Range<usize>>,
+    parts: RefCell<Option<(u64, Ranges)>>,
+    last_head: usize,
+    /// The top and the bottom of the caret of the live part, which this view must show.
+    show_part: Option<(Pixels, Pixels)>,
     source_mode: bool,
     blocks: BlockRegistry,
     highlights: Option<(Highlights, u64)>,
@@ -599,6 +628,17 @@ impl EditorView {
             previews: Previews::default(),
             hide_front_matter: false,
             secret: false,
+            part_host: None,
+            part_room: None,
+            live_part: None,
+            inside_part: false,
+            can_make_part: false,
+            new_part: None,
+            make_line: None,
+            part_lines: HashMap::new(),
+            parts: RefCell::default(),
+            last_head: 0,
+            show_part: None,
             source_mode: false,
             blocks: BlockRegistry::editor(),
             highlights: None,
@@ -1534,6 +1574,13 @@ impl EditorView {
     /// How line `ix`, whose text is `text` and whose bytes are `line`, draws.
     fn show_of(&mut self, ix: usize, text: &str, line: Range<usize>) -> Show {
         if let Some(r) = self.verbatim_range(ix) {
+            if let Some(at) = self.part_lines.get(&r.start).map(|p| p.start) {
+                let room = self
+                    .part_room
+                    .filter(|(start, _)| *start == at)
+                    .map_or(46, |(_, h)| h);
+                return Show::CustomBlock(if ix + 1 == r.end { room } else { 0 });
+            }
             return match self.code_fence(&r) {
                 Some(lang) if self.block_close(&r, lang.as_deref()).is_some() => {
                     // Only the last line renders: the others would copy the source each.
@@ -1591,7 +1638,8 @@ impl EditorView {
         }
         let buf = self.editor.buffer();
         let (open_at, close_at) = (buf.line_to_byte(r.start), buf.line_to_byte(close));
-        (!self.reveals(open_at..close_at + close_text.len())).then_some(close_at)
+        let blocked = self.secret && (canvas::is_canvas(lang) || !self.blocks.matches(lang, &[]));
+        (blocked || !self.reveals(open_at..close_at + close_text.len())).then_some(close_at)
     }
 
     /// The rendered block of the fence `r` and the px of room it takes, when
@@ -1814,11 +1862,18 @@ impl EditorView {
     }
 
     /// The height of line `ix` in the flow: none when a fold hides it.
+    fn make_height(&self, ix: usize) -> Pixels {
+        self.make_line
+            .as_ref()
+            .filter(|(line, _, _)| *line == ix)
+            .map_or(px(0.), |(_, h, _)| px(*h as f32))
+    }
+
     fn line_h(&mut self, ix: usize, window: &Window) -> Pixels {
         if self.is_hidden(ix) {
             px(0.0)
         } else {
-            self.laid(ix, window).height()
+            self.laid(ix, window).height() + self.make_height(ix)
         }
     }
 
@@ -1981,6 +2036,19 @@ impl EditorView {
                     .is_some_and(|f| f.is_focused(window)));
         if self.verbatim.is_none() {
             self.verbatim = Some(layout::verbatim_lines(self.editor.buffer()));
+            self.part_lines.clear();
+            if !self.inside_part
+                && self.verbatim.iter().flatten().any(|r| {
+                    self.line_text(r.start)
+                        .trim_start()
+                        .starts_with("```secret")
+                })
+            {
+                for range in self.parse_parts().iter().cloned() {
+                    self.part_lines
+                        .insert(self.editor.buffer().byte_to_line(range.start), range);
+                }
+            }
         }
         if self.math.is_none() {
             let math = layout::math_lines(
@@ -2000,6 +2068,9 @@ impl EditorView {
         let min_line = self.first_visible_line();
         self.top_line = self.top_line.max(min_line).min(count.saturating_sub(1));
         let view_h = bounds.size.height;
+        if self.inside_part {
+            (self.top_line, self.offset) = (min_line, px(0.));
+        }
 
         while self.offset < px(0.0) && self.top_line > min_line {
             self.top_line -= 1;
@@ -2030,8 +2101,15 @@ impl EditorView {
             self.offset = px(0.0);
         }
 
-        if std::mem::take(&mut self.autoscroll) {
+        if !self.inside_part && std::mem::take(&mut self.autoscroll) {
             self.scroll_to_caret(view_h, window);
+        }
+        if let Some((top, bottom)) = self.show_part.take()
+            && let Some((at, _)) = self.part_room
+            && let Some(first) = self.part_lines.iter().find(|(_, r)| r.start == at)
+            && let Some(r) = self.verbatim_range(*first.0)
+        {
+            self.scroll_to_span(r.end - 1, top, bottom, view_h, window);
         }
 
         let mut lines = Vec::new();
@@ -2056,13 +2134,23 @@ impl EditorView {
                 laid,
                 bar,
             });
-            y += h;
+            y += h + self.make_height(ix);
             ix += 1;
         }
         let head_y = (self.top_line == min_line && self.offset < px(0.0))
             .then(|| -self.offset - self.head_h);
         let foot_y = (ix == count && y < view_h).then_some(y);
-        let overlays = self.overlays_for(&lines);
+        let mut overlays = self.overlays_for(&lines);
+        if self.live_part.is_some()
+            && let Some((live, _)) = self.part_room
+            && !overlays
+                .iter()
+                .any(|o| matches!(o, Overlay::Part { at, .. } if *at == live))
+        {
+            // Out of view it still takes the keys, and a key scrolls back to it.
+            let y = view_h + px(10_000.);
+            overlays.push(Overlay::Part { at: live, y });
+        }
         self.frame = Frame {
             bounds,
             lines,
@@ -2080,8 +2168,19 @@ impl EditorView {
         let count = self.editor.buffer().line_count();
         let mut out = Vec::new();
         for l in lines {
+            if self.make_height(l.ix) > px(0.) {
+                out.push(Overlay::Make {
+                    y: l.y + l.laid.height(),
+                });
+            }
             let text = self.line_text(l.ix);
             if let Some(r) = self.verbatim_range(l.ix) {
+                if let Some(at) = self.part_lines.get(&r.start).map(|p| p.start) {
+                    if l.ix + 1 == r.end {
+                        out.push(Overlay::Part { at, y: l.y });
+                    }
+                    continue;
+                }
                 if r.start == l.ix
                     && !self.reveals(l.start..l.start + text.len())
                     && let Some(lang) = self.code_fence(&r)
@@ -2169,6 +2268,43 @@ impl EditorView {
         let laid = self.laid(c, window);
         let caret_top = laid.position_at(head - c_start, self.upstream).y;
         let caret_bottom = caret_top + laid.row_h;
+        self.scroll_to_span(c, caret_top, caret_bottom, view_h, window);
+    }
+
+    /// The height of the text of an open part and, after a move or an edit, where its caret
+    /// stands under the top of the part.
+    fn measure_part(&mut self, window: &Window) -> (Pixels, Option<(Pixels, Pixels)>) {
+        let row = Bounds::new(point(px(0.), px(0.)), size(self.wrap_width, px(1.)));
+        self.layout(row, window);
+        let head = self.head();
+        let c = self.editor.buffer().byte_to_line(head);
+        let (mut height, mut top) = (px(0.), px(0.));
+        for ix in 0..self.editor.buffer().line_count() {
+            if ix == c {
+                top = height;
+            }
+            height += self.line_h(ix, window);
+        }
+        let caret = std::mem::take(&mut self.autoscroll).then(|| {
+            let laid = self.laid(c, window);
+            let start = self.editor.buffer().line_to_byte(c);
+            let y = laid.position_at(head - start, self.upstream).y;
+            let top = px(PART_BAR as f32) + top + y;
+            (top, top + laid.row_h)
+        });
+        (height, caret)
+    }
+
+    /// Scrolls until the span from `caret_top` to `caret_bottom` of line `c` shows.
+    fn scroll_to_span(
+        &mut self,
+        c: usize,
+        caret_top: Pixels,
+        caret_bottom: Pixels,
+        view_h: Pixels,
+        window: &Window,
+    ) {
+        let min_line = self.first_visible_line();
         if c < self.top_line || (c == self.top_line && caret_top < self.offset) {
             self.top_line = c;
             self.offset = if c == min_line {
@@ -2440,6 +2576,7 @@ impl EditorView {
         self.text_changed();
         self.upstream = false;
         self.map_marks(edits);
+        self.last_head = self.head();
         self.clear_edited_marks(edits);
         self.clamp_selections();
         self.reveal_caret();
@@ -2456,6 +2593,7 @@ impl EditorView {
     /// A move leaves an IME composition open: only the input handler ends it, with a
     /// commit, an unmark or an edit over the marked text.
     fn after_move(&mut self, cx: &mut Context<Self>) {
+        self.skip_parts();
         self.reveal_caret();
         self.refresh_completion(false);
         self.upstream = false;
@@ -2532,6 +2670,87 @@ impl EditorView {
         out
     }
 
+    pub(crate) fn has_parts(&self) -> bool {
+        !self.part_lines.is_empty()
+    }
+
+    fn part_ranges(&self) -> Ranges {
+        if self.part_lines.is_empty() {
+            Rc::default()
+        } else {
+            self.parse_parts()
+        }
+    }
+
+    /// The secret parts of the text, read once per edit.
+    fn parse_parts(&self) -> Ranges {
+        let mut parts = self.parts.borrow_mut();
+        if parts.as_ref().is_none_or(|(at, _)| *at != self.edit_gen) {
+            let found = rnote_core::secret_parts(&self.text())
+                .into_iter()
+                .map(|p| p.range)
+                .collect();
+            *parts = Some((self.edit_gen, found));
+        }
+        parts.as_ref().map(|(_, p)| p.clone()).unwrap_or_default()
+    }
+
+    /// Moves a caret off the hidden lines of a closed part, on to its far side.
+    fn skip_parts(&mut self) {
+        let head = self.head();
+        let was = std::mem::replace(&mut self.last_head, head);
+        let parts = self.part_ranges();
+        let hides = |at: usize| parts.iter().find(|r| r.start < at && at < r.end);
+        if !self
+            .editor
+            .selections()
+            .iter()
+            .any(|s| hides(s.head).is_some())
+        {
+            return;
+        }
+        let list = self
+            .editor
+            .selections()
+            .iter()
+            .map(|s| match hides(s.head) {
+                Some(r) => {
+                    // A drag moves in the row, so only its start tells the side.
+                    let from = if self.dragging { s.anchor } else { was };
+                    let to = if from <= r.start { r.end } else { r.start };
+                    Selection::new(if s.is_empty() { to } else { s.anchor }, to)
+                }
+                None => *s,
+            })
+            .collect();
+        self.editor.set_selections(Selections::new(list));
+        self.last_head = self.head();
+    }
+
+    /// The caret when it stands right before or right after a secret part, and which.
+    fn part_edge(&self) -> Option<(usize, bool)> {
+        let at = self.single_selection().filter(|r| r.is_empty())?.start;
+        self.part_ranges().iter().find_map(|r| {
+            (at == r.start || at == r.end).then_some((at, at == r.end && at != r.start))
+        })
+    }
+
+    /// Types `text` on a line of its own above or below the part at the caret.
+    fn type_beside_part(&mut self, text: &str, now: Instant) -> Option<Vec<Replace>> {
+        let (at, after) = self.part_edge().filter(|_| !text.is_empty())?;
+        let (text, caret) = match (after, text) {
+            (true, "\n") => ("\n".to_string(), at + 1),
+            (true, _) => (format!("\n{text}"), at + 1 + text.len()),
+            (false, "\n") => ("\n".to_string(), at),
+            (false, _) => (format!("{text}\n"), at + text.len()),
+        };
+        let plan = vec![(at..at, text.len())];
+        let select = Selections::new(vec![Selection::cursor(caret)]);
+        self.editor
+            .apply_edits(vec![(at..at, text)], Some(select), now)
+            .then_some(plan)
+    }
+
     /// Runs `f`, an edit of the editor, and gives `plan`, the replaces it made (from
     /// `planned_edits` before `f`), or `None` when it changed nothing.
     fn edit_with(
@@ -2539,6 +2758,27 @@ impl EditorView {
         plan: Vec<Replace>,
         f: impl FnOnce(&mut Editor) -> bool,
     ) -> Option<Vec<Replace>> {
+        if !self.part_lines.is_empty() {
+            let cuts = |part: &Range<usize>| {
+                plan.iter().any(|(r, len)| {
+                    let covers = r.start <= part.start && part.end <= r.end;
+                    let text = self.editor.buffer();
+                    let whole_lines = *len == 0
+                        && if r.end <= part.start {
+                            r.start == 0
+                                || text.slice(r.start - 1..r.start).as_deref() == Some("\n")
+                        } else {
+                            r.start >= part.end
+                                && (r.end == text.len()
+                                    || text.slice(r.end..r.end + 1).as_deref() == Some("\n"))
+                        };
+                    !covers && !whole_lines && r.start <= part.end && part.start <= r.end
+                })
+            };
+            if self.part_ranges().iter().any(cuts) {
+                return None;
+            }
+        }
         let canvases = self.edited_canvases(&plan);
         if !f(&mut self.editor) {
             return None;
@@ -2682,6 +2922,24 @@ impl EditorView {
 
     pub fn secret_base(&self) -> &str {
         &self.base
+    }
+
+    pub(crate) fn discard_for_seal(&mut self) {
+        self.editor = Editor::new("");
+        self.base_text = self.editor.buffer().clone();
+        self.in_flight = None;
+        self.held_disk = None;
+        self.held_conflict = None;
+        self.conflicts.clear();
+        self.save_task = None;
+        self.retry_task = None;
+        self.stopped = true;
+        self.frame = Frame::default();
+        self.cache = LineCache::default();
+        self.find = Find::default();
+        self.find_open = false;
+        self.find_input = None;
+        self.text_changed();
     }
 
     pub fn make_secret(&mut self) {
@@ -2874,6 +3132,9 @@ impl EditorView {
 
     /// Enter: continues or leaves a list, task or quote, else breaks the line.
     fn enter_edit(&mut self, now: Instant) -> Option<Vec<Replace>> {
+        if self.part_edge().is_some() {
+            return self.type_beside_part("\n", now);
+        }
         let Some((at, _, start, line)) = self.caret_in_prose() else {
             let plan = self.planned_edits(None, 1);
             return self.edit_with(plan, |ed| ed.insert("\n", now));
@@ -3089,10 +3350,21 @@ impl EditorView {
                     })
                     .collect();
                 let q = trigger.query.to_lowercase();
+                if self.can_make_part && "secret".contains(&q) {
+                    items.push(CompletionItem {
+                        label: "Secret".into(),
+                        insert: String::new(),
+                        detail: Some("/secret".into()),
+                        caret_back: 0,
+                        run: Some("secret".into()),
+                    });
+                }
                 items.extend(
                     self.ext_slashes
                         .iter()
-                        .filter(|name| name.to_lowercase().contains(&q))
+                        .filter(|name| {
+                            !name.eq_ignore_ascii_case("secret") && name.to_lowercase().contains(&q)
+                        })
                         .map(|name| CompletionItem {
                             label: name.clone(),
                             insert: String::new(),
@@ -3230,7 +3502,9 @@ impl EditorView {
         if let Some(edits) = self.replace_select(from..to, &insert, caret..caret, now) {
             self.after_edit(&edits, cx);
             self.composition_ended(cx);
-            if let Some(name) = run {
+            if run.as_deref() == Some("secret") {
+                self.new_part = Some(caret);
+            } else if let Some(name) = run {
                 cx.emit(EditorEvent::RunExtSlash(name));
             }
         }
@@ -3260,6 +3534,17 @@ impl EditorView {
         let k = &e.keystroke;
         let m = &k.modifiers;
         let cmd_only = m.platform && !m.control && !m.alt && !m.function;
+        if self.make_line.is_some()
+            && self.focus.is_focused(window)
+            && matches!(k.key.as_str(), "enter" | "return")
+            && let Some(host) = self.part_host.clone()
+        {
+            window.defer(cx, move |window, cx| {
+                host.update(cx, |w, cx| w.submit_make(window, cx)).ok();
+            });
+            cx.stop_propagation();
+            return;
+        }
         let done = match k.key.as_str() {
             "f" if cmd_only && !m.shift => {
                 self.open_find(window, cx);
@@ -3460,6 +3745,9 @@ impl EditorView {
             res
         };
         let insert = |this: &mut Self, text: &str| {
+            if this.part_edge().is_some() {
+                return this.type_beside_part(text, now);
+            }
             let plan = this.planned_edits(None, text.len());
             this.edit_with(plan, |ed| ed.insert(text, now))
         };
@@ -3704,6 +3992,9 @@ impl EditorView {
     }
 
     fn on_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.inside_part {
+            return;
+        }
         let d = e.delta.pixel_delta(self.style.body_line_height());
         self.offset -= d.y;
         self.hover_at(None, false, cx);
@@ -3919,6 +4210,24 @@ fn build_overlays(
             }
             _ => None,
         };
+        if let Overlay::Make { y } = &ov
+            && let Some((_, _, draw)) = view.read(cx).make_line.clone()
+        {
+            let mut el = draw(window, cx);
+            el.layout_as_root(block, window, cx);
+            el.prepaint_at(point(o.x, o.y + *y), window, cx);
+            out.push(el);
+            continue;
+        }
+        let part = if let Overlay::Part { at, .. } = &ov {
+            view.read(cx)
+                .part_host
+                .as_ref()
+                .and_then(|w| w.upgrade())
+                .map(|host| host.update(cx, |w, cx| w.part_row(view.clone(), *at, p, cx)))
+        } else {
+            None
+        };
         let mut place = |mut el: AnyElement, at: Point<Pixels>, space, right: bool| {
             let sz = el.layout_as_root(space, window, cx);
             let x = if right {
@@ -3930,6 +4239,19 @@ fn build_overlays(
             out.push(el);
         };
         match ov {
+            Overlay::Make { .. } => {}
+            Overlay::Part { y, .. } => {
+                if let Some(el) = part {
+                    place(el, point(o.x, o.y + y), block, false);
+                } else {
+                    place(
+                        small(px(38.)).child("Secret").into_any_element(),
+                        point(o.x, o.y + y),
+                        block,
+                        false,
+                    );
+                }
+            }
             Overlay::Code {
                 fence,
                 y,
@@ -4181,6 +4503,8 @@ fn rank<'a>(
 
 /// The first lines with text of a note, after its front matter.
 fn excerpt(text: &str) -> Option<Rc<[String]>> {
+    let filtered = rnote_core::without_secret_parts(text);
+    let text = filtered.as_ref();
     let lines: Rc<[String]> = rnote_core::strip_front_matter(text)
         .lines()
         .map(str::trim_end)
@@ -4384,8 +4708,13 @@ impl EditorView {
         self.clamp_selections();
         self.marked = None;
         let now = self.now(cx);
-        let plan = self.planned_edits(None, text.len());
-        match self.edit_with(plan, |ed| ed.insert(text, now)) {
+        let edits = if self.part_edge().is_some() {
+            self.type_beside_part(text, now)
+        } else {
+            let plan = self.planned_edits(None, text.len());
+            self.edit_with(plan, |ed| ed.insert(text, now))
+        };
+        match edits {
             Some(edits) => self.after_edit(&edits, cx),
             None => self.after_move(cx),
         }
@@ -4445,7 +4774,11 @@ impl EntityInputHandler for EditorView {
         {
             return;
         }
-        if target.is_none() && self.marked.is_none() && text.len() == 1 && self.type_pair(text, cx)
+        if target.is_none()
+            && self.marked.is_none()
+            && text.len() == 1
+            && self.part_edge().is_none()
+            && self.type_pair(text, cx)
         {
             return;
         }
@@ -4545,12 +4878,28 @@ impl EntityInputHandler for EditorView {
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let view = cx.entity();
+        self.can_make_part = self
+            .part_host
+            .as_ref()
+            .and_then(|w| w.upgrade())
+            .is_some_and(|w| w.read(cx).encrypts(cx));
+        if let (Some(at), Some(host)) = (self.new_part.take(), self.part_host.clone()) {
+            let parent = view.clone();
+            let generation = self.edit_gen;
+            window.defer(cx, move |window, cx| {
+                if parent.read(cx).edit_gen == generation {
+                    host.update(cx, |w, cx| w.begin_make(parent, at..at, window, cx))
+                        .ok();
+                }
+            });
+        }
+        let menu_view = view.clone();
         let paint_view = view.clone();
         let field = self.render_find(cx);
         let popup = self.render_completion(cx);
         let head = self.head.clone().map(|f| f(window, cx));
         let foot = self.foot.clone().map(|f| f(window, cx));
-        div()
+        let body = div()
             .id("rnote-editor")
             .track_focus(&self.focus)
             .key_context(EDITOR_CONTEXT)
@@ -4604,6 +4953,20 @@ impl Render for EditorView {
                 canvas(
                     move |bounds, window, cx| {
                         let width = view.read(cx).wrap_width.min(bounds.size.width);
+                        if let Some(child) = view.read(cx).live_part.clone() {
+                            let (height, caret) = child.update(cx, |e, cx| {
+                                e.set_wrap_width((width - px(18.)).max(px(1.)), cx);
+                                e.measure_part(window)
+                            });
+                            view.update(cx, |e, _| {
+                                if let Some((_, h)) = &mut e.part_room {
+                                    *h = f32::from(height).ceil() as u32 + PART_BAR + 18;
+                                }
+                                if caret.is_some() {
+                                    e.show_part = caret;
+                                }
+                            });
+                        }
                         let space =
                             size(AvailableSpace::Definite(width), AvailableSpace::MinContent);
                         let mut head = head;
@@ -4684,7 +5047,30 @@ impl Render for EditorView {
                 .size_full(),
             )
             .children(field)
-            .children(popup)
+            .children(popup);
+        if let Some(host) = self.part_host.clone().filter(|_| self.can_make_part) {
+            body.context_menu(move |menu, window, cx| {
+                let host = host.clone();
+                let editor = menu_view.clone();
+                let at = editor.read(cx).hit(window.mouse_position(), false);
+                let copied = editor.read(cx).editor.copy();
+                let copier = editor.clone();
+                menu.when(!copied.is_empty(), |m| {
+                    m.item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
+                        copier.update(cx, |e, cx| e.write_clip(copied.clone(), cx))
+                    }))
+                })
+                .item(
+                    PopupMenuItem::new("Make secret").on_click(move |_, window, cx| {
+                        host.update(cx, |w, cx| w.make_at(editor.clone(), at, window, cx))
+                            .ok();
+                    }),
+                )
+            })
+            .into_any_element()
+        } else {
+            body.into_any_element()
+        }
     }
 }
 

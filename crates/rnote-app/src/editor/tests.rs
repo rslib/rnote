@@ -5829,3 +5829,144 @@ fn secret_copy_marks_the_pasteboard_as_concealed() {
     );
     board.clearContents();
 }
+
+#[gpui_kit::test]
+fn secret_row_never_reveals_armor_at_the_caret(cx: &mut TestAppContext) {
+    let src = format!(
+        "```secret hint=\"home\"\n{}\n```",
+        include_str!("../../../rnote-seal/tests/armor_scrypt.txt").trim_end()
+    );
+    let (view, cx) = open(cx, &src);
+    for line in [0, 2, 5] {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.go_to_line(line, cx)));
+        draw(cx);
+        assert!(matches!(
+            overlays(&view, cx).as_slice(),
+            [Overlay::Part { .. }]
+        ));
+    }
+}
+
+#[gpui_kit::test]
+fn executable_fences_in_parts_stay_disabled_on_the_caret(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "```script\nrun()\n```");
+    cx.update(|_, cx| {
+        view.update(cx, |e, cx| {
+            e.make_secret();
+            e.inside_part = true;
+            cx.notify();
+        })
+    });
+    draw(cx);
+    assert!(matches!(
+        custom_blocks(&view, cx).as_slice(),
+        [(
+            _,
+            RenderedBlock::Quiet("Scripts do not run in a secret note."),
+            _
+        )]
+    ));
+}
+
+#[gpui_kit::test]
+fn typing_on_hidden_armor_never_splits_the_fence(cx: &mut TestAppContext) {
+    let src = format!(
+        "above\n```secret\n{}```\nbelow",
+        include_str!("../../../rnote-seal/tests/armor_scrypt.txt")
+    );
+    let (view, cx) = open(cx, &src);
+    cx.update(|_, cx| view.update(cx, |e, cx| e.go_to_line(3, cx)));
+    cx.simulate_input("x");
+    cx.simulate_keystrokes("backspace delete");
+    assert!(text(&view, cx) == src);
+}
+
+#[gpui_kit::test]
+fn a_mib_with_twenty_parts_opens_without_unlocking(cx: &mut TestAppContext) {
+    let armor = include_str!("../../../rnote-seal/tests/armor_scrypt.txt");
+    let mut src = format!("```secret\n{armor}```\n\n").repeat(20);
+    let left = (1 << 20) - src.len();
+    src.push_str(&"a short line\n".repeat(left / 13));
+    src.push_str(&"x".repeat((1 << 20) - src.len()));
+    let start = Instant::now();
+    let (view, cx) = open(cx, &src);
+    assert_eq!(cx.update(|_, cx| view.read(cx).part_lines.len()), 20);
+    assert!(cx.update(|_, cx| view.read(cx).live_part.is_none()));
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+#[gpui_kit::test]
+fn typing_beside_a_part_starts_a_line_of_its_own(cx: &mut TestAppContext) {
+    let fence = format!(
+        "```secret\n{}```",
+        include_str!("../../../rnote-seal/tests/armor_scrypt.txt")
+    );
+    let caret = |view: &Entity<EditorView>, cx: &mut VisualTestContext, at: usize| {
+        cx.update(|_, cx| {
+            view.update(cx, |e, cx| {
+                e.editor
+                    .set_selections(Selections::new(vec![Selection::cursor(at)]));
+                cx.notify();
+            })
+        });
+        draw(cx);
+    };
+    for typed in ["ab", "(b", "\nb"] {
+        for after in [true, false] {
+            let (view, cx) = open(cx, &fence);
+            caret(&view, cx, if after { fence.len() } else { 0 });
+            for c in typed.chars() {
+                if c == '\n' {
+                    cx.simulate_keystrokes("enter");
+                } else {
+                    cx.simulate_input(&c.to_string());
+                }
+            }
+            let now = text(&view, cx);
+            let rest = now.replace(&fence, "");
+            assert_eq!(rnote_core::secret_parts(&now).len(), 1, "{typed:?} {after}");
+            assert_eq!(now.starts_with(&fence), after);
+            assert_eq!(rest.trim(), typed.trim());
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn keys_step_over_a_closed_part_and_delete_the_lines_beside_it(cx: &mut TestAppContext) {
+    let fence = format!(
+        "```secret\n{}```",
+        include_str!("../../../rnote-seal/tests/armor_scrypt.txt")
+    );
+    let src = format!("above\n{fence}\nbelow");
+    let (start, end) = (6, 6 + fence.len());
+    let (view, cx) = open(cx, &src);
+    let head = |cx: &mut VisualTestContext| cx.update(|_, cx| view.read(cx).head());
+    cx.simulate_keystrokes("down down");
+    assert_eq!(head(cx), end);
+    cx.simulate_keystrokes("down");
+    assert!(head(cx) > end);
+    cx.simulate_keystrokes("up");
+    assert_eq!(head(cx), end);
+    cx.simulate_keystrokes("up");
+    assert_eq!(head(cx), start);
+    cx.simulate_keystrokes("up");
+    assert!(head(cx) < start);
+    cx.simulate_keystrokes("home shift-down backspace");
+    assert!(text(&view, cx) == format!("{fence}\nbelow"));
+    cx.simulate_keystrokes("cmd-z");
+    cx.update(|_, cx| {
+        view.update(cx, |e, cx| {
+            e.dragging = true;
+            for inside in [40, 80, 40, 90] {
+                let drag = Selection::new(0, start + inside);
+                e.editor.set_selections(Selections::new(vec![drag]));
+                e.after_move(cx);
+                assert_eq!(e.head(), end);
+            }
+            e.dragging = false;
+        })
+    });
+    cx.simulate_keystrokes("cmd-down shift-home backspace backspace");
+    assert!(text(&view, cx).starts_with(&format!("above\n{fence}")));
+    assert!(!text(&view, cx).contains("below"));
+}

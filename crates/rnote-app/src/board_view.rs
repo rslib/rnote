@@ -1286,6 +1286,8 @@ fn heading_lines(lines: &[&str], heading: &str) -> Option<Vec<String>> {
 /// The lines a Note node shows from `text`: the block with a `#^id` subpath, the lines under
 /// a `#Heading`, else the first lines.
 fn note_excerpt(text: &str, subpath: Option<&str>) -> Vec<String> {
+    let filtered = rnote_core::without_secret_parts(text);
+    let text = filtered.as_ref();
     let body = rnote_core::strip_front_matter(text);
     let lines: Vec<&str> = body.lines().collect();
     let picked = subpath.and_then(|s| match s.strip_prefix("#^") {

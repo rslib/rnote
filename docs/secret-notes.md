@@ -45,16 +45,34 @@ The app saves after about three seconds and on lock.
 
 Select the top right lock or press Cmd+K and choose **Encrypt note**.
 Choose **Main password** or **Its own password**.
-Enter any new password twice.
 Select **Lock note**.
 
 The app saves edits and verifies the encrypted copy before replacing `Diary.md` with `Diary.md.enc`.
 It clears the original from local history and search.
 Shared text stays in other notes.
-An earlier note with the same name keeps its own history.
 If the file changes or the target exists, check both before retrying.
 
 **Old copies in Git, sync and backups stay readable.**
+
+## Lock one part of a note
+
+1. Right-click a block or selected text and choose **Make secret**.
+   For an empty part, type `/secret` and press Enter.
+2. Choose **Main password** or **Its own**.
+   In a secret note, the first choice is **Note password**.
+3. Select **Make secret**.
+   **This deletes older local versions of the whole note**, and undo cannot restore the clear text.
+
+The app saves the part about three seconds after an edit and when you select **Close**.
+Opening another part closes the first.
+A part asks for its password each time, even inside an unlocked note.
+
+**Change password** in the open row changes only that part.
+A new note password or main password also changes the parts that use the old one.
+**Remove the lock** puts the text back in the note.
+
+Agents and scripts see the hint and the encrypted text, so they can guess passwords offline.
+If another edit replaces an open part, check the [recovery copy](#use-a-recovery-copy).
 
 ## Change a password
 
@@ -74,7 +92,6 @@ rnote deletes the older local versions of the changed notes, unless a note fails
 
 After an interruption or offline save, open a remaining note with its old password.
 Select **Move everything this password opens to my main password**.
-This includes other notes with that password.
 If another device changes your main password, pending edits use the opening password.
 Type the new password when prompted.
 
@@ -107,7 +124,6 @@ You cannot recall it.
 
 Reads never reset the timer.
 **No** blocks all agents for this note until lock, or ten minutes if already locked.
-They must ask again.
 
 ## Restore a version
 

@@ -1,7 +1,9 @@
 mod access;
 mod convert;
 mod idle;
+mod make;
 mod page;
+mod part;
 pub(super) const CHANGE: &str = "@secret/Change main password";
 pub(super) const NEW: &str = "@secret/New secret note";
 #[cfg(target_os = "macos")]
@@ -27,6 +29,11 @@ pub(super) struct Keys {
     form: Option<page::Form>,
     checking: Option<Task<()>>,
     setup_check: Option<Option<String>>,
+    part_prompt: Option<part::Ask>,
+    part: Option<part::Live>,
+    make: Option<make::Make>,
+    reopening: Option<make::Reopen>,
+    closing_parts: HashMap<EntityId, part::Live>,
     prompts: HashMap<EdKey, Prompt>,
     open: HashMap<EdKey, Open>,
     finishing: HashMap<EntityId, (String, Open)>,
@@ -183,6 +190,10 @@ impl Workspace {
         self.secrets.checking = None;
         self.secrets.setup_check = None;
         self.secrets.restore = None;
+        self.cancel_make(cx);
+        self.secrets.reopening = None;
+        self.dismiss_part_prompt(cx);
+        self.close_part(cx);
         self.secrets.prompts.clear();
         for ((_, path), note) in std::mem::take(&mut self.secrets.open) {
             self.finish_closed(path, note, cx);
@@ -202,6 +213,7 @@ impl Workspace {
     }
 
     pub(super) fn sweep_secrets(&mut self, cx: &mut Context<Self>) {
+        self.sweep_parts(cx);
         let open = |(pane, path): &EdKey| {
             self.layout
                 .pane(*pane)
@@ -390,6 +402,8 @@ impl Workspace {
                     e.make_secret();
                     e
                 });
+                let host = cx.weak_entity();
+                view.update(cx, |e, _| e.part_host = Some(host));
                 if w.pending_caret
                     .get(&key.0)
                     .is_some_and(|(at, _)| *at == key.1)
@@ -432,6 +446,7 @@ impl Workspace {
                     },
                 );
                 w.vault.update(cx, |_, cx| cx.notify());
+                w.reopen_part(&key, window, cx);
                 if offer {
                     w.secrets.offer = Some(key.clone());
                 }
@@ -615,6 +630,17 @@ impl Workspace {
 
     pub(super) fn rekey_secrets(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
         for (path, _) in self.secrets.finishing.values_mut() {
+            if let Some(next) = layout::renamed(path, from, to) {
+                *path = next;
+            }
+        }
+        let parts = self.secrets.part.iter_mut();
+        let paths = parts
+            .chain(self.secrets.closing_parts.values_mut())
+            .map(|p| &mut p.key.1)
+            .chain(self.secrets.part_prompt.iter_mut().map(|a| &mut a.path))
+            .chain(self.secrets.reopening.iter_mut().map(|r| &mut r.key.1));
+        for path in paths {
             if let Some(next) = layout::renamed(path, from, to) {
                 *path = next;
             }

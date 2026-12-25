@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::ops::Range;
 
 use comrak::nodes::{AstNode, NodeValue, Sourcepos};
@@ -478,6 +479,131 @@ impl LineStarts {
     }
 }
 
+pub struct SecretPart<'a> {
+    pub range: Range<usize>,
+    pub hint: Option<String>,
+    pub armor: &'a str,
+}
+
+fn part_hint(info: &str) -> Option<String> {
+    let mut chars = info
+        .trim()
+        .strip_prefix("hint=\"")?
+        .strip_suffix('"')?
+        .chars();
+    let mut hint = String::new();
+    while let Some(c) = chars.next() {
+        hint.push(match c {
+            '\\' => match chars.next()? {
+                escaped @ ('"' | '\\') => escaped,
+                _ => return None,
+            },
+            '"' | '\r' | '\n' => return None,
+            _ => c,
+        });
+    }
+    (hint.chars().count() <= 100).then_some(hint)
+}
+
+/// Puts each secret part that only `side` changed into `base` and `other` too, so that a
+/// merge never sees it as a change on both sides.
+pub fn carry_parts<'a>(
+    mut base: Cow<'a, str>,
+    mut other: Cow<'a, str>,
+    side: &str,
+) -> (Cow<'a, str>, Cow<'a, str>) {
+    let fences = |text: &str| -> Vec<Range<usize>> {
+        let parts = secret_parts(text);
+        parts.into_iter().map(|p| p.range).collect()
+    };
+    let (from, to) = (fences(&base), fences(side));
+    if from.is_empty() || from.len() != to.len() {
+        return (base, other);
+    }
+    for i in (0..from.len()).rev() {
+        let (old, new) = (base[from[i].clone()].to_owned(), &side[to[i].clone()]);
+        if old == new
+            || side.contains(&old)
+            || base.contains(new)
+            || base.matches(&old).count() != 1
+        {
+            continue;
+        }
+        let held = fences(&other);
+        if let [at] = &held
+            .into_iter()
+            .filter(|r| other[r.clone()] == old)
+            .collect::<Vec<_>>()[..]
+        {
+            other.to_mut().replace_range(at.clone(), new);
+            base.to_mut().replace_range(from[i].clone(), new);
+        }
+    }
+    (base, other)
+}
+
+pub fn secret_parts(text: &str) -> Vec<SecretPart<'_>> {
+    if !text.contains("```secret") {
+        return vec![];
+    }
+    let arena = Arena::new();
+    let root = parse_document(&arena, text, &options());
+    let lines = LineStarts::new(text);
+    root.children()
+        .filter_map(|child| {
+            let ast = child.data.borrow();
+            if !matches!(ast.value, NodeValue::CodeBlock(_)) {
+                return None;
+            }
+            let range = lines.range(ast.sourcepos, text);
+            let (head, rest) = text[range.clone()].split_once('\n')?;
+            let info = head.strip_prefix("```secret")?;
+            if !info.is_empty() && !info.starts_with(char::is_whitespace) {
+                return None;
+            }
+            let armor = rest.trim_end().strip_suffix("```")?;
+            if !armor.ends_with('\n') {
+                return None;
+            }
+            let mut rows = armor.lines();
+            if rows.next()? != "-----BEGIN AGE ENCRYPTED FILE-----"
+                || rows.next_back()? != "-----END AGE ENCRYPTED FILE-----"
+                || rows.clone().next().is_none()
+                || !rows.all(|row| {
+                    !row.is_empty()
+                        && row.len() <= 64
+                        && row
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+                })
+            {
+                return None;
+            }
+            Some(SecretPart {
+                range,
+                hint: part_hint(info),
+                armor,
+            })
+        })
+        .collect()
+}
+
+pub fn without_secret_parts(text: &str) -> std::borrow::Cow<'_, str> {
+    let parts = secret_parts(text);
+    if parts.is_empty() {
+        return text.into();
+    }
+    let mut clean = String::with_capacity(text.len());
+    let mut from = 0;
+    for part in parts {
+        clean.push_str(&text[from..part.range.start]);
+        from = part.range.end;
+        clean.extend(text[part.range].chars().filter(|c| *c == '\n'));
+    }
+    clean.push_str(&text[from..]);
+    clean.into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -644,5 +770,33 @@ mod tests {
         );
         assert!(parse_front_matter("# No front matter\n---\nk: v\n---\n").is_empty());
         assert!(parse_front_matter("---\n: bad yaml [\n---\n").is_empty());
+    }
+}
+
+#[test]
+fn secret_fences_are_complete_top_level_units() {
+    let armor = "-----BEGIN AGE ENCRYPTED FILE-----\nYWJj\n-----END AGE ENCRYPTED FILE-----\n";
+    let fence = format!("{}\n{armor}```", r#"```secret hint="a \"b\" \\ c""#);
+    let text = format!("above\n{fence}\nbelow");
+    let parts = secret_parts(&text);
+    assert_eq!(parts.len(), 1);
+    assert_eq!(&text[parts[0].range.clone()], fence);
+    assert_eq!(parts[0].armor, armor);
+    assert_eq!(parts[0].hint.as_deref(), Some(r#"a "b" \ c"#));
+    assert_eq!(without_secret_parts(&text), "above\n\n\n\n\n\nbelow");
+    let bad_hint = fence.replace("hint=", "nohint=");
+    assert!(matches!(
+        secret_parts(&bad_hint).as_slice(),
+        [SecretPart { hint: None, .. }]
+    ));
+    for bad in [
+        fence.replace("YWJj", "<<<<<<< HEAD"),
+        fence.trim_end_matches('`').to_string(),
+        format!("> {}", fence.replace('\n', "\n> ")),
+        format!("- {}", fence.replace('\n', "\n  ")),
+        format!("````md\n{fence}\n````"),
+    ] {
+        assert!(secret_parts(&bad).is_empty());
+        assert_eq!(without_secret_parts(&bad), bad);
     }
 }

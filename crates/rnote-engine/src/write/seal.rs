@@ -40,7 +40,7 @@ impl Vault {
             return Err(conflict(path, "note changed or target exists"));
         }
         let sealed = rnote_core::hash(armor.as_bytes());
-        let job = self.begin_seal(vec![path.to_owned()], Some(Swap { base, sealed }))?;
+        let job = self.begin_seal(vec![path.to_owned()], Some(Swap { base, sealed }), None)?;
         let dir = parent(&source);
         let tmp = dir.join(format!("{TMP_PREFIX}{sealed}"));
         let moved = dir.join(format!("{MOVE_PREFIX}{sealed}"));
@@ -82,46 +82,97 @@ impl Vault {
         Ok((sealed, false))
     }
 
+    pub(crate) fn seal_part(&self, path: &str, base: Hash, text: &str, who: &Who) -> Result<Hash> {
+        if who.writer != Writer::App {
+            return Err(Error::Denied(crate::proto::SEALED_DENIAL.into()));
+        }
+        let valid = if vault::is_sealed(path) {
+            is_armor(text.as_bytes())
+        } else {
+            vault::is_note(path) && !rnote_core::secret_parts(text).is_empty()
+        };
+        if !valid {
+            return Err(Error::Bad("Expected a note with a secret part.".into()));
+        }
+        let _guard = self.lock();
+        let sealed = rnote_core::hash(text.as_bytes());
+        if sealed == base
+            || self.hash_exact(path)? != Some(base)
+            || fs::symlink_metadata(self.full(path)?)?.nlink() != 1
+        {
+            return Err(conflict(path, "note changed or has more than one link"));
+        }
+        self.begin_seal(vec![path.to_owned()], None, Some(Swap { base, sealed }))?;
+        self.do_write(path, base, text.as_bytes(), true, None, who)?;
+        step();
+        Ok(sealed)
+    }
+
     /// Drops the older versions of each note that still has its `base` and returns the others.
     pub(crate) fn purge_versions(
         &self,
         notes: Vec<(String, Hash)>,
         who: &Who,
     ) -> Result<Vec<String>> {
-        if who.writer != Writer::App || notes.iter().any(|(path, _)| !vault::is_sealed(path)) {
+        if who.writer != Writer::App
+            || notes
+                .iter()
+                .any(|(path, _)| !vault::is_sealed(path) && !vault::is_note(path))
+        {
             return Err(Error::Denied(crate::proto::SEALED_DENIAL.into()));
         }
         let _guard = self.lock();
+        let replayed = self.resume_seal()?;
         let (mut paths, mut kept) = (vec![], vec![]);
         for (path, base) in notes {
-            self.full(&path)?;
-            if self
-                .read_exact(&path)?
-                .is_some_and(|d| d.hash == base && is_armor(&d.bytes))
+            if replayed
+                .as_ref()
+                .is_some_and(|(name, h)| *name == path && *h == base)
             {
+                continue;
+            }
+            self.full(&path)?;
+            if self.read_exact(&path)?.is_some_and(|d| {
+                d.hash == base
+                    && if vault::is_sealed(&path) {
+                        is_armor(&d.bytes)
+                    } else {
+                        std::str::from_utf8(&d.bytes)
+                            .is_ok_and(|text| !rnote_core::secret_parts(text).is_empty())
+                    }
+            }) {
                 paths.push(path);
             } else {
                 kept.push(path);
             }
         }
         if !paths.is_empty() {
-            let job = self.begin_seal(paths, None)?;
+            let job = self.begin_seal(paths, None, None)?;
             self.finish_seal(&job, true, false)?;
         }
         Ok(kept)
     }
 
-    fn begin_seal(&self, paths: Vec<String>, swap: Option<Swap>) -> Result<Job> {
+    fn begin_seal(
+        &self,
+        paths: Vec<String>,
+        swap: Option<Swap>,
+        part: Option<Swap>,
+    ) -> Result<Job> {
         self.resume_seal()?;
         let mut job = Job {
             paths,
             swap,
+            part,
             last: self.history.last_id()?,
             ids: vec![],
             hashes: vec![],
         };
         for path in &job.paths {
             self.versions(path, &mut job.ids, &mut job.hashes)?;
+        }
+        if let Some(part) = &job.part {
+            job.hashes.push(part.base);
         }
         job.hashes.sort_unstable();
         job.hashes.dedup();
@@ -201,20 +252,21 @@ impl Vault {
         Ok(())
     }
 
-    pub(super) fn resume_seal(&self) -> Result<()> {
+    pub(super) fn resume_seal(&self) -> Result<Option<(String, Hash)>> {
         let mut marker = self.data.join("purging.json");
         if !marker.try_exists()? {
             marker = self.data.join("sealing.json");
         }
         if !marker.try_exists()? {
-            return Ok(());
+            return Ok(None);
         }
         let mut job: Job = serde_json::from_slice(&fs::read(marker)?)
             .map_err(|_| Error::Bad("Unreadable purge marker".into()))?;
         if let Some(path) = self.renamed_folder(&job) {
             job.paths.insert(0, path);
         }
-        self.finish_seal(&job, true, true)
+        self.finish_seal(&job, true, true)?;
+        Ok(job.part.map(|part| (job.paths[0].clone(), part.sealed)))
     }
 
     /// The new path of a note whose lock stopped before the end and whose folder then moved.
@@ -248,7 +300,7 @@ impl Vault {
         let _guard = self.lock();
         self.purge_later();
         match self.resume_seal() {
-            Ok(()) => self.purge_at.store(0, Ordering::Relaxed),
+            Ok(_) => self.purge_at.store(0, Ordering::Relaxed),
             Err(e) => eprintln!("rnote-engine: finish a purge: {e}"),
         }
     }
@@ -349,11 +401,41 @@ impl Vault {
             step();
             self.observe_locked(&target)?;
         }
+        let mut ids = job.ids.clone();
+        if let Some(part) = &job.part {
+            let path = &job.paths[0];
+            let record = self
+                .history
+                .list(Some(path), usize::MAX)?
+                .into_iter()
+                .filter(|r| r.id > job.last)
+                .min_by_key(|r| r.id)
+                .filter(|r| {
+                    r.kind == Kind::Write
+                        && r.parent == Some(part.base)
+                        && r.new == Some(part.sealed)
+                });
+            if !purging {
+                // Something else than a file can stand there after a crash.
+                let file = self
+                    .full(path)
+                    .is_ok_and(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()));
+                if !record.as_ref().is_some_and(|r| r.state == State::Done)
+                    && (!file || self.hash_exact(path)? != Some(part.sealed))
+                {
+                    return self.clear_marker();
+                }
+                fsutil::rename_synced(&pending, &committed, true)?;
+            }
+            ids.extend(record.map(|r| r.id));
+        }
         if job.swap.is_none() {
+            for path in job.paths.iter().filter(|p| vault::is_note(p)) {
+                self.reindex(path)?;
+            }
             self.drop_collab(&job.paths);
         }
         step();
-        let mut ids = job.ids.clone();
         for path in job.paths.iter().filter(|_| job.swap.is_some()) {
             // Before a second try, the file watch can record what came after the clear text.
             let next = self.history.list(Some(path), usize::MAX)?;
@@ -430,6 +512,7 @@ struct Job {
     paths: Vec<String>,
     /// Set when a clear note becomes a sealed one. `paths` starts with where it is now.
     swap: Option<Swap>,
+    part: Option<Swap>,
     /// The newest history record when the job began.
     last: i64,
     ids: Vec<i64>,
