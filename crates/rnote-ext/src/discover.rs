@@ -259,6 +259,9 @@ fn discover_global_dir(global_dir: &Path, out: &mut Vec<ModuleSource>) -> Result
                 {
                     // Its imports use the name on the disk, so another spelling would load it twice.
                     if !matches_disk_case(&path, Path::new(entry))? {
+                        if explicit_entry.is_none() {
+                            continue;
+                        }
                         return Err(ExtError::NotFound(format!(
                             "{display} (write each folder and file name as it is on the disk)"
                         )));
@@ -799,9 +802,20 @@ mod tests {
             fs::write(plugin.join("manifest.json"), manifest).unwrap();
             let found = discover_extensions(vault.path(), Some(global.path()));
             // On a disk where the case counts, there is no such file.
-            let modules = found.map_or(0, |found| found.modules.len());
+            let modules = match found {
+                Ok(found) => found.modules.len(),
+                Err(e) => {
+                    assert!(e.to_string().contains("on the disk"), "{e}");
+                    0
+                }
+            };
             assert_eq!(modules, loads, "{entry}");
         }
+        let helper = global.path().join("extensions/helper");
+        fs::create_dir(&helper).unwrap();
+        fs::write(helper.join("Index.ts"), "").unwrap();
+        let found = discover_extensions(vault.path(), Some(global.path())).unwrap();
+        assert_eq!(found.modules.len(), 1);
     }
 
     #[test]
