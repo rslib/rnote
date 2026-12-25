@@ -630,11 +630,14 @@ export default config(function* () {
 ```
 
 A slot that more than one extension uses must be in `.rnote/lib`, because two extensions that import the same other file each get their own copy.
+Write `lib/lint` in every script, because `./lib/lint` gives another copy too.
 A handler reads the slot with `get`, which works after the load.
 A second argument of `slot` is a function that makes one value of all of them, and an error in it stops the load.
 
 The app loads extensions from `~/.config/rnote/extensions/`, `~/.config/rnote/config.ts`, `.rnote/extensions/` and `.rnote/config.ts` in that order.
 Each `extensions/` folder accepts single scripts (`.ts`, `.mts`, `.mjs`, `.js`) and plugin folders with an optional `manifest.json` (`id`, `name`, `version`, `entry`, `enabled`).
+A script can import its own files, so `import { colors } from "./theme"` takes `theme.ts`, or `theme/index.ts` when there is no such file.
+The same holds for `lib/theme`.
 Your editor knows the types of `"rnote"` and `"effect"` with no install, because the app writes `rnote.d.ts`, `effect.d.ts` and `tsconfig.json` next to `config.ts`.
 It also writes a `.gitignore` for them there when there is none, so git shows only your own scripts.
 It makes these files again when they are gone, but it keeps your changes to `tsconfig.json` and `.gitignore`.

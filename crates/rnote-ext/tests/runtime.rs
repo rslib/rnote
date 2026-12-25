@@ -695,6 +695,91 @@ export default config(function* () {
     );
 }
 
+/// Runs `cfg` with `files` in a folder and gives what its block `out` says.
+async fn out_of(files: &[(&str, &str)], cfg: &str) -> Result<CustomBlockOutput, ExtError> {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, text) in files {
+        let path = dir.path().join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await?;
+    rt.reload_from_source(cfg, Some(dir.path())).await?;
+    rt.eval_block("out", "", "a.md", Duration::from_secs(2))
+        .await
+}
+
+#[tokio::test]
+async fn an_import_of_a_folder_takes_its_index_and_starts_there() {
+    let files = [
+        (
+            "theme/index.ts",
+            "import { ink } from './colors';\nimport { dark } from './dark';\nexport const all = `${ink} ${dark}`;\n",
+        ),
+        ("theme/colors.ts", "export const ink = 'inner';\n"),
+        ("theme/dark/index.js", "export const dark = 'dark';\n"),
+        ("colors.ts", "export const ink = 'outer';\n"),
+        ("both.ts", "export const who = 'file';\n"),
+        ("both/index.ts", "export const who = 'folder';\n"),
+        ("both/up.ts", "export { who } from './';\n"),
+    ];
+    let cfg = r#"
+import { block, config } from "rnote";
+import { all } from "./theme";
+import { who } from "./both";
+import { who as inner } from "./both/";
+import { who as up } from "./both/up";
+export default config(function* () {
+  yield* block("out", () => `${all} ${who} ${inner} ${up}`);
+});
+"#;
+    let out = out_of(&files, cfg).await.unwrap();
+    assert_eq!(
+        out,
+        CustomBlockOutput::Text("inner dark file folder folder".into())
+    );
+
+    let cfg = "import './empty';\nexport default function* () {}\n";
+    let err = out_of(&[("empty/note.txt", "")], cfg).await.unwrap_err();
+    assert!(err.to_string().contains("not found: empty"), "{err}");
+}
+
+#[tokio::test]
+async fn one_file_loads_once_under_all_its_names() {
+    let files = [("count/index.ts", "export const seen: number[] = [];\n")];
+    let cfg = r#"
+import { block, config } from "rnote";
+import { seen as a } from "./count";
+import { seen as b } from "./count/index";
+import { seen as c } from "./count/index.ts";
+import { seen as d } from "./count/";
+export default config(function* () {
+  yield* block("out", () => String(a === b && b === c && c === d));
+});
+"#;
+    let out = out_of(&files, cfg).await.unwrap();
+    assert_eq!(out, CustomBlockOutput::Text("true".into()));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn an_import_of_a_linked_folder_or_index_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    std::fs::write(outside.path().join("index.ts"), "export const a = 1;\n").unwrap();
+    std::os::unix::fs::symlink(outside.path(), dir.path().join("theme")).unwrap();
+    std::fs::create_dir(dir.path().join("real")).unwrap();
+    let index = outside.path().join("index.ts");
+    std::os::unix::fs::symlink(index, dir.path().join("real/index.ts")).unwrap();
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    for name in ["theme", "real"] {
+        let cfg =
+            format!("import {{ a }} from './{name}';\nexport default function* () {{ a; }}\n");
+        let err = rt.reload_from_source(&cfg, Some(dir.path())).await;
+        assert!(err.unwrap_err().to_string().contains("symlink"), "{name}");
+    }
+}
+
 #[tokio::test]
 async fn ts_aliases_export_type_from_and_dotted_relative_imports_work() {
     let dir = tempfile::tempdir().unwrap();

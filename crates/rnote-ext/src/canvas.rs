@@ -679,6 +679,10 @@ impl Engine {
         if let Some(files) = &worker.files {
             roots.insert(LIB_ROOT.into(), ModuleRoot::lib(files));
         }
+        let roots = Arc::new(roots);
+        let resolver = ModResolver {
+            roots: roots.clone(),
+        };
         let loader = ModLoader {
             roots,
             sdk: vec![
@@ -689,7 +693,7 @@ impl Engine {
                 ("rnote:canvas", CANVAS),
             ],
         };
-        runtime.set_loader(ModResolver, loader).await;
+        runtime.set_loader(resolver, loader).await;
         let context = AsyncContext::full(&runtime).await.map_err(js)?;
         let stopped = Arc::new(AtomicBool::new(false));
 

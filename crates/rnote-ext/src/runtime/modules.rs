@@ -5,6 +5,7 @@ use std::io::Read;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 #[cfg(unix)]
 use rnote_client::safe_fs::openat_nofollow;
@@ -23,7 +24,10 @@ const MARKS: &str = "rnote:marks";
 const STATE: &str = "rnote:state";
 const LIB_PREFIX: &str = "lib/";
 
-pub(crate) struct ModResolver;
+/// Names each module by the file that is found, so its own imports start from the right folder.
+pub(crate) struct ModResolver {
+    pub(crate) roots: Arc<HashMap<String, ModuleRoot>>,
+}
 
 impl Resolver for ModResolver {
     fn resolve<'js>(
@@ -72,14 +76,17 @@ impl Resolver for ModResolver {
                     seg => segments.push(seg),
                 }
             }
-            if segments.is_empty() {
-                return Err(rquickjs::Error::new_resolving_message(
-                    base,
-                    name,
-                    "empty relative import path",
-                ));
+            // `./theme/` and `./` name a folder, also when there is a `theme.ts`.
+            if name.ends_with('/') || name.ends_with("/.") {
+                segments.push("index");
             }
-            Ok(format!("{MOD_PREFIX}{root_id}/{}", segments.join("/")))
+            let rel = segments.join("/");
+            // The loader says why a file cannot be read.
+            let found = self.roots.get(root_id).and_then(|root| root.find(&rel));
+            Ok(format!(
+                "{MOD_PREFIX}{root_id}/{}",
+                found.as_deref().unwrap_or(&rel)
+            ))
         } else {
             Err(rquickjs::Error::new_resolving_message(
                 base,
@@ -91,7 +98,7 @@ impl Resolver for ModResolver {
 }
 
 pub(crate) struct ModLoader {
-    pub(crate) roots: HashMap<String, ModuleRoot>,
+    pub(crate) roots: Arc<HashMap<String, ModuleRoot>>,
     /// The name and the code of each module of the app itself.
     pub(crate) sdk: Vec<(&'static str, &'static str)>,
 }
@@ -187,11 +194,9 @@ pub(super) fn module_candidates(rel: &str) -> Result<Vec<PathBuf>, ExtError> {
     );
     let mut candidates = vec![rel_path.to_path_buf()];
     if !has_module_ext {
-        for ext in ["ts", "mts", "mjs", "js"] {
-            let mut name = rel_path.as_os_str().to_os_string();
-            name.push(".");
-            name.push(ext);
-            candidates.push(PathBuf::from(name));
+        for base in [rel.to_string(), format!("{rel}/index")] {
+            let names = ["ts", "mts", "mjs", "js"].map(|ext| format!("{base}.{ext}"));
+            candidates.extend(names.map(PathBuf::from));
         }
     }
     Ok(candidates)
@@ -308,7 +313,7 @@ pub(super) fn open_safe_module_file(
             let file = std::fs::File::open(&canonical).map_err(|e| {
                 ExtError::Io(format!("failed to open {}: {e}", canonical.display()))
             })?;
-            return Ok((canonical, file));
+            return Ok((candidate, file));
         }
         Err(ExtError::NotFound(format!("module not found: {rel}")))
     }

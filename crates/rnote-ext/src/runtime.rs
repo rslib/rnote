@@ -101,6 +101,17 @@ impl ModuleRoot {
         }
     }
 
+    /// The path of the file that the import `rel` names, from this root.
+    fn find(&self, rel: &str) -> Option<String> {
+        let found = match &self.files {
+            None => open_safe_module_file(&self.dir, rel).ok()?.0,
+            Some(files) => (module_candidates(rel).ok()?.into_iter())
+                .find(|rel| files.files.contains_key(&self.dir.join(rel)))?,
+        };
+        let parts: Option<Vec<_>> = found.iter().map(|part| part.to_str()).collect();
+        Some(parts?.join("/"))
+    }
+
     /// The file that the import `rel` names, and its text.
     fn read(&self, rel: &str) -> Result<(PathBuf, String), ExtError> {
         let Some(files) = &self.files else {
@@ -333,11 +344,15 @@ impl Generation {
                 .await;
         }
 
+        let roots = Arc::new(roots);
+        let resolver = ModResolver {
+            roots: roots.clone(),
+        };
         let loader = ModLoader {
             roots,
             sdk: vec![(VIRTUAL_EFFECT, EFFECT_BUNDLE), (VIRTUAL_RNOTE, RNOTE_SDK)],
         };
-        runtime.set_loader(ModResolver, loader).await;
+        runtime.set_loader(resolver, loader).await;
 
         let context = AsyncContext::full(&runtime)
             .await
