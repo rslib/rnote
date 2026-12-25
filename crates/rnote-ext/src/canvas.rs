@@ -701,7 +701,7 @@ impl Engine {
                 let calls: ActiveCallCancel = Arc::new(Mutex::new(Arc::new(CallCancel::default())));
                 let logs: LogBuffer = Arc::new(Mutex::new(LogState::default()));
                 install_polyfills(&ctx, Arc::default(), off, logs, Instant::now())?;
-                install_host_bridge(&ctx, "__rnote_native", host, calls)?;
+                install_host_bridge(&ctx, "__rnote_native", host, calls, Arc::default())?;
                 install_canvas(&ctx, seen, events)
                     .catch(&ctx)
                     .map_err(|e| format_js_error(&ctx, e))?;

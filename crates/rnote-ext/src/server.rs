@@ -78,6 +78,8 @@ enum Ask {
 struct Loaded {
     /// With the version of the vault's scripts that it runs.
     runtime: Option<(Arc<ExtRuntime>, Option<Hash>)>,
+    /// The timers of the last load, until they start.
+    every: Vec<Every>,
     /// The scripts of the vault that may run, and their version.
     files: Option<(Arc<ModuleFiles>, Hash)>,
     /// The fingerprint of the scripts that were tried last.
@@ -272,15 +274,19 @@ impl Shared {
         // `None` keeps the manifest.
         let mut manifest = None;
         // A load that fails keeps the code before it, which may be the vault's.
-        if (waiting.is_some() || found.modules.is_empty())
-            && lock(&self.loaded).runtime.take().is_some()
-        {
+        let dropped = (waiting.is_some() || found.modules.is_empty()) && {
+            let mut loaded = lock(&self.loaded);
+            loaded.every.clear();
+            loaded.runtime.take().is_some()
+        };
+        if dropped {
             self.stops.send_modify(|n| *n += 1);
             manifest = Some(ExtManifest::default());
         }
         let code = found.vault_code.filter(|_| found.scripts.is_some());
         let codes: Vec<Hash> = code.into_iter().collect();
         let mut runtime = None;
+        let mut every = Vec::new();
         let mut failed = false;
         if !found.modules.is_empty() {
             let old = lock(&self.loaded).runtime.as_ref().map(|r| r.0.clone());
@@ -290,7 +296,8 @@ impl Shared {
                     None => Arc::new(ExtRuntime::new(self.host(None)).await?),
                 };
                 let manifest = runtime.reload_modules(&found.modules).await?;
-                Ok::<_, ExtError>((runtime, manifest))
+                let every = runtime.every().await;
+                Ok::<_, ExtError>((runtime, manifest, every))
             };
             tokio::pin!(loaded);
             // A script can work while it loads, so the load ends when the user takes the
@@ -308,7 +315,9 @@ impl Shared {
                 }
             };
             match loaded {
-                Ok((rt, new)) => (runtime, manifest) = (Some((rt, code)), Some(new)),
+                Ok((rt, new, timers)) => {
+                    (runtime, manifest, every) = (Some((rt, code)), Some(new), timers);
+                }
                 Err(e) => {
                     notice = Some(format!("Extensions did not load: {e}"));
                     failed = true;
@@ -328,7 +337,7 @@ impl Shared {
             break loaded;
         };
         if runtime.is_some() {
-            loaded.runtime = runtime;
+            (loaded.runtime, loaded.every) = (runtime, every);
         }
         loaded.files = found.scripts.zip(code);
         loaded.tried = Some(found.fingerprint);
@@ -466,18 +475,16 @@ impl Shared {
         let mut timers = JoinSet::new();
         let mut now = 0;
         loop {
-            // The runtime goes away before a stop, so no timer of it starts after this.
+            // The timers go away before a stop, so none of them starts after this.
             stops.borrow_and_update();
             let load = states.borrow_and_update().as_ref().map_or(0, |s| s.load);
             if load != now {
                 now = load;
                 timers.shutdown().await;
-                let rt = lock(&self.loaded).runtime.as_ref().map(|r| r.0.clone());
-                if let Some(rt) = rt {
-                    for every in rt.every().await {
-                        let timer = self.clone().repeat(every);
-                        timers.spawn(WINDOW.scope(ALL_WINDOWS, timer));
-                    }
+                let new = std::mem::take(&mut lock(&self.loaded).every);
+                for every in new {
+                    let timer = self.clone().repeat(every);
+                    timers.spawn(WINDOW.scope(ALL_WINDOWS, timer));
                 }
             }
             tokio::select! {

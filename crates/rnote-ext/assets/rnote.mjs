@@ -342,11 +342,13 @@ async function settle(native, tell) {
     native().refresh();
   }
   let failed = null;
-  for (const [i, s] of states.entries()) {
-    if (!s.save || s.saved === now[i]) continue;
-    s.saved = now[i];
+  for (const s of states) {
+    // Another call can change it while this one saves, so it is read right before.
+    const value = SubscriptionRef.getUnsafe(s.ref);
+    if (!s.save || s.saved === value) continue;
+    s.saved = value;
     try {
-      await native().storageSet(`state:${s.save}`, now[i]);
+      await native().storageSet(`state:${s.save}`, value);
     } catch (err) {
       // The next call tries again.
       s.saved = null;
@@ -624,12 +626,11 @@ const judgeOne = (rule, arg) =>
       Effect.catchCause((cause) => Effect.succeed(Cause.squash(cause))),
     );
     const lost = [...unsaid].map((part) => `${part.kind} (${part.at})`).join(", ");
-    unsaid = null;
     if (said.length > 0) return said;
     if (lost) throw new Error(`write yield* before ${lost}`);
     if (failed) throw new Error(`${failed.message ?? failed} (${rule.at})`);
     return said;
-  });
+  }).pipe(Effect.ensuring(Effect.sync(() => (unsaid = null))));
 
 const readActive = (from) => from[READ](activeRegistry);
 

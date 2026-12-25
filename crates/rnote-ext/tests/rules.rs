@@ -300,3 +300,18 @@ async fn a_rule_waits_for_the_timers_of_its_own_config() {
     }
     assert_eq!(judged.await, says(&[], &["here"]));
 }
+
+#[tokio::test]
+async fn a_rule_that_waits_goes_on_with_the_new_config() {
+    let old = "yield* every('1 hour', () => {}); yield* guard('path:a.md', () => deny('old'));";
+    let (rt, _) = load(old).await.unwrap();
+    let new = "import { config, deny, guard } from 'rnote';
+        export default config(function* () { yield* guard('path:a.md', () => deny('new')); });";
+    let reload = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        rt.reload_config(new, None).await.unwrap();
+    };
+    let judged = async { tokio::join!(judge(&rt, edit("a.md", "one", "two")), reload).0 };
+    let judged = tokio::time::timeout(Duration::from_secs(5), judged).await;
+    assert_eq!(judged.unwrap(), says(&[], &["new"]));
+}
