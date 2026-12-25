@@ -59,6 +59,10 @@ fn rows(rules: &RuleList) -> Vec<Row> {
         let kind = Kind::Files(parse_query_spec(query));
         out.push(row(format!("guard {query}"), kind));
     }
+    for query in &rules.stamps {
+        let kind = Kind::Notes(parse_query_spec(query));
+        out.push(row(format!("stamp {query}"), kind));
+    }
     out
 }
 
@@ -196,6 +200,7 @@ mod tests {
             }],
             checks: vec!["tag:paper".into()],
             guards: vec!["path:Old/".into()],
+            stamps: vec!["type:note".into()],
         };
         let mut rows = rows(&rules);
         for note in [
@@ -213,6 +218,7 @@ mod tests {
                 "allow rename, delete of type:any path:Inbox/: 2 files",
                 "check tag:paper: 1 note",
                 "guard path:Old/: matches nothing",
+                "stamp type:note: 2 notes",
             ]
         );
     }

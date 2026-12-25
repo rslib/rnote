@@ -293,6 +293,7 @@ impl Vault {
             self.drop_suggestion(s.id);
         }
         self.rename_suggestions(old, new);
+        self.stamps.moved(old, new);
         if let Some((old_side, new_side)) = &sidecar_move {
             self.do_move(old_side, new_side, None, Some(group), who)?;
             self.rename_suggestions(old_side, new_side);

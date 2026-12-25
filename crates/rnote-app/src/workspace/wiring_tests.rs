@@ -2610,6 +2610,7 @@ fn vault_scripts_wait_for_the_answer_and_ask_again_after_a_change(cx: &mut TestA
 
 #[gpui_kit::test]
 fn vault_network_trust_toggles_http_access(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
     let trust_dir = tempfile::tempdir().unwrap();
     let trust_path = trust_dir.path().join("trusted-vaults.json");
     let d = dir_vault(&[("A.md", "# A\n")], cx);

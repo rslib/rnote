@@ -545,6 +545,7 @@ const hides = slot("hide");
 const allows = slot("allow");
 const checks = slot("check");
 const guards = slot("guard");
+const stamps = slot("stamp");
 
 export function hide(...paths) {
   if (paths.length === 0) throw new TypeError('hide needs a path, such as hide("Private/")');
@@ -577,6 +578,7 @@ const ruleOf = (what, query, run) => {
 };
 export const check = (query, run) => checks.add(ruleOf("check", query, run));
 export const guard = (query, run) => guards.add(ruleOf("guard", query, run));
+export const stamp = (query, run) => stamps.add(ruleOf("stamp", query, run));
 
 /** Holds what the rule that runs now said. */
 const Verdicts = Context.Service("rnote/Verdicts");
@@ -612,16 +614,18 @@ function freeze(value) {
   return value;
 }
 
+const rulesServices = () =>
+  Context.make(Vault, rulesVault).pipe(
+    Context.add(Http, httpOf(nativeBridge)),
+    Context.add(Registry, activeRegistry),
+  );
+
 /** What `rule` says about `arg`. It fails when the rule fails and said nothing. */
 const judgeOne = (rule, arg) =>
   Effect.gen(function* () {
     const said = [];
     unsaid = new Set();
-    const services = Context.make(Vault, rulesVault).pipe(
-      Context.add(Http, httpOf(nativeBridge)),
-      Context.add(Registry, activeRegistry),
-      Context.add(Verdicts, said),
-    );
+    const services = Context.add(rulesServices(), Verdicts, said);
     const failed = yield* toEffect(rule.run, arg).pipe(
       Effect.provideContext(services),
       Effect.as(null),
@@ -633,6 +637,29 @@ const judgeOne = (rule, arg) =>
     if (failed) throw new Error(`${failed.message ?? failed} (${rule.at})`);
     return said;
   }).pipe(Effect.ensuring(Effect.sync(() => (unsaid = null))));
+
+/** The properties that a stamp gives, as JSON can hold them. A date becomes its ISO text. */
+function propsOf(props) {
+  if (props === undefined || props === null) return {};
+  if (typeof props !== "object" || Array.isArray(props) || props instanceof Date) {
+    throw new TypeError('a stamp gives properties, such as { updated: "2026-12-24" }');
+  }
+  const json = JSON.stringify(props, function (key, value) {
+    const raw = this[key];
+    const lost = typeof value === "number" && !Number.isFinite(value);
+    if (lost || typeof value === "function" || (raw instanceof Date && value === null)) {
+      throw new TypeError(`"${key}" has a value that front matter cannot hold`);
+    }
+    return value;
+  });
+  return JSON.parse(json);
+}
+
+function today() {
+  const now = new Date();
+  const two = (n) => String(n).padStart(2, "0");
+  return `${now.getFullYear()}-${two(now.getMonth() + 1)}-${two(now.getDate())}`;
+}
 
 const readActive = (from) => from[READ](activeRegistry);
 
@@ -665,6 +692,7 @@ function buildManifest() {
       allows: readActive(allows),
       checks: readActive(checks).map((c) => c.query),
       guards: readActive(guards).map((g) => g.query),
+      stamps: readActive(stamps).map((s) => s.query),
     },
     settings: {
       dailyDir: day.dir,
@@ -812,6 +840,19 @@ const hostApi = {
       const of = (kind) => out.filter((v) => v.kind === kind).map((v) => v.reason);
       return { ask: of("ask"), deny: of("deny") };
     });
+    return runEffect(eff, timeoutMs, { services: Context.empty(), judges: true });
+  },
+  stamp({ n, saved }, timeoutMs) {
+    freeze(saved);
+    const { run, at } = readActive(stamps)[n];
+    const eff = toEffect(run, { ...saved, date: today() }).pipe(
+      Effect.provideContext(rulesServices()),
+      Effect.map(propsOf),
+      Effect.catchCause((cause) => {
+        const failed = Cause.squash(cause);
+        return Effect.fail(new Error(`${failed.message ?? failed} (${at})`));
+      }),
+    );
     return runEffect(eff, timeoutMs, { services: Context.empty(), judges: true });
   },
   problems({ note, found }, timeoutMs) {

@@ -6,7 +6,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rnote_ext::{
-    ChangeAction, ExtError, ExtManifest, ExtRuntime, Proposal, ProposedFile, RuleList, Verdict,
+    ChangeAction, ExtError, ExtManifest, ExtRuntime, Proposal, ProposedFile, RuleList, Saved,
+    Verdict,
 };
 
 use common::MockHost;
@@ -20,7 +21,7 @@ async fn load(body: &str) -> Result<(ExtRuntime, ExtManifest), ExtError> {
     let rt = ExtRuntime::new(Arc::new(host)).await.unwrap();
     let config = format!(
         "import {{ Effect }} from \"effect\";
-        import {{ allow, ask, check, config, deny, every, guard, hide, state, Ui, Vault }} from \"rnote\";
+        import {{ allow, ask, check, config, deny, every, guard, hide, stamp, state, Ui, Vault }} from \"rnote\";
         export default config(function* () {{ {body} }});"
     );
     let manifest = rt.reload_config(&config, None).await?;
@@ -70,7 +71,8 @@ async fn a_config_lists_its_rules() {
         r#"yield* hide("Private/", "/Keys/a.md");
         yield* allow("path:Inbox/", "rename", "delete");
         yield* check("tag:paper", function* () {});
-        yield* guard("type:any path:Papers/", function* () {});"#,
+        yield* guard("type:any path:Papers/", function* () {});
+        yield* stamp("type:note", () => {});"#,
     )
     .await
     .unwrap();
@@ -79,7 +81,9 @@ async fn a_config_lists_its_rules() {
         allows,
         checks,
         guards,
+        stamps,
     } = manifest.rules;
+    assert_eq!(stamps, ["type:note"]);
     assert_eq!(hide, ["Private", "Keys/a.md"]);
     assert_eq!(allows[0].query, "path:Inbox/");
     assert_eq!(
@@ -111,6 +115,14 @@ async fn a_rule_that_cannot_hold_stops_the_load() {
         (
             r#"yield* check("type:pdf", function* () {});"#,
             "check takes notes only",
+        ),
+        (
+            r#"yield* stamp("type:pdf", () => ({}));"#,
+            "matches no note",
+        ),
+        (
+            r#"yield* stamp("-type:note", () => ({}));"#,
+            "matches no note",
         ),
         (r#"hide("Private/");"#, "not added: hide (config.ts"),
     ] {
@@ -314,4 +326,76 @@ async fn a_rule_that_waits_goes_on_with_the_new_config() {
     let judged = async { tokio::join!(judge(&rt, edit("a.md", "one", "two")), reload).0 };
     let judged = tokio::time::timeout(Duration::from_secs(5), judged).await;
     assert_eq!(judged.unwrap(), says(&[], &["new"]));
+}
+
+async fn stamped(
+    rt: &ExtRuntime,
+    before: Option<&str>,
+    text: &str,
+) -> Result<Option<String>, ExtError> {
+    let saved = Saved {
+        path: "a.md".into(),
+        before: before.map(str::to_string),
+        text: text.into(),
+        agent: Some("codex".into()),
+    };
+    rt.stamp(&saved, TIME).await
+}
+
+#[tokio::test]
+async fn stamps_set_properties_and_each_sees_the_one_before() {
+    let (rt, _) = load(
+        r#"yield* stamp("type:note", ({ before, agent }) => (before ? {} : { by: agent }));
+        yield* stamp("prop:by=codex", function* ({ after }) {
+          const people = yield* (yield* Vault).read("People.md");
+          return { by: null, people, n: after.text.length, seen: [1, true, "x"] };
+        });
+        yield* stamp("tag:none", () => ({ never: 1 }));"#,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        stamped(&rt, None, "Body\n").await.unwrap().unwrap(),
+        "---\npeople: Ada\nn: 23\nseen: [1, true, x]\n---\nBody\n"
+    );
+    assert_eq!(stamped(&rt, Some("old"), "Body\n").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn a_stamp_knows_the_day_and_writes_it_as_a_date() {
+    let (rt, _) = load(
+        r#"yield* stamp("type:note", ({ date }) => {
+          const now = new Date();
+          const day = [now.getFullYear(), now.getMonth() + 1, now.getDate()];
+          const same = day.join("-") === date.split("-").map(Number).join("-");
+          return { updated: date, same, at: new Date(0) };
+        });"#,
+    )
+    .await
+    .unwrap();
+    let text = stamped(&rt, None, "Body\n").await.unwrap().unwrap();
+    assert!(text.contains("\nupdated: 20"), "{text}");
+    assert!(text.contains("\nsame: true\n"), "{text}");
+    assert!(text.contains("1970-01-01T00:00:00.000Z"), "{text}");
+}
+
+#[tokio::test]
+async fn a_stamp_that_cannot_hold_fails_with_its_line() {
+    for (body, want) in [
+        ("() => 3", "a stamp gives properties"),
+        ("() => ({ n: 0 / 0 })", "\"n\" has a value"),
+        ("() => ({ \" \": 1 })", "cannot take \" \""),
+        ("() => { throw new Error(\"no\"); }", "no (config.ts:"),
+        (
+            "function* () { yield* (yield* Vault).write(\"a.md\", \"x\"); }",
+            "a rule cannot write",
+        ),
+    ] {
+        let (rt, _) = load(&format!("yield* stamp(\"type:note\", {body});"))
+            .await
+            .unwrap();
+        let e = stamped(&rt, None, "x").await.expect_err(body).to_string();
+        let e = e.replace("__entry__.ts", "config.ts");
+        assert!(e.contains(want), "{body}: {e}");
+    }
 }

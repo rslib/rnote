@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::types::{
-    ExtError, ExtManifest, ExtUiCommand, PointerEvent, Proposal, ProposedFile, SurfaceKind,
+    ExtError, ExtManifest, ExtUiCommand, PointerEvent, Proposal, ProposedFile, Saved, SurfaceKind,
 };
 
 /// From the window to the scripts.
@@ -86,6 +86,8 @@ pub enum Call {
     Judge(Proposal),
     /// What the checks say about the note as it is.
     Problems(ProposedFile),
+    /// The text of the note with its stamps, or none when they change nothing.
+    Stamp(Saved),
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

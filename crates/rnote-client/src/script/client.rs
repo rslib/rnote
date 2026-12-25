@@ -15,8 +15,8 @@ use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::{mpsc, oneshot};
 
 use super::types::{
-    DailyNoteSpec, ExtError, ExtUiCommand, PointerEvent, Proposal, ProposedFile, SurfaceKind,
-    UiNode, Verdict,
+    DailyNoteSpec, ExtError, ExtUiCommand, PointerEvent, Proposal, ProposedFile, Saved,
+    SurfaceKind, UiNode, Verdict,
 };
 use super::wire::{Call, CanvasAct, CanvasEvent, DrawAsk, FromScript, ScriptState, ToScript};
 
@@ -319,6 +319,14 @@ impl Script {
         change: Proposal,
     ) -> impl Future<Output = Result<Verdict, ExtError>> + Send + use<> {
         self.call(Call::Judge(change))
+    }
+
+    /// The text of the note with its stamps, or `None` when they change nothing.
+    pub fn stamp(
+        &self,
+        saved: Saved,
+    ) -> impl Future<Output = Result<Option<String>, ExtError>> + Send + use<> {
+        self.call(Call::Stamp(saved))
     }
 
     /// What the checks of the config say about the note at `path`.

@@ -2,6 +2,7 @@
 //! design sets: snapshot, pending change record, temp file, hash check, rename,
 //! done. One lock per vault keeps the writes in one order.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Read, Write as _};
@@ -20,6 +21,7 @@ use crate::fsutil::{self, open_in_vault, sync_dir};
 use crate::history::{History, Kind, NewRecord, Record, State, Writer};
 use crate::index::{Index, Update};
 use crate::rules::{Judged, RuleSet, Rules, Ruling};
+use crate::stamp::Stamps;
 use crate::store::Store;
 use crate::vault::{self, FileMeta, LARGE_FILE, MOVE_PREFIX, TMP_PREFIX};
 use crate::{Error, Result};
@@ -146,6 +148,7 @@ pub struct Vault {
     pub(crate) bibs: crate::bib::BibCache,
     pub collab: Mutex<CollabState>,
     pub(crate) collab_events: tokio::sync::broadcast::Sender<Event>,
+    pub(crate) stamps: Stamps,
 }
 
 fn conflict(path: &str, why: &str) -> Error {
@@ -183,6 +186,7 @@ impl Vault {
             bibs: Default::default(),
             collab: Mutex::new(CollabState::new()),
             collab_events: tokio::sync::broadcast::channel(1024).0,
+            stamps: Stamps::default(),
         })
     }
 
@@ -421,6 +425,9 @@ impl Vault {
         } else {
             fsutil::rename_synced(&tmp, &full, false)?;
         }
+        if who.agent_name().is_some() || who.reason.is_some() {
+            self.stamps.forget(rel);
+        }
         self.finish(id, State::Done, || self.reindex(rel))?;
         Ok(id)
     }
@@ -460,6 +467,7 @@ impl Vault {
             }
             Err(e) => return Err(e.into()),
         }
+        self.stamps.forget(rel);
         self.finish(id, State::Done, || self.reindex(rel))?;
         Ok(id)
     }
@@ -498,6 +506,7 @@ impl Vault {
             return Err(e.into());
         }
         sync_dir(parent(&full))?;
+        self.stamps.forget(rel);
         self.finish(id, State::Done, || self.index.remove(&[rel.to_string()]))?;
         Ok(id)
     }
@@ -686,19 +695,25 @@ impl Vault {
         }
     }
 
-    /// Judges the edit of `rel` from `cur` to `new`. The suggestion says that it waits.
-    pub(crate) fn suggest_edit(
+    /// Stamps the edit of `rel` from `cur` to `new` and judges it. Gives the text to write, or
+    /// the suggestion that waits.
+    pub(crate) fn suggest_edit<'t>(
         &self,
         j: &mut Judged<'_>,
         rel: &str,
         cur: &Disk,
-        new: &str,
+        typed: &'t str,
         who: &Who,
         answer: Answer<'_>,
-    ) -> Result<Option<Suggestion>> {
+    ) -> Result<Outcome<Cow<'t, str>>> {
         if !j.binds() {
-            return Ok(None);
+            return Ok(Outcome::Applied(typed.into()));
         }
+        let new = match answer {
+            // The suggestion has its stamps already.
+            Answer::Given(_) => typed.into(),
+            _ => j.stamp(rel, Some(&cur.bytes), typed)?,
+        };
         let (before, after) = (
             j.file(rel, Some(&cur.bytes)),
             j.file(rel, Some(new.as_bytes())),
@@ -708,35 +723,36 @@ impl Vault {
             act: SuggestedAct::Edit,
             path: rel,
             base: Some(cur.hash),
-            text: new,
+            text: &new,
         };
         if matches!(ruling, Ruling::Ask(_)) {
             self.snap(&cur.bytes)?;
         }
         if let Some(s) = self.answer_ruling(ruling, answer, card, who)? {
-            return Ok(Some(s));
+            return Ok(Outcome::Suggested(s));
         }
         let cur_text = String::from_utf8_lossy(&cur.bytes);
         let typing = matches!(answer, Answer::Later)
-            && self.lock_collab().caret_overlaps(rel, &cur_text, new);
+            && self.lock_collab().caret_overlaps(rel, &cur_text, typed);
         if !typing {
-            return Ok(None);
+            return Ok(Outcome::Applied(new));
         }
         self.snap(&cur.bytes)?;
         let card = Card {
             act: SuggestedAct::Edit,
             path: rel,
             base: Some(cur.hash),
-            text: new,
+            text: &new,
         };
-        self.queue_suggestion(card, who, Vec::new(), true).map(Some)
+        self.queue_suggestion(card, who, Vec::new(), true)
+            .map(Outcome::Suggested)
     }
 
     fn write_inner(
         &self,
         rel: &str,
         base: Hash,
-        text: &[u8],
+        given: &[u8],
         lossy: bool,
         who: &Who,
         answer: Answer<'_>,
@@ -745,6 +761,7 @@ impl Vault {
             self.reach(rel, who)?;
             text_only(rel)?;
             let _w = self.lock();
+            let mut text = Cow::Borrowed(given);
             if j.binds() {
                 let cur = self
                     .read_exact(rel)?
@@ -757,16 +774,20 @@ impl Vault {
                         "{rel} is not valid UTF-8 and its read text was lossy; write with lossy to replace it"
                     )));
                 }
-                let new = std::str::from_utf8(text)
+                let new = std::str::from_utf8(given)
                     .map_err(|_| Error::Bad(format!("{rel}: text is not valid UTF-8")))?;
-                if let Some(s) = self.suggest_edit(j, rel, &cur, new, who, answer)? {
-                    return Ok(Outcome::Suggested(s));
+                match self.suggest_edit(j, rel, &cur, new, who, answer)? {
+                    Outcome::Suggested(s) => return Ok(Outcome::Suggested(s)),
+                    Outcome::Applied(Cow::Owned(new)) => text = Cow::Owned(new.into_bytes()),
+                    Outcome::Applied(Cow::Borrowed(_)) => {}
                 }
             }
-            let id = self.do_write(rel, base, text, !lossy, None, who)?;
+            let id = self.do_write(rel, base, &text, !lossy, None, who)?;
+            let hash = rnote_core::hash(&text);
+            self.await_stamp(rel, who, id, Some(base), hash);
             Ok(Outcome::Applied(Change {
                 record: id,
-                hash: Some(rnote_core::hash(text)),
+                hash: Some(hash),
             }))
         })?;
         self.after_write();
@@ -833,13 +854,16 @@ impl Vault {
             text.push_str(&cur_text[..at]);
             text.push_str(new);
             text.push_str(&cur_text[at + old.len()..]);
-            if let Some(s) = self.suggest_edit(j, rel, &cur, &text, who, answer)? {
-                return Ok(Outcome::Suggested(s));
-            }
+            let text = match self.suggest_edit(j, rel, &cur, &text, who, answer)? {
+                Outcome::Suggested(s) => return Ok(Outcome::Suggested(s)),
+                Outcome::Applied(text) => text,
+            };
             let id = self.do_write(rel, cur.hash, text.as_bytes(), false, None, who)?;
+            let hash = rnote_core::hash(text.as_bytes());
+            self.await_stamp(rel, who, id, Some(cur.hash), hash);
             Ok(Outcome::Applied(Change {
                 record: id,
-                hash: Some(rnote_core::hash(text.as_bytes())),
+                hash: Some(hash),
             }))
         })?;
         self.after_write();
@@ -874,31 +898,41 @@ impl Vault {
         &self,
         j: &mut Judged<'_>,
         rel: &str,
-        text: &[u8],
+        given: &[u8],
         who: &Who,
         answer: Answer<'_>,
     ) -> Result<Outcome> {
         self.reach(rel, who)?;
         text_only(rel)?;
+        let mut text = Cow::Borrowed(given);
         if j.binds() {
             if let Some(other) = self.clash(rel, None)? {
                 return Err(conflict(rel, &format!("{other} already exists")));
             }
-            let after = j.file(rel, Some(text));
+            if !matches!(answer, Answer::Given(_))
+                && let Ok(typed) = std::str::from_utf8(given)
+                && let Cow::Owned(new) = j.stamp(rel, None, typed)?
+            {
+                text = Cow::Owned(new.into_bytes());
+            }
+            let after = j.file(rel, Some(&text));
             let ruling = j.rule(ChangeAction::Create, None, Some(after))?;
             let card = Card {
                 act: SuggestedAct::Create,
                 path: rel,
                 base: None,
-                text: &String::from_utf8_lossy(text),
+                text: &String::from_utf8_lossy(&text),
             };
             if let Some(s) = self.answer_ruling(ruling, answer, card, who)? {
                 return Ok(Outcome::Suggested(s));
             }
         }
+        let id = self.do_create(rel, &text, None, who)?;
+        let hash = rnote_core::hash(&text);
+        self.await_stamp(rel, who, id, None, hash);
         Ok(Outcome::Applied(Change {
-            record: self.do_create(rel, text, None, who)?,
-            hash: Some(rnote_core::hash(text)),
+            record: id,
+            hash: Some(hash),
         }))
     }
 

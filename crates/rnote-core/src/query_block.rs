@@ -185,6 +185,14 @@ impl QuerySpec {
         self.filters.iter().any(is_kind)
     }
 
+    /// True when a `type:` filter keeps out every file of `kind`.
+    pub fn never_takes(&self, kind: FileKind) -> bool {
+        self.filters.iter().any(|f| match f {
+            QueryFilter::Kind(kinds, negated) => kinds.contains(&kind) == *negated,
+            _ => false,
+        })
+    }
+
     /// True when `note` passes each filter. Without a `type:` filter only a note does, or any
     /// file with `any_kind`.
     pub fn matches(&self, note: &QueryNote, any_kind: bool) -> bool {
