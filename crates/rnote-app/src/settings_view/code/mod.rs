@@ -785,12 +785,14 @@ impl SettingsView {
         marks.map_or((None, None), |m| (m.jump, m.problem))
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn refuse_code(&mut self, why: &str) {
         if let Some(buffer) = self.code.slot(self.scope) {
             buffer.refused = Some(why.into());
         }
     }
 
+    #[cfg(target_os = "macos")]
     pub(super) fn conflict_code(&mut self) {
         if let Some(buffer) = self.code.slot(self.scope) {
             (buffer.refused, buffer.conflict) = (None, true);
