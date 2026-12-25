@@ -414,12 +414,14 @@ impl Spot {
     }
 
     fn saved_as(&mut self, old: &Anchor, next: &Anchor) {
-        if self.anchor.armor == old.armor && self.anchor.index == old.index {
-            self.seen
-                .push(std::mem::replace(&mut self.anchor, next.clone()));
-        } else if self.anchor.armor == old.armor && self.anchor.copies == old.copies {
+        if self.anchor.armor != old.armor || self.anchor.copies != old.copies {
+            return;
+        }
+        self.seen.push(self.anchor.clone());
+        if self.anchor.index == old.index {
+            self.anchor = next.clone();
+        } else {
             // One copy less of the same armor.
-            self.seen.push(self.anchor.clone());
             self.anchor.copies -= 1;
             self.anchor.index -= usize::from(self.anchor.index > old.index);
         }

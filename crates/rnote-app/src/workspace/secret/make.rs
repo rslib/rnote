@@ -38,14 +38,14 @@ pub(super) fn fence(armor: &str, hint: &str) -> String {
 
 const CHANGED: &str = "The note changed. Try again.";
 
-/// Where `range` of `old` stands in `new`. `None` when the change touches it.
-fn moved(old: &str, new: &str, range: &Range<usize>) -> Option<Range<usize>> {
+/// Where `range` of `old` stands in `new`. `None` when the change touches it or its edge.
+pub(super) fn moved(old: &str, new: &str, range: &Range<usize>) -> Option<Range<usize>> {
     let (cut, len) = rnote_editor::changed_range(old, new);
-    if range.end <= cut.start {
+    if range.end < cut.start || (cut.is_empty() && len == 0) {
         return Some(range.clone());
     }
     let shift = |at: usize| at - cut.end + cut.start + len;
-    (cut.end <= range.start).then(|| shift(range.start)..shift(range.end))
+    (cut.end < range.start).then(|| shift(range.start)..shift(range.end))
 }
 
 impl Workspace {

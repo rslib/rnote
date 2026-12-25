@@ -522,7 +522,11 @@ pub fn carry_parts<'a>(
     }
     for i in (0..from.len()).rev() {
         let (old, new) = (base[from[i].clone()].to_owned(), &side[to[i].clone()]);
-        if old == new || side.contains(&old) || base.matches(&old).count() != 1 {
+        if old == new
+            || side.contains(&old)
+            || base.contains(new)
+            || base.matches(&old).count() != 1
+        {
             continue;
         }
         let held = fences(&other);

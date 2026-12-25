@@ -755,3 +755,15 @@ fn submit(d: &Dir, parent: &Entity<EditorView>, len: usize, cx: &mut TestAppCont
     })
     .unwrap();
 }
+
+#[test]
+fn the_form_closes_on_an_edit_at_its_edge() {
+    let at = |new: &str, range| make::moved("ab pin cd", new, &range);
+    assert_eq!(at("ab pin cd", 3..6), Some(3..6));
+    assert_eq!(at("abc pin cd", 3..6), Some(4..7));
+    assert_eq!(at("ab pin d", 3..6), Some(3..6));
+    for new in ["ab 1pin cd", "ab pin1 cd", "ab pn cd"] {
+        assert_eq!(at(new, 3..6), None);
+    }
+    assert_eq!(at("ab 1pin cd", 3..3), None);
+}

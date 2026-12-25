@@ -2501,6 +2501,14 @@ fn secret_fences_merge_as_units() {
     let (longer, want) = (format!("{a}\nnew"), format!("{b}\nnew"));
     assert_eq!(merge_three_way(&a, &b, &longer).as_ref(), Ok(&want));
     assert_eq!(merge_three_way(&a, &longer, &b).as_ref(), Ok(&want));
+    // A deleted part never comes back as a copy of the next one.
+    let d = part("ZGVm");
+    let gone = merge_three_way(
+        &format!("{a}\n\n{b}\n"),
+        &format!("{a}\n\n{d}\n"),
+        &format!("{b}\n\n{c}\n"),
+    );
+    assert!(gone.is_err() || gone.is_ok_and(|t| t.matches(&b).count() < 2));
     assert_eq!(rebase(&base, &cur, "after"), Ok(cur.len() - 5));
     assert!(rebase(&base, &cur, &b).is_err());
 }
