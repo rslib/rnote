@@ -20,7 +20,7 @@ async fn load(body: &str) -> Result<(ExtRuntime, ExtManifest), ExtError> {
     let rt = ExtRuntime::new(Arc::new(host)).await.unwrap();
     let config = format!(
         "import {{ Effect }} from \"effect\";
-        import {{ allow, ask, check, config, deny, guard, hide, Ui, Vault }} from \"rnote\";
+        import {{ allow, ask, check, config, deny, every, guard, hide, state, Ui, Vault }} from \"rnote\";
         export default config(function* () {{ {body} }});"
     );
     let manifest = rt.reload_config(&config, None).await?;
@@ -283,4 +283,20 @@ async fn a_rule_that_fails_is_an_error() {
         judge(&rt, edit("read.md", "", "x")).await,
         says(&[], &["Ada"])
     );
+}
+
+#[tokio::test]
+async fn a_rule_waits_for_the_timers_of_its_own_config() {
+    let body = "const s = state({ said: 'nothing yet' });
+        yield* every('1 hour', function* () { s.said = 'here'; });
+        yield* guard('path:a.md', () => deny(s.said));";
+    let (rt, _) = load(body).await.unwrap();
+    let judged = judge(&rt, edit("a.md", "one", "two"));
+    tokio::pin!(judged);
+    let early = tokio::time::timeout(Duration::from_millis(100), &mut judged);
+    assert!(early.await.is_err(), "it waits for the first run");
+    for every in rt.every().await {
+        every.run(TIME).await.unwrap();
+    }
+    assert_eq!(judged.await, says(&[], &["here"]));
 }

@@ -645,3 +645,104 @@ async fn a_render_that_changes_a_state_asks_for_no_other() {
     a.script.command("go", "a.md").await.unwrap();
     assert_eq!(a.next().await, ScriptEvent::Ui(ExtUiCommand::Refresh));
 }
+
+#[tokio::test]
+async fn a_value_that_cannot_be_saved_still_shows() {
+    let p = Program::new(
+        &live(
+            "const big = state({ text: '' }, { save: 'big' });
+             const small = state({ n: 0 }, { save: 'small' });
+             export default config(function* () {
+               yield* command('grow', () => { big.text = 'x'.repeat(2e6); small.n = 7; });
+               yield* status('n', { render: () => `${big.text.length}` });
+               yield* guard('path:a.md', () => deny('closed'));
+             });",
+        ),
+        true,
+    );
+    let mut a = p.open();
+    a.loaded().await;
+    let e = a.script.command("grow", "a.md").await.unwrap_err();
+    assert!(e.to_string().contains("\"big\" was not saved"), "{e}");
+    while a.next().await != ScriptEvent::Ui(ExtUiCommand::Refresh) {}
+    let verdict = a.script.judge(agent_edit()).await.unwrap();
+    assert_eq!(verdict.deny, ["closed"]);
+    let saved = std::fs::read_to_string(p.vault.path().join(".rnote/ext-state.json")).unwrap();
+    let saved: Value = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved, json!({ "state:small": { "n": 7 } }));
+}
+
+#[tokio::test]
+async fn new_scripts_take_over_what_the_last_call_saved() {
+    let config = |extra: &str| {
+        live(&format!(
+            "const s = state({{ n: 0 }}, {{ save: 's' }});
+             export default config(function* () {{
+               yield* command('slow', function* () {{
+                 yield* (yield* Ui).notice('runs');
+                 yield* Effect.sleep('600 millis');
+                 s.n = 5;
+               }});
+               yield* status('n', {{ render: () => `${{s.n}}` }});
+               {extra}
+             }});"
+        ))
+    };
+    let p = Program::new(&config(""), true);
+    let mut a = p.open();
+    a.loaded().await;
+    let slow = a.script.command("slow", "a.md");
+    while a.next().await != ScriptEvent::Ui(ExtUiCommand::Notice("runs".into())) {}
+    write(
+        p.vault.path(),
+        "config.ts",
+        &config("yield* command('new', () => {});"),
+    );
+    a.script.tell(ToScript::Reload);
+    a.state(|s| s.manifest.commands.len() == 2).await;
+    slow.await.unwrap();
+    assert_eq!(text(&shown(&a).await), "5");
+}
+
+#[tokio::test]
+async fn a_timer_stops_at_once_when_the_answer_is_taken_back() {
+    let mine = tempfile::tempdir().unwrap();
+    let global = "import { config, Effect } from 'rnote';
+        export default config(function* () { yield* Effect.sleep('3 seconds'); });";
+    let vault = tempfile::tempdir().unwrap();
+    write(
+        vault.path(),
+        "config.ts",
+        &live(
+            "export default config(function* () {
+               yield* every('1 second', function* () { yield* (yield* Ui).notice('tick'); });
+             });",
+        ),
+    );
+    let trust = CodeTrust::new(None);
+    trust.allow_always(vault.path()).unwrap();
+    let server = Server::start(ServerConfig {
+        root: vault.path().canonicalize().unwrap(),
+        global_dir: Some(mine.path().to_path_buf()),
+        code: trust.clone(),
+        network: None,
+        vault: Arc::new(Notes::default()),
+    });
+    let p = Program {
+        vault,
+        trust,
+        server,
+    };
+    let mut a = p.open();
+    let tick = ScriptEvent::Ui(ExtUiCommand::Notice("tick".into()));
+    while a.next().await != tick {}
+    // The user's own scripts take long to load when those of the vault go.
+    std::fs::write(mine.path().join("config.ts"), global).unwrap();
+    p.trust.revoke(p.vault.path()).unwrap();
+    a.script.tell(ToScript::Trust { revoked: true });
+    a.state(|s| s.manifest.every.is_empty()).await;
+    let quiet = timeout(Duration::from_millis(1500), async {
+        while a.next().await != tick {}
+    });
+    assert!(quiet.await.is_err());
+}

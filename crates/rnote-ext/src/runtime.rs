@@ -44,6 +44,12 @@ const MAX_LOG_BUFFER_BYTES: usize = 512 * 1024;
 const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(2);
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(5);
 const TIMEOUT_GRACE: Duration = Duration::from_millis(250);
+/// JavaScript that runs this long with no pause may be what a passed deadline must stop.
+const LONG_TURN_MS: u64 = 50;
+/// How long a rule waits for the timers of a new config, whose values it may read.
+const FIRST_RUNS: Duration = Duration::from_secs(10);
+/// How long a new config waits for the calls of the old one, whose values it may take over.
+const LAST_CALLS: Duration = Duration::from_secs(1);
 
 const VIRTUAL_EFFECT: &str = "effect";
 const VIRTUAL_RNOTE: &str = "rnote";
@@ -181,6 +187,8 @@ impl Drop for CancelGuard {
 struct DeadlineState {
     deadline_ms: Arc<AtomicU64>,
     interrupted: Arc<AtomicBool>,
+    /// When JavaScript last got control, so a call that waits does not stop another that runs.
+    turn_ms: Arc<AtomicU64>,
     active: Mutex<(u64, Vec<(u64, u64)>)>,
 }
 
@@ -189,6 +197,7 @@ impl DeadlineState {
         Self {
             deadline_ms: Arc::new(AtomicU64::new(0)),
             interrupted: Arc::new(AtomicBool::new(false)),
+            turn_ms: Arc::new(AtomicU64::new(0)),
             active: Mutex::new((0, Vec::new())),
         }
     }
@@ -251,12 +260,24 @@ struct Generation {
     front: Lane,
     /// The timers of the config, which must not hold up the others while they wait.
     back: Lane,
+    /// How many timers ran once.
+    ticks: tokio::sync::watch::Sender<usize>,
+    /// Newer scripts took the place of these.
+    retired: AtomicBool,
+}
+
+impl Generation {
+    async fn first_runs(&self) {
+        let all = self.manifest.every.len();
+        let mut ticks = self.ticks.subscribe();
+        let _ = tokio::time::timeout(FIRST_RUNS, ticks.wait_for(|n| *n >= all)).await;
+    }
 }
 
 /// Runs one call at a time.
 #[derive(Default)]
 struct Lane {
-    turn: tokio::sync::Mutex<()>,
+    turn: Arc<tokio::sync::Mutex<()>>,
     active: ActiveCallCancel,
 }
 
@@ -295,10 +316,16 @@ impl Generation {
         {
             let deadline_ms = deadlines.deadline_ms.clone();
             let interrupted = deadlines.interrupted.clone();
+            let turn_ms = deadlines.turn_ms.clone();
             runtime
                 .set_interrupt_handler(Some(Box::new(move || {
                     let deadline = deadline_ms.load(Ordering::Relaxed);
-                    if deadline != 0 && now_monotonic_ms() >= deadline {
+                    if deadline == 0 {
+                        return false;
+                    }
+                    let now = now_monotonic_ms();
+                    let turn = now.saturating_sub(turn_ms.load(Ordering::Relaxed));
+                    if now >= deadline && turn >= LONG_TURN_MS {
                         interrupted.store(true, Ordering::Release);
                         return true;
                     }
@@ -367,6 +394,8 @@ impl Generation {
             deadlines,
             front,
             back,
+            ticks: tokio::sync::watch::Sender::new(0),
+            retired: AtomicBool::new(false),
         })
     }
 }
@@ -2146,7 +2175,13 @@ where
     }
     let _cancel_guard = CancelGuard(call_cancel);
     let guard = generation.deadlines.arm(timeout);
-    let res = tokio::time::timeout(timeout + TIMEOUT_GRACE, fut).await;
+    let mut fut = std::pin::pin!(fut);
+    let turns = std::future::poll_fn(|cx| {
+        let turn = &generation.deadlines.turn_ms;
+        turn.store(now_monotonic_ms(), Ordering::Relaxed);
+        fut.as_mut().poll(cx)
+    });
+    let res = tokio::time::timeout(timeout + TIMEOUT_GRACE, turns).await;
     let interrupted = guard.was_interrupted();
     drop(guard);
     match res {
@@ -2309,11 +2344,31 @@ fn check_rules(rules: &RuleList) -> Result<(), ExtError> {
 pub struct Every {
     generation: Arc<Generation>,
     n: usize,
+    ran: AtomicBool,
     pub time: Duration,
 }
 
+impl Drop for Every {
+    fn drop(&mut self) {
+        self.tick();
+    }
+}
+
 impl Every {
+    fn tick(&self) {
+        if !self.ran.swap(true, Ordering::Relaxed) {
+            self.generation.ticks.send_modify(|n| *n += 1);
+        }
+    }
+
     pub async fn run(&self, timeout: Duration) -> Result<(), ExtError> {
+        let done = self.run_once(timeout).await;
+        self.tick();
+        done
+    }
+
+    async fn run_once(&self, timeout: Duration) -> Result<(), ExtError> {
+        let retired = || self.generation.retired.load(Ordering::Acquire);
         let (n, timeout_ms) = (self.n as f64, timeout.as_millis() as f64);
         let fut = self.generation.context.async_with(
             async move |ctx| -> Result<Option<String>, ExtError> {
@@ -2328,8 +2383,10 @@ impl Every {
             },
         );
         let lane = &self.generation.back;
+        let fut = async move { if retired() { Ok(None) } else { fut.await } };
         let done = run_in(lane, &self.generation, "it", timeout, fut).await;
         let why = match done {
+            _ if retired() => return Ok(()),
             Ok(None) => return Ok(()),
             Ok(Some(why)) => why,
             Err(e) => e.to_string(),
@@ -2407,12 +2464,13 @@ impl ExtRuntime {
         let mut next_gen =
             Generation::new(self.host.clone(), self.logs.clone(), roots, self.start).await?;
 
+        let current = self.current.clone();
         let guard = next_gen.deadlines.arm(RELOAD_TIMEOUT);
         let stage_res = tokio::time::timeout(
             RELOAD_TIMEOUT + TIMEOUT_GRACE,
             next_gen
                 .context
-                .async_with(async move |ctx| -> Result<ExtManifest, ExtError> {
+                .async_with(async move |ctx| -> Result<_, ExtError> {
                     let api = host_api(&ctx)?;
                     let begin: Function = api
                         .get("beginStaging")
@@ -2456,6 +2514,13 @@ impl ExtRuntime {
                             .map_err(|e| format_js_error(&ctx, e))?;
                     }
 
+                    // From here on calls wait for the new scripts, which take over what the
+                    // old ones saved last.
+                    let current = current.write_owned().await;
+                    let (front, back) = (current.front.turn.clone(), current.back.turn.clone());
+                    let last = async { (front.lock_owned().await, back.lock_owned().await) };
+                    let turns = tokio::time::timeout(LAST_CALLS, last).await.ok();
+
                     let commit: Function = api
                         .get("commitStaging")
                         .catch(&ctx)
@@ -2474,15 +2539,15 @@ impl ExtRuntime {
                         .map_err(|e| ExtError::Output(format!("invalid manifest: {e}")))?;
                     manifest.settings.normalize().map_err(ExtError::Output)?;
                     check_rules(&manifest.rules)?;
-                    Ok(manifest)
+                    Ok((manifest, current, turns))
                 }),
         )
         .await;
         let interrupted = guard.was_interrupted();
         drop(guard);
 
-        let manifest = match stage_res {
-            Ok(Ok(manifest)) => manifest,
+        let (manifest, mut current, turns) = match stage_res {
+            Ok(Ok(staged)) => staged,
             Ok(Err(_)) if interrupted => {
                 return Err(ExtError::Timeout(format!(
                     "reload timed out after {} ms",
@@ -2499,7 +2564,10 @@ impl ExtRuntime {
         };
 
         next_gen.manifest = manifest.clone();
-        *self.current.write().await = Arc::new(next_gen);
+        current.retired.store(true, Ordering::Release);
+        current.back.cancel();
+        *current = Arc::new(next_gen);
+        drop(turns);
         *self.manifest.lock().unwrap_or_else(|e| e.into_inner()) = manifest.clone();
         Ok(manifest)
     }
@@ -2563,6 +2631,17 @@ impl ExtRuntime {
         self.current.read().await.clone()
     }
 
+    /// The scripts of now, after each of their timers ran once or took too long.
+    async fn ready_generation(&self) -> Arc<Generation> {
+        loop {
+            let generation = self.active_generation().await;
+            generation.first_runs().await;
+            if !generation.retired.load(Ordering::Acquire) {
+                return generation;
+            }
+        }
+    }
+
     /// The timers of the scripts that run now. They keep to these scripts after a reload.
     pub async fn every(&self) -> Vec<Every> {
         let generation = self.active_generation().await;
@@ -2570,6 +2649,7 @@ impl ExtRuntime {
         let of = |(n, spec): (usize, &EverySpec)| Every {
             generation: generation.clone(),
             n,
+            ran: AtomicBool::new(false),
             time: Duration::from_millis(spec.ms),
         };
         times.map(of).collect()
@@ -2727,7 +2807,7 @@ impl ExtRuntime {
 
     /// What the rules of the config say about `change`.
     pub async fn judge(&self, change: &Proposal, timeout: Duration) -> Result<Verdict, ExtError> {
-        let generation = self.active_generation().await;
+        let generation = self.ready_generation().await;
         let rules = &generation.manifest.rules;
         let before = change.before.as_ref().map(RuleNote::new);
         let after = change.after.as_ref().map(RuleNote::new);
@@ -2779,7 +2859,7 @@ impl ExtRuntime {
         file: &ProposedFile,
         timeout: Duration,
     ) -> Result<Vec<String>, ExtError> {
-        let generation = self.active_generation().await;
+        let generation = self.ready_generation().await;
         let note = RuleNote::new(file);
         let found = matching(&generation.manifest.rules.checks, |query| {
             parse_query_spec(query).matches(&note.row, false)

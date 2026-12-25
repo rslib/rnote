@@ -1960,13 +1960,36 @@ async fn a_timer_ends_in_time() {
         let start = std::time::Instant::now();
         let e = every.run(time).await.unwrap_err();
         assert!(start.elapsed() < Duration::from_secs(2));
-        let line = 3 + n;
-        assert_eq!(
-            e.to_string(),
-            format!("every (__entry__.ts:{line}): it timed out after 200 ms")
-        );
+        let e = e.to_string();
+        let line = format!("every (__entry__.ts:{}): ", 3 + n);
+        assert!(e.starts_with(&line) && e.contains("timed out"), "{e}");
     }
     rt.run_command("go", "a.md", Duration::from_secs(1))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn a_timer_that_runs_out_of_time_stops_no_call_that_runs() {
+    let rt = ExtRuntime::new(Arc::new(MockHost::default()))
+        .await
+        .unwrap();
+    // The timer catches the end of its time, so it holds on until the runtime gives up on it.
+    let config = "import { command, config, Effect, every } from 'rnote';
+        export default config(function* () {
+          yield* every('5 minutes', () => Effect.uninterruptible(Effect.sleep('1 hour')));
+          yield* command('go', () => { for (let i = 0; i < 20000; i++) {} });
+        });";
+    rt.reload_config(config, None).await.unwrap();
+    let every = rt.every().await.remove(0);
+    let timer = every.run(Duration::from_millis(100));
+    let calls = async {
+        for _ in 0..200 {
+            rt.run_command("go", "a.md", Duration::from_secs(1))
+                .await
+                .unwrap();
+        }
+    };
+    let (timer, ()) = tokio::join!(timer, calls);
+    timer.unwrap_err();
 }

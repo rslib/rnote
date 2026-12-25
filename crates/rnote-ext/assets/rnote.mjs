@@ -334,27 +334,26 @@ async function restoreStates() {
   }
 }
 
-/** Saves the states that changed, and with `tell` asks the windows to draw them again. */
+/** With `tell` asks the windows to draw the states that changed. Then it saves them. */
 async function settle(native, tell) {
-  let stale = false;
-  for (const s of states) {
-    const now = SubscriptionRef.getUnsafe(s.ref);
-    if (tell && s.told !== now) {
-      s.told = now;
-      stale = true;
-    }
-    if (s.save && s.saved !== now) {
-      s.saved = now;
-      try {
-        await native().storageSet(`state:${s.save}`, now);
-      } catch (err) {
-        // The next call tries again.
-        s.saved = null;
-        throw new Error(`the state "${s.save}" was not saved: ${err?.message ?? err}`);
-      }
+  const now = states.map((s) => SubscriptionRef.getUnsafe(s.ref));
+  if (tell && states.some((s, i) => s.told !== now[i])) {
+    states.forEach((s, i) => (s.told = now[i]));
+    native().refresh();
+  }
+  let failed = null;
+  for (const [i, s] of states.entries()) {
+    if (!s.save || s.saved === now[i]) continue;
+    s.saved = now[i];
+    try {
+      await native().storageSet(`state:${s.save}`, now[i]);
+    } catch (err) {
+      // The next call tries again.
+      s.saved = null;
+      failed ??= new Error(`the state "${s.save}" was not saved: ${err?.message ?? err}`);
     }
   }
-  if (stale) native().refresh();
+  return failed;
 }
 
 /** Checks the function that a config or an extension exports and gives it back. */
@@ -584,13 +583,16 @@ const verdict = (kind) => (reason) => {
   const part = { kind, reason: ensureName(kind, reason), at: callerLine() };
   unsaid?.add(part);
   // It is kept before the stop, so nothing that the rule catches can lose it.
-  return Effect.flatMap(Verdicts, (said) =>
+  const say = Effect.flatMap(Verdicts, (said) =>
     Effect.suspend(() => {
-      unsaid?.delete(part);
       said.push(part);
       return Effect.die(new Error(`${kind}: ${part.reason}`));
     }),
   );
+  return Effect.suspend(() => {
+    unsaid?.delete(part);
+    return say;
+  });
 };
 export const ask = verdict("ask");
 export const deny = verdict("deny");
@@ -674,7 +676,7 @@ function buildManifest() {
 const withRegistry = (reg, native) =>
   Context.add(servicesOf(hostApi.window, native), Registry, reg);
 
-async function runEffect(eff, timeoutMs, { native = nativeBridge, services, tell = true } = {}) {
+async function runEffect(eff, timeoutMs, { native = nativeBridge, services, tell = true, judges } = {}) {
   services ??= withRegistry(activeRegistry, native);
   let runnable = eff.pipe(Effect.provideContext(services));
   if (typeof timeoutMs === "number" && timeoutMs > 0) {
@@ -683,7 +685,9 @@ async function runEffect(eff, timeoutMs, { native = nativeBridge, services, tell
   try {
     return await Effect.runPromise(runnable);
   } finally {
-    await settle(native, tell);
+    const failed = await settle(native, tell);
+    // What a rule says counts more than a value that was not saved.
+    if (failed && !judges) throw failed;
   }
 }
 
@@ -805,7 +809,7 @@ const hostApi = {
       const of = (kind) => out.filter((v) => v.kind === kind).map((v) => v.reason);
       return { ask: of("ask"), deny: of("deny") };
     });
-    return runEffect(eff, timeoutMs, { services: Context.empty() });
+    return runEffect(eff, timeoutMs, { services: Context.empty(), judges: true });
   },
   problems({ note, found }, timeoutMs) {
     freeze(note);
@@ -819,7 +823,7 @@ const hostApi = {
       }
       return out;
     });
-    return runEffect(eff, timeoutMs, { services: Context.empty() });
+    return runEffect(eff, timeoutMs, { services: Context.empty(), judges: true });
   },
   /** Gives what went wrong, or null. */
   runEvery(n, timeoutMs) {

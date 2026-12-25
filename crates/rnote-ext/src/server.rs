@@ -109,8 +109,6 @@ struct Shared {
     open: watch::Sender<usize>,
     next: AtomicU64,
     asks: mpsc::UnboundedSender<Ask>,
-    /// The number of the last load whose timers all ran once.
-    ticked: watch::Sender<u64>,
     stale: Notify,
 }
 
@@ -133,7 +131,6 @@ impl Server {
             open: watch::Sender::new(0),
             next: AtomicU64::new(1),
             asks,
-            ticked: watch::Sender::new(0),
             stale: Notify::new(),
         });
         let mut tasks = JoinSet::new();
@@ -463,40 +460,36 @@ impl Shared {
         self.open.send_modify(|n| *n -= 1);
     }
 
-    /// Runs each `every` of the scripts that are loaded, until the next load.
+    /// Runs each `every` of the scripts that are loaded, until the next load or a stop.
     async fn run_timers(self: Arc<Self>) {
-        let mut states = self.state.subscribe();
+        let (mut states, mut stops) = (self.state.subscribe(), self.stops.subscribe());
         let mut timers = JoinSet::new();
         let mut now = 0;
         loop {
+            // The runtime goes away before a stop, so no timer of it starts after this.
+            stops.borrow_and_update();
             let load = states.borrow_and_update().as_ref().map_or(0, |s| s.load);
             if load != now {
                 now = load;
                 timers.shutdown().await;
                 let rt = lock(&self.loaded).runtime.as_ref().map(|r| r.0.clone());
                 if let Some(rt) = rt {
-                    let (first, mut firsts) = mpsc::channel::<()>(1);
                     for every in rt.every().await {
-                        let timer = self.clone().repeat(every, first.clone());
+                        let timer = self.clone().repeat(every);
                         timers.spawn(WINDOW.scope(ALL_WINDOWS, timer));
                     }
-                    drop(first);
-                    let ticked = self.clone();
-                    timers.spawn(async move {
-                        firsts.recv().await;
-                        ticked.ticked.send_replace(load);
-                    });
                 }
             }
-            if states.changed().await.is_err() {
-                return;
+            tokio::select! {
+                _ = stops.changed() => timers.shutdown().await,
+                changed = states.changed() => if changed.is_err() {
+                    return;
+                }
             }
         }
     }
 
-    /// Drops `first` after the first run.
-    async fn repeat(self: Arc<Self>, every: Every, first: mpsc::Sender<()>) {
-        let mut first = Some(first);
+    async fn repeat(self: Arc<Self>, every: Every) {
         let mut failed = false;
         loop {
             let done = every.run(COMMAND_TIMEOUT).await;
@@ -507,19 +500,8 @@ impl Shared {
                 self.tell_all(ExtUiCommand::Notice(e.to_string()));
             }
             failed = done.is_err();
-            first.take();
             tokio::time::sleep(every.time).await;
         }
-    }
-
-    /// Lets the rules see what the timers of this load got, or that they got nothing.
-    async fn first_ticks(&self) {
-        let load = match self.state.borrow().as_ref() {
-            Some(state) if !state.manifest.every.is_empty() => state.load,
-            _ => return,
-        };
-        let mut ticked = self.ticked.subscribe();
-        let _ = tokio::time::timeout(COMMAND_TIMEOUT, ticked.wait_for(|n| *n >= load)).await;
     }
 
     async fn refresh_windows(self: Arc<Self>) {
@@ -537,9 +519,6 @@ impl Shared {
     }
 
     async fn call(&self, call: Call) -> Result<Value, ExtError> {
-        if matches!(call, Call::Judge(_)) {
-            self.first_ticks().await;
-        }
         let mut stops = self.stops.subscribe();
         let Some((rt, _)) = lock(&self.loaded).runtime.clone() else {
             return Err(ExtError::Host("no script is loaded".into()));

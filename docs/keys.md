@@ -382,7 +382,7 @@ Two states cannot have the same name.
 | When a run fails | A notice says why, once until a run works again |
 | `Ui.notice` in it | Shows in all windows of the vault |
 
-A `guard` or a `check` can read a `state` too, and it waits for the first run of each `every`.
+A `guard` or a `check` can read a `state` too, and it waits up to 10 seconds for the first runs of the timers.
 [Rules for agents](rules.md) shows one that uses a list from the web.
 
 ### Extensions
