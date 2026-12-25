@@ -244,6 +244,24 @@ fn cmd_k_lists_search_in_vault_and_toggle_right_panel() {
     assert_eq!(key("Toggle Right Panel").as_deref(), Some("Cmd+Option+\\"));
 }
 
+#[gpui_kit::test]
+fn cmd_k_shows_a_key_of_the_config_on_its_command_alone(cx: &mut TestAppContext) {
+    let set = [rnote_client::script::KeyBindingSpec {
+        key: "cmd-n".into(),
+        command: "open-graph".into(),
+        when: None,
+    }];
+    let mut list = commands(false, &[]);
+    cx.update(|cx| hint_set_keys(&mut list, &set, cx));
+    let with_key: Vec<_> = list.iter().filter(|c| c.key_hint == "Cmd+N").collect();
+    assert_eq!(with_key.len(), 1);
+    assert!(with_key[0].action.partial_eq(&crate::actions::OpenGraph));
+    let spelled = |key: &str| crate::commands::spell(key);
+    for key in ["Shift-CMD-f", "cmd-F", "super-shift-F"] {
+        assert_eq!(spelled(key), spelled("cmd-shift-f"));
+    }
+}
+
 #[test]
 fn cmd_k_lists_the_board_commands() {
     let names: Vec<String> = commands(false, &[])

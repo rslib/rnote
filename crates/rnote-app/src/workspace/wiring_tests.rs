@@ -424,6 +424,29 @@ fn escape_drops_a_template_that_waits_for_answers(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_new_note_of_a_template_takes_a_name_that_is_free_after_the_answers(cx: &mut TestAppContext) {
+    cx.executor().allow_parking();
+    let d = dir_vault(&[("A.md", "# A\n")], cx);
+    std::fs::create_dir_all(d.root.join("templates")).unwrap();
+    std::fs::write(d.root.join("templates/r.md"), "with {{?who:me}}\n").unwrap();
+    cx.update_window(d.w.into(), |_, window, cx| {
+        d.ws.update(cx, |w, cx| {
+            w.new_from_template("templates/r.md", window, cx)
+        });
+    })
+    .unwrap();
+    assert!(prompt_open(&d, cx));
+    d.vault.update(cx, |v, _| {
+        v.files = std::sync::Arc::new(v.files.with_inserted("Untitled.md"));
+    });
+    answer(&d, Some("bob"), cx);
+    // No engine runs here, so the notice shows which name the note asked for.
+    wait(&d, cx, "the name", |cx| {
+        notice(&d, cx).is_some_and(|n| n.starts_with("Cannot make Untitled 2.md"))
+    });
+}
+
+#[gpui_kit::test]
 fn the_daily_template_asks_its_prompts_before_the_note_is_made(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let d = dir_vault(&[("A.md", "# A\n")], cx);

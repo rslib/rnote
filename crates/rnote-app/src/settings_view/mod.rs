@@ -32,7 +32,7 @@ const READ_EVERY: Duration = Duration::from_secs(1);
 const SAVED_FOR: Duration = Duration::from_secs(3);
 /// A note with a button stays longer.
 const UNDO_FOR: Duration = Duration::from_secs(6);
-const DOCS: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/tree/HEAD/docs");
+pub const DOCS: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/tree/HEAD/docs");
 
 pub enum SettingsEvent {
     Close,
@@ -429,7 +429,12 @@ impl SettingsView {
         self.toast.take_if(|toast| !toast.refused);
     }
 
-    fn go_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+    #[cfg(test)]
+    pub fn page(&self) -> Page {
+        self.page
+    }
+
+    pub fn go_to(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
         self.commit_all(window, cx);
         self.page = page;
         cx.set_global(LastPage(page));

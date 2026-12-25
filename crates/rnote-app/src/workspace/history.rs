@@ -62,6 +62,13 @@ impl History {
         }
     }
 
+    pub fn can_walk(&self, id: PaneId, way: Walk) -> bool {
+        self.0.get(&id).is_some_and(|t| match way {
+            Walk::Back => !t.back.is_empty(),
+            Walk::Forward => !t.forward.is_empty(),
+        })
+    }
+
     /// Takes one step `way` in pane `id` and gives the note to show there, which
     /// counts as shown. Notes that `keep` refuses on the way are forgotten. None, with
     /// the trail as it was but for those notes and the note on screen, when nothing is

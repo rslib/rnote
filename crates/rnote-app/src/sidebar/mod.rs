@@ -8,7 +8,7 @@ pub mod tree;
 
 use std::collections::HashSet;
 
-use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
+use gpui_kit::component::input::{Escape, Input, InputEvent, InputState, Undo};
 use gpui_kit::component::menu::ContextMenuExt;
 use gpui_kit::component::tooltip::Tooltip;
 
@@ -22,9 +22,10 @@ use gpui_kit::{
 };
 
 use crate::actions::{
-    OpenVault, TREE, ToggleSettings, TreeDelete, TreeDown, TreeLeft, TreeRename, TreeRight,
-    TreeToggle, TreeUndo, TreeUp,
+    OpenVault, ToggleSettings, TreeDelete, TreeDown, TreeLeft, TreeRename, TreeRight, TreeToggle,
+    TreeUndo, TreeUp,
 };
+use crate::commands::TREE;
 use crate::smoke;
 use crate::style::{
     AGENT_DOT, BADGE, BADGE_GAP, BADGES_W, FOOT_H, HEADER_H, MEDIUM, RECENT_GAP, RECENT_PAD_Y,
@@ -157,16 +158,34 @@ impl Sidebar {
     /// Shows `folder` in the Files tree: unfolds it and the folders above it, selects its
     /// row, scrolls to it and gives the tree the keyboard.
     pub fn reveal(&mut self, folder: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.reveal_row(folder, folder, window, cx);
+    }
+
+    /// Selects the row at `path` with the folders to `folder` open.
+    fn reveal_row(
+        &mut self,
+        path: &str,
+        folder: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.view = View::Files;
-        self.vault
-            .update(cx, |v, cx| v.open_folders(tree::folders_to(folder), cx));
+        self.open_to(folder, cx);
         self.workspace.update(cx, |w, _| w.focus_note = false);
-        self.sync_rows(cx);
-        if let Some(ix) = self.index_of(folder) {
+        if let Some(ix) = self.index_of(path) {
             self.select(ix, cx);
         }
         window.focus(&self.focus, cx);
         cx.notify();
+    }
+
+    /// Opens `folder` and those above it.
+    fn open_to(&mut self, folder: &str, cx: &mut Context<Self>) {
+        if !folder.is_empty() {
+            self.vault
+                .update(cx, |v, cx| v.open_folders(tree::folders_to(folder), cx));
+        }
+        self.sync_rows(cx);
     }
 
     fn selected_row(&self) -> Option<&Row> {
@@ -265,6 +284,28 @@ impl Sidebar {
         self.vault.update(cx, |v, cx| v.undo_rename(cx));
     }
 
+    /// The file whose name is in a field.
+    #[cfg(test)]
+    pub fn renames(&self) -> Option<&str> {
+        self.renaming.as_ref().map(|r| r.path.as_str())
+    }
+
+    /// True when the file at `path` has a row. The folders above it open.
+    pub fn finds_row(&mut self, path: &str, cx: &mut Context<Self>) -> bool {
+        self.renaming = None;
+        self.open_to(tree::parent(path), cx);
+        self.index_of(path).is_some()
+    }
+
+    /// Shows the row of the file at `path` with its name in a field.
+    pub fn rename(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.renaming = None;
+        self.reveal_row(path, tree::parent(path), window, cx);
+        if self.selected.as_deref() == Some(path) {
+            self.on_rename(&TreeRename, window, cx);
+        }
+    }
+
     fn on_rename(&mut self, _: &TreeRename, window: &mut Window, cx: &mut Context<Self>) {
         // The input's Enter passes on to this binding before it reports PressEnter.
         if self.renaming.is_some() {
@@ -328,21 +369,26 @@ impl Sidebar {
         let Some(row) = self.selected_row().cloned() else {
             return;
         };
-        if row.kind != RowKind::Note {
+        if row.kind == RowKind::Note {
+            self.ask_delete(&row.path, window, cx);
+        }
+    }
+
+    /// Deletes the file at `path` when the user says so.
+    pub fn ask_delete(&mut self, path: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.vault.update(cx, |v, cx| v.may_delete(path, cx)) {
             return;
         }
-        if !self.vault.update(cx, |v, cx| v.may_delete(&row.path, cx)) {
-            return;
-        }
+        let (path, name) = (path.to_string(), tree::title(path).to_string());
         // The note the user is asked about: its hash is known before the prompt
         // shows, so a note put at its path meanwhile stays.
-        let base = self.vault.read(cx).hash_of(&row.path);
+        let base = self.vault.read(cx).hash_of(&path);
         cx.spawn_in(window, async move |this, cx| {
             let base = base.await;
             if base.is_none() {
                 this.update(cx, |this, cx| {
                     this.vault
-                        .update(cx, |v, cx| v.delete_note(&row.path, None, cx));
+                        .update(cx, |v, cx| v.delete_note(&path, None, cx));
                 })
                 .ok();
                 return;
@@ -350,7 +396,7 @@ impl Sidebar {
             let Ok(answer) = this.update_in(cx, |_, window, cx| {
                 window.prompt(
                     PromptLevel::Warning,
-                    &format!("Delete {}?", row.name),
+                    &format!("Delete {name}?"),
                     Some("History keeps a copy of text files under 10 MB."),
                     &["Delete", "Cancel"],
                     cx,
@@ -361,7 +407,7 @@ impl Sidebar {
             if answer.await == Ok(0) {
                 this.update(cx, |this, cx| {
                     this.vault
-                        .update(cx, |v, cx| v.delete_note(&row.path, base, cx));
+                        .update(cx, |v, cx| v.delete_note(&path, base, cx));
                 })
                 .ok();
             }
@@ -1012,6 +1058,16 @@ impl Render for Sidebar {
             .on_action(cx.listener(Self::on_rename))
             .on_action(cx.listener(Self::on_delete))
             .on_action(cx.listener(Self::on_undo))
+            .when(
+                self.focus.is_focused(window) && self.vault.read(cx).can_undo_rename(),
+                |d| {
+                    d.on_action(
+                        cx.listener(|this, _: &Undo, window, cx| {
+                            this.on_undo(&TreeUndo, window, cx)
+                        }),
+                    )
+                },
+            )
             .w(px(SIDEBAR_W))
             .flex_none()
             .h_full()

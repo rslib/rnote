@@ -1,0 +1,148 @@
+use std::collections::HashSet;
+
+use gpui_kit::TestAppContext;
+
+use super::*;
+
+#[gpui_kit::test]
+fn no_key_runs_two_commands_in_one_place(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        crate::actions::bind_keys(cx);
+        let keys = bindings(cx);
+        assert_eq!(
+            keys.len(),
+            COMMANDS.iter().map(|row| row.keys.len()).sum::<usize>(),
+            "each key and context parses"
+        );
+        let text = |b: &KeyBinding| {
+            let strokes = b
+                .keystrokes()
+                .iter()
+                .map(|key| key.unparse(cx.platform_info().os));
+            strokes.collect::<Vec<_>>().join(" ")
+        };
+        let mut seen = HashSet::new();
+        for key in &keys {
+            let context = key.predicate().map(|p| p.to_string());
+            assert!(
+                seen.insert((text(key), context.clone())),
+                "{} runs two commands in {context:?}",
+                text(key)
+            );
+            // The tree has its own undo and rename keys, and its keyboard is not in a note.
+            if context.is_some() {
+                assert!(
+                    context.as_deref() == Some(TREE) || !seen.contains(&(text(key), None)),
+                    "{} in {context:?} hides a key of the window",
+                    text(key)
+                );
+            }
+        }
+    });
+}
+
+#[test]
+fn each_script_name_is_of_one_command() {
+    let names: Vec<_> = COMMANDS.iter().filter_map(|row| row.script).collect();
+    let once: HashSet<_> = names.iter().collect();
+    assert_eq!(names.len(), once.len());
+    assert!(
+        by_script_name("split-right")
+            .unwrap()
+            .partial_eq(&SplitRight)
+    );
+    assert!(by_script_name("stamp").is_none());
+}
+
+#[test]
+fn a_key_has_words() {
+    assert_eq!(spell("cmd-alt-\\"), "Cmd+Option+\\");
+    assert_eq!(spell("cmd-enter"), "Cmd+Return");
+    assert_eq!(spell("ctrl--"), "Ctrl+-");
+    assert_eq!(spell("up"), "Up");
+    #[cfg(target_os = "macos")]
+    assert_eq!(spell("secondary-shift-n"), "Cmd+Shift+N");
+}
+
+#[cfg(target_os = "macos")]
+mod docs {
+    use std::collections::BTreeSet;
+
+    use super::*;
+
+    const DOCS: &str = include_str!("../../../../docs/keys.md");
+
+    /// The keys that the note reads itself, in `on_key` and `handle_key`.
+    const RAW: [&str; 10] = [
+        "Cmd+Left",
+        "Cmd+Right",
+        "Cmd+Up",
+        "Cmd+Down",
+        "Cmd+Backspace",
+        "Cmd+Option+[",
+        "Cmd+Option+]",
+        "Cmd+G",
+        "Cmd+Shift+G",
+        // The finder lists it, and the page says what it opens.
+        "Cmd+K",
+    ];
+
+    /// The keys in the first column of the first table under `heading`.
+    fn keys_under(heading: &str) -> BTreeSet<String> {
+        let page = DOCS.split(&format!("\n## {heading}\n")).nth(1).unwrap();
+        let rows = page.lines().skip_while(|line| !line.starts_with('|'));
+        let rows = rows.take_while(|line| line.starts_with('|')).skip(2);
+        let mut keys = BTreeSet::new();
+        for row in rows {
+            let cell = row.trim_start_matches("| ").split(" | ").next().unwrap();
+            for part in cell.split(" or ").flat_map(|part| part.split(", ")) {
+                match part.split_once(" to ") {
+                    Some(("Cmd+1", "Cmd+8")) => {
+                        keys.extend((1..=8).map(|n| format!("Cmd+{n}")));
+                    }
+                    _ => {
+                        keys.insert(part.trim().to_string());
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+    fn keys_of(context: Option<&str>) -> BTreeSet<String> {
+        let rows = COMMANDS.iter().filter(|row| row.context == context);
+        rows.flat_map(|row| row.keys)
+            .map(|key| spell(key))
+            .collect()
+    }
+
+    #[test]
+    fn the_page_and_the_list_have_the_same_keys() {
+        for (heading, context) in [
+            ("Anywhere in the window", None),
+            ("In a note", Some(EDITOR_CONTEXT)),
+            ("In the Files tree", Some(TREE)),
+        ] {
+            let (page, list) = (keys_under(heading), keys_of(context));
+            let missing: Vec<_> = list.difference(&page).collect();
+            assert!(missing.is_empty(), "not under {heading:?}: {missing:?}");
+            let is_key = |key: &&String| key.starts_with("Cmd+") || key.starts_with("Ctrl+");
+            let extra = page.difference(&list).filter(is_key);
+            let extra: Vec<_> = extra.filter(|key| !RAW.contains(&key.as_str())).collect();
+            assert!(
+                extra.is_empty(),
+                "under {heading:?} with no command: {extra:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_page_names_each_item_of_the_menu_bar() {
+        let page = DOCS.split("\n## The menu bar\n").nth(1).unwrap();
+        let page = page.split("\n## ").next().unwrap();
+        for place in COMMANDS.iter().filter_map(|row| row.menu) {
+            let title = place.sub.unwrap_or(place.title).trim_end_matches("...");
+            assert!(page.contains(title), "{title} is not on the page");
+        }
+    }
+}

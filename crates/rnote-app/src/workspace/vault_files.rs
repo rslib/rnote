@@ -474,7 +474,7 @@ pub fn template_files(root: &Path, cfg: &VaultConfig) -> Vec<String> {
             };
             match e.file_type() {
                 Ok(t) if t.is_dir() => stack.push(rel),
-                Ok(t) if t.is_file() => out.push(rel),
+                Ok(t) if t.is_file() && crate::vault::is_template_path(&rel) => out.push(rel),
                 _ => {}
             }
         }
@@ -862,12 +862,14 @@ mod tests {
     }
 
     #[test]
-    fn templates_of_any_type_list_without_hidden_files() {
+    fn templates_are_the_files_of_plain_text_that_are_not_hidden() {
         let d = tempfile::tempdir().unwrap();
         let t = d.path().join("templates");
         std::fs::create_dir_all(t.join("sub")).unwrap();
         std::fs::create_dir_all(t.join(".git")).unwrap();
-        for f in ["a.md", "b.typ", "c.tex", "sub/d.py", ".hidden", ".git/x"] {
+        for f in [
+            "a.md", "b.typ", "c.tex", "sub/d.py", ".hidden", ".git/x", "e.md.enc", "f.rboard",
+        ] {
             std::fs::write(t.join(f), "").unwrap();
         }
         assert_eq!(

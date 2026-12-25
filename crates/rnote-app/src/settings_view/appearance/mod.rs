@@ -582,6 +582,13 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// True when an undo is for the theme and not for a field or an open popup.
+    pub(super) fn takes_undo(&self, window: &Window, cx: &App) -> bool {
+        self.look.popup.is_none()
+            && !self.typing(window, cx)
+            && self.items.iter().any(Item::is_theme)
+    }
+
     /// True when the page took the key.
     pub(super) fn theme_key(
         &mut self,
@@ -592,9 +599,7 @@ impl SettingsView {
         let (key, mods) = (ev.keystroke.key.as_str(), ev.keystroke.modifiers);
         let is_command = mods.secondary(cx) || mods.control || mods.alt;
         if key == "z" && mods.secondary(cx) && !mods.shift && !mods.alt {
-            let can = self.look.popup.is_none()
-                && !self.typing(window, cx)
-                && self.items.iter().any(Item::is_theme);
+            let can = self.takes_undo(window, cx);
             if can {
                 self.undo(window, cx);
             }

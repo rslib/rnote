@@ -75,11 +75,13 @@ fn commands() -> Vec<Command> {
         Command {
             name: "Split right".into(),
             key_hint: "Cmd+\\".into(),
+            words: "".into(),
             action: Box::new(SplitRight),
         },
         Command {
             name: "New note".into(),
             key_hint: "Cmd+N".into(),
+            words: "".into(),
             action: Box::new(NewNote),
         },
     ]

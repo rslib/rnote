@@ -663,7 +663,11 @@ fn recent_entry(record: &ChangeRecord) -> Option<recent::Entry> {
     Some(row)
 }
 
-/// The file of `files` that a wiki link `target` goes to, as the engine resolves it.
+/// True for a file of plain text, which a template is.
+pub(crate) fn is_template_path(path: &str) -> bool {
+    !is_binary_path(path) && !rnote_core::is_sealed_path(path) && !rnote_core::is_board_path(path)
+}
+
 /// True for known binary file extensions that should not be read into the text editor.
 pub(crate) fn is_binary_path(path: &str) -> bool {
     let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
@@ -698,6 +702,7 @@ pub(crate) fn is_binary_path(path: &str) -> bool {
     )
 }
 
+/// The file of `files` that a wiki link `target` goes to, as the engine resolves it.
 pub fn resolve_in(files: &Paths, target: &str) -> Option<String> {
     let key = rnote_core::link_key(target);
     if key.is_empty() {
@@ -1010,9 +1015,12 @@ impl Vault {
             .last_note
             .clone()
             .filter(|p| self.files.contains(p) && !is_binary_path(p));
-        last.or_else(|| {
-            tree::first_note(&self.files, &self.config.attachments_dir).map(str::to_string)
-        })
+        last.or_else(|| self.first_plain_note())
+    }
+
+    /// The first note of the tree that is not secret.
+    pub fn first_plain_note(&self) -> Option<String> {
+        tree::first_note(&self.files, &self.config.attachments_dir).map(str::to_string)
     }
 
     /// Lists the vault. Before the replay baseline is known it waits: a move between
@@ -2116,6 +2124,16 @@ impl Vault {
         }
         self.persist(cx);
         cx.notify();
+    }
+
+    pub fn can_undo_rename(&self) -> bool {
+        self.undo.is_some()
+    }
+
+    #[cfg(test)]
+    pub fn renamed(&mut self, to: &str) {
+        let to = to.to_string();
+        self.undo = Some(RenameUndo { group: 1, to });
     }
 
     /// Cmd+Z in the tree: rolls back the last rename, with its link updates.

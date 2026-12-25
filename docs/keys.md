@@ -6,7 +6,8 @@ page-type: reference
 
 Every key and click that the rnote app binds, as of piece 2.
 The keys are the macOS ones.
-The code that binds them is `crates/rnote-app/src/actions.rs`, the editor's `on_key` and `handle_key` in `crates/rnote-app/src/editor/keys.rs`, `crates/rnote-app/src/finder/mod.rs` and `crates/rnote-app/src/pdf_view.rs`.
+The list of commands in `crates/rnote-app/src/commands.rs` has their keys and their places in the menus.
+The other keys are in `on_key` and `handle_key` of `crates/rnote-app/src/editor/keys.rs`, `crates/rnote-app/src/finder/mod.rs` and `crates/rnote-app/src/pdf_view.rs`.
 
 ## From a terminal
 
@@ -40,8 +41,10 @@ To open a vault folder named `ctl`, run `rnote ./ctl`.
 | Cmd+Option+G | Open Graph View: the notes of the vault and their links, in a tab |
 | Cmd+N | Make a new note, `Untitled.md` |
 | Cmd+K, New secret note | [Make a secret note](secret-notes.md) when enabled. Use Tab to move, Enter to submit and Escape to cancel. |
+| Cmd+Shift+N | Open the vault in a new window |
 | Cmd+O | Open a vault folder |
 | Cmd+W | Close the tab (also click `×`, middle-click, or right-click a tab for Close / Close others / Close to the left / Close to the right / Close all) |
+| Cmd+Shift+W | Close the window after its edits save |
 | Cmd+\ | Split the pane to the right |
 | Cmd+Shift+\ | Split the pane down |
 | Escape | Close the sidebar when it shows over the note |
@@ -54,6 +57,13 @@ To open a vault folder named `ctl`, run `rnote ./ctl`.
 | Cmd+[ or the mouse back button | Show the note the pane showed before |
 | Cmd+] or the mouse forward button | Show the note the pane showed after |
 | Cmd+, or the cog at the foot of the sidebar | Open and close the [settings](#the-settings) |
+| Cmd++ or Cmd+= | Make the text of notes 1 px bigger until you quit |
+| Cmd+- | Make the text of notes 1 px smaller until you quit |
+| Cmd+0 | Give the text of notes its size from the settings again |
+| Cmd+M | Minimize the window |
+| Ctrl+Cmd+F | Enter or leave full screen |
+| Cmd+H | Hide rnote |
+| Cmd+Option+H | Hide the other apps |
 | Cmd+K, Open Config | Open `.rnote/config.ts` in the system editor, made first when it is not there |
 | Cmd+Q | Quit after the open edits save |
 
@@ -79,6 +89,33 @@ When there is no room to stack them, the pane with the focus fills the window, a
 The window keeps the side by side panes, so they come back when it gets wider.
 A split shows the same note in both panes.
 The copy in the new pane is a preview tab with an italic title, and the next note you open in that pane takes its place.
+
+## The menu bar
+
+Only macOS has the menu bar.
+Each item shows its key, also a key from `key(...)` in `.rnote/config.ts`.
+An item is gray while it has nothing to do, such as Redo with nothing to redo.
+Edit works on what has the keyboard: a note, a field, a board, a PDF, the file tree or the settings.
+Format works on a note alone.
+
+| Menu | Items |
+|---|---|
+| rnote | About rnote, Settings, Open Configuration, Services, Hide rnote, Hide Others, Show All, Quit rnote |
+| File, to make | New Note, New Secret Note, New Board, New from Template, Today's Note |
+| File, to open and close | New Window, Open Vault, Open Recent Vault, Close Tab, Close Window |
+| File, on the open file | Rename, Move To, Show in Finder, Delete |
+| Edit | Undo, Redo, Cut, Copy, Paste, Paste as Plain Text, Select All, Find in Note, Find in All Notes |
+| Format | Bold, Italic, Strikethrough, Highlight, Code, Link, Heading, List, Task, Quote, Insert Table, Insert Block, Make Part Secret |
+| View | Show Sidebar, Show Right Panel, Show Markdown Source, Commands, Graph, Tasks, Note History, Back, Forward, Split Right, Split Down, Bigger Text, Smaller Text, Actual Size, Lock Secret Notes, Enter Full Screen |
+| Window | Minimize, Zoom, Next Tab, Previous Tab, Bring All to Front and the open windows |
+| Help | rnote Help, Keyboard Shortcuts, What's New, Report a Problem |
+
+New from Template makes a note in the root of the vault.
+A new window shows the same vault, and never opens a secret note by itself.
+Move To takes a folder of the vault, and links to the note follow.
+Delete asks first.
+History keeps a copy of text files under 10 MB, but the Trash of macOS gets nothing.
+Heading, List and Quote change each line of the selection, but not code.
 
 ## In a note
 
@@ -108,6 +145,7 @@ The copy in the new pane is a preview tab with an italic title, and the next not
 | Cmd+Option+] | Unfold the heading section at the caret |
 | Cmd+A | Select the whole note |
 | Cmd+C, Cmd+X, Cmd+V | Copy, cut and paste |
+| Cmd+Shift+V | Paste only the text, with no file or image |
 | Cmd+Z | Undo |
 | Cmd+Shift+Z | Redo |
 | Cmd+F | Open find in the note |
@@ -351,7 +389,7 @@ export default config(function* () {
     const ui = yield* Ui;
     yield* ui.notice("Hello");
   });
-  yield* key("cmd-alt-h", "ext:hello");
+  yield* key("cmd-alt-y", "ext:hello");
 });
 ```
 
@@ -683,7 +721,7 @@ When a window cannot open, the first window that opens says so.
 
 ## In the graph
 
-"Open Graph View" in Cmd+K or the View menu opens the graph as a tab.
+"Open Graph View" in Cmd+K or Graph in the View menu opens the graph as a tab.
 The Graph tab of the right panel shows the note and up to 10 notes one link away, and a click on one of them opens it.
 
 | Key or click | Action |

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
+use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState, Search};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -1771,6 +1771,7 @@ impl Render for PdfView {
             .track_focus(&self.focus)
             .key_context("Pdf")
             .on_key_down(cx.listener(Self::on_key))
+            .on_action(cx.listener(|this, _: &Search, window, cx| this.open_find(window, cx)))
             .font_family(window_font(cx))
             .text_size(px(p.sizes.ui_size))
             .text_color(fill(p.text))
@@ -2405,6 +2406,16 @@ mod tests {
     fn keys(keys: &str, cx: &mut VisualTestContext) {
         cx.simulate_keystrokes(keys);
         draw(cx);
+    }
+
+    #[gpui_kit::test]
+    fn the_edit_menu_finds_in_the_pdf(cx: &mut TestAppContext) {
+        let (_dir, path) = pdf_on_disk();
+        let (view, _log, cx) = open_logged(path, cx);
+        cx.dispatch_action(Search);
+        draw(cx);
+        assert_eq!(find_label(&view, cx).as_deref(), Some(""));
+        assert!(!view_focused(&view, cx), "the find field has the keyboard");
     }
 
     #[gpui_kit::test]

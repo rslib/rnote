@@ -1802,6 +1802,34 @@ fn a_resize_and_a_delete_are_undo_steps(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_edit_menu_undoes_and_pastes_on_the_board(cx: &mut TestAppContext) {
+    let (view, cx, log) = open(THREE, cx);
+    pick(&view, "a", cx);
+    let can = |cx: &mut VisualTestContext| {
+        draw(cx);
+        cx.update(|window, cx| {
+            (
+                window.is_action_available(&Undo, cx),
+                window.is_action_available(&Redo, cx),
+            )
+        })
+    };
+    assert_eq!(can(cx), (false, false));
+    view.update(cx, |v, cx| v.apply_style(StyleEdit::Roughness(1), cx));
+    assert_eq!(can(cx), (true, false));
+    cx.dispatch_action(Undo);
+    assert_eq!(can(cx), (false, true));
+    cx.dispatch_action(Redo);
+    assert_eq!(can(cx), (true, false));
+
+    let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, vec![1]);
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_image(&image));
+    cx.dispatch_action(Paste);
+    let pasted = |e: &BoardViewEvent| matches!(e, BoardViewEvent::PasteImage { .. });
+    assert_eq!(log.borrow().iter().filter(|e| pasted(e)).count(), 1);
+}
+
+#[gpui_kit::test]
 fn undo_keeps_64_steps_and_a_disk_reload_clears_them(cx: &mut TestAppContext) {
     let (view, cx, _) = open(THREE, cx);
     pick(&view, "a", cx);

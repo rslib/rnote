@@ -362,6 +362,14 @@ impl Editor {
         self.undo.last()
     }
 
+    pub fn can_undo(&self) -> bool {
+        self.open.is_some() || !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
     pub fn undo(&mut self) -> bool {
         self.commit();
         let Some(tx) = self.undo.pop() else {

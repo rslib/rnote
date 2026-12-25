@@ -31,7 +31,7 @@ fn a_changed_or_deleted_check_forgets_the_main_password() {
 
 use crate::shell::Shell;
 use crate::workspace::windows::{draw, setup_at, window_at};
-use gpui_kit::{TestAppContext, WindowHandle};
+use gpui_kit::{Action, TestAppContext, WindowHandle};
 const NOTE: &str = "Diary.md.enc";
 
 fn desk(cx: &mut TestAppContext) -> (tempfile::TempDir, WindowHandle<Shell>, Entity<Workspace>) {
@@ -1393,4 +1393,65 @@ fn password_write_drops_agent_cards_and_grants(cx: &mut TestAppContext) {
     let vcx = &mut gpui_kit::VisualTestContext::from_window(win.into(), cx);
     assert!(vcx.debug_bounds("secret-allow").is_none());
     assert!(vcx.debug_bounds("secret-unlock").is_none());
+}
+
+#[gpui_kit::test]
+fn a_hidden_password_never_reaches_the_clipboard(cx: &mut TestAppContext) {
+    use gpui_kit::component::input::{Copy, Cut, SelectAll};
+    let (_dir, win, ws) = desk(cx);
+    cx.update(crate::actions::bind_keys);
+    let input = ws.read_with(cx, |w, _| {
+        w.secrets.prompts.values().next().unwrap().input.clone()
+    });
+    // The user can put a password that shows in a password manager.
+    for (masked, want) in [(true, "before"), (false, "first")] {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
+        win.update(cx, |_, window, cx| {
+            input.update(cx, |i, cx| {
+                i.set_masked(masked, window, cx);
+                i.set_value("first", window, cx);
+                i.focus(window, cx);
+            })
+        })
+        .unwrap();
+        draw(win, cx);
+        cx.simulate_keystrokes(win.into(), "secondary-a secondary-c secondary-x");
+        for action in [
+            SelectAll.boxed_clone(),
+            Copy.boxed_clone(),
+            Cut.boxed_clone(),
+        ] {
+            win.update(cx, |_, window, cx| window.dispatch_action(action, cx))
+                .unwrap();
+            cx.run_until_parked();
+        }
+        let clip = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(clip.as_deref(), Some(want), "masked: {masked}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_new_window_shows_no_open_secret_note(cx: &mut TestAppContext) {
+    let (_dir, win, ws) = desk(cx);
+    let vault = ws.read_with(cx, |w, _| w.vault.clone());
+    vault.update(cx, |v, _| {
+        v.files = std::sync::Arc::new(["A.md", NOTE].iter().collect());
+        v.state.last_note = Some(NOTE.into());
+    });
+    opened(win, &ws, cx);
+    win.update(cx, |_, window, cx| {
+        window.dispatch_action(Box::new(crate::actions::NewWindow), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let new = vault.read_with(cx, |v, _| v.windows().find(|w| *w != ws));
+    let new = new.unwrap();
+    for other in cx.read(|cx| cx.windows()) {
+        draw(other, cx);
+    }
+    new.read_with(cx, |w, _| {
+        assert_eq!(w.current(), Some("A.md"));
+        assert!(w.secrets.open.is_empty());
+    });
+    assert!(ws.read_with(cx, |w, _| w.is_unlocked(NOTE)));
 }
