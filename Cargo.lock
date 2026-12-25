@@ -7401,6 +7401,7 @@ dependencies = [
 name = "rnote-app"
 version = "0.1.0"
 dependencies = [
+ "age",
  "caseless",
  "dhat",
  "gpui-fast-apple",
@@ -7408,11 +7409,16 @@ dependencies = [
  "image",
  "libc",
  "nucleo",
+ "objc2 0.6.5",
+ "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
+ "rand 0.9.5",
  "rnote-client",
  "rnote-core",
  "rnote-editor",
  "rnote-ext",
  "rnote-pdf",
+ "rnote-seal",
  "serde",
  "serde_json",
  "tempfile",

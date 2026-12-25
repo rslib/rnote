@@ -694,6 +694,9 @@ impl Shell {
         });
         // A Cmd that goes up in another app never reaches this window.
         let active = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.with_workspace(cx, Workspace::secret_focus);
+            }
             if !window.is_window_active()
                 && let Some(ws) = this.workspace().cloned()
             {
@@ -708,6 +711,7 @@ impl Shell {
             let Some(shell) = me.upgrade() else {
                 return true;
             };
+            shell.update(cx, |s, cx| s.with_workspace(cx, Workspace::lock));
             if !shell.read(cx).has_drafts(cx) {
                 save_closing(&shell, cx);
                 return true;
@@ -1925,8 +1929,15 @@ impl Render for Shell {
                 this.with_workspace(cx, |w, cx| w.run_ext_command(a.0.clone(), cx));
                 this.restore_focus(window, cx);
             }))
+            .capture_any_mouse_down(
+                cx.listener(|this, _, _, cx| this.with_workspace(cx, Workspace::secret_input)),
+            )
+            .on_scroll(
+                cx.listener(|this, _, _, cx| this.with_workspace(cx, Workspace::secret_input)),
+            )
             .capture_key_down(
                 cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                    this.with_workspace(cx, Workspace::secret_input);
                     if ev.keystroke.key != "escape" {
                         return;
                     }

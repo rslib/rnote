@@ -536,6 +536,7 @@ pub enum NoteBody {
     Loading,
     /// The text and its hash on disk.
     Text(SharedString, SharedString),
+    Sealed(SharedString, SharedString),
     /// The note holds bytes that are not valid UTF-8: shown read-only, never saved.
     Lossy(SharedString),
     Gone,
@@ -1623,6 +1624,16 @@ impl Vault {
             return;
         };
         let body = match r {
+            Ok(n) if rnote_core::is_sealed_path(path) => {
+                if to_editors {
+                    cx.emit(VaultEvent::Disk {
+                        path: path.to_string(),
+                        text: n.text.clone(),
+                        hash: n.hash.clone(),
+                    });
+                }
+                NoteBody::Sealed(n.text.into(), n.hash.into())
+            }
             Ok(n) => {
                 let (body, text) = read_body(n);
                 if to_editors && let Some((text, hash)) = text {
@@ -1709,6 +1720,12 @@ impl Vault {
         let hash = text_hash(&text);
         self.peeked.retain(|p| p != path);
         let (text, hash): (SharedString, SharedString) = (text.into(), hash.into());
+        if rnote_core::is_sealed_path(path) {
+            self.notes
+                .insert(path.to_string(), NoteBody::Sealed(text, hash));
+            self.content_rev += 1;
+            return;
+        }
         self.texts.keep(&hash, &text);
         self.notes
             .insert(path.to_string(), NoteBody::Text(text, hash));
@@ -1943,7 +1960,7 @@ impl Vault {
     /// `None` when it cannot be read.
     pub fn hash_of(&self, path: &str) -> impl Future<Output = Option<String>> + use<> {
         let known = match self.notes.get(path) {
-            Some(NoteBody::Text(_, h)) => Some(h.to_string()),
+            Some(NoteBody::Text(_, h) | NoteBody::Sealed(_, h)) => Some(h.to_string()),
             _ => None,
         };
         let read = known.is_none().then(|| {

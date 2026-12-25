@@ -4401,3 +4401,41 @@ fn the_checks_of_the_config_tell_the_owner_what_is_wrong(cx: &mut TestAppContext
         said(cx).is_empty()
     });
 }
+
+#[gpui_kit::test]
+fn secret_typing_and_lock_send_only_armor_with_the_original_password(cx: &mut TestAppContext) {
+    let path = "Diary.md.enc";
+    let d = dir_vault(&[], cx);
+    let pass = rnote_seal::SecretString::from("first");
+    let armor = crate::secret::seal("Body", &pass).unwrap();
+    let file = d.root.join(path);
+    std::fs::write(&file, &armor).unwrap();
+    let hash = text_hash(&armor);
+    d.vault.update(cx, |v, _| {
+        v.notes.insert(
+            path.into(),
+            NoteBody::Sealed(armor.into(), hash.clone().into()),
+        );
+    });
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| w.open_note(path, cx));
+    draw(d.w, cx);
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    vcx.simulate_input("first");
+    vcx.simulate_keystrokes("enter");
+    draw(d.w, cx);
+    crate::secret::MainPassword::setup(&d.root, "other".into()).unwrap();
+    VisualTestContext::from_window(d.w.into(), cx).simulate_input("Typed ");
+    assert!(d.ws.read_with(cx, |w, cx| w.has_drafts(cx)));
+    d.ws.update(cx, |w, cx| w.flush_all(cx));
+    wait(&d, cx, "secret save", |cx| {
+        d.ws.read_with(cx, |w, cx| !w.has_drafts(cx))
+    });
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(text_hash(&written) != hash);
+    d.vault.read_with(cx,|v,_|{
+        assert!(matches!(v.notes.get(path),Some(NoteBody::Sealed(t,h)) if **t==written && **h==text_hash(&written)));
+    });
+    assert!(rnote_seal::open(&written, &pass).is_ok_and(|t| *t == "Typed Body"));
+    assert!(d.vault.read_with(cx, |v, _| v.carets.is_empty()));
+}

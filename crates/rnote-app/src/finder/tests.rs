@@ -453,3 +453,24 @@ fn a_pdf_found_by_its_name_is_not_read_for_a_preview(cx: &mut TestAppContext) {
     let shown = view.read_with(cx, |f, _| f.preview.as_ref().map(|p| p.path.clone()));
     assert_eq!(shown.as_deref(), Some("papers/foo.pdf"));
 }
+
+#[gpui_kit::test]
+fn a_secret_note_found_by_its_name_is_not_read_for_a_preview(cx: &mut TestAppContext) {
+    let fake = Rc::new(Fake::default());
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        cx.set_global(Look {
+            config: ThemeConfig::default(),
+            dark_window: false,
+            palette: Palette::LIGHT,
+        });
+    });
+    let call = fake.call();
+    let paths = Arc::new(["diary.md.EnC"].iter().collect());
+    let (view, cx) =
+        cx.add_window_view(|window, cx| Finder::new(paths, Vec::new(), call, window, cx));
+    draw(cx);
+    assert!(fake.reads.borrow().is_empty(), "{:?}", fake.reads);
+    let shown = view.read_with(cx, |f, _| f.preview.as_ref().map(|p| p.path.clone()));
+    assert_eq!(shown.as_deref(), Some("diary.md.EnC"));
+}

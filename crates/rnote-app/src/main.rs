@@ -21,6 +21,7 @@ mod paths;
 mod pdf_view;
 mod peek;
 mod rules_check;
+pub mod secret;
 mod shell;
 mod shot;
 mod sidebar;

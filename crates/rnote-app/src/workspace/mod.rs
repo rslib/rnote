@@ -8,6 +8,7 @@ mod history;
 pub mod layout;
 mod papers;
 mod scripts;
+mod secret;
 pub(crate) mod vault_files;
 #[cfg(test)]
 pub(crate) mod windows;
@@ -262,6 +263,7 @@ struct PropEdit {
 /// One window's panes on a vault. Each window has its own layout; the vault's main
 /// window saves its layout for the next start.
 pub struct Workspace {
+    secrets: secret::Keys,
     vault: Entity<Vault>,
     id: EntityId,
     focus: gpui_kit::FocusHandle,
@@ -738,6 +740,7 @@ impl Workspace {
             }
         });
         let mut ws = Workspace {
+            secrets: secret::Keys::default(),
             vault,
             id: cx.entity_id(),
             focus: cx.focus_handle(),
@@ -1019,6 +1022,7 @@ impl Workspace {
     /// Saves the vault's state after a change of this window's layout; the layout
     /// itself only from the main window.
     fn layout_changed(&mut self, cx: &mut Context<Self>) {
+        self.sweep_secrets(cx);
         self.show_to_scripts();
         // The editor under a card may leave the screen with no word of it.
         self.drop_peek(cx);
@@ -1080,6 +1084,9 @@ impl Workspace {
                     self.show_to_scripts();
                     cx.notify();
                 }
+            }
+            VaultEvent::Disk { path, text, hash } if rnote_core::is_sealed_path(path) => {
+                self.secret_disk(path, text, hash, cx)
             }
             VaultEvent::Disk { path, text, hash } => self.follow_disk(path, text, hash, cx),
             VaultEvent::Changed(paths) => {
@@ -4073,6 +4080,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match ev {
+            EditorEvent::SecretSave => {}
             // A draft of a deleted note has nowhere to go.
             EditorEvent::SaveRequested { .. } if self.ed_of(&view).is_some_and(|ed| ed.orphan) => {
                 view.update(cx, |e, cx| e.save_gone(cx));
@@ -4338,6 +4346,7 @@ impl Workspace {
 
     /// Sends every unsaved edit now, open tabs and closed ones.
     pub fn flush_all(&mut self, cx: &mut Context<Self>) {
+        self.lock(cx);
         for ed in self.eds.open.values().chain(&self.eds.retiring) {
             ed.view.update(cx, |e, cx| e.flush(cx));
         }
@@ -4348,21 +4357,25 @@ impl Workspace {
 
     /// True while some edit is not on disk.
     pub fn has_drafts(&self, cx: &App) -> bool {
-        self.eds
-            .open
-            .values()
-            .chain(&self.eds.retiring)
-            .any(|ed| ed.view.read(cx).is_dirty())
+        self.secrets.dirty(cx)
+            || self
+                .eds
+                .open
+                .values()
+                .chain(&self.eds.retiring)
+                .any(|ed| ed.view.read(cx).is_dirty())
             || self.boards.values().any(|b| b.view.read(cx).is_dirty())
     }
 
     /// True while some edit can still reach the disk without the user.
     pub fn saving(&self, cx: &App) -> bool {
-        self.eds
-            .open
-            .values()
-            .chain(&self.eds.retiring)
-            .any(|ed| saves_alone(ed, cx))
+        self.secrets.dirty(cx)
+            || self
+                .eds
+                .open
+                .values()
+                .chain(&self.eds.retiring)
+                .any(|ed| saves_alone(ed, cx))
             || self.boards.values().any(|b| b.view.read(cx).is_saving())
     }
 
@@ -4395,7 +4408,7 @@ impl Workspace {
                     name: format!("{} ({vault})", k.1),
                 }
             });
-        notes.chain(boards).collect()
+        notes.chain(boards).chain(self.secrets.drafts(cx)).collect()
     }
 
     /// Scrolls the focused note so its last `keep` lines are at the top of the view,
@@ -5631,6 +5644,12 @@ impl Workspace {
             .and_then(|t| history_view::note_path_of(t))
         {
             self.history_page(v, note, f, cx)
+        } else if let Some(path) = v
+            .tabs
+            .get(v.active)
+            .filter(|p| rnote_core::is_sealed_path(p))
+        {
+            self.secret_page((id, path.clone()), v, f, page, window, cx)
         } else if let Some(path) = v.tabs.get(v.active).filter(|p| rnote_pdf::is_pdf_path(p)) {
             self.pdf_pane(v, path, window, cx)
         } else if let Some(path) = v.tabs.get(v.active).filter(|p| {
@@ -6140,6 +6159,7 @@ fn one_line(text: &str) -> &str {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.expire_secrets(cx);
         self.show_to_scripts();
         if let Some(all) = &self.ext.blocks.canvases {
             all.next_frame();
@@ -6198,6 +6218,7 @@ impl Render for Workspace {
             .iter()
             .flat_map(|v| v.tabs.iter().map(move |t| (v.id, t.clone())))
             .collect();
+        self.sweep_secrets(cx);
         self.sweep(&open, cx);
         self.sync_surfaces(&open, cx);
         let eds = &self.eds;

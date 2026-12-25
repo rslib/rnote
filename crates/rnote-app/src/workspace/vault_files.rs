@@ -248,9 +248,17 @@ pub fn store_pasted(
     ext: &str,
     bytes: &[u8],
 ) -> io::Result<String> {
+    store_unique(root, attachments_dir, &pasted_name(at, ext), bytes)
+}
+
+pub(super) fn store_unique(root: &Path, dir: &str, name: &str, bytes: &[u8]) -> io::Result<String> {
     use io::Write;
-    let mut made = create_unique(root, attachments_dir, &pasted_name(at, ext))?;
-    if let Err(e) = made.file.write_all(bytes) {
+    let mut made = create_unique(root, dir, name)?;
+    if let Err(e) = made
+        .file
+        .write_all(bytes)
+        .and_then(|()| made.file.sync_all())
+    {
         drop(made.file);
         std::fs::remove_file(&made.disk).ok();
         return Err(e);
