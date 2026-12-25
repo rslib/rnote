@@ -5953,7 +5953,7 @@ fn keys_step_over_a_closed_part_and_delete_the_lines_beside_it(cx: &mut TestAppC
     assert!(head(cx) < start);
     cx.simulate_keystrokes("home shift-down backspace");
     assert!(text(&view, cx) == format!("{fence}\nbelow"));
-    cx.simulate_keystrokes("secondary-z");
+    cx.simulate_keystrokes("cmd-z");
     cx.update(|_, cx| {
         view.update(cx, |e, cx| {
             e.dragging = true;
@@ -5966,7 +5966,7 @@ fn keys_step_over_a_closed_part_and_delete_the_lines_beside_it(cx: &mut TestAppC
             e.dragging = false;
         })
     });
-    cx.simulate_keystrokes("secondary-down shift-home backspace backspace");
+    cx.simulate_keystrokes("cmd-down shift-home backspace backspace");
     assert!(text(&view, cx).starts_with(&format!("above\n{fence}")));
     assert!(!text(&view, cx).contains("below"));
 }

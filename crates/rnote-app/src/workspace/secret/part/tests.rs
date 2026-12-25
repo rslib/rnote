@@ -110,7 +110,7 @@ fn make_secret_clears_both_undo_stacks(cx: &mut TestAppContext) {
     })
     .unwrap();
     let mut vcx = gpui_kit::VisualTestContext::from_window(d.w.into(), cx);
-    for key in ["secondary-z", "secondary-shift-z"] {
+    for key in ["cmd-z", "cmd-shift-z"] {
         vcx.simulate_keystrokes(key);
         assert!(!parent.read_with(&vcx, |e, _| e.text().contains("rareword")));
     }
