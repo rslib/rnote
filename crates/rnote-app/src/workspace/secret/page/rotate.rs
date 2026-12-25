@@ -1,6 +1,6 @@
 use super::*;
 use crate::secret::{read_check, replace_hint};
-use crate::workspace::secret::convert::OTHER_PASSWORD;
+use crate::workspace::secret::convert::{OTHER_PASSWORD, SAME_PASSWORD};
 
 #[derive(Default)]
 pub(in crate::workspace::secret) struct Rotation {
@@ -218,6 +218,11 @@ impl Workspace {
             cx.notify();
             return;
         }
+        if !v.fresh || !v.live {
+            f.error = Some("rnote still reads the vault. Try again in a moment.");
+            cx.notify();
+            return;
+        }
         let root = PathBuf::from(&v.path);
         let lifetime = Rc::downgrade(&v.secrets.lifetime);
         let typed: SecretString = f.old.read(cx).value().to_string().into();
@@ -248,6 +253,7 @@ impl Workspace {
                         .as_ref()
                         .is_some_and(|f| f.name.entity_id() == id)
             };
+            let started = std::cell::Cell::new(false);
             let result: Result<(), &'static str> = async {
                 let verify = root.clone();
 
@@ -282,6 +288,7 @@ impl Workspace {
                         Ok((main, replace_hint(&folder, None, &clue).is_err()))
                     })
                     .await?;
+                started.set(true);
                 if lifetime.upgrade().is_none() {
                     return Err(closed);
                 }
@@ -324,6 +331,12 @@ impl Workspace {
                             .timer(Duration::from_millis(100))
                             .await;
                     }
+                    // A long change is work the user started, so it holds the idle lock off.
+                    vault.update(cx, |v, cx| {
+                        if !v.remaining(cx).is_zero() {
+                            v.touch_idle(cx);
+                        }
+                    });
                     let outcome = vault
                         .update(cx, |v, cx| {
                             v.rekey_file(
@@ -366,10 +379,11 @@ impl Workspace {
                 if this
                     .read_with(cx, |w, _| {
                         active(w)
-                            && w.secrets
-                                .rotation
-                                .as_ref()
-                                .is_some_and(|r| r.skipped.iter().all(|s| s.1 == OTHER_PASSWORD))
+                            && w.secrets.rotation.as_ref().is_some_and(|r| {
+                                r.skipped
+                                    .iter()
+                                    .all(|s| [OTHER_PASSWORD, SAME_PASSWORD].contains(&s.1))
+                            })
                     })
                     .unwrap_or(false)
                     && !changed.is_empty()
@@ -382,6 +396,12 @@ impl Workspace {
             .await;
             if lifetime.upgrade().is_some() {
                 vault.update(cx, |v, _| v.secrets.changing = false);
+            }
+            if let Err(reason) = result
+                && started.get()
+                && !this.read_with(cx, |w, _| active(w)).unwrap_or(false)
+            {
+                vault.update(cx, |v, cx| v.set_notice(reason.into(), cx));
             }
             this.update(cx, |w, cx| {
                 if active(w)

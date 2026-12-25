@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::atomic::Ordering;
 
 fn is_armor(bytes: &[u8]) -> bool {
     bytes.len() as u64 <= vault::MAX_SEALED
@@ -65,7 +66,11 @@ impl Vault {
             }
             return Err(error);
         }
-        result?;
+        if let Err(error) = result
+            && (source.try_exists()? || self.hash_exact(&target)? != Some(sealed))
+        {
+            return Err(error);
+        }
         Ok((sealed, false))
     }
 
@@ -130,6 +135,7 @@ impl Vault {
         }
         fsutil::write_new(&tmp, &serde_json::to_vec(&job).map_err(io::Error::other)?)?;
         fsutil::rename_synced(&tmp, &self.data.join("sealing.json"), true)?;
+        self.purge_later();
         step();
         Ok(job)
     }
@@ -140,14 +146,27 @@ impl Vault {
         let mut before = i64::MAX;
         loop {
             let mut previous = None;
+            let (mut created, mut created_seen) = (None, false);
             // The history view puts unpublished writes last, even after a rename.
             let mut records = self.history.list(Some(&name), usize::MAX)?;
             records.sort_unstable_by_key(|r| std::cmp::Reverse(r.id));
             for r in records {
-                if r.id >= before || r.state != State::Done {
+                if r.id >= before || r.state == State::Pending {
                     continue;
                 }
-                if r.kind == Kind::Delete
+                if r.state != State::Done {
+                    ids.push(r.id);
+                    hashes.extend(r.parent);
+                    hashes.extend(r.new);
+                    continue;
+                }
+                // A restored note goes on with the history from before its delete.
+                let restored = created.take().is_some_and(|h| r.parent == Some(h));
+                if created_seen && !(restored && r.kind == Kind::Delete) {
+                    break;
+                }
+                created_seen = false;
+                if (r.kind == Kind::Delete && !restored)
                     || (r.kind == Kind::Move && r.path2.as_deref() != Some(&name))
                 {
                     break;
@@ -156,7 +175,8 @@ impl Vault {
                 hashes.extend(r.parent);
                 hashes.extend(r.new);
                 if r.kind == Kind::Create {
-                    break;
+                    created = r.new;
+                    created_seen = true;
                 }
                 if r.kind == Kind::Move {
                     previous = Some(r.path);
@@ -184,6 +204,25 @@ impl Vault {
         self.finish_seal(&job, true, true)
     }
 
+    /// Finishes a purge that failed. After a write it tries at most once a minute.
+    pub(crate) fn retry_purge(&self, now: bool) {
+        let at = self.purge_at.load(Ordering::Relaxed);
+        if at == 0 || (!now && crate::history::now_ms() < at) {
+            return;
+        }
+        let _guard = self.lock();
+        self.purge_later();
+        match self.resume_seal() {
+            Ok(()) => self.purge_at.store(0, Ordering::Relaxed),
+            Err(e) => eprintln!("rnote-engine: finish a purge: {e}"),
+        }
+    }
+
+    fn purge_later(&self) {
+        let at = crate::history::now_ms() + 60_000;
+        self.purge_at.store(at, Ordering::Relaxed);
+    }
+
     fn finish_seal(&self, job: &Job, commit: bool, replay: bool) -> Result<()> {
         let committed = self.data.join("purging.json");
         let pending = self.data.join("sealing.json");
@@ -201,39 +240,49 @@ impl Vault {
                 _ => false,
             };
             let staged = moved.try_exists()?;
-            let changed =
-                commit && staged && (rnote_core::hash(&fs::read(&moved)?) != base || !same);
-            if !commit
-                || changed
-                || (!purging && !staged)
-                // Once the purge starts, the new note can change before it ends.
-                || (!(purging && !staged) && self.hash_exact(&target)? != Some(sealed))
-            {
+            let here = source.try_exists()?;
+            let locked = self.hash_exact(&target)? == Some(sealed);
+            // Another program took the clear note away, so only the sealed one is left.
+            let gone = !purging && !staged && !here;
+            let back = if staged {
+                !commit || !locked || rnote_core::hash(&fs::read(&moved)?) != base
+            } else {
+                !purging && !(gone && locked)
+            };
+            if back {
+                let mut to = path.clone();
                 if staged {
-                    fsutil::rename_synced(&moved, &source, true)?;
+                    let (stem, ext) = path.rsplit_once('.').unwrap_or((path, "md"));
+                    let mut n = 1;
+                    while self.full(&to)?.try_exists()? {
+                        to = format!("{stem} (recovered {n}).{ext}");
+                        n += 1;
+                    }
+                    fsutil::rename_synced(&moved, &self.full(&to)?, true)?;
                 }
-                if source.try_exists()? && (!purging || staged) {
-                    if same {
-                        fs::remove_file(&dest)?;
-                    }
-                    if tmp.try_exists()? {
-                        fs::remove_file(&tmp)?;
-                    }
-                    sync_dir(dir)?;
-                    if staged && self.index.file(path)?.is_none() {
-                        self.reindex(path)?;
-                    }
-                    self.clear_marker()?;
-                    if !replay && commit {
-                        return Err(conflict(path, "note changed while locking"));
-                    }
-                    return Ok(());
+                // After a crash, another text at the old path can be a different note.
+                if same && !gone && (!replay || staged || self.hash_exact(path)? == Some(base)) {
+                    fs::remove_file(&dest)?;
                 }
-                return Err(conflict(path, "missing verified armor"));
+                if tmp.try_exists()? {
+                    fs::remove_file(&tmp)?;
+                }
+                sync_dir(dir)?;
+                if staged && self.index.file(&to)?.is_none() {
+                    self.reindex(&to)?;
+                }
+                self.clear_marker()?;
+                if !replay && commit {
+                    return Err(conflict(path, "note changed while locking"));
+                }
+                return Ok(());
             }
-            self.index.remove(std::slice::from_ref(path))?;
+            // A second try must not touch a new note at the old path.
+            if !purging {
+                self.index.remove(std::slice::from_ref(path))?;
+                self.drop_collab(&job.paths);
+            }
             step();
-            // Once the original is gone, a new source belongs to a different note.
             if !purging {
                 fsutil::rename_synced(&pending, &committed, true)?;
             }
@@ -250,8 +299,41 @@ impl Vault {
             step();
             self.observe_locked(&target)?;
         }
+        if job.swap.is_none() {
+            self.drop_collab(&job.paths);
+        }
         step();
-        let paths = &job.paths;
+        let mut ids = job.ids.clone();
+        if job.swap.is_some() {
+            // Before a second try, the file watch can record a change that names the clear text.
+            let late = self.history.list(Some(&job.paths[0]), usize::MAX)?;
+            ids.extend(late.iter().filter_map(|r| {
+                (r.kind != Kind::Move && r.parent.is_some_and(|h| job.hashes.contains(&h)))
+                    .then_some(r.id)
+            }));
+        }
+        self.history.delete_records(&ids)?;
+        step();
+        let mut keep = self.history.journal_hashes()?;
+        keep.extend(self.pending_base_hashes());
+        for h in &job.hashes {
+            if !self.needed(h, &keep)? {
+                let freed = self.store.remove(h)?;
+                self.history.add_store_bytes(-(freed as i64))?;
+            }
+        }
+        step();
+        self.store.scrub()?;
+        step();
+        self.index.scrub()?;
+        step();
+        self.history.scrub()?;
+        step();
+        self.clear_marker()
+    }
+
+    /// Drops the suggestions, the presence and the caret of `paths`.
+    fn drop_collab(&self, paths: &[String]) {
         self.clear_suggestions_for(&paths.iter().map(String::as_str).collect::<Vec<_>>());
         let incoming = self
             .lock_collab()
@@ -274,24 +356,6 @@ impl Vault {
                 presence: c.active_presence(crate::history::now_ms()),
             });
         }
-        self.history.delete_records(&job.ids)?;
-        step();
-        let mut keep = self.history.journal_hashes()?;
-        keep.extend(self.pending_base_hashes());
-        for h in &job.hashes {
-            if !self.needed(h, &keep)? {
-                let freed = self.store.remove(h)?;
-                self.history.add_store_bytes(-(freed as i64))?;
-            }
-        }
-        step();
-        self.store.scrub()?;
-        step();
-        self.index.scrub()?;
-        step();
-        self.history.scrub()?;
-        step();
-        self.clear_marker()
     }
 
     fn clear_marker(&self) -> Result<()> {
@@ -301,6 +365,7 @@ impl Vault {
         } else {
             fs::remove_file(self.data.join("sealing.json"))?;
         }
+        self.purge_at.store(0, Ordering::Relaxed);
         Ok(sync_dir(&self.data)?)
     }
 }

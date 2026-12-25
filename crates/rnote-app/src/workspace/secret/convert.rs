@@ -12,6 +12,8 @@ pub(super) fn verified(text: &str, password: &SecretString) -> Result<String, &'
 }
 
 pub(super) const OTHER_PASSWORD: &str = "It has another password.";
+pub(super) const SAME_PASSWORD: &str =
+    "It has the main password already. Older versions can still use the old one.";
 
 impl Workspace {
     pub(crate) fn replace_clear_note(&mut self, path: &str, target: &str, cx: &mut Context<Self>) {
@@ -172,7 +174,7 @@ impl Vault {
                 {
                     if r.purge_pending {
                         v.set_notice(
-                            "Note locked. Reopen the vault to finish clearing local history."
+                            "Note locked. Older local versions are still here. rnote tries again to delete them."
                                 .into(),
                             cx,
                         );
@@ -326,11 +328,15 @@ impl Vault {
             let armor = cx
                 .background_executor()
                 .spawn(async move {
-                    let text =
-                        serial(|| rnote_seal::open(&disk.text, &old)).map_err(|e| match e {
-                            rnote_seal::Error::WrongPassphrase => OTHER_PASSWORD,
-                            _ => "Damaged or unsupported file.",
-                        })?;
+                    let text = match serial(|| rnote_seal::open(&disk.text, &old)) {
+                        Ok(text) => text,
+                        Err(rnote_seal::Error::WrongPassphrase) => {
+                            let new = main.is_some()
+                                && serial(|| rnote_seal::open(&disk.text, &pass)).is_ok();
+                            return Err(if new { SAME_PASSWORD } else { OTHER_PASSWORD });
+                        }
+                        Err(_) => return Err("Damaged or unsupported file."),
+                    };
                     let armor = verified(&text, &pass)?;
                     if main.is_some_and(|m| m.current(&root).is_none()) {
                         return Err("The main password changed.");

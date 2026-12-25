@@ -2096,7 +2096,9 @@ fn seal_note_replay_keeps_a_new_file_at_the_old_path() {
     crate::write::seal::STOP.set(0);
     assert!(!t.path("a.md").exists());
     t.put("a.md", "another file");
+    t.v.observe("a.md").unwrap();
     let t = t.reopen();
+    assert!(t.v.index.file("a.md").unwrap().is_some());
     assert_eq!(t.text("a.md"), "another file");
     assert_eq!(t.text("a.md.enc"), ARMOR);
     assert!(!t.v.store.has(&hash(b"age")));
@@ -2255,4 +2257,100 @@ fn one_purge_drops_the_versions_of_many_notes_and_names_those_it_kept() {
     );
     assert!(!t.v.store.has(&hash(b"old a")) && !t.v.store.has(&hash(b"old b")));
     assert!(t.v.store.has(&hash(b"old c")));
+}
+
+fn crash_at(t: &T, stop: usize) {
+    crate::write::seal::STOP.set(stop);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+            .unwrap();
+    }));
+    crate::write::seal::STOP.set(0);
+    assert!(result.is_err(), "step {stop}");
+}
+
+#[test]
+fn a_delete_outside_during_a_crashed_lock_never_blocks_the_next_lock() {
+    for stop in 1..=5 {
+        for new_note in [false, true] {
+            let t = T::new(&[("a.md", "age"), ("b.md", "two")]);
+            crash_at(&t, stop);
+            fs::remove_file(t.path("a.md")).unwrap();
+            let linked = t.path("a.md.enc").exists();
+            if new_note {
+                t.put("a.md", "another");
+            }
+            let t = t.reopen();
+            assert_eq!(t.path("a.md.enc").exists(), linked, "step {stop}");
+            assert_eq!(t.path("a.md").exists(), new_note);
+            if linked && !new_note {
+                assert!(!t.v.store.has(&hash(b"age")));
+            }
+            t.v.seal_note("b.md", t.h("b.md"), ARMOR, &Who::app())
+                .unwrap();
+            assert!(crate::vault::temp_files(&t.v.root).is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_moved_note_comes_back_beside_a_new_one_when_the_sealed_file_is_gone() {
+    let t = T::new(&[("a.md", "age")]);
+    crash_at(&t, 6);
+    assert!(!t.path("a.md").exists());
+    fs::remove_file(t.path("a.md.enc")).unwrap();
+    t.put("a.md", "another");
+    let t = t.reopen();
+    assert_eq!(t.text("a.md"), "another");
+    assert_eq!(t.text("a (recovered 1).md"), "age");
+    assert!(!t._dir.path().join("data/sealing.json").exists());
+}
+
+#[test]
+fn a_lock_purges_versions_from_before_an_undone_delete() {
+    let t = T::new(&[("a.md", "oldest")]);
+    t.v.write("a.md", hash(b"oldest"), b"age", &Who::app())
+        .unwrap();
+    t.v.delete("a.md", None, &Who::app()).unwrap();
+    let id = t.v.history.last_at("a.md").unwrap().unwrap().id;
+    t.v.rollback(id, &Who::app()).unwrap();
+    assert_eq!(t.text("a.md"), "age");
+    t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+        .unwrap();
+    assert!(!t.v.store.has(&hash(b"age")) && !t.v.store.has(&hash(b"oldest")));
+    assert!(t.v.history.list(Some("a.md"), 100).unwrap().is_empty());
+}
+
+#[test]
+fn a_lock_purges_unclear_records_and_keeps_an_earlier_note_with_the_name() {
+    let t = T::new(&[("a.md", "first note")]);
+    t.v.delete("a.md", None, &Who::app()).unwrap();
+    t.v.create("a.md", b"one", &Who::app()).unwrap();
+    for (text, state) in [("two", State::Kept), ("three", State::Aborted)] {
+        t.v.write("a.md", t.h("a.md"), text.as_bytes(), &Who::app())
+            .unwrap();
+        let id = t.v.history.last_at("a.md").unwrap().unwrap().id;
+        t.v.history.set_state(id, state).unwrap();
+    }
+    t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+        .unwrap();
+    for gone in ["one", "two", "three"] {
+        assert!(!t.v.store.has(&hash(gone.as_bytes())), "{gone}");
+    }
+    assert!(t.v.store.has(&hash(b"first note")));
+}
+
+#[test]
+fn a_waiting_purge_retries_without_a_restart_and_takes_the_late_delete() {
+    let t = T::new(&[("a.md", "age")]);
+    let db = stuck_purge(&t);
+    t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+        .unwrap();
+    t.v.observe("a.md").unwrap();
+    db.execute_batch("DROP TRIGGER stuck").unwrap();
+    t.v.after_write();
+    assert!(t.v.store.has(&hash(b"age")));
+    t.v.retry_purge(true);
+    assert!(!t.v.store.has(&hash(b"age")));
+    assert!(t.v.history.list(Some("a.md"), 100).unwrap().is_empty());
 }

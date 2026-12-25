@@ -51,6 +51,7 @@ Select **Lock note**.
 The app saves edits and verifies the encrypted copy before replacing `Diary.md` with `Diary.md.enc`.
 It clears the original from local history and search.
 Shared text stays in other notes.
+An earlier note with the same name keeps its own history.
 If the file changes or the target exists, check both before retrying.
 
 **Old copies in Git, sync and backups stay readable.**

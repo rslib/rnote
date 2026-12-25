@@ -159,6 +159,8 @@ pub(crate) struct Deleted {
 pub struct Vault {
     pub root: PathBuf,
     data: PathBuf,
+    /// When to finish a purge that failed, in ms. 0 when none waits.
+    purge_at: std::sync::atomic::AtomicI64,
     pub index: Index,
     pub history: History,
     pub store: Store,
@@ -197,6 +199,7 @@ impl Vault {
         fs::create_dir_all(data)?;
         let vault = Vault {
             data: data.to_owned(),
+            purge_at: std::sync::atomic::AtomicI64::new(1),
             root: root.to_path_buf(),
             index: Index::open(&data.join("index.db"))?,
             history: History::open(&data.join("history.db"))?,
@@ -209,10 +212,7 @@ impl Vault {
             collab_events: tokio::sync::broadcast::channel(1024).0,
             stamps: Stamps::default(),
         };
-        // The marker stays after a failure, so the next open or seal tries again.
-        if let Err(e) = vault.resume_seal() {
-            eprintln!("rnote-engine: finish a purge: {e}");
-        }
+        vault.retry_purge(true);
         Ok(vault)
     }
 
@@ -1583,6 +1583,7 @@ impl Vault {
     }
 
     pub(crate) fn after_write(&self) {
+        self.retry_purge(false);
         // The write already landed; a failed prune runs again after the next write.
         let _ = self.prune();
     }

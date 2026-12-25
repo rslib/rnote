@@ -169,10 +169,8 @@ fn write_hints(root: &Path, hints: Hints) -> Result<(), ()> {
 }
 
 pub(crate) fn set_hint(root: &Path, path: Option<&str>, hint: &str) -> Result<(), ()> {
-    if hint.is_empty() {
-        return Ok(());
-    }
-    replace_hint(root, path, hint)
+    let saved = replace_hint(root, path, hint);
+    if hint.is_empty() { Ok(()) } else { saved }
 }
 
 pub(crate) fn replace_hint(root: &Path, path: Option<&str>, hint: &str) -> Result<(), ()> {

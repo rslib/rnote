@@ -166,6 +166,12 @@ impl Engine {
         let old = self.vaults.lock().unwrap().get(&name).cloned();
         if let Some(old) = old {
             if old.vault.root == entry.path && !matches!(*old.state.borrow(), State::Failed(_)) {
+                let v = old.vault.clone();
+                blocking(move || {
+                    v.retry_purge(true);
+                    Ok(())
+                })
+                .await?;
                 return Ok(old);
             }
             // A moved or failed vault: its work ends before the new slot opens.

@@ -1269,7 +1269,7 @@ fn a_reader_must_ask_again_when_its_connection_or_the_engine_ends(cx: &mut TestA
 }
 
 #[gpui_kit::test]
-fn sealing_rechecks_typing_and_replaces_both_windows(cx: &mut TestAppContext) {
+fn typing_in_another_window_stops_a_lock(cx: &mut TestAppContext) {
     let vault = crate::workspace::windows::setup(cx);
     let (a, one) = crate::workspace::windows::window(cx);
     let (b, two) = crate::workspace::windows::window(cx);

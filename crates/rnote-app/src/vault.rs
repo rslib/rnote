@@ -608,7 +608,7 @@ pub struct Vault {
     /// The first catch-up, from `start` once the stream is registered, is done.
     synced: bool,
     /// The stream is registered and has not dropped since.
-    live: bool,
+    pub(crate) live: bool,
     /// The stream was live once, so a drop means the engine stopped.
     was_live: bool,
     refresh: Refresh,

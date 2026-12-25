@@ -95,12 +95,7 @@ impl Workspace {
         if self.expire_secrets(cx) {
             cx.stop_propagation();
         } else if self.vault.read(cx).secrets.idle.is_some() {
-            self.vault.update(cx, |v, cx| {
-                if let Some(idle) = &mut v.secrets.idle {
-                    idle.wall = std::time::SystemTime::now();
-                    idle.last = cx.background_executor().now();
-                }
-            });
+            self.vault.update(cx, |v, cx| v.touch_idle(cx));
         }
     }
 
@@ -125,6 +120,13 @@ impl Vault {
         self.secrets.main.is_some()
             || !self.secrets.own.is_empty()
             || self.windows().any(|w| !w.read(cx).secrets.open.is_empty())
+    }
+
+    pub(super) fn touch_idle(&mut self, cx: &App) {
+        if let Some(idle) = &mut self.secrets.idle {
+            idle.wall = std::time::SystemTime::now();
+            idle.last = cx.background_executor().now();
+        }
     }
 
     pub(super) fn remaining(&self, cx: &App) -> Duration {
