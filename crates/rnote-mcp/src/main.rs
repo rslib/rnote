@@ -3,8 +3,12 @@
 //! Usage: `rnote-mcp [--agent <id>] [--vault <path>]`. The agent ID falls back to
 //! `RNOTE_AGENT`, then to the MCP client's name. A name with a key needs it in `RNOTE_KEY`.
 
-use std::io::{ErrorKind, Read};
-use std::path::{Path, PathBuf};
+mod args;
+mod boards;
+mod pdfs;
+mod props;
+
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use rmcp::handler::server::router::tool::ToolRouter;
@@ -14,20 +18,28 @@ use rmcp::model::{
     ServerConfig,
 };
 use rmcp::service::RequestContext;
-use rmcp::{
-    ErrorData, RoleServer, ServerHandler, ServiceExt, schemars, tool, tool_handler, tool_router,
-};
+use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt, tool, tool_handler, tool_router};
 use rnote_client::proto::{Op, PapersReply, TasksReply, UiAction};
-use rnote_client::safe_fs::open_in_vault;
 use rnote_client::{CallError, Client};
-use rnote_core::{
-    Board, BoardEdge, BoardLayoutMode, BoardNode, BoardNodeKind, PropNode, PropScalar, PropStep,
-    TaskStatus,
-};
+use rnote_core::{Board, TaskStatus};
 use rnote_pdf::{HighlightColor, HighlightKind, PdfHighlight};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::sync::Mutex;
+
+use args::{
+    BoardAddEdgesArgs, BoardAddNodesArgs, BoardLayoutArgs, BoardReadArgs, BoardRemoveArgs,
+    CreateArgs, DeleteArgs, EditArgs, HistoryArgs, ListArgs, NearbyArgs, NoteSetPropertyArgs,
+    PAPERS_MAX, PaperCitedByArgs, PapersSearchArgs, PathArgs, PdfAddHighlightArgs, PdfPathArgs,
+    PdfReadPagesArgs, PdfSearchArgs, RenameArgs, ReviewAnswerArgs, ReviewsArgs, RollbackArgs,
+    SearchArgs, TaskSetStatusArgs, TaskToggleItemArgs, TasksListArgs, VaultArgs,
+    WorkspaceControlArgs, WriteArgs,
+};
+use boards::{
+    add_edges, add_nodes, board_bounds_json, check_board_path, parse_layout_mode, remove_ids,
+};
+use pdfs::{check_pdf_path, highlight_json, read_pdf, validate_highlight_rects};
+use props::{apply_status, checked_today, edit_property};
 
 const USAGE: &str = "usage: rnote-mcp [--agent <id>] [--vault <path>]";
 
@@ -86,105 +98,7 @@ fn bad(text: impl std::fmt::Display) -> String {
     format!("bad: {text}")
 }
 
-/// The local calendar date as `YYYY-MM-DD`, from the C library's time zone rules.
-fn local_today() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64);
-    let t = now as libc::time_t;
-    // SAFETY: `localtime_r` writes only `tm`, which is a plain C struct, and reads `t`.
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-    let ok = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
-    let offset = if ok { tm.tm_gmtoff as i64 } else { 0 };
-    rnote_core::date_from_unix_days((now + offset).div_euclid(86_400))
-}
-
-fn prop_node(v: &Value) -> PropNode {
-    match v {
-        Value::Null => PropNode::Scalar(PropScalar::Null),
-        Value::Bool(b) => PropNode::Scalar(PropScalar::Bool(*b)),
-        Value::Number(n) => PropNode::Scalar(PropScalar::Number(n.to_string())),
-        Value::String(s) => PropNode::Scalar(PropScalar::Text(s.clone())),
-        Value::Array(a) => PropNode::List(a.iter().map(prop_node).collect()),
-        Value::Object(o) => {
-            PropNode::Map(o.iter().map(|(k, v)| (k.clone(), prop_node(v))).collect())
-        }
-    }
-}
-
-/// Sets `status` with the task rules (`closed` stamp, `repeat` advance). A note
-/// with no front matter gets a block first. Returns `Ok(None)` when unchanged.
-fn apply_status(text: &str, status: TaskStatus, today: &str) -> Result<Option<String>, String> {
-    let tree = rnote_core::parse_front_matter_tree(text);
-    if let Some((_, node)) = tree.iter().find(|(k, _)| k == "status")
-        && !matches!(node, PropNode::Scalar(_))
-    {
-        return Err(bad("status is not a scalar property"));
-    }
-    let next = rnote_core::set_front_matter_status(text, status, today)
-        .or_else(|| {
-            let key = [PropStep::Key("status".into())];
-            let node = PropNode::Scalar(PropScalar::Text(status.as_str().into()));
-            let with = rnote_core::set_prop_at(text, &key, node);
-            rnote_core::set_front_matter_status(&with, status, today)
-        })
-        .ok_or_else(|| bad("the front matter of this note cannot be edited"))?;
-    if next == text {
-        Ok(None)
-    } else {
-        Ok(Some(next))
-    }
-}
-
-fn checked_today(today: Option<String>) -> Result<String, String> {
-    match today {
-        None => Ok(local_today()),
-        Some(t) if rnote_core::parse_ymd(&t).is_some() => Ok(t),
-        Some(t) => Err(bad(format!("today must be YYYY-MM-DD, not {t:?}"))),
-    }
-}
-
-/// The new text for a property edit. `Ok(None)` means the note already has it.
-fn edit_property(text: &str, key: &str, value: Option<&Value>) -> Result<Option<String>, String> {
-    if key.trim().is_empty() {
-        return Err(bad("key is empty"));
-    }
-    let path = [PropStep::Key(key.to_string())];
-    let tree = rnote_core::parse_front_matter_tree(text);
-    let current = tree.iter().find(|(k, _)| k == key).map(|(_, n)| n);
-    let Some(value) = value.filter(|v| !v.is_null()) else {
-        if current.is_none() {
-            return Ok(None);
-        }
-        let new = rnote_core::remove_prop_at(text, &path);
-        return if new == text {
-            Err(bad("the property could not be removed"))
-        } else {
-            Ok(Some(new))
-        };
-    };
-    if key == "status"
-        && let Some(st) = value.as_str().and_then(TaskStatus::parse)
-    {
-        return apply_status(text, st, &local_today());
-    }
-    let node = prop_node(value);
-    if current == Some(&node) {
-        return Ok(None);
-    }
-    let new = rnote_core::set_prop_at(text, &path, node);
-    if new == text {
-        Err(bad(
-            "the property could not be set: the key is not valid or the front matter cannot be edited",
-        ))
-    } else {
-        Ok(Some(new))
-    }
-}
-
-const BOARD_ORIGIN: f32 = 60.0;
 const BOARD_STEP: f32 = 60.0;
-const MAX_PDF_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_PDF_READ_PAGES: usize = 20;
 const MAX_PDF_PAGE_BYTES: usize = 64 * 1024;
 const DEFAULT_PDF_SEARCH_LIMIT: usize = 20;
@@ -198,85 +112,6 @@ fn check_unsealed(path: &str) -> Result<(), Box<CallToolResult>> {
         ))));
     }
     Ok(())
-}
-
-fn check_pdf_path(path: &str) -> Result<(), Box<CallToolResult>> {
-    check_unsealed(path)?;
-    let valid_segments = !path.is_empty()
-        && !path.contains('\0')
-        && !path.contains('\\')
-        && !path.starts_with('/')
-        && path
-            .split('/')
-            .all(|seg| !seg.is_empty() && seg != "." && seg != "..");
-    if valid_segments && rnote_pdf::is_pdf_path(path) {
-        Ok(())
-    } else {
-        Err(Box::new(tool_error(bad(format!(
-            "{path:?} is not a valid relative .pdf path inside the vault"
-        )))))
-    }
-}
-
-fn read_pdf(vault_root: &Path, rel: &str) -> Result<Vec<u8>, Box<CallToolResult>> {
-    let refuse = |why: &str| Box::new(tool_error(bad(format!("{rel} {why}"))));
-    let failed = |e: std::io::Error| match (e.raw_os_error(), e.kind()) {
-        (Some(libc::ELOOP | libc::ENOTDIR), _) => {
-            Box::new(tool_error(format!("denied: {rel} goes through a symlink")))
-        }
-        (_, ErrorKind::InvalidInput) => refuse("is not a regular file"),
-        (_, ErrorKind::NotFound) if !vault_root.is_dir() => {
-            Box::new(tool_error(format!("io: vault root: {e}")))
-        }
-        (_, ErrorKind::NotFound) => Box::new(tool_error(format!("not_found: {rel}"))),
-        _ => Box::new(tool_error(format!("io: {rel}: {e}"))),
-    };
-    let check = |len: u64| match len {
-        0 => Err(refuse("is empty")),
-        1..=MAX_PDF_BYTES => Ok(len as usize),
-        _ => Err(refuse(&format!(
-            "exceeds the {MAX_PDF_BYTES} byte PDF limit"
-        ))),
-    };
-    let file = open_in_vault(vault_root, rel).map_err(failed)?;
-    let mut bytes = Vec::with_capacity(check(file.metadata().map_err(failed)?.len())?);
-    file.take(MAX_PDF_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .map_err(failed)?;
-    check(bytes.len() as u64)?;
-    Ok(bytes)
-}
-
-fn validate_highlight_rects(rects: &[[f32; 4]]) -> Result<(), String> {
-    if rects.is_empty() {
-        return Err(bad("rects must not be empty"));
-    }
-    for (i, r) in rects.iter().enumerate() {
-        if r.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v)) {
-            return Err(bad(format!(
-                "rects[{i}] values must be finite numbers in 0.0..=1.0"
-            )));
-        }
-        if r[2] <= 0.0 || r[3] <= 0.0 {
-            return Err(bad(format!("rects[{i}] width and height must be positive")));
-        }
-        if r[0] + r[2] > 1.0 + 1e-6 || r[1] + r[3] > 1.0 + 1e-6 {
-            return Err(bad(format!("rects[{i}] extends outside page bounds")));
-        }
-    }
-    Ok(())
-}
-
-fn highlight_json(h: &PdfHighlight) -> Value {
-    serde_json::json!({
-        "id": h.id,
-        "page": h.page,
-        "kind": h.kind.name(),
-        "color": h.color.name(),
-        "rects": h.rects,
-        "quote": h.quote,
-        "comment": h.comment,
-    })
 }
 
 /// The reply to `op`, which says so when the change waits for the owner.
@@ -317,208 +152,6 @@ fn finish_write_reply(
     out.insert("path".into(), Value::String(path));
     out.extend(extra);
     CallToolResult::success(vec![ContentBlock::text(Value::Object(out).to_string())])
-}
-
-fn check_board_path(path: &str) -> Result<(), Box<CallToolResult>> {
-    check_unsealed(path)?;
-    if rnote_core::is_board_path(path) {
-        Ok(())
-    } else {
-        Err(Box::new(tool_error(bad(format!(
-            "{path:?} is not a .rboard file; board tools only edit .rboard paths"
-        )))))
-    }
-}
-
-fn board_bounds_json(board: &Board) -> Value {
-    rnote_core::board_bounds(board).map_or(Value::Null, |(x0, y0, x1, y1)| {
-        serde_json::json!([x0, y0, x1, y1])
-    })
-}
-
-fn default_node_size(node_type: &str) -> (f32, f32) {
-    match node_type {
-        "note" | "block" | "board" => (280.0, 180.0),
-        "group" => (400.0, 260.0),
-        _ => (220.0, 100.0),
-    }
-}
-
-/// Whether a node, edge or stroke of the board already uses this ID.
-fn id_taken(board: &Board, id: &str) -> bool {
-    board.nodes.iter().any(|n| n.id == id)
-        || board.edges.iter().any(|e| e.id == id)
-        || board.strokes.iter().any(|s| s.id == id)
-}
-
-/// The first `{prefix}-N` that no node, edge or stroke uses.
-fn fresh_id(prefix: &str, board: &Board) -> String {
-    (1..)
-        .map(|n| format!("{prefix}-{n}"))
-        .find(|id| !id_taken(board, id))
-        .expect("unbounded range")
-}
-
-fn blank_id(map: &serde_json::Map<String, Value>) -> bool {
-    match map.get("id") {
-        None | Some(Value::Null) => true,
-        Some(Value::String(s)) => s.is_empty(),
-        Some(_) => false,
-    }
-}
-
-/// Appends the nodes, filling an omitted ID, size and position, and returns the new IDs.
-fn add_nodes(board: &mut Board, nodes: Vec<Value>) -> Result<Vec<String>, String> {
-    let mut added = Vec::new();
-    for (i, node) in nodes.into_iter().enumerate() {
-        let Value::Object(mut map) = node else {
-            return Err(bad(format!("nodes[{i}] must be an object")));
-        };
-        if blank_id(&map) {
-            let id = fresh_id("node", board);
-            map.insert("id".into(), Value::String(id));
-        }
-        let node_type = map.get("type").and_then(Value::as_str).unwrap_or_default();
-        let (dw, dh) = default_node_size(node_type);
-        for (key, default) in [("w", dw), ("h", dh)] {
-            if map.get(key).is_none_or(Value::is_null) {
-                map.insert(key.into(), serde_json::json!(default));
-            }
-        }
-        let (auto_x, auto_y) = rnote_core::board_bounds(board)
-            .map_or((BOARD_ORIGIN, BOARD_ORIGIN), |(_, y0, x1, _)| {
-                (x1 + BOARD_STEP, y0)
-            });
-        for (key, default) in [("x", auto_x), ("y", auto_y)] {
-            if map.get(key).is_none_or(Value::is_null) {
-                map.insert(key.into(), serde_json::json!(default));
-            }
-        }
-        let node: BoardNode = serde_json::from_value(Value::Object(map))
-            .map_err(|e| bad(format!("nodes[{i}]: {e}")))?;
-        if let BoardNodeKind::Unknown { node_type, .. } = &node.kind {
-            return Err(bad(format!(
-                "nodes[{i}]: unknown type {node_type:?}; use text, note, block, board, file, link, group or shape"
-            )));
-        }
-        if id_taken(board, &node.id) {
-            return Err(bad(format!(
-                "nodes[{i}]: id {:?} is already used by a node, edge or stroke",
-                node.id
-            )));
-        }
-        added.push(node.id.clone());
-        board.nodes.push(node);
-    }
-    let first_new = board.nodes.len() - added.len();
-    for node in &board.nodes[first_new..] {
-        let Some(pid) = &node.parent else { continue };
-        let is_group = *pid != node.id
-            && board
-                .nodes
-                .iter()
-                .any(|n| n.id == *pid && matches!(n.kind, BoardNodeKind::Group { .. }));
-        if !is_group {
-            return Err(bad(format!(
-                "node {:?} has parent {pid:?}, which is not a group node on the board",
-                node.id
-            )));
-        }
-    }
-    Ok(added)
-}
-
-/// Appends the edges, filling an omitted ID, and returns the new IDs.
-/// Both ends of an edge must be nodes of the board.
-fn add_edges(board: &mut Board, edges: Vec<Value>) -> Result<Vec<String>, String> {
-    let mut added = Vec::new();
-    for (i, edge) in edges.into_iter().enumerate() {
-        let Value::Object(mut map) = edge else {
-            return Err(bad(format!("edges[{i}] must be an object")));
-        };
-        if blank_id(&map) {
-            let id = fresh_id("edge", board);
-            map.insert("id".into(), Value::String(id));
-        }
-        let edge: BoardEdge = serde_json::from_value(Value::Object(map))
-            .map_err(|e| bad(format!("edges[{i}]: {e}")))?;
-        for end in [&edge.from, &edge.to] {
-            if !board.nodes.iter().any(|n| &n.id == end) {
-                return Err(bad(format!(
-                    "edges[{i}] points at node {end:?}, which is not on the board"
-                )));
-            }
-        }
-        if id_taken(board, &edge.id) {
-            return Err(bad(format!(
-                "edges[{i}]: id {:?} is already used by a node, edge or stroke",
-                edge.id
-            )));
-        }
-        added.push(edge.id.clone());
-        board.edges.push(edge);
-    }
-    Ok(added)
-}
-
-#[derive(Debug, PartialEq, Eq)]
-struct Removed {
-    nodes: usize,
-    edges: usize,
-    strokes: usize,
-}
-
-/// Removes the nodes, edges and strokes with these IDs, the edges of a removed node
-/// and the `parent` link to a removed node. An ID that matches nothing is an error.
-fn remove_ids(board: &mut Board, ids: &[String]) -> Result<Removed, String> {
-    let known = |id: &String| {
-        board.nodes.iter().any(|n| &n.id == id)
-            || board.edges.iter().any(|e| &e.id == id)
-            || board.strokes.iter().any(|s| &s.id == id)
-    };
-    if let Some(id) = ids.iter().find(|id| !known(id)) {
-        return Err(bad(format!(
-            "no node, edge or stroke has id {id:?}; read the board for its ids"
-        )));
-    }
-    let gone = |id: &String| ids.contains(id);
-    let removed_nodes: Vec<String> = board
-        .nodes
-        .iter()
-        .filter(|n| gone(&n.id))
-        .map(|n| n.id.clone())
-        .collect();
-    let nodes = board.nodes.len();
-    board.nodes.retain(|n| !gone(&n.id));
-    let edges = board.edges.len();
-    board.edges.retain(|e| {
-        !gone(&e.id) && !removed_nodes.contains(&e.from) && !removed_nodes.contains(&e.to)
-    });
-    let strokes = board.strokes.len();
-    board.strokes.retain(|s| !gone(&s.id));
-    for n in &mut board.nodes {
-        if n.parent.as_ref().is_some_and(|p| removed_nodes.contains(p)) {
-            n.parent = None;
-        }
-    }
-    Ok(Removed {
-        nodes: nodes - board.nodes.len(),
-        edges: edges - board.edges.len(),
-        strokes: strokes - board.strokes.len(),
-    })
-}
-
-fn parse_layout_mode(mode: Option<&str>) -> Result<BoardLayoutMode, String> {
-    match mode.unwrap_or("flow_lr") {
-        "flow_lr" => Ok(BoardLayoutMode::FlowLr),
-        "flow_td" => Ok(BoardLayoutMode::FlowTd),
-        "grid" => Ok(BoardLayoutMode::Grid),
-        "row" => Ok(BoardLayoutMode::Row),
-        "column" => Ok(BoardLayoutMode::Column),
-        other => Err(bad(format!(
-            "unknown mode {other:?}; use flow_lr, flow_td, grid, row or column"
-        ))),
-    }
 }
 
 fn result_text(r: &CallToolResult) -> String {
@@ -784,144 +417,6 @@ fn json_map(v: Value) -> serde_json::Map<String, Value> {
     }
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
-struct ListArgs {
-    /// The vault name; may be left out when rnote-mcp runs with --vault.
-    vault: Option<String>,
-    /// A folder inside the vault; empty for all notes.
-    #[serde(default)]
-    folder: String,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct PathArgs {
-    vault: Option<String>,
-    /// The note path inside the vault, such as `projects/plan.md`.
-    path: String,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct SearchArgs {
-    vault: Option<String>,
-    /// Words match where a word starts. "Quotes" make a phrase, -word excludes,
-    /// `line:(a b)` needs all words on one line.
-    query: String,
-    limit: Option<usize>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct CreateArgs {
-    vault: Option<String>,
-    path: String,
-    text: String,
-    /// One line on why, kept in the history.
-    reason: Option<String>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct WriteArgs {
-    vault: Option<String>,
-    path: String,
-    /// The hash that `read` returned. A stale hash is a conflict.
-    base: String,
-    text: String,
-    reason: Option<String>,
-    /// Set to replace a note whose `read` said `lossy` (its bytes are not valid UTF-8).
-    #[serde(default)]
-    lossy: bool,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct EditArgs {
-    vault: Option<String>,
-    path: String,
-    /// The hash that `read` returned. A stale hash still works when the changed text does not overlap.
-    base: String,
-    /// Exact text that occurs once in the note.
-    old: String,
-    new: String,
-    reason: Option<String>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct RenameArgs {
-    vault: Option<String>,
-    from: String,
-    to: String,
-    reason: Option<String>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct DeleteArgs {
-    vault: Option<String>,
-    path: String,
-    base: Option<String>,
-    reason: Option<String>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct NearbyArgs {
-    vault: Option<String>,
-    path: String,
-    /// Link steps to follow, 1 to 5. Default 1.
-    depth: Option<usize>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct VaultArgs {
-    vault: Option<String>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct ReviewsArgs {
-    vault: Option<String>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct ReviewAnswerArgs {
-    vault: Option<String>,
-    /// The `id` from `reviews_list`.
-    id: u64,
-    accept: bool,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct HistoryArgs {
-    vault: Option<String>,
-    /// A note path; leave out for the whole vault.
-    path: Option<String>,
-    limit: Option<usize>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct RollbackArgs {
-    vault: Option<String>,
-    /// The change record ID from `history`.
-    change: i64,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct WorkspaceControlArgs {
-    vault: Option<String>,
-    /// open_tab, close_tab, split, focus_pane, toggle_sidebar, toggle_right_panel,
-    /// toggle_bottom_panel, open_pane, reload_extensions, run_command or notice.
-    action: String,
-    /// Vault-relative note path for `open_tab` or `close_tab`.
-    path: Option<String>,
-    /// Split direction for `open_tab` or `open_pane`: right or down.
-    split: Option<String>,
-    /// Direction for `split` (right, down) or `focus_pane` (left, right, up, down).
-    direction: Option<String>,
-    /// Explicit open/closed state for panel toggle actions; omit to toggle.
-    open: Option<bool>,
-    /// Pane ID for `open_pane`.
-    id: Option<String>,
-    /// Command name for `run_command`.
-    name: Option<String>,
-    /// Notice text for `notice`.
-    message: Option<String>,
-}
-
 fn parse_ui_action(a: WorkspaceControlArgs) -> Result<UiAction, String> {
     let need = |v: Option<String>, field: &str| {
         v.ok_or_else(|| bad(format!("{} requires {field}", a.action)))
@@ -958,37 +453,6 @@ fn parse_ui_action(a: WorkspaceControlArgs) -> Result<UiAction, String> {
     }
 }
 
-#[derive(Deserialize, schemars::JsonSchema)]
-struct TasksListArgs {
-    vault: Option<String>,
-    /// Only notes with this status: backlog, todo, in-progress, done or canceled.
-    status: Option<String>,
-    /// Only notes with this assignee.
-    assignee: Option<String>,
-    /// Set to false to leave out done and canceled notes and checked items. Default true.
-    include_done: Option<bool>,
-}
-
-/// The most papers of one `papers_search` reply, and the most problems.
-const PAPERS_MAX: usize = 100;
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct PapersSearchArgs {
-    vault: Option<String>,
-    /// Words that must all occur in the key, title, authors, year, venue or DOI, ignoring
-    /// case. Leave out for every paper.
-    query: Option<String>,
-    /// Default 20, at most 100.
-    limit: Option<usize>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct PaperCitedByArgs {
-    vault: Option<String>,
-    /// The citation key, such as `smith2024`, without `@`.
-    key: String,
-}
-
 fn paper_matches(p: &rnote_core::Paper, words: &[String]) -> bool {
     let mut all = [&p.key, &p.title, &p.year, &p.venue, &p.doi]
         .map(|s| s.to_lowercase())
@@ -998,43 +462,6 @@ fn paper_matches(p: &rnote_core::Paper, words: &[String]) -> bool {
         all.push_str(&a.to_lowercase());
     }
     words.iter().all(|w| all.contains(w))
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct TaskSetStatusArgs {
-    vault: Option<String>,
-    path: String,
-    /// backlog, todo, in-progress, done or canceled.
-    status: String,
-    /// The date as YYYY-MM-DD for `closed` and for a repeat. Default: today, local time.
-    today: Option<String>,
-    reason: Option<String>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct TaskToggleItemArgs {
-    vault: Option<String>,
-    path: String,
-    /// The 1-based line of the checkbox, as `tasks_list` returns it.
-    line: usize,
-    /// The item's text as `tasks_list` returns it. A different text on that line is an error.
-    expected_text: String,
-    /// The item's `scheduled` date from `tasks_list`, when it has one.
-    scheduled: Option<String>,
-    /// The item's `deadline` date from `tasks_list`, when it has one.
-    deadline: Option<String>,
-    reason: Option<String>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct NoteSetPropertyArgs {
-    vault: Option<String>,
-    path: String,
-    /// A top-level front matter key.
-    key: String,
-    /// A string, number, bool, list or map. Leave out or send null to remove the key.
-    value: Option<Value>,
-    reason: Option<String>,
 }
 
 impl Server {
@@ -1121,118 +548,6 @@ impl Server {
         }
         read_pdf(&root, path)
     }
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct PdfPathArgs {
-    vault: Option<String>,
-    /// A relative `.pdf` path inside the vault.
-    path: String,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct PdfReadPagesArgs {
-    vault: Option<String>,
-    /// A relative `.pdf` path inside the vault.
-    path: String,
-    /// First 1-based page number to read.
-    from_page: usize,
-    /// Last 1-based page number to read (inclusive). Defaults to `from_page`.
-    to_page: Option<usize>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct PdfSearchArgs {
-    vault: Option<String>,
-    /// A relative `.pdf` path inside the vault.
-    path: String,
-    /// Non-empty text to search for inside the PDF.
-    query: String,
-    /// Maximum hits to return (default 20, max 100).
-    limit: Option<usize>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct PdfAddHighlightArgs {
-    vault: Option<String>,
-    /// A relative `.pdf` path inside the vault.
-    path: String,
-    /// 1-based page number.
-    page: usize,
-    /// Highlight kind: `text` (default) or `area`.
-    kind: Option<String>,
-    /// Highlight color: `yellow` (default), `green`, `blue` or `red`.
-    color: Option<String>,
-    /// Normalized `[x, y, w, h]` rects in 0.0..=1.0 with positive width and height.
-    rects: Vec<[f32; 4]>,
-    quote: Option<String>,
-    comment: Option<String>,
-    reason: Option<String>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct BoardReadArgs {
-    vault: Option<String>,
-    /// A `.rboard` path inside the vault.
-    path: String,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct BoardAddNodesArgs {
-    vault: Option<String>,
-    /// A `.rboard` path inside the vault.
-    path: String,
-    /// Node objects: `type` (text, note, block, board, file, link, group or shape) with its
-    /// fields, such as `text`, `path`, `lang` and `source`, `url`, `label` or `shape`. Optional
-    /// `id`, `x`, `y`, `w`, `h`, `color`, `parent` (a group's id) and `style`. A node without
-    /// `id` gets one, a node without a size gets the default for its type, and a node
-    /// without `x` or `y` goes to the right of the existing nodes. A used `id` is an error.
-    nodes: Vec<Value>,
-    /// Set to true to start a new board when the file does not exist.
-    create: Option<bool>,
-    /// The hash from `board_read`; the write is a conflict when the board changed since.
-    base_hash: Option<String>,
-    reason: Option<String>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct BoardAddEdgesArgs {
-    vault: Option<String>,
-    /// A `.rboard` path inside the vault.
-    path: String,
-    /// Edge objects: `from` and `to` (node ids that are on the board), optional `id`,
-    /// `label`, `from_side` and `to_side` (top, right, bottom, left), `route` (straight,
-    /// curved or elbow), `from_arrow`, `to_arrow`, `color` and `style`.
-    edges: Vec<Value>,
-    /// The hash from `board_read`; the write is a conflict when the board changed since.
-    base_hash: Option<String>,
-    reason: Option<String>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct BoardRemoveArgs {
-    vault: Option<String>,
-    /// A `.rboard` path inside the vault.
-    path: String,
-    /// The ids of nodes, edges and strokes to remove. An id that matches nothing is an error.
-    ids: Vec<String>,
-    /// The hash from `board_read`; the write is a conflict when the board changed since.
-    base_hash: Option<String>,
-    reason: Option<String>,
-}
-
-#[derive(Deserialize, schemars::JsonSchema)]
-struct BoardLayoutArgs {
-    vault: Option<String>,
-    /// A `.rboard` path inside the vault.
-    path: String,
-    /// flow_lr (default), flow_td, grid, row or column.
-    mode: Option<String>,
-    /// The space between nodes. Default 60.
-    gap: Option<f32>,
-    /// The hash from `board_read`; the write is a conflict when the board changed since.
-    base_hash: Option<String>,
-    reason: Option<String>,
 }
 
 #[tool_router]

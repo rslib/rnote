@@ -1,0 +1,315 @@
+//! The files that a script can import, and how QuickJS finds and loads them.
+
+use std::collections::HashMap;
+use std::io::Read;
+#[cfg(unix)]
+use std::os::fd::OwnedFd;
+use std::path::{Component, Path, PathBuf};
+
+#[cfg(unix)]
+use rnote_client::safe_fs::openat_nofollow;
+use rnote_client::script::ExtError;
+use rquickjs::loader::{ImportAttributes, Loader, Resolver};
+use rquickjs::{Ctx, Module};
+
+use super::{LIB_ROOT, MAX_MODULE_BYTES, MOD_PREFIX, ModuleRoot, VIRTUAL_EFFECT, VIRTUAL_RNOTE};
+use crate::ts::strip_typescript_module;
+
+const MARKS_MODULE: &str = include_str!("../../assets/marks.mjs");
+const STATE_MODULE: &str = include_str!("../../assets/state.mjs");
+/// The modules that only the SDK itself imports start with this.
+const INTERNAL_PREFIX: &str = "rnote:";
+const MARKS: &str = "rnote:marks";
+const STATE: &str = "rnote:state";
+const LIB_PREFIX: &str = "lib/";
+
+pub(crate) struct ModResolver;
+
+impl Resolver for ModResolver {
+    fn resolve<'js>(
+        &mut self,
+        _ctx: &Ctx<'js>,
+        base: &str,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<String> {
+        if name == VIRTUAL_EFFECT || name == VIRTUAL_RNOTE {
+            return Ok(name.to_string());
+        }
+        if name.starts_with(INTERNAL_PREFIX)
+            && (base == VIRTUAL_RNOTE || base.starts_with(INTERNAL_PREFIX))
+        {
+            return Ok(name.to_string());
+        }
+        let in_lib = name.strip_prefix(LIB_PREFIX);
+        if in_lib.is_some() || name.starts_with("./") || name.starts_with("../") {
+            let rest = base
+                .strip_prefix(MOD_PREFIX)
+                .ok_or_else(|| rquickjs::Error::new_resolving(base, name))?;
+            let (root_id, rel_base) = rest
+                .split_once('/')
+                .ok_or_else(|| rquickjs::Error::new_resolving(base, name))?;
+            let (root_id, base_dir) = match (in_lib, rel_base.rsplit_once('/')) {
+                (Some(_), _) => (LIB_ROOT, ""),
+                (None, Some((dir, _))) => (root_id, dir),
+                (None, None) => (root_id, ""),
+            };
+            let mut segments: Vec<&str> = if base_dir.is_empty() {
+                Vec::new()
+            } else {
+                base_dir.split('/').collect()
+            };
+            for part in in_lib.unwrap_or(name).split('/') {
+                match part {
+                    "" | "." => {}
+                    ".." => {
+                        return Err(rquickjs::Error::new_resolving_message(
+                            base,
+                            name,
+                            "parent directory imports ('..') are not allowed",
+                        ));
+                    }
+                    seg => segments.push(seg),
+                }
+            }
+            if segments.is_empty() {
+                return Err(rquickjs::Error::new_resolving_message(
+                    base,
+                    name,
+                    "empty relative import path",
+                ));
+            }
+            Ok(format!("{MOD_PREFIX}{root_id}/{}", segments.join("/")))
+        } else {
+            Err(rquickjs::Error::new_resolving_message(
+                base,
+                name,
+                "only 'effect', 'rnote', 'lib/' and relative './' imports are allowed",
+            ))
+        }
+    }
+}
+
+pub(crate) struct ModLoader {
+    pub(crate) roots: HashMap<String, ModuleRoot>,
+    /// The name and the code of each module of the app itself.
+    pub(crate) sdk: Vec<(&'static str, &'static str)>,
+}
+
+impl Loader for ModLoader {
+    fn load<'js>(
+        &mut self,
+        ctx: &Ctx<'js>,
+        name: &str,
+        _attributes: Option<ImportAttributes<'js>>,
+    ) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
+        if name == MARKS {
+            return Module::declare(ctx.clone(), name, MARKS_MODULE);
+        }
+        if name == STATE {
+            return Module::declare(ctx.clone(), name, STATE_MODULE);
+        }
+        if let Some((_, code)) = self.sdk.iter().find(|(sdk, _)| *sdk == name) {
+            return Module::declare(ctx.clone(), name, *code);
+        }
+        let rest = name
+            .strip_prefix(MOD_PREFIX)
+            .ok_or_else(|| rquickjs::Error::new_loading(name))?;
+        let (root_id, rel) = rest
+            .split_once('/')
+            .ok_or_else(|| rquickjs::Error::new_loading(name))?;
+        let root = self.roots.get(root_id).ok_or_else(|| {
+            let why = if root_id == LIB_ROOT {
+                "the scripts of this vault are not allowed yet, or it has no .rnote/lib"
+            } else {
+                "relative imports require a vault config directory"
+            };
+            rquickjs::Error::new_loading_message(name, why)
+        })?;
+        let (target, source) = root
+            .read(rel)
+            .map_err(|e| rquickjs::Error::new_loading_message(name, e.to_string()))?;
+        let is_ts = matches!(
+            target.extension().and_then(|s| s.to_str()),
+            Some("ts" | "mts" | "tsx")
+        );
+        let code = if is_ts {
+            strip_typescript_module(&source)
+        } else {
+            source
+        };
+        Module::declare(ctx.clone(), name, code)
+    }
+}
+
+pub(super) fn read_module_handle(file: std::fs::File, label: &Path) -> Result<String, ExtError> {
+    let mut bytes = Vec::new();
+    file.take((MAX_MODULE_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| ExtError::Io(format!("failed to read {}: {e}", label.display())))?;
+    if bytes.len() > MAX_MODULE_BYTES {
+        return Err(ExtError::Io(format!(
+            "module exceeds maximum size limit ({MAX_MODULE_BYTES} bytes): {}",
+            label.display()
+        )));
+    }
+    String::from_utf8(bytes).map_err(|e| ExtError::Io(format!("module is not valid UTF-8: {e}")))
+}
+
+pub(super) fn is_js_module_name(name: &str) -> bool {
+    matches!(
+        Path::new(name).extension().and_then(|s| s.to_str()),
+        Some("js" | "mjs")
+    )
+}
+
+/// The paths that the import `rel` can mean, best first.
+pub(super) fn module_candidates(rel: &str) -> Result<Vec<PathBuf>, ExtError> {
+    if rel.contains('\0') {
+        return Err(ExtError::Security(
+            "module path contains a null byte".into(),
+        ));
+    }
+    let rel_path = Path::new(rel);
+    if rel_path.is_absolute()
+        || rel_path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+    {
+        return Err(ExtError::Security(format!(
+            "disallowed module import path: {rel}"
+        )));
+    }
+
+    let has_module_ext = matches!(
+        rel_path.extension().and_then(|s| s.to_str()),
+        Some("ts" | "mts" | "tsx" | "mjs" | "js")
+    );
+    let mut candidates = vec![rel_path.to_path_buf()];
+    if !has_module_ext {
+        for ext in ["ts", "mts", "mjs", "js"] {
+            let mut name = rel_path.as_os_str().to_os_string();
+            name.push(".");
+            name.push(ext);
+            candidates.push(PathBuf::from(name));
+        }
+    }
+    Ok(candidates)
+}
+
+pub(super) fn open_safe_module_file(
+    base_dir: &Path,
+    rel: &str,
+) -> Result<(PathBuf, std::fs::File), ExtError> {
+    let candidates = module_candidates(rel)?;
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let root_file = std::fs::File::open(base_dir)
+            .map_err(|e| ExtError::Io(format!("invalid base directory: {e}")))?;
+        let root_fd = OwnedFd::from(root_file);
+
+        for candidate in candidates {
+            let parts: Vec<&std::ffi::OsStr> = candidate
+                .components()
+                .filter_map(|c| match c {
+                    Component::Normal(p) => Some(p),
+                    _ => None,
+                })
+                .collect();
+            if parts.is_empty() {
+                continue;
+            }
+            let mut cur_dir: Option<OwnedFd> = None;
+            let mut missing = false;
+            for (idx, part) in parts.iter().enumerate() {
+                let dir_ref = cur_dir.as_ref().unwrap_or(&root_fd);
+                let is_last = idx + 1 == parts.len();
+                let flags = if is_last {
+                    libc::O_RDONLY | libc::O_NONBLOCK
+                } else {
+                    libc::O_RDONLY | libc::O_DIRECTORY
+                };
+                match openat_nofollow(dir_ref, part.as_bytes(), flags, 0) {
+                    Ok(fd) => {
+                        if is_last {
+                            let file = std::fs::File::from(fd);
+                            let meta = file
+                                .metadata()
+                                .map_err(|e| ExtError::Io(format!("failed to stat {rel}: {e}")))?;
+                            if meta.is_file() {
+                                return Ok((candidate, file));
+                            }
+                            missing = true;
+                            break;
+                        }
+                        cur_dir = Some(fd);
+                    }
+                    Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                        return Err(ExtError::Security(format!(
+                            "symlinked module imports are not allowed: {rel}"
+                        )));
+                    }
+                    Err(err)
+                        if err.kind() == std::io::ErrorKind::NotFound
+                            || err.raw_os_error() == Some(libc::ENOTDIR) =>
+                    {
+                        missing = true;
+                        break;
+                    }
+                    Err(err) => {
+                        return Err(ExtError::Io(format!("failed to open {rel}: {err}")));
+                    }
+                }
+            }
+            if missing {
+                continue;
+            }
+        }
+        Err(ExtError::NotFound(format!("module not found: {rel}")))
+    }
+
+    #[cfg(not(unix))]
+    {
+        let canonical_base = base_dir
+            .canonicalize()
+            .map_err(|e| ExtError::Io(format!("invalid base directory: {e}")))?;
+        for candidate in candidates {
+            let mut cursor = canonical_base.clone();
+            let mut exists = true;
+            for comp in candidate.components() {
+                cursor.push(comp);
+                match std::fs::symlink_metadata(&cursor) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() {
+                            return Err(ExtError::Security(format!(
+                                "symlinked module imports are not allowed: {rel}"
+                            )));
+                        }
+                    }
+                    Err(_) => {
+                        exists = false;
+                        break;
+                    }
+                }
+            }
+            if !exists || !cursor.is_file() {
+                continue;
+            }
+            let canonical = cursor
+                .canonicalize()
+                .map_err(|e| ExtError::Io(format!("failed to resolve {rel}: {e}")))?;
+            if !canonical.starts_with(&canonical_base) {
+                return Err(ExtError::Security(format!(
+                    "module import escapes base directory: {rel}"
+                )));
+            }
+            let file = std::fs::File::open(&canonical).map_err(|e| {
+                ExtError::Io(format!("failed to open {}: {e}", canonical.display()))
+            })?;
+            return Ok((canonical, file));
+        }
+        Err(ExtError::NotFound(format!("module not found: {rel}")))
+    }
+}

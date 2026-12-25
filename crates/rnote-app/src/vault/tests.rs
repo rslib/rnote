@@ -1,0 +1,500 @@
+use super::*;
+
+fn key(k: &str) -> PropStep {
+    PropStep::Key(k.into())
+}
+
+fn text_node(s: &str) -> PropNode {
+    PropNode::Scalar(PropScalar::Text(s.into()))
+}
+
+#[test]
+fn a_status_set_keeps_the_task_rules() {
+    let text = "---\nstatus: todo\n---\nbody\n";
+    let op = PropOp::Set(vec![key("Status")], text_node(" done "));
+    let done = op.apply(text, "2026-12-16");
+    assert!(done.contains("status: done\n"), "{done}");
+    assert!(
+        done.contains("closed: 2026-12-16\n"),
+        "closed is stamped: {done}"
+    );
+    let plain = PropOp::Set(vec![key("status")], text_node("waiting"));
+    assert!(
+        plain
+            .apply(text, "2026-12-16")
+            .contains("status: waiting\n")
+    );
+}
+
+#[test]
+fn each_prop_op_edits_the_tree() {
+    let text = "---\ntags: [a]\nmeta:\n  k: v\n---\nbody\n";
+    let today = "2026-12-16";
+    let push = PropOp::PushItem(vec![key("tags")], text_node("b")).apply(text, today);
+    assert!(push.contains("b"), "{push}");
+    let add = PropOp::AddEntry(vec![key("meta")], "n".into(), text_node("1")).apply(text, today);
+    assert!(add.contains("n:"), "{add}");
+    let gone = PropOp::Remove(vec![key("meta"), key("k")]).apply(text, today);
+    assert!(!gone.contains("k: v"), "{gone}");
+    let same = PropOp::Remove(vec![key("nope")]).apply(text, today);
+    assert_eq!(same, text, "a missing path changes nothing");
+}
+
+#[test]
+fn a_cell_op_follows_the_task_rules_and_says_why_it_refuses() {
+    let cell = |column: &str, was: &str, typed: &str| PropOp::Cell {
+        column: column.into(),
+        was: was.into(),
+        typed: typed.into(),
+    };
+    let today = "2026-12-16";
+    let text = "---\nstatus: todo # now\nyear: 2024\n---\nbody\n";
+    let done = cell("status", "todo", "done")
+        .try_apply(text, today)
+        .unwrap();
+    assert_eq!(
+        done,
+        "---\nstatus: done # now\nyear: 2024\nclosed: 2026-12-16\n---\nbody\n"
+    );
+    let gone = cell("year", "2024", "").try_apply(text, today).unwrap();
+    assert_eq!(gone, "---\nstatus: todo # now\n---\nbody\n");
+    let new = cell("status", "", "todo").try_apply("body\n", today);
+    assert_eq!(new.unwrap(), "---\nstatus: todo\n---\nbody\n");
+    assert!(cell("year", "1999", "2").try_apply(text, today).is_err());
+    assert_eq!(cell("year", "1999", "2").apply(text, today), text);
+    let broken = "---\na: [\n---\nbody\n";
+    assert!(cell("year", "", "2").try_apply(broken, today).is_err());
+}
+
+fn rec(seq: Option<i64>) -> ChangeRecord {
+    ChangeRecord {
+        id: 1,
+        group: None,
+        kind: "move".into(),
+        path: "A.md".into(),
+        path2: Some("B.md".into()),
+        parent: None,
+        new: None,
+        writer: "agent:x".into(),
+        reason: None,
+        time_ms: 0,
+        state: "done".into(),
+        seq,
+    }
+}
+
+#[test]
+fn a_record_at_or_before_the_cursor_is_not_played_again() {
+    assert!(is_new(None, &rec(Some(3))));
+    assert!(is_new(Some(3), &rec(Some(4))));
+    assert!(!is_new(Some(3), &rec(Some(3))));
+    assert!(!is_new(Some(3), &rec(Some(2))));
+    assert!(is_new(Some(3), &rec(None)), "no cursor: play it");
+}
+
+fn seqs(rs: &[ChangeRecord]) -> Vec<Option<i64>> {
+    rs.iter().map(|r| r.seq).collect()
+}
+
+#[test]
+fn a_second_lag_keeps_held_records_past_history_for_the_next_read() {
+    let rows = vec![rec(Some(99)), rec(Some(100))];
+    let held = vec![rec(Some(100)), rec(Some(102))];
+    let play = to_play(rows.clone(), held.clone(), true, 90);
+    assert_eq!(
+        seqs(&play),
+        [Some(99), Some(100)],
+        "102 waits: the stream may have missed 101"
+    );
+    let play = to_play(rows, held, false, 90);
+    assert_eq!(seqs(&play), [Some(99), Some(100), Some(102)]);
+    let play = to_play(Vec::new(), vec![rec(Some(91)), rec(Some(95))], true, 90);
+    assert!(play.is_empty(), "history ended at the cursor");
+}
+
+pub(crate) fn sync(v: &mut Vault) {
+    (v.live, v.synced, v.start) = (true, true, Baseline::Known(0));
+}
+
+pub(crate) fn change(seq: i64, kind: &str, path: &str, path2: Option<&str>) -> ChangeRecord {
+    ChangeRecord {
+        kind: kind.into(),
+        path: path.into(),
+        path2: path2.map(str::to_string),
+        ..rec(Some(seq))
+    }
+}
+
+#[test]
+fn the_baseline_is_the_newest_seq_and_zero_only_for_no_record() {
+    assert_eq!(baseline(&[rec(Some(7)), rec(Some(3))]), 7);
+    assert_eq!(baseline(&[]), 0);
+    assert_eq!(
+        baseline(&[rec(None)]),
+        0,
+        "only pending records: none final"
+    );
+}
+
+#[test]
+fn an_aborted_record_has_no_effect() {
+    let mut r = change(4, "move", "A.md", Some("B.md"));
+    assert!(has_effect(&r));
+    r.state = "aborted".into();
+    assert!(!has_effect(&r));
+}
+
+#[test]
+fn a_catch_up_rereads_written_and_moved_notes_at_their_final_path() {
+    let open = ["A.md".to_string(), "C.md".to_string(), "D.md".to_string()];
+    let rows = [
+        change(1, "write", "A.md", None),
+        change(2, "move", "A.md", Some("B.md")),
+        change(3, "write", "Z.md", None),
+        change(4, "write", "D.md", None),
+        change(5, "delete", "D.md", None),
+    ];
+    assert_eq!(rereads(&rows, &open), ["B.md"]);
+    let mut aborted = change(6, "move", "C.md", Some("E.md"));
+    aborted.state = "aborted".into();
+    assert!(rereads(&[aborted], &open).is_empty());
+    assert_eq!(
+        rereads(&[change(7, "move", "C.md", Some("E.md"))], &open),
+        ["E.md"],
+        "a moved note may still wait for its first read"
+    );
+    assert_eq!(
+        rereads(&[change(8, "move", "X.md", Some("C.md"))], &open),
+        ["C.md"],
+        "a note moved over a loaded one replaces its text"
+    );
+}
+
+#[test]
+fn a_record_from_both_history_and_the_stream_is_played_and_reread_once() {
+    let open = ["A.md".to_string(), "C.md".to_string()];
+    let moves = vec![
+        change(5, "move", "A.md", Some("B.md")),
+        change(6, "move", "C.md", Some("A.md")),
+    ];
+    let play = to_play(moves.clone(), moves, false, 4);
+    assert_eq!(seqs(&play), [Some(5), Some(6)]);
+    assert_eq!(rereads(&play, &open), ["B.md", "A.md"]);
+    let play = to_play(vec![change(5, "write", "A.md", None)], Vec::new(), false, 5);
+    assert!(play.is_empty(), "at the cursor: played before");
+}
+
+#[test]
+fn a_refresh_asked_for_during_a_list_runs_once_after_it() {
+    let mut r = Refresh::default();
+    assert!(r.begin(), "the first list runs");
+    assert!(!r.begin(), "a move during the list waits");
+    assert!(!r.begin(), "two moves still make one more list");
+    assert!(r.end(), "the reply is stale: list again");
+    assert!(r.begin());
+    assert!(!r.end(), "nothing came meanwhile");
+    assert!(r.begin(), "the next refresh runs at once");
+}
+
+#[test]
+fn a_failed_history_read_lets_notes_load_and_reload_once_it_works() {
+    let mut b = Baseline::default();
+    assert!(!b.lets_read(), "no read before the baseline");
+    assert_eq!(b.seq(), None);
+    assert!(b.failed(), "the first failure starts the reads");
+    assert!(b.lets_read());
+    assert!(!b.failed(), "a retry that fails again changes nothing");
+    assert_eq!(b.seq(), None);
+    assert!(b.known(7), "reads ran before the baseline: run them again");
+    assert_eq!(b.seq(), Some(7));
+    assert!(!b.failed(), "a known baseline stays");
+    let mut b = Baseline::default();
+    assert!(!b.known(0), "no read ran before it");
+    assert_eq!(b.seq(), Some(0));
+}
+
+#[test]
+fn the_oldest_texts_leave_once_the_cache_is_full() {
+    let mut t = Texts::default();
+    t.keep("big", "x".repeat(TEXT_MAX + 1).into());
+    assert!(t.by_hash.is_empty(), "a huge note is not kept");
+    let one = SharedString::from("x".repeat(TEXT_MAX));
+    for i in 0..=TEXTS_MAX / TEXT_MAX {
+        t.keep(&i.to_string(), one.clone());
+        t.keep(&i.to_string(), one.clone());
+    }
+    assert!(t.bytes <= TEXTS_MAX, "{}", t.bytes);
+    assert!(!t.by_hash.contains_key("0"));
+    assert!(t.by_hash.contains_key("1"));
+}
+
+#[test]
+fn history_pages_until_a_short_page() {
+    assert_eq!(next_page(&[rec(Some(5)), rec(Some(6))], 2), Some(6));
+    assert_eq!(next_page(&[rec(Some(5))], 2), None);
+    assert_eq!(next_page(&[], 2), None);
+    assert_eq!(next_page(&[rec(None), rec(None)], 2), None, "no cursor");
+}
+
+#[test]
+fn paths_change_only_with_a_live_stream_and_a_known_cursor() {
+    assert!(
+        !in_sync(true, false, false, Baseline::Known(5)),
+        "the first catch-up is not done"
+    );
+    assert!(!in_sync(true, true, false, Baseline::Waiting));
+    assert!(
+        !in_sync(true, true, false, Baseline::Degraded),
+        "no cursor: an old engine"
+    );
+    assert!(in_sync(true, true, false, Baseline::Known(0)));
+}
+
+#[test]
+fn a_dropped_or_lagging_stream_is_not_in_sync() {
+    let mut live = false;
+    live = live_after(live, &Feed::Connected);
+    assert!(in_sync(live, true, false, Baseline::Known(5)));
+    assert!(
+        !in_sync(live, true, true, Baseline::Known(5)),
+        "a lag catch-up runs"
+    );
+    live = live_after(live, &Feed::Event(Event::Lagged));
+    assert!(live, "a lag keeps the stream");
+    live = live_after(live, &Feed::Dropped);
+    assert!(!in_sync(live, true, false, Baseline::Known(5)), "dropped");
+    live = live_after(live, &Feed::Event(Event::Agents { agents: vec![] }));
+    assert!(!live, "only a new connection makes it live");
+    assert!(live_after(live, &Feed::Connected));
+}
+
+#[test]
+fn a_hold_taken_before_a_drop_ends_on_the_replay_after_it() {
+    let mut h = Holds::default();
+    h.hold("A.md");
+    // The stream dropped before the move record came; the catch-up after the
+    // reconnect replays it from the cursor.
+    let mut moved = rec(Some(6));
+    moved.writer = "app".into();
+    for r in to_play(vec![moved], Vec::new(), false, 5) {
+        h.record(&r);
+    }
+    assert!(!h.holds("A.md"));
+}
+
+#[test]
+fn saves_at_a_renamed_path_wait_for_its_stream_record() {
+    let mut h = Holds::default();
+    h.hold("Work");
+    assert!(h.holds("Work/A.md") && !h.holds("Worker/A.md"));
+    h.hold("A.md");
+    assert!(h.holds("A.md") && !h.holds("B.md"));
+    h.record(&change(1, "write", "A.md", None));
+    assert!(h.holds("A.md"), "a write does not end it");
+    h.record(&change(2, "move", "A.md", Some("B.md")));
+    assert!(!h.holds("A.md"), "the move landed");
+    h.hold("C.md");
+    h.hold("C.md");
+    h.record(&change(3, "delete", "C.md", None));
+    assert!(h.holds("C.md"), "one record ends one hold");
+    h.release("C.md");
+    assert!(!h.holds("C.md"), "a refused change ends its hold");
+    h.release("C.md");
+    let mut aborted = change(4, "move", "D.md", Some("E.md"));
+    aborted.state = "aborted".into();
+    h.hold("D.md");
+    h.record(&aborted);
+    assert!(h.holds("D.md"), "an aborted record changed nothing");
+}
+
+#[test]
+fn a_selection_follows_moves_and_drops_on_a_delete() {
+    let moved = [PathChange::Moved("d".into(), "e".into())];
+    assert_eq!(followed("d/a.md", &moved).as_deref(), Some("e/a.md"));
+    assert_eq!(followed("x.md", &moved).as_deref(), Some("x.md"));
+    let gone = [
+        PathChange::Moved("A.md".into(), "B.md".into()),
+        PathChange::Deleted("B.md".into()),
+    ];
+    assert_eq!(followed("A.md", &gone), None);
+}
+
+#[test]
+fn a_read_of_a_moved_or_older_path_is_dropped() {
+    let mut r = Reads::default();
+    let a = r.start("A.md", false);
+    r.forget("A.md");
+    assert_eq!(r.finish("A.md", a), None, "the note moved away");
+    let old = r.start("B.md", true);
+    let new = r.start("B.md", false);
+    assert_eq!(r.finish("B.md", old), None, "a newer read is on the way");
+    assert_eq!(
+        r.finish("B.md", new),
+        Some(true),
+        "the newest read takes over the editors' wish"
+    );
+    assert_eq!(r.finish("B.md", new), None);
+    let c = r.start("dir/C.md", false);
+    r.forget("dir");
+    assert_eq!(r.finish("dir/C.md", c), None, "its folder moved");
+}
+
+#[test]
+fn a_lossy_read_shows_read_only_and_never_reaches_an_editor() {
+    let read = |lossy: bool| Read {
+        text: "a\u{fffd}b".into(),
+        hash: "h1".into(),
+        lossy: Some(lossy),
+    };
+    let (body, to_editors) = read_body(read(true));
+    assert_eq!(body, NoteBody::Lossy("a\u{fffd}b".into()));
+    assert_eq!(to_editors, None);
+    let (body, to_editors) = read_body(read(false));
+    assert_eq!(body, NoteBody::Text("a\u{fffd}b".into(), "h1".into()));
+    assert_eq!(to_editors, Some(("a\u{fffd}b".into(), "h1".into())));
+}
+
+#[test]
+fn a_reply_with_no_lossy_field_is_checked_against_its_hash() {
+    let hex = |t: &str| String::from_utf8(rnote_core::hash(t.as_bytes()).hex().to_vec()).unwrap();
+    let read = |text: &str, hash: String| Read {
+        text: text.into(),
+        hash,
+        lossy: None,
+    };
+    let (body, _) = read_body(read("ab", hex("ab")));
+    assert_eq!(body, NoteBody::Text("ab".into(), hex("ab").into()));
+    let (body, to_editors) = read_body(read("a\u{fffd}", hex("a\u{ff}")));
+    assert_eq!(
+        body,
+        NoteBody::Lossy("a\u{fffd}".into()),
+        "the text is not the bytes"
+    );
+    assert_eq!(to_editors, None);
+}
+
+#[test]
+fn a_lossy_read_after_a_refused_save_stops_the_save() {
+    let read = |lossy: bool| Read {
+        text: "t".into(),
+        hash: "h".into(),
+        lossy: Some(lossy),
+    };
+    assert_eq!(
+        after_refusal(read(false)),
+        Save::Conflict("t".into(), "h".into())
+    );
+    assert_eq!(after_refusal(read(true)), Save::Lossy("t".into()));
+}
+
+#[test]
+fn a_delete_refused_for_a_changed_note_says_why() {
+    let e = |kind| EngineError {
+        kind,
+        message: "x".into(),
+    };
+    assert_eq!(
+        delete_error("A.md", &e(Some(ErrorKind::Conflict))),
+        "A.md changed since you asked to delete it, so it was not deleted."
+    );
+    assert_eq!(delete_error("A.md", &e(None)), "Cannot delete A.md: x");
+}
+
+#[gpui_kit::test]
+fn every_window_sees_a_rename_and_an_outside_edit(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::{draw, editor_text, setup, window};
+    let vault = setup(cx);
+    let (wa, a) = window(cx);
+    let (wb, b) = window(cx);
+    for w in [&a, &b] {
+        w.update(cx, |w, cx| w.open_note("A.md", cx));
+    }
+    draw(wa, cx);
+    draw(wb, cx);
+    let c = (0, "C.md".to_string());
+    vault.update(cx, |v, cx| {
+        v.on_change(change(1, "move", "A.md", Some("C.md")), false, cx)
+    });
+    cx.run_until_parked();
+    for w in [&a, &b] {
+        let now = w.read_with(cx, |w, _| w.current().map(str::to_string));
+        assert_eq!(now.as_deref(), Some("C.md"), "the tab followed");
+        assert!(
+            cx.read(|cx| editor_text(w, &c, cx)).is_some(),
+            "the editor followed"
+        );
+    }
+    let text = "# A\n\nalpha, from outside\n";
+    vault.update(cx, |v, cx| {
+        let id = v.reads.start("C.md", true);
+        let read = Read {
+            text: text.into(),
+            hash: text_hash(text),
+            lossy: Some(false),
+        };
+        v.read_done("C.md", id, Ok(read), cx);
+    });
+    cx.run_until_parked();
+    for w in [&a, &b] {
+        assert_eq!(cx.read(|cx| editor_text(w, &c, cx)).as_deref(), Some(text));
+    }
+}
+
+#[gpui_kit::test]
+fn the_history_keeps_no_broken_text_of_a_locked_note(cx: &mut gpui_kit::TestAppContext) {
+    let vault = crate::workspace::windows::setup(cx);
+    vault.update(cx, |v, cx| {
+        for (hash, lossy) in [("broken", true), ("whole", false)] {
+            let id = v.reads.start("a.md.enc", false);
+            let read = Read {
+                text: "sealed".into(),
+                hash: hash.into(),
+                lossy: Some(lossy),
+            };
+            v.read_done("a.md.enc", id, Ok(read), cx);
+            assert_eq!(v.texts.by_hash.contains_key(hash), !lossy);
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn a_dead_first_window_does_not_stop_the_next_one_from_being_main(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::workspace::windows::{setup, window};
+    let vault = setup(cx);
+    let (_, a) = window(cx);
+    let dead = cx.update(|cx| {
+        let other = cx.new(|cx| Vault::bare("/other".into(), cx));
+        cx.new(|cx| Workspace::new(other, cx)).downgrade()
+    });
+    cx.run_until_parked();
+    assert!(dead.upgrade().is_none());
+    vault.update(cx, |v, _| v.windows.insert(0, dead));
+    assert_eq!(
+        vault.read_with(cx, |v, _| v.main_window()),
+        Some(a.entity_id())
+    );
+    assert!(cx.read(|cx| a.read(cx).is_main(cx)));
+}
+
+#[test]
+fn a_read_of_the_agents_that_an_event_overtook_is_dropped() {
+    let l = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let mut a = Agents::default();
+    let first = a.registered();
+    assert!(
+        a.event(l(&["agent:b"])),
+        "an event came before the read's reply"
+    );
+    assert!(!a.reply(first, l(&["agent:a"])), "the reply is older");
+    assert_eq!(a.list, l(&["agent:b"]));
+    let again = a.registered();
+    assert!(!a.reply(first, l(&[])), "a read of an earlier stream");
+    assert!(
+        a.reply(again, l(&[])),
+        "the stream came back: its read counts"
+    );
+    assert!(a.list.is_empty());
+    assert!(!a.event(l(&[])), "no change");
+}
