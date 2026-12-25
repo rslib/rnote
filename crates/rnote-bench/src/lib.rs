@@ -141,7 +141,8 @@ pub fn blocks_note() -> String {
         ));
         if i % every == every / 2 {
             text.push_str(&format!(
-                "```query\ntag:t{i}\ncolumns: title\nlimit: 4\n```\n\n"
+                "```query\ntag:t{}\ncolumns: title\nlimit: 4\n```\n\n",
+                i / every
             ));
         }
     }

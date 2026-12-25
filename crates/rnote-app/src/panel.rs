@@ -230,7 +230,7 @@ impl RightPanel {
             this.watch_editor(cx);
             this.drop_stale_note(cx);
             let shown = this.shown_key(cx);
-            this.forget_other_note(shown.as_ref());
+            this.keep_note(shown.as_ref());
             cx.notify();
         });
         let (last_tree_rev, last_recent_id) = {
@@ -280,6 +280,7 @@ impl RightPanel {
         self.ext_tab = None;
         if tab == PanelTab::Tags {
             self.tags_stale = true;
+            self.forget_note();
         }
         cx.notify();
     }
@@ -337,20 +338,25 @@ impl RightPanel {
         self.workspace.read(cx).active_note_key(cx)
     }
 
-    /// Drops the outline and links of a note that is not the shown one, also while the panel
+    /// Drops the outline and links when they are not those of `shown`, also while the panel
     /// is closed, so no text of a note that became secret stays here.
-    fn forget_other_note(&mut self, shown: Option<&NoteKey>) {
+    fn keep_note(&mut self, shown: Option<&NoteKey>) {
         let of = self.parsed.as_ref().map(|(p, id, ..)| (p, id));
         if of != shown.map(|(p, id, _)| (p, id)) {
-            (self.parsed, self.parsing, self.resolved) = (None, None, None);
+            self.forget_note();
         }
+    }
+
+    /// Drops the outline and links, so the next open never starts with old ones.
+    pub fn forget_note(&mut self) {
+        (self.parsed, self.parsing, self.resolved) = (None, None, None);
     }
 
     /// Parses the active note when its path, editor instance, or edit stamp changed. After an
     /// edit the old outline stays until a background parse ends, so a key never waits for it.
     fn refresh_parsed(&mut self, cx: &mut Context<Self>) {
         let key = self.shown_key(cx);
-        self.forget_other_note(key.as_ref());
+        self.keep_note(key.as_ref());
         let Some((path, ed_id, stamp)) = key else {
             return;
         };
@@ -1515,7 +1521,7 @@ Also [[Other#^block]] and [[#Local]] and [[Note#Heading|Ignored dup]].
             .update(&mut vcx, |p, cx| p.set_tab(PanelTab::Tags, cx));
         set_note(&f, "# One\n\n## Two\n", &mut vcx);
         redraw(&mut vcx);
-        assert_eq!(parsed_key(&f, &vcx).unwrap(), first, "no parse on Tags");
+        assert_eq!(parsed_key(&f, &vcx), None, "no parse on Tags");
 
         f.panel
             .update(&mut vcx, |p, cx| p.set_tab(PanelTab::Outline, cx));
