@@ -98,7 +98,7 @@ export function flamegraph(rows, options) {
     return {
       marks: rect(boxes, {
         fill: (box) => (box.depth < now.depth ? MIXED : colors.of(box)),
-        stroke: "#paper",
+        stroke: "#page",
         text: label,
         tip,
         onClick: zoom,

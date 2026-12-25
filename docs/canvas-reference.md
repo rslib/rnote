@@ -48,7 +48,7 @@ An option is the name of a column or a function of the row.
 | `draw` | A generator that [gives its own shapes](#shapes-of-your-own) |
 
 Text in a color column takes a color for each name, and a number takes a shade.
-`#ink`, `#muted`, `#line` and `#paper` are the colors of the theme.
+`#text`, `#muted`, `#line` and `#page` are the colors of the theme.
 
 `fill` of a `bar`, `rect` or `dot` also takes `gradient(from, to, angle?)`.
 `from` is a column or a color, and `to` is a color.
@@ -97,7 +97,7 @@ canvas.plot(
     *draw(path, rows, plot) {
       const floor = plot.y + plot.height;
       const ends = [path.points.at(-1), path.points[0]].map((p) => ({ x: p.x, y: floor }));
-      yield shape({ points: [...path.points, ...ends] }, { fill: gradient(path.color, "#paper") });
+      yield shape({ points: [...path.points, ...ends] }, { fill: gradient(path.color, "#page") });
       yield shape(path);
     },
   }),

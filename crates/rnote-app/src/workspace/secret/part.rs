@@ -176,7 +176,7 @@ impl Workspace {
         &mut self,
         parent: Entity<EditorView>,
         at: usize,
-        p: Palette,
+        p: Skin,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let host = cx.weak_entity();
@@ -226,13 +226,13 @@ impl Workspace {
                 .h(px(24.))
                 .mb(px(8.))
                 .gap(px(8.))
-                .text_size(px(12.))
+                .text_size(px(p.sizes.ui(12.)))
                 .text_color(fill(p.muted))
                 .child(lock_icon(true, p))
                 .child(
                     div()
                         .font_weight(MEDIUM)
-                        .text_color(fill(p.ink))
+                        .text_color(fill(p.text))
                         .child("Secret"),
                 )
                 .child(state)
@@ -244,7 +244,7 @@ impl Workspace {
                 .w_full()
                 .pl(px(16.))
                 .border_l_2()
-                .border_color(fill(p.ink))
+                .border_color(fill(p.text))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(row)
                 .child(
@@ -260,15 +260,15 @@ impl Workspace {
             .gap(px(9.))
             .px(px(12.))
             .h(px(38.))
-            .text_size(px(13.))
-            .text_color(fill(p.ink))
+            .text_size(px(p.sizes.ui(13.)))
+            .text_color(fill(p.text))
             .child(lock_icon(false, p))
             .child(div().font_weight(MEDIUM).child("Secret"));
         let body = v_flex()
             .w_full()
             .border_1()
-            .border_color(fill(p.hairline))
-            .rounded(px(7.))
+            .border_color(fill(p.line))
+            .rounded(px(p.sizes.corner(7.)))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         if let Some(a) = self
             .secrets
@@ -294,8 +294,8 @@ impl Workspace {
                 body = body.child(
                     div()
                         .px(px(12.))
-                        .text_size(px(12.))
-                        .text_color(fill(p.rule))
+                        .text_size(px(p.sizes.ui(12.)))
+                        .text_color(fill(p.error))
                         .child("That is not the password."),
                 );
                 if let Some(hint) = hint {
@@ -303,7 +303,7 @@ impl Workspace {
                         div()
                             .px(px(12.))
                             .pb(px(6.))
-                            .text_size(px(12.))
+                            .text_size(px(p.sizes.ui(12.)))
                             .text_color(fill(p.muted))
                             .child(format!("Hint: {hint}")),
                     );
@@ -316,7 +316,7 @@ impl Workspace {
             .child(
                 row.child(div().flex_1()).child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(p.sizes.ui(12.)))
                         .text_color(fill(p.muted))
                         .child("Click to open"),
                 ),
@@ -475,21 +475,15 @@ impl Workspace {
         let outer = self.secrets.open.get(&key).map(|n| n.password.clone());
         let (text, password) = opened;
         let root = PathBuf::from(&self.vault.read(cx).path);
-        let style = note_view::editor_style(cx.global::<Look>());
+        let look = cx.global::<Look>();
+        let (style, column) = (EditorStyle::new(look), look.sizes.column());
         let query = self.query_provider(cx);
         let blocks = BlockConfig {
             config_blocks: self.ext.blocks.config_blocks.clone(),
             ..Default::default()
         };
         let view = cx.new(|cx| {
-            let mut e = EditorView::new(
-                text,
-                text_hash(armor),
-                style,
-                px(crate::style::COLUMN),
-                window,
-                cx,
-            );
+            let mut e = EditorView::new(text, text_hash(armor), style, px(column), window, cx);
             e.make_secret();
             e.inside_part = true;
             e.set_embed_context(Some(root), key.1.clone(), None);

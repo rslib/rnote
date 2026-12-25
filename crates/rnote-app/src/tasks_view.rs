@@ -12,12 +12,9 @@ use gpui_kit::{AnyElement, App, ClickEvent, Entity, FontWeight, div, px};
 use rnote_client::proto::{TaskItemRow, TaskNote, TasksReply};
 use rnote_core::{TaskPriority, TaskStatus};
 
-use crate::fonts::UI;
 use crate::sidebar::tree;
-use crate::style::{
-    BODY_LINE, MEDIUM, PAGE_TOP, Page, SMALL_PX, TITLE_GAP, TITLE_LINE, TITLE_PX, UI_PX,
-};
-use crate::theme::{Palette, fill};
+use crate::style::{BODY_LINE, MEDIUM, PAGE_TOP, Page, TITLE_GAP, TITLE_LINE};
+use crate::theme::{Look, Skin, fill};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum TasksKind {
@@ -159,7 +156,7 @@ pub fn task_note_text(status: TaskStatus, scheduled: Option<&str>) -> String {
 }
 
 /// The quick-add row under the heading: a muted plus and a borderless field over a hairline.
-fn quick_add_row(input: &Entity<InputState>, p: Palette) -> AnyElement {
+fn quick_add_row(input: &Entity<InputState>, p: Skin) -> AnyElement {
     h_flex()
         .w_full()
         .items_center()
@@ -167,8 +164,8 @@ fn quick_add_row(input: &Entity<InputState>, p: Palette) -> AnyElement {
         .pb(px(6.0))
         .mb(px(8.0))
         .border_b_1()
-        .border_color(fill(p.hairline))
-        .text_size(px(UI_PX))
+        .border_color(fill(p.line))
+        .text_size(px(p.sizes.ui_size))
         .child(div().flex_none().text_color(fill(p.muted)).child("+"))
         .child(
             Input::new(input)
@@ -176,8 +173,8 @@ fn quick_add_row(input: &Entity<InputState>, p: Palette) -> AnyElement {
                 .bordered(false)
                 .focus_bordered(false)
                 .p_0()
-                .text_size(px(UI_PX))
-                .text_color(fill(p.ink))
+                .text_size(px(p.sizes.ui_size))
+                .text_color(fill(p.text))
                 .flex_1(),
         )
         .into_any_element()
@@ -305,11 +302,12 @@ pub fn render(
     kind: TasksKind,
     tasks: &TasksReply,
     today: &str,
-    p: Palette,
+    look: &Look,
     page: Page,
     actions: TaskActions,
     quick_add: &Entity<InputState>,
 ) -> AnyElement {
+    let p = look.skin();
     let header = h_flex()
         .w_full()
         .items_baseline()
@@ -317,15 +315,16 @@ pub fn render(
         .pb(px(TITLE_GAP))
         .child(
             div()
-                .text_size(px(TITLE_PX))
-                .line_height(px(TITLE_PX * TITLE_LINE))
+                .font_family(look.fonts.heading.clone())
+                .text_size(px(p.sizes.title_size))
+                .line_height(px(p.sizes.title_size * TITLE_LINE))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(fill(p.ink))
+                .text_color(fill(p.text))
                 .child(kind.heading()),
         )
         .child(
             div()
-                .text_size(px(SMALL_PX))
+                .text_size(px(p.sizes.small()))
                 .text_color(fill(p.muted))
                 .child(today.to_string()),
         );
@@ -371,9 +370,8 @@ pub fn render(
         .id(("tasks-view", kind as usize))
         .size_full()
         .overflow_y_scroll()
-        .bg(fill(p.paper))
-        .font_family(UI)
-        .text_color(fill(p.ink))
+        .bg(fill(p.page))
+        .text_color(fill(p.text))
         .child(
             v_flex()
                 .w(px(col_w))
@@ -387,27 +385,27 @@ pub fn render(
         .into_any_element()
 }
 
-fn section_label(text: impl Into<String>, p: Palette) -> AnyElement {
+fn section_label(text: impl Into<String>, p: Skin) -> AnyElement {
     div()
         .pt(px(16.0))
         .pb(px(6.0))
-        .text_size(px(SMALL_PX))
+        .text_size(px(p.sizes.small()))
         .font_weight(MEDIUM)
         .text_color(fill(p.muted))
         .child(text.into())
         .into_any_element()
 }
 
-fn empty_hint(msg: &'static str, p: Palette) -> AnyElement {
+fn empty_hint(msg: &'static str, p: Skin) -> AnyElement {
     div()
         .pt(px(12.0))
-        .text_size(px(UI_PX))
+        .text_size(px(p.sizes.ui_size))
         .text_color(fill(p.muted))
         .child(msg)
         .into_any_element()
 }
 
-fn render_today(tasks: &TasksReply, today: &str, p: Palette, actions: &TaskActions) -> AnyElement {
+fn render_today(tasks: &TasksReply, today: &str, p: Skin, actions: &TaskActions) -> AnyElement {
     let mut in_progress: Vec<&TaskNote> = tasks
         .notes
         .iter()
@@ -437,7 +435,7 @@ fn render_today(tasks: &TasksReply, today: &str, p: Palette, actions: &TaskActio
                 v_flex()
                     .w_full()
                     .border_t_1()
-                    .border_color(fill(p.hairline))
+                    .border_color(fill(p.line))
                     .children(
                         in_progress
                             .iter()
@@ -451,7 +449,7 @@ fn render_today(tasks: &TasksReply, today: &str, p: Palette, actions: &TaskActio
                 v_flex()
                     .w_full()
                     .border_t_1()
-                    .border_color(fill(p.hairline))
+                    .border_color(fill(p.line))
                     .children(
                         due_today
                             .iter()
@@ -465,7 +463,7 @@ fn render_today(tasks: &TasksReply, today: &str, p: Palette, actions: &TaskActio
                 v_flex()
                     .w_full()
                     .border_t_1()
-                    .border_color(fill(p.hairline))
+                    .border_color(fill(p.line))
                     .children(
                         items
                             .iter()
@@ -477,12 +475,7 @@ fn render_today(tasks: &TasksReply, today: &str, p: Palette, actions: &TaskActio
         .into_any_element()
 }
 
-fn render_upcoming(
-    tasks: &TasksReply,
-    today: &str,
-    p: Palette,
-    actions: &TaskActions,
-) -> AnyElement {
+fn render_upcoming(tasks: &TasksReply, today: &str, p: Skin, actions: &TaskActions) -> AnyElement {
     let mut by_day: BTreeMap<String, (Vec<&TaskNote>, Vec<&TaskItemRow>)> = BTreeMap::new();
     for n in &tasks.notes {
         if !is_upcoming_note(n, today) {
@@ -523,7 +516,7 @@ fn render_upcoming(
                         v_flex()
                             .w_full()
                             .border_t_1()
-                            .border_color(fill(p.hairline))
+                            .border_color(fill(p.line))
                             .children(
                                 ns.iter()
                                     .enumerate()
@@ -542,7 +535,7 @@ fn render_note_list(
     mut notes: Vec<&TaskNote>,
     empty: &'static str,
     today: &str,
-    p: Palette,
+    p: Skin,
     actions: &TaskActions,
 ) -> AnyElement {
     if notes.is_empty() {
@@ -552,7 +545,7 @@ fn render_note_list(
     v_flex()
         .w_full()
         .border_t_1()
-        .border_color(fill(p.hairline))
+        .border_color(fill(p.line))
         .children(
             notes
                 .iter()
@@ -562,7 +555,7 @@ fn render_note_list(
         .into_any_element()
 }
 
-fn render_board(tasks: &TasksReply, today: &str, p: Palette, actions: &TaskActions) -> AnyElement {
+fn render_board(tasks: &TasksReply, today: &str, p: Skin, actions: &TaskActions) -> AnyElement {
     let mut todo: Vec<&TaskNote> = tasks
         .notes
         .iter()
@@ -594,7 +587,7 @@ fn render_board(tasks: &TasksReply, today: &str, p: Palette, actions: &TaskActio
             .min_w_0()
             .when(idx > 0, |d| d.pl(px(14.0)))
             .when(right_border, |d| {
-                d.pr(px(14.0)).border_r_1().border_color(fill(p.hairline))
+                d.pr(px(14.0)).border_r_1().border_color(fill(p.line))
             })
             .child(
                 h_flex()
@@ -602,8 +595,8 @@ fn render_board(tasks: &TasksReply, today: &str, p: Palette, actions: &TaskActio
                     .justify_between()
                     .pb(px(8.0))
                     .border_b_1()
-                    .border_color(fill(p.hairline))
-                    .text_size(px(SMALL_PX))
+                    .border_color(fill(p.line))
+                    .text_size(px(p.sizes.small()))
                     .text_color(fill(p.muted))
                     .child(div().font_weight(MEDIUM).child(title))
                     .child(total.to_string()),
@@ -627,14 +620,14 @@ fn render_board(tasks: &TasksReply, today: &str, p: Palette, actions: &TaskActio
                     .w_full()
                     .py(px(8.0))
                     .border_b_1()
-                    .border_color(fill(p.hairline))
+                    .border_color(fill(p.line))
                     .cursor_pointer()
                     .child(
                         div()
-                            .text_size(px(UI_PX))
+                            .text_size(px(p.sizes.ui_size))
                             .font_weight(MEDIUM)
                             .truncate()
-                            .text_color(fill(if closed { p.muted } else { p.ink }))
+                            .text_color(fill(if closed { p.muted } else { p.text }))
                             .child(tree::title(&n.path).to_string()),
                     )
                     .child(
@@ -643,13 +636,13 @@ fn render_board(tasks: &TasksReply, today: &str, p: Palette, actions: &TaskActio
                             .justify_between()
                             .gap(px(8.0))
                             .pt(px(2.0))
-                            .text_size(px(SMALL_PX))
+                            .text_size(px(p.sizes.small()))
                             .text_color(fill(p.muted))
                             .child(div().truncate().child(meta_left))
                             .child(
                                 div()
                                     .flex_none()
-                                    .when(overdue, |d| d.text_color(fill(p.rule)))
+                                    .when(overdue, |d| d.text_color(fill(p.error)))
                                     .child(meta_right),
                             ),
                     )
@@ -699,7 +692,7 @@ fn sort_notes(list: &mut [&TaskNote]) {
     });
 }
 
-fn note_row(id: usize, n: &TaskNote, today: &str, p: Palette, actions: &TaskActions) -> AnyElement {
+fn note_row(id: usize, n: &TaskNote, today: &str, p: Skin, actions: &TaskActions) -> AnyElement {
     let st = status_of(n).unwrap_or(TaskStatus::Todo);
     let mark = match st {
         TaskStatus::InProgress => "◐",
@@ -733,9 +726,9 @@ fn note_row(id: usize, n: &TaskNote, today: &str, p: Palette, actions: &TaskActi
         .gap(px(10.0))
         .items_baseline()
         .border_b_1()
-        .border_color(fill(p.hairline))
-        .text_size(px(UI_PX))
-        .line_height(px(UI_PX * BODY_LINE))
+        .border_color(fill(p.line))
+        .text_size(px(p.sizes.ui_size))
+        .line_height(px(p.sizes.ui_size * BODY_LINE))
         .child(
             div()
                 .id(("task-mark", id))
@@ -743,7 +736,7 @@ fn note_row(id: usize, n: &TaskNote, today: &str, p: Palette, actions: &TaskActi
                 .w(px(18.0))
                 .cursor_pointer()
                 .text_color(fill(if st == TaskStatus::InProgress {
-                    p.ink
+                    p.text
                 } else {
                     p.muted
                 }))
@@ -762,14 +755,14 @@ fn note_row(id: usize, n: &TaskNote, today: &str, p: Palette, actions: &TaskActi
                     div()
                         .font_weight(MEDIUM)
                         .truncate()
-                        .text_color(fill(if st.is_closed() { p.muted } else { p.ink }))
+                        .text_color(fill(if st.is_closed() { p.muted } else { p.text }))
                         .child(tree::title(&n.path).to_string()),
                 )
                 .when(!tags_text.is_empty(), |d| {
                     d.child(
                         div()
                             .flex_none()
-                            .text_size(px(SMALL_PX))
+                            .text_size(px(p.sizes.small()))
                             .text_color(fill(p.muted))
                             .child(tags_text),
                     )
@@ -778,7 +771,7 @@ fn note_row(id: usize, n: &TaskNote, today: &str, p: Palette, actions: &TaskActi
                     d.child(
                         div()
                             .flex_none()
-                            .text_size(px(SMALL_PX))
+                            .text_size(px(p.sizes.small()))
                             .text_color(fill(p.muted))
                             .child(rep),
                     )
@@ -791,10 +784,10 @@ fn note_row(id: usize, n: &TaskNote, today: &str, p: Palette, actions: &TaskActi
             d.child(
                 div()
                     .flex_none()
-                    .text_size(px(SMALL_PX))
+                    .text_size(px(p.sizes.small()))
                     .when(
                         matches!(pr, TaskPriority::Urgent | TaskPriority::High),
-                        |e| e.font_weight(MEDIUM).text_color(fill(p.ink)),
+                        |e| e.font_weight(MEDIUM).text_color(fill(p.text)),
                     )
                     .when(
                         !matches!(pr, TaskPriority::Urgent | TaskPriority::High),
@@ -807,7 +800,7 @@ fn note_row(id: usize, n: &TaskNote, today: &str, p: Palette, actions: &TaskActi
             d.child(
                 div()
                     .flex_none()
-                    .text_size(px(SMALL_PX))
+                    .text_size(px(p.sizes.small()))
                     .text_color(fill(if who.starts_with("agent:") {
                         p.agent
                     } else {
@@ -820,8 +813,8 @@ fn note_row(id: usize, n: &TaskNote, today: &str, p: Palette, actions: &TaskActi
             d.child(
                 div()
                     .flex_none()
-                    .text_size(px(SMALL_PX))
-                    .text_color(fill(if overdue { p.rule } else { p.muted }))
+                    .text_size(px(p.sizes.small()))
+                    .text_color(fill(if overdue { p.error } else { p.muted }))
                     .child(date_text),
             )
         })
@@ -832,7 +825,7 @@ fn item_row(
     id: usize,
     it: &TaskItemRow,
     today: &str,
-    p: Palette,
+    p: Skin,
     actions: &TaskActions,
 ) -> AnyElement {
     let toggle = actions.toggle_item.clone();
@@ -854,9 +847,9 @@ fn item_row(
         .gap(px(10.0))
         .items_baseline()
         .border_b_1()
-        .border_color(fill(p.hairline))
-        .text_size(px(UI_PX))
-        .line_height(px(UI_PX * BODY_LINE))
+        .border_color(fill(p.line))
+        .text_size(px(p.sizes.ui_size))
+        .line_height(px(p.sizes.ui_size * BODY_LINE))
         .child(
             div()
                 .id(("item-box", id))
@@ -888,13 +881,13 @@ fn item_row(
                     div()
                         .font_weight(MEDIUM)
                         .truncate()
-                        .text_color(fill(if it.done { p.muted } else { p.ink }))
+                        .text_color(fill(if it.done { p.muted } else { p.text }))
                         .child(it.text.clone()),
                 )
                 .child(
                     div()
                         .flex_none()
-                        .text_size(px(SMALL_PX))
+                        .text_size(px(p.sizes.small()))
                         .text_color(fill(p.muted))
                         .child(tree::title(&it.path).to_string()),
                 )
@@ -904,8 +897,8 @@ fn item_row(
             d.child(
                 div()
                     .flex_none()
-                    .text_size(px(SMALL_PX))
-                    .text_color(fill(if overdue { p.rule } else { p.muted }))
+                    .text_size(px(p.sizes.small()))
+                    .text_color(fill(if overdue { p.error } else { p.muted }))
                     .child(date_text),
             )
         })

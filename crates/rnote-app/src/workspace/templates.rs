@@ -15,8 +15,8 @@ use super::vault_files::Stamp;
 use super::{Caret, Workspace, is_note_path, vault_files};
 use crate::editor::EditorView;
 use crate::sidebar;
-use crate::style::{BANNER_H, BUTTON_GAP, SMALL_PX, TAB_PAD};
-use crate::theme::{Palette, fill};
+use crate::style::{BANNER_H, BUTTON_GAP, TAB_PAD};
+use crate::theme::{Skin, fill};
 
 /// What a template is expanded into once its prompts are answered.
 pub(super) enum TemplateTarget {
@@ -390,7 +390,7 @@ impl Workspace {
     /// answer. Enter keeps the answer and Escape drops the template.
     pub(super) fn prompt_line(
         &self,
-        p: Palette,
+        p: Skin,
         text_x: f32,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -407,10 +407,10 @@ impl Workspace {
                 .bordered(false)
                 .focus_bordered(false)
                 .p_0()
-                .text_size(px(SMALL_PX))
-                .text_color(fill(p.ink))
+                .text_size(px(p.sizes.small()))
+                .text_color(fill(p.text))
                 .w_full(),
-            px(SMALL_PX * 1.4),
+            px(p.sizes.small() * 1.4),
         );
         Some(
             h_flex()
@@ -423,8 +423,8 @@ impl Workspace {
                 .gap(px(BUTTON_GAP))
                 .items_center()
                 .border_b_1()
-                .border_color(fill(p.hairline))
-                .text_size(px(SMALL_PX))
+                .border_color(fill(p.line))
+                .text_size(px(p.sizes.small()))
                 .text_color(fill(p.muted))
                 .on_action(cx.listener(|this, _: &Escape, _, cx| this.cancel_prompt(cx)))
                 .child(div().flex_none().child(label))

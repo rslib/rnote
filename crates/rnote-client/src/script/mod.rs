@@ -2,6 +2,7 @@
 //! needs to talk to it.
 
 mod client;
+pub mod theme;
 mod types;
 mod wire;
 

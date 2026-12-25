@@ -110,12 +110,93 @@ declare module "rnote" {
   export const Storage: Context.Service<StorageService, StorageService>;
   export const Workspace: Context.Service<WorkspaceService, WorkspaceService>;
 
-  export interface ThemeInput {
-    mode: "light" | "dark" | string;
-    palette: Record<string, unknown>;
+  /** Colors by name, each as `#RRGGBB`. The ones that you leave out follow from the first four. */
+  export interface ThemeColors {
+    /** The note and its tabs. */
+    page?: string;
+    /** The list of notes. */
+    sidebar?: string;
+    /** Words, icons and buttons. */
+    text?: string;
+    /** The caret, switches and marks. */
+    accent?: string;
+    /** Dates, paths and hints. */
+    muted?: string;
+    /** Lines between the parts. */
+    line?: string;
+    /** Menus, banners and code. */
+    popup?: string;
+    /** Errors and late tasks. */
+    error?: string;
+    /** Agents, their badges and changes. */
+    agent?: string;
+    /** The line under a link. */
+    link?: string;
+    /** Selected text. */
+    selection?: string;
+    /** Found text and PDF marks. */
+    highlight?: string;
+    /** Note callouts. */
+    note?: string;
+    /** Tip callouts. */
+    tip?: string;
+    /** Important callouts. */
+    important?: string;
+    /** Warning callouts. */
+    warning?: string;
+    /** Caution callouts. */
+    caution?: string;
+    /** Keywords in code. */
+    keyword?: string;
+    /** Strings in code. */
+    string?: string;
+    /** Comments in code. */
+    comment?: string;
+    /** Numbers in code. */
+    number?: string;
+    /** Types in code. */
+    type?: string;
   }
 
-  export type ThemePatch = Record<string, unknown>;
+  /** What `theme()` sets. A value that is wrong is left out, and a notice says why. */
+  export interface ThemePatch {
+    /** Light, dark or as the system. */
+    mode?: "system" | "light" | "dark";
+    /** The built-in theme that the colors start from. */
+    base?: "rnote" | "Paper" | "Forest" | "Ocean" | "High contrast";
+    /** Colors for the light mode. */
+    light?: ThemeColors;
+    /** Colors for the dark mode. */
+    dark?: ThemeColors;
+    /** The font of notes. */
+    textFont?: string;
+    /** The font of titles and headings. */
+    headingFont?: string;
+    /** The font of code. */
+    codeFont?: string;
+    /** The font of the sidebar, tabs and menus. */
+    windowFont?: string;
+    /** The text size of notes, in px. Headings and the line width grow with it. From 14 to 22. The default is 17. */
+    textSize?: number;
+    /** The space of a line, as a factor of the text size. From 1.3 to 2. The default is 1.6. */
+    lineHeight?: number;
+    /** The size of the title, in px. From 24 to 44. The default is 32. */
+    titleSize?: number;
+    /** The longest line at a text size of 17, in px. From 520 to 900. The default is 660. */
+    lineWidth?: number;
+    /** The text size of the sidebar, tabs and menus, in px. From 12 to 16. The default is 13. */
+    uiSize?: number;
+    /** The height of a sidebar row, in px. It grows when the text needs it. From 24 to 36. The default is 28. */
+    rowHeight?: number;
+    /** How round corners are, in px. From 0 to 12. The default is 6. */
+    radius?: number;
+  }
+
+  /** The colors that rnote has now without the config. */
+  export interface ThemeInput {
+    mode: "light" | "dark";
+    palette: Required<ThemeColors>;
+  }
 
   export interface DailyNoteInput {
     date: string;
@@ -308,7 +389,7 @@ declare module "rnote" {
   export function slot<V>(name: string): Slot<V>;
   export function slot<V, All>(name: string, combine: (all: V[]) => All): Slot<V, All>;
 
-  /** Colors by name. The last value of a color wins. */
+  /** The colors, fonts and sizes of the app. The last value of a name wins. */
   export function theme(
     values: ThemePatch | Handler<[input: ThemeInput], ThemePatch | null | void>,
   ): Part;
@@ -448,7 +529,7 @@ declare module "rnote" {
     | { [K in keyof R]-?: R[K] extends V ? K : never }[keyof R]
     | ((row: R, index: number) => V);
   /**
-   * A color such as `#1b6ca8`, a color of the theme (`#ink`, `#muted`, `#line`, `#paper`),
+   * A color such as `#1b6ca8`, a color of the theme (`#text`, `#muted`, `#line`, `#page`),
    * or a channel whose values get colors.
    */
   export type PlotPaint<R> = Channel<R> | `#${string}`;

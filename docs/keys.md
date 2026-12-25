@@ -318,7 +318,7 @@ It exports one `function*` that adds each part with `yield*`.
 import { command, config, daily, key, theme, Ui } from "rnote";
 
 export default config(function* () {
-  yield* theme({ accent: "#1b6ca8" });
+  yield* theme({ base: "Forest", textSize: 18 });
   yield* daily({ dir: "journal" });
   yield* command("hello", function* () {
     const ui = yield* Ui;
@@ -333,7 +333,7 @@ A part made in the `function*` without `yield*` is an error that names its line.
 
 | Part | Effect |
 |---|---|
-| `theme(values or fn)` | Sets palette colors by name with `#RRGGBB` and `mode` to `light`, `dark` or `system` |
+| `theme(values or fn)` | Sets the colors, the fonts and the sizes (see [The theme](#the-theme)) |
 | `daily({ dir, format, template })` | Sets the folder, the name and the template of the daily note |
 | `daily(fn)` | Picks the path and the template text of today's note |
 | `templates(dir)` | Sets the folder of the templates |
@@ -352,6 +352,78 @@ A part made in the `function*` without `yield*` is an error that names its line.
 When two places set the same color, key or `daily` field, the last one wins.
 The same goes for a folder and a function, so `attachments("media")` turns off an `attachments(fn)` before it.
 Two commands, blocks or other parts with one name are an error that shows both lines.
+
+#### The theme
+
+`theme()` sets the colors, the fonts and the sizes of the app.
+
+```ts
+yield* theme({
+  base: "Forest",
+  light: { page: "#fbf7ee", accent: "#a8502a" },
+  dark: { accent: "#e08a5c" },
+  textFont: "Georgia",
+  textSize: 18,
+});
+```
+
+| Name | What it is |
+|---|---|
+| `mode` | Light, dark or as the system. |
+| `base` | The built-in theme that the colors start from. |
+| `light` | Colors for the light mode. |
+| `dark` | Colors for the dark mode. |
+| `textFont` | The font of notes. |
+| `headingFont` | The font of titles and headings. |
+| `codeFont` | The font of code. |
+| `windowFont` | The font of the sidebar, tabs and menus. |
+
+`mode` is `system`, `light` or `dark`.
+`base` is `rnote`, `Paper`, `Forest`, `Ocean` or `High contrast`.
+A font is the name of a font on this device, or `System` for the font of the system.
+
+| Size | What it is | Limits | Default |
+|---|---|---|---|
+| `textSize` | The text size of notes, in px. Headings and the line width grow with it. | 14 to 22 | 17 |
+| `lineHeight` | The space of a line, as a factor of the text size. | 1.3 to 2 | 1.6 |
+| `titleSize` | The size of the title, in px. | 24 to 44 | 32 |
+| `lineWidth` | The longest line at a text size of 17, in px. | 520 to 900 | 660 |
+| `uiSize` | The text size of the sidebar, tabs and menus, in px. | 12 to 16 | 13 |
+| `rowHeight` | The height of a sidebar row, in px. It grows when the text needs it. | 24 to 36 | 28 |
+| `radius` | How round corners are, in px. | 0 to 12 | 6 |
+
+A color is `#RRGGBB`.
+The first four are the main ones, and the others follow from them until you set them.
+
+| Color | What it is |
+|---|---|
+| `page` | The note and its tabs. |
+| `sidebar` | The list of notes. |
+| `text` | Words, icons and buttons. |
+| `accent` | The caret, switches and marks. |
+| `muted` | Dates, paths and hints. |
+| `line` | Lines between the parts. |
+| `popup` | Menus, banners and code. |
+| `error` | Errors and late tasks. |
+| `agent` | Agents, their badges and changes. |
+| `link` | The line under a link. |
+| `selection` | Selected text. |
+| `highlight` | Found text and PDF marks. |
+| `note` | Note callouts. |
+| `tip` | Tip callouts. |
+| `important` | Important callouts. |
+| `warning` | Warning callouts. |
+| `caution` | Caution callouts. |
+| `keyword` | Keywords in code. |
+| `string` | Strings in code. |
+| `comment` | Comments in code. |
+| `number` | Numbers in code. |
+| `type` | Types in code. |
+
+The last call that sets a name wins, and a vault wins over your own `config.ts`.
+A `base` in a vault also drops the colors of your own `config.ts`.
+A wrong name or value is left out, and a notice says where it is.
+The app has one theme at a time, which is the one of the vault in the front window.
 
 ### Properties set on save
 
@@ -626,7 +698,7 @@ A click in the panel does not drop the pick or pan the board, and the panel scro
 
 | Control | Choices |
 |---|---|
-| Stroke | The default ink, one of 6 colors, or a color that you type |
+| Stroke | The text color, one of 6 colors, or a color that you type |
 | Fill (nodes) | None, one of 6 colors, or a color that you type; with a fill set, Pattern: Solid, Hatch or Cross |
 | Width | S (1), M (2) or L (4) |
 | Line | Solid, Dash or Dot |

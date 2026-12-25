@@ -635,6 +635,7 @@ async fn an_extension_can_use_lib_and_its_marks_but_not_a_live_plot() {
         source: source.into(),
         base_dir: Some("/vault/.rnote".into()),
         files: Some(files.clone()),
+        global: false,
     };
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     rt.reload_modules(&[module(
@@ -846,7 +847,7 @@ async fn a_draw_generator_gives_the_shapes_of_a_mark() {
         "caps.ts",
         r##"import { shape, type PlotArea } from "rnote";
         export function* cap(box: PlotArea) {
-          yield shape({ ...box, height: 4 }, { fill: "#ink", round: 2 });
+          yield shape({ ...box, height: 4 }, { fill: "#text", round: 2 });
         }"##,
     )]);
     let source = format!(
@@ -893,12 +894,12 @@ async fn gradients_fill_marks_and_shapes() {
     c.rt.run(
         1,
         format!(
-            r##"{SALES} canvas.plot(bar(sales, {{ x: "month", y: "sold", fill: gradient("team", "#paper", 90) }}));"##
+            r##"{SALES} canvas.plot(bar(sales, {{ x: "month", y: "sold", fill: gradient("team", "#page", 90) }}));"##
         ),
     );
     let (seq, plot) = c.plot().await;
     assert_eq!(names(&plot.marks[0].fill), ["A", "B"]);
-    assert_eq!(plot.marks[0].fade, Some(("#paper".into(), 90.0)));
+    assert_eq!(plot.marks[0].fade, Some(("#page".into(), 90.0)));
     let spot = PlotSpot {
         seq,
         mark: 0,
@@ -920,7 +921,7 @@ async fn gradients_fill_marks_and_shapes() {
             const [first, last] = [line.points[0], line.points.at(-1)];
             yield shape(
               {{ points: [...line.points, {{ x: last.x, y: floor }}, {{ x: first.x, y: floor }}] }},
-              {{ fill: gradient(line.color, "#paper") }},
+              {{ fill: gradient(line.color, "#page") }},
             );
             yield shape(line);
             yield shape({{ ...last, r: rows.length }}, {{ fill: line.color }});
@@ -1085,6 +1086,7 @@ async fn two_extensions_share_a_slot_of_lib() {
         source: source.into(),
         base_dir: Some(dir.into()),
         files: Some(files.clone()),
+        global: false,
     };
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     rt.reload_modules(&[

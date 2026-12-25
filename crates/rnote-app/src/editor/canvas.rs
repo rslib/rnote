@@ -21,8 +21,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use super::custom_blocks::{
     BlockStyle, CELL_PAD, ERROR_H, EditSource, LOADING, ROW_H, empty_row, wrap,
 };
-use crate::style::SMALL_PX;
-use crate::theme::{Palette, fill, tint};
+use crate::theme::{Skin, fill, tint, window_font};
 
 /// The most blocks that stay when none of the rest is in view.
 const MAX_BLOCKS: usize = 32;
@@ -38,8 +37,6 @@ const TIP_PAD: f32 = 6.0;
 const TIP_LINES: usize = 12;
 const OUTLINE: f32 = 1.5;
 const TEXT_LEADING: f32 = 1.3;
-/// The chars of an error line, which fit the default column.
-const ERROR_COLS: usize = 88;
 /// Under this text size a plot on a board shows no text.
 const MIN_TEXT: f32 = 4.0;
 
@@ -681,7 +678,8 @@ impl CanvasBlock {
         self.all.with(self.id, |_| ()).is_none()
     }
 
-    pub fn height(&self) -> f32 {
+    /// The px it takes, with `cols` chars in a line of an error.
+    pub fn height(&self, cols: usize) -> f32 {
         let height = self.all.with(self.id, |b| match (&b.face, &b.drawn) {
             (Face::Plot, Some(d)) => d.plot.height(),
             (Face::Asks, _) => {
@@ -690,7 +688,7 @@ impl CanvasBlock {
             }
             (Face::Quiet, _) => ROW_H,
             (Face::Error(e), _) => {
-                let (lines, _) = wrap(e, ERROR_COLS, ERROR_LINES);
+                let (lines, _) = wrap(e, cols, ERROR_LINES);
                 (lines.len() as f32 * LINE_H + 2.0 * PAD).max(ERROR_H)
             }
             _ => ERROR_H,
@@ -720,10 +718,14 @@ impl CanvasBlock {
                 .child(LOADING)
                 .into_any_element(),
             Face::Error(e) => {
-                let (lines, _) = wrap(&e, ERROR_COLS, ERROR_LINES);
+                let (lines, _) = wrap(&e, st.cols(), ERROR_LINES);
                 let lines = lines.into_iter().map(|l| {
                     let l = l.to_string();
-                    div().h(px(LINE_H)).truncate().child(l)
+                    div()
+                        .h(px(LINE_H))
+                        .line_height(px(LINE_H))
+                        .truncate()
+                        .child(l)
                 });
                 boxed(frame, st)
                     .debug_selector(|| "canvas-error".into())
@@ -744,7 +746,11 @@ impl CanvasBlock {
     ) -> AnyElement {
         let lines = source.trim().lines().take(ASK_LINES).map(|l| {
             let l = l.to_string();
-            div().h(px(LINE_H)).truncate().child(l)
+            div()
+                .h(px(LINE_H))
+                .line_height(px(LINE_H))
+                .truncate()
+                .child(l)
         });
         let (all, id) = (self.all.clone(), self.id);
         let p = st.p;
@@ -754,10 +760,10 @@ impl CanvasBlock {
             .flex_none()
             .px(px(CELL_PAD))
             .border_1()
-            .border_color(fill(p.hairline))
-            .text_color(fill(p.ink))
+            .border_color(fill(p.line))
+            .text_color(fill(p.text))
             .cursor_pointer()
-            .hover(move |d| d.bg(tint(p.ink, 0.06)))
+            .hover(move |d| d.bg(tint(p.text, 0.06)))
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
                 all.ask(CanvasAsk::Allow(id));
                 cx.stop_propagation();
@@ -826,12 +832,12 @@ impl CanvasBlock {
         let zoom = st.zoom;
         let width = st.width.as_f32() / zoom;
         let dark = {
-            let c = p.paper.0;
+            let c = p.page.0;
             (c >> 16 & 0xff) + (c >> 8 & 0xff) + (c & 0xff) < 3 * 128
         };
-        let look = PlotLook::new(dark, p.paper.0, p.ink.0, p.muted.0, p.hairline.0);
+        let look = PlotLook::new(dark, p.page.0, p.text.0, p.muted.0, p.line.0);
         let picture = self.picture(width, st.height.map(|h| h / zoom), look);
-        let height = st.height.unwrap_or_else(|| self.height() * zoom);
+        let height = st.height.unwrap_or_else(|| self.height(st.cols()) * zoom);
 
         let seen: Rc<Cell<Bounds<Pixels>>> = Rc::default();
         let find = {
@@ -871,7 +877,7 @@ impl CanvasBlock {
                     let (x, y) = (at.x.as_f32() / zoom, at.y.as_f32() / zoom);
                     if let Some(form) = picture.scene.form_at(x, y) {
                         window.paint_layer(bounds, |window| {
-                            outline(form, bounds.origin, zoom, fill(p.ink), window);
+                            outline(form, bounds.origin, zoom, fill(p.text), window);
                         });
                     }
                     paint_tip(&hover, bounds, p, window, cx);
@@ -945,12 +951,12 @@ fn boxed(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     frame
         .border_1()
-        .border_color(fill(st.p.hairline))
+        .border_color(fill(st.p.line))
         .px(px(CELL_PAD))
         .flex()
         .overflow_hidden()
         .font_family(st.ui.clone())
-        .text_size(px(SMALL_PX))
+        .text_size(px(st.p.sizes.small()))
         .text_color(fill(st.p.muted))
 }
 
@@ -1083,7 +1089,7 @@ fn paint_shape(shape: &Shape, origin: Point<Pixels>, zoom: f32, window: &mut Win
             if size < MIN_TEXT {
                 return;
             }
-            let line = shape_text(text.clone().into(), size, color, window);
+            let line = shape_text(text.clone().into(), size, color, window, cx);
             let left = match anchor {
                 Anchor::Start => px(0.0),
                 Anchor::Middle => line.width / 2.0,
@@ -1169,10 +1175,16 @@ fn outline(form: &Form, origin: Point<Pixels>, zoom: f32, color: Hsla, window: &
     }
 }
 
-fn shape_text(text: SharedString, size: f32, color: Hsla, window: &mut Window) -> ShapedLine {
+fn shape_text(
+    text: SharedString,
+    size: f32,
+    color: Hsla,
+    window: &mut Window,
+    cx: &App,
+) -> ShapedLine {
     let run = TextRun {
         len: text.len(),
-        font: font(crate::fonts::UI),
+        font: font(window_font(cx)),
         color,
         background_color: None,
         underline: None,
@@ -1184,7 +1196,7 @@ fn shape_text(text: SharedString, size: f32, color: Hsla, window: &mut Window) -
 }
 
 /// The tip beside the pointer, kept inside the block.
-fn paint_tip(hover: &Hover, bounds: Bounds<Pixels>, p: Palette, window: &mut Window, cx: &mut App) {
+fn paint_tip(hover: &Hover, bounds: Bounds<Pixels>, p: Skin, window: &mut Window, cx: &mut App) {
     if hover.tip.is_empty() {
         return;
     }
@@ -1192,7 +1204,7 @@ fn paint_tip(hover: &Hover, bounds: Bounds<Pixels>, p: Palette, window: &mut Win
         .tip
         .iter()
         .take(TIP_LINES)
-        .map(|l| shape_text(l.clone(), SMALL_PX, fill(p.ink), window))
+        .map(|l| shape_text(l.clone(), p.sizes.small(), fill(p.text), window, cx))
         .collect();
     let widest = lines.iter().fold(px(0.0), |w, l| w.max(l.width));
     let area = size(
@@ -1218,8 +1230,8 @@ fn paint_tip(hover: &Hover, bounds: Bounds<Pixels>, p: Palette, window: &mut Win
         window.paint_quad(boxy(
             tip,
             0.0,
-            fill(p.paper).into(),
-            Some((fill(p.hairline), 1.0)),
+            fill(p.page).into(),
+            Some((fill(p.line), 1.0)),
         ));
         for (i, line) in lines.iter().enumerate() {
             let at = origin + point(px(TIP_PAD), px(TIP_PAD + i as f32 * LINE_H));

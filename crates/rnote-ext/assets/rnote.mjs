@@ -244,7 +244,7 @@ export function toEffect(fn, ...args) {
   });
 }
 
-const CONFIG_FORM = 'export default config(function* () { yield* theme({ accent: "#1b6ca8" }); })';
+const CONFIG_FORM = 'export default config(function* () { yield* theme({ base: "Forest" }); })';
 const GeneratorFunction = Object.getPrototypeOf(function* () {}).constructor;
 
 /** Holds what the config added while it loaded. */
@@ -255,7 +255,7 @@ let loading = null;
 let made = [];
 
 function createRegistry() {
-  return { slots: new Map(), all: new Map(), unused: new Set(), done: false };
+  return { slots: new Map(), all: new Map(), unused: new Set(), done: false, global: false };
 }
 
 /** The first line of a script of the user in the stack, such as `config.ts:4`. */
@@ -452,7 +452,15 @@ function named(what, name, run) {
   return { id, run, at: callerLine() };
 }
 
-export const theme = (values) => themes.add(ensureValues("theme", values));
+/** Takes any value, because one that is wrong must not stop the load. The app checks it. */
+export function theme(values) {
+  const call = { values, at: callerLine(), global: false };
+  const add = themes.add(call);
+  return Effect.flatMap(Registry, (reg) => {
+    call.global = reg.global;
+    return add;
+  });
+}
 
 export function key(stroke, command, options = {}) {
   const at = ensureName("key", stroke);
@@ -754,11 +762,13 @@ const hostApi = {
   beginStaging() {
     stagingRegistry = createRegistry();
   },
-  async stageModule(setup, file) {
+  /** `global` is true for a script of the user, false for one of the vault. */
+  async stageModule(setup, file, global) {
     if (!(setup instanceof GeneratorFunction)) {
       throw new TypeError(`${file} must export one function*, such as: ${CONFIG_FORM}`);
     }
     const reg = stagingRegistry;
+    reg.global = global;
     loading = reg;
     try {
       await Effect.runPromise(Effect.gen(setup).pipe(Effect.provideContext(withRegistry(reg))));
@@ -897,13 +907,25 @@ const hostApi = {
       (err) => String(err?.message || err),
     );
   },
+  /** Gives the values of each `theme()` with its place, the functions already run. */
   runTheme(input, timeoutMs) {
     const eff = Effect.gen(function* () {
-      const patch = {};
-      for (const part of readActive(themes)) {
-        Object.assign(patch, typeof part === "function" ? yield* toEffect(part, input) : part);
+      const calls = [];
+      for (const { values, at, global } of readActive(themes)) {
+        if (typeof values !== "function") {
+          calls.push({ values: values ?? null, at, global });
+          continue;
+        }
+        const given = yield* toEffect(values, input).pipe(
+          Effect.catchCause((cause) => {
+            const failed = Cause.squash(cause);
+            calls.push({ problem: String(failed?.message ?? failed), at, global });
+            return Effect.void;
+          }),
+        );
+        if (given !== undefined && given !== null) calls.push({ values: given, at, global });
       }
-      return Object.keys(patch).length > 0 ? patch : null;
+      return calls;
     });
     return runEffect(eff, timeoutMs);
   },

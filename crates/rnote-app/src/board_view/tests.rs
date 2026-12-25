@@ -1857,7 +1857,7 @@ fn the_style_panel_shows_only_for_a_pick(cx: &mut TestAppContext) {
     let panel = |cx: &mut VisualTestContext| {
         cx.update(|_, cx| {
             view.update(cx, |v, cx| {
-                let p = BoardView::palette(cx);
+                let p = BoardView::skin(cx);
                 v.style_panel(p, cx).is_some()
             })
         })

@@ -184,7 +184,7 @@ impl Workspace {
         self.ext.slashes = Arc::default();
         self.ext_gen = self.ext_gen.wrapping_add(1);
         let root = self.vault_root(cx);
-        crate::theme::clear_ext_patch_for(cx, &root);
+        crate::theme::clear_theme(cx, &root);
         crate::actions::clear_ext_keymap_for(cx, &root);
         self.vault
             .update(cx, |v, cx| v.set_config(VaultConfig::default(), cx));

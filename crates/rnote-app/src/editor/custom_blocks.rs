@@ -31,8 +31,7 @@ use super::lanes::LaneBoard;
 use super::previews::Preview;
 use crate::board_view::{arrow_head, shape_polylines};
 use crate::pdf_view::swatch;
-use crate::style::SMALL_PX;
-use crate::theme::{Palette, fill, tint};
+use crate::theme::{Skin, fill, tint};
 
 /// The most blocks the cache keeps; the least recently used one goes first.
 const CACHE_CAP: usize = 128;
@@ -55,15 +54,16 @@ const TYPST_HINT_H: f32 = 18.0;
 const TYPST_MAX_LINES: usize = 24;
 /// The most lines, list items or pairs a config block draws.
 const SCRIPT_MAX_ROWS: usize = 24;
-/// The chars a line of a text block holds before it wraps; they fit the default column.
+/// The most chars of a line of text in a block, and the fewest in a thin column.
 const WRAP_COLS: usize = 88;
+const WRAP_COLS_MIN: usize = 20;
 pub(super) const ERROR_H: f32 = 36.0;
 /// The most lines of a quote or a comment in one highlight row.
 const HIGHLIGHT_LINES: usize = 6;
 const HIGHLIGHT_PAD: f32 = 4.0;
 const HIGHLIGHT_BAR: f32 = 3.0;
-/// The px of one char of a highlight row, a little over the average of the UI font.
-const HIGHLIGHT_CHAR: f32 = 7.0;
+/// The width of one char for each px of the text size, a little over the average of the UI font.
+const CHAR_W: f32 = 7.0 / 11.0;
 const DASH_ON: f32 = 4.0;
 const DASH_OFF: f32 = 3.0;
 const EDGE_LABEL_W: f32 = 96.0;
@@ -168,8 +168,8 @@ pub struct BlockContext<'a> {
     pub canvases: Option<Canvases>,
     /// The `highlights` blocks and the vault revision they read at.
     pub highlights: Option<(Highlights, u64)>,
-    /// The px of the column, for the lines of a `highlights` block.
-    pub width: f32,
+    /// What [`line_cols`] gives for the column, for the lines of a `highlights` block.
+    pub cols: usize,
     /// True where a query table can make notes.
     pub adds_notes: bool,
 }
@@ -353,9 +353,8 @@ impl BlockRenderer for HighlightsRenderer {
         let Some((highlights, rev)) = &ctx.highlights else {
             return RenderedBlock::Quiet(LOADING);
         };
-        let cols = (ctx.width - 2.0 * CELL_PAD - HIGHLIGHT_BAR) / HIGHLIGHT_CHAR;
         let data = highlights.get(*rev, &ctx.note_path, source);
-        highlights_block(&data, (cols as usize).clamp(20, WRAP_COLS))
+        highlights_block(&data, ctx.cols)
     }
 
     fn keeps_own_cache(&self) -> bool {
@@ -709,8 +708,8 @@ pub fn rows_with_previews<'a>(block: &'a RenderedBlock, view: &Range<f32>) -> &'
 }
 
 /// The px a block takes: a diagram between 80 and 360, a table of ten rows or all and
-/// the rest by line, item or pair count.
-pub fn rendered_height(block: &RenderedBlock) -> f32 {
+/// the rest by line, item or pair count. A line of text holds `cols` chars.
+pub fn rendered_height(block: &RenderedBlock, cols: usize) -> f32 {
     match block {
         RenderedBlock::Mermaid(l) => {
             (l.height + 2.0 * MERMAID_PAD).clamp(MERMAID_MIN_H, MERMAID_MAX_H)
@@ -743,24 +742,24 @@ pub fn rendered_height(block: &RenderedBlock) -> f32 {
             preview_lines.len().max(1) as f32 * TYPST_LINE_H + 2.0 * TYPST_PAD + hint_h
         }
         RenderedBlock::Lanes { board, expanded } => board.height(*expanded),
-        RenderedBlock::Script(output) => script_height(output),
+        RenderedBlock::Script(output) => script_height(output, cols),
         RenderedBlock::Highlights(h) => {
             let foot = if h.more > 0 { FOOT_H } else { 0.0 };
             h.rows.iter().map(highlight_row_height).sum::<f32>() + foot
         }
-        RenderedBlock::Canvas(c) => c.height(),
+        RenderedBlock::Canvas(c) => c.height(cols),
         RenderedBlock::Quiet(_) => ROW_H,
         RenderedBlock::Loading | RenderedBlock::Error(_) => ERROR_H,
     }
 }
 
-fn script_height(output: &CustomBlockOutput) -> f32 {
+fn script_height(output: &CustomBlockOutput, cols: usize) -> f32 {
     let foot_h = |cut: bool| if cut { FOOT_H } else { 0.0 };
     let rows_h =
         |n: usize| n.clamp(1, SCRIPT_MAX_ROWS) as f32 * ROW_H + foot_h(n > SCRIPT_MAX_ROWS);
     match output {
         CustomBlockOutput::Text(text) => {
-            let (rows, cut) = text_rows(text);
+            let (rows, cut) = wrap(text, cols, SCRIPT_MAX_ROWS);
             rows.len().max(1) as f32 * TYPST_LINE_H + 2.0 * TYPST_PAD + foot_h(cut)
         }
         CustomBlockOutput::List(items) => rows_h(items.len()),
@@ -772,10 +771,10 @@ fn script_height(output: &CustomBlockOutput) -> f32 {
     }
 }
 
-/// The lines of `text` as a block shows them, each of at most `WRAP_COLS` chars and cut at a
-/// space where there is one. True when lines past `SCRIPT_MAX_ROWS` are left out.
-fn text_rows(text: &str) -> (Vec<&str>, bool) {
-    wrap(text, WRAP_COLS, SCRIPT_MAX_ROWS)
+/// The chars that a line of text of `size` holds in a block of `width`.
+pub fn line_cols(width: f32, size: f32) -> usize {
+    let inside = width - 2.0 * CELL_PAD - HIGHLIGHT_BAR;
+    ((inside / (size * CHAR_W)) as usize).clamp(WRAP_COLS_MIN, WRAP_COLS)
 }
 
 /// The lines of `text`, each of at most `cols` chars and cut at a space where there is
@@ -809,7 +808,13 @@ pub struct BlockStyle {
     pub zoom: f32,
     pub ui: SharedString,
     pub mono: SharedString,
-    pub p: Palette,
+    pub p: Skin,
+}
+
+impl BlockStyle {
+    pub(super) fn cols(&self) -> usize {
+        line_cols(self.width.into(), self.p.sizes.small())
+    }
 }
 
 /// Called with a row's note path and whether the click asked for a split.
@@ -875,7 +880,7 @@ pub fn element(
     open: OpenRow,
     edit: EditSource,
 ) -> AnyElement {
-    let h = px(rendered_height(block));
+    let h = px(rendered_height(block, st.cols()));
     let frame = div().id(("rnote-custom-block", st.id)).w(st.width).h(h);
     if let RenderedBlock::Canvas(c) = block {
         return c.element(frame, st, edit);
@@ -947,6 +952,7 @@ fn highlights_el(
     let line = |text: &str, color| {
         div()
             .h(px(TYPST_LINE_H))
+            .line_height(px(TYPST_LINE_H))
             .truncate()
             .text_color(fill(color))
             .child(text.to_string())
@@ -961,7 +967,7 @@ fn highlights_el(
             .flex()
             .gap(px(CELL_PAD))
             .cursor(CursorStyle::PointingHand)
-            .hover(move |d| d.bg(tint(p.ink, 0.04)))
+            .hover(move |d| d.bg(tint(p.text, 0.04)))
             .on_mouse_down(MouseButton::Left, move |e, _, cx| {
                 open(target.clone(), e.modifiers.platform, cx);
                 cx.stop_propagation();
@@ -977,7 +983,7 @@ fn highlights_el(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .children(row.quote.iter().map(|l| line(l, p.ink)))
+                    .children(row.quote.iter().map(|l| line(l, p.text)))
                     .children(row.comment.iter().map(|l| line(l, p.muted)))
                     .child(line(&format!("p. {}", row.page), p.muted)),
             )
@@ -985,7 +991,7 @@ fn highlights_el(
     let more = (h.more > 0).then(|| foot_row(st, format!("{} more highlights", h.more)));
     frame
         .font_family(st.ui.clone())
-        .text_size(px(SMALL_PX))
+        .text_size(px(p.sizes.small()))
         .children(rows)
         .children(more)
         .into_any_element()
@@ -1014,7 +1020,7 @@ fn script_el(
             let rows = rows.map(|(i, (key, value))| {
                 cell_row()
                     .gap(px(CELL_PAD))
-                    .when(i > 0, |d| d.border_t_1().border_color(fill(st.p.hairline)))
+                    .when(i > 0, |d| d.border_t_1().border_color(fill(st.p.line)))
                     .child(
                         small(st)
                             .w(st.width / 3.0)
@@ -1052,8 +1058,8 @@ fn value_cell(st: &BlockStyle, text: &str) -> gpui_kit::Div {
         .min_w(px(0.0))
         .truncate()
         .font_family(st.ui.clone())
-        .text_size(px(SMALL_PX))
-        .text_color(fill(st.p.ink))
+        .text_size(px(st.p.sizes.small()))
+        .text_color(fill(st.p.text))
         .child(one_line(text))
 }
 
@@ -1074,7 +1080,7 @@ fn rows_el(
     frame
         .border_t_1()
         .border_b_1()
-        .border_color(fill(st.p.hairline))
+        .border_color(fill(st.p.line))
         .children(rows)
         .when(total == 0, |d| d.child(empty_row(st, empty)))
         .children((shown < total).then(|| foot_row(st, format!("Showing {shown} of {total}"))))
@@ -1082,22 +1088,23 @@ fn rows_el(
 }
 
 fn text_el(frame: gpui_kit::Stateful<gpui_kit::Div>, text: &str, st: &BlockStyle) -> AnyElement {
-    let (rows, cut) = text_rows(text);
+    let (rows, cut) = wrap(text, st.cols(), SCRIPT_MAX_ROWS);
     let body = rows.iter().map(|l| {
         div()
             .h(px(TYPST_LINE_H))
+            .line_height(px(TYPST_LINE_H))
             .whitespace_nowrap()
             .truncate()
             .child(l.to_string())
     });
     frame
         .border_l_2()
-        .border_color(fill(st.p.hairline))
+        .border_color(fill(st.p.line))
         .pl(px(CELL_PAD + 2.0))
         .py(px(TYPST_PAD))
         .font_family(st.ui.clone())
-        .text_size(px(SMALL_PX))
-        .text_color(fill(st.p.ink))
+        .text_size(px(st.p.sizes.small()))
+        .text_color(fill(st.p.text))
         .children(body)
         .when(rows.is_empty(), |d| d.child(div().h(px(TYPST_LINE_H))))
         .children(cut.then(|| foot_row(st, format!("Showing {SCRIPT_MAX_ROWS} lines"))))
@@ -1126,7 +1133,7 @@ pub(super) fn foot_row(st: &BlockStyle, text: String) -> gpui_kit::Div {
 pub(super) fn small(st: &BlockStyle) -> gpui_kit::Div {
     div()
         .font_family(st.ui.clone())
-        .text_size(px(SMALL_PX))
+        .text_size(px(st.p.sizes.small()))
         .text_color(fill(st.p.muted))
 }
 
@@ -1134,12 +1141,12 @@ fn error_el(frame: gpui_kit::Stateful<gpui_kit::Div>, msg: &str, st: &BlockStyle
     let first = msg.lines().next().unwrap_or("");
     frame
         .border_1()
-        .border_color(fill(st.p.hairline))
+        .border_color(fill(st.p.line))
         .px(px(CELL_PAD))
         .flex()
         .items_center()
         .font_family(st.ui.clone())
-        .text_size(px(SMALL_PX))
+        .text_size(px(st.p.sizes.small()))
         .text_color(fill(st.p.muted))
         .truncate()
         .child(first.to_string())
@@ -1156,25 +1163,26 @@ fn typst_el(
     if let Some(path) = svg {
         return frame
             .border_l_1()
-            .border_color(fill(st.p.hairline))
+            .border_color(fill(st.p.line))
             .child(img(path.clone()).max_w(st.width).h_full())
             .into_any_element();
     }
     let body = lines.iter().map(|l| {
         div()
             .h(px(TYPST_LINE_H))
+            .line_height(px(TYPST_LINE_H))
             .whitespace_nowrap()
             .truncate()
             .child(l.clone())
     });
     frame
         .border_l_1()
-        .border_color(fill(st.p.hairline))
+        .border_color(fill(st.p.line))
         .pl(px(CELL_PAD + 2.0))
         .py(px(TYPST_PAD))
         .font_family(st.mono.clone())
-        .text_size(px(SMALL_PX))
-        .text_color(fill(st.p.ink))
+        .text_size(px(st.p.sizes.small()))
+        .text_color(fill(st.p.text))
         .children(body)
         .children(hint.map(|h| {
             small(st)
@@ -1218,12 +1226,12 @@ fn table_el<'a>(
                 .id(("rnote-query-row", st.id * TABLE_ROWS + i))
                 .debug_selector(move || format!("block-row-{i}"))
                 .font_family(st.ui.clone())
-                .text_size(px(SMALL_PX))
-                .text_color(fill(p.ink))
+                .text_size(px(p.sizes.small()))
+                .text_color(fill(p.text))
                 .when_some(path.map(str::to_string), |d, path| {
                     let open = open.clone();
                     d.cursor(CursorStyle::PointingHand)
-                        .hover(move |d| d.bg(tint(p.ink, 0.04)))
+                        .hover(move |d| d.bg(tint(p.text, 0.04)))
                         .on_mouse_down(MouseButton::Left, move |e, _, cx| {
                             open(path.clone(), e.modifiers.platform, cx);
                             cx.stop_propagation();
@@ -1243,7 +1251,7 @@ fn table_el<'a>(
     frame
         .border_t_1()
         .border_b_1()
-        .border_color(fill(p.hairline))
+        .border_color(fill(p.line))
         .child(head)
         .children(body)
         .children(foot.map(|text| foot_row(st, text)))
@@ -1298,7 +1306,7 @@ fn query_table_el(
         slot(column)
             .debug_selector(move || format!("block-head-{column}"))
             .cursor(CursorStyle::PointingHand)
-            .hover(move |d| d.text_color(fill(p.ink)))
+            .hover(move |d| d.text_color(fill(p.text)))
             .on_mouse_down(MouseButton::Left, run(TableAction::Sort { column }))
             .child(
                 div()
@@ -1336,7 +1344,7 @@ fn query_table_el(
             } else {
                 CursorStyle::PointingHand
             })
-            .hover(move |d| d.bg(tint(p.ink, 0.04)))
+            .hover(move |d| d.bg(tint(p.text, 0.04)))
             .on_mouse_down(MouseButton::Left, move |e, window, cx| {
                 let path = path.clone();
                 if edits && !e.modifiers.platform {
@@ -1365,7 +1373,7 @@ fn query_table_el(
             None => line
                 .child("+ New note")
                 .cursor(CursorStyle::PointingHand)
-                .hover(move |d| d.text_color(fill(p.ink)))
+                .hover(move |d| d.text_color(fill(p.text)))
                 .on_mouse_down(MouseButton::Left, run(TableAction::NewRow { lane: 0 }))
                 .into_any_element(),
         }
@@ -1375,10 +1383,10 @@ fn query_table_el(
     frame
         .border_t_1()
         .border_b_1()
-        .border_color(fill(p.hairline))
+        .border_color(fill(p.line))
         .font_family(st.ui.clone())
-        .text_size(px(SMALL_PX))
-        .text_color(fill(p.ink))
+        .text_size(px(p.sizes.small()))
+        .text_color(fill(p.text))
         .child(head)
         .child(space(first))
         .children(body)
@@ -1407,7 +1415,7 @@ pub(super) fn foot_line(
     foot_row(st, format!("{text} \u{b7} {more}"))
         .debug_selector(|| "block-foot".into())
         .cursor(CursorStyle::PointingHand)
-        .hover(move |d| d.text_color(fill(p.ink)))
+        .hover(move |d| d.text_color(fill(p.text)))
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             act(TableAction::ToggleRows, window, cx);
             cx.stop_propagation();
@@ -1415,7 +1423,7 @@ pub(super) fn foot_line(
 }
 
 /// The picture of row `row`, or an empty box until it is ready.
-fn preview_el(preview: &Preview, row: usize, p: Palette) -> AnyElement {
+fn preview_el(preview: &Preview, row: usize, p: Skin) -> AnyElement {
     let side = px(PREVIEW_ROW_H - 2.0 * PREVIEW_PAD);
     match preview {
         Preview::Shown(image) => {
@@ -1427,11 +1435,11 @@ fn preview_el(preview: &Preview, row: usize, p: Palette) -> AnyElement {
                 .w(side * (w * scale))
                 .h(side * (h * scale))
                 .border_1()
-                .border_color(fill(p.hairline))
+                .border_color(fill(p.line))
                 .into_any_element()
         }
         Preview::Vector(file) => img(file.clone()).max_w(side).max_h(side).into_any_element(),
-        Preview::Loading => div().size(side).bg(tint(p.ink, 0.04)).into_any_element(),
+        Preview::Loading => div().size(side).bg(tint(p.text, 0.04)).into_any_element(),
         Preview::None => div().into_any_element(),
     }
 }
@@ -1441,7 +1449,7 @@ pub(super) fn cell_input(
     cell: gpui_kit::Div,
     input: &Entity<InputState>,
     act: TableAct,
-    p: Palette,
+    p: Skin,
 ) -> AnyElement {
     let on = |action: TableAction| {
         let act = act.clone();
@@ -1460,7 +1468,7 @@ pub(super) fn cell_input(
         step: CellStep::Previous,
     });
     let cancel = on(TableAction::Cancel);
-    cell.bg(tint(p.ink, 0.08))
+    cell.bg(tint(p.text, 0.08))
         .capture_action(move |_: &Enter, window, cx| enter(window, cx))
         .capture_action(move |_: &IndentInline, window, cx| next(window, cx))
         .capture_action(move |_: &OutdentInline, window, cx| previous(window, cx))
@@ -1473,8 +1481,8 @@ pub(super) fn cell_input(
                 .bordered(false)
                 .focus_bordered(false)
                 .p_0()
-                .text_size(px(SMALL_PX))
-                .text_color(fill(p.ink)),
+                .text_size(px(p.sizes.small()))
+                .text_color(fill(p.text)),
         )
         .into_any_element()
 }
@@ -1549,8 +1557,8 @@ fn mermaid_el(
             .px(px(4.0))
             .truncate()
             .font_family(st.ui.clone())
-            .text_size(px(SMALL_PX))
-            .text_color(fill(p.ink))
+            .text_size(px(p.sizes.small()))
+            .text_color(fill(p.text))
             .child(n.label.clone())
     });
     let edge_labels = layout.edges.iter().filter_map(|e| {
@@ -1568,7 +1576,7 @@ fn mermaid_el(
                 .child(
                     small(st)
                         .px(px(3.0))
-                        .bg(fill(p.paper))
+                        .bg(fill(p.page))
                         .truncate()
                         .child(text),
                 ),
@@ -1588,7 +1596,7 @@ fn mermaid_el(
     frame
         .relative()
         .border_1()
-        .border_color(fill(p.hairline))
+        .border_color(fill(p.line))
         .child(paint)
         .children(labels)
         .children(edge_labels)
@@ -1612,15 +1620,15 @@ fn paint_mermaid(
     layout: &MermaidLayout,
     origin: Point<Pixels>,
     (scale, ox, oy): (f32, f32, f32),
-    p: Palette,
+    p: Skin,
 ) {
     let to = |x: f32, y: f32| [ox + x * scale, oy + y * scale];
-    let ink = tint(p.ink, 0.7);
+    let ink = tint(p.text, 0.7);
     let muted = fill(p.muted);
     for l in &layout.lifelines {
         let pts = [to(l.x, l.y_start), to(l.x, l.y_end)];
         for d in dashes(&pts, DASH_ON, DASH_OFF) {
-            stroke(window, origin, &d, 1.0, tint(p.ink, 0.25));
+            stroke(window, origin, &d, 1.0, tint(p.text, 0.25));
         }
     }
     for n in &layout.nodes {
@@ -1869,7 +1877,8 @@ mod tests {
                 adds_notes,
                 ..ctx(&notes, 1)
             };
-            let height = |src| rendered_height(&QueryRenderer.render("query", src, &ctx));
+            let height =
+                |src| rendered_height(&QueryRenderer.render("query", src, &ctx), WRAP_COLS);
             [height("prop:status=open"), height("board: status")]
         };
         let (with, without) = (table(true), table(false));
@@ -1996,13 +2005,24 @@ mod tests {
     }
 
     #[test]
+    fn a_line_holds_fewer_chars_in_large_text_and_in_a_thin_column() {
+        assert_eq!(line_cols(680.0, 11.0), WRAP_COLS);
+        assert_eq!(line_cols(680.0, 16.0), 64);
+        assert_eq!(line_cols(300.0, 11.0), 40);
+        assert_eq!(line_cols(0.0, 11.0), WRAP_COLS_MIN);
+        let text = RenderedBlock::Script(Rc::new(CustomBlockOutput::Text("word ".repeat(16))));
+        let lines = |cols| (rendered_height(&text, cols) - 2.0 * TYPST_PAD) / TYPST_LINE_H;
+        assert_eq!((lines(88), lines(40)), (1.0, 2.0));
+    }
+
+    #[test]
     fn heights_stay_in_their_bounds() {
         let r = BlockRegistry::builtin();
         let mut c = BlockCache::default();
         let tiny = c
             .get(&r, "mermaid", "flowchart TD\n  A --> B", &ctx(&[], 0))
             .unwrap();
-        let h = rendered_height(&tiny);
+        let h = rendered_height(&tiny, WRAP_COLS);
         assert!((MERMAID_MIN_H..=MERMAID_MAX_H).contains(&h));
         let long: String = (0..60)
             .map(|i| format!("  N{i} --> N{}\n", i + 1))
@@ -2015,7 +2035,7 @@ mod tests {
                 &ctx(&[], 0),
             )
             .unwrap();
-        assert_eq!(rendered_height(&tall), MERMAID_MAX_H);
+        assert_eq!(rendered_height(&tall, WRAP_COLS), MERMAID_MAX_H);
 
         let empty = RenderedBlock::Table {
             columns: vec!["title".into()],
@@ -2026,7 +2046,10 @@ mod tests {
             expanded: false,
             new_row: None,
         };
-        assert_eq!(rendered_height(&empty), 2.0 * TABLE_LINE + HEAD_H + ROW_H);
+        assert_eq!(
+            rendered_height(&empty, WRAP_COLS),
+            2.0 * TABLE_LINE + HEAD_H + ROW_H
+        );
         let row = |i: usize| QueryRow {
             path: format!("{i}.md"),
             file: None,
@@ -2042,7 +2065,7 @@ mod tests {
             new_row: None,
         };
         assert_eq!(
-            rendered_height(&many),
+            rendered_height(&many, WRAP_COLS),
             2.0 * TABLE_LINE + HEAD_H + TABLE_ROWS as f32 * ROW_H + FOOT_H
         );
         let typst = RenderedBlock::Typst {
@@ -2051,10 +2074,13 @@ mod tests {
             svg_path: None,
         };
         assert_eq!(
-            rendered_height(&typst),
+            rendered_height(&typst, WRAP_COLS),
             2.0 * TYPST_LINE_H + 2.0 * TYPST_PAD + TYPST_HINT_H
         );
-        assert_eq!(rendered_height(&RenderedBlock::Error("x".into())), ERROR_H);
+        assert_eq!(
+            rendered_height(&RenderedBlock::Error("x".into()), WRAP_COLS),
+            ERROR_H
+        );
     }
 
     #[test]
@@ -2092,7 +2118,8 @@ mod tests {
 
     #[test]
     fn a_config_block_takes_one_row_per_line_item_or_pair_up_to_a_cap() {
-        let height = |o: CustomBlockOutput| rendered_height(&RenderedBlock::Script(Rc::new(o)));
+        let height =
+            |o: CustomBlockOutput| rendered_height(&RenderedBlock::Script(Rc::new(o)), WRAP_COLS);
         let text = |s: String| height(CustomBlockOutput::Text(s));
         let lines = |n: f32| n * TYPST_LINE_H + 2.0 * TYPST_PAD;
         assert_eq!(text(String::new()), lines(1.0));
@@ -2120,7 +2147,7 @@ mod tests {
     #[test]
     fn a_long_word_wraps_by_chars() {
         let word = "\u{e9}".repeat(WRAP_COLS + 1);
-        let (rows, cut) = text_rows(&word);
+        let (rows, cut) = wrap(&word, WRAP_COLS, SCRIPT_MAX_ROWS);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1], "\u{e9}");
         assert!(!cut);
@@ -2179,7 +2206,7 @@ mod highlight_tests {
                 panic!("one line, got {block:?}");
             };
             assert_eq!(*line, want);
-            assert_eq!(rendered_height(&block), ROW_H);
+            assert_eq!(rendered_height(&block, WRAP_COLS), ROW_H);
         }
     }
 

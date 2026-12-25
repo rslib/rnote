@@ -11,13 +11,13 @@ const OPTIONS = {
 };
 const NOT_CHANNELS = new Set(["opacity", "tip", "onClick", "place", "draw"]);
 const FADES = ["bar", "rect", "dot"];
-const COLOR = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|ink|muted|line|paper)$/;
+const COLOR = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|text|muted|line|page)$/;
 
 export const isColor = (v) => typeof v === "string" && v.startsWith("#");
 
 function needColor(what, v) {
   if (typeof v !== "string" || !COLOR.test(v)) {
-    throw new TypeError(`${what} must be a color such as "#1b6ca8" or "#paper"`);
+    throw new TypeError(`${what} must be a color such as "#1b6ca8" or "#page"`);
   }
 }
 

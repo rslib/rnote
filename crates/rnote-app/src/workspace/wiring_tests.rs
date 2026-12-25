@@ -31,7 +31,7 @@ use crate::panel::{PanelTab, RightPanel};
 use crate::pdf_view::{PdfView, PdfViewEvent};
 use crate::shell::Shell;
 use crate::sidebar::Sidebar;
-use crate::theme::{Color, Look, Palette};
+use crate::theme::{Color, Look};
 use crate::vault::text_hash;
 
 pub(super) struct Dir {
@@ -2380,17 +2380,36 @@ fn an_extension_command_shows_its_notice_and_inserts_at_the_caret(cx: &mut TestA
 fn an_extension_theme_colors_the_palette_until_a_reload_drops_it(cx: &mut TestAppContext) {
     let d = ext_vault(
         &[("A.md", "# A\n")],
-        r##"yield* theme(() => ({ paper: "#102030", ink: "nope" }));"##,
+        r##"yield* theme(() => ({ light: { page: "#102030", text: "nope" }, textFont: "No Such" }));"##,
         cx,
     );
     let palette = |cx: &mut TestAppContext| cx.read(|cx| cx.global::<Look>().palette);
     wait(&d, cx, "the patch", |cx| {
-        palette(cx).paper == Color(0x102030)
+        palette(cx).page == Color(0x102030)
     });
-    assert_eq!(palette(cx).ink, Palette::LIGHT.ink);
+    assert_eq!(palette(cx).text, Look::default().palette.text);
+    let want = r##"config.ts:4: light.text needs a color such as "#1b6ca8", not "nope" (1 more)"##;
+    assert_eq!(notice(&d, cx).as_deref(), Some(want));
+
+    // The font is the second problem, and a dark window runs the theme again.
+    let problems = d.ws.read_with(cx, |w, _| w.ext.theme_problems.clone());
+    assert_eq!(problems[1], "The font No Such is not on this device");
+    d.ws.update(cx, |w, _| w.notice = None);
+    let runs = d.ws.read_with(cx, |w, _| w.ext.theme_seq);
+    let dark = gpui_kit::WindowAppearance::Dark;
+    cx.update(|cx| crate::theme::window_appearance_changed(dark, cx));
+    wait(&d, cx, "the dark palette", |cx| {
+        d.ws.read_with(cx, |w, _| w.ext.theme_seq) > runs
+    });
+    for _ in 0..20 {
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(notice(&d, cx), None, "the same problems show once per load");
+
     write_ext_config(&d.root, "");
     wait(&d, cx, "the base palette", |cx| {
-        palette(cx) == Palette::LIGHT
+        palette(cx) == Look::new(&Default::default(), true).palette
     });
 }
 
@@ -2518,13 +2537,13 @@ fn a_status_item_shows_the_state_that_a_command_changes(cx: &mut TestAppContext)
 
 #[gpui_kit::test]
 fn closing_a_vault_keeps_the_extension_look_of_another(cx: &mut TestAppContext) {
-    let setup = |paper: &str, command: &str| {
+    let setup = |page: &str, command: &str| {
         format!(
-            r#"yield* theme(() => ({{ paper: "{paper}" }}));
+            r#"yield* theme(() => ({{ light: {{ page: "{page}" }} }}));
             yield* key("cmd-alt-y", "ext:{command}");"#
         )
     };
-    let paper = |cx: &mut TestAppContext| cx.read(|cx| cx.global::<Look>().palette.paper);
+    let page = |cx: &mut TestAppContext| cx.read(|cx| cx.global::<Look>().palette.page);
     let bound = |command: &str, cx: &mut TestAppContext| {
         let action = crate::actions::RunExtCommand(command.into());
         cx.update(|cx| {
@@ -2535,7 +2554,7 @@ fn closing_a_vault_keeps_the_extension_look_of_another(cx: &mut TestAppContext) 
     };
     let a = ext_vault(&[("A.md", "# A\n")], &setup("#102030", "a"), cx);
     wait(&a, cx, "the look of a", |cx| {
-        paper(cx) == Color(0x102030) && bound("a", cx)
+        page(cx) == Color(0x102030) && bound("a", cx)
     });
 
     let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
@@ -2543,9 +2562,21 @@ fn closing_a_vault_keeps_the_extension_look_of_another(cx: &mut TestAppContext) 
     let (w, ws) = window_at(root.to_str().unwrap(), cx);
     let vault = ws.read_with(cx, |w, _| w.vault().clone());
     let b = Dir { vault, root, w, ws };
-    wait(&b, cx, "the look of b", |cx| {
-        paper(cx) == Color(0x405060) && bound("b", cx)
-    });
+    wait(&b, cx, "the keys of b", |cx| bound("b", cx));
+    cx.run_until_parked();
+    assert_eq!(page(cx), Color(0x102030), "a is still in front");
+
+    let front = |d: &Dir, cx: &mut TestAppContext| {
+        d.w.update(cx, |_, window, _| window.activate_window())
+            .unwrap();
+        cx.run_until_parked();
+    };
+    front(&b, cx);
+    wait(&b, cx, "the look of b", |cx| page(cx) == Color(0x405060));
+    front(&a, cx);
+    assert_eq!(page(cx), Color(0x102030), "a came to the front");
+    front(&b, cx);
+    assert_eq!(page(cx), Color(0x405060), "b came to the front");
 
     let close = |d: Dir, cx: &mut TestAppContext| {
         d.w.update(cx, |_, window, _| window.remove_window())
@@ -2555,11 +2586,11 @@ fn closing_a_vault_keeps_the_extension_look_of_another(cx: &mut TestAppContext) 
         cx.run_until_parked();
     };
     close(a, cx);
-    assert_eq!(paper(cx), Color(0x405060));
+    assert_eq!(page(cx), Color(0x405060));
     assert!(bound("b", cx));
 
     close(b, cx);
-    assert_eq!(paper(cx), Palette::LIGHT.paper);
+    assert_eq!(page(cx), Look::default().palette.page);
     assert!(!bound("b", cx));
 }
 
@@ -4028,7 +4059,7 @@ canvas.plot(s, (now) => rect([{ v: now.n }], {
   onClick: () => { s.n += 1; },
   *draw(box, row) {
     if (row.v === 3) throw new Error("no three");
-    for (let i = 0; i < row.v; i++) yield shape({ ...box, height: 9 + i }, { fill: "#ink" });
+    for (let i = 0; i < row.v; i++) yield shape({ ...box, height: 9 + i }, { fill: "#text" });
   },
 }), { x: { show: false }, y: { show: false }, height: 200 });"##;
     let d = dir_vault(&[("A.md", &canvas_note(script))], cx);

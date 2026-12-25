@@ -23,9 +23,8 @@ use rnote_client::proto::Op;
 use serde::Deserialize;
 
 use crate::engine::{EngineError, NoteText};
-use crate::fonts::UI;
 use crate::paths::Paths;
-use crate::theme::{Look, Palette, fill, tint};
+use crate::theme::{Look, Skin, fill, tint, window_font};
 use rank::{Ranker, folder, match_ranges, stem, words};
 
 /// The key context of the finder.
@@ -453,7 +452,7 @@ impl Finder {
         ix: usize,
         row: Row,
         words: &[String],
-        p: &Palette,
+        p: &Skin,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (main, sub, key): (AnyElement, String, Option<SharedString>) = match row {
@@ -489,8 +488,8 @@ impl Finder {
             .flex_none()
             .px(px(10.0))
             .py(px(8.0))
-            .rounded(px(7.0))
-            .when(selected, |d| d.bg(tint(p.ink, SELECTED)))
+            .rounded(px(p.sizes.corner(7.0)))
+            .when(selected, |d| d.bg(tint(p.text, SELECTED)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.selected = ix;
                 this.after_select(cx);
@@ -505,7 +504,7 @@ impl Finder {
                         div()
                             .ml_auto()
                             .pl(px(12.0))
-                            .text_size(px(SMALL_PX))
+                            .text_size(px(p.sizes.ui(SMALL_PX)))
                             .text_color(fill(p.muted))
                             .child(k)
                     })),
@@ -513,7 +512,7 @@ impl Finder {
             .when(!sub.is_empty(), |d| {
                 d.child(
                     div()
-                        .text_size(px(SMALL_PX))
+                        .text_size(px(p.sizes.ui(SMALL_PX)))
                         .text_color(fill(p.muted))
                         .truncate()
                         .child(sub),
@@ -522,7 +521,7 @@ impl Finder {
             .into_any_element()
     }
 
-    fn render_list(&self, p: &Palette, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_list(&self, p: &Skin, cx: &mut Context<Self>) -> impl IntoElement {
         let words = words(&self.query);
         let rows = self.rows();
         let mut children: Vec<AnyElement> = Vec::new();
@@ -541,7 +540,7 @@ impl Finder {
                         .px(px(10.0))
                         .pt(px(if last_group.is_none() { 8.0 } else { 12.0 }))
                         .pb(px(4.0))
-                        .text_size(px(GROUP_PX))
+                        .text_size(px(p.sizes.ui(GROUP_PX)))
                         .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                         .text_color(fill(p.muted))
                         .child(group)
@@ -559,7 +558,7 @@ impl Finder {
             .w(px(LIST_W))
             .p(px(8.0))
             .border_r_1()
-            .border_color(fill(p.hairline))
+            .border_color(fill(p.line))
             .flex()
             .flex_col()
             .gap(px(1.0))
@@ -567,7 +566,7 @@ impl Finder {
             .children(children)
     }
 
-    fn render_preview(&self, p: &Palette) -> impl IntoElement {
+    fn render_preview(&self, p: &Skin) -> impl IntoElement {
         let pane = div()
             .flex_1()
             .min_w_0()
@@ -601,10 +600,9 @@ impl Finder {
             .child(preview_title(&pv.path, p))
             .children(body.map(|paras| {
                 div()
-                    .font_family(UI)
-                    .text_size(px(PREVIEW_PX))
+                    .text_size(px(p.sizes.ui(PREVIEW_PX)))
                     .line_height(gpui_kit::relative(1.6))
-                    .text_color(fill(p.ink))
+                    .text_color(fill(p.text))
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
@@ -613,7 +611,7 @@ impl Finder {
     }
 
     /// The preview of a PDF: its name, and the page and text of a hit in it.
-    fn render_pdf_preview(&self, pane: Div, path: &str, words: &[String], p: &Palette) -> Div {
+    fn render_pdf_preview(&self, pane: Div, path: &str, words: &[String], p: &Skin) -> Div {
         let hit = match self.rows().get(self.selected) {
             Some(Row::Text(i)) => self.hits.get(*i),
             _ => None,
@@ -623,38 +621,34 @@ impl Finder {
             .children(hit.and_then(|h| h.page).map(|n| {
                 div()
                     .debug_selector(move || format!("finder-pdf-page-{n}"))
-                    .font_family(UI)
-                    .text_size(px(SMALL_PX))
+                    .text_size(px(p.sizes.ui(SMALL_PX)))
                     .text_color(fill(p.muted))
                     .mb(px(8.0))
                     .child(format!("Page {n}"))
             }))
             .children(hit.and_then(|h| h.snippet.clone()).map(|text| {
                 div()
-                    .font_family(UI)
-                    .text_size(px(PREVIEW_PX))
+                    .text_size(px(p.sizes.ui(PREVIEW_PX)))
                     .line_height(gpui_kit::relative(1.6))
-                    .text_color(fill(p.ink))
+                    .text_color(fill(p.text))
                     .child(highlighted(text, words, p))
             }))
     }
 }
 
 /// The small line above the preview's title.
-fn preview_head(text: String, p: &Palette) -> Div {
+fn preview_head(text: String, p: &Skin) -> Div {
     div()
-        .font_family(UI)
-        .text_size(px(SMALL_PX))
+        .text_size(px(p.sizes.ui(SMALL_PX)))
         .text_color(fill(p.muted))
         .mb(px(8.0))
         .child(text)
 }
 
-fn preview_title(path: &str, p: &Palette) -> Div {
+fn preview_title(path: &str, p: &Skin) -> Div {
     div()
-        .font_family(UI)
-        .text_size(px(PREVIEW_TITLE_PX))
-        .text_color(fill(p.ink))
+        .text_size(px(p.sizes.ui(PREVIEW_TITLE_PX)))
+        .text_color(fill(p.text))
         .mb(px(10.0))
         .child(stem(path).to_string())
 }
@@ -685,9 +679,9 @@ fn list_child(groups: [usize; 3], ix: usize) -> usize {
 }
 
 /// `text` with each of `words` on the highlighter color.
-fn highlighted(text: String, words: &[String], p: &Palette) -> StyledText {
+fn highlighted(text: String, words: &[String], p: &Skin) -> StyledText {
     let style = HighlightStyle {
-        background_color: Some(fill(p.highlighter)),
+        background_color: Some(fill(p.highlight)),
         ..Default::default()
     };
     let ranges = match_ranges(&text, words);
@@ -731,7 +725,7 @@ fn excerpt(text: &str, line: Option<usize>) -> Vec<String> {
 
 impl Render for Finder {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = cx.global::<Look>().palette;
+        let p = cx.global::<Look>().skin();
         let query_row = div()
             .flex()
             .items_center()
@@ -739,25 +733,29 @@ impl Render for Finder {
             .px(px(20.0))
             .py(px(16.0))
             .border_b_1()
-            .border_color(fill(p.hairline))
+            .border_color(fill(p.line))
             .child(
                 Icon::new(IconName::Search)
-                    .size(px(QUERY_PX))
+                    .size(px(p.sizes.ui(QUERY_PX)))
                     .flex_none()
                     .text_color(fill(p.muted)),
             )
             .child(
-                div().flex_1().min_w_0().text_size(px(QUERY_PX)).child(
-                    Input::new(&self.input)
-                        .appearance(false)
-                        .bordered(false)
-                        .focus_bordered(false),
-                ),
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .text_size(px(p.sizes.ui(QUERY_PX)))
+                    .child(
+                        Input::new(&self.input)
+                            .appearance(false)
+                            .bordered(false)
+                            .focus_bordered(false),
+                    ),
             )
             .child(
                 div()
                     .flex_none()
-                    .text_size(px(SMALL_PX))
+                    .text_size(px(p.sizes.ui(SMALL_PX)))
                     .text_color(fill(p.muted))
                     .child(self.status.clone()),
             );
@@ -767,8 +765,8 @@ impl Render for Finder {
             .px(px(20.0))
             .py(px(10.0))
             .border_t_1()
-            .border_color(fill(p.hairline))
-            .text_size(px(SMALL_PX))
+            .border_color(fill(p.line))
+            .text_size(px(p.sizes.ui(SMALL_PX)))
             .text_color(fill(p.muted))
             .child("Return opens")
             .child("Cmd+Return opens in a split")
@@ -786,17 +784,17 @@ impl Render for Finder {
             .id("finder-box")
             .w_full()
             .max_w(px(BOX_MAX_W))
-            .bg(fill(p.paper))
-            .rounded(px(10.0))
+            .bg(fill(p.page))
+            .rounded(px(p.sizes.corner(10.0)))
             .border_1()
-            .border_color(tint(p.ink, 0.08))
+            .border_color(tint(p.text, 0.08))
             .shadow(shadow)
             .overflow_hidden()
             .flex()
             .flex_col()
-            .font_family(UI)
-            .text_size(px(ROW_PX))
-            .text_color(fill(p.ink))
+            .font_family(window_font(cx))
+            .text_size(px(p.sizes.ui(ROW_PX)))
+            .text_color(fill(p.text))
             .on_mouse_down_out(cx.listener(|_, _, _, cx| cx.emit(FinderEvent::Dismiss)))
             .child(query_row)
             .child(

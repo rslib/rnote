@@ -11,7 +11,7 @@ use super::papers::{PaperItem, paper_completions};
 use super::{
     COMPLETION_MAX, EditorEvent, EditorView, blocks, lower, markdown_edit, note_title, subpath_text,
 };
-use crate::style::{FIND_GAP, FIND_PAD_X, SMALL_PX};
+use crate::style::{FIND_GAP, FIND_PAD_X};
 use crate::theme;
 
 /// The completion popup's width, row height and gap under the caret, in px.
@@ -391,7 +391,7 @@ impl EditorView {
         let c = self.completion.as_ref()?;
         let caret = self.caret_rect(self.head(), self.upstream)?;
         let o = self.frame.bounds.origin;
-        let p = Self::palette(cx);
+        let p = Self::skin(cx);
         let w = match c.trigger.kind {
             TriggerKind::Cite => px(COMPLETION_CITE_W).min(self.frame.bounds.size.width),
             _ => px(COMPLETION_W),
@@ -408,15 +408,15 @@ impl EditorView {
                 .items_center()
                 .justify_between()
                 .gap(px(FIND_GAP))
-                .h(px(COMPLETION_ROW))
+                .h(px(p.sizes.ui(COMPLETION_ROW)))
                 .px(px(FIND_PAD_X))
                 .border_l(px(COMPLETION_BAR))
                 .border_color(if picked {
-                    theme::fill(p.ink)
+                    theme::fill(p.text)
                 } else {
-                    theme::fill(p.paper)
+                    theme::fill(p.page)
                 })
-                .text_color(theme::fill(if picked { p.ink } else { p.muted }))
+                .text_color(theme::fill(if picked { p.text } else { p.muted }))
                 .cursor(CursorStyle::PointingHand)
                 .on_mouse_down(
                     MouseButton::Left,
@@ -448,11 +448,11 @@ impl EditorView {
                 .w(w)
                 .flex()
                 .flex_col()
-                .bg(theme::fill(p.paper))
+                .bg(theme::fill(p.page))
                 .border_1()
-                .border_color(theme::fill(p.hairline))
+                .border_color(theme::fill(p.line))
                 .font_family(self.style.ui_family.clone())
-                .text_size(px(SMALL_PX))
+                .text_size(px(p.sizes.small()))
                 .cursor(CursorStyle::Arrow)
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_scroll(|_, _, cx| cx.stop_propagation())

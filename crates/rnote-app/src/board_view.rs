@@ -17,8 +17,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Bounds, ContentMask, Context, CursorStyle, ElementId, Entity, EventEmitter,
     ExternalPaths, FocusHandle, Focusable, Hsla, KeyDownEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollEvent, SharedString,
-    Stateful, Subscription, Task, Window, canvas, div, img, point, px, transparent_black,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Point, RenderImage, ScrollEvent, Stateful,
+    Subscription, Task, Window, canvas, div, img, point, px, transparent_black,
 };
 use rnote_core::{
     Board, BoardNode, BoardNodeKind, BoardStyle, EdgeRoute, FillStyle, ShapeKind, StrokeStyle,
@@ -32,12 +32,11 @@ use crate::editor::blocks::resolve_vault_image;
 use crate::editor::custom_blocks::{
     self, BlockCache, BlockConfig, BlockContext, BlockRegistry, BlockStyle, EditSource, OpenRow,
 };
-use crate::editor::{EditorStyle, PeekNote, QueryData, QueryProvider, canvas, image_ext};
-use crate::fonts::UI;
+use crate::editor::{PeekNote, QueryData, QueryProvider, canvas, image_ext};
 use crate::paths::Paths;
 use crate::pdf_view::render_image;
-use crate::style::{MEDIUM, SMALL_PX, UI_PX};
-use crate::theme::{Color, Look, Palette, fill, tint};
+use crate::style::{MEDIUM, SCROLL_LINE};
+use crate::theme::{Color, Fonts, Look, Skin, fill, tint, window_font};
 use crate::workspace::{find_highlight, resolve_vault_pdf};
 use edit::{
     add_block_node, add_edge, add_shape, add_stroke, add_text_node, delete_item, duplicate_item,
@@ -273,7 +272,6 @@ const PANEL_W: f32 = 216.0;
 const PANEL_MARGIN: f32 = 12.0;
 const PANEL_PAD: f32 = 12.0;
 const PANEL_GAP: f32 = 10.0;
-const PANEL_RADIUS: f32 = 6.0;
 const COLOR_HINT: &str = "#hex, rgb(), hsl()";
 /// The most snapshots that undo keeps.
 const UNDO_DEPTH: usize = 64;
@@ -741,7 +739,7 @@ pub struct BoardView {
     thumbs: HashMap<ThumbKey, PdfThumb>,
     thumb_asks: u64,
     frame: u64,
-    mono: SharedString,
+    fonts: Fonts,
     presses: Presses,
     /// The boards before each edit, newest last, and the boards that undo took off.
     undo: Vec<Board>,
@@ -795,7 +793,7 @@ impl BoardView {
             thumbs: HashMap::new(),
             thumb_asks: 0,
             frame: 0,
-            mono: EditorStyle::default_light().mono_family,
+            fonts: Look::default().fonts,
             presses: Presses::default(),
             undo: Vec::new(),
             redo: Vec::new(),
@@ -1838,7 +1836,7 @@ impl BoardView {
     }
 
     fn on_scroll(&mut self, e: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let d = e.delta.pixel_delta(px(UI_PX * 1.5));
+        let d = e.delta.pixel_delta(px(SCROLL_LINE));
         if e.modifiers.platform {
             let at = self.local(e.position);
             let factor = (-d.y.as_f32() / 200.0).exp();
@@ -1923,9 +1921,9 @@ impl BoardView {
         cx.stop_propagation();
     }
 
-    fn palette(cx: &App) -> Palette {
+    fn skin(cx: &App) -> Skin {
         cx.try_global::<Look>()
-            .map_or(Palette::LIGHT, |l| l.palette)
+            .map_or_else(Skin::default, Look::skin)
     }
 
     fn button(
@@ -1933,10 +1931,10 @@ impl BoardView {
         id: impl Into<ElementId>,
         label: String,
         active: bool,
-        p: Palette,
+        p: Skin,
     ) -> Stateful<gpui_kit::Div> {
         let (color, line) = if active {
-            (fill(p.ink), fill(p.ink))
+            (fill(p.text), fill(p.text))
         } else {
             (fill(p.muted), transparent_black())
         };
@@ -1949,11 +1947,11 @@ impl BoardView {
             .text_color(color)
             .border_b(px(1.5))
             .border_color(line)
-            .hover(move |s| s.text_color(fill(p.ink)))
+            .hover(move |s| s.text_color(fill(p.text)))
             .child(label)
     }
 
-    fn toolbar(&self, p: Palette, cx: &mut Context<Self>) -> AnyElement {
+    fn toolbar(&self, p: Skin, cx: &mut Context<Self>) -> AnyElement {
         let mut row = h_flex()
             .h(px(TOOLBAR_H))
             .flex_none()
@@ -1961,8 +1959,8 @@ impl BoardView {
             .gap(px(TOOLBAR_GAP))
             .items_center()
             .border_b_1()
-            .border_color(fill(p.hairline))
-            .text_size(px(UI_PX));
+            .border_color(fill(p.line))
+            .text_size(px(p.sizes.ui_size));
         for tool in BoardTool::ALL {
             row = row.child(
                 self.button(tool.id(), tool.label().to_string(), self.tool == tool, p)
@@ -1977,7 +1975,7 @@ impl BoardView {
         }
         let pct = format!("{}%", (self.zoom * 100.0).round() as i32);
         row = row
-            .child(div().w(px(1.0)).h(px(14.0)).bg(fill(p.hairline)))
+            .child(div().w(px(1.0)).h(px(14.0)).bg(fill(p.line)))
             .child(self.button("fit", "Fit".into(), false, p).on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -2037,23 +2035,23 @@ impl BoardView {
         id: impl Into<ElementId>,
         label: &str,
         active: bool,
-        p: Palette,
+        p: Skin,
     ) -> Stateful<gpui_kit::Div> {
         let (line, text) = if active {
-            (fill(p.ink), fill(p.ink))
+            (fill(p.text), fill(p.text))
         } else {
-            (fill(p.hairline), fill(p.muted))
+            (fill(p.line), fill(p.muted))
         };
         div()
             .id(id)
             .px(px(6.0))
             .py(px(2.0))
-            .rounded(px(3.0))
+            .rounded(px(p.sizes.corner(3.0)))
             .border_1()
             .border_color(line)
             .text_color(text)
             .cursor(CursorStyle::PointingHand)
-            .hover(move |s| s.text_color(fill(p.ink)))
+            .hover(move |s| s.text_color(fill(p.text)))
             .child(label.to_string())
     }
 
@@ -2064,7 +2062,7 @@ impl BoardView {
         label: &str,
         active: bool,
         edit: StyleEdit,
-        p: Palette,
+        p: Skin,
         cx: &mut Context<Self>,
     ) -> Stateful<gpui_kit::Div> {
         self.chip(id, label, active, p).on_mouse_down(
@@ -2083,7 +2081,7 @@ impl BoardView {
         color: Option<Hsla>,
         active: bool,
         edit: StyleEdit,
-        p: Palette,
+        p: Skin,
         cx: &mut Context<Self>,
     ) -> Stateful<gpui_kit::Div> {
         let mut el = div()
@@ -2092,11 +2090,7 @@ impl BoardView {
             .h(px(SWATCH_PX))
             .cursor(CursorStyle::PointingHand)
             .border(px(if active { SELECT_BORDER } else { NODE_BORDER }))
-            .border_color(if active {
-                fill(p.ink)
-            } else {
-                fill(p.hairline)
-            });
+            .border_color(if active { fill(p.text) } else { fill(p.line) });
         if let Some(c) = color {
             el = el.bg(c);
         }
@@ -2113,7 +2107,7 @@ impl BoardView {
         h_flex().flex_wrap().gap(px(6.0)).items_center()
     }
 
-    fn panel_section(name: &str, body: impl IntoElement, p: Palette) -> gpui_kit::Div {
+    fn panel_section(name: &str, body: impl IntoElement, p: Skin) -> gpui_kit::Div {
         v_flex()
             .gap(px(6.0))
             .child(div().text_color(fill(p.muted)).child(name.to_string()))
@@ -2125,12 +2119,12 @@ impl BoardView {
         &self,
         slot: ColorSlot,
         current: Option<&String>,
-        p: Palette,
+        p: Skin,
         cx: &mut Context<Self>,
     ) -> Option<gpui_kit::Div> {
         let colors = self.colors.as_ref()?;
         let (name, id, default) = match slot {
-            ColorSlot::Stroke => ("Stroke", "stroke", Some(fill(p.ink))),
+            ColorSlot::Stroke => ("Stroke", "stroke", Some(fill(p.text))),
             ColorSlot::Fill => ("Fill", "fill", None),
         };
         let is = |hex: &str| current.is_some_and(|c| c.eq_ignore_ascii_case(hex));
@@ -2161,7 +2155,7 @@ impl BoardView {
             .w(px(SWATCH_PX))
             .h(px(SWATCH_PX))
             .border_1()
-            .border_color(fill(p.hairline));
+            .border_color(fill(p.line));
         if let Some(c) = parse_color(text).or(default) {
             preview = preview.bg(c);
         }
@@ -2169,23 +2163,19 @@ impl BoardView {
             .flex_1()
             .min_w_0()
             .px(px(6.0))
-            .rounded(px(3.0))
+            .rounded(px(p.sizes.corner(3.0)))
             .border_1()
-            .border_color(if valid {
-                fill(p.hairline)
-            } else {
-                fill(p.rule)
-            })
+            .border_color(if valid { fill(p.line) } else { fill(p.error) })
             .child(Styled::h(
                 Input::new(state)
                     .appearance(false)
                     .bordered(false)
                     .focus_bordered(false)
                     .p_0()
-                    .text_size(px(SMALL_PX))
-                    .text_color(fill(p.ink))
+                    .text_size(px(p.sizes.small()))
+                    .text_color(fill(p.text))
                     .w_full(),
-                px(SMALL_PX * 1.6),
+                px(p.sizes.small() * 1.6),
             ));
         let input_row = h_flex()
             .gap(px(6.0))
@@ -2200,7 +2190,7 @@ impl BoardView {
     }
 
     /// The floating panel at the left of the board that styles the picked item.
-    fn style_panel(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn style_panel(&self, p: Skin, cx: &mut Context<Self>) -> Option<AnyElement> {
         if self.error.is_some() {
             return None;
         }
@@ -2218,11 +2208,11 @@ impl BoardView {
             .overflow_y_scroll()
             .gap(px(PANEL_GAP))
             .p(px(PANEL_PAD))
-            .bg(fill(p.paper))
+            .bg(fill(p.page))
             .border_1()
-            .border_color(fill(p.hairline))
-            .rounded(px(PANEL_RADIUS))
-            .text_size(px(SMALL_PX))
+            .border_color(fill(p.line))
+            .rounded(px(p.sizes.radius))
+            .text_size(px(p.sizes.small()))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_scroll(|_, _, cx| cx.stop_propagation());
         panel = panel.child(self.color_section(ColorSlot::Stroke, style.stroke.as_ref(), p, cx)?);
@@ -2536,14 +2526,14 @@ impl BoardView {
         }
     }
 
-    fn muted_small(&self, p: Palette, z: f32) -> gpui_kit::Div {
+    fn muted_small(&self, p: Skin, z: f32) -> gpui_kit::Div {
         div()
-            .text_size(px(SMALL_PX * z))
+            .text_size(px(p.sizes.small() * z))
             .text_color(fill(p.muted))
             .truncate()
     }
 
-    fn note_el(&mut self, path: &str, subpath: Option<&str>, z: f32, p: Palette) -> gpui_kit::Div {
+    fn note_el(&mut self, path: &str, subpath: Option<&str>, z: f32, p: Skin) -> gpui_kit::Div {
         let mut col = v_flex().gap(px(2.0 * z)).child(
             div()
                 .font_weight(MEDIUM)
@@ -2562,16 +2552,16 @@ impl BoardView {
             let skip = usize::from(lines.first().is_some_and(|l| is_title_line(l, stem(path))));
             col = col.child(board_markdown::render_markdown(
                 &lines[skip..].join("\n"),
-                SMALL_PX * z,
+                p.sizes.small() * z,
                 z,
                 p,
-                &self.mono,
+                &self.fonts,
             ));
         }
         col
     }
 
-    fn board_el(&mut self, path: &str, z: f32, p: Palette) -> gpui_kit::Div {
+    fn board_el(&mut self, path: &str, z: f32, p: Skin) -> gpui_kit::Div {
         let head = div()
             .font_weight(MEDIUM)
             .truncate()
@@ -2597,7 +2587,7 @@ impl BoardView {
             .child(body)
     }
 
-    fn file_el(&mut self, path: &str, z: f32, p: Palette, cx: &mut Context<Self>) -> gpui_kit::Div {
+    fn file_el(&mut self, path: &str, z: f32, p: Skin, cx: &mut Context<Self>) -> gpui_kit::Div {
         if let Some((base, sub)) = pdf_card(path)
             && let Some((face, missing)) = self.pdf_face(path, cx)
         {
@@ -2614,7 +2604,7 @@ impl BoardView {
     }
 
     /// The page or highlight of a PDF over its one-line caption.
-    fn pdf_el(&self, caption: String, face: PdfFace, z: f32, p: Palette) -> gpui_kit::Div {
+    fn pdf_el(&self, caption: String, face: PdfFace, z: f32, p: Skin) -> gpui_kit::Div {
         let note = |text: &str, id: &'static str| {
             self.muted_small(p, z)
                 .debug_selector(move || id.into())
@@ -2635,15 +2625,15 @@ impl BoardView {
             .child(self.muted_small(p, z).child(caption))
     }
 
-    fn code_el(&self, lang: &str, source: &str, z: f32, p: Palette) -> gpui_kit::Div {
+    fn code_el(&self, lang: &str, source: &str, z: f32, p: Skin) -> gpui_kit::Div {
         v_flex()
             .size_full()
             .gap(px(2.0 * z))
             .child(self.muted_small(p, z).child(lang.to_string()))
             .child(
                 v_flex()
-                    .font_family(self.mono.clone())
-                    .text_size(px(SMALL_PX * z))
+                    .font_family(self.fonts.code.clone())
+                    .text_size(px(p.sizes.small() * z))
                     .children(source.lines().take(CODE_LINES).map(|l| {
                         div().whitespace_nowrap().child(if l.is_empty() {
                             " ".to_string()
@@ -2660,7 +2650,7 @@ impl BoardView {
         lang: &str,
         source: &str,
         z: f32,
-        p: Palette,
+        p: Skin,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         if z < BLOCK_MIN_ZOOM {
@@ -2689,8 +2679,8 @@ impl BoardView {
             width: px(w.max(1.0)),
             height: Some(h),
             zoom: z,
-            ui: UI.into(),
-            mono: self.mono.clone(),
+            ui: self.fonts.window.clone(),
+            mono: self.fonts.code.clone(),
             p,
         };
         let (opener, editor) = (cx.entity(), cx.entity());
@@ -2707,7 +2697,7 @@ impl BoardView {
         &mut self,
         n: &BoardNode,
         index: usize,
-        p: Palette,
+        p: Skin,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let z = self.zoom;
@@ -2726,7 +2716,7 @@ impl BoardView {
             .h(px(h))
             .overflow_hidden()
             .text_size(px(font))
-            .text_color(fill(p.ink));
+            .text_color(fill(p.text));
         el = match shape {
             Some(_) => el
                 .flex()
@@ -2754,8 +2744,8 @@ impl BoardView {
                 match (is_group(n), tint) {
                     (true, Some(t)) => el.bg(t),
                     (true, None) => el,
-                    (false, Some(t)) => el.bg(over(t, fill(p.paper))),
-                    (false, None) => el.bg(fill(p.paper)),
+                    (false, Some(t)) => el.bg(over(t, fill(p.page))),
+                    (false, None) => el.bg(fill(p.page)),
                 }
             }
         };
@@ -2765,10 +2755,14 @@ impl BoardView {
         match &n.kind {
             BoardNodeKind::Text { text } => {
                 el = if text.is_empty() {
-                    el.text_color(tint(p.ink, 0.3)).child("Text".to_string())
+                    el.text_color(tint(p.text, 0.3)).child("Text".to_string())
                 } else {
                     el.child(board_markdown::render_markdown(
-                        text, font, z, p, &self.mono,
+                        text,
+                        font,
+                        z,
+                        p,
+                        &self.fonts,
                     ))
                 };
             }
@@ -2794,12 +2788,12 @@ impl BoardView {
                 el = el
                     .truncate()
                     .underline()
-                    .text_decoration_color(fill(p.link_line))
+                    .text_decoration_color(fill(p.link))
                     .child(url.clone());
             }
             BoardNodeKind::Group { label } => {
                 el = el
-                    .text_size(px(SMALL_PX * z))
+                    .text_size(px(p.sizes.small() * z))
                     .text_color(fill(p.muted))
                     .child(label.clone());
             }
@@ -2815,7 +2809,7 @@ impl BoardView {
                                     .px(px(6.0 * z))
                                     .py(px(2.0 * z))
                                     .rounded(px(3.0 * z))
-                                    .bg(tint(p.paper, 0.88))
+                                    .bg(tint(p.page, 0.88))
                                     .child(label.clone()),
                             );
                         } else {
@@ -2823,14 +2817,14 @@ impl BoardView {
                         }
                     }
                     None if *shape == ShapeKind::Text => {
-                        el = el.text_color(tint(p.ink, 0.3)).child("Text".to_string());
+                        el = el.text_color(tint(p.text, 0.3)).child("Text".to_string());
                     }
                     _ => {}
                 }
             }
             BoardNodeKind::Unknown { node_type, .. } => {
                 el = el
-                    .text_size(px(SMALL_PX * z))
+                    .text_size(px(p.sizes.small() * z))
                     .text_color(fill(p.muted))
                     .truncate()
                     .child(format!("[{node_type}]"));
@@ -2840,13 +2834,13 @@ impl BoardView {
     }
 
     /// The field over the node being edited.
-    fn edit_el(&self, p: Palette) -> Option<AnyElement> {
+    fn edit_el(&self, p: Skin) -> Option<AnyElement> {
         let e = self.edit.as_ref()?;
         let n = self.board.nodes.iter().find(|n| n.id == e.node)?;
         let z = self.zoom;
         let s = world_to_screen(self.pan, z, [n.x.min(n.x + n.w), n.y.min(n.y + n.h)]);
         let code = matches!(n.kind, BoardNodeKind::Block { .. });
-        let font = if code { SMALL_PX } else { NODE_TEXT_PX } * z;
+        let font = if code { p.sizes.small() } else { NODE_TEXT_PX } * z;
         let mut field = div()
             .absolute()
             .left(px(s[0]))
@@ -2854,16 +2848,16 @@ impl BoardView {
             .w(px(n.w.abs() * z))
             .h(px(n.h.abs() * z))
             .overflow_hidden()
-            .bg(fill(p.paper))
+            .bg(fill(p.page))
             .border(px(SELECT_BORDER))
-            .border_color(fill(p.ink))
+            .border_color(fill(p.text))
             .p(px(NODE_PAD * z))
             .text_size(px(font))
-            .text_color(fill(p.ink))
+            .text_color(fill(p.text))
             // A click in the field must not move the board.
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
         if code {
-            field = field.font_family(self.mono.clone());
+            field = field.font_family(self.fonts.code.clone());
         }
         Some(
             field
@@ -2877,7 +2871,7 @@ impl BoardView {
         )
     }
 
-    fn label_el(&self, text: &str, center: [f32; 2], p: Palette) -> AnyElement {
+    fn label_el(&self, text: &str, center: [f32; 2], p: Skin) -> AnyElement {
         let font = NODE_TEXT_PX * self.zoom;
         let s = world_to_screen(self.pan, self.zoom, center);
         div()
@@ -2888,12 +2882,12 @@ impl BoardView {
             .flex()
             .justify_center()
             .text_size(px(font))
-            .text_color(fill(p.ink))
-            .child(div().px(px(4.0)).bg(fill(p.paper)).child(text.to_string()))
+            .text_color(fill(p.text))
+            .child(div().px(px(4.0)).bg(fill(p.page)).child(text.to_string()))
             .into_any_element()
     }
 
-    fn labels(&self, p: Palette) -> Vec<AnyElement> {
+    fn labels(&self, p: Skin) -> Vec<AnyElement> {
         if NODE_TEXT_PX * self.zoom < TEXT_MIN_PX {
             return Vec::new();
         }
@@ -2927,18 +2921,18 @@ impl BoardView {
         Some([x0, y0, x1, y1])
     }
 
-    fn action(&self, id: &'static str, label: &str, p: Palette) -> Stateful<gpui_kit::Div> {
+    fn action(&self, id: &'static str, label: &str, p: Skin) -> Stateful<gpui_kit::Div> {
         div()
             .id(id)
             .cursor(CursorStyle::PointingHand)
-            .text_color(fill(p.ink))
+            .text_color(fill(p.text))
             .underline()
-            .text_decoration_color(fill(p.link_line))
+            .text_decoration_color(fill(p.link))
             .child(label.to_string())
     }
 
     /// The line under the toolbar while the file on disk and the edits here differ.
-    fn conflict_banner(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn conflict_banner(&self, p: Skin, cx: &mut Context<Self>) -> Option<AnyElement> {
         self.conflict.as_ref()?;
         Some(
             h_flex()
@@ -2948,8 +2942,8 @@ impl BoardView {
                 .gap(px(TOOLBAR_GAP))
                 .items_center()
                 .border_b_1()
-                .border_color(fill(p.hairline))
-                .text_size(px(UI_PX))
+                .border_color(fill(p.line))
+                .text_size(px(p.sizes.ui_size))
                 .text_color(fill(p.muted))
                 .child("Changed on disk.")
                 .child(self.action("keep-yours", "Keep yours", p).on_mouse_down(
@@ -2971,7 +2965,7 @@ impl BoardView {
     }
 
     /// The square at the resize handle of the selected node.
-    fn handle_el(&self, p: Palette) -> Option<AnyElement> {
+    fn handle_el(&self, p: Skin) -> Option<AnyElement> {
         if self.edit.is_some() {
             return None;
         }
@@ -2983,16 +2977,16 @@ impl BoardView {
                 .top(px(c[1] - HANDLE_PX / 2.0))
                 .w(px(HANDLE_PX))
                 .h(px(HANDLE_PX))
-                .bg(fill(p.ink))
+                .bg(fill(p.text))
                 .into_any_element(),
         )
     }
 
-    fn error_page(&self, message: String, p: Palette) -> AnyElement {
+    fn error_page(&self, message: String, p: Skin) -> AnyElement {
         div()
             .flex_1()
             .p(px(TOOLBAR_GAP * 2.0))
-            .text_size(px(UI_PX))
+            .text_size(px(p.sizes.ui_size))
             .text_color(fill(p.muted))
             .child(format!(
                 "This board cannot be read, so rnote leaves the file as it is. {message}"
@@ -3003,17 +2997,20 @@ impl BoardView {
 
 impl Render for BoardView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = Self::palette(cx);
+        let p = Self::skin(cx);
+        if let Some(look) = cx.try_global::<Look>() {
+            self.fonts = look.fonts.clone();
+        }
         let root = v_flex()
             .id("rnote-board")
             .size_full()
-            .bg(fill(p.paper))
+            .bg(fill(p.page))
             .track_focus(&self.focus)
             .key_context("Board")
             .on_key_down(cx.listener(Self::on_key))
-            .font_family(UI)
-            .text_size(px(UI_PX))
-            .text_color(fill(p.ink))
+            .font_family(window_font(cx))
+            .text_size(px(p.sizes.ui_size))
+            .text_color(fill(p.text))
             .child(self.toolbar(p, cx))
             .children(self.conflict_banner(p, cx));
         if let Some(e) = self.error.clone() {
@@ -3066,7 +3063,7 @@ impl Render for BoardView {
                     move |bounds, _, cx| prep.update(cx, |this, cx| this.set_viewport(bounds, cx)),
                     move |bounds, (), window, cx| {
                         let this = under.read(cx);
-                        let p = Self::palette(cx);
+                        let p = Self::skin(cx);
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
                             this.paint_under(bounds, p, window);
                         });
@@ -3083,7 +3080,7 @@ impl Render for BoardView {
                     |_, _, _| (),
                     move |bounds, (), window, cx| {
                         let this = over.read(cx);
-                        let p = Self::palette(cx);
+                        let p = Self::skin(cx);
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
                             this.paint_over(bounds, p, window);
                         });
@@ -3099,9 +3096,9 @@ impl Render for BoardView {
 }
 
 impl BoardView {
-    fn paint_under(&self, bounds: Bounds<Pixels>, p: Palette, window: &mut Window) {
+    fn paint_under(&self, bounds: Bounds<Pixels>, p: Skin, window: &mut Window) {
         let (o, pan, z) = (bounds.origin, self.pan, self.zoom);
-        let hair = fill(p.hairline);
+        let hair = fill(p.line);
         let muted = fill(p.muted);
         for e in &self.board.edges {
             let Some(g) = edge_geometry(&self.board, e, ARROW_HEAD) else {
@@ -3158,9 +3155,9 @@ impl BoardView {
         }
     }
 
-    fn paint_over(&self, bounds: Bounds<Pixels>, p: Palette, window: &mut Window) {
+    fn paint_over(&self, bounds: Bounds<Pixels>, p: Skin, window: &mut Window) {
         let (o, pan, z) = (bounds.origin, self.pan, self.zoom);
-        let ink = fill(p.ink);
+        let ink = fill(p.text);
         for n in &self.board.nodes {
             if shape_of(n).is_some() {
                 continue;
@@ -3187,7 +3184,7 @@ impl BoardView {
                 x1 - x0 + 2.0 * m,
                 y1 - y0 + 2.0 * m,
             );
-            paint_world_polylines(window, o, pan, z, &lines, 1.0, tint(p.ink, 0.5));
+            paint_world_polylines(window, o, pan, z, &lines, 1.0, tint(p.text, 0.5));
         }
     }
 }

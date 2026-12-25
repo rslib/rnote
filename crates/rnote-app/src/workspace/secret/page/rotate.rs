@@ -24,7 +24,7 @@ pub(in crate::workspace::secret) struct Rotation {
 }
 
 impl Workspace {
-    pub(in crate::workspace::secret) fn move_offer(&self, p: Palette, cx: &Context<Self>) -> Div {
+    pub(in crate::workspace::secret) fn move_offer(&self, p: Skin, cx: &Context<Self>) -> Div {
         let me = cx.weak_entity();
         let dismiss = me.clone();
         h_flex()
@@ -90,7 +90,7 @@ impl Workspace {
         &self,
         body: Div,
         id: PaneId,
-        p: Palette,
+        p: Skin,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(f) = &self.secrets.form else {
@@ -118,14 +118,14 @@ impl Workspace {
             .child(
                 div()
                     .border_t_1()
-                    .border_color(fill(p.hairline))
+                    .border_color(fill(p.line))
                     .pt(px(14.))
                     .mb(px(18.))
                     .text_color(fill(p.muted))
                     .child(warning),
             )
             .when_some(f.error, |d, msg| {
-                d.child(div().mb(px(12.)).text_color(fill(p.rule)).child(msg))
+                d.child(div().mb(px(12.)).text_color(fill(p.error)).child(msg))
             })
             .child(
                 h_flex()
@@ -140,12 +140,7 @@ impl Workspace {
         column(id, false, p, cx).child(body).into_any_element()
     }
 
-    pub(super) fn progress_page(
-        &self,
-        id: PaneId,
-        p: Palette,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    pub(super) fn progress_page(&self, id: PaneId, p: Skin, cx: &mut Context<Self>) -> AnyElement {
         let Some(r) = &self.secrets.rotation else {
             return div().into_any_element();
         };

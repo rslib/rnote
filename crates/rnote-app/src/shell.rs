@@ -26,17 +26,17 @@ use crate::actions::{
     ToggleVaultRail, TrustVaultNetwork, UntrustVaultNetwork,
 };
 use crate::finder::{Command, Finder, FinderEvent};
-use crate::fonts::{UI, tabular};
+use crate::fonts::tabular;
 use crate::graph_view::GRAPH_PATH;
 use crate::panel::{PANEL_W, RightPanel, RightPanelEvent};
 use crate::sidebar::Sidebar;
 use crate::smoke;
 use crate::state::{Saved, SavedWindow};
 use crate::style::{
-    BANNER_H, HEADER_H, MEDIUM, RADIUS, SIDEBAR_W, SMALL_PX, TAB_PAD, TRAFFIC_LIGHTS, UI_PX,
-    UNDERLINE, first_tab_point, sidebar_docked,
+    BANNER_H, HEADER_H, MEDIUM, SIDEBAR_W, TAB_PAD, TRAFFIC_LIGHTS, UNDERLINE, first_tab_point,
+    sidebar_docked,
 };
-use crate::theme::{self, Color, Look, Palette, fill, tint};
+use crate::theme::{self, Color, Look, Skin, fill, tint, window_font};
 use crate::vault::{self, EngineHandle, Vault};
 use crate::workspace::layout::{Axis, Dir, Layout, PANE_MIN_W};
 use crate::workspace::{Draft, EdKey, Walk, Workspace, WorkspaceEvent, sidebar_beside};
@@ -699,6 +699,8 @@ impl Shell {
         // A Cmd that goes up in another app never reaches this window.
         let active = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
+                let vault = this.vault_root(cx);
+                theme::bring_to_front(cx, vault);
                 this.with_workspace(cx, Workspace::secret_focus);
                 let enabled = this
                     .open
@@ -783,6 +785,9 @@ impl Shell {
             shell.open_vault(path, note, window, cx);
         } else {
             window.set_window_title("rnote");
+            if window.is_window_active() {
+                theme::bring_to_front(cx, None);
+            }
         }
         window.focus(&shell.focus, cx);
         shell
@@ -920,8 +925,17 @@ impl Shell {
             right_panel,
             _subs: vec![title, note, reveal, panel_events],
         });
+        if window.is_window_active() || theme::no_front(cx) {
+            let vault = self.vault_root(cx);
+            theme::bring_to_front(cx, vault);
+        }
         self.sync_panel_state(window, cx);
         cx.notify();
+    }
+
+    fn vault_root(&self, cx: &App) -> Option<PathBuf> {
+        let open = self.open.as_ref()?;
+        Some(PathBuf::from(&open.vault.read(cx).path))
     }
 
     fn rail_vaults(&self, cx: &App) -> Vec<PathBuf> {
@@ -956,7 +970,7 @@ impl Shell {
         }
     }
 
-    fn vault_rail(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn vault_rail(&self, p: Skin, cx: &mut Context<Self>) -> Option<AnyElement> {
         if !self.vault_rail_visible(cx) {
             return None;
         }
@@ -981,20 +995,20 @@ impl Shell {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded(px(RADIUS))
-                    .text_size(px(SMALL_PX))
+                    .rounded(px(p.sizes.radius))
+                    .text_size(px(p.sizes.small()))
                     .cursor_pointer()
                     .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
                     .when(is_active, |d| {
-                        d.bg(fill(p.paper))
+                        d.bg(fill(p.page))
                             .border_1()
-                            .border_color(fill(p.hairline))
-                            .text_color(fill(p.ink))
+                            .border_color(fill(p.line))
+                            .text_color(fill(p.text))
                             .font_weight(FontWeight::SEMIBOLD)
                     })
                     .when(!is_active, |d| {
                         d.text_color(fill(p.muted))
-                            .hover(move |s| s.bg(fill(p.paper)).text_color(fill(p.ink)))
+                            .hover(move |s| s.bg(fill(p.page)).text_color(fill(p.text)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.open_vault(raw.clone(), None, window, cx);
                             }))
@@ -1012,7 +1026,7 @@ impl Shell {
                                 .top(px(RAIL_BAR_INSET))
                                 .bottom(px(RAIL_BAR_INSET))
                                 .w(px(RAIL_BAR_W))
-                                .bg(fill(p.ink)),
+                                .bg(fill(p.text)),
                         )
                     })
                     .child(btn)
@@ -1025,10 +1039,10 @@ impl Shell {
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(RADIUS))
+            .rounded(px(p.sizes.radius))
             .cursor_pointer()
             .text_color(fill(p.muted))
-            .hover(move |s| s.bg(fill(p.paper)).text_color(fill(p.ink)))
+            .hover(move |s| s.bg(fill(p.page)).text_color(fill(p.text)))
             .tooltip(|window, cx| Tooltip::new("Open vault").build(window, cx))
             .on_click(|_, window, cx| {
                 window.dispatch_action(Box::new(OpenVault), cx);
@@ -1040,9 +1054,9 @@ impl Shell {
                 .w(px(VAULT_RAIL_W))
                 .h_full()
                 .flex_none()
-                .bg(fill(p.desk))
+                .bg(fill(p.popup))
                 .border_r_1()
-                .border_color(fill(p.hair_side))
+                .border_color(fill(p.line))
                 .pt(px(TRAFFIC_TOP))
                 .pb(px(RAIL_PAD_B))
                 .items_center()
@@ -1266,7 +1280,7 @@ impl Shell {
     }
 
     /// The drawer under the panes, when it is open and has a panel.
-    fn bottom_drawer(&self, p: Palette, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn bottom_drawer(&self, p: Skin, cx: &mut Context<Self>) -> Option<AnyElement> {
         let o = self.open.as_ref().filter(|_| self.bottom_panel_open)?;
         let panels = o.workspace.read(cx).ext_panels(PanelSide::Bottom);
         let shown = panels
@@ -1283,14 +1297,14 @@ impl Shell {
                 .items_center()
                 .cursor_pointer()
                 .text_color(if i == shown {
-                    fill(p.ink)
+                    fill(p.text)
                 } else {
                     fill(p.muted)
                 })
                 .when(i == shown, |d| {
                     d.font_weight(MEDIUM)
                         .border_b(px(UNDERLINE))
-                        .border_color(fill(p.ink))
+                        .border_color(fill(p.text))
                 })
                 .child(spec.title.clone())
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -1303,7 +1317,7 @@ impl Shell {
             .debug_selector(|| "drawer-close".into())
             .cursor_pointer()
             .text_color(fill(p.muted))
-            .hover(move |s| s.text_color(fill(p.ink)))
+            .hover(move |s| s.text_color(fill(p.text)))
             .on_click(cx.listener(|this, _, window, cx| this.set_bottom_panel(false, window, cx)))
             .child("\u{d7}");
         Some(
@@ -1312,9 +1326,9 @@ impl Shell {
                 .w_full()
                 .h(px(DRAWER_H))
                 .flex_none()
-                .bg(fill(p.paper))
+                .bg(fill(p.page))
                 .border_t_1()
-                .border_color(fill(p.hairline))
+                .border_color(fill(p.line))
                 .child(
                     h_flex()
                         .h(px(BANNER_H))
@@ -1347,7 +1361,7 @@ impl Shell {
     }
 
     /// The bar of the `status` items; none when there are none.
-    fn status_bar(&self, p: Palette, cx: &App) -> Option<AnyElement> {
+    fn status_bar(&self, p: Skin, cx: &App) -> Option<AnyElement> {
         let items = self.workspace()?.read(cx).ext_statuses();
         if items.is_empty() {
             return None;
@@ -1370,9 +1384,9 @@ impl Shell {
                 .px(px(TAB_PAD))
                 .justify_between()
                 .border_t_1()
-                .border_color(fill(p.hairline))
-                .bg(fill(p.paper))
-                .text_size(px(SMALL_PX))
+                .border_color(fill(p.line))
+                .bg(fill(p.page))
+                .text_size(px(p.sizes.small()))
                 .child(side(StatusAlign::Left))
                 .child(side(StatusAlign::Right))
                 .into_any_element(),
@@ -1742,7 +1756,7 @@ impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.closing.retain(|w| w.read(cx).has_drafts(cx));
         let look = cx.global::<Look>();
-        let p = look.palette;
+        let p = look.skin();
         let rail = self.vault_rail(p, cx);
         let rail_w = if rail.is_some() { VAULT_RAIL_W } else { 0.0 };
         let avail_w = window.viewport_size().width.as_f32() - rail_w;
@@ -1791,11 +1805,11 @@ impl Render for Shell {
                 }
             }))
             .size_full()
-            .bg(fill(p.paper))
-            .text_color(fill(p.ink))
-            .font_family(UI)
+            .bg(fill(p.page))
+            .text_color(fill(p.text))
+            .font_family(window_font(cx))
             .font_features(tabular())
-            .text_size(px(UI_PX))
+            .text_size(px(p.sizes.ui_size))
             .on_action(cx.listener(Self::on_open_vault))
             .on_action(cx.listener(Self::on_open_recent))
             .on_action(cx.listener(|this, _: &NewNote, window, cx| {
@@ -2071,7 +2085,7 @@ impl Render for Shell {
                         .left(px(rail_w))
                         .h_full()
                         .w(px(SIDEBAR_W))
-                        .bg(fill(p.side))
+                        .bg(fill(p.sidebar))
                         .occlude()
                         .shadow(vec![gpui_kit::BoxShadow {
                             color: tint(Color(0x000000), 0.18),
@@ -2112,7 +2126,7 @@ impl Render for Shell {
                     .right_0()
                     .h_full()
                     .w(px(PANEL_W))
-                    .bg(fill(p.paper))
+                    .bg(fill(p.page))
                     .occlude()
                     .shadow(vec![gpui_kit::BoxShadow {
                         color: tint(Color(0x000000), 0.18),

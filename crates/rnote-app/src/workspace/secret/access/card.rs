@@ -41,7 +41,7 @@ impl Workspace {
 
     pub(in crate::workspace) fn reader_card(
         &mut self,
-        p: Palette,
+        p: Skin,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let last = self.secrets.card.take();
@@ -83,8 +83,8 @@ impl Workspace {
                 .py(px(12.))
                 .gap(px(BANNER_GAP))
                 .border_b_1()
-                .border_color(fill(p.hairline))
-                .bg(fill(p.desk))
+                .border_color(fill(p.line))
+                .bg(fill(p.popup))
                 .child(
                     v_flex()
                         .flex_1()
@@ -95,7 +95,7 @@ impl Workspace {
                                 .font_weight(MEDIUM)
                                 .child(format!("{name}{key} wants to read {note}.")),
                         )
-                        .child(div().text_color(fill(p.muted)).line_height(px(18.)).child(
+                        .child(div().text_color(fill(p.muted)).line_height(px(p.sizes.ui(18.))).child(
                             "It can send the text to its AI service. rnote cannot take it back.",
                         )),
                 )
@@ -131,7 +131,7 @@ impl Workspace {
                         .flex_none()
                         .cursor_pointer()
                         .text_color(fill(p.muted))
-                        .hover(move |d| d.text_color(fill(p.ink)))
+                        .hover(move |d| d.text_color(fill(p.text)))
                         .child("No")
                         .on_click(cx.listener(move |w, _, _, cx| {
                             if !settled(shown, cx) {
@@ -152,7 +152,7 @@ impl Workspace {
     pub(in crate::workspace) fn reader_label(
         &self,
         pane: &PaneView,
-        p: Palette,
+        p: Skin,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let path = pane.tabs.get(pane.active)?;
@@ -179,7 +179,7 @@ impl Workspace {
             h_flex()
                 .min_w_0()
                 .gap(px(10.))
-                .text_size(px(12.))
+                .text_size(px(p.sizes.ui(12.)))
                 .text_color(fill(p.muted))
                 .child(
                     div()
@@ -193,7 +193,7 @@ impl Workspace {
                         .debug_selector(|| "secret-stop".into())
                         .flex_none()
                         .cursor_pointer()
-                        .text_color(fill(p.ink))
+                        .text_color(fill(p.text))
                         .hover(|d| d.underline())
                         .child("Stop")
                         .on_click(cx.listener(move |w, _, _, cx| {

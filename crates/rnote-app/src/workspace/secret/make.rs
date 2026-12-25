@@ -221,7 +221,7 @@ impl Workspace {
         let Some(f) = &self.secrets.make else {
             return div().into_any_element();
         };
-        let p = cx.global::<Look>().palette;
+        let p = cx.global::<Look>().skin();
         let note = self
             .part_key(&f.parent)
             .is_some_and(|k| self.secrets.open.contains_key(&k));
@@ -232,8 +232,8 @@ impl Workspace {
                 label,
                 p,
                 div()
-                    .text_size(px(13.))
-                    .when(own == f.own, |d| d.underline().text_color(fill(p.ink)))
+                    .text_size(px(p.sizes.ui(13.)))
+                    .when(own == f.own, |d| d.underline().text_color(fill(p.text)))
                     .child(label),
                 move |window, cx| {
                     me.update(cx, |w, cx| {
@@ -262,13 +262,13 @@ impl Workspace {
         };
         let row = h_flex()
             .w_full()
-            .text_size(px(13.))
+            .text_size(px(p.sizes.ui(13.)))
             .gap(px(12.))
             .h(px(48.))
             .px(px(12.))
             .border_1()
-            .rounded(px(7.))
-            .border_color(fill(p.hairline))
+            .rounded(px(p.sizes.corner(7.)))
+            .border_color(fill(p.line))
             .child(pick(
                 false,
                 if note {
@@ -299,7 +299,7 @@ impl Workspace {
         v_flex()
             .w_full()
             .gap(px(5.))
-            .text_size(px(12.))
+            .text_size(px(p.sizes.ui(12.)))
             .text_color(fill(p.muted))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(row)
@@ -556,15 +556,9 @@ impl Workspace {
                             if let Some(NoteBody::Text(text, hash)) =
                                 w.vault.read(cx).notes.get(&path).cloned()
                             {
-                                let style = note_view::editor_style(cx.global::<Look>());
-                                w.editor(
-                                    &key,
-                                    (&text, &hash),
-                                    &style,
-                                    crate::style::COLUMN,
-                                    window,
-                                    cx,
-                                );
+                                let look = cx.global::<Look>();
+                                let (style, column) = (EditorStyle::new(look), look.sizes.column());
+                                w.editor(&key, (&text, &hash), &style, column, window, cx);
                             }
                             w.reopen_part(&key, window, cx);
                         }

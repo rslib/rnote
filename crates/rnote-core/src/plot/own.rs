@@ -155,7 +155,7 @@ impl Scene {
         let theme = theme(look);
         let colors = drawing.colors.iter().map(|c| named(&theme, c));
         let colors: Vec<u32> = colors.collect::<Result<_, _>>()?;
-        let color = |at: u32| colors.get(at as usize).copied().unwrap_or(look.ink);
+        let color = |at: u32| colors.get(at as usize).copied().unwrap_or(look.text);
         let mut drawn = drawing.shapes.into_iter().peekable();
         let mut plain = std::mem::take(&mut self.shapes).into_iter();
         let mut done = 0;

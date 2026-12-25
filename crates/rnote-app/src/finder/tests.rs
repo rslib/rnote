@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 
 use super::*;
 use crate::actions::{NewNote, SplitRight};
-use crate::theme::{Palette, ThemeConfig};
+use crate::theme::Look;
 
 type Answer = oneshot::Sender<Result<Value, EngineError>>;
 
@@ -92,11 +92,7 @@ fn open<'a>(
     cx.update(|cx| {
         gpui_kit::init(cx);
         bind_keys(cx);
-        cx.set_global(Look {
-            config: ThemeConfig::default(),
-            dark_window: false,
-            palette: Palette::LIGHT,
-        });
+        cx.set_global(Look::default());
     });
     let call = fake.call();
     let (view, cx) =
@@ -339,11 +335,7 @@ fn a_template_box_lists_files_only_and_picks_one(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         bind_keys(cx);
-        cx.set_global(Look {
-            config: ThemeConfig::default(),
-            dark_window: false,
-            palette: Palette::LIGHT,
-        });
+        cx.set_global(Look::default());
     });
     let call = fake.call();
     let files: Arc<Paths> = Arc::new(
@@ -438,11 +430,7 @@ fn a_pdf_found_by_its_name_is_not_read_for_a_preview(cx: &mut TestAppContext) {
     let fake = Rc::new(Fake::default());
     cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.set_global(Look {
-            config: ThemeConfig::default(),
-            dark_window: false,
-            palette: Palette::LIGHT,
-        });
+        cx.set_global(Look::default());
     });
     let call = fake.call();
     let paths = Arc::new(["papers/foo.pdf"].iter().collect());
@@ -459,11 +447,7 @@ fn a_secret_note_found_by_its_name_is_not_read_for_a_preview(cx: &mut TestAppCon
     let fake = Rc::new(Fake::default());
     cx.update(|cx| {
         gpui_kit::init(cx);
-        cx.set_global(Look {
-            config: ThemeConfig::default(),
-            dark_window: false,
-            palette: Palette::LIGHT,
-        });
+        cx.set_global(Look::default());
     });
     let call = fake.call();
     let paths = Arc::new(["diary.md.EnC"].iter().collect());

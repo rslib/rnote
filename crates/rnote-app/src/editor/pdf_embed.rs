@@ -17,8 +17,8 @@ use rnote_pdf::{HighlightKind, PdfHighlight, PdfService, TintMode};
 use super::{EditorEvent, EditorStyle, EditorView};
 use crate::board_view::{PDF_CROP_SCALE, card_tint, crop_around};
 use crate::pdf_view::{render_image, swatch};
-use crate::style::{SMALL_PX, UI_PX};
-use crate::theme::{self, Palette};
+
+use crate::theme::{self, Skin};
 
 const BAR: f32 = 3.0;
 const INSET: f32 = 10.0;
@@ -125,19 +125,19 @@ fn quote_text(highlight: &PdfHighlight) -> String {
         .join(" ")
 }
 
-fn quote_rows(quote: &str, width: Pixels) -> usize {
-    let per_row = ((width.as_f32() - BAR - INSET) / (UI_PX * CHAR_W)).max(1.0);
+fn quote_rows(quote: &str, width: Pixels, style: &EditorStyle) -> usize {
+    let per_row = ((width.as_f32() - BAR - INSET) / (style.ui_size.as_f32() * CHAR_W)).max(1.0);
     ((quote.chars().count() as f32 / per_row).ceil() as usize).clamp(1, QUOTE_ROWS)
 }
 
 /// The px of room the block takes in a column `width` wide.
-pub(super) fn height(found: Option<&HighlightEmbed>, width: Pixels) -> f32 {
+pub(super) fn height(found: Option<&HighlightEmbed>, width: Pixels, style: &EditorStyle) -> f32 {
     let Some(found) = found else {
         return ROW;
     };
     let hl = &found.highlight;
     let body = match hl.kind {
-        HighlightKind::Text => quote_rows(&quote_text(hl), width) as f32 * ROW,
+        HighlightKind::Text => quote_rows(&quote_text(hl), width, style) as f32 * ROW,
         HighlightKind::Area => FIGURE_H,
     };
     let comment = if hl.comment.is_some() { ROW } else { 0.0 };
@@ -165,23 +165,23 @@ pub(super) fn element(
     figure: Option<Figure>,
     width: Pixels,
     style: &EditorStyle,
-    p: Palette,
+    p: Skin,
 ) -> AnyElement {
     let block = v_flex()
         .id(("rnote-embed-highlight", n))
         .w(width)
-        .h(px(height(found.as_deref(), width)))
+        .h(px(height(found.as_deref(), width, style)))
         .pl(px(INSET))
         .border_l(px(BAR))
         .overflow_hidden()
         .line_height(px(ROW))
         .font_family(style.ui_family.clone())
-        .text_size(px(UI_PX))
-        .text_color(theme::fill(p.ink));
+        .text_size(style.ui_size)
+        .text_color(theme::fill(p.text));
     let Some(found) = found else {
         return block
             .debug_selector(|| "embed-highlight-missing".into())
-            .border_color(theme::fill(p.hairline))
+            .border_color(theme::fill(p.line))
             .text_color(theme::fill(p.muted))
             .child("PDF highlight not found")
             .into_any_element();
@@ -190,7 +190,7 @@ pub(super) fn element(
     let body = match hl.kind {
         HighlightKind::Text => {
             let quote = quote_text(hl);
-            let rows = quote_rows(&quote, width);
+            let rows = quote_rows(&quote, width, style);
             div()
                 .debug_selector(|| "embed-highlight-quote".into())
                 .h(px(rows as f32 * ROW))
@@ -232,9 +232,9 @@ pub(super) fn element(
         .flex()
         .items_center()
         .cursor(CursorStyle::PointingHand)
-        .text_size(px(SMALL_PX))
+        .text_size(px(p.sizes.small()))
         .text_color(theme::fill(p.muted))
-        .hover(move |d| d.text_color(theme::fill(p.ink)).underline())
+        .hover(move |d| d.text_color(theme::fill(p.text)).underline())
         .child(format!("{name} \u{b7} p. {}", hl.page))
         .on_mouse_down(MouseButton::Left, move |e, _, cx| {
             let (target, split) = (target.clone(), e.modifiers.platform);

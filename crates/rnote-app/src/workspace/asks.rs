@@ -71,7 +71,7 @@ impl Workspace {
         &self,
         pane: PaneId,
         path: &str,
-        p: Palette,
+        p: Skin,
         at: (f32, SharedString),
         cx: &App,
     ) -> Option<AnyElement> {
@@ -92,7 +92,7 @@ impl Workspace {
     pub(super) fn away_strip(
         &mut self,
         pane: PaneId,
-        p: Palette,
+        p: Skin,
         at: (f32, SharedString),
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
@@ -143,7 +143,7 @@ impl Workspace {
     fn card(
         &self,
         card: Card<'_>,
-        p: Palette,
+        p: Skin,
         (text_x, mono): (f32, SharedString),
         open: Option<AnyElement>,
     ) -> AnyElement {
@@ -191,7 +191,7 @@ impl Workspace {
         let lines = preview.iter().map(|l| {
             let (mark, ink) = match l.kind {
                 DiffKind::Removed => ('-', p.muted),
-                _ => ('+', p.ink),
+                _ => ('+', p.text),
             };
             let text: String = l.text.chars().take(PREVIEW_CHARS).collect();
             div()
@@ -224,7 +224,7 @@ impl Workspace {
                 v_flex()
                     .w_full()
                     .font_family(mono)
-                    .text_size(px(SMALL_PX))
+                    .text_size(px(p.sizes.small()))
                     .children(lines),
             )
             .into_any_element()
@@ -283,12 +283,7 @@ impl Workspace {
     }
 
     /// What the checks say about the note in the editor `ed`.
-    pub(super) fn problem_strip(
-        &self,
-        ed: EntityId,
-        p: Palette,
-        text_x: f32,
-    ) -> Option<AnyElement> {
+    pub(super) fn problem_strip(&self, ed: EntityId, p: Skin, text_x: f32) -> Option<AnyElement> {
         let problems = self.checks.get(&ed).map(|c| &c.problems)?;
         if problems.is_empty() {
             return None;
@@ -310,7 +305,7 @@ impl Workspace {
     }
 }
 
-fn strip(text_x: f32, p: Palette) -> Div {
+fn strip(text_x: f32, p: Skin) -> Div {
     v_flex()
         .w_full()
         .flex_none()
@@ -319,15 +314,15 @@ fn strip(text_x: f32, p: Palette) -> Div {
         .py(px(6.0))
         .gap(px(2.0))
         .border_b_1()
-        .border_color(fill(p.hairline))
+        .border_color(fill(p.line))
 }
 
-fn link(label: &'static str, pane: PaneId, p: Palette) -> Stateful<Div> {
+fn link(label: &'static str, pane: PaneId, p: Skin) -> Stateful<Div> {
     div()
         .id((label, pane as usize))
         .flex_none()
         .underline()
-        .text_color(fill(p.ink))
+        .text_color(fill(p.text))
         .cursor_pointer()
         .child(label)
 }

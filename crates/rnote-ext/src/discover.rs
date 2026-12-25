@@ -224,6 +224,7 @@ fn discover_global_dir(global_dir: &Path, out: &mut Vec<ModuleSource>) -> Result
                     source: decode_utf8(bytes, &display)?,
                     base_dir: Some(ext_dir.clone()),
                     files: None,
+                    global: true,
                 });
             }
         } else if meta.is_dir() {
@@ -252,6 +253,7 @@ fn discover_global_dir(global_dir: &Path, out: &mut Vec<ModuleSource>) -> Result
                         source: decode_utf8(bytes, &display)?,
                         base_dir: Some(path),
                         files: None,
+                        global: true,
                     });
                     break;
                 }
@@ -269,6 +271,7 @@ fn discover_global_dir(global_dir: &Path, out: &mut Vec<ModuleSource>) -> Result
             source,
             base_dir: Some(global_dir.to_path_buf()),
             files: None,
+            global: true,
         });
     }
     Ok(())
@@ -328,6 +331,7 @@ fn discover_vault_dir(vault_root: &Path, out: &mut Vec<ModuleSource>) -> Result<
                         source: decode_utf8(bytes, &display)?,
                         base_dir: Some(ext_dir.clone()),
                         files: None,
+                        global: false,
                     });
                     found = true;
                 }
@@ -383,6 +387,7 @@ fn discover_vault_dir(vault_root: &Path, out: &mut Vec<ModuleSource>) -> Result<
                             source: decode_utf8(bytes, &display)?,
                             base_dir: Some(entry_path),
                             files: None,
+                            global: false,
                         });
                         found = true;
                         break;
@@ -405,6 +410,7 @@ fn discover_vault_dir(vault_root: &Path, out: &mut Vec<ModuleSource>) -> Result<
             source,
             base_dir: Some(rnote_path),
             files: None,
+            global: false,
         });
         found = true;
     }
@@ -435,6 +441,7 @@ fn discover_vault_dir(vault_root: &Path, out: &mut Vec<ModuleSource>) -> Result<
                     source: decode_utf8(bytes, &display)?,
                     base_dir: Some(ext_dir.clone()),
                     files: None,
+                    global: false,
                 });
                 found = true;
             }
@@ -465,6 +472,7 @@ fn discover_vault_dir(vault_root: &Path, out: &mut Vec<ModuleSource>) -> Result<
                         source: decode_utf8(bytes, &display)?,
                         base_dir: Some(path),
                         files: None,
+                        global: false,
                     });
                     found = true;
                     break;
@@ -484,6 +492,7 @@ fn discover_vault_dir(vault_root: &Path, out: &mut Vec<ModuleSource>) -> Result<
             source,
             base_dir: Some(rnote_path),
             files: None,
+            global: false,
         });
         found = true;
     }
