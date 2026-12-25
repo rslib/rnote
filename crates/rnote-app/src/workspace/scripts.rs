@@ -412,12 +412,13 @@ impl Workspace {
         let stops = self.ext.canvas_stops;
         let epoch = trust.epoch();
         let check = cx.background_executor().spawn(async move {
+            let since = trust.since(&root, epoch);
             let was_empty = needed.contains(&source_hash(""));
             let ok = allow || was_empty || trust.allows_any(&root, &needed);
             // The version that runs stays allowed after a restart.
             let from = (!allow && !was_empty).then_some(&needed[..]);
             let saved = if ok {
-                trust.follow(&root, &needed[0], from, epoch)
+                since.and_then(|since| trust.follow(&root, &needed[0], from, since))
             } else {
                 Ok(())
             };

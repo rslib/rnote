@@ -2,6 +2,7 @@
 //! script program that runs them for the windows of the app.
 
 mod canvas;
+mod change;
 mod discover;
 mod host;
 mod http;
