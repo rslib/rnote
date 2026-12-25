@@ -384,6 +384,34 @@ struct Frame {
 
 type Ranges = Rc<[Range<usize>]>;
 
+/// The secret parts of `text`, the note at `edit_gen`.
+struct Parts {
+    edit_gen: u64,
+    text: rnote_editor::Rope,
+    ranges: Ranges,
+}
+
+fn read_parts(text: &rnote_editor::Rope) -> Ranges {
+    let text = text.to_string();
+    let parts = rnote_core::secret_parts(&text).into_iter();
+    parts.map(|p| p.range).collect()
+}
+
+/// The parts of `text` with no parse, when the edit since `last` only changed words outside
+/// of them.
+fn moved_parts(last: &Parts, text: &rnote_editor::Rope) -> Option<Ranges> {
+    let (cut, len) = rnote_editor::word_edit(&last.text, text)?;
+    let shift = |r: &Range<usize>| {
+        if r.end <= cut.start {
+            Some(r.clone())
+        } else {
+            let by = |at: usize| at - cut.end + cut.start + len;
+            (cut.end <= r.start).then(|| by(r.start)..by(r.end))
+        }
+    };
+    last.ranges.iter().map(shift).collect()
+}
+
 /// The source editor of one note.
 pub struct EditorView {
     editor: Editor,
@@ -498,7 +526,7 @@ pub struct EditorView {
     new_part: Option<usize>,
     pub(crate) make_line: Option<(usize, u32, Decor)>,
     part_lines: HashMap<usize, Range<usize>>,
-    parts: RefCell<Option<(u64, Ranges)>>,
+    parts: RefCell<Option<Parts>>,
     last_head: usize,
     /// The top and the bottom of the caret of the live part, which this view must show.
     show_part: Option<(Pixels, Pixels)>,
@@ -2685,14 +2713,23 @@ impl EditorView {
     /// The secret parts of the text, read once per edit.
     fn parse_parts(&self) -> Ranges {
         let mut parts = self.parts.borrow_mut();
-        if parts.as_ref().is_none_or(|(at, _)| *at != self.edit_gen) {
-            let found = rnote_core::secret_parts(&self.text())
-                .into_iter()
-                .map(|p| p.range)
-                .collect();
-            *parts = Some((self.edit_gen, found));
+        if let Some(p) = parts.as_ref()
+            && p.edit_gen == self.edit_gen
+        {
+            return p.ranges.clone();
         }
-        parts.as_ref().map(|(_, p)| p.clone()).unwrap_or_default()
+        let text = self.editor.buffer().snapshot();
+        let ranges = parts
+            .as_ref()
+            .and_then(|p| moved_parts(p, &text))
+            .unwrap_or_else(|| read_parts(&text));
+        debug_assert_eq!(ranges, read_parts(&text));
+        *parts = Some(Parts {
+            edit_gen: self.edit_gen,
+            text,
+            ranges: ranges.clone(),
+        });
+        ranges
     }
 
     /// Moves a caret off the hidden lines of a closed part, on to its far side.

@@ -59,21 +59,21 @@ pub enum DiffKind {
 
 /// One line of a diff, with its 1-based number on each side that has it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DiffLine {
+pub struct DiffLine<T = String> {
     pub kind: DiffKind,
     pub old: Option<usize>,
     pub new: Option<usize>,
-    pub text: String,
+    pub text: T,
 }
 
-struct Lines {
-    out: Vec<DiffLine>,
+struct Lines<'a> {
+    out: Vec<DiffLine<&'a str>>,
     old: usize,
     new: usize,
 }
 
-impl Lines {
-    fn push(&mut self, kind: DiffKind, text: &str) {
+impl<'a> Lines<'a> {
+    fn push(&mut self, kind: DiffKind, text: &'a str) {
         let old = (kind != DiffKind::Added).then(|| {
             self.old += 1;
             self.old
@@ -86,13 +86,24 @@ impl Lines {
             kind,
             old,
             new,
-            text: text.to_string(),
+            text,
         });
     }
 }
 
 /// The line diff from `before` to `after`. Line endings are not compared.
 pub fn line_diff(before: &str, after: &str) -> Vec<DiffLine> {
+    let own = |l: DiffLine<&str>| DiffLine {
+        kind: l.kind,
+        old: l.old,
+        new: l.new,
+        text: l.text.to_string(),
+    };
+    line_steps(before, after).into_iter().map(own).collect()
+}
+
+/// [`line_diff`] with the text of each line still in its side.
+pub fn line_steps<'a>(before: &'a str, after: &'a str) -> Vec<DiffLine<&'a str>> {
     let a: Vec<&str> = before.lines().collect();
     let b: Vec<&str> = after.lines().collect();
     let head = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
@@ -121,7 +132,7 @@ pub fn line_diff(before: &str, after: &str) -> Vec<DiffLine> {
     d.out
 }
 
-fn lcs(a: &[&str], b: &[&str], d: &mut Lines) {
+fn lcs<'a>(a: &[&'a str], b: &[&'a str], d: &mut Lines<'a>) {
     let w = b.len() + 1;
     // `len[i * w + j]` is the length of the LCS of `a[i..]` and `b[j..]`.
     let mut len = vec![0u32; (a.len() + 1) * w];
