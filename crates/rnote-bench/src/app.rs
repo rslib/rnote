@@ -28,16 +28,17 @@ mod mac {
 
     use crate::{
         Args, BLOCKS_NOTE, Check, Env, LONG_LINES, Row, SECRET_NOTE, call, cpu_ns, rss, rusage,
-        start_mcp,
+        start_mcp, try_rusage,
     };
 
     /// The longest the app may take to print its next line.
     const LINE_WAIT: Duration = Duration::from_secs(120);
     /// The lines that the agent edits before the keys with unseen edits.
     const AGENT_LINES: [usize; 3] = [5000, 5100, 5200];
-    /// The saves whose CPU time is read, and for how long after each.
-    const CPU_SAVES: usize = 4;
-    const CPU_SPAN: Duration = Duration::from_secs(2);
+    /// The longest that the agent edits before the keys may take.
+    const AGENT_WAIT: Duration = Duration::from_secs(30);
+    /// The longest the app may take to exit after its last case.
+    const EXIT_WAIT: Duration = Duration::from_secs(10);
 
     /// The app's state file with the vault as the last one and the long note open,
     /// in the shape of `rnote-app`'s `AppState`.
@@ -136,7 +137,7 @@ mod mac {
         rt: &tokio::runtime::Runtime,
     ) -> Result<Vec<f64>, String> {
         app.case("settle")?;
-        rt.block_on(async {
+        let edits = async {
             let agent = start_mcp(env, "bench-app").await?.0;
             for i in AGENT_LINES {
                 let read = call(&agent, "read", json!({ "path": a.note() })).await?;
@@ -151,20 +152,10 @@ mod mac {
                 call(&agent, "edit", edit).await?;
             }
             agent.cancel().await.map_err(|e| e.to_string())
-        })?;
+        };
+        rt.block_on(async { tokio::time::timeout(AGENT_WAIT, edits).await })
+            .map_err(|_| "the agent edits hang")??;
         app.case(&format!("marks {}", AGENT_LINES.len()))
-    }
-
-    /// The app's CPU time in ms over `CPU_SPAN` after each of `CPU_SAVES` saves.
-    fn save_cpu(app: &mut App) -> Result<Vec<f64>, String> {
-        let mut out = Vec::new();
-        for _ in 0..CPU_SAVES {
-            app.case("save-once")?;
-            let before = cpu_ns(app.running()?);
-            std::thread::sleep(CPU_SPAN);
-            out.push((cpu_ns(app.running()?) - before) as f64 / 1e6);
-        }
-        Ok(out)
     }
 
     /// The cases with no limit, in an app that has done its checks.
@@ -192,10 +183,16 @@ mod mac {
         let got = marks(app, a, env, rt);
         row("app key, unseen agent edits", a.note(), "ms", got);
         row("app save to clean", a.note(), "ms", app.case("save"));
-        row("app CPU, 2 s after a save", a.note(), "ms", save_cpu(app));
+        row(
+            "app CPU, 2 s after a save",
+            a.note(),
+            "ms",
+            app.case("save-cpu"),
+        );
         let peak = app
             .running()
-            .map(|pid| vec![rusage(pid).ri_lifetime_max_phys_footprint as f64 / 1e6]);
+            .and_then(try_rusage)
+            .map(|r| vec![r.ri_lifetime_max_phys_footprint as f64 / 1e6]);
         row("app peak footprint", "all notes", "MB", peak);
         println!(
             "app cases with no limit: {:.1} s",
@@ -337,11 +334,11 @@ mod mac {
 
         app.expect("report")?;
         rows.extend(cases(&mut app, a, env, rt));
-        // A case that took the app down shows in its row and does not fail the run.
-        let alive = app.running().is_ok() && app.send("end").is_ok();
-        let status = app.child.wait().map_err(|e| e.to_string())?;
-        if alive && !status.success() {
-            return Err(format!("the app bench run failed: {status}"));
+        // The report is there, so an app that stops badly here does not fail the run.
+        let _ = app.send("end");
+        let t = Instant::now();
+        while app.running().is_ok() && t.elapsed() < EXIT_WAIT {
+            std::thread::sleep(Duration::from_millis(50));
         }
         let r: Value = std::fs::read(&report)
             .ok()

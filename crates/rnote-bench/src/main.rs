@@ -180,6 +180,11 @@ fn cpu_ns(pid: u32) -> u64 {
 
 #[cfg(target_os = "macos")]
 fn rusage(pid: u32) -> libc::rusage_info_v4 {
+    try_rusage(pid).unwrap()
+}
+
+#[cfg(target_os = "macos")]
+fn try_rusage(pid: u32) -> Result<libc::rusage_info_v4, String> {
     let mut r: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
     let rc = unsafe {
         libc::proc_pid_rusage(
@@ -188,8 +193,10 @@ fn rusage(pid: u32) -> libc::rusage_info_v4 {
             (&mut r as *mut libc::rusage_info_v4).cast(),
         )
     };
-    assert_eq!(rc, 0, "proc_pid_rusage {pid}");
-    r
+    match rc {
+        0 => Ok(r),
+        _ => Err(format!("proc_pid_rusage {pid} failed")),
+    }
 }
 
 /// Resident memory of process `pid`, in bytes.
@@ -375,6 +382,7 @@ async fn agent(env: &Env, i: usize, note: &str) -> Result<(u64, u64), String> {
 
 async fn run(a: &Args, env: std::sync::Arc<Env>, rows: &mut Vec<Row>) -> Vec<Check> {
     let mut checks = Vec::new();
+    let indexed = env.data.exists();
 
     let t = Instant::now();
     let e = env.spawn_engine();
@@ -390,7 +398,11 @@ async fn run(a: &Args, env: std::sync::Arc<Env>, rows: &mut Vec<Row>) -> Vec<Che
         name: "first index and hash pass",
         note: "all notes",
         unit: "ms",
-        got: Ok(vec![first.as_secs_f64() * 1000.0]),
+        got: if indexed {
+            Err("this --dir has an index from an earlier run".into())
+        } else {
+            Ok(vec![first.as_secs_f64() * 1000.0])
+        },
     });
     stop(e, &mut c).await;
 

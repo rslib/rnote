@@ -51,6 +51,9 @@ const STATE_LIMIT: Duration = Duration::from_secs(10);
 const SAVES: usize = 20;
 /// The pause between saves, so the work after one is mostly over before the next.
 const SAVE_GAP: Duration = Duration::from_millis(250);
+/// The saves whose CPU time is read, and for how long after each.
+const CPU_SAVES: usize = 4;
+const CPU_SPAN: Duration = Duration::from_secs(2);
 /// The keys with unseen agent edits go to this many lines from the first edit on. The app
 /// drops the marks when the edits span more lines than its diff takes, about 500.
 const MARKS_SPAN: usize = 400;
@@ -145,6 +148,14 @@ fn stdin_lines() -> UnboundedReceiver<String> {
         }
     });
     rx
+}
+
+/// The CPU time of this process so far, in ms.
+fn cpu_ms() -> f64 {
+    let mut r: libc::rusage = unsafe { std::mem::zeroed() };
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut r) };
+    let ms = |t: libc::timeval| t.tv_sec as f64 * 1e3 + t.tv_usec as f64 / 1e3;
+    ms(r.ru_utime) + ms(r.ru_stime)
 }
 
 fn fail(msg: &str) -> ! {
@@ -351,9 +362,8 @@ struct Cases {
 }
 
 impl Cases {
-    /// Runs `case` and gives its times in ms. `settle` and `save-once` give none: the first
-    /// leaves the note of the run clean with no unseen edit, the second returns right after
-    /// one save, so the bench reads the CPU time that follows.
+    /// Runs `case` and gives its times in ms. `settle` gives none: it leaves the note of the
+    /// run clean with no unseen edit.
     async fn answer(
         &self,
         case: &str,
@@ -371,15 +381,21 @@ impl Cases {
                 let ed = self.settled(cx).await?;
                 let mut out = Vec::with_capacity(SAVES);
                 for line in self.lines_of(&ed, SAVES, cx) {
-                    out.push(self.save(&ed, line, cx).await?);
+                    out.push(self.save(&ed, line, cx).await?.0);
                     cx.background_executor().timer(SAVE_GAP).await;
                 }
                 Ok(out)
             }
-            "save-once" => {
-                let ed = self.settled(cx).await?;
-                let line = self.lines_of(&ed, 1, cx)[0];
-                self.save(&ed, line, cx).await.map(|_| Vec::new())
+            "save-cpu" => {
+                let mut out = Vec::with_capacity(CPU_SAVES);
+                for _ in 0..CPU_SAVES {
+                    let ed = self.settled(cx).await?;
+                    let line = self.lines_of(&ed, 1, cx)[0];
+                    let (_, before) = self.save(&ed, line, cx).await?;
+                    cx.background_executor().timer(CPU_SPAN).await;
+                    out.push(cpu_ms() - before);
+                }
+                Ok(out)
             }
             _ => Err(format!("no case {case:?}")),
         }
@@ -658,13 +674,14 @@ impl Cases {
         Ok(out)
     }
 
-    /// Types one key at `line` and gives the ms from the save request to the clean note.
+    /// Types one key at `line` and gives the ms from the save request to the clean note,
+    /// and the app's CPU time at that moment.
     async fn save(
         &self,
         ed: &Entity<EditorView>,
         line: usize,
         cx: &mut AsyncWindowContext,
-    ) -> Result<f64, String> {
+    ) -> Result<(f64, f64), String> {
         self.in_time()?;
         let took = cx
             .update(|window, cx| {
@@ -678,13 +695,13 @@ impl Cases {
         if !took || ed.read_with(cx, |e, _| !e.is_dirty()) {
             return Err("the note has no edit to save".into());
         }
-        let done: Rc<Cell<Option<Instant>>> = Rc::default();
+        let done: Rc<Cell<Option<(Instant, f64)>>> = Rc::default();
         let seen = done.clone();
         let (t, _sub) = cx
             .update(|_, cx| {
                 let sub = cx.observe(ed, move |ed, cx| {
                     if seen.get().is_none() && !ed.read(cx).is_dirty() {
-                        seen.set(Some(Instant::now()));
+                        seen.set(Some((Instant::now(), cpu_ms())));
                     }
                 });
                 let t = Instant::now();
@@ -700,8 +717,8 @@ impl Cases {
         if disk != ed.read_with(cx, |e, _| e.text()) {
             return Err("the file does not hold the saved text".into());
         }
-        let done = done.get().ok_or("the save has no end")?;
-        Ok((done - t).as_secs_f64() * 1000.0)
+        let (done, cpu) = done.get().ok_or("the save has no end")?;
+        Ok(((done - t).as_secs_f64() * 1000.0, cpu))
     }
 }
 
