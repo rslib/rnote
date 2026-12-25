@@ -1906,3 +1906,142 @@ export default config(function* () {
         "{err}"
     );
 }
+
+#[tokio::test]
+async fn a_timer_or_a_state_that_cannot_work_stops_the_load() {
+    let rt = ExtRuntime::new(Arc::new(MockHost::default()))
+        .await
+        .unwrap();
+    for (body, want) in [
+        (
+            "yield* every('soon', () => {});",
+            "such as \"5 minutes\", not \"soon\"",
+        ),
+        ("yield* every('10 millis', () => {});", "1 second or more"),
+        ("yield* every(Infinity, () => {});", "1 second or more"),
+        (
+            "yield* every('5 minutes');",
+            "every handler must be a function",
+        ),
+        (
+            "every('5 minutes', () => {});",
+            "not added: every (__entry__.ts:2)",
+        ),
+        ("state([]);", "state needs an object"),
+        (
+            "state({}, { save: 'a' }); state({}, { save: 'a' });",
+            "two states save as \"a\" (__entry__.ts:2 and __entry__.ts:2)",
+        ),
+    ] {
+        let config = format!(
+            "import {{ config, every, state }} from 'rnote';
+             export default config(function* () {{ {body} }});"
+        );
+        let e = rt.reload_config(&config, None).await.unwrap_err();
+        assert!(e.to_string().contains(want), "{body}: {e}");
+    }
+}
+
+#[tokio::test]
+async fn a_timer_ends_in_time() {
+    let rt = ExtRuntime::new(Arc::new(MockHost::default()))
+        .await
+        .unwrap();
+    let config = "import { command, config, Effect, every } from 'rnote';
+        export default config(function* () {
+          yield* every('5 minutes', () => Effect.sleep('1 hour'));
+          yield* every('5 minutes', () => { for (;;); });
+          yield* command('go', () => {});
+        });";
+    let manifest = rt.reload_config(config, None).await.unwrap();
+    assert!(manifest.every.iter().all(|every| every.ms == 300_000));
+    let time = Duration::from_millis(200);
+    for (n, every) in rt.every().await.into_iter().enumerate() {
+        let start = std::time::Instant::now();
+        let e = every.run(time).await.unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(2));
+        let e = e.to_string();
+        let line = format!("every (__entry__.ts:{}): ", 3 + n);
+        assert!(e.starts_with(&line) && e.contains("timed out"), "{e}");
+    }
+    rt.run_command("go", "a.md", Duration::from_secs(1))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_timer_that_runs_out_of_time_stops_no_call_that_runs() {
+    let rt = ExtRuntime::new(Arc::new(MockHost::default()))
+        .await
+        .unwrap();
+    // The timer catches the end of its time, so it holds on until the runtime gives up on it.
+    let config = "import { command, config, Effect, every } from 'rnote';
+        export default config(function* () {
+          yield* every('5 minutes', () => Effect.uninterruptible(Effect.sleep('1 hour')));
+          yield* command('go', () => {
+            const end = Date.now() + 100;
+            while (Date.now() < end) {}
+          });
+        });";
+    rt.reload_config(config, None).await.unwrap();
+    let every = rt.every().await.remove(0);
+    let timer = every.run(Duration::from_millis(100));
+    let calls = async {
+        for _ in 0..4 {
+            rt.run_command("go", "a.md", Duration::from_secs(1))
+                .await
+                .unwrap();
+        }
+    };
+    let (timer, ()) = tokio::join!(timer, calls);
+    timer.unwrap_err();
+}
+
+#[tokio::test]
+async fn a_slow_save_of_a_timer_does_not_undo_a_newer_one() {
+    let host = Arc::new(MockHost::default());
+    let rt = ExtRuntime::new(host.clone()).await.unwrap();
+    let config = "import { command, config, every, state } from 'rnote';
+        const slow = state({ n: 0 }, { save: 'slow' });
+        const s = state({ n: 0 }, { save: 's' });
+        export default config(function* () {
+          yield* every('5 minutes', () => { slow.n = 1; s.n = 1; });
+          yield* command('go', () => { s.n = 2; });
+        });";
+    rt.reload_config(config, None).await.unwrap();
+    let every = rt.every().await.remove(0);
+    let calls = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        rt.run_command("go", "a.md", Duration::from_secs(1)).await
+    };
+    let (timer, command) = tokio::join!(every.run(Duration::from_secs(1)), calls);
+    timer.and(command).unwrap();
+    let saved = host.storage.lock().unwrap()["state:s"].clone();
+    assert_eq!(saved, serde_json::json!({ "n": 2 }));
+}
+
+#[tokio::test]
+async fn a_call_of_old_scripts_saves_no_state_over_the_new_ones() {
+    let host = Arc::new(MockHost::default());
+    let rt = ExtRuntime::new(host.clone()).await.unwrap();
+    let config = "import { command, config, Effect, state } from 'rnote';
+        const s = state({ n: 0 }, { save: 's' });
+        export default config(function* () {
+          yield* command('late', function* () { yield* Effect.sleep('3 seconds'); s.n = 1; });
+          yield* command('go', () => { s.n = 2; });
+        });";
+    rt.reload_config(config, None).await.unwrap();
+    let limit = Duration::from_secs(5);
+    let new = async {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let bad = config.replace("'go'", "'late'");
+        rt.reload_config(&bad, None).await.unwrap_err();
+        rt.reload_config(config, None).await.unwrap();
+        rt.run_command("go", "a.md", limit).await.unwrap();
+    };
+    let (late, ()) = tokio::join!(rt.run_command("late", "a.md", limit), new);
+    let late = late.unwrap_err().to_string();
+    assert!(late.contains("newer scripts are loaded"), "{late}");
+    let saved = host.storage.lock().unwrap()["state:s"].clone();
+    assert_eq!(saved, serde_json::json!({ "n": 2 }));
+}

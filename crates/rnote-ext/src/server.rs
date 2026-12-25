@@ -16,14 +16,14 @@ use rnote_core::Hash;
 use serde_json::{Value, json};
 use tokio::io::BufReader;
 use tokio::net::UnixStream;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::canvas::CanvasRuntime;
 use crate::discover::{DiscoveredExtensions, discover_extensions, ensure_vault_ext_types};
 use crate::host::{ExtHost, HostFuture};
 use crate::http::HttpPolicy;
-use crate::runtime::{ExtRuntime, ModuleFiles, WINDOW};
+use crate::runtime::{Every, ExtRuntime, ModuleFiles, WINDOW};
 use crate::storage::ExtStorage;
 use crate::vault::VaultBackend;
 use crate::watch::ExtWatcher;
@@ -36,6 +36,10 @@ const WATCH_WAIT: Duration = Duration::from_millis(500);
 const EVENT_TIMEOUT: Duration = Duration::from_secs(2);
 /// The time of a call that the user started, which can use the network.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
+/// The shortest time between two draws that a change of a state asks for.
+const REFRESH: Duration = Duration::from_millis(100);
+/// Stands for all windows, in the calls of a timer.
+const ALL_WINDOWS: u64 = u32::MAX as u64;
 
 /// What the scripts of a vault may use.
 pub struct ServerConfig {
@@ -74,6 +78,8 @@ enum Ask {
 struct Loaded {
     /// With the version of the vault's scripts that it runs.
     runtime: Option<(Arc<ExtRuntime>, Option<Hash>)>,
+    /// The timers of the last load, until they start.
+    every: Vec<Every>,
     /// The scripts of the vault that may run, and their version.
     files: Option<(Arc<ModuleFiles>, Hash)>,
     /// The fingerprint of the scripts that were tried last.
@@ -105,6 +111,7 @@ struct Shared {
     open: watch::Sender<usize>,
     next: AtomicU64,
     asks: mpsc::UnboundedSender<Ask>,
+    stale: Notify,
 }
 
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -126,10 +133,13 @@ impl Server {
             open: watch::Sender::new(0),
             next: AtomicU64::new(1),
             asks,
+            stale: Notify::new(),
         });
         let mut tasks = JoinSet::new();
         tasks.spawn(shared.clone().load_all(asked));
         tasks.spawn(watch_files(shared.clone()));
+        tasks.spawn(shared.clone().run_timers());
+        tasks.spawn(shared.clone().refresh_windows());
         Self {
             shared,
             _tasks: tasks,
@@ -264,15 +274,19 @@ impl Shared {
         // `None` keeps the manifest.
         let mut manifest = None;
         // A load that fails keeps the code before it, which may be the vault's.
-        if (waiting.is_some() || found.modules.is_empty())
-            && lock(&self.loaded).runtime.take().is_some()
-        {
+        let dropped = (waiting.is_some() || found.modules.is_empty()) && {
+            let mut loaded = lock(&self.loaded);
+            loaded.every.clear();
+            loaded.runtime.take().is_some()
+        };
+        if dropped {
             self.stops.send_modify(|n| *n += 1);
             manifest = Some(ExtManifest::default());
         }
         let code = found.vault_code.filter(|_| found.scripts.is_some());
         let codes: Vec<Hash> = code.into_iter().collect();
         let mut runtime = None;
+        let mut every = Vec::new();
         let mut failed = false;
         if !found.modules.is_empty() {
             let old = lock(&self.loaded).runtime.as_ref().map(|r| r.0.clone());
@@ -282,7 +296,8 @@ impl Shared {
                     None => Arc::new(ExtRuntime::new(self.host(None)).await?),
                 };
                 let manifest = runtime.reload_modules(&found.modules).await?;
-                Ok::<_, ExtError>((runtime, manifest))
+                let every = runtime.every().await;
+                Ok::<_, ExtError>((runtime, manifest, every))
             };
             tokio::pin!(loaded);
             // A script can work while it loads, so the load ends when the user takes the
@@ -300,7 +315,9 @@ impl Shared {
                 }
             };
             match loaded {
-                Ok((rt, new)) => (runtime, manifest) = (Some((rt, code)), Some(new)),
+                Ok((rt, new, timers)) => {
+                    (runtime, manifest, every) = (Some((rt, code)), Some(new), timers);
+                }
                 Err(e) => {
                     notice = Some(format!("Extensions did not load: {e}"));
                     failed = true;
@@ -320,7 +337,7 @@ impl Shared {
             break loaded;
         };
         if runtime.is_some() {
-            loaded.runtime = runtime;
+            (loaded.runtime, loaded.every) = (runtime, every);
         }
         loaded.files = found.scripts.zip(code);
         loaded.tried = Some(found.fingerprint);
@@ -450,6 +467,65 @@ impl Shared {
         }
         lock(&self.windows).remove(&id);
         self.open.send_modify(|n| *n -= 1);
+    }
+
+    /// Runs each `every` of the scripts that are loaded, until the next load or a stop.
+    async fn run_timers(self: Arc<Self>) {
+        let (mut states, mut stops) = (self.state.subscribe(), self.stops.subscribe());
+        let mut timers = JoinSet::new();
+        let mut now = 0;
+        loop {
+            let load = states.borrow_and_update().as_ref().map_or(0, |s| s.load);
+            if load != now {
+                timers.shutdown().await;
+                // A load or a stop that came meanwhile changed these under this lock.
+                let new = {
+                    let mut loaded = lock(&self.loaded);
+                    stops.borrow_and_update();
+                    now = states.borrow_and_update().as_ref().map_or(0, |s| s.load);
+                    std::mem::take(&mut loaded.every)
+                };
+                for every in new {
+                    let timer = self.clone().repeat(every);
+                    timers.spawn(WINDOW.scope(ALL_WINDOWS, timer));
+                }
+            }
+            tokio::select! {
+                _ = stops.changed() => timers.shutdown().await,
+                changed = states.changed() => if changed.is_err() {
+                    return;
+                }
+            }
+        }
+    }
+
+    async fn repeat(self: Arc<Self>, every: Every) {
+        let mut failed = false;
+        loop {
+            let done = every.run(COMMAND_TIMEOUT).await;
+            if let Err(e) = &done
+                && !failed
+            {
+                eprintln!("rnote-engine script: {e}");
+                self.tell_all(ExtUiCommand::Notice(e.to_string()));
+            }
+            failed = done.is_err();
+            tokio::time::sleep(every.time).await;
+        }
+    }
+
+    async fn refresh_windows(self: Arc<Self>) {
+        loop {
+            self.stale.notified().await;
+            self.tell_all(ExtUiCommand::Refresh);
+            tokio::time::sleep(REFRESH).await;
+        }
+    }
+
+    fn tell_all(&self, command: ExtUiCommand) {
+        for window in lock(&self.windows).values() {
+            let _ = window.send.send(FromScript::Ui(command.clone()));
+        }
     }
 
     async fn call(&self, call: Call) -> Result<Value, ExtError> {
@@ -698,6 +774,10 @@ impl ExtHost for Host {
                     "notice must be 1..={MAX_NOTICE_BYTES} bytes"
                 )));
             }
+            if window == ALL_WINDOWS && self.window.is_none() {
+                self.shared()?.tell_all(ExtUiCommand::Notice(message));
+                return Ok(());
+            }
             self.tell(window, ExtUiCommand::Notice(message))
         })
     }
@@ -712,6 +792,12 @@ impl ExtHost for Host {
 
     fn storage_delete(&self, key: String) -> HostFuture<'_, ()> {
         Box::pin(async move { self.shared()?.storage.delete(key).await })
+    }
+
+    fn refresh(&self) {
+        if let Some(shared) = self.shared.upgrade() {
+            shared.stale.notify_one();
+        }
     }
 
     fn workspace_state(&self, window: u64) -> HostFuture<'_, Value> {

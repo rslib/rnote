@@ -28,7 +28,6 @@ use crate::runtime::{
 };
 use crate::ts::strip_typescript_module;
 
-const STATE: &str = include_str!("../assets/state.mjs");
 const VIEWS: &str = include_str!("../assets/views.mjs");
 const CANVAS: &str = include_str!("../assets/canvas.mjs");
 /// `rnote` in a canvas block: the SDK, with a `state` that works.
@@ -686,7 +685,6 @@ impl Engine {
                 ("effect", EFFECT_BUNDLE),
                 ("rnote", RNOTE),
                 ("rnote:sdk", RNOTE_SDK),
-                ("rnote:state", STATE),
                 ("rnote:views", VIEWS),
                 ("rnote:canvas", CANVAS),
             ],
@@ -703,7 +701,7 @@ impl Engine {
                 let calls: ActiveCallCancel = Arc::new(Mutex::new(Arc::new(CallCancel::default())));
                 let logs: LogBuffer = Arc::new(Mutex::new(LogState::default()));
                 install_polyfills(&ctx, Arc::default(), off, logs, Instant::now())?;
-                install_host_bridge(&ctx, host, calls)?;
+                install_host_bridge(&ctx, "__rnote_native", host, calls, Arc::default())?;
                 install_canvas(&ctx, seen, events)
                     .catch(&ctx)
                     .map_err(|e| format_js_error(&ctx, e))?;

@@ -99,8 +99,13 @@ impl ExtHost for MockHost {
     }
 
     fn storage_set(&self, key: String, value: Value) -> HostFuture<'_, ()> {
-        self.storage.lock().unwrap().insert(key, value);
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            if key.starts_with("state:slow") {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            self.storage.lock().unwrap().insert(key, value);
+            Ok(())
+        })
     }
 
     fn storage_delete(&self, key: String) -> HostFuture<'_, ()> {

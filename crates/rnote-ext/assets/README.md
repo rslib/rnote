@@ -3,7 +3,7 @@
 - `effect.mjs`: minified ESM build of `effect@4.2.2`, for extensions and canvas blocks.
 - `rnote.mjs`: embedded SDK module exposed as `"rnote"`.
 - `marks.mjs`: the marks of a plot, such as `bar`. Both runtimes load it.
-- `state.mjs`: `state` of a canvas block.
+- `state.mjs`: `state`. Both runtimes load it.
 - `views.mjs`: `flamegraph` and `sunburst`, made from `partition`, `rect` and `state`.
 - `canvas.mjs`: the script side of canvas blocks: their fibers and `canvas.plot`.
 - `rnote.d.ts`: TypeScript declarations for `"rnote"`.

@@ -344,10 +344,46 @@ A part made in the `function*` without `yield*` is an error that names its line.
 | `panel(id, spec)`, `pane(id, spec)`, `status(id, spec)` | Add a panel, a tab and an item of the status bar |
 | `on("note.saved", fn)` | Runs after a note saves |
 | `on("pdf.highlighted", fn)` | Runs after a new highlight |
+| `every(time, fn)` | Runs when the config loads and then after each `time`, such as `"5 minutes"` |
 
 When two places set the same color, key or `daily` field, the last one wins.
 The same goes for a folder and a function, so `attachments("media")` turns off an `attachments(fn)` before it.
 Two commands, blocks or other parts with one name are an error that shows both lines.
+
+### Timers and shared values
+
+`every` runs code on a timer, and `state` holds values that all parts of the config can read and set.
+This one gets a list from the web and shows how long it is.
+
+```ts
+import { config, every, Http, state, status } from "rnote";
+
+const policy = state({ list: [] as string[] }, { save: "policy" });
+
+export default config(function* () {
+  yield* every("5 minutes", function* () {
+    const http = yield* Http;
+    policy.list = yield* http.json<string[]>("https://example.com/policy.json");
+  });
+  yield* status("policy", { render: () => `${policy.list.length} rules` });
+});
+```
+
+Panels, panes and status items draw again when a `state` changes.
+Set a list or an object to a new one, because a change inside it is refused or not seen.
+A `state` starts anew when the scripts load again, unless `save` gives it a name to keep it under in the vault.
+Two states cannot have the same name.
+
+| `every` | Rule |
+|---|---|
+| Shortest time | 1 second |
+| Longest run | 10 seconds |
+| When it runs | While a window of the vault is open or an agent works in it |
+| When a run fails | A notice says why, once until a run works again |
+| `Ui.notice` in it | Shows in all windows of the vault |
+
+A `guard` or a `check` can read a `state` too, and it waits up to 10 seconds for the first runs of the timers.
+[Rules for agents](rules.md) shows one that uses a list from the web.
 
 ### Extensions
 

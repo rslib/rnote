@@ -358,6 +358,15 @@ pub struct ExtManifest {
     pub settings: VaultConfig,
     #[serde(default)]
     pub rules: RuleList,
+    #[serde(default)]
+    pub every: Vec<EverySpec>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EverySpec {
+    pub ms: u64,
+    /// The line of the config that made it.
+    pub at: String,
 }
 
 /// The rules of the config for agents. A `query` has the form of a query block.
@@ -437,6 +446,8 @@ pub enum ExtUiCommand {
     InsertText(String),
     Notice(String),
     Workspace(WorkspaceAction),
+    /// The state of the scripts changed, so the window asks for its panels again.
+    Refresh,
 }
 
 pub const MAX_PANE_ID_BYTES: usize = 128;

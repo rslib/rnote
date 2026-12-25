@@ -2632,6 +2632,7 @@ impl Workspace {
                 None => self.set_notice("Open a note to insert text into.".into(), cx),
             },
             ExtUiCommand::Notice(msg) => self.set_notice(msg, cx),
+            ExtUiCommand::Refresh => self.render_surfaces(cx),
             ExtUiCommand::Workspace(action) => match action {
                 WorkspaceAction::OpenTab { path, split } => {
                     if let Err(e) = validate_vault_path(&path) {

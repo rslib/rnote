@@ -1,5 +1,5 @@
 declare module "rnote" {
-  import type { Context, Effect, SubscriptionRef } from "effect";
+  import type { Context, Duration, Effect, SubscriptionRef } from "effect";
 
   export type Handler<Args extends readonly unknown[], R> = (
     ...args: Args
@@ -341,6 +341,11 @@ declare module "rnote" {
     event: "note.saved" | "pdf.highlighted",
     run: Handler<[payload: any], unknown>,
   ): Part;
+  /**
+   * Runs once when the config loads and then after each `time`, such as `"5 minutes"`. It runs
+   * while a window of the vault is open or an agent works in it.
+   */
+  export function every(time: Duration.Input, run: Handler<[], void>): Part;
 
   /** A file as a rule sees it. Only a note has `props` and `tags`. */
   export interface Note {
@@ -615,9 +620,13 @@ declare module "rnote" {
   export type State<S> = { -readonly [K in keyof S]: Frozen<S>[K] } & {
     readonly [stateOf]: S;
   };
-  /** Values of a canvas block. The plot draws again when one gets a new value. */
+  /**
+   * Values that the parts of a config share, or those of a canvas block. The panels or the plot
+   * draw again when one gets a new value. `save` is the name to keep them under on the disk,
+   * which only a config can do.
+   */
   export const state: {
-    <S extends object>(init: S): State<S>;
+    <S extends object>(init: S, options?: { save?: string }): State<S>;
     ref<S>(state: State<S>): SubscriptionRef.SubscriptionRef<Readonly<Frozen<S>>>;
   };
 

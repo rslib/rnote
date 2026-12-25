@@ -1,4 +1,5 @@
-import { Cause, Effect, Context, Layer, Duration, Scope } from "effect";
+import { Cause, Effect, Context, Layer, Duration, Scope, SubscriptionRef } from "effect";
+import { refOf, seal, state as makeState } from "rnote:state";
 
 export { Effect, Context, Layer, Scope };
 export { bar, rect, line, dot, text, rule, partition, shape, gradient } from "rnote:marks";
@@ -7,7 +8,6 @@ export { bar, rect, line, dot, text, rule, partition, shape, gradient } from "rn
 const onlyInCanvas = (name) => () => {
   throw new Error(`${name} works only in a canvas block`);
 };
-export const state = onlyInCanvas("state");
 export const flamegraph = onlyInCanvas("flamegraph");
 export const sunburst = onlyInCanvas("sunburst");
 
@@ -34,6 +34,9 @@ function callNative(service, fn, ...args) {
   });
 }
 
+/** The host calls of `every`, which run next to the other calls. */
+const backBridge = () => globalThis.__rnote_back;
+
 function nativeBridge() {
   const bridge = globalThis.__rnote_native;
   if (!bridge) {
@@ -49,44 +52,44 @@ export const Ui = Context.Service("rnote/Ui");
 export const Storage = Context.Service("rnote/Storage");
 export const Workspace = Context.Service("rnote/Workspace");
 
-const liveVault = {
-  read: (path) => callNative("Vault", (p) => nativeBridge().vaultRead(p), path),
+const vaultOf = (native) => ({
+  read: (path) => callNative("Vault", (p) => native().vaultRead(p), path),
   write: (path, text) =>
-    callNative("Vault", (p, t) => nativeBridge().vaultWrite(p, t), path, text),
+    callNative("Vault", (p, t) => native().vaultWrite(p, t), path, text),
   create: (path, text) =>
-    callNative("Vault", (p, t) => nativeBridge().vaultCreate(p, t), path, text),
+    callNative("Vault", (p, t) => native().vaultCreate(p, t), path, text),
   query: (filter) =>
     callNative(
       "Vault",
-      (f) => nativeBridge().vaultQuery(f === undefined ? null : f),
+      (f) => native().vaultQuery(f === undefined ? null : f),
       filter,
     ),
   list: (folder) =>
     callNative(
       "Vault",
-      (f) => nativeBridge().vaultList(f === undefined ? null : f),
+      (f) => native().vaultList(f === undefined ? null : f),
       folder,
     ),
-};
-
-const liveEditor = (window) => ({
-  open: (path) => callNative("Editor", (p) => nativeBridge().editorOpen(window, p), path),
-  insert: (text) =>
-    callNative("Editor", (t) => nativeBridge().editorInsert(window, t), text),
-  activeNote: () =>
-    callNative("Editor", () => nativeBridge().editorActiveNote(window)),
 });
 
-const liveHttp = {
-  request: (url, opts) =>
+const editorOf = (native, window) => ({
+  open: (path) => callNative("Editor", (p) => native().editorOpen(window, p), path),
+  insert: (text) =>
+    callNative("Editor", (t) => native().editorInsert(window, t), text),
+  activeNote: () =>
+    callNative("Editor", () => native().editorActiveNote(window)),
+});
+
+const httpOf = (native) => {
+  const request = (url, opts) =>
     callNative(
       "Http",
-      (u, o) => nativeBridge().httpRequest(u, o === undefined ? {} : o),
+      (u, o) => native().httpRequest(u, o === undefined ? {} : o),
       url,
       opts,
-    ),
-  json: (url, opts) =>
-    Effect.flatMap(liveHttp.request(url, opts), (res) => {
+    );
+  const json = (url, opts) =>
+    Effect.flatMap(request(url, opts), (res) => {
       if (res && typeof res.status === "number" && res.status >= 400) {
         return Effect.fail(
           toHostError("Http", `HTTP ${res.status} for ${url}`),
@@ -97,34 +100,35 @@ const liveHttp = {
         try: () => JSON.parse(body),
         catch: (err) => toHostError("Http", `invalid JSON from ${url}: ${err}`),
       });
-    }),
+    });
+  return { request, json };
 };
 
-const liveUi = (window) => ({
+const uiOf = (native, window) => ({
   notice: (message) =>
-    callNative("Ui", (m) => nativeBridge().uiNotice(window, String(m)), message),
+    callNative("Ui", (m) => native().uiNotice(window, String(m)), message),
 });
 
-const liveStorage = {
-  get: (key) => callNative("Storage", (k) => nativeBridge().storageGet(k), key),
+const storageOf = (native) => ({
+  get: (key) => callNative("Storage", (k) => native().storageGet(k), key),
   set: (key, value) =>
     callNative(
       "Storage",
-      (k, v) => nativeBridge().storageSet(k, v === undefined ? null : v),
+      (k, v) => native().storageSet(k, v === undefined ? null : v),
       key,
       value,
     ),
   delete: (key) =>
-    callNative("Storage", (k) => nativeBridge().storageDelete(k), key),
-};
+    callNative("Storage", (k) => native().storageDelete(k), key),
+});
 
-const liveWorkspace = (window) => ({
-  state: () => callNative("Workspace", () => nativeBridge().workspaceState(window)),
+const workspaceOf = (native, window) => ({
+  state: () => callNative("Workspace", () => native().workspaceState(window)),
   openTab: (path, opts) =>
     callNative(
       "Workspace",
       (p, o) =>
-        nativeBridge().workspaceDispatch(window, {
+        native().workspaceDispatch(window, {
           type: "openTab",
           path: p,
           split: o && o.split !== undefined ? o.split : null,
@@ -136,7 +140,7 @@ const liveWorkspace = (window) => ({
     callNative(
       "Workspace",
       (p) =>
-        nativeBridge().workspaceDispatch(window, {
+        native().workspaceDispatch(window, {
           type: "closeTab",
           path: p === undefined ? null : p,
         }),
@@ -146,7 +150,7 @@ const liveWorkspace = (window) => ({
     callNative(
       "Workspace",
       (d) =>
-        nativeBridge().workspaceDispatch(window, {
+        native().workspaceDispatch(window, {
           type: "split",
           direction: d,
         }),
@@ -156,7 +160,7 @@ const liveWorkspace = (window) => ({
     callNative(
       "Workspace",
       (d) =>
-        nativeBridge().workspaceDispatch(window, {
+        native().workspaceDispatch(window, {
           type: "focusPane",
           direction: d,
         }),
@@ -166,7 +170,7 @@ const liveWorkspace = (window) => ({
     callNative(
       "Workspace",
       (o) =>
-        nativeBridge().workspaceDispatch(window, {
+        native().workspaceDispatch(window, {
           type: "toggleSidebar",
           open: o === undefined ? null : o,
         }),
@@ -176,7 +180,7 @@ const liveWorkspace = (window) => ({
     callNative(
       "Workspace",
       (o) =>
-        nativeBridge().workspaceDispatch(window, {
+        native().workspaceDispatch(window, {
           type: "toggleRightPanel",
           open: o === undefined ? null : o,
         }),
@@ -186,7 +190,7 @@ const liveWorkspace = (window) => ({
     callNative(
       "Workspace",
       (o) =>
-        nativeBridge().workspaceDispatch(window, {
+        native().workspaceDispatch(window, {
           type: "toggleBottomPanel",
           open: o === undefined ? null : o,
         }),
@@ -196,7 +200,7 @@ const liveWorkspace = (window) => ({
     callNative(
       "Workspace",
       (i, o) =>
-        nativeBridge().workspaceDispatch(window, {
+        native().workspaceDispatch(window, {
           type: "openPane",
           id: i,
           split: o && o.split !== undefined ? o.split : null,
@@ -207,13 +211,13 @@ const liveWorkspace = (window) => ({
 });
 
 /** The services of a call from `window`. A canvas block has a host that knows its window. */
-const servicesOf = (window) =>
-  Context.make(Vault, liveVault).pipe(
-    Context.add(Editor, liveEditor(window)),
-    Context.add(Http, liveHttp),
-    Context.add(Ui, liveUi(window)),
-    Context.add(Storage, liveStorage),
-    Context.add(Workspace, liveWorkspace(window)),
+const servicesOf = (window, native = nativeBridge) =>
+  Context.make(Vault, vaultOf(native)).pipe(
+    Context.add(Editor, editorOf(native, window)),
+    Context.add(Http, httpOf(native)),
+    Context.add(Ui, uiOf(native, window)),
+    Context.add(Storage, storageOf(native)),
+    Context.add(Workspace, workspaceOf(native, window)),
   );
 
 export function toEffect(fn, ...args) {
@@ -294,6 +298,68 @@ export function slot(name, combine = (all) => all) {
   return Object.freeze({ add, get, [READ]: read });
 }
 
+/** The states made before the load ended: what the windows and the disk have of each. */
+const states = [];
+
+/** Values that the parts of a config share. With `save` they are kept on the disk. */
+export function state(init, options = {}) {
+  const value = makeState(init);
+  const save = options.save === undefined ? null : ensureName("state save", options.save);
+  if (made) {
+    const ref = refOf(value);
+    const now = SubscriptionRef.getUnsafe(ref);
+    states.push({ ref, save, at: callerLine(), told: now, saved: now });
+  } else if (save) {
+    throw new Error("make a state with save while the config loads, not in a handler");
+  }
+  return value;
+}
+state.ref = makeState.ref;
+
+async function restoreStates() {
+  const names = new Map();
+  for (const s of states) {
+    const now = SubscriptionRef.getUnsafe(s.ref);
+    s.told = s.saved = now;
+    if (!s.save) continue;
+    const old = names.get(s.save);
+    if (old) throw new Error(`two states save as "${s.save}" (${old} and ${s.at})`);
+    names.set(s.save, s.at);
+    const saved = await nativeBridge().storageGet(`state:${s.save}`);
+    if (saved === null || typeof saved !== "object") continue;
+    const next = { ...now };
+    for (const name of Object.keys(now)) if (Object.hasOwn(saved, name)) next[name] = saved[name];
+    Effect.runSync(SubscriptionRef.set(s.ref, seal(next)));
+    s.told = s.saved = SubscriptionRef.getUnsafe(s.ref);
+  }
+}
+
+/** With `tell` asks the windows to draw the states that changed. Then it saves them. */
+async function settle(native, tell) {
+  const now = states.map((s) => SubscriptionRef.getUnsafe(s.ref));
+  if (tell && states.some((s, i) => s.told !== now[i])) {
+    states.forEach((s, i) => (s.told = now[i]));
+    native().refresh();
+  }
+  let failed = null;
+  for (const s of states) {
+    // Another call can change it while this one saves, so it is read right before.
+    const value = SubscriptionRef.getUnsafe(s.ref);
+    if (!s.save || s.saved === value) continue;
+    s.saved = value;
+    try {
+      await native().storageSet(`state:${s.save}`, value);
+    } catch (err) {
+      // The next call tries again, and only the first one says so.
+      s.saved = null;
+      if (s.refused === value) continue;
+      s.refused = value;
+      failed ??= new Error(`the state "${s.save}" was not saved: ${err?.message ?? err}`);
+    }
+  }
+  return failed;
+}
+
 /** Checks the function that a config or an extension exports and gives it back. */
 export function config(setup) {
   if (!(setup instanceof GeneratorFunction)) {
@@ -359,6 +425,7 @@ const commands = slot("command", byName("commands"));
 const slashes = slot("slash", byName("slash commands"));
 const variables = slot("variable", byName("variables"));
 const listeners = slot("on");
+const timers = slot("every");
 const panels = slot("panel", byName("panels"));
 const panes = slot("pane", byName("panes"));
 const statuses = slot("status", byName("status items"));
@@ -408,6 +475,20 @@ export const command = (name, run) => commands.add(named("command", name, run));
 export const slash = (name, run) => slashes.add(named("slash", name, run));
 export const variable = (name, run) => variables.add(named("variable", name, run));
 export const on = (event, run) => listeners.add(named("on", event, run));
+
+const MIN_EVERY_MS = 1000;
+
+export function every(time, run) {
+  ensureFn("every", run);
+  let ms = NaN;
+  try {
+    ms = Duration.toMillis(Duration.fromInputUnsafe(time));
+  } catch {}
+  if (!(ms >= MIN_EVERY_MS && Number.isFinite(ms))) {
+    throw new TypeError(`every needs a time of 1 second or more, such as "5 minutes", not ${JSON.stringify(time)}`);
+  }
+  return timers.add({ ms: Math.round(ms), run, at: callerLine() });
+}
 
 export function panel(name, spec) {
   const id = ensureName("panel", name);
@@ -506,19 +587,22 @@ const verdict = (kind) => (reason) => {
   const part = { kind, reason: ensureName(kind, reason), at: callerLine() };
   unsaid?.add(part);
   // It is kept before the stop, so nothing that the rule catches can lose it.
-  return Effect.flatMap(Verdicts, (said) =>
+  const say = Effect.flatMap(Verdicts, (said) =>
     Effect.suspend(() => {
-      unsaid?.delete(part);
       said.push(part);
       return Effect.die(new Error(`${kind}: ${part.reason}`));
     }),
   );
+  return Effect.suspend(() => {
+    unsaid?.delete(part);
+    return say;
+  });
 };
 export const ask = verdict("ask");
 export const deny = verdict("deny");
 
 const noWrite = () => Effect.fail(toHostError("Vault", "a rule cannot write"));
-const rulesVault = { ...liveVault, write: noWrite, create: noWrite };
+const rulesVault = { ...vaultOf(nativeBridge), write: noWrite, create: noWrite };
 
 function freeze(value) {
   if (value && typeof value === "object" && !Object.isFrozen(value)) {
@@ -534,7 +618,7 @@ const judgeOne = (rule, arg) =>
     const said = [];
     unsaid = new Set();
     const services = Context.make(Vault, rulesVault).pipe(
-      Context.add(Http, liveHttp),
+      Context.add(Http, httpOf(nativeBridge)),
       Context.add(Registry, activeRegistry),
       Context.add(Verdicts, said),
     );
@@ -544,12 +628,11 @@ const judgeOne = (rule, arg) =>
       Effect.catchCause((cause) => Effect.succeed(Cause.squash(cause))),
     );
     const lost = [...unsaid].map((part) => `${part.kind} (${part.at})`).join(", ");
-    unsaid = null;
     if (said.length > 0) return said;
     if (lost) throw new Error(`write yield* before ${lost}`);
     if (failed) throw new Error(`${failed.message ?? failed} (${rule.at})`);
     return said;
-  });
+  }).pipe(Effect.ensuring(Effect.sync(() => (unsaid = null))));
 
 const readActive = (from) => from[READ](activeRegistry);
 
@@ -563,6 +646,7 @@ function buildManifest() {
     slashes: names(slashes),
     vars: names(variables),
     hooks: [...new Set(readActive(listeners).map((l) => l.id))],
+    every: readActive(timers).map(({ ms, at }) => ({ ms, at })),
     panels: specs(panels, ({ id, title, side }) => ({ id, title, side })),
     panes: specs(panes, ({ id, title, onKey, onPointer, tickMs }) => ({
       id,
@@ -592,14 +676,22 @@ function buildManifest() {
   };
 }
 
-const withRegistry = (reg) => Context.add(servicesOf(hostApi.window), Registry, reg);
+const withRegistry = (reg, native) =>
+  Context.add(servicesOf(hostApi.window, native), Registry, reg);
 
-function runEffect(eff, timeoutMs, services = withRegistry(activeRegistry)) {
+async function runEffect(eff, timeoutMs, { native = nativeBridge, services, tell = true, judges } = {}) {
+  services ??= withRegistry(activeRegistry, native);
   let runnable = eff.pipe(Effect.provideContext(services));
   if (typeof timeoutMs === "number" && timeoutMs > 0) {
     runnable = runnable.pipe(Effect.timeout(Duration.millis(timeoutMs)));
   }
-  return Effect.runPromise(runnable);
+  try {
+    return await Effect.runPromise(runnable);
+  } finally {
+    const failed = await settle(native, tell);
+    // What a rule says counts more than a value that was not saved.
+    if (failed && !judges) throw failed;
+  }
 }
 
 let activeRegistry = createRegistry();
@@ -633,10 +725,11 @@ const hostApi = {
       throw new Error(`not added: ${lost}. Write yield* before each`);
     }
   },
-  commitStaging() {
+  async commitStaging() {
     stagingRegistry.done = true;
     for (const read of made) read(stagingRegistry);
     made = null;
+    await restoreStates();
     activeRegistry = stagingRegistry;
     stagingRegistry = null;
     return buildManifest();
@@ -719,7 +812,7 @@ const hostApi = {
       const of = (kind) => out.filter((v) => v.kind === kind).map((v) => v.reason);
       return { ask: of("ask"), deny: of("deny") };
     });
-    return runEffect(eff, timeoutMs, Context.empty());
+    return runEffect(eff, timeoutMs, { services: Context.empty(), judges: true });
   },
   problems({ note, found }, timeoutMs) {
     freeze(note);
@@ -733,7 +826,15 @@ const hostApi = {
       }
       return out;
     });
-    return runEffect(eff, timeoutMs, Context.empty());
+    return runEffect(eff, timeoutMs, { services: Context.empty(), judges: true });
+  },
+  /** Gives what went wrong, or null. */
+  runEvery(n, timeoutMs) {
+    const { run } = readActive(timers)[n];
+    return runEffect(toEffect(run), timeoutMs, { native: backBridge }).then(
+      () => null,
+      (err) => String(err?.message || err),
+    );
   },
   runTheme(input, timeoutMs) {
     const eff = Effect.gen(function* () {
@@ -758,7 +859,8 @@ const hostApi = {
     if (!spec) {
       return Promise.reject(new Error(`unknown ${kind} surface "${id}"`));
     }
-    return runEffect(toEffect(spec.render, ctx), timeoutMs);
+    // A render that changes a state must not ask for the next render.
+    return runEffect(toEffect(spec.render, ctx), timeoutMs, { tell: false });
   },
   dispatchSurfaceAction(kind, id, action, payload, timeoutMs) {
     const spec = surfaceOf(kind, id);

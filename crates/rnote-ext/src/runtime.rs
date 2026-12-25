@@ -21,9 +21,9 @@ use serde_json::Value as JsonValue;
 use tokio::sync::oneshot;
 
 use rnote_client::script::{
-    AllowRule, CanvasShape, DailyNoteSpec, ExtError, ExtManifest, HttpRequest, LogEntry, LogLevel,
-    PointerEvent, Proposal, ProposedFile, RuleList, SurfaceKind, ThemeInput, UiNode, Verdict,
-    WorkspaceAction,
+    AllowRule, CanvasShape, DailyNoteSpec, EverySpec, ExtError, ExtManifest, HttpRequest, LogEntry,
+    LogLevel, PointerEvent, Proposal, ProposedFile, RuleList, SurfaceKind, ThemeInput, UiNode,
+    Verdict, WorkspaceAction,
 };
 
 use crate::host::ExtHost;
@@ -32,6 +32,7 @@ use crate::ts::strip_typescript_module;
 pub const EFFECT_BUNDLE: &str = include_str!("../assets/effect.mjs");
 pub const RNOTE_SDK: &str = include_str!("../assets/rnote.mjs");
 const MARKS_MODULE: &str = include_str!("../assets/marks.mjs");
+const STATE_MODULE: &str = include_str!("../assets/state.mjs");
 pub const RNOTE_DTS: &str = include_str!("../assets/rnote.d.ts");
 
 pub(crate) const JS_MEMORY_LIMIT: usize = 32 * 1024 * 1024;
@@ -43,12 +44,19 @@ const MAX_LOG_BUFFER_BYTES: usize = 512 * 1024;
 const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(2);
 const RELOAD_TIMEOUT: Duration = Duration::from_secs(5);
 const TIMEOUT_GRACE: Duration = Duration::from_millis(250);
+/// JavaScript that runs this long with no pause may be what a passed deadline must stop.
+const LONG_TURN_MS: u64 = 50;
+/// How long a rule waits for the timers of a new config, whose values it may read.
+const FIRST_RUNS: Duration = Duration::from_secs(10);
+/// How long a new config waits for the calls of the old one, whose values it may take over.
+const LAST_CALLS: Duration = Duration::from_secs(1);
 
 const VIRTUAL_EFFECT: &str = "effect";
 const VIRTUAL_RNOTE: &str = "rnote";
 /// The modules that only the SDK itself imports start with this.
 const INTERNAL_PREFIX: &str = "rnote:";
 const MARKS: &str = "rnote:marks";
+const STATE: &str = "rnote:state";
 pub(crate) const MOD_PREFIX: &str = "rnote-mod:/";
 const LIB_PREFIX: &str = "lib/";
 /// The root of the modules that an import of `lib/` gives.
@@ -177,8 +185,12 @@ impl Drop for CancelGuard {
 }
 
 struct DeadlineState {
+    /// The last deadline of the calls that run, because the call that JavaScript works for is
+    /// not known.
     deadline_ms: Arc<AtomicU64>,
     interrupted: Arc<AtomicBool>,
+    /// When JavaScript last got control, so a call that ends late can still clean up.
+    turn_ms: Arc<AtomicU64>,
     active: Mutex<(u64, Vec<(u64, u64)>)>,
 }
 
@@ -187,6 +199,7 @@ impl DeadlineState {
         Self {
             deadline_ms: Arc::new(AtomicU64::new(0)),
             interrupted: Arc::new(AtomicBool::new(false)),
+            turn_ms: Arc::new(AtomicU64::new(0)),
             active: Mutex::new((0, Vec::new())),
         }
     }
@@ -200,11 +213,11 @@ impl DeadlineState {
         active.0 = id;
         let was_empty = active.1.is_empty();
         active.1.push((id, target_ms));
-        let earliest = active.1.iter().map(|(_, ms)| *ms).min().unwrap_or(0);
+        let last = active.1.iter().map(|(_, ms)| *ms).max().unwrap_or(0);
         if was_empty {
             self.interrupted.store(false, Ordering::Release);
         }
-        self.deadline_ms.store(earliest, Ordering::Release);
+        self.deadline_ms.store(last, Ordering::Release);
         DeadlineGuard {
             state: self,
             id,
@@ -229,9 +242,9 @@ impl Drop for DeadlineGuard<'_> {
     fn drop(&mut self) {
         let mut active = self.state.active.lock().unwrap_or_else(|e| e.into_inner());
         active.1.retain(|(id, _)| *id != self.id);
-        let earliest = active.1.iter().map(|(_, ms)| *ms).min().unwrap_or(0);
-        self.state.deadline_ms.store(earliest, Ordering::Release);
-        if earliest == 0 {
+        let last = active.1.iter().map(|(_, ms)| *ms).max().unwrap_or(0);
+        self.state.deadline_ms.store(last, Ordering::Release);
+        if last == 0 {
             self.state.interrupted.store(false, Ordering::Release);
         }
     }
@@ -245,18 +258,68 @@ struct Generation {
     timers: TimerMap,
     cancelled: Arc<AtomicBool>,
     deadlines: Arc<DeadlineState>,
-    call_lock: tokio::sync::Mutex<()>,
-    active_call: ActiveCallCancel,
+    /// The calls that a window or an agent waits for.
+    front: Lane,
+    /// The timers of the config, which must not hold up the others while they wait.
+    back: Lane,
+    /// How many timers ran once.
+    ticks: tokio::sync::watch::Sender<usize>,
+    /// Newer scripts took the place of these.
+    retired: AtomicBool,
+    /// Newer scripts read what these saved, so a call that still runs saves no state.
+    closed: Arc<AtomicBool>,
+}
+
+/// Opens the scripts again when the ones after them do not load.
+struct Closed(Arc<Generation>);
+
+impl Closed {
+    fn new(generation: Arc<Generation>) -> Self {
+        generation.closed.store(true, Ordering::Release);
+        Self(generation)
+    }
+}
+
+impl Drop for Closed {
+    fn drop(&mut self) {
+        let retired = self.0.retired.load(Ordering::Acquire);
+        self.0.closed.store(retired, Ordering::Release);
+    }
+}
+
+impl Generation {
+    async fn first_runs(&self) {
+        let all = self.manifest.every.len();
+        let _ = self.ticks.subscribe().wait_for(|n| *n >= all).await;
+    }
+
+    fn retire(&self) {
+        self.retired.store(true, Ordering::Release);
+        self.ticks.send_modify(|n| *n += self.manifest.every.len());
+        self.back.cancel();
+    }
+}
+
+/// Runs one call at a time.
+#[derive(Default)]
+struct Lane {
+    turn: Arc<tokio::sync::Mutex<()>>,
+    active: ActiveCallCancel,
+}
+
+impl Lane {
+    fn cancel(&self) {
+        let active = self.active.lock().unwrap_or_else(|e| e.into_inner());
+        active.cancel();
+    }
 }
 
 impl Drop for Generation {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::SeqCst);
         self.deadlines.deadline_ms.store(0, Ordering::Release);
-        self.active_call
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .cancel();
+        self.front.cancel();
+        self.back.cancel();
         let mut timers = self.timers.lock().unwrap_or_else(|e| e.into_inner());
         for (_, tx) in timers.drain() {
             let _ = tx.send(());
@@ -279,10 +342,16 @@ impl Generation {
         {
             let deadline_ms = deadlines.deadline_ms.clone();
             let interrupted = deadlines.interrupted.clone();
+            let turn_ms = deadlines.turn_ms.clone();
             runtime
                 .set_interrupt_handler(Some(Box::new(move || {
                     let deadline = deadline_ms.load(Ordering::Relaxed);
-                    if deadline != 0 && now_monotonic_ms() >= deadline {
+                    if deadline == 0 {
+                        return false;
+                    }
+                    let now = now_monotonic_ms();
+                    let turn = now.saturating_sub(turn_ms.load(Ordering::Relaxed));
+                    if now >= deadline && turn >= LONG_TURN_MS {
                         interrupted.store(true, Ordering::Release);
                         return true;
                     }
@@ -302,17 +371,26 @@ impl Generation {
             .map_err(|e| ExtError::Js(e.to_string()))?;
         let timers: TimerMap = Arc::new(Mutex::new(HashMap::new()));
         let cancelled = Arc::new(AtomicBool::new(false));
-        let active_call: ActiveCallCancel = Arc::new(Mutex::new(Arc::new(CallCancel::default())));
+        let (front, back) = (Lane::default(), Lane::default());
+        let closed = Arc::new(AtomicBool::new(false));
 
         let timers_for_js = timers.clone();
         let cancelled_for_js = cancelled.clone();
-        let active_call_for_js = active_call.clone();
+        let (front_calls, back_calls) = (front.active.clone(), back.active.clone());
+        let closed_for_js = closed.clone();
         let boot_guard = deadlines.arm(RELOAD_TIMEOUT);
         let boot_res = tokio::time::timeout(
             RELOAD_TIMEOUT + TIMEOUT_GRACE,
             context.async_with(async move |ctx| -> Result<(), ExtError> {
                 install_polyfills(&ctx, timers_for_js, cancelled_for_js, logs, start)?;
-                install_host_bridge(&ctx, host, active_call_for_js)?;
+                install_host_bridge(
+                    &ctx,
+                    "__rnote_native",
+                    host.clone(),
+                    front_calls,
+                    closed_for_js.clone(),
+                )?;
+                install_host_bridge(&ctx, "__rnote_back", host, back_calls, closed_for_js)?;
                 let (_module, promise) =
                     Module::declare(ctx.clone(), "rnote-boot.mjs", r#"import "rnote";"#)
                         .catch(&ctx)
@@ -348,8 +426,11 @@ impl Generation {
             timers,
             cancelled,
             deadlines,
-            call_lock: tokio::sync::Mutex::new(()),
-            active_call,
+            front,
+            back,
+            ticks: tokio::sync::watch::Sender::new(0),
+            retired: AtomicBool::new(false),
+            closed,
         })
     }
 }
@@ -436,6 +517,9 @@ impl Loader for ModLoader {
     ) -> rquickjs::Result<Module<'js, rquickjs::module::Declared>> {
         if name == MARKS {
             return Module::declare(ctx.clone(), name, MARKS_MODULE);
+        }
+        if name == STATE {
+            return Module::declare(ctx.clone(), name, STATE_MODULE);
         }
         if let Some((_, code)) = self.sdk.iter().find(|(sdk, _)| *sdk == name) {
             return Module::declare(ctx.clone(), name, *code);
@@ -991,10 +1075,13 @@ pub(crate) fn install_polyfills<'js>(
     Ok(())
 }
 
+/// Puts the host calls in the global `name`. They end with the call in `active_call`.
 pub(crate) fn install_host_bridge<'js>(
     ctx: &Ctx<'js>,
+    name: &str,
     host: Arc<dyn ExtHost>,
     active_call: ActiveCallCancel,
+    closed: Arc<AtomicBool>,
 ) -> Result<(), ExtError> {
     let bridge = Object::new(ctx.clone()).map_err(|e| ExtError::Js(e.to_string()))?;
     let tree = Function::new(ctx.clone(), crate::canvas::make_tree);
@@ -1177,8 +1264,13 @@ pub(crate) fn install_host_bridge<'js>(
             "storageSet",
             move |ctx: Ctx<'js>, key: String, value: Value<'js>| {
                 let json = js_to_json(&ctx, value).map_err(|e| js_err_from_ext(&ctx, e))?;
-                let h = h.clone();
-                wrap_host_result(&ctx, &ac, async move { h.storage_set(key, json).await })
+                let (h, closed) = (h.clone(), closed.clone());
+                wrap_host_result(&ctx, &ac, async move {
+                    if key.starts_with("state:") && closed.load(Ordering::Acquire) {
+                        return Err(ExtError::Host("newer scripts are loaded".into()));
+                    }
+                    h.storage_set(key, json).await
+                })
             }
         );
     }
@@ -1223,8 +1315,10 @@ pub(crate) fn install_host_bridge<'js>(
         );
     }
 
+    bind_host!("refresh", move || host.refresh());
+
     ctx.globals()
-        .set("__rnote_native", bridge)
+        .set(name, bridge)
         .map_err(|e| ExtError::Js(e.to_string()))?;
 
     Ok(())
@@ -2101,18 +2195,34 @@ async fn run_with_deadline<T, F>(
 where
     F: std::future::Future<Output = Result<T, ExtError>>,
 {
-    let _call_guard = generation.call_lock.lock().await;
+    run_in(&generation.front, generation, method, timeout, fut).await
+}
+
+async fn run_in<T, F>(
+    lane: &Lane,
+    generation: &Generation,
+    method: &str,
+    timeout: Duration,
+    fut: F,
+) -> Result<T, ExtError>
+where
+    F: std::future::Future<Output = Result<T, ExtError>>,
+{
+    let _turn = lane.turn.lock().await;
     let call_cancel = Arc::new(CallCancel::default());
     {
-        let mut slot = generation
-            .active_call
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let mut slot = lane.active.lock().unwrap_or_else(|e| e.into_inner());
         *slot = call_cancel.clone();
     }
     let _cancel_guard = CancelGuard(call_cancel);
     let guard = generation.deadlines.arm(timeout);
-    let res = tokio::time::timeout(timeout + TIMEOUT_GRACE, fut).await;
+    let mut fut = std::pin::pin!(fut);
+    let turns = std::future::poll_fn(|cx| {
+        let turn = &generation.deadlines.turn_ms;
+        turn.store(now_monotonic_ms(), Ordering::Relaxed);
+        fut.as_mut().poll(cx)
+    });
+    let res = tokio::time::timeout(timeout + TIMEOUT_GRACE, turns).await;
     let interrupted = guard.was_interrupted();
     drop(guard);
     match res {
@@ -2271,6 +2381,62 @@ fn check_rules(rules: &RuleList) -> Result<(), ExtError> {
     Ok(())
 }
 
+/// An `every` of the config.
+pub struct Every {
+    generation: Arc<Generation>,
+    n: usize,
+    ran: AtomicBool,
+    pub time: Duration,
+}
+
+impl Drop for Every {
+    fn drop(&mut self) {
+        self.tick();
+    }
+}
+
+impl Every {
+    fn tick(&self) {
+        if !self.ran.swap(true, Ordering::Relaxed) {
+            self.generation.ticks.send_modify(|n| *n += 1);
+        }
+    }
+
+    pub async fn run(&self, timeout: Duration) -> Result<(), ExtError> {
+        let done = self.run_once(timeout).await;
+        self.tick();
+        done
+    }
+
+    async fn run_once(&self, timeout: Duration) -> Result<(), ExtError> {
+        let retired = || self.generation.retired.load(Ordering::Acquire);
+        let (n, timeout_ms) = (self.n as f64, timeout.as_millis() as f64);
+        let fut = self.generation.context.async_with(
+            async move |ctx| -> Result<Option<String>, ExtError> {
+                let api = host_api(&ctx)?;
+                let run = async {
+                    let run: Function = api.get("runEvery")?;
+                    let done: Promise = run.call((n, timeout_ms))?;
+                    done.into_future::<Option<String>>().await
+                };
+                let done = run.await;
+                done.catch(&ctx).map_err(|e| format_js_error(&ctx, e))
+            },
+        );
+        let lane = &self.generation.back;
+        let fut = async move { if retired() { Ok(None) } else { fut.await } };
+        let done = run_in(lane, &self.generation, "it", timeout, fut).await;
+        let why = match done {
+            _ if retired() => return Ok(()),
+            Ok(None) => return Ok(()),
+            Ok(Some(why)) => why,
+            Err(e) => e.to_string(),
+        };
+        let at = &self.generation.manifest.every[self.n].at;
+        Err(ExtError::Host(format!("every ({at}): {why}")))
+    }
+}
+
 /// Async QuickJS runtime with embedded Effect-TS and the `rnote` SDK.
 pub struct ExtRuntime {
     host: Arc<dyn ExtHost>,
@@ -2339,12 +2505,13 @@ impl ExtRuntime {
         let mut next_gen =
             Generation::new(self.host.clone(), self.logs.clone(), roots, self.start).await?;
 
+        let current = self.current.clone();
         let guard = next_gen.deadlines.arm(RELOAD_TIMEOUT);
         let stage_res = tokio::time::timeout(
             RELOAD_TIMEOUT + TIMEOUT_GRACE,
             next_gen
                 .context
-                .async_with(async move |ctx| -> Result<ExtManifest, ExtError> {
+                .async_with(async move |ctx| -> Result<_, ExtError> {
                     let api = host_api(&ctx)?;
                     let begin: Function = api
                         .get("beginStaging")
@@ -2388,12 +2555,25 @@ impl ExtRuntime {
                             .map_err(|e| format_js_error(&ctx, e))?;
                     }
 
+                    // From here on calls wait for the new scripts, which take over what the
+                    // old ones saved last.
+                    let current = current.write_owned().await;
+                    let (front, back) = (current.front.turn.clone(), current.back.turn.clone());
+                    let last = async { (front.lock_owned().await, back.lock_owned().await) };
+                    let turns = tokio::time::timeout(LAST_CALLS, last).await.ok();
+                    let closed = Closed::new(current.clone());
+
                     let commit: Function = api
                         .get("commitStaging")
                         .catch(&ctx)
                         .map_err(|e| format_js_error(&ctx, e))?;
-                    let manifest_val: Value = commit
+                    let committed: Promise = commit
                         .call(())
+                        .catch(&ctx)
+                        .map_err(|e| format_js_error(&ctx, e))?;
+                    let manifest_val: Value = committed
+                        .into_future()
+                        .await
                         .catch(&ctx)
                         .map_err(|e| format_js_error(&ctx, e))?;
                     let manifest_json = js_to_json(&ctx, manifest_val)?;
@@ -2401,15 +2581,15 @@ impl ExtRuntime {
                         .map_err(|e| ExtError::Output(format!("invalid manifest: {e}")))?;
                     manifest.settings.normalize().map_err(ExtError::Output)?;
                     check_rules(&manifest.rules)?;
-                    Ok(manifest)
+                    Ok((manifest, current, turns, closed))
                 }),
         )
         .await;
         let interrupted = guard.was_interrupted();
         drop(guard);
 
-        let manifest = match stage_res {
-            Ok(Ok(manifest)) => manifest,
+        let (manifest, mut current, turns, closed) = match stage_res {
+            Ok(Ok(staged)) => staged,
             Ok(Err(_)) if interrupted => {
                 return Err(ExtError::Timeout(format!(
                     "reload timed out after {} ms",
@@ -2426,7 +2606,10 @@ impl ExtRuntime {
         };
 
         next_gen.manifest = manifest.clone();
-        *self.current.write().await = Arc::new(next_gen);
+        current.retire();
+        drop(closed);
+        *current = Arc::new(next_gen);
+        drop(turns);
         *self.manifest.lock().unwrap_or_else(|e| e.into_inner()) = manifest.clone();
         Ok(manifest)
     }
@@ -2488,6 +2671,36 @@ impl ExtRuntime {
 
     async fn active_generation(&self) -> Arc<Generation> {
         self.current.read().await.clone()
+    }
+
+    /// The scripts of now, after each of their timers ran once or took too long.
+    async fn ready_generation(&self) -> Arc<Generation> {
+        let ready = async {
+            loop {
+                let generation = self.active_generation().await;
+                generation.first_runs().await;
+                if !generation.retired.load(Ordering::Acquire) {
+                    return generation;
+                }
+            }
+        };
+        match tokio::time::timeout(FIRST_RUNS, ready).await {
+            Ok(generation) => generation,
+            Err(_) => self.active_generation().await,
+        }
+    }
+
+    /// The timers of the scripts that run now. They keep to these scripts after a reload.
+    pub async fn every(&self) -> Vec<Every> {
+        let generation = self.active_generation().await;
+        let times = generation.manifest.every.iter().enumerate();
+        let of = |(n, spec): (usize, &EverySpec)| Every {
+            generation: generation.clone(),
+            n,
+            ran: AtomicBool::new(false),
+            time: Duration::from_millis(spec.ms),
+        };
+        times.map(of).collect()
     }
 
     pub async fn eval_block(
@@ -2642,7 +2855,7 @@ impl ExtRuntime {
 
     /// What the rules of the config say about `change`.
     pub async fn judge(&self, change: &Proposal, timeout: Duration) -> Result<Verdict, ExtError> {
-        let generation = self.active_generation().await;
+        let generation = self.ready_generation().await;
         let rules = &generation.manifest.rules;
         let before = change.before.as_ref().map(RuleNote::new);
         let after = change.after.as_ref().map(RuleNote::new);
@@ -2694,7 +2907,7 @@ impl ExtRuntime {
         file: &ProposedFile,
         timeout: Duration,
     ) -> Result<Vec<String>, ExtError> {
-        let generation = self.active_generation().await;
+        let generation = self.ready_generation().await;
         let note = RuleNote::new(file);
         let found = matching(&generation.manifest.rules.checks, |query| {
             parse_query_spec(query).matches(&note.row, false)
