@@ -1,0 +1,670 @@
+mod create;
+#[cfg(test)]
+mod tests;
+use super::*;
+use crate::secret::valid_hint;
+use gpui_kit::{Div, FontWeight};
+
+pub(super) struct Form {
+    pub(super) setup: bool,
+    check: Option<String>,
+    score: zxcvbn::Score,
+    own: bool,
+    name: Entity<InputState>,
+    pass: Entity<InputState>,
+    again: Entity<InputState>,
+    hint: Entity<InputState>,
+    hint_open: bool,
+    busy: bool,
+    error: Option<&'static str>,
+    _events: Vec<Subscription>,
+}
+
+fn bare(input: &Entity<InputState>, size: f32) -> Input {
+    Styled::h(
+        Input::new(input)
+            .appearance(false)
+            .bordered(false)
+            .focus_bordered(false)
+            .p_0()
+            .w_full()
+            .text_size(px(size))
+            .line_height(px(size * 1.2)),
+        px(size * 1.2),
+    )
+}
+
+pub(super) fn heading(text: String, p: Palette) -> Div {
+    div()
+        .w_full()
+        .text_color(fill(p.ink))
+        .text_size(px(30.))
+        .line_height(px(36.))
+        .font_weight(FontWeight::BOLD)
+        .child(text)
+}
+
+fn sub(text: &'static str, p: Palette) -> Div {
+    div()
+        .mt(px(6.))
+        .mb(px(24.))
+        .line_height(px(19.5))
+        .text_color(fill(p.muted))
+        .child(text)
+}
+
+fn label(text: &'static str) -> Div {
+    div().mb(px(6.)).font_weight(MEDIUM).child(text)
+}
+
+fn action(
+    id: &'static str,
+    p: Palette,
+    content: impl IntoElement,
+    run: impl Fn(&mut Window, &mut App) + 'static,
+) -> gpui_kit::Stateful<Div> {
+    let run = Rc::new(run);
+    let key = run.clone();
+    div()
+        .id(id)
+        .tab_stop(true)
+        .focusable()
+        .cursor_pointer()
+        .text_size(px(12.))
+        .text_color(fill(p.muted))
+        .hover(move |s| s.text_color(fill(p.ink)))
+        .focus_visible(|s| s.underline())
+        .child(content)
+        .on_key_down(move |ev, win, cx| {
+            if matches!(ev.keystroke.key.as_str(), "enter" | "space") {
+                cx.stop_propagation();
+                key(win, cx)
+            }
+        })
+        .on_click(move |_, win, cx| run(win, cx))
+}
+
+fn button(
+    text: &'static str,
+    p: Palette,
+    enabled: bool,
+    run: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let body = h_flex()
+        .h(px(34.))
+        .px(px(16.))
+        .rounded(px(7.))
+        .font_weight(MEDIUM)
+        .text_size(px(13.))
+        .map(|d| match enabled {
+            true => d.bg(fill(p.ink)).text_color(fill(p.paper)),
+            false => d.bg(tint(p.ink, 0.08)).text_color(fill(p.muted)),
+        })
+        .child(text);
+    if enabled {
+        action("submit", p, body, run).into_any_element()
+    } else {
+        body.into_any_element()
+    }
+}
+
+fn field(
+    input: &Entity<InputState>,
+    show: bool,
+    again: Option<Entity<InputState>>,
+    p: Palette,
+    window: &Window,
+    cx: &App,
+) -> Div {
+    let focused = input.focus_handle(cx).is_focused(window);
+    let masked = input.read(cx).context_menu_capabilities().is_masked();
+    let one = input.clone();
+    h_flex()
+        .w_full()
+        .h(px(36.))
+        .px(px(12.))
+        .gap(px(8.))
+        .border_1()
+        .rounded(px(7.))
+        .border_color(fill(if focused { p.ink } else { p.hairline }))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .child(bare(input, 14.).text_color(fill(p.ink))),
+        )
+        .when(show, |d| {
+            d.child(action(
+                "show",
+                p,
+                if masked { "Show" } else { "Hide" },
+                move |window, cx| {
+                    for i in std::iter::once(&one).chain(again.iter()) {
+                        i.update(cx, |i, cx| i.set_masked(!masked, window, cx));
+                    }
+                    window.refresh();
+                },
+            ))
+        })
+}
+
+fn column(
+    id: PaneId,
+    locked: bool,
+    p: Palette,
+    cx: &mut Context<Workspace>,
+) -> gpui_kit::Stateful<Div> {
+    v_flex()
+        .id(("secret-page", id as usize))
+        .size_full()
+        .overflow_y_scroll()
+        .items_center()
+        .text_size(px(13.))
+        .line_height(px(18.))
+        .text_color(fill(p.ink))
+        .pt(px(if locked { 84. } else { 44. }))
+        .pb(px(40.))
+        .px(px(24.))
+        .capture_key_down(
+            cx.listener(move |w, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "tab" {
+                    cx.stop_propagation();
+                    if ev.keystroke.modifiers.shift {
+                        window.focus_prev(cx)
+                    } else {
+                        window.focus_next(cx)
+                    }
+                }
+                if ev.keystroke.key == "escape" {
+                    cx.stop_propagation();
+                    w.close_tab(cx)
+                }
+            }),
+        )
+}
+
+impl Workspace {
+    pub(crate) fn new_secret(&mut self, cx: &mut Context<Self>) {
+        if self.vault.read(cx).config.lock_after_ms.is_none() {
+            return;
+        }
+        if self.secrets.form.is_none() {
+            self.load_check(true, cx);
+        }
+        self.layout.open(NEW);
+        self.layout.keep(self.layout.focused, NEW);
+        self.focus_note = true;
+        self.layout_changed(cx);
+    }
+
+    pub(in crate::workspace) fn secret_open(&self, v: &PaneView) -> bool {
+        v.tabs
+            .get(v.active)
+            .is_some_and(|path| self.secrets.open.contains_key(&(v.id, path.clone())))
+    }
+
+    pub(super) fn locked_page(
+        &self,
+        key: EdKey,
+        v: &PaneView,
+        p: Palette,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let prompt = &self.secrets.prompts[&key];
+        let input = prompt.input.clone();
+        let busy = matches!(prompt.state, PromptState::Opening);
+        let (error, clue) = match &prompt.state {
+            PromptState::WrongPassword(Some(hint)) => {
+                (Some("That is not the password."), Some(hint.clone()))
+            }
+            PromptState::WrongPassword(None) => {
+                (Some("That is not the password. Try again."), None)
+            }
+            PromptState::Failed(msg) => (Some(*msg), None),
+            PromptState::Saving => (Some("Wait for the note to save first."), None),
+            _ => (None, None),
+        };
+        let note = history_view::note_path_of(&key.1);
+        let restoring = note.is_some();
+        let subtitle = if restoring {
+            "Enter the password for this version."
+        } else if matches!(prompt.state, PromptState::MainRejected) {
+            "Your main password does not open this note."
+        } else if matches!(v.body, Some(NoteBody::Gone)) {
+            "rnote cannot open this file."
+        } else {
+            "This note is locked."
+        };
+        let me = cx.weak_entity();
+        let body = v_flex()
+            .w_full()
+            .max_w(px(292.))
+            .flex_none()
+            .child(heading(
+                sidebar::tree::title(note.unwrap_or(&key.1)).into(),
+                p,
+            ))
+            .child(sub(subtitle, p))
+            .child(field(&input, true, None, p, window, cx))
+            .when_some(error, |d, msg| {
+                d.child(
+                    div()
+                        .mt(px(7.))
+                        .text_size(px(12.))
+                        .text_color(fill(p.rule))
+                        .child(msg),
+                )
+            })
+            .when_some(clue, |d, h| {
+                d.child(
+                    div()
+                        .mt(px(6.))
+                        .text_size(px(12.))
+                        .text_color(fill(p.muted))
+                        .child(format!("Hint: {h}")),
+                )
+            })
+            .child(h_flex().mt(px(18.)).child(button(
+                if busy {
+                    "Opening..."
+                } else if restoring {
+                    "Restore"
+                } else {
+                    "Unlock"
+                },
+                p,
+                !busy,
+                move |win, cx| {
+                    let pass = input.read(cx).value().to_string();
+                    me.update(cx, |w, cx| {
+                        w.unlock(key.clone(), pass.into(), false, win, cx)
+                    })
+                    .ok();
+                },
+            )));
+        column(v.id, true, p, cx).child(body).into_any_element()
+    }
+
+    pub(in crate::workspace) fn creation_page(
+        &mut self,
+        v: &PaneView,
+        p: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if self.vault.read(cx).config.lock_after_ms.is_none() {
+            self.secrets.form = None;
+            return div().child("Secret notes are off.").into_any_element();
+        }
+        self.start_idle(cx);
+        let vault = self.vault.read(cx);
+        let main = vault.secrets.main.is_some();
+        if self.secrets.form.is_none() {
+            let Some(check) = self.secrets.setup_check.take() else {
+                if self.secrets.checking.is_none() {
+                    self.load_check(true, cx);
+                }
+                return div().into_any_element();
+            };
+            let setup = check.as_deref().is_none_or(|s| {
+                !s.trim_start()
+                    .starts_with("-----BEGIN AGE ENCRYPTED FILE-----")
+                    || !s.trim_end().ends_with("-----END AGE ENCRYPTED FILE-----")
+            });
+            let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
+            let pass = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder(if setup || main {
+                        "4 random words are strong"
+                    } else {
+                        "Main password"
+                    })
+            });
+            let again = cx.new(|cx| InputState::new(window, cx).masked(true));
+            let hint = cx
+                .new(|cx| InputState::new(window, cx).placeholder("Something only you understand"));
+            let events = [&name, &pass, &again, &hint]
+                .into_iter()
+                .map(|i| {
+                    cx.subscribe_in(i, window, |w, input, ev: &InputEvent, _, cx| {
+                        if matches!(ev, InputEvent::Change)
+                            && let Some(f) = &mut w.secrets.form
+                            && *input == f.pass
+                        {
+                            f.score = score(&input.read(cx).value());
+                        }
+                        if matches!(ev, InputEvent::PressEnter { .. }) {
+                            w.create_secret(cx)
+                        }
+                        cx.notify();
+                    })
+                })
+                .collect();
+            self.secrets.form = Some(Form {
+                setup,
+                score: zxcvbn::Score::Zero,
+                check,
+                hint,
+                hint_open: false,
+                own: false,
+                name,
+                pass,
+                again,
+                busy: false,
+                error: None,
+                _events: events,
+            });
+        }
+        let form = self.secrets.form.as_ref().unwrap();
+        if v.focused && self.focus_note {
+            form.name.update(cx, |i, cx| i.focus(window, cx));
+            self.focus_note = false;
+        }
+        let name = form.name.read(cx).value();
+        let mut body = v_flex()
+            .flex_none()
+            .w_full()
+            .max_w(px(392.))
+            .child(
+                bare(&form.name, 30.)
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(fill(p.ink)),
+            )
+            .child(sub(
+                if form.setup {
+                    "Choose one password for all your secret notes."
+                } else {
+                    "Only the name stays visible."
+                },
+                p,
+            ));
+        if !form.setup {
+            for (own, title, help) in [
+                (
+                    false,
+                    "Use my main password",
+                    "Opens together with your other secret notes",
+                ),
+                (
+                    true,
+                    "Give this note its own password",
+                    "Your main password will not open it",
+                ),
+            ] {
+                let selected = own == form.own;
+                let row = h_flex()
+                    .items_start()
+                    .py(px(7.))
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .mt(px(2.))
+                            .size(px(14.))
+                            .rounded_full()
+                            .border(px(if selected { 4.5 } else { 1.4 }))
+                            .border_color(if selected {
+                                fill(p.ink)
+                            } else {
+                                tint(p.ink, 0.4)
+                            }),
+                    )
+                    .child(
+                        v_flex()
+                            .child(
+                                div()
+                                    .text_color(fill(p.ink))
+                                    .text_size(px(13.))
+                                    .child(title),
+                            )
+                            .child(help),
+                    );
+                let me = cx.weak_entity();
+                body = body.child(action(
+                    if own { "own" } else { "main" },
+                    p,
+                    row,
+                    move |window, cx| {
+                        me.update(cx, |w, cx| {
+                            if let Some(f) = &mut w.secrets.form {
+                                f.own = own;
+                                f.pass.update(cx, |i, cx| {
+                                    i.set_placeholder(
+                                        if own {
+                                            "4 random words are strong"
+                                        } else {
+                                            "Main password"
+                                        },
+                                        window,
+                                        cx,
+                                    )
+                                });
+                                cx.notify()
+                            }
+                        })
+                        .ok();
+                    },
+                ));
+            }
+            body = body.child(div().h(px(20.)));
+        }
+        let pair = form.setup || form.own;
+        if pair || !main {
+            body = body
+                .child(label(if form.own {
+                    "Password for this note"
+                } else if form.setup {
+                    "Password"
+                } else {
+                    "Main password"
+                }))
+                .child(field(
+                    &form.pass,
+                    true,
+                    pair.then(|| form.again.clone()),
+                    p,
+                    window,
+                    cx,
+                ));
+            if pair {
+                let pass = form.pass.read(cx).value();
+                let again = form.again.read(cx).value();
+                let dark = p.paper.0 < 0x808080;
+                let ok = crate::theme::Color(if dark { 0x7cc79a } else { 0x2f7d4f });
+                let mid = crate::theme::Color(if dark { 0xd9b45b } else { 0x9a6b00 });
+                let (msg, color) = if pass.is_empty() {
+                    (
+                        if form.own {
+                            "Nobody can reset it"
+                        } else {
+                            "At least as strong as 4 random words"
+                        },
+                        p.muted,
+                    )
+                } else if form.score == zxcvbn::Score::Four {
+                    ("Strong", ok)
+                } else if form.score == zxcvbn::Score::Three {
+                    ("Almost. Add one more word", mid)
+                } else {
+                    ("Easy to guess. Add more words", p.rule)
+                };
+                let same = if again.is_empty() {
+                    ""
+                } else if again != pass {
+                    "Not the same yet"
+                } else if form.score == zxcvbn::Score::Four {
+                    "Same"
+                } else {
+                    ""
+                };
+                let me = cx.weak_entity();
+                body = body
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .mt(px(7.))
+                            .mb(px(18.))
+                            .text_size(px(12.))
+                            .text_color(fill(color))
+                            .child(msg)
+                            .child(action("suggest", p, "Suggest one", move |window, cx| {
+                                me.update(cx, |w, cx| {
+                                    if let Some(f) = &mut w.secrets.form {
+                                        f.hint.update(cx, |i, cx| i.set_value("", window, cx));
+                                        let pass = suggest();
+                                        f.score = score(&pass);
+                                        f.pass.update(cx, |i, cx| {
+                                            i.set_value(pass, window, cx);
+                                            i.set_masked(false, window, cx)
+                                        });
+                                        f.again.update(cx, |i, cx| {
+                                            i.set_value("", window, cx);
+                                            i.set_masked(false, window, cx);
+                                            i.focus(window, cx)
+                                        });
+                                        cx.notify();
+                                    }
+                                })
+                                .ok();
+                            })),
+                    )
+                    .child(label("Again"))
+                    .child(field(&form.again, false, None, p, window, cx))
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .mt(px(7.))
+                            .min_h(px(17.))
+                            .text_size(px(12.))
+                            .text_color(fill(if pass == again { ok } else { p.muted }))
+                            .child(same)
+                            .when(!form.hint_open, |d| {
+                                let me = cx.weak_entity();
+                                d.child(action("add-hint", p, "Add a hint", move |window, cx| {
+                                    me.update(cx, |w, cx| {
+                                        if let Some(f) = &mut w.secrets.form {
+                                            f.hint_open = true;
+                                            f.hint.update(cx, |i, cx| i.focus(window, cx));
+                                            cx.notify();
+                                        }
+                                    })
+                                    .ok();
+                                }))
+                            }),
+                    );
+                if form.hint_open {
+                    let text = form.hint.read(cx).value();
+                    let valid = valid_hint(&pass, &text);
+                    body = body
+                        .child(div().h(px(18.)))
+                        .child(label("Hint"))
+                        .child(field(&form.hint, false, None, p, window, cx))
+                        .child(
+                            div()
+                                .mt(px(7.))
+                                .text_size(px(12.))
+                                .text_color(fill(if valid { p.muted } else { p.rule }))
+                                .child(if valid {
+                                    "Not secret. Anyone who has your notes can read it."
+                                } else if text.chars().count() > 100 {
+                                    "Use at most 100 characters."
+                                } else {
+                                    "This gives away a part of your password. Change the hint."
+                                }),
+                        );
+                }
+            }
+            body = body.child(div().h(px(22.)));
+        }
+        if form.setup {
+            let visible = if name.is_empty() {
+                "The name stays visible.".into()
+            } else {
+                format!("The name \"{name}\" stays visible.")
+            };
+            let first = "Nobody can reset it.";
+            let warning = format!(
+                "{first} If you lose the password, your secret notes are gone, so keep it in your password manager. {visible}"
+            );
+            let emphasis = gpui_kit::HighlightStyle {
+                color: Some(fill(p.ink)),
+                font_weight: Some(MEDIUM),
+                ..Default::default()
+            };
+            body = body.child(
+                div()
+                    .border_t_1()
+                    .border_color(fill(p.hairline))
+                    .pt(px(14.))
+                    .mb(px(18.))
+                    .line_height(px(20.))
+                    .text_color(fill(p.muted))
+                    .child(
+                        gpui_kit::StyledText::new(warning)
+                            .with_highlights([(0..first.len(), emphasis)]),
+                    ),
+            );
+            if self
+                .vault
+                .read(cx)
+                .files
+                .iter()
+                .any(rnote_core::is_sealed_path)
+            {
+                body = body.child(
+                    div()
+                        .mb(px(18.))
+                        .text_color(fill(p.rule))
+                        .child("Existing secret notes still need their original passwords."),
+                );
+            }
+        }
+        let me = cx.weak_entity();
+        let cancel = me.clone();
+        body = body
+            .when_some(form.error, |d, msg| {
+                d.child(div().text_color(fill(p.rule)).mb(px(12.)).child(msg))
+            })
+            .child(
+                h_flex()
+                    .gap(px(16.))
+                    .child(button(
+                        if form.busy {
+                            "Creating..."
+                        } else {
+                            "Create secret note"
+                        },
+                        p,
+                        form.ready(main, cx),
+                        move |_, cx| {
+                            me.update(cx, |w, cx| w.create_secret(cx)).ok();
+                        },
+                    ))
+                    .child(action("cancel", p, "Cancel", move |_, cx| {
+                        cancel.update(cx, |w, cx| w.close_tab(cx)).ok();
+                    })),
+            );
+        column(v.id, false, p, cx).child(body).into_any_element()
+    }
+}
+
+fn score(pass: &str) -> zxcvbn::Score {
+    zxcvbn::zxcvbn(pass, &[]).score()
+}
+
+fn suggest() -> String {
+    use rand::TryRngCore;
+    let words = bip39::Language::English.word_list();
+    let mut bytes = [0; 10];
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut bytes)
+        .expect("System randomness unavailable");
+    bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| words[usize::from(u16::from_le_bytes(*b)) % words.len()])
+        .collect::<Vec<_>>()
+        .join("-")
+}

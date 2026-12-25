@@ -21,6 +21,7 @@ mod paths;
 mod pdf_view;
 mod peek;
 mod rules_check;
+pub mod secret;
 mod shell;
 mod shot;
 mod sidebar;
@@ -412,7 +413,7 @@ fn main() -> ExitCode {
             gpui_kit::init(cx);
             fonts::register(cx);
             let saved = Saved::load();
-            actions::set_menus(&saved.app, cx);
+            actions::set_menus(&saved.app, false, cx);
             cx.set_global(saved);
             cx.set_global(EngineHandle(engine.clone()));
             theme::install(cx);

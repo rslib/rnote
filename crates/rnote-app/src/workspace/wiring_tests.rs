@@ -29,15 +29,15 @@ use crate::theme::{Color, Look, Palette};
 use crate::vault::text_hash;
 use rnote_client::proto::{BibProblem, PaperRow, PapersReply};
 
-struct Dir {
-    vault: Entity<Vault>,
-    root: PathBuf,
-    w: WindowHandle<Shell>,
-    ws: Entity<Workspace>,
+pub(super) struct Dir {
+    pub(super) vault: Entity<Vault>,
+    pub(super) root: PathBuf,
+    pub(super) w: WindowHandle<Shell>,
+    pub(super) ws: Entity<Workspace>,
 }
 
 /// A window on a new vault folder whose loaded notes are `notes`, sorted by path.
-fn dir_vault(notes: &[(&str, &str)], cx: &mut TestAppContext) -> Dir {
+pub(super) fn dir_vault(notes: &[(&str, &str)], cx: &mut TestAppContext) -> Dir {
     let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
     let path = root.to_str().unwrap().to_string();
     let (vault, _) = setup_at(&path, cx);
@@ -2224,7 +2224,7 @@ fn a_config_block_node_of_a_board_draws_and_its_row_opens_a_note(cx: &mut TestAp
 }
 
 /// Draws frames until `done`: the extension runtime answers from its own thread.
-fn wait(
+pub(super) fn wait(
     d: &Dir,
     cx: &mut TestAppContext,
     what: &str,
@@ -3289,7 +3289,11 @@ fn extension_var_and_attachments_dir_resolve_from_runtime(cx: &mut TestAppContex
 /// An engine that reads and writes the files of `root` and names `pdf` as the PDF of every
 /// paper. A read of a path with `raced` in it changes the file after it. Gives the count of
 /// the calls that it refused as unknown, such as `backlinks`.
-fn fake_engine(d: &Dir, pdf: Option<PathBuf>, cx: &mut TestAppContext) -> Arc<AtomicUsize> {
+pub(super) fn fake_engine(
+    d: &Dir,
+    pdf: Option<PathBuf>,
+    cx: &mut TestAppContext,
+) -> Arc<AtomicUsize> {
     let refused = Arc::new(AtomicUsize::new(0));
     let count = refused.clone();
     use std::io::{BufRead, Write};
@@ -3327,6 +3331,10 @@ fn fake_engine(d: &Dir, pdf: Option<PathBuf>, cx: &mut TestAppContext) -> Arc<At
                     written(arg("text"))
                 }
                 "write" => fail("conflict"),
+                "rename" => {
+                    std::fs::rename(root.join(arg("from")), root.join(arg("to"))).unwrap();
+                    Ok(json!({"group": 1, "updated": []}))
+                }
                 "paper_pdf" => Ok(json!({"path": pdf})),
                 // The backlinks of a note fail, for the test of that case.
                 "backlinks" if !arg("path").ends_with(".md") => {
@@ -4400,4 +4408,99 @@ fn the_checks_of_the_config_tell_the_owner_what_is_wrong(cx: &mut TestAppContext
         rest(cx);
         said(cx).is_empty()
     });
+}
+
+#[gpui_kit::test]
+fn secret_typing_and_lock_send_only_armor_with_the_original_password(cx: &mut TestAppContext) {
+    let path = "Diary.md.enc";
+    let d = dir_vault(&[], cx);
+    let pass = rnote_seal::SecretString::from("first");
+    let armor = crate::secret::seal("Body", &pass).unwrap();
+    let file = d.root.join(path);
+    std::fs::write(&file, &armor).unwrap();
+    let hash = text_hash(&armor);
+    d.vault.update(cx, |v, _| {
+        v.notes.insert(
+            path.into(),
+            NoteBody::Sealed(armor.into(), hash.clone().into()),
+        );
+    });
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| w.open_note(path, cx));
+    draw(d.w, cx);
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    vcx.simulate_input("first");
+    vcx.simulate_keystrokes("enter");
+    draw(d.w, cx);
+    crate::secret::MainPassword::setup(&d.root, "other".into()).unwrap();
+    VisualTestContext::from_window(d.w.into(), cx).simulate_input("Typed ");
+    assert!(d.ws.read_with(cx, |w, cx| w.has_drafts(cx)));
+    d.ws.update(cx, |w, cx| w.flush_all(cx));
+    wait(&d, cx, "secret save", |cx| {
+        d.ws.read_with(cx, |w, cx| !w.has_drafts(cx))
+    });
+    let written = std::fs::read_to_string(&file).unwrap();
+    assert!(text_hash(&written) != hash);
+    d.vault.read_with(cx,|v,_|{
+        assert!(matches!(v.notes.get(path),Some(NoteBody::Sealed(t,h)) if **t==written && **h==text_hash(&written)));
+    });
+    assert!(rnote_seal::open(&written, &pass).is_ok_and(|t| *t == "Typed Body"));
+    assert!(d.vault.read_with(cx, |v, _| v.carets.is_empty()));
+}
+
+#[gpui_kit::test]
+fn restore_secret_requires_the_old_password_and_writes_fresh_armor(cx: &mut TestAppContext) {
+    let path = "Diary.md.enc";
+    let d = dir_vault(&[], cx);
+    let file = d.root.join(path);
+    let old = crate::secret::seal("old", &"before".into()).unwrap();
+    let now = crate::secret::seal("current", &"after".into()).unwrap();
+    std::fs::write(&file, &now).unwrap();
+    d.vault.update(cx, |v, _| v.took_save(path, now.clone()));
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| {
+        w.open_history(path, None, cx);
+        w.ask_restore(w.layout.focused, path, old.clone().into(), cx);
+    });
+    draw(d.w, cx);
+    for pass in ["after", "before"] {
+        let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+        vcx.simulate_keystrokes("secondary-a");
+        vcx.simulate_input(pass);
+        vcx.simulate_keystrokes("enter");
+        draw(d.w, cx);
+        if pass == "after" {
+            assert!(std::fs::read_to_string(&file).unwrap() == now)
+        }
+    }
+    wait(&d, cx, "restored secret", |_| {
+        std::fs::read_to_string(&file).is_ok_and(|s| s != now && !s.is_empty())
+    });
+    let written = std::fs::read_to_string(file).unwrap();
+    assert!(
+        written != old && rnote_seal::open(&written, &"before".into()).is_ok_and(|s| *s == "old")
+    );
+}
+
+#[gpui_kit::test]
+fn secret_setup_by_keyboard_creates_and_opens_the_note(cx: &mut TestAppContext) {
+    let d = dir_vault(&[], cx);
+    fake_engine(&d, None, cx);
+    d.vault
+        .update(cx, |v, _| v.config.lock_after_ms = Some(300000));
+    d.ws.update(cx, |w, cx| w.new_secret(cx));
+    draw(d.w, cx);
+    let pass = "cedar-orbit-biscuit-meadow";
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    vcx.simulate_input("Diary");
+    vcx.simulate_keystrokes("tab");
+    vcx.simulate_input(pass);
+    vcx.simulate_keystrokes("tab tab tab");
+    vcx.simulate_input(pass);
+    vcx.simulate_keystrokes("enter");
+    wait(&d, cx, "created secret", |cx| {
+        d.ws.read_with(cx, |w, _| w.is_unlocked("Diary.md.enc"))
+    });
+    let written = std::fs::read_to_string(d.root.join("Diary.md.enc")).unwrap();
+    assert!(rnote_seal::open(&written, &pass.into()).is_ok_and(|t| t.is_empty()));
 }

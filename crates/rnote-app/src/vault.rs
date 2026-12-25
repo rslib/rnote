@@ -247,7 +247,7 @@ impl Holds {
     }
 
     fn holds(&self, path: &str) -> bool {
-        self.0.iter().any(|p| p == path)
+        self.0.iter().any(|p| rnote_core::is_at_or_in(path, p))
     }
 }
 
@@ -536,6 +536,7 @@ pub enum NoteBody {
     Loading,
     /// The text and its hash on disk.
     Text(SharedString, SharedString),
+    Sealed(SharedString, SharedString),
     /// The note holds bytes that are not valid UTF-8: shown read-only, never saved.
     Lossy(SharedString),
     Gone,
@@ -563,6 +564,8 @@ struct RenameUndo {
 }
 
 pub struct Vault {
+    pub(crate) secrets: crate::workspace::Session,
+    hint_job: Option<Task<()>>,
     /// The vault's real folder path, with links resolved.
     pub path: String,
     /// The engine's name for the vault, once it has opened it.
@@ -741,6 +744,8 @@ impl Vault {
             .unwrap_or_default();
         let files = saved.tree.trees.get(&path).cloned().unwrap_or_default();
         let mut v = Vault {
+            secrets: Default::default(),
+            hint_job: None,
             path,
             name: None,
             files,
@@ -900,6 +905,9 @@ impl Vault {
             .is_some_and(|w| w.entity_id() == id);
         self.windows
             .retain(|w| w.entity_id() != id && w.upgrade().is_some());
+        if self.windows.is_empty() {
+            self.secrets = Default::default();
+        }
         main.then(|| self.windows.first().cloned()).flatten()
     }
 
@@ -1623,6 +1631,16 @@ impl Vault {
             return;
         };
         let body = match r {
+            Ok(n) if rnote_core::is_sealed_path(path) => {
+                if to_editors {
+                    cx.emit(VaultEvent::Disk {
+                        path: path.to_string(),
+                        text: n.text.clone(),
+                        hash: n.hash.clone(),
+                    });
+                }
+                NoteBody::Sealed(n.text.into(), n.hash.into())
+            }
             Ok(n) => {
                 let (body, text) = read_body(n);
                 if to_editors && let Some((text, hash)) = text {
@@ -1646,6 +1664,9 @@ impl Vault {
     /// Reads `path` for a link card. The note leaves the loaded notes once
     /// `PEEK_KEEP` newer cards read theirs, unless a window shows it by then.
     pub fn peek_note(&mut self, path: &str, cx: &mut Context<Self>) {
+        if rnote_core::is_sealed_path(path) {
+            return;
+        }
         if let Some(i) = self.peeked.iter().position(|p| p == path) {
             self.peeked.remove(i);
         } else if self.notes.contains_key(path) {
@@ -1709,6 +1730,12 @@ impl Vault {
         let hash = text_hash(&text);
         self.peeked.retain(|p| p != path);
         let (text, hash): (SharedString, SharedString) = (text.into(), hash.into());
+        if rnote_core::is_sealed_path(path) {
+            self.notes
+                .insert(path.to_string(), NoteBody::Sealed(text, hash));
+            self.content_rev += 1;
+            return;
+        }
         self.texts.keep(&hash, &text);
         self.notes
             .insert(path.to_string(), NoteBody::Text(text, hash));
@@ -1800,6 +1827,19 @@ impl Vault {
         });
         cx.spawn(async move |this, cx| {
             let r = create.await;
+            if r.is_ok() && rnote_core::is_sealed_path(&path) {
+                let read = this
+                    .update(cx, |v, _| v.call::<Read>(Op::Read { path: path.clone() }))
+                    .ok()?;
+                if !read.await.is_ok_and(|n| n.text == text) {
+                    this.update(cx, |v, cx| {
+                        v.refresh_tree(cx);
+                        v.fail("The note was created but could not be verified.".into(), cx);
+                    })
+                    .ok();
+                    return None;
+                }
+            }
             this.update(cx, |v, cx| match r {
                 Ok(w) => {
                     let listed = !rnote_pdf::is_highlights_sidecar(&path);
@@ -1808,8 +1848,12 @@ impl Vault {
                         v.tree_rev += 1;
                     }
                     let hash = w.hash.unwrap_or_default();
-                    v.notes
-                        .insert(path.clone(), NoteBody::Text(text.into(), hash.into()));
+                    let body = if rnote_core::is_sealed_path(&path) {
+                        NoteBody::Sealed(text.into(), hash.into())
+                    } else {
+                        NoteBody::Text(text.into(), hash.into())
+                    };
+                    v.notes.insert(path.clone(), body);
                     v.content_rev += 1;
                     v.refresh_tree(cx);
                     Some(path)
@@ -1887,19 +1931,34 @@ impl Vault {
         .detach();
     }
 
-    /// Follows a move in the loaded notes and the tree, and tells the windows. A read
-    /// of the old path is dropped; with `read` an open note is read at the new path.
-    fn moved(&mut self, from: &str, to: &str, read: bool, cx: &mut Context<Self>) {
-        cx.emit(VaultEvent::Path(PathChange::Moved(
-            from.to_string(),
-            to.to_string(),
-        )));
+    /// Moves or drops the password and the hint of `from`, or of the notes in it.
+    fn follow_secret(&mut self, from: &str, change: &PathChange, cx: &mut Context<Self>) {
+        if rnote_core::strip_md(from) != from {
+            return;
+        }
+        self.secrets.follow(change);
+        let (root, change) = (std::path::PathBuf::from(&self.path), change.clone());
+        let sealed = rnote_core::is_sealed_path(from);
+        let before = self.hint_job.take();
+        self.hint_job = Some(cx.spawn(async move |this, cx| {
+            if let Some(job) = before {
+                job.await;
+            }
+            let moved = cx
+                .background_executor()
+                .spawn(async move { crate::secret::follow_hints(&root, &change) })
+                .await;
+            if moved.is_err() && sealed {
+                this.update(cx, |v, cx| {
+                    v.set_notice("Could not update the password hint.".into(), cx)
+                })
+                .ok();
+            }
+        }));
+    }
+
+    fn move_loaded(&mut self, from: &str, to: &str, read: bool, cx: &mut Context<Self>) {
         self.reads.forget(from);
-        self.state.last_note = self
-            .state
-            .last_note
-            .take()
-            .map(|l| if l == from { to.to_string() } else { l });
         // A move of a note that is not loaded over a card's note leaves that entry.
         if let Some(b) = self.notes.remove(from) {
             self.notes.insert(to.to_string(), b);
@@ -1912,6 +1971,33 @@ impl Vault {
         if let Some(w) = self.writers.remove(from) {
             self.writers.insert(to.to_string(), w);
         }
+        if read && self.notes.contains_key(to) {
+            self.read_note(to, true, cx);
+        }
+    }
+
+    /// Follows a move in the loaded notes and the tree, and tells the windows. A read
+    /// of the old path is dropped; with `read` an open note is read at the new path.
+    fn moved(&mut self, from: &str, to: &str, read: bool, cx: &mut Context<Self>) {
+        let change = PathChange::Moved(from.to_string(), to.to_string());
+        self.follow_secret(from, &change, cx);
+        cx.emit(VaultEvent::Path(change));
+        if let Some(last) = &mut self.state.last_note
+            && let Some(next) = renamed(last, from, to)
+        {
+            *last = next;
+        }
+        if !self.notes.contains_key(from) {
+            let children: Vec<_> = self
+                .notes
+                .keys()
+                .filter_map(|p| renamed(p, from, to).map(|new| (p.clone(), new)))
+                .collect();
+            for (old, new) in children {
+                self.move_loaded(&old, &new, read, cx);
+            }
+        }
+        self.move_loaded(from, to, read, cx);
         for e in &mut self.agent_edits {
             if let Some(n) = renamed(&e.path, from, to) {
                 e.path = n;
@@ -1921,9 +2007,6 @@ impl Vault {
         if let Some(files) = self.files.with_renamed(from, to) {
             self.files = Arc::new(files);
             self.tree_rev += 1;
-        }
-        if read && self.notes.contains_key(to) {
-            self.read_note(to, true, cx);
         }
         self.persist(cx);
         self.refresh_tree(cx);
@@ -1943,7 +2026,7 @@ impl Vault {
     /// `None` when it cannot be read.
     pub fn hash_of(&self, path: &str) -> impl Future<Output = Option<String>> + use<> {
         let known = match self.notes.get(path) {
-            Some(NoteBody::Text(_, h)) => Some(h.to_string()),
+            Some(NoteBody::Text(_, h) | NoteBody::Sealed(_, h)) => Some(h.to_string()),
             _ => None,
         };
         let read = known.is_none().then(|| {
@@ -1993,7 +2076,9 @@ impl Vault {
     /// Drops a deleted note from the loaded notes and the tree, and tells the windows.
     /// Its editors go with their tabs; one with unsaved edits keeps them.
     fn forget(&mut self, path: &str, cx: &mut Context<Self>) {
-        cx.emit(VaultEvent::Path(PathChange::Deleted(path.to_string())));
+        let change = PathChange::Deleted(path.to_string());
+        self.follow_secret(path, &change, cx);
+        cx.emit(VaultEvent::Path(change));
         self.reads.forget(path);
         self.notes.remove(path);
         self.content_rev += 1;
@@ -2689,7 +2774,7 @@ fn next_page(page: &[ChangeRecord], limit: usize) -> Option<i64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn key(k: &str) -> PropStep {
@@ -2805,7 +2890,11 @@ mod tests {
         assert!(play.is_empty(), "history ended at the cursor");
     }
 
-    fn change(seq: i64, kind: &str, path: &str, path2: Option<&str>) -> ChangeRecord {
+    pub(crate) fn sync(v: &mut Vault) {
+        (v.live, v.synced, v.start) = (true, true, Baseline::Known(0));
+    }
+
+    pub(crate) fn change(seq: i64, kind: &str, path: &str, path2: Option<&str>) -> ChangeRecord {
         ChangeRecord {
             kind: kind.into(),
             path: path.into(),
@@ -2974,6 +3063,8 @@ mod tests {
     #[test]
     fn saves_at_a_renamed_path_wait_for_its_stream_record() {
         let mut h = Holds::default();
+        h.hold("Work");
+        assert!(h.holds("Work/A.md") && !h.holds("Worker/A.md"));
         h.hold("A.md");
         assert!(h.holds("A.md") && !h.holds("B.md"));
         h.record(&change(1, "write", "A.md", None));

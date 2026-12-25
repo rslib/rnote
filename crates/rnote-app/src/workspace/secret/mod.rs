@@ -1,0 +1,718 @@
+mod idle;
+mod page;
+pub(super) const NEW: &str = "@secret/New secret note";
+#[cfg(target_os = "macos")]
+mod mac;
+mod save;
+use super::*;
+use crate::secret::{MainPassword, seal, serial};
+use rnote_seal::{ExposeSecret, SecretString};
+#[cfg(test)]
+use std::path::Path;
+
+#[cfg(test)]
+mod tests;
+
+#[derive(Default)]
+pub(super) struct Keys {
+    restore: Option<(EdKey, SharedString)>,
+    form: Option<page::Form>,
+    checking: Option<Task<()>>,
+    setup_check: Option<Option<String>>,
+    prompts: HashMap<EdKey, Prompt>,
+    open: HashMap<EdKey, Open>,
+    finishing: HashMap<EntityId, (String, Open)>,
+    pending: HashMap<EntityId, Draft>,
+}
+
+#[derive(Default)]
+pub(crate) struct Session {
+    idle: Option<idle::Idle>,
+    lifetime: Rc<()>,
+    main: Option<MainPassword>,
+    own: HashMap<String, SecretString>,
+}
+
+impl Keys {
+    pub(super) fn view(&self, key: &EdKey) -> Option<Entity<EditorView>> {
+        self.open.get(key).map(|note| note.view.clone())
+    }
+
+    pub(super) fn is_late(&self, key: &EdKey) -> bool {
+        self.open.get(key).is_some_and(|note| note.late)
+    }
+
+    pub(super) fn forget_hover(&self, cx: &mut App) {
+        for note in self.open.values() {
+            note.view.update(cx, |e, _| e.forget_hover());
+        }
+    }
+}
+
+impl Session {
+    pub(crate) fn follow(&mut self, change: &PathChange) {
+        for (path, password) in std::mem::take(&mut self.own) {
+            if let Some(next) = crate::vault::followed(&path, std::slice::from_ref(change)) {
+                self.own.insert(next, password);
+            }
+        }
+    }
+
+    fn check_main(&mut self, check: Option<&str>) {
+        if self
+            .main
+            .as_ref()
+            .is_some_and(|m| Some(m.check.as_str()) != check)
+        {
+            self.main = None;
+        }
+    }
+
+    fn password(&self, path: &str) -> Option<SecretString> {
+        self.own
+            .get(path)
+            .cloned()
+            .or_else(|| self.main.as_ref().map(|m| m.password.clone()))
+    }
+
+    /// Forgets the own password of `path` if it is still `failed`: another window may hold a newer one.
+    fn forget_own(&mut self, path: &str, failed: &SecretString) {
+        let same = |p: &SecretString| p.expose_secret() == failed.expose_secret();
+        if self.own.get(path).is_some_and(same) {
+            self.own.remove(path);
+        }
+    }
+
+    fn lock(&mut self) {
+        *self = Self::default();
+    }
+}
+
+impl Vault {
+    fn remember_password(
+        &mut self,
+        path: String,
+        password: SecretString,
+        check: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(main) = &self.secrets.main {
+            if main.password.expose_secret() != password.expose_secret() {
+                self.secrets.own.insert(path, password);
+                cx.refresh_windows();
+            }
+            return;
+        }
+        self.secrets.own.insert(path, password.clone());
+        cx.refresh_windows();
+        let Some(check) = check else { return };
+        let lifetime = Rc::downgrade(&self.secrets.lifetime);
+        let root = PathBuf::from(&self.path);
+        cx.spawn(async move |this, cx| {
+            let main = cx
+                .background_executor()
+                .spawn(async move {
+                    let main = MainPassword::checked(check, password).ok()?;
+                    (crate::secret::read_check(&root).as_ref() == Some(&main.check)).then_some(main)
+                })
+                .await;
+            if let Some(main) = main
+                && lifetime.upgrade().is_some()
+            {
+                this.update(cx, |v, cx| {
+                    v.secrets
+                        .own
+                        .retain(|_, pass| pass.expose_secret() != main.password.expose_secret());
+                    v.secrets.main = Some(main);
+                    cx.refresh_windows();
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+}
+
+enum PromptState {
+    Locked,
+    Opening,
+    Saving,
+    MainRejected,
+    WrongPassword(Option<String>),
+    Failed(&'static str),
+}
+
+struct Prompt {
+    input: Entity<InputState>,
+    _submit: Subscription,
+    state: PromptState,
+}
+
+struct Open {
+    images: Entity<gpui_kit::RetainAllImageCache>,
+    _events: [Subscription; 2],
+    late: bool,
+    recovering: bool,
+    view: Entity<EditorView>,
+    password: SecretString,
+}
+
+impl Workspace {
+    fn lock(&mut self, cx: &mut Context<Self>) {
+        self.vault.update(cx, |v, _| v.secrets.lock());
+        self.close_secrets(cx);
+    }
+
+    fn close_secrets(&mut self, cx: &mut Context<Self>) {
+        self.drop_peek(cx);
+        self.secrets.form = None;
+        self.secrets.checking = None;
+        self.secrets.setup_check = None;
+        self.secrets.restore = None;
+        self.secrets.prompts.clear();
+        for ((_, path), note) in std::mem::take(&mut self.secrets.open) {
+            self.finish_closed(path, note, cx);
+        }
+        self.focus_note = true;
+        cx.notify();
+    }
+
+    fn finish_closed(&mut self, path: String, note: Open, cx: &mut Context<Self>) {
+        if note.view.read(cx).is_dirty() {
+            let view = note.view.clone();
+            self.secrets
+                .finishing
+                .insert(view.entity_id(), (path, note));
+            view.update(cx, |e, cx| e.flush_secret(cx));
+        }
+    }
+
+    pub(super) fn sweep_secrets(&mut self, cx: &mut Context<Self>) {
+        let open = |(pane, path): &EdKey| {
+            self.layout
+                .pane(*pane)
+                .is_some_and(|p| p.tabs.contains(path))
+        };
+        if !self
+            .layout
+            .panes
+            .iter()
+            .any(|p| p.tabs.iter().any(|t| t == NEW))
+        {
+            self.secrets.form = None;
+            self.secrets.checking = None;
+            self.secrets.setup_check = None;
+        }
+        if self.secrets.restore.as_ref().is_some_and(|(k, _)| !open(k)) {
+            self.secrets.restore = None;
+        }
+        self.secrets.prompts.retain(|k, _| open(k));
+        let closed = self
+            .secrets
+            .open
+            .keys()
+            .filter(|k| !open(k))
+            .cloned()
+            .collect::<Vec<_>>();
+        for key in closed {
+            let Some(note) = self.secrets.open.remove(&key) else {
+                continue;
+            };
+            if let Some(pane) = self.layout.panes.iter().find(|p| {
+                p.tabs.contains(&key.1) && !self.secrets.open.contains_key(&(p.id, key.1.clone()))
+            }) {
+                self.secrets.open.insert((pane.id, key.1), note);
+            } else {
+                self.finish_closed(key.1, note, cx);
+            }
+        }
+    }
+
+    fn unlock(
+        &mut self,
+        key: EdKey,
+        password: SecretString,
+        automatic: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if history_view::is_history_tab(&key.1) {
+            return self.restore_secret(key, password, cx);
+        }
+        let Some(prompt) = self.secrets.prompts.get_mut(&key) else {
+            return;
+        };
+        if self.secrets.finishing.values().any(|(p, _)| *p == key.1) {
+            if !automatic {
+                prompt.state = PromptState::Saving;
+                cx.notify();
+            }
+            return;
+        }
+        if matches!(prompt.state, PromptState::Opening) {
+            return;
+        }
+        let vault = self.vault.read(cx);
+        let Some(NoteBody::Sealed(armor, hash)) = vault.notes.get(&key.1).cloned() else {
+            return;
+        };
+        let root = PathBuf::from(&vault.path);
+        let id = prompt.input.entity_id();
+        prompt.state = PromptState::Opening;
+        let path = key.1.clone();
+        cx.notify();
+        let job = cx.background_executor().spawn(async move {
+            let text = serial(|| rnote_seal::open(&armor, &password));
+            let hint = if !automatic && matches!(text, Err(rnote_seal::Error::WrongPassphrase)) {
+                crate::secret::hint(&root, &path)
+            } else {
+                None
+            };
+            let check = crate::secret::read_check(&root);
+            (text, password, check, hint)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (result, password, check, hint) = job.await;
+            this.update_in(cx, |w, window, cx| {
+                if w.expire_secrets(cx)
+                    || w.secrets
+                        .prompts
+                        .get(&key)
+                        .is_none_or(|p| p.input.entity_id() != id)
+                {
+                    return;
+                }
+                w.vault
+                    .update(cx, |v, _| v.secrets.check_main(check.as_deref()));
+                let is_main = w.vault.read(cx).secrets.main.is_some();
+                if automatic && !is_main && !w.vault.read(cx).secrets.own.contains_key(&key.1) {
+                    w.secrets.prompts.remove(&key);
+                    cx.notify();
+                    return;
+                }
+                let Some(p) = w.secrets.prompts.get_mut(&key) else {
+                    return;
+                };
+                if !w
+                    .layout
+                    .panes
+                    .iter()
+                    .any(|pane| pane.id == key.0 && pane.tabs.contains(&key.1))
+                {
+                    return;
+                }
+                cx.notify();
+                let v = w.vault.read(cx);
+                let disk = v.notes.get(&key.1);
+                if !matches!(disk, Some(NoteBody::Sealed(_,h)) if *h == hash) {
+                    p.state = if automatic {
+                        PromptState::Locked
+                    } else {
+                        PromptState::Failed("The file changed. Try again.")
+                    };
+                    return;
+                }
+                let text = match result {
+                    Ok(t) => t,
+                    Err(err) => {
+                        let tried_main = w.vault.update(cx, |v, _| {
+                            if automatic {
+                                v.secrets.forget_own(&key.1, &password);
+                            }
+                            v.secrets.main.as_ref().is_some_and(|m| {
+                                m.password.expose_secret() == password.expose_secret()
+                            })
+                        });
+                        if automatic {
+                            p.input.update(cx, |i, cx| {
+                                i.set_placeholder("Password for this note", window, cx)
+                            });
+                        }
+                        p.state = if err != rnote_seal::Error::WrongPassphrase {
+                            PromptState::Failed("rnote cannot open this file.")
+                        } else if automatic && tried_main {
+                            PromptState::MainRejected
+                        } else if automatic {
+                            PromptState::Locked
+                        } else {
+                            PromptState::WrongPassword(hint)
+                        };
+                        return;
+                    }
+                };
+                w.secrets.prompts.remove(&key);
+                let style = note_view::editor_style(cx.global::<Look>());
+                let view = cx.new(|cx| {
+                    let mut e = EditorView::new(
+                        &text,
+                        hash.to_string(),
+                        style,
+                        px(crate::style::COLUMN),
+                        window,
+                        cx,
+                    );
+                    e.make_secret();
+                    e
+                });
+                if w.pending_caret
+                    .get(&key.0)
+                    .is_some_and(|(at, _)| *at == key.1)
+                    && let Some((_, caret)) = w.pending_caret.remove(&key.0)
+                {
+                    w.place_caret(&view, &key.1, &caret, cx);
+                }
+                if w.layout.focused == key.0 && w.layout.current() == Some(&key.1) {
+                    w.focus_note = true;
+                }
+                let events = cx.subscribe(&view, move |w, view, ev: &EditorEvent, cx| {
+                    if let Some(path) = w.secrets.path_of(&view) {
+                        w.secret_event(&path, view, ev, cx)
+                    }
+                });
+                let state = cx.observe(&view, |w, view, cx| {
+                    let e = view.read(cx);
+                    let (dirty, late) = (e.is_dirty(), e.is_save_late(cx));
+                    let Some((key, note)) = w.secrets.open.iter_mut().find(|(_, n)| n.view == view)
+                    else {
+                        return;
+                    };
+                    let key = key.clone();
+                    if std::mem::replace(&mut note.late, late) != late {
+                        cx.notify();
+                    }
+                    if dirty && w.is_preview(key.0, &key.1) {
+                        w.keep_tab(key.0, &key.1, cx);
+                    }
+                });
+                w.secrets.open.insert(
+                    key.clone(),
+                    Open {
+                        view,
+                        password: password.clone(),
+                        _events: [events, state],
+                        late: false,
+                        recovering: false,
+                        images: gpui_kit::RetainAllImageCache::new(cx),
+                    },
+                );
+                if !automatic {
+                    w.vault
+                        .update(cx, |v, cx| v.remember_password(key.1, password, check, cx));
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn password_prompt(&mut self, key: &EdKey, window: &mut Window, cx: &mut Context<Self>) {
+        self.secrets.prompts.entry(key.clone()).or_insert_with(|| {
+            let input = cx.new(|cx| {
+                InputState::new(window, cx)
+                    .masked(true)
+                    .placeholder("Password")
+            });
+            let at = key.clone();
+            let submit = cx.subscribe_in(
+                &input,
+                window,
+                move |w, input, ev: &InputEvent, window, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                        let pass = input.read(cx).value().to_string();
+                        w.unlock(at.clone(), pass.into(), false, window, cx);
+                    }
+                },
+            );
+            Prompt {
+                input,
+                _submit: submit,
+                state: PromptState::Locked,
+            }
+        });
+    }
+
+    pub(super) fn secret_page(
+        &mut self,
+        key: EdKey,
+        v: &PaneView,
+        f: &Frame,
+        page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.start_idle(cx);
+        if let Some(note) = self.secrets.open.get(&key) {
+            let view = note.view.clone();
+            let images = note.images.clone();
+            let query = self.query_provider(cx);
+            let (notes, tags) = self.completion_lists(cx);
+            let papers = self.paper_list(cx);
+            let root = PathBuf::from(&self.vault.read(cx).path);
+            let blocks = BlockConfig {
+                config_blocks: self.ext.blocks.config_blocks.clone(),
+                ..Default::default()
+            };
+            view.update(cx, |e, cx| {
+                let title = sidebar::tree::title(&key.1).to_string();
+                let p = f.p;
+                e.set_decor(
+                    Some(Rc::new(move |_, _| {
+                        page::heading(title.clone(), p)
+                            .pt(px(44.))
+                            .pb(px(22.))
+                            .into_any_element()
+                    })),
+                    None,
+                );
+                e.set_completions(notes, tags);
+                e.set_papers(papers);
+                e.set_query_provider(Some(query));
+                e.set_embed_context(Some(root), key.1.clone(), None);
+                e.set_block_config(blocks);
+                e.set_style(f.style.clone(), cx);
+                e.set_wrap_width(px(page.text_w), cx);
+            });
+            if v.focused && self.focus_note {
+                window.focus(&view.focus_handle(cx), cx);
+                self.focus_note = false;
+            }
+            return v_flex()
+                .size_full()
+                .child(
+                    div().flex_1().min_h_0().w_full().child(note_view::render(
+                        &NoteBody::Loading,
+                        f.p,
+                        page,
+                        Some(
+                            gpui_kit::image_cache(images)
+                                .size_full()
+                                .child(view)
+                                .into_any_element(),
+                        ),
+                    )),
+                )
+                .into_any_element();
+        }
+        self.password_prompt(&key, window, cx);
+        if !self.secrets.finishing.values().any(|(p, _)| *p == key.1)
+            && let Some(p) = self.secrets.prompts.get_mut(&key)
+            && matches!(p.state, PromptState::Saving)
+        {
+            p.state = PromptState::Locked;
+        }
+        if matches!(v.body, Some(NoteBody::Sealed(..)))
+            && self.secrets.prompts.get(&key).is_some_and(|p| {
+                (matches!(p.state, PromptState::Locked)
+                    || matches!(p.state, PromptState::MainRejected)
+                        && self.vault.read(cx).secrets.own.contains_key(&key.1))
+                    && p.input.read(cx).value().is_empty()
+            })
+            && let Some(password) = self.vault.read(cx).secrets.password(&key.1)
+        {
+            self.unlock(key.clone(), password, true, window, cx);
+        }
+        let prompt = &self.secrets.prompts[&key];
+        let input = prompt.input.clone();
+        if v.focused && self.focus_note {
+            input.update(cx, |i, cx| i.focus(window, cx));
+            self.focus_note = false;
+        }
+        self.locked_page(key, v, f.p, window, cx)
+    }
+}
+
+pub(crate) fn lock_icon(open: bool, p: Palette) -> gpui_kit::Div {
+    let stroke = fill(p.muted);
+    div()
+        .relative()
+        .flex_none()
+        .size(px(13.))
+        .child(
+            div()
+                .absolute()
+                .left(px(3.5))
+                .top(px(1.))
+                .w(px(6.))
+                .h(px(6.))
+                .border_1()
+                .border_color(stroke)
+                .rounded_t(px(3.)),
+        )
+        .when(open, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left(px(7.))
+                    .top(px(3.5))
+                    .size(px(3.))
+                    .bg(fill(p.paper)),
+            )
+        })
+        .child(
+            div()
+                .absolute()
+                .left(px(2.))
+                .top(px(5.5))
+                .w(px(9.))
+                .h(px(6.))
+                .rounded(px(1.5))
+                .border_1()
+                .border_color(stroke),
+        )
+}
+
+impl Workspace {
+    pub(crate) fn is_unlocked(&self, path: &str) -> bool {
+        self.secrets.open.keys().any(|k| k.1 == path)
+    }
+
+    pub(super) fn rekey_secrets(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        for (path, _) in self.secrets.finishing.values_mut() {
+            if let Some(next) = layout::renamed(path, from, to) {
+                *path = next;
+            }
+        }
+        for ((pane, path), note) in std::mem::take(&mut self.secrets.open) {
+            let next = layout::renamed(&path, from, to).unwrap_or(path);
+            if let Some(old) = self.secrets.open.insert((pane, next.clone()), note) {
+                self.finish_closed(next, old, cx);
+            }
+        }
+    }
+}
+
+impl Workspace {
+    pub(super) fn ask_restore(
+        &mut self,
+        pane: PaneId,
+        note: &str,
+        armor: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        let key = (pane, history_view::history_path(note));
+        self.start_idle(cx);
+        self.secrets.prompts.remove(&key);
+        self.secrets.restore = Some((key, armor));
+        self.focus_note = true;
+        cx.notify();
+    }
+
+    pub(super) fn restore_page(
+        &mut self,
+        v: &PaneView,
+        note: &str,
+        p: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let key = (v.id, history_view::history_path(note));
+        self.secrets.restore.as_ref().filter(|(k, _)| k == &key)?;
+        self.password_prompt(&key, window, cx);
+        if v.focused && self.focus_note {
+            self.secrets.prompts[&key]
+                .input
+                .update(cx, |i, cx| i.focus(window, cx));
+            self.focus_note = false;
+        }
+        Some(self.locked_page(key, v, p, window, cx))
+    }
+
+    fn restore_secret(&mut self, key: EdKey, password: SecretString, cx: &mut Context<Self>) {
+        let Some((_, armor)) = self.secrets.restore.as_ref().filter(|(k, _)| k == &key) else {
+            return;
+        };
+        let Some(path) = history_view::note_path_of(&key.1).map(str::to_string) else {
+            return;
+        };
+        let Some(prompt) = self
+            .secrets
+            .prompts
+            .get_mut(&key)
+            .filter(|p| !matches!(p.state, PromptState::Opening))
+        else {
+            return;
+        };
+        let Some(NoteBody::Sealed(_, base)) = self.vault.read(cx).notes.get(&path) else {
+            prompt.state = PromptState::Failed("Open the current note first.");
+            cx.notify();
+            return;
+        };
+        let base = base.to_string();
+        let armor = armor.to_string();
+        let root = PathBuf::from(&self.vault.read(cx).path);
+        let note = path.clone();
+        let id = prompt.input.entity_id();
+        prompt.state = PromptState::Opening;
+        cx.notify();
+        let job = cx.background_executor().spawn(async move {
+            let result = serial(|| {
+                let text = rnote_seal::open(&armor, &password)?;
+                seal(&text, &password)
+            });
+            result.map_err(|err| {
+                if err == rnote_seal::Error::WrongPassphrase {
+                    PromptState::WrongPassword(crate::secret::hint(&root, &note))
+                } else {
+                    PromptState::Failed("rnote cannot open this version.")
+                }
+            })
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let Ok(Some(save)) = this.update(cx, |w, cx| {
+                if w.expire_secrets(cx) {
+                    return None;
+                }
+                let p = w
+                    .secrets
+                    .prompts
+                    .get_mut(&key)
+                    .filter(|p| p.input.entity_id() == id)?;
+                let armor = match result {
+                    Ok(armor) => armor,
+                    Err(state) => {
+                        p.state = state;
+                        cx.notify();
+                        return None;
+                    }
+                };
+                if w.secrets
+                    .open
+                    .iter()
+                    .any(|(k, n)| k.1 == path && n.view.read(cx).is_dirty())
+                    || w.secrets.finishing.values().any(|(name, _)| name == &path)
+                {
+                    let p = w.secrets.prompts.get_mut(&key)?;
+                    p.state = PromptState::Failed("Wait for the note to save first.");
+                    cx.notify();
+                    return None;
+                }
+                Some(w.vault.read(cx).save(&path, armor, base))
+            }) else {
+                return;
+            };
+            let reply = save.await;
+            this.update(cx, |w, cx| {
+                w.vault.update(cx, |v, cx| v.read_note(&path, true, cx));
+                let Some(p) = w
+                    .secrets
+                    .prompts
+                    .get_mut(&key)
+                    .filter(|p| p.input.entity_id() == id)
+                else {
+                    return;
+                };
+                if matches!(reply, Save::Saved(_)) {
+                    w.secrets.prompts.remove(&key);
+                    w.secrets.restore = None;
+                    w.set_notice("Restored as a new version.".into(), cx);
+                } else {
+                    p.state = PromptState::Failed("Could not restore. Check the current version.");
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+}

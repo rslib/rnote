@@ -5770,3 +5770,62 @@ fn a_board_of_no_property_or_of_too_many_values_says_so(cx: &mut TestAppContext)
     assert!(said[0].contains("\"tags\" is not a property"), "{said:?}");
     assert!(said[1].contains("has 33 values"), "{said:?}");
 }
+
+#[gpui_kit::test]
+fn secret_blocks_draw_builtins_and_stop_executable_content(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    for (lang, source) in [
+        ("query", "columns: title"),
+        ("query", "board: status"),
+        ("mermaid", "flowchart TD\n A --> B"),
+        ("typst", "= Sample"),
+        ("canvas", "draw()"),
+        ("summary", "input"),
+        ("query", "view: lib"),
+        ("script", "run()"),
+    ] {
+        let block = cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.make_secret();
+                v.set_block_config(BlockConfig {
+                    config_blocks: vec!["summary".into()].into(),
+                    ..Default::default()
+                });
+                v.set_text(&format!("x\n```{lang}\n{source}\n```\n"), cx);
+                v.go_to_byte(0, cx);
+                let lines = v.verbatim_range(1).unwrap();
+                v.custom_block(&lines, Some(lang)).map(|(b, _)| b)
+            })
+        });
+        match (lang, source) {
+            ("query", "columns: title") => {
+                assert!(matches!(block, Some(RenderedBlock::Table { .. })))
+            }
+            ("query", "board: status") => {
+                assert!(matches!(block, Some(RenderedBlock::Lanes { .. })))
+            }
+            ("mermaid", _) => assert!(matches!(block, Some(RenderedBlock::Mermaid(_)))),
+            ("typst", _) => assert!(matches!(block, Some(RenderedBlock::Typst { .. }))),
+            _ => assert!(matches!(
+                block,
+                Some(RenderedBlock::Quiet("Scripts do not run in a secret note."))
+            )),
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn secret_copy_marks_the_pasteboard_as_concealed() {
+    let board = objc2_app_kit::NSPasteboard::pasteboardWithUniqueName();
+    concealed_copy(&board, "copy");
+    let concealed = objc2_foundation::ns_string!("org.nspasteboard.ConcealedType");
+    assert!(board.stringForType(concealed).is_some());
+    let plain = unsafe { objc2_app_kit::NSPasteboardTypeString };
+    assert!(
+        board
+            .stringForType(plain)
+            .is_some_and(|s| s.to_string() == "copy")
+    );
+    board.clearContents();
+}

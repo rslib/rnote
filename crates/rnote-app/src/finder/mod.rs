@@ -355,7 +355,9 @@ impl Finder {
                 self.preview_task = None;
             }
             // A PDF's bytes are not text, so its preview reads nothing.
-            Some((path, ..)) if rnote_pdf::is_pdf_path(&path) => {
+            Some((path, ..))
+                if rnote_pdf::is_pdf_path(&path) || rnote_core::is_sealed_path(&path) =>
+            {
                 self.preview_task = None;
                 self.preview = Some(Preview {
                     path,

@@ -425,6 +425,7 @@ const commands = slot("command", byName("commands"));
 const slashes = slot("slash", byName("slash commands"));
 const variables = slot("variable", byName("variables"));
 const listeners = slot("on");
+const lockTimes = slot("encryption");
 const timers = slot("every");
 const panels = slot("panel", byName("panels"));
 const panes = slot("pane", byName("panes"));
@@ -475,6 +476,19 @@ export const command = (name, run) => commands.add(named("command", name, run));
 export const slash = (name, run) => slashes.add(named("slash", name, run));
 export const variable = (name, run) => variables.add(named("variable", name, run));
 export const on = (event, run) => listeners.add(named("on", event, run));
+
+export function encryption(options = {}) {
+  ensureSpecObject("encryption", options);
+  const { lockAfter = "5 minutes" } = ensureValues("encryption", options, ["lockAfter"]);
+  let ms;
+  try {
+    ms = Duration.toMillis(Duration.fromInputUnsafe(lockAfter));
+  } catch {}
+  if (Array.isArray(options) || !(ms >= 60_000 && ms <= Number.MAX_SAFE_INTEGER)) {
+    throw new TypeError('encryption.lockAfter needs a time of 1 minute or more, such as "5 minutes"');
+  }
+  return lockTimes.add(Math.round(ms));
+}
 
 const MIN_EVERY_MS = 1000;
 
@@ -697,6 +711,7 @@ function buildManifest() {
       stamps: readActive(stamps).map((s) => s.query),
     },
     settings: {
+      lockAfterMs: readActive(lockTimes).at(-1),
       dailyDir: day.dir,
       dailyFormat: day.format,
       dailyTemplate: day.template,

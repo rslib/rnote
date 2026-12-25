@@ -91,10 +91,20 @@ fn io_err(e: impl std::fmt::Display) -> ExtError {
     ExtError::Host(e.to_string())
 }
 
+fn validate_file(path: &str) -> Result<(), ExtError> {
+    validate_vault_path(path)?;
+    if path.eq_ignore_ascii_case(".rnote/secret-hints.json") || rnote_core::is_sealed_path(path) {
+        return Err(ExtError::Security(
+            rnote_client::proto::SEALED_DENIAL.into(),
+        ));
+    }
+    Ok(())
+}
+
 impl VaultBackend for EngineVault {
     fn read(&self, path: String) -> HostFuture<'_, String> {
         Box::pin(async move {
-            validate_vault_path(&path)?;
+            validate_file(&path)?;
             let note: Note = self.call(Op::Read { path }).await?;
             Ok(note.text)
         })
@@ -102,7 +112,7 @@ impl VaultBackend for EngineVault {
 
     fn write(&self, path: String, text: String) -> HostFuture<'_, ()> {
         Box::pin(async move {
-            validate_vault_path(&path)?;
+            validate_file(&path)?;
             let note: Note = self.call(Op::Read { path: path.clone() }).await?;
             let op = Op::Write {
                 path,
@@ -118,7 +128,7 @@ impl VaultBackend for EngineVault {
 
     fn create(&self, path: String, text: String) -> HostFuture<'_, ()> {
         Box::pin(async move {
-            validate_vault_path(&path)?;
+            validate_file(&path)?;
             let op = Op::Create {
                 path,
                 text,
@@ -158,4 +168,33 @@ impl VaultBackend for EngineVault {
             Ok(paths.iter().map(|p| json!({ "path": p })).collect())
         })
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn sealed_paths_are_refused_before_connecting() {
+        let vault = EngineVault::new("test".into());
+        let path = "Diary.md.sync-conflict-2.EnC";
+        for error in [
+            vault.read(path.into()).await.unwrap_err(),
+            vault.write(path.into(), "edit".into()).await.unwrap_err(),
+            vault.create(path.into(), "new".into()).await.unwrap_err(),
+        ] {
+            assert!(
+                matches!(error, ExtError::Security(ref msg) if msg.contains("encrypted")),
+                "{error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn hints_are_refused_before_connecting() {
+    assert!(matches!(
+        validate_file(".rnote/secret-hints.json"),
+        Err(ExtError::Security(_))
+    ));
 }

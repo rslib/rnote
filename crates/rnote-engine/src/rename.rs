@@ -39,6 +39,11 @@ pub struct Replayed {
 /// The link target to write for a link `orig` that pointed at the file now at
 /// `new`: the new name, or with `full` the new path, in the form `orig` used.
 fn new_target(orig: &str, new: &str, full: bool) -> String {
+    let new = if vault::is_sealed(orig) {
+        new
+    } else {
+        rnote_core::strip_enc(new)
+    };
     let keep_md = rnote_core::strip_md(orig).len() < orig.len();
     let path = if vault::is_note(new) && !keep_md {
         rnote_core::strip_md(new)
@@ -82,7 +87,11 @@ impl Vault {
         if self.resolves_to(&short, old, new)? {
             return Ok(short);
         }
-        Ok(new_target(orig, new, true))
+        let full = new_target(orig, new, true);
+        if vault::is_sealed(new) && !self.resolves_to(&full, old, new)? {
+            return Ok(new.to_string());
+        }
+        Ok(full)
     }
 
     /// Takes in files that changed on disk since the index last saw them, so a
@@ -178,6 +187,11 @@ impl Vault {
     ) -> Result<Outcome<Renamed>> {
         self.reach(old, who)?;
         self.reach(new, who)?;
+        if vault::is_sealed(old) != vault::is_sealed(new) {
+            return Err(Error::Bad(
+                "A rename cannot add or remove encryption.".into(),
+            ));
+        }
         if old == new {
             return Err(Error::Bad("the new path is the old path".into()));
         }
@@ -382,6 +396,9 @@ mod tests {
         assert_eq!(new_target("Old/Note", "A/New.md", false), "A/New");
         assert_eq!(new_target("/Old/Note", "A/New.md", false), "/A/New");
         assert_eq!(new_target("Note", "A/New.md", true), "A/New");
+        assert_eq!(new_target("Note", "A/New.md.enc", false), "New");
+        assert_eq!(new_target("Note.md", "A/New.md.enc", false), "New.md");
+        assert_eq!(new_target("Note.md.enc", "New.md.enc", false), "New.md.enc");
         assert_eq!(new_target("fig.png", "img/fig2.png", false), "fig2.png");
     }
 }

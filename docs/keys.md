@@ -39,6 +39,7 @@ To open a vault folder named `ctl`, run `rnote ./ctl`.
 | Cmd+Option+J | Apply the oldest pending agent suggestion of the note |
 | Cmd+Option+G | Open Graph View: the notes of the vault and their links, in a tab |
 | Cmd+N | Make a new note, `Untitled.md` |
+| Cmd+K, New secret note | [Make a secret note](secret-notes.md) when enabled. Use Tab to move, Enter to submit and Escape to cancel. |
 | Cmd+O | Open a vault folder |
 | Cmd+W | Close the tab (also click `×`, middle-click, or right-click a tab for Close / Close others / Close to the left / Close to the right / Close all) |
 | Cmd+\ | Split the pane to the right |
@@ -270,6 +271,7 @@ columns: preview, title, status, modified
 | Word | Lists |
 |---|---|
 | `type:note`, `type:pdf`, `type:image` or `type:board` | Files of that kind; commas join more than one |
+| `type:sealed` | Files whose name ends in `.enc`, such as a secret note; only the name shows |
 | `type:file` | Every file that is not a note |
 | `type:any` | Notes and files |
 

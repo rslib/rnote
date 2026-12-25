@@ -8,6 +8,8 @@ mod history;
 pub mod layout;
 mod papers;
 mod scripts;
+mod secret;
+pub(crate) use secret::{Session, lock_icon};
 pub(crate) mod vault_files;
 #[cfg(test)]
 pub(crate) mod windows;
@@ -262,6 +264,7 @@ struct PropEdit {
 /// One window's panes on a vault. Each window has its own layout; the vault's main
 /// window saves its layout for the next start.
 pub struct Workspace {
+    secrets: secret::Keys,
     vault: Entity<Vault>,
     id: EntityId,
     focus: gpui_kit::FocusHandle,
@@ -738,6 +741,7 @@ impl Workspace {
             }
         });
         let mut ws = Workspace {
+            secrets: secret::Keys::default(),
             vault,
             id: cx.entity_id(),
             focus: cx.focus_handle(),
@@ -1019,11 +1023,12 @@ impl Workspace {
     /// Saves the vault's state after a change of this window's layout; the layout
     /// itself only from the main window.
     fn layout_changed(&mut self, cx: &mut Context<Self>) {
+        self.sweep_secrets(cx);
         self.show_to_scripts();
         // The editor under a card may leave the screen with no word of it.
         self.drop_peek(cx);
         self.history.track(&self.layout);
-        let layout = self.is_main(cx).then(|| self.layout.clone());
+        let layout = self.is_main(cx).then(|| self.layout.for_storage());
         self.vault.update(cx, |v, cx| v.keep_state(layout, cx));
         cx.notify();
     }
@@ -1051,6 +1056,7 @@ impl Workspace {
                 }
                 match change {
                     PathChange::Moved(from, to) => {
+                        self.rekey_secrets(from, to, cx);
                         self.rekey_boards(from, to, cx);
                         self.drop_pdfs(from, cx);
                         let dir = format!("{to}/");
@@ -1080,6 +1086,9 @@ impl Workspace {
                     self.show_to_scripts();
                     cx.notify();
                 }
+            }
+            VaultEvent::Disk { path, text, hash } if rnote_core::is_sealed_path(path) => {
+                self.secret_disk(path, text, hash, cx)
             }
             VaultEvent::Disk { path, text, hash } => self.follow_disk(path, text, hash, cx),
             VaultEvent::Changed(paths) => {
@@ -1236,7 +1245,9 @@ impl Workspace {
     pub fn open_current_history(&mut self, cx: &mut Context<Self>) {
         match self.layout.current().map(str::to_string) {
             Some(p) if history_view::is_history_tab(&p) => {}
-            Some(p) if is_note_path(&p) => self.open_history(&p, None, cx),
+            Some(p) if is_note_path(&p) || rnote_core::is_sealed_path(&p) => {
+                self.open_history(&p, None, cx)
+            }
             _ => self.set_notice("Open a note to see its history.".into(), cx),
         }
     }
@@ -1858,14 +1869,17 @@ impl Workspace {
     /// exists, else when the editor first shows.
     fn caret_after_open(&mut self, path: &str, caret: Caret, cx: &mut Context<Self>) {
         let pane = self.layout.focused;
-        match self.eds.open.get(&(pane, path.to_string())) {
-            Some(ed) => {
-                let view = ed.view.clone();
-                self.place_caret(&view, path, &caret, cx);
-            }
-            None => {
-                self.pending_caret.insert(pane, (path.to_string(), caret));
-            }
+        let key = (pane, path.to_string());
+        if let Some(view) = self
+            .eds
+            .open
+            .get(&key)
+            .map(|ed| ed.view.clone())
+            .or_else(|| self.secrets.view(&key))
+        {
+            self.place_caret(&view, path, &caret, cx);
+        } else {
+            self.pending_caret.insert(pane, (key.1, caret));
         }
     }
 
@@ -2051,6 +2065,7 @@ impl Workspace {
         for ed in self.eds.open.values() {
             ed.view.update(cx, |e, _| e.forget_hover());
         }
+        self.secrets.forget_hover(cx);
     }
 
     /// Cmd+click on a link: opens its note in a new tab, or in a new pane with `split`,
@@ -2063,9 +2078,8 @@ impl Workspace {
         }
         let (note, sub) = match vault_files::split_link(target) {
             LinkJump::Here(sub) => {
-                if let (Some(view), Some(path)) = (self.focused_editor(), self.layout.current()) {
-                    let path = path.to_string();
-                    self.place_caret(&view, &path, &Caret::Subpath(sub), cx);
+                if let Some(path) = self.layout.current().map(str::to_string) {
+                    self.caret_after_open(&path, Caret::Subpath(sub), cx);
                 }
                 return;
             }
@@ -2205,7 +2219,7 @@ impl Workspace {
     /// The panes to keep for the next start: without the moving tabs that a new
     /// window already shows, which that window keeps.
     pub fn session_layout(&self) -> Layout {
-        let mut l = self.layout.clone();
+        let mut l = self.layout.for_storage();
         for (pane, path) in &self.handed {
             l.close(*pane, path);
         }
@@ -2255,7 +2269,10 @@ impl Workspace {
 
     fn remember_current(&mut self, cx: &mut Context<Self>) {
         let note = self.layout.current().filter(|p| {
-            !history_view::is_history_tab(p) && !is_graph_tab(p) && !is_ext_pane_tab(p)
+            *p != secret::NEW
+                && !history_view::is_history_tab(p)
+                && !is_graph_tab(p)
+                && !is_ext_pane_tab(p)
         });
         if let Some(p) = note.map(str::to_string) {
             self.vault.update(cx, |v, _| v.state.last_note = Some(p));
@@ -2295,29 +2312,6 @@ impl Workspace {
                 p.tabs.get(p.active).map(|t| (p.id, t.clone()))
             }
         }
-    }
-
-    /// Sends the unsaved edits of tab `key` now.
-    pub fn flush_tab(&mut self, key: &EdKey, cx: &mut Context<Self>) {
-        if let Some(ed) = self.eds.open.get(key) {
-            ed.view.update(cx, |e, cx| e.flush(cx));
-        }
-        if let Some(b) = self.boards.get(key) {
-            b.view.update(cx, |b, cx| b.flush(cx));
-        }
-    }
-
-    /// Whether tab `key` has edits not on disk, and whether they can still reach it
-    /// without the user. None when the tab closed or took another path.
-    pub fn tab_state(&self, key: &EdKey, cx: &App) -> Option<(bool, bool)> {
-        self.move_target(Some(key.clone()))?;
-        if let Some(b) = self.boards.get(key) {
-            let b = b.view.read(cx);
-            return Some((b.is_dirty(), b.is_saving()));
-        }
-        Some(self.eds.open.get(key).map_or((false, false), |ed| {
-            (ed.view.read(cx).is_dirty(), saves_alone(ed, cx))
-        }))
     }
 
     /// The text of tab `key`'s editor when it has no unsaved edit.
@@ -3443,21 +3437,6 @@ impl Workspace {
             .find(|ed| ed.view == *view)
     }
 
-    /// Sends each held save whose path no longer waits, at the editor's path now.
-    fn release_held(&mut self, cx: &mut Context<Self>) {
-        let held = std::mem::take(&mut self.held);
-        for view in held {
-            let Some(key) = self.key_of(&view) else {
-                continue;
-            };
-            if self.vault.read(cx).holds_saves(&key.1) {
-                self.held.push(view);
-            } else {
-                view.update(cx, |e, cx| e.flush(cx));
-            }
-        }
-    }
-
     /// Gives each editor of `path`, which another writer changed, the text on disk now.
     fn follow_disk(&mut self, path: &str, text: &str, hash: &str, cx: &mut Context<Self>) {
         let views: Vec<Entity<EditorView>> = self
@@ -4073,16 +4052,14 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         match ev {
+            EditorEvent::SecretSave => {}
             // A draft of a deleted note has nowhere to go.
             EditorEvent::SaveRequested { .. } if self.ed_of(&view).is_some_and(|ed| ed.orphan) => {
                 view.update(cx, |e, cx| e.save_gone(cx));
             }
             // An own rename or delete of this path has not landed: the save waits.
             EditorEvent::SaveRequested { .. } if self.vault.read(cx).holds_saves(&key.1) => {
-                view.update(cx, |e, cx| e.hold_save(cx));
-                if !self.held.contains(&view) {
-                    self.held.push(view);
-                }
+                self.hold_editor_save(view, cx);
             }
             EditorEvent::SaveRequested { text, base } => {
                 let path = key.1.clone();
@@ -4338,6 +4315,7 @@ impl Workspace {
 
     /// Sends every unsaved edit now, open tabs and closed ones.
     pub fn flush_all(&mut self, cx: &mut Context<Self>) {
+        self.lock_window(cx);
         for ed in self.eds.open.values().chain(&self.eds.retiring) {
             ed.view.update(cx, |e, cx| e.flush(cx));
         }
@@ -4348,21 +4326,25 @@ impl Workspace {
 
     /// True while some edit is not on disk.
     pub fn has_drafts(&self, cx: &App) -> bool {
-        self.eds
-            .open
-            .values()
-            .chain(&self.eds.retiring)
-            .any(|ed| ed.view.read(cx).is_dirty())
+        self.secrets.dirty(cx)
+            || self
+                .eds
+                .open
+                .values()
+                .chain(&self.eds.retiring)
+                .any(|ed| ed.view.read(cx).is_dirty())
             || self.boards.values().any(|b| b.view.read(cx).is_dirty())
     }
 
     /// True while some edit can still reach the disk without the user.
     pub fn saving(&self, cx: &App) -> bool {
-        self.eds
-            .open
-            .values()
-            .chain(&self.eds.retiring)
-            .any(|ed| saves_alone(ed, cx))
+        self.secrets.dirty(cx)
+            || self
+                .eds
+                .open
+                .values()
+                .chain(&self.eds.retiring)
+                .any(|ed| saves_alone(ed, cx))
             || self.boards.values().any(|b| b.view.read(cx).is_saving())
     }
 
@@ -4395,7 +4377,7 @@ impl Workspace {
                     name: format!("{} ({vault})", k.1),
                 }
             });
-        notes.chain(boards).collect()
+        notes.chain(boards).chain(self.secrets.drafts(cx)).collect()
     }
 
     /// Scrolls the focused note so its last `keep` lines are at the top of the view,
@@ -4893,7 +4875,8 @@ impl Workspace {
                 let keep = path.clone();
                 let close_path = path.clone();
                 let mid_path = path.clone();
-                let late = self.eds.late.contains(&(id, path.clone()));
+                let at = (id, path.clone());
+                let late = self.eds.late.contains(&at) || self.secrets.is_late(&at);
                 let group_name = gpui_kit::SharedString::from(format!("tab-{id}-{i}"));
                 let line = if v.focused || lone {
                     fill(p.ink)
@@ -4915,6 +4898,10 @@ impl Workspace {
                             .border_b(px(UNDERLINE))
                             .border_color(line)
                     })
+                    .when(
+                        path == secret::NEW || rnote_core::is_sealed_path(path),
+                        |d| d.child(lock_icon(self.is_unlocked(path), p).mr(px(6.))),
+                    )
                     .child(
                         div()
                             .debug_selector(move || format!("tab-title-{id}-{i}"))
@@ -5017,6 +5004,19 @@ impl Workspace {
                     .gap(px(TAB_GAP))
                     .children(tabs),
             )
+            .when(v.is_some_and(|v| self.secret_open(v)), |d| {
+                d.child(
+                    div()
+                        .id(("lock", key))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.))
+                        .cursor_pointer()
+                        .hover(|d| d.underline())
+                        .child("Lock now")
+                        .on_click(cx.listener(|w, _, _, cx| w.lock_windows(cx))),
+                )
+            })
             .when(dot, |d| {
                 d.child(
                     div()
@@ -5437,8 +5437,12 @@ impl Workspace {
         v: &PaneView,
         note: &str,
         f: &Frame,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        if let Some(page) = self.restore_page(v, note, f.p, window, cx) {
+            return page;
+        }
         let records = self
             .vault
             .update(cx, |vault, cx| vault.history_of(note, cx));
@@ -5450,6 +5454,7 @@ impl Workspace {
                 let vault = self.vault.read(cx);
                 r.parent
                     .iter()
+                    .filter(|_| !rnote_core::is_sealed_path(note))
                     .chain(r.new.iter())
                     .filter(|h| vault.text_of(h).is_none())
                     .cloned()
@@ -5487,7 +5492,24 @@ impl Workspace {
         };
         let rollback = {
             let vault = self.vault.clone();
-            Rc::new(move |id, cx: &mut App| vault.update(cx, |v, cx| v.rollback(id, cx)))
+            let note = note.to_owned();
+            let pane = v.id;
+            let ws = cx.weak_entity();
+            let hash = picked.as_ref().and_then(|(r, _)| r.new.clone());
+            Rc::new(move |id, cx: &mut App| {
+                if rnote_core::is_sealed_path(&note) {
+                    ws.update(cx, |w, cx| {
+                        if let Some(armor) = hash.as_ref().and_then(|h| vault.read(cx).text_of(h)) {
+                            w.ask_restore(pane, &note, armor, cx)
+                        } else {
+                            w.set_notice("This version is unavailable.".into(), cx)
+                        }
+                    })
+                    .ok();
+                } else {
+                    vault.update(cx, |v, cx| v.rollback(id, cx))
+                }
+            })
         };
         history_view::render(history_view::Page {
             pane: v.id as usize,
@@ -5592,7 +5614,9 @@ impl Workspace {
             self.pending_caret.remove(&id);
         }
         let page = Page::new(v.width, BODY_PX, f.split);
-        let body = if let Some(path) = v.tabs.get(v.active).filter(|p| is_ext_pane_tab(p)) {
+        let body = if v.tabs.get(v.active).is_some_and(|p| p == secret::NEW) {
+            self.creation_page(v, p, window, cx)
+        } else if let Some(path) = v.tabs.get(v.active).filter(|p| is_ext_pane_tab(p)) {
             self.ext_pane(v, path, p, window, cx)
         } else if v.tabs.get(v.active).is_some_and(|p| is_graph_tab(p)) {
             self.graph_pane(v, window, cx)
@@ -5630,7 +5654,13 @@ impl Workspace {
             .get(v.active)
             .and_then(|t| history_view::note_path_of(t))
         {
-            self.history_page(v, note, f, cx)
+            self.history_page(v, note, f, window, cx)
+        } else if let Some(path) = v
+            .tabs
+            .get(v.active)
+            .filter(|p| rnote_core::is_sealed_path(p))
+        {
+            self.secret_page((id, path.clone()), v, f, page, window, cx)
         } else if let Some(path) = v.tabs.get(v.active).filter(|p| rnote_pdf::is_pdf_path(p)) {
             self.pdf_pane(v, path, window, cx)
         } else if let Some(path) = v.tabs.get(v.active).filter(|p| {
@@ -6140,6 +6170,7 @@ fn one_line(text: &str) -> &str {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.expire_secrets(cx);
         self.show_to_scripts();
         if let Some(all) = &self.ext.blocks.canvases {
             all.next_frame();
@@ -6198,6 +6229,7 @@ impl Render for Workspace {
             .iter()
             .flat_map(|v| v.tabs.iter().map(move |t| (v.id, t.clone())))
             .collect();
+        self.sweep_secrets(cx);
         self.sweep(&open, cx);
         self.sync_surfaces(&open, cx);
         let eds = &self.eds;

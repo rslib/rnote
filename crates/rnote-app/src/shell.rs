@@ -600,7 +600,11 @@ pub fn quit(cx: &mut App) {
     let warned = attempt.warned.clone();
     let shells: Vec<WeakEntity<Shell>> = cx.default_global::<Shells>().0.clone();
     for s in &shells {
-        s.update(cx, |s, cx| s.flush(cx)).ok();
+        s.update(cx, |s, cx| {
+            s.with_workspace(cx, Workspace::lock_windows);
+            s.flush(cx)
+        })
+        .ok();
     }
     cx.spawn(async move |cx| {
         let saved = settle(cx, |cx| edits_in(&shells, cx)).await;
@@ -694,6 +698,14 @@ impl Shell {
         });
         // A Cmd that goes up in another app never reaches this window.
         let active = cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.with_workspace(cx, Workspace::secret_focus);
+                let enabled = this
+                    .open
+                    .as_ref()
+                    .is_some_and(|o| o.vault.read(cx).config.lock_after_ms.is_some());
+                actions::set_menus(&cx.global::<Saved>().app.clone(), enabled, cx);
+            }
             if !window.is_window_active()
                 && let Some(ws) = this.workspace().cloned()
             {
@@ -708,6 +720,7 @@ impl Shell {
             let Some(shell) = me.upgrade() else {
                 return true;
             };
+            shell.update(cx, |s, cx| s.with_workspace(cx, Workspace::lock_window));
             if !shell.read(cx).has_drafts(cx) {
                 save_closing(&shell, cx);
                 return true;
@@ -877,7 +890,13 @@ impl Shell {
         let vault = workspace.read(cx).vault().clone();
         vault.update(cx, |v, cx| v.touch_recent(cx));
         let sidebar = cx.new(|cx| Sidebar::new(vault.clone(), workspace.clone(), cx));
-        let title = cx.observe_in(&vault, window, |_, v, window, cx| {
+        let mut enabled = vault.read(cx).config.lock_after_ms.is_some();
+        let title = cx.observe_in(&vault, window, move |_, v, window, cx| {
+            let now = v.read(cx).config.lock_after_ms.is_some();
+            if now != enabled && window.is_window_active() {
+                actions::set_menus(&cx.global::<Saved>().app.clone(), now, cx);
+            }
+            enabled = now;
             window.set_window_title(&v.read(cx).title());
         });
         let note = cx.observe_in(&workspace, window, |this, w, _, cx| {
@@ -892,7 +911,7 @@ impl Shell {
         let panel_events = cx.subscribe_in(&right_panel, window, Self::on_panel_event);
         window.set_window_title(&vault.read(cx).title());
         let app = cx.global::<Saved>().app.clone();
-        actions::set_menus(&app, cx);
+        actions::set_menus(&app, enabled, cx);
         crate::shot::start(vault.clone(), workspace.clone(), cx);
         self.open = Some(Open {
             vault,
@@ -1392,6 +1411,23 @@ impl Shell {
         let call = self.engine_call(cx);
         let ws = o.workspace.read(cx);
         let mut commands = commands(ws.current().is_some(), ws.ext_commands());
+        if v.config.lock_after_ms.is_some() {
+            commands.insert(
+                1,
+                Command {
+                    name: "New secret note".into(),
+                    key_hint: "".into(),
+                    action: Box::new(actions::NewSecretNote),
+                },
+            );
+        }
+        if v.can_lock(cx) {
+            commands.push(Command {
+                name: "Lock secret notes".into(),
+                key_hint: "".into(),
+                action: Box::new(actions::LockSecretNotes),
+            });
+        }
         commands.extend(surface_commands(
             ws.ext_pane_specs(),
             !ws.ext_panels(PanelSide::Bottom).is_empty(),
@@ -1737,6 +1773,23 @@ impl Render for Shell {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.new_note(cx));
             }))
+            .on_action(cx.listener(|this, _: &actions::NewSecretNote, window, cx| {
+                this.close_finder(window, cx);
+                this.with_workspace(cx, Workspace::new_secret);
+            }))
+            .when(
+                self.open
+                    .as_ref()
+                    .is_some_and(|o| o.vault.read(cx).can_lock(cx)),
+                |root| {
+                    root.on_action(
+                        cx.listener(|this, _: &actions::LockSecretNotes, window, cx| {
+                            this.close_finder(window, cx);
+                            this.with_workspace(cx, Workspace::lock_windows);
+                        }),
+                    )
+                },
+            )
             .on_action(cx.listener(|this, _: &NewBoard, window, cx| {
                 this.close_finder(window, cx);
                 this.with_workspace(cx, |w, cx| w.new_board(cx));
@@ -1925,8 +1978,15 @@ impl Render for Shell {
                 this.with_workspace(cx, |w, cx| w.run_ext_command(a.0.clone(), cx));
                 this.restore_focus(window, cx);
             }))
+            .capture_any_mouse_down(
+                cx.listener(|this, _, _, cx| this.with_workspace(cx, Workspace::secret_input)),
+            )
+            .on_scroll(
+                cx.listener(|this, _, _, cx| this.with_workspace(cx, Workspace::secret_input)),
+            )
             .capture_key_down(
                 cx.listener(move |this, ev: &gpui_kit::KeyDownEvent, window, cx| {
+                    this.with_workspace(cx, Workspace::secret_input);
                     if ev.keystroke.key != "escape" {
                         return;
                     }

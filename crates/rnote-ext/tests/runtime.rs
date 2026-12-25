@@ -2045,3 +2045,37 @@ async fn a_call_of_old_scripts_saves_no_state_over_the_new_ones() {
     let saved = host.storage.lock().unwrap()["state:s"].clone();
     assert_eq!(saved, serde_json::json!({ "n": 2 }));
 }
+
+#[tokio::test]
+async fn encryption_is_opt_in_and_needs_at_least_one_minute() {
+    let rt = ExtRuntime::new(Arc::new(MockHost::default()))
+        .await
+        .unwrap();
+    for (body, ms) in [
+        ("", None),
+        ("yield* encryption()", Some(300_000)),
+        ("yield* encryption({lockAfter:'10 minutes'})", Some(600_000)),
+        ("yield* encryption({lockAfter:'1 minute'})", Some(60_000)),
+    ] {
+        let cfg = format!(
+            "import {{config,encryption}} from 'rnote'; export default config(function*(){{{body}}});"
+        );
+        let m = rt.reload_config(&cfg, None).await.unwrap();
+        assert_eq!(
+            serde_json::to_value(m.settings).unwrap()["lockAfterMs"],
+            json!(ms)
+        );
+    }
+    for value in ["'soon'", "'59 seconds'", "null", "Infinity"] {
+        let cfg = format!(
+            "import {{config,encryption}} from 'rnote'; export default config(function*(){{ yield* encryption({{lockAfter:{value}}}) }});"
+        );
+        assert!(
+            rt.reload_config(&cfg, None)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("1 minute")
+        );
+    }
+}

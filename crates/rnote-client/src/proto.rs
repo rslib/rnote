@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 /// A client restarts an engine that reports a lower number in its `status` reply.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+/// Also used by tools that check paths before sending a request.
+pub const SEALED_DENIAL: &str = "Only the app can access encrypted notes.";
+
 /// The part of the `status` reply that a client reads. An engine from before the
 /// check sends no `protocol`, which reads as 0.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]

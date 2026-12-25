@@ -326,6 +326,7 @@ declare module "rnote" {
   export function attachments(
     dir: string | Handler<[notePath: string], string | null | void>,
   ): Part;
+  export function encryption(options?: { lockAfter?: Duration.Input }): Part;
   export function block(
     name: string,
     run: Handler<[source: string, ctx: BlockContext], BlockOutput>,

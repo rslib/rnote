@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct VaultConfig {
+    pub lock_after_ms: Option<u64>,
     pub daily_dir: String,
     pub daily_format: String,
     pub daily_template: Option<String>,
@@ -18,6 +19,7 @@ pub struct VaultConfig {
 impl Default for VaultConfig {
     fn default() -> Self {
         Self {
+            lock_after_ms: None,
             daily_dir: "daily".into(),
             daily_format: "YYYY-MM-DD".into(),
             daily_template: None,

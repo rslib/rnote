@@ -17,3 +17,7 @@ codegen-units = 1
 
 [profile.release.package.rnote-mcp]
 codegen-units = 1
+
+# Keep passphrase saves responsive in debug builds too.
+[profile.dev.package.scrypt]
+opt-level = 3

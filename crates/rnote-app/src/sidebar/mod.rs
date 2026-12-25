@@ -28,10 +28,10 @@ use crate::actions::{
 use crate::fonts::UI;
 use crate::smoke;
 use crate::style::{
-    AGENT_DOT, BADGE, BADGE_GAP, FOOT_H, HEADER_H, MEDIUM, RADIUS, RECENT_GAP, RECENT_PAD_Y, ROW_H,
-    ROW_INSET, ROW_PAD_RIGHT, SIDEBAR_PAD_X, SIDEBAR_TAB_GAP, SIDEBAR_TAB_UNDER, SIDEBAR_W,
-    SMALL_PX, TOGGLE_HIT, TOGGLE_ICON, TRIANGLE_PX, TRIANGLE_SLOT, UNDERLINE, home_short, toggle_x,
-    tree_guide_x, tree_slot_x, tree_text_x,
+    AGENT_DOT, BADGE, BADGE_GAP, BADGES_W, FOOT_H, HEADER_H, MEDIUM, RADIUS, RECENT_GAP,
+    RECENT_PAD_Y, ROW_H, ROW_INSET, ROW_PAD_RIGHT, SIDEBAR_PAD_X, SIDEBAR_TAB_GAP,
+    SIDEBAR_TAB_UNDER, SIDEBAR_W, SMALL_PX, TOGGLE_HIT, TOGGLE_ICON, TRIANGLE_PX, TRIANGLE_SLOT,
+    UNDERLINE, home_short, toggle_x, tree_guide_x, tree_slot_x, tree_text_x,
 };
 use crate::theme::{Look, Palette, fill, tint};
 use crate::vault::{Vault, VaultEvent, followed};
@@ -472,6 +472,12 @@ impl Sidebar {
                 .text_color(fill(if is_open { p.ink } else { p.muted })),
             )
             .child(div().flex_1().min_w_0().truncate().child(row.name.clone()))
+            .when(!folder && rnote_core::is_sealed_path(&row.path), |d| {
+                d.child(crate::workspace::lock_icon(
+                    self.workspace.read(cx).is_unlocked(&row.path),
+                    p,
+                ))
+            })
             .when_some(
                 match row.kind {
                     RowKind::Folder { count, .. } => Some(count),
@@ -780,36 +786,37 @@ impl Sidebar {
     }
 }
 
-/// The foot: a letter badge for each connected agent, with its name on hover, or
-/// "Engine stopped" while the stream is down; the settings button on the right.
-fn foot(agents: &[String], down: bool, p: Palette) -> AnyElement {
-    let left = if down {
-        div()
-            .min_w_0()
-            .truncate()
-            .text_color(fill(p.muted))
-            .child("Engine stopped")
-            .into_any_element()
-    } else {
-        h_flex()
-            .min_w_0()
-            .overflow_hidden()
-            .gap(px(BADGE_GAP))
-            .children(agents.iter().enumerate().map(|(i, a)| badge(i, a, p)))
-            .into_any_element()
-    };
+/// The foot: the vault path or the state of the engine, a letter badge for each connected
+/// agent with its name on hover, and the settings button on the right.
+fn foot(status: String, agents: &[String], p: Palette) -> AnyElement {
+    let tip = status.clone();
+    let badges = h_flex()
+        .flex_none()
+        .max_w(px(BADGES_W))
+        .overflow_hidden()
+        .gap(px(BADGE_GAP))
+        .children(agents.iter().enumerate().map(|(i, a)| badge(i, a, p)));
     h_flex()
         .h(px(FOOT_H))
         .w_full()
         .flex_none()
         .items_center()
-        .justify_between()
         .gap(px(8.0))
         .pl(px(SIDEBAR_PAD_X))
         .pr(px(SIDEBAR_PAD_X - (TOGGLE_HIT - TOGGLE_ICON) / 2.0))
         .font_family(UI)
         .text_size(px(SMALL_PX))
-        .child(left)
+        .child(
+            div()
+                .id("vault-path")
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(fill(p.muted))
+                .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                .child(status),
+        )
+        .when(!agents.is_empty(), |d| d.child(badges))
         .child(crate::workspace::chrome_button(
             "settings",
             IconName::Settings,
@@ -971,12 +978,14 @@ impl Render for Sidebar {
             View::Tasks => self.tasks(p, open_path.as_deref(), cx),
             View::Search => self.search_view(p, window, cx),
         };
-        let subtitle = if slow {
+        let tip = path.clone();
+        let status = if down {
+            "Engine stopped".to_string()
+        } else if slow {
             "Starting".to_string()
         } else {
-            path.clone()
+            path
         };
-        let tip = if slow { "Starting".to_string() } else { path };
         v_flex()
             .bg(fill(p.side))
             .when(self.view != View::Search, |d| d.key_context(TREE))
@@ -1041,16 +1050,6 @@ impl Render for Sidebar {
                         div()
                             .flex_none()
                             .px(px(SIDEBAR_PAD_X))
-                            .pb(px(4.0))
-                            .text_size(px(SMALL_PX))
-                            .text_color(fill(p.muted))
-                            .truncate()
-                            .child(subtitle),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(px(SIDEBAR_PAD_X))
                             .pt(px(4.0))
                             .pb(px(8.0))
                             .child(crate::workspace::search_field(p)),
@@ -1082,7 +1081,7 @@ impl Render for Sidebar {
                     .child(list),
             )
             .children(self.ext_sections(p, cx))
-            .child(foot(&agents, down, p))
+            .child(foot(status, &agents, p))
     }
 }
 
@@ -1091,7 +1090,7 @@ fn file_icon(path: &str) -> IconName {
     if rnote_core::is_board_path(path) {
         return IconName::LayoutDashboard;
     }
-    if tree::is_note(path) {
+    if tree::is_note(rnote_core::strip_enc(path)) {
         return IconName::FileText;
     }
     let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
@@ -1115,6 +1114,7 @@ mod icon_tests {
     #[test]
     fn maps_file_extensions_to_expected_icons() {
         assert!(matches!(file_icon("Design.md"), IconName::FileText));
+        assert!(matches!(file_icon("Diary.md.enc"), IconName::FileText));
         assert!(matches!(
             file_icon("Arch.rboard"),
             IconName::LayoutDashboard

@@ -66,7 +66,22 @@ pub fn is_note(rel: &str) -> bool {
     rnote_core::strip_md(rel).len() < rel.len()
 }
 
-/// Files that get snapshots, when under `LARGE_FILE`.
+pub use rnote_core::is_sealed_path as is_sealed;
+
+/// Files whose bytes go into history when under `LARGE_FILE`.
+pub fn has_text_history(rel: &str) -> bool {
+    is_text(rel) || is_sealed(rel)
+}
+
+/// The largest sealed file that is read. A bigger `.enc` file is not a note.
+pub const MAX_SEALED: u64 = 24 << 20;
+
+/// True when the index and the history read the bytes of `rel`.
+pub fn reads_bytes(rel: &str, size: u64) -> bool {
+    is_text(rel) || (is_sealed(rel) && size <= MAX_SEALED)
+}
+
+/// Text that may be edited in parts and passed to rules.
 pub fn is_text(rel: &str) -> bool {
     let ext = rel.rsplit_once('.').map_or("", |(_, e)| e);
     is_note(rel)

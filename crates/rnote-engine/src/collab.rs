@@ -407,6 +407,7 @@ impl Vault {
         author: &Who,
         by: Option<&str>,
     ) -> Result<Change> {
+        author.check_access(&self.rules, &s.path)?;
         let base_hash = base_of(s)?;
         let cur = self
             .read_exact(&s.path)?

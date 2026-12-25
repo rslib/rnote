@@ -181,23 +181,38 @@ pub fn author_letters(name: &str) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorEvent {
     /// Cmd+click on a wiki link; `split` with Option held too.
-    OpenLink { target: String, split: bool },
+    OpenLink {
+        target: String,
+        split: bool,
+    },
     /// Cmd+click on a citation; `split` with Option held too.
-    OpenCitation { key: String, split: bool },
+    OpenCitation {
+        key: String,
+        split: bool,
+    },
     /// The pointer came to rest on another wiki link with Cmd held, or left one:
     /// `hover_link` says which and where.
     HoverLink,
     /// Write `text` over the note whose hash is `base`. Answer with `saved` or `conflict`.
-    SaveRequested { text: String, base: String },
+    SaveRequested {
+        text: String,
+        base: String,
+    },
+    SecretSave,
     /// A merge left conflicts, or a retry conflicted again; autosave waits for `conflicts_resolved`.
     ConflictShown,
     /// The editor cannot tell whether a read came before or after its save landed: read
     /// the note again and give it to `disk_changed`.
     RereadWanted,
     /// An image came from the clipboard: store `bytes` as an attachment with extension `ext`.
-    PasteImage { bytes: Vec<u8>, ext: String },
+    PasteImage {
+        bytes: Vec<u8>,
+        ext: String,
+    },
     /// Files were dropped on the editor, or pasted from the file manager.
-    DropFiles { paths: Vec<PathBuf> },
+    DropFiles {
+        paths: Vec<PathBuf>,
+    },
     /// A cell of a query table that showed `was` got `typed`: write it to the note at `path`.
     SetCell {
         path: String,
@@ -213,7 +228,9 @@ pub enum EditorEvent {
     /// The `slash` command of this name was taken from the `/` popup.
     RunExtSlash(String),
     /// The badge of a change mark was clicked: open review at `change_id`.
-    ClickMarginMark { change_id: i64 },
+    ClickMarginMark {
+        change_id: i64,
+    },
 }
 
 /// One line of the completion popup.
@@ -455,6 +472,7 @@ pub struct EditorView {
     figures: Figures,
     previews: Previews,
     hide_front_matter: bool,
+    secret: bool,
     source_mode: bool,
     blocks: BlockRegistry,
     highlights: Option<(Highlights, u64)>,
@@ -580,6 +598,7 @@ impl EditorView {
             figures: Figures::default(),
             previews: Previews::default(),
             hide_front_matter: false,
+            secret: false,
             source_mode: false,
             blocks: BlockRegistry::editor(),
             highlights: None,
@@ -1280,6 +1299,11 @@ impl EditorView {
         let base = self.base_text.text();
         let mine = self.editor.text();
         let merged = merge3(&base, &mine, &theirs_text);
+        if self.secret && (!merged.conflicts.is_empty() || self.retried) {
+            self.paused = true;
+            cx.emit(EditorEvent::ConflictShown);
+            return;
+        }
         let edits = self.editor.apply_merge(&merged.text, &base, &theirs_text);
         self.map_marks(&edits);
         self.text_changed();
@@ -1287,7 +1311,7 @@ impl EditorView {
         self.base = theirs_hash;
         let same = merged.text == theirs_text;
         self.base_text = if same {
-            debug_assert_eq!(self.editor.text(), theirs_text);
+            debug_assert!(self.editor.text() == theirs_text);
             self.editor.buffer().clone()
         } else {
             Buffer::new(&theirs_text)
@@ -1555,7 +1579,9 @@ impl EditorView {
         if self.source_mode || r.end == usize::MAX || r.end - r.start < 2 {
             return None;
         }
-        if !self.blocks.matches(lang, &self.block_config.config_blocks) {
+        if !(self.blocks.matches(lang, &self.block_config.config_blocks)
+            || self.secret && lang.eq_ignore_ascii_case("script"))
+        {
             return None;
         }
         let close = r.end - 1;
@@ -1582,6 +1608,17 @@ impl EditorView {
         let from = buf.line_to_byte(r.start + 1);
         let source = buf.rope().byte_slice(from..close_at).to_string();
         let source = source.trim_end_matches(['\n', '\r']);
+        if self.secret
+            && (canvas::is_canvas(lang)
+                || lang.eq_ignore_ascii_case("script")
+                || !self.blocks.matches(lang, &[])
+                || (self.blocks.uses_vault(lang, config_blocks)
+                    && rnote_core::parse_query_spec(source).view.is_some()))
+        {
+            let block = RenderedBlock::Quiet("Scripts do not run in a secret note.");
+            let extra = (custom_blocks::rendered_height(&block) + EMBED_GAP) as u32;
+            return Some((block, extra));
+        }
         let data = match (&self.query, self.blocks.uses_vault(lang, config_blocks)) {
             (Some(q), true) => q(),
             _ => QueryData {
@@ -1601,7 +1638,7 @@ impl EditorView {
             canvases: self.block_config.canvases.clone(),
             highlights: self.highlights.clone(),
             width: self.wrap_width.into(),
-            adds_notes: true,
+            adds_notes: !self.secret,
         };
         let mut block = self.block_cache.get(&self.blocks, lang, source, &ctx)?;
         if let RenderedBlock::Table { expanded, .. } | RenderedBlock::Lanes { expanded, .. } =
@@ -1888,10 +1925,19 @@ impl EditorView {
         Some(lines.join("\n"))
     }
 
+    fn write_clip(&self, text: String, cx: &mut App) {
+        #[cfg(target_os = "macos")]
+        if self.secret {
+            concealed_copy(&objc2_app_kit::NSPasteboard::generalPasteboard(), &text);
+            return;
+        }
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+    }
+
     /// Puts the lines inside the code fence that opens at line `fence` on the clipboard.
     fn copy_code(&mut self, fence: usize, cx: &mut Context<Self>) {
         if let Some(code) = self.code_body(fence) {
-            cx.write_to_clipboard(ClipboardItem::new_string(code));
+            self.write_clip(code, cx);
         }
     }
 
@@ -2628,14 +2674,40 @@ impl EditorView {
         }));
     }
 
+    pub fn flush_secret(&mut self, cx: &mut Context<Self>) {
+        self.marked = None;
+        self.composition_ended(cx);
+        self.flush(cx);
+    }
+
+    pub fn secret_base(&self) -> &str {
+        &self.base
+    }
+
+    pub fn make_secret(&mut self) {
+        self.secret = true;
+    }
+
+    pub fn secret_save(&self) -> Option<(rnote_seal::Zeroizing<String>, String)> {
+        Some((
+            rnote_seal::Zeroizing::new(self.in_flight.as_ref()?.text()),
+            self.base.clone(),
+        ))
+    }
+
     fn schedule_save(&mut self, cx: &mut Context<Self>) {
         self.edit_epoch += 1;
         let epoch = self.edit_epoch;
         if self.paused {
             return;
         }
+        let delay = if self.secret {
+            Duration::from_secs(3)
+        } else {
+            SAVE_PAUSE
+        };
         self.save_task = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(SAVE_PAUSE).await;
+            cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |this, cx| {
                 if this.edit_epoch == epoch {
                     this.request_save(cx);
@@ -2658,7 +2730,6 @@ impl EditorView {
             self.save_again = true;
             return;
         }
-        let text = self.editor.text();
         self.in_flight = Some(self.editor.buffer().clone());
         self.dirty = false;
         self.retry_task = None;
@@ -2673,8 +2744,12 @@ impl EditorView {
                 }
             });
         }));
+        if self.secret {
+            cx.emit(EditorEvent::SecretSave);
+            return;
+        }
         cx.emit(EditorEvent::SaveRequested {
-            text,
+            text: self.editor.text(),
             base: self.base.clone(),
         });
     }
@@ -3425,7 +3500,7 @@ impl EditorView {
             "c" if cmd && !shift => {
                 let text = self.editor.copy();
                 if !text.is_empty() {
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    self.write_clip(text, cx);
                 }
                 return true;
             }
@@ -3439,7 +3514,7 @@ impl EditorView {
                 if text.is_empty() {
                     return true;
                 }
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
+                self.write_clip(text, cx);
                 edits
             }
             "v" if cmd && !shift => {
@@ -4114,6 +4189,19 @@ fn excerpt(text: &str) -> Option<Rc<[String]>> {
         .map(String::from)
         .collect();
     (!lines.is_empty()).then_some(lines)
+}
+
+#[cfg(target_os = "macos")]
+fn concealed_copy(board: &objc2_app_kit::NSPasteboard, text: &str) {
+    use objc2_foundation::{NSArray, NSString, ns_string};
+    let concealed = ns_string!("org.nspasteboard.ConcealedType");
+    let plain = unsafe { objc2_app_kit::NSPasteboardTypeString };
+    unsafe {
+        board.declareTypes_owner(&NSArray::from_slice(&[concealed, plain]), None);
+    }
+    if board.setString_forType(ns_string!(""), concealed) {
+        board.setString_forType(&NSString::from_str(text), plain);
+    }
 }
 
 /// The text of the clipboard's string entries, not the paths of copied files.
