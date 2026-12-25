@@ -3246,6 +3246,23 @@ pub(crate) mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_history_keeps_no_broken_text_of_a_locked_note(cx: &mut gpui_kit::TestAppContext) {
+        let vault = crate::workspace::windows::setup(cx);
+        vault.update(cx, |v, cx| {
+            for (hash, lossy) in [("broken", true), ("whole", false)] {
+                let id = v.reads.start("a.md.enc", false);
+                let read = Read {
+                    text: "sealed".into(),
+                    hash: hash.into(),
+                    lossy: Some(lossy),
+                };
+                v.read_done("a.md.enc", id, Ok(read), cx);
+                assert_eq!(v.texts.by_hash.contains_key(hash), !lossy);
+            }
+        });
+    }
+
+    #[gpui_kit::test]
     fn a_dead_first_window_does_not_stop_the_next_one_from_being_main(
         cx: &mut gpui_kit::TestAppContext,
     ) {
