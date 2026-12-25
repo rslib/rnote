@@ -125,9 +125,60 @@ pub fn plot_note(lines: usize, marks: usize) -> String {
     text
 }
 
+/// The equations and the `query` tables of [`blocks_note`].
+pub const EQUATIONS: usize = 30;
+pub const TABLES: usize = 3;
+
+/// A note of [`EQUATIONS`] closed `$$` blocks and [`TABLES`] `query` tables. The lines to
+/// type at start with `Line `.
+pub fn blocks_note() -> String {
+    let every = EQUATIONS / TABLES;
+    let mut text = String::from("# Blocks\n\n");
+    for i in 0..EQUATIONS {
+        text.push_str(&format!(
+            "Line {i} of a note with **blocks**.\n\n\
+             $$\n\\frac{{a_{{{i}}} + b^2}}{{\\sqrt{{c}}}} = \\sum_{{k=1}}^{{n}} x_k^{{{i}}}\n$$\n\n"
+        ));
+        if i % every == every / 2 {
+            text.push_str(&format!(
+                "```query\ntag:t{}\ncolumns: title\nlimit: 4\n```\n\n",
+                i / every
+            ));
+        }
+    }
+    text
+}
+
+/// [`long_note`] with one secret part in the middle, which nothing opens.
+pub fn secret_note(lines: usize) -> String {
+    let armor = include_str!("../../rnote-seal/tests/armor_scrypt.txt");
+    let mut text = String::new();
+    for (i, line) in long_note(lines).lines().enumerate() {
+        if i == lines / 2 {
+            text.push_str(&format!("\n```secret\n{}\n```\n\n", armor.trim_end()));
+        }
+        text.push_str(line);
+        text.push('\n');
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_blocks_note_closes_its_blocks() {
+        let t = blocks_note();
+        assert_eq!(t.lines().filter(|l| *l == "$$").count(), 2 * EQUATIONS);
+        assert_eq!(t.matches("```query\n").count(), TABLES);
+        assert_eq!(t.lines().filter(|l| *l == "```").count(), TABLES);
+    }
+
+    #[test]
+    fn the_secret_note_has_one_valid_part() {
+        assert_eq!(rnote_core::secret_parts(&secret_note(10_000)).len(), 1);
+    }
 
     #[test]
     fn the_long_note_has_its_lines_and_one_target() {

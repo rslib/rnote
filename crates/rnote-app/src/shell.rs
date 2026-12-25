@@ -1765,6 +1765,9 @@ impl Render for Shell {
             let inset = if panel_beside { PANEL_W } else { 0.0 };
             let sidebar_open = docked || self.overlay;
             let right_panel_open = self.right_panel_open;
+            if !right_panel_open {
+                o.right_panel.update(cx, |p, _| p.forget_note());
+            }
             o.workspace.update(cx, |w, cx| {
                 w.set_panel_state(sidebar_open, right_panel_open);
                 if w.right_inset() != inset {
@@ -2732,6 +2735,37 @@ mod tests {
             "the heading shows with no other change"
         );
         assert_ne!(panel.read_with(cx, |p, _| p.parsed_key()).unwrap(), before);
+
+        // The second edit comes while the parse of the first one runs.
+        for _ in 0..2 {
+            view.update(cx, |e, cx| e.insert_at(0, "## More\n", cx));
+            cx.update_window(win.into(), |_, window, cx| window.draw(cx).clear(cx))
+                .unwrap();
+        }
+        cx.run_until_parked();
+        draw(win, cx);
+        let stamp = view.read_with(cx, |e, _| e.edit_gen());
+        assert_eq!(panel.read_with(cx, |p, _| p.parsed_key()).unwrap().1, stamp);
+        let mut vcx = VisualTestContext::from_window(win.into(), cx);
+        assert!(vcx.debug_bounds("outline-item-3").is_some());
+
+        // With no outline to show, the panel holds none and no parse runs.
+        let parsed = |cx: &TestAppContext| panel.read_with(cx, |p, _| p.parsed_key());
+        let edit = |cx: &mut TestAppContext| {
+            view.update(cx, |e, cx| e.insert_at(0, "## Unread\n", cx));
+            draw(win, cx);
+            cx.run_until_parked();
+        };
+        panel.update(cx, |p, cx| p.set_tab(crate::panel::PanelTab::Tags, cx));
+        edit(cx);
+        assert_eq!(parsed(cx), None);
+        panel.update(cx, |p, cx| p.set_tab(crate::panel::PanelTab::Outline, cx));
+        draw(win, cx);
+        assert_eq!(parsed(cx).unwrap().1, stamp + 1);
+        dispatch(win, crate::actions::ToggleRightPanel, cx);
+        assert!(!panel_open(win, cx));
+        edit(cx);
+        assert_eq!(parsed(cx), None);
     }
 
     #[gpui_kit::test]
