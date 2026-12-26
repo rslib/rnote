@@ -6145,6 +6145,8 @@ fn undo_delete_restores_a_secret_without_loading_a_snapshot_or_unlocking(cx: &mu
         v.set_history(path, vec![gone.clone()]);
     });
     d.ws.update(cx, |w, cx| w.open_history(path, Some(1), cx));
+    // The error line of the refused history moves the button down.
+    wait(&d, cx, "the history reply", |cx| notice(&d, cx).is_some());
     draw(d.w, cx);
     click_on("Undo delete", &d, cx);
     wait(&d, cx, "encrypted rollback", |_| d.root.join(path).exists());
