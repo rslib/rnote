@@ -629,7 +629,12 @@ async fn a_flamegraph_zooms_to_a_box_and_back_and_keeps_its_colors() {
             row: row_of(&zoomed, "all"),
         },
     );
-    assert_eq!(domain(&c.plot().await.1), domain(&plot));
+    let (seq, whole) = c.plot().await;
+    assert_eq!(domain(&whole), domain(&plot));
+    let row = row_of(&whole, "solve");
+    c.rt.click(1, PlotSpot { seq, mark: 0, row });
+    let shallow = c.plot().await.1;
+    assert_eq!(shallow.settings.height, plot.settings.height);
 }
 
 #[tokio::test]

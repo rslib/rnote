@@ -1134,7 +1134,7 @@ fn format_node(node: &MathNode) -> String {
             }
         }
         MathNode::Script { base, sub, sup } => {
-            let mut out = format_fraction_part(std::slice::from_ref(base.as_ref()));
+            let mut out = format_script_base(base);
             if let Some(s) = sub {
                 out.push_str(&format_script_sub(&format_nodes(s)));
             }
@@ -1181,6 +1181,38 @@ fn format_fraction_part(nodes: &[MathNode]) -> String {
     } else {
         text
     }
+}
+
+fn format_script_base(base: &MathNode) -> String {
+    let text = format_node(base);
+    let mut inner = base;
+    while let MathNode::Group(nodes) = inner {
+        match nodes.as_slice() {
+            [node] => inner = node,
+            _ => break,
+        }
+    }
+    let is_open = match inner {
+        MathNode::Group(nodes) => needs_parens(nodes) && !is_in_parens(&text),
+        MathNode::Frac { .. } | MathNode::Sqrt { .. } => true,
+        MathNode::Script { sup, .. } => sup.is_some(),
+        _ => false,
+    };
+    if is_open { format!("({text})") } else { text }
+}
+
+/// True when the first `(` closes at the end.
+fn is_in_parens(text: &str) -> bool {
+    let mut depth = 0usize;
+    let closed = text.char_indices().find(|&(_, c)| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => (),
+        }
+        depth == 0
+    });
+    text.starts_with('(') && closed.is_some_and(|(i, _)| i + 1 == text.len())
 }
 
 fn needs_parens(nodes: &[MathNode]) -> bool {
@@ -1772,6 +1804,11 @@ mod tests {
         );
         assert_eq!(format_inline_math("{a+b}^2"), "(a + b)\u{00b2}");
         assert_eq!(format_inline_math(r"\frac{a}{b}^2"), "(a/b)\u{00b2}");
+        assert_eq!(format_inline_math(r"\sqrt{x}^2"), "(\u{221a}x)\u{00b2}");
+        assert_eq!(format_inline_math("{x^2}^3"), "(x\u{00b2})\u{00b3}");
+        assert_eq!(format_inline_math("{(a+b)}^2"), "(a + b)\u{00b2}");
+        assert_eq!(format_inline_math("{(a)(b)}^2"), "((a)(b))\u{00b2}");
+        assert_eq!(format_inline_math(r"\to^2"), "\u{2192}\u{00b2}");
         assert_eq!(format_inline_math("E = mc^2"), "E = mc\u{00b2}");
         assert_eq!(
             format_inline_math(r"x_i \in \mathbb{R}^d"),

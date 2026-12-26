@@ -747,18 +747,26 @@ fn strip_directive<'a>(line: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
-/// Splits at each `at` that is not in an item that starts with a quote.
+/// Splits at each `at` that is not in an item in quotes. The quote of `'99` opens none.
 fn split_unquoted(input: &str, at: char) -> impl Iterator<Item = &str> {
     let mut quote = None;
     let mut blank = true;
+    let mut next = 0;
+    let closes = move |from: usize, q: char| {
+        let after = input[from..].split_once(q).map(|(_, after)| after);
+        after.is_some_and(|s| {
+            s.is_empty() || s.starts_with(|c: char| c.is_whitespace() || ",=".contains(c))
+        })
+    };
     input.split(move |ch: char| {
+        next += ch.len_utf8();
         let ends = quote.is_none() && (ch == at || (at == ' ' && ch.is_whitespace()));
         if quote == Some(ch) {
             quote = None;
-        } else if blank && (ch == '"' || ch == '\'') {
+        } else if blank && (ch == '"' || ch == '\'') && closes(next, ch) {
             quote = Some(ch);
         }
-        blank = ends || (quote.is_none() && ch.is_whitespace());
+        blank = ends || blank && ch.is_whitespace();
         ends
     })
 }
@@ -879,7 +887,8 @@ fn parse_filter_token(token: &str) -> Option<QueryFilter> {
 }
 
 fn parse_columns(rest: &str) -> Vec<String> {
-    let at = if split_unquoted(rest, ',').nth(1).is_some() {
+    let has_comma = |word| split_unquoted(word, ',').nth(1).is_some();
+    let at = if split_unquoted(rest, ' ').any(has_comma) {
         ','
     } else {
         ' '
@@ -1059,6 +1068,13 @@ mod tests {
             let spec = parse_query_spec(&format!("columns: {columns}"));
             assert_eq!(spec.columns, ["title", "due date", "city, state"]);
         }
+        let spec = parse_query_spec(
+            "columns: The '90s, the '80s, status\nboard: when=class of '99, doing",
+        );
+        assert_eq!(spec.columns, ["The '90s", "the '80s", "status"]);
+        assert_eq!(spec.board.unwrap().named, ["class of '99", "doing"]);
+        let spec = parse_query_spec(r#"columns: "a b",c"#);
+        assert_eq!(spec.columns, ["a b", "c"]);
         let src = r#"
 filter: tag:Work -prop:archived
 where: path:projects/ prop:status="in progress"

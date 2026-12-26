@@ -173,6 +173,12 @@ fn an_edit_in_a_body_keeps_the_comments_and_the_other_values() {
             None,
             "  yield* theme({ base: \"Ink\", });\n",
         ),
+        (
+            "  yield* encryption({\n    // keep\n    lockAfter: '5m',\n  }\n);\n",
+            "encryption.lockAfter",
+            None,
+            "  yield* encryption(// keep\n);\n",
+        ),
         // The last call with the field changes, and a reset takes it from all of them.
         (
             "  yield* theme({ base: \"A\", textSize: 1 });\n  yield* theme({ base: \"B\" });\n  yield* theme({ textSize: 2 });\n",

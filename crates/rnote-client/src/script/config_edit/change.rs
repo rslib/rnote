@@ -137,7 +137,7 @@ impl<'a> File<'a> {
         for (range, replacement) in &mut edits {
             let first = self.all.partition_point(|t| t.start < range.start);
             let removed = &self.src[range.clone()];
-            let whole = removed.ends_with(['\n', '\r']);
+            let whole = self.starts_line(range.start) && removed.ends_with(['\n', '\r']);
             for token in self.all[first..].iter().take_while(|t| t.start < range.end) {
                 if !matches!(token.kind, TokKind::LineComment | TokKind::BlockComment) {
                     continue;

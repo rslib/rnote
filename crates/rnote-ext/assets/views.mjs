@@ -67,6 +67,9 @@ function tree(what, rows, options, draw) {
   const list = rowsOf(what, rows);
   const all = partition(list, { path, value });
   const root = all.find((b) => b.depth === 0);
+  const depthOf = (boxes) => boxes.reduce((most, b) => Math.max(most, b.depth), 0);
+  // The plot keeps its height when a shallow box is the view.
+  const least = depthOf(all);
   const colors = fill === undefined ? branches(all) : colorsOf(list, { path, value, fill });
   const s = state({ view: [0, 1], depth: 0, name: root?.name ?? "" });
   const zoom = (box) => Object.assign(s, { view: [box.x1, box.x2], depth: box.depth, name: box.name });
@@ -81,7 +84,7 @@ function tree(what, rows, options, draw) {
     draw: (now) => {
       if (root === undefined) return [];
       const boxes = partition(list, { path, value, view: now.view });
-      const deep = boxes.reduce((most, b) => Math.max(most, b.depth), 0);
+      const deep = Math.max(least, depthOf(boxes));
       return draw(boxes, { now, deep, zoom, tip, colors });
     },
     color: { domain: colors.names, legend: fill !== undefined },

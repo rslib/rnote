@@ -61,7 +61,6 @@ impl EditorView {
                 this.command(cx, |this, _, _| this.history_edit(true));
             }))
         })
-        .on_action(cx.listener(|this, _: &Cut, _, cx| this.command(cx, Self::cut_edit)))
         .when(
             self.editor.selections().iter().any(|s| !s.is_empty()),
             |body| {
@@ -71,6 +70,7 @@ impl EditorView {
                         this.write_clip(text, cx);
                     }
                 }))
+                .on_action(cx.listener(|this, _: &Cut, _, cx| this.command(cx, Self::cut_edit)))
             },
         )
         .on_action(cx.listener(|this, _: &Paste, _, cx| this.command(cx, Self::paste_edit)))
