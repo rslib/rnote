@@ -1168,7 +1168,11 @@ fn typst_el(
         return frame
             .border_l_1()
             .border_color(fill(st.p.line))
-            .child(img(path.clone()).max_w(st.width).h_full())
+            .child(
+                super::previews::vault_image(path.clone())
+                    .max_w(st.width)
+                    .h_full(),
+            )
             .into_any_element();
     }
     let body = lines.iter().map(|l| {
@@ -1442,8 +1446,8 @@ fn preview_el(preview: &Preview, row: usize, p: Skin) -> AnyElement {
                 .border_color(fill(p.line))
                 .into_any_element()
         }
-        Preview::Vector(file) => img(file.clone()).max_w(side).max_h(side).into_any_element(),
         Preview::Loading => div().size(side).bg(tint(p.text, 0.04)).into_any_element(),
+        Preview::Missing(name) => div().truncate().child(name.clone()).into_any_element(),
         Preview::None => div().into_any_element(),
     }
 }

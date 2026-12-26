@@ -2794,7 +2794,11 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .p(px(24.0))
-                .child(gpui::img(abs).max_w_full().max_h_full())
+                .child(
+                    crate::editor::previews::vault_image(abs)
+                        .max_w_full()
+                        .max_h_full(),
+                )
                 .into_any_element()
         } else {
             div()

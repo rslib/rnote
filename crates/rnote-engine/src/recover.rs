@@ -52,8 +52,8 @@ pub(crate) fn blocked(e: &io::Error) -> bool {
 
 impl Vault {
     fn at(&self, rel: &str) -> Result<At> {
-        match self.read_exact(rel) {
-            Ok(Some(d)) => Ok(At::Text(d.hash)),
+        match self.hash_exact(rel) {
+            Ok(Some(hash)) => Ok(At::Text(hash)),
             Ok(None) => Ok(At::Gone),
             Err(Error::Io(e)) if blocked(&e) => Ok(At::Unknown),
             Err(e) => Err(e),
@@ -259,9 +259,11 @@ impl Vault {
             }
             Outcome::Keep => {
                 // Save the third text, so the owner can restore any side.
-                match self.read_exact(&r.path) {
-                    Ok(Some(d)) => {
-                        self.snap(&d.bytes)?;
+                match self.open_exact(&r.path) {
+                    Ok(Some(file)) => {
+                        if let Some(bytes) = vault::read_limited(&file, vault::LARGE_FILE)? {
+                            self.snap(&bytes)?;
+                        }
                     }
                     Ok(None) => {}
                     Err(Error::Io(e)) if blocked(&e) => {}

@@ -1055,3 +1055,27 @@ fn opening_a_tree_checks_each_child_folder_once(cx: &mut gpui_kit::TestAppContex
         assert!(v.state.open_folders.is_empty());
     });
 }
+
+#[gpui_kit::test]
+fn an_oversized_note_keeps_the_read_error(cx: &mut gpui_kit::TestAppContext) {
+    let vault = crate::workspace::windows::setup(cx);
+    vault.update(cx, |v, cx| {
+        let path = "large.md";
+        v.notes.insert(path.into(), NoteBody::Loading);
+        let id = v.reads.start(path, false);
+        let error = EngineError {
+            kind: Some(rnote_client::proto::ErrorKind::Bad),
+            message: "This file exceeds 64 MiB.".into(),
+        };
+        v.read_done(path, id, Err(error.clone()), cx);
+        assert_eq!(
+            v.notes[path],
+            NoteBody::Unreadable("This file exceeds 64 MiB.".into())
+        );
+        let sealed = "large.md.enc";
+        v.notes.insert(sealed.into(), NoteBody::Loading);
+        let id = v.reads.start(sealed, false);
+        v.read_done(sealed, id, Err(error), cx);
+        assert_eq!(v.notes[sealed], NoteBody::Gone);
+    });
+}

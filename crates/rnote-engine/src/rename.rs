@@ -211,17 +211,20 @@ impl Vault {
         self.check_destination(new, Some(old))?;
         let mut judged = None;
         if j.binds() {
-            let cur = self
-                .read_exact(old)?
-                .ok_or_else(|| Error::NotFound(old.to_string()))?;
-            judged = Some(cur.hash);
-            let (from, to) = (j.file(old, Some(&cur.bytes)), j.file(new, Some(&cur.bytes)));
+            let limit = if vault::is_text(old) || vault::is_text(new) {
+                vault::read_limit(old)
+            } else {
+                0
+            };
+            let (hash, bytes) = self.read_for_change(old, limit)?;
+            judged = Some(hash);
+            let (from, to) = (j.file(old, bytes.as_deref()), j.file(new, bytes.as_deref()));
             // With no ruling yet, the links go on, so one round judges all of it.
             if let Some(ruling) = j.ruling(ChangeAction::Rename, Some(from), Some(to)) {
                 let act = SuggestedAct::Rename { to: new.into() };
                 // The owner agrees to the names, so the text can change until then. A bot
                 // agrees to the text too.
-                let base = Some(cur.hash);
+                let base = Some(hash);
                 let (path, text) = (old, "");
                 let card = Card {
                     act,
@@ -236,12 +239,12 @@ impl Vault {
         }
         let sidecar_move = if rnote_pdf::is_pdf_path(old) && rnote_pdf::is_pdf_path(new) {
             let old_side = rnote_pdf::sidecar_path(old);
-            if let Some(side) = self.read_exact(&old_side)? {
+            if let Some(hash) = self.hash_exact(&old_side)? {
                 let new_side = rnote_pdf::sidecar_path(new);
                 self.full(&old_side)?;
                 self.full(&new_side)?;
                 self.check_destination(&new_side, Some(&old_side))?;
-                Some((old_side, new_side, side.hash))
+                Some((old_side, new_side, hash))
             } else {
                 None
             }

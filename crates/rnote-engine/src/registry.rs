@@ -61,13 +61,13 @@ fn valid_id(id: &str) -> bool {
 const VAULT_FILE: &str = ".rnote/vault.json";
 
 pub(crate) fn vault_id(root: &Path) -> io::Result<Option<String>> {
-    let mut s = String::new();
-    match crate::fsutil::open_in_vault(root, VAULT_FILE) {
-        Ok(mut f) => f.read_to_string(&mut s)?,
+    let bytes = match crate::fsutil::open_in_vault(root, VAULT_FILE) {
+        Ok(f) => crate::vault::read_limited(&f, 4096)?
+            .ok_or_else(|| bad("vault.json exceeds 4096 bytes"))?,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
     };
-    let id = serde_json::from_str::<VaultFile>(&s).map_err(bad)?.id;
+    let id = serde_json::from_slice::<VaultFile>(&bytes).map_err(bad)?.id;
     if !valid_id(&id) {
         return Err(bad(format!("{}: bad vault id", root.display())));
     }
@@ -173,6 +173,22 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vault_id_refuses_a_valid_prefix_past_4096_bytes() {
+        let d = tempfile::tempdir().unwrap();
+        let id = new_id().unwrap();
+        set_vault_id(d.path(), &id).unwrap();
+        let path = d.path().join(VAULT_FILE);
+        let json = fs::read_to_string(&path).unwrap();
+        fs::write(&path, format!("{json:4096}")).unwrap();
+        assert_eq!(vault_id(d.path()).unwrap(), Some(id));
+        fs::write(&path, format!("{json:4097}")).unwrap();
+        assert_eq!(
+            vault_id(d.path()).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+    }
 
     #[test]
     fn same_moved_and_copied_vaults() {

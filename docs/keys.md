@@ -132,6 +132,7 @@ Sync can remove the file from your other devices too.
 On Mac, open Trash and choose **Put Back** if available, or drag the file back.
 In rnote, open **Recent**, choose **Diff** and roll back the delete.
 This works after you empty Trash only if history still has the file.
+rnote lists text files over 64 MiB by name only and cannot open them as notes or search their text.
 History saves files up to and including 10 MiB and can discard older copies.
 Rollback leaves the copy in Trash alone and stops if a file already has that name.
 

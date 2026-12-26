@@ -22,7 +22,7 @@ mod overlays;
 pub mod papers;
 mod parts;
 mod pdf_embed;
-mod previews;
+pub(crate) mod previews;
 mod save;
 mod style;
 mod table;

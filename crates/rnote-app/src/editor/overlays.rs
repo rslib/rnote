@@ -7,7 +7,7 @@ use std::rc::Rc;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, AvailableSpace, CursorStyle, Entity, MouseButton, Pixels, Point, SharedString,
-    Window, canvas, div, img, point, px, size,
+    Window, canvas, div, point, px, size,
 };
 use rnote_core::Board;
 
@@ -307,10 +307,11 @@ pub(super) fn build_overlays(
                 let at = point(o.x, o.y + y);
                 match b {
                     EmbedBlock::Image(path) => {
-                        let el = div()
-                            .w(text_w)
-                            .h(px(EMBED_IMAGE_H))
-                            .child(img(path).max_w(text_w).max_h(px(EMBED_IMAGE_H)));
+                        let el = div().w(text_w).h(px(EMBED_IMAGE_H)).child(
+                            super::previews::vault_image(path)
+                                .max_w(text_w)
+                                .max_h(px(EMBED_IMAGE_H)),
+                        );
                         place(el.into_any_element(), at, block, false);
                     }
                     EmbedBlock::Note { target, lines } => {

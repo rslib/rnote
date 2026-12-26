@@ -28,7 +28,7 @@ pub(crate) mod trash;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs;
-use std::io::{self, Read, Write as _};
+use std::io::{self, Seek, Write as _};
 use std::ops::Range;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -241,14 +241,6 @@ fn name_of(rel: &str) -> &str {
     rel.rsplit('/').next().unwrap_or(rel)
 }
 
-/// Reads a whole file in one allocation, sized from its length.
-fn read_all(mut f: &fs::File) -> io::Result<Vec<u8>> {
-    let len = f.metadata().map_or(0, |m| m.len() as usize);
-    let mut bytes = Vec::with_capacity(len + 1);
-    f.read_to_end(&mut bytes)?;
-    Ok(bytes)
-}
-
 impl Vault {
     /// Opens a vault at `root` with its index, history and store under `data`.
     pub fn open(root: &Path, data: &Path) -> Result<Vault> {
@@ -323,10 +315,10 @@ impl Vault {
         vault::join(&self.root, rel).ok_or_else(|| Error::Bad(format!("bad path: {rel}")))
     }
 
-    /// Reads `rel` when an entry with exactly that name exists: on a
+    /// Opens `rel` when an entry with exactly that name exists: on a
     /// case-insensitive disk `note.md` also opens `Note.md`, and a write through
     /// it would rename the file.
-    pub(crate) fn read_exact(&self, rel: &str) -> Result<Option<Disk>> {
+    pub(crate) fn open_exact(&self, rel: &str) -> Result<Option<fs::File>> {
         let f = match open_in_vault(&self.root, rel) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -335,19 +327,48 @@ impl Vault {
         if !fsutil::has_name(&f, name_of(rel).as_ref()) && !self.exists_exact(rel)? {
             return Ok(None);
         }
-        let bytes = read_all(&f)?;
+        Ok(Some(f))
+    }
+
+    pub(crate) fn read_exact(&self, rel: &str) -> Result<Option<Disk>> {
+        let Some(f) = self.open_exact(rel)? else {
+            return Ok(None);
+        };
+        let limit = vault::read_limit(rel);
+        let bytes = vault::read_limited(&f, limit)?.ok_or_else(|| {
+            Error::Bad(format!(
+                "Cannot open {rel} as text. The file exceeds {} MiB.",
+                limit >> 20
+            ))
+        })?;
         Ok(Some(Disk {
             hash: rnote_core::hash(&bytes),
             bytes,
         }))
     }
 
-    fn hash_exact(&self, rel: &str) -> Result<Option<Hash>> {
+    pub(crate) fn read_for_change(&self, rel: &str, limit: u64) -> Result<(Hash, Option<Vec<u8>>)> {
+        let mut file = self
+            .open_exact(rel)?
+            .ok_or_else(|| Error::NotFound(rel.into()))?;
+        if limit > 0
+            && let Some(bytes) = vault::read_limited(&file, limit)?
+        {
+            return Ok((rnote_core::hash(&bytes), Some(bytes)));
+        }
+        file.rewind()?;
+        Ok((rnote_core::hash_reader(file, &mut [0; 8192])?, None))
+    }
+
+    pub(crate) fn hash_exact(&self, rel: &str) -> Result<Option<Hash>> {
         #[cfg(test)]
         if name_of(rel).starts_with(MOVE_PREFIX) {
             crate::write_tests::STAGE_HASHES.set(crate::write_tests::STAGE_HASHES.get() + 1);
         }
-        Ok(self.read_exact(rel)?.map(|d| d.hash))
+        Ok(self
+            .open_exact(rel)?
+            .map(|f| rnote_core::hash_reader(f, &mut [0; 8192]))
+            .transpose()?)
     }
 
     /// True when the folder holds an entry named exactly like the last segment of `rel`.
@@ -445,7 +466,7 @@ impl Vault {
         Ok(h)
     }
 
-    fn read_for_index(&self, rel: &str) -> Result<Option<(FileMeta, Option<Vec<u8>>)>> {
+    pub(crate) fn read_for_index(&self, rel: &str) -> Result<Option<(FileMeta, Option<Vec<u8>>)>> {
         let f = match open_in_vault(&self.root, rel) {
             Ok(f) => f,
             Err(e) if e.kind() == io::ErrorKind::NotFound || crate::recover::blocked(&e) => {
@@ -468,9 +489,11 @@ impl Vault {
             return Ok(None);
         }
         let meta = FileMeta::of(&f.metadata()?);
-        let bytes = vault::reads_bytes(rel, meta.size)
-            .then(|| read_all(&f))
-            .transpose()?;
+        let bytes = if vault::reads_bytes(rel, meta.size) {
+            vault::read_limited(&f, vault::read_limit(rel))?
+        } else {
+            None
+        };
         Ok(Some((meta, bytes)))
     }
 
@@ -881,14 +904,12 @@ impl Vault {
     fn do_delete(
         &self,
         rel: &str,
-        cur: Disk,
+        hash: Hash,
         sidecar: Option<(String, Disk)>,
         group: Option<i64>,
         who: &Who,
     ) -> Result<Deleted> {
         self.full(rel)?;
-        self.snap(&cur.bytes)?;
-        drop(cur.bytes);
         // Both records must exist before the highlights can leave the vault.
         let side = if let Some((s, disk)) = &sidecar {
             self.keep(&disk.bytes)?;
@@ -896,7 +917,7 @@ impl Vault {
         } else {
             None
         };
-        let id = self.begin_delete(rel, cur.hash, group, who)?;
+        let id = self.begin_delete(rel, hash, group, who)?;
         if let (Some((s, disk)), Some(side)) = (&sidecar, side)
             && let Err(e) = self.retire_highlights(s, disk.hash, side)
         {
@@ -907,7 +928,7 @@ impl Vault {
             return Err(e);
         }
         let name = sidecar.as_ref().map(|(s, _)| s.as_str());
-        self.trash_file(rel, cur.hash, id, name)?;
+        self.trash_file(rel, hash, id, name)?;
         Ok(Deleted {
             id,
             highlights: side,
@@ -949,23 +970,26 @@ impl Vault {
     ) -> Result<i64> {
         self.full(from)?;
         let dst = self.full(to)?;
-        let cur = self
-            .read_exact(from)?
-            .ok_or_else(|| Error::NotFound(from.to_string()))?;
-        if expect.is_some_and(|e| e != cur.hash) {
+        let limit = if vault::has_text_history(from) {
+            LARGE_FILE
+        } else {
+            0
+        };
+        let (hash, bytes) = self.read_for_change(from, limit)?;
+        if expect.is_some_and(|e| e != hash) {
             return Err(conflict(from, "the file changed since it was read"));
         }
         let case_only = self.check_destination(to, Some(from))?;
-        if vault::has_text_history(from) {
-            self.snap(&cur.bytes)?;
+        if let Some(bytes) = bytes {
+            self.snap(&bytes)?;
         }
         let id = self.history.begin(&NewRecord {
             group,
             kind: Kind::Move,
             path: from,
             path2: Some(to),
-            parent: Some(cur.hash),
-            new: Some(cur.hash),
+            parent: Some(hash),
+            new: Some(hash),
             writer: &who.writer,
             reason: who.reason.as_deref(),
         })?;
@@ -974,8 +998,8 @@ impl Vault {
         }
         self.with_stage(from, id, |stage, staged, state| {
             let why = "the file changed during the move";
-            let (open, seen) = self.checked_meta(from, cur.hash, why)?;
-            self.take_checked(from, stage, state, Some((&open, &seen)), cur.hash, why)?;
+            let (open, seen) = self.checked_meta(from, hash, why)?;
+            self.take_checked(from, stage, state, Some((&open, &seen)), hash, why)?;
             match state.install(staged, &dst) {
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
                     return Err(conflict(to, "a file with this name exists"));
@@ -1013,10 +1037,7 @@ impl Vault {
     /// Reads a file. A small text also goes in the store, so a later edit with
     /// this hash can rebase on it.
     pub fn read(&self, rel: &str, who: &Who) -> Result<(Vec<u8>, Hash)> {
-        let full = self.reach(rel, who)?;
-        if vault::is_sealed(rel) && fs::metadata(&full).is_ok_and(|m| m.len() > vault::MAX_SEALED) {
-            return Err(Error::Bad("rnote cannot open this file.".into()));
-        }
+        self.reach(rel, who)?;
         let d = self
             .read_exact(rel)?
             .ok_or_else(|| Error::NotFound(rel.to_string()))?;
@@ -1421,21 +1442,22 @@ impl Vault {
             Some(s) => self.read_exact(&s)?.map(|disk| (s, disk)),
             None => None,
         };
-        let cur = self
-            .read_exact(rel)?
-            .ok_or_else(|| Error::NotFound(rel.to_string()))?;
-        if base.is_some_and(|base| base != cur.hash) {
+        let limit = if j.binds() && vault::is_text(rel) {
+            vault::read_limit(rel)
+        } else {
+            LARGE_FILE
+        };
+        let (hash, bytes) = self.read_for_change(rel, limit)?;
+        if base.is_some_and(|base| base != hash) {
             return Err(conflict(rel, "the note changed since it was read"));
         }
         if j.binds() {
-            let before = j.file(rel, Some(&cur.bytes));
+            let before = j.file(rel, bytes.as_deref());
             let ruling = j.rule(ChangeAction::Delete, Some(before), None)?;
             // The highlights of a PDF go with it, so the owner answers for both.
             let both = match &sidecar {
-                Some((_, side)) => {
-                    rnote_core::hash(format!("{} {}", cur.hash, side.hash).as_bytes())
-                }
-                None => cur.hash,
+                Some((_, side)) => rnote_core::hash(format!("{} {}", hash, side.hash).as_bytes()),
+                None => hash,
             };
             let card = Card {
                 act: SuggestedAct::Delete,
@@ -1473,8 +1495,11 @@ impl Vault {
             .is_some()
             .then(|| self.history.new_group())
             .transpose()?;
+        if let Some(bytes) = bytes {
+            self.snap(&bytes)?;
+        }
         Ok(Outcome::Applied(
-            self.do_delete(rel, cur, sidecar, group, who)?,
+            self.do_delete(rel, hash, sidecar, group, who)?,
         ))
     }
 
@@ -1628,9 +1653,10 @@ impl Vault {
             {
                 let cur = self.created_file(pdf)?;
                 let highlights = self.created_file(side)?;
+                self.snap(&cur.bytes)?;
                 let gone = self.do_delete(
                     &pdf.path,
-                    cur,
+                    cur.hash,
                     Some((side.path.clone(), highlights)),
                     group,
                     &who,
@@ -1845,7 +1871,8 @@ impl Vault {
                     self.retire_highlights(&r.path, cur.hash, id)?;
                     Ok(id)
                 } else {
-                    Ok(self.do_delete(&r.path, cur, None, group, who)?.id)
+                    self.snap(&cur.bytes)?;
+                    Ok(self.do_delete(&r.path, cur.hash, None, group, who)?.id)
                 }
             }
             Kind::Delete => self.do_create(&r.path, &self.undo_text(r)?, group, who),
@@ -1894,7 +1921,9 @@ impl Vault {
         let text = vault::has_text_history(rel);
         let indexed = row.as_ref().map(|r| r.hash);
         let indexed = indexed.filter(|h| *h != Hash([0; 32]));
-        let known = || -> Result<Option<Hash>> { Ok(self.recorded(rel)?.unwrap_or(indexed)) };
+        let was_large = row
+            .as_ref()
+            .is_some_and(|r| vault::is_text(rel) && !vault::reads_bytes(rel, r.size));
         let (meta, bytes) = match self.read_for_index(rel) {
             Ok(Some(file)) => file,
             Err(Error::Io(e)) => {
@@ -1903,13 +1932,17 @@ impl Vault {
             }
             Err(e) => return Err(e),
             Ok(None) => {
-                let before = if text { known()? } else { None };
+                let recorded = if text { self.recorded(rel)? } else { None };
+                let before = recorded.unwrap_or(indexed);
                 let Some(before) = before else {
                     if row.is_none() {
                         return Ok(None);
                     }
                     self.index.remove(&[rel.to_string()])?;
-                    if rnote_pdf::is_pdf_path(rel) || rnote_core::is_bib_path(rel) {
+                    if rnote_pdf::is_pdf_path(rel)
+                        || rnote_core::is_bib_path(rel)
+                        || (was_large && recorded.is_none())
+                    {
                         return self.record_bare(Kind::Delete, rel).map(Some);
                     }
                     return Ok(None);
@@ -1934,9 +1967,10 @@ impl Vault {
             }
         };
         let Some(bytes) = bytes else {
-            if row
-                .as_ref()
-                .is_none_or(|r| r.size != meta.size || r.mtime_ns != meta.mtime_ns)
+            if indexed.is_some()
+                || row
+                    .as_ref()
+                    .is_none_or(|r| r.size != meta.size || r.mtime_ns != meta.mtime_ns)
             {
                 let kind = if row.is_some() {
                     Kind::Write
@@ -1946,7 +1980,7 @@ impl Vault {
                 self.index.apply(vec![Update::attachment(rel, meta)])?;
                 if rnote_pdf::is_pdf_path(rel) {
                     self.recover_highlights(Some(rel))?;
-                } else if !rnote_core::is_bib_path(rel) {
+                } else if !rnote_core::is_bib_path(rel) && !vault::is_text(rel) {
                     return Ok(None);
                 }
                 return self.record_bare(kind, rel).map(Some);
@@ -1954,7 +1988,7 @@ impl Vault {
             return Ok(None);
         };
         let hash = rnote_core::hash(&bytes);
-        let before = known()?;
+        let before = self.recorded(rel)?.unwrap_or(indexed);
         let mut id = None;
         if before != Some(hash) {
             self.snap(&bytes)?;
@@ -1963,7 +1997,7 @@ impl Vault {
             }
             id = Some(self.history.record_quiet(&NewRecord {
                 group: None,
-                kind: if before.is_some() {
+                kind: if was_large || before.is_some() {
                     Kind::Write
                 } else {
                     Kind::Create
@@ -1996,7 +2030,7 @@ impl Vault {
             return Ok(None);
         };
         Ok(match (r.state, r.kind) {
-            (State::Done, Kind::Write | Kind::Create) => Some(r.new),
+            (State::Done, Kind::Write | Kind::Create) => r.new.map(Some),
             (State::Done, Kind::Delete) => Some(None),
             (State::Done, Kind::Move) if r.path2.as_deref() == Some(rel) => Some(r.new),
             (State::Done, Kind::Move) => Some(None),
