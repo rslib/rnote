@@ -148,8 +148,8 @@ impl Workspace {
             && self.vault.read(cx).secrets.main.is_none()
             && crate::secret::read_check(std::path::Path::new(&self.vault.read(cx).path)).is_none();
         self.start_idle(cx);
-        let pass = self.password_input("Password", window, cx);
-        let again = self.password_input("Again", window, cx);
+        let pass = self.password_input_at(key.clone(), "Password", window, cx);
+        let again = self.password_input_at(key.clone(), "Again", window, cx);
         let hint = cx.new(|cx| InputState::new(window, cx).placeholder("Hint"));
         let events = [&pass, &again, &hint]
             .into_iter()

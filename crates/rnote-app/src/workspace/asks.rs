@@ -123,12 +123,12 @@ pub(super) fn preview(before: &str, after: &str) -> Preview {
         .iter()
         .take(PREVIEW_LINES)
         .map(|l| {
-            let others = lines.iter().filter(|o| o.kind != l.kind);
-            let nearest = others
+            let others = || lines.iter().filter(|o| o.kind != l.kind);
+            let nearest = others()
                 .map(|o| (same(l.text.chars(), o.text.chars()), o.text))
                 .max_by_key(|(same, _)| *same);
             let (head, other) = nearest.unwrap_or_default();
-            if head > 0 {
+            if nearest.is_some() {
                 let tail = same(l.text.chars().rev(), other.chars().rev());
                 cut |= l.text.chars().count().saturating_sub(head + tail) > CHANGE_CHARS;
             }
@@ -136,11 +136,13 @@ pub(super) fn preview(before: &str, after: &str) -> Preview {
             let skip = if head > 48 { head - 12 } else { 0 };
             let start = if skip > 0 { "..." } else { "" };
             let part: String = l.text.chars().skip(skip).take(PREVIEW_CHARS + 1).collect();
-            let only_tabs = nearest.is_some() && escaped(l.text, true) == escaped(other, true);
+            let spaced = escaped(l.text, true);
+            let only_tabs = others().any(|o| escaped(o.text, true) == spaced);
             let mut text = format!("{start}{}", escaped(&part, !only_tabs));
             if text.chars().nth(PREVIEW_CHARS).is_some() {
                 text.truncate(text.char_indices().nth(PREVIEW_CHARS - 3).unwrap().0);
                 text.push_str("...");
+                cut |= nearest.is_none();
             }
             DiffLine {
                 text,
@@ -474,8 +476,15 @@ impl Workspace {
             }
             0 if preview.cut => Some("and more in a long line".to_string()),
             0 => None,
-            1 => Some("and 1 more changed line".to_string()),
-            n => Some(format!("and {n} more changed lines")),
+            n => {
+                let s = if n == 1 { "" } else { "s" };
+                let cut = if preview.cut {
+                    " and more in a long line"
+                } else {
+                    ""
+                };
+                Some(format!("and {n} more changed line{s}{cut}"))
+            }
         };
         let lines = preview.lines.iter().map(|l| {
             let (mark, ink) = match l.kind {
@@ -623,6 +632,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_preview_copies_only_the_lines_it_shows() {
+        let same = "unchanged\n".repeat(5000);
+        crate::history_view::OWNED_LINES.set(0);
+        let card = preview(&format!("{same}a\nb\nc"), &format!("{same}x\ny\nz"));
+        assert_eq!(crate::history_view::OWNED_LINES.get(), 0);
+        let texts: Vec<_> = card.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!((texts, card.more), (vec!["a", "b", "c", "x"], 2));
+    }
+
+    #[test]
     fn a_preview_shows_a_late_change_between_the_two_cut_ends() {
         let long = |word: &str| format!("{}{}\t{}", "é".repeat(320), word, "x".repeat(300));
         let card = preview(&long("old"), &long("new"));
@@ -633,8 +652,16 @@ mod tests {
         }
         let ends = preview(&long("old"), &long("new").replace("xx", "xy"));
         assert!(ends.cut && !card.cut, "a second change far to the right");
-        let tabs = preview("a\tb", "a    b");
-        assert_ne!(tabs.lines[0].text, tabs.lines[1].text);
+        assert!(preview("", &"new ".repeat(80)).cut, "a long new line");
+        let both = format!("x{}", long("new").replace("xx", "xy"));
+        assert!(preview(&long("old"), &both).cut, "the start differs too");
+        for (before, after) in [("a\tb", "a    b"), ("\ta\n\tb", "    a\n    b")] {
+            let tabs = preview(before, after);
+            for (i, line) in tabs.lines.iter().enumerate() {
+                let others = tabs.lines.iter().skip(i + 1);
+                assert!(others.clone().all(|o| o.text != line.text), "{before:?}");
+            }
+        }
         let short = preview("The little brown bird", "The little brown dog");
         assert_eq!(short.lines[0].text, "The little brown bird");
         for (line, word) in card.lines.iter().zip(["old", "new"]) {

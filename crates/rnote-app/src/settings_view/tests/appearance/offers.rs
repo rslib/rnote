@@ -56,36 +56,42 @@ fn hear_answers(d: &Dir, cx: &mut TestAppContext) -> Answers {
     let heard = answers.clone();
     std::thread::spawn(move || {
         let _dir = dir;
-        let (stream, _) = listener.accept().unwrap();
-        let mut out = stream.try_clone().unwrap();
-        for line in std::io::BufReader::new(stream)
-            .lines()
-            .map_while(Result::ok)
-        {
-            let ask: Value = serde_json::from_str(&line).unwrap();
-            let reply = if ask["op"] == "settings_answer" {
-                let outcome = ask["outcome"].as_str().unwrap().to_string();
-                let id = ask["suggestion"].as_u64().unwrap();
-                heard.lock().unwrap().push((id, outcome));
-                json!({ "id": ask["id"], "ok": {} })
-            } else if let Some("reject_suggestion" | "accept_suggestion") = ask["op"].as_str() {
-                let op = ask["op"].as_str().unwrap().into();
-                let id = if op == "accept_suggestion" {
-                    ask["suggestion"].as_u64().unwrap()
-                } else {
-                    0
-                };
-                heard.lock().unwrap().push((id, op));
-                json!({ "id": ask["id"], "ok": {} })
-            } else {
-                json!({ "id": ask["id"], "error": { "kind": "bad", "message": "no" } })
-            };
-            writeln!(out, "{reply}").unwrap();
+        for stream in listener.incoming() {
+            let (stream, heard) = (stream.unwrap(), heard.clone());
+            std::thread::spawn(move || hear(stream, &heard));
         }
     });
     let engine = Arc::new(Engine::connected_to(&sock));
     d.vault.update(cx, |v, _| v.use_engine(engine));
     answers
+}
+
+fn hear(stream: std::os::unix::net::UnixStream, heard: &Answers) {
+    let mut out = stream.try_clone().unwrap();
+    for line in std::io::BufReader::new(stream)
+        .lines()
+        .map_while(Result::ok)
+    {
+        let ask: Value = serde_json::from_str(&line).unwrap();
+        let reply = if ask["op"] == "settings_answer" {
+            let outcome = ask["outcome"].as_str().unwrap().to_string();
+            let id = ask["suggestion"].as_u64().unwrap();
+            heard.lock().unwrap().push((id, outcome));
+            json!({ "id": ask["id"], "ok": {} })
+        } else if let Some("reject_suggestion" | "accept_suggestion") = ask["op"].as_str() {
+            let op = ask["op"].as_str().unwrap().into();
+            let id = if op == "accept_suggestion" {
+                ask["suggestion"].as_u64().unwrap()
+            } else {
+                0
+            };
+            heard.lock().unwrap().push((id, op));
+            json!({ "id": ask["id"], "ok": {} })
+        } else {
+            json!({ "id": ask["id"], "error": { "kind": "bad", "message": "no" } })
+        };
+        writeln!(out, "{reply}").unwrap();
+    }
 }
 
 fn answered(d: &Dir, answers: &Answers, want: &[(u64, &str)], cx: &mut TestAppContext) {
@@ -519,6 +525,7 @@ fn the_key_accepts_only_the_change_shown_for_half_a_second(cx: &mut TestAppConte
     let answers = hear_answers(&d, cx);
     keys(d.w, "escape", cx);
     let ws = workspace(&d, cx);
+    std::fs::write(d.root.join("Open.md"), "open\n").unwrap();
     d.vault.update(cx, |v, _| {
         let body = NoteBody::Text("open\n".into(), text_hash("open\n").into());
         v.notes.insert("Open.md".into(), body);

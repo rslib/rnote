@@ -484,6 +484,7 @@ fn unplugged_vault_and_excessive_work_keep_the_entry(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn an_agent_cannot_open_a_saved_secret_but_unlock_first_can(cx: &mut TestAppContext) {
     let d = Desk::new(cx);
+    d.win.update(cx, |_, window, cx| window.blur(cx)).unwrap();
     d.ws.update(cx, |w, cx| {
         w.close_tab(cx);
         w.on_ext_command(ExtUiCommand::OpenNote(NOTE.into()), cx);

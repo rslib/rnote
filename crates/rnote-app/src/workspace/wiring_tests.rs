@@ -6218,21 +6218,6 @@ fn secret_setup_by_keyboard_creates_and_opens_the_note(cx: &mut TestAppContext) 
     assert!(rnote_seal::open(&written, &pass.into()).is_ok_and(|t| t.is_empty()));
 }
 
-#[test]
-fn suggestion_preview_only_copies_the_first_four_changed_lines() {
-    let same = "unchanged\n".repeat(5000);
-    let before = format!("{same}a\nb\nc");
-    let after = format!("{same}x\ny\nz");
-    let expected: Vec<_> = history_view::line_diff(&before, &after)
-        .into_iter()
-        .filter(|l| l.kind != DiffKind::Context)
-        .take(4)
-        .collect();
-    history_view::OWNED_LINES.set(0);
-    assert_eq!(asks::preview(&before, &after), expected);
-    assert_eq!(history_view::OWNED_LINES.get(), 4);
-}
-
 #[gpui_kit::test]
 fn heading_popup_survives_autosave_and_tracks_target_writes(cx: &mut TestAppContext) {
     for changed in ["A.md", "Other.md", "Else/B.md", "B.md", "Moved.md"] {

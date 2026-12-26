@@ -742,7 +742,8 @@ impl Workspace {
             .chain(self.secrets.closing_parts.values_mut())
             .map(|p| &mut p.key.1)
             .chain(self.secrets.part_prompt.iter_mut().map(|a| &mut a.path))
-            .chain(self.secrets.reopening.iter_mut().map(|r| &mut r.key.1));
+            .chain(self.secrets.reopening.iter_mut().map(|r| &mut r.key.1))
+            .chain(self.secrets.passwords.iter_mut().map(|(_, key)| &mut key.1));
         for path in paths {
             if let Some(next) = layout::renamed(path, from, to) {
                 *path = next;
