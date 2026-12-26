@@ -3411,6 +3411,7 @@ fn tab_menu(
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.query.drawn = true;
         self.expire_secrets(cx);
         self.show_to_scripts();
         let look = cx.global::<Look>();

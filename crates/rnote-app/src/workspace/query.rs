@@ -60,7 +60,7 @@ pub(super) struct QueryState {
     reading: bool,
     unused: Option<Task<()>>,
     /// If the window drew since the last look. A covered window draws no frame.
-    drawn: bool,
+    pub(super) drawn: bool,
     /// How many files the last scan went through.
     listed: usize,
     /// The notes of the open editors, with the editor and `edit_gen` each was read at. A
@@ -217,7 +217,6 @@ impl Workspace {
     /// notes; until it ends the blocks read the notes of the last scan, with the text of the
     /// open editors over them.
     pub(super) fn query_provider(&mut self, cx: &mut Context<Self>) -> QueryProvider {
-        self.query.drawn = true;
         if self.query_shown() {
             let key = self.query_key(cx);
             if self.query.key != Some(key) && self.query.scan.is_none() {
@@ -340,7 +339,7 @@ impl Workspace {
             loop {
                 cx.background_executor().timer(LOOK_AGAIN).await;
                 let looked = this.update(cx, |this, cx| {
-                    this.query.asked.yes.set(false);
+                    unused &= !this.query.asked.yes.replace(false);
                     this.query.drawn = false;
                     this.redraw_query_blocks(cx);
                 });

@@ -1533,6 +1533,25 @@ fn a_large_vault_forgets_its_notes_only_when_no_table_asks_for_them(cx: &mut Tes
     open("Index.md", cx);
     let ed = editor(&d, 0, "Index.md", cx);
     assert_eq!(paths(&table(&ed, cx)), ["Disk.md"]);
+
+    let held = d.ws.read_with(cx, |w, _| w.query.first_note()).unwrap();
+    open("Plain.md", cx);
+    look(cx);
+    open("Index.md", cx);
+    open("Plain.md", cx);
+    look(cx);
+    assert!(
+        held.upgrade().is_some(),
+        "a table was open between the looks"
+    );
+    d.w.update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    look(cx);
+    look(cx);
+    assert!(
+        held.upgrade().is_some(),
+        "no frame says nothing about tables"
+    );
 }
 
 #[gpui_kit::test]
