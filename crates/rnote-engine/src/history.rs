@@ -2,7 +2,7 @@
 //! record exists on disk before the file change it describes.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Mutex, RwLock, TryLockError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use rnote_core::Hash;
@@ -65,7 +65,7 @@ pub enum State {
     Done,
     /// Recovery could not tell what happened; the owner resolves it in the app.
     Kept,
-    /// A move recovery gave up on; shown in the app.
+    /// A cancelled change that has no effect on the vault.
     Aborted,
 }
 
@@ -162,6 +162,7 @@ pub struct Journal {
     pub group: i64,
     pub old: String,
     pub new: String,
+    pub highlights: Option<Hash>,
     pub notes: Vec<JournalNote>,
     pub state: JournalState,
 }
@@ -309,6 +310,7 @@ const EVENTS: usize = 1024;
 
 pub struct History {
     conn: Mutex<Connection>,
+    batch: RwLock<()>,
     /// The ID of each record when it becomes final, for `subscribe`.
     events: tokio::sync::broadcast::Sender<i64>,
 }
@@ -359,6 +361,7 @@ impl History {
         tx.commit()?;
         Ok(History {
             conn: Mutex::new(c),
+            batch: RwLock::new(()),
             events: tokio::sync::broadcast::channel(EVENTS).0,
         })
     }
@@ -396,12 +399,24 @@ impl History {
         self.insert(r, State::Done)
     }
 
+    // A failed undo can still cancel every row. The vault writer serializes changes.
+    pub(crate) fn defer_publish(&self) -> std::sync::RwLockWriteGuard<'_, ()> {
+        self.batch.write().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// Gives each final record without a `seq` its `seq`, in record order, and
     /// tells subscribers, so a reader of `history` sees a record only once the
     /// caller has updated the index. A record whose publish failed goes out with
     /// the next one, so `seq` never puts a later change first. Callers hold the
     /// vault's writer lock, so no other final record waits for its index.
     pub fn publish(&self) -> Result<()> {
+        if matches!(self.batch.try_read(), Err(TryLockError::WouldBlock)) {
+            return Ok(());
+        }
+        self.publish_now()
+    }
+
+    pub(crate) fn publish_now(&self) -> Result<()> {
         self.with(|c| {
             let tx = c.unchecked_transaction()?;
             let ids: Vec<i64> = tx
@@ -552,6 +567,16 @@ impl History {
         )
     }
 
+    pub(crate) fn abort_group(&self, group: i64) -> Result<()> {
+        self.with(|c| {
+            c.execute(
+                "UPDATE changes SET state = 'aborted' WHERE grp = ?1 AND state = 'done'",
+                [group],
+            )
+            .map(drop)
+        })
+    }
+
     /// Aborted changes and unverified deletes do not block rollback.
     pub fn touched_after(
         &self,
@@ -623,6 +648,7 @@ impl History {
     /// Runs `f` on one read snapshot of the records, so the pages of one request
     /// neither skip nor repeat a record that is published meanwhile.
     pub fn snapshot<T>(&self, f: impl FnOnce(&Snapshot) -> Result<T>) -> Result<T> {
+        let _read = self.batch.read().unwrap_or_else(|e| e.into_inner());
         let c = self.conn.lock().unwrap();
         let tx = c.unchecked_transaction()?;
         let out = f(&Snapshot(&tx))?;
@@ -632,15 +658,25 @@ impl History {
 
     /// Every before and after hash in a running rename journal.
     pub fn journal_hashes(&self) -> Result<std::collections::HashSet<Hash>> {
+        self.journal_hashes_for(|_| true)
+    }
+
+    pub(crate) fn journal_hashes_for(
+        &self,
+        include: impl Fn(&JournalNote) -> bool,
+    ) -> Result<std::collections::HashSet<Hash>> {
         Ok(self
             .journal_running()?
             .into_iter()
-            .flat_map(|j| j.notes.into_iter().flat_map(|n| [n.before, n.after]))
+            .flat_map(|j| j.notes)
+            .filter(include)
+            .flat_map(|n| [n.before, n.after])
             .collect())
     }
 
     pub fn journal_begin(&self, j: &Journal) -> Result<()> {
-        let notes = serde_json::to_string(&j.notes).unwrap_or_default();
+        let notes =
+            serde_json::to_string(&(j.highlights, &j.notes)).map_err(std::io::Error::other)?;
         self.with(|c| {
             c.execute(
                 "INSERT INTO journal(grp, old, new, notes, state) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -662,18 +698,42 @@ impl History {
 
     pub fn journal_running(&self) -> Result<Vec<Journal>> {
         self.with(|c| {
-            c.prepare("SELECT grp, old, new, notes, state FROM journal WHERE state = 'running' ORDER BY grp")?
-                .query_map([], |r| {
-                    let notes: String = r.get(3)?;
-                    Ok(Journal {
-                        group: r.get(0)?,
-                        old: r.get(1)?,
-                        new: r.get(2)?,
-                        notes: serde_json::from_str(&notes).unwrap_or_default(),
-                        state: enum_from(r.get(4)?)?,
-                    })
-                })?
-                .collect()
+            let mut stmt = c.prepare(
+                "SELECT grp, old, new, notes FROM journal WHERE state = 'running' ORDER BY grp",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut running = Vec::new();
+            let mut invalid = Vec::new();
+            while let Some(row) = rows.next()? {
+                let group = row.get(0)?;
+                let data = row
+                    .get_ref(3)?
+                    .as_str()
+                    .ok()
+                    .and_then(|s| serde_json::from_str(s).ok());
+                if let (Ok(old), Ok(new), Some((highlights, notes))) =
+                    (row.get(1), row.get(2), data)
+                {
+                    running.push(Journal {
+                        group,
+                        old,
+                        new,
+                        highlights,
+                        notes,
+                        state: JournalState::Running,
+                    });
+                } else {
+                    invalid.push(group);
+                }
+            }
+            for group in invalid {
+                eprintln!("rnote-engine: unreadable rename journal for group {group}");
+                c.execute(
+                    "UPDATE journal SET state = 'aborted' WHERE grp = ?1",
+                    [group],
+                )?;
+            }
+            Ok(running)
         })
     }
 
@@ -1091,6 +1151,7 @@ mod tests {
             group: g,
             old: "a.md".into(),
             new: "b.md".into(),
+            highlights: None,
             notes: vec![JournalNote {
                 path: "c.md".into(),
                 before: rnote_core::hash(b"1"),

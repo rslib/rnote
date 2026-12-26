@@ -10,7 +10,7 @@ use rnote_core::Hash;
 use crate::fsutil;
 use crate::history::{Kind, Record, State};
 use crate::vault;
-use crate::write::Vault;
+use crate::write::{Vault, Who};
 use crate::{Error, Result};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
@@ -43,7 +43,7 @@ pub(crate) enum Outcome {
     Abort,
 }
 
-fn blocked(e: &io::Error) -> bool {
+pub(crate) fn blocked(e: &io::Error) -> bool {
     matches!(
         e.raw_os_error(),
         Some(libc::ELOOP | libc::ENOTDIR | libc::ENAMETOOLONG)
@@ -69,6 +69,9 @@ impl Vault {
 
     // A seal must commit its purge before it can retire the displaced clear text.
     pub(crate) fn settle(&self, r: &mut Record, sealing: bool) -> Result<Outcome> {
+        if !self.root.is_dir() {
+            return Err(io::Error::new(ErrorKind::NotFound, "the vault folder is missing").into());
+        }
         let relocated = self.relocate_stage(r);
         let at = self.at(&r.path)?;
         let new = r.new.map(At::Text);
@@ -232,6 +235,9 @@ impl Vault {
             })
             .or_else(|e| match e {
                 Error::Io(_) => Err(e),
+                Error::NotFound(msg) if !self.root.is_dir() => {
+                    Err(io::Error::new(ErrorKind::NotFound, msg).into())
+                }
                 _ => {
                     eprintln!("rnote-engine: keeping change {}: {e}", r.id);
                     Ok(Outcome::Keep)
@@ -266,6 +272,97 @@ impl Vault {
             Outcome::Abort => self.history.set_state(r.id, State::Aborted)?,
         }
         Ok(outcome)
+    }
+
+    fn reverse_undo(&self, row: &mut Record, group: i64, who: &Who) -> Result<bool> {
+        let restored = |r: &Record| -> Result<bool> {
+            Ok(r.kind != Kind::Move
+                || (crate::write::seal::regular(&self.full(&r.path)?)?
+                    && self.exists_exact(&r.path)?))
+        };
+        match row.state {
+            State::Done => {}
+            State::Pending => match self.recover_record(row)? {
+                Outcome::Done => {}
+                Outcome::Drop => return Ok(true),
+                Outcome::Abort => return restored(row),
+                Outcome::Keep => return Ok(false),
+            },
+            State::Kept => return Ok(false),
+            State::Aborted => return restored(row),
+        }
+        let last = self.history.last_id()?;
+        if self.undo(row, Some(group), who).is_ok() {
+            return Ok(true);
+        }
+        // The reversal too can land before its folder sync fails.
+        let Some(mut back) = self.history.group(group)?.pop().filter(|r| r.id > last) else {
+            return Ok(false);
+        };
+        if back.state != State::Pending {
+            return Ok(back.state == State::Done);
+        }
+        match self.recover_record(&mut back)? {
+            Outcome::Done => Ok(true),
+            Outcome::Abort => restored(row),
+            Outcome::Drop | Outcome::Keep => Ok(false),
+        }
+    }
+
+    pub(crate) fn cancel_rollback(
+        &self,
+        group: i64,
+        who: &Who,
+        tried: &[Record],
+        error: Error,
+    ) -> Error {
+        let failed = &tried[0];
+        let path = failed.path2.as_ref().unwrap_or(&failed.path);
+        let mut msg = format!("Could not undo {path}. {error}");
+        match self.history.group(group) {
+            Err(e) => {
+                let paths: Vec<_> = tried
+                    .iter()
+                    .flat_map(|r| std::iter::once(r.path.as_str()).chain(r.path2.as_deref()))
+                    .collect();
+                msg.push_str(&format!(". Could not check {}. {e}", paths.join(", ")));
+            }
+            Ok(rows) => {
+                let mut changed = Vec::new();
+                let mut remaining = rows.into_iter().rev();
+                while let Some(mut row) = remaining.next() {
+                    if !matches!(self.reverse_undo(&mut row, group, who), Ok(true)) {
+                        let moved_target =
+                            row.kind == Kind::Move && !rnote_pdf::is_highlights_sidecar(&row.path);
+                        changed.push(row.path);
+                        changed.extend(row.path2);
+                        if moved_target {
+                            // Restoring the links now would point them at the wrong file.
+                            changed.extend(
+                                remaining.flat_map(|r| std::iter::once(r.path).chain(r.path2)),
+                            );
+                            break;
+                        }
+                    }
+                }
+                if !changed.is_empty() {
+                    msg.push_str(&format!(". Could not restore {}", changed.join(", ")));
+                } else if let Err(e) = self.history.abort_group(group) {
+                    msg.push_str(&format!(". Could not cancel undo group {group}. {e}"));
+                }
+            }
+        }
+        if let Err(e) = self.history.publish_now() {
+            msg.push_str(&format!(". Could not publish undo group {group}. {e}"));
+        }
+        match error {
+            Error::Conflict(_) => Error::Conflict(msg),
+            Error::NotFound(_) => Error::NotFound(msg),
+            Error::Bad(_) => Error::Bad(msg),
+            Error::Denied(_) => Error::Denied(msg),
+            Error::Io(e) => io::Error::new(e.kind(), msg).into(),
+            _ => io::Error::other(msg).into(),
+        }
     }
 
     pub(crate) fn recover_highlights(&self, path: Option<&str>) -> Result<()> {

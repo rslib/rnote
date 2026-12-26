@@ -177,6 +177,8 @@ impl CollabState {
     }
 
     pub fn clear_path(&mut self, path: &str) -> bool {
+        #[cfg(test)]
+        crate::write_tests::CLEAR_CALLS.set(crate::write_tests::CLEAR_CALLS.get() + 1);
         let before = self.suggestions.len();
         self.suggestions.retain(|s| s.path != path);
         self.suggestions.len() != before
@@ -366,18 +368,22 @@ impl Vault {
     }
 
     pub(crate) fn clear_suggestions_for(&self, paths: &[&str]) {
-        let mut seen = Vec::new();
         let mut c = self.lock_collab();
+        if c.suggestions.is_empty() {
+            return;
+        }
+        let mut queued: std::collections::HashSet<_> =
+            c.suggestions.iter().map(|s| s.path.clone()).collect();
         for &p in paths {
-            if seen.contains(&p) {
-                continue;
-            }
-            seen.push(p);
-            if c.clear_path(p) {
+            if let Some(path) = queued.take(p) {
+                c.clear_path(&path);
                 let _ = self.collab_events.send(Event::Suggestions {
-                    path: p.to_string(),
+                    path,
                     suggestions: Vec::new(),
                 });
+                if queued.is_empty() {
+                    break;
+                }
             }
         }
     }

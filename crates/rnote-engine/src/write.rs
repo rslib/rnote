@@ -355,7 +355,14 @@ impl Vault {
         let full = self.full_any(rel)?;
         let name = full.file_name().unwrap_or_default();
         match fs::read_dir(parent(&full)) {
-            Ok(rd) => Ok(rd.flatten().any(|e| e.file_name() == name)),
+            Ok(rd) => {
+                for entry in rd {
+                    if entry?.file_name() == name {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e.into()),
         }
@@ -408,6 +415,21 @@ impl Vault {
         Ok(())
     }
 
+    pub(crate) fn check_destination(&self, to: &str, from: Option<&str>) -> Result<bool> {
+        let case_only = from.filter(|&p| {
+            p != to
+                && parent(Path::new(p)) == parent(Path::new(to))
+                && name_of(p).to_lowercase() == name_of(to).to_lowercase()
+        });
+        if case_only.is_none() {
+            self.check_folder_case(to)?;
+        }
+        if let Some(other) = self.clash(to, case_only)? {
+            return Err(conflict(to, &format!("{other} already exists")));
+        }
+        Ok(case_only.is_some())
+    }
+
     /// Saves a text in the store when it is small enough and returns its hash.
     pub(crate) fn snap(&self, bytes: &[u8]) -> Result<Hash> {
         if bytes.len() as u64 > LARGE_FILE {
@@ -423,15 +445,48 @@ impl Vault {
         Ok(h)
     }
 
+    fn read_for_index(&self, rel: &str) -> Result<Option<(FileMeta, Option<Vec<u8>>)>> {
+        let f = match open_in_vault(&self.root, rel) {
+            Ok(f) => f,
+            Err(e) if e.kind() == io::ErrorKind::NotFound || crate::recover::blocked(&e) => {
+                if !self.root.is_dir() {
+                    return Err(Error::NotFound("the vault folder is missing".into()));
+                }
+                return Ok(None);
+            }
+            Err(e) => {
+                if self
+                    .full(rel)
+                    .is_ok_and(|p| fs::symlink_metadata(p).is_ok_and(|m| !m.is_file()))
+                {
+                    return Ok(None);
+                }
+                return Err(e.into());
+            }
+        };
+        if !fsutil::has_name(&f, name_of(rel).as_ref()) && !self.exists_exact(rel)? {
+            return Ok(None);
+        }
+        let meta = FileMeta::of(&f.metadata()?);
+        let bytes = vault::reads_bytes(rel, meta.size)
+            .then(|| read_all(&f))
+            .transpose()?;
+        Ok(Some((meta, bytes)))
+    }
+
     /// Brings the index entry of `rel` in line with the disk, by its exact name.
     pub(crate) fn reindex(&self, rel: &str) -> Result<()> {
-        let f = match open_in_vault(&self.root, rel) {
-            Ok(f) if fsutil::has_name(&f, name_of(rel).as_ref()) || self.exists_exact(rel)? => f,
-            _ => return self.index.remove(&[rel.to_string()]),
+        let (meta, bytes) = match self.read_for_index(rel) {
+            Ok(Some(file)) => file,
+            Ok(None) => return self.index.remove(&[rel.to_string()]),
+            Err(Error::Io(e)) => {
+                eprintln!("rnote-engine: cannot read {rel}: {e}");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
         };
-        let meta = FileMeta::of(&f.metadata()?);
-        let up = if vault::reads_bytes(rel, meta.size) {
-            Update::prepare(rel, meta, &read_all(&f)?)
+        let up = if let Some(bytes) = bytes {
+            Update::prepare(rel, meta, &bytes)
         } else {
             Update::attachment(rel, meta)
         };
@@ -770,10 +825,7 @@ impl Vault {
         who: &Who,
     ) -> Result<i64> {
         let full = self.full(rel)?;
-        self.check_folder_case(rel)?;
-        if let Some(other) = self.clash(rel, None)? {
-            return Err(conflict(rel, &format!("{other} already exists")));
-        }
+        self.check_destination(rel, None)?;
         let h = self.snap(bytes)?;
         let id = self.history.begin(&NewRecord {
             group,
@@ -903,13 +955,7 @@ impl Vault {
         if expect.is_some_and(|e| e != cur.hash) {
             return Err(conflict(from, "the file changed since it was read"));
         }
-        let case_only = from != to && from.to_lowercase() == to.to_lowercase();
-        if !case_only {
-            self.check_folder_case(to)?;
-        }
-        if let Some(other) = self.clash(to, case_only.then_some(from))? {
-            return Err(conflict(to, &format!("{other} already exists")));
-        }
+        let case_only = self.check_destination(to, Some(from))?;
         if vault::has_text_history(from) {
             self.snap(&cur.bytes)?;
         }
@@ -1591,10 +1637,19 @@ impl Vault {
                 )?;
                 out.extend(gone.highlights);
                 out.push(gone.id);
-            } else {
-                for r in recs.iter().rev() {
-                    out.push(self.undo(r, group, &who)?);
+            } else if let Some(group) = group {
+                let _batch = self.history.defer_publish();
+                for (i, r) in recs.iter().enumerate().rev() {
+                    match self.undo(r, Some(group), &who) {
+                        Ok(id) => out.push(id),
+                        Err(e) => return Err(self.cancel_rollback(group, &who, &recs[i..], e)),
+                    }
                 }
+                if let Err(e) = self.history.publish_now() {
+                    return Err(self.cancel_rollback(group, &who, &recs, e));
+                }
+            } else {
+                out.push(self.undo(&recs[0], None, &who)?);
             }
             let paths: Vec<&str> = recs
                 .iter()
@@ -1710,6 +1765,7 @@ impl Vault {
             if let Some(h) = s.get(p) {
                 return Ok(*h);
             }
+            self.full(p)?;
             let h = self.hash_exact(p)?;
             s.insert(p.to_string(), h);
             Ok(h)
@@ -1719,6 +1775,9 @@ impl Vault {
             if r.kind != Kind::Move && r.new.is_none() && r.parent.is_none() {
                 let msg = format!("change {} of {} kept no text to go back to", r.id, r.path);
                 return Err(Error::Bad(msg));
+            }
+            if recs.len() > 1 && matches!(r.kind, Kind::Write | Kind::Delete) {
+                self.undo_text(r)?;
             }
             match r.kind {
                 Kind::Write | Kind::Create => {
@@ -1736,6 +1795,7 @@ impl Vault {
                     if at(&mut state, &r.path)?.is_some() {
                         return Err(stale());
                     }
+                    self.check_destination(&r.path, None)?;
                     state.insert(r.path.clone(), r.parent);
                 }
                 Kind::Move => {
@@ -1743,6 +1803,7 @@ impl Vault {
                     if at(&mut state, &to)? != r.new || at(&mut state, &r.path)?.is_some() {
                         return Err(stale());
                     }
+                    self.check_destination(&r.path, Some(&to))?;
                     state.insert(to, None);
                     state.insert(r.path.clone(), r.new);
                 }
@@ -1757,23 +1818,25 @@ impl Vault {
             .ok_or_else(|| conflict(&r.path, "the file changed since it was created"))
     }
 
-    fn undo(&self, r: &Record, group: Option<i64>, who: &Who) -> Result<i64> {
-        let text = |h: Option<Hash>| -> Result<Vec<u8>> {
-            let h =
-                h.ok_or_else(|| Error::Bad(format!("change {} has no text to restore", r.id)))?;
-            self.store.get(&h).map_err(|e| match e.kind() {
-                io::ErrorKind::NotFound if r.kind == Kind::Delete => {
-                    Error::NotFound("History has no copy. Check Trash or a backup.".into())
-                }
-                io::ErrorKind::NotFound => {
-                    Error::NotFound(format!("the text of change {} is not in history", r.id))
-                }
-                _ => e.into(),
-            })
-        };
+    fn undo_text(&self, r: &Record) -> Result<Vec<u8>> {
+        let h = r
+            .parent
+            .ok_or_else(|| Error::Bad(format!("change {} has no text to restore", r.id)))?;
+        self.store.get(&h).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound if r.kind == Kind::Delete => {
+                Error::NotFound("History has no copy. Check Trash or a backup.".into())
+            }
+            io::ErrorKind::NotFound => {
+                Error::NotFound(format!("the text of change {} is not in history", r.id))
+            }
+            _ => e.into(),
+        })
+    }
+
+    pub(crate) fn undo(&self, r: &Record, group: Option<i64>, who: &Who) -> Result<i64> {
         let new = r.new.unwrap_or(Hash([0; 32]));
         match r.kind {
-            Kind::Write => self.do_write(&r.path, new, &text(r.parent)?, false, group, who),
+            Kind::Write => self.do_write(&r.path, new, &self.undo_text(r)?, false, group, who),
             Kind::Create => {
                 let cur = self.created_file(r)?;
                 if rnote_pdf::is_highlights_sidecar(&r.path) {
@@ -1785,7 +1848,7 @@ impl Vault {
                     Ok(self.do_delete(&r.path, cur, None, group, who)?.id)
                 }
             }
-            Kind::Delete => self.do_create(&r.path, &text(r.parent)?, group, who),
+            Kind::Delete => self.do_create(&r.path, &self.undo_text(r)?, group, who),
             Kind::Move => {
                 let to = r
                     .path2
@@ -1832,16 +1895,21 @@ impl Vault {
         let indexed = row.as_ref().map(|r| r.hash);
         let indexed = indexed.filter(|h| *h != Hash([0; 32]));
         let known = || -> Result<Option<Hash>> { Ok(self.recorded(rel)?.unwrap_or(indexed)) };
-        let file = match open_in_vault(&self.root, rel) {
-            Ok(f) if fsutil::has_name(&f, name_of(rel).as_ref()) || self.exists_exact(rel)? => f,
-            _ => {
+        let (meta, bytes) = match self.read_for_index(rel) {
+            Ok(Some(file)) => file,
+            Err(Error::Io(e)) => {
+                eprintln!("rnote-engine: cannot read {rel}: {e}");
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+            Ok(None) => {
                 let before = if text { known()? } else { None };
                 let Some(before) = before else {
                     if row.is_none() {
                         return Ok(None);
                     }
                     self.index.remove(&[rel.to_string()])?;
-                    if rnote_core::is_bib_path(rel) {
+                    if rnote_pdf::is_pdf_path(rel) || rnote_core::is_bib_path(rel) {
                         return self.record_bare(Kind::Delete, rel).map(Some);
                     }
                     return Ok(None);
@@ -1865,8 +1933,7 @@ impl Vault {
                 return removed.map(|()| Some(id));
             }
         };
-        let meta = FileMeta::of(&file.metadata()?);
-        if !vault::reads_bytes(rel, meta.size) {
+        let Some(bytes) = bytes else {
             if row
                 .as_ref()
                 .is_none_or(|r| r.size != meta.size || r.mtime_ns != meta.mtime_ns)
@@ -1885,8 +1952,7 @@ impl Vault {
                 return self.record_bare(kind, rel).map(Some);
             }
             return Ok(None);
-        }
-        let bytes = read_all(&file)?;
+        };
         let hash = rnote_core::hash(&bytes);
         let before = known()?;
         let mut id = None;
