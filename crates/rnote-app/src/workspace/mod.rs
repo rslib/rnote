@@ -2529,6 +2529,9 @@ impl Workspace {
         // A draft that waits on a conflict stays until its tab opens again.
         let before = self.eds.retiring.len() + self.boards.len();
         self.eds.retiring.retain(|ed| ed.view.read(cx).is_dirty());
+        for (_, board) in self.boards.iter().filter(|(k, _)| !open.contains(*k)) {
+            board.view.update(cx, |b, cx| b.end_drag(cx));
+        }
         self.retain_boards(cx, |k, v| {
             open.contains(k) || v.is_dirty() || v.has_conflict()
         });

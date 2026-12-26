@@ -150,6 +150,7 @@ pub struct Finder {
     hits: Vec<Hit>,
     cmds: Vec<usize>,
     selected: usize,
+    navigated: bool,
     /// "N results in M ms", or why the search failed.
     status: String,
     search_task: Option<Task<()>>,
@@ -227,6 +228,7 @@ impl Finder {
             hits: Vec::new(),
             cmds: Vec::new(),
             selected: 0,
+            navigated: false,
             status: String::new(),
             search_task: None,
             preview: None,
@@ -253,6 +255,7 @@ impl Finder {
     fn set_query(&mut self, query: String, cx: &mut Context<Self>) {
         let started = Instant::now();
         self.selected = 0;
+        self.navigated = false;
         self.search_task = None;
         self.hits.clear();
         if self.mode == Mode::Templates {
@@ -317,6 +320,10 @@ impl Finder {
         started: Instant,
         cx: &mut Context<Self>,
     ) {
+        let chosen = self
+            .navigated
+            .then(|| self.rows().get(self.selected).copied())
+            .flatten();
         let hits = r.and_then(|v| {
             serde_json::from_value::<Vec<Hit>>(v).map_err(|e| EngineError {
                 kind: None,
@@ -333,13 +340,16 @@ impl Finder {
                 self.status = format!("Text search failed: {e}");
             }
         }
-        let last = self.rows().len().saturating_sub(1);
-        self.selected = self.selected.min(last);
+        let rows = self.rows();
+        self.selected = chosen
+            .and_then(|row| rows.iter().position(|r| *r == row))
+            .unwrap_or(0);
         self.after_select(cx);
     }
 
     fn move_by(&mut self, step: isize, cx: &mut Context<Self>) {
         let last = self.rows().len().saturating_sub(1);
+        self.navigated = true;
         self.selected = self.selected.saturating_add_signed(step).min(last);
         self.after_select(cx);
     }
@@ -496,14 +506,28 @@ impl Finder {
         };
         let selected = ix == self.selected;
         div()
-            .id(("finder-row", ix))
+            .id(match row {
+                Row::Note(i) => ("finder-note", i).into(),
+                Row::Command(i) => ("finder-command", i).into(),
+                Row::Text(i) => {
+                    let hit = &self.hits[i];
+                    gpui_kit::ElementId::named_usize(
+                        format!("finder-text-{}-{:?}-{:?}", hit.path, hit.line, hit.page),
+                        i,
+                    )
+                }
+            })
+            .debug_selector(move || format!("finder-row-{ix}"))
             .flex_none()
             .px(px(10.0))
             .py(px(8.0))
             .rounded(px(p.sizes.corner(7.0)))
             .when(selected, |d| d.bg(tint(p.text, SELECTED)))
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                this.selected = ix;
+                let Some(index) = this.rows().iter().position(|r| *r == row) else {
+                    return;
+                };
+                this.selected = index;
                 this.after_select(cx);
                 this.confirm(false, cx);
             }))

@@ -1122,3 +1122,36 @@ fn remember_after_change_even_when_the_store_fails(cx: &mut gpui_kit::TestAppCon
         }
     }
 }
+
+#[gpui_kit::test]
+fn typing_a_secret_name_checks_the_file_list_once_per_revision(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::draw;
+    let d = crate::workspace::wiring_tests::dir_vault(&[], cx);
+    d.vault.update(cx, |v, _| {
+        v.config.lock_after_ms = Some(300000);
+        v.files = Arc::new((0..50_000).map(|i| format!("n{i:05}.md")).collect());
+    });
+    SEALED_CHECKS.set(0);
+    d.ws.update(cx, |w, cx| w.new_secret(cx));
+    draw(d.w, cx);
+    assert!(d.ws.read_with(cx, |w, _| w.secrets.form.as_ref().unwrap().setup));
+    gpui_kit::VisualTestContext::from_window(d.w.into(), cx).simulate_input("a");
+    draw(d.w, cx);
+    assert_eq!(SEALED_CHECKS.get(), 50_000);
+    d.vault.update(cx, |v, cx| v.toggle_folder("P", false, cx));
+    draw(d.w, cx);
+    assert_eq!(SEALED_CHECKS.get(), 50_000, "only the folder changed");
+    d.vault.update(cx, |v, cx| {
+        v.files = Arc::new(["a.md.enc", "b.md"].iter().collect());
+        v.tree_rev += 1;
+        cx.notify();
+    });
+    draw(d.w, cx);
+    assert_eq!(SEALED_CHECKS.get(), 50_001);
+    d.vault.update(cx, |v, cx| {
+        v.files = Arc::new(["b.md"].iter().collect());
+        cx.notify();
+    });
+    draw(d.w, cx);
+    assert_eq!(SEALED_CHECKS.get(), 50_002);
+}

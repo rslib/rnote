@@ -395,12 +395,12 @@ fn press(view: &Entity<BoardView>, pos: (f32, f32), clicks: usize, cx: &mut Visu
     cx.simulate_mouse_up(p, MouseButton::Left, Modifiers::default());
 }
 
-fn drag(
+fn hold_drag(
     view: &Entity<BoardView>,
     from: (f32, f32),
     steps: &[(f32, f32)],
     cx: &mut VisualTestContext,
-) {
+) -> Point<Pixels> {
     let m = Modifiers::default();
     let down = at(view, from.0, from.1, cx);
     cx.simulate_event(MouseDownEvent {
@@ -415,7 +415,17 @@ fn drag(
         last = at(view, x, y, cx);
         cx.simulate_mouse_move(last, Some(MouseButton::Left), m);
     }
-    cx.simulate_mouse_up(last, MouseButton::Left, m);
+    last
+}
+
+fn drag(
+    view: &Entity<BoardView>,
+    from: (f32, f32),
+    steps: &[(f32, f32)],
+    cx: &mut VisualTestContext,
+) {
+    let last = hold_drag(view, from, steps, cx);
+    cx.simulate_mouse_up(last, MouseButton::Left, Modifiers::default());
 }
 
 fn board_of(view: &Entity<BoardView>, cx: &mut VisualTestContext) -> Board {
@@ -523,6 +533,338 @@ const CARD: &str =
 /// A card right of the style panel, so a picked card is not under it.
 const CARD_CLEAR: &str =
     r#"{"nodes":[{"id":"n","type":"text","text":"a","x":350,"y":100,"w":100,"h":50}]}"#;
+
+#[gpui_kit::test]
+fn a_disk_change_during_a_move_keeps_the_move_and_undo(cx: &mut TestAppContext) {
+    let (view, cx, _) = open(CARD_CLEAR, cx);
+    let last = hold_drag(&view, (400.0, 120.0), &[(430.0, 130.0)], cx);
+    view.update(cx, |v, cx| v.disk_changed(&theirs(), "h1", cx));
+    cx.simulate_mouse_up(last, MouseButton::Left, Modifiers::default());
+    view.update(cx, |v, cx| {
+        assert!(v.has_conflict());
+        assert_eq!(v.board.nodes[0].x, 380.0);
+        v.undo(cx);
+        assert_eq!(v.board.nodes[0].x, 350.0);
+    });
+}
+
+#[gpui_kit::test]
+fn a_flush_finishes_the_resize_and_the_pen_stroke(cx: &mut TestAppContext) {
+    let (view, cx, log) = open(CARD_CLEAR, cx);
+    drag(&view, (400.0, 120.0), &[], cx);
+    hold_drag(&view, (450.0, 150.0), &[(510.0, 200.0)], cx);
+    view.update(cx, |v, cx| {
+        assert!(v.is_dirty());
+        v.flush(cx);
+        assert!(v.drag.is_none());
+        v.saved("h1".into(), cx);
+        v.set_tool(BoardTool::Pen, cx);
+    });
+    hold_drag(&view, (300.0, 300.0), &[(350.0, 350.0)], cx);
+    view.update(cx, |v, cx| {
+        assert!(v.is_dirty());
+        v.flush(cx);
+    });
+    assert_eq!(log.borrow().len(), 2);
+    let BoardViewEvent::Save(text) = &log.borrow()[1] else {
+        panic!("a save")
+    };
+    let board = parse_board(text).unwrap();
+    assert_eq!(board.nodes[0].w, 160.0);
+    assert_eq!(board.strokes[0].points, [[300.0, 300.0], [350.0, 350.0]]);
+}
+
+#[gpui_kit::test]
+fn a_move_saves_once_after_hiding_or_closing_the_tab_mid_drag(cx: &mut TestAppContext) {
+    use crate::workspace::windows::draw as frame;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine, open_board, wait};
+    use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
+    let mut cases = [(true, true), (true, false), (false, true), (false, false)];
+    cases.shuffle(&mut StdRng::seed_from_u64(773));
+    for (close, resize) in cases {
+        let d = dir_vault(&[("A.md", ""), ("arch.rboard", CARD_CLEAR)], cx);
+        let path = d.root.join("arch.rboard");
+        std::fs::write(&path, CARD_CLEAR).unwrap();
+        let view = open_board(&d, cx);
+        fake_engine(&d, None, cx);
+        d.vault.update(cx, |v, _| crate::vault::tests::sync(v));
+        let mut window = VisualTestContext::from_window(d.w.into(), cx);
+        view.update(&mut window, |v, _| {
+            v.pan = [0.0; 2];
+            v.zoom = 1.0;
+        });
+        let expected = if resize {
+            drag(&view, (400., 120.), &[], &mut window);
+            hold_drag(&view, (450., 150.), &[(500., 180.)], &mut window);
+            (350., 150.)
+        } else {
+            hold_drag(&view, (400., 120.), &[(430., 130.)], &mut window);
+            (380., 100.)
+        };
+        let node = &board_of(&view, &mut window).nodes[0];
+        assert_eq!((node.x, node.w), expected);
+        d.ws.update(cx, |w, cx| {
+            if close {
+                w.close_tab(cx)
+            } else {
+                w.open_note("A.md", cx)
+            }
+        });
+        frame(d.w, cx);
+        if !close {
+            d.ws.update(cx, |w, cx| w.open_note("arch.rboard", cx));
+            frame(d.w, cx);
+            drag(&view, (500., 300.), &[], &mut window);
+        }
+        assert!(view.read_with(cx, |v, _| v.pending || v.inflight));
+        settle(cx);
+        wait(&d, cx, "board save", |cx| {
+            !view.read_with(cx, |v, _| v.is_dirty())
+        });
+        let board = parse_board(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!((board.nodes[0].x, board.nodes[0].w), expected);
+    }
+}
+
+#[gpui_kit::test]
+fn closing_the_tab_in_a_pen_stroke_saves_the_stroke(cx: &mut TestAppContext) {
+    use crate::workspace::windows::draw as frame;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine, open_board, wait};
+    let d = dir_vault(&[("A.md", ""), ("arch.rboard", CARD_CLEAR)], cx);
+    let path = d.root.join("arch.rboard");
+    std::fs::write(&path, CARD_CLEAR).unwrap();
+    let view = open_board(&d, cx);
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| crate::vault::tests::sync(v));
+    let mut window = VisualTestContext::from_window(d.w.into(), cx);
+    view.update(&mut window, |v, cx| v.set_tool(BoardTool::Pen, cx));
+    hold_drag(&view, (400., 250.), &[(450., 300.)], &mut window);
+    d.ws.update(cx, |w, cx| w.close_tab(cx));
+    frame(d.w, cx);
+    settle(cx);
+    wait(&d, cx, "stroke save", |cx| {
+        !view.read_with(cx, |v, _| v.is_dirty())
+    });
+    let board = parse_board(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(board.strokes.len(), 1);
+}
+
+#[gpui_kit::test]
+fn autosave_during_a_resize_keeps_the_drag_and_release_saves_nothing_twice(
+    cx: &mut TestAppContext,
+) {
+    let (view, cx, log) = open(CARD_CLEAR, cx);
+    drag(&view, (400., 120.), &[], cx);
+    hold_drag(&view, (450., 150.), &[(500., 180.)], cx);
+    settle(cx);
+    assert_eq!(log.borrow().len(), 1);
+    view.update(cx, |v, cx| v.saved("h1".into(), cx));
+    assert!(!view.read_with(cx, |v, _| v.is_dirty()));
+    let same = at(&view, 500., 180., cx);
+    cx.simulate_mouse_move(same, Some(MouseButton::Left), Modifiers::default());
+    assert!(!view.read_with(cx, |v, _| v.is_dirty()));
+    let last = at(&view, 520., 195., cx);
+    cx.simulate_mouse_move(last, Some(MouseButton::Left), Modifiers::default());
+    assert_eq!(board_of(&view, cx).nodes[0].w, 170.);
+    settle(cx);
+    assert_eq!(log.borrow().len(), 2);
+    view.update(cx, |v, cx| v.saved("h2".into(), cx));
+    cx.simulate_mouse_up(last, MouseButton::Left, Modifiers::default());
+    settle(cx);
+    assert_eq!(log.borrow().len(), 2);
+}
+
+#[gpui_kit::test]
+fn undo_ends_a_move_before_more_mouse_events(cx: &mut TestAppContext) {
+    let (view, cx, _) = open(CARD_CLEAR, cx);
+    hold_drag(&view, (400., 120.), &[(430., 130.)], cx);
+    cx.simulate_keystrokes("cmd-z");
+    let last = at(&view, 450., 120., cx);
+    cx.simulate_mouse_move(last, Some(MouseButton::Left), Modifiers::default());
+    cx.simulate_mouse_up(last, MouseButton::Left, Modifiers::default());
+    assert_eq!(board_of(&view, cx).nodes[0].x, 350.);
+    cx.simulate_keystrokes("cmd-shift-z");
+    assert_eq!(board_of(&view, cx).nodes[0].x, 380.);
+}
+
+#[gpui_kit::test]
+fn undo_of_a_previous_edit_keeps_the_stroke_in_progress(cx: &mut TestAppContext) {
+    let (view, cx, _) = open(CARD_CLEAR, cx);
+    drag(&view, (400., 120.), &[(430., 130.)], cx);
+    view.update(cx, |v, cx| v.set_tool(BoardTool::Pen, cx));
+    let at = hold_drag(&view, (450., 250.), &[(550., 300.)], cx);
+    cx.simulate_keystrokes("cmd-z");
+    cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::default());
+    let board = board_of(&view, cx);
+    assert_eq!(board.nodes[0].x, 350.);
+    assert_eq!(board.strokes.len(), 1);
+}
+
+#[gpui_kit::test]
+fn random_unfinished_drags_follow_the_disk_and_require_a_real_release(cx: &mut TestAppContext) {
+    use rand::{SeedableRng, rngs::StdRng, seq::SliceRandom};
+    let mut rng = StdRng::seed_from_u64(710);
+    let two = format!(
+        r#"{{"nodes":[{},{}]}}"#,
+        shape_node("a", 300., 100., 80., 60.),
+        shape_node("b", 500., 100., 80., 60.)
+    );
+    let (view, cx, _) = open(&two, cx);
+    let mut cases: Vec<_> = [
+        BoardTool::Rect,
+        BoardTool::Edge,
+        BoardTool::Pen,
+        BoardTool::Select,
+    ]
+    .into_iter()
+    .flat_map(|tool| (0..5).map(move |end| (tool, end)))
+    .collect();
+    cases.shuffle(&mut rng);
+    for (step, (tool, end)) in cases.into_iter().enumerate() {
+        view.update(cx, |v, cx| {
+            v.adopt(&two);
+            v.pan = [0.; 2];
+            v.set_tool(tool, cx);
+        });
+        let from = if tool == BoardTool::Select {
+            (400., 130.)
+        } else {
+            (340., 130.)
+        };
+        let last = hold_drag(&view, from, &[(540., 130.)], cx);
+        let disk = two.replace("80", "82");
+        view.update(cx, |v, cx| {
+            assert_eq!(v.is_dirty(), tool == BoardTool::Pen);
+            v.disk_changed(&disk, &format!("disk-{step}"), cx);
+            assert!(!v.has_conflict(), "{tool:?}");
+            assert!(v.drag.is_some());
+            assert_eq!(v.board.nodes[0].w, 82.);
+        });
+        match end {
+            0 => cx.simulate_mouse_up(last, MouseButton::Left, Modifiers::default()),
+            1 => cx.simulate_mouse_move(last, None, Modifiers::default()),
+            2 => view.update(cx, |v, cx| v.flush(cx)),
+            3 => cx.simulate_keystrokes("escape"),
+            _ => {
+                hold_drag(&view, (600., 250.), &[], cx);
+                cx.simulate_keystrokes("escape");
+            }
+        }
+        view.update(cx, |v, cx| {
+            assert!(v.drag.is_none(), "{tool:?} {end}");
+            assert_eq!(
+                v.board.nodes.len(),
+                2 + usize::from(tool == BoardTool::Rect && end == 0)
+            );
+            assert_eq!(
+                v.board.edges.len(),
+                usize::from(tool == BoardTool::Edge && end == 0)
+            );
+            assert_eq!(
+                v.board.strokes.len(),
+                usize::from(tool == BoardTool::Pen && end != 3)
+            );
+            v.flush(cx);
+            if v.inflight {
+                v.saved(format!("saved-{step}"), cx);
+            }
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn random_drag_steps_saves_and_disk_changes_keep_unsaved_moves(cx: &mut TestAppContext) {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    let mut rng = StdRng::seed_from_u64(321);
+    let (view, cx, log) = open(CARD_CLEAR, cx);
+    let mut x = 350.0;
+    for step in 1..=80 {
+        let next = if x < 410.0 {
+            rng.random_range(420..480)
+        } else {
+            rng.random_range(350..400)
+        } as f32;
+        let mut last = hold_drag(&view, (x + 50.0, 120.0), &[(next + 50.0, 120.0)], cx);
+        assert!(view.read_with(cx, |v, _| v.is_dirty()));
+        x = next;
+        for _ in 0..6 {
+            match rng.random_range(0..9) {
+                7 => cx.simulate_mouse_move(last, None, Modifiers::default()),
+                8 if view.read_with(cx, |v, _| v.drag.is_some()) => {
+                    cx.simulate_keystrokes("cmd-z");
+                    cx.simulate_mouse_move(last, Some(MouseButton::Left), Modifiers::default());
+                    cx.simulate_keystrokes("cmd-shift-z");
+                    assert!(view.read_with(cx, |v, _| v.drag.is_none()));
+                }
+                0 if view.read_with(cx, |v, _| v.drag.is_some()) => {
+                    x += 3.0;
+                    last = at(&view, x + 50.0, 120.0, cx);
+                    cx.simulate_mouse_move(last, Some(MouseButton::Left), Modifiers::default());
+                }
+                1 => cx.simulate_mouse_up(last, MouseButton::Left, Modifiers::default()),
+                2 => view.update(cx, |v, cx| v.flush(cx)),
+                3 => settle(cx),
+                4 => view.update(cx, |v, cx| {
+                    if v.inflight {
+                        v.saved(format!("saved-{step}"), cx);
+                    }
+                }),
+                5 => view.update(cx, |v, cx| {
+                    if v.inflight {
+                        v.save_failed(true, cx);
+                    }
+                }),
+                _ => view.update(cx, |v, cx| {
+                    if v.is_dirty() {
+                        v.disk_changed(&theirs(), &format!("other-{step}"), cx);
+                        assert!(v.has_conflict());
+                    }
+                }),
+            }
+            assert_eq!(board_of(&view, cx).nodes[0].x, x);
+        }
+        cx.simulate_mouse_up(last, MouseButton::Left, Modifiers::default());
+        view.update(cx, |v, cx| {
+            if v.inflight {
+                v.saved(format!("reply-{step}"), cx);
+            }
+            if v.has_conflict() {
+                v.keep_yours(cx);
+            }
+            v.flush(cx);
+            if v.inflight {
+                v.saved(format!("final-{step}"), cx);
+            }
+            assert!(!v.is_dirty());
+        });
+        let BoardViewEvent::Save(text) = log.borrow().last().unwrap().clone() else {
+            panic!("a save")
+        };
+        assert_eq!(parse_board(&text).unwrap().nodes[0].x, x);
+    }
+}
+
+#[gpui_kit::test]
+fn a_conflict_never_reloads_an_older_copy_than_the_last_save(cx: &mut TestAppContext) {
+    for reply in [false, true] {
+        let (view, _) = view_of("{}", cx);
+        view.update(cx, |v, cx| {
+            v.edit_for_test(cx);
+            v.flush(cx);
+            let sent = v.text();
+            v.disk_changed(&theirs(), "h1", cx);
+            assert!(v.has_conflict());
+            if reply {
+                v.conflict(&sent, "h2", cx);
+            } else {
+                v.disk_changed(&sent, "h2", cx);
+            }
+            v.reload_disk(cx);
+            assert_eq!(v.base(), "h2");
+            assert_eq!(v.text(), sent);
+        });
+    }
+}
 
 #[gpui_kit::test]
 fn dragging_a_selected_card_moves_it_and_delete_removes_it(cx: &mut TestAppContext) {
@@ -1122,6 +1464,15 @@ fn note_excerpts_pick_a_heading_a_block_or_the_top() {
         ["ship it", "ship more", "### Sub", "deep"]
     );
     assert_eq!(note_excerpt(note, Some("#^abc")), ["A quote"]);
+    assert_eq!(
+        note_excerpt("intro\n\nquote\n^ref\n", Some("#^ref")),
+        ["quote"]
+    );
+    let table = "| a | b |\n|---|---|\n| 1 | 2 |\n\n^tbl\n";
+    assert_eq!(
+        note_excerpt(table, Some("#^tbl")),
+        ["| a | b |", "|---|---|", "| 1 | 2 |"]
+    );
     assert_eq!(note_excerpt(note, Some("#^blk")), ["line one", "line two"]);
     assert_eq!(note_excerpt(note, None)[0], "# Top");
     assert_eq!(note_excerpt(note, Some("#Missing"))[0], "# Top");
@@ -1474,6 +1825,22 @@ fn dragging_a_group_moves_nodes_inside_its_box_with_or_without_a_parent(cx: &mut
     assert_eq!(pos("in"), (140.0, 130.0), "inside the box, no parent");
     assert_eq!(pos("kid"), (460.0, 130.0), "a named child");
     assert_eq!(pos("out"), (600.0, 500.0));
+}
+
+#[test]
+fn picking_an_imported_group_checks_each_card_once_for_children() {
+    let mut b = Board::default();
+    b.nodes.push(group("g", None, 0.0, 0.0, 400.0, 300.0));
+    for i in 0..2_000 {
+        let mut n = group(&i.to_string(), None, 10.0, 10.0, 50.0, 40.0);
+        n.kind = BoardNodeKind::Text {
+            text: i.to_string(),
+        };
+        b.nodes.push(n);
+    }
+    edit::CHILD_CHECKS.set(0);
+    assert_eq!(group_members(&b, "g").len(), 2_000);
+    assert_eq!(edit::CHILD_CHECKS.get(), b.nodes.len());
 }
 
 #[test]

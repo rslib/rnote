@@ -392,7 +392,7 @@ fn heading_of(line: &str) -> Option<(usize, &str)> {
         .then(|| (hashes, rest.trim().trim_end_matches('#').trim()))
 }
 
-fn block_lines(lines: &[&str], id: &str) -> Option<Vec<String>> {
+fn block_lines(body: &str, lines: &[&str], id: &str) -> Option<Vec<String>> {
     let marker = format!("^{id}");
     let marked = |l: &str| {
         let t = l.trim_end();
@@ -403,6 +403,20 @@ fn block_lines(lines: &[&str], id: &str) -> Option<Vec<String>> {
     let mut start = at;
     while start > 0 && !lines[start - 1].trim().is_empty() {
         start -= 1;
+    }
+    if start == at && lines[at].trim() == marker {
+        let note = rnote_core::parse(body);
+        let (_, index) = note.block_ids.iter().find(|(name, _)| name == id)?;
+        let block = &body[note.blocks.get(*index)?.range.clone()];
+        return Some(
+            block
+                .lines()
+                .map(str::trim_end)
+                .filter(|line| !line.is_empty())
+                .take(NOTE_LINES)
+                .map(String::from)
+                .collect(),
+        );
     }
     let out = lines[start..=at]
         .iter()
@@ -440,7 +454,7 @@ fn note_excerpt(text: &str, subpath: Option<&str>) -> Vec<String> {
     let body = rnote_core::strip_front_matter(text);
     let lines: Vec<&str> = body.lines().collect();
     let picked = subpath.and_then(|s| match s.strip_prefix("#^") {
-        Some(id) => block_lines(&lines, id),
+        Some(id) => block_lines(body, &lines, id),
         None => heading_lines(&lines, s.strip_prefix('#')?),
     });
     let mut out = picked.unwrap_or_else(|| {
@@ -893,6 +907,11 @@ impl BoardView {
 
     /// True while an edit is unsaved, or an inline/color field holds text not yet in the board.
     pub fn is_dirty(&self) -> bool {
+        self.has_board_edits()
+            || matches!(&self.drag, Some(Drag::Pen { points }) if points.len() >= 2)
+    }
+
+    fn has_board_edits(&self) -> bool {
         self.pending
             || self.inflight
             || self.edit.as_ref().is_some_and(|e| e.dirty)
@@ -924,11 +943,11 @@ impl BoardView {
             }
             return;
         }
-        if text == self.last_text {
+        if !self.has_conflict() && text == self.last_text {
             self.base = hash.to_string();
             return;
         }
-        if self.is_dirty() || self.has_conflict() {
+        if self.has_board_edits() || self.has_conflict() {
             self.hold(text, hash, cx);
             return;
         }
@@ -943,13 +962,7 @@ impl BoardView {
             Ok(b) => {
                 self.board = b;
                 self.error = None;
-                if self
-                    .selected
-                    .as_ref()
-                    .is_some_and(|s| !sel_exists(&self.board, s))
-                {
-                    self.selected = None;
-                }
+                self.board_replaced();
                 self.edit = None;
                 if let Some(c) = self.colors.as_mut() {
                     c.stroke.typed = false;
@@ -961,6 +974,19 @@ impl BoardView {
             Err(e) => self.error = Some(e),
         }
         self.last_text = text.to_string();
+    }
+
+    fn board_replaced(&mut self) {
+        if matches!(self.drag, Some(Drag::Move { .. } | Drag::Resize { .. })) {
+            self.drag = None;
+        }
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|s| !sel_exists(&self.board, s))
+        {
+            self.selected = None;
+        }
     }
 
     /// Keeps `before`, the board as it was ahead of an edit, as one undo step.
@@ -992,13 +1018,7 @@ impl BoardView {
             return;
         };
         to.push(std::mem::replace(&mut self.board, board));
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|s| !sel_exists(&self.board, s))
-        {
-            self.selected = None;
-        }
+        self.board_replaced();
         self.mark_dirty(cx);
     }
 
@@ -1047,7 +1067,7 @@ impl BoardView {
     pub fn conflict(&mut self, text: &str, hash: &str, cx: &mut Context<Self>) {
         self.inflight = false;
         self.pending = true;
-        if text == self.last_text {
+        if !self.has_conflict() && text == self.last_text {
             self.base = hash.to_string();
             self.schedule_save(SAVE_PAUSE, cx);
             return;
@@ -1117,6 +1137,7 @@ impl BoardView {
 
     /// Closes the inline field and pending color fields into the board, then saves at once.
     pub fn flush(&mut self, cx: &mut Context<Self>) {
+        self.end_drag(cx);
         self.commit_edit(cx);
         self.commit_color(ColorSlot::Stroke, cx);
         self.commit_color(ColorSlot::Fill, cx);
@@ -1596,6 +1617,7 @@ impl BoardView {
     }
 
     fn on_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.end_drag(cx);
         window.focus(&self.focus, cx);
         if self.error.is_some() {
             return;
@@ -1701,7 +1723,7 @@ impl BoardView {
 
     fn on_mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if e.pressed_button != Some(MouseButton::Left) {
-            self.drag = None;
+            self.finish_drag(None, cx);
             return;
         }
         let at = self.world_at(e.position);
@@ -1712,6 +1734,7 @@ impl BoardView {
             Some(Drag::Move { moved: false, .. } | Drag::Resize { moved: false, .. })
         );
         let before = unmoved.then(|| self.board.clone());
+        let mut changed = false;
         match self.drag.as_mut() {
             Some(Drag::Pan { mouse, pan }) => {
                 self.pan = [pan[0] + local[0] - mouse[0], pan[1] + local[1] - mouse[1]];
@@ -1727,16 +1750,17 @@ impl BoardView {
                 let crossed =
                     (at[0] - start[0]).abs() * zoom + (at[1] - start[1]).abs() * zoom > 1.0;
                 if *moved || crossed {
-                    let done = match sel {
+                    changed = match sel {
                         BoardSel::Node(id) => move_node(&mut self.board, id, to, with),
                         _ => set_item_origin(&mut self.board, sel, to),
                     };
-                    *moved |= done;
+                    *moved |= changed;
                 }
             }
             Some(Drag::Resize { sel, moved }) => {
                 if let Some([x0, y0]) = handle_anchor(&self.board, sel) {
-                    *moved |= resize_item(&mut self.board, sel, at[0] - x0, at[1] - y0);
+                    changed = resize_item(&mut self.board, sel, at[0] - x0, at[1] - y0);
+                    *moved |= changed;
                 }
             }
             Some(Drag::Draw { cur, .. } | Drag::Connect { cur, .. }) => *cur = at,
@@ -1750,30 +1774,31 @@ impl BoardView {
             }
             None => return,
         }
-        let moved = matches!(
-            self.drag,
-            Some(Drag::Move { moved: true, .. } | Drag::Resize { moved: true, .. })
-        );
-        if let Some(before) = before
-            && moved
-        {
-            self.remember(before);
+        if changed {
+            if let Some(before) = before {
+                self.remember(before);
+            }
+            self.mark_dirty(cx);
+        } else {
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn on_mouse_up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_drag(Some((self.world_at(e.position), window)), cx);
+    }
+
+    /// Ends a drag that gets no mouse release. It keeps a stroke and drops an unfinished shape.
+    pub fn end_drag(&mut self, cx: &mut Context<Self>) {
+        self.finish_drag(None, cx);
+    }
+
+    fn finish_drag(&mut self, release: Option<([f32; 2], &mut Window)>, cx: &mut Context<Self>) {
         let Some(drag) = self.drag.take() else {
             return;
         };
-        match drag {
-            Drag::Pan { .. } => {}
-            Drag::Move { moved, .. } | Drag::Resize { moved, .. } => {
-                if moved {
-                    self.mark_dirty(cx);
-                }
-            }
-            Drag::Pen { points } => {
+        match (drag, release) {
+            (Drag::Pen { points }, _) if points.len() >= 2 => {
                 let mut made = None;
                 if self.record(|b| {
                     made = add_stroke(b, points);
@@ -1783,20 +1808,15 @@ impl BoardView {
                     self.mark_dirty(cx);
                 }
             }
-            Drag::Draw { tool, start, cur } => {
+            (Drag::Draw { tool, start, cur }, Some((_, window))) => {
                 if let Some(BoardSel::Node(id)) = self.finish_draw(tool, start, cur, cx)
                     && tool == BoardTool::Text
                 {
                     self.begin_edit(&id, window, cx);
                 }
             }
-            Drag::Connect { from, .. } => {
-                let to = node_at(
-                    &self.board,
-                    self.world_at(e.position),
-                    HIT_SLOP_PX / self.zoom,
-                )
-                .map(|n| n.id.clone());
+            (Drag::Connect { from, .. }, Some((at, _))) => {
+                let to = node_at(&self.board, at, HIT_SLOP_PX / self.zoom).map(|n| n.id.clone());
                 let mut made = None;
                 if let Some(to) = to
                     && self.record(|b| {
@@ -1809,6 +1829,7 @@ impl BoardView {
                     self.mark_dirty(cx);
                 }
             }
+            _ => {}
         }
         cx.notify();
     }
@@ -1927,6 +1948,7 @@ impl BoardView {
             }
             ("backspace" | "delete", _) => self.delete_selected(cx),
             ("escape", _) => {
+                self.drag = None;
                 self.selected = None;
                 self.tool = BoardTool::Select;
                 cx.notify();

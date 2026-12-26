@@ -1,7 +1,7 @@
 //! The Configuration page: the text of `config.ts` in an editor.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -201,6 +201,15 @@ impl Buffer {
         }
     }
 
+    fn queued<'a>(&self, edits: &'a VecDeque<Edit>) -> Option<&'a str> {
+        edits.iter().rev().find_map(|edit| match &edit.kind {
+            EditKind::Code { id, text, .. } if id.0 == self.editor.entity_id() => {
+                Some(text.as_str())
+            }
+            _ => None,
+        })
+    }
+
     fn is_base(&self, cx: &App) -> bool {
         *self.editor.read(cx).text() == shown(&self.base)
     }
@@ -382,7 +391,9 @@ impl SettingsView {
                 // Its list has the fonts of this device.
                 self.list_fonts(window, cx);
             }
-            if let Some(buffer) = self.code.slot(scope) {
+            if let Some(buffer) = self.code.slot(scope)
+                && buffer.queued(&self.edits).is_none()
+            {
                 buffer.follow(&file, window, cx);
             }
         }
@@ -437,7 +448,7 @@ impl SettingsView {
         buffer.changes += 1;
         buffer.refused = None;
         buffer.marks.replace(Marks::default());
-        buffer.dirty = !buffer.is_base(cx);
+        buffer.dirty = buffer.queued(&self.edits).is_some() || !buffer.is_base(cx);
         let is_old = buffer.conflict && !buffer.dirty;
         self.code.asks = false;
         if is_old {
@@ -459,11 +470,10 @@ impl SettingsView {
                 continue;
             }
             let id = buffer.id();
-            let is_on_way = self.edits.iter().any(|edit| match &edit.kind {
-                EditKind::Code { id: other, .. } => *other == id,
-                _ => false,
-            });
-            if !is_on_way {
+            if buffer
+                .queued(&self.edits)
+                .is_none_or(|text| *buffer.editor.read(cx).text() != text)
+            {
                 let kind = EditKind::Code {
                     text: buffer.text(cx),
                     base: buffer.base_hash(),
@@ -493,6 +503,7 @@ impl SettingsView {
         scope: ConfigScope,
         id: (EntityId, u64),
         done: Result<String, String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let is_shown = self.shows_code() && self.scope == scope;
@@ -504,7 +515,7 @@ impl SettingsView {
             Ok(text) => {
                 let old = buffer.base_hash();
                 buffer.base = Some(text);
-                buffer.dirty = !buffer.is_base(cx);
+                buffer.dirty = buffer.queued(&self.edits).is_some() || !buffer.is_base(cx);
                 let new = buffer.base_hash();
                 for edit in &mut self.edits {
                     if let EditKind::Code { base, id: next, .. } = &mut edit.kind
@@ -517,6 +528,14 @@ impl SettingsView {
                 self.forget_undo(scope);
             }
             Err(why) => {
+                if buffer.queued(&self.edits).is_some() {
+                    return;
+                }
+                buffer.dirty = !buffer.is_base(cx);
+                if !buffer.dirty {
+                    self.show_code(window, cx);
+                    return;
+                }
                 if buffer.id() == id {
                     buffer.refused = Some(why.clone());
                 }
@@ -652,7 +671,7 @@ impl SettingsView {
         if let Some(buffer) = self.code.slot(self.scope) {
             (buffer.base, buffer.conflict) = (file, false);
             buffer.refused = None;
-            buffer.dirty = !buffer.is_base(cx);
+            buffer.dirty = buffer.queued(&self.edits).is_some() || !buffer.is_base(cx);
         }
         self.toast = None;
         self.focus_code(window, cx);

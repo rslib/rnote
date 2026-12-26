@@ -3,6 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
@@ -65,8 +66,8 @@ pub fn tab_label(path: &str) -> Option<&'static str> {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct GraphNode {
-    pub path: String,
-    pub label: String,
+    pub path: SharedString,
+    pub label: SharedString,
     pub x: f32,
     pub y: f32,
     pub degree: usize,
@@ -80,14 +81,15 @@ pub struct GraphEdge {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GraphLayout {
+    matched: usize,
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
 }
 
 fn node(path: &str) -> GraphNode {
     GraphNode {
-        path: path.to_string(),
-        label: tree::title(path).to_string(),
+        path: path.to_owned().into(),
+        label: tree::title(path).to_owned().into(),
         x: 0.0,
         y: 0.0,
         degree: 0,
@@ -139,8 +141,10 @@ pub fn build_graph(
     edges: &[(String, String)],
     filter: &str,
     cap: usize,
+    cancelled: impl Fn() -> bool,
 ) -> GraphLayout {
     let mut picked = matching(paths, filter);
+    let matched = picked.len();
     if picked.len() > cap {
         let degree = degrees(picked.len(), &index_edges(&picked, edges));
         let mut order: Vec<usize> = (0..picked.len()).collect();
@@ -154,12 +158,16 @@ pub fn build_graph(
     for (n, d) in nodes.iter_mut().zip(degrees(picked.len(), &edges)) {
         n.degree = d;
     }
-    settle(&mut nodes, &edges);
-    GraphLayout { nodes, edges }
+    settle(&mut nodes, &edges, cancelled);
+    GraphLayout {
+        matched,
+        nodes,
+        edges,
+    }
 }
 
 /// Fruchterman-Reingold from a golden-angle spiral.
-fn settle(nodes: &mut [GraphNode], edges: &[GraphEdge]) {
+fn settle(nodes: &mut [GraphNode], edges: &[GraphEdge], cancelled: impl Fn() -> bool) {
     let n = nodes.len();
     for (i, node) in nodes.iter_mut().enumerate() {
         let r = SPACING * 0.6 * (i as f32 + 0.5).sqrt();
@@ -169,6 +177,9 @@ fn settle(nodes: &mut [GraphNode], edges: &[GraphEdge]) {
     let heat = SPACING * (n as f32).sqrt() / 4.0;
     let mut push = vec![[0.0f32; 2]; n];
     for step in 0..ITERATIONS {
+        if cancelled() {
+            return;
+        }
         for (p, node) in push.iter_mut().zip(nodes.iter()) {
             *p = [-node.x * GRAVITY, -node.y * GRAVITY];
         }
@@ -230,7 +241,11 @@ pub fn local_graph(center: &str, backlinks: &[String], outgoing: &[String]) -> G
             GraphEdge { from: 0, to: i + 1 }
         });
     }
-    GraphLayout { nodes, edges }
+    GraphLayout {
+        matched: nodes.len(),
+        nodes,
+        edges,
+    }
 }
 
 /// The notes of a vault and the links between them.
@@ -308,17 +323,17 @@ pub fn paint_edge(window: &mut Window, a: Point<Pixels>, b: Point<Pixels>, color
     }
 }
 
-/// The dot of a node with `degree` links, in a square hit area centered on `at`.
+/// A square hit area centered on the node at `at`.
 pub fn dot(
     id: (&'static str, usize),
     at: [f32; 2],
-    degree: usize,
+    node: &GraphNode,
     color: Hsla,
 ) -> Stateful<gpui_kit::Div> {
-    let size = (DOT_MIN + (degree as f32).sqrt() * 2.0).min(DOT_MAX);
+    let size = (DOT_MIN + (node.degree as f32).sqrt() * 2.0).min(DOT_MAX);
     let (prefix, i) = id;
     div()
-        .id(id)
+        .id(node.path.clone())
         .debug_selector(move || format!("{prefix}-{i}"))
         .absolute()
         .left(px(at[0] - DOT_HIT / 2.0))
@@ -332,7 +347,13 @@ pub fn dot(
 }
 
 /// A one-line node label of `width`, centered under `at`.
-pub fn label(text: String, at: [f32; 2], width: f32, size: f32, color: Hsla) -> gpui_kit::Div {
+pub fn label(
+    text: SharedString,
+    at: [f32; 2],
+    width: f32,
+    size: f32,
+    color: Hsla,
+) -> gpui_kit::Div {
     div()
         .absolute()
         .left(px(at[0] - width / 2.0))
@@ -362,13 +383,12 @@ pub struct GraphView {
     vault: Entity<Vault>,
     filter: Entity<InputState>,
     focus: FocusHandle,
-    links: Links,
+    links: Arc<Links>,
     /// The tree revision, newest change and loaded text revision the links were read at.
     key: Option<(u64, Option<i64>, u64)>,
     scanning: Option<Task<()>>,
     layout: GraphLayout,
-    /// The notes that match the filter, drawn or not.
-    matched: usize,
+    arranging: Option<Task<()>>,
     pan: [f32; 2],
     zoom: f32,
     origin: Point<Pixels>,
@@ -396,7 +416,7 @@ impl GraphView {
             if matches!(ev, InputEvent::Change) {
                 this.hover = None;
                 this.refit = true;
-                this.lay_out(cx);
+                this.lay_out(true, cx);
             }
         });
         let changed = cx.observe(&vault, |_, _, cx| cx.notify());
@@ -404,11 +424,11 @@ impl GraphView {
             vault,
             filter,
             focus: cx.focus_handle(),
-            links: Links::default(),
+            links: Arc::default(),
             key: None,
             scanning: None,
             layout: GraphLayout::default(),
-            matched: 0,
+            arranging: None,
             pan: [0.0, 0.0],
             zoom: 1.0,
             origin: Point::default(),
@@ -458,20 +478,44 @@ impl GraphView {
         self.scanning = Some(cx.spawn(async move |this, cx| {
             let links = read.await;
             this.update(cx, |this, cx| {
-                this.links = links;
+                this.links = Arc::new(links);
                 this.scanning = None;
                 this.hover = None;
-                this.lay_out(cx);
+                this.lay_out(false, cx);
             })
             .ok();
         }));
     }
 
-    fn lay_out(&mut self, cx: &mut Context<Self>) {
+    fn lay_out(&mut self, typing: bool, cx: &mut Context<Self>) {
         let filter = self.filter.read(cx).value();
-        self.matched = matching(&self.links.notes, &filter).len();
-        self.layout = build_graph(&self.links.notes, &self.links.edges, &filter, NODE_CAP);
-        cx.notify();
+        let links = self.links.clone();
+        self.arranging = Some(cx.spawn(async move |this, cx| {
+            if typing {
+                cx.background_executor()
+                    .timer(crate::finder::SEARCH_PAUSE)
+                    .await;
+            }
+            // Replacing the pending task drops the only strong reference.
+            let current = Arc::new(());
+            let worker = Arc::downgrade(&current);
+            let layout = cx
+                .background_executor()
+                .spawn(async move {
+                    build_graph(&links.notes, &links.edges, &filter, NODE_CAP, || {
+                        worker.strong_count() == 0
+                    })
+                })
+                .await;
+            drop(current);
+            this.update(cx, |this, cx| {
+                this.arranging = None;
+                this.layout = layout;
+                this.hover = None;
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// Centers the whole graph, no larger than its own size.
@@ -497,7 +541,12 @@ impl GraphView {
         let size = [bounds.size.width.as_f32(), bounds.size.height.as_f32()];
         let resized = size != self.viewport;
         self.viewport = size;
-        if self.refit && !self.layout.nodes.is_empty() && size[0] > 0.0 && size[1] > 0.0 {
+        if self.refit
+            && self.arranging.is_none()
+            && !self.layout.nodes.is_empty()
+            && size[0] > 0.0
+            && size[1] > 0.0
+        {
             self.refit = false;
             self.fit(cx);
         } else if resized {
@@ -572,7 +621,10 @@ impl GraphView {
         cx.stop_propagation();
     }
 
-    fn set_hover(&mut self, node: usize, over: bool, cx: &mut Context<Self>) {
+    fn set_hover(&mut self, path: &SharedString, over: bool, cx: &mut Context<Self>) {
+        let Some(node) = self.layout.nodes.iter().position(|n| n.path == *path) else {
+            return;
+        };
         // The leave of one node can come after the enter of the next.
         if over {
             self.hover = Some(node);
@@ -582,10 +634,10 @@ impl GraphView {
         cx.notify();
     }
 
-    fn on_node_click(&mut self, node: usize, cx: &mut Context<Self>) {
+    fn on_node_click(&mut self, path: &str, cx: &mut Context<Self>) {
         let dragged = self.drag.take().is_some_and(|d| d.moved);
-        if !dragged && let Some(n) = self.layout.nodes.get(node) {
-            cx.emit(GraphViewEvent::OpenNote(n.path.clone()));
+        if !dragged {
+            cx.emit(GraphViewEvent::OpenNote(path.to_owned()));
         }
     }
 
@@ -619,12 +671,14 @@ impl GraphView {
             }
             let lit = near.contains(&i);
             let color = if lit { fill(p.text) } else { fill(p.muted) };
+            let hover = n.path.clone();
+            let click = n.path.clone();
             out.push(
-                dot(("graph-node", i), at, n.degree, color)
+                dot(("graph-node", i), at, n, color)
                     .on_hover(cx.listener(move |this, over: &bool, _, cx| {
-                        this.set_hover(i, *over, cx);
+                        this.set_hover(&hover, *over, cx);
                     }))
-                    .on_click(cx.listener(move |this, _, _, cx| this.on_node_click(i, cx)))
+                    .on_click(cx.listener(move |this, _, _, cx| this.on_node_click(&click, cx)))
                     .into_any_element(),
             );
             if all_labels || lit {
@@ -654,8 +708,8 @@ impl GraphView {
 
     fn bar(&self, p: Skin, cx: &mut Context<Self>) -> AnyElement {
         let shown = self.layout.nodes.len();
-        let mut notes = if shown < self.matched {
-            format!("{shown} of {} notes", self.matched)
+        let mut notes = if shown < self.layout.matched {
+            format!("{shown} of {} notes", self.layout.matched)
         } else {
             format!("{shown} notes")
         };
@@ -708,10 +762,14 @@ impl Render for GraphView {
             .try_global::<Look>()
             .map_or_else(Skin::default, Look::skin);
         self.refresh(cx);
-        let empty = match (self.layout.nodes.is_empty(), &self.scanning) {
-            (false, _) => None,
-            (true, Some(_)) => Some("Reading links..."),
-            (true, None) => Some("No notes match."),
+        let empty = match (
+            self.layout.nodes.is_empty(),
+            &self.scanning,
+            &self.arranging,
+        ) {
+            (true, Some(_), _) => Some("Reading links..."),
+            (true, None, None) => Some("No notes match."),
+            _ => None,
         };
         let hovered = self
             .hover
@@ -744,7 +802,13 @@ impl Render for GraphView {
             )
             .children(self.node_els(p, cx))
             .when_some(empty, |d, text| {
-                d.child(div().p(px(BAR_GAP)).text_color(fill(p.muted)).child(text))
+                d.child(
+                    div()
+                        .debug_selector(move || text.into())
+                        .p(px(BAR_GAP))
+                        .text_color(fill(p.muted))
+                        .child(text),
+                )
             })
             .when_some(hovered, |d, path| {
                 d.child(
@@ -783,7 +847,7 @@ mod tests {
     }
 
     fn names(g: &GraphLayout) -> Vec<&str> {
-        g.nodes.iter().map(|n| n.path.as_str()).collect()
+        g.nodes.iter().map(|n| n.path.as_ref()).collect()
     }
 
     fn assert_spread(g: &GraphLayout) {
@@ -794,6 +858,160 @@ mod tests {
                 assert!(d > 10.0, "{} and {} are {d} apart", a.path, b.path);
             }
         }
+    }
+
+    fn open_graph(
+        cx: &mut gpui_kit::TestAppContext,
+    ) -> (Entity<GraphView>, &mut gpui_kit::VisualTestContext) {
+        let d = crate::workspace::wiring_tests::dir_vault(&[("A.md", ""), ("B.md", "")], cx);
+        let (view, cx) = cx.add_window_view(|window, cx| GraphView::new(d.vault, window, cx));
+        for _ in 0..3 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+        }
+        assert_eq!(view.read_with(cx, |v, _| v.layout.nodes.len()), 2);
+        (view, cx)
+    }
+
+    fn graph_clicks(
+        view: &Entity<GraphView>,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> std::rc::Rc<std::cell::RefCell<Vec<GraphViewEvent>>> {
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let log = opened.clone();
+        cx.update(|_, cx| {
+            cx.subscribe(view, move |_, event: &GraphViewEvent, _| {
+                log.borrow_mut().push(event.clone())
+            })
+            .detach();
+        });
+        opened
+    }
+
+    #[gpui_kit::test]
+    fn graph_clicks_open_the_note_that_was_drawn(cx: &mut gpui_kit::TestAppContext) {
+        let (view, cx) = open_graph(cx);
+        let opened = graph_clicks(&view, cx);
+        let at = cx.debug_bounds("graph-node-1").unwrap().center();
+        cx.simulate_mouse_down(at, MouseButton::Left, gpui_kit::Modifiers::none());
+        view.update(cx, |v, _| v.layout.nodes.swap(0, 1));
+        cx.simulate_mouse_up(at, MouseButton::Left, gpui_kit::Modifiers::none());
+        assert_eq!(*opened.borrow(), [GraphViewEvent::OpenNote("B.md".into())]);
+    }
+
+    #[gpui_kit::test]
+    fn graph_hover_ignores_a_removed_note(cx: &mut gpui_kit::TestAppContext) {
+        let (view, cx) = open_graph(cx);
+        view.update(cx, |v, cx| {
+            let kept = v.layout.nodes[1].path.clone();
+            let removed = v.layout.nodes.remove(0).path;
+            v.set_hover(&removed, true, cx);
+            assert!(v.hover.is_none());
+            v.set_hover(&kept, true, cx);
+            v.set_hover(&removed, false, cx);
+            assert_eq!(v.hover, Some(0));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn a_graph_dot_keeps_its_click_when_its_index_changes(cx: &mut gpui_kit::TestAppContext) {
+        let (view, cx) = open_graph(cx);
+        let opened = graph_clicks(&view, cx);
+        let at = cx.debug_bounds("graph-node-1").unwrap().center();
+        cx.simulate_mouse_down(at, MouseButton::Left, gpui_kit::Modifiers::none());
+        view.update(cx, |v, cx| {
+            v.layout.nodes.remove(0);
+            cx.notify();
+        });
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        assert_eq!(at, cx.debug_bounds("graph-node-0").unwrap().center());
+        cx.simulate_mouse_up(at, MouseButton::Left, gpui_kit::Modifiers::none());
+        assert_eq!(*opened.borrow(), [GraphViewEvent::OpenNote("B.md".into())]);
+    }
+
+    #[gpui_kit::test]
+    fn an_empty_graph_waits_for_layout_before_saying_no_match(cx: &mut gpui_kit::TestAppContext) {
+        let (view, cx) = open_graph(cx);
+        cx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.layout = GraphLayout::default();
+                v.lay_out(false, cx);
+                cx.notify();
+            });
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.debug_bounds("No notes match.").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn graph_typing_waits_for_the_last_key_before_layout(cx: &mut gpui_kit::TestAppContext) {
+        let (view, cx) = open_graph(cx);
+        let at = cx.debug_bounds("graph-filter").unwrap().center();
+        cx.simulate_click(at, gpui_kit::Modifiers::none());
+        for key in ["b", "."] {
+            cx.simulate_input(key);
+            cx.executor().advance_clock(crate::finder::SEARCH_PAUSE / 2);
+            cx.run_until_parked();
+            assert_eq!(view.read_with(cx, |v, _| v.layout.nodes.len()), 2);
+        }
+        cx.executor().advance_clock(crate::finder::SEARCH_PAUSE);
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert_eq!(names(&v.layout), ["B.md"]));
+    }
+
+    #[gpui_kit::test]
+    fn only_the_latest_graph_filter_updates_the_view_after_input(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let d = crate::workspace::wiring_tests::dir_vault(&[], cx);
+        let view =
+            d.w.update(cx, |_, window, cx| {
+                let view = cx.new(|cx| GraphView::new(d.vault.clone(), window, cx));
+                view.update(cx, |v, cx| {
+                    v.links = Links {
+                        notes: (0..5_000).map(|i| format!("Projects/{i}.md")).collect(),
+                        ..Default::default()
+                    }
+                    .into();
+                    v.filter
+                        .update(cx, |input, cx| input.set_value("proj", window, cx));
+                    v.lay_out(false, cx);
+                    assert!(v.layout.nodes.is_empty(), "input must not run layout");
+                });
+                view
+            })
+            .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.layout.matched, 5_000);
+            assert_eq!(v.layout.nodes.len(), NODE_CAP);
+        });
+        d.w.update(cx, |_, window, cx| {
+            let filter = view.read(cx).filter.clone();
+            filter.update(cx, |input, cx| input.set_value("projects/2", window, cx));
+            view.update(cx, |v, cx| v.lay_out(false, cx));
+            filter.update(cx, |input, cx| {
+                input.set_value("projects/22.md", window, cx)
+            });
+            view.update(cx, |v, cx| v.lay_out(false, cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.layout.matched, 1);
+            assert_eq!(names(&v.layout), ["Projects/22.md"]);
+        });
+    }
+
+    #[test]
+    fn a_cancelled_layout_stops_between_passes() {
+        let checks = std::cell::Cell::new(0);
+        let mut nodes = [node("A.md"), node("B.md")];
+        settle(&mut nodes, &[], || {
+            checks.set(checks.get() + 1);
+            checks.get() >= 2
+        });
+        assert_eq!(checks.get(), 2);
     }
 
     #[test]
@@ -809,6 +1027,7 @@ mod tests {
             ]),
             "",
             10,
+            || false,
         );
         assert_eq!(names(&g), ["a.md", "b.md", "c.md"]);
         assert_eq!(g.nodes[0].label, "a");
@@ -827,12 +1046,12 @@ mod tests {
     fn build_graph_is_deterministic_for_any_input_order() {
         let p: Vec<String> = (0..40).map(|i| format!("n{i:02}.md")).collect();
         let e: Vec<(String, String)> = (1..40).map(|i| (p[i].clone(), p[i / 3].clone())).collect();
-        let g = build_graph(&p, &e, "", 300);
-        assert_eq!(g, build_graph(&p, &e, "", 300));
+        let g = build_graph(&p, &e, "", 300, || false);
+        assert_eq!(g, build_graph(&p, &e, "", 300, || false));
         let (mut rp, mut re) = (p.clone(), e.clone());
         rp.reverse();
         re.reverse();
-        assert_eq!(g, build_graph(&rp, &re, "", 300));
+        assert_eq!(g, build_graph(&rp, &re, "", 300, || false));
         assert_spread(&g);
     }
 
@@ -840,7 +1059,7 @@ mod tests {
     fn build_graph_stays_finite_and_apart_at_the_cap_and_for_loose_nodes() {
         let p: Vec<String> = (0..300).map(|i| format!("n{i:03}.md")).collect();
         let hub: Vec<(String, String)> = (1..200).map(|i| (p[i].clone(), p[0].clone())).collect();
-        let g = build_graph(&p, &hub, "", 300);
+        let g = build_graph(&p, &hub, "", 300, || false);
         assert_eq!(g.nodes.len(), 300);
         assert_spread(&g);
         let far = g.nodes.iter().map(|n| n.x.hypot(n.y)).fold(0.0, f32::max);
@@ -851,20 +1070,20 @@ mod tests {
     fn build_graph_filters_by_path_ignoring_case() {
         let p = paths(&["Projects/a.md", "projects/b.md", "Daily/c.md"]);
         let e = links(&[("Projects/a.md", "Daily/c.md")]);
-        let g = build_graph(&p, &e, "PROJECTS/", 300);
+        let g = build_graph(&p, &e, "PROJECTS/", 300, || false);
         assert_eq!(names(&g), ["Projects/a.md", "projects/b.md"]);
         assert!(g.edges.is_empty());
-        assert!(build_graph(&p, &e, "zzz", 300).nodes.is_empty());
+        assert!(build_graph(&p, &e, "zzz", 300, || false).nodes.is_empty());
     }
 
     #[test]
     fn build_graph_caps_to_the_most_linked_notes() {
         let p = paths(&["a.md", "b.md", "c.md", "d.md"]);
         let e = links(&[("d.md", "c.md"), ("b.md", "c.md"), ("d.md", "b.md")]);
-        let g = build_graph(&p, &e, "", 3);
+        let g = build_graph(&p, &e, "", 3, || false);
         assert_eq!(names(&g), ["b.md", "c.md", "d.md"]);
         assert_eq!(g.edges.len(), 3);
-        assert!(build_graph(&p, &e, "", 0).nodes.is_empty());
+        assert!(build_graph(&p, &e, "", 0, || false).nodes.is_empty());
     }
 
     #[test]

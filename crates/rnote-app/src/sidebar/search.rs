@@ -351,7 +351,8 @@ impl Sidebar {
         for (gi, g) in groups.into_iter().enumerate() {
             let path = g.path.clone();
             let head = v_flex()
-                .id(("search-note", gi))
+                .id(gpui_kit::SharedString::from(format!("search-note-{path}")))
+                .debug_selector(move || format!("search-note-{gi}"))
                 .px(px(SIDEBAR_PAD_X))
                 .pt(px(8.0))
                 .pb(px(2.0))
@@ -377,7 +378,12 @@ impl Sidebar {
                 let (path, line, page) = (g.path.clone(), l.line, l.page);
                 col = col.child(
                     h_flex()
-                        .id(("search-line", at))
+                        .id((
+                            gpui_kit::SharedString::from(format!(
+                                "search-line-{path}-{line:?}-{page:?}"
+                            )),
+                            at,
+                        ))
                         .debug_selector(move || format!("search-line-{at}"))
                         .px(px(SIDEBAR_PAD_X))
                         .py(px(2.0))
