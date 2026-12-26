@@ -3,6 +3,7 @@
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::{h_flex, v_flex};
@@ -80,6 +81,7 @@ pub struct GraphEdge {
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GraphLayout {
+    matched: usize,
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
 }
@@ -141,6 +143,7 @@ pub fn build_graph(
     cap: usize,
 ) -> GraphLayout {
     let mut picked = matching(paths, filter);
+    let matched = picked.len();
     if picked.len() > cap {
         let degree = degrees(picked.len(), &index_edges(&picked, edges));
         let mut order: Vec<usize> = (0..picked.len()).collect();
@@ -155,7 +158,11 @@ pub fn build_graph(
         n.degree = d;
     }
     settle(&mut nodes, &edges);
-    GraphLayout { nodes, edges }
+    GraphLayout {
+        matched,
+        nodes,
+        edges,
+    }
 }
 
 /// Fruchterman-Reingold from a golden-angle spiral.
@@ -230,7 +237,11 @@ pub fn local_graph(center: &str, backlinks: &[String], outgoing: &[String]) -> G
             GraphEdge { from: 0, to: i + 1 }
         });
     }
-    GraphLayout { nodes, edges }
+    GraphLayout {
+        matched: nodes.len(),
+        nodes,
+        edges,
+    }
 }
 
 /// The notes of a vault and the links between them.
@@ -308,17 +319,17 @@ pub fn paint_edge(window: &mut Window, a: Point<Pixels>, b: Point<Pixels>, color
     }
 }
 
-/// The dot of a node with `degree` links, in a square hit area centered on `at`.
+/// A square hit area centered on the node at `at`.
 pub fn dot(
     id: (&'static str, usize),
     at: [f32; 2],
-    degree: usize,
+    node: &GraphNode,
     color: Hsla,
 ) -> Stateful<gpui_kit::Div> {
-    let size = (DOT_MIN + (degree as f32).sqrt() * 2.0).min(DOT_MAX);
+    let size = (DOT_MIN + (node.degree as f32).sqrt() * 2.0).min(DOT_MAX);
     let (prefix, i) = id;
     div()
-        .id(id)
+        .id((SharedString::from(format!("{prefix}-{}", node.path)), i))
         .debug_selector(move || format!("{prefix}-{i}"))
         .absolute()
         .left(px(at[0] - DOT_HIT / 2.0))
@@ -362,13 +373,12 @@ pub struct GraphView {
     vault: Entity<Vault>,
     filter: Entity<InputState>,
     focus: FocusHandle,
-    links: Links,
+    links: Arc<Links>,
     /// The tree revision, newest change and loaded text revision the links were read at.
     key: Option<(u64, Option<i64>, u64)>,
     scanning: Option<Task<()>>,
     layout: GraphLayout,
-    /// The notes that match the filter, drawn or not.
-    matched: usize,
+    arranging: Option<Task<()>>,
     pan: [f32; 2],
     zoom: f32,
     origin: Point<Pixels>,
@@ -404,11 +414,11 @@ impl GraphView {
             vault,
             filter,
             focus: cx.focus_handle(),
-            links: Links::default(),
+            links: Arc::default(),
             key: None,
             scanning: None,
             layout: GraphLayout::default(),
-            matched: 0,
+            arranging: None,
             pan: [0.0, 0.0],
             zoom: 1.0,
             origin: Point::default(),
@@ -458,7 +468,7 @@ impl GraphView {
         self.scanning = Some(cx.spawn(async move |this, cx| {
             let links = read.await;
             this.update(cx, |this, cx| {
-                this.links = links;
+                this.links = Arc::new(links);
                 this.scanning = None;
                 this.hover = None;
                 this.lay_out(cx);
@@ -469,9 +479,20 @@ impl GraphView {
 
     fn lay_out(&mut self, cx: &mut Context<Self>) {
         let filter = self.filter.read(cx).value();
-        self.matched = matching(&self.links.notes, &filter).len();
-        self.layout = build_graph(&self.links.notes, &self.links.edges, &filter, NODE_CAP);
-        cx.notify();
+        let links = self.links.clone();
+        let layout = cx
+            .background_executor()
+            .spawn(async move { build_graph(&links.notes, &links.edges, &filter, NODE_CAP) });
+        self.arranging = Some(cx.spawn(async move |this, cx| {
+            let layout = layout.await;
+            this.update(cx, |this, cx| {
+                this.arranging = None;
+                this.layout = layout;
+                this.hover = None;
+                cx.notify();
+            })
+            .ok();
+        }));
     }
 
     /// Centers the whole graph, no larger than its own size.
@@ -497,7 +518,12 @@ impl GraphView {
         let size = [bounds.size.width.as_f32(), bounds.size.height.as_f32()];
         let resized = size != self.viewport;
         self.viewport = size;
-        if self.refit && !self.layout.nodes.is_empty() && size[0] > 0.0 && size[1] > 0.0 {
+        if self.refit
+            && self.arranging.is_none()
+            && !self.layout.nodes.is_empty()
+            && size[0] > 0.0
+            && size[1] > 0.0
+        {
             self.refit = false;
             self.fit(cx);
         } else if resized {
@@ -620,7 +646,7 @@ impl GraphView {
             let lit = near.contains(&i);
             let color = if lit { fill(p.text) } else { fill(p.muted) };
             out.push(
-                dot(("graph-node", i), at, n.degree, color)
+                dot(("graph-node", i), at, n, color)
                     .on_hover(cx.listener(move |this, over: &bool, _, cx| {
                         this.set_hover(i, *over, cx);
                     }))
@@ -654,8 +680,8 @@ impl GraphView {
 
     fn bar(&self, p: Skin, cx: &mut Context<Self>) -> AnyElement {
         let shown = self.layout.nodes.len();
-        let mut notes = if shown < self.matched {
-            format!("{shown} of {} notes", self.matched)
+        let mut notes = if shown < self.layout.matched {
+            format!("{shown} of {} notes", self.layout.matched)
         } else {
             format!("{shown} notes")
         };
@@ -794,6 +820,50 @@ mod tests {
                 assert!(d > 10.0, "{} and {} are {d} apart", a.path, b.path);
             }
         }
+    }
+
+    #[gpui_kit::test]
+    fn only_the_latest_graph_filter_updates_the_view_after_input(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let d = crate::workspace::wiring_tests::dir_vault(&[], cx);
+        let view =
+            d.w.update(cx, |_, window, cx| {
+                let view = cx.new(|cx| GraphView::new(d.vault.clone(), window, cx));
+                view.update(cx, |v, cx| {
+                    v.links = Links {
+                        notes: (0..5_000).map(|i| format!("Projects/{i}.md")).collect(),
+                        ..Default::default()
+                    }
+                    .into();
+                    v.filter
+                        .update(cx, |input, cx| input.set_value("proj", window, cx));
+                    v.lay_out(cx);
+                    assert!(v.layout.nodes.is_empty(), "input must not run layout");
+                });
+                view
+            })
+            .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.layout.matched, 5_000);
+            assert_eq!(v.layout.nodes.len(), NODE_CAP);
+        });
+        d.w.update(cx, |_, window, cx| {
+            let filter = view.read(cx).filter.clone();
+            filter.update(cx, |input, cx| input.set_value("projects/2", window, cx));
+            view.update(cx, |v, cx| v.lay_out(cx));
+            filter.update(cx, |input, cx| {
+                input.set_value("projects/22.md", window, cx)
+            });
+            view.update(cx, |v, cx| v.lay_out(cx));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.layout.matched, 1);
+            assert_eq!(names(&v.layout), ["Projects/22.md"]);
+        });
     }
 
     #[test]

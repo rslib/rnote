@@ -302,6 +302,30 @@ mod search_tab {
     }
 
     #[gpui_kit::test]
+    fn a_late_search_reply_cannot_take_a_click_on_another_note(cx: &mut TestAppContext) {
+        let (fake, sidebar, cx) = wired(cx);
+        let ws = sidebar.read_with(cx, |s, _| s.workspace.clone());
+        let search = |query: &str, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                sidebar.update(cx, |s, cx| s.open_search(Some(query), window, cx))
+            });
+            cx.run_until_parked();
+        };
+        search("one", cx);
+        fake.answer(0, json!([{"path":"a.md","line":1,"snippet":"one"}]));
+        cx.run_until_parked();
+        search("two", cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let at = cx.debug_bounds("search-line-0").unwrap().center();
+        cx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, gpui_kit::Modifiers::none());
+        fake.answer(1, json!([{"path":"z.md","line":1,"snippet":"two"}]));
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx.simulate_mouse_up(at, gpui_kit::MouseButton::Left, gpui_kit::Modifiers::none());
+        assert!(!ws.read_with(cx, |w, _| w.current() == Some("z.md")));
+    }
+
+    #[gpui_kit::test]
     fn a_click_on_a_pdf_match_opens_the_pdf_at_its_page(cx: &mut TestAppContext) {
         let (vault, ws, sidebar, cx) = setup(cx);
         let dir = tempfile::tempdir().unwrap();

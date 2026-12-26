@@ -1037,3 +1037,17 @@ fn releasing_the_last_body_is_not_an_edit(cx: &mut gpui_kit::TestAppContext) {
         assert_eq!(v.content_rev(), rev);
     });
 }
+
+#[gpui_kit::test]
+fn opening_a_tree_checks_each_child_folder_once(cx: &mut gpui_kit::TestAppContext) {
+    let d = crate::workspace::wiring_tests::dir_vault(&[], cx);
+    d.vault.update(cx, |v, cx| {
+        v.files = Arc::new((0..10_000).map(|i| format!("P/{i:04}/a.md")).collect());
+        FOLDER_CHECKS.set(0);
+        v.toggle_folder("P", true, cx);
+        assert_eq!(v.state.open_folders.len(), 10_001);
+        assert_eq!(FOLDER_CHECKS.get(), 10_000);
+        v.toggle_folder("P", true, cx);
+        assert!(v.state.open_folders.is_empty());
+    });
+}

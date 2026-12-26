@@ -36,6 +36,9 @@ mod sealing;
 pub(crate) use offers::offer_title;
 pub use papers::{PaperRefresh, refreshed_paper};
 
+#[cfg(test)]
+thread_local! { static FOLDER_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 /// How long the "Starting" mark waits for the engine before it shows.
 const SLOW_START: Duration = Duration::from_secs(1);
 /// How many notes that only link cards read stay loaded.
@@ -2367,13 +2370,19 @@ impl Vault {
     pub fn toggle_folder(&mut self, path: &str, all: bool, cx: &mut Context<Self>) {
         let open = self.state.open_folders.contains(path);
         let inside = format!("{path}/");
-        let mut nested: Vec<String> = Vec::new();
+        let mut nested = HashSet::new();
         if all {
-            for f in self.files.iter() {
-                let mut dir = f;
+            let range = self.files.prefix_range(0..self.files.len(), &inside);
+            for i in range {
+                let mut dir = &self.files[i];
                 while let Some((d, _)) = dir.rsplit_once('/') {
-                    if d.starts_with(&inside) && !nested.iter().any(|n| n == d) {
-                        nested.push(d.to_string());
+                    if d == path {
+                        break;
+                    }
+                    #[cfg(test)]
+                    FOLDER_CHECKS.set(FOLDER_CHECKS.get() + 1);
+                    if !nested.insert(d) {
+                        break;
                     }
                     dir = d;
                 }
@@ -2381,12 +2390,14 @@ impl Vault {
         }
         if open {
             self.state.open_folders.remove(path);
-            for n in &nested {
+            for n in nested {
                 self.state.open_folders.remove(n);
             }
         } else {
             self.state.open_folders.insert(path.to_string());
-            self.state.open_folders.extend(nested);
+            self.state
+                .open_folders
+                .extend(nested.into_iter().map(str::to_owned));
         }
         self.tree_rev += 1;
         self.persist(cx);

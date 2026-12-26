@@ -460,3 +460,40 @@ fn a_secret_note_found_by_its_name_is_not_read_for_a_preview(cx: &mut TestAppCon
     let shown = view.read_with(cx, |f, _| f.preview.as_ref().map(|p| p.path.clone()));
     assert_eq!(shown.as_deref(), Some("diary.md.EnC"));
 }
+
+#[gpui_kit::test]
+fn a_late_text_hit_keeps_the_command_chosen_with_down(cx: &mut TestAppContext) {
+    let fake = Rc::new(Fake::default());
+    let (view, cx) = open(cx, &fake);
+    view.update(cx, |v, _| v.commands[1].name = "Split down".into());
+    let log = events(&view, cx);
+    cx.simulate_input("split");
+    wait(cx, SEARCH_PAUSE);
+    let [Row::Command(_), Row::Command(chosen)] = rows(&view, cx)[..] else {
+        panic!("two commands")
+    };
+    cx.simulate_keystrokes("down");
+    fake.answer(0, json!([{"path":"a.md","line":1,"snippet":"split"}]));
+    draw(cx);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(last(&log), Some(FinderEvent::Run(chosen)));
+}
+
+#[gpui_kit::test]
+fn a_late_text_hit_cannot_take_a_click_meant_for_a_command(cx: &mut TestAppContext) {
+    let fake = Rc::new(Fake::default());
+    let (view, cx) = open(cx, &fake);
+    let log = events(&view, cx);
+    cx.simulate_input("split");
+    wait(cx, SEARCH_PAUSE);
+    let at = cx.debug_bounds("finder-row-0").unwrap().center();
+    cx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, gpui_kit::Modifiers::none());
+    fake.answer(0, json!([{"path":"a.md","line":1,"snippet":"split"}]));
+    draw(cx);
+    cx.simulate_mouse_up(at, gpui_kit::MouseButton::Left, gpui_kit::Modifiers::none());
+    assert!(
+        !log.borrow()
+            .iter()
+            .any(|ev| matches!(ev, FinderEvent::Open { .. }))
+    );
+}

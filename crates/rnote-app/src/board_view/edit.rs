@@ -1,6 +1,6 @@
 //! The edits of a board, each on a `Board` in place, and the lookups they need.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use rnote_core::{
     Board, BoardEdge, BoardNode, BoardNodeKind, BoardStroke, BoardStyle, EdgeRoute, ShapeKind,
@@ -146,46 +146,27 @@ pub(super) fn item_origin(board: &Board, sel: &BoardSel) -> Option<[f32; 2]> {
     }
 }
 
-/// True when the parent chain of `node` reaches `ancestor`; a loop in the chain ends it.
-fn descends_from(board: &Board, node: &BoardNode, ancestor: &str) -> bool {
-    let mut seen = HashSet::new();
-    let mut cur = node.parent.as_deref();
-    while let Some(id) = cur {
-        if id == ancestor {
-            return true;
-        }
-        if !seen.insert(id) {
-            return false;
-        }
-        cur = board
-            .nodes
-            .iter()
-            .find(|n| n.id == id)
-            .and_then(|n| n.parent.as_deref());
-    }
-    false
-}
+#[cfg(test)]
+thread_local! { pub(super) static CHILD_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-/// The ids of the nodes inside a group, at any depth: those that name it as an ancestor.
-fn group_children(board: &Board, id: &str) -> HashSet<String> {
-    board
-        .nodes
-        .iter()
-        .filter(|n| n.id != id && descends_from(board, n, id))
-        .map(|n| n.id.clone())
-        .collect()
-}
-
-/// The ids of the nodes that dragging a group moves: its children at any depth, and the
-/// nodes whose center lies in its box, which an imported canvas does not name as children.
-/// A group that lies whole inside the box counts as inside.
 pub(super) fn group_members(board: &Board, id: &str) -> HashSet<String> {
-    let mut members = group_children(board, id);
-    let Some(g) = board.nodes.iter().find(|n| n.id == id) else {
-        return members;
-    };
-    let (gx0, gy0, gx1, gy1) = norm(g.x, g.y, g.w, g.h);
-    for n in board.nodes.iter().filter(|n| n.id != id) {
+    let group = board.nodes.iter().find(|n| n.id == id);
+    group_children(board, id, group)
+}
+
+fn group_children(board: &Board, id: &str, group: Option<&BoardNode>) -> HashSet<String> {
+    let bounds = group.map(|g| norm(g.x, g.y, g.w, g.h));
+    let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+    let mut stack = vec![id];
+    for n in &board.nodes {
+        #[cfg(test)]
+        CHILD_CHECKS.set(CHILD_CHECKS.get() + 1);
+        if let Some(parent) = n.parent.as_deref() {
+            children.entry(parent).or_default().push(&n.id);
+        }
+        let Some((gx0, gy0, gx1, gy1)) = bounds else {
+            continue;
+        };
         let (x0, y0, x1, y1) = norm(n.x, n.y, n.w, n.h);
         let inside = if is_group(n) {
             x0 >= gx0 && y0 >= gy0 && x1 <= gx1 && y1 <= gy1
@@ -193,8 +174,17 @@ pub(super) fn group_members(board: &Board, id: &str) -> HashSet<String> {
             let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
             cx >= gx0 && cx <= gx1 && cy >= gy0 && cy <= gy1
         };
-        if inside && members.insert(n.id.clone()) {
-            members.extend(group_children(board, &n.id));
+        if inside && n.id != id {
+            stack.push(&n.id);
+        }
+    }
+    let mut members = HashSet::new();
+    while let Some(next) = stack.pop() {
+        if next != id {
+            members.insert(next.to_string());
+        }
+        if let Some(kids) = children.remove(next) {
+            stack.extend(kids);
         }
     }
     members
@@ -223,7 +213,7 @@ pub(super) fn set_item_origin(board: &mut Board, sel: &BoardSel, to: [f32; 2]) -
     match sel {
         BoardSel::Node(id) => {
             let with = if board.nodes.iter().any(|n| n.id == *id && is_group(n)) {
-                group_children(board, id)
+                group_children(board, id, None)
             } else {
                 HashSet::new()
             };

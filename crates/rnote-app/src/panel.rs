@@ -557,7 +557,7 @@ impl RightPanel {
                 let indent = e.depth as f32 * INDENT_STEP;
                 let page = e.page;
                 let row = div()
-                    .id(("pdf-outline-item", i))
+                    .id((SharedString::from(format!("pdf-outline-item-{page:?}")), i))
                     .debug_selector(move || format!("pdf-outline-item-{i}"))
                     .w_full()
                     .flex()
@@ -914,7 +914,7 @@ impl RightPanel {
             );
         let id = h.id;
         div()
-            .id(("panel-highlight", i))
+            .id((SharedString::from(format!("panel-highlight-{id}")), i))
             .debug_selector(move || format!("panel-highlight-{i}"))
             .w_full()
             .py(px(HIGHLIGHT_GAP))
@@ -943,11 +943,11 @@ impl RightPanel {
             .children(items.into_iter().enumerate().map(|(i, item)| {
                 let indent = f32::from(item.level.saturating_sub(1)) * INDENT_STEP;
                 let line = item.line;
-                panel_row(("outline-item", i), item.text, indent, false, p).on_click(cx.listener(
-                    move |_, _, _, cx| {
+                panel_row(("outline-item", i), line, item.text, indent, false, p).on_click(
+                    cx.listener(move |_, _, _, cx| {
                         cx.emit(RightPanelEvent::JumpToLine(line));
-                    },
-                ))
+                    }),
+                )
             }))
             .into_any_element()
     }
@@ -970,7 +970,7 @@ impl RightPanel {
                 .enumerate()
                 .map(|(i, b)| {
                     let target = b.path;
-                    panel_row(("panel-backlink", i), b.title, 0.0, false, p)
+                    panel_row(("panel-backlink", i), &target, b.title, 0.0, false, p)
                         .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                             this.workspace.update(cx, |w, cx| {
                                 w.open_from_list(&target, ev.modifiers().platform, cx)
@@ -988,7 +988,7 @@ impl RightPanel {
                 .enumerate()
                 .map(|(i, link)| {
                     let target = link.target;
-                    panel_row(("panel-outlink", i), link.label, 0.0, false, p)
+                    panel_row(("panel-outlink", i), &target, link.label, 0.0, false, p)
                         .on_click(cx.listener(move |_, _, _, cx| {
                             cx.emit(RightPanelEvent::OpenLink(target.clone()));
                         }))
@@ -1065,7 +1065,7 @@ impl RightPanel {
         let mut nodes = Vec::with_capacity(2 * graph.nodes.len());
         for (i, (n, at)) in graph.nodes.into_iter().zip(at).enumerate() {
             let color = if i == 0 { fill(p.text) } else { fill(p.muted) };
-            let node = dot(("local-node", i), at, n.degree, color);
+            let node = dot(("local-node", i), at, &n, color);
             nodes.push(if i == 0 {
                 node.cursor(CursorStyle::Arrow).into_any_element()
             } else {
@@ -1128,7 +1128,7 @@ impl RightPanel {
             .w_full()
             .children(tags.into_iter().enumerate().map(|(i, tag)| {
                 let label = format!("#{tag}");
-                panel_row(("panel-tag", i), label, 0.0, true, p).on_click(cx.listener(
+                panel_row(("panel-tag", i), &tag, label, 0.0, true, p).on_click(cx.listener(
                     move |_, _, _, cx| {
                         cx.emit(RightPanelEvent::SearchTag(tag.clone()));
                     },
@@ -1156,6 +1156,7 @@ fn empty_state(label: impl Into<String>, p: Skin) -> AnyElement {
 
 fn panel_row(
     id: (&'static str, usize),
+    target: impl std::fmt::Display,
     label: String,
     indent: f32,
     muted: bool,
@@ -1163,7 +1164,7 @@ fn panel_row(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let (prefix, index) = id;
     div()
-        .id(id)
+        .id((SharedString::from(format!("{prefix}-{target}")), index))
         .debug_selector(move || format!("{prefix}-{index}"))
         .w_full()
         .pl(px(indent))
@@ -1542,6 +1543,70 @@ Also [[Other#^block]] and [[#Local]] and [[Note#Heading|Ignored dup]].
             kind: None,
             message: "down".into(),
         }
+    }
+
+    #[gpui_kit::test]
+    fn a_new_graph_neighbor_cannot_take_a_click_on_another_note(cx: &mut TestAppContext) {
+        let (f, mut vcx) = fixture(None, cx);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let log = events.clone();
+        let _sub = vcx.update(|_, cx| {
+            cx.subscribe(&f.panel, move |_, ev: &RightPanelEvent, _| {
+                log.borrow_mut().push(ev.clone())
+            })
+        });
+        f.panel
+            .update(&mut vcx, |p, cx| p.set_tab(PanelTab::Graph, cx));
+        redraw(&mut vcx);
+        let at = vcx.debug_bounds("local-node-1").unwrap().center();
+        vcx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, Modifiers::none());
+        f.vault.update(&mut vcx, |v, cx| {
+            v.files = Arc::new(["Main.md", "Other.md", "Z.md"].iter().collect());
+            v.tree_rev += 1;
+            cx.notify();
+        });
+        set_note(&f, "[[Z]]", &mut vcx);
+        redraw(&mut vcx);
+        assert_eq!(
+            f.panel.update(&mut vcx, |p, cx| p.resolved_outgoing(cx)),
+            ["Z.md"]
+        );
+        vcx.simulate_mouse_up(at, gpui_kit::MouseButton::Left, Modifiers::none());
+        assert!(
+            !events
+                .borrow()
+                .contains(&RightPanelEvent::OpenLink("Z.md".into()))
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_late_tag_cannot_take_a_click_on_another_tag(cx: &mut TestAppContext) {
+        let (f, mut vcx) = fixture(Some("v"), cx);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let log = events.clone();
+        let _sub = vcx.update(|_, cx| {
+            cx.subscribe(&f.panel, move |_, ev: &RightPanelEvent, _| {
+                log.borrow_mut().push(ev.clone())
+            })
+        });
+        f.panel.update(&mut vcx, |p, cx| {
+            p.set_tab(PanelTab::Tags, cx);
+            p.tags_stale = false;
+            p.apply_tags(p.tags_gen, Ok(vec![row("z")]), cx);
+        });
+        redraw(&mut vcx);
+        let at = vcx.debug_bounds("panel-tag-0").unwrap().center();
+        vcx.simulate_mouse_down(at, gpui_kit::MouseButton::Left, Modifiers::none());
+        f.panel.update(&mut vcx, |p, cx| {
+            p.apply_tags(p.tags_gen, Ok(vec![row("a"), row("z")]), cx)
+        });
+        redraw(&mut vcx);
+        vcx.simulate_mouse_up(at, gpui_kit::MouseButton::Left, Modifiers::none());
+        assert!(
+            !events
+                .borrow()
+                .contains(&RightPanelEvent::SearchTag("a".into()))
+        );
     }
 
     #[gpui_kit::test]

@@ -392,7 +392,7 @@ fn heading_of(line: &str) -> Option<(usize, &str)> {
         .then(|| (hashes, rest.trim().trim_end_matches('#').trim()))
 }
 
-fn block_lines(lines: &[&str], id: &str) -> Option<Vec<String>> {
+fn block_lines(body: &str, lines: &[&str], id: &str) -> Option<Vec<String>> {
     let marker = format!("^{id}");
     let marked = |l: &str| {
         let t = l.trim_end();
@@ -403,6 +403,20 @@ fn block_lines(lines: &[&str], id: &str) -> Option<Vec<String>> {
     let mut start = at;
     while start > 0 && !lines[start - 1].trim().is_empty() {
         start -= 1;
+    }
+    if start == at && lines[at].trim() == marker {
+        let note = rnote_core::parse(body);
+        let (_, index) = note.block_ids.iter().find(|(name, _)| name == id)?;
+        let block = &body[note.blocks.get(*index)?.range.clone()];
+        return Some(
+            block
+                .lines()
+                .map(str::trim_end)
+                .filter(|line| !line.is_empty())
+                .take(NOTE_LINES)
+                .map(String::from)
+                .collect(),
+        );
     }
     let out = lines[start..=at]
         .iter()
@@ -440,7 +454,7 @@ fn note_excerpt(text: &str, subpath: Option<&str>) -> Vec<String> {
     let body = rnote_core::strip_front_matter(text);
     let lines: Vec<&str> = body.lines().collect();
     let picked = subpath.and_then(|s| match s.strip_prefix("#^") {
-        Some(id) => block_lines(&lines, id),
+        Some(id) => block_lines(body, &lines, id),
         None => heading_lines(&lines, s.strip_prefix('#')?),
     });
     let mut out = picked.unwrap_or_else(|| {
@@ -895,6 +909,12 @@ impl BoardView {
     pub fn is_dirty(&self) -> bool {
         self.pending
             || self.inflight
+            || match &self.drag {
+                Some(Drag::Move { moved, .. } | Drag::Resize { moved, .. }) => *moved,
+                Some(Drag::Pen { points }) => points.len() >= 2,
+                Some(Drag::Draw { .. } | Drag::Connect { .. }) => true,
+                _ => false,
+            }
             || self.edit.as_ref().is_some_and(|e| e.dirty)
             || self
                 .colors
@@ -924,7 +944,7 @@ impl BoardView {
             }
             return;
         }
-        if text == self.last_text {
+        if !self.has_conflict() && text == self.last_text {
             self.base = hash.to_string();
             return;
         }
@@ -951,6 +971,7 @@ impl BoardView {
                     self.selected = None;
                 }
                 self.edit = None;
+                self.drag = None;
                 if let Some(c) = self.colors.as_mut() {
                     c.stroke.typed = false;
                     c.fill.typed = false;
@@ -1047,7 +1068,7 @@ impl BoardView {
     pub fn conflict(&mut self, text: &str, hash: &str, cx: &mut Context<Self>) {
         self.inflight = false;
         self.pending = true;
-        if text == self.last_text {
+        if !self.has_conflict() && text == self.last_text {
             self.base = hash.to_string();
             self.schedule_save(SAVE_PAUSE, cx);
             return;
@@ -1117,6 +1138,7 @@ impl BoardView {
 
     /// Closes the inline field and pending color fields into the board, then saves at once.
     pub fn flush(&mut self, cx: &mut Context<Self>) {
+        self.finish_drag(None, cx);
         self.commit_edit(cx);
         self.commit_color(ColorSlot::Stroke, cx);
         self.commit_color(ColorSlot::Fill, cx);
@@ -1701,7 +1723,7 @@ impl BoardView {
 
     fn on_mouse_move(&mut self, e: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
         if e.pressed_button != Some(MouseButton::Left) {
-            self.drag = None;
+            self.finish_drag(None, cx);
             return;
         }
         let at = self.world_at(e.position);
@@ -1763,6 +1785,10 @@ impl BoardView {
     }
 
     fn on_mouse_up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_drag(Some((self.world_at(e.position), window)), cx);
+    }
+
+    fn finish_drag(&mut self, release: Option<([f32; 2], &mut Window)>, cx: &mut Context<Self>) {
         let Some(drag) = self.drag.take() else {
             return;
         };
@@ -1786,14 +1812,15 @@ impl BoardView {
             Drag::Draw { tool, start, cur } => {
                 if let Some(BoardSel::Node(id)) = self.finish_draw(tool, start, cur, cx)
                     && tool == BoardTool::Text
+                    && let Some((_, window)) = release
                 {
                     self.begin_edit(&id, window, cx);
                 }
             }
-            Drag::Connect { from, .. } => {
+            Drag::Connect { from, cur } => {
                 let to = node_at(
                     &self.board,
-                    self.world_at(e.position),
+                    release.map_or(cur, |(at, _)| at),
                     HIT_SLOP_PX / self.zoom,
                 )
                 .map(|n| n.id.clone());

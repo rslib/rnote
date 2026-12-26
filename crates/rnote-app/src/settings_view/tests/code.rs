@@ -627,6 +627,30 @@ fn a_close_without_saving_asks_about_each_file(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_save_back_to_the_original_text_survives_close(cx: &mut TestAppContext) {
+    let (d, view) = code("", "", cx);
+    let original = config(&d);
+    caret_after(&d, &view, "(function* () {\n", cx);
+    typed(d.w, "// one\n", cx);
+    d.w.update(cx, |_, window, cx| {
+        let editor = view.read(cx).code_editor().unwrap();
+        view.update(cx, |v, cx| v.save_code(true, window, cx));
+        editor.update(cx, |e, cx| e.replace_all(original.clone(), window, cx));
+    })
+    .unwrap();
+    d.w.update(cx, |s, window, cx| {
+        view.update(cx, |v, cx| {
+            assert_eq!(v.edits.len(), 1);
+            v.save_code(true, window, cx);
+        });
+        s.show_notes(window, cx);
+    })
+    .unwrap();
+    written_or_refused(&d, &view, cx);
+    assert_eq!(config(&d), original);
+}
+
+#[gpui_kit::test]
 fn two_quick_saves_write_both_texts(cx: &mut TestAppContext) {
     let (d, view) = code("", "", cx);
     caret_after(&d, &view, "(function* () {\n", cx);

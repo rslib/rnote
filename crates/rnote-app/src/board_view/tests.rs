@@ -395,12 +395,12 @@ fn press(view: &Entity<BoardView>, pos: (f32, f32), clicks: usize, cx: &mut Visu
     cx.simulate_mouse_up(p, MouseButton::Left, Modifiers::default());
 }
 
-fn drag(
+fn hold_drag(
     view: &Entity<BoardView>,
     from: (f32, f32),
     steps: &[(f32, f32)],
     cx: &mut VisualTestContext,
-) {
+) -> Point<Pixels> {
     let m = Modifiers::default();
     let down = at(view, from.0, from.1, cx);
     cx.simulate_event(MouseDownEvent {
@@ -415,7 +415,17 @@ fn drag(
         last = at(view, x, y, cx);
         cx.simulate_mouse_move(last, Some(MouseButton::Left), m);
     }
-    cx.simulate_mouse_up(last, MouseButton::Left, m);
+    last
+}
+
+fn drag(
+    view: &Entity<BoardView>,
+    from: (f32, f32),
+    steps: &[(f32, f32)],
+    cx: &mut VisualTestContext,
+) {
+    let last = hold_drag(view, from, steps, cx);
+    cx.simulate_mouse_up(last, MouseButton::Left, Modifiers::default());
 }
 
 fn board_of(view: &Entity<BoardView>, cx: &mut VisualTestContext) -> Board {
@@ -523,6 +533,133 @@ const CARD: &str =
 /// A card right of the style panel, so a picked card is not under it.
 const CARD_CLEAR: &str =
     r#"{"nodes":[{"id":"n","type":"text","text":"a","x":350,"y":100,"w":100,"h":50}]}"#;
+
+#[gpui_kit::test]
+fn a_disk_change_during_a_move_keeps_the_move_and_undo(cx: &mut TestAppContext) {
+    let (view, cx, _) = open(CARD_CLEAR, cx);
+    let last = hold_drag(&view, (400.0, 120.0), &[(430.0, 130.0)], cx);
+    view.update(cx, |v, cx| v.disk_changed(&theirs(), "h1", cx));
+    cx.simulate_mouse_up(last, MouseButton::Left, Modifiers::default());
+    view.update(cx, |v, cx| {
+        assert!(v.has_conflict());
+        assert_eq!(v.board.nodes[0].x, 380.0);
+        v.undo(cx);
+        assert_eq!(v.board.nodes[0].x, 350.0);
+    });
+}
+
+#[gpui_kit::test]
+fn a_flush_finishes_the_resize_and_the_pen_stroke(cx: &mut TestAppContext) {
+    let (view, cx, log) = open(CARD_CLEAR, cx);
+    drag(&view, (400.0, 120.0), &[], cx);
+    hold_drag(&view, (450.0, 150.0), &[(510.0, 200.0)], cx);
+    view.update(cx, |v, cx| {
+        assert!(v.is_dirty());
+        v.flush(cx);
+        assert!(v.drag.is_none());
+        v.saved("h1".into(), cx);
+        v.set_tool(BoardTool::Pen, cx);
+    });
+    hold_drag(&view, (300.0, 300.0), &[(350.0, 350.0)], cx);
+    view.update(cx, |v, cx| {
+        assert!(v.is_dirty());
+        v.flush(cx);
+    });
+    assert_eq!(log.borrow().len(), 2);
+    let BoardViewEvent::Save(text) = &log.borrow()[1] else {
+        panic!("a save")
+    };
+    let board = parse_board(text).unwrap();
+    assert_eq!(board.nodes[0].w, 160.0);
+    assert_eq!(board.strokes[0].points, [[300.0, 300.0], [350.0, 350.0]]);
+}
+
+#[gpui_kit::test]
+fn random_drag_steps_saves_and_disk_changes_keep_unsaved_moves(cx: &mut TestAppContext) {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    let mut rng = StdRng::seed_from_u64(321);
+    let (view, cx, log) = open(CARD_CLEAR, cx);
+    let mut x = 350.0;
+    for step in 1..=80 {
+        let next = if x < 410.0 {
+            rng.random_range(420..480)
+        } else {
+            rng.random_range(350..400)
+        } as f32;
+        let mut last = hold_drag(&view, (x + 50.0, 120.0), &[(next + 50.0, 120.0)], cx);
+        assert!(view.read_with(cx, |v, _| v.is_dirty()));
+        x = next;
+        for _ in 0..6 {
+            match rng.random_range(0..7) {
+                0 if view.read_with(cx, |v, _| v.drag.is_some()) => {
+                    x += 3.0;
+                    last = at(&view, x + 50.0, 120.0, cx);
+                    cx.simulate_mouse_move(last, Some(MouseButton::Left), Modifiers::default());
+                }
+                1 => cx.simulate_mouse_up(last, MouseButton::Left, Modifiers::default()),
+                2 => view.update(cx, |v, cx| v.flush(cx)),
+                3 => settle(cx),
+                4 => view.update(cx, |v, cx| {
+                    if v.inflight {
+                        v.saved(format!("saved-{step}"), cx);
+                    }
+                }),
+                5 => view.update(cx, |v, cx| {
+                    if v.inflight {
+                        v.save_failed(true, cx);
+                    }
+                }),
+                _ => view.update(cx, |v, cx| {
+                    if v.is_dirty() {
+                        v.disk_changed(&theirs(), &format!("other-{step}"), cx);
+                        assert!(v.has_conflict());
+                    }
+                }),
+            }
+            assert_eq!(board_of(&view, cx).nodes[0].x, x);
+        }
+        cx.simulate_mouse_up(last, MouseButton::Left, Modifiers::default());
+        view.update(cx, |v, cx| {
+            if v.inflight {
+                v.saved(format!("reply-{step}"), cx);
+            }
+            if v.has_conflict() {
+                v.keep_yours(cx);
+            }
+            v.flush(cx);
+            if v.inflight {
+                v.saved(format!("final-{step}"), cx);
+            }
+            assert!(!v.is_dirty());
+        });
+        let BoardViewEvent::Save(text) = log.borrow().last().unwrap().clone() else {
+            panic!("a save")
+        };
+        assert_eq!(parse_board(&text).unwrap().nodes[0].x, x);
+    }
+}
+
+#[gpui_kit::test]
+fn a_conflict_never_reloads_an_older_copy_than_the_last_save(cx: &mut TestAppContext) {
+    for reply in [false, true] {
+        let (view, _) = view_of("{}", cx);
+        view.update(cx, |v, cx| {
+            v.edit_for_test(cx);
+            v.flush(cx);
+            let sent = v.text();
+            v.disk_changed(&theirs(), "h1", cx);
+            assert!(v.has_conflict());
+            if reply {
+                v.conflict(&sent, "h2", cx);
+            } else {
+                v.disk_changed(&sent, "h2", cx);
+            }
+            v.reload_disk(cx);
+            assert_eq!(v.base(), "h2");
+            assert_eq!(v.text(), sent);
+        });
+    }
+}
 
 #[gpui_kit::test]
 fn dragging_a_selected_card_moves_it_and_delete_removes_it(cx: &mut TestAppContext) {
@@ -1122,6 +1259,15 @@ fn note_excerpts_pick_a_heading_a_block_or_the_top() {
         ["ship it", "ship more", "### Sub", "deep"]
     );
     assert_eq!(note_excerpt(note, Some("#^abc")), ["A quote"]);
+    assert_eq!(
+        note_excerpt("intro\n\nquote\n^ref\n", Some("#^ref")),
+        ["quote"]
+    );
+    let table = "| a | b |\n|---|---|\n| 1 | 2 |\n\n^tbl\n";
+    assert_eq!(
+        note_excerpt(table, Some("#^tbl")),
+        ["| a | b |", "|---|---|", "| 1 | 2 |"]
+    );
     assert_eq!(note_excerpt(note, Some("#^blk")), ["line one", "line two"]);
     assert_eq!(note_excerpt(note, None)[0], "# Top");
     assert_eq!(note_excerpt(note, Some("#Missing"))[0], "# Top");
@@ -1474,6 +1620,22 @@ fn dragging_a_group_moves_nodes_inside_its_box_with_or_without_a_parent(cx: &mut
     assert_eq!(pos("in"), (140.0, 130.0), "inside the box, no parent");
     assert_eq!(pos("kid"), (460.0, 130.0), "a named child");
     assert_eq!(pos("out"), (600.0, 500.0));
+}
+
+#[test]
+fn picking_an_imported_group_checks_each_card_once_for_children() {
+    let mut b = Board::default();
+    b.nodes.push(group("g", None, 0.0, 0.0, 400.0, 300.0));
+    for i in 0..2_000 {
+        let mut n = group(&i.to_string(), None, 10.0, 10.0, 50.0, 40.0);
+        n.kind = BoardNodeKind::Text {
+            text: i.to_string(),
+        };
+        b.nodes.push(n);
+    }
+    edit::CHILD_CHECKS.set(0);
+    assert_eq!(group_members(&b, "g").len(), 2_000);
+    assert_eq!(edit::CHILD_CHECKS.get(), b.nodes.len());
 }
 
 #[test]

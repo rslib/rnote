@@ -10,8 +10,12 @@ use crate::style::TITLE_LINE;
 use gpui_kit::{Div, FontWeight};
 use rnote_core::config::PasswordSource;
 
+#[cfg(test)]
+thread_local! { static SEALED_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+
 pub(super) struct Form {
     pub(super) setup: bool,
+    sealed: Option<(u64, bool)>,
     check: Option<String>,
     score: zxcvbn::Score,
     own: bool,
@@ -448,6 +452,7 @@ impl Workspace {
                 .collect();
             self.secrets.form = Some(Form {
                 setup,
+                sealed: None,
                 score: zxcvbn::Score::Zero,
                 check,
                 hint,
@@ -462,6 +467,20 @@ impl Workspace {
                 error: None,
                 _events: events,
             });
+        }
+        let form = self.secrets.form.as_mut().unwrap();
+        let vault = self.vault.read(cx);
+        if form.setup
+            && !panel
+            && !changing
+            && form.sealed.is_none_or(|(rev, _)| rev != vault.tree_rev)
+        {
+            let sealed = vault.files.iter().any(|path| {
+                #[cfg(test)]
+                SEALED_CHECKS.set(SEALED_CHECKS.get() + 1);
+                rnote_core::is_sealed_path(path)
+            });
+            form.sealed = Some((vault.tree_rev, sealed));
         }
         let form = self.secrets.form.as_ref().unwrap();
         if v.focused && self.focus_note {
@@ -770,13 +789,7 @@ impl Workspace {
                             .with_highlights([(0..first.len(), emphasis)]),
                     ),
             );
-            if self
-                .vault
-                .read(cx)
-                .files
-                .iter()
-                .any(rnote_core::is_sealed_path)
-            {
+            if matches!(form.sealed, Some((_, true))) {
                 body = body.child(
                     div()
                         .mb(px(18.))
