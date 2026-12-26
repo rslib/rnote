@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 pub enum PasswordSource {
     Text,
     Effect,
-    Command { program: String, key: crate::Hash },
+    Command { program: String },
     Vault { program: String, args: Vec<String> },
 }
 

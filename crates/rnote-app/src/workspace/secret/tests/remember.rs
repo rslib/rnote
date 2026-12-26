@@ -989,22 +989,70 @@ fn configured_password_card_guards_clicks_and_refusal_waits_for_retry(cx: &mut T
 
 #[gpui_kit::test]
 fn a_corrected_own_command_runs_on_the_next_open(cx: &mut TestAppContext) {
-    let d = Desk::new(cx);
-    for (program, args) in [("op", "old"), ("op", "new"), ("other", "new")] {
-        d.vault.update(cx, |v, cx| {
-            let mut config = v.config.clone();
-            config.password = Some(rnote_core::config::PasswordSource::Command {
-                program: program.into(),
-                key: rnote_core::hash(args.as_bytes()),
+    use crate::engine::ScriptFeed;
+    use rnote_client::script::{ScriptEvent, ScriptState};
+    use rnote_core::config::PasswordSource;
+    for source in [
+        PasswordSource::Command {
+            program: "op".into(),
+        },
+        PasswordSource::Text,
+        PasswordSource::Effect,
+        PasswordSource::Vault {
+            program: "/no/such/program".into(),
+            args: vec![],
+        },
+    ] {
+        let d = Desk::new(cx);
+        let load = |version, text: &[u8], failed, cx: &mut TestAppContext| {
+            let mut state = ScriptState {
+                load: version,
+                failed,
+                ..Default::default()
+            };
+            state.configs.global = Some(rnote_core::hash(text));
+            state.manifest.settings.password = Some(source.clone());
+            let event = ScriptEvent::State(Box::new(state));
+            d.ws.update(cx, |w, cx| {
+                w.on_script(ScriptFeed::Event(Box::new(event)), cx)
             });
-            v.set_config(config, cx);
-            assert!(v.remember.source_failure().is_none());
-        });
+        };
+        let failed = |cx: &TestAppContext| {
+            d.vault
+                .read_with(cx, |v, _| v.remember.source_failure().is_some())
+        };
+        load(1, b"old", false, cx);
         d.read(cx);
-        let why = d
-            .vault
-            .read_with(cx, |v, _| v.remember.source_failure().unwrap().0);
-        assert!(why.starts_with(program), "{why}");
+        assert!(failed(cx));
+        d.vault
+            .update(cx, |v, cx| v.set_config(Default::default(), cx));
+        load(2, b"old", false, cx);
+        assert!(failed(cx));
+        load(2, b"new", true, cx);
+        assert!(failed(cx));
+        load(3, b"new", false, cx);
+        assert_eq!(
+            failed(cx),
+            matches!(source, PasswordSource::Vault { .. }),
+            "{source:?}"
+        );
+        d.read(cx);
+        assert!(failed(cx));
+        if matches!(source, PasswordSource::Command { .. }) {
+            d.vault.update(cx, |v, cx| {
+                let mut config = v.config.clone();
+                config.password = Some(PasswordSource::Command {
+                    program: "other".into(),
+                });
+                v.set_config(config, cx);
+            });
+            assert!(!failed(cx));
+            d.read(cx);
+            let why = d
+                .vault
+                .read_with(cx, |v, _| v.remember.source_failure().unwrap().0);
+            assert!(why.starts_with("other"), "{why}");
+        }
     }
 }
 

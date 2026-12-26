@@ -335,7 +335,12 @@ fn wait_for_lock(
             return Ok(());
         }
         let err = io::Error::last_os_error();
-        if let Some(end) = deadline {
+        if let Some(end) = deadline
+            && matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            )
+        {
             if Instant::now() >= end {
                 return Err(io::ErrorKind::TimedOut.into());
             }
@@ -483,6 +488,12 @@ mod tests {
         let name = "\u{6f22}".repeat(255);
         fs::write(d.path().join(&name), "a").unwrap();
         assert!(open_in_vault(d.path(), &name).is_ok());
+    }
+
+    #[test]
+    fn a_lock_error_survives_an_expired_deadline() {
+        let error = wait_for_lock(&-1, Some(std::time::Duration::ZERO)).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
     }
 
     #[test]

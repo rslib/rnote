@@ -21,7 +21,7 @@ mod source;
 pub(crate) fn source_name(source: &rnote_core::config::PasswordSource) -> String {
     use rnote_core::config::PasswordSource;
     match source {
-        PasswordSource::Command { program, .. } | PasswordSource::Vault { program, .. } => {
+        PasswordSource::Command { program } | PasswordSource::Vault { program, .. } => {
             let name = program.rsplit('/').next().unwrap_or(program);
             name.chars()
                 .filter(|c| !rnote_client::is_hidden_char(*c))
@@ -151,6 +151,7 @@ impl Global for Runs {}
 #[derive(Default)]
 struct Run {
     source: RefCell<source::Source>,
+    own_config: Cell<Option<Hash>>,
     reading: Cell<bool>,
     failed: Cell<bool>,
     blocked: Cell<bool>,

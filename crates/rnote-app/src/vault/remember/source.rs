@@ -65,6 +65,14 @@ impl Remember {
         }
     }
 
+    pub(crate) fn loaded_config(&self, hash: Option<Hash>) {
+        if self.run.own_config.replace(hash) != hash
+            && matches!(&*self.run.source.borrow(), Source::Failed(.., of) if !matches!(of, PasswordSource::Vault { .. }))
+        {
+            self.reset_source();
+        }
+    }
+
     pub(crate) fn reset_source(&self) {
         if self.run.reading.get() || self.source_pending() {
             self.cancel_read();

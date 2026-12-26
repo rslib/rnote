@@ -585,6 +585,12 @@ const VAULT_PASSWORD_ERROR: &str = "encryption.password in a vault needs a plain
 /// True for an error that rnote itself makes and that quotes only names of parts and files.
 /// One of `cmd` is not here, because it quotes what the user gave as the program.
 fn is_of_rnote(text: &str) -> bool {
+    let first_frame = text
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("at "));
+    if first_frame.is_some_and(|at| at.contains("global:") || at.starts_with("slot (rnote:")) {
+        return false;
+    }
     let starts = [
         "Error: encryption.",
         "Error: not added: ",

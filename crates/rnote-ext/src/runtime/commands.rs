@@ -286,11 +286,6 @@ impl Caller {
         active: ActiveCallCancel,
     ) -> rquickjs::Result<()> {
         let bridge: Object = ctx.globals().get(bridge)?;
-        let key = |program: String, args: Vec<String>| {
-            use rnote_client::trust::{CommandKind, command_key};
-            command_key(CommandKind::Password, "", &program, &args).to_string()
-        };
-        bridge.set("passwordKey", Function::new(ctx.clone(), key)?)?;
         let caller = self.clone();
         let run = move |ctx: Ctx<'js>, program: String, args: Vec<String>| {
             let Some((id, answer)) = caller.start(program, args, &active) else {

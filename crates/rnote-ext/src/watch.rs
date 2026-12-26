@@ -215,18 +215,21 @@ pub struct ExtWatcher {
 }
 
 fn report_watch(dir: &Path, result: notify::Result<()>, mut log: impl std::io::Write) {
+    use std::collections::VecDeque;
     use std::sync::Mutex;
-    static LOGGED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    static LOGGED: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
     if let Err(error) = result {
         let reason = error.to_string().replace(['\r', '\n'], " ");
         let line = format!("rnote-engine script: cannot watch {dir:?}: {reason}");
-        if LOGGED
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(line.clone())
-        {
-            let _ = writeln!(log, "{line}");
+        let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+        if logged.contains(&line) {
+            return;
         }
+        if logged.len() == 64 {
+            logged.pop_front();
+        }
+        let _ = writeln!(log, "{line}");
+        logged.push_back(line);
     }
 }
 
@@ -238,6 +241,10 @@ impl ExtWatcher {
         use notify::{RecursiveMode, Watcher};
 
         let folders = Folders::now(vault_root, global_dir);
+        #[cfg(test)]
+        if let Some(dir) = tests::MOVE_BEFORE_WATCH.take() {
+            fs::rename(&dir, dir.with_extension("away")).unwrap();
+        }
         let is_stale = {
             let (folders, root) = (folders.clone(), vault_root.to_path_buf());
             let global = global_dir.map(Path::to_path_buf);
@@ -305,13 +312,17 @@ impl ExtWatcher {
                 .map_err(|e| ExtError::Io(e.to_string()))?;
         }
         let mut extra = |dir: &Path, mode| {
-            report_watch(dir, watcher.watch(dir, mode), std::io::stderr());
+            let result = watcher.watch(dir, mode);
+            let watched = result.is_ok();
+            report_watch(dir, result, std::io::stderr());
+            watched
         };
         let mut whole: Vec<_> = folders.rnote.iter().map(|_| rnote_root.clone()).collect();
         if let Some((global, _)) = &folders.global {
             if Some(global) == global_root.as_ref() {
-                extra(global, RecursiveMode::Recursive);
-                whole.push(global.clone());
+                if extra(global, RecursiveMode::Recursive) {
+                    whole.push(global.clone());
+                }
             } else if !is_too_wide(global, None)
                 && !whole.iter().any(|whole| global.starts_with(whole))
             {
@@ -321,8 +332,9 @@ impl ExtWatcher {
         let home = std::env::var_os("HOME").map(|home| real_path(Path::new(&home)));
         let tools = folders.tools.iter().map(|(dir, _)| dir);
         for tool in tools.filter(|dir| !holds_home(dir, home.as_deref())) {
-            if !whole.iter().any(|whole| tool.starts_with(whole)) {
-                extra(tool, RecursiveMode::Recursive);
+            if !whole.iter().any(|whole| tool.starts_with(whole))
+                && extra(tool, RecursiveMode::Recursive)
+            {
                 whole.push(tool.clone());
             }
         }
@@ -387,6 +399,56 @@ impl ExtWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static MOVE_BEFORE_WATCH: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn a_failed_recursive_watch_still_tries_each_linked_folder() {
+        if std::env::var_os("RNOTE_TEST_WATCH_MOVED").is_some() {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path().canonicalize().unwrap();
+            let vault = root.join("vault");
+            let own = root.join("own");
+            let tool = own.join("kit");
+            fs::create_dir_all(&vault).unwrap();
+            fs::create_dir_all(tool.join("nested")).unwrap();
+            std::os::unix::fs::symlink(&tool, own.join("first")).unwrap();
+            std::os::unix::fs::symlink(tool.join("nested"), own.join("second")).unwrap();
+            MOVE_BEFORE_WATCH.set(Some(own.clone()));
+            ExtWatcher::start(&vault, Some(&own)).unwrap();
+            let mut lines = Vec::new();
+            for n in (0..65).chain([0]) {
+                let why = notify::Error::generic(&n.to_string());
+                report_watch(&tool, Err(why), &mut lines);
+            }
+            assert_eq!(lines.iter().filter(|b| **b == b'\n').count(), 66);
+            return;
+        }
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "watch::tests::a_failed_recursive_watch_still_tries_each_linked_folder",
+            ])
+            .env("RNOTE_TEST_WATCH_MOVED", "1")
+            .output()
+            .unwrap();
+        let log = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            result.status.success(),
+            "{log}{}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        for folder in ["/own", "/own/kit", "/own/kit/nested"] {
+            assert!(
+                log.lines()
+                    .any(|line| line.contains("cannot watch")
+                        && line.contains(&format!("{folder}\""))),
+                "{log}"
+            );
+        }
+    }
 
     #[test]
     fn extra_watches_report_each_folder_and_reason_once() {

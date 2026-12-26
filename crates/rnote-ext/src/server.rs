@@ -174,31 +174,6 @@ impl Shared {
     }
 }
 
-#[cfg(test)]
-#[tokio::test]
-async fn a_load_command_asks_to_check_the_files_even_without_a_watcher() {
-    let vault = tempfile::tempdir().unwrap();
-    let own = tempfile::tempdir().unwrap();
-    let script = "import { cmd } from 'rnote';
-        export default function* () { yield* cmd('/bin/echo', 'ok'); }";
-    std::fs::write(own.path().join("config.ts"), script).unwrap();
-    let (shared, mut asked) = Shared::new(ServerConfig {
-        root: vault.path().canonicalize().unwrap(),
-        global_dir: Some(own.path().into()),
-        code: CodeTrust::new(None),
-        commands: CommandTrust::default(),
-        network: None,
-        home: Some(own.path().into()),
-        state_dir: None,
-        vault: Arc::new(crate::EngineVault::new("v".into())),
-    });
-    shared.look(&Ask::Reload { fresh: true }).await;
-    assert!(!shared.state.borrow().as_ref().unwrap().failed);
-    assert!(matches!(asked.try_recv(), Ok(Ask::Files)));
-    shared.look(&Ask::Files).await;
-    assert!(asked.is_empty());
-}
-
 impl Server {
     /// Starts the first load. Needs a tokio runtime.
     pub fn start(config: ServerConfig) -> Self {
@@ -1039,5 +1014,34 @@ impl ExtHost for Host {
             validate_workspace_action(&action)?;
             self.tell(window, ExtUiCommand::Workspace(action))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_load_command_asks_to_check_the_files_even_without_a_watcher() {
+        let vault = tempfile::tempdir().unwrap();
+        let own = tempfile::tempdir().unwrap();
+        let script = "import { cmd } from 'rnote';
+        export default function* () { yield* cmd('/bin/echo', 'ok'); }";
+        std::fs::write(own.path().join("config.ts"), script).unwrap();
+        let (shared, mut asked) = Shared::new(ServerConfig {
+            root: vault.path().canonicalize().unwrap(),
+            global_dir: Some(own.path().into()),
+            code: CodeTrust::new(None),
+            commands: CommandTrust::default(),
+            network: None,
+            home: Some(own.path().into()),
+            state_dir: None,
+            vault: Arc::new(crate::EngineVault::new("v".into())),
+        });
+        shared.look(&Ask::Reload { fresh: true }).await;
+        assert!(!shared.state.borrow().as_ref().unwrap().failed);
+        assert!(matches!(asked.try_recv(), Ok(Ask::Files)));
+        shared.look(&Ask::Files).await;
+        assert!(asked.is_empty());
     }
 }

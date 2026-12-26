@@ -273,12 +273,7 @@ async fn an_own_script_in_the_vault_leaves_the_password_of_the_config() {
     let state = p.open().loaded().await;
     assert!(!state.failed, "{:?}", state.notice);
     let password = json!(state.manifest.settings)["password"].clone();
-    use rnote_client::trust::{CommandKind, command_key};
-    let key = command_key(CommandKind::Password, "", "op", &[]);
-    assert_eq!(
-        password,
-        json!({"kind": "command", "program": "op", "key": key})
-    );
+    assert_eq!(password, json!({"kind": "command", "program": "op"}));
 }
 
 #[tokio::test]

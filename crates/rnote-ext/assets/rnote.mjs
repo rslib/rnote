@@ -339,8 +339,9 @@ export function slot(name, combine = (all) => all) {
         reg.all.set(id, combine([...(reg.slots.get(id) ?? [])]));
       } catch (err) {
         if (typeof err !== "string") throw err;
-        origin.message = err;
-        throw origin;
+        const error = new Error(err);
+        error.stack = origin.stack;
+        throw error;
       }
     }
     return reg.all.get(id);
@@ -579,11 +580,7 @@ export function encryption(options = {}) {
     reg.password = !reg.global
       ? { ...command, kind: "vault" }
       : command
-        ? {
-            kind: "command",
-            program: command.program,
-            key: nativeBridge().passwordKey(command.program, command.args),
-          }
+        ? { kind: "command", program: command.program }
         : { kind: text ? "text" : "effect" };
     return add;
   });
