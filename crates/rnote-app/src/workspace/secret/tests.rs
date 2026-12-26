@@ -1756,6 +1756,8 @@ fn the_pages_of_a_secret_note_go_when_it_locks_and_export_asks(cx: &mut TestAppC
     press("pages-cancel", cx);
     assert!(!shows("pages-export-anyway", cx));
     press("pages-export", cx);
+    press("pages-export", cx);
+    assert!(shows("pages-export-anyway", cx), "a second click is no yes");
     press("pages-export-anyway", cx);
     cx.simulate_new_path_selection(|_| Some(out.clone()));
     settle(&ws, cx);

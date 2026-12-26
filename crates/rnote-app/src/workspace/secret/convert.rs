@@ -40,7 +40,7 @@ impl Workspace {
             self.history.remove(&tab.path(path));
             self.layout.remove_path(&tab.path(path));
         }
-        self.drop_pages(path, cx);
+        self.drop_pages(cx);
         self.history.remove(path);
         if path != target {
             self.layout.rename_path(path, target);

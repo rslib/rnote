@@ -249,7 +249,8 @@ impl LaneBoard {
             cards.map(|c| c.map_or(String::new(), text)).collect()
         };
         let rows = (0..longest.unwrap_or_default()).map(row).collect();
-        (head.collect(), rows, self.foot())
+        let is_cut = self.lanes.iter().any(|lane| lane.cards.len() < lane.len);
+        (head.collect(), rows, self.foot().filter(|_| is_cut))
     }
 
     pub fn page(&self) -> &Page {

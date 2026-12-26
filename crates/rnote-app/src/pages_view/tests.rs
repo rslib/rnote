@@ -52,6 +52,13 @@ impl PagesView {
         self.laid.is_some() || !self.images.is_empty()
     }
 
+    pub fn export_error(&self) -> Option<String> {
+        match &self.export {
+            Export::Failed(e) => Some(e.to_string()),
+            _ => None,
+        }
+    }
+
     pub fn images(&self) -> usize {
         self.images.len()
     }
@@ -98,6 +105,14 @@ fn a_link_with_a_bang_puts_in_the_note_or_its_part() {
     assert_eq!(has("![[Other#One#two]]", None), [false, true, false]);
     assert_eq!(has("![[Other#^here]]", None), [false, true, false]);
     assert_eq!(has("![[Other#None]]", None), [false; 3]);
+    let own = sources(
+        "![[Note]]\n\nuno\n\n![[#Part]]\n\n# Part\n\ndos",
+        &root,
+        &files,
+    );
+    let own = source_of(&own);
+    let count = own.matches("#embedded(\"").count();
+    assert_eq!(count, 1, "a note does not hold itself");
     assert_eq!(
         has("![[Other]]", Some("a tres draft")),
         [false, false, true]
@@ -162,4 +177,24 @@ fn a_query_is_a_table_with_the_lanes_of_its_board_as_columns() {
             .unwrap_or_else(|| panic!("{text}: {source}"))
     };
     assert!(at("idea (2)") > at("1 of 3 rows") && at("done (1)") > at("1 of 3 rows"));
+    assert!(!source.contains("of each lane"));
+
+    let many = (0..60).map(|i| {
+        let text = "---\nstatus: idea\n---\n";
+        Arc::new(rnote_core::QueryNote::read(&format!("n{i:02}.md"), text))
+    });
+    let known = HashMap::from([(
+        gather::Ask::Notes,
+        gather::Answer::Notes(Arc::new(many.collect())),
+    )]);
+    let all = "```query\nboard: status\n```";
+    let source = gather::job(&sources(all, dir.path(), &[]), &known)
+        .job
+        .source;
+    assert!(source.contains("n59") && !source.contains("of each lane"));
+    let few = "```query\nboard: status\nlimit: 55\n```";
+    let source = gather::job(&sources(few, dir.path(), &[]), &known)
+        .job
+        .source;
+    assert!(!source.contains("n59") && source.contains("of each lane, 60 cards"));
 }

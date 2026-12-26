@@ -84,7 +84,9 @@ impl PagesView {
                     this.change_setup(|s| s.look = look, cx);
                 }))
         });
-        let export = self.button("pages-export", "Export", p, cx, |this, cx| this.export(cx));
+        let export = self.button("pages-export", "Export", p, cx, |this, cx| {
+            this.export(false, cx)
+        });
         h_flex()
             .relative()
             .flex_none()
@@ -192,7 +194,7 @@ impl PagesView {
                 }))
                 .child(
                     self.button("pages-export-anyway", "Export anyway", p, cx, |this, cx| {
-                        this.export(cx);
+                        this.export(true, cx);
                     }),
                 )
         })
@@ -299,8 +301,8 @@ impl PagesView {
         let failed = self.laid.as_ref().map_or(0, |l| l.failed.len());
         let failed = (failed > 0).then(|| {
             let text = match failed {
-                1 => "1 part shows its source".to_string(),
-                n => format!("{n} parts show their source"),
+                1 => "1 part is not drawn".to_string(),
+                n => format!("{n} parts are not drawn"),
             };
             self.link("pages-failed", text, p, cx, |this, cx| {
                 this.go_to_failed(cx)

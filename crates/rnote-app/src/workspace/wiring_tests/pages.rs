@@ -184,6 +184,7 @@ fn a_program_that_stops_leaves_the_last_pages(cx: &mut TestAppContext) {
 fn the_tab_goes_with_its_note(cx: &mut TestAppContext) {
     let d = open(&[("A.md", NOTE), ("B.md", B)], cx);
     d.ws.update(cx, |w, cx| w.open_note("B.md", cx));
+    let pages = view(&d, cx).unwrap();
     d.vault.update(cx, |_, cx| {
         let moved = PathChange::Moved("A.md".into(), "New.md".into());
         cx.emit(VaultEvent::Path(moved));
@@ -191,6 +192,8 @@ fn the_tab_goes_with_its_note(cx: &mut TestAppContext) {
     draw(d.w, cx);
     let after = [vec!["New.md", "B.md"], vec!["@pages/New.md"]];
     assert_eq!(tabs(&d, cx), after);
+    let same = d.ws.read_with(cx, |w, _| w.pages_of("New.md"));
+    assert!(same.is_some_and(|view| view == pages), "it keeps its place");
     d.vault.update(cx, |_, cx| {
         cx.emit(VaultEvent::Path(PathChange::Deleted("New.md".into())));
     });
@@ -235,5 +238,35 @@ fn a_plot_is_on_the_page_once_it_may_run(cx: &mut TestAppContext) {
     });
     assert!(!book.unwrap().contains("Helvetica"));
     click("pages-Clean", &d, cx);
-    assert!(svg(cx).unwrap().contains("Helvetica"));
+    let clean = svg(cx).unwrap();
+    assert!(clean.contains("Helvetica"));
+}
+
+#[gpui_kit::test]
+fn export_waits_for_a_block_but_not_forever(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", &canvas_note("yield* Effect.never;"))], cx);
+    cx.executor().allow_parking();
+    d.ws.update(cx, |w, cx| {
+        w.open_note("A.md", cx);
+        w.open_current_pages(cx);
+    });
+    let mut has_pages = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_millis(400));
+        draw(d.w, cx);
+        let view = view(&d, cx);
+        view.is_some_and(|v| v.read_with(cx, |v, _| v.has_pages()))
+    };
+    wait(&d, cx, "pages with no plot", &mut has_pages);
+    click("pages-export", &d, cx);
+    let out = d.root.join("A.pdf");
+    cx.simulate_new_path_selection(|_| Some(out.clone()));
+    for _ in 0..20 {
+        has_pages(cx);
+    }
+    assert!(shows("pages-say", &d, cx) && !out.exists());
+    cx.executor().advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+    let say = view(&d, cx).unwrap().read_with(cx, |v, _| v.export_error());
+    assert!(say.unwrap().contains("takes too long"));
+    assert!(!out.exists());
 }

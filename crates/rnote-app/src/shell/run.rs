@@ -9,11 +9,13 @@ use super::*;
 use crate::actions::*;
 use crate::commands::Toggle;
 use crate::menus;
+use crate::note_tabs::{is_note_tab, note_of};
 use crate::settings_view::DOCS;
 use crate::sidebar::tree;
 use crate::workspace::is_note_path;
 use rnote_client::script::ConfigScope;
 use rnote_client::script::settings::Page;
+use rnote_core::is_sealed_path;
 
 const RELEASES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/releases");
 const ISSUES: &str = concat!(env!("CARGO_PKG_REPOSITORY"), "/issues");
@@ -54,7 +56,8 @@ impl Shell {
         let (v, w) = (o.vault.read(cx), o.workspace.read(cx));
         let current = w.current();
         let encrypts = v.config.lock_after_ms.is_some();
-        let sealed = current.is_some_and(rnote_core::is_sealed_path);
+        let sealed = current.is_some_and(|p| is_sealed_path(p) && !is_note_tab(p));
+        let about = current.map(note_of);
         let note = current.is_some_and(|p| is_note_path(p) && !p.starts_with('@'));
         let unlocked = current.is_some_and(|p| w.is_unlocked(p));
         match when {
@@ -67,7 +70,9 @@ impl Shell {
             When::Tabs => w.tab_count() > 1,
             When::File => current.is_some_and(|p| v.files.contains(p)),
             When::Editor => note && w.focused_editor().is_some(),
-            When::Note => note || sealed,
+            When::Note => {
+                about.is_some_and(|p| is_sealed_path(p) || (is_note_path(p) && !p.starts_with('@')))
+            }
             When::Suggestion => note && current.is_some_and(|p| !v.suggestions_for(p).is_empty()),
             When::Back => w.can_walk(Walk::Back),
             When::Forward => w.can_walk(Walk::Forward),

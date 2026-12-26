@@ -899,6 +899,7 @@ impl Workspace {
                     PathChange::Moved(from, to) => {
                         self.rekey_secrets(from, to, cx);
                         self.rekey_boards(from, to, cx);
+                        self.rekey_pages(from, to, cx);
                         self.drop_pdfs(from, cx);
                     }
                     PathChange::Deleted(gone) => {

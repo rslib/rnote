@@ -10,7 +10,9 @@ pub(crate) mod tests;
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::fs::File;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -31,12 +33,15 @@ use crate::editor::{EditorView, QueryProvider};
 use crate::paths::Paths;
 use crate::pdf_view::render_image;
 use gather::{Answer, Ask, Made, Sources};
+use printer::Press;
 pub use printer::Printer;
 
 /// From an edit to the next pages.
 const EDIT_PAUSE: Duration = Duration::from_millis(300);
 /// Between two pages of which only a block changed, such as a plot that moves.
 const BLOCK_PAUSE: Duration = Duration::from_secs(2);
+/// The most time that an export waits for the blocks and the pages of its note.
+const EXPORT_WAIT: Duration = Duration::from_secs(60);
 /// The first pages wait this long for the blocks of the note.
 const BLOCK_WAIT: Duration = Duration::from_millis(1500);
 const LOOK_AGAIN: Duration = Duration::from_millis(50);
@@ -104,9 +109,15 @@ enum Token {
     Notes(u64, bool),
     Script(Rc<CustomBlockOutput>),
     Highlights(Arc<HighlightsData>),
-    Plot(Arc<Scene>, Setup),
+    Plot(Arc<Scene>),
     /// With no data of its own.
     Other(&'static str),
+}
+
+impl Token {
+    fn is_loading(&self) -> bool {
+        matches!(self, Token::Loading | Token::Notes(_, true))
+    }
 }
 
 impl PartialEq for Token {
@@ -116,11 +127,18 @@ impl PartialEq for Token {
             (Token::Notes(a, x), Token::Notes(b, y)) => (a, x) == (b, y),
             (Token::Script(a), Token::Script(b)) => Rc::ptr_eq(a, b),
             (Token::Highlights(a), Token::Highlights(b)) => Arc::ptr_eq(a, b),
-            (Token::Plot(a, x), Token::Plot(b, y)) => Arc::ptr_eq(a, b) && x == y,
+            (Token::Plot(a), Token::Plot(b)) => Arc::ptr_eq(a, b),
             (Token::Other(a), Token::Other(b)) => a == b,
             _ => false,
         }
     }
+}
+
+enum Found {
+    Same,
+    New,
+    /// The old one was not ready.
+    First,
 }
 
 struct Part {
@@ -140,6 +158,9 @@ struct Laid {
     /// Of the job.
     hash: rnote_core::Hash,
     columns: usize,
+    /// The left edge of the marks of each page and column, in pt.
+    lefts: HashMap<(usize, usize), f32>,
+    widest: f32,
 }
 
 impl Laid {
@@ -180,11 +201,15 @@ pub struct PagesView {
     printer: Arc<Printer>,
     live: Option<Live>,
     parts: HashMap<Ask, Part>,
-    /// Counts the changes of the parts.
+    /// The version of the parts that the pages must have.
     parts_rev: u64,
-    /// The last look at the parts when each one was ready.
-    looked: Option<Instant>,
-    look_later: Option<Task<()>>,
+    /// A part changed after `parts_rev`.
+    parts_new: bool,
+    /// When `parts_rev` changed.
+    counted: Option<Instant>,
+    count_later: Option<Task<()>>,
+    /// An export needs a look at the note first.
+    stale: bool,
     /// The last pages show something of another file.
     reads_files: bool,
     wanted: Option<Stamp>,
@@ -234,8 +259,10 @@ impl PagesView {
             live: None,
             parts: HashMap::new(),
             parts_rev: 0,
-            looked: None,
-            look_later: None,
+            parts_new: false,
+            counted: None,
+            count_later: None,
+            stale: false,
             reads_files: false,
             wanted: None,
             done: None,
@@ -285,7 +312,8 @@ impl PagesView {
         let Some(doc) = doc else {
             return;
         };
-        self.look_at_parts(is_new_setup, cx);
+        let is_stale = std::mem::take(&mut self.stale);
+        self.look_at_parts(is_new_setup || is_stale, cx);
         let live = self.live.as_ref().expect("set above");
         let files_rev = match &self.wanted {
             // The files say nothing to these pages.
@@ -305,13 +333,22 @@ impl PagesView {
         let pause = match &self.wanted {
             None => Duration::ZERO,
             Some(old) if old.setup != stamp.setup => Duration::ZERO,
-            Some(old) if old.doc != stamp.doc => EDIT_PAUSE,
+            Some(old) if old.doc != stamp.doc || self.export == Export::Saves => EDIT_PAUSE,
             Some(_) => BLOCK_PAUSE,
         };
         self.wanted = Some(stamp);
         if self.work.is_none() {
             self.start(if is_first { Duration::ZERO } else { pause }, cx);
         }
+    }
+
+    /// The note is at `note` now.
+    pub fn rename(&mut self, note: &str, cx: &mut Context<Self>) {
+        self.note = note.into();
+        self.title = crate::sidebar::tree::title(note).to_string().into();
+        self.parts.clear();
+        self.wanted = None;
+        cx.notify();
     }
 
     /// Forgets the note and its pages, also in the program that made them.
@@ -342,39 +379,47 @@ impl PagesView {
         }
     }
 
-    /// Asks again for each part, or only for those that load when the last look was just now.
+    /// Looks for news of each part. The pages take them at once when `now`, or when a part
+    /// did not show before, and else not more often than [`BLOCK_PAUSE`].
     fn look_at_parts(&mut self, now: bool, cx: &mut Context<Self>) {
-        for canvas in self.parts.values().filter_map(|p| p.canvas.as_ref()) {
-            canvas.see();
-        }
-        let is_loading = self.parts.values().any(|p| p.token == Token::Loading);
-        let age = self.looked.map(|at| cx.background_executor().now() - at);
-        if let Some(age) = age.filter(|age| !now && !is_loading && *age < BLOCK_PAUSE) {
-            if self.look_later.is_none() && !self.parts.is_empty() {
-                self.look_later = Some(cx.spawn(async move |this, cx| {
-                    cx.background_executor().timer(BLOCK_PAUSE - age).await;
-                    this.update(cx, |this, cx| {
-                        this.look_later = None;
-                        cx.notify();
-                    })
-                    .ok();
-                }));
+        let asks: Vec<Ask> = self.parts.keys().cloned().collect();
+        let mut is_urgent = now;
+        for ask in asks {
+            match self.look_at(ask) {
+                Found::Same => {}
+                Found::New => self.parts_new = true,
+                Found::First => (self.parts_new, is_urgent) = (true, true),
             }
+        }
+        if !self.parts_new {
             return;
         }
-        self.looked = Some(cx.background_executor().now());
-        let asks: Vec<Ask> = self.parts.keys().cloned().collect();
-        let mut changed = false;
-        for ask in asks {
-            changed |= self.look_at(ask);
+        let time = cx.background_executor().now();
+        let left = self
+            .counted
+            .map_or(Duration::ZERO, |at| BLOCK_PAUSE.saturating_sub(time - at));
+        // The pages of an export stay as they are while a plot moves.
+        let may_count = left.is_zero() && self.export != Export::Saves;
+        if is_urgent || may_count {
+            self.parts_new = false;
+            self.counted = Some(time);
+            self.parts_rev += 1;
+        } else if self.count_later.is_none() {
+            self.count_later = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(left.max(LOOK_AGAIN)).await;
+                this.update(cx, |this, cx| {
+                    this.count_later = None;
+                    cx.notify();
+                })
+                .ok();
+            }));
         }
-        self.parts_rev += u64::from(changed);
     }
 
-    /// True when `ask` has a new answer.
-    fn look_at(&mut self, ask: Ask) -> bool {
+    /// Looks for a new answer to `ask`.
+    fn look_at(&mut self, ask: Ask) -> Found {
         let Some(live) = &self.live else {
-            return false;
+            return Found::Same;
         };
         let mut canvas = None;
         let (token, answer): (Token, Box<dyn Fn() -> Answer>) = match &ask {
@@ -436,10 +481,9 @@ impl PagesView {
                     Paper::Quiet => Token::Other("quiet"),
                     Paper::Asks => Token::Other("asks"),
                     Paper::Failed => Token::Other("failed"),
-                    Paper::Plot(scene) => Token::Plot(scene.clone(), live.setup.clone()),
+                    Paper::Plot(scene) => Token::Plot(scene.clone()),
                 };
-                let setup = live.setup.clone();
-                (token, Box::new(move || gather::plot(&paper, &setup)))
+                (token, Box::new(move || gather::plot(&paper)))
             }
         };
         let old = self.parts.get_mut(&ask);
@@ -448,9 +492,11 @@ impl PagesView {
         match old {
             Some(old) if keeps || old.token == token => {
                 old.canvas = canvas;
-                false
+                Found::Same
             }
-            _ => {
+            old => {
+                let was_loading = old.is_some_and(|old| old.token.is_loading());
+                let is_ready = was_loading && !token.is_loading();
                 let answer = answer();
                 self.parts.insert(
                     ask,
@@ -460,15 +506,16 @@ impl PagesView {
                         canvas,
                     },
                 );
-                true
+                match is_ready {
+                    true => Found::First,
+                    false => Found::New,
+                }
             }
         }
     }
 
     fn is_waiting(&self) -> bool {
-        self.parts
-            .values()
-            .any(|p| matches!(p.token, Token::Loading | Token::Notes(_, true)))
+        self.parts.values().any(|p| p.token.is_loading())
     }
 
     fn sources(&self, cx: &App) -> Option<Sources> {
@@ -503,10 +550,13 @@ impl PagesView {
                 let mut round = 0;
                 let (made, stamp) = loop {
                     let next = this.update(cx, |this, cx| {
-                        let known = this.parts.iter();
-                        let known = known.map(|(ask, part)| (ask.clone(), part.answer.clone()));
-                        let known: HashMap<Ask, Answer> = known.collect();
-                        Some((this.sources(cx)?, known, this.wanted.clone()?))
+                        let next = this.next_job(cx);
+                        if next.is_none() {
+                            // The next frame starts again when there is a note.
+                            this.work = None;
+                            this.wanted = None;
+                        }
+                        next
                     });
                     let Ok(Some((sources, known, stamp))) = next else {
                         return;
@@ -533,14 +583,14 @@ impl PagesView {
                     }
                 };
                 let last = this.read_with(cx, |this, _| {
-                    (this.printer.clone(), this.laid.as_ref().map(|l| l.hash))
+                    (this.printer.press(), this.laid.as_ref().map(|l| l.hash))
                 });
-                let Ok((printer, last)) = last else {
+                let Ok((press, last)) = last else {
                     return;
                 };
                 let columns = stamp.setup.columns();
                 let reads_files = made.reads_files;
-                let laid = work.spawn(async move { lay_out(&printer, made, last, columns) });
+                let laid = work.spawn(async move { lay_out(&press, made, last, columns) });
                 let laid = laid.await;
                 let is_done = this.update(cx, |this, cx| {
                     this.reads_files = reads_files;
@@ -558,6 +608,12 @@ impl PagesView {
                 pause = EDIT_PAUSE.max(work.now() - started);
             }
         }));
+    }
+
+    fn next_job(&self, cx: &App) -> Option<(Sources, HashMap<Ask, Answer>, Stamp)> {
+        let known = self.parts.iter();
+        let known = known.map(|(ask, part)| (ask.clone(), part.answer.clone()));
+        Some((self.sources(cx)?, known.collect(), self.wanted.clone()?))
     }
 
     /// Looks for the answers of `asks` and forgets the others. True when one of them is new.
@@ -606,8 +662,7 @@ impl PagesView {
 
     /// Px of the window for a pt of a page.
     fn zoom(&self) -> f32 {
-        let widths = self.laid.iter().flat_map(|l| &l.pages).map(|p| p.width);
-        let widest = widths.fold(1.0, f32::max);
+        let widest = self.laid.as_ref().map_or(1.0, |l| l.widest);
         let pane = self.live.as_ref().map_or(MAX_PAGE_W, |l| l.width);
         (pane - 2.0 * DESK_PAD).clamp(120.0, MAX_PAGE_W) / widest
     }
@@ -718,11 +773,9 @@ impl PagesView {
 
     /// The left edge of the column that `mark` is in, in pt.
     fn left_of(&self, mark: &Mark) -> f32 {
-        let marks = self.laid.iter().flat_map(|laid| {
-            let place = |m: &&Mark| laid.place(m.page, m.x) == laid.place(mark.page, mark.x);
-            laid.marks.iter().filter(place)
-        });
-        marks.fold(mark.x, |left, m| left.min(m.x))
+        let laid = self.laid.as_ref();
+        let left = laid.and_then(|l| l.lefts.get(&l.place(mark.page, mark.x)));
+        left.copied().unwrap_or(mark.x)
     }
 
     /// Scrolls to the line of the caret when it is out of view.
@@ -775,9 +828,10 @@ impl PagesView {
         }
     }
 
-    pub fn export(&mut self, cx: &mut Context<Self>) {
+    /// Asks for a file and writes the pages to it. The user must be sure for a secret note.
+    fn export(&mut self, is_sure: bool, cx: &mut Context<Self>) {
         self.setup_open = false;
-        if self.is_secret && self.export != Export::Asks {
+        if self.is_secret && !is_sure {
             self.export = Export::Asks;
             return cx.notify();
         }
@@ -797,41 +851,33 @@ impl PagesView {
             if !is_named {
                 file.as_mut_os_string().push(".pdf");
             }
-            // The dialog asked about the name with no `.pdf`.
-            let is_taken = !is_named && file.exists();
             this.update(cx, |this, cx| {
                 this.folder = file.parent().map(Into::into);
-                this.export = match is_taken {
-                    true => {
-                        let name = file.file_name().unwrap_or_default().to_string_lossy();
-                        Export::Failed(format!("Not saved: {name} is there already").into())
-                    }
-                    false => Export::Saves,
-                };
+                this.export = Export::Saves;
+                this.stale = true;
                 cx.notify();
             })
             .ok();
-            if is_taken {
-                return;
-            }
+            let work = cx.background_executor().clone();
+            let wait_until = work.now() + EXPORT_WAIT;
             let pdf = loop {
-                let ready = this.read_with(cx, |this, _| {
-                    this.is_current().then(|| match (&this.error, &this.laid) {
-                        (None, Some(laid)) => Ok(laid.pdf.clone()),
-                        (Some(e), _) => Err(e.to_string()),
-                        (None, None) => Err("There are no pages yet.".into()),
-                    })
+                let ready = this.update(cx, |this, cx| {
+                    let is_late = work.now() >= wait_until;
+                    let ready = this.ready_pdf(is_late);
+                    if ready.is_none() {
+                        // A frame has the news of the note and its blocks.
+                        cx.notify();
+                    }
+                    ready
                 });
                 match ready {
                     Ok(Some(pdf)) => break pdf,
-                    Ok(None) => cx.background_executor().timer(LOOK_AGAIN).await,
+                    Ok(None) => work.timer(LOOK_AGAIN).await,
                     Err(_) => return,
                 }
             };
             let to = file.clone();
-            let write = cx
-                .background_executor()
-                .spawn(async move { std::fs::write(to, &*pdf?).map_err(|e| e.to_string()) });
+            let write = work.spawn(async move { write_pdf(&to, &pdf?, is_named) });
             let written = write.await;
             this.update(cx, |this, cx| {
                 this.export = match written {
@@ -844,6 +890,19 @@ impl PagesView {
         }));
     }
 
+    /// The PDF once it shows the note as it is now, or why there is none.
+    fn ready_pdf(&self, is_late: bool) -> Option<Result<Arc<Vec<u8>>, String>> {
+        if self.stale || !self.is_current() || self.is_waiting() {
+            let why = "a part of the note takes too long";
+            return is_late.then(|| Err(why.into()));
+        }
+        Some(match (&self.error, &self.laid) {
+            (None, Some(laid)) => Ok(laid.pdf.clone()),
+            (Some(e), _) => Err(e.to_string()),
+            (None, None) => Err("there are no pages".into()),
+        })
+    }
+
     fn change_setup(&mut self, change: impl FnOnce(&mut Setup), cx: &mut Context<Self>) {
         if let Some(live) = &self.live {
             let mut setup = live.setup.clone();
@@ -853,9 +912,25 @@ impl PagesView {
     }
 }
 
+/// `is_named` says that the dialog asked about this name when it was taken.
+fn write_pdf(to: &Path, pdf: &[u8], is_named: bool) -> Result<(), String> {
+    let file = match is_named {
+        true => File::create(to),
+        false => File::create_new(to),
+    };
+    file.and_then(|mut file| file.write_all(pdf))
+        .map_err(|e| match e.kind() {
+            io::ErrorKind::AlreadyExists => {
+                let name = to.file_name().unwrap_or_default().to_string_lossy();
+                format!("{name} is there already")
+            }
+            _ => e.to_string(),
+        })
+}
+
 /// `None` when the job is the one of `last`.
 fn lay_out(
-    printer: &Printer,
+    press: &Press,
     made: Made,
     last: Option<rnote_core::Hash>,
     columns: usize,
@@ -867,7 +942,7 @@ fn lay_out(
     if last == Some(hash) {
         return Ok(None);
     }
-    let made = printer.lay_out(&job)?;
+    let made = press.lay_out(&job)?;
     if let Some(e) = made.error {
         return Err(format!("This note has no pages: {e}"));
     }
@@ -875,12 +950,20 @@ fn lay_out(
     let mut failed: Vec<usize> = bad.map(|item| item.line).chain(job.failed).collect();
     failed.sort_unstable();
     failed.dedup();
-    Ok(Some(Laid {
+    let mut laid = Laid {
         pdf: Arc::new(made.pdf),
+        widest: made.pages.iter().map(|p| p.width).fold(1.0, f32::max),
         pages: made.pages,
         marks: made.marks,
         failed,
         hash,
         columns,
-    }))
+        lefts: HashMap::new(),
+    };
+    for mark in &laid.marks {
+        let place = laid.place(mark.page, mark.x);
+        let left = laid.lefts.entry(place).or_insert(mark.x);
+        *left = left.min(mark.x);
+    }
+    Ok(Some(laid))
 }

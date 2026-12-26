@@ -8,9 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui_kit::SharedString;
+use rnote_core::plot::Scene;
 use rnote_core::svg::{DiagramInk, mermaid_svg, scene_svg};
 use rnote_core::{
-    CustomBlockOutput, PREVIEW_COLUMN, evaluate_query, layout_mermaid, parse_query_spec,
+    CustomBlockOutput, PREVIEW_COLUMN, QuerySpec, evaluate_query, layout_mermaid, parse_query_spec,
     query_matches,
 };
 use rnote_pages::{Drawn, Embed, Job, Parts, Setup, to_typst};
@@ -75,6 +76,7 @@ pub enum Answer {
     Loading,
     Notes(QueryNotes),
     Drawn(Arc<Drawn>),
+    Plot(Arc<Scene>),
 }
 
 /// The note to lay out and where to look for what it names.
@@ -133,8 +135,10 @@ impl Gather<'_> {
     }
 
     fn drawn(&mut self, ask: Ask) -> Drawn {
+        let setup = &self.s.setup;
         match self.ask(ask) {
             Some(Answer::Drawn(drawn)) => (**drawn).clone(),
+            Some(Answer::Plot(scene)) => Drawn::Picture(scene_svg(scene, &families(setup)).into()),
             _ => Drawn::Quiet(LOADING.into()),
         }
     }
@@ -179,7 +183,11 @@ impl Gather<'_> {
                 },
                 ..Default::default()
             };
-            return match LaneBoard::new(&spec, by, &ctx) {
+            let long = QuerySpec {
+                limit: spec.limit.or(Some(ROWS)),
+                ..spec.clone()
+            };
+            return match LaneBoard::new(&long, by, &ctx) {
                 Ok(board) => {
                     let (head, rows, foot) = board.as_table();
                     Drawn::Table { head, rows, foot }
@@ -263,6 +271,10 @@ impl Gather<'_> {
                 return None;
             };
             return self.highlight(&path, &id);
+        }
+        if path == self.s.note && part.is_empty() {
+            // It would hold itself.
+            return None;
         }
         let text = if path == self.s.note {
             self.s.text.to_string()
@@ -425,12 +437,12 @@ pub fn block(output: &CustomBlockOutput) -> Answer {
     Answer::Drawn(Arc::new(drawn))
 }
 
-pub fn plot(paper: &Paper, setup: &Setup) -> Answer {
+pub fn plot(paper: &Paper) -> Answer {
     let drawn = match paper {
         Paper::Loading => return Answer::Loading,
         Paper::Quiet => Drawn::Quiet("This canvas draws nothing".into()),
         Paper::Asks | Paper::Failed => Drawn::Source,
-        Paper::Plot(scene) => Drawn::Picture(scene_svg(scene, &families(setup)).into()),
+        Paper::Plot(scene) => return Answer::Plot(scene.clone()),
     };
     Answer::Drawn(Arc::new(drawn))
 }

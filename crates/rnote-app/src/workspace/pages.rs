@@ -248,10 +248,23 @@ impl Workspace {
         views.find(|(k, _)| k.1 == tab).map(|(_, e)| e.view.clone())
     }
 
-    /// Drops the pages of a note that is encrypted now.
-    pub(super) fn drop_pages(&mut self, note: &str, cx: &mut Context<Self>) {
-        let tab = NoteTab::Pages.path(note);
-        self.pages.drop_where(|key| key.1 == tab, cx);
+    /// Drops all pages with the program that made them, which can still know a clear note.
+    pub(super) fn drop_pages(&mut self, cx: &mut Context<Self>) {
+        self.pages.drop_where(|_| true, cx);
+    }
+
+    /// The pages of `from`, or of a note under the folder `from`, follow it to `to`.
+    pub(super) fn rekey_pages(&mut self, from: &str, to: &str, cx: &mut Context<Self>) {
+        let (from, to) = (NoteTab::Pages.path(from), NoteTab::Pages.path(to));
+        let dir = format!("{from}/");
+        let is_moved = |key: &EdKey, _: &mut Entry| key.1 == from || key.1.starts_with(&dir);
+        let moved: Vec<_> = self.pages.views.extract_if(is_moved).collect();
+        for ((pane, tab), entry) in moved {
+            let tab = format!("{to}{}", &tab[from.len()..]);
+            let note = note_tabs::note_of(&tab).to_string();
+            entry.view.update(cx, |v, cx| v.rename(&note, cx));
+            self.pages.views.insert((pane, tab), entry);
+        }
     }
 
     /// Forgets the pages of each secret note that is locked now, also in hidden tabs.

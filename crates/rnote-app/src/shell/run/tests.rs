@@ -90,6 +90,14 @@ fn an_item_is_gray_while_it_has_nothing_to_do(cx: &mut TestAppContext) {
     draw(win, cx);
     assert!(can(win, &GoBack, cx) && can(win, &NextTab, cx));
 
+    run(win, OpenPages, cx);
+    ws.update(cx, |w, cx| w.open_note("@pages/B.md", cx));
+    draw(win, cx);
+    assert!(can(win, &OpenHistory, cx) && can(win, &OpenPages, cx));
+    assert!(!can(win, &Format::Bold, cx));
+
+    run(win, CloseTab, cx);
+    run(win, CloseTab, cx);
     run(win, CloseTab, cx);
     run(win, CloseTab, cx);
     assert_eq!(current(&ws, cx), None);
