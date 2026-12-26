@@ -3099,7 +3099,9 @@ impl Workspace {
                                 note_view::PropsHead::Hidden
                             };
                             ed.update(cx, |e, _| {
-                                e.set_hide_front_matter(!props.is_empty() && !raw)
+                                e.set_hide_front_matter(
+                                    props.as_ref().is_ok_and(|tree| !tree.is_empty()) && !raw,
+                                )
                             });
                             let head = note_view::head(
                                 path,

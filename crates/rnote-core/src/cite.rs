@@ -103,6 +103,7 @@ pub(crate) fn group_at(text: &str, open: usize, end: usize) -> Option<Vec<Citati
 
 /// The first key of `part` and its byte offset. The `@` starts a word, after an optional `-`.
 fn key_in(part: &str) -> Option<(&str, usize)> {
+    let mut unclosed = false;
     part.match_indices('@').find_map(|(i, _)| {
         let before = &part[..i];
         let before = before.strip_suffix('-').unwrap_or(before);
@@ -111,7 +112,14 @@ fn key_in(part: &str) -> Option<(&str, usize)> {
         }
         let rest = &part[i + 1..];
         if let Some(braced) = rest.strip_prefix('{') {
-            let key = &braced[..braced.find('}')?];
+            if unclosed {
+                return None;
+            }
+            let Some(end) = braced.find('}') else {
+                unclosed = true;
+                return None;
+            };
+            let key = &braced[..end];
             return (!key.trim().is_empty()).then_some((key, i + 2));
         }
         let len = plain_key_len(rest);
@@ -262,6 +270,14 @@ mod tests {
             venue: "SC".into(),
             doi: "10.1/x".into(),
         }
+    }
+
+    #[test]
+    fn missing_key_braces_do_not_hide_a_later_key() {
+        let text = format!("{}@ok", "@{ ".repeat(700000));
+        let start = std::time::Instant::now();
+        assert_eq!(key_in(&text), Some(("ok", text.len() - 2)));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

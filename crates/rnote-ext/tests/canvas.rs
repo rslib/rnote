@@ -9,16 +9,16 @@ use rnote_core::plot::{Column, Form, MarkKind, Paint, Plot, PlotLook, Scene, lay
 use rnote_ext::{
     CanvasEvent, CanvasRuntime, DrawAsk, ExtRuntime, ModuleFiles, ModuleSource, NoopHost, PlotSpot,
 };
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, channel};
 
 struct Canvas {
     rt: CanvasRuntime,
-    events: UnboundedReceiver<CanvasEvent>,
+    events: Receiver<CanvasEvent>,
     host: Arc<MockHost>,
 }
 
 fn canvas(lib: &[(&str, &str)]) -> Canvas {
-    let (send, events) = unbounded_channel();
+    let (send, events) = channel(64);
     let host = Arc::new(MockHost::default());
     let files = (!lib.is_empty()).then(|| Arc::new(files(lib)));
     let rt = CanvasRuntime::start(host.clone(), files, send).unwrap();
@@ -87,6 +87,204 @@ const sales = [
   { month: "Feb", team: "B", sold: 5 },
 ];
 "#;
+
+#[tokio::test]
+async fn stopping_or_dropping_interrupts_an_endless_plot_before_two_seconds() {
+    for stop in [true, false] {
+        let (send, mut events) = channel(1);
+        let rt = CanvasRuntime::start(Arc::new(MockHost::default()), None, send).unwrap();
+        rt.run(
+            1,
+            "while (true) globalThis.__rnote_canvas.plot(1, 1, [], '{}');".into(),
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while events.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if stop {
+            rt.stop(1);
+            rt.run(2, "x".repeat(300000));
+        } else {
+            drop(rt);
+        }
+        tokio::time::timeout(Duration::from_millis(1500), async {
+            assert!(matches!(
+                events.recv().await,
+                Some(CanvasEvent::Plot { .. })
+            ));
+            if stop {
+                assert!(matches!(
+                    events.recv().await,
+                    Some(CanvasEvent::Error { block: 2, .. })
+                ));
+            } else {
+                assert_eq!(events.recv().await, None);
+            }
+        })
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn one_turn_cannot_wait_on_a_slow_reader_for_more_than_ten_seconds() {
+    let (send, mut events) = channel(1);
+    let rt = CanvasRuntime::start(Arc::new(MockHost::default()), None, send).unwrap();
+    rt.run(
+        1,
+        "while (true) globalThis.__rnote_canvas.plot(1, 1, [], '{}');".into(),
+    );
+    rt.run(2, "x".repeat(300000));
+    tokio::time::timeout(Duration::from_secs(17), async {
+        while events.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(2200)).await;
+            assert!(matches!(events.recv().await, Some(CanvasEvent::Plot { .. })));
+        }
+        let event = events.recv().await;
+        assert!(
+            matches!(&event, Some(CanvasEvent::Error { block: 1, message }) if message.contains("script ran for")),
+            "{event:?}"
+        );
+        assert!(matches!(events.recv().await, Some(CanvasEvent::Error { block: 2, .. })));
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_block_restarted_at_once_cannot_send_a_waiting_plot_from_its_first_run() {
+    let (send, mut events) = channel(1);
+    let rt = CanvasRuntime::start(Arc::new(MockHost::default()), None, send).unwrap();
+    rt.run(
+        1,
+        "for (let i=0; i<300; i++) globalThis.__rnote_canvas.plot(1, i, [], '{}');".into(),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while events.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        rt.stop(1);
+        rt.run(1, "x".repeat(300000));
+        assert!(matches!(
+            events.recv().await,
+            Some(CanvasEvent::Plot { seq: 0, .. })
+        ));
+        assert!(matches!(
+            events.recv().await,
+            Some(CanvasEvent::Error { block: 1, .. })
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_block_stopped_and_run_at_once_finishes_its_cleanup_first() {
+    let mut c = canvas(&[]);
+    let old = r#"canvas.plot(bar([{ a: "old", b: 1 }], { x: "a", y: "b" }));
+    yield* Effect.onInterrupt(Effect.never, () => Effect.sync(() => {
+        let n = 0;
+        for (let i = 0; i < 5000000; i++) n += i;
+        globalThis.cleaned = n;
+    }));"#;
+    let new = r#"canvas.plot(bar([{ a: globalThis.cleaned ? "clean" : "cut", b: 1 }], { x: "a", y: "b" }));"#;
+    c.rt.run(1, old.into());
+    assert_eq!(names(&c.plot().await.1.marks[0].x), ["old"]);
+    c.rt.stop(1);
+    c.rt.run(1, new.into());
+    assert_eq!(names(&c.plot().await.1.marks[0].x), ["clean"]);
+}
+
+#[tokio::test]
+async fn stopping_a_block_frees_the_next_block_on_a_full_channel() {
+    let (send, mut events) = channel(1);
+    let rt = CanvasRuntime::start(Arc::new(MockHost::default()), None, send).unwrap();
+    rt.run(
+        1,
+        "for (let i=0; i<300; i++) globalThis.__rnote_canvas.plot(1, i, [], '{}');".into(),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while events.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        rt.stop(1);
+        rt.run(2, "a".repeat(257 * 1024));
+        assert!(matches!(
+            events.recv().await,
+            Some(CanvasEvent::Plot { block: 1, .. })
+        ));
+        assert!(matches!(
+            events.recv().await,
+            Some(CanvasEvent::Error { block: 2, .. })
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_dropped_canvas_leaves_no_sender_waiting_on_a_full_queue() {
+    let (send, events) = channel(1);
+    let rt = CanvasRuntime::start(Arc::new(MockHost::default()), None, send).unwrap();
+    rt.run(
+        1,
+        "for (let i=0; i<300; i++) globalThis.__rnote_canvas.plot(1, i, [], '{}');".into(),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while events.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        drop(rt);
+        while !events.is_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_slow_window_gets_three_hundred_plots_in_one_turn() {
+    let (send, mut events) = channel(1);
+    let rt = CanvasRuntime::start(Arc::new(MockHost::default()), None, send).unwrap();
+    rt.run(
+        1,
+        "for (let i=0; i<300; i++) globalThis.__rnote_canvas.plot(1, i, [], '{}');".into(),
+    );
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for expected in 0..300 {
+            tokio::time::sleep(Duration::from_millis(8)).await;
+            match events.recv().await {
+                Some(CanvasEvent::Plot { seq, .. }) => assert_eq!(seq, expected),
+                other => panic!("plot {expected}: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_full_canvas_channel_keeps_the_next_error_until_the_window_reads() {
+    let (send, mut events) = channel(1);
+    send.try_send(CanvasEvent::Quiet { block: 0 }).unwrap();
+    let rt = CanvasRuntime::start(Arc::new(MockHost::default()), None, send).unwrap();
+    for block in 1..=3 {
+        rt.run(block, "a".repeat(257 * 1024));
+    }
+    drop(rt);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert_eq!(events.recv().await, Some(CanvasEvent::Quiet { block: 0 }));
+        for expected in 1..=3 {
+            assert!(matches!(events.recv().await, Some(CanvasEvent::Error { block, .. }) if block == expected));
+        }
+        assert_eq!(events.recv().await, None);
+    }).await.unwrap();
+}
 
 #[tokio::test]
 async fn a_block_sends_its_marks_as_columns() {
@@ -367,6 +565,22 @@ async fn an_endless_script_ends_and_the_others_run_again() {
         );
     }
     c.rt.run(2, good.into());
+    assert!(matches!(c.next().await, CanvasEvent::Plot { block: 2, .. }));
+}
+
+#[tokio::test]
+async fn an_endless_first_block_lets_the_later_ones_run_again() {
+    let mut c = canvas(&[]);
+    c.rt.run(1, "yield* Effect.sleep(100); while (true) {}".into());
+    c.rt.run(
+        2,
+        "canvas.plot(dot([{ x: 1, y: 1 }], { x: 'x', y: 'y' }));".into(),
+    );
+    assert!(matches!(c.next().await, CanvasEvent::Plot { block: 2, .. }));
+    assert!(matches!(
+        c.next().await,
+        CanvasEvent::Error { block: 1, .. }
+    ));
     assert!(matches!(c.next().await, CanvasEvent::Plot { block: 2, .. }));
 }
 
@@ -1139,6 +1353,32 @@ async fn shapes_that_go_around_the_checks_of_the_script_are_an_error() {
         assert!(c.rt.draw(ask(seq, &scene)).await.is_none(), "{numbers}");
         assert_eq!(c.error().await, "draw gave wrong shapes", "{numbers}");
     }
+}
+
+#[tokio::test]
+async fn a_flame_graph_counts_shared_frames_only_once() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        "const rows = Array(20000).fill({path:'main;loop;process;read;buffer;copy',n:1});
+        const all = partition(rows, {path:'path', value:'n'});
+        canvas.plot(rect(all, {text:'name',fill:'depth'}));"
+            .into(),
+    );
+    assert_eq!(
+        names(&c.plot().await.1.marks[0].text).last().unwrap(),
+        "copy"
+    );
+}
+
+#[tokio::test]
+async fn tree_stops_reading_at_the_plot_limit() {
+    let mut c = canvas(&[]);
+    let source = "const paths = Array(8).fill('x'.repeat(1e6));
+        Object.defineProperty(paths, 7, { get() { throw Error('read past limit') } });
+        globalThis.__rnote_native.tree(paths, Array(8).fill(1));";
+    let why = c.error_of(source).await;
+    assert!(why.contains("too much text"), "{why}");
 }
 
 #[tokio::test]

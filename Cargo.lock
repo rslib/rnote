@@ -7514,6 +7514,7 @@ dependencies = [
  "blake3",
  "comrak",
  "saphyr",
+ "saphyr-parser",
  "serde",
  "serde_json",
  "unicode-normalization",

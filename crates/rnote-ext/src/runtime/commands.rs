@@ -7,8 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use rnote_client::command::MAX_ARGS;
 use rnote_client::script::ExtError;
-use rquickjs::{Ctx, Function, Object};
+use rquickjs::{Array, Ctx, Exception, Function, Object};
 use serde_json::json;
 use tokio::sync::{oneshot, watch};
 use tokio::time::Instant;
@@ -287,7 +288,21 @@ impl Caller {
     ) -> rquickjs::Result<()> {
         let bridge: Object = ctx.globals().get(bridge)?;
         let caller = self.clone();
-        let run = move |ctx: Ctx<'js>, program: String, args: Vec<String>| {
+        let run = move |ctx: Ctx<'js>, program: String, list: Array<'js>| {
+            let too_much = || Exception::throw_range(&ctx, "the arguments of cmd are over 64 KiB");
+            let mut bytes = program.len() + 1;
+            if bytes > MAX_ARGS {
+                return Err(too_much());
+            }
+            let mut args = Vec::new();
+            for arg in list.iter::<String>() {
+                let arg = arg?;
+                bytes += arg.len() + 1;
+                if bytes > MAX_ARGS {
+                    return Err(too_much());
+                }
+                args.push(arg);
+            }
             let Some((id, answer)) = caller.start(program, args, &active) else {
                 let why = ExtError::Host("no command can run here".into());
                 return Err(js_err_from_ext(&ctx, why));
@@ -316,6 +331,29 @@ impl Caller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_stops_reading_at_the_argument_limit() {
+        let rt = rquickjs::Runtime::new().unwrap();
+        let ctx = rquickjs::Context::full(&rt).unwrap();
+        ctx.with(|ctx| {
+            ctx.globals()
+                .set("bridge", Object::new(ctx.clone()).unwrap())
+                .unwrap();
+            let caller = Arc::new(Caller::new(None, Arc::new(DeadlineState::new())));
+            caller
+                .bind(&ctx, "bridge", ActiveCallCancel::default())
+                .unwrap();
+            let why: String = ctx
+                .eval(
+                    "const args = Array(4).fill('a'.repeat(32768));
+                Object.defineProperty(args, 3, { get() { throw Error('read past limit') } });
+                try { bridge.command('tool', args) } catch (e) { String(e) }",
+                )
+                .unwrap();
+            assert!(why.contains("64 KiB"), "{why}");
+        });
+    }
 
     #[tokio::test(start_paused = true)]
     async fn the_retry_gets_only_the_command_time_left() {

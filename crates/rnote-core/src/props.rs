@@ -3,9 +3,9 @@
 use std::borrow::Cow;
 use std::fmt::Write;
 
-use saphyr::{LoadableYamlNode, Scalar, Yaml};
+use saphyr::{Scalar, Yaml};
 
-use crate::parse::extract_front_matter;
+use crate::parse::{extract_front_matter, load_yaml};
 
 /// Typed scalar value inside a front matter property tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,16 +46,18 @@ pub enum PropStep {
 /// preserving key order. Returns an empty vec when front matter is missing,
 /// invalid YAML, or not a mapping.
 pub fn parse_front_matter_tree(text: &str) -> Vec<(String, PropNode)> {
+    try_front_matter_tree(text).unwrap_or_default()
+}
+
+/// Reads properties or returns the reason the raw YAML must stay visible.
+pub fn try_front_matter_tree(text: &str) -> Result<Vec<(String, PropNode)>, &'static str> {
     let Some((body, _)) = extract_front_matter(text) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
-    let Ok(docs) = Yaml::load_from_str(body) else {
-        return Vec::new();
-    };
-    let Some(doc) = docs.first() else {
-        return Vec::new();
-    };
-    yaml_to_prop_map(doc)
+    Ok(load_yaml(body)?
+        .first()
+        .map(yaml_to_prop_map)
+        .unwrap_or_default())
 }
 
 /// Converts raw user text into a typed [`PropScalar`]: empty -> `Null`,
@@ -96,8 +98,11 @@ impl PropNode {
         let mut doc = match FrontMatterDoc::open(text) {
             OpenFrontMatter::Editable(doc) => doc,
             OpenFrontMatter::Missing if path.len() == 1 && is_valid_key(root_key) => {
-                return Ok(prepend_front_matter(text, &[(root_key.clone(), self)]));
+                let result = prepend_front_matter(text, &[(root_key.clone(), self)]);
+                try_front_matter_tree(&result)?;
+                return Ok(result);
             }
+            OpenFrontMatter::Uneditable(reason) => return Err(reason),
             _ => return Err(refusal),
         };
         if !set_in_map(&mut doc.entries, path, self) {
@@ -113,7 +118,7 @@ pub fn set_props(text: &str, mut props: Vec<(String, Option<PropNode>)>) -> Resu
     props.sort_by_key(|(_, value)| value.is_none());
     let mut text = text.to_string();
     for (key, value) in props {
-        let now = parse_front_matter_tree(&text);
+        let now = try_front_matter_tree(&text)?;
         let now = now.into_iter().find(|(k, _)| *k == key).map(|(_, v)| v);
         if now == value {
             continue;
@@ -139,10 +144,8 @@ pub fn remove_prop_at(text: &str, path: &[PropStep]) -> Result<String, &'static 
     };
     let mut doc = match FrontMatterDoc::open(text) {
         OpenFrontMatter::Editable(doc) => doc,
+        OpenFrontMatter::Uneditable(reason) => return Err(reason),
         OpenFrontMatter::Missing => return Ok(text.to_string()),
-        OpenFrontMatter::Uneditable => {
-            return Err("Cannot edit the front matter of this note");
-        }
     };
     if !remove_in_map(&mut doc.entries, path) {
         return Ok(text.to_string());
@@ -182,11 +185,11 @@ pub fn add_map_entry(text: &str, path: &[PropStep], key: &str, value: PropNode) 
         OpenFrontMatter::Editable(doc) => doc,
         OpenFrontMatter::Missing => {
             if path.is_empty() {
-                return prepend_front_matter(text, &[(key.to_string(), value)]);
+                return set_prop_at(text, &[PropStep::Key(key.to_string())], value);
             }
             return text.to_string();
         }
-        OpenFrontMatter::Uneditable => return text.to_string(),
+        OpenFrontMatter::Uneditable(_) => return text.to_string(),
     };
     let target = if path.is_empty() {
         &mut doc.entries
@@ -322,7 +325,7 @@ fn format_float(f: f64) -> String {
 
 enum OpenFrontMatter<'a> {
     Missing,
-    Uneditable,
+    Uneditable(&'static str),
     Editable(FrontMatterDoc<'a>),
 }
 
@@ -340,8 +343,9 @@ impl<'a> FrontMatterDoc<'a> {
         let Some((body, rest)) = extract_front_matter(text) else {
             return OpenFrontMatter::Missing;
         };
-        let Some(entries) = load_editable_map(body) else {
-            return OpenFrontMatter::Uneditable;
+        let entries = match load_editable_map(body) {
+            Ok(entries) => entries,
+            Err(reason) => return OpenFrontMatter::Uneditable(reason),
         };
         let has_bom = text.starts_with('\u{feff}');
         let s = text.strip_prefix('\u{feff}').unwrap_or(text);
@@ -370,7 +374,7 @@ impl<'a> FrontMatterDoc<'a> {
             return Ok(format!("{bom}{}", self.rest));
         }
         let valid = |body: &String| {
-            load_editable_map(body).is_some_and(|after| {
+            load_editable_map(body).is_ok_and(|after| {
                 after.len() == self.entries.len()
                     && after
                         .iter()
@@ -439,7 +443,9 @@ fn first_line_comment(entry: &str) -> Option<&str> {
     // A `#` inside quotes leaves text before it that does not parse.
     line.match_indices([' ', '\t'])
         .map(|(i, _)| line.split_at(i + 1))
-        .find(|(before, rest)| rest.starts_with('#') && Yaml::load_from_str(before).is_ok())
+        .filter(|(_, rest)| rest.starts_with('#'))
+        .take(64)
+        .find(|(before, _)| load_yaml(before).is_ok())
         .map(|(_, comment)| comment.trim_end())
 }
 
@@ -479,25 +485,23 @@ fn top_level_entry_spans(body: &str) -> Vec<(String, std::ops::Range<usize>)> {
     spans
 }
 
-pub(crate) fn load_editable_map(body: &str) -> Option<Vec<(String, PropNode)>> {
-    if body.trim().is_empty() {
-        return Some(Vec::new());
-    }
-    let docs = Yaml::load_from_str(body).ok()?;
+pub(crate) fn load_editable_map(body: &str) -> Result<Vec<(String, PropNode)>, &'static str> {
+    let refusal = "Cannot edit the front matter of this note";
+    let docs = load_yaml(body)?;
     let Some(doc) = docs.first() else {
-        return Some(Vec::new());
+        return Ok(Vec::new());
     };
     if doc.is_null() {
-        return Some(Vec::new());
+        return Ok(Vec::new());
     }
-    let map = doc.as_mapping()?;
+    let map = doc.as_mapping().ok_or(refusal)?;
     if map
         .keys()
         .any(|k| yaml_key_string(k).is_none_or(|s| s.is_empty()))
     {
-        return None;
+        return Err(refusal);
     }
-    Some(yaml_to_prop_map(doc))
+    Ok(yaml_to_prop_map(doc))
 }
 
 pub(crate) fn prepend_front_matter(text: &str, entries: &[(String, PropNode)]) -> String {
@@ -776,7 +780,7 @@ fn format_yaml_key(key: &str) -> String {
 
     if !needs_quote {
         let probe = format!("{key}: 1");
-        if let Ok(docs) = Yaml::load_from_str(&probe)
+        if let Ok(docs) = load_yaml(&probe)
             && let Some(doc) = docs.first()
             && doc.as_mapping_get(key).is_some()
         {
@@ -829,7 +833,7 @@ fn plain_text_roundtrips(s: &str, in_flow: bool) -> bool {
     } else {
         format!("k: {s}")
     };
-    let Ok(docs) = Yaml::load_from_str(&probe) else {
+    let Ok(docs) = load_yaml(&probe) else {
         return false;
     };
     let Some(doc) = docs.first() else {
@@ -993,6 +997,241 @@ mod tests {
         assert!(set(block, &[("a", None), ("b", None)]).is_err());
         assert!(set("---\na: [\n---\nBody\n", &[("a", text("b"))]).is_err());
         assert!(set("Body\n", &[(" ", text("c"))]).is_err());
+    }
+
+    #[test]
+    fn wrapped_text_and_flow_keys_cannot_hide_a_deep_list() {
+        let tab = format!("---\t{}x", "- ".repeat(10000));
+        assert!(crate::parse::load_yaml(&tab).is_err());
+        for prefix in [
+            "a: x\n  'y\nb:\n  ",
+            "a: x\n  [y\nb:\n  ",
+            "a: {b:'c}\nb:\n  ",
+            "---\t\n",
+        ] {
+            let body = format!("{prefix}{}x", "- ".repeat(10000));
+            let why = crate::parse::load_yaml(&body).unwrap_err();
+            assert!(why.contains("lists inside lists"), "{prefix}: {why}");
+        }
+    }
+
+    #[test]
+    fn wrapped_plain_text_keeps_quotes_and_brackets() {
+        for end in ["'90s computing", "[1] see note"] {
+            let text = format!("---\nsummary: A history of\n  {end}\nnext: [one]\n---\n");
+            let tree = try_front_matter_tree(&text).unwrap();
+            assert_eq!(tree[0].1, p_text(&format!("A history of {end}")));
+            assert_eq!(tree.len(), 2);
+        }
+    }
+
+    #[test]
+    fn a_duplicate_key_with_an_alias_is_a_yaml_error() {
+        let text = "---\na: &x one\nb: 1\nb: *x\n---\n";
+        assert_eq!(
+            try_front_matter_tree(text).unwrap_err(),
+            crate::parse::INVALID_YAML
+        );
+    }
+
+    #[test]
+    fn mapping_keys_and_compact_flow_values_count_copies() {
+        let key = "a".repeat(100000);
+        for body in [
+            format!("? &x \"{key}\"\n: [{}]", "*x, ".repeat(12)),
+            format!("a: &x \"{key}\"\nb: [{}]", "{\"k\":*x},".repeat(12)),
+        ] {
+            assert!(
+                matches!(crate::parse::load_yaml(&body),Err(why) if why.contains("Use fewer repeated values"))
+            );
+        }
+        let implicit = format!("&x \"{key}\" : [{}]", "*x, ".repeat(12));
+        assert!(crate::parse::load_yaml(&implicit).is_err());
+    }
+
+    #[test]
+    fn a_full_page_of_yaml_marks_stops_in_seconds() {
+        let marks = (b'!'..=b'~')
+            .filter(u8::is_ascii_punctuation)
+            .map(|c| (c as char).to_string());
+        for mark in marks.chain(
+            [
+                "- ", "? ", ": ", " ", "\n", "[a, ", "[]", "\t", "a: ", "a\n",
+            ]
+            .map(String::from),
+        ) {
+            let body = mark.repeat(256 * 1024 / mark.len());
+            let start = std::time::Instant::now();
+            let _ = crate::parse::load_yaml(&body);
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "{mark}"
+            );
+        }
+    }
+
+    #[test]
+    fn punctuation_in_normal_yaml_is_not_a_repeated_value() {
+        let text = format!(
+            "---\nurl: https://example.org/?a=1&b=2\nname: \"A & B\"\ntitle: '***bold***'\nbody: |\n  {}\n# {}\n---\n",
+            "&a *a ".repeat(80),
+            "****".repeat(80)
+        );
+        assert_eq!(try_front_matter_tree(&text).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn only_collections_count_as_yaml_levels() {
+        let text = format!(
+            "---\na: 'first\n  {}'\nb: [O'Reilly] # Book\nc: [O'Reilly] # {}\nd: \"- - - -\"\n---\n",
+            "[".repeat(80),
+            "[".repeat(90)
+        );
+        assert_eq!(try_front_matter_tree(&text).unwrap().len(), 4);
+        let text = format!("---\na: {}x{}\n---\n", "[".repeat(64), "]".repeat(64));
+        assert!(try_front_matter_tree(&text).unwrap_err().contains("64"));
+        let text = format!("---\na: [a', {}x{}]\n---\n", "[".repeat(64), "]".repeat(64));
+        assert!(try_front_matter_tree(&text).unwrap_err().contains("64"));
+        let list = (0..31)
+            .map(|n| format!("{}- key:\n", "  ".repeat(n)))
+            .collect::<String>();
+        assert!(try_front_matter_tree(&format!("---\na:\n{list}---\n")).is_ok());
+        let nested = (0..40)
+            .map(|n| format!("{}- a{n}:\n", "  ".repeat(n)))
+            .collect::<String>();
+        assert!(
+            try_front_matter_tree(&format!("---\na:\n{nested}---\n"))
+                .unwrap_err()
+                .contains("64")
+        );
+    }
+
+    #[test]
+    fn nesting_also_counts_levels_inside_an_alias() {
+        let mut body = String::from("---\na0: &x0 [data]\n");
+        for i in 1..300 {
+            body.push_str(&format!("a{i}: &x{i} [*x{}]\n", i - 1));
+        }
+        body.push_str("---\n");
+        assert!(try_front_matter_tree(&body).unwrap_err().contains("64"));
+    }
+
+    #[test]
+    fn an_anchor_on_a_list_item_ends_before_its_sibling() {
+        let text = format!(
+            "---\nitems:\n- &long {}\n{}---\n",
+            "x".repeat(80000),
+            "- *long\n".repeat(30)
+        );
+        assert!(matches!(try_front_matter_tree(&text),Err(why) if why.contains("alias")));
+    }
+
+    #[test]
+    fn inline_aliases_cannot_repeat_a_large_string() {
+        let text = format!(
+            "---\na: [&long {}, {}]\n---\n",
+            "x".repeat(80000),
+            "*long, ".repeat(30)
+        );
+        assert!(try_front_matter_tree(&text).unwrap_err().contains("alias"));
+        let text = format!(
+            "---\na: &long {}\nb: [{}]\n---\n",
+            "x".repeat(80000),
+            "{k: *long}, ".repeat(30)
+        );
+        assert!(try_front_matter_tree(&text).unwrap_err().contains("alias"));
+    }
+
+    #[test]
+    fn repeated_aliases_charge_the_text_they_copy() {
+        let mut body = String::from("---\na0: &x0 [data]\n");
+        for i in 1..40 {
+            let prev = i - 1;
+            body.push_str(&format!("a{i}: &x{i} [*x{prev}, *x{prev}]\n"));
+        }
+        body.push_str("---\n");
+        assert!(try_front_matter_tree(&body).unwrap_err().contains("alias"));
+        let text = format!(
+            "---\na: &a [one]\nb: &b [two]\nc: [{}]\nd: {}\n---\n",
+            "*a, *b,".repeat(500),
+            "x".repeat(80000)
+        );
+        assert!(try_front_matter_tree(&text).is_ok());
+    }
+
+    #[test]
+    fn unused_anchors_have_a_memory_limit() {
+        let body: String = (0..2000)
+            .map(|i| format!("key{i}: &anchor{i} text\n"))
+            .collect();
+        assert!(try_front_matter_tree(&format!("---\n{body}---\n")).is_err());
+    }
+
+    #[test]
+    fn a_block_or_comment_cannot_add_open_brackets_to_later_lines() {
+        for prefix in ["a: |\n  ", "a: >\n  ", "a: x # "] {
+            let text = format!("---\n{prefix}{}\nnext: [one]\n---\n", "[".repeat(80));
+            assert_eq!(try_front_matter_tree(&text).unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn comment_search_stops_after_64_candidates() {
+        let entry = format!("title: \"{}\" # last", " #".repeat(64));
+        assert_eq!(first_line_comment(&entry), None);
+    }
+
+    #[test]
+    fn quoted_brackets_and_small_aliases_are_still_properties() {
+        let text = format!(
+            "---\na: &x \"{}\"\nb: [{}]\n---\n",
+            "[".repeat(100),
+            "*x,".repeat(25)
+        );
+        let tree = try_front_matter_tree(&text).unwrap();
+        assert_eq!(
+            tree[1].1,
+            PropNode::List(vec![p_text(&"[".repeat(100)); 25])
+        );
+        let text = format!("---\na: {}x{}\n---\n", "[".repeat(63), "]".repeat(63));
+        assert_eq!(try_front_matter_tree(&text).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn front_matter_limits_keep_the_note_and_refuse_edits() {
+        for (body, reason) in [
+            (format!("a: {}", "x".repeat(256 * 1024)), "256"),
+            (format!("a:\n  {}x", "- ".repeat(65)), "64"),
+            (format!("{}x", "? ".repeat(65)), "64"),
+            (format!("a:\n  {}x", "- ? ".repeat(5000)), "64"),
+            (format!("a: {}x{}", "[".repeat(65), "]".repeat(65)), "64"),
+            (
+                (0..65).map(|n| format!("{}a:\n", " ".repeat(n))).collect(),
+                "64",
+            ),
+            (
+                format!("a: &a {}\nb: [{}]", "x".repeat(2048), "*a,".repeat(600)),
+                "alias",
+            ),
+        ] {
+            let text = format!("---\n{body}\n---\n# Body\n#keep");
+            let note = crate::parse(&text);
+            assert!(note.properties.is_empty());
+            assert_eq!(note.tags, ["keep"]);
+            assert_eq!(note.headings[0].text, "Body");
+            assert!(crate::parse_front_matter(&text).is_empty());
+            assert!(parse_front_matter_tree(&text).is_empty());
+            let path = [PropStep::Key("a".into())];
+            let err = try_front_matter_tree(&text).unwrap_err();
+            assert_eq!(p_text("x").try_set_at(&text, &path), Err(err));
+            assert!(err.contains(reason), "{err}");
+            assert_eq!(remove_prop_at(&text, &path), Err(err));
+            assert_eq!(set_props(&text, vec![("a".into(), None)]), Err(err.into()));
+            assert_eq!(
+                crate::set_front_matter_status(&text, crate::TaskStatus::Done, "2026-12-25"),
+                Err(err)
+            );
+        }
     }
 
     fn p_text(s: &str) -> PropNode {

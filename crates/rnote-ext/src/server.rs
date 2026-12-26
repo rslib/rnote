@@ -10,12 +10,12 @@ use rnote_client::safe_fs::RNOTE_DIR;
 use rnote_client::script::{
     Call, CanvasAct, ConfigAnswer, ConfigChange, ConfigHashes, ExtError, ExtManifest, ExtUiCommand,
     FromScript, HttpRequest, HttpResponse, ScriptState, ToScript, WorkspaceAction, read_line,
-    validate_vault_path, validate_workspace_action, write_lines,
+    validate_vault_path, validate_workspace_action,
 };
 use rnote_client::trust::{CodeTrust, CommandTrust, TrustStore};
 use rnote_core::Hash;
 use serde_json::{Value, json};
-use tokio::io::BufReader;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
@@ -33,6 +33,7 @@ use crate::storage::ExtStorage;
 use crate::vault::VaultBackend;
 use crate::watch::ExtWatcher;
 
+const WINDOW_QUEUE: usize = 64;
 const MAX_NOTICE_BYTES: usize = 1024;
 const MAX_INSERT_BYTES: usize = 256 * 1024;
 /// How long the first load waits for the watch of the files.
@@ -73,11 +74,33 @@ pub struct Server {
 }
 
 struct Window {
-    send: mpsc::UnboundedSender<FromScript>,
+    revoked: Arc<Notify>,
+    refresh: Arc<Notify>,
+    refresh_pending: Arc<AtomicBool>,
+    send: mpsc::Sender<FromScript>,
     note: Option<String>,
     state: Value,
     /// The commands that its user refused.
     refused: Vec<Hash>,
+}
+
+impl Window {
+    fn tell(&self, command: ExtUiCommand) -> Result<(), ExtError> {
+        if command == ExtUiCommand::Refresh {
+            if !self.refresh_pending.swap(true, Ordering::Relaxed) {
+                self.refresh.notify_one();
+            }
+            return Ok(());
+        }
+        self.send
+            .try_send(FromScript::Ui(command))
+            .map_err(|err| match err {
+                mpsc::error::TrySendError::Full(_) => {
+                    ExtError::Host("the window queue is full. Try again later".into())
+                }
+                mpsc::error::TrySendError::Closed(_) => ExtError::Host("the window closed".into()),
+            })
+    }
 }
 
 /// Why the scripts are looked at again.
@@ -561,10 +584,16 @@ impl Shared {
     }
 
     async fn serve(self: Arc<Self>, stream: UnixStream) {
-        let (read, write) = stream.into_split();
-        let (send, lines) = mpsc::unbounded_channel();
+        let (read, mut write) = stream.into_split();
+        let (send, mut lines) = mpsc::channel(WINDOW_QUEUE);
         let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let revoked = Arc::new(Notify::new());
+        let refresh = Arc::new(Notify::new());
+        let refresh_pending = Arc::new(AtomicBool::new(false));
         let window = Window {
+            revoked: revoked.clone(),
+            refresh: refresh.clone(),
+            refresh_pending: refresh_pending.clone(),
             send: send.clone(),
             note: None,
             state: Value::Null,
@@ -572,35 +601,90 @@ impl Shared {
         };
         lock(&self.windows).insert(id, window);
         self.open.send_modify(|n| *n += 1);
+        let mut canvas = Canvas::new(self.clone(), id, send.clone());
+        let active = canvas.active.clone();
         // The calls of the window. They stop with it.
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
-            let _ = write_lines(write, lines).await;
+            let mut buf = Vec::new();
+            loop {
+                let line = tokio::select! {
+                    biased;
+                    _ = revoked.notified() => FromScript::Revoked,
+                    line = lines.recv() => match line {
+                        Some(line) => line,
+                        None => break,
+                    }
+                };
+                if matches!(line, FromScript::Ui(ExtUiCommand::Refresh)) {
+                    refresh_pending.store(false, Ordering::Relaxed);
+                }
+                if let FromScript::Canvas { run, .. } = &line
+                    && *lock(&active) != Some(*run)
+                {
+                    continue;
+                }
+                buf.clear();
+                buf.shrink_to(64 * 1024);
+                if serde_json::to_writer(&mut buf, &line).is_err() {
+                    return;
+                }
+                buf.push(b'\n');
+                let mut rest = buf.as_slice();
+                while !rest.is_empty() {
+                    let sent =
+                        tokio::time::timeout(Duration::from_secs(5), write.write(rest)).await;
+                    match sent {
+                        Ok(Ok(n)) if n > 0 => rest = &rest[n..],
+                        _ => return,
+                    }
+                }
+            }
+        });
+        let refresh_send = send.clone();
+        tasks.spawn(async move {
+            loop {
+                refresh.notified().await;
+                if refresh_send
+                    .send(FromScript::Ui(ExtUiCommand::Refresh))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
+            }
         });
         tasks.spawn(tell_states(self.state.subscribe(), send.clone()));
-        let mut canvas = Canvas::new(self.clone(), id, send.clone());
         let mut read = BufReader::new(read);
         let mut line = Vec::new();
         loop {
             // The tasks that ended free their answers.
             while tasks.try_join_next().is_some() {}
-            match read_line(&mut read, &mut line).await {
+            let next = tokio::select! {
+                _ = send.closed() => break,
+                next = read_line(&mut read, &mut line) => next,
+            };
+            match next {
                 Ok(Some(ToScript::Call { id: call_id, call })) => {
                     let (shared, send) = (self.clone(), send.clone());
                     tasks.spawn(WINDOW.scope(id, async move {
                         let result = shared.call(call).await;
-                        let _ = send.send(FromScript::Answer {
-                            id: call_id,
-                            result,
-                        });
+                        let _ = send
+                            .send(FromScript::Answer {
+                                id: call_id,
+                                result,
+                            })
+                            .await;
                     }));
                 }
                 Ok(Some(ToScript::ChangeConfig { id, change })) => {
                     let (shared, send) = (self.clone(), send.clone());
                     // A window that closes must not stop it halfway.
-                    tokio::task::spawn_blocking(move || {
-                        let result = shared.change_config(&change);
-                        let _ = send.send(FromScript::Answer { id, result });
+                    let answer = tokio::task::spawn_blocking(move || shared.change_config(&change));
+                    tasks.spawn(async move {
+                        if let Ok(result) = answer.await {
+                            let _ = send.send(FromScript::Answer { id, result }).await;
+                        }
                     });
                 }
                 Ok(Some(ToScript::Window { note, state })) => {
@@ -610,13 +694,15 @@ impl Shared {
                 }
                 Ok(Some(ToScript::Trust { revoked })) => {
                     self.refuse().await;
+                    let _ = self.asks.send(Ask::Trust);
                     if revoked {
                         self.commands.stop();
-                        for (_, other) in lock(&self.windows).iter().filter(|(of, _)| **of != id) {
-                            let _ = other.send.send(FromScript::Revoked);
+                        for (&other, window) in lock(&self.windows).iter() {
+                            if other != id {
+                                window.revoked.notify_one();
+                            }
                         }
                     }
-                    let _ = self.asks.send(Ask::Trust);
                 }
                 Ok(Some(ToScript::Reload { fresh })) => {
                     let _ = self.asks.send(Ask::Reload { fresh });
@@ -631,7 +717,7 @@ impl Shared {
                     }
                     self.commands_refused();
                 }
-                Ok(Some(ToScript::Canvas { run, act })) => canvas.act(run, act, &mut tasks),
+                Ok(Some(ToScript::Canvas { run, act })) => canvas.act(run, act, &mut tasks).await,
                 Ok(None) => break,
                 Err(e) => {
                     eprintln!("rnote-engine script: {e}");
@@ -682,9 +768,10 @@ impl Shared {
                 && !failed
             {
                 eprintln!("rnote-engine script: {e}");
-                self.tell_all(ExtUiCommand::Notice(e.to_string()));
+                failed = self.tell_all(ExtUiCommand::Notice(e.to_string())).is_ok();
+            } else if done.is_ok() {
+                failed = false;
             }
-            failed = done.is_err();
             tokio::time::sleep(every.time).await;
         }
     }
@@ -692,7 +779,7 @@ impl Shared {
     async fn refresh_windows(self: Arc<Self>) {
         loop {
             self.stale.notified().await;
-            self.tell_all(ExtUiCommand::Refresh);
+            let _ = self.tell_all(ExtUiCommand::Refresh);
             tokio::time::sleep(REFRESH).await;
         }
     }
@@ -709,10 +796,12 @@ impl Shared {
         serde_json::to_value(answer).map_err(|e| ExtError::Output(e.to_string()))
     }
 
-    fn tell_all(&self, command: ExtUiCommand) {
+    fn tell_all(&self, command: ExtUiCommand) -> Result<(), ExtError> {
+        let mut result = Ok(());
         for window in lock(&self.windows).values() {
-            let _ = window.send.send(FromScript::Ui(command.clone()));
+            result = result.and(window.tell(command.clone()));
         }
+        result
     }
 
     async fn call(&self, call: Call) -> Result<Value, ExtError> {
@@ -727,12 +816,14 @@ impl Shared {
         };
         // The save of the owner is done, so nobody waits for this answer.
         if of_owner {
-            let failed = result.is_err();
-            let told = self.stamp_failed.swap(failed, Ordering::Relaxed);
-            if let Err(e) = &result
-                && !told
-            {
-                self.tell_all(ExtUiCommand::Notice(e.to_string()));
+            if let Err(e) = &result {
+                if !self.stamp_failed.load(Ordering::Relaxed)
+                    && self.tell_all(ExtUiCommand::Notice(e.to_string())).is_ok()
+                {
+                    self.stamp_failed.store(true, Ordering::Relaxed);
+                }
+            } else {
+                self.stamp_failed.store(false, Ordering::Relaxed);
             }
         }
         result
@@ -781,12 +872,12 @@ async fn run(rt: &ExtRuntime, call: Call) -> Result<Value, ExtError> {
 /// Tells the window what is loaded, now and after each change.
 async fn tell_states(
     mut states: watch::Receiver<Option<Box<ScriptState>>>,
-    send: mpsc::UnboundedSender<FromScript>,
+    send: mpsc::Sender<FromScript>,
 ) {
     loop {
         let state = states.borrow_and_update().clone();
         if let Some(state) = state
-            && send.send(FromScript::State(state)).is_err()
+            && send.send(FromScript::State(state)).await.is_err()
         {
             return;
         }
@@ -800,38 +891,49 @@ async fn tell_states(
 struct Canvas {
     shared: Arc<Shared>,
     window: u64,
-    send: mpsc::UnboundedSender<FromScript>,
-    now: Option<(u64, CanvasRuntime)>,
+    send: mpsc::Sender<FromScript>,
+    active: Arc<Mutex<Option<u64>>>,
+    now: Option<(u64, CanvasRuntime, tokio::task::AbortHandle)>,
 }
 
 impl Canvas {
-    fn new(shared: Arc<Shared>, window: u64, send: mpsc::UnboundedSender<FromScript>) -> Self {
+    fn new(shared: Arc<Shared>, window: u64, send: mpsc::Sender<FromScript>) -> Self {
         Self {
             shared,
             window,
             send,
             now: None,
+            active: Arc::default(),
         }
     }
 
-    fn act(&mut self, run: u64, act: CanvasAct, tasks: &mut JoinSet<()>) {
-        if self.now.as_ref().is_some_and(|(now, _)| *now != run) || act == CanvasAct::End {
-            self.now = None;
+    async fn act(&mut self, run: u64, act: CanvasAct, tasks: &mut JoinSet<()>) {
+        if self.now.as_ref().is_some_and(|(now, ..)| *now != run) || act == CanvasAct::End {
+            *lock(&self.active) = None;
+            if let Some((_, _, forwarder)) = self.now.take() {
+                forwarder.abort();
+            }
+        }
+        if matches!(act, CanvasAct::Run { .. }) {
+            *lock(&self.active) = Some(run);
         }
         let rt = match (&self.now, act) {
             (_, CanvasAct::End) => return,
-            (Some((_, rt)), act) => (rt.clone(), act),
+            (Some((_, rt, _)), act) => (rt.clone(), act),
             (None, CanvasAct::Run { block, source }) => match self.start(run, tasks) {
                 Ok(rt) => (rt, CanvasAct::Run { block, source }),
                 Err(e) => {
                     let message = e.to_string();
                     let event = rnote_client::script::CanvasEvent::Error { block, message };
-                    let _ = self.send.send(FromScript::Canvas { run, event });
+                    let _ = self.send.send(FromScript::Canvas { run, event }).await;
                     return;
                 }
             },
             (None, CanvasAct::Draw { id, .. }) => {
-                let _ = self.send.send(FromScript::Drawing { id, drawing: None });
+                let _ = self
+                    .send
+                    .send(FromScript::Drawing { id, drawing: None })
+                    .await;
                 return;
             }
             (None, _) => return,
@@ -849,7 +951,7 @@ impl Canvas {
                 let send = self.send.clone();
                 tasks.spawn(async move {
                     let drawing = drawing.await;
-                    let _ = send.send(FromScript::Drawing { id, drawing });
+                    let _ = send.send(FromScript::Drawing { id, drawing }).await;
                 });
             }
             CanvasAct::End => {}
@@ -857,18 +959,18 @@ impl Canvas {
     }
 
     fn start(&mut self, run: u64, tasks: &mut JoinSet<()>) -> Result<CanvasRuntime, ExtError> {
-        let (events, mut happened) = mpsc::unbounded_channel();
+        let (events, mut happened) = mpsc::channel(WINDOW_QUEUE);
         let files = lock(&self.shared.loaded).files.clone().map(|f| f.0);
         let rt = CanvasRuntime::start(self.shared.host(Some(self.window)), files, events)?;
         let send = self.send.clone();
-        tasks.spawn(async move {
+        let forwarder = tasks.spawn(async move {
             while let Some(event) = happened.recv().await {
-                if send.send(FromScript::Canvas { run, event }).is_err() {
+                if send.send(FromScript::Canvas { run, event }).await.is_err() {
                     return;
                 }
             }
         });
-        self.now = Some((run, rt.clone()));
+        self.now = Some((run, rt.clone(), forwarder));
         Ok(rt)
     }
 }
@@ -900,10 +1002,8 @@ impl Host {
     }
 
     fn tell(&self, window: u64, command: ExtUiCommand) -> Result<(), ExtError> {
-        let told = self.with_window(window, |w| {
-            let _ = w.send.send(FromScript::Ui(command));
-        })?;
-        told.ok_or_else(|| ExtError::Host("no window asked for this; use it in a handler".into()))
+        self.with_window(window, |w| w.tell(command))?
+            .ok_or_else(|| ExtError::Host("no window asked for this; use it in a handler".into()))?
     }
 }
 
@@ -975,8 +1075,7 @@ impl ExtHost for Host {
                 )));
             }
             if window == ALL_WINDOWS && self.window.is_none() {
-                self.shared()?.tell_all(ExtUiCommand::Notice(message));
-                return Ok(());
+                return self.shared()?.tell_all(ExtUiCommand::Notice(message));
             }
             self.tell(window, ExtUiCommand::Notice(message))
         })
@@ -1043,5 +1142,243 @@ mod tests {
         assert!(matches!(asked.try_recv(), Ok(Ask::Files)));
         shared.look(&Ask::Files).await;
         assert!(asked.is_empty());
+    }
+
+    fn test_server() -> (tempfile::TempDir, Server) {
+        let dir = tempfile::tempdir().unwrap();
+        let server = Server::start(ServerConfig {
+            root: dir.path().into(),
+            global_dir: None,
+            code: CodeTrust::new(None),
+            network: None,
+            commands: CommandTrust::new(None),
+            home: None,
+            state_dir: None,
+            vault: Arc::new(crate::vault::EngineVault::new("test".into())),
+        });
+        (dir, server)
+    }
+
+    #[tokio::test]
+    async fn a_queued_canvas_event_cannot_outlive_its_run() {
+        let (_dir, server) = test_server();
+        let (stream, client) = UnixStream::pair().unwrap();
+        server.serve(stream);
+        let mut open = server.shared.open.subscribe();
+        open.wait_for(|n| *n == 1).await.unwrap();
+        let send = lock(&server.shared.windows)
+            .values()
+            .next()
+            .unwrap()
+            .send
+            .clone();
+        let event = rnote_client::script::CanvasEvent::Quiet { block: 1 };
+        send.send(FromScript::Canvas { run: 42, event })
+            .await
+            .unwrap();
+        let notice = FromScript::Ui(ExtUiCommand::Notice("after".into()));
+        send.send(notice.clone()).await.unwrap();
+        let mut read = BufReader::new(client.into_split().0);
+        let mut buf = Vec::new();
+        loop {
+            let next = tokio::time::timeout(
+                Duration::from_secs(5),
+                read_line::<FromScript>(&mut read, &mut buf),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            if !matches!(next, FromScript::State(_)) {
+                assert_eq!(next, notice);
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_blocked_writer_queues_only_one_refresh_until_it_takes_it() {
+        let (_dir, server) = test_server();
+        let (stream, client) = UnixStream::pair().unwrap();
+        server.serve(stream);
+        let mut open = server.shared.open.subscribe();
+        open.wait_for(|n| *n == 1).await.unwrap();
+        server
+            .shared
+            .tell_all(ExtUiCommand::Notice("x".repeat(2 * 1024 * 1024)))
+            .unwrap();
+        for _ in 0..8 {
+            server.shared.tell_all(ExtUiCommand::Refresh).unwrap();
+            tokio::task::yield_now().await;
+        }
+        let marker = ExtUiCommand::Notice("done".into());
+        server.shared.tell_all(marker.clone()).unwrap();
+        let (reader, _write) = client.into_split();
+        let mut read = BufReader::new(reader);
+        let mut buf = Vec::new();
+        for expected in [ExtUiCommand::Refresh, marker, ExtUiCommand::Refresh] {
+            loop {
+                let next = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    read_line::<FromScript>(&mut read, &mut buf),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+                if let FromScript::Ui(command) = next {
+                    if matches!(&command, ExtUiCommand::Notice(text) if text.len() > 100) {
+                        continue;
+                    }
+                    assert_eq!(command, expected);
+                    break;
+                }
+            }
+            if expected == ExtUiCommand::Notice("done".into()) {
+                server.shared.tell_all(ExtUiCommand::Refresh).unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_follows_the_queued_notice() {
+        let (_dir, server) = test_server();
+        let (stream, client) = UnixStream::pair().unwrap();
+        server.serve(stream);
+        let mut open = server.shared.open.subscribe();
+        open.wait_for(|n| *n == 1).await.unwrap();
+        let first = ExtUiCommand::Notice("before".into());
+        server.shared.tell_all(first.clone()).unwrap();
+        server.shared.tell_all(ExtUiCommand::Refresh).unwrap();
+        let mut read = BufReader::new(client.into_split().0);
+        let mut buf = Vec::new();
+        for expected in [first, ExtUiCommand::Refresh] {
+            loop {
+                let next = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    read_line::<FromScript>(&mut read, &mut buf),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+                if let FromScript::Ui(command) = next {
+                    assert_eq!(command, expected);
+                    break;
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_window_that_keeps_reading_can_take_over_five_seconds() {
+        use tokio::io::AsyncReadExt;
+        let (_dir, server) = test_server();
+        let (stream, mut client) = UnixStream::pair().unwrap();
+        server.serve(stream);
+        let mut open = server.shared.open.subscribe();
+        open.wait_for(|n| *n == 1).await.unwrap();
+        server
+            .shared
+            .tell_all(ExtUiCommand::Notice("a".repeat(2 * 1024 * 1024)))
+            .unwrap();
+        let mut bytes = vec![0; 128 * 1024];
+        for _ in 0..12 {
+            client.read_exact(&mut bytes).await.unwrap();
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert_eq!(*open.borrow(), 1);
+    }
+
+    #[tokio::test]
+    async fn ending_a_run_cancels_its_blocked_forwarder() {
+        let (_dir, server) = test_server();
+        let (send, mut lines) = mpsc::channel(1);
+        send.try_send(FromScript::Revoked).unwrap();
+        let mut canvas = Canvas::new(server.shared.clone(), 1, send);
+        let mut tasks = JoinSet::new();
+        canvas
+            .act(
+                1,
+                CanvasAct::Run {
+                    block: 1,
+                    source: "x".repeat(300000),
+                },
+                &mut tasks,
+            )
+            .await;
+        canvas.act(1, CanvasAct::End, &mut tasks).await;
+        tokio::time::timeout(Duration::from_secs(2), tasks.join_next())
+            .await
+            .unwrap();
+        assert_eq!(lines.try_recv().unwrap(), FromScript::Revoked);
+        assert!(lines.try_recv().is_err());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_window_that_never_reads_is_disconnected() {
+        let (_dir, server) = test_server();
+        let (stream, _stuck) = UnixStream::pair().unwrap();
+        stream.writable().await.unwrap();
+        while stream.try_write(&[0; 65536]).is_ok() {}
+        let shared = server.shared.clone();
+        let task = tokio::spawn(shared.clone().serve(stream));
+        tokio::task::yield_now().await;
+        assert_eq!(lock(&shared.windows).len(), 1);
+        shared.tell_all(ExtUiCommand::Refresh).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(lock(&shared.windows).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_full_window_queue_refuses_only_the_next_script_message() {
+        let (_dir, server) = test_server();
+        let (send, mut lines) = mpsc::channel(WINDOW_QUEUE);
+        lock(&server.shared.windows).insert(
+            0,
+            Window {
+                revoked: Arc::default(),
+                refresh: Arc::default(),
+                refresh_pending: Arc::default(),
+                send,
+                note: None,
+                state: Value::Null,
+                refused: vec![],
+            },
+        );
+        let host = server.shared.host(Some(0));
+        for _ in 0..WINDOW_QUEUE {
+            host.ui_notice(1, "first".into()).await.unwrap();
+        }
+        server.shared.tell_all(ExtUiCommand::Refresh).unwrap();
+        let refresh = lock(&server.shared.windows)[&0].refresh.clone();
+        tokio::time::timeout(Duration::from_secs(1), refresh.notified())
+            .await
+            .unwrap();
+        let revoked = lock(&server.shared.windows)[&0].revoked.clone();
+        let (stream, caller) = UnixStream::pair().unwrap();
+        server.serve(stream);
+        let (_, mut write) = caller.into_split();
+        rnote_client::script::write_line(
+            &mut write,
+            &mut Vec::new(),
+            &ToScript::Trust { revoked: true },
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), revoked.notified())
+            .await
+            .unwrap();
+        let why = host.ui_notice(1, "next".into()).await.unwrap_err();
+        assert!(why.to_string().contains("full"));
+        assert_eq!(
+            lines.try_recv().unwrap(),
+            FromScript::Ui(ExtUiCommand::Notice("first".into()))
+        );
+        host.ui_notice(1, "retry".into()).await.unwrap();
     }
 }

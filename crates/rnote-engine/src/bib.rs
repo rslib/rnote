@@ -1,11 +1,13 @@
 //! The papers of the vault's `.bib` files. rnote only reads these files.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use biblatex::{Bibliography, ChunksExt, Entry, Person, RawBibliography};
+use biblatex::{
+    Bibliography, ChunksExt, Entry, Field, Person, RawBibliography, RawChunk, RawEntry, Spanned,
+};
 use rnote_client::proto::{BibProblem, PaperRow, PapersReply};
 use rnote_core::Paper;
 
@@ -26,7 +28,7 @@ struct BibEntry {
 #[derive(Debug, Default, PartialEq, Eq)]
 struct BibFile {
     entries: Vec<BibEntry>,
-    /// The line of each entry that was left out and why.
+    /// Zero marks a warning that does not skip an entry.
     problems: Vec<(usize, String)>,
 }
 
@@ -40,115 +42,341 @@ struct Cached {
     bib: Arc<BibFile>,
 }
 
-/// Reads a whole file at once, and entry by entry only when that fails, because the
-/// parser gives nothing for a file with one bad entry.
+const MAX_EXPANSION: usize = 1 << 20;
+const MAX_LINKS: usize = 32;
+// biblatex shifts the rest of the field on every merge of two adjacent chunks.
+const MAX_PARTS: usize = 4096;
+
 fn parse(text: &str) -> BibFile {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    match Bibliography::parse(text) {
-        Ok(bib) => BibFile {
-            entries: bib.iter().map(entry_of).collect(),
-            problems: Vec::new(),
-        },
-        Err(_) => parse_each(text),
+    let mut out = BibFile::default();
+    let mut raw = RawBibliography::parse(text).unwrap_or_else(|_| parse_each(text, &mut out));
+    let strings: HashMap<_, _> = raw
+        .abbreviations
+        .drain(..)
+        .map(|p| (p.key.v, p.value.v))
+        .collect();
+    let mut keys = HashMap::new();
+    let mut refs = Vec::new();
+    let mut standalone = Vec::new();
+    let mut remaining = BIB_MAX as usize;
+    let mut aliases = Vec::new();
+    let (mut line, mut at) = (1, 0);
+    raw.entries.retain_mut(|entry| {
+        line += text[at..entry.span.start].matches('\n').count();
+        at = entry.span.start;
+        let key = entry.v.key.v;
+        let limit = remaining.min(MAX_EXPANSION);
+        let mut budget = limit;
+        let mut omitted = Vec::new();
+        let checked = check_entry(entry, &strings, &mut budget, &mut omitted);
+        remaining -= limit - budget;
+        let paper = match checked {
+            Ok(paper) => paper,
+            Err(why) => {
+                out.problems.push((line, format!("{key}: {why}")));
+                return false;
+            }
+        };
+        let ids = paper.get_as::<Vec<String>>("ids").unwrap_or_default();
+        let mut links = paper.get_as::<Vec<String>>("\0xdata").unwrap_or_default();
+        if let Ok(key) = paper.get_as::<String>("\0crossref") {
+            links.push(key);
+        }
+        if keys.contains_key(key) {
+            out.problems
+                .push((line, format!("{key} is in the file twice")));
+            return false;
+        }
+        let bytes = entry.span.len() + (limit - budget);
+        for field in omitted {
+            out.problems.push((0, format!("Line {line}: {key} is shown without the field {field}. Check the length and references in that field.")));
+        }
+        keys.insert(key.to_string(), refs.len());
+        aliases.push(ids);
+        standalone.push((line, entry_of(&paper)));
+        refs.push((bytes, links));
+        true
+    });
+    // Never let an alternate name replace a key in biblatex's lookup table.
+    let mut replacements = HashMap::new();
+    for (i, mut ids) in aliases.into_iter().enumerate() {
+        if ids.iter().any(|id| keys.contains_key(id)) {
+            ids.retain(|id| !keys.contains_key(id) && !id.contains(',') && id.trim() == id);
+            // Biblatex treats escaped tildes and carets as accent commands.
+            let text = biblatex::Chunk::Normal(ids.join(","))
+                .to_biblatex_string(false)
+                .replace("\\~", "~")
+                .replace("\\^", "^");
+            replacements.insert(i, text);
+        }
+        for id in ids {
+            keys.insert(id, i);
+        }
     }
+    for (i, text) in &replacements {
+        raw.entries[*i].v.fields.retain_mut(|pair| {
+            if pair.key.v.eq_ignore_ascii_case("ids") {
+                if text.is_empty() {
+                    return false;
+                }
+                pair.value.v = vec![Spanned::new(
+                    RawChunk::Normal(text),
+                    pair.value.span.clone(),
+                )];
+            }
+            true
+        });
+    }
+    let mut has_links = false;
+    let mut inherited = BIB_MAX as usize;
+    let mut file_visits = 2 * 1024 * 1024;
+    for (i, (entry, (line, paper))) in raw.entries.iter_mut().zip(standalone).enumerate() {
+        let limit = file_visits.min(4096);
+        let mut visits = limit;
+        let cost = link_cost(i, &keys, &refs, &mut visits, 0);
+        file_visits -= limit - visits;
+        if let Some(bytes) = cost
+            && let Some(left) = inherited.checked_sub(bytes)
+        {
+            inherited = left;
+            has_links |= bytes > 0;
+        } else {
+            entry.v.fields.retain(|pair| {
+                !pair.key.v.eq_ignore_ascii_case("crossref")
+                    && !pair.key.v.eq_ignore_ascii_case("xdata")
+            });
+            let key = entry.v.key.v;
+            out.problems.push((
+                0,
+                format!("Line {line}: {key} is shown without shared fields. Check for circular links or shorten the list of shared fields."),
+            ));
+        }
+        out.entries.push(paper);
+    }
+    if has_links {
+        match Bibliography::from_raw(raw) {
+            Ok(bib) => out.entries = bib.iter().map(entry_of).collect(),
+            Err(_) => out.problems.push((
+                0,
+                "Papers loaded without shared fields. Check the dates and links between entries."
+                    .into(),
+            )),
+        }
+    }
+    out.problems.sort_by_key(|p| p.0);
+    out
 }
 
-fn parse_each(text: &str) -> BibFile {
-    let mut out = BibFile::default();
-    let chunks = split(text);
-    // A broken `@string` is left out, or it would break each entry with its name in it.
-    let strings: Vec<StringDef> = chunks
-        .iter()
-        .filter(|c| c.kind.eq_ignore_ascii_case("string"))
-        .filter_map(|c| {
-            let raw = RawBibliography::parse(c.text).ok()?;
-            let names = raw.abbreviations.iter().map(|a| a.key.v.to_lowercase());
-            Some((names.collect(), c.text))
-        })
-        .collect();
-    let mut seen = HashSet::new();
-    let mut good = String::new();
-    let mut line = 1;
-    let mut counted = 0;
-    for c in &chunks {
-        line += text[counted..c.start].matches('\n').count();
-        counted = c.start;
-        if ["string", "comment", "preamble"]
-            .iter()
-            .any(|k| c.kind.eq_ignore_ascii_case(k))
-        {
-            if let Err(e) = RawBibliography::parse(c.text) {
-                out.problems.push((line, e.kind.to_string()));
-            }
-            continue;
-        }
-        let source = with_strings(c.text, &strings);
-        match Bibliography::parse(&source) {
-            Ok(bib) if bib.is_empty() => out.problems.push((line, "not a complete entry".into())),
-            Ok(bib) => {
-                if bib.iter().all(|e| !seen.contains(&e.key)) {
-                    good.push_str(c.text);
+fn parse_each<'a>(text: &'a str, out: &mut BibFile) -> RawBibliography<'a> {
+    let mut raw = RawBibliography {
+        entries: vec![],
+        abbreviations: vec![],
+        preamble: String::new(),
+    };
+    let (mut line, mut at) = (1, 0);
+    for c in split(text) {
+        line += text[at..c.start].matches('\n').count();
+        at = c.start;
+        match RawBibliography::parse(c.text) {
+            Ok(mut part) => {
+                for e in &mut part.entries {
+                    e.span.start += c.start;
+                    e.span.end += c.start;
                 }
-                for e in bib.iter() {
-                    if seen.insert(e.key.clone()) {
-                        out.entries.push(entry_of(e));
-                    } else {
-                        let msg = format!("{} is in the file twice", e.key);
-                        out.problems.push((line, msg));
-                    }
-                }
+                raw.entries.extend(part.entries);
+                raw.abbreviations.extend(part.abbreviations);
             }
             Err(e) => out.problems.push((line, e.kind.to_string())),
         }
     }
-    // An entry can take fields from another one, which only a parse of both can see.
-    let folded = good.to_ascii_lowercase();
-    if folded.contains("crossref") || folded.contains("xdata") {
-        let defs: String = strings.iter().map(|s| s.1).collect();
-        if let Ok(bib) = Bibliography::parse(&(defs + &good)) {
-            out.entries = bib.iter().map(entry_of).collect();
-        }
-    }
-    out
+    raw
 }
 
-/// The names that one `@string` defines, in lowercase, and its text.
-type StringDef<'a> = (Vec<String>, &'a str);
+fn expand<'a>(
+    field: &Field<'a>,
+    strings: &HashMap<&str, Field<'a>>,
+    depth: usize,
+    budget: &mut usize,
+    out: &mut Field<'a>,
+) -> bool {
+    if depth > MAX_LINKS {
+        return false;
+    }
+    for chunk in field {
+        if let RawChunk::Abbreviation(name) = chunk.v
+            && let Some(value) = strings.get(name)
+        {
+            if !expand(value, strings, depth + 1, budget, out) {
+                return false;
+            }
+        } else {
+            if depth > 0 {
+                let bytes = match chunk.v {
+                    RawChunk::Normal(s) | RawChunk::Abbreviation(s) => s.len().max(1),
+                };
+                let Some(left) = budget.checked_sub(bytes) else {
+                    return false;
+                };
+                *budget = left;
+            }
+            if out.len() == MAX_PARTS {
+                return false;
+            }
+            out.push(chunk.clone());
+        }
+    }
+    true
+}
 
-/// `entry` after the `@string` definitions that it names, directly or through another one.
-fn with_strings(entry: &str, strings: &[StringDef]) -> String {
-    let words = |s: &str| -> HashSet<String> {
-        s.split(|c: char| c.is_whitespace() || "{}(),=#\"".contains(c))
-            .map(str::to_lowercase)
-            .collect()
-    };
-    let mut need = words(entry);
-    let mut used = vec![false; strings.len()];
-    loop {
-        let mut grew = false;
-        for (i, (names, def)) in strings.iter().enumerate() {
-            if !used[i] && names.iter().any(|n| need.contains(n)) {
-                used[i] = true;
-                grew = true;
-                need.extend(words(def));
+fn check_field<'a>(
+    field: &mut Field<'a>,
+    strings: &HashMap<&str, Field<'a>>,
+    budget: &mut usize,
+    max_parts: usize,
+) -> std::result::Result<(), &'static str> {
+    if field.len() > MAX_PARTS {
+        return Err("Use fewer pieces of text");
+    }
+    if field
+        .iter()
+        .any(|c| matches!(c.v, RawChunk::Abbreviation(_)))
+    {
+        let mut chunks = Vec::new();
+        if !expand(field, strings, 0, budget, &mut chunks) {
+            return Err("Check for circular @string references or shorten the repeated text");
+        }
+        *field = chunks;
+    }
+    let mut parts = field.len();
+    for chunk in field.iter() {
+        let RawChunk::Normal(text) = chunk.v else {
+            continue;
+        };
+        let mut depth = 0usize;
+        let mut bytes = text.bytes();
+        while let Some(byte) = bytes.next() {
+            match byte {
+                b'\\' => {
+                    bytes.next();
+                    continue;
+                }
+                b'{' => {
+                    depth += 1;
+                    if depth > 64 {
+                        return Err("Use at most 64 levels of braces");
+                    }
+                }
+                b'}' => depth = depth.saturating_sub(1),
+                b'$' => (),
+                _ => continue,
+            }
+            parts += 1;
+            if parts > max_parts {
+                return Err("Use fewer braces or math symbols");
             }
         }
-        if !grew {
-            break;
+    }
+    Ok(())
+}
+
+fn check_entry<'a>(
+    entry: &mut Spanned<RawEntry<'a>>,
+    strings: &HashMap<&str, Field<'a>>,
+    budget: &mut usize,
+    omitted: &mut Vec<String>,
+) -> std::result::Result<Entry, String> {
+    let mut failure = None;
+    entry.v.fields.retain_mut(|pair| {
+        let name = pair.key.v.to_ascii_lowercase();
+        let people = matches!(
+            name.as_str(),
+            "author" | "editor" | "editora" | "editorb" | "editorc"
+        );
+        let max_parts = if people || name == "annote" {
+            8192
+        } else {
+            MAX_PARTS
+        };
+        match check_field(&mut pair.value.v, strings, budget, max_parts) {
+            Ok(()) => true,
+            Err(why) => {
+                if people
+                    || matches!(
+                        name.as_str(),
+                        "title"
+                            | "year"
+                            | "date"
+                            | "journaltitle"
+                            | "journal"
+                            | "booktitle"
+                            | "eventtitle"
+                            | "publisher"
+                            | "institution"
+                            | "school"
+                            | "doi"
+                            | "file"
+                            | "editortype"
+                            | "editoratype"
+                            | "editorbtype"
+                            | "editorctype"
+                    )
+                {
+                    failure = Some(format!("{why} in `{name}`."));
+                } else if matches!(name.as_str(), "crossref" | "xdata" | "ids") {
+                    omitted.push(name);
+                }
+                false
+            }
+        }
+    });
+    if let Some(why) = failure {
+        return Err(why);
+    }
+    // Decode the exact keys as biblatex does, without following them yet.
+    let mut probe = entry.clone();
+    for pair in &mut probe.v.fields {
+        if pair.key.v.eq_ignore_ascii_case("crossref") {
+            pair.key.v = "\0crossref";
+        } else if pair.key.v.eq_ignore_ascii_case("xdata") {
+            pair.key.v = "\0xdata";
         }
     }
-    let mut out = String::new();
-    for (i, (_, def)) in strings.iter().enumerate() {
-        if used[i] {
-            out.push_str(def);
-            out.push('\n');
+    let bib = Bibliography::from_raw(RawBibliography {
+        entries: vec![probe],
+        abbreviations: vec![],
+        preamble: String::new(),
+    })
+    .map_err(|e| e.kind.to_string())?;
+    bib.into_iter()
+        .next()
+        .ok_or_else(|| "not a complete entry".into())
+}
+
+fn link_cost(
+    i: usize,
+    keys: &HashMap<String, usize>,
+    refs: &[(usize, Vec<String>)],
+    visits: &mut usize,
+    depth: usize,
+) -> Option<usize> {
+    if depth > MAX_LINKS {
+        return None;
+    }
+    let mut bytes = 0;
+    for name in &refs[i].1 {
+        *visits = visits.checked_sub(1)?;
+        if let Some(&j) = keys.get(name) {
+            bytes += link_cost(j, keys, refs, visits, depth + 1)? + refs[j].0;
+            if bytes > MAX_EXPANSION {
+                return None;
+            }
         }
     }
-    out + entry
+    Some(bytes)
 }
 
 struct Chunk<'a> {
-    kind: &'a str,
     start: usize,
     text: &'a str,
 }
@@ -174,16 +402,15 @@ fn split(text: &str) -> Vec<Chunk<'_>> {
         // Text in a field, such as `{A} @cite{x}`, has no comma after the key.
         let end = body.find([',', '{', '}', '=', '\n']);
         if word > 0 && (starts_line || end.is_some_and(|i| body[i..].starts_with(','))) {
-            heads.push((at, &rest[..word]));
+            heads.push(at);
         }
     }
     heads
         .iter()
         .enumerate()
-        .map(|(i, &(start, kind))| Chunk {
-            kind,
+        .map(|(i, &start)| Chunk {
             start,
-            text: &text[start..heads.get(i + 1).map_or(text.len(), |h| h.0)],
+            text: &text[start..heads.get(i + 1).copied().unwrap_or(text.len())],
         })
         .collect()
 }
@@ -435,6 +662,285 @@ mod tests {
 
     fn keys(b: &BibFile) -> Vec<&str> {
         b.entries.iter().map(|e| e.paper.key.as_str()).collect()
+    }
+
+    #[test]
+    fn adjacent_cites_stay_in_the_field_when_another_entry_is_broken() {
+        let b = parse(
+            "@book{broken,title=}\n@book{a,title={T},note={see {A} @cite{x} @cite{y}},year={2020}}",
+        );
+        assert_eq!(keys(&b), ["a"]);
+        assert_eq!(b.entries[0].paper.year, "2020");
+        assert_eq!(b.problems.len(), 1);
+    }
+
+    #[test]
+    fn a_key_without_a_comma_is_reported() {
+        assert!(Bibliography::parse("@book{b}").is_err());
+        let b = parse("@book{b}\n@book{good,title={Good}}");
+        assert_eq!(keys(&b), ["good"]);
+        assert_eq!(b.problems.len(), 1);
+    }
+
+    #[test]
+    fn shared_text_limit_keeps_the_papers_without_the_shared_fields() {
+        let mut file = format!(
+            "@proceedings{{p,year=2024,abstract={{{}}}}}\n",
+            "x".repeat(2048)
+        );
+        for i in 0..40000 {
+            file.push_str(&format!(
+                "@inproceedings{{paper{i},title={{Local}},crossref={{p}}}}\n"
+            ));
+        }
+        let b = parse(&file);
+        assert_eq!(b.entries.len(), 40001);
+        assert_eq!(b.entries[1].paper.year, "2024");
+        let last = &b.entries.last().unwrap().paper;
+        assert_eq!(last.title, "Local");
+        assert!(last.year.is_empty());
+        assert!(b.problems.iter().any(|(line, why)| *line == 0
+            && why.contains("paper39999")
+            && why.contains("without shared fields")));
+    }
+
+    #[test]
+    fn oversized_links_and_ids_warn_without_discarding_the_paper() {
+        for field in ["CrossRef", "XData", "ids"] {
+            let b = parse(&format!(
+                "@book{{a,title={{Good}},{field}={{{}}}}}",
+                "{x}".repeat(3000)
+            ));
+            assert_eq!(keys(&b), ["a"]);
+            assert_eq!(b.problems.len(), 1);
+            assert_eq!(b.problems[0].0, 0);
+            assert!(b.problems[0].1.contains(&field.to_ascii_lowercase()));
+        }
+    }
+
+    #[test]
+    fn failed_expansions_use_the_entry_and_file_allowances() {
+        let prefix = format!("@string{{big={{{}}}}}\n", "x".repeat(900000));
+        let b = parse(&format!("{prefix}@book{{a,annote=big # big, title=big}}"));
+        assert!(b.entries.is_empty());
+        let b = parse(&format!(
+            "{prefix}{}@book{{last,title=big}}\n@book{{good,title={{Local}}}}",
+            "@book{a,title=big # big}\n".repeat(75)
+        ));
+        assert_eq!(keys(&b), ["good"]);
+    }
+
+    #[test]
+    fn fifty_thousand_papers_can_share_one_parent() {
+        let mut file = String::from("@proceedings{p,year=2024}\n");
+        for i in 0..50000 {
+            file.push_str(&format!("@inproceedings{{paper{i},crossref={{p}}}}\n"));
+        }
+        let b = parse(&file);
+        assert!(b.problems.is_empty());
+        assert_eq!(b.entries.len(), 50001);
+        assert_eq!(b.entries.last().unwrap().paper.year, "2024");
+    }
+
+    #[test]
+    fn missing_references_count_towards_both_limits() {
+        let file = format!(
+            "@book{{bad,xdata={{{}last}}}}\n@book{{good,title={{Hi}}}}",
+            "missing,".repeat(4096)
+        );
+        let b = parse(&file);
+        assert_eq!(keys(&b), ["bad", "good"]);
+        assert!(
+            b.problems[0]
+                .1
+                .contains("bad is shown without shared fields")
+        );
+        let mut file = String::from("@xdata{x,xdata={");
+        file.push_str(&"n,".repeat(2047));
+        file.push_str("z}}\n");
+        for i in 0..1100 {
+            file.push_str(&format!("@book{{p{i},crossref={{x}}}}\n"));
+        }
+        file.push_str("@book{last,title={Good}}");
+        let b = parse(&file);
+        assert!(keys(&b).contains(&"p100"));
+        assert!(keys(&b).contains(&"p1099"));
+        assert!(
+            b.problems
+                .iter()
+                .any(|(_, why)| why.contains("p1099 is shown without shared fields"))
+        );
+        assert!(
+            !b.problems
+                .iter()
+                .any(|(_, why)| why.contains("p100 is shown"))
+        );
+        assert!(keys(&b).contains(&"last"));
+    }
+
+    #[test]
+    fn keeping_other_ids_preserves_punctuation() {
+        let b = parse(
+            "@book{a, ids={b, smith~2020, x--y, a^b},year=1998}\n@book{b,title={B}}\n@book{c,crossref={smith~2020}}\n@book{d,crossref={x--y}}\n@book{e,crossref={a^b}}",
+        );
+        assert_eq!(keys(&b), ["a", "b", "c", "d", "e"]);
+        for entry in &b.entries[2..] {
+            assert_eq!(entry.paper.year, "1998", "{}", entry.paper.key);
+        }
+    }
+
+    #[test]
+    fn long_notes_do_not_hide_a_paper_and_errors_name_the_field() {
+        let b = parse(&format!(
+            "@book{{kept,title={{Good}},annote={{{}}}}}\n@book{{lost,title={{{}}}}}",
+            "{x}".repeat(20000),
+            "{x}".repeat(20000)
+        ));
+        assert_eq!(keys(&b), ["kept"]);
+        assert_eq!(b.entries[0].paper.title, "Good");
+        assert!(b.problems.iter().any(|(_, m)| m.contains("in `title`")));
+    }
+
+    #[test]
+    fn a_long_author_list_keeps_its_accents() {
+        let authors = vec!["Garc{\\'i}a, Ana"; 3000].join(" and ");
+        let file = format!("@article{{large,author={{{authors}}}}}");
+        let b = parse(&file);
+        assert_eq!(b.entries[0].paper.authors.len(), 3000);
+        assert_eq!(b.entries[0].paper.authors[0], "Ana García");
+    }
+
+    #[test]
+    fn latex_depth_stops_at_64_but_escaped_braces_are_text() {
+        for depth in [65, 10000] {
+            let b = parse(&format!(
+                "@book{{bad,title={{{}x{}}}}}\n@book{{ok,title=\"{}{}\"}}",
+                "\\a{".repeat(depth),
+                "}".repeat(depth),
+                "\\{".repeat(100),
+                "\\}".repeat(100)
+            ));
+            assert_eq!(keys(&b), ["ok"]);
+            assert!(b.problems[0].1.contains("64"));
+        }
+    }
+
+    #[test]
+    fn a_field_limits_groups_and_math_but_keeps_normal_abstracts() {
+        for mark in ["{a}", "$x$"] {
+            let b = parse(&format!(
+                "@book{{bad,title={{{}}}}}\n@book{{ok,title={{{}}}}}",
+                mark.repeat(2500),
+                mark.repeat(500)
+            ));
+            assert_eq!(keys(&b), ["ok"]);
+        }
+    }
+
+    #[test]
+    fn a_large_export_can_use_the_same_venue_for_each_entry() {
+        let mut file = format!(
+            "@string{{venue = {{{}}}}}\n",
+            "Annual Conference on Data Science ".repeat(3)
+        );
+        for i in 0..11000 {
+            file.push_str(&format!("@article{{paper{i},journal=venue}}\n"));
+        }
+        let b = parse(&file);
+        assert_eq!(b.entries.len(), 11000);
+        assert!(b.problems.is_empty());
+    }
+
+    #[test]
+    fn repeated_xdata_links_count_each_visit() {
+        let mut file = String::from("@xdata{x0,year={1994}}\n");
+        for i in 1..=15 {
+            let j = i - 1;
+            file.push_str(&format!("@xdata{{x{i},xdata={{x{j},x{j}}}}}\n"));
+        }
+        let b = parse(&file);
+        assert!(keys(&b).contains(&"x1"));
+        assert!(keys(&b).contains(&"x13"));
+        assert!(
+            b.problems
+                .iter()
+                .any(|(_, why)| why.contains("x13 is shown without shared fields"))
+        );
+    }
+
+    #[test]
+    fn a_real_key_wins_over_an_alternate_id() {
+        let b = parse(
+            "@book{a,ids={b,old},year=1997}\n@book{b,ids={a,old},year=1998}\n@book{c,crossref={b}}\n@book{d,crossref={old}}",
+        );
+        assert_eq!(keys(&b), ["a", "b", "c", "d"]);
+        assert!(b.problems.is_empty());
+        assert_eq!(b.entries[2].paper.year, "1998");
+        assert_eq!(b.entries[3].paper.year, "1997");
+    }
+
+    #[test]
+    fn a_bad_inherited_date_keeps_the_other_papers() {
+        let b = parse(
+            "@book{parent, year={invalid}}\n@book{child, crossref={parent}}\n@book{ok, title={Good}}",
+        );
+        assert!(keys(&b).contains(&"ok"));
+        assert!(!b.problems.is_empty());
+        assert!(b.problems[0].1.contains("Check"), "{:?}", b.problems);
+    }
+
+    #[test]
+    fn shared_fields_count_the_bytes_of_each_copy() {
+        let text = format!(
+            "@xdata{{big, year={{2024}}, note={{{}}}}}\n@book{{lost, xdata={{big,big,big}}}}\n@book{{ok, xdata={{big}}}}",
+            "x".repeat(400000)
+        );
+        let b = parse(&text);
+        assert_eq!(keys(&b), ["big", "lost", "ok"]);
+        assert!(
+            b.problems[0]
+                .1
+                .contains("Line 2: lost is shown without shared fields")
+        );
+        assert!(b.entries[1].paper.year.is_empty());
+        assert_eq!(b.entries[2].paper.year, "2024");
+    }
+
+    #[test]
+    fn unsafe_references_keep_papers_with_readable_local_fields() {
+        let mut strings = String::from("@string{s0 = {0123456789}}\n");
+        for i in 1..=17 {
+            let prev = i - 1;
+            strings.push_str(&format!("@string{{s{i} = s{prev} # s{prev}}}\n"));
+        }
+        for bad in [
+            format!("{strings}@book{{lost, title=s17}}"),
+            "@string{a = b, b = a}\n@book{lost, title=a}".into(),
+            "@book{lost, crossref={lost}}".into(),
+            "@book{lost, xdata={other}}\n@xdata{other, crossref={lost}}".into(),
+            "@string{k = {lo} # {st}}\n@book{lost, CrossRef=k}".into(),
+            "@book{lost, ids={alt}, xdata={ok,alt}}".into(),
+        ] {
+            for extra in ["", "@book{cut, title = }\n"] {
+                let b = parse(&format!("{extra}{bad}\n@book{{ok, title={{Book}}}}"));
+                let expected = if bad.contains("title=") {
+                    vec!["ok"]
+                } else if bad.contains("@xdata{other") {
+                    vec!["lost", "other", "ok"]
+                } else {
+                    vec!["lost", "ok"]
+                };
+                assert_eq!(keys(&b), expected, "{bad}");
+                if !bad.contains("title=") {
+                    assert!(b.problems.iter().any(|(line, why)| *line == 0
+                        && why.contains("lost is shown without shared fields")));
+                }
+                assert!(
+                    b.problems.iter().any(|(_, why)| why.contains("lost")),
+                    "{bad}"
+                );
+            }
+        }
     }
 
     #[test]

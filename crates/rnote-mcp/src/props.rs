@@ -69,7 +69,7 @@ pub(super) fn edit_property(
         return apply_status(text, st, &local_today());
     }
     let path = [PropStep::Key(key.to_string())];
-    let tree = rnote_core::parse_front_matter_tree(text);
+    let tree = rnote_core::try_front_matter_tree(text).map_err(bad)?;
     let current = tree.iter().find(|(k, _)| k == key).map(|(_, n)| n);
     let Some(value) = value.filter(|v| !v.is_null()) else {
         if current.is_none() {
@@ -86,12 +86,24 @@ pub(super) fn edit_property(
     if current == Some(&node) {
         return Ok(None);
     }
-    let new = rnote_core::set_prop_at(text, &path, node);
+    let new = node.try_set_at(text, &path).map_err(bad)?;
     if new == text {
         Err(bad(
             "the property could not be set: the key is not valid or the front matter cannot be edited",
         ))
     } else {
         Ok(Some(new))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn property_removal_reports_unreadable_properties_even_for_a_missing_key() {
+        let text = format!("---\na: {}\n---\nBody", "x".repeat(256 * 1024));
+        let why = edit_property(&text, "b", None).unwrap_err();
+        assert!(why.contains("256 KB"));
     }
 }

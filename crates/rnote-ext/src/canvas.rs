@@ -18,7 +18,7 @@ use rquickjs::{
     Array, AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, Exception, Function,
     Module, Object, Promise, TypedArray, Value,
 };
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::host::ExtHost;
 use crate::runtime::{
@@ -39,6 +39,8 @@ const SCOPE: &str = "canvas, state, bar, rect, line, dot, text, rule, partition,
 
 /// How long a script runs before it gives way. The wait for a note or the network is free.
 const TURN: Duration = Duration::from_secs(2);
+const QUEUE_WAIT: Duration = Duration::from_secs(10);
+static RUNS: AtomicU64 = AtomicU64::new(1);
 static DRAWS: AtomicU32 = AtomicU32::new(1);
 const MAX_PLOT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_PLOT_NUMBERS: usize = MAX_PLOT_BYTES / 8;
@@ -48,7 +50,11 @@ const SETTLE: Duration = Duration::from_millis(500);
 
 enum Command {
     Draw(DrawAsk, oneshot::Sender<Drawing>),
-    Run { block: u64, source: String },
+    Run {
+        block: u64,
+        run: u64,
+        source: String,
+    },
     Stop(u64),
     Show(u64, bool),
     Click(u64, PlotSpot),
@@ -60,6 +66,7 @@ enum Command {
 #[derive(Debug, Clone)]
 pub struct CanvasRuntime {
     send: mpsc::UnboundedSender<Command>,
+    live: watch::Sender<HashMap<u64, u64>>,
 }
 
 impl CanvasRuntime {
@@ -68,14 +75,17 @@ impl CanvasRuntime {
     pub fn start(
         host: Arc<dyn ExtHost>,
         files: Option<Arc<ModuleFiles>>,
-        events: mpsc::UnboundedSender<CanvasEvent>,
+        events: mpsc::Sender<CanvasEvent>,
     ) -> Result<Self, ExtError> {
         let (send, commands) = mpsc::unbounded_channel();
         let tokio = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| ExtError::Io(e.to_string()))?;
+        let (live, mut active) = watch::channel(HashMap::new());
         let worker = Worker {
+            live: active.clone(),
+            running: Arc::default(),
             host,
             files,
             events,
@@ -85,9 +95,20 @@ impl CanvasRuntime {
         std::thread::Builder::new()
             .name("rnote-canvas".into())
             .stack_size(4 * 1024 * 1024)
-            .spawn(move || tokio.block_on(worker.run(commands)))
+            .spawn(move || {
+                tokio.block_on(async move {
+                    let mut run = std::pin::pin!(worker.run(commands));
+                    tokio::select! {
+                        _ = &mut run => (),
+                        _ = active.wait_for(|_| false) => {
+                            // Let the reader drain pending answers, even after the last handle drops.
+                            let _ = tokio::time::timeout(Duration::from_millis(250), run).await;
+                        }
+                    }
+                })
+            })
             .map_err(|e| ExtError::Io(e.to_string()))?;
-        Ok(Self { send })
+        Ok(Self { send, live })
     }
 
     fn tell(&self, command: Command) {
@@ -97,11 +118,18 @@ impl CanvasRuntime {
 
     /// Runs `source` as the block `block`, in place of what the block ran before.
     pub fn run(&self, block: u64, source: String) {
-        self.tell(Command::Run { block, source });
+        let run = RUNS.fetch_add(1, Ordering::Relaxed);
+        self.live.send_modify(|blocks| {
+            blocks.insert(block, run);
+            self.tell(Command::Run { block, run, source });
+        });
     }
 
     pub fn stop(&self, block: u64) {
-        self.tell(Command::Stop(block));
+        self.live.send_modify(|blocks| {
+            blocks.remove(&block);
+            self.tell(Command::Stop(block));
+        });
     }
 
     /// A block out of view draws nothing, and its timers wait.
@@ -141,9 +169,11 @@ struct Block {
 }
 
 struct Worker {
+    running: Arc<Mutex<HashMap<u64, u64>>>,
+    live: watch::Receiver<HashMap<u64, u64>>,
     host: Arc<dyn ExtHost>,
     files: Option<Arc<ModuleFiles>>,
-    events: mpsc::UnboundedSender<CanvasEvent>,
+    events: mpsc::Sender<CanvasEvent>,
     blocks: BTreeMap<u64, Block>,
     engine: Option<Engine>,
 }
@@ -177,13 +207,40 @@ impl Worker {
         }
     }
 
-    fn send(&self, event: CanvasEvent) {
-        let _ = self.events.send(event);
+    async fn send(&self, block: u64, event: CanvasEvent) {
+        if block == 0 {
+            let _ = self.events.send(event).await;
+            return;
+        }
+        let Some(run) = self.running.lock().unwrap().get(&block).copied() else {
+            return;
+        };
+        let mut live = self.live.clone();
+        let mut reserve = std::pin::pin!(self.events.reserve());
+        let permit = tokio::select! {
+            biased;
+            stopped = live.wait_for(|blocks| blocks.get(&block) != Some(&run)) => {
+                if stopped.is_ok() { return; }
+                drop(stopped);
+                reserve.await
+            }
+            permit = &mut reserve => permit,
+        };
+        let active = self.live.borrow();
+        if let Ok(permit) = permit
+            && active.get(&block) == Some(&run)
+        {
+            permit.send(event);
+        }
     }
 
     async fn on_command(&mut self, command: Command) {
         match command {
-            Command::Run { block, source } => {
+            Command::Run { block, run, source } => {
+                if self.live.borrow().get(&block) != Some(&run) {
+                    return;
+                }
+                self.running.lock().unwrap().insert(block, run);
                 let shown = self.blocks.get(&block).is_none_or(|b| b.shown);
                 let entry = Block {
                     source,
@@ -195,9 +252,10 @@ impl Worker {
                 self.start(block).await;
             }
             Command::Stop(block) => {
+                self.running.lock().unwrap().remove(&block);
                 self.blocks.remove(&block);
                 let stop = |f: Function| f.call::<_, ()>((block as f64,));
-                self.call(block, "stop", stop).await;
+                self.call(0, "stop", stop).await;
             }
             Command::Show(block, shown) => {
                 if let Some(b) = self.blocks.get_mut(&block) {
@@ -214,7 +272,8 @@ impl Worker {
                 let args = (block as f64, spot.seq, spot.mark, spot.row);
                 let tip = |f: Function| f.call::<_, Option<String>>(args);
                 let text = self.call(block, "tip", tip).await.flatten();
-                self.send(CanvasEvent::Tip { block, spot, text });
+                self.send(block, CanvasEvent::Tip { block, spot, text })
+                    .await;
             }
             Command::Draw(ask, answer) => {
                 let block = ask.block;
@@ -242,19 +301,33 @@ impl Worker {
         f: impl for<'js> FnOnce(Function<'js>) -> rquickjs::Result<T> + Send,
     ) -> Option<T> {
         let engine = self.engine.as_ref()?;
+        engine.watch.enter(block);
         let result = engine
             .with(move |ctx| {
                 let run = || f(api(ctx)?.get(name)?);
                 run().catch(ctx).map_err(|e| describe(e, block))
             })
             .await;
+        self.end_turn(block, result).await
+    }
+
+    /// Runs what the turn of `block` left and sends its error.
+    async fn end_turn<T>(&self, block: u64, result: Result<T, String>) -> Option<T> {
+        let engine = self.engine.as_ref()?;
+        let watch = &engine.watch;
+        // A job of another block takes the blame from here on.
+        if let Err(message) = &result {
+            watch.look(message);
+            watch.entered.store(false, Ordering::Relaxed);
+        }
         engine.jobs().await;
+        watch.entered.store(false, Ordering::Relaxed);
         match result {
             Ok(v) => Some(v),
             Err(message) => {
-                engine.watch.look(&message);
-                if engine.watch.fault() == Fault::None {
-                    self.send(CanvasEvent::Error { block, message });
+                if watch.fault() == Fault::None && self.live.has_changed().is_ok() {
+                    self.send(block, CanvasEvent::Error { block, message })
+                        .await;
                 }
                 None
             }
@@ -268,29 +341,28 @@ impl Worker {
         let (source, shown) = (b.source.clone(), b.shown);
         if source.len() > MAX_SOURCE_BYTES {
             let message = format!("the block is over {MAX_SOURCE_BYTES} bytes");
-            return self.send(CanvasEvent::Error { block, message });
+            return self
+                .send(block, CanvasEvent::Error { block, message })
+                .await;
         }
         if self.engine.is_none() {
             match Engine::new(self).await {
                 Ok(engine) => self.engine = Some(engine),
                 Err(e) => {
                     let message = e.to_string();
-                    return self.send(CanvasEvent::Error { block, message });
+                    return self
+                        .send(block, CanvasEvent::Error { block, message })
+                        .await;
                 }
             }
         }
         let engine = self.engine.as_ref().expect("made above");
+        engine.watch.enter(block);
         let code = wrap(&source);
         let result = engine
             .with(move |ctx| start_block(ctx, block, shown, code))
             .await;
-        engine.jobs().await;
-        if let Err(message) = result {
-            engine.watch.look(&message);
-            if engine.watch.fault() == Fault::None {
-                self.send(CanvasEvent::Error { block, message });
-            }
-        }
+        self.end_turn(block, result).await;
     }
 
     /// Starts the runtime again after a script used all the time or memory. That block waits
@@ -314,17 +386,21 @@ impl Worker {
                         format!("the script needs more than {mb} MB. Edit it to run it again")
                     }
                 };
-                self.send(CanvasEvent::Error {
-                    block: guilty,
-                    message,
-                });
+                self.send(
+                    guilty,
+                    CanvasEvent::Error {
+                        block: guilty,
+                        message,
+                    },
+                )
+                .await;
             }
         }
         let blocks: Vec<u64> = self.blocks.keys().copied().collect();
         for block in blocks {
             self.start(block).await;
             let engine = self.engine.as_ref();
-            if engine.is_none_or(|e| e.watch.fault() != Fault::None) {
+            if engine.is_some_and(|e| e.watch.fault() != Fault::None) {
                 return;
             }
         }
@@ -530,31 +606,47 @@ enum Fault {
 
 /// Watches the turns of the runtime and knows which block runs.
 struct Watch {
+    running: Arc<Mutex<HashMap<u64, u64>>>,
+    live: watch::Receiver<HashMap<u64, u64>>,
+    waiting: AtomicU64,
     start: Instant,
     /// The ms at which the turn began, plus one. 0 when no script runs.
     began: AtomicU64,
+    /// The block that ran last, which gets the blame.
     block: AtomicU64,
+    /// Whether that block ran in this turn, so its stop ends the turn.
+    entered: AtomicBool,
     fault: AtomicU8,
     wake: Notify,
 }
 
 impl Watch {
-    fn new() -> Self {
+    fn new(worker: &Worker) -> Self {
         Self {
+            running: worker.running.clone(),
+            live: worker.live.clone(),
+            waiting: AtomicU64::new(0),
             start: Instant::now(),
             began: AtomicU64::new(0),
             block: AtomicU64::new(0),
+            entered: AtomicBool::new(false),
             fault: AtomicU8::new(Fault::None as u8),
             wake: Notify::new(),
         }
     }
 
     fn now(&self) -> u64 {
-        self.start.elapsed().as_millis() as u64 + 1
+        let waited = Duration::from_nanos(self.waiting.load(Ordering::Relaxed));
+        self.start.elapsed().saturating_sub(waited).as_millis() as u64 + 1
     }
 
     fn block(&self) -> u64 {
         self.block.load(Ordering::Relaxed)
+    }
+
+    fn enter(&self, block: u64) {
+        self.block.store(block, Ordering::Relaxed);
+        self.entered.store(true, Ordering::Relaxed);
     }
 
     fn fault(&self) -> Fault {
@@ -582,6 +674,18 @@ impl Watch {
     /// True when the script that runs now must end.
     fn is_over(&self) -> bool {
         let began = self.began.load(Ordering::Relaxed);
+        if self.live.has_changed().is_err() || self.fault() == Fault::Slow {
+            return true;
+        }
+        // A stopped block has no run left, so its cleanup may go on.
+        let block = self.block();
+        let run = self.running.lock().unwrap().get(&block).copied();
+        if self.entered.load(Ordering::Relaxed)
+            && run.is_some()
+            && self.live.borrow().get(&block).copied() != run
+        {
+            return true;
+        }
         let over = began != 0 && self.now() - began >= TURN.as_millis() as u64;
         if over {
             self.set_fault(Fault::Slow);
@@ -607,8 +711,8 @@ impl Wake for Again {
 struct Turn<F> {
     inner: Pin<Box<F>>,
     watch: Arc<Watch>,
-    /// Where the turn began when its last poll left jobs that can run at once.
-    carried: Option<u64>,
+    /// Start time and queue wait when the last poll left jobs that can run at once.
+    carried: Option<(u64, u64)>,
 }
 
 impl<F> Turn<F> {
@@ -625,7 +729,8 @@ impl<F: Future> Future for Turn<F> {
     type Output = F::Output;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<F::Output> {
-        let began = self.carried.unwrap_or_else(|| self.watch.now());
+        let (began, waited) = self.carried.unwrap_or_else(|| (self.watch.now(), 0));
+        self.watch.waiting.store(waited, Ordering::Relaxed);
         self.watch.began.store(began, Ordering::Relaxed);
         let again = Arc::new(Again {
             waker: cx.waker().clone(),
@@ -635,7 +740,11 @@ impl<F: Future> Future for Turn<F> {
         let out = self.inner.as_mut().poll(&mut Context::from_waker(&waker));
         self.watch.began.store(0, Ordering::Relaxed);
         let more = out.is_pending() && again.asked.load(Ordering::Relaxed);
-        self.carried = more.then_some(began);
+        let waited = self.watch.waiting.swap(0, Ordering::Relaxed);
+        self.carried = more.then_some((began, waited));
+        if out.is_pending() && !more {
+            self.watch.entered.store(false, Ordering::Relaxed);
+        }
         out
     }
 }
@@ -660,7 +769,7 @@ impl Engine {
         let runtime = AsyncRuntime::new().map_err(js)?;
         runtime.set_memory_limit(JS_MEMORY_LIMIT).await;
         runtime.set_max_stack_size(JS_STACK_LIMIT).await;
-        let watch = Arc::new(Watch::new());
+        let watch = Arc::new(Watch::new(worker));
         let over = watch.clone();
         let handler = Box::new(move || over.is_over());
         runtime.set_interrupt_handler(Some(handler)).await;
@@ -753,10 +862,69 @@ impl Engine {
     }
 }
 
+// Only the canvas thread waits here. Its receiver runs on the server's runtime.
+fn send_event(watch: &Watch, events: &mpsc::Sender<CanvasEvent>, block: u64, event: CanvasEvent) {
+    let Some(run) = watch.running.lock().unwrap().get(&block).copied() else {
+        return;
+    };
+    let deliver = |permit: mpsc::Permit<'_, CanvasEvent>| {
+        let live = watch.live.borrow();
+        if live.get(&block) == Some(&run) && watch.live.has_changed().is_ok() {
+            permit.send(event);
+        }
+    };
+    if watch.fault() != Fault::None {
+        return;
+    }
+    match events.try_reserve() {
+        Ok(permit) => return deliver(permit),
+        Err(mpsc::error::TrySendError::Closed(_)) => return,
+        Err(mpsc::error::TrySendError::Full(_)) => (),
+    }
+    struct Resume(std::thread::Thread);
+    impl Wake for Resume {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(Arc::new(Resume(std::thread::current())));
+    let left =
+        QUEUE_WAIT.saturating_sub(Duration::from_nanos(watch.waiting.load(Ordering::Relaxed)));
+    let start = Instant::now();
+    let mut live = watch.live.clone();
+    // A synchronous JS callback must not wait for the same scheduler to renew its budget.
+    let mut send = std::pin::pin!(tokio::task::unconstrained(async {
+        tokio::select! {
+            biased;
+            _ = live.wait_for(|blocks| blocks.get(&block) != Some(&run)) => (),
+            permit = events.reserve() => {
+                if let Ok(permit) = permit {
+                    deliver(permit);
+                }
+            },
+        }
+    }));
+    while send
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending()
+    {
+        let remaining = left.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            watch.set_fault(Fault::Slow);
+            break;
+        }
+        std::thread::park_timeout(remaining);
+    }
+    watch
+        .waiting
+        .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+}
+
 fn install_canvas<'js>(
     ctx: &Ctx<'js>,
     watch: Arc<Watch>,
-    events: mpsc::UnboundedSender<CanvasEvent>,
+    events: mpsc::Sender<CanvasEvent>,
 ) -> rquickjs::Result<()> {
     let native = Object::new(ctx.clone())?;
     native.set("maxMarks", MAX_PLOT_MARKS)?;
@@ -765,21 +933,23 @@ fn install_canvas<'js>(
     let next = || DRAWS.fetch_add(1, Ordering::Relaxed);
     native.set("nextDraw", Function::new(ctx.clone(), next)?)?;
     let enter = watch.clone();
-    let on_enter = move |block: f64| enter.block.store(block as u64, Ordering::Relaxed);
+    let on_enter = move |block: f64| enter.enter(block as u64);
     native.set("enter", Function::new(ctx.clone(), on_enter)?)?;
     let send = events.clone();
+    let quiet = watch.clone();
     let on_quiet = move |block: f64| {
         let block = block as u64;
-        let _ = send.send(CanvasEvent::Quiet { block });
+        send_event(&quiet, &send, block, CanvasEvent::Quiet { block });
     };
     native.set("quiet", Function::new(ctx.clone(), on_quiet)?)?;
     let send = events.clone();
+    let error = watch.clone();
     let on_error = move |block: f64, message: String, stack: String| {
-        watch.look(&message);
-        if watch.fault() == Fault::None {
+        error.look(&message);
+        if error.fault() == Fault::None {
             let block = block as u64;
             let message = locate(&message, &stack, block);
-            let _ = send.send(CanvasEvent::Error { block, message });
+            send_event(&error, &send, block, CanvasEvent::Error { block, message });
         }
     };
     native.set("error", Function::new(ctx.clone(), on_error)?)?;
@@ -788,11 +958,16 @@ fn install_canvas<'js>(
             ReadError::Js(e) => e,
             ReadError::Plot(text) => Exception::throw_type(&ctx, &text),
         })?;
-        let _ = events.send(CanvasEvent::Plot {
-            block: block as u64,
-            seq,
-            plot,
-        });
+        send_event(
+            &watch,
+            &events,
+            block as u64,
+            CanvasEvent::Plot {
+                block: block as u64,
+                seq,
+                plot,
+            },
+        );
         Ok::<_, rquickjs::Error>(())
     };
     native.set("plot", Function::new(ctx.clone(), on_plot)?)?;
@@ -802,10 +977,19 @@ fn install_canvas<'js>(
 /// The function `tree(paths, values)`, which gives a function from a view to its boxes.
 pub(crate) fn make_tree<'js>(
     ctx: Ctx<'js>,
-    paths: Vec<String>,
-    values: Vec<f64>,
+    paths: Array<'js>,
+    values: Array<'js>,
 ) -> rquickjs::Result<Function<'js>> {
-    let tree = Tree::new(paths.iter().map(String::as_str).zip(values));
+    let paths = read_texts(&paths)?;
+    if values.len() > MAX_PLOT_NUMBERS {
+        return Err(Exception::throw_range(&ctx, "the tree has too many values"));
+    }
+    let values = values
+        .iter::<f64>()
+        .take(paths.len())
+        .collect::<rquickjs::Result<Vec<_>>>()?;
+    let tree = Tree::try_new(paths.iter().map(String::as_str).zip(values), MAX_PLOT_BYTES)
+        .ok_or_else(|| Exception::throw_range(&ctx, "the tree has too much text"))?;
     Function::new(ctx, move |ctx: Ctx<'js>, from: f64, to: f64| {
         let boxes = Array::new(ctx.clone())?;
         for (i, b) in tree.boxes([from, to]).enumerate() {
@@ -962,4 +1146,64 @@ fn read_column(
 
 fn gone() -> ReadError {
     ReadError::Plot("a column is gone".into())
+}
+
+#[tokio::test]
+async fn a_stop_ends_only_a_turn_of_its_own_block() {
+    let (events, _rx) = mpsc::channel(1);
+    let (stops, live) = watch::channel(HashMap::from([(1, 1), (2, 2)]));
+    let running = Arc::new(Mutex::new(live.borrow().clone()));
+    let worker = Worker {
+        running: running.clone(),
+        host: Arc::new(crate::NoopHost),
+        live,
+        events,
+        files: None,
+        blocks: BTreeMap::new(),
+        engine: None,
+    };
+    let watch = Arc::new(Watch::new(&worker));
+    watch.enter(1);
+    let mut idle = std::pin::pin!(Turn::new(std::future::pending::<()>(), &watch));
+    assert!(
+        idle.as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    stops.send_modify(|live| {
+        live.insert(1, 3);
+    });
+    assert!(!watch.is_over());
+    watch.enter(1);
+    assert!(watch.is_over());
+    running.lock().unwrap().remove(&1);
+    assert!(!watch.is_over());
+}
+
+#[tokio::test]
+async fn reader_errors_wait_for_room_without_a_live_block() {
+    let (events, mut rx) = mpsc::channel(1);
+    events.try_send(CanvasEvent::Quiet { block: 9 }).unwrap();
+    let (_live, live) = watch::channel(Default::default());
+    let worker = Worker {
+        running: Arc::default(),
+        host: Arc::new(crate::NoopHost),
+        live,
+        events,
+        files: None,
+        blocks: BTreeMap::new(),
+        engine: None,
+    };
+    let error = CanvasEvent::Error {
+        block: 0,
+        message: "reader failed".into(),
+    };
+    let mut send = std::pin::pin!(worker.send(0, error.clone()));
+    tokio::select! {
+        biased;
+        _ = &mut send => panic!("reader error dropped"),
+        _ = rx.recv() => (),
+    }
+    send.await;
+    assert_eq!(rx.recv().await, Some(error));
 }

@@ -962,3 +962,46 @@ fn password_sources_are_never_plain_or_written_by_settings() {
         assert_eq!(why, "Only you can set the main password in config.ts.");
     }
 }
+
+#[test]
+fn five_thousand_calls_keep_their_lines_and_finish_in_seconds() {
+    let src = with(&"yield* theme({ base: 'Forest' });\r\n".repeat(5000));
+    let start = std::time::Instant::now();
+    let config = read(&src);
+    assert_eq!(config.calls.len(), 5000);
+    assert_eq!(config.calls[4999].line, 5003);
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn many_namespace_imports_find_the_last_use_in_seconds() {
+    let mut src: String = (0..10000)
+        .map(|i| format!("import * as r{i} from 'rnote';\n"))
+        .collect();
+    src.push_str(&with("r9999.theme({});"));
+    let start = std::time::Instant::now();
+    assert!(!read(&src).calls.is_empty());
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn many_distinct_properties_finish_in_seconds() {
+    let props: String = (0..50000).map(|i| format!("key{i}:1,")).collect();
+    let src = with(&format!("yield* theme({{{props}}});"));
+    let start = std::time::Instant::now();
+    assert_eq!(read(&src).calls.len(), 1);
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn many_exits_in_one_inner_function_finish_in_seconds() {
+    let src = with(&format!(
+        "function nested() {{ {}{}{} }}",
+        "{".repeat(15000),
+        "return;".repeat(15000),
+        "}".repeat(15000)
+    ));
+    let start = std::time::Instant::now();
+    assert!(read(&src).refused.is_none());
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}

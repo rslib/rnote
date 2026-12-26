@@ -566,6 +566,7 @@ impl PropOp {
 
     /// Gives the updated text or the reason the edit is unsafe.
     pub fn try_apply(&self, text: &str, today: &str) -> Result<String, &'static str> {
+        rnote_core::try_front_matter_tree(text)?;
         let changed = |updated: String| {
             if updated == text {
                 Err("Cannot edit the front matter of this note")

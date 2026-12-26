@@ -89,7 +89,7 @@ class BlockScheduler extends Scheduler.MixedScheduler {
   }
   // Effect asks before each step, also when an answer of the host resumes a fiber.
   shouldYield(fiber) {
-    if (current !== this.block) enter(this.block);
+    enter(this.block);
     return super.shouldYield(fiber);
   }
 }

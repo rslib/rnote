@@ -1859,8 +1859,17 @@ pub struct TreeBox {
 impl Tree {
     /// The parts of a path stand between `;` when one of the paths has it, else between `/`.
     pub fn new<'a>(rows: impl Iterator<Item = (&'a str, f64)> + Clone) -> Self {
+        Self::try_new(rows, usize::MAX).unwrap()
+    }
+
+    /// Limits the space for boxes and their names, counting each shared prefix once.
+    pub fn try_new<'a>(
+        rows: impl Iterator<Item = (&'a str, f64)> + Clone,
+        mut bytes: usize,
+    ) -> Option<Self> {
         struct Node<'a> {
             name: &'a str,
+            id_len: usize,
             value: f64,
             kids: Vec<usize>,
             depth: u32,
@@ -1872,28 +1881,36 @@ impl Tree {
         };
         let root = Node {
             name: "all",
+            id_len: 0,
             value: 0.0,
             kids: Vec::new(),
             depth: 0,
         };
+        bytes = bytes.checked_sub(size_of::<TreeBox>() + root.name.len())?;
         let mut nodes = vec![root];
         let mut at: HashMap<(usize, &str), usize> = HashMap::new();
         for (path, value) in rows.filter(|(_, v)| v.is_finite() && *v > 0.0) {
             nodes[0].value += value;
             let mut here = 0;
             for name in path.split(sign).filter(|p| !p.is_empty()) {
-                let next = *at.entry((here, name)).or_insert_with(|| {
+                let next = if let Some(&next) = at.get(&(here, name)) {
+                    next
+                } else {
+                    let id_len = nodes[here].id_len + usize::from(here != 0) + name.len();
+                    bytes = bytes.checked_sub(size_of::<TreeBox>() + name.len() + id_len)?;
                     let depth = nodes[here].depth + 1;
                     nodes.push(Node {
                         name,
+                        id_len,
                         value: 0.0,
                         kids: Vec::new(),
                         depth,
                     });
                     let next = nodes.len() - 1;
                     nodes[here].kids.push(next);
+                    at.insert((here, name), next);
                     next
-                });
+                };
                 nodes[next].value += value;
                 here = next;
             }
@@ -1901,7 +1918,7 @@ impl Tree {
         let whole = nodes[0].value;
         let mut out = Vec::with_capacity(nodes.len());
         if whole <= 0.0 {
-            return Self { nodes: out };
+            return Some(Self { nodes: out });
         }
         let mut open = vec![(0, 0.0, String::new())];
         while let Some((i, from, id)) = open.pop() {
@@ -1928,7 +1945,7 @@ impl Tree {
             });
         }
         out.sort_by(|a, b| (b.x2 - b.x1).total_cmp(&(a.x2 - a.x1)));
-        Self { nodes: out }
+        Some(Self { nodes: out })
     }
 
     /// The boxes in the part `view` of the whole that are wide enough to see, widest first.

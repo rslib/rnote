@@ -1,9 +1,11 @@
 use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use comrak::nodes::{AstNode, NodeValue, Sourcepos};
 use comrak::{Arena, Options, parse_document};
-use saphyr::{LoadableYamlNode, Yaml};
+use saphyr::{Yaml, YamlLoader};
+use saphyr_parser::{Event, Parser, SpannedEventReceiver};
 
 use crate::scan;
 
@@ -125,11 +127,12 @@ pub fn parse(text: &str) -> Note {
     let root = parse_document(&arena, text, &options());
     let lines = LineStarts::new(text);
     let mut note = Note::default();
+    let mut tags = HashSet::new();
 
     for child in root.children() {
         let ast = child.data.borrow();
         match &ast.value {
-            NodeValue::FrontMatter(fm) => front_matter(fm, &mut note),
+            NodeValue::FrontMatter(fm) => front_matter(fm, &mut note, &mut tags),
             NodeValue::List(_) => {
                 for item in child.children() {
                     let range = lines.range(item.data.borrow().sourcepos, text);
@@ -180,7 +183,7 @@ pub fn parse(text: &str) -> Note {
             NodeValue::Text(t) if inside_link(node) => {
                 prev_space = t.ends_with(char::is_whitespace);
             }
-            NodeValue::Text(t) => inline_tags(t, &mut prev_space, &mut note.tags),
+            NodeValue::Text(t) => inline_tags(t, &mut prev_space, &mut note.tags, &mut tags),
             NodeValue::SoftBreak | NodeValue::LineBreak => prev_space = true,
             v if v.block() => prev_space = true,
             _ => {}
@@ -278,7 +281,7 @@ fn inside_link<'a>(node: &'a AstNode<'a>) -> bool {
 }
 
 /// Obsidian tags: `#` at the start of a block or after whitespace, then letters, digits, `_`, `-` or `/`, not only digits.
-fn inline_tags(t: &str, prev_space: &mut bool, out: &mut Vec<String>) {
+fn inline_tags(t: &str, prev_space: &mut bool, out: &mut Vec<String>, seen: &mut HashSet<String>) {
     let mut chars = t.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
         if c == '#' && *prev_space {
@@ -294,7 +297,7 @@ fn inline_tags(t: &str, prev_space: &mut bool, out: &mut Vec<String>) {
             }
             let tag = &t[start..end];
             if !tag.is_empty() && !tag.chars().all(|c| c.is_ascii_digit()) {
-                push_unique(out, tag);
+                push_unique(out, seen, tag);
             }
             *prev_space = false;
             continue;
@@ -303,9 +306,10 @@ fn inline_tags(t: &str, prev_space: &mut bool, out: &mut Vec<String>) {
     }
 }
 
-fn push_unique(out: &mut Vec<String>, s: &str) {
+fn push_unique(out: &mut Vec<String>, seen: &mut HashSet<String>, s: &str) {
     let s = s.trim().trim_start_matches('#');
-    if !s.is_empty() && !out.iter().any(|t| t == s) {
+    if !s.is_empty() && !seen.contains(s) {
+        seen.insert(s.to_string());
         out.push(s.to_string());
     }
 }
@@ -316,13 +320,98 @@ pub fn strip_front_matter(text: &str) -> &str {
     extract_front_matter(text).map_or(text, |(_, rest)| rest)
 }
 
+pub(crate) const INVALID_YAML: &str =
+    "Cannot read properties. Fix the YAML in the front matter first.";
+
+pub(crate) fn load_yaml(body: &str) -> Result<Vec<Yaml<'_>>, &'static str> {
+    const DEPTH: &str = "The properties have too many lists inside lists. Use at most 64 levels.";
+    const REPEATED: &str = "Use fewer repeated values (&name) in the properties.";
+    const COPIES: &str =
+        "Use fewer repeated values (&name) in the properties. A YAML alias copies too much text.";
+    if body.len() > 256 * 1024 {
+        return Err("Cannot read properties. Front matter exceeds 256 KB.");
+    }
+    let mut parser = Parser::new_from_str(body);
+    let mut loader = YamlLoader::<Yaml>::default();
+    let mut anchors = HashMap::new();
+    let mut count = 0;
+    let mut copied = 0;
+    // Each open collection holds its anchor, size and height including any copies.
+    let mut stack: Vec<(usize, usize, usize)> = Vec::new();
+    while let Some(next) = parser.next_event() {
+        let (event, span) = next.map_err(|_| INVALID_YAML)?;
+        let (id, bytes) = match &event {
+            Event::Scalar(text, _, id, tag) => (
+                *id,
+                text.len().max(1) + tag.as_ref().map_or(0, |t| t.handle.len() + t.suffix.len()),
+            ),
+            Event::MappingStart(id, tag) | Event::SequenceStart(id, tag) => (
+                *id,
+                1 + tag.as_ref().map_or(0, |t| t.handle.len() + t.suffix.len()),
+            ),
+            _ => (0, 0),
+        };
+        if id != 0 {
+            count += 1;
+            if count * body.len() > 16 * 1024 * 1024 {
+                return Err(REPEATED);
+            }
+        }
+        let complete = match event {
+            Event::DocumentStart(_) => {
+                anchors.clear();
+                None
+            }
+            Event::MappingStart(..) | Event::SequenceStart(..) => {
+                if stack.len() == 64 {
+                    return Err(DEPTH);
+                }
+                stack.push((id, bytes, 1));
+                None
+            }
+            Event::MappingEnd | Event::SequenceEnd => stack.pop(),
+            Event::Scalar(..) => Some((id, bytes, 0)),
+            Event::Alias(name) => {
+                let &(size, height) = anchors.get(&name).ok_or(INVALID_YAML)?;
+                if stack.len() + height > 64 {
+                    return Err(DEPTH);
+                }
+                copied += size;
+                if copied > 1024 * 1024 {
+                    return Err(COPIES);
+                }
+                Some((0, size, height))
+            }
+            _ => None,
+        };
+        if let Some((id, size, height)) = complete {
+            if id != 0 {
+                anchors.insert(id, (size, height));
+            }
+            if let Some((_, total, levels)) = stack.last_mut() {
+                *total += size;
+                *levels = (*levels).max(height + 1);
+            }
+        }
+        loader.on_event(event, span);
+        if let Some(error) = loader.error() {
+            return Err(if error.info().starts_with("alias expansion") {
+                COPIES
+            } else {
+                INVALID_YAML
+            });
+        }
+    }
+    Ok(loader.into_documents())
+}
+
 /// Parses only the leading YAML front matter (`---` ... `---`) without parsing
 /// the Markdown body. Returns an empty vec when there is no valid front matter.
 pub fn parse_front_matter(text: &str) -> Vec<Property> {
     let Some((body, _)) = extract_front_matter(text) else {
         return Vec::new();
     };
-    let Ok(docs) = Yaml::load_from_str(body) else {
+    let Ok(docs) = load_yaml(body) else {
         return Vec::new();
     };
     let Some(doc) = docs.first() else {
@@ -419,36 +508,38 @@ fn yaml_prop_value(v: &Yaml) -> PropValue {
     }
 }
 
-fn front_matter(raw: &str, note: &mut Note) {
-    let body = raw.trim().trim_start_matches("---").trim_end_matches("---");
-    let Ok(docs) = Yaml::load_from_str(body) else {
+fn front_matter(raw: &str, note: &mut Note, tags: &mut HashSet<String>) {
+    let Some((body, _)) = extract_front_matter(raw) else {
+        return;
+    };
+    let Ok(docs) = load_yaml(body) else {
         return;
     };
     let Some(doc) = docs.first() else { return };
     note.properties = extract_properties(doc);
-    for (keys, out) in [
-        (["tags", "tag"], &mut note.tags),
-        (["aliases", "alias"], &mut note.aliases),
+    for (keys, out, seen) in [
+        (["tags", "tag"], &mut note.tags, tags),
+        (["aliases", "alias"], &mut note.aliases, &mut HashSet::new()),
     ] {
         for key in keys {
             if let Some(v) = doc.as_mapping_get(key) {
-                yaml_strings(v, out);
+                yaml_strings(v, out, seen);
             }
         }
     }
 }
 
-fn yaml_strings(v: &Yaml, out: &mut Vec<String>) {
+fn yaml_strings(v: &Yaml, out: &mut Vec<String>, seen: &mut HashSet<String>) {
     if let Some(seq) = v.as_vec() {
         for item in seq {
-            yaml_strings(item, out);
+            yaml_strings(item, out, seen);
         }
     } else if let Some(s) = v.as_str() {
         for part in s.split(',') {
-            push_unique(out, part);
+            push_unique(out, seen, part);
         }
     } else if let Some(i) = v.as_integer() {
-        push_unique(out, &i.to_string());
+        push_unique(out, seen, &i.to_string());
     }
 }
 

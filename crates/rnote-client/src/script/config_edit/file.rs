@@ -1,5 +1,7 @@
 //! Finds the settings in the tokens of a `config.ts`.
 
+use std::collections::{HashMap, HashSet};
+
 use super::*;
 
 /// A value in the text. The numbers are places in [`File::tokens`].
@@ -131,6 +133,10 @@ pub(super) struct File<'a> {
     /// The places of the braces of the body, or the place of the wrong `export default`.
     pub(super) body: Result<(usize, usize), Option<usize>>,
     pub(super) sites: Vec<Site<'a>>,
+    line_starts: Vec<usize>,
+    call_names: HashSet<usize>,
+    imported: HashMap<&'a str, usize>,
+    words: HashMap<&'a str, Vec<usize>>,
 }
 
 /// Where a file uses a name that is not a setting in the body.
@@ -214,7 +220,23 @@ impl<'a> File<'a> {
             token.end += start;
         }
         let tokens: Vec<Token> = all.iter().filter(|t| !t.is_trivia()).copied().collect();
+        let mut words = HashMap::<_, Vec<_>>::new();
+        for (i, token) in tokens.iter().enumerate() {
+            if token.kind == TokKind::Ident {
+                words.entry(token.text(src)).or_default().push(i);
+            }
+        }
+        let mut line_starts = vec![0];
+        for (i, byte) in src.bytes().enumerate() {
+            if byte == b'\n' || byte == b'\r' && src.as_bytes().get(i + 1) != Some(&b'\n') {
+                line_starts.push(i + 1);
+            }
+        }
         let mut file = File {
+            line_starts,
+            words,
+            imported: HashMap::new(),
+            call_names: HashSet::new(),
             src,
             all,
             pair: vec![TOP; tokens.len()],
@@ -250,13 +272,7 @@ impl<'a> File<'a> {
     }
 
     fn line_at(&self, at: usize) -> usize {
-        let bytes = self.src.as_bytes();
-        let ends = |i: &usize| match bytes[*i] {
-            b'\n' => true,
-            b'\r' => bytes.get(i + 1) != Some(&b'\n'),
-            _ => false,
-        };
-        1 + (0..at).filter(ends).count()
+        self.line_starts.partition_point(|&start| start <= at)
     }
 
     pub(super) fn line(&self, i: usize) -> usize {
@@ -414,6 +430,13 @@ impl<'a> File<'a> {
             {
                 let import = self.read_import(i)?;
                 i = import.last + 1;
+                if import.of_rnote {
+                    for spec in &import.specs {
+                        if !spec.is_type && spec.first == spec.last {
+                            self.imported.entry(spec.name).or_insert(spec.first);
+                        }
+                    }
+                }
                 self.imports.push(import);
                 continue;
             }
@@ -520,17 +543,14 @@ impl<'a> File<'a> {
 
     /// The place where the file imports `name` from "rnote" as it is.
     pub(super) fn imported(&self, name: &str) -> Option<usize> {
-        let imports = self.imports.iter().filter(|i| i.of_rnote);
-        let mut specs = imports.flat_map(|i| &i.specs);
-        let spec = specs.find(|s| !s.is_type && s.name == name && s.first == s.last)?;
-        Some(spec.first)
+        self.imported.get(name).copied()
     }
 
     pub(super) fn uses(&self, name: &str) -> Uses {
         let imported = self.imported(name);
         let mut uses = Uses::default();
-        for i in 0..self.tokens.len() {
-            if !self.is_word(i) || !self.is(i, name) || imported == Some(i) {
+        for &i in self.words.get(name).into_iter().flatten() {
+            if imported == Some(i) {
                 continue;
             }
             let before = i.checked_sub(1).map_or("", |i| self.text(i));
@@ -541,7 +561,7 @@ impl<'a> File<'a> {
             if matches!(before, "." | "?.") || is_key {
                 continue;
             }
-            if self.sites.iter().any(|s| s.first + 2 == i) {
+            if self.call_names.contains(&i) {
                 continue;
             }
             let after = match self.is(i + 1, "(") {
@@ -579,6 +599,7 @@ impl<'a> File<'a> {
             if is_call && self.starts_statement(i, open) {
                 let (name, end) = (self.text(i + 2), self.pair[i + 3]);
                 if self.ends_statement(end + 1) && self.imported(name).is_some() {
+                    self.call_names.insert(i + 2);
                     sites.push(Site {
                         name,
                         first: i,
@@ -717,6 +738,7 @@ impl<'a> File<'a> {
     fn read_props(&self, open: usize, depth: usize) -> Option<Vec<Prop>> {
         let close = self.pair[open];
         let mut props: Vec<Prop> = Vec::new();
+        let mut names = HashSet::new();
         let mut i = open + 1;
         while i < close {
             let key = match self.kind(i)? {
@@ -725,7 +747,7 @@ impl<'a> File<'a> {
                 _ => return None,
             };
             // A dot would make two paths the same, and `__proto__` is no field.
-            if key == "__proto__" || key.contains('.') || props.iter().any(|p| p.key == key) {
+            if key == "__proto__" || key.contains('.') || !names.insert(key.clone()) {
                 return None;
             }
             let node = if self.is(i + 1, ":") && i + 2 < close && !self.is(i + 2, ",") {
@@ -753,8 +775,12 @@ impl<'a> File<'a> {
             let (name, line) = (name.to_string(), file.line(at));
             calls.push((at, Call { name, line, found }));
         };
+        let mut by_name = HashMap::new();
         for site in &self.sites {
-            if self.uses(site.name).other.is_none() {
+            let uses = by_name
+                .entry(site.name)
+                .or_insert_with(|| self.uses(site.name));
+            if uses.other.is_none() {
                 add(self, site.first, site.name, self.found(site));
             }
         }
@@ -767,7 +793,7 @@ impl<'a> File<'a> {
                 .collect();
             // Without an import the name is the file's own.
             if self.imported(name).is_some() {
-                let uses = self.uses(name);
+                let uses = by_name.remove(name).unwrap_or_else(|| self.uses(name));
                 places.extend(uses.nested);
                 places.extend(uses.other);
             }
@@ -796,13 +822,17 @@ impl<'a> File<'a> {
                 return Some((spec.first, why));
             }
         }
+        let mut checked = HashSet::new();
         for import in imports {
             let star = (import.first..import.last).find(|i| self.is(*i, "*"));
             let Some(all) = star.map(|star| self.text(star + 2)) else {
                 continue;
             };
-            for i in import.last..self.tokens.len() {
-                let is_use = self.is_word(i) && self.is(i, all) && !self.is(i - 1, ".");
+            if !checked.insert(all) {
+                continue;
+            }
+            for &i in self.words.get(all).into_iter().flatten() {
+                let is_use = i >= import.last && !self.is(i - 1, ".");
                 let elsewhere = matches!(self.text(i + 1), "." | "?.") && !self.is(i + 2, name);
                 if is_use && !elsewhere {
                     let why = format!(
@@ -923,22 +953,27 @@ impl<'a> File<'a> {
                 ));
             }
         }
+        let mut inside = open;
         for i in open + 1..close {
-            if !self.is_word(i) || !matches!(self.text(i), "return" | "throw") {
+            if i < inside || !self.is_word(i) || !matches!(self.text(i), "return" | "throw") {
                 continue;
             }
             let is_name = matches!(self.text(i - 1), "." | "?.") || self.is(i + 1, ":");
+            if is_name {
+                continue;
+            }
             let mut around = self.parent[i];
             while around != open && !self.is_function_brace(around) {
                 around = self.parent[around];
             }
-            if !is_name && around == open {
+            if around == open {
                 return refuse(format!(
                     "Line {} can end the config early with `{}`, so rnote cannot change this file.",
                     self.line(i),
                     self.text(i)
                 ));
             }
+            inside = self.pair[around];
         }
         Ok((open, close))
     }

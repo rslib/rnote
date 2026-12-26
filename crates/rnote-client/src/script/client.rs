@@ -107,13 +107,22 @@ pub async fn write_lines<T: Serialize>(
 ) -> io::Result<()> {
     let mut buf = Vec::new();
     while let Some(line) = lines.recv().await {
-        buf.clear();
-        buf.shrink_to(KEEP_BUF);
-        serde_json::to_writer(&mut buf, &line).map_err(io::Error::other)?;
-        buf.push(b'\n');
-        to.write_all(&buf).await?;
+        write_line(&mut to, &mut buf, &line).await?;
     }
     Ok(())
+}
+
+/// Writes one script message with the same framing in both directions.
+pub async fn write_line<T: Serialize>(
+    to: &mut OwnedWriteHalf,
+    buf: &mut Vec<u8>,
+    line: &T,
+) -> io::Result<()> {
+    buf.clear();
+    buf.shrink_to(KEEP_BUF);
+    serde_json::to_writer(&mut *buf, line).map_err(io::Error::other)?;
+    buf.push(b'\n');
+    to.write_all(buf).await
 }
 
 impl Script {

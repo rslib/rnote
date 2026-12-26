@@ -21,7 +21,7 @@ pub(super) struct TitleRename {
 }
 
 /// A note's front matter as a property tree.
-pub(super) type PropTree = Rc<[(String, rnote_core::PropNode)]>;
+pub(super) type PropTree = Result<Rc<[(String, rnote_core::PropNode)]>, &'static str>;
 
 /// Active inline edit of a front matter property in a pane's strip.
 pub(super) struct PropEdit {
@@ -302,7 +302,7 @@ impl Workspace {
                 && self
                     .props_cache
                     .get(&r.path)
-                    .is_some_and(|(_, props)| !props.is_empty())
+                    .is_some_and(|(_, props)| props.as_ref().is_ok_and(|tree| !tree.is_empty()))
                 && panes.iter().any(|v| {
                     v.id == r.pane
                         && v.focused
@@ -379,7 +379,7 @@ impl Workspace {
         {
             return props.clone();
         }
-        let props: PropTree = rnote_core::parse_front_matter_tree(text).into();
+        let props: PropTree = rnote_core::try_front_matter_tree(text).map(Into::into);
         self.props_cache
             .insert(path.to_string(), (hash.clone(), props.clone()));
         props
@@ -400,6 +400,10 @@ impl Workspace {
         raw: bool,
         cx: &mut Context<Self>,
     ) -> PropsHead {
+        let props = match props {
+            Ok(props) => props,
+            Err(reason) => return PropsHead::Error(reason),
+        };
         if props.is_empty() {
             return PropsHead::Hidden;
         }

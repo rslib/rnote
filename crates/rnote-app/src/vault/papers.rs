@@ -57,25 +57,55 @@ fn file_named<'a>(files: &'a Paths, path: &str) -> Option<&'a str> {
 
 /// One line for all `problems`, a part per `.bib` file.
 fn problem_notice(problems: &[BibProblem]) -> String {
-    let mut files: Vec<(&str, usize, &BibProblem)> = Vec::new();
+    let mut files = Vec::new();
+    let mut grouped = HashMap::new();
     for p in problems {
-        match files.iter_mut().find(|f| f.0 == p.bib) {
-            Some(f) => f.1 += 1,
-            None => files.push((&p.bib, 1, p)),
+        let (warnings, other, count, details) = grouped.entry(&p.bib).or_insert_with(|| {
+            files.push(&p.bib);
+            (Vec::new(), 0, 0, Vec::new())
+        });
+        if p.line == 0 {
+            if warnings.len() < 3 {
+                warnings.push(p.message.clone());
+            } else {
+                *other += 1;
+            }
+        } else {
+            *count += 1;
+            if details.len() < 3 {
+                details.push(p);
+            }
         }
     }
-    let parts: Vec<String> = files
-        .into_iter()
-        .map(|(bib, n, first)| {
+    let mut parts = Vec::new();
+    for bib in files {
+        let (mut warnings, more, n, mut entries) = grouped.remove(bib).unwrap();
+        if more > 0 {
+            warnings.push(format!("and {more} more"));
+        }
+        if n > 0 {
+            if n <= 3 {
+                entries.dedup_by_key(|entry| &entry.message);
+            }
             let what = if n == 1 { "entry was" } else { "entries were" };
-            // Line 0 is a problem of the whole file or of two files.
-            let line = match first.line {
-                0 => String::new(),
-                line => format!("line {line}: "),
-            };
-            format!("{bib}: {n} {what} skipped ({line}{})", first.message)
-        })
-        .collect();
+            let mut details: Vec<_> = entries
+                .iter()
+                .map(|p| format!("line {}: {}", p.line, p.message))
+                .collect();
+            if n > 3 {
+                details.push(format!("and {} more", n - details.len()));
+            }
+            warnings.push(format!("{n} {what} skipped ({})", details.join(", ")));
+        }
+        let mut part = format!("{bib}: ");
+        for (i, warning) in warnings.iter().enumerate() {
+            if i != 0 {
+                part.push_str(if part.ends_with('.') { " " } else { ". " });
+            }
+            part.push_str(warning);
+        }
+        parts.push(part);
+    }
     parts.join("; ")
 }
 
@@ -246,6 +276,37 @@ impl Vault {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_warnings_are_separate_from_the_first_three_skipped_entries() {
+        let problems = (0..=5)
+            .map(|line| BibProblem {
+                bib: "a.bib".into(),
+                line,
+                message: format!("problem {line}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(problem_notice(&problems[..1]), "a.bib: problem 0");
+        assert_eq!(
+            problem_notice(&problems),
+            "a.bib: problem 0. 5 entries were skipped (line 1: problem 1, line 2: problem 2, line 3: problem 3, and 2 more)"
+        );
+    }
+
+    #[test]
+    fn repeated_errors_show_the_first_three_lines_of_a_long_list() {
+        let problems = (1..=7)
+            .map(|line| BibProblem {
+                bib: "a.bib".into(),
+                line,
+                message: "no key".into(),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            problem_notice(&problems),
+            "a.bib: 7 entries were skipped (line 1: no key, line 2: no key, line 3: no key, and 4 more)"
+        );
+    }
 
     #[test]
     fn front_matter_that_cannot_be_edited_is_told_from_a_current_note() {
