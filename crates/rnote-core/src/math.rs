@@ -1193,9 +1193,9 @@ fn format_script_base(base: &MathNode) -> String {
         }
     }
     let is_open = match inner {
-        // Upright letters are one word, such as `max`.
+        // These styles are for names, such as `\mathsf{Enc}`.
         MathNode::Styled {
-            style: MathStyle::Normal,
+            style: MathStyle::Sans | MathStyle::Mono,
             ..
         } => false,
         MathNode::Group(nodes) | MathNode::Styled { body: nodes, .. } => {
@@ -1816,7 +1816,7 @@ mod tests {
         assert_eq!(format_inline_math("{(a+b)}^2"), "(a + b)\u{00b2}");
         assert_eq!(format_inline_math("{(a)(b)}^2"), "((a)(b))\u{00b2}");
         assert_eq!(format_inline_math(r"\mathbf{AB}^2"), "(AB)\u{00b2}");
-        assert_eq!(format_inline_math(r"\mathrm{max}^2"), "max\u{00b2}");
+        assert_eq!(format_inline_math(r"\mathsf{Enc}^2"), "Enc\u{00b2}");
         assert_eq!(format_inline_math(r"\mathbb{R}^2"), "\u{211d}\u{00b2}");
         assert_eq!(format_inline_math(r"\to^2"), "\u{2192}\u{00b2}");
         assert_eq!(format_inline_math("E = mc^2"), "E = mc\u{00b2}");
