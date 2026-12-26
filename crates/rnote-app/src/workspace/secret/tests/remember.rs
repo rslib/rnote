@@ -1036,6 +1036,21 @@ fn a_corrected_own_command_runs_on_the_next_open(cx: &mut TestAppContext) {
             matches!(source, PasswordSource::Vault { .. }),
             "{source:?}"
         );
+        if !matches!(source, PasswordSource::Vault { .. }) {
+            let owner = d.ws.entity_id();
+            d.vault.update(cx, |v, cx| {
+                v.read_source(owner, CommandTrust::default(), None, cx);
+                assert!(v.remember.source_running());
+            });
+            load(4, b"during the run", false, cx);
+            cx.run_until_parked();
+            assert!(!failed(cx), "{source:?}");
+        }
+        d.read(cx);
+        assert!(failed(cx));
+        // A question about a command of the vault still loads the own config.
+        load(5, b"with a question", true, cx);
+        assert_eq!(failed(cx), matches!(source, PasswordSource::Vault { .. }));
         d.read(cx);
         assert!(failed(cx));
         if matches!(source, PasswordSource::Command { .. }) {

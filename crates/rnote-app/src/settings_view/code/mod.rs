@@ -788,6 +788,12 @@ impl SettingsView {
         (lines.collect::<Vec<_>>().join("\n"), true)
     }
 
+    pub(super) fn code_problem_rows(&self) -> Vec<usize> {
+        let buffer = self.code.buffer(self.scope).unwrap();
+        let marks = buffer.marks.borrow();
+        marks.problems.iter().copied().collect()
+    }
+
     /// The marked rows: of a link and of an error.
     pub(super) fn code_marks(&self) -> (Option<usize>, Option<usize>) {
         let marks = self.code.buffer(self.scope).map(|b| b.marks.borrow());

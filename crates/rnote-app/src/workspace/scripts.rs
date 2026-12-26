@@ -193,12 +193,6 @@ impl Workspace {
     fn on_script_state(&mut self, state: ScriptState, cx: &mut Context<Self>) {
         self.ext.loaded = !state.failed;
         self.ext.configs = state.configs;
-        if !state.failed {
-            self.vault
-                .read(cx)
-                .remember
-                .loaded_config(state.configs.global);
-        }
         let problem = state.notice.clone().filter(|_| state.failed);
         self.ext.problem = problem.clone();
         if let Some(notice) = state.notice {
@@ -214,6 +208,8 @@ impl Workspace {
             if state.manifest == ExtManifest::default() {
                 self.clear_ext(cx);
             } else {
+                let remember = &self.vault.read(cx).remember;
+                remember.loaded_config(state.configs.global);
                 self.take_manifest(state.manifest, cx);
             }
         }

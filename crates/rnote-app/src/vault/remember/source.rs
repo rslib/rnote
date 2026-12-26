@@ -132,6 +132,7 @@ impl Vault {
         };
         let root = PathBuf::from(&self.path);
         let generation = run.generation.get();
+        let own_config = run.own_config.get();
         let (cancel, stop) = oneshot::channel();
         run.source.replace(Source::Running(owner, cancel));
         let job = cx.background_executor().spawn(async move {
@@ -154,6 +155,13 @@ impl Vault {
                     Outcome::Open(main) => {
                         v.use_remembered(main, cx);
                         Source::Stopped
+                    }
+                    // The own config changed during the run, so the next open tries the new one.
+                    Outcome::Failed(_)
+                        if own_config != run.own_config.get()
+                            && !matches!(source, PasswordSource::Vault { .. }) =>
+                    {
+                        Source::Ready
                     }
                     Outcome::Failed(reason) => {
                         let name = super::source_name(&source);

@@ -677,6 +677,8 @@ fn a_click_on_the_second_problem_goes_to_its_line(cx: &mut TestAppContext) {
     click(d.w, "code-problem-1", cx);
     let editor = editor(&view, cx);
     assert_eq!(editor.read_with(cx, |e, _| e.cursor_position().line), 4);
+    let marked = view.read_with(cx, |v, _| v.code_problem_rows());
+    assert_eq!(marked, [3, 4]);
 }
 
 #[gpui_kit::test]
