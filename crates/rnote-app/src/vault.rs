@@ -927,23 +927,23 @@ impl Vault {
         cx.spawn(async move |this, cx| {
             let result = call.await;
             drop(delayed);
-            if let Some(msg) = notice {
-                this.update(cx, |v, cx| {
-                    // A lost reply can precede its record. Catch up before the next move.
-                    if result.as_ref().is_err_and(|e| e.kind.is_none()) {
-                        if let Some((_, lagged)) = &mut v.catching {
-                            *lagged = true;
-                        } else {
-                            v.catch_up(cx);
-                        }
+            this.update(cx, |v, cx| {
+                // A lost reply can precede its record. Catch up before the next move.
+                if result.as_ref().is_err_and(|e| e.kind.is_none()) {
+                    if let Some((_, lagged)) = &mut v.catching {
+                        *lagged = true;
+                    } else {
+                        v.catch_up(cx);
                     }
-                    if let Some(i) = v.moving.iter().position(|n| Arc::ptr_eq(n, &msg)) {
-                        v.moving.remove(i);
-                        cx.notify();
-                    }
-                })
-                .ok();
-            }
+                }
+                let msg = notice.as_ref();
+                let shown = |n: &Arc<str>| msg.is_some_and(|m| Arc::ptr_eq(n, m));
+                if let Some(i) = v.moving.iter().position(shown) {
+                    v.moving.remove(i);
+                    cx.notify();
+                }
+            })
+            .ok();
             result
         })
     }

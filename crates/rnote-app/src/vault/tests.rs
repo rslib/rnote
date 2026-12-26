@@ -629,6 +629,22 @@ fn a_broken_delete_reply_cannot_end_the_next_hold(cx: &mut gpui_kit::TestAppCont
 }
 
 #[gpui_kit::test]
+fn a_lost_reply_of_a_rename_rollback_reads_the_history_before_the_next_move(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (d, listener, _main) = slow_vault(cx);
+    d.vault.update(cx, |v, cx| {
+        v.on_change(change(1, "move", "B.md", Some("A.md")), true, cx);
+        v.roll_back(1, |v, e, cx| v.fail(e.message, cx), cx);
+    });
+    drop(move_request(&d, &listener, "rollback", cx));
+    wait(&d, cx, "broken socket", |cx| {
+        d.vault.read_with(cx, |v, _| v.error.is_some())
+    });
+    assert!(d.vault.read_with(cx, |v, _| v.catching.is_some()));
+}
+
+#[gpui_kit::test]
 fn a_kept_delete_releases_saves_and_rereads_the_live_note(cx: &mut gpui_kit::TestAppContext) {
     let vault = crate::workspace::windows::setup(cx);
     vault.update(cx, |v, cx| {

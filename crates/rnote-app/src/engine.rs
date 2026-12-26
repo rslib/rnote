@@ -191,9 +191,11 @@ impl Engine {
             Op::Delete { .. } | Op::Rollback { .. } | Op::AcceptSuggestion { .. }
         )
         .then(|| self.moves.clone());
-        let client = if moving.is_some()
-            || (matches!(op, Op::Write { .. }) && Arc::strong_count(&self.moves) > 1)
-        {
+        let waits = matches!(
+            op,
+            Op::Write { .. } | Op::Create { .. } | Op::Rename { .. } | Op::RejectSuggestion { .. }
+        );
+        let client = if moving.is_some() || (waits && Arc::strong_count(&self.moves) > 1) {
             Arc::new(Mutex::new(None))
         } else {
             self.client.clone()
@@ -376,8 +378,8 @@ fn a_pending_trash_or_rollback_does_not_block_reads_on_the_main_connection() {
                 .await
                 .unwrap()
                 .unwrap();
-            let save = engine.call::<String>(
-                Some("first"),
+            let mut waiting = Vec::new();
+            for op in [
                 Op::Write {
                     path: "draft.md".into(),
                     text: "typing".into(),
@@ -385,11 +387,25 @@ fn a_pending_trash_or_rollback_does_not_block_reads_on_the_main_connection() {
                     reason: None,
                     lossy: false,
                 },
-            );
-            let (_saving, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
-                .await
-                .expect("the save must leave the shared connection free")
-                .unwrap();
+                Op::Create {
+                    path: "new.md".into(),
+                    text: String::new(),
+                    reason: None,
+                },
+                Op::Rename {
+                    from: "c.md".into(),
+                    to: "d.md".into(),
+                    reason: None,
+                },
+                Op::RejectSuggestion { id: 3 },
+            ] {
+                let call = engine.call::<serde_json::Value>(Some("first"), op);
+                let (socket, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())
+                    .await
+                    .expect("a change must leave the shared connection free")
+                    .unwrap();
+                waiting.push((call, socket));
+            }
             let read = engine.call::<String>(
                 Some("second"),
                 Op::Read {
@@ -410,7 +426,7 @@ fn a_pending_trash_or_rollback_does_not_block_reads_on_the_main_connection() {
             )
             .unwrap();
             assert_eq!(read.await.unwrap(), "ready");
-            drop(save);
+            drop(waiting);
             drop(slow);
         }
     });
