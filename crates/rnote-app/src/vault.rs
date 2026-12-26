@@ -1824,14 +1824,14 @@ impl Vault {
                 }
                 body
             }
+            Err(e) if e.kind == Some(ErrorKind::Bad) && !rnote_core::is_sealed_path(path) => {
+                NoteBody::Unreadable(e.message.into())
+            }
             Err(e)
                 if rnote_pdf::is_highlights_sidecar(path)
                     && e.kind != Some(ErrorKind::NotFound) =>
             {
                 return;
-            }
-            Err(e) if e.kind == Some(ErrorKind::Bad) && !rnote_core::is_sealed_path(path) => {
-                NoteBody::Unreadable(e.message.into())
             }
             Err(_) => NoteBody::Gone,
         };

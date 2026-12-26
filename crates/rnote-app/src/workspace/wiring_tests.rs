@@ -2783,6 +2783,26 @@ fn a_pdf_refusal_names_the_cause_and_leaves_room_for_a_quit_warning(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn a_sidecar_that_grew_too_large_is_hidden_and_stays_as_it_is(cx: &mut TestAppContext) {
+    let d = noted_pdf_vault(cx);
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(d.w, cx);
+    let view = pdf_view(&d, cx);
+    let large = format!("{}{}", doc_highlight("new"), " ".repeat(SIDECAR_MAX_BYTES));
+    std::fs::write(d.root.join(DOC_SIDE), &large).unwrap();
+    for why in ["changed on disk", "is too large"] {
+        cx.update(|cx| add_highlight(&view, "hl-extra", cx));
+        wait(&d, cx, why, |cx| {
+            notice(&d, cx).is_some_and(|n| n.contains(why))
+                && !d.ws.read_with(cx, |w, cx| w.saving(cx))
+        });
+        assert!(comments(&view, cx).is_empty());
+    }
+    assert!(std::fs::read_to_string(d.root.join(DOC_SIDE)).unwrap() == large);
+}
+
+#[gpui_kit::test]
 fn a_highlight_change_that_cannot_be_written_says_so(cx: &mut TestAppContext) {
     let d = noted_pdf_vault(cx);
     save_changed(&d, cx);

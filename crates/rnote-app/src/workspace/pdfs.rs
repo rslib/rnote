@@ -406,8 +406,12 @@ impl Workspace {
                 text: text.clone(),
                 hash: Some(hash.clone()),
             },
-            Some(NoteBody::Lossy(text)) => Sidecar::from_text(text.to_string()),
-            Some(NoteBody::Text(..) | NoteBody::Sealed(..) | NoteBody::Unreadable(_)) => {
+            Some(NoteBody::Lossy(text)) if text.len() <= SIDECAR_MAX_BYTES => {
+                Sidecar::from_text(text.to_string())
+            }
+            Some(NoteBody::Sealed(..)) => return,
+            Some(NoteBody::Text(..) | NoteBody::Lossy(_) | NoteBody::Unreadable(_)) => {
+                self.hide_highlights(&key.1, cx);
                 return;
             }
             Some(NoteBody::Gone) => Sidecar::default(),
@@ -464,6 +468,17 @@ impl Workspace {
         }
     }
 
+    /// Shows no highlights of `pdf` and refuses edits, because its sidecar cannot be used.
+    fn hide_highlights(&mut self, pdf: &str, cx: &mut Context<Self>) {
+        for (key, entry) in &mut self.pdfs {
+            if key.1 == pdf && entry.given.take().is_some() {
+                entry
+                    .view
+                    .update(cx, |v, cx| v.set_highlights(Vec::new(), cx));
+            }
+        }
+    }
+
     fn reject_sidecar(
         &mut self,
         pdf: &str,
@@ -473,20 +488,28 @@ impl Workspace {
         persistent: bool,
         cx: &mut Context<Self>,
     ) {
-        if disk.hash.is_none()
-            && let Ok(text) =
-                vault_files::read_in_vault(&self.vault_root(cx), side, SIDECAR_MAX_BYTES as u64)
-        {
-            self.vault
-                .update(cx, |v, _| v.took_save(side, text.clone()));
-            disk = Sidecar::from_text(text);
-        }
-        for (key, entry) in &mut self.pdfs {
-            if key.1 == pdf {
-                entry.given = None;
+        let mut usable = disk.text.len() <= SIDECAR_MAX_BYTES;
+        let root = self.vault_root(cx);
+        if disk.hash.is_none() {
+            match vault_files::read_in_vault(&root, side, SIDECAR_MAX_BYTES as u64) {
+                Ok(text) => {
+                    self.vault
+                        .update(cx, |v, _| v.took_save(side, text.clone()));
+                    disk = Sidecar::from_text(text);
+                }
+                Err(_) => usable = !root.join(side).exists(),
             }
         }
-        self.show_highlights(pdf, disk, None, cx);
+        if usable {
+            for (key, entry) in &mut self.pdfs {
+                if key.1 == pdf {
+                    entry.given = None;
+                }
+            }
+            self.show_highlights(pdf, disk, None, cx);
+        } else {
+            self.hide_highlights(pdf, cx);
+        }
         let message = format!("{side} {why}. Your highlight changes were not saved.");
         self.pdf_refusal = Some(message.clone());
         for (key, refused) in &mut self.moving {

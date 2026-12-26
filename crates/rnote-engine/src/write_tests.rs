@@ -2881,6 +2881,38 @@ fn crash_in_a_rename_finishes_once_at_start() {
 }
 
 #[test]
+fn a_rename_ends_when_a_linking_note_grew_too_large() {
+    let t = T::new(&[("old.md", "o"), ("ref.md", "[[old]]")]);
+    let group = t.v.history.new_group().unwrap();
+    let note = JournalNote {
+        path: "ref.md".into(),
+        before: t.h("ref.md"),
+        after: t.v.snap(b"[[new]]").unwrap(),
+    };
+    t.v.history
+        .journal_begin(&Journal {
+            group,
+            old: "old.md".into(),
+            new: "new.md".into(),
+            highlights: None,
+            notes: vec![note],
+            state: JournalState::Running,
+        })
+        .unwrap();
+    t.v.do_move("old.md", "new.md", None, Some(group), &Who::app())
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(t.path("ref.md"))
+        .unwrap()
+        .set_len((64 << 20) + 1)
+        .unwrap();
+    let t = t.reopen();
+    assert!(t.v.recover().unwrap().relinked.is_empty());
+    assert!(t.v.history.journal_running().unwrap().is_empty());
+}
+
+#[test]
 fn a_rename_that_waits_for_the_disk_holds_back_no_other() {
     use std::os::unix::fs::PermissionsExt;
     let t = T::new(&[

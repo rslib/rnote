@@ -1072,6 +1072,11 @@ fn an_oversized_note_keeps_the_read_error(cx: &mut gpui_kit::TestAppContext) {
             v.notes[path],
             NoteBody::Unreadable("This file exceeds 64 MiB.".into())
         );
+        let side = ".a.pdf.highlights.json";
+        v.notes.insert(side.into(), NoteBody::Loading);
+        let id = v.reads.start(side, false);
+        v.read_done(side, id, Err(error.clone()), cx);
+        assert!(matches!(v.notes[side], NoteBody::Unreadable(_)));
         let sealed = "large.md.enc";
         v.notes.insert(sealed.into(), NoteBody::Loading);
         let id = v.reads.start(sealed, false);

@@ -407,7 +407,7 @@ impl Vault {
                 }
                 let cur = match self.read_exact(&n.path) {
                     Ok(Some(cur)) => cur,
-                    Ok(None) => continue,
+                    Ok(None) | Err(Error::Bad(_)) => continue,
                     Err(e) => {
                         eprintln!("rnote-engine: retry rename of {}: {e}", n.path);
                         retry = true;
