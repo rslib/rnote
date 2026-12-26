@@ -361,6 +361,9 @@ impl SettingsView {
                     .border_1()
                     .border_color(fill(if focused { p.text } else { p.line }))
                     .bg(fill(p.page))
+                    .when(matches!(row.control, Control::Password), |d| {
+                        crate::editor::password_clipboard(d, input)
+                    })
                     .child(bare(input, p.sizes.ui(13.)).text_color(fill(p.text)))
                     .into_any_element()
             }

@@ -147,6 +147,7 @@ impl Workspace {
         let own = !self.secrets.open.contains_key(&key)
             && self.vault.read(cx).secrets.main.is_none()
             && crate::secret::read_check(std::path::Path::new(&self.vault.read(cx).path)).is_none();
+        self.start_idle(cx);
         let pass = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
@@ -279,10 +280,16 @@ impl Workspace {
             ))
             .child(pick(true, "Its own"))
             .when(f.own || !(note || main), |r| {
-                r.child(div().flex_1().child(page::bare(&f.pass, 13.)))
+                r.child(
+                    crate::editor::password_clipboard(div().flex_1(), &f.pass)
+                        .child(page::bare(&f.pass, 13.)),
+                )
             })
             .when(f.own, |r| {
-                r.child(div().flex_1().child(page::bare(&f.again, 13.)))
+                r.child(
+                    crate::editor::password_clipboard(div().flex_1(), &f.again)
+                        .child(page::bare(&f.again, 13.)),
+                )
             })
             .when(!f.own && (note || main), |r| r.child(div().flex_1()))
             .child(page::action(

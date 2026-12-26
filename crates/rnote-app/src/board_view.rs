@@ -821,6 +821,14 @@ impl BoardView {
         self.ctx = ctx;
     }
 
+    /// Drops snapshots even when a hidden board will not draw again after sealing.
+    pub(crate) fn forget_previews(&mut self) {
+        self.ctx.peek = None;
+        self.ctx.query = None;
+        self.excerpts.clear();
+        self.block_cache = BlockCache::default();
+    }
+
     /// Drops every PDF thumbnail from the GPU, before the view goes away.
     pub fn release_images(&mut self, cx: &mut Context<Self>) {
         self.drop_thumbs(cx);

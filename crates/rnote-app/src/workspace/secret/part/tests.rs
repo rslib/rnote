@@ -433,6 +433,25 @@ fn ask(d: &Dir, parent: &Entity<EditorView>, nth: usize, cx: &mut TestAppContext
     draw(d.w, cx);
 }
 
+#[gpui_kit::test]
+fn idle_drops_each_part_password_form(cx: &mut TestAppContext) {
+    let armor = include_str!("../../../../../rnote-seal/tests/armor_scrypt.txt");
+    let (d, parent) = opened("A.md", &format!("text\n{FENCE}\n{armor}```"), cx);
+    ask(&d, &parent, 0, cx);
+    assert!(d.ws.read_with(cx, |w, _| w.secrets.part_prompt.is_some()));
+    cx.executor().advance_clock(Duration::from_secs(301));
+    draw(d.w, cx);
+    assert!(d.ws.read_with(cx, |w, _| w.secrets.part_prompt.is_none()));
+    d.w.update(cx, |_, window, cx| {
+        d.ws.update(cx, |w, cx| w.begin_make(parent, 0..4, window, cx))
+    })
+    .unwrap();
+    assert!(d.ws.read_with(cx, |w, _| w.secrets.make.is_some()));
+    cx.executor().advance_clock(Duration::from_secs(301));
+    draw(d.w, cx);
+    assert!(d.ws.read_with(cx, |w, _| w.secrets.make.is_none()));
+}
+
 fn keys(d: &Dir, typed: &str, press: &str, cx: &mut TestAppContext) {
     let mut vcx = gpui_kit::VisualTestContext::from_window(d.w.into(), cx);
     vcx.simulate_input(typed);
@@ -816,6 +835,45 @@ fn a_table_in_a_part_fills_and_follows_the_vault(cx: &mut TestAppContext) {
         d.ws.read_with(cx, |w, _| w.query.rev) > before,
         "a drawn table never comes back"
     );
+
+    d.ws.update(cx, |w, cx| w.open_note("One.md", cx));
+    draw(d.w, cx);
+    let table = |cx: &mut TestAppContext| view.read_with(cx, |e, _| e.query_table_in_view());
+    assert!(table(cx).is_some());
+    d.vault.update(cx, |v, cx| {
+        v.finish_conversion("Two.md", "armor".into(), cx)
+    });
+    draw(d.w, cx);
+    assert!(table(cx).is_none(), "a hidden part keeps the old table");
+}
+
+#[gpui_kit::test]
+fn a_part_in_a_plain_note_can_resume_an_interrupted_password_change(cx: &mut TestAppContext) {
+    let (d, parent) = opened("A.md", &part("before"), cx);
+    let main = MainPassword::setup(&d.root, "new".into()).unwrap();
+    d.vault.update(cx, |v, _| {
+        (v.fresh, v.live) = (true, true);
+        v.config.lock_after_ms = Some(300000);
+    });
+    ask(&d, &parent, 0, cx);
+    keys(&d, "first", "enter", cx);
+    live(&d, cx);
+    assert!(d.ws.read_with(cx, |w, _| w.secrets.offer.is_some()));
+    crate::workspace::wiring_tests::press(
+        "move-all",
+        &mut gpui_kit::VisualTestContext::from_window(d.w.into(), cx),
+    );
+    draw(d.w, cx);
+    assert!(d.ws.read_with(cx, |w, _| w.current() == Some(CHANGE)));
+    keys(&d, "new", "enter", cx);
+    wait(&d, cx, "the part to move", |_| {
+        d.root.join("purged.json").exists()
+    });
+    assert!(main.current(&d.root).is_some());
+    let disk = read(&d, "A.md");
+    let parts = rnote_core::secret_parts(&disk);
+    assert_eq!(parts.len(), 1);
+    assert!(rnote_seal::open(parts[0].armor, &main.password).is_ok_and(|s| *s == "before"));
 }
 
 #[gpui_kit::test]
@@ -863,5 +921,6 @@ fn the_main_password_typed_for_a_part_ends_a_lock_now(cx: &mut TestAppContext) {
     ask(&d, &parent, 0, cx);
     keys(&d, "first", "enter", cx);
     live(&d, cx);
+    assert!(d.ws.read_with(cx, |w, _| w.secrets.offer.is_none()));
     wait(&d, cx, "the end of the second mark", |_| !marked());
 }

@@ -56,6 +56,19 @@ impl Workspace {
         }
         let me = cx.weak_entity();
         let pane = v.id;
+        if self.secrets.panel.is_none()
+            && self
+                .secrets
+                .offered()
+                .is_some_and(|(key, _)| key.0 == pane && key.1 == *path)
+        {
+            page = v_flex()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .child(self.move_offer(p, cx))
+                .child(page);
+        }
         let open = self
             .secrets
             .panel

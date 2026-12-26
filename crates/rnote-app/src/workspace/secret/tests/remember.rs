@@ -502,6 +502,57 @@ fn an_agent_cannot_open_a_saved_secret_but_unlock_first_can(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn script_opens_wait_for_a_click_even_with_the_password_in_memory(cx: &mut TestAppContext) {
+    use rnote_client::script::WorkspaceAction;
+    let d = Desk::new(cx);
+    d.read(cx);
+    assert!(d.opened(cx));
+    let open = ExtUiCommand::OpenNote(NOTE.into());
+    d.ws.update(cx, |w, cx| w.on_ext_command(open.clone(), cx));
+    draw(d.win, cx);
+    assert!(d.opened(cx));
+    for command in [
+        open,
+        ExtUiCommand::Workspace(WorkspaceAction::Split {
+            direction: "right".into(),
+        }),
+        ExtUiCommand::Workspace(WorkspaceAction::OpenTab {
+            path: NOTE.into(),
+            split: Some("right".into()),
+        }),
+    ] {
+        d.ws.update(cx, |w, cx| {
+            if !matches!(
+                command,
+                ExtUiCommand::Workspace(WorkspaceAction::Split { .. })
+            ) {
+                w.close_tab(cx);
+            }
+            w.on_ext_command(command, cx);
+        });
+        draw(d.win, cx);
+        draw(d.win, cx);
+        d.ws.read_with(cx, |w, _| {
+            assert_eq!(w.current(), Some(NOTE));
+            assert!(
+                !w.secrets
+                    .open
+                    .contains_key(&(w.layout.focused, NOTE.into()))
+            );
+        });
+        unlock(d.win, &d.ws, "", cx);
+        draw(d.win, cx);
+        draw(d.win, cx);
+        assert!(d.ws.read_with(cx, |w, _| {
+            w.secrets
+                .open
+                .contains_key(&(w.layout.focused, NOTE.into()))
+        }));
+    }
+    assert_eq!(d.fake.0.borrow().reads, 1);
+}
+
+#[gpui_kit::test]
 fn the_existing_field_follows_the_switch_without_reading(cx: &mut TestAppContext) {
     let d = Desk::new(cx);
     let placeholder = |cx: &TestAppContext| {

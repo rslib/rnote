@@ -1445,6 +1445,12 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         match ev {
+            WorkspaceEvent::Sealed => {
+                self.close_finder(window, cx);
+                if let Some(open) = &self.open {
+                    open.sidebar.update(cx, Sidebar::clear_search_results);
+                }
+            }
             WorkspaceEvent::Scripts { .. } | WorkspaceEvent::Theme => {}
             WorkspaceEvent::LookAtOffer(id) => {
                 self.show_settings(window, cx, |view, window, cx| {

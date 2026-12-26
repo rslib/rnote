@@ -459,22 +459,34 @@ impl Workspace {
                     format!("{stem}.recovered-{}-of-{count}.enc", i + 1)
                 };
                 let copy = Arc::new(copy);
+                let mut stored: Option<String> = None;
                 loop {
                     let (root, dir) = (root.clone(), dir.clone());
                     let (name, copy) = (name.clone(), copy.clone());
-                    let result = cx
+                    let before = stored.take();
+                    let synced;
+                    (stored, synced) = cx
                         .background_executor()
                         .spawn(async move {
-                            vault_files::store_unique(&root, &dir, &name, copy.as_bytes())
+                            // One that is written stays, because it can be the only copy.
+                            let path = before
+                                .filter(|p| root.join(p).try_exists().unwrap_or(true))
+                                .or_else(|| {
+                                    vault_files::store_unique(&root, &dir, &name, copy.as_bytes())
+                                        .ok()
+                                });
+                            let synced = (path.as_deref())
+                                .is_some_and(|p| vault_files::sync_parent(&root, p).is_ok());
+                            (path, synced)
                         })
                         .await;
-                    if let Ok(path) = result {
-                        paths.push(path);
+                    if synced {
+                        paths.extend(stored);
                         break;
                     }
                     if this
                         .update(cx, |w, cx| {
-                            let why = "Cannot write the encrypted copy. Trying again.";
+                            let why = "Cannot finish the encrypted copy. Trying again.";
                             w.set_notice(why.into(), cx);
                         })
                         .is_err()

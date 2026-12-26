@@ -25,7 +25,7 @@ pub(super) struct Keys {
     /// The agent card that this window shows, whether it says "Allow", and since when.
     card: Option<(String, bool, std::time::Instant)>,
     restore: Option<(EdKey, SharedString)>,
-    offer: Option<EdKey>,
+    offer: Option<EntityId>,
     rotation: Option<page::Rotation>,
     panel: Option<EdKey>,
     form: Option<page::Form>,
@@ -37,6 +37,7 @@ pub(super) struct Keys {
     reopening: Option<make::Reopen>,
     closing_parts: HashMap<EntityId, part::Live>,
     prompts: HashMap<EdKey, Prompt>,
+    wait_for_click: HashSet<EdKey>,
     open: HashMap<EdKey, Open>,
     finishing: HashMap<EntityId, (String, Open)>,
     pending: HashMap<EntityId, Draft>,
@@ -44,6 +45,8 @@ pub(super) struct Keys {
 
 #[derive(Default)]
 pub(crate) struct Session {
+    #[cfg(test)]
+    pause_after_part: Option<watch::Sender<bool>>,
     changing: bool,
     access: access::Access,
     idle: Option<idle::Idle>,
@@ -53,6 +56,15 @@ pub(crate) struct Session {
 }
 
 impl Keys {
+    fn offered(&self) -> Option<(&EdKey, &Open)> {
+        let id = self.offer?;
+        self.part
+            .iter()
+            .map(|part| (&part.key, &part.note))
+            .chain(&self.open)
+            .find(|(_, note)| note.view.entity_id() == id)
+    }
+
     /// Since when the card for a reader shows as it is.
     pub(super) fn reader_since(&self) -> Option<std::time::Instant> {
         self.card.as_ref().map(|(_, _, since)| *since)
@@ -178,6 +190,7 @@ impl Workspace {
             cx.notify();
         });
         self.drop_peek(cx);
+        self.highlights.clear();
         self.secrets.offer = None;
         self.secrets.rotation = None;
         self.secrets.panel = None;
@@ -240,6 +253,7 @@ impl Workspace {
             self.secrets.restore = None;
         }
         self.secrets.prompts.retain(|k, _| open(k));
+        self.secrets.wait_for_click.retain(open);
         let closed = self
             .secrets
             .open
@@ -254,11 +268,30 @@ impl Workspace {
             self.vault
                 .update(cx, |v, cx| v.stop_readers(note.view.entity_id(), cx));
             if let Some(pane) = self.layout.panes.iter().find(|p| {
-                p.tabs.contains(&key.1) && !self.secrets.open.contains_key(&(p.id, key.1.clone()))
+                let target = (p.id, key.1.clone());
+                p.tabs.contains(&key.1)
+                    && !self.secrets.open.contains_key(&target)
+                    && !self.secrets.wait_for_click.contains(&target)
             }) {
-                self.secrets.open.insert((pane.id, key.1), note);
+                let target = (pane.id, key.1);
+                self.secrets.prompts.remove(&target);
+                self.secrets.open.insert(target, note);
             } else {
                 self.finish_closed(key.1, note, cx);
+            }
+        }
+    }
+
+    pub(super) fn require_click(&mut self) {
+        if let Some(path) = self
+            .layout
+            .current()
+            .filter(|p| rnote_core::is_sealed_path(p))
+        {
+            let key = (self.layout.focused, path.to_owned());
+            if !self.secrets.open.contains_key(&key) {
+                self.secrets.prompts.remove(&key);
+                self.secrets.wait_for_click.insert(key);
             }
         }
     }
@@ -276,6 +309,13 @@ impl Workspace {
         }
         if !automatic {
             let is_empty = password.expose_secret().is_empty();
+            if self.secrets.wait_for_click.remove(&key)
+                && is_empty
+                && self.vault.read(cx).secrets.password(&key.1).is_some()
+            {
+                cx.notify();
+                return;
+            }
             if is_empty && self.vault.read(cx).remember.source_pending() {
                 return;
             }
@@ -442,6 +482,9 @@ impl Workspace {
                         w.keep_tab(key.0, &key.1, cx);
                     }
                 });
+                if matches!(verified, Some(Err(rnote_seal::Error::WrongPassphrase))) {
+                    w.secrets.offer = Some(view.entity_id());
+                }
                 w.secrets.open.insert(
                     key.clone(),
                     Open {
@@ -455,9 +498,6 @@ impl Workspace {
                 );
                 w.vault.update(cx, |_, cx| cx.notify());
                 w.reopen_part(&key, window, cx);
-                if matches!(verified, Some(Err(rnote_seal::Error::WrongPassphrase))) {
-                    w.secrets.offer = Some(key.clone());
-                }
                 if !automatic {
                     let main = verified.and_then(Result::ok);
                     w.vault
@@ -558,28 +598,17 @@ impl Workspace {
                 window.focus(&view.focus_handle(cx), cx);
                 self.focus_note = false;
             }
-            return v_flex()
-                .size_full()
-                .when(
-                    self.secrets.panel.is_none()
-                        && self.secrets.offer.as_ref() == Some(&key)
-                        && self.vault.read(cx).config.lock_after_ms.is_some(),
-                    |d| d.child(self.move_offer(f.p, cx)),
-                )
-                .child(
-                    div().flex_1().min_h_0().w_full().child(note_view::render(
-                        &NoteBody::Loading,
-                        f.p,
-                        page,
-                        Some(
-                            gpui_kit::image_cache(images)
-                                .size_full()
-                                .child(view)
-                                .into_any_element(),
-                        ),
-                    )),
-                )
-                .into_any_element();
+            return note_view::render(
+                &NoteBody::Loading,
+                f.p,
+                page,
+                Some(
+                    gpui_kit::image_cache(images)
+                        .size_full()
+                        .child(view)
+                        .into_any_element(),
+                ),
+            );
         }
         self.password_prompt(&key, window, cx);
         if !self.secrets.finishing.values().any(|(p, _)| *p == key.1)
@@ -588,7 +617,8 @@ impl Workspace {
         {
             p.state = PromptState::Locked;
         }
-        if matches!(v.body, Some(NoteBody::Sealed(..)))
+        if !self.secrets.wait_for_click.contains(&key)
+            && matches!(v.body, Some(NoteBody::Sealed(..)))
             && self.secrets.prompts.get(&key).is_some_and(|p| {
                 (matches!(p.state, PromptState::Locked)
                     || matches!(p.state, PromptState::MainRejected)
@@ -670,6 +700,11 @@ impl Workspace {
             if let Some(next) = layout::renamed(path, from, to) {
                 *path = next;
             }
+        }
+        for (pane, path) in std::mem::take(&mut self.secrets.wait_for_click) {
+            self.secrets
+                .wait_for_click
+                .insert((pane, layout::renamed(&path, from, to).unwrap_or(path)));
         }
         for ((pane, path), note) in std::mem::take(&mut self.secrets.open) {
             let next = layout::renamed(&path, from, to).unwrap_or(path);

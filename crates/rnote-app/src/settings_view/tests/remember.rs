@@ -23,6 +23,12 @@ fn remember_switch_is_local_and_never_reads(cx: &mut TestAppContext) {
     fake.0.borrow_mut().unavailable = false;
     click(d.w, "control-remember", cx);
     assert!(shows(d.w, "control-remember-input", cx));
+    VisualTestContext::from_window(d.w.into(), cx).simulate_input("unfinished");
+    cx.executor().advance_clock(Duration::from_secs(301));
+    draw(d.w, cx);
+    assert!(!shows(d.w, "control-remember-input", cx));
+    click(d.w, "control-remember", cx);
+    assert!(shows(d.w, "control-remember-input", cx));
     assert_eq!(fake.0.borrow().writes, 0);
     let type_password = |value: &str, cx: &mut TestAppContext| {
         let mut vcx = VisualTestContext::from_window(d.w.into(), cx);

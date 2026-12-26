@@ -88,6 +88,7 @@ impl SettingsView {
             self.show(window, cx);
             return;
         }
+        let workspace = open.workspace.clone();
         if self.page != Page::Secret || !self.query.is_empty() {
             self.go_to(Page::Secret, window, cx);
         }
@@ -114,6 +115,7 @@ impl SettingsView {
                     vault.update(cx, |v, cx| v.save_password(Some(main), cx));
                     return;
                 }
+                workspace.update(cx, Workspace::start_idle);
                 let input = cx.new(|cx| {
                     InputState::new(window, cx)
                         .masked(true)

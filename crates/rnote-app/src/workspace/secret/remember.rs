@@ -4,9 +4,15 @@ impl Workspace {
     pub(in crate::workspace) fn try_remembered(&mut self, path: &str, cx: &mut Context<Self>) {
         if !rnote_core::is_sealed_path(path)
             || history_view::is_history_tab(path)
-            || self.is_unlocked(path)
             || self.expire_secrets(cx)
         {
+            return;
+        }
+        let key = (self.layout.focused, path.to_owned());
+        if self.secrets.wait_for_click.remove(&key) {
+            cx.notify();
+        }
+        if self.is_unlocked(path) {
             return;
         }
         if !*self.ext.ready.borrow() {
@@ -18,6 +24,8 @@ impl Workspace {
                 if ready.wait_for(|ready| *ready).await.is_ok() {
                     this.update(cx, |w, cx| {
                         if !w.ext.left
+                            && w.layout.focused == key.0
+                            && !w.secrets.wait_for_click.contains(&key)
                             && w.layout.current() == Some(path.as_str())
                             && w.vault == vault
                             && vault.read(cx).remember.generation() == generation

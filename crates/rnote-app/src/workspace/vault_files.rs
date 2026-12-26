@@ -248,22 +248,27 @@ pub fn store_pasted(
     ext: &str,
     bytes: &[u8],
 ) -> io::Result<String> {
-    store_unique(root, attachments_dir, &pasted_name(at, ext), bytes)
+    let path = store_unique(root, attachments_dir, &pasted_name(at, ext), bytes)?;
+    sync_parent(root, &path).ok();
+    Ok(path)
 }
 
+/// The caller syncs the folder with [`sync_parent`].
 pub(super) fn store_unique(root: &Path, dir: &str, name: &str, bytes: &[u8]) -> io::Result<String> {
     use io::Write;
     let mut made = create_unique(root, dir, name)?;
-    if let Err(e) = made
-        .file
-        .write_all(bytes)
-        .and_then(|()| made.file.sync_all())
-    {
+    if let Err(e) = (made.file.write_all(bytes)).and_then(|()| made.file.sync_all()) {
         drop(made.file);
         std::fs::remove_file(&made.disk).ok();
         return Err(e);
     }
     Ok(made.vault_path)
+}
+
+/// Keeps the name of the new file `path` after a power loss.
+pub(super) fn sync_parent(root: &Path, path: &str) -> io::Result<()> {
+    let disk = root.join(path);
+    File::open(disk.parent().unwrap_or(root))?.sync_all()
 }
 
 /// Copies the PDF `source`, from anywhere, to the vault path `target`, or to a free name

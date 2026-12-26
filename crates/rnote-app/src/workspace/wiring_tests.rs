@@ -517,6 +517,23 @@ fn no_template_or_no_note_gives_a_notice_instead_of_a_picker(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn a_note_embed_drops_the_excerpt_on_seal(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "![[B]]"), ("B.md", B)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    assert!(ed.read_with(cx, |e, _| e.peek_note("B").is_some()));
+    d.ws.update(cx, |w, cx| w.open_note("Other.md", cx));
+    draw(d.w, cx);
+    d.vault
+        .update(cx, |v, cx| v.finish_conversion("B.md", "armor".into(), cx));
+    assert_eq!(ed.read_with(cx, |e, _| e.peek_note("B")), None);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    assert_eq!(ed.read_with(cx, |e, _| e.peek_note("B")), None);
+}
+
+#[gpui_kit::test]
 fn a_note_that_nothing_embeds_still_gives_its_headings_to_completion(cx: &mut TestAppContext) {
     let d = dir_vault(&[("A.md", "# A\n"), ("B.md", B)], cx);
     std::fs::write(d.root.join("B.md"), B).unwrap();
@@ -970,6 +987,18 @@ fn a_board_reads_the_notes_and_boards_its_nodes_name(cx: &mut TestAppContext) {
         lines.is_some_and(|l| !l.is_empty()),
         "the note's lines under its heading"
     );
+    d.ws.update(cx, |w, cx| w.open_note("Other.md", cx));
+    draw(d.w, cx);
+    d.vault
+        .update(cx, |v, cx| v.finish_conversion("B.md", "armor".into(), cx));
+    assert!(view.read_with(cx, |b, _| {
+        b.drawn_note_lines("B.md", Some("#Part")).is_none()
+    }));
+    d.ws.update(cx, |w, cx| w.open_note("arch.rboard", cx));
+    draw(d.w, cx);
+    assert!(view.read_with(cx, |b, _| {
+        b.drawn_note_lines("B.md", Some("#Part")).is_none()
+    }));
 }
 
 #[gpui_kit::test]

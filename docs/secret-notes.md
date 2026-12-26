@@ -87,24 +87,26 @@ If another edit replaces an open part, check the [recovery copy](#use-a-recovery
 
 ## Change a password
 
-Select the lock in an open secret note.
+Select the lock in a secret note.
 Choose a password and select **Change password**.
-Earlier versions still use the old password unless you select **Delete older versions on this device**.
+Older versions keep the old password unless you select **Delete older versions on this device**.
 Locking or changing passwords ends agent access.
 
-For the vault, press Cmd+K and choose **Change main password**.
+For the vault, choose **Change main password** (Cmd+K).
 Enter the old password once and the new one twice.
 Keep both until all devices update.
-The app saves edits and changes the main password first.
-Use **Stop** and **Continue** between notes.
-At the end, check the notes under **Not changed**.
-A note with its own password keeps it.
-rnote deletes the older local versions of the changed notes, unless a note fails for another reason.
+rnote saves edits and changes the main password first.
+Use **Stop** and **Continue** between notes or between secret parts of a note.
+If you close the tab while paused, rnote leaves the unfinished note unchanged.
 
-After an interruption or offline save, open a remaining note with its old password.
+Under **Check these notes**, **Partly changed** means a part did not open.
+rnote skips notes with separate passwords or damaged parts.
+If no note fails, rnote deletes older local versions only for notes changed in full.
+
+After an interruption or offline save, open a note or part with its old password.
 Select **Move everything this password opens to my main password**.
-If another device changes your main password, pending edits use the opening password.
-Type the new password when prompted.
+Enter the new password when prompted.
+After a change on another device, pending edits use the opening password.
 
 ## Lock and open notes
 
@@ -166,6 +168,7 @@ If a save fails on lock or close, or outside edits conflict, the app saves an en
   The socket gives it no way to grant access, get your password or collect another connection's reply.
   Copies of the text can remain in memory.
 - Your clipboard and input method can see text you copy or type.
+  On Linux, clipboard managers can save copied passwords and secret text because rnote cannot set the KDE password hint.
   Other programs on your account can read the screen or memory and can delete files.
 - Anyone with a copy can try to guess a weak password.
   Old copies in backups and Git keep their original protection.

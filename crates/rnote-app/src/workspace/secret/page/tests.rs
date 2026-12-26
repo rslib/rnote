@@ -216,6 +216,8 @@ fn secret_page_pictures() {
                             r.total = 12;
                             r.done = if r.finished { 12 } else { 3 };
                             if r.finished {
+                                r.changed = 10;
+                                r.skipped.push(("Ideas.md".into(), convert::PARTLY_CHANGED));
                                 r.skipped.push((
                                     "Journal/April.md.enc".into(),
                                     crate::workspace::secret::convert::OTHER_PASSWORD,
@@ -645,6 +647,109 @@ fn a_change_holds_the_idle_lock_off_and_a_lock_tells_that_it_stopped(
 }
 
 #[gpui_kit::test]
+fn stop_and_continue_between_parts_write_only_the_complete_note(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};
+    let armor = seal("inside", &"old".into()).unwrap();
+    let note = format!("```secret\n{armor}```\n").repeat(2);
+    let d = dir_vault(&[("A.md", &note)], cx);
+    let path = d.root.join("A.md");
+    std::fs::write(&path, &note).unwrap();
+    fake_engine(&d, None, cx);
+    for changed in [true, false] {
+        let main = MainPassword::setup(&d.root, "new".into()).unwrap();
+        let (pause, paused) = watch::channel(false);
+        let change = d.vault.update(cx, |v, cx| {
+            v.secrets.pause_after_part = Some(pause.clone());
+            v.rekey_file(
+                "A.md".into(),
+                "old".into(),
+                "new".into(),
+                Some(main),
+                Some(paused),
+                cx,
+            )
+        });
+        for part in 0..2 {
+            wait(&d, cx, "Stop after one part", |_| *pause.borrow());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), note);
+            if changed && part == 1 {
+                MainPassword::setup(&d.root, "elsewhere".into()).unwrap();
+            }
+            pause.send_replace(false);
+        }
+        let result = cx.foreground_executor().block_test(change);
+        if changed {
+            assert_eq!(result, Err("The main password changed."));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), note);
+            continue;
+        }
+        assert!(matches!(result, Ok((Some(_), true))));
+    }
+    let saved = std::fs::read_to_string(path).unwrap();
+    let parts = rnote_core::secret_parts(&saved);
+    assert_eq!(parts.len(), 2);
+    for part in parts {
+        assert!(rnote_seal::open(part.armor, &"new".into()).is_ok_and(|t| *t == "inside"));
+    }
+}
+
+#[gpui_kit::test]
+fn a_new_password_of_a_note_deletes_no_history_when_a_part_did_not_open(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine};
+    for (part, purges) in [("old", true), ("other", false)] {
+        let inside = seal("inside", &part.into()).unwrap();
+        let note = seal(&format!("```secret\n{inside}```\n"), &"old".into()).unwrap();
+        let d = dir_vault(&[("A.md.enc", &note)], cx);
+        std::fs::write(d.root.join("A.md.enc"), &note).unwrap();
+        fake_engine(&d, None, cx);
+        let change = d.vault.update(cx, |v, cx| {
+            let path = "A.md.enc".into();
+            v.change_one(path, "old".into(), "new".into(), None, true, cx)
+        });
+        assert_eq!(cx.foreground_executor().block_test(change), Ok(()));
+        assert_eq!(d.root.join("purged.json").exists(), purges);
+        let notice = d.vault.read_with(cx, |v, _| v.notice.clone());
+        let is_told = notice.is_some_and(|n| n.contains("kept older versions"));
+        assert_eq!(is_told, !purges);
+    }
+}
+
+#[gpui_kit::test]
+fn closing_a_change_during_a_note_leaves_all_its_parts_alone(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::draw;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};
+    let armor = seal("inside", &"old".into()).unwrap();
+    let note = format!("```secret\n{armor}```\n").repeat(2);
+    let d = dir_vault(&[("held.md", &note)], cx);
+    let path = d.root.join("held.md");
+    std::fs::write(&path, &note).unwrap();
+    MainPassword::setup(&d.root, "old".into()).unwrap();
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| {
+        (v.fresh, v.live) = (true, true);
+        v.config.lock_after_ms = Some(300000);
+    });
+    d.ws.update(cx, |w, cx| w.change_main(cx));
+    draw(d.w, cx);
+    fill_change(&d, "old", "cedar-orbit-biscuit-meadow", cx);
+    d.ws.update(cx, |w, cx| w.create_secret(cx));
+    wait(&d, cx, "the note starts", |cx| {
+        d.ws.read_with(cx, |w, _| {
+            w.secrets.rotation.as_ref().is_some_and(|r| r.total == 1)
+        })
+    });
+    d.ws.update(cx, |w, cx| w.close_tab(cx));
+    std::fs::write(d.root.join("go-held.md"), "").unwrap();
+    wait(&d, cx, "the change stops", |cx| {
+        !d.vault.read_with(cx, |v, _| v.secrets.changing)
+    });
+    assert_eq!(std::fs::read_to_string(path).unwrap(), note);
+    assert!(!d.root.join("purged.json").exists());
+}
+
+#[gpui_kit::test]
 fn a_lock_during_the_only_note_tells_that_the_change_stopped(cx: &mut gpui_kit::TestAppContext) {
     use crate::workspace::windows::draw;
     use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};
@@ -799,6 +904,43 @@ fn lock_panel_saves_edits_and_reopens_with_an_own_password(cx: &mut gpui_kit::Te
 }
 
 #[gpui_kit::test]
+fn change_main_keeps_history_and_reports_a_damaged_part(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::draw;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine};
+    let good = seal("one", &"old".into()).unwrap();
+    let bad = "-----BEGIN AGE ENCRYPTED FILE-----\nAAAA\n-----END AGE ENCRYPTED FILE-----\n";
+    let note = format!("```secret\n{good}```\n\n```secret\n{bad}```");
+    assert_eq!(rnote_core::secret_parts(&note).len(), 2);
+    let nested = seal(&note, &"old".into()).unwrap();
+    let notes = [("a.md", note.as_str()), ("b.md.enc", nested.as_str())];
+    let d = dir_vault(&notes, cx);
+    for (path, text) in notes {
+        std::fs::write(d.root.join(path), text).unwrap();
+    }
+    MainPassword::setup(&d.root, "old".into()).unwrap();
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| {
+        (v.fresh, v.live) = (true, true);
+        v.config.lock_after_ms = Some(300000);
+        v.notes.clear();
+    });
+    d.ws.update(cx, |w, cx| w.change_main(cx));
+    draw(d.w, cx);
+    submit_change(&d, "old", "cedar-orbit-biscuit-meadow", cx);
+    assert!(!d.root.join("purged.json").exists());
+    for (path, text) in notes {
+        assert_eq!(std::fs::read_to_string(d.root.join(path)).unwrap(), text);
+        d.ws.read_with(cx, |w, _| {
+            let report = w.secrets.rotation.as_ref().unwrap();
+            assert!(report.finished);
+            assert!(report.skipped.iter().any(|(name, why)| name == path
+                && why.contains("damaged")
+                && why.contains("part")));
+        });
+    }
+}
+
+#[gpui_kit::test]
 fn change_main_includes_clear_and_nested_parts(cx: &mut gpui_kit::TestAppContext) {
     use crate::workspace::windows::draw;
     use crate::workspace::wiring_tests::{dir_vault, fake_engine};
@@ -827,6 +969,18 @@ fn change_main_includes_clear_and_nested_parts(cx: &mut gpui_kit::TestAppContext
     d.ws.update(cx, |w, cx| w.change_main(cx));
     draw(d.w, cx);
     submit_change(&d, "old", pass, cx);
+    assert!(!d.root.join("purged.json").exists());
+    d.ws.read_with(cx, |w, _| {
+        let report = w.secrets.rotation.as_ref().unwrap();
+        assert_eq!(report.changed, 0);
+        assert_eq!(report.skipped.len(), notes.len());
+        for (_, reason) in &report.skipped {
+            assert_eq!(
+                *reason,
+                "Partly changed. A part did not open. rnote kept older versions."
+            );
+        }
+    });
     for (name, _) in notes {
         let disk = std::fs::read_to_string(d.root.join(name)).unwrap();
         let clear = if name.ends_with(".enc") {
@@ -902,7 +1056,7 @@ fn change_main_keeps_the_unsaved_text_of_a_clear_note_with_a_part(
     assert_eq!(parts.len(), 1);
     assert!(rnote_seal::open(parts[0].armor, &pass.into()).is_ok_and(|s| *s == "one"));
     let again = d.vault.update(cx, |v, cx| {
-        v.rekey_file("A.md".into(), "old".into(), pass.into(), None, cx)
+        v.rekey_file("A.md".into(), "old".into(), pass.into(), None, None, cx)
     });
     let again = cx.foreground_executor().block_test(again);
     assert_eq!(again.err(), Some(convert::SAME_PASSWORD));
@@ -914,7 +1068,7 @@ fn change_main_keeps_the_unsaved_text_of_a_clear_note_with_a_part(
     )
     .unwrap();
     let mixed = d.vault.update(cx, |v, cx| {
-        v.rekey_file("A.md".into(), "old".into(), pass.into(), None, cx)
+        v.rekey_file("A.md".into(), "old".into(), pass.into(), None, None, cx)
     });
     let mixed = cx.foreground_executor().block_test(mixed);
     assert_eq!(mixed, Ok((None, false)));

@@ -579,7 +579,7 @@ impl Vault {
         self.queue_password(Work::Mark(early), cx);
     }
 
-    /// A password opened a part or an old version. The main one ends the mark of a lock.
+    /// A password opened an old version. The main one ends the mark of a lock.
     pub(crate) fn typed_password(&mut self, password: SecretString, cx: &mut Context<Self>) {
         let Some(records) = self.remember.records.clone() else {
             return;

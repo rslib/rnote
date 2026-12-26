@@ -45,6 +45,7 @@ impl Workspace {
         self.close_part(cx);
         self.close_other_parts(cx);
         self.dismiss_part_prompt(cx);
+        self.start_idle(cx);
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
@@ -83,6 +84,7 @@ impl Workspace {
             .input
             .update(cx, |i, cx| i.replace_all(String::new(), window, cx));
         ask.prompt.state = PromptState::Opening;
+        let root = PathBuf::from(&self.vault.read(cx).path);
         cx.spawn_in(window, async move |this, cx| {
             let mut tries = 0;
             loop {
@@ -99,9 +101,15 @@ impl Workspace {
                     continue;
                 };
                 let (sealed, pass) = (armor.clone(), password.clone());
-                let text = cx
+                let folder = root.clone();
+                let opened = cx
                     .background_executor()
-                    .spawn(async move { serial(|| rnote_seal::open(&sealed, &pass)).ok() })
+                    .spawn(async move {
+                        let text = serial(|| rnote_seal::open(&sealed, &pass)).ok()?;
+                        let main = crate::secret::read_check(&folder)
+                            .map(|check| MainPassword::checked(check, pass));
+                        Some((text, main))
+                    })
                     .await;
                 let done = this.update_in(cx, |w, window, cx| {
                     if w.expire_secrets(cx) {
@@ -116,11 +124,17 @@ impl Workspace {
                     };
                     ask.spot.follow(&ask.parent, cx);
                     let (parent, at) = (ask.parent.clone(), ask.spot.at);
-                    if let Some(text) = text {
-                        w.vault
-                            .update(cx, |v, cx| v.typed_password(password.clone(), cx));
+                    if let Some((text, main)) = opened {
                         w.dismiss_part_prompt(cx);
                         w.open_part(parent, at, &armor, (&text, password.clone()), window, cx);
+                        match main {
+                            Some(Ok(main)) => w.vault.update(cx, |v, cx| v.typed_main(&main, cx)),
+                            Some(Err(rnote_seal::Error::WrongPassphrase)) => {
+                                w.secrets.offer =
+                                    w.secrets.part.as_ref().map(|p| p.note.view.entity_id());
+                            }
+                            _ => {}
+                        }
                     } else {
                         ask.prompt.state = PromptState::WrongPassword(ask.hint.clone());
                         parent.update(cx, |e, cx| {
@@ -278,7 +292,8 @@ impl Workspace {
             .as_ref()
             .filter(|a| a.parent == parent && a.spot.at == at)
         {
-            let input = div().flex_1().child(page::bare(&a.prompt.input, 14.));
+            let input = crate::editor::password_clipboard(div().flex_1(), &a.prompt.input)
+                .child(page::bare(&a.prompt.input, 14.));
             let open = if matches!(a.prompt.state, PromptState::Opening) {
                 "Opening..."
             } else {
