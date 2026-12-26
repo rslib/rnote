@@ -546,6 +546,7 @@ impl Side {
 struct Bands {
     names: Vec<String>,
     at: HashMap<String, u32>,
+    numbers: HashMap<(u64, bool), u32>,
 }
 
 impl Bands {
@@ -555,6 +556,24 @@ impl Bands {
             self.names.push(name.into());
         }
     }
+
+    fn add_number(&mut self, value: f64, time: bool, domain: &mut HashMap<String, u32>) {
+        self.numbers
+            .entry(band_key(value, time))
+            .or_insert_with(|| {
+                let name = label(value, time);
+                if let Some(slot) = domain.remove(&name) {
+                    return slot;
+                }
+                let slot = self.names.len() as u32;
+                self.names.push(name);
+                slot
+            });
+    }
+}
+
+fn band_key(value: f64, time: bool) -> (u64, bool) {
+    (if value == 0.0 { 0 } else { value.to_bits() }, time)
 }
 
 fn is_band(plot: &Plot, side: Side, set: &AxisSettings) -> Result<bool, String> {
@@ -578,6 +597,7 @@ fn bands(plot: &Plot, side: Side, set: &AxisSettings) -> Bands {
     if let Some(Domain::Names(names)) = &set.domain {
         names.iter().for_each(|n| out.add(n));
     }
+    let mut domain = std::mem::take(&mut out.at);
     let columns: Vec<&Column> = plot.marks.iter().filter_map(|m| side.point(m)).collect();
     if !columns.is_empty() && columns.iter().all(|c| !c.is_text()) {
         let mut values: Vec<(f64, bool)> = Vec::new();
@@ -586,19 +606,26 @@ fn bands(plot: &Plot, side: Side, set: &AxisSettings) -> Bands {
             values.extend((0..c.len()).filter_map(|i| Some((c.num(i)?, time))));
         }
         values.sort_by(|a, b| a.0.total_cmp(&b.0));
-        values.dedup_by(|a, b| a.0 == b.0);
-        values
-            .iter()
-            .for_each(|(v, time)| out.add(&label(*v, *time)));
+        for (value, time) in values {
+            out.add_number(value, time, &mut domain);
+        }
         return out;
     }
     for c in columns {
         match c {
-            Column::Text { names, .. } => names.iter().for_each(|n| out.add(n)),
-            Column::Num { .. } => {
+            Column::Text { names, .. } => {
+                for name in names {
+                    if let Some(slot) = domain.remove(name) {
+                        out.at.insert(name.clone(), slot);
+                    } else {
+                        out.add(name);
+                    }
+                }
+            }
+            Column::Num { time, .. } => {
                 (0..c.len())
-                    .filter_map(|i| c.text(i))
-                    .for_each(|n| out.add(&n));
+                    .filter_map(|i| c.num(i))
+                    .for_each(|v| out.add_number(v, *time, &mut domain));
             }
         }
     }
@@ -614,8 +641,13 @@ fn slots(c: &Column, bands: &Bands) -> Vec<u32> {
             let place = |i: &u32| at.get(*i as usize).copied().unwrap_or(NONE);
             index.iter().map(place).collect()
         }
-        Column::Num { .. } => (0..c.len())
-            .map(|i| c.text(i).map_or(NONE, |n| find(&n)))
+        Column::Num { time, .. } => (0..c.len())
+            .map(|i| {
+                c.num(i)
+                    .and_then(|v| bands.numbers.get(&band_key(v, *time)))
+                    .copied()
+                    .unwrap_or(NONE)
+            })
             .collect(),
     }
 }
@@ -1978,6 +2010,102 @@ mod tests {
             fill: text(&["a", "b", "a", "b"]),
             ..Mark::new(MarkKind::Bar, 4)
         }
+    }
+
+    #[test]
+    fn a_named_domain_reserves_each_slot_for_one_typed_value() {
+        let positions = |domain: &[&str], columns: Vec<Column>| {
+            let mut plot = Plot {
+                settings: PlotSettings::default(),
+                marks: vec![],
+            };
+            plot.settings.x.domain = Some(Domain::Names(
+                domain.iter().map(|s| s.to_string()).collect(),
+            ));
+            for x in columns {
+                let rows = x.len();
+                plot.marks.push(Mark {
+                    x: Some(x),
+                    ..Mark::new(MarkKind::Bar, rows)
+                });
+            }
+            let bands = bands(&plot, Side::X, &plot.settings.x);
+            plot.marks
+                .iter()
+                .flat_map(|m| slots(m.x.as_ref().unwrap(), &bands))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            positions(&["2023", "2024"], vec![num(&[2024.0]).unwrap()]),
+            [1]
+        );
+        let dates = Column::Num {
+            values: vec![DAY_MS, 0.0],
+            time: true,
+        };
+        assert_eq!(
+            positions(&["1970-01-02", "1970-01-01"], vec![dates]),
+            [0, 1]
+        );
+        assert_eq!(
+            positions(
+                &["1"],
+                vec![num(&[1.0000001, 1.0000002, 1.0000001]).unwrap()]
+            ),
+            [0, 1, 0]
+        );
+        for reversed in [false, true] {
+            let mut cols = vec![text(&["1"]).unwrap(), num(&[1.0]).unwrap()];
+            if reversed {
+                cols.reverse();
+            }
+            let at = positions(&["1"], cols);
+            assert_ne!(at[0], at[1]);
+            assert!(at.contains(&0));
+        }
+    }
+
+    #[test]
+    fn bars_share_a_position_only_for_the_same_value_and_type() {
+        for (time, a, b) in [(false, 1.0000001, 1.0000002), (true, 10.0, 20.0)] {
+            assert_eq!(label(a, time), label(b, time));
+            let mark = Mark {
+                x: Some(Column::Num {
+                    values: vec![b, a, b],
+                    time,
+                }),
+                y: num(&[2.0, 3.0, 1.0]),
+                ..Mark::new(MarkKind::Bar, 3)
+            };
+            let bars = rects(&scene(mark, BARE));
+            assert!(bars[1][0] < bars[0][0]);
+            assert_eq!(bars[0][0], bars[2][0]);
+            assert_eq!(bars[1][1], bars[2][1]);
+        }
+        let mut plot = Plot {
+            marks: vec![],
+            settings: serde_json::from_str(BARE).unwrap(),
+        };
+        for x in [
+            num(&[1.0, 0.0, -0.0]),
+            Some(Column::Num {
+                values: vec![1.0],
+                time: true,
+            }),
+            text(&["1", "1970-01-01"]),
+        ] {
+            let rows = x.as_ref().unwrap().len();
+            plot.marks.push(Mark {
+                x,
+                y: num(&vec![1.0; rows]),
+                ..Mark::new(MarkKind::Bar, rows)
+            });
+        }
+        let bars = rects(&layout_plot(&plot, 600.0, None, &look()).unwrap());
+        assert_eq!(bars[1][0], bars[2][0]);
+        assert_ne!(bars[0][0], bars[4][0]);
+        assert_ne!(bars[3][0], bars[5][0]);
+        assert_ne!(bars[0][0], bars[3][0]);
     }
 
     #[test]

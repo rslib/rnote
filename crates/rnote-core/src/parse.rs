@@ -110,6 +110,7 @@ fn options() -> Options<'static> {
     e.tasklist = true;
     e.strikethrough = true;
     e.footnotes = true;
+    o.parse.leave_footnote_definitions = true;
     e.highlight = true;
     e.ofm_callouts = true;
     e.ofm_comments = true;
@@ -232,8 +233,20 @@ fn block_kind(v: &NodeValue) -> BlockKind {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static BLOCK_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn block_for_id(blocks: &[Block], at: usize) -> Option<usize> {
-    blocks.iter().position(|b| b.range.contains(&at))
+    let i = blocks
+        .partition_point(|b| {
+            #[cfg(test)]
+            BLOCK_PROBES.set(BLOCK_PROBES.get() + 1);
+            b.range.start <= at
+        })
+        .checked_sub(1)?;
+    blocks[i].range.contains(&at).then_some(i)
 }
 
 /// A paragraph that is only `^id` names the block before it, as Obsidian does after tables and lists.
@@ -662,6 +675,47 @@ mod tests {
             Some(Subpath::Heading("Figure 4".into()))
         );
         assert_eq!(n.links[0].alias.as_deref(), Some("figure 4"));
+    }
+
+    #[test]
+    fn a_nested_footnote_keeps_the_id_on_its_quote_or_list_item() {
+        for (kind, block) in [
+            (
+                BlockKind::Quote,
+                "> First[^f].\n>\n> [^f]: Footnote.\n>\n> Last.",
+            ),
+            (
+                BlockKind::ListItem,
+                "- First[^f].\n\n  [^f]: Footnote.\n\n  Last.",
+            ),
+        ] {
+            for suffix in [" ^q\n", "\n\n^q\n"] {
+                let text = format!("{block}{suffix}");
+                let note = parse(&text);
+                assert_eq!(note.block_ids, [("q".into(), 0)], "{text}");
+                assert_eq!(note.blocks[0].kind, kind);
+                assert!(text[note.blocks[0].range.clone()].contains("Last."));
+            }
+        }
+    }
+
+    #[test]
+    fn block_id_lookup_checks_at_most_logarithmically_many_ranges() {
+        let mut text = String::from("First[^f].\n\n[^f]: Footnote.\n\n");
+        for i in 0..5000 {
+            text.push_str(&format!("An entry. ^item{i}\n\n"));
+        }
+        BLOCK_PROBES.set(0);
+        let note = parse(&text);
+        assert_eq!(note.block_ids.len(), 5000);
+        assert!(note.blocks.is_sorted_by_key(|b| b.range.start));
+        for (i, (id, block)) in note.block_ids.iter().enumerate() {
+            assert_eq!(id, &format!("item{i}"));
+            assert!(text[note.blocks[*block].range.clone()].contains(id));
+        }
+        let probes = BLOCK_PROBES.get();
+        assert!(probes <= 5000 * 15, "{probes} range checks");
+        assert_eq!(block_for_id(&note.blocks, text.len()), None);
     }
 
     #[test]

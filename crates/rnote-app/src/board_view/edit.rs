@@ -129,6 +129,7 @@ pub(super) fn add_stroke(board: &mut Board, points: Vec<[f32; 2]>) -> Option<Str
         width: 2.0,
         color: None,
         style: BoardStyle::default(),
+        extra: Default::default(),
     });
     Some(id)
 }

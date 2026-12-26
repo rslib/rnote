@@ -1636,18 +1636,32 @@ async fn workspace_control_forwards_ui_commands_and_denies_restricted_open_tab()
         mcp: ().serve(TokioChildProcess::new(cmd).unwrap()).await.unwrap(),
     };
 
-    let tools: Vec<String> = a
-        .mcp
-        .list_all_tools()
-        .await
-        .unwrap()
-        .into_iter()
-        .map(|t| t.name.to_string())
-        .collect();
+    let tools = a.mcp.list_all_tools().await.unwrap();
+    let control = tools
+        .iter()
+        .find(|t| t.name == "workspace_control")
+        .unwrap_or_else(|| panic!("workspace_control missing from {tools:?}"));
+    let error = a
+        .err(
+            "workspace_control",
+            json!({"action":"run_command","name":"example"}),
+        )
+        .await;
+    assert!(error.contains("unknown action"), "{error}");
+    assert!(!error.split_once("use ").unwrap().1.contains("run_command"));
     assert!(
-        tools.iter().any(|n| n == "workspace_control"),
-        "workspace_control missing from {tools:?}"
+        !control
+            .description
+            .as_deref()
+            .unwrap()
+            .contains("run_command")
     );
+    assert!(
+        !control.input_schema["properties"]
+            .to_string()
+            .contains("run_command")
+    );
+    assert!(control.input_schema["properties"].get("name").is_none());
 
     // Ensure the engine is started and the vault is open before subscribing.
     a.ok("list", json!({})).await;

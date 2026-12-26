@@ -112,6 +112,40 @@ fn status_edits_check_all_key_spellings_and_stamp_new_blocks() {
 }
 
 #[test]
+fn property_edits_report_refusals_but_accept_equivalent_input() {
+    let today = "2026-12-16";
+    let note = "---\n{1: a, '1': b, title: old, tags: [one]}\n---\nbody\n";
+    for edit in [
+        PropOp::Set(vec![key("title")], text_node("new")),
+        PropOp::Remove(vec![key("title")]),
+        PropOp::PushItem(vec![key("tags")], text_node("two")),
+        PropOp::AddEntry(vec![], "extra".into(), text_node("new")),
+    ] {
+        assert!(edit.try_apply(note, today).is_err(), "{edit:?}");
+    }
+    let twice = PropOp::AddEntry(vec![], "title".into(), text_node("new"));
+    let err = twice
+        .try_apply("---\ntitle: old\n---\n", today)
+        .unwrap_err();
+    assert!(err.contains("already has"), "{err}");
+    let note = "---\nversion: 1.10\nstatus: done\nclosed: 2026-12-16\n---\nbody\n";
+    for edit in [
+        PropOp::Set(
+            vec![key("version")],
+            PropNode::Scalar(rnote_core::scalar_from_input("1.10")),
+        ),
+        PropOp::Set(vec![key("status")], text_node(" done ")),
+        PropOp::Cell {
+            column: "version".into(),
+            was: "1.1".into(),
+            typed: "1.10".into(),
+        },
+    ] {
+        assert_eq!(edit.try_apply(note, today).unwrap(), note);
+    }
+}
+
+#[test]
 fn each_prop_op_edits_the_tree() {
     let text = "---\ntags: [a]\nmeta:\n  k: v\n---\nbody\n";
     let today = "2026-12-16";

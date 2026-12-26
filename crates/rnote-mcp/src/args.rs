@@ -127,7 +127,7 @@ pub(super) struct RollbackArgs {
 pub(super) struct WorkspaceControlArgs {
     pub(super) vault: Option<String>,
     /// open_tab, close_tab, split, focus_pane, toggle_sidebar, toggle_right_panel,
-    /// toggle_bottom_panel, open_pane, reload_extensions, run_command or notice.
+    /// toggle_bottom_panel, open_pane, reload_extensions or notice.
     pub(super) action: String,
     /// Vault-relative note path for `open_tab` or `close_tab`.
     pub(super) path: Option<String>,
@@ -139,8 +139,6 @@ pub(super) struct WorkspaceControlArgs {
     pub(super) open: Option<bool>,
     /// Pane ID for `open_pane`.
     pub(super) id: Option<String>,
-    /// Command name for `run_command`.
-    pub(super) name: Option<String>,
     /// Notice text for `notice`.
     pub(super) message: Option<String>,
 }

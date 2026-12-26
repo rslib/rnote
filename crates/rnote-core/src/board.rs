@@ -458,6 +458,8 @@ pub struct BoardStroke {
     pub color: Option<String>,
     #[serde(default, skip_serializing_if = "BoardStyle::is_default")]
     pub style: BoardStyle,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 const MAX_COORD: f32 = 1_000_000.0;
@@ -1036,6 +1038,8 @@ pub fn layout_board(board: &mut Board, mode: BoardLayoutMode, gap: f32) {
 struct JsonCanvasFile {
     nodes: Vec<JsonCanvasNode>,
     edges: Vec<JsonCanvasEdge>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -1056,18 +1060,26 @@ struct JsonCanvasNode {
 enum JsonCanvasNodeKind {
     Text {
         text: String,
+        #[serde(flatten)]
+        extra: BTreeMap<String, serde_json::Value>,
     },
     File {
         file: String,
         #[serde(default)]
         subpath: Option<String>,
+        #[serde(flatten)]
+        extra: BTreeMap<String, serde_json::Value>,
     },
     Link {
         url: String,
+        #[serde(flatten)]
+        extra: BTreeMap<String, serde_json::Value>,
     },
     Group {
         #[serde(default)]
         label: String,
+        #[serde(flatten)]
+        extra: BTreeMap<String, serde_json::Value>,
     },
 }
 
@@ -1089,6 +1101,8 @@ struct JsonCanvasEdge {
     label: Option<String>,
     #[serde(default)]
     color: Option<String>,
+    #[serde(flatten)]
+    extra: BTreeMap<String, serde_json::Value>,
 }
 
 /// Imports an Obsidian JSON Canvas 1.0 document into a [`Board`].
@@ -1100,22 +1114,34 @@ pub fn import_json_canvas(src: &str) -> Result<Board, String> {
         .nodes
         .into_iter()
         .map(|node| {
-            let kind = match node.kind {
-                JsonCanvasNodeKind::Text { text } => BoardNodeKind::Text { text },
-                JsonCanvasNodeKind::File { file, subpath } => {
-                    if crate::resolve::strip_md(&file).len() < file.len() {
+            let (kind, extra) = match node.kind {
+                JsonCanvasNodeKind::Text { text, extra } => (BoardNodeKind::Text { text }, extra),
+                JsonCanvasNodeKind::File {
+                    file,
+                    subpath,
+                    mut extra,
+                } => {
+                    let kind = if crate::resolve::strip_md(&file).len() < file.len() {
                         BoardNodeKind::Note {
                             path: file,
                             subpath,
                         }
-                    } else if is_board_path(&file) {
-                        BoardNodeKind::Board { path: file }
                     } else {
-                        BoardNodeKind::File { path: file }
-                    }
+                        if let Some(subpath) = subpath {
+                            extra.insert("subpath".into(), subpath.into());
+                        }
+                        if is_board_path(&file) {
+                            BoardNodeKind::Board { path: file }
+                        } else {
+                            BoardNodeKind::File { path: file }
+                        }
+                    };
+                    (kind, extra)
                 }
-                JsonCanvasNodeKind::Link { url } => BoardNodeKind::Link { url },
-                JsonCanvasNodeKind::Group { label } => BoardNodeKind::Group { label },
+                JsonCanvasNodeKind::Link { url, extra } => (BoardNodeKind::Link { url }, extra),
+                JsonCanvasNodeKind::Group { label, extra } => {
+                    (BoardNodeKind::Group { label }, extra)
+                }
             };
             BoardNode {
                 id: node.id,
@@ -1127,7 +1153,7 @@ pub fn import_json_canvas(src: &str) -> Result<Board, String> {
                 parent: None,
                 style: BoardStyle::default(),
                 kind,
-                extra: BTreeMap::new(),
+                extra,
             }
         })
         .collect();
@@ -1147,7 +1173,7 @@ pub fn import_json_canvas(src: &str) -> Result<Board, String> {
             label: edge.label,
             color: edge.color,
             style: BoardStyle::default(),
-            extra: BTreeMap::new(),
+            extra: edge.extra,
         })
         .collect();
 
@@ -1156,8 +1182,47 @@ pub fn import_json_canvas(src: &str) -> Result<Board, String> {
         nodes,
         edges,
         strokes: Vec::new(),
-        extra: BTreeMap::new(),
+        extra: canvas.extra,
     };
+    for key in ["version", "strokes"] {
+        if board.extra.contains_key(key) {
+            return Err(format!(
+                "JSON Canvas field {key:?} conflicts with a board field"
+            ));
+        }
+    }
+    for node in &board.nodes {
+        if let Some(key) = node
+            .extra
+            .keys()
+            .find(|k| is_reserved_node_key(k, &node.kind))
+        {
+            return Err(format!(
+                "JSON Canvas node {:?} has a conflicting field {key:?}",
+                node.id
+            ));
+        }
+    }
+    for edge in &board.edges {
+        if let Some(key) = edge.extra.keys().find(|k| {
+            matches!(
+                k.as_str(),
+                "from"
+                    | "to"
+                    | "from_side"
+                    | "to_side"
+                    | "route"
+                    | "from_arrow"
+                    | "to_arrow"
+                    | "style"
+            )
+        }) {
+            return Err(format!(
+                "JSON Canvas edge {:?} has a conflicting field {key:?}",
+                edge.id
+            ));
+        }
+    }
     validate_board(&board)?;
     Ok(board)
 }
@@ -1362,6 +1427,7 @@ pub fn import_excalidraw(src: &str) -> Result<Board, String> {
                     width: elem.stroke_width.unwrap_or_else(default_stroke_width),
                     color,
                     style,
+                    extra: BTreeMap::new(),
                 });
                 continue;
             }
@@ -1423,6 +1489,115 @@ mod tests {
         assert!(!is_board_path("arch.md"));
         assert!(!is_board_path(".rboard"));
         assert!(!is_board_path("dir.rboard/note.md"));
+    }
+
+    #[test]
+    fn board_edits_keep_random_fields_on_every_record() {
+        use serde_json::json;
+        let mut board = json!({
+            "nodes": [
+                {"type":"text","text":"a"}, {"type":"note","path":"a.md"},
+                {"type":"block","lang":"md","source":"b"}, {"type":"board","path":"a.rboard"},
+                {"type":"file","path":"a.png"}, {"type":"link","url":"https://example.org"},
+                {"type":"group"}, {"type":"shape","shape":"rect"}, {"type":"plugin"}
+            ],
+            "edges": [{"id":"e","from":"0","to":"1"}],
+            "strokes": [{"id":"s","points":[[1,2],[3,4]],"pressure":[0.3,0.7]}]
+        });
+        let nodes = board["nodes"].as_array_mut().unwrap();
+        for (i, node) in nodes.iter_mut().enumerate() {
+            node["id"] = json!(i.to_string());
+            for k in ["x", "y", "w", "h"] {
+                node[k] = json!(20);
+            }
+        }
+        check_random_fields(board, parse_board);
+    }
+
+    fn check_random_fields(mut board: serde_json::Value, read: fn(&str) -> Result<Board, String>) {
+        use serde_json::{Value, json};
+        let native = board.get("strokes").is_some();
+        let collections: &[&str] = if native {
+            &["nodes", "edges", "strokes"]
+        } else {
+            &["nodes", "edges"]
+        };
+        let mut seed = 3_u64;
+        for _ in 0..24 {
+            let mut insert = |record: &mut Value| {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+                record[format!("field{seed}")] = json!({"values":[null,seed,true,"x"]});
+            };
+            insert(&mut board);
+            for &collection in collections {
+                for record in board[collection].as_array_mut().unwrap() {
+                    insert(record);
+                    if native {
+                        insert(&mut record["style"]);
+                    }
+                }
+            }
+            let mut edited = read(&board.to_string()).unwrap();
+            edited.nodes[0].x += 10.0;
+            let saved: Value = serde_json::from_str(&serialize_board(&edited).unwrap()).unwrap();
+            let check = |before: &Value, after: &Value| {
+                for (key, value) in before.as_object().unwrap() {
+                    if key.starts_with("field") || key == "style" || key == "pressure" {
+                        assert_eq!(after.get(key), Some(value), "{key}");
+                    }
+                }
+            };
+            check(&board, &saved);
+            for &collection in collections {
+                for (i, record) in board[collection].as_array().unwrap().iter().enumerate() {
+                    check(record, &saved[collection][i]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn canvas_import_keeps_extra_fields_and_avoids_duplicate_board_keys() {
+        use serde_json::{Value, json};
+        let mut canvas = json!({
+            "metadata":{"a":1},
+            "nodes":[{"type":"text","text":"a"}, {"type":"file","file":"a.md"},
+                {"type":"file","file":"a.pdf","subpath":"#page=2"},
+                {"type":"link","url":"https://example.org"}, {"type":"group","background":"bg.png"}],
+            "edges":[{"id":"e","fromNode":"0","toNode":"1","plugin":false}]
+        });
+        let nodes = canvas["nodes"].as_array_mut().unwrap();
+        for (i, node) in nodes.iter_mut().enumerate() {
+            node["id"] = json!(i.to_string());
+            node["plugin"] = json!([i]);
+            for k in ["x", "y", "width", "height"] {
+                node[k] = json!(20);
+            }
+        }
+        check_random_fields(canvas.clone(), import_json_canvas);
+        let board = import_json_canvas(&canvas.to_string()).unwrap();
+        let out = serialize_board(&board).unwrap();
+        assert_eq!(parse_board(&out).unwrap(), board);
+        let saved: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(saved["metadata"], canvas["metadata"]);
+        for i in 0..5 {
+            assert_eq!(saved["nodes"][i]["plugin"], json!([i]));
+        }
+        assert_eq!(saved["nodes"][2]["subpath"], "#page=2");
+        assert_eq!(saved["nodes"][4]["background"], "bg.png");
+        assert_eq!(saved["edges"][0]["plugin"], false);
+        for path in ["/version", "/strokes", "/nodes/1/path", "/edges/0/from"] {
+            let mut conflict = canvas.clone();
+            let (parent, key) = path.rsplit_once('/').unwrap();
+            conflict.pointer_mut(parent).unwrap()[key] = json!("plugin");
+            let why = import_json_canvas(&conflict.to_string()).unwrap_err();
+            assert!(why.contains(key), "{path}: {why}");
+            if parent == "/nodes/1" {
+                assert!(why.contains("node") && why.contains('1'), "{why}");
+            } else if parent == "/edges/0" {
+                assert!(why.contains("edge") && why.contains("\"e\""), "{why}");
+            }
+        }
     }
 
     #[test]
@@ -1732,6 +1907,7 @@ mod tests {
             ],
             edges: Vec::new(),
             strokes: vec![BoardStroke {
+                extra: BTreeMap::new(),
                 id: "st1".into(),
                 points: vec![[5.0, -15.0], [150.0, 60.0]],
                 width: 2.0,
@@ -2060,6 +2236,7 @@ N4IgLgngDgpiBcIYA8DGBzAXgSwM4HsAHCAYwE8BXAOwDoAmgFwFMATKgYQCcBLAgOwC2qAMwAaJAA50
             ],
             strokes: vec![
                 BoardStroke {
+                    extra: BTreeMap::new(),
                     id: "s1".into(),
                     points: vec![[0.0, 0.0], [10.0, 10.0]],
                     width: 2.0,
@@ -2072,6 +2249,7 @@ N4IgLgngDgpiBcIYA8DGBzAXgSwM4HsAHCAYwE8BXAOwDoAmgFwFMATKgYQCcBLAgOwC2qAMwAaJAA50
                     },
                 },
                 BoardStroke {
+                    extra: BTreeMap::new(),
                     id: "s_default".into(),
                     points: vec![[1.0, 1.0], [2.0, 2.0]],
                     width: 2.0,
