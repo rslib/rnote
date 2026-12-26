@@ -11,7 +11,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use gpui_kit::{DevicePixels, ImageCacheError, Size, SvgRenderer, SvgSize, size};
+use gpui_kit::{DevicePixels, ImageCacheError, ParsedSvg, Size, SvgRenderer, SvgSize, size};
 use resvg::usvg::{self, roxmltree};
 use roxmltree::Document;
 
@@ -88,11 +88,23 @@ fn xml(svg: &str) -> Result<Document<'_>, ImageCacheError> {
     Ok(Document::parse_with_options(svg, options).map_err(usvg::Error::ParsingFailed)?)
 }
 
-fn draw(source: &str, renderer: &SvgRenderer, small: Option<Size<DevicePixels>>) -> Picture {
+fn parse(source: &str, renderer: &SvgRenderer) -> Result<ParsedSvg, ImageCacheError> {
     let svg = without_outside_pictures(source, &xml(source)?);
-    let parsed = renderer.parse_svg(svg.as_bytes())?;
-    let size = small.map_or(SvgSize::ScaleFactor(1.), SvgSize::ExactSize);
-    Ok(renderer.render_parsed(&parsed, size)?)
+    Ok(renderer.parse_svg(svg.as_bytes())?)
+}
+
+/// Draws `source` at each size that the app can ask for. Gives the pixels of the largest one.
+fn try_sizes(source: &str, renderer: &SvgRenderer) -> Result<Size<DevicePixels>, ImageCacheError> {
+    let svg = parse(source, renderer)?;
+    let full = renderer.render_parsed(&svg, 1.)?.size(0);
+    let side = full.width.0.max(full.height.0);
+    if side >= SIDE as i32 {
+        return Ok(full);
+    }
+    // A small picture of a tiny SVG has more pixels than the SVG itself.
+    Ok(renderer
+        .render_parsed(&svg, SIDE as f32 / side as f32)?
+        .size(0))
 }
 
 pub(super) fn svg_frame(reader: impl Read, renderer: &SvgRenderer, small: bool) -> Picture {
@@ -104,9 +116,13 @@ pub(super) fn svg_frame(reader: impl Read, renderer: &SvgRenderer, small: bool) 
     let full = ask_helper(&source)?;
     let scale = SIDE as f32 / full.width.0.max(full.height.0) as f32;
     let side = |n: DevicePixels| DevicePixels((n.0 as f32 * scale).round().max(1.) as i32);
-    let small = small.then(|| size(side(full.width), side(full.height)));
+    let pixels = if small {
+        SvgSize::ExactSize(size(side(full.width), side(full.height)))
+    } else {
+        SvgSize::ScaleFactor(1.)
+    };
     thread::scope(|s| {
-        let work = || draw(&source, renderer, small);
+        let work = || Ok(renderer.render_parsed(&parse(&source, renderer)?, pixels)?);
         let drawn = thread::Builder::new()
             .stack_size(2 * STACK)
             .spawn_scoped(s, work)?;
@@ -118,7 +134,7 @@ fn refused() -> ImageCacheError {
     ImageCacheError::Asset("Cannot draw this SVG".into())
 }
 
-/// Draws `svg` in a helper process. Gives the pixels of the picture.
+/// Draws `svg` in a helper process. Gives the pixels of its largest picture.
 fn ask_helper(svg: &str) -> Result<Size<DevicePixels>, ImageCacheError> {
     let helpers = || HELPERS.lock().unwrap_or_else(|e| e.into_inner());
     loop {
@@ -151,7 +167,7 @@ fn ask_helper(svg: &str) -> Result<Size<DevicePixels>, ImageCacheError> {
 fn start_helper() -> io::Result<UnixStream> {
     let (ours, theirs) = UnixStream::pair()?;
     ours.set_read_timeout(Some(2 * MAX_TIME))?;
-    ours.set_write_timeout(Some(MAX_TIME))?;
+    ours.set_write_timeout(Some(2 * MAX_TIME))?;
     // This one still works after an update took the file away.
     #[cfg(target_os = "linux")]
     let mut command = Command::new("/proc/self/exe");
@@ -216,7 +232,7 @@ pub fn run_helper() {
     let renderer = SvgRenderer::new(Arc::new(gpui_kit::assets::Assets));
     // The fonts load here, so no SVG pays for them with its time.
     let text = r#"<svg xmlns="http://www.w3.org/2000/svg"><text>a</text></svg>"#;
-    draw(text, &renderer, None).ok();
+    try_sizes(text, &renderer).ok();
     while let Ok(svg) = read_job(&mut socket) {
         // From here on the SVG is to blame, and the app does not try it again.
         if socket.write_all(&[1]).is_err() {
@@ -224,10 +240,7 @@ pub fn run_helper() {
         }
         let (send, drawn) = mpsc::channel();
         let renderer = renderer.clone();
-        let work = move || {
-            let drawn = draw(&svg, &renderer, None);
-            send.send(drawn.map_or_else(|_| Size::default(), |image| image.size(0)))
-        };
+        let work = move || send.send(try_sizes(&svg, &renderer).unwrap_or_default());
         let thread = thread::Builder::new().stack_size(STACK);
         if thread.spawn(work).is_err() {
             return;
@@ -295,6 +308,23 @@ mod tests {
         let image = svg_frame(&text[..], &renderer, true).unwrap();
         assert_eq!(image.size(0).width.0, 96);
         assert!(image.size(0).height.0 < 24);
+    }
+
+    #[test]
+    fn svg_that_is_slow_only_at_the_small_size_is_refused() {
+        let text = br##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1">
+        <filter id="f"><feTurbulence baseFrequency=".5" numOctaves="1000000"/></filter>
+        <rect width="1" height="1" filter="url(#f)"/></svg>"##;
+        let renderer = SvgRenderer::new(Arc::new(()));
+        assert!(svg_frame(&text[..], &renderer, true).is_err());
+    }
+
+    #[test]
+    fn svg_of_one_pixel_keeps_its_shape() {
+        let text = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 .6"/>"#;
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let image = svg_frame(&text[..], &renderer, true).unwrap();
+        assert_eq!((image.size(0).width.0, image.size(0).height.0), (96, 57));
     }
 
     const RED: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='2' height='2'%3E%3Crect width='2' height='2' fill='red'/%3E%3C/svg%3E";
