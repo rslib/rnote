@@ -317,6 +317,7 @@ async fn an_agent_works_a_vault_over_mcp() {
         .iter()
         .find(|r| !r["group"].is_null())
         .expect("a rename record");
+    assert_eq!(r["record"], mv["id"]);
     a.ok("rollback", json!({ "change": mv["id"] })).await;
     assert_eq!(disk(&root, "b.md"), "# Bee\n\nedited text\n");
     assert!(!root.join("d.md").exists());
@@ -1650,18 +1651,7 @@ async fn workspace_control_forwards_ui_commands_and_denies_restricted_open_tab()
         .await;
     assert!(error.contains("unknown action"), "{error}");
     assert!(!error.split_once("use ").unwrap().1.contains("run_command"));
-    assert!(
-        !control
-            .description
-            .as_deref()
-            .unwrap()
-            .contains("run_command")
-    );
-    assert!(
-        !control.input_schema["properties"]
-            .to_string()
-            .contains("run_command")
-    );
+    assert!(!json!(control).to_string().contains("run_command"));
     assert!(control.input_schema["properties"].get("name").is_none());
 
     // Ensure the engine is started and the vault is open before subscribing.
@@ -1731,7 +1721,17 @@ async fn workspace_control_forwards_ui_commands_and_denies_restricted_open_tab()
     let e = a
         .err("workspace_control", json!({ "action": "fly_to_moon" }))
         .await;
-    assert!(e.starts_with("bad"), "{e}");
+    assert!(
+        e.starts_with("bad: unknown action") && !e.contains("run_command"),
+        "{e}"
+    );
+    let unknown = a
+        .err(
+            "workspace_control",
+            json!({"action": "run_command", "name": "vault-stats"}),
+        )
+        .await;
+    assert_eq!(unknown, e.replace("fly_to_moon", "run_command"));
 
     a.mcp.cancel().await.unwrap();
     let mut c = Client::connect_to(&run.path().join("engine.sock"))
