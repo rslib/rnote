@@ -499,7 +499,7 @@ fn open_notes_go_among_the_notes_and_not_the_files() {
     ]);
     let diffs = [
         note("e.md", ""),
-        note("b.md", "# New"),
+        note("b.md", "#new"),
         note("c.md", ""),
         note("a.md", ""),
     ];
