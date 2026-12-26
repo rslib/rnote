@@ -13,9 +13,10 @@ use gpui_kit::{
     img,
 };
 use image::{DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader};
-use resvg::usvg;
+use resvg::usvg::{self, roxmltree};
 use rnote_core::{FileKind, QueryFile, QueryRow};
 use rnote_pdf::{PdfService, TintMode};
+use roxmltree::{Document, Node, NodeId};
 
 use super::EditorView;
 use super::blocks::resolve_vault_image;
@@ -30,6 +31,10 @@ const PAGE_SCALE: f32 = 0.25;
 /// The largest canvas of an animation or image embedded in an SVG.
 const DECODE_BYTES: u64 = 256 << 20;
 const SVG_BYTES: u64 = 16 << 20;
+/// How deep the parts of an SVG may nest, as `usvg` allows for elements.
+const MAX_DEPTH: usize = 1024;
+const MAX_LINKS: usize = 1 << 20;
+const SVG_STACK: usize = 64 << 20;
 /// More pictures than one screen holds.
 const MAX_PREVIEWS: usize = 64;
 /// The most pictures that are made at a time.
@@ -135,23 +140,17 @@ fn check_canvas((width, height): (u32, u32), limit: u64) -> Result<(), ImageCach
 }
 
 /// Drops each picture file that `svg` names, since the renderer would open any path.
-fn without_outside_pictures(svg: &str) -> Result<Cow<'_, str>, ImageCacheError> {
-    let options = usvg::roxmltree::ParsingOptions {
-        allow_dtd: true,
-        ..Default::default()
-    };
-    let doc = usvg::roxmltree::Document::parse_with_options(svg, options)
-        .map_err(usvg::Error::ParsingFailed)?;
+fn without_outside_pictures<'a>(svg: &'a str, doc: &Document) -> Cow<'a, str> {
     // An entity used twice gives the same place twice.
     let places: BTreeMap<usize, usize> = doc
         .descendants()
         .filter(|n| matches!(n.tag_name().name(), "image" | "feImage"))
         .flat_map(|n| n.attributes())
-        .filter(|a| a.name() == "href" && !is_data_url(a.value()))
+        .filter(|a| a.name() == "href" && !is_inside(a.value()))
         .map(|a| (a.range_value().start, a.range_value().end))
         .collect();
     if places.is_empty() {
-        return Ok(Cow::Borrowed(svg));
+        return Cow::Borrowed(svg);
     }
     let mut out = String::with_capacity(svg.len());
     let mut from = 0;
@@ -161,18 +160,146 @@ fn without_outside_pictures(svg: &str) -> Result<Cow<'_, str>, ImageCacheError> 
         from = end;
     }
     out.push_str(&svg[from..]);
-    Ok(Cow::Owned(out))
+    Cow::Owned(out)
 }
 
-fn is_data_url(href: &str) -> bool {
-    let head = href.split('#').next().unwrap_or_default().trim_start();
+/// True for picture data as `usvg` reads it, and for the id of a part that a filter draws.
+fn is_inside(href: &str) -> bool {
+    if href.starts_with('#') {
+        return !href.contains(['/', '\\']);
+    }
+    let head = href.split('#').next().unwrap_or_default();
+    let head = head.trim_start_matches(|c| c <= ' ');
     head.contains(',')
         && head
             .get(..5)
             .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
 }
 
-fn svg_frame(reader: impl Read, renderer: &SvgRenderer, limit: u64, small: bool) -> Picture {
+fn xml(svg: &str) -> Result<Document<'_>, ImageCacheError> {
+    let options = roxmltree::ParsingOptions {
+        allow_dtd: true,
+        ..Default::default()
+    };
+    Ok(Document::parse_with_options(svg, options).map_err(usvg::Error::ParsingFailed)?)
+}
+
+/// Each `#id` that `value` names in a `url(..)`.
+fn linked(value: &str) -> impl Iterator<Item = &str> {
+    value.split("url(").skip(1).filter_map(|s| {
+        let s = s.trim_start_matches(|c: char| c.is_whitespace() || matches!(c, '"' | '\''));
+        let s = s.strip_prefix('#')?;
+        Some(
+            s.split([')', '"', '\''])
+                .next()
+                .unwrap_or_default()
+                .trim_end(),
+        )
+    })
+}
+
+/// Refuses parts that draw each other in a ring or too deep, which would end the app.
+fn check_depth(doc: &Document) -> Result<(), ImageCacheError> {
+    let mut ids = HashMap::new();
+    let mut styles: HashMap<&str, Vec<&str>> = HashMap::new();
+    for n in doc.descendants() {
+        if let Some(id) = n.attribute("id") {
+            ids.entry(id).or_insert(n);
+        }
+        if n.tag_name().name() != "style" {
+            continue;
+        }
+        for rule in n
+            .descendants()
+            .filter_map(|n| n.text())
+            .flat_map(|t| t.split('}'))
+        {
+            let (names, body) = rule.rsplit_once('{').unwrap_or_default();
+            for id in linked(body) {
+                for name in names.split(|c: char| c.is_whitespace() || ",>+~:[".contains(c)) {
+                    let at = name.rfind(['.', '#']).unwrap_or(0);
+                    styles.entry(&name[at..]).or_default().push(id);
+                }
+            }
+        }
+    }
+    let mut links = 0;
+    let mut next = |n: Node<'_, '_>| -> Result<Vec<_>, ImageCacheError> {
+        let tag = n.tag_name().name();
+        let mut to = Vec::new();
+        for a in n.attributes() {
+            match a.name() {
+                "href" if !matches!(tag, "a" | "image") => to.extend(a.value().strip_prefix('#')),
+                "href" => {}
+                _ => to.extend(linked(a.value())),
+            }
+        }
+        if !styles.is_empty() {
+            let id = n.attribute("id").map(|id| format!("#{id}"));
+            let classes = n.attribute("class").unwrap_or_default().split_whitespace();
+            let names = classes.map(|c| format!(".{c}")).chain(id);
+            for name in names.chain([tag.to_string(), "*".into()]) {
+                to.extend(styles.get(name.as_str()).into_iter().flatten().copied());
+            }
+        }
+        links += to.len();
+        if links > MAX_LINKS {
+            return Err(too_large());
+        }
+        let linked = to.iter().filter_map(|id| ids.get(id).copied());
+        // These draw only where something links to them.
+        let drawn = n.children().filter(|n| {
+            n.is_element()
+                && !matches!(
+                    n.tag_name().name(),
+                    "defs" | "symbol" | "clipPath" | "mask" | "pattern" | "marker" | "filter"
+                )
+        });
+        Ok(linked.chain(drawn).map(|n| n.id()).collect())
+    };
+    // The depth below each finished part. A part that is still open has none.
+    let mut depths: HashMap<NodeId, Option<usize>> = HashMap::new();
+    let root = doc.root_element();
+    depths.insert(root.id(), None);
+    let mut open = vec![(root.id(), next(root)?, 0)];
+    while let Some((id, rest, below)) = open.last_mut() {
+        let Some(to) = rest.pop() else {
+            let (id, depth) = (*id, *below + 1);
+            open.pop();
+            depths.insert(id, Some(depth));
+            if let Some((_, _, below)) = open.last_mut() {
+                *below = depth.max(*below);
+            }
+            continue;
+        };
+        match depths.get(&to) {
+            Some(Some(depth)) => *below = (*depth).max(*below),
+            Some(None) => return Err(too_large()),
+            None => {
+                depths.insert(to, None);
+                let node = doc.get_node(to).ok_or_else(too_large)?;
+                open.push((to, next(node)?, 0));
+            }
+        }
+        if open.len() + open.last().map_or(0, |o| o.2) > MAX_DEPTH {
+            return Err(too_large());
+        }
+    }
+    Ok(())
+}
+
+/// The parts of an SVG nest on the stack, and a worker thread has only 512 KB of it.
+fn svg_frame(reader: impl Read + Send, renderer: &SvgRenderer, limit: u64, small: bool) -> Picture {
+    std::thread::scope(|s| {
+        std::thread::Builder::new()
+            .stack_size(SVG_STACK)
+            .spawn_scoped(s, || draw_svg(reader, renderer, limit, small))?
+            .join()
+            .unwrap_or_else(|_| Err(ImageCacheError::Asset("Cannot draw this SVG".into())))
+    })
+}
+
+fn draw_svg(reader: impl Read, renderer: &SvgRenderer, limit: u64, small: bool) -> Picture {
     static FONTS: std::sync::LazyLock<Arc<usvg::fontdb::Database>> =
         std::sync::LazyLock::new(|| {
             let mut db = usvg::fontdb::Database::new();
@@ -209,6 +336,10 @@ fn svg_frame(reader: impl Read, renderer: &SvgRenderer, limit: u64, small: bool)
             } else if data.starts_with(&[0x1f, 0x8b]) {
                 refuse();
                 return None;
+            } else if let Ok(text) = std::str::from_utf8(&data)
+                && let Ok(doc) = xml(text)
+            {
+                check_depth(&doc).inspect_err(|_| refuse()).ok()?;
             }
             *left = left.checked_sub(data.len() as u64).or_else(|| {
                 refuse();
@@ -217,14 +348,17 @@ fn svg_frame(reader: impl Read, renderer: &SvgRenderer, limit: u64, small: bool)
         }
         resolve(mime, data, opts)
     });
-    let tree = usvg::Tree::from_str(&source, &options)?;
+    let doc = xml(&source)?;
+    check_depth(&doc)?;
+    let tree = usvg::Tree::from_xmltree(&doc, &options)?;
     drop(options);
     if over.into_inner() {
         return Err(too_large());
     }
     let size = tree.size();
     drop(tree);
-    let clean = without_outside_pictures(&source)?;
+    let clean = without_outside_pictures(&source, &doc);
+    drop(doc);
     let parsed = renderer.parse_svg(clean.as_bytes())?;
     drop(clean);
     drop(source);
@@ -509,6 +643,61 @@ mod tests {
     }
 
     #[test]
+    fn svg_filters_draw_a_part_of_the_same_picture() {
+        let text = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8">
+        <defs><rect id="part" width="8" height="8" fill="red"/>
+        <filter id="f"><feImage href="#part"/></filter></defs>
+        <rect width="8" height="8" filter="url(#f)"/></svg>"##;
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let expected = renderer.render_single_frame(text, 1.).unwrap();
+        assert!(expected.as_bytes(0).unwrap()[3] != 0);
+        let image = svg_frame(&text[..], &renderer, DECODE_BYTES, false).unwrap();
+        assert!(image.as_bytes(0) == expected.as_bytes(0));
+    }
+
+    #[test]
+    fn svg_refuses_rings_and_draws_deep_parts() {
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let drawn = |inner: &str| {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="9" height="9">{inner}</svg>"##
+            );
+            svg_frame(svg.as_bytes(), &renderer, DECODE_BYTES, false).is_ok()
+        };
+        let mask = |id: &str, with: &str| {
+            format!(r##"<mask id="{id}" {with}><rect width="9" height="9" fill="#fff"/></mask>"##)
+        };
+        let ring = |a: &str, b: &str, c: &str| mask("a", a) + &mask("b", b) + &mask("c", c);
+        let last = r##"<rect width="9" height="9" mask="url(#a)"/>"##;
+        let (b, c) = (r#"mask="url(#b)""#, r#"style="mask: url( '#c' )""#);
+        assert!(drawn(&(ring(b, c, "") + last)));
+        assert!(!drawn(&(ring(b, c, r#"mask="url(#a)""#) + last)));
+        let style = "<style>.x, g .far { mask: url(#a) }</style>";
+        assert!(!drawn(&(ring(b, c, r#"class="far""#) + style + last)));
+        assert!(drawn(&(ring(b, c, r#"class="near""#) + style + last)));
+
+        let deep = |n: usize| "<g opacity='.9'>".repeat(n) + last + &"</g>".repeat(n);
+        assert!(drawn(&(ring(b, c, "") + &deep(900))));
+        assert!(!drawn(&deep(1100)));
+        let chain = |n: usize| {
+            let part = |i| {
+                format!(
+                    r##"<pattern id="p{i}" width="3" height="3"><rect width="9" height="9" fill="url(#p{})"/></pattern>"##,
+                    i + 1
+                )
+            };
+            (0..n).map(part).collect::<String>()
+                + r##"<rect width="9" height="9" fill="url(#p0)"/>"##
+        };
+        assert!(drawn(&chain(100)));
+        assert!(!drawn(&chain(600)));
+        // A part that draws its own group is no ring while nothing in the group uses it.
+        assert!(drawn(
+            r##"<g id="g"><mask id="m"><use href="#g"/></mask><a href="#g"/></g>"##
+        ));
+    }
+
+    #[test]
     fn svg_drops_only_outside_pictures_also_from_an_entity() {
         let svg = |a: &str, b: &str| {
             format!(
@@ -517,17 +706,20 @@ mod tests {
 <image href="{b}"/><feImage x:href='{a}'/><image href="{RED}"/><a href="/tmp/a.png"/></svg>"##
             )
         };
-        assert_eq!(
-            without_outside_pictures(&svg("/tmp/a.png", "&far;")).unwrap(),
-            svg("data:,", "data:,")
-        );
-        let odd = ["data:image/png", "data:#,", "#id", "", "é.png", " a,b"];
-        assert!(odd.iter().all(|h| !is_data_url(h)));
-        assert!(is_data_url(" DATA:image/png;base64,AA=="));
-        assert!(matches!(
-            without_outside_pictures(&svg("data:,a", RED)).unwrap(),
-            Cow::Borrowed(_)
-        ));
+        let clean = |s: &str| without_outside_pictures(s, &xml(s).unwrap()).into_owned();
+        assert_eq!(clean(&svg("/tmp/a.png", "&far;")), svg("data:,", "data:,"));
+        let odd = [
+            "data:image/png",
+            "data:#,",
+            "#/../a.png",
+            "",
+            "é.png",
+            " a,b",
+            "\u{a0}data:,a",
+        ];
+        assert!(odd.iter().all(|h| !is_inside(h)));
+        assert!(is_inside(" DATA:image/png;base64,AA==") && is_inside("#part"));
+        assert_eq!(clean(&svg("data:,a", RED)), svg("data:,a", RED));
     }
 
     #[test]
