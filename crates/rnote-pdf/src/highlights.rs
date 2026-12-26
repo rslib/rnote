@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -294,6 +295,7 @@ pub fn parse_highlights_strict(json: &str) -> Result<Vec<PdfHighlight>, String> 
 }
 
 /// Parses version 1 highlight sidecar JSON, skipping malformed entries.
+/// The first row keeps its link. Repeated IDs get stable, unused links.
 /// Returns an empty list for empty, invalid or unsupported-version input.
 pub fn parse_highlights(json: &str) -> Vec<PdfHighlight> {
     let Ok(doc) = serde_json::from_str::<SidecarIn>(json) else {
@@ -319,6 +321,20 @@ pub fn parse_highlights(json: &str) -> Vec<PdfHighlight> {
         ) {
             out.push(hl);
         }
+    }
+    let mut ids = HashSet::new();
+    let mut repeats = Vec::new();
+    for (i, row) in out.iter().enumerate() {
+        if !ids.insert(row.id.as_str()) {
+            repeats.push(i);
+        }
+    }
+    let unused = (0..)
+        .map(|n| format!("hl-{n:06x}"))
+        .filter(|id| !ids.contains(id.as_str()));
+    let repairs: Vec<_> = repeats.into_iter().zip(unused).collect();
+    for (i, id) in repairs {
+        out[i].id = id;
     }
     out
 }
@@ -673,6 +689,38 @@ mod tests {
                 rects: vec![[1.0, 0.0, 0.3, 0.04]],
                 ..items[2].clone()
             }
+        );
+    }
+
+    #[test]
+    fn repeated_highlight_ids_keep_each_row_and_its_link_distinct() {
+        let entry = |id: &str, page| PdfHighlight {
+            id: id.into(),
+            page,
+            kind: HighlightKind::Area,
+            color: HighlightColor::Yellow,
+            rects: vec![[0.0, 0.0, 0.2, 0.2]],
+            quote: String::new(),
+            comment: None,
+        };
+        let json = serialize_highlights(&[
+            entry("hl-a", 1),
+            entry("hl-a", 2),
+            entry("hl-000000", 3),
+            entry("hl-a", 4),
+        ]);
+        let rows = parse_highlights(&json);
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0], entry("hl-a", 1));
+        assert_eq!(rows[2], entry("hl-000000", 3));
+        for (i, row) in rows.iter().enumerate() {
+            assert_eq!(row.page, i + 1);
+            assert!(rows[..i].iter().all(|other| other.id != row.id));
+        }
+        assert_eq!(parse_highlights(&json), rows);
+        assert_eq!(
+            parse_highlights_strict(&serialize_highlights(&rows)).unwrap(),
+            rows
         );
     }
 
