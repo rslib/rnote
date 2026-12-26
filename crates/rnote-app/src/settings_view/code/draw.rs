@@ -219,7 +219,12 @@ impl SettingsView {
                 let row = div()
                     .id(("code-problem", i))
                     .debug_selector(move || format!("code-problem-{i}"))
-                    .when(line.is_some(), |row| row.hover(|d| d.underline()))
+                    .when(line.is_some(), |row| {
+                        row.tab_stop(true)
+                            .focusable()
+                            .hover(|d| d.underline())
+                            .focus_visible(|d| d.underline())
+                    })
                     .flex_none()
                     .child(self.code_says(Some(problem)));
                 match line {

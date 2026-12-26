@@ -420,7 +420,7 @@ pub(crate) fn after_refusal(n: Read) -> Save {
 /// Why a delete failed, for the error line.
 fn delete_error(path: &str, e: &EngineError) -> String {
     let name = tree::file_name(path);
-    let message = e.message.strip_prefix("io: ").unwrap_or(&e.message);
+    let message = e.to_string();
     match e.kind {
         Some(ErrorKind::Conflict) => format!("{name} changed. Check it before you try again."),
         None => history_view::UNVERIFIED.into(),
@@ -428,7 +428,7 @@ fn delete_error(path: &str, e: &EngineError) -> String {
             if message.starts_with("Cannot move ")
                 || message.starts_with("Could not verify the move.") =>
         {
-            message.to_owned()
+            message
         }
         _ => format!("Cannot move {name} to Trash. {message}"),
     }
@@ -1921,7 +1921,7 @@ impl Vault {
                 body
             }
             Err(e) if e.kind == Some(ErrorKind::Bad) && !rnote_core::is_sealed_path(path) => {
-                NoteBody::Unreadable(e.message.into())
+                NoteBody::Unreadable(e.to_string().into())
             }
             Err(e)
                 if rnote_pdf::is_highlights_sidecar(path)

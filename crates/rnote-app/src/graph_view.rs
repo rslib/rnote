@@ -21,16 +21,13 @@ use crate::sidebar::tree;
 use crate::style::{MEDIUM, SCROLL_LINE};
 use crate::theme::{Look, Skin, fill, tint, window_font};
 use crate::vault::{NoteBody, Vault};
-use crate::workspace::{is_note_path, read_vault_head};
+use crate::workspace::{FileStamp, is_note_path, read_stamped};
 
 pub const GRAPH_PATH: &str = "@graph";
 /// The most nodes the graph tab draws.
 pub const NODE_CAP: usize = 300;
 /// The radius of the circle of neighbors in a local graph.
 pub const LOCAL_RADIUS: f32 = 100.0;
-/// The most notes a scan reads from disk, and the bytes it reads of each.
-const SCAN_NOTES: usize = 5_000;
-const SCAN_BYTES: usize = 64 * 1024;
 
 const ITERATIONS: usize = 60;
 /// The length the layout aims for between linked notes.
@@ -253,13 +250,18 @@ pub fn local_graph(center: &str, backlinks: &[String], outgoing: &[String]) -> G
 struct Links {
     notes: Vec<String>,
     edges: Vec<(String, String)>,
-    /// The notes that were neither loaded nor read, because the scan reached its cap.
-    unread: usize,
+    /// The link targets that each file held when it was read.
+    read: HashMap<String, (FileStamp, Vec<String>)>,
 }
 
-/// Reads the links of each note: from its `loaded` text, else from its file, for at
-/// most `SCAN_NOTES` files.
-fn scan(root: &Path, files: &Paths, loaded: &HashMap<String, SharedString>) -> Links {
+fn targets(text: &str) -> Vec<String> {
+    let links = rnote_core::parse(text).links;
+    links.into_iter().map(|link| link.target).collect()
+}
+
+/// Reads the links of each note: from its `loaded` text, else from its file. A file that
+/// did not change since the `last` scan is not read again.
+fn scan(root: &Path, files: &Paths, loaded: &HashMap<String, SharedString>, last: &Links) -> Links {
     // Links resolve as the engine resolves them: by the file name first.
     let mut by_name: HashMap<String, Vec<&str>> = HashMap::new();
     for f in files.iter() {
@@ -284,29 +286,26 @@ fn scan(root: &Path, files: &Paths, loaded: &HashMap<String, SharedString>) -> L
         }
     };
     let mut out = Links::default();
-    let mut read = 0;
     for path in files.iter().filter(|p| is_note_path(p)) {
         out.notes.push(path.to_string());
-        let from_disk;
-        let text: &str = match loaded.get(path) {
-            Some(t) => t,
-            None if read < SCAN_NOTES => {
-                read += 1;
-                let Some(t) = read_vault_head(root, path, SCAN_BYTES) else {
-                    continue;
-                };
-                from_disk = t;
-                &from_disk
-            }
-            None => {
-                out.unread += 1;
-                continue;
-            }
-        };
-        for link in rnote_core::parse(text).links {
-            if let Some(to) = resolve(&link.target) {
+        let mut link = |target: &String| {
+            if let Some(to) = resolve(target) {
                 out.edges.push((path.to_string(), to));
             }
+        };
+        if let Some(text) = loaded.get(path) {
+            targets(text).iter().for_each(&mut link);
+            continue;
+        }
+        let kept = last.read.get(path);
+        let kept = kept.filter(|(was, _)| FileStamp::at(root, path).as_ref() == Some(was));
+        let read = kept.cloned().or_else(|| {
+            let (text, stamp) = read_stamped(root, path)?;
+            Some((stamp, targets(&text)))
+        });
+        if let Some(read) = read {
+            read.1.iter().for_each(&mut link);
+            out.read.insert(path.to_string(), read);
         }
     }
     out
@@ -459,7 +458,8 @@ impl GraphView {
     fn refresh(&mut self, cx: &mut Context<Self>) {
         let v = self.vault.read(cx);
         let key = (v.tree_rev, v.recent.first().map(|r| r.id), v.content_rev());
-        if self.key == Some(key) {
+        // A running scan goes to its end, so frequent saves cannot starve the first one.
+        if self.key == Some(key) || self.scanning.is_some() {
             return;
         }
         self.key = Some(key);
@@ -472,9 +472,10 @@ impl GraphView {
                 _ => None,
             })
             .collect();
+        let last = self.links.clone();
         let read = cx
             .background_executor()
-            .spawn(async move { scan(&root, &files, &loaded) });
+            .spawn(async move { scan(&root, &files, &loaded, &last) });
         self.scanning = Some(cx.spawn(async move |this, cx| {
             let links = read.await;
             this.update(cx, |this, cx| {
@@ -482,6 +483,7 @@ impl GraphView {
                 this.scanning = None;
                 this.hover = None;
                 this.lay_out(false, cx);
+                cx.notify();
             })
             .ok();
         }));
@@ -708,17 +710,11 @@ impl GraphView {
 
     fn bar(&self, p: Skin, cx: &mut Context<Self>) -> AnyElement {
         let shown = self.layout.nodes.len();
-        let mut notes = if shown < self.layout.matched {
+        let notes = if shown < self.layout.matched {
             format!("{shown} of {} notes", self.layout.matched)
         } else {
             format!("{shown} notes")
         };
-        if self.links.unread > 0 {
-            notes.push_str(&format!(
-                " \u{b7} links of {} notes not read",
-                self.links.unread
-            ));
-        }
         h_flex()
             .h(px(BAR_H))
             .flex_none()
@@ -1110,5 +1106,56 @@ mod tests {
         }
         assert_spread(&g);
         assert_eq!(local_graph("c.md", &[], &[]).nodes.len(), 1);
+    }
+
+    #[gpui_kit::test]
+    fn a_change_during_a_graph_scan_waits_for_its_end(cx: &mut gpui_kit::TestAppContext) {
+        let (view, cx) = open_graph(cx);
+        let vault = view.read_with(cx, |v, _| v.vault.clone());
+        let save = |text: &str, cx: &mut gpui_kit::VisualTestContext| {
+            vault.update(cx, |v, cx| {
+                v.took_save("A.md", text.into());
+                cx.notify();
+            });
+        };
+        view.update(cx, |v, cx| {
+            v.key = None;
+            v.refresh(cx);
+            assert!(v.scanning.is_some());
+        });
+        let first = view.read_with(cx, |v, _| v.key);
+        save("[[B]]", cx);
+        view.update(cx, |v, cx| {
+            v.refresh(cx);
+            assert_eq!(v.key, first);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_ne!(v.key, first);
+            assert_eq!(v.links.edges.len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_graph_scan_reads_whole_notes_and_reads_again_only_what_changed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let write = |name: &str, text: &str| std::fs::write(root.join(name), text).unwrap();
+        write("a.md", &format!("{}\n[[b]]\n", "word ".repeat(20_000)));
+        write("b.md", "[[c]]");
+        write("c.md", "");
+        let files: Paths = ["a.md", "b.md", "c.md", "gone.md"].iter().collect();
+        let none = HashMap::new();
+        let mut first = scan(&root, &files, &none, &Links::default());
+        assert_eq!(first.edges, links(&[("a.md", "b.md"), ("b.md", "c.md")]));
+
+        first.read.get_mut("a.md").unwrap().1 = vec!["c".into()];
+        write("b.md", "[[a]] now");
+        let next = scan(&root, &files, &none, &first);
+        assert_eq!(next.edges, links(&[("a.md", "c.md"), ("b.md", "a.md")]));
+
+        let open = HashMap::from([("b.md".to_string(), SharedString::from("no link"))]);
+        let last = scan(&root, &files, &open, &next);
+        assert_eq!(last.edges, links(&[("a.md", "c.md")]));
     }
 }

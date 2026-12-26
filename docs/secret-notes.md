@@ -105,6 +105,7 @@ If no note fails, rnote deletes older local versions only for notes changed in f
 
 After an interruption or offline save, open a note or part with its old password.
 Select **Move everything this password opens to my main password**.
+**Dismiss** hides this offer for that password until rnote locks.
 Enter the new password when prompted.
 After a change on another device, pending edits use the opening password.
 

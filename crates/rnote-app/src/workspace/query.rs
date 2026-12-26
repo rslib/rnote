@@ -9,6 +9,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::{App, Context, Entity, EntityId, SharedString, Task};
 use rnote_core::QueryNote;
@@ -24,6 +25,11 @@ use crate::vault::{NoteBody, PropOp};
 const NOTE_BYTES: u64 = 1024 * 1024;
 /// A scan with more new files takes long enough to tell the reader.
 const SLOW_SCAN: usize = 5_000;
+/// The time between two looks for a table that reads the notes of a large vault. They go
+/// after two looks in a row with none.
+const LOOK_AGAIN: Duration = Duration::from_secs(5 * 60);
+/// Long enough for the tables on screen to draw again.
+const DRAW_TIME: Duration = Duration::from_secs(2);
 
 /// If a drawn block read the notes since the last change of `rev`. With none, no save and
 /// no edit starts a scan or a parse.
@@ -52,6 +58,9 @@ pub(super) struct QueryState {
     pending: Option<(Scanned, FileRows, Joined)>,
     /// True while a scan reads many files for the first time.
     reading: bool,
+    unused: Option<Task<()>>,
+    /// If the window drew since the last look. A covered window draws no frame.
+    pub(super) drawn: bool,
     /// How many files the last scan went through.
     listed: usize,
     /// The notes of the open editors, with the editor and `edit_gen` each was read at. A
@@ -84,6 +93,11 @@ impl QueryState {
         self.asked.yes.set(false);
     }
 
+    #[cfg(test)]
+    pub(super) fn first_note(&self) -> Option<std::sync::Weak<QueryNote>> {
+        self.base.notes.first().map(Arc::downgrade)
+    }
+
     /// Forgets the notes. `rev` goes on, because the blocks keep what they drew by its number.
     pub(super) fn reset(&mut self) {
         *self = QueryState {
@@ -99,16 +113,21 @@ impl QueryState {
 
 /// What tells that a file is as it was: its inode, size and the times of its last changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Stamp((u64, u64), u64, (i64, i64), (i64, i64));
+pub(crate) struct FileStamp((u64, u64), u64, (i64, i64), (i64, i64));
 
-impl Stamp {
-    fn of(meta: &std::fs::Metadata) -> Stamp {
-        Stamp(
+impl FileStamp {
+    fn of(meta: &std::fs::Metadata) -> FileStamp {
+        FileStamp(
             (meta.dev(), meta.ino()),
             meta.size(),
             (meta.mtime(), meta.mtime_nsec()),
             (meta.ctime(), meta.ctime_nsec()),
         )
+    }
+
+    pub(crate) fn at(root: &Path, path: &str) -> Option<FileStamp> {
+        let meta = std::fs::symlink_metadata(root.join(path)).ok()?;
+        Some(FileStamp::of(&meta))
     }
 }
 
@@ -136,7 +155,7 @@ fn with_diffs(list: &QueryNotes, mut notes: usize, diffs: &[Arc<QueryNote>]) -> 
 pub(super) struct Scanned {
     pub notes: QueryNotes,
     /// The file that each note was read from; `None` for a loaded text.
-    stamps: Arc<Vec<Option<Stamp>>>,
+    stamps: Arc<Vec<Option<FileStamp>>>,
 }
 
 impl Scanned {
@@ -170,22 +189,26 @@ impl Scanned {
     }
 
     /// The note of `path` when its file is as this scan read it.
-    fn kept(&self, root: &Path, path: &str) -> Option<(Arc<QueryNote>, Option<Stamp>)> {
+    fn kept(&self, root: &Path, path: &str) -> Option<(Arc<QueryNote>, Option<FileStamp>)> {
         let at = self.find(path)?;
         let was = self.stamps[at]?;
-        let now = Stamp::of(&std::fs::symlink_metadata(root.join(path)).ok()?);
-        (was == now).then(|| (self.notes[at].clone(), Some(was)))
+        (Some(was) == FileStamp::at(root, path)).then(|| (self.notes[at].clone(), Some(was)))
     }
 }
 
-fn read_note(root: &Path, path: &str) -> Option<(Arc<QueryNote>, Option<Stamp>)> {
+/// The first `NOTE_BYTES` of a note and what its file was then.
+pub(crate) fn read_stamped(root: &Path, path: &str) -> Option<(String, FileStamp)> {
     let file = rnote_client::safe_fs::open_in_vault(root, path).ok()?;
     // Taken before the read, so a write during it is seen by the next scan.
-    let stamp = Stamp::of(&file.metadata().ok()?);
+    let stamp = FileStamp::of(&file.metadata().ok()?);
     let mut text = Vec::new();
     file.take(NOTE_BYTES).read_to_end(&mut text).ok()?;
-    let note = QueryNote::read(path, &String::from_utf8_lossy(&text));
-    Some((Arc::new(note), Some(stamp)))
+    Some((String::from_utf8_lossy(&text).into_owned(), stamp))
+}
+
+fn read_note(root: &Path, path: &str) -> Option<(Arc<QueryNote>, Option<FileStamp>)> {
+    let (text, stamp) = read_stamped(root, path)?;
+    Some((Arc::new(QueryNote::read(path, &text)), Some(stamp)))
 }
 
 impl Workspace {
@@ -300,9 +323,58 @@ impl Workspace {
                 this.set_query_base(scan);
                 this.overlay_open_editors(cx);
                 this.redraw_query_blocks(cx);
+                this.drop_unused_notes(cx);
             })
             .ok();
         }));
+    }
+
+    /// Forgets the notes of a large vault once no table on screen read them for a while.
+    fn drop_unused_notes(&mut self, cx: &mut Context<Self>) {
+        if self.query.listed <= SLOW_SCAN {
+            self.query.unused = None;
+            return;
+        }
+        self.query.unused = Some(cx.spawn(async move |this, cx| {
+            let mut unused = false;
+            loop {
+                cx.background_executor().timer(LOOK_AGAIN).await;
+                let looked = this.update(cx, |this, cx| {
+                    unused &= !this.query.asked.yes.replace(false);
+                    this.query.drawn = false;
+                    this.redraw_query_blocks(cx);
+                });
+                if looked.is_err() {
+                    return;
+                }
+                cx.background_executor().timer(DRAW_TIME).await;
+                let done = this.update(cx, |this, cx| {
+                    let q = &this.query;
+                    let none = q.drawn && !q.asked.yes.get() && q.scan.is_none();
+                    let done = none && unused;
+                    unused = none;
+                    if done {
+                        this.drop_notes(cx);
+                    }
+                    done
+                });
+                if done.unwrap_or(true) {
+                    return;
+                }
+            }
+        }));
+    }
+
+    /// Forgets the notes, also where a hidden tab would hold them until it draws again.
+    fn drop_notes(&mut self, cx: &mut Context<Self>) {
+        self.query.reset();
+        for view in self.editor_views() {
+            view.update(cx, |e, _| e.set_query_provider(None));
+        }
+        for board in self.boards.values() {
+            board.view.update(cx, |b, _| b.forget_query());
+        }
+        cx.notify();
     }
 
     pub(super) fn redraw_query_blocks(&self, cx: &mut Context<Self>) {

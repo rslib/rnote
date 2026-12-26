@@ -732,6 +732,13 @@ fn a_click_on_the_second_problem_goes_to_its_line(cx: &mut TestAppContext) {
     assert_eq!(editor.read_with(cx, |e, _| e.cursor_position().line), 4);
     let marked = view.read_with(cx, |v, _| v.code_problem_rows());
     assert_eq!(marked, [3, 4]);
+
+    draw(d.w, cx);
+    d.w.update(cx, |_, window, cx| window.focus_next(cx))
+        .unwrap();
+    draw(d.w, cx);
+    keys(d.w, "enter", cx);
+    assert_eq!(editor.read_with(cx, |e, _| e.cursor_position().line), 3);
 }
 
 #[gpui_kit::test]

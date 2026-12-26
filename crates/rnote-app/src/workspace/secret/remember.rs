@@ -137,7 +137,7 @@ impl Workspace {
 
 impl Session {
     pub(crate) fn has_password(&self) -> bool {
-        self.main.is_some() || !self.own.is_empty()
+        self.main.is_some() || !self.own.is_empty() || !self.kept.is_empty()
     }
 
     pub(crate) fn lifetime(&self) -> std::rc::Weak<()> {

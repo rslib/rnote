@@ -49,15 +49,7 @@ impl Workspace {
         self.raw_yaml.remove(path);
         self.query.reset();
         self.highlights.clear();
-        for view in self
-            .eds
-            .open
-            .values()
-            .chain(&self.eds.retiring)
-            .map(|e| &e.view)
-            .chain(self.secrets.open.values().map(|n| &n.view))
-            .chain(self.secrets.part.iter().map(|p| &p.note.view))
-        {
+        for view in self.editor_views() {
             view.update(cx, |e, _| e.forget_previews());
         }
         for board in self.boards.values() {
@@ -69,6 +61,14 @@ impl Workspace {
         self.drop_peek(cx);
         self.focus_note = true;
         cx.notify();
+    }
+
+    pub(in crate::workspace) fn editor_views(&self) -> impl Iterator<Item = &Entity<EditorView>> {
+        let clear = self.eds.open.values().chain(&self.eds.retiring);
+        let clear = clear.map(|e| &e.view);
+        clear
+            .chain(self.secrets.open.values().map(|n| &n.view))
+            .chain(self.secrets.part.iter().map(|p| &p.note.view))
     }
 
     fn editors_of<'a>(&'a self, path: &'a str) -> impl Iterator<Item = &'a Entity<EditorView>> {

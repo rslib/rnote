@@ -1121,6 +1121,8 @@ fn two_slow_moves_of_the_same_name_keep_separate_notices(cx: &mut gpui_kit::Test
     wait(&d, cx, "one reply", |cx| {
         d.vault.read_with(cx, |v, _| v.error.is_some())
     });
+    let notice = d.ws.read_with(cx, |w, cx| w.notice(cx));
+    assert_eq!(notice, Some(("Moving A.md to Trash...".into(), false)));
     d.vault.update(cx, |v, cx| {
         v.error = None;
         assert!(
@@ -1530,7 +1532,7 @@ fn an_oversized_note_keeps_the_read_error(cx: &mut gpui_kit::TestAppContext) {
         let id = v.reads.start(path, false);
         let error = EngineError {
             kind: Some(rnote_client::proto::ErrorKind::Bad),
-            message: "This file exceeds 64 MiB.".into(),
+            message: "bad request: This file exceeds 64 MiB.".into(),
         };
         v.read_done(path, id, Err(error.clone()), cx);
         assert_eq!(

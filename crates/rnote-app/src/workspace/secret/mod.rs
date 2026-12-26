@@ -54,6 +54,15 @@ pub(crate) struct Session {
     lifetime: Rc<()>,
     main: Option<MainPassword>,
     own: HashMap<String, SecretString>,
+    /// The keyed hashes of the passwords whose offer to move the user dismissed.
+    kept: HashSet<u64>,
+    kept_key: std::hash::RandomState,
+}
+
+impl Session {
+    fn hash_kept(&self, password: &SecretString) -> u64 {
+        std::hash::BuildHasher::hash_one(&self.kept_key, password.expose_secret())
+    }
 }
 
 impl Keys {
@@ -178,6 +187,14 @@ impl Workspace {
             v.secrets.lock();
         });
         self.close_secrets(cx);
+    }
+
+    /// Offers to move all that `password` opens, unless the user dismissed that before.
+    fn offer_move(&mut self, id: EntityId, password: &SecretString, cx: &App) {
+        let session = &self.vault.read(cx).secrets;
+        if !session.kept.contains(&session.hash_kept(password)) {
+            self.secrets.offer = Some(id);
+        }
     }
 
     fn close_secrets(&mut self, cx: &mut Context<Self>) {
@@ -479,7 +496,7 @@ impl Workspace {
                     }
                 });
                 if matches!(verified, Some(Err(rnote_seal::Error::WrongPassphrase))) {
-                    w.secrets.offer = Some(view.entity_id());
+                    w.offer_move(view.entity_id(), &password, cx);
                 }
                 w.secrets.open.insert(
                     key.clone(),
