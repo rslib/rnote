@@ -136,7 +136,7 @@ const rows = [{ name: "a", value: 3 }, { name: "b", value: 7 }];
 canvas.plot([lollipop(rows), text(rows, { x: "name", y: "value", text: "value" })]);
 ```
 
-rnote asks once for all [scripts of the vault](keys.md#scripts-of-a-vault-ask-first) before a block can use `lib/`.
+rnote asks once for all [scripts of the vault](extensions.md#scripts-of-a-vault-ask-first) before a block can use `lib/`.
 
 ### Draw the rows of a query
 
@@ -215,5 +215,5 @@ canvas.plot(
 ## What's next
 
 - [Marks and settings of a canvas block](canvas-reference.md)
-- [Live tables of notes and files](keys.md#live-tables)
-- [Extensions and the services they can use](keys.md#extensions)
+- [Live tables of notes and files](tables.md)
+- [Extensions and the services they can use](extensions.md)

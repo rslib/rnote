@@ -47,7 +47,7 @@ The app saves after about three seconds and on lock.
 
 ## Use a password manager
 
-You can [set a command in config.ts](keys.md#get-the-main-password-from-a-command) to open notes with your main password.
+You can [set a command in config.ts](remember.md#get-the-main-password-from-a-command) to open notes with your main password.
 rnote then leaves the saved Keychain or keyring entry unread.
 After a lock or an error, run the command again or type the password.
 Every program on your account can read a plain text password in your own config.
@@ -123,24 +123,6 @@ Sync `.rnote/secret-check.age` to verify the main password across devices.
 If missing, create it with a new note.
 Passwords stay unchanged.
 
-## Let an agent read one note
-
-An [MCP agent](mcp.md) request shows the agent and note names unless a rule hides the note.
-**No key** means an unverified name.
-The agent can send text to its AI service.
-You cannot recall it.
-
-1. Select **Unlock first** if locked.
-   Never enter passwords in chat.
-2. Select **Allow until it locks**.
-   This connection must call `read` again to see the whole note including unsaved edits.
-   It cannot edit or unlock secret parts.
-3. Select **Stop** to revoke access.
-   Closing the tab or window, renaming, deleting or disconnecting either side also ends access.
-
-Reads never reset the timer.
-**No** blocks all agents for this note until lock, or ten minutes if already locked.
-
 ## Restore a version
 
 You can move a locked secret note to Trash without a password.
@@ -148,7 +130,7 @@ An agent cannot move it.
 To bring it back, open **Recent**, choose **Diff** for the delete and select **Undo delete**.
 This restores the encrypted file without unlocking it if history still has the bytes.
 History saves files up to 10 MiB.
-If the copy is missing, check [Trash](keys.md#move-a-file-to-trash) or a backup.
+If the copy is missing, check [Trash](trash.md) or a backup.
 
 To restore an earlier version of an existing note, use its password.
 
@@ -167,21 +149,3 @@ If a save fails on lock or close, or outside edits conflict, the app saves an en
 3. Join numbered parts in order without extra spaces or line breaks.
 4. Compare with the original and copy your changes.
    Split large texts across secret notes.
-
-## Keep the text private
-
-- Search and scripts cannot read the body through rnote.
-  Agents need your approval for each secret note.
-  Links inside the note do not appear in backlinks or update when you rename a target.
-- Images in the vault stay public.
-  You cannot paste images or drop files into a secret note.
-- A program on your account can act as the app on the local socket.
-  It can see requests, block a read or send a false answer.
-  The socket gives it no way to grant access, get your password or collect another connection's reply.
-  Copies of the text can remain in memory.
-- Your clipboard and input method can see text you copy or type.
-  On Linux, clipboard managers can save copied passwords and secret text because rnote cannot set the KDE password hint.
-  Other programs on your account can read the screen or memory and can delete files.
-- Anyone with a copy can try to guess a weak password.
-  Old copies in Trash, backups and Git keep their original protection.
-  If you use Git, add `*.enc -merge` to `.gitattributes` to prevent automatic text merges.

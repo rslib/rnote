@@ -142,5 +142,5 @@ When a note that you open does not pass a `check`, a line over the page says why
 ## What's next
 
 - [Let a bot answer and change your rules](bots.md) puts a program of yours in your place.
-- [Connect an AI agent to a vault](mcp.md) lists the tools that these rules apply to.
-- [Keys in the app](keys.md) shows the other parts of `config.ts`.
+- [Tools for agents](mcp-tools.md) lists the tools that these rules apply to.
+- [The config.ts file](config.md) shows the other parts of `config.ts`.

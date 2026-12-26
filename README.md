@@ -61,7 +61,8 @@ Each change goes to the vault's history, so you can roll it back.
 - [Cite papers and keep a note for each one](docs/papers.md): `.bib` files, paper notes and PDF highlights.
 - [Draw a plot in a note](docs/canvas.md): charts, flamegraphs and your own plots in TypeScript.
 - [Write a secret note](docs/secret-notes.md) and lock it with a password.
-- [Keys in the app](docs/keys.md): every key and click the app knows.
+- [Keys in the app](docs/keys.md), [settings](docs/settings.md) and [the config.ts file](docs/config.md).
+- [All guides](docs/README.md): tables, whiteboards, PDFs, extensions and more.
 - [The design](docs/design/2026-12-12-rnote.md): how the engine, index and history work.
 - [The glossary](GLOSSARY.md): the words the project uses.
 

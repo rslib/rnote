@@ -75,5 +75,5 @@ Change it to `reading` or `read`.
 ## What's next
 
 - [Connect an AI agent to a vault](mcp.md), so an agent can find papers and the notes that cite them.
-- [Keys in the app](keys.md)
+- [PDFs and highlights](pdf.md)
 - [Why rnote reads papers from `.bib` files](adr/0004-papers-from-bib.md)

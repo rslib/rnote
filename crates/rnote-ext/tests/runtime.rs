@@ -2479,7 +2479,7 @@ fn the_types_and_the_docs_have_every_name_of_the_theme() {
     let bases: Vec<_> = BASES.iter().map(|b| b.name).collect();
     let mut colors = String::from("  export interface ThemeColors {\n");
     let mut patch = String::from("  export interface ThemePatch {\n");
-    let docs = include_str!("../../../docs/keys.md");
+    let docs = include_str!("../../../docs/theme.md");
     for Setting {
         name, doc, kind, ..
     } in TABLE
@@ -2495,13 +2495,13 @@ fn the_types_and_the_docs_have_every_name_of_the_theme() {
             } => {
                 limits = format!(" From {min} to {max}. The default is {default}.");
                 let row = format!("| `{name}` | {doc} | {min} to {max} | {default} |\n");
-                assert!(docs.contains(&row), "docs/keys.md has no {row}");
+                assert!(docs.contains(&row), "docs/theme.md has no {row}");
                 (&mut patch, "number".into())
             }
             Kind::Color(..) => (&mut colors, "string".into()),
         };
         let row = format!("| `{name}` | {doc} |");
-        assert!(docs.contains(&row), "docs/keys.md has no {row}");
+        assert!(docs.contains(&row), "docs/theme.md has no {row}");
         into.push_str(&format!("    /** {doc}{limits} */\n    {name}?: {ty};\n"));
     }
     for part in [colors + "  }\n", patch + "  }\n"] {
@@ -2639,10 +2639,7 @@ async fn password_sources_only_publish_the_metadata_needed_to_unlock() {
         assert!(!manifest.to_string().contains("private-value"));
         assert_eq!(manifest["settings"]["password"], expected);
     }
-    let example = include_str!("../../../docs/keys.md")
-        .split_once("### Get the main password")
-        .unwrap()
-        .1
+    let example = include_str!("../../../docs/remember.md")
         .split_once("```ts")
         .unwrap()
         .1
