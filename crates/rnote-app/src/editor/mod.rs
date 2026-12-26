@@ -771,6 +771,7 @@ impl EditorView {
 
     /// Drops snapshots even when a hidden tab will not draw again after sealing.
     pub(crate) fn forget_previews(&mut self) {
+        self.clear_subpaths();
         self.embed.peek = None;
         self.embed_notes.clear();
         self.embed_boards.clear();
@@ -795,9 +796,6 @@ impl EditorView {
     /// Sets where `highlights` blocks read, at the vault revision `rev`. The next frame
     /// draws them.
     pub fn set_highlights(&mut self, highlights: Highlights, rev: u64) {
-        if self.highlights.as_ref().is_some_and(|(_, old)| *old != rev) {
-            self.clear_subpaths();
-        }
         self.highlights = Some((highlights, rev));
     }
 

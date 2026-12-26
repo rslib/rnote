@@ -953,6 +953,27 @@ fn a_dirty_board_counts_as_a_draft_and_flush_all_sends_it(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn a_closed_board_with_a_conflict_keeps_its_body(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("arch.rboard", &empty_board())], cx);
+    let view = open_board(&d, cx);
+    view.update(cx, |b, cx| {
+        b.edit_for_test(cx);
+        b.flush(cx);
+        b.disk_changed("{}", "other", cx);
+        b.saved("mine".into(), cx);
+        assert!(b.has_conflict());
+        assert!(!b.is_dirty());
+    });
+    d.ws.update(cx, |w, cx| w.close_tab(cx));
+    draw(d.w, cx);
+    cx.run_until_parked();
+    assert!(
+        d.vault
+            .read_with(cx, |v, _| v.notes.contains_key("arch.rboard"))
+    );
+}
+
+#[gpui_kit::test]
 fn a_board_with_a_conflict_is_a_draft_that_does_not_save_alone(cx: &mut TestAppContext) {
     let d = dir_vault(&[("arch.rboard", &empty_board())], cx);
     let view = open_board(&d, cx);
@@ -4688,4 +4709,75 @@ fn suggestion_preview_only_copies_the_first_four_changed_lines() {
     history_view::OWNED_LINES.set(0);
     assert_eq!(asks::preview(&before, &after), expected);
     assert_eq!(history_view::OWNED_LINES.get(), 4);
+}
+
+#[gpui_kit::test]
+fn heading_popup_survives_autosave_and_tracks_target_writes(cx: &mut TestAppContext) {
+    for changed in ["A.md", "Other.md", "Else/B.md", "B.md", "Moved.md"] {
+        let d = dir_vault(
+            &[("A.md", ""), ("B.md", "# Before"), ("Else/B.md", "# Other")],
+            cx,
+        );
+        std::fs::write(d.root.join("B.md"), "# Before").unwrap();
+        d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+        draw(d.w, cx);
+        let ed = editor(&d, 0, "A.md", cx);
+        VisualTestContext::from_window(d.w.into(), cx).simulate_input("[[B#");
+        draw(d.w, cx);
+        cx.executor()
+            .advance_clock(crate::editor::SAVE_PAUSE + Duration::from_millis(10));
+        d.vault.update(cx, |v, cx| {
+            v.took_save("A.md", "[[B#".into());
+            cx.notify();
+        });
+        draw(d.w, cx);
+        std::fs::write(d.root.join("B.md"), "# After").unwrap();
+        if changed == "Moved.md" {
+            std::fs::create_dir(d.root.join("Else")).unwrap();
+            std::fs::write(d.root.join("Else/B.md"), "# Other").unwrap();
+            std::fs::rename(d.root.join("B.md"), d.root.join(changed)).unwrap();
+            d.vault.update(cx, |v, cx| {
+                v.on_change(
+                    crate::vault::tests::change(1, "move", "B.md", Some(changed)),
+                    true,
+                    cx,
+                );
+            });
+        } else {
+            d.vault.update(cx, |_, cx| {
+                cx.emit(VaultEvent::Changed(vec![changed.into()]))
+            });
+        }
+        draw(d.w, cx);
+        cx.simulate_keystrokes(d.w.into(), "enter");
+        let heading = match changed {
+            "Moved.md" => "Other",
+            "B.md" => "After",
+            _ => "Before",
+        };
+        assert_eq!(
+            ed.read_with(cx, |v, _| v.text()),
+            format!("[[B#{heading}]]")
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn a_create_reply_after_close_drops_its_body(cx: &mut TestAppContext) {
+    let d = dir_vault(&[], cx);
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| w.open_note("Late.md", cx));
+    let job = d
+        .vault
+        .update(cx, |v, cx| v.create("Late.md".into(), "written".into(), cx));
+    d.ws.update(cx, |w, cx| w.close_tab(cx));
+    job.detach();
+    wait(&d, cx, "the create reply", |cx| {
+        d.vault.read_with(cx, |v, _| v.has_note("Late.md"))
+    });
+    cx.run_until_parked();
+    assert!(
+        !d.vault
+            .read_with(cx, |v, _| v.notes.contains_key("Late.md"))
+    );
 }

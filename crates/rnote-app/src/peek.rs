@@ -61,7 +61,10 @@ impl Peek {
     /// The card of `path`; it reads the note when the vault has not yet.
     pub fn new(vault: Entity<Vault>, path: &str, cx: &mut Context<Self>) -> Peek {
         let seen = cx.observe(&vault, |_, _, cx| cx.notify());
-        vault.update(cx, |v, cx| v.peek_note(path, cx));
+        let card = cx.entity().downgrade();
+        vault.update(cx, |v, cx| v.peek_note(path, card, cx));
+        cx.on_release(|this, cx| this.vault.update(cx, |v, cx| v.trim_later(cx)))
+            .detach();
         Peek {
             vault,
             path: path.into(),
@@ -80,7 +83,6 @@ impl Peek {
         }
     }
 
-    #[cfg(test)]
     pub fn path(&self) -> &str {
         &self.path
     }

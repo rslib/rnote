@@ -741,3 +741,61 @@ async fn a_change_of_scripts_that_wait_does_not_start_them() {
     let state = a.state(|s| s.waiting.is_some() && s.waiting != waits).await;
     assert_eq!((state.load, state.code), (0, None));
 }
+
+#[tokio::test]
+async fn a_settings_theme_read_leaves_save_errors_for_a_visible_call() {
+    let p = Program::new(
+        &live(
+            "import {theme} from 'rnote';
+            const a = state({text:''}, {save:'first'});
+            export default config(function* () {
+                yield* theme(() => { a.text = 'x'.repeat(2e6); return {}; });
+                yield* command('retry', () => {});
+            });",
+        ),
+        true,
+    );
+    let mut a = p.open();
+    a.loaded().await;
+    for mode in ["light", "dark"] {
+        a.script.theme(mode, json!({})).await.unwrap();
+    }
+    let first = a
+        .script
+        .command("retry", "a.md")
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(
+        first.matches("\"first\" was not saved").count(),
+        1,
+        "{first}"
+    );
+    a.script.command("retry", "a.md").await.unwrap();
+}
+
+#[tokio::test]
+async fn a_save_error_keeps_the_command_error_kind() {
+    let p = Program::new(
+        &live(
+            "import {CommandError} from 'rnote';
+            const a = state({text:''}, {save:'first'});
+            export default config(function* () {
+                yield* command('both', () => {
+                    a.text = 'x'.repeat(2e6);
+                    throw new CommandError({reason:'NotAllowed', message:'needs permission'});
+                });
+            });",
+        ),
+        true,
+    );
+    let mut a = p.open();
+    a.loaded().await;
+    let err = a.script.command("both", "a.md").await.unwrap_err();
+    assert!(
+        matches!(err, rnote_client::script::ExtError::NotAllowed(_)),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("needs permission"));
+    assert!(err.to_string().contains("\"first\" was not saved"));
+}

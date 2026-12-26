@@ -2,9 +2,12 @@ use super::*;
 use crate::secret::{read_check, set_hint};
 
 impl Form {
+    fn new_path(&self, cx: &App) -> Option<String> {
+        sidebar::tree::renamed_path("new.md.enc", &self.name.read(cx).value())
+    }
+
     pub(super) fn ready(&self, main: bool, cx: &App) -> bool {
-        sidebar::tree::renamed_path("new.md.enc", &self.name.read(cx).value()).is_some()
-            && self.password_ready(main, cx)
+        self.new_path(cx).is_some() && self.password_ready(main, cx)
     }
     pub(super) fn password_ready(&self, main: bool, cx: &App) -> bool {
         let pass = self.pass.read(cx).value();
@@ -20,6 +23,14 @@ impl Form {
 }
 
 impl Workspace {
+    pub(in crate::workspace) fn creating_secret(&self, cx: &App) -> Option<String> {
+        let form = self.secrets.form.as_ref()?;
+        if form.busy && self.secrets.panel.is_none() && self.secrets.rotation.is_none() {
+            return form.new_path(cx);
+        }
+        None
+    }
+
     pub(super) fn create_secret(&mut self, cx: &mut Context<Self>) {
         if self.secrets.rotation.is_some() {
             self.run_change(cx);
@@ -54,7 +65,7 @@ impl Workspace {
                     format!("{}.enc", k.1)
                 }
             })
-            .or_else(|| sidebar::tree::renamed_path("new.md.enc", &f.name.read(cx).value()))
+            .or_else(|| f.new_path(cx))
         else {
             return;
         };

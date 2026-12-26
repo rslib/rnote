@@ -1551,3 +1551,28 @@ fn a_new_window_shows_no_open_secret_note(cx: &mut TestAppContext) {
     });
     assert!(ws.read_with(cx, |w, _| w.is_unlocked(NOTE)));
 }
+
+#[gpui_kit::test]
+fn a_closed_secret_releases_its_saved_body_without_a_frame(cx: &mut TestAppContext) {
+    let d = dir_vault(&[(NOTE, "")], cx);
+    let armor = seal("before", &"first".into()).unwrap();
+    std::fs::write(d.root.join(NOTE), &armor).unwrap();
+    d.vault.update(cx, |v, _| v.took_save(NOTE, armor));
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| w.open_note(NOTE, cx));
+    draw(d.w, cx);
+    let view = opened(d.w, &d.ws, cx);
+    view.update(cx, |e, cx| e.insert("A", cx));
+    d.ws.update(cx, |w, cx| w.close_tab(cx));
+    for _ in 0..1000 {
+        cx.run_until_parked();
+        if !d.ws.read_with(cx, |w, cx| w.has_drafts(cx)) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(!d.ws.read_with(cx, |w, cx| w.has_drafts(cx)));
+    assert!(!d.vault.read_with(cx, |v, _| v.notes.contains_key(NOTE)));
+    let saved = std::fs::read_to_string(d.root.join(NOTE)).unwrap();
+    assert!(rnote_seal::open(&saved, &"first".into()).is_ok_and(|s| *s == "Abefore"));
+}

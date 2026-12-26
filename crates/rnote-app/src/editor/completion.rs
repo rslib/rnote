@@ -85,19 +85,24 @@ impl NoteChoice {
         let mut notes: Vec<Self> = Vec::new();
         for path in paths {
             let bare = rnote_core::strip_md(path);
-            if !seen.insert(bare) {
+            if bare.is_empty() || rnote_core::is_sealed_path(path) || !seen.insert(bare) {
                 continue;
             }
-            let title = note_title(path);
-            let index = *first.entry(title).or_insert(notes.len());
-            let shared = index != notes.len();
-            if shared {
-                notes[index].shared = true;
+            let offer = crate::workspace::is_note_path(path) || rnote_core::is_board_path(path);
+            let index = *first
+                .entry(note_title(path))
+                .or_insert(offer.then_some(notes.len()));
+            if let Some(i) = index
+                && i < notes.len()
+            {
+                notes[i].shared = true;
             }
-            notes.push(Self {
-                path: path.into(),
-                shared,
-            });
+            if offer {
+                notes.push(Self {
+                    path: path.into(),
+                    shared: index != Some(notes.len()),
+                });
+            }
         }
         notes.retain(|n| {
             let target = n.target(note_title(&n.path));
@@ -212,6 +217,22 @@ impl Subpaths {
 }
 
 impl EditorView {
+    pub(crate) fn subpath_target(&self) -> Option<&str> {
+        Some(&self.subpaths.as_ref()?.target)
+    }
+
+    pub(crate) fn reload_subpaths(&mut self, peek: super::PeekNote, cx: &mut Context<Self>) {
+        let reopen =
+            self.completion.is_some() || self.subpaths.as_ref().is_some_and(|s| s.read.is_some());
+        self.clear_subpaths();
+        if reopen {
+            let previous = self.embed.peek.replace(peek);
+            self.refresh_completion(true, cx);
+            self.embed.peek = previous;
+            cx.notify();
+        }
+    }
+
     pub(crate) fn clear_subpaths(&mut self) {
         if self.subpaths.take().is_some() {
             self.completion = None;
@@ -576,5 +597,58 @@ impl EditorView {
                 .on_scroll(|_, _, cx| cx.stop_propagation())
                 .children(rows),
         )
+    }
+}
+
+#[test]
+fn wiki_rows_resolve_among_all_vault_files() {
+    let mut paths = [
+        ".md",
+        "notes/x.pdf.md",
+        "Papers/x.pdf",
+        "A/README.md",
+        "README",
+        "A/Plan.md",
+        "A/Plan",
+        "B/Board.rboard",
+        "C/Board.rboard.md",
+        "D/One.md.enc",
+        "Settings.json",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let mut seed = 11u64;
+    for i in 0..250 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        let suffix =
+            [".md", ".MD", ".rboard", ".md.enc", "", ".pdf", ".pdf.md"][(seed >> 32) as usize % 7];
+        paths.push(format!("R{}/N{}{suffix}", i % 8, seed % 13));
+    }
+    paths.sort();
+    paths.dedup();
+    let files: crate::paths::Paths = paths.iter().collect();
+    let notes = NoteChoice::list(files.iter());
+    for path in [
+        "notes/x.pdf.md",
+        "A/README.md",
+        "B/Board.rboard",
+        "C/Board.rboard.md",
+    ] {
+        assert!(notes.iter().any(|n| n.path == path), "{path}");
+    }
+    for choice in notes.iter() {
+        let path = &choice.path;
+        assert!(
+            crate::workspace::is_note_path(path) || rnote_core::is_board_path(path),
+            "{path}"
+        );
+        let items = note_items(std::slice::from_ref(choice), "");
+        let parsed = rnote_core::parse(&items[0].insert);
+        assert_eq!(parsed.links.len(), 1, "{path}");
+        assert_eq!(
+            crate::vault::resolve_in(&files, &parsed.links[0].target).as_ref(),
+            Some(path),
+            "{path}"
+        );
     }
 }

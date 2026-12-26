@@ -258,7 +258,7 @@ pub struct Workspace {
     /// The highlight sidecar writes on the way, by sidecar path, each with the newest
     /// text asked for meanwhile.
     pdf_saves: HashMap<String, Option<String>>,
-    closing_saves: usize,
+    closing_sidecars: Vec<String>,
     /// The graph view of each pane whose `@graph` tab has been shown.
     graphs: HashMap<PaneId, GraphEntry>,
     /// A note and 0-based line to put the caret on when its editor next shows focused.
@@ -277,6 +277,7 @@ pub struct Workspace {
     notice_task: Option<Task<()>>,
     /// The card of the note a link under the pointer names, and where the pointer is.
     peek: Option<(Entity<Peek>, Point<Pixels>)>,
+    embeds: HashSet<String>,
     peek_task: Option<Task<()>>,
     /// The tab that a drag from this window carries.
     drag_out: Option<EdKey>,
@@ -541,7 +542,7 @@ impl Workspace {
             pdfs: HashMap::new(),
             pdf_service: PdfService::new(),
             pdf_saves: HashMap::new(),
-            closing_saves: 0,
+            closing_sidecars: Vec::new(),
             graphs: HashMap::new(),
             jump: None,
             pending_caret: HashMap::new(),
@@ -557,6 +558,7 @@ impl Workspace {
             notice: None,
             notice_task: None,
             peek: None,
+            embeds: HashSet::new(),
             peek_task: None,
             drag_out: None,
             prompt_bar: None,
@@ -712,11 +714,13 @@ impl Workspace {
         }
         for (key, board) in &self.boards {
             let view = board.view.read(cx);
-            if view.is_dirty() || view.is_saving() {
+            if view.is_dirty() || view.is_saving() || view.has_conflict() {
                 keep.insert(key.1.clone());
             }
         }
+        keep.extend(self.embeds.iter().cloned());
         keep.extend(self.pdf_saves.keys().cloned());
+        keep.extend(self.creating_secret(cx));
         keep.extend(self.secrets.drafts(cx).map(|d| d.name));
     }
 
@@ -827,7 +831,7 @@ impl Workspace {
     /// itself only from the main window.
     fn layout_changed(&mut self, cx: &mut Context<Self>) {
         self.sweep_secrets(cx);
-        self.closing_saves = self.pdf_saves.len() + self.secrets.drafts(cx).count();
+        self.closing_sidecars = self.pdf_saves.keys().cloned().collect();
         self.show_to_scripts();
         // The editor under a card may leave the screen with no word of it.
         self.drop_peek(cx);
@@ -900,7 +904,30 @@ impl Workspace {
             VaultEvent::Disk { path, text, hash } => self.follow_disk(path, text, hash, cx),
             VaultEvent::Changed(paths) => {
                 for ed in self.eds.open.values() {
-                    ed.view.update(cx, |view, _| view.clear_subpaths());
+                    let Some(target) = ed.view.read(cx).subpath_target() else {
+                        continue;
+                    };
+                    let vault = self.vault.read(cx);
+                    let key = rnote_core::link_key(target);
+                    let old = self
+                        .completions
+                        .as_ref()
+                        .map(|c| &c.files)
+                        .unwrap_or(&vault.files);
+                    if !paths.iter().any(|p| {
+                        rnote_core::link_matches(&key, p)
+                            || (paths.len() > 1
+                                && !old.prefix_range(0..old.len(), &format!("{p}/")).is_empty())
+                    }) {
+                        continue;
+                    }
+                    let before = crate::vault::resolve_in(old, target);
+                    let now = vault.resolve_link(target);
+                    if before != now || now.as_ref().is_some_and(|p| paths.contains(p)) {
+                        let peek = Self::peek_files(vault, HashMap::new());
+                        ed.view
+                            .update(cx, |view, cx| view.reload_subpaths(peek, cx));
+                    }
                 }
                 if let Some(all) = &self.ext.blocks.canvases {
                     all.changed(paths.clone());
@@ -1743,11 +1770,7 @@ impl Workspace {
         let cache = self.completions.get_or_insert_default();
         if !Arc::ptr_eq(&cache.files, &v.files) {
             cache.files = v.files.clone();
-            cache.notes = NoteChoice::list(
-                v.files
-                    .iter()
-                    .filter(|p| is_note_path(p) || rnote_core::is_board_path(p)),
-            );
+            cache.notes = NoteChoice::list(v.files.iter());
         }
         if !Arc::ptr_eq(&cache.tasks, &v.tasks) {
             cache.tasks = v.tasks.clone();
@@ -2069,7 +2092,7 @@ impl Workspace {
     /// What an editor of the note `text` needs to draw its `![[note]]` embeds and to
     /// complete `[[Note#`: it asks the vault to load each embedded note, and the answer
     /// reads any note of the vault, from the loaded ones first, else from disk.
-    fn embed_peek(&self, text: &str, cx: &mut Context<Self>) -> PeekNote {
+    fn embed_peek(&mut self, text: &str, cx: &mut Context<Self>) -> PeekNote {
         let targets = text
             .lines()
             .filter_map(|l| l.trim().strip_prefix("![[")?.strip_suffix("]]"));
@@ -2079,7 +2102,7 @@ impl Workspace {
     /// The reader of `embed_peek` for any link targets: a board's note and board nodes
     /// name them by path.
     fn peek_targets<'a>(
-        &self,
+        &mut self,
         targets: impl Iterator<Item = &'a str>,
         cx: &mut Context<Self>,
     ) -> PeekNote {
@@ -2090,7 +2113,11 @@ impl Workspace {
             if let Some(path) = self.vault.read(cx).resolve_link(name)
                 && (is_note_path(&path) || rnote_core::is_board_path(&path))
             {
-                self.vault.update(cx, |v, cx| v.peek_note(&path, cx));
+                if self.embeds.insert(path.clone())
+                    && !self.vault.read(cx).notes.contains_key(&path)
+                {
+                    self.vault.update(cx, |v, cx| v.load_note(&path, cx));
+                }
                 wanted.insert(path);
             }
         }
@@ -2102,6 +2129,10 @@ impl Workspace {
                 _ => None,
             })
             .collect();
+        Self::peek_files(vault, loaded)
+    }
+
+    fn peek_files(vault: &Vault, loaded: HashMap<String, SharedString>) -> PeekNote {
         let (files, root) = (vault.files.clone(), PathBuf::from(&vault.path));
         Arc::new(move |target| {
             let name = target.split(['|', '#']).next().unwrap_or("").trim();
@@ -2491,14 +2522,15 @@ impl Workspace {
         // A draft that waits on a conflict stays until its tab opens again.
         let before = self.eds.retiring.len() + self.boards.len();
         self.eds.retiring.retain(|ed| ed.view.read(cx).is_dirty());
-        self.retain_boards(cx, |k, v| open.contains(k) || v.is_dirty() || v.is_saving());
-        let pending = if self.closing_saves > 0 {
-            self.pdf_saves.len() + self.secrets.drafts(cx).count()
-        } else {
-            0
-        };
-        if self.eds.retiring.len() + self.boards.len() < before || pending != self.closing_saves {
-            self.closing_saves = pending;
+        self.retain_boards(cx, |k, v| {
+            open.contains(k) || v.is_dirty() || v.is_saving() || v.has_conflict()
+        });
+        let waiting = self.closing_sidecars.len();
+        self.closing_sidecars
+            .retain(|path| self.pdf_saves.contains_key(path));
+        if self.eds.retiring.len() + self.boards.len() < before
+            || self.closing_sidecars.len() < waiting
+        {
             self.vault.update(cx, |v, cx| v.trim_later(cx));
         }
         let gone_pdfs: Vec<EdKey> = self
@@ -3450,10 +3482,14 @@ impl Render for Workspace {
         // The cards of the page must know what is over them.
         let reader = self.reader_card(p, cx);
         let command = self.command_card(p, cx);
+        let previous = std::mem::take(&mut self.embeds);
         let body = match lone {
             Some(v) => self.pane(v, &f, window, cx),
             None => self.node(&root, &panes, &f, window, cx),
         };
+        if self.embeds != previous {
+            self.vault.update(cx, |v, cx| v.trim_later(cx));
+        }
         if self.focus_note
             && self.renaming_title.is_none()
             && self.editing_prop.is_none()

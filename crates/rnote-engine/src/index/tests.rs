@@ -487,8 +487,8 @@ fn an_index_from_before_citations_is_built_again() {
 
 #[test]
 fn folder_lists_match_the_scan_in_path_order_and_seek_the_prefix() {
-    let f = Fixture::new(&[]);
-    let folders = ["a", "a0", "a.", "a/b", "é", "é/0", "é0"];
+    let f = Fixture::new(&[("a", "same name")]);
+    let folders = ["a", "a0", "a.", "a/b", "é", "é/0", "é0", "a%", "a_"];
     let mut seed = 9_u64;
     let updates = (0..500)
         .map(|n| {

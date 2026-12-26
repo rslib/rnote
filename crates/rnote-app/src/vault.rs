@@ -653,6 +653,7 @@ pub struct Vault {
     reads: Reads,
     /// The notes that a link card read and no window has shown since, oldest first.
     peeked: VecDeque<String>,
+    cards: Vec<WeakEntity<crate::peek::Peek>>,
     shown: HashSet<String>,
     trim_pending: bool,
 }
@@ -814,6 +815,7 @@ impl Vault {
             carets: Vec::new(),
             reads: Reads::default(),
             peeked: VecDeque::new(),
+            cards: Vec::new(),
             shown: HashSet::new(),
             trim_pending: false,
         };
@@ -1642,6 +1644,13 @@ impl Vault {
         }
     }
 
+    fn put_body(&mut self, path: String, body: NoteBody, cx: &mut Context<Self>) {
+        self.shown.insert(path.clone());
+        self.notes.insert(path, body);
+        self.content_rev += 1;
+        self.trim_later(cx);
+    }
+
     /// Reads each note a view waits for, once the baseline is known.
     fn load_open_notes(&mut self, cx: &mut Context<Self>) {
         let paths: Vec<String> = self.notes.keys().cloned().collect();
@@ -1667,8 +1676,7 @@ impl Vault {
         // A history tab needs the note's text for its diffs.
         let path = history_view::note_path_of(path).unwrap_or(path);
         if !self.notes.contains_key(path) {
-            self.notes.insert(path.to_string(), NoteBody::Loading);
-            self.content_rev += 1;
+            self.put_body(path.to_string(), NoteBody::Loading, cx);
         }
         // `watch_events` reads every waiting note once the baseline is known.
         if self.name.is_none() || !self.start.lets_read() {
@@ -1737,13 +1745,19 @@ impl Vault {
 
     /// Reads `path` for a link card. The note leaves the loaded notes once
     /// `PEEK_KEEP` newer cards read theirs, unless a window shows it by then.
-    pub fn peek_note(&mut self, path: &str, cx: &mut Context<Self>) {
+    pub fn peek_note(
+        &mut self,
+        path: &str,
+        card: WeakEntity<crate::peek::Peek>,
+        cx: &mut Context<Self>,
+    ) {
         if rnote_core::is_sealed_path(path) {
             return;
         }
+        self.cards.push(card);
         if let Some(i) = self.peeked.iter().position(|p| p == path) {
             self.peeked.remove(i);
-        } else if self.notes.contains_key(path) && !self.shown.contains(path) {
+        } else if self.notes.contains_key(path) {
             return;
         }
         if !self.notes.contains_key(path) {
@@ -1772,6 +1786,13 @@ impl Vault {
         for window in self.windows() {
             window.read(cx).keep_bodies(&mut shown, cx);
         }
+        self.cards.retain(|card| {
+            let Some(card) = card.upgrade() else {
+                return false;
+            };
+            shown.insert(card.read(cx).path().to_string());
+            true
+        });
         while self.peeked.len() > PEEK_KEEP {
             if let Some(path) = self.peeked.pop_front() {
                 self.shown.insert(path);
@@ -1780,7 +1801,6 @@ impl Vault {
         for path in self.shown.difference(&shown) {
             if !self.peeked.contains(path) && self.notes.remove(path).is_some() {
                 self.reads.open.remove(path);
-                self.content_rev += 1;
             }
         }
         self.shown = shown;
@@ -1940,8 +1960,7 @@ impl Vault {
                     } else {
                         NoteBody::Text(text.into(), hash.into())
                     };
-                    v.notes.insert(path.clone(), body);
-                    v.content_rev += 1;
+                    v.put_body(path.clone(), body, cx);
                     v.refresh_tree(cx);
                     Some(path)
                 }
@@ -2048,8 +2067,7 @@ impl Vault {
         self.reads.forget(from);
         // A move of a note that is not loaded over a card's note leaves that entry.
         if let Some(b) = self.notes.remove(from) {
-            self.notes.insert(to.to_string(), b);
-            self.content_rev += 1;
+            self.put_body(to.to_string(), b, cx);
             self.peeked.retain(|p| p != to);
             for p in self.peeked.iter_mut().filter(|p| *p == from) {
                 *p = to.to_string();

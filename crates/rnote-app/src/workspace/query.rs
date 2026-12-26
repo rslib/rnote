@@ -49,6 +49,7 @@ pub(super) struct QueryState {
     /// The notes of the last scan, sorted by path; before the first scan ends, the
     /// loaded notes.
     base: QueryNotes,
+    pending: Option<(QueryNotes, Option<usize>, FileRows)>,
     /// The vault's note count when the scan stopped at its cap.
     truncated: Option<usize>,
     /// The notes of the open editors, with the editor and `edit_gen` each was read at. A
@@ -209,7 +210,9 @@ impl Workspace {
                 .map(|(p, t)| Arc::new(QueryNote::read(p, t)))
                 .collect();
             first.sort_by(|a, b| a.path.cmp(&b.path));
-            self.set_query_base(first, None, FileRows::default());
+            self.query.base = Rc::new(first);
+            self.query.merged = self.query.base.clone();
+            self.query.new_rev();
         }
         let found: Vec<String> = self.query.found.keys().cloned().collect();
         let read = cx.background_executor().spawn(async move {
@@ -246,13 +249,8 @@ impl Workspace {
         files: FileRows,
     ) {
         let q = &mut self.query;
-        q.base = Rc::new(notes);
-        q.truncated = truncated;
+        q.pending = Some((Rc::new(notes), truncated, files));
         q.stamp = None;
-        q.diffs.clear();
-        q.files = files;
-        (q.merged, q.file_notes) = q.files.join(q.base.clone());
-        q.new_rev();
     }
 
     /// Puts the notes of the open editors over the scanned notes, so an edit that is not
@@ -294,6 +292,10 @@ impl Workspace {
             // Keep the last table until the editors have a current result.
             return false;
         }
+        let scanned = q.pending.is_some();
+        if let Some(scan) = q.pending.take() {
+            (q.base, q.truncated, q.files) = scan;
+        }
         let mut diffs = Vec::new();
         for (key, ..) in &open {
             let Some((_, _, note)) = q.live.get(key) else {
@@ -309,7 +311,7 @@ impl Workspace {
                 diffs.push(note.clone());
             }
         }
-        if diffs == q.diffs {
+        if !scanned && diffs == q.diffs {
             return false;
         }
         let notes = if diffs.is_empty() {
@@ -399,8 +401,25 @@ fn live_queries_only_publish_the_current_revision_without_copying_on_edit(
         let (_, gen_, note) = &w.query.live[&key];
         assert_eq!(*gen_, view.read(cx).edit_gen());
         assert_eq!(**note, QueryNote::read("A.md", &view.read(cx).text()));
-        view.update(cx, |v, cx| v.insert("third", cx));
+        view.update(cx, |v, cx| v.insert(" #third ", cx));
         w.overlay_open_editors(cx);
         assert!(!w.query.live.contains_key(&key));
+        let displayed = w.query.merged.clone();
+        let rev = w.query.rev;
+        w.set_query_base(
+            vec![Arc::new(QueryNote::read("A.md", "# Saved\n#saved"))],
+            None,
+            FileRows::default(),
+        );
+        w.overlay_open_editors(cx);
+        assert_eq!(w.query.merged, displayed);
+        assert_eq!(w.query.rev, rev);
+    });
+    cx.run_until_parked();
+    ws.read_with(cx, |w, cx| {
+        assert_eq!(
+            *w.query.merged[0],
+            QueryNote::read("A.md", &view.read(cx).text())
+        );
     });
 }

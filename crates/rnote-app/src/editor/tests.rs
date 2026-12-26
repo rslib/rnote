@@ -6194,6 +6194,14 @@ fn subpath_completion_reads_once_per_target_and_drops_late_replies(cx: &mut Test
     });
     draw(cx);
     assert_eq!(labels(&view, cx), ["Last#^id"]);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.insert("]] [[Pending#^", cx);
+            v.reload_subpaths(Arc::new(|_| Some("line ^new".into())), cx);
+        })
+    });
+    draw(cx);
+    assert_eq!(labels(&view, cx), ["Pending#^new"]);
     cx.update(|_, cx| view.update(cx, |v, cx| v.insert("]] [[More#", cx)));
     cx.simulate_keystrokes("escape");
     draw(cx);
@@ -6251,4 +6259,35 @@ fn unrepresentable_wiki_paths_take_no_places_from_valid_choices(cx: &mut TestApp
     assert_eq!(labels(&view, cx), ["Good"]);
     cx.simulate_keystrokes("enter");
     assert_eq!(text(&view, cx), "[[Good]]");
+}
+
+#[gpui_kit::test]
+fn sealing_forgets_loaded_and_pending_heading_suggestions(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    for wait in [true, false] {
+        cx.update(|_, cx| {
+            view.update(cx, |v, cx| {
+                v.set_embed_context(None, "x.md".into(), Some(peek_of("# Private")));
+                v.insert("[[Other#", cx);
+                assert!(v.subpaths.is_some());
+                if !wait {
+                    v.forget_previews();
+                    assert!(v.subpaths.is_none());
+                }
+            })
+        });
+        draw(cx);
+        if wait {
+            assert_eq!(labels(&view, cx), ["Other#Private"]);
+            cx.update(|_, cx| {
+                view.update(cx, |v, cx| {
+                    v.forget_previews();
+                    assert!(v.subpaths.is_none());
+                    assert!(v.completion.is_none());
+                    v.insert("]] ", cx);
+                })
+            });
+        }
+        assert!(labels(&view, cx).is_empty());
+    }
 }
