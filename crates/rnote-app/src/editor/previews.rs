@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::io::{BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -150,6 +151,10 @@ fn svg_frame(
     if source.len() as u64 > svg_bytes {
         return Err(too_large());
     }
+    let resolve = usvg::ImageHrefResolver::default_data_resolver();
+    let left = std::sync::Mutex::new(svg_bytes);
+    let over = AtomicBool::new(false);
+    let refuse = || over.store(true, Ordering::Relaxed);
     let mut options = usvg::Options {
         fontdb: FONTS.clone(),
         ..Default::default()
@@ -158,28 +163,33 @@ fn svg_frame(
     let select = usvg::FontResolver::default_font_selector();
     options.font_resolver.select_font =
         Box::new(move |font, db| select(font, db).or_else(|| db.faces().next().map(|f| f.id)));
-    let resolve = usvg::ImageHrefResolver::default_data_resolver();
-    let left = std::sync::Mutex::new((limit, svg_bytes));
-    options.image_href_resolver.resolve_data = Box::new(move |mime, data, opts| {
+    options.image_href_resolver.resolve_data = Box::new(|mime, data, opts| {
         let reader = ImageReader::new(Cursor::new(data.as_slice()))
             .with_guessed_format()
             .ok()?;
         {
             let mut left = left.lock().ok()?;
             if reader.format().is_some() {
-                let (w, h) = reader.into_dimensions().ok()?;
-                check_canvas((w, h), left.0).ok()?;
-                left.0 -= u64::from(w) * u64::from(h) * 4;
+                let size = reader.into_dimensions().ok()?;
+                check_canvas(size, limit).inspect_err(|_| refuse()).ok()?;
             } else if !matches!(mime, "image/svg+xml" | "text/plain")
                 || data.starts_with(&[0x1f, 0x8b])
             {
                 return None;
             }
-            left.1 = left.1.checked_sub((data.len() as u64).div_ceil(3) * 4)?;
+            let bytes = (data.len() as u64).div_ceil(3) * 4;
+            *left = left.checked_sub(bytes).or_else(|| {
+                refuse();
+                None
+            })?;
         }
         resolve(mime, data, opts)
     });
     let tree = usvg::Tree::from_str(&source, &options)?;
+    drop(options);
+    if over.into_inner() {
+        return Err(too_large());
+    }
     let size = tree.size();
     // The writer drops grouped text in clips. Only image-free XML may bypass it.
     let clean = if !tree.clip_paths().is_empty()
@@ -196,7 +206,8 @@ fn svg_frame(
         })
     };
     drop(tree);
-    if clean.len() as u64 > svg_bytes {
+    // The writer spells out each point, so a compact path grows about three times.
+    if clean.len() as u64 > svg_bytes * 4 {
         return Err(too_large());
     }
     let parsed = renderer.parse_svg(clean.as_bytes())?;
@@ -469,8 +480,9 @@ mod tests {
     fn svg_bounds_the_expanded_drawing() {
         let svg = format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">
-            <defs><rect id="box" width="10" height="10"/></defs>{}</svg>"##,
-            r##"<use xlink:href="#box"/>"##.repeat(32)
+            <defs><path id="box" d="M0 0{}z"/></defs>{}</svg>"##,
+            "h9v9".repeat(40),
+            r##"<use xlink:href="#box"/>"##.repeat(64)
         );
         let renderer = SvgRenderer::new(Arc::new(()));
         assert!(
@@ -486,7 +498,7 @@ mod tests {
     }
 
     #[test]
-    fn svg_ignores_embedded_pixels_over_the_limit() {
+    fn svg_refuses_an_embedded_picture_over_the_limit() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("image.svg");
         let mut png = std::io::Cursor::new(Vec::new());
@@ -501,26 +513,15 @@ mod tests {
         std::fs::write(&file, format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="2" height="2">
             <image width="2" height="2" xlink:href="data:image/png,{data}"/>
         </svg>"#)).unwrap();
-        let alpha = |limit| {
-            image_preview(&file, limit, false)
-                .unwrap()
-                .as_bytes(0)
-                .unwrap()[3]
-        };
-        assert_eq!(alpha(64), 255);
-        assert_eq!(alpha(63), 0);
+        let shown = image_preview(&file, 64, false).unwrap();
+        assert_eq!(shown.as_bytes(0).unwrap()[3], 255);
+        assert!(image_preview(&file, 63, false).is_err());
         std::fs::write(&file, format!(r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="4" height="2">
             <defs><image id="i" width="2" height="2" xlink:href="data:image/png,{data}"/></defs>
             <use xlink:href="#i"/><use xlink:href="#i" x="2"/>
         </svg>"##)).unwrap();
-        let last = |limit| {
-            image_preview(&file, limit, false)
-                .unwrap()
-                .as_bytes(0)
-                .unwrap()[31]
-        };
-        assert_eq!(last(128), 255);
-        assert_eq!(last(127), 0);
+        let shown = image_preview(&file, 64, false).unwrap();
+        assert_eq!(shown.as_bytes(0).unwrap()[31], 255);
     }
 
     #[test]
