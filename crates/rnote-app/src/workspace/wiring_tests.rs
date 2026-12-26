@@ -4578,9 +4578,6 @@ fn extension_var_and_attachments_dir_resolve_from_runtime(cx: &mut TestAppContex
     assert!(notice(&d, cx).is_some_and(|n| n.starts_with("attachments:")));
 }
 
-/// An engine that reads and writes the files of `root` and names `pdf` as the PDF of every
-/// paper. A read of a path with `raced` in it changes the file after it. Gives the count of
-/// the calls that it refused as unknown, such as `backlinks`.
 /// The record of the first create in a fake engine.
 const FIRST_CREATE: usize = 100;
 
@@ -4603,6 +4600,9 @@ fn answered_so_far(d: &Dir, cx: &mut TestAppContext) {
     cx.run_until_parked();
 }
 
+/// An engine that reads and writes the files of `root` and names `pdf` as the PDF of every
+/// paper. A read of a path with `raced` in it changes the file after it. Gives the count of
+/// the calls that it refused as unknown, such as `backlinks`.
 pub(crate) fn fake_engine(
     d: &Dir,
     pdf: Option<PathBuf>,
