@@ -9,7 +9,7 @@ use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui_kit::{DevicePixels, ImageCacheError, ParsedSvg, Size, SvgRenderer, SvgSize, size};
 use resvg::usvg::{self, roxmltree};
@@ -22,7 +22,10 @@ pub const HELPER: &str = "svg-helper";
 const SVG_BYTES: u64 = 16 << 20;
 /// Parts nest on the stack. The app has twice as much of it as the helper.
 const STACK: usize = 64 << 20;
+/// Processor time, so a busy computer refuses no good picture.
 const MAX_TIME: Duration = Duration::from_secs(5);
+/// How long the app waits for a helper.
+const MAX_WAIT: Duration = Duration::from_secs(30);
 const MAX_MEMORY: u64 = 1 << 30;
 /// A helper with no work ends after this time.
 const IDLE: Duration = Duration::from_secs(10);
@@ -166,8 +169,8 @@ fn ask_helper(svg: &str) -> Result<Size<DevicePixels>, ImageCacheError> {
 
 fn start_helper() -> io::Result<UnixStream> {
     let (ours, theirs) = UnixStream::pair()?;
-    ours.set_read_timeout(Some(2 * MAX_TIME))?;
-    ours.set_write_timeout(Some(2 * MAX_TIME))?;
+    ours.set_read_timeout(Some(MAX_WAIT))?;
+    ours.set_write_timeout(Some(MAX_WAIT))?;
     // This one still works after an update took the file away.
     #[cfg(target_os = "linux")]
     let mut command = Command::new("/proc/self/exe");
@@ -195,6 +198,24 @@ extern "C" fn quit(_: libc::c_int) {
     unsafe { libc::_exit(1) }
 }
 
+fn usage() -> libc::rusage {
+    // SAFETY: zeros are a valid `rusage`, which the call fills in.
+    unsafe {
+        let mut usage = std::mem::zeroed();
+        libc::getrusage(libc::RUSAGE_SELF, &mut usage);
+        usage
+    }
+}
+
+/// The processor time that this process used.
+fn busy() -> Duration {
+    let usage = usage();
+    [usage.ru_utime, usage.ru_stime]
+        .iter()
+        .map(|t| Duration::new(t.tv_sec as u64, t.tv_usec as u32 * 1000))
+        .sum()
+}
+
 /// The memory that this process holds, or the most that it held.
 fn memory() -> u64 {
     #[cfg(target_os = "linux")]
@@ -206,10 +227,7 @@ fn memory() -> u64 {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        // SAFETY: zeros are a valid `rusage`, which the call fills in.
-        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-        usage.ru_maxrss as u64
+        usage().ru_maxrss as u64
     }
 }
 
@@ -245,13 +263,13 @@ pub fn run_helper() {
         if thread.spawn(work).is_err() {
             return;
         }
-        let start = Instant::now();
+        let start = busy();
         let pixels = loop {
             match drawn.recv_timeout(Duration::from_millis(20)) {
                 Ok(pixels) if memory() < MAX_MEMORY => break pixels,
                 Err(mpsc::RecvTimeoutError::Disconnected) => break Size::default(),
                 Err(mpsc::RecvTimeoutError::Timeout)
-                    if start.elapsed() < MAX_TIME && memory() < MAX_MEMORY => {}
+                    if busy() - start < MAX_TIME && memory() < MAX_MEMORY => {}
                 _ => quit(0),
             }
         };
@@ -278,6 +296,7 @@ fn read_job(socket: &mut UnixStream) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     /// The helper process of the other tests.
     #[test]
@@ -312,11 +331,18 @@ mod tests {
 
     #[test]
     fn svg_that_is_slow_only_at_the_small_size_is_refused() {
-        let text = br##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1">
-        <filter id="f"><feTurbulence baseFrequency=".5" numOctaves="1000000"/></filter>
-        <rect width="1" height="1" filter="url(#f)"/></svg>"##;
-        let renderer = SvgRenderer::new(Arc::new(()));
-        assert!(svg_frame(&text[..], &renderer, true).is_err());
+        let part = r##"<feTurbulence baseFrequency=".5" numOctaves="20"/>"##;
+        let picture = |parts: &str| {
+            let text = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1">
+        <filter id="f">{parts}</filter><rect width="1" height="1" filter="url(#f)"/></svg>"##
+            );
+            svg_frame(text.as_bytes(), &SvgRenderer::new(Arc::new(())), true)
+        };
+        assert!(picture(part).is_ok());
+        let start = Instant::now();
+        assert!(picture(&part.repeat(8000)).is_err());
+        assert!(start.elapsed() > MAX_TIME / 2, "the time limit ended it");
     }
 
     #[test]
