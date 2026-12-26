@@ -35,8 +35,9 @@ pub(super) struct Offered {
     agent_since: Instant,
 }
 
-/// The other lines over the cards that show now. A card moves when one of them goes.
-pub(super) type Over = [bool; 4];
+/// The other lines over the cards that show now, and the command that asks. A card moves when
+/// one of them goes.
+pub(super) type Over = ([bool; 4], Option<Instant>, Option<rnote_core::Hash>);
 
 /// Stays the same when an agent changes what it suggested.
 #[derive(Clone, PartialEq)]

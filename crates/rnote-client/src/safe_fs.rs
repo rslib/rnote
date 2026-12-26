@@ -9,6 +9,33 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::script::ExtError;
 
 pub const RNOTE_DIR: &str = ".rnote";
+/// The folder for the saved values of scripts.
+pub const STATE_DIR: &str = "state";
+/// The ignore file shared by the config and vault scripts.
+pub const GITIGNORE_FILE: &str = ".gitignore";
+/// It names itself, so git shows nothing new.
+pub const GITIGNORE: &str = "# Files that rnote makes on each computer.
+/.gitignore
+/effect.d.ts
+/rnote.d.ts
+/tsconfig.json
+/.json.*.tmp
+/state/.json.*.tmp
+/state/*.json
+/state/*.json.lock
+/bots.json
+/bots.json.lock
+/trusted-code.json
+/trusted-code.json.lock
+/trusted-commands.json
+/trusted-commands.json.lock
+/remembered.json
+/remembered.json.lock
+/remembered.writer.*.lock
+/trusted-vaults.json
+/trusted-vaults.json.lock
+";
+
 const LOCK_TRIES: usize = 20;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -106,6 +133,34 @@ pub fn is_symlink_in_dir(dir: &std::os::fd::OwnedFd, name: &str) -> io::Result<b
     }
     let st = unsafe { stat.assume_init() };
     Ok((st.st_mode & libc::S_IFMT) == libc::S_IFLNK)
+}
+
+/// Keeps the files that rnote makes in `dir` out of git, unless the user has a file for it.
+#[cfg(unix)]
+pub fn ensure_gitignore(dir: &std::os::fd::OwnedFd) -> Result<(), ExtError> {
+    write_missing(dir, GITIGNORE_FILE, GITIGNORE)
+}
+
+/// Creates a file without replacing any existing entry.
+#[cfg(unix)]
+pub fn write_missing(dir: &std::os::fd::OwnedFd, name: &str, text: &str) -> Result<(), ExtError> {
+    use std::os::fd::AsRawFd;
+
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
+    let mut file = match openat_nofollow(dir, name, flags, 0o600) {
+        Ok(fd) => File::from(fd),
+        // Whatever is there is the user's, also a link or a file that cannot be read.
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(ExtError::Io(e.to_string())),
+    };
+    let done = (file.write_all(text.as_bytes())).and_then(|()| file.sync_all());
+    done.map_err(|e| {
+        // A part of the file would look like the user's own the next time.
+        if let Ok(name) = CString::new(name) {
+            unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+        }
+        ExtError::Io(e.to_string())
+    })
 }
 
 #[cfg(unix)]

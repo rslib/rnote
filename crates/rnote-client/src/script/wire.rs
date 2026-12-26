@@ -6,6 +6,8 @@ use rnote_core::plot::{Drawing, Plot, Slot};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::trust::{CommandKind, command_key};
+
 use super::types::{
     ExtError, ExtManifest, ExtUiCommand, PointerEvent, Proposal, ProposedFile, Saved, SurfaceKind,
 };
@@ -23,8 +25,14 @@ pub enum ToScript {
     /// The answers of the user about this vault changed. With `revoked` its scripts may no
     /// longer run, which the other connections get as [`FromScript::Revoked`].
     Trust { revoked: bool },
-    /// Loads the scripts again, their imports included.
-    Reload,
+    /// Loads the scripts again, their imports included. With `fresh` the commands of the load
+    /// run again too, which only the user may ask for.
+    Reload { fresh: bool },
+    /// The user allowed the command with this [`CommandAsk::key`]. Only the app sends it.
+    CommandAllowed(Hash),
+    /// All commands of this vault that the user refused since the app started. They ask no more
+    /// while this window is connected. Only the app sends it.
+    CommandsRefused(Vec<Hash>),
     /// `run` goes up when the window starts its canvas blocks anew. An act of a new `run` stops
     /// the blocks of the old one.
     Canvas { run: u64, act: CanvasAct },
@@ -182,6 +190,27 @@ pub struct ScriptState {
     pub failed: bool,
     /// The texts that the last load read.
     pub configs: ConfigHashes,
+    /// The command that waits for the answer of the user, the oldest one when there are more.
+    pub command: Option<CommandAsk>,
+}
+
+/// A command that a script of the vault wants to run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandAsk {
+    /// The full path.
+    pub program: String,
+    pub args: Vec<String>,
+    /// The full path of the folder that it runs in.
+    pub folder: String,
+    /// The user started it, so it does not start again by itself after a yes.
+    pub by_user: bool,
+}
+
+impl CommandAsk {
+    /// What an answer is about, made from the parts that the user saw.
+    pub fn key(&self) -> Hash {
+        command_key(CommandKind::Script, &self.folder, &self.program, &self.args)
+    }
 }
 
 /// The hash of each `config.ts`, or `None` where there is none.

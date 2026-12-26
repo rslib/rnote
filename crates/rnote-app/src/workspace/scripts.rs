@@ -8,11 +8,14 @@ use super::*;
 use crate::editor::canvas::CanvasRuntime;
 use crate::engine::ScriptFeed;
 
-/// Which code of the vault may run, and which vaults may use the network.
+type Trust = (CodeTrust, CommandTrust, Option<TrustStore>);
+
+/// Which code and which commands of the vault may run, and which vaults may use the network.
 #[cfg(not(test))]
-pub(super) fn trust(_root: &std::path::Path, _cx: &mut App) -> (CodeTrust, Option<TrustStore>) {
+pub(super) fn trust(_root: &std::path::Path, _cx: &mut App) -> Trust {
     (
         CodeTrust::new(CodeTrust::default_path()),
+        CommandTrust::new(CommandTrust::default_path()),
         TrustStore::default_path().map(TrustStore::new),
     )
 }
@@ -108,7 +111,7 @@ impl Workspace {
         all
     }
 
-    fn tell(&self, what: ToScript) {
+    pub(super) fn tell(&self, what: ToScript) {
         if let Some(script) = &self.ext.script {
             script.tell(what);
         }
@@ -116,7 +119,7 @@ impl Workspace {
 
     /// Tells the program of the vault through any window that has a connection. False when
     /// none has one.
-    fn tell_program(&mut self, what: ToScript, cx: &mut Context<Self>) -> bool {
+    pub(super) fn tell_program(&mut self, what: ToScript, cx: &mut Context<Self>) -> bool {
         let mut what = Some(what);
         self.each_window(cx, |w, _| {
             if let Some(script) = &w.ext.script
@@ -139,6 +142,7 @@ impl Workspace {
                 if let Some(revoked) = self.take_untold(cx) {
                     self.tell(ToScript::Trust { revoked });
                 }
+                self.tell_refused(cx);
             }
             ScriptFeed::Event(event) => match *event {
                 ScriptEvent::State(state) => self.on_script_state(*state, cx),
@@ -157,6 +161,7 @@ impl Workspace {
                 }
             },
             ScriptFeed::Dropped => {
+                self.take_command(None, cx);
                 self.ext.script = None;
                 self.ext.load = None;
                 self.ext.code = None;
@@ -166,6 +171,7 @@ impl Workspace {
                 self.ext.ready.send_replace(false);
             }
             ScriptFeed::Failed(why) => {
+                self.take_command(None, cx);
                 self.ext.script = None;
                 self.ext.load = None;
                 self.ext.waiting_code = None;
@@ -196,6 +202,7 @@ impl Workspace {
             self.ext.waiting_code = state.waiting;
             cx.notify();
         }
+        self.take_command(state.command, cx);
         self.take_code(state.code, cx);
         if self.ext.load.replace(state.load) != Some(state.load) {
             if state.manifest == ExtManifest::default() {
@@ -231,12 +238,18 @@ impl Workspace {
         self.redraw_blocks(cx);
     }
 
-    /// Loads the extensions again, their imports included.
+    /// Loads the extensions again, their imports and the commands of their load included.
     pub fn reload_extensions(&mut self, cx: &mut Context<Self>) {
-        self.tell_program(ToScript::Reload, cx);
+        self.load_scripts(true, true, cx);
+    }
+
+    /// Without `fresh` the commands of the load do not run again. `again` also starts a program
+    /// that crashed too often.
+    pub fn load_scripts(&mut self, fresh: bool, again: bool, cx: &mut Context<Self>) {
+        self.tell_program(ToScript::Reload { fresh }, cx);
         self.each_window(cx, |w, cx| {
             if w.ext.script.is_none() {
-                w.link_scripts(true, cx);
+                w.link_scripts(again, cx);
             }
         });
         cx.notify();
@@ -347,17 +360,23 @@ impl Workspace {
     pub fn revoke_vault_code(&mut self, cx: &mut Context<Self>) -> bool {
         let root = self.vault_root(cx);
         self.each_window(cx, |w, _| w.ext.code_trust.end_epoch());
+        let commands = self.ext.command_trust.revoke(&root);
         let saved = self.ext.code_trust.revoke(&root);
         let is_saved = saved.is_ok();
         if is_saved {
             self.each_window(cx, Self::forget_code);
         }
         self.after_code_answer(saved, "This vault's scripts no longer run.", true, cx);
+        if let Err(e) = commands {
+            let why = format!("Could not forget the commands that you allowed: {e}");
+            self.set_notice(why, cx);
+        }
         is_saved
     }
 
     fn forget_code(&mut self, cx: &mut Context<Self>) {
         self.ext.load = None;
+        self.take_command(None, cx);
         self.clear_ext(cx);
         self.halt_canvases();
     }
@@ -585,6 +604,9 @@ pub(crate) mod in_process {
 
     pub struct Program {
         pub code: CodeTrust,
+        pub commands: CommandTrust,
+        /// Holds the home folder and what the scripts save.
+        pub dir: Arc<tempfile::TempDir>,
         pub network: Option<TrustStore>,
         pub global_dir: Option<PathBuf>,
         /// Why the engine does not start the program.
@@ -637,6 +659,8 @@ pub(crate) mod in_process {
             code.allow_always(root).ok();
             Program {
                 code,
+                commands: CommandTrust::default(),
+                dir: Arc::new(tempfile::tempdir().unwrap()),
                 network: None,
                 global_dir: None,
                 refused: Arc::default(),
@@ -645,9 +669,10 @@ pub(crate) mod in_process {
         })
     }
 
-    pub fn trust(root: &Path, cx: &mut App) -> (CodeTrust, Option<TrustStore>) {
+    pub fn trust(root: &Path, cx: &mut App) -> Trust {
         let program = program(root, cx);
-        (program.code.clone(), program.network.clone())
+        let (code, commands) = (program.code.clone(), program.commands.clone());
+        (code, commands, program.network.clone())
     }
 
     /// `None` for a vault with no scripts, so most tests run no program.
@@ -660,9 +685,10 @@ pub(crate) mod in_process {
             return None;
         }
         let engine = cx.global::<EngineHandle>().0.clone();
+        let (code, commands, network) = trust(root, cx);
         let program = program(root, cx);
         let (refused, server) = (program.refused.clone(), program.server.clone());
-        let (code, network) = (program.code.clone(), program.network.clone());
+        let dir = program.dir.clone();
         let (root, global_dir) = (PathBuf::from(root), program.global_dir.clone());
         Some(engine.follow_scripts(move || {
             let config = ServerConfig {
@@ -670,6 +696,9 @@ pub(crate) mod in_process {
                 global_dir: global_dir.clone(),
                 code: code.clone(),
                 network: network.clone(),
+                commands: commands.clone(),
+                home: Some(dir.path().into()),
+                state_dir: Some(dir.path().join("state")),
                 vault: Arc::new(NoVault),
             };
             let (refused, server) = (refused.clone(), server.clone());
@@ -696,7 +725,7 @@ pub(crate) mod in_process {
             program.server = Arc::default();
             w.each_window(cx, |w, cx| {
                 let root = w.vault_root(cx);
-                (w.ext.code_trust, w.ext.trust_store) = trust(&root, cx);
+                (w.ext.code_trust, w.ext.command_trust, w.ext.trust_store) = trust(&root, cx);
                 w.unlink_scripts();
                 w.link_scripts(true, cx);
             });

@@ -1,19 +1,21 @@
 //! Tells when a script of a vault or of the user changes.
 
 use std::fs;
-use std::path::Path;
-use std::time::{Duration, Instant};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
-use rnote_client::safe_fs::RNOTE_DIR;
-use rnote_client::script::ExtError;
+use rnote_client::safe_fs::{GITIGNORE_FILE, RNOTE_DIR};
+use rnote_client::script::{EXT_CONFIG_FILE, ExtError};
 use tokio::sync::mpsc;
 
 use crate::discover::{
-    EFFECT_DTS_FILE, EXTENSIONS_DIR, GITIGNORE_FILE, MANIFEST_FILE, RNOTE_DTS_FILE, TSCONFIG_FILE,
+    EFFECT_DTS_FILE, EXTENSIONS_DIR, MANIFEST_FILE, RNOTE_DTS_FILE, TSCONFIG_FILE,
     is_ext_script_name, is_importable,
 };
-use crate::storage::EXT_STATE_FILE;
 
+const MAX_LINKS: usize = 16;
 const EXT_WATCH_COALESCE: Duration = Duration::from_millis(60);
 
 fn is_ignored_watch_name(name: &str) -> bool {
@@ -23,8 +25,9 @@ fn is_ignored_watch_name(name: &str) -> bool {
             | EFFECT_DTS_FILE
             | GITIGNORE_FILE
             | TSCONFIG_FILE
-            | EXT_STATE_FILE
+            | "bots.json"
             | "trusted-vaults.json"
+            | "trusted-commands.json"
             | "trusted-code.json"
             | "remembered.json"
     ) || name.ends_with(".lock")
@@ -35,20 +38,15 @@ fn is_relevant_ext_path(
     path: &Path,
     rnote_root: &Path,
     global_root: Option<&Path>,
-    watching_rnote: bool,
-    watching_global: bool,
+    is_stale: impl Fn() -> bool,
 ) -> bool {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     if is_ignored_watch_name(name) {
         return false;
     }
-    if path == rnote_root {
-        return !watching_rnote;
-    }
-    if let Some(g) = global_root
-        && path == g
-    {
-        return !watching_global;
+    // A state file that is written changes its folder too.
+    if path == rnote_root || global_root.is_some_and(|g| g.starts_with(path)) {
+        return is_stale();
     }
     let in_rnote = path.starts_with(rnote_root);
     let in_global = global_root.is_some_and(|g| path.starts_with(g));
@@ -71,11 +69,111 @@ fn is_relevant_ext_path(
     false
 }
 
+/// Resolves the part of the path that exists and keeps the rest.
+fn real_path(path: &Path) -> PathBuf {
+    let real = path.ancestors().find_map(|there| {
+        let rest = path.strip_prefix(there).ok()?;
+        Some(fs::canonicalize(there).ok()?.join(rest))
+    });
+    // A join with an empty rest ends in a slash.
+    real.map_or_else(|| path.into(), |real| real.components().collect())
+}
+
+/// Keep each link before resolving its target, so a change of target wakes the watch.
+fn follow(path: &Path, links: &mut Vec<Link>) -> PathBuf {
+    let parts = |path: &Path| -> Vec<_> {
+        path.components()
+            .rev()
+            .map(|part| part.as_os_str().to_owned())
+            .collect()
+    };
+    let mut rest = parts(path);
+    let mut at = PathBuf::new();
+    while let Some(part) = rest.pop() {
+        at.push(&part);
+        if links.len() < MAX_LINKS
+            && let Ok(to) = at.read_link()
+        {
+            at.pop();
+            let dir = real_path(&at);
+            let id = fs::metadata(&dir).ok().and_then(FolderId::new);
+            links.push((dir.join(part), id));
+            rest.extend(parts(&to));
+        }
+    }
+    real_path(&at)
+}
+
+/// macOS tells about each change below a folder, so a watch of the home folder never rests.
+fn is_too_wide(dir: &Path, home: Option<&Path>) -> bool {
+    let is_root = dir.parent().is_none();
+    cfg!(target_os = "macos") && (is_root || home.is_some_and(|home| home.starts_with(dir)))
+}
+
+/// Tells a folder from another one that has its name now.
+#[derive(Clone, PartialEq)]
+struct FolderId(u64, u64, Option<SystemTime>);
+
+impl FolderId {
+    fn new(meta: fs::Metadata) -> Option<Self> {
+        use std::os::unix::fs::MetadataExt;
+        // A file system can give the number of a deleted folder to a new one.
+        let id = Self(meta.dev(), meta.ino(), meta.created().ok());
+        meta.is_dir().then_some(id)
+    }
+}
+
+/// A link on the way to a file, and the folder that holds the link.
+type Link = (PathBuf, Option<FolderId>);
+
+/// `path`, or the folder above it that is there.
+fn nearest_dir(path: &Path) -> Option<(PathBuf, FolderId)> {
+    let id = |dir: &Path| FolderId::new(fs::metadata(dir).ok()?);
+    path.ancestors().find_map(|p| Some((p.into(), id(p)?)))
+}
+
+/// The folders that a watch is on.
+#[derive(Clone, PartialEq)]
+struct Folders {
+    rnote: Option<FolderId>,
+    /// The real path of the user's own folder, which may not be there.
+    own: Option<PathBuf>,
+    global: Option<(PathBuf, FolderId)>,
+    /// The file that the user's own config is a link to.
+    config: Option<PathBuf>,
+    config_dir: Option<(PathBuf, FolderId)>,
+    links: Vec<Link>,
+}
+
+impl Folders {
+    fn now(vault_root: &Path, global_dir: Option<&Path>) -> Self {
+        let rnote = fs::symlink_metadata(vault_root.join(RNOTE_DIR));
+        let mut links = Vec::new();
+        let global = global_dir.map(|dir| follow(dir, &mut links));
+        let config = global.as_ref().and_then(|dir| {
+            let file = dir.join(EXT_CONFIG_FILE);
+            file.is_symlink().then(|| follow(&file, &mut links))
+        });
+        Self {
+            rnote: rnote.ok().and_then(FolderId::new),
+            global: global.as_deref().and_then(nearest_dir),
+            config_dir: config
+                .as_deref()
+                .and_then(Path::parent)
+                .and_then(nearest_dir),
+            config,
+            own: global,
+            links,
+        }
+    }
+}
+
 /// Kernel push watcher for vault and global extension files with burst coalescing.
 pub struct ExtWatcher {
     _watcher: notify::RecommendedWatcher,
-    watching_rnote: bool,
-    watching_global: bool,
+    folders: Folders,
+    /// Events were lost, so a new folder can be without a watch.
+    lost: Arc<AtomicBool>,
 }
 
 impl ExtWatcher {
@@ -85,28 +183,22 @@ impl ExtWatcher {
     ) -> Result<(Self, mpsc::Receiver<()>), ExtError> {
         use notify::{RecursiveMode, Watcher};
 
-        let rnote_dir = vault_root.join(RNOTE_DIR);
-        let watching_rnote = fs::symlink_metadata(&rnote_dir)
-            .map(|m| m.is_dir())
-            .unwrap_or(false);
-        let watching_global =
-            global_dir.is_some_and(|g| fs::metadata(g).map(|m| m.is_dir()).unwrap_or(false));
-        let rnote_root = fs::canonicalize(vault_root)
-            .unwrap_or_else(|_| vault_root.to_path_buf())
-            .join(RNOTE_DIR);
-        let global_root = global_dir.map(|g| {
-            fs::canonicalize(g).unwrap_or_else(|_| {
-                if let (Some(parent), Some(name)) = (g.parent(), g.file_name())
-                    && let Ok(canon_parent) = fs::canonicalize(parent)
-                {
-                    return canon_parent.join(name);
-                }
-                g.to_path_buf()
-            })
-        });
+        let folders = Folders::now(vault_root, global_dir);
+        let is_stale = {
+            let (folders, root) = (folders.clone(), vault_root.to_path_buf());
+            let global = global_dir.map(Path::to_path_buf);
+            move || Folders::now(&root, global.as_deref()) != folders
+        };
+        // An event has the path that is watched, so the watch and the filter use the same one.
+        let vault_root = real_path(vault_root);
+        let rnote_root = vault_root.join(RNOTE_DIR);
+        let global_root = folders.own.clone();
 
         let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (tx, rx) = mpsc::channel::<()>(1);
+        let (links, config) = (folders.links.clone(), folders.config.clone());
+        let lost = Arc::new(AtomicBool::new(false));
+        let has_lost = lost.clone();
         let filter_rnote = rnote_root.clone();
         let filter_global = global_root.clone();
         let mut watcher = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
@@ -116,38 +208,54 @@ impl ExtWatcher {
             if ev.kind.is_access() {
                 return;
             }
+            if ev.need_rescan() {
+                has_lost.store(true, Ordering::Release);
+                let _ = raw_tx.try_send(());
+                return;
+            }
             if ev.paths.iter().any(|p| {
-                is_relevant_ext_path(
-                    p,
-                    &filter_rnote,
-                    filter_global.as_deref(),
-                    watching_rnote,
-                    watching_global,
-                )
+                let is_config = config.as_ref() == Some(p);
+                let is_near = links.iter().any(|(link, _)| link.starts_with(p))
+                    || config.as_ref().is_some_and(|config| config.starts_with(p));
+                if is_config || (is_near && is_stale()) {
+                    return true;
+                }
+                is_relevant_ext_path(p, &filter_rnote, filter_global.as_deref(), &is_stale)
             }) {
                 let _ = raw_tx.try_send(());
             }
         })
         .map_err(|e| ExtError::Io(e.to_string()))?;
 
-        if watching_rnote {
+        if folders.rnote.is_some() {
             watcher
-                .watch(&rnote_dir, RecursiveMode::Recursive)
+                .watch(&rnote_root, RecursiveMode::Recursive)
                 .map_err(|e| ExtError::Io(e.to_string()))?;
         } else {
             watcher
-                .watch(vault_root, RecursiveMode::NonRecursive)
+                .watch(&vault_root, RecursiveMode::NonRecursive)
                 .map_err(|e| ExtError::Io(e.to_string()))?;
         }
-        if let Some(g) = global_dir {
-            if watching_global {
-                let _ = watcher.watch(g, RecursiveMode::Recursive);
-            } else if let Some(ancestor) = g
-                .ancestors()
-                .skip(1)
-                .find(|p| !p.as_os_str().is_empty() && p.is_dir())
+        let mut whole: Vec<_> = folders.rnote.iter().map(|_| rnote_root.clone()).collect();
+        if let Some((global, _)) = &folders.global {
+            if Some(global) == global_root.as_ref() {
+                let _ = watcher.watch(global, RecursiveMode::Recursive);
+                whole.push(global.clone());
+            } else if !is_too_wide(global, None)
+                && !whole.iter().any(|whole| global.starts_with(whole))
             {
-                let _ = watcher.watch(ancestor, RecursiveMode::NonRecursive);
+                let _ = watcher.watch(global, RecursiveMode::NonRecursive);
+            }
+        }
+        let config_dir = folders.config_dir.as_ref().map(|(dir, _)| dir.as_path());
+        let config_dir = config_dir.filter(|dir| !is_too_wide(dir, None));
+        let home = std::env::var_os("HOME").map(|home| real_path(Path::new(&home)));
+        let parents = folders.links.iter().filter_map(|(link, _)| link.parent());
+        let parents = parents.filter(|dir| !is_too_wide(dir, home.as_deref()));
+        for dir in parents.chain(config_dir) {
+            // A second watch on a folder would take the place of the first.
+            if !whole.iter().any(|whole| dir.starts_with(whole)) {
+                let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
             }
         }
 
@@ -175,18 +283,16 @@ impl ExtWatcher {
         Ok((
             Self {
                 _watcher: watcher,
-                watching_rnote,
-                watching_global,
+                folders,
+                lost,
             },
             rx,
         ))
     }
 
-    /// A folder that was not there at the start is there now, so it needs a new watch.
+    /// A folder came, went or is another one since the start, so it needs a new watch.
     pub fn is_stale(&self, vault_root: &Path, global_dir: Option<&Path>) -> bool {
-        let is_dir = |meta: std::io::Result<fs::Metadata>| meta.is_ok_and(|m| m.is_dir());
-        (!self.watching_rnote && is_dir(fs::symlink_metadata(vault_root.join(RNOTE_DIR))))
-            || (!self.watching_global && global_dir.is_some_and(|g| is_dir(fs::metadata(g))))
+        self.lost.load(Ordering::Acquire) || Folders::now(vault_root, global_dir) != self.folders
     }
 }
 
@@ -202,12 +308,12 @@ mod tests {
         fs::create_dir_all(&rnote).unwrap();
         let (_watcher, mut rx) = ExtWatcher::start(&root, None).unwrap();
 
-        fs::write(rnote.join("ext-state.json"), "{}").unwrap();
+        fs::write(rnote.join("trusted-commands.json"), "{}").unwrap();
         fs::write(rnote.join("rnote.d.ts"), "// dts").unwrap();
         fs::write(rnote.join("effect.d.ts"), "// dts").unwrap();
         fs::write(rnote.join(".gitignore"), "").unwrap();
         fs::write(rnote.join("tsconfig.json"), "{}").unwrap();
-        fs::write(rnote.join("ext-state.json.lock"), "").unwrap();
+        fs::write(rnote.join("trusted-commands.json.lock"), "").unwrap();
         fs::write(rnote.join("remembered.json"), "{}").unwrap();
         fs::write(rnote.join("remembered.json.lock"), "").unwrap();
         let ignored = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await;
@@ -216,6 +322,156 @@ mod tests {
         fs::write(rnote.join("config.ts"), "export const v = 1;").unwrap();
         let fired = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
         assert!(fired.is_ok_and(|ev| ev.is_some()), "config.ts must trigger");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_change_shows_when_a_link_leads_to_the_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        fs::create_dir_all(real.join("vault/.rnote")).unwrap();
+        fs::create_dir_all(real.join("own")).unwrap();
+        std::os::unix::fs::symlink(&real, dir.path().join("link")).unwrap();
+        let (vault, own) = (dir.path().join("link/vault"), dir.path().join("link/own"));
+        let (_watcher, mut rx) = ExtWatcher::start(&vault, Some(&own)).unwrap();
+        for file in [own.join("config.ts"), vault.join(".rnote/config.ts")] {
+            while tokio::time::timeout(Duration::from_millis(250), rx.recv())
+                .await
+                .is_ok()
+            {}
+            fs::write(&file, "export const v = 1;").unwrap();
+            let fired = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+            assert!(fired.is_ok_and(|ev| ev.is_some()), "{}", file.display());
+        }
+
+        let later = dir.path().join("link/config/rnote");
+        let (watcher, mut rx) = ExtWatcher::start(&vault, Some(&later)).unwrap();
+        fs::create_dir_all(&later).unwrap();
+        let fired = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+        assert!(fired.is_ok_and(|ev| ev.is_some()), "{}", later.display());
+        assert!(watcher.is_stale(&vault, Some(&later)));
+    }
+
+    #[test]
+    fn a_link_in_the_home_folder_does_not_watch_all_of_it() {
+        let home = Some(Path::new("/Users/ann"));
+        for (dir, wide) in [
+            ("/", true),
+            ("/Users/ann", true),
+            ("/Users/ann/.config", false),
+        ] {
+            let expected = wide && cfg!(target_os = "macos");
+            assert_eq!(is_too_wide(Path::new(dir), home), expected, "{dir}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_to_the_folder_or_to_the_config_is_followed() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        for name in ["vault/.rnote", "one", "two", "files", "config"] {
+            fs::create_dir_all(at(name)).unwrap();
+        }
+        let (vault, own) = (at("vault"), at("config/rnote"));
+        let fires = async |change: &dyn Fn(), again: bool| {
+            let (watcher, mut rx) = ExtWatcher::start(&vault, Some(&own)).unwrap();
+            // macOS can still tell of what was before.
+            while tokio::time::timeout(Duration::from_millis(250), rx.recv())
+                .await
+                .is_ok()
+            {}
+            // A busy macOS can lose events, which is_stale counts too.
+            let moved = || Folders::now(&vault, Some(&own)) != watcher.folders;
+            assert!(!moved());
+            change();
+            let fired = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+            assert!(fired.is_ok_and(|ev| ev.is_some()));
+            assert_eq!(moved(), again);
+        };
+        symlink(at("one"), &own).unwrap();
+        let point = |to: &Path, link: &Path| {
+            symlink(to, at("new")).unwrap();
+            fs::rename(at("new"), link).unwrap();
+        };
+        fires(&|| point(&at("two"), &own), true).await;
+        fires(&|| point(&at("gone/a"), &own), true).await;
+        fires(&|| point(&at("gone/b"), &own), true).await;
+        fires(&|| point(&at("two"), &own), true).await;
+        fs::write(at("files/a.ts"), "1").unwrap();
+        fs::write(at("files/b.ts"), "1").unwrap();
+        fires(&|| point(&at("files/a.ts"), &own.join("config.ts")), true).await;
+        fires(&|| fs::write(at("files/a.ts"), "2").unwrap(), false).await;
+        fires(&|| point(&at("files/b.ts"), &own.join("config.ts")), true).await;
+        fires(&|| fs::write(at("files/b.ts"), "2").unwrap(), false).await;
+        // The target goes for a while, as with another branch of git.
+        fires(&|| fs::remove_file(at("files/b.ts")).unwrap(), false).await;
+        fires(&|| fs::write(at("files/b.ts"), "3").unwrap(), false).await;
+        fires(&|| fs::rename(at("two"), at("away")).unwrap(), true).await;
+        fires(&|| fs::rename(at("away"), at("two")).unwrap(), true).await;
+        for back in [false, true] {
+            let (from, to) = match back {
+                false => (at("files"), at("away")),
+                true => (at("away"), at("files")),
+            };
+            fires(&|| fs::rename(&from, &to).unwrap(), true).await;
+        }
+        // In a folder that is watched already.
+        fs::write(at("two/main.ts"), "1").unwrap();
+        fires(&|| point(&at("two/main.ts"), &own.join("config.ts")), true).await;
+        fires(&|| fs::write(own.join("other.ts"), "1").unwrap(), false).await;
+
+        fs::create_dir(own.join("nested")).unwrap();
+        fires(
+            &|| fs::write(own.join("nested/file.ts"), "1").unwrap(),
+            false,
+        )
+        .await;
+        fs::create_dir(at("profiles")).unwrap();
+        let current = at("profiles/current");
+        point(Path::new("../one"), &current);
+        point(&current.join("config.ts"), &own.join("config.ts"));
+        fs::write(at("one/config.ts"), "1").unwrap();
+        fs::write(at("files/config.ts"), "2").unwrap();
+        fires(&|| point(Path::new("../files"), &current), true).await;
+        fires(&|| fs::write(at("files/config.ts"), "3").unwrap(), false).await;
+        let again = || {
+            fs::rename(at("profiles"), at("old")).unwrap();
+            fs::create_dir(at("profiles")).unwrap();
+            point(Path::new("../files"), &current);
+        };
+        fires(&again, true).await;
+        point(&current, &own);
+        fires(&|| point(Path::new("../one"), &current), true).await;
+        fires(&|| fs::write(own.join("sub.ts"), "1").unwrap(), false).await;
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_goes_or_is_another_one_needs_a_new_watch() {
+        let dir = tempfile::tempdir().unwrap();
+        let (vault, own) = (dir.path().join("vault"), dir.path().join("own"));
+        let rnote = vault.join(".rnote");
+        fs::create_dir_all(&rnote).unwrap();
+        fs::create_dir_all(&own).unwrap();
+        for folder in [&own, &rnote] {
+            for comes_back in [false, true] {
+                fs::create_dir_all(folder).unwrap();
+                let (watcher, mut rx) = ExtWatcher::start(&vault, Some(&own)).unwrap();
+                assert!(!watcher.is_stale(&vault, Some(&own)));
+                let away = dir.path().join("away");
+                let _ = fs::remove_dir_all(&away);
+                fs::rename(folder, away).unwrap();
+                if comes_back {
+                    fs::create_dir(folder).unwrap();
+                }
+                let fired = tokio::time::timeout(Duration::from_secs(10), rx.recv()).await;
+                assert!(
+                    fired.is_ok_and(|ev| ev.is_some()),
+                    "{folder:?} {comes_back}"
+                );
+                assert!(watcher.is_stale(&vault, Some(&own)));
+            }
+        }
     }
 
     #[tokio::test]

@@ -2,14 +2,16 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
 use std::path::Path;
 use std::sync::Arc;
 
+#[cfg(not(unix))]
+use rnote_client::safe_fs::{GITIGNORE, GITIGNORE_FILE};
 use rnote_client::safe_fs::{
-    RNOTE_DIR, is_symlink_in_dir, open_rnote_dir_nofollow, openat_nofollow,
+    RNOTE_DIR, ensure_gitignore, is_symlink_in_dir, open_rnote_dir_nofollow, openat_nofollow,
     read_file_capped_in_dir, read_nested_file_capped_in_dir, read_regular_file_capped,
-    write_file_atomic_in_dir,
+    write_file_atomic_in_dir, write_missing,
 };
 use rnote_client::script::{EXT_CONFIG_FILE, ExtError, MAX_MODULE_BYTES, validate_vault_path};
 use rnote_core::Hash;
@@ -22,7 +24,6 @@ pub(crate) const MANIFEST_FILE: &str = "manifest.json";
 pub(crate) const RNOTE_DTS_FILE: &str = "rnote.d.ts";
 pub(crate) const EFFECT_DTS_FILE: &str = "effect.d.ts";
 pub(crate) const TSCONFIG_FILE: &str = "tsconfig.json";
-pub(crate) const GITIGNORE_FILE: &str = ".gitignore";
 const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 const MAX_TYPES_BYTES: usize = 4 * 1024 * 1024;
 /// The types of what `import ... from "effect"` gives.
@@ -31,7 +32,7 @@ const MAX_VAULT_SCRIPTS: usize = 1000;
 const MAX_VAULT_SCRIPT_BYTES: usize = 16 * 1024 * 1024;
 const LIB_DIR: &str = "lib";
 const EXT_SCRIPT_EXTS: &[&str] = &["ts", "mts", "mjs", "js"];
-/// For the user's own scripts, where `lib/` means a folder of whichever vault is open.
+/// For the user's own scripts, which have no `lib/`.
 const USER_TSCONFIG: &str = r#"{
   "compilerOptions": {
     "target": "ES2022",
@@ -51,22 +52,6 @@ const LIB_PATHS: &str = r#""types": [],
     "paths": {
       "lib/*": ["./lib/*"]
     }"#;
-/// It names itself, so git shows nothing new.
-const GITIGNORE: &str = "# Files that rnote makes on each computer.
-/.gitignore
-/effect.d.ts
-/rnote.d.ts
-/tsconfig.json
-/ext-state.json
-/ext-state.json.lock
-/trusted-code.json
-/trusted-code.json.lock
-/remembered.json
-/remembered.json.lock
-/remembered.writer.*.lock
-/trusted-vaults.json
-/trusted-vaults.json.lock
-";
 
 /// Extension modules discovered across global and vault directories in override order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -718,23 +703,6 @@ fn unpack_effect_types() -> Result<Vec<u8>, ExtError> {
     zstd::decode_all(EFFECT_DTS).map_err(|e| ExtError::Io(e.to_string()))
 }
 
-/// Keeps the files that rnote makes in `dir` out of git, unless the user has a file for it.
-#[cfg(unix)]
-pub(crate) fn ensure_gitignore(dir: &std::os::fd::OwnedFd) -> Result<(), ExtError> {
-    write_missing(dir, GITIGNORE_FILE, GITIGNORE)
-}
-
-#[cfg(unix)]
-fn write_missing(dir: &std::os::fd::OwnedFd, name: &str, text: &str) -> Result<(), ExtError> {
-    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
-    let made = openat_nofollow(dir, name, flags, 0o600);
-    match made.and_then(|fd| fs::File::from(fd).write_all(text.as_bytes())) {
-        // Whatever is there is the user's, also a link or a file that cannot be read.
-        Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(ExtError::Io(e.to_string())),
-        _ => Ok(()),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -978,8 +946,11 @@ mod tests {
         assert_eq!(fs::read_to_string(&tsconfig_path).unwrap(), custom_tsconfig);
     }
 
-    #[test]
-    fn git_sees_only_what_the_user_wrote() {
+    #[tokio::test]
+    async fn git_sees_only_what_the_user_wrote() {
+        use crate::storage::ExtStorage;
+        use rnote_client::trust::{BotKeys, CommandTrust};
+
         let vault = tempfile::tempdir().unwrap();
         let rnote = vault.path().join(".rnote");
         let git = |args: &[&str]| {
@@ -993,15 +964,37 @@ mod tests {
             String::from_utf8(out.stdout).unwrap()
         };
         git(&["init", "-q"]);
+        let answers = vault.path().join("answers");
+        let trust = CommandTrust::new(Some(answers.join("trusted-commands.json")));
+        trust
+            .allow(vault.path(), &rnote_core::hash(b"cmd"))
+            .unwrap();
+        let keys = vault.path().join("keys");
+        BotKeys::new(Some(keys.join("bots.json")))
+            .add("bot")
+            .unwrap();
+        let saved = vault.path().join("saved");
+        let state = ExtStorage::new(Some(&saved.join("state")), vault.path(), false);
+        state.set("key".into(), json!("value")).await.unwrap();
+        let new = git(&["status", "--porcelain", "--untracked-files=all"]);
+        assert!(new.is_empty(), "{new}");
+        for dir in [&answers, &keys, &saved] {
+            assert!(dir.join(".gitignore").is_file());
+            assert!(!dir.join("rnote.d.ts").exists());
+        }
+        fs::write(answers.join(".gitignore"), "*.json*\n").unwrap();
+        trust.revoke(vault.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(answers.join(".gitignore")).unwrap(),
+            "*.json*\n"
+        );
+        fs::remove_file(answers.join(".gitignore")).unwrap();
+        trust
+            .allow(vault.path(), &rnote_core::hash(b"cmd"))
+            .unwrap();
         fs::create_dir_all(&rnote).unwrap();
         fs::create_dir_all(rnote.join("extensions/tree")).unwrap();
-        for name in [
-            "config.ts",
-            "ext-state.json",
-            "ext-state.json.lock",
-            "ext-state.json.ts",
-            "extensions/tree/tsconfig.json",
-        ] {
+        for name in ["config.ts", "config.ts.ts", "extensions/tree/tsconfig.json"] {
             fs::write(rnote.join(name), "{}").unwrap();
         }
         ensure_vault_ext_types(vault.path()).unwrap();
@@ -1010,6 +1003,8 @@ mod tests {
         for name in [
             "config.ts",
             "trusted-code.json",
+            "trusted-commands.json",
+            "trusted-commands.json.lock",
             "trusted-vaults.json.lock",
             "remembered.json",
             "remembered.json.lock",
@@ -1018,15 +1013,20 @@ mod tests {
         ] {
             fs::write(mine.join(name), "").unwrap();
         }
+        fs::create_dir(mine.join("state")).unwrap();
+        for name in ["of-a-vault.json", "of-a-vault.json.lock", "mine.ts"] {
+            fs::write(mine.join("state").join(name), "").unwrap();
+        }
         ensure_user_ext_types(&mine).unwrap();
         assert!(mine.join("effect.d.ts").is_file());
         let new = git(&["status", "--porcelain", "--untracked-files=all"]);
         let want = [
             "?? .rnote/config.ts",
-            "?? .rnote/ext-state.json.ts",
+            "?? .rnote/config.ts.ts",
             "?? .rnote/extensions/tree/tsconfig.json",
             "?? mine/config.ts",
             "?? mine/remembered.mine.lock",
+            "?? mine/state/mine.ts",
         ];
         assert_eq!(new.lines().collect::<Vec<_>>(), want);
         let paths = |dir: &Path| {

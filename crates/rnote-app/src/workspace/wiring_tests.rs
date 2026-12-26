@@ -1,6 +1,8 @@
 //! Links to headings and blocks, source mode, attachments, daily notes and templates,
 //! on a vault folder that is real, so the files they write can be read back.
 
+mod commands;
+
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -2334,7 +2336,7 @@ fn write_ext_config(root: &Path, setup: &str) {
     std::fs::create_dir_all(root.join(".rnote")).unwrap();
     let config = format!(
         r#"import {{ Effect }} from "effect";
-        import {{ ask, attachments, block, check, command, config, daily, Editor, key, on, pane, slash, state, status, theme, Ui, variable }} from "rnote";
+        import {{ ask, attachments, block, check, cmd, command, config, daily, Editor, key, on, pane, slash, state, status, theme, Ui, variable }} from "rnote";
         export default config(function* () {{
             {setup}
         }});"#
@@ -2909,7 +2911,14 @@ fn ext_command_controls_workspace_layout_and_reads_state(cx: &mut TestAppContext
             w.layout.panes.len() == 2 && w.layout.current() == Some("b.md")
         })
     });
-    let state_file = d.root.join(".rnote/ext-state.json");
+    let state_file = cx.update(|cx| {
+        let states = in_process::program(&d.root, cx).dir.path().join("state");
+        let files = std::fs::read_dir(states).unwrap();
+        let mut files = files.map(|f| f.unwrap().path());
+        files
+            .find(|f| f.extension().is_some_and(|e| e == "json"))
+            .unwrap()
+    });
     let before: Value =
         serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
     assert_eq!(before["before"]["panes"].as_array().unwrap().len(), 1);
@@ -3170,7 +3179,7 @@ fn ui_command_from_engine_drives_workspace_layout_and_ext_commands(cx: &mut Test
         d.ws.read_with(cx, |w, _| w.ext_commands() == ["hello"])
     });
     let before = d.ws.read_with(cx, |w, _| w.ext_gen);
-    send(UiAction::ReloadExtensions, cx);
+    send(UiAction::ReloadExtensions { by_agent: true }, cx);
     wait(&d, cx, "extensions reloaded", |cx| {
         d.ws.read_with(cx, |w, _| w.ext_gen) > before
     });

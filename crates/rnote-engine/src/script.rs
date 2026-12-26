@@ -15,6 +15,8 @@ use tokio::task::JoinHandle;
 const CRASH_TIME: Duration = Duration::from_secs(5 * 60);
 const MAX_CRASHES: usize = 3;
 const START_WAIT: Duration = Duration::from_secs(10);
+/// How long the program has to end the commands of the scripts.
+const END_WAIT: Duration = Duration::from_millis(200);
 
 pub(crate) struct Script {
     root: PathBuf,
@@ -36,11 +38,14 @@ impl Running {
         let (stop, stopped) = oneshot::channel();
         let ended = tokio::spawn(async move {
             // `wait` would close it, which tells the program that the engine is gone.
-            let _stdin = child.stdin.take();
+            let stdin = child.stdin.take();
             let status = tokio::select! {
                 status = child.wait() => status,
                 _ = stopped => {
-                    let _ = child.kill().await;
+                    drop(stdin);
+                    if tokio::time::timeout(END_WAIT, child.wait()).await.is_err() {
+                        let _ = child.kill().await;
+                    }
                     return None;
                 }
             };
@@ -109,6 +114,8 @@ impl Script {
             .arg(&self.socket)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
+            // Ctrl+C ends the engine, and the program must still end its commands then.
+            .process_group(0)
             .kill_on_drop(true)
             .spawn()
             .map_err(|e| {

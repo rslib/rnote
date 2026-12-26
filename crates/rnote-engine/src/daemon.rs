@@ -558,7 +558,7 @@ fn validate_ui_action(v: &Vault, w: &Who, action: &UiAction) -> Result<()> {
         UiAction::ToggleSidebar { .. }
         | UiAction::ToggleRightPanel { .. }
         | UiAction::ToggleBottomPanel { .. }
-        | UiAction::ReloadExtensions => {}
+        | UiAction::ReloadExtensions { .. } => {}
         UiAction::OpenPane { id, split } => {
             let valid_id = !id.is_empty()
                 && id.len() <= 128
@@ -833,8 +833,11 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             v.set_caret(path, line, &w)?;
             put(out, json!({}))
         }
-        Op::UiCommand { action } => {
+        Op::UiCommand { mut action } => {
             validate_ui_action(v, &w, &action)?;
+            if let UiAction::ReloadExtensions { by_agent } = &mut action {
+                *by_agent |= matches!(w.writer, Writer::Agent(_));
+            }
             let delivered = v
                 .collab_events
                 .send(Event::UiCommand { action })

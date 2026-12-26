@@ -440,7 +440,7 @@ fn parse_ui_action(a: WorkspaceControlArgs) -> Result<UiAction, String> {
             id: need(a.id, "id")?,
             split: a.split,
         }),
-        "reload_extensions" => Ok(UiAction::ReloadExtensions),
+        "reload_extensions" => Ok(UiAction::ReloadExtensions { by_agent: true }),
         "run_command" => Ok(UiAction::RunCommand {
             name: need(a.name, "name")?,
         }),

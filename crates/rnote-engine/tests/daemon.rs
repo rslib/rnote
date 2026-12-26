@@ -5,6 +5,9 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use rnote_client::trust::{BotKeys, CodeTrust};
+
+#[path = "../../rnote-ext/tests/program/held.rs"]
+mod held;
 use rnote_engine::client::{CallError, Client, Subscription};
 use rnote_engine::proto::{ChangeRecord, ErrorKind, Event, Op, PROTOCOL_VERSION, UiAction};
 use serde_json::Value;
@@ -1648,6 +1651,17 @@ async fn ui_command_broadcasts_and_enforces_rules_and_validation() {
         }
     };
 
+    // An agent cannot say that the user asks for it.
+    let asks = || Op::UiCommand {
+        action: UiAction::ReloadExtensions { by_agent: false },
+    };
+    call(&mut agent_conn, vault, Some("bot"), asks()).await;
+    let told = next_ui(&mut sub).await;
+    assert_eq!(told, UiAction::ReloadExtensions { by_agent: true });
+    call(&mut c, vault, None, asks()).await;
+    let told = next_ui(&mut sub).await;
+    assert_eq!(told, UiAction::ReloadExtensions { by_agent: false });
+
     let action = UiAction::OpenPane {
         id: "terminal".into(),
         split: Some("right".into()),
@@ -1916,6 +1930,30 @@ async fn a_script_program_that_does_not_start_holds_up_no_close() {
     let mut alive = Command::new("kill");
     alive.args(["-0", pid.trim()]).stderr(Stdio::null());
     assert!(!alive.status().unwrap().success(), "the program still runs");
+}
+
+#[tokio::test]
+async fn a_command_of_a_script_ends_with_the_engine() {
+    let d = Dirs::new();
+    let mut held = held::Held::new(d.data.path());
+    let mut texts = vec!["/bin/sh".to_string()];
+    texts.extend(held.args(true));
+    let run = serde_json::to_string(&texts).unwrap();
+    let config = format!(
+        "import {{ cmd, config }} from 'rnote';
+         export default config(function* () {{ yield* cmd(...{run}); }});"
+    );
+    let own = d.data.path().join("config/rnote");
+    std::fs::create_dir_all(&own).unwrap();
+    std::fs::write(own.join("config.ts"), config).unwrap();
+    let child = d.command().env("HOME", d.data.path()).spawn().unwrap();
+    let e = d.wait(child);
+    let mut c = Client::connect_to(&e.sock).await.unwrap();
+    let name = open(&mut c, &d).await;
+    call(&mut c, Some(&name), None, Op::Script { again: false }).await;
+    held.started().await;
+    call(&mut c, None, None, Op::Shutdown).await;
+    held.ended().await;
 }
 
 #[tokio::test]

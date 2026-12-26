@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rnote_client::safe_fs::default_config_dir;
-use rnote_client::trust::{CodeTrust, TrustStore};
+use rnote_client::safe_fs::{STATE_DIR, default_config_dir};
+use rnote_client::trust::{CodeTrust, CommandTrust, TrustStore};
 use tokio::net::UnixListener;
 
 use crate::{EngineVault, Server, ServerConfig};
@@ -44,18 +44,24 @@ async fn run(root: PathBuf, vault: String, socket: PathBuf) -> io::Result<()> {
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(&socket)?;
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
-    let server = Server::start(ServerConfig {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let server = Arc::new(Server::start(ServerConfig {
         root,
         global_dir: default_config_dir(),
         code: CodeTrust::new(CodeTrust::default_path()),
         network: TrustStore::default_path().map(TrustStore::new),
+        commands: CommandTrust::new(CommandTrust::default_path()),
+        home: home.filter(|home| home.is_absolute()),
+        state_dir: default_config_dir().map(|dir| dir.join(STATE_DIR)),
         vault: Arc::new(EngineVault::new(vault)),
-    });
+    }));
     println!("ready");
     io::stdout().flush()?;
-    std::thread::spawn(|| {
+    let ending = server.clone();
+    std::thread::spawn(move || {
         // The engine holds the other end and writes nothing.
         let _ = io::stdin().read(&mut [0]);
+        ending.end();
         std::process::exit(0);
     });
     let me = unsafe { libc::geteuid() };
@@ -67,8 +73,10 @@ async fn run(root: PathBuf, vault: String, socket: PathBuf) -> io::Result<()> {
             }
         }
     };
-    tokio::select! {
+    let ended = tokio::select! {
         ended = accept => ended,
         () = server.idle(IDLE) => Ok(()),
-    }
+    };
+    server.end();
+    ended
 }

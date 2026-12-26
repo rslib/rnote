@@ -53,6 +53,11 @@ pub(crate) struct Session {
 }
 
 impl Keys {
+    /// Since when the card for a reader shows as it is.
+    pub(super) fn reader_since(&self) -> Option<std::time::Instant> {
+        self.card.as_ref().map(|(_, _, since)| *since)
+    }
+
     pub(super) fn view(&self, key: &EdKey) -> Option<Entity<EditorView>> {
         self.open.get(key).map(|note| note.view.clone())
     }

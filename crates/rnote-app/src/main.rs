@@ -208,7 +208,7 @@ fn parse_ctl_args(mut args: impl Iterator<Item = String>) -> Result<CtlArgs, Str
             id: plain(id)?,
             split: Some(side(to)?),
         },
-        ("reload", []) => UiAction::ReloadExtensions,
+        ("reload", []) => UiAction::ReloadExtensions { by_agent: false },
         ("run", [name]) => UiAction::RunCommand { name: plain(name)? },
         ("notice", [_, ..]) => UiAction::Notice {
             message: words.join(" "),
@@ -560,7 +560,7 @@ mod tests {
                     split: Some(s("right")),
                 },
             ),
-            (&["reload"], UiAction::ReloadExtensions),
+            (&["reload"], UiAction::ReloadExtensions { by_agent: false }),
             (
                 &["run", "vault-stats"],
                 UiAction::RunCommand {

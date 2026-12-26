@@ -1,4 +1,4 @@
-import { Cause, Effect, Context, Layer, Duration, Scope, SubscriptionRef } from "effect";
+import { Cause, Effect, Context, Layer, Duration, Option, Scope, SubscriptionRef } from "effect";
 import { refOf, seal, state as makeState } from "rnote:state";
 
 export { Effect, Context, Layer, Scope };
@@ -51,6 +51,7 @@ export const Http = Context.Service("rnote/Http");
 export const Ui = Context.Service("rnote/Ui");
 export const Storage = Context.Service("rnote/Storage");
 export const Workspace = Context.Service("rnote/Workspace");
+export const Commands = Context.Service("rnote/Commands");
 
 const vaultOf = (native) => ({
   read: (path) => callNative("Vault", (p) => native().vaultRead(p), path),
@@ -103,6 +104,54 @@ const httpOf = (native) => {
     });
   return { request, json };
 };
+
+/** Why a command gave no text. */
+export class CommandError extends Error {
+  constructor({ reason, message, code = null, stderr = "" }) {
+    super(message);
+    this.name = "CommandError";
+    this._tag = "CommandError";
+    Object.assign(this, { reason, code, stderr });
+  }
+}
+
+const commandsOf = (native) => ({
+  run: (program, ...args) =>
+    Effect.callback((resume) => {
+      const fail = (err) => resume(Effect.fail(toHostError("Commands", err)));
+      let command;
+      try {
+        command = native().command(program, args);
+      } catch (err) {
+        return fail(err);
+      }
+      command.done.then(
+        ({ text, failed }) =>
+          resume(failed ? Effect.fail(new CommandError(failed)) : Effect.succeed(text)),
+        fail,
+      );
+      // An interrupt, such as the one of `Effect.timeout`, runs it.
+      return Effect.sync(() => native().stopCommand(command.id));
+    }),
+});
+
+/** Runs a program with no shell and gives what it prints. */
+export function cmd(program, ...args) {
+  ensureName("cmd", program);
+  for (const text of [program, ...args]) {
+    if (typeof text !== "string" || text.includes("\0")) {
+      throw new TypeError(`cmd(${JSON.stringify(program)}) takes only text, with no null byte`);
+    }
+  }
+  if (program.includes("/") && !program.startsWith("/")) {
+    throw new TypeError(`cmd takes the name of a program or its full path, not ${JSON.stringify(program)}`);
+  }
+  return Effect.flatMap(Effect.serviceOption(Commands), (commands) =>
+    Option.isSome(commands)
+      ? commands.value.run(program, ...args)
+      : Effect.die(new Error("cmd does not work in a rule, a theme or a canvas block")),
+  );
+}
 
 const uiOf = (native, window) => ({
   notice: (message) =>
@@ -734,8 +783,11 @@ function buildManifest() {
   };
 }
 
-const withRegistry = (reg, native) =>
-  Context.add(servicesOf(hostApi.window, native), Registry, reg);
+const withRegistry = (reg, native = nativeBridge) =>
+  servicesOf(hostApi.window, native).pipe(
+    Context.add(Commands, commandsOf(native)),
+    Context.add(Registry, reg),
+  );
 
 async function runEffect(eff, timeoutMs, { native = nativeBridge, services, tell = true, judges } = {}) {
   services ??= withRegistry(activeRegistry, native);
@@ -932,7 +984,9 @@ const hostApi = {
       }
       return calls;
     });
-    return runEffect(eff, timeoutMs);
+    // The call of an agent can run it, so it gets no `Commands`.
+    const services = Context.add(servicesOf(hostApi.window), Registry, activeRegistry);
+    return runEffect(eff, timeoutMs, { services });
   },
   runDailyNote(input, timeoutMs) {
     const run = lastFn(readActive(dailies));

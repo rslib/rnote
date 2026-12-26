@@ -572,7 +572,7 @@ pub fn reload_scripts(cx: &mut App) {
         if let Some((vault, workspace)) = open
             && seen.insert(vault)
         {
-            workspace.update(cx, |w, cx| w.reload_extensions(cx));
+            workspace.update(cx, |w, cx| w.load_scripts(false, true, cx));
         }
     }
 }

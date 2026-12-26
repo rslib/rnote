@@ -685,6 +685,8 @@ impl Engine {
         };
         let loader = ModLoader {
             roots,
+            // No command can run in a canvas block.
+            mixed: Arc::new(AtomicBool::new(true)),
             sdk: vec![
                 ("effect", EFFECT_BUNDLE),
                 ("rnote", RNOTE),
@@ -705,7 +707,9 @@ impl Engine {
                 let calls: ActiveCallCancel = Arc::new(Mutex::new(Arc::new(CallCancel::default())));
                 let logs: LogBuffer = Arc::new(Mutex::new(LogState::default()));
                 install_polyfills(&ctx, Arc::default(), off, logs, Instant::now())?;
-                install_host_bridge(&ctx, "__rnote_native", host, calls, Arc::default())?;
+                // A block of a note is no script of the user, so it saves with those of the vault.
+                let vault = Some(Arc::default());
+                install_host_bridge(&ctx, "__rnote_native", host, calls, Arc::default(), vault)?;
                 install_canvas(&ctx, seen, events)
                     .catch(&ctx)
                     .map_err(|e| format_js_error(&ctx, e))?;

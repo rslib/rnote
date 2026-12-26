@@ -93,12 +93,12 @@ impl ExtHost for MockHost {
         Box::pin(async { Ok(()) })
     }
 
-    fn storage_get(&self, key: String) -> HostFuture<'_, Option<Value>> {
+    fn storage_get(&self, _mixed: bool, key: String) -> HostFuture<'_, Option<Value>> {
         let v = self.storage.lock().unwrap().get(&key).cloned();
         Box::pin(async move { Ok(v) })
     }
 
-    fn storage_set(&self, key: String, value: Value) -> HostFuture<'_, ()> {
+    fn storage_set(&self, _mixed: bool, key: String, value: Value) -> HostFuture<'_, ()> {
         Box::pin(async move {
             if key.starts_with("state:slow") {
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -108,7 +108,7 @@ impl ExtHost for MockHost {
         })
     }
 
-    fn storage_delete(&self, key: String) -> HostFuture<'_, ()> {
+    fn storage_delete(&self, _mixed: bool, key: String) -> HostFuture<'_, ()> {
         self.storage.lock().unwrap().remove(&key);
         Box::pin(async { Ok(()) })
     }

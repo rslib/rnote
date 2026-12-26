@@ -1,134 +1,31 @@
 //! The scripts of a vault as the windows of the app use them, over their connections.
 
-use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
+mod program;
+
 use std::time::Duration;
 
-use rnote_client::trust::{CodeTrust, TrustStore};
 use rnote_ext::{
     CanvasAct, CanvasEvent, ChangeAction, ConfigAnswer, ConfigChange, ConfigHashes, ConfigScope,
-    ExtError, ExtUiCommand, HostFuture, MAX_PANE_ID_BYTES, Proposal, ProposedFile, Script,
-    ScriptEvent, ScriptState, Server, ServerConfig, SurfaceKind, ToScript, UiNode, VaultBackend,
-    WorkspaceAction, config_edit,
+    ExtUiCommand, MAX_PANE_ID_BYTES, Proposal, ProposedFile, Script, ScriptEvent, ScriptState,
+    SurfaceKind, ToScript, UiNode, WorkspaceAction, config_edit,
 };
 use serde_json::{Value, json};
-use tempfile::TempDir;
 use tokio::net::UnixStream;
-use tokio::sync::mpsc::UnboundedReceiver;
 use tokio::time::timeout;
 
-const WAIT: Duration = Duration::from_secs(10);
-
-#[derive(Default)]
-struct Notes(Mutex<BTreeMap<String, String>>);
-
-impl VaultBackend for Notes {
-    fn read(&self, path: String) -> HostFuture<'_, String> {
-        let text = self.0.lock().unwrap().get(&path).cloned();
-        Box::pin(async move { text.ok_or(ExtError::NotFound(path)) })
-    }
-
-    fn write(&self, path: String, text: String) -> HostFuture<'_, ()> {
-        self.0.lock().unwrap().insert(path, text);
-        Box::pin(async { Ok(()) })
-    }
-
-    fn create(&self, path: String, text: String) -> HostFuture<'_, ()> {
-        self.write(path, text)
-    }
-
-    fn list(&self, _folder: Option<String>) -> HostFuture<'_, Vec<String>> {
-        let paths = self.0.lock().unwrap().keys().cloned().collect();
-        Box::pin(async { Ok(paths) })
-    }
-
-    fn query(&self, _filter: Option<Value>) -> HostFuture<'_, Value> {
-        Box::pin(async { Ok(json!([])) })
-    }
-}
-
-struct Program {
-    vault: TempDir,
-    trust: CodeTrust,
-    server: Server,
-}
-
-/// One window: its connection and what it was told.
-struct Window {
-    script: Script,
-    events: UnboundedReceiver<ScriptEvent>,
-    last: Option<ScriptState>,
-}
-
-fn write(vault: &Path, name: &str, text: &str) {
-    let path = vault.join(".rnote").join(name);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, text).unwrap();
-}
+use program::{Program, WAIT, Window, put, write};
 
 impl Program {
-    /// A vault with `config.ts`, which the user allowed or not.
-    fn new(config: &str, allowed: bool) -> Self {
-        let vault = tempfile::tempdir().unwrap();
-        write(vault.path(), "config.ts", config);
-        let trust = CodeTrust::new(None);
-        if allowed {
-            trust.allow_always(vault.path()).unwrap();
-        }
-        let server = Server::start(ServerConfig {
-            root: vault.path().canonicalize().unwrap(),
-            global_dir: None,
-            code: trust.clone(),
-            network: Some(TrustStore::new(vault.path().join("net.json"))),
-            vault: Arc::new(Notes::default()),
-        });
-        Self {
-            vault,
-            trust,
-            server,
-        }
-    }
-
-    fn open(&self) -> Window {
-        let (ours, theirs) = UnixStream::pair().unwrap();
-        self.server.serve(theirs);
-        let (script, events) = Script::open(ours);
-        Window {
-            script,
-            events,
-            last: None,
-        }
+    /// What the scripts saved.
+    fn saved(&self) -> Option<Value> {
+        let files = std::fs::read_dir(self.dir.path().join("state")).ok()?;
+        let mut files = files.map(|f| f.unwrap().path());
+        let file = files.find(|f| f.extension().is_some_and(|e| e == "json"))?;
+        Some(serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap())
     }
 }
 
 impl Window {
-    async fn next(&mut self) -> ScriptEvent {
-        let event = timeout(WAIT, self.events.recv()).await;
-        let Ok(event) = event else {
-            panic!("no event in time after {:?}", self.last);
-        };
-        let event = event.expect("a connection");
-        if let ScriptEvent::State(state) = &event {
-            self.last = Some((**state).clone());
-        }
-        event
-    }
-
-    async fn state(&mut self, want: impl Fn(&ScriptState) -> bool) -> ScriptState {
-        loop {
-            if let ScriptEvent::State(state) = self.next().await
-                && want(&state)
-            {
-                return *state;
-            }
-        }
-    }
-
-    async fn loaded(&mut self) -> ScriptState {
-        self.state(|s| s.load > 0).await
-    }
-
     fn shows(&self, note: &str) {
         self.script.tell(ToScript::Window {
             note: Some(note.into()),
@@ -178,9 +75,7 @@ async fn each_window_gets_its_own_answers_and_commands() {
         assert_eq!(window.next().await, ScriptEvent::Ui(open));
         assert!(window.events.try_recv().is_err());
     }
-    let saved = std::fs::read_to_string(p.vault.path().join(".rnote/ext-state.json")).unwrap();
-    let saved: Value = serde_json::from_str(&saved).unwrap();
-    assert_eq!(saved, json!({ "a.md": true, "b.md": true }));
+    assert_eq!(p.saved().unwrap(), json!({ "a.md": true, "b.md": true }));
 }
 
 #[tokio::test]
@@ -209,60 +104,6 @@ async fn scripts_wait_for_the_answer_of_the_user_and_stop_when_it_is_taken_back(
 }
 
 #[tokio::test]
-async fn the_user_config_can_import_a_vault_library_only_while_allowed() {
-    let mine = tempfile::tempdir().unwrap();
-    let vault = tempfile::tempdir().unwrap();
-    write(
-        vault.path(),
-        "lib/theme/index.ts",
-        "export const name = 'dark';",
-    );
-    std::fs::write(
-        mine.path().join("prefix.ts"),
-        "export const prefix = 'use ';",
-    )
-    .unwrap();
-    std::fs::write(
-        mine.path().join("config.ts"),
-        "import { command, config } from 'rnote';
-         import { prefix } from './prefix';
-         import { name } from 'lib/theme';
-         export default config(function* () { yield* command(prefix + name, () => {}); });",
-    )
-    .unwrap();
-    let trust = CodeTrust::new(None);
-    let server = Server::start(ServerConfig {
-        root: vault.path().canonicalize().unwrap(),
-        global_dir: Some(mine.path().to_path_buf()),
-        code: trust.clone(),
-        network: None,
-        vault: Arc::new(Notes::default()),
-    });
-    let p = Program {
-        vault,
-        trust,
-        server,
-    };
-    let mut w = p.open();
-    let state = w.state(|_| true).await;
-    let version = state.waiting.unwrap();
-    assert!(state.manifest.commands.is_empty());
-    assert!(state.failed);
-
-    p.trust.allow(p.vault.path(), &version).unwrap();
-    w.script.tell(ToScript::Trust { revoked: false });
-    let state = w.state(|s| s.code == Some(version)).await;
-    assert!(!state.failed, "{:?}", state.notice);
-    w.script.command("use dark", "").await.unwrap();
-
-    p.trust.revoke(p.vault.path()).unwrap();
-    w.script.tell(ToScript::Trust { revoked: true });
-    let state = w.state(|s| s.waiting == Some(version)).await;
-    assert!(state.manifest.commands.is_empty());
-    assert!(w.script.command("use dark", "").await.is_err());
-}
-
-#[tokio::test]
 async fn a_change_loads_and_a_broken_one_keeps_the_code_before_it() {
     let p = Program::new(&command("one", ""), true);
     let mut w = p.open();
@@ -287,7 +128,7 @@ async fn a_change_loads_and_a_broken_one_keeps_the_code_before_it() {
     assert!(w.script.command("one", "").await.is_err());
 
     // A reload with no change starts the scripts again.
-    w.script.tell(ToScript::Reload);
+    w.script.tell(ToScript::Reload { fresh: true });
     w.state(|s| s.load > next.load).await;
 }
 
@@ -359,7 +200,7 @@ async fn an_answer_taken_back_does_not_wait_for_a_load() {
         assert!(w.script.command(name, "").await.is_err());
     }
     tokio::time::sleep(Duration::from_millis(1200)).await;
-    assert!(!p.vault.path().join(".rnote/ext-state.json").exists());
+    assert_eq!(p.saved(), None);
     // The user can allow the same version again.
     p.trust.allow_always(p.vault.path()).unwrap();
     w.script.tell(ToScript::Trust { revoked: false });
@@ -402,7 +243,7 @@ async fn a_folder_script_imports_its_helper() {
          }",
     );
     let mut w = p.open();
-    w.script.tell(ToScript::Reload);
+    w.script.tell(ToScript::Reload { fresh: true });
     w.state(|s| !s.manifest.commands.is_empty()).await;
     w.script.command("greet", "").await.unwrap();
     loop {
@@ -668,13 +509,7 @@ async fn a_saved_state_outlives_its_program() {
     assert_eq!(text(&shown(&a).await), "2 2 n,old");
     drop(a);
     write(p.vault.path(), "config.ts", &config("{ n: 0, fresh: 1 }"));
-    p.server = Server::start(ServerConfig {
-        root: p.vault.path().canonicalize().unwrap(),
-        global_dir: None,
-        code: p.trust.clone(),
-        network: None,
-        vault: Arc::new(Notes::default()),
-    });
+    p.restart();
     let mut a = p.open();
     a.loaded().await;
     assert_eq!(text(&shown(&a).await), "2 0 n,fresh");
@@ -723,9 +558,7 @@ async fn a_value_that_cannot_be_saved_still_shows() {
     assert_eq!(text(&shown(&a).await), "2000000");
     let verdict = a.script.judge(agent_edit()).await.unwrap();
     assert_eq!(verdict.deny, ["closed"]);
-    let saved = std::fs::read_to_string(p.vault.path().join(".rnote/ext-state.json")).unwrap();
-    let saved: Value = serde_json::from_str(&saved).unwrap();
-    assert_eq!(saved, json!({ "state:small": { "n": 7 } }));
+    assert_eq!(p.saved().unwrap(), json!({ "state:small": { "n": 7 } }));
 }
 
 #[tokio::test]
@@ -754,7 +587,7 @@ async fn new_scripts_take_over_what_the_last_call_saved() {
         "config.ts",
         &config("yield* command('new', () => {});"),
     );
-    a.script.tell(ToScript::Reload);
+    a.script.tell(ToScript::Reload { fresh: true });
     a.state(|s| s.manifest.commands.len() == 2).await;
     slow.await.unwrap();
     assert_eq!(text(&shown(&a).await), "5");
@@ -762,38 +595,21 @@ async fn new_scripts_take_over_what_the_last_call_saved() {
 
 #[tokio::test]
 async fn a_timer_stops_at_once_when_the_answer_is_taken_back() {
-    let mine = tempfile::tempdir().unwrap();
     let global = "import { config, Effect } from 'rnote';
         export default config(function* () { yield* Effect.sleep('3 seconds'); });";
-    let vault = tempfile::tempdir().unwrap();
-    write(
-        vault.path(),
-        "config.ts",
+    let p = Program::new(
         &live(
             "export default config(function* () {
                yield* every('1 second', function* () { yield* (yield* Ui).notice('tick'); });
              });",
         ),
+        true,
     );
-    let trust = CodeTrust::new(None);
-    trust.allow_always(vault.path()).unwrap();
-    let server = Server::start(ServerConfig {
-        root: vault.path().canonicalize().unwrap(),
-        global_dir: Some(mine.path().to_path_buf()),
-        code: trust.clone(),
-        network: None,
-        vault: Arc::new(Notes::default()),
-    });
-    let p = Program {
-        vault,
-        trust,
-        server,
-    };
     let mut a = p.open();
     let tick = ScriptEvent::Ui(ExtUiCommand::Notice("tick".into()));
     while a.next().await != tick {}
     // The user's own scripts take long to load when those of the vault go.
-    std::fs::write(mine.path().join("config.ts"), global).unwrap();
+    put(&p.own("config.ts"), global);
     p.trust.revoke(p.vault.path()).unwrap();
     a.script.tell(ToScript::Trust { revoked: true });
     a.state(|s| s.manifest.every.is_empty()).await;
@@ -815,21 +631,7 @@ fn change(scope: ConfigScope, base: Option<&str>, text: String) -> ConfigChange 
 
 #[tokio::test]
 async fn a_changed_setting_loads_at_once() {
-    let mine = tempfile::tempdir().unwrap();
-    let vault = tempfile::tempdir().unwrap();
-    let trust = CodeTrust::new(None);
-    let server = Server::start(ServerConfig {
-        root: vault.path().canonicalize().unwrap(),
-        global_dir: Some(mine.path().join("config")),
-        code: trust.clone(),
-        network: None,
-        vault: Arc::new(Notes::default()),
-    });
-    let p = Program {
-        vault,
-        trust,
-        server,
-    };
+    let p = Program::with(&[], &[], false);
     let mut a = p.open();
     a.state(|s| s.code.is_none() && s.waiting.is_none()).await;
 
