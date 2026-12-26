@@ -89,6 +89,75 @@ const sales = [
 "#;
 
 #[tokio::test]
+async fn stopping_a_block_frees_the_next_block_on_a_full_channel() {
+    let (send, mut events) = channel(1);
+    let rt = CanvasRuntime::start(Arc::new(MockHost::default()), None, send).unwrap();
+    rt.run(
+        1,
+        "for (let i=0; i<300; i++) globalThis.__rnote_canvas.plot(1, i, [], '{}');".into(),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while events.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        rt.stop(1);
+        rt.run(2, "a".repeat(257 * 1024));
+        assert!(matches!(
+            events.recv().await,
+            Some(CanvasEvent::Plot { block: 1, .. })
+        ));
+        assert!(matches!(
+            events.recv().await,
+            Some(CanvasEvent::Error { block: 2, .. })
+        ));
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_dropped_canvas_leaves_no_sender_waiting_on_a_full_queue() {
+    let (send, events) = channel(1);
+    let rt = CanvasRuntime::start(Arc::new(MockHost::default()), None, send).unwrap();
+    rt.run(
+        1,
+        "for (let i=0; i<300; i++) globalThis.__rnote_canvas.plot(1, i, [], '{}');".into(),
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while events.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        drop(rt);
+        while !events.is_closed() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_slow_window_gets_three_hundred_plots_in_one_turn() {
+    let (send, mut events) = channel(1);
+    let rt = CanvasRuntime::start(Arc::new(MockHost::default()), None, send).unwrap();
+    rt.run(
+        1,
+        "for (let i=0; i<300; i++) globalThis.__rnote_canvas.plot(1, i, [], '{}');".into(),
+    );
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for expected in 0..300 {
+            tokio::time::sleep(Duration::from_millis(8)).await;
+            match events.recv().await {
+                Some(CanvasEvent::Plot { seq, .. }) => assert_eq!(seq, expected),
+                other => panic!("plot {expected}: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn a_full_canvas_channel_keeps_the_next_error_until_the_window_reads() {
     let (send, mut events) = channel(1);
     send.try_send(CanvasEvent::Quiet { block: 0 }).unwrap();

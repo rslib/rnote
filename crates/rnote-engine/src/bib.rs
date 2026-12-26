@@ -99,7 +99,11 @@ fn parse(text: &str) -> BibFile {
     for (i, mut ids) in aliases.into_iter().enumerate() {
         if ids.iter().any(|id| keys.contains_key(id)) {
             ids.retain(|id| !keys.contains_key(id) && !id.contains(',') && id.trim() == id);
-            let text = biblatex::Chunk::Normal(ids.join(",")).to_biblatex_string(false);
+            // Biblatex treats escaped tildes and carets as accent commands.
+            let text = biblatex::Chunk::Normal(ids.join(","))
+                .to_biblatex_string(false)
+                .replace("\\~", "~")
+                .replace("\\^", "^");
             replacements.insert(i, text);
         }
         for id in ids {
@@ -123,10 +127,14 @@ fn parse(text: &str) -> BibFile {
     let mut papers = standalone.into_iter().enumerate();
     let mut has_links = false;
     let mut inherited = BIB_MAX as usize;
+    let mut file_visits = 2 * 1024 * 1024;
     raw.entries.retain(|entry| {
         let (i, (line, paper)) = papers.next().unwrap();
-        let mut visits = 4096;
-        if let Some(bytes) = link_cost(i, &keys, &refs, &mut visits, 0)
+        let limit = file_visits.min(4096);
+        let mut visits = limit;
+        let cost = link_cost(i, &keys, &refs, &mut visits, 0);
+        file_visits -= limit - visits;
+        if let Some(bytes) = cost
             && let Some(left) = inherited.checked_sub(bytes)
         {
             inherited = left;
@@ -175,7 +183,27 @@ fn parse_each<'a>(text: &'a str, out: &mut BibFile) -> RawBibliography<'a> {
                 raw.entries.extend(part.entries);
                 raw.abbreviations.extend(part.abbreviations);
             }
-            Err(e) => out.problems.push((line, e.kind.to_string())),
+            Err(e) => {
+                if matches!(
+                    e.kind,
+                    biblatex::ParseErrorKind::Expected(biblatex::Token::Comma)
+                ) && let Some(head) = c.text.trim_end().strip_suffix('}')
+                    && let Some((kind, key)) =
+                        head.strip_prefix('@').and_then(|h| h.split_once('{'))
+                    && !key.trim().is_empty()
+                    && e.span.start == head.len()
+                {
+                    let entry = RawEntry {
+                        kind: Spanned::detached(kind.trim()),
+                        key: Spanned::detached(key.trim()),
+                        fields: vec![],
+                    };
+                    raw.entries
+                        .push(Spanned::new(entry, c.start..c.start + head.len()));
+                } else {
+                    out.problems.push((line, e.kind.to_string()));
+                }
+            }
         }
     }
     raw
@@ -217,58 +245,110 @@ fn expand<'a>(
     true
 }
 
+fn check_field<'a>(
+    field: &mut Field<'a>,
+    strings: &HashMap<&str, Field<'a>>,
+    budget: &mut usize,
+    max_parts: usize,
+) -> std::result::Result<(), &'static str> {
+    if field.len() > MAX_PARTS {
+        return Err("Use fewer pieces of text");
+    }
+    if field
+        .iter()
+        .any(|c| matches!(c.v, RawChunk::Abbreviation(_)))
+    {
+        let mut chunks = Vec::new();
+        if !expand(field, strings, 0, budget, &mut chunks) {
+            return Err("Check for circular @string references or shorten the repeated text");
+        }
+        *field = chunks;
+    }
+    let mut parts = field.len();
+    for chunk in field.iter() {
+        let RawChunk::Normal(text) = chunk.v else {
+            continue;
+        };
+        let mut depth = 0usize;
+        let mut bytes = text.bytes();
+        while let Some(byte) = bytes.next() {
+            match byte {
+                b'\\' => {
+                    bytes.next();
+                    continue;
+                }
+                b'{' => {
+                    depth += 1;
+                    if depth > 64 {
+                        return Err("Use at most 64 levels of braces");
+                    }
+                }
+                b'}' => depth = depth.saturating_sub(1),
+                b'$' => (),
+                _ => continue,
+            }
+            parts += 1;
+            if parts > max_parts {
+                return Err("Use fewer braces or math symbols");
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_entry<'a>(
     entry: &mut Spanned<RawEntry<'a>>,
     strings: &HashMap<&str, Field<'a>>,
     budget: &mut usize,
 ) -> std::result::Result<Entry, String> {
-    for pair in &mut entry.v.fields {
-        if pair.value.v.len() > MAX_PARTS {
-            return Err("more than 4096 parts in one field".into());
-        }
-        if pair
-            .value
-            .v
-            .iter()
-            .any(|c| matches!(c.v, RawChunk::Abbreviation(_)))
-        {
-            let mut chunks = Vec::new();
-            if !expand(&pair.value.v, strings, 0, budget, &mut chunks) {
-                return Err(
-                    "Check for circular @string references or shorten the repeated text.".into(),
-                );
+    let mut failure = None;
+    entry.v.fields.retain_mut(|pair| {
+        let name = pair.key.v.to_ascii_lowercase();
+        let people = matches!(
+            name.as_str(),
+            "author" | "editor" | "editora" | "editorb" | "editorc"
+        );
+        let max_parts = if people || name == "annote" {
+            8192
+        } else {
+            MAX_PARTS
+        };
+        let mut left = *budget;
+        match check_field(&mut pair.value.v, strings, &mut left, max_parts) {
+            Ok(()) => {
+                *budget = left;
+                true
             }
-            pair.value.v = chunks;
-        }
-        let mut parts = pair.value.v.len();
-        for chunk in &pair.value.v {
-            let RawChunk::Normal(text) = chunk.v else {
-                continue;
-            };
-            let mut depth = 0usize;
-            let mut bytes = text.bytes();
-            while let Some(byte) = bytes.next() {
-                match byte {
-                    b'\\' => {
-                        bytes.next();
-                        continue;
-                    }
-                    b'{' => {
-                        depth += 1;
-                        if depth > 64 {
-                            return Err("Use at most 64 levels of braces in a field.".into());
-                        }
-                    }
-                    b'}' => depth = depth.saturating_sub(1),
-                    b'$' => (),
-                    _ => continue,
+            Err(why) => {
+                if people
+                    || matches!(
+                        name.as_str(),
+                        "title"
+                            | "year"
+                            | "date"
+                            | "journaltitle"
+                            | "journal"
+                            | "booktitle"
+                            | "eventtitle"
+                            | "publisher"
+                            | "institution"
+                            | "school"
+                            | "doi"
+                            | "file"
+                            | "editortype"
+                            | "editoratype"
+                            | "editorbtype"
+                            | "editorctype"
+                    )
+                {
+                    failure = Some(format!("{why} in `{name}`."));
                 }
-                parts += 1;
-                if parts > MAX_PARTS {
-                    return Err("Use fewer braces or math symbols in this field.".into());
-                }
+                false
             }
         }
+    });
+    if let Some(why) = failure {
+        return Err(why);
     }
     // Decode the exact keys as biblatex does, without following them yet.
     let mut probe = entry.clone();
@@ -300,9 +380,9 @@ fn link_cost(
     if depth > MAX_LINKS {
         return None;
     }
-    *visits = visits.checked_sub(1)?;
     let mut bytes = 0;
     for name in &refs[i].1 {
+        *visits = visits.checked_sub(1)?;
         if let Some(&j) = keys.get(name) {
             bytes += link_cost(j, keys, refs, visits, depth + 1)? + refs[j].0;
             if bytes > MAX_EXPANSION {
@@ -338,7 +418,15 @@ fn split(text: &str) -> Vec<Chunk<'_>> {
         };
         // Text in a field, such as `{A} @cite{x}`, has no comma after the key.
         let end = body.find([',', '{', '}', '=', '\n']);
-        if word > 0 && (starts_line || end.is_some_and(|i| body[i..].starts_with(','))) {
+        if word > 0
+            && (starts_line
+                || end.is_some_and(|i| {
+                    body[i..].starts_with(',')
+                        || body[i..].strip_prefix('}').is_some_and(|tail| {
+                            tail.trim_start().is_empty() || tail.trim_start().starts_with('@')
+                        })
+                }))
+        {
             heads.push(at);
         }
     }
@@ -599,6 +687,70 @@ mod tests {
 
     fn keys(b: &BibFile) -> Vec<&str> {
         b.entries.iter().map(|e| e.paper.key.as_str()).collect()
+    }
+
+    #[test]
+    fn fifty_thousand_papers_can_share_one_parent() {
+        let mut file = String::from("@proceedings{p,year=2024}\n");
+        for i in 0..50000 {
+            file.push_str(&format!("@inproceedings{{paper{i},crossref={{p}}}}\n"));
+        }
+        let b = parse(&file);
+        assert!(b.problems.is_empty());
+        assert_eq!(b.entries.len(), 50001);
+        assert_eq!(b.entries.last().unwrap().paper.year, "2024");
+    }
+
+    #[test]
+    fn missing_references_count_towards_both_limits() {
+        let file = format!(
+            "@book{{bad,xdata={{{}last}}}}\n@book{{good,title={{Hi}}}}",
+            "missing,".repeat(4096)
+        );
+        assert_eq!(keys(&parse(&file)), ["good"]);
+        let mut file = String::from("@xdata{x,xdata={");
+        file.push_str(&"n,".repeat(2047));
+        file.push_str("z}}\n");
+        for i in 0..1100 {
+            file.push_str(&format!("@book{{p{i},crossref={{x}}}}\n"));
+        }
+        file.push_str("@book{last,title={Good}}");
+        let b = parse(&file);
+        assert!(keys(&b).contains(&"p100"));
+        assert!(!keys(&b).contains(&"p1099"));
+        assert!(keys(&b).contains(&"last"));
+    }
+
+    #[test]
+    fn keeping_other_ids_preserves_punctuation() {
+        let b = parse(
+            "@book{a, ids={b, smith~2020, x--y, a^b},year=1998} @book{b} @book{c,crossref={smith~2020}} @book{d,crossref={x--y}} @book{e,crossref={a^b}}",
+        );
+        assert_eq!(keys(&b), ["a", "b", "c", "d", "e"]);
+        for entry in &b.entries[2..] {
+            assert_eq!(entry.paper.year, "1998", "{}", entry.paper.key);
+        }
+    }
+
+    #[test]
+    fn long_notes_do_not_hide_a_paper_and_errors_name_the_field() {
+        let b = parse(&format!(
+            "@book{{kept,title={{Good}},annote={{{}}}}}\n@book{{lost,title={{{}}}}}",
+            "{x}".repeat(20000),
+            "{x}".repeat(20000)
+        ));
+        assert_eq!(keys(&b), ["kept"]);
+        assert_eq!(b.entries[0].paper.title, "Good");
+        assert!(b.problems.iter().any(|(_, m)| m.contains("in `title`")));
+    }
+
+    #[test]
+    fn a_long_author_list_keeps_its_accents() {
+        let authors = vec!["Garc{\\'i}a, Ana"; 3000].join(" and ");
+        let file = format!("@article{{large,author={{{authors}}}}}");
+        let b = parse(&file);
+        assert_eq!(b.entries[0].paper.authors.len(), 3000);
+        assert_eq!(b.entries[0].paper.authors[0], "Ana García");
     }
 
     #[test]

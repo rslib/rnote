@@ -1000,6 +1000,68 @@ mod tests {
     }
 
     #[test]
+    fn wrapped_text_and_flow_keys_cannot_hide_a_deep_list() {
+        let tab = format!("---\t{}x", "- ".repeat(10000));
+        assert!(crate::parse::load_yaml(&tab).is_err());
+        for prefix in [
+            "a: x\n  'y\nb:\n  ",
+            "a: x\n  [y\nb:\n  ",
+            "a: {b:'c}\nb:\n  ",
+            "---\t\n",
+        ] {
+            let body = format!("{prefix}{}x", "- ".repeat(10000));
+            let why = crate::parse::load_yaml(&body).unwrap_err();
+            assert!(why.contains("lists inside lists"), "{prefix}: {why}");
+        }
+    }
+
+    #[test]
+    fn wrapped_plain_text_keeps_quotes_and_brackets() {
+        for end in ["'90s computing", "[1] see note"] {
+            let text = format!("---\nsummary: A history of\n  {end}\nnext: [one]\n---\n");
+            let tree = try_front_matter_tree(&text).unwrap();
+            assert_eq!(tree[0].1, p_text(&format!("A history of {end}")));
+            assert_eq!(tree.len(), 2);
+        }
+    }
+
+    #[test]
+    fn mapping_keys_and_compact_flow_values_count_copies() {
+        let key = "a".repeat(100000);
+        for body in [
+            format!("? &x \"{key}\"\n: [{}]", "*x, ".repeat(12)),
+            format!("a: &x \"{key}\"\nb: [{}]", "{\"k\":*x},".repeat(12)),
+        ] {
+            assert!(
+                matches!(crate::parse::load_yaml(&body),Err(why) if why.contains("Use fewer repeated values"))
+            );
+        }
+        let implicit = format!("&x \"{key}\" : [{}]", "*x, ".repeat(12));
+        assert!(crate::parse::load_yaml(&implicit).is_err());
+    }
+
+    #[test]
+    fn a_full_page_of_yaml_marks_stops_in_seconds() {
+        let marks = (b'!'..=b'~')
+            .filter(u8::is_ascii_punctuation)
+            .map(|c| (c as char).to_string());
+        for mark in marks.chain(
+            [
+                "- ", "? ", ": ", " ", "\n", "[a, ", "[]", "\t", "a: ", "a\n",
+            ]
+            .map(String::from),
+        ) {
+            let body = mark.repeat(256 * 1024 / mark.len());
+            let start = std::time::Instant::now();
+            let _ = crate::parse::load_yaml(&body);
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(5),
+                "{mark}"
+            );
+        }
+    }
+
+    #[test]
     fn punctuation_in_normal_yaml_is_not_a_repeated_value() {
         let text = format!(
             "---\nurl: https://example.org/?a=1&b=2\nname: \"A & B\"\ntitle: '***bold***'\nbody: |\n  {}\n# {}\n---\n",

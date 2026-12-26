@@ -10,12 +10,12 @@ use rnote_client::safe_fs::RNOTE_DIR;
 use rnote_client::script::{
     Call, CanvasAct, ConfigAnswer, ConfigChange, ConfigHashes, ExtError, ExtManifest, ExtUiCommand,
     FromScript, HttpRequest, HttpResponse, ScriptState, ToScript, WorkspaceAction, read_line,
-    validate_vault_path, validate_workspace_action, write_line,
+    validate_vault_path, validate_workspace_action,
 };
 use rnote_client::trust::{CodeTrust, CommandTrust, TrustStore};
 use rnote_core::Hash;
 use serde_json::{Value, json};
-use tokio::io::BufReader;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixStream;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
@@ -596,6 +596,8 @@ impl Shared {
         };
         lock(&self.windows).insert(id, window);
         self.open.send_modify(|n| *n += 1);
+        let mut canvas = Canvas::new(self.clone(), id, send.clone());
+        let active = canvas.active.clone();
         // The calls of the window. They stop with it.
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
@@ -604,24 +606,47 @@ impl Shared {
                 let line = tokio::select! {
                     biased;
                     _ = revoked.notified() => FromScript::Revoked,
-                    _ = refresh.notified() => FromScript::Ui(ExtUiCommand::Refresh),
                     line = lines.recv() => match line {
                         Some(line) => line,
                         None => break,
                     }
                 };
-                let written = tokio::time::timeout(
-                    Duration::from_secs(5),
-                    write_line(&mut write, &mut buf, &line),
-                )
-                .await;
-                if !matches!(written, Ok(Ok(()))) {
-                    break;
+                if let FromScript::Canvas { run, .. } = &line
+                    && *lock(&active) != Some(*run)
+                {
+                    continue;
+                }
+                buf.clear();
+                buf.shrink_to(64 * 1024);
+                if serde_json::to_writer(&mut buf, &line).is_err() {
+                    return;
+                }
+                buf.push(b'\n');
+                let mut rest = buf.as_slice();
+                while !rest.is_empty() {
+                    let sent =
+                        tokio::time::timeout(Duration::from_secs(5), write.write(rest)).await;
+                    match sent {
+                        Ok(Ok(n)) if n > 0 => rest = &rest[n..],
+                        _ => return,
+                    }
+                }
+            }
+        });
+        let refresh_send = send.clone();
+        tasks.spawn(async move {
+            loop {
+                refresh.notified().await;
+                if refresh_send
+                    .send(FromScript::Ui(ExtUiCommand::Refresh))
+                    .await
+                    .is_err()
+                {
+                    return;
                 }
             }
         });
         tasks.spawn(tell_states(self.state.subscribe(), send.clone()));
-        let mut canvas = Canvas::new(self.clone(), id, send.clone());
         let mut read = BufReader::new(read);
         let mut line = Vec::new();
         loop {
@@ -859,7 +884,8 @@ struct Canvas {
     shared: Arc<Shared>,
     window: u64,
     send: mpsc::Sender<FromScript>,
-    now: Option<(u64, CanvasRuntime)>,
+    active: Arc<Mutex<Option<u64>>>,
+    now: Option<(u64, CanvasRuntime, tokio::task::AbortHandle)>,
 }
 
 impl Canvas {
@@ -869,16 +895,23 @@ impl Canvas {
             window,
             send,
             now: None,
+            active: Arc::default(),
         }
     }
 
     async fn act(&mut self, run: u64, act: CanvasAct, tasks: &mut JoinSet<()>) {
-        if self.now.as_ref().is_some_and(|(now, _)| *now != run) || act == CanvasAct::End {
-            self.now = None;
+        if self.now.as_ref().is_some_and(|(now, ..)| *now != run) || act == CanvasAct::End {
+            *lock(&self.active) = None;
+            if let Some((_, _, forwarder)) = self.now.take() {
+                forwarder.abort();
+            }
+        }
+        if matches!(act, CanvasAct::Run { .. }) {
+            *lock(&self.active) = Some(run);
         }
         let rt = match (&self.now, act) {
             (_, CanvasAct::End) => return,
-            (Some((_, rt)), act) => (rt.clone(), act),
+            (Some((_, rt, _)), act) => (rt.clone(), act),
             (None, CanvasAct::Run { block, source }) => match self.start(run, tasks) {
                 Ok(rt) => (rt, CanvasAct::Run { block, source }),
                 Err(e) => {
@@ -922,14 +955,14 @@ impl Canvas {
         let files = lock(&self.shared.loaded).files.clone().map(|f| f.0);
         let rt = CanvasRuntime::start(self.shared.host(Some(self.window)), files, events)?;
         let send = self.send.clone();
-        tasks.spawn(async move {
+        let forwarder = tasks.spawn(async move {
             while let Some(event) = happened.recv().await {
                 if send.send(FromScript::Canvas { run, event }).await.is_err() {
                     return;
                 }
             }
         });
-        self.now = Some((run, rt.clone()));
+        self.now = Some((run, rt.clone(), forwarder));
         Ok(rt)
     }
 }
@@ -1118,6 +1151,119 @@ mod tests {
         (dir, server)
     }
 
+    #[tokio::test]
+    async fn a_queued_canvas_event_cannot_outlive_its_run() {
+        let (_dir, server) = test_server();
+        let (stream, client) = UnixStream::pair().unwrap();
+        server.serve(stream);
+        let mut open = server.shared.open.subscribe();
+        open.wait_for(|n| *n == 1).await.unwrap();
+        let send = lock(&server.shared.windows)
+            .values()
+            .next()
+            .unwrap()
+            .send
+            .clone();
+        let event = rnote_client::script::CanvasEvent::Quiet { block: 1 };
+        send.send(FromScript::Canvas { run: 42, event })
+            .await
+            .unwrap();
+        let notice = FromScript::Ui(ExtUiCommand::Notice("after".into()));
+        send.send(notice.clone()).await.unwrap();
+        let mut read = BufReader::new(client.into_split().0);
+        let mut buf = Vec::new();
+        loop {
+            let next = tokio::time::timeout(
+                Duration::from_secs(5),
+                read_line::<FromScript>(&mut read, &mut buf),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+            if !matches!(next, FromScript::State(_)) {
+                assert_eq!(next, notice);
+                break;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refresh_follows_the_queued_notice() {
+        let (_dir, server) = test_server();
+        let (stream, client) = UnixStream::pair().unwrap();
+        server.serve(stream);
+        let mut open = server.shared.open.subscribe();
+        open.wait_for(|n| *n == 1).await.unwrap();
+        let first = ExtUiCommand::Notice("before".into());
+        server.shared.tell_all(first.clone()).unwrap();
+        server.shared.tell_all(ExtUiCommand::Refresh).unwrap();
+        let mut read = BufReader::new(client.into_split().0);
+        let mut buf = Vec::new();
+        for expected in [first, ExtUiCommand::Refresh] {
+            loop {
+                let next = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    read_line::<FromScript>(&mut read, &mut buf),
+                )
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+                if let FromScript::Ui(command) = next {
+                    assert_eq!(command, expected);
+                    break;
+                }
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_window_that_keeps_reading_can_take_over_five_seconds() {
+        use tokio::io::AsyncReadExt;
+        let (_dir, server) = test_server();
+        let (stream, mut client) = UnixStream::pair().unwrap();
+        server.serve(stream);
+        let mut open = server.shared.open.subscribe();
+        open.wait_for(|n| *n == 1).await.unwrap();
+        server
+            .shared
+            .tell_all(ExtUiCommand::Notice("a".repeat(2 * 1024 * 1024)))
+            .unwrap();
+        let mut bytes = vec![0; 128 * 1024];
+        for _ in 0..12 {
+            client.read_exact(&mut bytes).await.unwrap();
+            tokio::task::yield_now().await;
+            tokio::time::advance(Duration::from_secs(1)).await;
+        }
+        assert_eq!(*open.borrow(), 1);
+    }
+
+    #[tokio::test]
+    async fn ending_a_run_cancels_its_blocked_forwarder() {
+        let (_dir, server) = test_server();
+        let (send, mut lines) = mpsc::channel(1);
+        send.try_send(FromScript::Revoked).unwrap();
+        let mut canvas = Canvas::new(server.shared.clone(), 1, send);
+        let mut tasks = JoinSet::new();
+        canvas
+            .act(
+                1,
+                CanvasAct::Run {
+                    block: 1,
+                    source: "x".repeat(300000),
+                },
+                &mut tasks,
+            )
+            .await;
+        canvas.act(1, CanvasAct::End, &mut tasks).await;
+        tokio::time::timeout(Duration::from_secs(2), tasks.join_next())
+            .await
+            .unwrap();
+        assert_eq!(lines.try_recv().unwrap(), FromScript::Revoked);
+        assert!(lines.try_recv().is_err());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_window_that_never_reads_is_disconnected() {
         let (_dir, server) = test_server();
@@ -1164,7 +1310,7 @@ mod tests {
         let (stream, caller) = UnixStream::pair().unwrap();
         server.serve(stream);
         let (_, mut write) = caller.into_split();
-        write_line(
+        rnote_client::script::write_line(
             &mut write,
             &mut Vec::new(),
             &ToScript::Trust { revoked: true },

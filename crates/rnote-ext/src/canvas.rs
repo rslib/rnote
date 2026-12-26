@@ -18,7 +18,7 @@ use rquickjs::{
     Array, AsyncContext, AsyncRuntime, CatchResultExt, CaughtError, Ctx, Exception, Function,
     Module, Object, Promise, TypedArray, Value,
 };
-use tokio::sync::{Notify, mpsc, oneshot};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 
 use crate::host::ExtHost;
 use crate::runtime::{
@@ -60,6 +60,7 @@ enum Command {
 #[derive(Debug, Clone)]
 pub struct CanvasRuntime {
     send: mpsc::UnboundedSender<Command>,
+    live: watch::Sender<HashSet<u64>>,
 }
 
 impl CanvasRuntime {
@@ -75,7 +76,9 @@ impl CanvasRuntime {
             .enable_all()
             .build()
             .map_err(|e| ExtError::Io(e.to_string()))?;
+        let (live, mut active) = watch::channel(HashSet::new());
         let worker = Worker {
+            live: active.clone(),
             host,
             files,
             events,
@@ -85,9 +88,20 @@ impl CanvasRuntime {
         std::thread::Builder::new()
             .name("rnote-canvas".into())
             .stack_size(4 * 1024 * 1024)
-            .spawn(move || tokio.block_on(worker.run(commands)))
+            .spawn(move || {
+                tokio.block_on(async move {
+                    let mut run = std::pin::pin!(worker.run(commands));
+                    tokio::select! {
+                        _ = &mut run => (),
+                        _ = active.wait_for(|_| false) => {
+                            // Let the reader drain pending answers, even after the last handle drops.
+                            let _ = tokio::time::timeout(Duration::from_millis(250), run).await;
+                        }
+                    }
+                })
+            })
             .map_err(|e| ExtError::Io(e.to_string()))?;
-        Ok(Self { send })
+        Ok(Self { send, live })
     }
 
     fn tell(&self, command: Command) {
@@ -97,10 +111,12 @@ impl CanvasRuntime {
 
     /// Runs `source` as the block `block`, in place of what the block ran before.
     pub fn run(&self, block: u64, source: String) {
+        self.live.send_if_modified(|blocks| blocks.insert(block));
         self.tell(Command::Run { block, source });
     }
 
     pub fn stop(&self, block: u64) {
+        self.live.send_if_modified(|blocks| blocks.remove(&block));
         self.tell(Command::Stop(block));
     }
 
@@ -141,6 +157,7 @@ struct Block {
 }
 
 struct Worker {
+    live: watch::Receiver<HashSet<u64>>,
     host: Arc<dyn ExtHost>,
     files: Option<Arc<ModuleFiles>>,
     events: mpsc::Sender<CanvasEvent>,
@@ -177,8 +194,18 @@ impl Worker {
         }
     }
 
-    fn send(&self, event: CanvasEvent) {
-        send_event(&self.events, event);
+    async fn send(&self, block: u64, event: CanvasEvent) {
+        let mut live = self.live.clone();
+        let mut send = std::pin::pin!(self.events.send(event));
+        tokio::select! {
+            _ = &mut send => (),
+            stopped = live.wait_for(|blocks| !blocks.contains(&block)) => {
+                if stopped.is_err() {
+                    drop(stopped);
+                    let _ = send.await;
+                }
+            }
+        }
     }
 
     async fn on_command(&mut self, command: Command) {
@@ -214,7 +241,8 @@ impl Worker {
                 let args = (block as f64, spot.seq, spot.mark, spot.row);
                 let tip = |f: Function| f.call::<_, Option<String>>(args);
                 let text = self.call(block, "tip", tip).await.flatten();
-                self.send(CanvasEvent::Tip { block, spot, text });
+                self.send(block, CanvasEvent::Tip { block, spot, text })
+                    .await;
             }
             Command::Draw(ask, answer) => {
                 let block = ask.block;
@@ -254,7 +282,8 @@ impl Worker {
             Err(message) => {
                 engine.watch.look(&message);
                 if engine.watch.fault() == Fault::None {
-                    self.send(CanvasEvent::Error { block, message });
+                    self.send(block, CanvasEvent::Error { block, message })
+                        .await;
                 }
                 None
             }
@@ -268,14 +297,18 @@ impl Worker {
         let (source, shown) = (b.source.clone(), b.shown);
         if source.len() > MAX_SOURCE_BYTES {
             let message = format!("the block is over {MAX_SOURCE_BYTES} bytes");
-            return self.send(CanvasEvent::Error { block, message });
+            return self
+                .send(block, CanvasEvent::Error { block, message })
+                .await;
         }
         if self.engine.is_none() {
             match Engine::new(self).await {
                 Ok(engine) => self.engine = Some(engine),
                 Err(e) => {
                     let message = e.to_string();
-                    return self.send(CanvasEvent::Error { block, message });
+                    return self
+                        .send(block, CanvasEvent::Error { block, message })
+                        .await;
                 }
             }
         }
@@ -288,7 +321,8 @@ impl Worker {
         if let Err(message) = result {
             engine.watch.look(&message);
             if engine.watch.fault() == Fault::None {
-                self.send(CanvasEvent::Error { block, message });
+                self.send(block, CanvasEvent::Error { block, message })
+                    .await;
             }
         }
     }
@@ -314,10 +348,14 @@ impl Worker {
                         format!("the script needs more than {mb} MB. Edit it to run it again")
                     }
                 };
-                self.send(CanvasEvent::Error {
-                    block: guilty,
-                    message,
-                });
+                self.send(
+                    guilty,
+                    CanvasEvent::Error {
+                        block: guilty,
+                        message,
+                    },
+                )
+                .await;
             }
         }
         let blocks: Vec<u64> = self.blocks.keys().copied().collect();
@@ -530,6 +568,8 @@ enum Fault {
 
 /// Watches the turns of the runtime and knows which block runs.
 struct Watch {
+    live: watch::Receiver<HashSet<u64>>,
+    waiting: AtomicU64,
     start: Instant,
     /// The ms at which the turn began, plus one. 0 when no script runs.
     began: AtomicU64,
@@ -539,8 +579,10 @@ struct Watch {
 }
 
 impl Watch {
-    fn new() -> Self {
+    fn new(live: watch::Receiver<HashSet<u64>>) -> Self {
         Self {
+            live,
+            waiting: AtomicU64::new(0),
             start: Instant::now(),
             began: AtomicU64::new(0),
             block: AtomicU64::new(0),
@@ -550,7 +592,8 @@ impl Watch {
     }
 
     fn now(&self) -> u64 {
-        self.start.elapsed().as_millis() as u64 + 1
+        let waited = Duration::from_nanos(self.waiting.load(Ordering::Relaxed));
+        self.start.elapsed().saturating_sub(waited).as_millis() as u64 + 1
     }
 
     fn block(&self) -> u64 {
@@ -660,7 +703,7 @@ impl Engine {
         let runtime = AsyncRuntime::new().map_err(js)?;
         runtime.set_memory_limit(JS_MEMORY_LIMIT).await;
         runtime.set_max_stack_size(JS_STACK_LIMIT).await;
-        let watch = Arc::new(Watch::new());
+        let watch = Arc::new(Watch::new(worker.live.clone()));
         let over = watch.clone();
         let handler = Box::new(move || over.is_over());
         runtime.set_interrupt_handler(Some(handler)).await;
@@ -754,9 +797,16 @@ impl Engine {
 }
 
 // Only the canvas thread waits here. Its receiver runs on the server's runtime.
-fn send_event(events: &mpsc::Sender<CanvasEvent>, event: CanvasEvent) {
-    let Err(mpsc::error::TrySendError::Full(event)) = events.try_send(event) else {
-        return;
+fn send_event(watch: &Watch, events: &mpsc::Sender<CanvasEvent>, block: u64, event: CanvasEvent) {
+    let event = {
+        let live = watch.live.borrow();
+        if !live.contains(&block) {
+            return;
+        }
+        match events.try_send(event) {
+            Err(mpsc::error::TrySendError::Full(event)) => event,
+            _ => return,
+        }
     };
     struct Resume(std::thread::Thread);
     impl Wake for Resume {
@@ -765,7 +815,21 @@ fn send_event(events: &mpsc::Sender<CanvasEvent>, event: CanvasEvent) {
         }
     }
     let waker = Waker::from(Arc::new(Resume(std::thread::current())));
-    let mut send = std::pin::pin!(events.send(event));
+    let start = Instant::now();
+    let mut live = watch.live.clone();
+    // A synchronous JS callback must not wait for the same scheduler to renew its budget.
+    let mut send = std::pin::pin!(tokio::task::unconstrained(async {
+        tokio::select! {
+            biased;
+            _ = live.wait_for(|blocks| !blocks.contains(&block)) => (),
+            permit = events.reserve() => {
+                let active = watch.live.borrow();
+                if let Ok(permit) = permit && active.contains(&block) {
+                    permit.send(event);
+                }
+            },
+        }
+    }));
     while send
         .as_mut()
         .poll(&mut Context::from_waker(&waker))
@@ -773,6 +837,9 @@ fn send_event(events: &mpsc::Sender<CanvasEvent>, event: CanvasEvent) {
     {
         std::thread::park();
     }
+    watch
+        .waiting
+        .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
 }
 
 fn install_canvas<'js>(
@@ -790,18 +857,20 @@ fn install_canvas<'js>(
     let on_enter = move |block: f64| enter.block.store(block as u64, Ordering::Relaxed);
     native.set("enter", Function::new(ctx.clone(), on_enter)?)?;
     let send = events.clone();
+    let quiet = watch.clone();
     let on_quiet = move |block: f64| {
         let block = block as u64;
-        send_event(&send, CanvasEvent::Quiet { block });
+        send_event(&quiet, &send, block, CanvasEvent::Quiet { block });
     };
     native.set("quiet", Function::new(ctx.clone(), on_quiet)?)?;
     let send = events.clone();
+    let error = watch.clone();
     let on_error = move |block: f64, message: String, stack: String| {
-        watch.look(&message);
-        if watch.fault() == Fault::None {
+        error.look(&message);
+        if error.fault() == Fault::None {
             let block = block as u64;
             let message = locate(&message, &stack, block);
-            send_event(&send, CanvasEvent::Error { block, message });
+            send_event(&error, &send, block, CanvasEvent::Error { block, message });
         }
     };
     native.set("error", Function::new(ctx.clone(), on_error)?)?;
@@ -811,7 +880,9 @@ fn install_canvas<'js>(
             ReadError::Plot(text) => Exception::throw_type(&ctx, &text),
         })?;
         send_event(
+            &watch,
             &events,
+            block as u64,
             CanvasEvent::Plot {
                 block: block as u64,
                 seq,
