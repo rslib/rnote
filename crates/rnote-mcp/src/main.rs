@@ -650,7 +650,7 @@ impl Server {
     }
 
     #[tool(
-        description = "Move one file to Trash. This waits for the owner unless a rule allows it. Rollback needs a copy in history."
+        description = "Move one file to Trash. This waits for the owner unless a rule allows it. Rollback needs a copy in history. Delete saves a copy only for files up to 10 MiB. History can drop old copies. If no copy remains, check Trash or a backup."
     )]
     async fn delete(
         &self,

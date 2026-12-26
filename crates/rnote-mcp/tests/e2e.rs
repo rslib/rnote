@@ -151,6 +151,7 @@ async fn an_agent_works_a_vault_over_mcp() {
     let delete = tools.iter().find(|t| t.name == "delete").unwrap();
     let description = delete.description.as_deref().unwrap();
     assert!(description.contains("Trash") && !description.contains("History keeps"));
+    assert!(description.contains("10 MiB") && description.contains("copy in history"));
     let tools: Vec<String> = tools.into_iter().map(|t| t.name.to_string()).collect();
     for t in [
         "list",

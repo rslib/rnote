@@ -885,6 +885,9 @@ fn observe_paths(v: &Vault, paths: &BTreeSet<PathBuf>) -> Result<bool> {
             continue;
         }
         if fs::symlink_metadata(abs).is_ok_and(|m| m.is_dir()) {
+            if v.index.file(rel)?.is_some() {
+                todo.insert(rel.to_string());
+            }
             todo.extend(
                 vault::walk(abs)
                     .into_iter()
@@ -1417,6 +1420,28 @@ async fn serve_vaults(trash: Option<crate::write::trash::Mover>) -> io::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_event_removes_the_note_it_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let v = Vault::open_for_test(root.path(), data.path()).unwrap();
+        let path = root.path().join("Draft.md");
+        fs::write(&path, "needle [[Target]]").unwrap();
+        fs::write(root.path().join("Target.md"), "target").unwrap();
+        v.pass_quick().unwrap();
+        assert_eq!(v.index.backlinks("Target.md").unwrap().len(), 1);
+        fs::remove_file(&path).unwrap();
+        fs::create_dir(&path).unwrap();
+        observe_paths(&v, &BTreeSet::from([path])).unwrap();
+        assert!(v.index.file("Draft.md").unwrap().is_none());
+        assert!(v.index.backlinks("Target.md").unwrap().is_empty());
+        assert!(v.index.search(&v.root, "needle", 5).unwrap().is_empty());
+        assert_eq!(
+            v.history.last_at("Draft.md").unwrap().unwrap().kind,
+            crate::history::Kind::Delete
+        );
+    }
 
     #[test]
     fn a_failed_record_read_sends_lagged() {

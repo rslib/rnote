@@ -162,6 +162,7 @@ pub struct Journal {
     pub group: i64,
     pub old: String,
     pub new: String,
+    pub highlights: Option<Hash>,
     pub notes: Vec<JournalNote>,
     pub state: JournalState,
 }
@@ -640,7 +641,8 @@ impl History {
     }
 
     pub fn journal_begin(&self, j: &Journal) -> Result<()> {
-        let notes = serde_json::to_string(&j.notes).unwrap_or_default();
+        let notes =
+            serde_json::to_string(&(j.highlights, &j.notes)).map_err(std::io::Error::other)?;
         self.with(|c| {
             c.execute(
                 "INSERT INTO journal(grp, old, new, notes, state) VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -664,12 +666,16 @@ impl History {
         self.with(|c| {
             c.prepare("SELECT grp, old, new, notes, state FROM journal WHERE state = 'running' ORDER BY grp")?
                 .query_map([], |r| {
-                    let notes: String = r.get(3)?;
+                    let data: String = r.get(3)?;
+                    let (highlights, notes) = serde_json::from_str(&data).map_err(|e| {
+                        rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
+                    })?;
                     Ok(Journal {
                         group: r.get(0)?,
                         old: r.get(1)?,
                         new: r.get(2)?,
-                        notes: serde_json::from_str(&notes).unwrap_or_default(),
+                        highlights,
+                        notes,
                         state: enum_from(r.get(4)?)?,
                     })
                 })?
@@ -1091,6 +1097,7 @@ mod tests {
             group: g,
             old: "a.md".into(),
             new: "b.md".into(),
+            highlights: None,
             notes: vec![JournalNote {
                 path: "c.md".into(),
                 before: rnote_core::hash(b"1"),

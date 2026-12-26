@@ -24,6 +24,7 @@ thread_local! {
     pub(crate) static FAIL_SYNC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static RENAME_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static CHECK_NAME: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(crate) static CLEAR_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(crate) static STAGE_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static STOP_AT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static ERROR_AT_STEP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1332,6 +1333,72 @@ fn an_interrupted_delete_does_not_restore_a_note_beside_a_new_one() {
 }
 
 #[test]
+fn an_interrupted_pdf_rename_moves_only_the_original_highlights_once() {
+    let old = ".p.pdf.highlights.json";
+    let new = "sub/.q.pdf.highlights.json";
+    for change in ["none", "source", "destination", "pdf", "publish"] {
+        let t = T::new(&[("p.pdf", "%PDF"), (old, "marks"), ("Ref.md", "[[p.pdf]]")]);
+        ERROR_AT_STEP.set(change == "publish");
+        STOP_AT.set(8);
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.v.rename("p.pdf", "sub/q.pdf", &Who::app())
+        }));
+        STOP_AT.set(0);
+        ERROR_AT_STEP.set(false);
+        if change == "publish" {
+            assert!(matches!(crash, Ok(Err(Error::Io(_)))));
+        } else {
+            assert!(crash.is_err());
+        }
+        let t = t.reopen();
+        let journals = t.v.history.journal_running().unwrap();
+        assert_eq!(journals.len(), 1, "{change}");
+        let group = journals[0].group;
+        let rows = t.v.history.group(group).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].state, State::Done);
+        assert_eq!(t.text("sub/q.pdf"), "%PDF");
+        assert_eq!(t.text(old), "marks");
+        match change {
+            "source" => t.put(old, "changed"),
+            "destination" => t.put(new, "other"),
+            "pdf" => t.put("sub/q.pdf", "different"),
+            _ => {}
+        }
+        t.v.recover().unwrap();
+        if change == "pdf" {
+            assert_eq!(t.text("Ref.md"), "[[p.pdf]]");
+        }
+        if matches!(change, "none" | "publish") {
+            assert!(!t.path(old).exists());
+            assert_eq!(t.text(new), "marks");
+            assert_eq!(t.text("Ref.md"), "[[q.pdf]]");
+            assert_eq!(t.v.history.group(group).unwrap().len(), 3);
+            t.put(old, "marks");
+        } else {
+            assert_eq!(
+                t.text(old),
+                if change == "source" {
+                    "changed"
+                } else {
+                    "marks"
+                }
+            );
+            if change == "destination" {
+                assert_eq!(t.text(new), "other");
+            } else {
+                assert!(!t.path(new).exists());
+            }
+        }
+        let records = t.records();
+        let t = t.reopen();
+        t.v.recover().unwrap();
+        assert_eq!(t.records(), records);
+        assert!(t.path(old).exists());
+    }
+}
+
+#[test]
 fn an_interrupted_rename_retries_an_unreadable_link_update() {
     let t = T::new(&[("a.md", "before"), ("ref.md", "[[a]]")]);
     AFTER_STAGE.set(Some(|_| panic!("simulated crash")));
@@ -2257,6 +2324,9 @@ fn case_only_rename() {
         .find(|r| r.kind == Kind::Move)
         .unwrap();
     assert!(mv.tmp.unwrap().starts_with(".rnote-mv-"));
+    t.v.rollback(mv.id, &Who::app()).unwrap();
+    assert!(t.v.exists_exact("note.md").unwrap());
+    assert_eq!(t.text("a.md"), "[[note]]\n");
 }
 
 #[test]
@@ -2580,6 +2650,7 @@ fn crash_in_a_rename_finishes_once_at_start() {
             group: g,
             old: "old.md".into(),
             new: "new.md".into(),
+            highlights: None,
             notes: vec![
                 JournalNote {
                     path: "a.md".into(),
@@ -2619,6 +2690,7 @@ fn crash_in_a_rename_finishes_once_at_start() {
             group: g2,
             old: "a.md".into(),
             new: "z.md".into(),
+            highlights: None,
             notes: vec![],
             state: JournalState::Running,
         })
@@ -2645,6 +2717,7 @@ fn a_rename_that_waits_for_the_disk_holds_back_no_other() {
             group,
             old,
             new,
+            highlights: None,
             notes,
             state,
         };
@@ -2775,6 +2848,90 @@ fn rename_sees_a_link_the_watch_has_not_reported() {
 }
 
 #[test]
+fn group_rollback_restores_links_in_large_notes() {
+    let large = format!(
+        "[[Target]]\n{}",
+        "x".repeat(crate::vault::LARGE_FILE as usize)
+    );
+    let t = T::new(&[
+        ("Target.md", "target"),
+        ("A.md", &large),
+        ("Z.md", "[[Target]]"),
+    ]);
+    let app = Who::app();
+    let moved = t.v.rename("Target.md", "New.md", &app).unwrap();
+    assert_eq!(moved.updated, ["A.md", "Z.md"]);
+    t.v.rollback(moved.record, &app).unwrap();
+    assert_eq!(t.text("A.md"), large);
+    assert_eq!(t.text("Z.md"), "[[Target]]");
+    assert_eq!(t.text("Target.md"), "target");
+}
+
+#[test]
+fn group_rollback_requires_all_copies_before_restoring_links() {
+    let t = T::new(&[
+        ("Target.md", "target"),
+        ("A.md", "[[Target]] A"),
+        ("Z.md", "[[Target]] Z"),
+    ]);
+    let app = Who::app();
+    let moved = t.v.rename("Target.md", "New.md", &app).unwrap();
+    t.v.store.remove(&hash(b"[[Target]] A")).unwrap();
+    let before = t.records();
+    assert!(matches!(
+        t.v.rollback(moved.record, &app),
+        Err(Error::NotFound(_))
+    ));
+    assert_eq!(t.text("Z.md"), "[[New]] Z");
+    assert_eq!(t.text("A.md"), "[[New]] A");
+    assert_eq!(t.text("New.md"), "target");
+    assert_eq!(t.records(), before);
+}
+
+#[test]
+fn group_rollback_checks_names_before_restoring_links() {
+    for path in ["A.md", "Folder/A.md"] {
+        let t = T::new(&[(path, "target"), ("Ref.md", "[[A]]")]);
+        let app = Who::app();
+        let moved = t.v.rename(path, "B.md", &app).unwrap();
+        if path == "A.md" {
+            t.put("a.md", "another note");
+        } else {
+            fs::remove_dir(t.path("Folder")).unwrap();
+            fs::create_dir(t.path("folder")).unwrap();
+        }
+        let before = t.records();
+        let error = t.v.rollback(moved.record, &app).unwrap_err();
+        if path == "A.md" {
+            assert!(error.to_string().contains("a.md already exists"), "{error}");
+            assert_eq!(t.text("a.md"), "another note");
+        } else {
+            assert!(error.to_string().contains("spelled folder"), "{error}");
+        }
+        assert_eq!(t.text("Ref.md"), "[[B]]");
+        assert_eq!(t.text("B.md"), "target");
+        assert_eq!(t.records(), before);
+    }
+}
+
+#[test]
+fn group_rollback_checks_highlight_names_before_restoring_the_pdf() {
+    let side = ".a.pdf.highlights.json";
+    let t = T::new(&[("a.pdf", "%PDF"), (side, "saved")]);
+    let app = Who::app();
+    let deleted = t.v.delete("a.pdf", None, &app).unwrap();
+    t.put(".A.pdf.highlights.json", "other");
+    let before = t.records();
+    assert!(matches!(
+        t.v.rollback(deleted.record, &app),
+        Err(Error::Conflict(_))
+    ));
+    assert!(!t.path("a.pdf").exists());
+    assert_eq!(t.text(".A.pdf.highlights.json"), "other");
+    assert_eq!(t.records(), before);
+}
+
+#[test]
 fn group_rollback_checks_every_record_first() {
     let t = T::new(&[("x.md", "x\n"), ("a.md", "[[x]]\n"), ("b.md", "[[x]] b\n")]);
     allow_all(&t);
@@ -2867,6 +3024,50 @@ fn stale_index(t: &T, rel: &str, bytes: &[u8], meta: &fs::Metadata) {
     t.v.index
         .apply(vec![crate::index::Update::prepare(rel, meta, bytes)])
         .unwrap();
+}
+
+#[test]
+fn an_outside_pdf_delete_reaches_subscribers_once() {
+    let t = T::new(&[("p.PDF", "%PDF")]);
+    let mut events = t.v.history.events();
+    fs::remove_file(t.path("p.PDF")).unwrap();
+    let id = t.v.observe("p.PDF").unwrap().expect("a PDF delete");
+    assert_eq!(events.try_recv().unwrap(), id);
+    assert!(t.v.index.file("p.PDF").unwrap().is_none());
+    let delete = t.v.history.get(id).unwrap().unwrap();
+    assert_eq!(delete.kind, Kind::Delete);
+    assert_eq!(delete.path, "p.PDF");
+    assert_eq!(delete.writer, "outside");
+    assert_eq!(t.v.observe("p.PDF").unwrap(), None);
+    assert!(events.is_empty());
+}
+
+#[test]
+fn an_unreadable_note_keeps_its_row_and_history_until_the_next_read() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = T::new(&[("a.md", "before")]);
+    let path = t.path("a.md");
+    let before = t.records();
+    let mode = |mode| fs::set_permissions(&path, PermissionsExt::from_mode(mode)).unwrap();
+    mode(0);
+    let event = t.v.observe("a.md");
+    let row = t.v.index.file("a.md").unwrap();
+    mode(0o600);
+    assert_eq!(event.unwrap(), None);
+    assert_eq!(row.unwrap().hash, hash(b"before"));
+    assert_eq!(t.v.observe("a.md").unwrap(), None);
+    assert_eq!(t.records(), before);
+    t.put("a.md", "changed while unreadable");
+    mode(0);
+    let scan = t.v.pass_quick();
+    mode(0o600);
+    scan.unwrap();
+    assert_eq!(t.records(), before);
+    t.v.pass_quick().unwrap();
+    let records = t.records();
+    assert_eq!(records.len(), before.len() + 1);
+    assert_eq!(records[0].kind, Kind::Write);
+    assert_eq!(records[0].parent, Some(hash(b"before")));
 }
 
 #[test]
@@ -3105,6 +3306,28 @@ fn suggested<T: std::fmt::Debug>(outcome: crate::Result<Outcome<T>>) -> Suggesti
         Outcome::Suggested(s) => s,
         Outcome::Applied(done) => panic!("it was done: {done:?}"),
     }
+}
+
+#[test]
+fn clearing_suggestions_only_visits_queued_paths_once() {
+    let t = T::new(&[("a.md", "a"), ("b.md", "b")]);
+    let names: Vec<_> = (0..10_000).map(|i| format!("{i}.md")).collect();
+    let mut paths: Vec<_> = names.iter().map(String::as_str).collect();
+    paths.extend(["a.md", "a.md"]);
+    CLEAR_CALLS.set(0);
+    t.v.clear_suggestions_for(&paths);
+    assert_eq!(CLEAR_CALLS.get(), 0);
+    suggested(t.v.delete_or_suggest("a.md", None, &agent()));
+    let other = suggested(t.v.delete_or_suggest("b.md", None, &agent()));
+    let mut events = t.v.collab_events();
+    t.v.clear_suggestions_for(&paths);
+    assert_eq!(CLEAR_CALLS.get(), 1);
+    assert_eq!(t.v.suggestions(None, &Who::app()).unwrap(), [other]);
+    assert!(
+        matches!(events.try_recv(), Ok(crate::proto::Event::Suggestions { path, suggestions })
+        if path == "a.md" && suggestions.is_empty())
+    );
+    assert!(events.is_empty());
 }
 
 #[test]

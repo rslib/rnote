@@ -233,20 +233,12 @@ impl Vault {
         }
         let sidecar_move = if rnote_pdf::is_pdf_path(old) && rnote_pdf::is_pdf_path(new) {
             let old_side = rnote_pdf::sidecar_path(old);
-            if self.exists_exact(&old_side)? {
+            if let Some(side) = self.read_exact(&old_side)? {
                 let new_side = rnote_pdf::sidecar_path(new);
                 self.full(&old_side)?;
                 self.full(&new_side)?;
-                let side_case_only =
-                    old_side != new_side && old_side.to_lowercase() == new_side.to_lowercase();
-                if let Some(other) =
-                    self.clash(&new_side, side_case_only.then_some(old_side.as_str()))?
-                {
-                    return Err(Error::Conflict(format!(
-                        "{new_side}: {other} already exists"
-                    )));
-                }
-                Some((old_side, new_side))
+                self.check_destination(&new_side, Some(&old_side))?;
+                Some((old_side, new_side, side.hash))
             } else {
                 None
             }
@@ -277,7 +269,7 @@ impl Vault {
         for (path, before, after) in &updates {
             notes.push(JournalNote {
                 path: path.clone(),
-                before: rnote_core::hash(before),
+                before: self.keep(before)?,
                 after: self.keep(after)?,
             });
         }
@@ -285,20 +277,15 @@ impl Vault {
             group,
             old: old.to_string(),
             new: new.to_string(),
+            highlights: sidecar_move.as_ref().map(|(_, _, hash)| *hash),
             notes,
             state: JournalState::Running,
         })?;
         let record = match self.do_move(old, new, judged, Some(group), who) {
             Ok(record) => record,
             Err(e) => {
-                // A move record still pending means the file may have moved;
-                // recovery settles it and then this journal.
-                let pending = self
-                    .history
-                    .group(group)?
-                    .iter()
-                    .any(|r| r.state == State::Pending);
-                if !pending {
+                // A move can land before its index update or publish fails.
+                if self.history.group(group)?.is_empty() {
                     self.history.journal_set(group, JournalState::Aborted)?;
                 }
                 return Err(e);
@@ -309,8 +296,8 @@ impl Vault {
         }
         self.rename_suggestions(old, new);
         self.stamps.moved(old, new);
-        if let Some((old_side, new_side)) = &sidecar_move {
-            self.do_move(old_side, new_side, None, Some(group), who)?;
+        if let Some((old_side, new_side, hash)) = &sidecar_move {
+            self.do_move(old_side, new_side, Some(*hash), Some(group), who)?;
             self.rename_suggestions(old_side, new_side);
         }
         let mut r = Renamed {
@@ -351,7 +338,7 @@ impl Vault {
             }
             let Some(mv) = recs
                 .iter()
-                .find(|r| r.kind == Kind::Move && r.state == State::Done)
+                .find(|r| r.kind == Kind::Move && r.state == State::Done && r.path == j.old)
             else {
                 self.history.journal_set(j.group, JournalState::Aborted)?;
                 continue;
@@ -361,6 +348,30 @@ impl Vault {
                 reason: mv.reason.clone(),
             };
             let mut retry = false;
+            if let Some(hash) = j.highlights {
+                let from = rnote_pdf::sidecar_path(&j.old);
+                let to = rnote_pdf::sidecar_path(&j.new);
+                match self.recovery_hash(&j.new) {
+                    Ok(pdf) if pdf == mv.new => {}
+                    Ok(_) => {
+                        self.history.journal_set(j.group, JournalState::Aborted)?;
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("rnote-engine: retry rename of {}: {e}", j.new);
+                        continue;
+                    }
+                }
+                if !recs.iter().any(|r| r.kind == Kind::Move && r.path == from) {
+                    match self.do_move(&from, &to, Some(hash), Some(j.group), &who) {
+                        Ok(_) | Err(Error::Conflict(_) | Error::NotFound(_)) => {}
+                        Err(e) => {
+                            eprintln!("rnote-engine: retry rename of {from}: {e}");
+                            retry = true;
+                        }
+                    }
+                }
+            }
             for n in &j.notes {
                 let written = recs
                     .iter()
