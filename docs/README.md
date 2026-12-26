@@ -1,0 +1,47 @@
+---
+page-type: reference
+---
+
+# Guides
+
+Pick the thing you want to do.
+
+## Write and read
+
+| Guide | What it shows |
+|---|---|
+| [Keys in the app](keys.md) | Keys, clicks, the menu bar and `rnote ctl` |
+| [Live tables](tables.md) | Lists of notes and files that you edit in place, also as lanes |
+| [Whiteboards](boards.md) | Cards, shapes, arrows and pen strokes on an endless page |
+| [PDFs and highlights](pdf.md) | Read, search and mark a PDF |
+| [Cite papers](papers.md) | `.bib` files and a note for each paper |
+| [Draw a plot in a note](canvas.md) | Charts in TypeScript, with [all marks and settings](canvas-reference.md) |
+| [Get a deleted file back](trash.md) | Trash, Recent and the highlights of a PDF |
+
+## Keep text secret
+
+| Guide | What it shows |
+|---|---|
+| [Write a secret note](secret-notes.md) | Passwords for a vault, a note or a part of a note |
+| [Open secret notes without typing the password](remember.md) | Keychain, keyring or a password manager |
+| [Let an agent read one secret note](secret-access.md) | Allow it, stop it and what the agent does |
+| [What a secret note keeps private](secret-privacy.md) | What others can still see |
+
+## Change how rnote works
+
+| Guide | What it shows |
+|---|---|
+| [Settings](settings.md) | The settings pages and their keys |
+| [Theme colors, fonts and sizes](theme.md) | Each name that `theme()` takes |
+| [The config.ts file](config.md) | Keys, folders, properties on save and timers |
+| [Extensions](extensions.md) | Scripts, slots, blocks of your own and which scripts ask first |
+| [Run programs with cmd](commands.md) | Limits, errors and which commands ask first |
+
+## Work with agents
+
+| Guide | What it shows |
+|---|---|
+| [Connect an AI agent to a vault](mcp.md) | Setup and the first change |
+| [Tools for agents](mcp-tools.md) | Each tool, what it takes and what it refuses |
+| [Set rules for the agents](rules.md) | What agents may see and change |
+| [Let a bot answer for you](bots.md) | A program of yours that accepts or refuses changes |

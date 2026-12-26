@@ -1,0 +1,115 @@
+---
+page-type: reference
+---
+
+# The config.ts file
+
+`.rnote/config.ts` holds the settings and the scripts of a vault.
+It exports one `function*` that adds each part with `yield*`.
+
+```ts
+import { command, config, daily, key, theme, Ui } from "rnote";
+
+export default config(function* () {
+  yield* theme({ base: "Forest", textSize: 18 });
+  yield* daily({ dir: "journal" });
+  yield* command("hello", function* () {
+    const ui = yield* Ui;
+    yield* ui.notice("Hello");
+  });
+  yield* key("cmd-alt-y", "ext:hello");
+});
+```
+
+It is plain code, so an `if` or a `for` can choose what to add, and a part can come from an `import`.
+A part made in the `function*` without `yield*` is an error that names its line.
+
+## Parts
+
+| Part | Effect |
+|---|---|
+| `theme(values or fn)` | Sets the colors, the fonts and the sizes (see [The theme](theme.md)) |
+| `daily({ dir, format, template })` | Sets the folder, the name and the template of the daily note |
+| `daily(fn)` | Picks the path and the template text of today's note |
+| `templates(dir)` | Sets the folder of the templates |
+| `attachments(dir or fn)` | Sets the folder of the attachments, for all notes or by note |
+| `encryption({ lockAfter, password })` | Turns on [secret notes](secret-notes.md#turn-on-secret-notes) and says where the [main password](remember.md#get-the-main-password-from-a-command) comes from |
+| `hide`, `allow`, `check` and `guard` | Set the [rules for agents](rules.md) |
+| `variable(name, fn)` | Gives the value of `{{name}}` in a template |
+| `command(name, fn)` | Cmd+K lists `name` and runs it; it can [run a program](commands.md) |
+| `key(stroke, command)` | Binds a key to `ext:<name>` or a built-in such as `open-finder`, `new-note` or `reload-extensions` |
+| `slash(name, fn)` | Adds a command to the `/` menu that types what `fn` returns |
+| `block(name, fn)` | Draws the [fences of that name](extensions.md#a-fence-of-your-own) |
+| `panel(id, spec)`, `pane(id, spec)`, `status(id, spec)` | Add a panel, a tab and an item of the status bar, with [keys and clicks](extensions.md#keys-and-clicks-in-a-pane) of their own |
+| `on("note.saved", fn)` | Runs after a note saves |
+| `on("pdf.highlighted", fn)` | Runs after a new highlight |
+| `stamp(query, fn)` | Sets properties of a note after a save |
+| `every(time, fn)` | Runs when the config loads and then after each `time`, such as `"5 minutes"` |
+
+When two places set the same color, key or `daily` field, the last one wins.
+The same goes for a folder and a function, so `attachments("media")` turns off an `attachments(fn)` before it.
+Two commands, blocks or other parts with one name are an error that shows both lines.
+
+## Properties set on save
+
+`stamp` sets properties in the front matter of each note that you or an agent save.
+This one keeps the day of the last change and the day when the note was made.
+
+```ts
+import { config, stamp } from "rnote";
+
+export default config(function* () {
+  yield* stamp("type:note", ({ before, date }) => (before ? { updated: date } : { created: date }));
+});
+```
+
+The query picks the notes, such as `path:Journal/` or `tag:paper`.
+The function gets the note `before` and `after` the save, the name of the `agent` and today's `date`.
+`before` is `null` for a new note, and `agent` is `null` when you save.
+A `null` in what it returns takes a property out.
+
+| Save | What `stamp` does |
+|---|---|
+| Yours | Your text goes to the disk at once, and the properties follow 5 seconds after your last save |
+| Of an agent | The properties are in the same write, and the [rules](rules.md) see them |
+| Of another app or a script | Nothing, and it drops the properties that still wait for your save |
+| A stamp fails on your save | A notice says why, once until a stamp works again |
+| A stamp fails on the save of an agent | The agent's change is refused |
+
+## Timers and shared values
+
+`every` runs code on a timer, and `state` holds values that all parts of the config can read and set.
+This one gets a list from the web and shows how long it is.
+
+```ts
+import { config, every, Http, state, status } from "rnote";
+
+const policy = state({ list: [] as string[] }, { save: "policy" });
+
+export default config(function* () {
+  yield* every("5 minutes", function* () {
+    const http = yield* Http;
+    policy.list = yield* http.json<string[]>("https://example.com/policy.json");
+  });
+  yield* status("policy", { render: () => `${policy.list.length} rules` });
+});
+```
+
+Panels, panes and status items draw again when a `state` changes.
+Set a list or an object to a new one, because a change inside it is refused or not seen.
+A `state` starts anew when the scripts load again, unless `save` gives it a name to keep it under.
+The saved values are in `~/.config/rnote/state/`, with one file for each vault.
+What the vault can change is in a second file: all values while the vault has scripts that run, and those of a `canvas` block.
+So neither can change what your own scripts saved alone.
+Two states cannot have the same name.
+
+| `every` | Rule |
+|---|---|
+| Shortest time | 1 second |
+| Longest run | 10 seconds |
+| When it runs | While a window of the vault is open or an agent works in it |
+| When a run fails | A notice says why, once until a run works again |
+| `Ui.notice` in it | Shows in all windows of the vault |
+
+A `guard` or a `check` can read a `state` too, and it waits up to 10 seconds for the first runs of the timers.
+[Rules for agents](rules.md) shows one that uses a list from the web.

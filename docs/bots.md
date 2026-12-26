@@ -100,4 +100,4 @@ When the note is gone, the rule fails and every change is refused.
 ## What's next
 
 - [Set rules for the agents in a vault](rules.md) shows each kind of rule.
-- [Connect an AI agent to a vault](mcp.md) lists the tools of a bot.
+- [Tools for agents](mcp-tools.md#review-tools) lists the tools of a bot.
