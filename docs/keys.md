@@ -226,7 +226,7 @@ sort: priority
 | `type:pdf` | Lists [files that are not notes](#files-in-a-table) |
 | `columns:` | The columns: `title`, `path`, `tags` or any property |
 | `sort: key` or `sort: key desc` | The order, by title when left out |
-| `limit: 20` | The rows on a page, 50 when left out and 500 at most |
+| `limit: 20` | The rows on a page, 50 when left out and 500 at most. A `view:` gets only that many rows, or 500 when left out. |
 | `board: status` | Shows the rows as [cards in lanes](#a-board-of-a-query) in place of the table |
 | `view: name` | Draws the rows with a [function of `.rnote/lib`](canvas.md#draw-the-rows-of-a-query) in place of the table |
 
@@ -249,6 +249,7 @@ Numbers sort by size, `status` and `priority` in task order, and empty cells go 
 | Tab / Shift+Tab | Writes it and goes to the next or previous property cell, also on another page |
 | Escape | Leaves the note as it was |
 
+While a cell is open, the rows keep their place, also when an edit moves one out of the table.
 Empty text removes the property.
 A list takes commas between its items.
 Setting `status` to `done` stamps `closed` with today's date.

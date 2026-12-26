@@ -5634,6 +5634,7 @@ fn a_long_table_goes_from_its_first_rows_to_every_page(cx: &mut TestAppContext) 
 fn a_page_stays_and_ends_at_the_last_one_when_rows_go(cx: &mut TestAppContext) {
     for secret in [false, true] {
         let (view, cx) = open_in_root(cx, "x\n```query\nlimit: 5\n```\ny");
+        let log = events(&view, cx);
         if secret {
             view.update(cx, |v, _| v.make_secret());
         }
@@ -5656,6 +5657,7 @@ fn a_page_stays_and_ends_at_the_last_one_when_rows_go(cx: &mut TestAppContext) {
         assert_eq!(page_of(&view, cx).2, "1 to 5 of 7");
         provide_notes(&view, many_notes(4), 3, cx);
         assert!(cx.debug_bounds("block-next").is_none(), "one page");
+        assert_eq!(*log.borrow(), [], "nothing goes outside the note");
     }
 }
 
@@ -5852,6 +5854,103 @@ fn an_empty_table_has_the_new_note_line_and_one_of_files_has_none(cx: &mut TestA
     let (view, cx) = open_in_root(cx, "x\n```query\ntype:pdf\n```\ny");
     provide_notes(&view, vec![query_note("A.md", "todo")], 1, cx);
     assert!(cx.debug_bounds("block-new").is_none());
+}
+
+#[gpui_kit::test]
+fn an_edit_that_moves_rows_keeps_the_open_cell_and_skips_no_row(cx: &mut TestAppContext) {
+    let src = "x\n```query\nprop:status=todo\ncolumns: title, status\nlimit: 3\n```\ny";
+    let (view, cx) = open_in_root(cx, src);
+    let log = events(&view, cx);
+    let mut notes = many_notes(8);
+    provide_notes(&view, notes.clone(), 1, cx);
+    click_on("block-cell-0-1", Modifiers::default(), cx);
+    for i in 0..8 {
+        let open = view.read_with(cx, |v, _| v.tables.open_cell(1).map(|c| c.0));
+        assert_eq!(open, Some(format!("N{i:03}.md")));
+        cx.simulate_input("do");
+        // The table reads the edit of the row before while this one is typed.
+        if i > 0 {
+            notes[i - 1].props[0].1 = "done".into();
+            provide_notes(&view, notes.clone(), i as u64 + 1, cx);
+        }
+        cx.simulate_input("ne");
+        cx.simulate_keystrokes("tab");
+        draw(cx);
+    }
+    let edits = (0..8).map(|i| set_cell(&format!("N{i:03}.md"), "status", "todo", "done"));
+    assert_eq!(*log.borrow(), edits.collect::<Vec<_>>());
+    assert!(editor_focused(&view, cx));
+    assert_eq!(row_paths(&view, cx), ["N007.md"], "the closed cell lets go");
+}
+
+#[gpui_kit::test]
+fn the_second_click_of_a_double_click_on_next_changes_no_row(cx: &mut TestAppContext) {
+    for (query, status) in [
+        ("columns: title, status", "true"),
+        ("board: status", "todo"),
+    ] {
+        let (view, cx) = open_in_root(cx, &format!("x\n```query\n{query}\n```\ny"));
+        let log = events(&view, cx);
+        provide_notes(&view, vec![query_note("A.md", status)], 1, cx);
+        let on = if query.starts_with("board") {
+            &["card-0-0"][..]
+        } else {
+            &["block-cell-0-0", "block-cell-0-1"]
+        };
+        for cell in on {
+            let at = cx.debug_bounds(cell).unwrap().center();
+            cx.simulate_event(MouseDownEvent {
+                position: at,
+                modifiers: Modifiers::default(),
+                button: MouseButton::Left,
+                click_count: 2,
+                first_mouse: false,
+            });
+            cx.simulate_event(gpui_kit::MouseUpEvent {
+                position: at,
+                modifiers: Modifiers::default(),
+                button: MouseButton::Left,
+                click_count: 2,
+            });
+            draw(cx);
+        }
+        assert_eq!(*log.borrow(), [], "{query}");
+    }
+}
+
+#[gpui_kit::test]
+fn an_action_after_a_new_note_keeps_the_page(cx: &mut TestAppContext) {
+    let (view, cx) = open_in_root(cx, "x\n```query\npath:Work/\nlimit: 5\n```\ny");
+    let mut notes: Vec<_> = (0..8)
+        .map(|i| query_note(&format!("Work/N{i}.md"), "todo"))
+        .collect();
+    provide_notes(&view, notes.clone(), 1, cx);
+    click_on("block-new", Modifiers::default(), cx);
+    cx.simulate_input("Z");
+    click_on("block-cell-0-1", Modifiers::default(), cx);
+    cx.simulate_keystrokes("escape");
+    notes.push(query_note("Work/Z.md", "todo"));
+    provide_notes(&view, notes, 2, cx);
+    assert_eq!(page_of(&view, cx).2, "1 to 5 of 9");
+}
+
+#[gpui_kit::test]
+fn a_new_card_shows_the_page_that_holds_it(cx: &mut TestAppContext) {
+    let src = "x\n```query\npath:Work/\nboard: status\nlimit: 2\n```\ny";
+    let (view, cx) = open_in_root(cx, src);
+    let mut notes: Vec<_> = (0..4)
+        .map(|i| query_note(&format!("Work/N{i}.md"), "todo"))
+        .collect();
+    provide_notes(&view, notes.clone(), 1, cx);
+    click_on("lane-new-0", Modifiers::default(), cx);
+    cx.simulate_input("Z");
+    cx.simulate_keystrokes("enter");
+    notes.push(query_note("Work/Z.md", "todo"));
+    provide_notes(&view, notes, 2, cx);
+    let z = "todo: Work/Z | in-progress:  | done: ";
+    assert_eq!(lane_titles(&view, cx), z);
+    click_on("block-previous", Modifiers::default(), cx);
+    assert!(lane_titles(&view, cx).starts_with("todo: Work/N2 Work/N3 |"));
 }
 
 #[gpui_kit::test]

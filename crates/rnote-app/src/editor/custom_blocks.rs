@@ -285,12 +285,17 @@ impl BlockRenderer for QueryRenderer {
                 Err(why) => RenderedBlock::Error(why),
             };
         }
-        let found = query_matches(&spec, ctx.notes);
-        let made = ctx.shown.row.as_ref();
-        let made = made.and_then(|path| found.iter().position(|note| note.path == *path));
-        let page = Page::new(&ctx.shown, made, spec.page_size(), found.len());
-        let rows = found[page.rows(found.len())].iter();
-        let rows = rows.map(|note| spec.row(note)).collect();
+        let (page, notes) = match &ctx.shown.held {
+            Some(held) => (held.page, held.rows(ctx.notes)),
+            None => {
+                let found = query_matches(&spec, ctx.notes);
+                let made = ctx.shown.row.as_ref();
+                let made = made.and_then(|path| found.iter().position(|note| note.path == *path));
+                let page = Page::new(&ctx.shown, made, spec.page_size(), found.len());
+                (page, found[page.rows(found.len())].to_vec())
+            }
+        };
+        let rows = notes.into_iter().map(|note| spec.row(note)).collect();
         let new_row = if ctx.adds_notes {
             new_row(&spec, ctx.notes).map(Rc::new)
         } else {
@@ -578,8 +583,9 @@ impl BlockCache {
         let key = if renderer.uses_vault(lang) {
             let page = ctx.shown.page.map_or(0, |page| page as u64 + 1);
             let made = ctx.shown.row.as_deref().unwrap_or_default();
-            let read = [&ctx.rev.to_le_bytes(), &page.to_le_bytes(), made.as_bytes()];
-            cache_key(lang, source, &read)
+            let held = ctx.shown.held.as_ref().map_or(0, |held| held.id);
+            let numbers = [ctx.rev, page, held].map(u64::to_le_bytes);
+            cache_key(lang, source, &[numbers.as_flattened(), made.as_bytes()])
         } else {
             cache_key(lang, source, &[])
         };
@@ -1319,7 +1325,9 @@ fn query_table_el(
             .hover(move |d| d.bg(tint(p.text, 0.04)))
             .on_mouse_down(MouseButton::Left, move |e, window, cx| {
                 let path = path.clone();
-                if edits && !e.modifiers.platform {
+                if e.click_count > 1 {
+                    // The first click was on "Next", and the new page came under the pointer.
+                } else if edits && !e.modifiers.platform {
                     act(TableAction::Edit { path, column }, window, cx);
                 } else {
                     open(path, e.modifiers.platform, cx);
@@ -1857,12 +1865,12 @@ mod tests {
         };
         let shown = Shown {
             page: Some(1),
-            row: None,
+            ..Default::default()
         };
         assert_eq!(last(shown), ("C.md".into(), Some(1)), "not from the cache");
         let made = Shown {
-            page: None,
             row: Some("C.md".into()),
+            ..Default::default()
         };
         assert_eq!(last(made), ("C.md".into(), Some(1)));
     }

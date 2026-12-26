@@ -420,7 +420,12 @@ impl LaneBoard {
             .on_mouse_down(MouseButton::Left, |_, _, cx: &mut App| {
                 cx.stop_propagation()
             })
-            .on_click(move |e, _, cx| open(path.clone(), e.modifiers().platform, cx));
+            .on_click(move |e, _, cx| {
+                // A second click was meant for the "Next" that was here.
+                if e.click_count() < 2 {
+                    open(path.clone(), e.modifiers().platform, cx);
+                }
+            });
         let Some(ui) = ui.filter(|_| card.moves) else {
             return el.into_any_element();
         };

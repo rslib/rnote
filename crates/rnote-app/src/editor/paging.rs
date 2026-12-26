@@ -1,9 +1,13 @@
 //! Which rows of a query show, and the line under them that goes to the others.
 
+use std::collections::HashMap;
 use std::ops::Range;
+use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{CursorStyle, Div, MouseButton, div, px};
+use rnote_core::QueryNote;
 
 use super::custom_blocks::{
     BlockStyle, CELL_PAD, FOOT_H, TABLE_ROWS, TableAct, TableAction, small,
@@ -17,6 +21,33 @@ pub struct Shown {
     pub page: Option<usize>,
     /// The path of a new note, whose page shows in place of `page`.
     pub row: Option<String>,
+    /// The rows that show in place of a page.
+    pub held: Option<Rc<Held>>,
+}
+
+/// The rows of a table with an open cell. They keep their place until it closes, so an edit
+/// that moves a row does not take the field away.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Held {
+    /// Another number for each, for the key of a cache.
+    pub id: u64,
+    pub page: Page,
+    pub paths: Vec<String>,
+}
+
+impl Held {
+    /// The rows as `notes` have them now.
+    pub fn rows<'a>(&self, notes: &'a [Arc<QueryNote>]) -> Vec<&'a QueryNote> {
+        let places = self.paths.iter().enumerate();
+        let places: HashMap<&str, usize> = places.map(|(i, path)| (path.as_str(), i)).collect();
+        let mut rows = vec![None; self.paths.len()];
+        for note in notes {
+            if let Some(&place) = places.get(note.path.as_str()) {
+                rows[place] = Some(&**note);
+            }
+        }
+        rows.into_iter().flatten().collect()
+    }
 }
 
 /// A part of the rows of a query, or of each lane of its board.
@@ -161,7 +192,7 @@ mod tests {
     fn page(at: Option<usize>, size: usize, len: usize) -> Page {
         let shown = Shown {
             page: at,
-            row: None,
+            ..Default::default()
         };
         Page::new(&shown, None, size, len)
     }
@@ -196,6 +227,7 @@ mod tests {
         let shown = |page| Shown {
             page,
             row: Some("a.md".into()),
+            held: None,
         };
         assert_eq!(Page::new(&shown(None), Some(9), 50, 200).at, None);
         assert_eq!(Page::new(&shown(None), Some(10), 50, 200).at, Some(0));

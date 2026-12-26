@@ -11,7 +11,7 @@ use gpui_kit::{Context, Entity, Focusable, Subscription, Window, px};
 use rnote_core::{NewRow, QueryRow, is_property_column, set_query_sort};
 
 use super::custom_blocks::{self, CellStep, RenderedBlock, TableAction};
-use super::paging::{Page, Shown};
+use super::paging::{Held, Page, Shown};
 use super::{EditorEvent, EditorView, Overlay};
 use crate::sidebar;
 
@@ -22,6 +22,8 @@ pub(super) struct Tables {
     /// The source of a table and the path of its new note, until it shows that note.
     made: Option<(String, String)>,
     open: Option<OpenCell>,
+    /// How many cells opened.
+    opened: u64,
     naming: Option<Naming>,
 }
 
@@ -38,6 +40,9 @@ struct Naming {
 
 struct OpenCell {
     fence_start: usize,
+    /// The source of the table.
+    source: String,
+    held: Rc<Held>,
     path: String,
     column: usize,
     name: String,
@@ -59,9 +64,11 @@ impl Tables {
     /// What the table of `source` shows.
     pub fn shown(&self, source: &str) -> Shown {
         let made = self.made.as_ref().filter(|(of, _)| of == source);
+        let open = self.open.as_ref().filter(|cell| cell.source == source);
         Shown {
             page: self.pages.get(source).copied(),
             row: made.map(|(_, path)| path.clone()),
+            held: open.map(|cell| cell.held.clone()),
         }
     }
 
@@ -142,8 +149,13 @@ impl EditorView {
             .open
             .as_ref()
             .map(|c| (c.path.clone(), c.column));
+        // Read before the cell closes, so its row is still there.
+        let table = self.table_at(fence_start);
         self.commit_cell(cx);
-        let Some(table) = self.table_at(fence_start) else {
+        if !matches!(action, TableAction::Commit { .. }) {
+            self.tables.made = None;
+        }
+        let Some(table) = table else {
             return;
         };
         match action {
@@ -239,7 +251,6 @@ impl EditorView {
     }
 
     fn show_page(&mut self, table: &Table, page: Option<usize>) {
-        self.tables.made = None;
         let source = self.table_source(table);
         self.tables.show(&source, page);
     }
@@ -263,7 +274,6 @@ impl EditorView {
             return;
         };
         let new = new.trim_end_matches(nl).to_string();
-        self.tables.made = None;
         if self.tables.pages.remove(&old).is_some() {
             self.tables.show(&new, Some(0));
         }
@@ -318,8 +328,15 @@ impl EditorView {
         let input = cx.new(|cx| InputState::new(window, cx).default_value(was.clone()));
         let blur = self.take_keyboard(&input, window, cx);
         self.show_span(fence_start, custom_blocks::row_span(&table.columns, row));
+        self.tables.opened += 1;
         self.tables.open = Some(OpenCell {
             fence_start,
+            source: self.table_source(table),
+            held: Rc::new(Held {
+                id: self.tables.opened,
+                page: table.page,
+                paths: table.rows.iter().map(|row| row.path.clone()).collect(),
+            }),
             path: path.to_string(),
             column,
             name: name.clone(),
@@ -444,16 +461,34 @@ impl EditorView {
         if let Some((row, column)) = property_cell(&table, cells, forward) {
             return Some((table, row, column));
         }
-        // The first rows are also the first ones of page 0.
-        let (page, seen) = match table.page.at {
-            None if forward && table.page.is_long() => (0, len * width),
-            _ => (table.page.next(forward)?, 0),
-        };
-        self.show_page(&table, Some(page));
-        let table = self.table_at(fence_start)?;
-        let cells = seen..table.rows.len() * width;
-        let (row, column) = property_cell(&table, cells, forward)?;
-        Some((table, row, column))
+        let was = |row: &QueryRow| table.rows.iter().any(|old| old.path == row.path);
+        let mut now = self.table_at(fence_start)?;
+        if now.page.at != table.page.at {
+            return None;
+        }
+        // Edits can have moved rows of the next page to this one, so look here first.
+        for here in [true, false] {
+            let new = if forward {
+                let last = now.rows.iter().rposition(was);
+                last.map_or(0, |last| last + 1)..now.rows.len()
+            } else {
+                let first = now.rows.iter().position(was);
+                0..first.unwrap_or(if here { 0 } else { now.rows.len() })
+            };
+            let cells = new.start * width..new.end * width;
+            if let Some((row, column)) = property_cell(&now, cells, forward) {
+                return Some((now, row, column));
+            }
+            if here {
+                let page = match now.page.at {
+                    None if forward && now.page.is_long() => 0,
+                    _ => now.page.next(forward)?,
+                };
+                self.show_page(&now, Some(page));
+                now = self.table_at(fence_start)?;
+            }
+        }
+        None
     }
 }
 
