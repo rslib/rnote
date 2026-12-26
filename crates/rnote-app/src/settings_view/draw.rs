@@ -66,7 +66,7 @@ fn page_icon(page: Page) -> &'static str {
 
 /// The colors that the theme has no name for.
 #[derive(Clone, Copy)]
-pub(super) struct Tones {
+pub(crate) struct Tones {
     /// The ground of the search and of the open page.
     pub on: Color,
     pub card: Color,
@@ -75,7 +75,7 @@ pub(super) struct Tones {
 }
 
 impl Tones {
-    fn new(p: Skin, dark: bool) -> Self {
+    pub fn new(p: Skin, dark: bool) -> Self {
         let white = Color(0xFF_FFFF);
         Self {
             on: p.text.over(p.page, 9),
@@ -615,7 +615,7 @@ fn nav_item(
 }
 
 /// The box around buttons of which one is on.
-pub(super) fn segments(p: Skin, tones: Tones) -> Div {
+pub(crate) fn segments(p: Skin, tones: Tones) -> Div {
     h_flex()
         .flex_none()
         .p(px(2.))
@@ -623,7 +623,7 @@ pub(super) fn segments(p: Skin, tones: Tones) -> Div {
         .bg(fill(tones.on))
 }
 
-pub(super) fn segment(
+pub(crate) fn segment(
     name: &'static str,
     id: impl FnOnce() -> String + 'static,
     on: bool,
@@ -650,7 +650,7 @@ pub(super) fn segment(
 }
 
 /// A button with a line around it.
-pub(super) fn boxed(button: Stateful<Div>, text: &SharedString, p: Skin) -> Stateful<Div> {
+pub(crate) fn boxed(button: Stateful<Div>, text: &SharedString, p: Skin) -> Stateful<Div> {
     button
         .h(px(30.))
         .px(px(12.))

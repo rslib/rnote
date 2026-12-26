@@ -67,7 +67,7 @@ impl Shell {
             When::Tabs => w.tab_count() > 1,
             When::File => current.is_some_and(|p| v.files.contains(p)),
             When::Editor => note && w.focused_editor().is_some(),
-            When::History => note || sealed,
+            When::Note => note || sealed,
             When::Suggestion => note && current.is_some_and(|p| !v.suggestions_for(p).is_empty()),
             When::Back => w.can_walk(Walk::Back),
             When::Forward => w.can_walk(Walk::Forward),
@@ -299,6 +299,14 @@ impl Shell {
                 cx.listener(|this, _: &OpenHistory, window, cx| {
                     this.show_notes(window, cx);
                     this.with_workspace(cx, |w, cx| w.open_current_history(cx));
+                    this.restore_focus(window, cx);
+                }),
+            )
+            .on_command(
+                &can,
+                cx.listener(|this, _: &OpenPages, window, cx| {
+                    this.show_notes(window, cx);
+                    this.with_workspace(cx, |w, cx| w.open_current_pages(cx));
                     this.restore_focus(window, cx);
                 }),
             )

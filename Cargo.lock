@@ -8117,6 +8117,7 @@ dependencies = [
  "rnote-core",
  "rnote-editor",
  "rnote-ext",
+ "rnote-pages",
  "rnote-pdf",
  "rnote-seal",
  "serde",

@@ -101,7 +101,8 @@ impl Scripts {
         }
     }
 
-    fn get(&self, rev: u64, lang: &str, source: &str, note_path: &str) -> RenderedBlock {
+    /// The block that `source` gives in the load `rev` of the extensions.
+    pub fn get(&self, rev: u64, lang: &str, source: &str, note_path: &str) -> RenderedBlock {
         let key = cache_key(lang, source, &[&rev.to_le_bytes(), note_path.as_bytes()]);
         let mut cache = self.cache.borrow_mut();
         if let Some(block) = cache.hit(&key) {

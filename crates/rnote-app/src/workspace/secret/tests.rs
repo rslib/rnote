@@ -924,7 +924,7 @@ fn restore_distinguishes_damage_and_uses_the_note_hint(cx: &mut TestAppContext) 
         let key = ws.update(cx, |w, cx| {
             w.open_history(NOTE, None, cx);
             w.ask_restore(w.layout.focused, NOTE, armor.into(), cx);
-            (w.layout.focused, history_view::history_path(NOTE))
+            (w.layout.focused, NoteTab::History.path(NOTE))
         });
         draw(win, cx);
         ws.update(cx, |w, cx| {
@@ -1712,4 +1712,57 @@ fn a_closed_secret_releases_its_saved_body_without_a_frame(cx: &mut TestAppConte
     assert!(!d.vault.read_with(cx, |v, _| v.notes.contains_key(NOTE)));
     let saved = std::fs::read_to_string(d.root.join(NOTE)).unwrap();
     assert!(rnote_seal::open(&saved, &"first".into()).is_ok_and(|s| *s == "Abefore"));
+}
+
+#[gpui_kit::test]
+fn the_pages_of_a_secret_note_go_when_it_locks_and_export_asks(cx: &mut TestAppContext) {
+    let (dir, win, ws) = desk(cx);
+    let settle = |ws: &Entity<Workspace>, cx: &mut TestAppContext| {
+        for _ in 0..200 {
+            cx.executor().advance_clock(Duration::from_millis(400));
+            draw(win, cx);
+            let is_settled = ws.read_with(cx, |w, cx| {
+                w.pages_of(NOTE)
+                    .is_some_and(|v| v.read(cx).is_settled() && v.read(cx).images() == 2)
+            });
+            if is_settled {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("no pages");
+    };
+    let shows = |what: &'static str, cx: &mut TestAppContext| {
+        draw(win, cx);
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+        vcx.debug_bounds(what).is_some()
+    };
+    let press = |what: &'static str, cx: &mut TestAppContext| {
+        let mut vcx = gpui_kit::VisualTestContext::from_window(win.into(), cx);
+        crate::workspace::wiring_tests::press(what, &mut vcx);
+    };
+    ws.update(cx, |w, cx| w.open_current_pages(cx));
+    draw(win, cx);
+    assert!(shows("pages-unlock", cx));
+
+    unlock(win, &ws, "first", cx);
+    settle(&ws, cx);
+    let view = ws.read_with(cx, |w, _| w.pages_of(NOTE).unwrap());
+    assert!(view.read_with(cx, |v, cx| v.job(cx).source.contains("two")));
+
+    let out = dir.path().join("Diary.pdf");
+    press("pages-export", cx);
+    assert!(shows("pages-export-anyway", cx));
+    press("pages-cancel", cx);
+    assert!(!shows("pages-export-anyway", cx));
+    press("pages-export", cx);
+    press("pages-export-anyway", cx);
+    cx.simulate_new_path_selection(|_| Some(out.clone()));
+    settle(&ws, cx);
+    assert!(out.exists());
+
+    ws.update(cx, |w, cx| w.lock_window(cx));
+    draw(win, cx);
+    assert!(!view.read_with(cx, |v, _| v.has_pages()));
+    assert!(shows("pages-unlock", cx));
 }

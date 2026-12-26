@@ -226,6 +226,32 @@ impl LaneBoard {
         foot_text(count, self.reading)
     }
 
+    fn lane_name(&self, lane: &Lane) -> String {
+        match lane.value.as_str() {
+            "" => format!("No {}", self.key),
+            value => one_line(value),
+        }
+    }
+
+    /// The lanes as the columns of a table, and the line under it.
+    pub fn as_table(&self) -> (Vec<String>, Vec<Vec<String>>, Option<String>) {
+        let head = self
+            .lanes
+            .iter()
+            .map(|lane| format!("{} ({})", self.lane_name(lane), lane.len));
+        let longest = self.lanes.iter().map(|lane| lane.cards.len()).max();
+        let text = |card: &Card| match card.detail.is_empty() {
+            true => card.title.clone(),
+            false => format!("{} \u{b7} {}", card.title, card.detail),
+        };
+        let row = |i: usize| {
+            let cards = self.lanes.iter().map(|lane| lane.cards.get(i));
+            cards.map(|c| c.map_or(String::new(), text)).collect()
+        };
+        let rows = (0..longest.unwrap_or_default()).map(row).collect();
+        (head.collect(), rows, self.foot())
+    }
+
     pub fn page(&self) -> &Page {
         &self.page
     }
@@ -294,10 +320,7 @@ impl LaneBoard {
         open: &OpenRow,
     ) -> gpui_kit::Div {
         let p = st.p;
-        let name = match lane.value.as_str() {
-            "" => format!("No {}", self.key),
-            value => one_line(value),
-        };
+        let name = self.lane_name(lane);
         let head = small(st)
             .flex_none()
             .h(px(HEAD_H))

@@ -36,9 +36,11 @@ pub(super) async fn wait_for_resume(
 
 impl Workspace {
     pub(crate) fn replace_clear_note(&mut self, path: &str, target: &str, cx: &mut Context<Self>) {
-        let history = history_view::history_path(path);
-        self.history.remove(&history);
-        self.layout.remove_path(&history);
+        for tab in NoteTab::ALL {
+            self.history.remove(&tab.path(path));
+            self.layout.remove_path(&tab.path(path));
+        }
+        self.drop_pages(path, cx);
         self.history.remove(path);
         if path != target {
             self.layout.rename_path(path, target);

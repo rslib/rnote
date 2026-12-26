@@ -59,16 +59,20 @@ struct Req<'a> {
     op: &'a Op,
 }
 
-/// The engine binary: `RNOTE_ENGINE`, else `rnote-engine` next to this program, else on `PATH`.
 pub(crate) fn engine_exe() -> PathBuf {
-    if let Some(p) = std::env::var_os("RNOTE_ENGINE") {
+    program("RNOTE_ENGINE", "rnote-engine")
+}
+
+/// The binary `name`: the path in the variable `var`, else next to this program, else on `PATH`.
+pub fn program(var: &str, name: &str) -> PathBuf {
+    if let Some(p) = std::env::var_os(var) {
         return p.into();
     }
     std::env::current_exe()
         .ok()
-        .and_then(|e| e.parent().map(|d| d.join("rnote-engine")))
+        .and_then(|e| e.parent().map(|d| d.join(name)))
         .filter(|p| p.is_file())
-        .unwrap_or_else(|| "rnote-engine".into())
+        .unwrap_or_else(|| name.into())
 }
 
 fn spawn_engine() -> io::Result<()> {

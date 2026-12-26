@@ -28,6 +28,7 @@ pub(crate) use tests::OwnDir;
 mod appearance;
 mod code;
 mod draw;
+pub(crate) use draw::{Tones, boxed, segment, segments};
 mod files;
 mod remember;
 mod rows;

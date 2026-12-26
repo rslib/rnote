@@ -828,7 +828,7 @@ pub fn resolve_vault_image(vault_root: &Path, note_path: &str, rel_path: &str) -
     None
 }
 
-fn is_image_ext(ext: &str) -> bool {
+pub(crate) fn is_image_ext(ext: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
         "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "svg" | "tiff"

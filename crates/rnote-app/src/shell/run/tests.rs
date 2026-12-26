@@ -98,6 +98,7 @@ fn an_item_is_gray_while_it_has_nothing_to_do(cx: &mut TestAppContext) {
         &RenameFile,
         &TrashFile,
         &OpenHistory,
+        &OpenPages,
     ] {
         assert!(!can(win, action, cx), "{}", action.name());
     }

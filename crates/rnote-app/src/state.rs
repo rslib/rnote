@@ -23,6 +23,8 @@ pub struct VaultState {
     pub open_folders: BTreeSet<String>,
     pub layout: Layout,
     pub last_note: Option<String>,
+    /// How the pages of a note look.
+    pub pages: rnote_pages::Setup,
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]

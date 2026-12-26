@@ -56,8 +56,8 @@ pub enum When {
     File,
     /// A note in a text editor.
     Editor,
-    /// A note that has a history.
-    History,
+    /// The open tab is a note or shows something of one.
+    Note,
     Suggestion,
     Back,
     Forward,
@@ -86,7 +86,7 @@ impl When {
         When::Tabs,
         When::File,
         When::Editor,
-        When::History,
+        When::Note,
         When::Suggestion,
         When::Back,
         When::Forward,
@@ -460,7 +460,12 @@ pub static COMMANDS: &[Row] = &[
         .script("open-tasks"),
     row("Open Note History", act!(OpenHistory))
         .at(Bar::View, 1, "Note History")
-        .when(When::History),
+        .when(When::Note),
+    row("Open pages", act!(OpenPages))
+        .keys(&["cmd-shift-p"])
+        .at(Bar::File, 3, "Pages and PDF...")
+        .words("pdf export print paper")
+        .when(When::Note),
     row("Back", act!(GoBack))
         .keys(&["cmd-["])
         .at(Bar::View, 2, "Back")

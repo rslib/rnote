@@ -2,6 +2,7 @@
 //! on a vault folder that is real, so the files they write can be read back.
 
 mod commands;
+mod pages;
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};

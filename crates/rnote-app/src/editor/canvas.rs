@@ -145,8 +145,9 @@ struct SceneKey {
 }
 
 impl SceneKey {
-    fn is_same_size(&self, other: &Self) -> bool {
-        (self.width, self.height) == (other.width, other.height)
+    /// True for an other draw of the plot in the same place.
+    fn is_same_place(&self, other: &Self) -> bool {
+        (self.width, self.height, &self.look) == (other.width, other.height, &other.look)
     }
 }
 
@@ -192,8 +193,8 @@ struct Block {
     forgot: u64,
     /// A layout is on its way.
     laying: bool,
-    /// The script gave no shapes for this one, so it is not asked again.
-    missed: Option<SceneKey>,
+    /// The script gave no shapes for these ones, so they are not asked again.
+    missed: Vec<SceneKey>,
     hover: Option<Hover>,
     /// The last frame that drew the block.
     seen: u64,
@@ -226,6 +227,17 @@ pub struct Canvases {
 pub struct CanvasBlock {
     all: Canvases,
     id: u64,
+}
+
+/// What a block gives for a page.
+#[derive(Debug, Clone)]
+pub enum Paper {
+    Loading,
+    Quiet,
+    /// The user did not allow the script yet.
+    Asks,
+    Failed,
+    Plot(Arc<Scene>),
 }
 
 /// The name of a source in the list of the code that may run.
@@ -340,7 +352,7 @@ impl Canvases {
                     scenes: Vec::new(),
                     forgot: 0,
                     laying: false,
-                    missed: None,
+                    missed: Vec::new(),
                     hover: None,
                     seen,
                     shown: true,
@@ -557,13 +569,17 @@ impl Canvases {
                 return;
             }
             if laid.is_waiting() {
-                b.missed = Some(laid.key);
+                b.missed.retain(|k| k.draw == laid.key.draw);
+                if b.missed.len() == MAX_SCENES {
+                    b.missed.remove(0);
+                }
+                b.missed.push(laid.key);
                 return;
             }
             let newest = b.drawn.as_ref().is_some_and(|d| d.draw == laid.key.draw);
             match laid.picture {
                 Ok(picture) => {
-                    b.scenes.retain(|(k, _)| !k.is_same_size(&laid.key));
+                    b.scenes.retain(|(k, _)| !k.is_same_place(&laid.key));
                     if b.scenes.len() == MAX_SCENES {
                         b.scenes.remove(0);
                     }
@@ -819,7 +835,7 @@ impl CanvasBlock {
                 look,
             };
             let ready = b.scenes.iter().find(|(k, _)| *k == key);
-            if ready.is_none() && !b.laying && b.missed.as_ref() != Some(&key) {
+            if ready.is_none() && !b.laying && !b.missed.contains(&key) {
                 b.laying = true;
                 job = Some(LayoutJob {
                     block: b.id,
@@ -828,7 +844,7 @@ impl CanvasBlock {
                     key: key.clone(),
                 });
             }
-            let old = || b.scenes.iter().find(|(k, _)| k.is_same_size(&key));
+            let old = || b.scenes.iter().find(|(k, _)| k.is_same_place(&key));
             let (_, picture) = ready.or_else(old).or_else(|| b.scenes.last())?;
             Some(picture.clone())
         });
@@ -836,6 +852,35 @@ impl CanvasBlock {
             self.all.ask(CanvasAsk::Layout(job));
         }
         picture.flatten()
+    }
+
+    /// Keeps the block running, as one in view does.
+    pub fn see(&self) {
+        self.all.inner.borrow_mut().see(self.id);
+    }
+
+    /// What it shows `width` px wide. The plot comes later when it is not laid out in `look`.
+    pub fn paper(&self, width: f32, look: PlotLook) -> Paper {
+        let face = self.all.with(self.id, |b| b.face.clone());
+        match face {
+            Some(Face::Plot) => {
+                let picture = self.picture(width, None, look.clone());
+                let is_fit = |p: &Picture| {
+                    self.all.with(self.id, |b| {
+                        let mut scenes = b.scenes.iter();
+                        scenes.any(|(k, s)| Arc::ptr_eq(&s.scene, &p.scene) && k.look == look)
+                    })
+                };
+                match picture.filter(|p| is_fit(p) == Some(true)) {
+                    Some(picture) => Paper::Plot(picture.scene),
+                    None => Paper::Loading,
+                }
+            }
+            Some(Face::Quiet) => Paper::Quiet,
+            Some(Face::Asks) => Paper::Asks,
+            Some(Face::Error(_)) => Paper::Failed,
+            Some(Face::Loading) | None => Paper::Loading,
+        }
     }
 
     fn plot_el(
