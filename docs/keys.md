@@ -30,6 +30,7 @@ To open a vault folder named `ctl`, run `rnote ./ctl`.
 | Cmd+Shift+T | Open the Tasks view |
 | Cmd+Shift+S | Hide or show the sidebar |
 | Cmd+Shift+E | Show the raw Markdown of the note, or the rendered note again |
+| Cmd+Shift+P | Show the note as [pages of a PDF](pages.md), beside it |
 | Cmd+Shift+F | Search the vault: open the sidebar's Search tab with the keyboard in its field |
 | Cmd+Option+\ | Show or hide the right panel (Outline, Links, Tags, Graph; a PDF has Highlights and no Graph) |
 | Cmd+Option+1 | Give the keyboard to the sidebar |
@@ -105,7 +106,7 @@ Format works on a note alone.
 | rnote | About rnote, Settings, Open Configuration, Services, Hide rnote, Hide Others, Show All, Quit rnote |
 | File, to make | New Note, New Secret Note, New Board, New from Template, Today's Note |
 | File, to open and close | New Window, Open Vault, Open Recent Vault, Close Tab, Close Window |
-| File, on the open file | Rename, Move To, Show in Finder, Move to Trash... |
+| File, on the open file | Rename, Move To, Show in Finder, Pages and PDF, Move to Trash... |
 | Edit | Undo, Redo, Cut, Copy, Paste, Paste as Plain Text, Select All, Find in Note, Find in All Notes |
 | Format | Bold, Italic, Strikethrough, Highlight, Code, Link, Heading, List, Task, Quote, Insert Table, Insert Block, Make Part Secret |
 | View | Show Sidebar, Show Right Panel, Show Markdown Source, Commands, Graph, Tasks, Note History, Back, Forward, Split Right, Split Down, Bigger Text, Smaller Text, Actual Size, Lock Secret Notes, Enter Full Screen |
