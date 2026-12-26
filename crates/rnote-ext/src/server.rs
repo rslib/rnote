@@ -148,9 +148,8 @@ fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl Server {
-    /// Starts the first load. Needs a tokio runtime.
-    pub fn start(config: ServerConfig) -> Self {
+impl Shared {
+    fn new(config: ServerConfig) -> (Arc<Self>, mpsc::UnboundedReceiver<Ask>) {
         let (asks, asked) = mpsc::unbounded_channel();
         let (root, home) = (config.root.clone(), config.home.clone());
         let commands = Commands::new(root, home, config.commands.clone());
@@ -171,6 +170,39 @@ impl Server {
             stamp_failed: AtomicBool::new(false),
             changing: Mutex::default(),
         });
+        (shared, asked)
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn a_load_command_asks_to_check_the_files_even_without_a_watcher() {
+    let vault = tempfile::tempdir().unwrap();
+    let own = tempfile::tempdir().unwrap();
+    let script = "import { cmd } from 'rnote';
+        export default function* () { yield* cmd('/bin/echo', 'ok'); }";
+    std::fs::write(own.path().join("config.ts"), script).unwrap();
+    let (shared, mut asked) = Shared::new(ServerConfig {
+        root: vault.path().canonicalize().unwrap(),
+        global_dir: Some(own.path().into()),
+        code: CodeTrust::new(None),
+        commands: CommandTrust::default(),
+        network: None,
+        home: Some(own.path().into()),
+        state_dir: None,
+        vault: Arc::new(crate::EngineVault::new("v".into())),
+    });
+    shared.look(&Ask::Reload { fresh: true }).await;
+    assert!(!shared.state.borrow().as_ref().unwrap().failed);
+    assert!(matches!(asked.try_recv(), Ok(Ask::Files)));
+    shared.look(&Ask::Files).await;
+    assert!(asked.is_empty());
+}
+
+impl Server {
+    /// Starts the first load. Needs a tokio runtime.
+    pub fn start(config: ServerConfig) -> Self {
+        let (shared, asked) = Shared::new(config);
         let mut tasks = JoinSet::new();
         tasks.spawn(shared.clone().load_all(asked));
         tasks.spawn(watch_files(shared.clone()));

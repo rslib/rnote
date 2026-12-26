@@ -28,8 +28,8 @@ impl SettingsView {
         tones: Tones,
         cx: &mut Context<Self>,
     ) -> Div {
-        let problem = self.code_problem(self.scope);
-        let pane = self.code_pane(problem.as_ref().and_then(|(line, _)| *line), p, cx);
+        let problems = self.code_problems(self.scope);
+        let pane = self.code_pane(problems.first().and_then(|(line, _)| *line), p, cx);
         v_flex()
             .debug_selector(|| "code-page".into())
             .flex_1()
@@ -41,7 +41,7 @@ impl SettingsView {
             })
             .children(self.code_question(p, cx))
             .child(div().relative().flex_1().min_h_0().children(pane))
-            .child(self.code_state(problem, p, cx))
+            .child(self.code_state(problems, p, cx))
             .children(self.code_list(p, tones, cx))
     }
 
@@ -158,11 +158,11 @@ impl SettingsView {
         Some(bar)
     }
 
-    /// What the page says at the bottom, and if it is an error.
+    /// One line at the bottom of the page.
     pub(in super::super) fn code_says(
         &self,
         problem: Option<(Option<usize>, String)>,
-    ) -> (SharedString, bool) {
+    ) -> SharedString {
         let Some(buffer) = self.code.buffer(self.scope) else {
             return Default::default();
         };
@@ -175,7 +175,7 @@ impl SettingsView {
                 None => "",
             };
             let text = format!("{}{why}{end}{stays}", line.unwrap_or_default());
-            return (text.into(), true);
+            return text.into();
         }
         let text = if self.is_saving() {
             "Saving..."
@@ -192,31 +192,40 @@ impl SettingsView {
         } else {
             "No problems."
         };
-        (text.into(), false)
+        text.into()
     }
 
     fn code_state(
         &self,
-        problem: Option<(Option<usize>, String)>,
+        problems: Vec<(Option<usize>, String)>,
         p: Skin,
         cx: &mut Context<Self>,
     ) -> Div {
-        let line = problem.as_ref().and_then(|(line, _)| *line);
-        let (text, is_error) = self.code_says(problem);
         let scope = self.scope;
-        let says = div()
+        let says = v_flex()
             .id("code-state")
             .debug_selector(|| "code-state".into())
             .flex_1()
             .min_w_0()
-            .when(is_error, |d| d.text_color(fill(p.error)))
-            .when(!is_error, |d| d.truncate())
-            .child(text);
-        let says = match line {
-            Some(line) => press(says, cx, move |this, window, cx| {
-                this.go_to_code(scope, Some(line), window, cx);
-            }),
-            None => says,
+            .max_h(px(STATE_H * 4.))
+            .overflow_y_scroll();
+        let says = if problems.is_empty() {
+            says.child(div().truncate().child(self.code_says(None)))
+        } else {
+            let rows = problems.into_iter().enumerate().map(|(i, problem)| {
+                let line = problem.0;
+                let row = div()
+                    .id(("code-problem", i))
+                    .flex_none()
+                    .child(self.code_says(Some(problem)));
+                match line {
+                    Some(line) => press(row, cx, move |this, window, cx| {
+                        this.go_to_code(scope, Some(line), window, cx);
+                    }),
+                    None => row,
+                }
+            });
+            says.text_color(fill(p.error)).children(rows)
         };
         let quiet = |id: &'static str, text: SharedString, cx: &mut Context<Self>, run: Run| {
             let button = div()

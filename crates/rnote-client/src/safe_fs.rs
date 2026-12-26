@@ -310,7 +310,7 @@ pub fn open_lock_file_in_dir(dir: &std::os::fd::OwnedFd, name: &str) -> Result<F
 #[cfg(unix)]
 pub fn lock_file_in_dir(dir: &std::os::fd::OwnedFd, name: &str) -> Result<File, ExtError> {
     let file = open_lock_file_in_dir(dir, name)?;
-    wait_for_lock(&file).map_err(|e| ExtError::Io(e.to_string()))?;
+    wait_for_lock(&file, None).map_err(|e| ExtError::Io(e.to_string()))?;
     Ok(file)
 }
 
@@ -318,17 +318,32 @@ pub fn lock_file_in_dir(dir: &std::os::fd::OwnedFd, name: &str) -> Result<File, 
 #[cfg(unix)]
 pub fn lock_dir(dir: &std::os::fd::OwnedFd) -> io::Result<std::os::fd::OwnedFd> {
     let own = openat_nofollow(dir, ".", libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
-    wait_for_lock(&own)?;
+    wait_for_lock(&own, Some(std::time::Duration::from_secs(1)))?;
     Ok(own)
 }
 
 #[cfg(unix)]
-fn wait_for_lock(file: &impl std::os::fd::AsRawFd) -> io::Result<()> {
+fn wait_for_lock(
+    file: &impl std::os::fd::AsRawFd,
+    limit: Option<std::time::Duration>,
+) -> io::Result<()> {
+    use std::time::{Duration, Instant};
+    let deadline = limit.map(|wait| Instant::now() + wait);
+    let flags = libc::LOCK_EX | if limit.is_some() { libc::LOCK_NB } else { 0 };
     loop {
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
+        if unsafe { libc::flock(file.as_raw_fd(), flags) } == 0 {
             return Ok(());
         }
         let err = io::Error::last_os_error();
+        if let Some(end) = deadline {
+            if Instant::now() >= end {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            if err.kind() == io::ErrorKind::WouldBlock {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+        }
         if err.kind() != io::ErrorKind::Interrupted {
             return Err(err);
         }

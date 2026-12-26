@@ -2383,6 +2383,14 @@ async fn an_error_never_quotes_a_password_of_the_own_scripts() {
         "{said}"
     );
 
+    let upper = ModuleSource {
+        name: "extensions/Secret.TS".into(),
+        ..module(true, "yield* encryption({ password: hunter2 });")
+    };
+    let said = why(&[upper]).await;
+    assert!(!said.contains("hunter2"), "{said}");
+    assert!(said.contains("global:extensions/Secret.TS:3"), "{said}");
+
     // What rnote itself says about a wrong script.
     let own = module(true, "encryption({ password: cmd('op') });");
     let said = why(&[own]).await;
@@ -2409,6 +2417,18 @@ async fn an_error_never_quotes_a_password_of_the_own_scripts() {
     assert!(said.contains("(config.ts:3:"), "{said}");
     let said = why(&[own.clone(), module(false, "throw 'no stack';")]).await;
     assert!(said.contains("no stack"), "{said}");
+    let slot = |global, reason: &str| ModuleSource {
+        name: "extensions/one.ts".into(),
+        source: format!(
+            "import {{ slot }} from 'rnote';\nslot('one', () => {{ throw '{reason}'; }});\nexport default function* () {{}}"
+        ),
+        ..module(global, "")
+    };
+    let said = why(&[own.clone(), slot(false, "my reason")]).await;
+    assert!(said.contains("my reason"), "{said}");
+    let said = why(&[own.clone(), slot(true, "hunter2"), module(false, "")]).await;
+    assert!(!said.contains("hunter2"), "{said}");
+    assert!(said.contains("global:extensions/one.ts:2"), "{said}");
     let said = why(&[own.clone(), module(false, "encryption();")]).await;
     assert!(
         said.contains("not added: encryption (config.ts:3)"),
@@ -2549,6 +2569,11 @@ fn each_setting_is_in_the_types() {
 
 #[tokio::test]
 async fn password_sources_only_publish_the_metadata_needed_to_unlock() {
+    use rnote_client::trust::{CommandKind, command_key};
+    let own_command = |program: &str, args: &[String]| {
+        let key = command_key(CommandKind::Password, "", program, args);
+        json!({"kind":"command","program":program,"key":key})
+    };
     let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
     let module = |global, body: &str| ModuleSource {
         name: "config.ts".into(),
@@ -2562,7 +2587,7 @@ async fn password_sources_only_publish_the_metadata_needed_to_unlock() {
         ("'private-value'", json!({"kind":"text"})),
         (
             "cmd('/bin/echo','private-value')",
-            json!({"kind":"command","program":"/bin/echo"}),
+            own_command("/bin/echo", &["private-value".into()]),
         ),
         (
             "Effect.map(cmd('op'), () => 'private-value')",
@@ -2580,6 +2605,15 @@ async fn password_sources_only_publish_the_metadata_needed_to_unlock() {
         assert!(!manifest.to_string().contains("private-value"));
         assert_eq!(manifest["settings"]["password"], expected);
     }
+    let mut sources = Vec::new();
+    for args in ["'read','ab'", "'read','a','b'", "'read','ab'"] {
+        let own = module(true, &format!("password:cmd('op',{args})"));
+        let m = rt.reload_modules(&[own]).await.unwrap();
+        sources.push(m.settings.password);
+    }
+    assert_ne!(sources[0], sources[1]);
+    assert_eq!(sources[0], sources[2]);
+
     let example = include_str!("../../../docs/keys.md")
         .split_once("### Get the main password")
         .unwrap()
@@ -2599,7 +2633,7 @@ async fn password_sources_only_publish_the_metadata_needed_to_unlock() {
         .unwrap();
     assert_eq!(
         json!(m.settings)["password"],
-        json!({"kind":"command","program":"op"})
+        own_command("op", &["read".into(), "op://Private/rnote/password".into()])
     );
     let own = module(true, "password:'private-value'");
     let vault = module(false, "password:cmd('op','read','path')");

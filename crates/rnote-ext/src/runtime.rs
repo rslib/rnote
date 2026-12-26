@@ -570,11 +570,10 @@ fn places(text: &str) -> Vec<&str> {
         // The name of an own file can have a bracket too.
         let own = at.find("global:").map(|own| &at[own..]);
         let at = own.unwrap_or_else(|| at.rsplit_once('(').map_or(at, |(_, at)| at));
-        let ends = [".ts:", ".mts:", ".tsx:", ".js:", ".mjs:"];
-        let ends = ends
-            .iter()
-            .filter_map(|end| Some(at.find(end)? + end.len()));
-        let name = ends.min()?;
+        let (end, _) = at
+            .match_indices(':')
+            .find(|(i, _)| crate::discover::is_importable(Path::new(&at[..*i])))?;
+        let name = end + 1;
         let line = at[name..].bytes().take_while(u8::is_ascii_digit).count();
         Some(&at[..name + line])
     }

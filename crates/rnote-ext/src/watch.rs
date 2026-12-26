@@ -214,6 +214,22 @@ pub struct ExtWatcher {
     lost: Arc<AtomicBool>,
 }
 
+fn report_watch(dir: &Path, result: notify::Result<()>, mut log: impl std::io::Write) {
+    use std::sync::Mutex;
+    static LOGGED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+    if let Err(error) = result {
+        let reason = error.to_string().replace(['\r', '\n'], " ");
+        let line = format!("rnote-engine script: cannot watch {dir:?}: {reason}");
+        if LOGGED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(line.clone())
+        {
+            let _ = writeln!(log, "{line}");
+        }
+    }
+}
+
 impl ExtWatcher {
     pub fn start(
         vault_root: &Path,
@@ -288,22 +304,25 @@ impl ExtWatcher {
                 .watch(&vault_root, RecursiveMode::NonRecursive)
                 .map_err(|e| ExtError::Io(e.to_string()))?;
         }
+        let mut extra = |dir: &Path, mode| {
+            report_watch(dir, watcher.watch(dir, mode), std::io::stderr());
+        };
         let mut whole: Vec<_> = folders.rnote.iter().map(|_| rnote_root.clone()).collect();
         if let Some((global, _)) = &folders.global {
             if Some(global) == global_root.as_ref() {
-                let _ = watcher.watch(global, RecursiveMode::Recursive);
+                extra(global, RecursiveMode::Recursive);
                 whole.push(global.clone());
             } else if !is_too_wide(global, None)
                 && !whole.iter().any(|whole| global.starts_with(whole))
             {
-                let _ = watcher.watch(global, RecursiveMode::NonRecursive);
+                extra(global, RecursiveMode::NonRecursive);
             }
         }
         let home = std::env::var_os("HOME").map(|home| real_path(Path::new(&home)));
         let tools = folders.tools.iter().map(|(dir, _)| dir);
         for tool in tools.filter(|dir| !holds_home(dir, home.as_deref())) {
             if !whole.iter().any(|whole| tool.starts_with(whole)) {
-                let _ = watcher.watch(tool, RecursiveMode::Recursive);
+                extra(tool, RecursiveMode::Recursive);
                 whole.push(tool.clone());
             }
         }
@@ -324,7 +343,7 @@ impl ExtWatcher {
         for dir in dirs {
             // A second watch on a folder would take the place of the first.
             if !whole.iter().any(|whole| dir.starts_with(whole)) {
-                let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
+                extra(dir, RecursiveMode::NonRecursive);
             }
         }
 
@@ -368,6 +387,27 @@ impl ExtWatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extra_watches_report_each_folder_and_reason_once() {
+        let mut log = Vec::new();
+        for (folder, reason) in [
+            ("one", "busy"),
+            ("two", "busy"),
+            ("one", "gone"),
+            ("one", "busy"),
+        ] {
+            let error = notify::Error::generic(reason);
+            report_watch(Path::new(folder), Err(error), &mut log);
+        }
+        report_watch(Path::new("three"), Ok(()), &mut log);
+        let log = String::from_utf8(log).unwrap();
+        let lines: Vec<_> = log.lines().collect();
+        assert_eq!(lines.len(), 3, "{log}");
+        assert!(lines[0].contains("one") && lines[0].contains("busy"));
+        assert!(lines[1].contains("two") && lines[1].contains("busy"));
+        assert!(lines[2].contains("one") && lines[2].contains("gone"));
+    }
 
     #[tokio::test]
     async fn ext_watcher_pushes_event_on_config_change_and_ignores_state_files() {

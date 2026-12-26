@@ -13,6 +13,7 @@ pub(super) enum Source {
     Running(EntityId, oneshot::Sender<()>),
     Asking(EntityId, CommandAsk, Hash),
     Stopped,
+    Refused(PasswordSource),
     Failed(String, Option<String>, PasswordSource),
 }
 
@@ -53,13 +54,13 @@ impl Remember {
         }
     }
 
-    /// A source that failed stays failed when it comes back, as after a switch of vaults.
+    /// Keep failures and refusals across a switch of vaults.
     pub(crate) fn change_source(&self, new: Option<&PasswordSource>) {
-        let failed = match &*self.run.source.borrow() {
-            Source::Failed(.., of) => new.is_none_or(|new| new == of),
+        let keep = match &*self.run.source.borrow() {
+            Source::Refused(of) | Source::Failed(.., of) => new.is_none_or(|new| new == of),
             _ => false,
         };
-        if !failed {
+        if !keep {
             self.reset_source();
         }
     }
@@ -95,6 +96,16 @@ impl Remember {
 }
 
 impl Vault {
+    pub(crate) fn refuse_source(&self) {
+        self.remember.cancel_read();
+        if let Some(source) = &self.config.password {
+            self.remember
+                .run
+                .source
+                .replace(Source::Refused(source.clone()));
+        }
+    }
+
     pub(crate) fn read_source(
         &mut self,
         owner: EntityId,

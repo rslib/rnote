@@ -662,15 +662,17 @@ impl SettingsView {
     }
 
     /// What is wrong with the text of `scope`: the line and the reason.
-    fn code_problem(&self, scope: ConfigScope) -> Option<(Option<usize>, String)> {
-        let buffer = self.code.buffer(scope)?;
+    fn code_problems(&self, scope: ConfigScope) -> Vec<(Option<usize>, String)> {
+        let Some(buffer) = self.code.buffer(scope) else {
+            return Vec::new();
+        };
         if let Some(why) = &buffer.refused {
-            return Some(refusal(why));
+            return vec![refusal(why)];
         }
         // The lines of a load are those of the text that it read.
         let read = self.files.as_ref().map(|f| f.hashes());
         if buffer.dirty || read != Some(self.facts.configs) {
-            return None;
+            return Vec::new();
         }
         let load = self.facts.problem.iter();
         // After a failed load the ones of the theme are about an older text.
@@ -679,26 +681,29 @@ impl SettingsView {
             .theme_problems
             .iter()
             .filter(|_| self.facts.loaded);
-        let mut all = load.chain(theme);
-        let (place, text) = all.find_map(|text| {
-            let place = place_of(text);
-            let is_here = match place {
-                Some((of, _)) => of == scope,
-                None if text.contains("global:config.ts") => scope == ConfigScope::Global,
-                None if text.contains("config.ts") => scope == ConfigScope::Vault,
-                None => true,
-            };
-            is_here.then_some((place, text))
-        })?;
-        let line = place.map(|(_, line)| line);
-        let text = text.trim_start_matches("Extensions did not load: ");
-        let text = text.trim_start_matches("Error: ").lines().next()?;
-        let own = text.trim_start_matches("global:");
-        let at = line
-            .map(|line| format!("config.ts:{line}: "))
-            .unwrap_or_default();
-        let text = own.strip_prefix(&at).unwrap_or(own);
-        Some((line, text.trim_end_matches('.').into()))
+        load.chain(theme)
+            .filter_map(|text| {
+                let place = place_of(text);
+                let is_here = match place {
+                    Some((of, _)) => of == scope,
+                    None if text.contains("global:config.ts") => scope == ConfigScope::Global,
+                    None if text.contains("config.ts") => scope == ConfigScope::Vault,
+                    None => true,
+                };
+                if !is_here {
+                    return None;
+                }
+                let line = place.map(|(_, line)| line);
+                let text = text.trim_start_matches("Extensions did not load: ");
+                let text = text.trim_start_matches("Error: ").lines().next()?;
+                let own = text.trim_start_matches("global:");
+                let at = line
+                    .map(|line| format!("config.ts:{line}: "))
+                    .unwrap_or_default();
+                let text = own.strip_prefix(&at).unwrap_or(own);
+                Some((line, text.trim_end_matches('.').into()))
+            })
+            .collect()
     }
 
     /// The keyboard is in the text or in its find panel.
@@ -775,8 +780,14 @@ impl SettingsView {
     }
 
     pub(super) fn code_state_now(&self) -> (String, bool) {
-        let (text, is_error) = self.code_says(self.code_problem(self.scope));
-        (text.to_string(), is_error)
+        let problems = self.code_problems(self.scope);
+        if problems.is_empty() {
+            return (self.code_says(None).to_string(), false);
+        }
+        let lines = problems
+            .into_iter()
+            .map(|p| self.code_says(Some(p)).to_string());
+        (lines.collect::<Vec<_>>().join("\n"), true)
     }
 
     /// The marked rows: of a link and of an error.

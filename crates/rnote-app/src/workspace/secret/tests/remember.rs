@@ -909,10 +909,27 @@ fn configured_password_card_guards_clicks_and_refusal_waits_for_retry(cx: &mut T
     assert!(asks(cx));
     cx.executor().advance_clock(Duration::from_millis(600));
     press("command-refuse", cx);
+    let original = d.vault.read_with(cx, |v, _| v.config.clone());
+    d.vault.update(cx, |v, cx| {
+        v.set_config(Default::default(), cx);
+        v.set_config(original.clone(), cx);
+    });
     d.read(cx);
     assert!(!asks(cx) && !d.opened(cx));
     press("password-retry", cx);
     assert!(asks(cx));
+    cx.executor().advance_clock(Duration::from_millis(600));
+    press("command-refuse", cx);
+    d.vault.update(cx, |v, cx| {
+        let mut changed = original;
+        if let Some(rnote_core::config::PasswordSource::Vault { args, .. }) = &mut changed.password
+        {
+            args.push("new".into());
+        }
+        v.set_config(changed, cx);
+    });
+    d.read(cx);
+    assert!(asks(cx), "a changed command asks again");
     cx.executor().advance_clock(Duration::from_millis(600));
     press("command-allow", cx);
     d.read(cx);
@@ -968,6 +985,27 @@ fn configured_password_card_guards_clicks_and_refusal_waits_for_retry(cx: &mut T
     unlock(d.win, &d.ws, "first", cx);
     draw(d.win, cx);
     assert!(d.opened(cx));
+}
+
+#[gpui_kit::test]
+fn a_corrected_own_command_runs_on_the_next_open(cx: &mut TestAppContext) {
+    let d = Desk::new(cx);
+    for (program, args) in [("op", "old"), ("op", "new"), ("other", "new")] {
+        d.vault.update(cx, |v, cx| {
+            let mut config = v.config.clone();
+            config.password = Some(rnote_core::config::PasswordSource::Command {
+                program: program.into(),
+                key: rnote_core::hash(args.as_bytes()),
+            });
+            v.set_config(config, cx);
+            assert!(v.remember.source_failure().is_none());
+        });
+        d.read(cx);
+        let why = d
+            .vault
+            .read_with(cx, |v, _| v.remember.source_failure().unwrap().0);
+        assert!(why.starts_with(program), "{why}");
+    }
 }
 
 #[gpui_kit::test]

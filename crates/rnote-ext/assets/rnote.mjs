@@ -331,8 +331,18 @@ export function slot(name, combine = (all) => all) {
   const title = ensureName("slot", name);
   ensureFn(`slot(${title}) combine`, combine);
   const id = Symbol(title);
+  // A thrown string has no stack, and the load needs the file that made the slot.
+  const origin = new Error();
   const read = (reg) => {
-    if (!reg.all.has(id)) reg.all.set(id, combine([...(reg.slots.get(id) ?? [])]));
+    if (!reg.all.has(id)) {
+      try {
+        reg.all.set(id, combine([...(reg.slots.get(id) ?? [])]));
+      } catch (err) {
+        if (typeof err !== "string") throw err;
+        origin.message = err;
+        throw origin;
+      }
+    }
     return reg.all.get(id);
   };
   made?.push(read);
@@ -569,7 +579,11 @@ export function encryption(options = {}) {
     reg.password = !reg.global
       ? { ...command, kind: "vault" }
       : command
-        ? { kind: "command", program: command.program }
+        ? {
+            kind: "command",
+            program: command.program,
+            key: nativeBridge().passwordKey(command.program, command.args),
+          }
         : { kind: text ? "text" : "effect" };
     return add;
   });

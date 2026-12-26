@@ -410,7 +410,6 @@ fn invalid_utf8_keeps_byte_offsets() {
 
 #[test]
 fn readers_stay_capped_and_recover_from_a_failed_open() {
-    use std::os::unix::fs::PermissionsExt;
     let f = vault();
     std::thread::scope(|s| {
         for _ in 0..16 {
@@ -425,9 +424,10 @@ fn readers_stay_capped_and_recover_from_a_failed_open() {
 
     let g = Fixture::new(&[("a.md", "a\n")]);
     let data = g.dir.path().join("data");
-    fs::set_permissions(&data, fs::Permissions::from_mode(0o000)).unwrap();
+    let away = g.dir.path().join("away");
+    fs::rename(&data, &away).unwrap();
     let failed = g.index.files();
-    fs::set_permissions(&data, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::rename(&away, &data).unwrap();
     assert!(failed.is_err());
     assert_eq!(g.index.readers.lock().unwrap().open, 0);
     assert_eq!(g.index.files().unwrap().len(), 1);
