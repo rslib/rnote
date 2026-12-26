@@ -345,6 +345,10 @@ impl Vault {
         let mut rep = Replayed::default();
         for j in self.history.journal_running()? {
             let recs = self.history.group(j.group)?;
+            // Its move waits for the next start after a disk error.
+            if recs.iter().any(|r| r.state == State::Pending) {
+                continue;
+            }
             let Some(mv) = recs
                 .iter()
                 .find(|r| r.kind == Kind::Move && r.state == State::Done)

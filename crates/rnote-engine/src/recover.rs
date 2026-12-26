@@ -44,8 +44,10 @@ pub(crate) enum Outcome {
 }
 
 fn blocked(e: &io::Error) -> bool {
-    matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
-        || (e.raw_os_error().is_none() && e.kind() == ErrorKind::InvalidInput)
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ELOOP | libc::ENOTDIR | libc::ENAMETOOLONG)
+    ) || (e.raw_os_error().is_none() && e.kind() == ErrorKind::InvalidInput)
 }
 
 impl Vault {
@@ -154,7 +156,10 @@ impl Vault {
                             Err(e)
                                 if matches!(
                                     e.kind(),
-                                    ErrorKind::AlreadyExists | ErrorKind::NotFound
+                                    ErrorKind::AlreadyExists
+                                        | ErrorKind::NotFound
+                                        | ErrorKind::PermissionDenied
+                                        | ErrorKind::CrossesDevices
                                 ) => {}
                             Err(e) => return Err(e.into()),
                         }
@@ -254,7 +259,6 @@ impl Vault {
         let _w = self.lock();
         let mut rep = Recovered::default();
         let mut claimed = BTreeSet::new();
-        let mut pending_group = false;
         for mut r in self.history.pending()? {
             claimed.insert(format!("{}{}", vault::MOVE_PREFIX, r.id));
             if let Some(tmp) = &r.tmp {
@@ -276,7 +280,6 @@ impl Vault {
                 }
             };
             let Some(outcome) = outcome else {
-                pending_group |= r.group.is_some();
                 claimed.insert(format!("{}{}", vault::TMP_PREFIX, r.id));
                 claimed.insert(format!("{}{}.ready", vault::TMP_PREFIX, r.id));
                 continue;
@@ -288,11 +291,9 @@ impl Vault {
                 Outcome::Abort => rep.aborted.push(r.id),
             }
         }
-        if !pending_group {
-            let replay = self.recover_renames()?;
-            rep.relinked = replay.relinked;
-            rep.rename_missing = replay.missing;
-        }
+        let replay = self.recover_renames()?;
+        rep.relinked = replay.relinked;
+        rep.rename_missing = replay.missing;
         let sealing = self.purge_pending();
         for t in vault::named_files(&self.root, |n| {
             !claimed.contains(n)

@@ -54,6 +54,13 @@ impl Vault {
         if self.hash_exact(path)? != Some(base) || self.clash(&target, None)?.is_some() {
             return Err(conflict(path, "note changed or target exists"));
         }
+        if let Err(e) = fs::symlink_metadata(&dest)
+            && e.kind() == io::ErrorKind::InvalidFilename
+        {
+            let why =
+                "The name of this note is too long to lock. Rename the note to a shorter name.";
+            return Err(Error::Bad(why.into()));
+        }
         let sealed = self.keep(armor.as_bytes())?;
         let mut job = self.begin_seal(vec![path.to_owned()], Some(Swap { base, sealed }), None)?;
         let dir = parent(&source);

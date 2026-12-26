@@ -1138,6 +1138,53 @@ fn a_part_purge_retry_keeps_one_record_after_its_folder_moves() {
 }
 
 #[test]
+fn a_note_with_a_long_name_blocks_no_lock() {
+    let long = format!("{}.md", "a".repeat(252));
+    let t = T::new(&[(&long, "long"), ("a.md", "private")]);
+    let lock = |path: &str| t.v.seal_note(path, t.h(path), ARMOR, &Who::app());
+    assert!(matches!(lock(&long), Err(Error::Bad(why)) if why.contains("too long")));
+    assert_eq!(t.text(&long), "long");
+    assert_eq!(t.v.recovery_hash(&format!("{long}.enc")).unwrap(), None);
+    lock("a.md").unwrap();
+
+    let deep = format!("sub/{long}");
+    t.put(&deep, "new");
+    let staged = t.path("staged");
+    for n in 1..3 {
+        fs::write(&staged, "old").unwrap();
+        let to = t.v.restore_staged(&staged, &deep).unwrap();
+        assert!(to.ends_with(&format!("a (recovered {n}).md")), "{to}");
+        assert_eq!(t.text(&to), "old");
+    }
+    assert_eq!(t.text(&deep), "new");
+}
+
+#[test]
+fn a_move_that_can_never_land_gives_the_note_back() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut tried = false;
+    for stop in 1..12 {
+        let t = T::new(&[("a.md", "note"), ("sub/other.md", "other")]);
+        STOP_AT.set(stop);
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.v.rename("a.md", "sub/b.md", &Who::app())
+        }));
+        STOP_AT.set(0);
+        if crash.is_ok() || t.path("a.md").exists() || t.path("sub/b.md").exists() {
+            continue;
+        }
+        tried = true;
+        let mode = |mode| fs::set_permissions(t.path("sub"), PermissionsExt::from_mode(mode));
+        mode(0o555).unwrap();
+        let recovered = t.v.recover();
+        mode(0o755).unwrap();
+        recovered.unwrap();
+        assert_eq!(t.text("a.md"), "note");
+    }
+    assert!(tried);
+}
+
+#[test]
 fn an_edit_with_a_sealed_parent_needs_no_recovered_copy() {
     let t = T::new(&[("a.md", "private")]);
     let note = format!("{}\n```secret\n{ARMOR}```", "x".repeat(1024 * 1024));
@@ -1830,6 +1877,68 @@ fn crash_in_a_rename_finishes_once_at_start() {
     t.v.recover().unwrap();
     assert!(t.v.history.journal_running().unwrap().is_empty());
     assert!(t.path("a.md").exists());
+}
+
+#[test]
+fn a_rename_that_waits_for_the_disk_holds_back_no_other() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = T::new(&[
+        ("shut.md", "shut"),
+        ("old.md", "old"),
+        ("ref.md", "[[old]]"),
+    ]);
+    let begin = |old: &str, new: &str, notes| {
+        let group = t.v.history.new_group().unwrap();
+        let (old, new) = (old.into(), new.into());
+        let state = JournalState::Running;
+        let journal = Journal {
+            group,
+            old,
+            new,
+            notes,
+            state,
+        };
+        t.v.history.journal_begin(&journal).unwrap();
+        group
+    };
+    let shut = begin("shut.md", "to.md", vec![]);
+    let text = Some(t.h("shut.md"));
+    t.v.history
+        .begin(&NewRecord {
+            group: Some(shut),
+            kind: Kind::Move,
+            path: "shut.md",
+            path2: Some("to.md"),
+            parent: text,
+            new: text,
+            writer: &Writer::App,
+            reason: None,
+        })
+        .unwrap();
+    let after = t.v.snap(b"[[new]]").unwrap();
+    let before = t.h("ref.md");
+    let path = "ref.md".into();
+    let open = begin(
+        "old.md",
+        "new.md",
+        vec![JournalNote {
+            path,
+            before,
+            after,
+        }],
+    );
+    t.v.do_move("old.md", "new.md", None, Some(open), &Who::app())
+        .unwrap();
+
+    let mode = |mode| fs::set_permissions(t.path("shut.md"), PermissionsExt::from_mode(mode));
+    mode(0).unwrap();
+    let recovered = t.v.recover();
+    mode(0o644).unwrap();
+    assert_eq!(recovered.unwrap().relinked, ["ref.md"]);
+    let waiting = t.v.history.journal_running().unwrap();
+    assert_eq!(waiting.iter().map(|j| j.group).collect::<Vec<_>>(), [shut]);
+    t.v.recover().unwrap();
+    assert!(t.v.history.journal_running().unwrap().is_empty());
 }
 
 #[test]

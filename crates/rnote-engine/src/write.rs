@@ -470,16 +470,17 @@ impl Vault {
         mut n: usize,
         replay: Option<Hash>,
     ) -> Result<String> {
-        let stem = rel
+        let mut stem = rel
             .trim_end_matches(['.', ' '])
             .rsplit_once('.')
             .filter(|(_, ext)| !ext.contains('/'))
             .map_or(rel, |(stem, _)| stem);
+        let ext = &rel[stem.len()..];
         loop {
             let to = if n == 0 {
                 rel.to_owned()
             } else {
-                format!("{stem} (recovered {n}){}", &rel[stem.len()..])
+                format!("{stem} (recovered {n}){ext}")
             };
             match fsutil::rename_synced(staged, &self.full(&to)?, true) {
                 Ok(()) => return Ok(to),
@@ -489,6 +490,12 @@ impl Vault {
                         return Ok(to);
                     }
                     n += 1;
+                }
+                Err(e) if n > 0 && e.kind() == io::ErrorKind::InvalidFilename => {
+                    match stem.char_indices().next_back() {
+                        Some((end, c)) if c != '/' => stem = &stem[..end],
+                        _ => return Err(e.into()),
+                    }
                 }
                 Err(e) => return Err(e.into()),
             }
