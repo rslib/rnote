@@ -283,6 +283,9 @@ pub struct Workspace {
     /// A notice about what this window did; the vault's notices show in every window.
     notice: Option<String>,
     notice_task: Option<Task<()>>,
+    /// The pane with the notice and the questions of the window. They stay there while one
+    /// shows, as a click in another pane must not move what is under the mouse.
+    lines_in: Option<PaneId>,
     /// The card of the note a link under the pointer names, and where the pointer is.
     peek: Option<(Entity<Peek>, Point<Pixels>)>,
     embeds: HashSet<String>,
@@ -576,6 +579,7 @@ impl Workspace {
             handed: HashSet::new(),
             notice: None,
             notice_task: None,
+            lines_in: None,
             peek: None,
             embeds: HashSet::new(),
             peek_task: None,
@@ -3181,13 +3185,14 @@ impl Workspace {
                     .get(k)
                     .is_some_and(|ed| ed.view.read(cx).needs_attention())
         });
-        let notice = if v.focused { self.notice(cx) } else { None };
+        let has_lines = self.lines_in == Some(id);
+        let notice = if has_lines { self.notice(cx) } else { None };
         let strip = f.split.then(|| self.strip(Some(v), f, cx));
         let problems = v.tabs.get(v.active).filter(|_| editable).and_then(|path| {
             let ed = self.eds.open.get(&(id, path.clone()))?;
             self.problem_strip(ed.view.entity_id(), p, page.text_x)
         });
-        let (prompt, code) = if v.focused {
+        let (prompt, code) = if has_lines {
             (
                 self.prompt_line(p, page.text_x, cx),
                 self.code_line(p, page.text_x, cx),
@@ -3195,6 +3200,9 @@ impl Workspace {
         } else {
             (None, None)
         };
+        if has_lines && notice.is_none() && prompt.is_none() && code.is_none() {
+            self.lines_in = None;
+        }
         // From the top down, as each one needs to know what is over it.
         let lines = [
             stuck.is_some(),
@@ -3523,6 +3531,8 @@ impl Render for Workspace {
         // The cards of the page must know what is over them.
         let reader = self.reader_card(p, cx);
         let command = self.command_card(p, cx);
+        let lines_in = self.lines_in.filter(|id| panes.iter().any(|v| v.id == *id));
+        self.lines_in = lines_in.or(Some(self.layout.focused));
         let previous = std::mem::take(&mut self.embeds);
         let body = match lone {
             Some(v) => self.pane(v, &f, window, cx),
