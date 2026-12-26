@@ -1927,7 +1927,7 @@ fn a_queued_pdf_edit_follows_a_move_before_or_after_the_reply(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
-fn a_late_create_never_claims_another_pdfs_sidecar(cx: &mut TestAppContext) {
+fn a_late_write_never_claims_another_pdfs_sidecar(cx: &mut TestAppContext) {
     for (reused, first, failed_move) in [
         (false, true, false),
         (true, true, false),
@@ -1979,9 +1979,13 @@ fn a_late_create_never_claims_another_pdfs_sidecar(cx: &mut TestAppContext) {
         } else {
             assert_eq!(comments(&moved, cx), ["other"]);
             assert!(notice(&d, cx).unwrap().contains("not saved"));
-            wait(&d, cx, "the orphan removal", |_| {
-                !d.root.join(DOC_SIDE).exists()
-            });
+            if first {
+                wait(&d, cx, "the orphan removal", |_| {
+                    !d.root.join(DOC_SIDE).exists()
+                });
+            } else {
+                assert!(d.root.join(DOC_SIDE).is_file());
+            }
         }
         let disk = std::fs::read_to_string(d.root.join(&side)).unwrap();
         assert_eq!(

@@ -665,11 +665,13 @@ impl Workspace {
                 v.call::<NoteText>(Op::Read { path: path.clone() })
             });
             let result = read.await;
-            if old != path && (created || result.is_ok()) {
+            let landed = result.as_ref().is_ok_and(|n| n.hash == hash);
+            // An older file at the old path can be the only copy.
+            if old != path && (created || landed) {
                 cx.update(|cx| discard_create(&vault, old, hash.clone(), cx));
             }
             match result {
-                Ok(n) if n.hash == hash => Ok(Save::Saved(hash)),
+                Ok(_) if landed => Ok(Save::Saved(hash)),
                 Ok(n) => Ok(crate::vault::after_refusal(n)),
                 Err(e) if e.kind == Some(ErrorKind::NotFound) && failure.is_none() => {
                     Ok(Save::Gone)
