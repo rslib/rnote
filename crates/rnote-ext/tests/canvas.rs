@@ -185,12 +185,12 @@ async fn a_block_restarted_at_once_cannot_send_a_waiting_plot_from_its_first_run
 #[tokio::test]
 async fn a_block_stopped_and_run_at_once_finishes_its_cleanup_first() {
     let mut c = canvas(&[]);
-    let old = r#"yield* Effect.addFinalizer(() => Effect.sync(() => {
+    let old = r#"canvas.plot(bar([{ a: "old", b: 1 }], { x: "a", y: "b" }));
+    yield* Effect.onInterrupt(Effect.never, () => Effect.sync(() => {
         let n = 0;
-        for (let i = 0; i < 300000; i++) n += i;
+        for (let i = 0; i < 5000000; i++) n += i;
         globalThis.cleaned = n;
-    }));
-    canvas.plot(bar([{ a: "old", b: 1 }], { x: "a", y: "b" }));"#;
+    }));"#;
     let new = r#"canvas.plot(bar([{ a: globalThis.cleaned ? "clean" : "cut", b: 1 }], { x: "a", y: "b" }));"#;
     c.rt.run(1, old.into());
     assert_eq!(names(&c.plot().await.1.marks[0].x), ["old"]);

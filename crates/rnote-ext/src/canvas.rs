@@ -301,7 +301,7 @@ impl Worker {
         f: impl for<'js> FnOnce(Function<'js>) -> rquickjs::Result<T> + Send,
     ) -> Option<T> {
         let engine = self.engine.as_ref()?;
-        engine.watch.block.store(block, Ordering::Relaxed);
+        engine.watch.enter(block);
         let result = engine
             .with(move |ctx| {
                 let run = || f(api(ctx)?.get(name)?);
@@ -319,7 +319,7 @@ impl Worker {
         if let Err(message) = &result {
             watch.look(message);
         }
-        watch.leave();
+        watch.entered.store(false, Ordering::Relaxed);
         match result {
             Ok(v) => Some(v),
             Err(message) => {
@@ -355,7 +355,7 @@ impl Worker {
             }
         }
         let engine = self.engine.as_ref().expect("made above");
-        engine.watch.block.store(block, Ordering::Relaxed);
+        engine.watch.enter(block);
         let code = wrap(&source);
         let result = engine
             .with(move |ctx| start_block(ctx, block, shown, code))
@@ -610,7 +610,10 @@ struct Watch {
     start: Instant,
     /// The ms at which the turn began, plus one. 0 when no script runs.
     began: AtomicU64,
+    /// The block that ran last, which gets the blame.
     block: AtomicU64,
+    /// Whether that block ran in this turn, so its stop ends the turn.
+    entered: AtomicBool,
     fault: AtomicU8,
     wake: Notify,
 }
@@ -624,6 +627,7 @@ impl Watch {
             start: Instant::now(),
             began: AtomicU64::new(0),
             block: AtomicU64::new(0),
+            entered: AtomicBool::new(false),
             fault: AtomicU8::new(Fault::None as u8),
             wake: Notify::new(),
         }
@@ -638,12 +642,9 @@ impl Watch {
         self.block.load(Ordering::Relaxed)
     }
 
-    /// The turn is over, so a stop of its block must not end the next one. A fault keeps the
-    /// block to blame.
-    fn leave(&self) {
-        if self.fault() == Fault::None {
-            self.block.store(0, Ordering::Relaxed);
-        }
+    fn enter(&self, block: u64) {
+        self.block.store(block, Ordering::Relaxed);
+        self.entered.store(true, Ordering::Relaxed);
     }
 
     fn fault(&self) -> Fault {
@@ -677,7 +678,10 @@ impl Watch {
         // A stopped block has no run left, so its cleanup may go on.
         let block = self.block();
         let run = self.running.lock().unwrap().get(&block).copied();
-        if run.is_some() && self.live.borrow().get(&block).copied() != run {
+        if self.entered.load(Ordering::Relaxed)
+            && run.is_some()
+            && self.live.borrow().get(&block).copied() != run
+        {
             return true;
         }
         let over = began != 0 && self.now() - began >= TURN.as_millis() as u64;
@@ -737,7 +741,7 @@ impl<F: Future> Future for Turn<F> {
         let waited = self.watch.waiting.swap(0, Ordering::Relaxed);
         self.carried = more.then_some((began, waited));
         if out.is_pending() && !more {
-            self.watch.leave();
+            self.watch.entered.store(false, Ordering::Relaxed);
         }
         out
     }
@@ -927,7 +931,7 @@ fn install_canvas<'js>(
     let next = || DRAWS.fetch_add(1, Ordering::Relaxed);
     native.set("nextDraw", Function::new(ctx.clone(), next)?)?;
     let enter = watch.clone();
-    let on_enter = move |block: f64| enter.block.store(block as u64, Ordering::Relaxed);
+    let on_enter = move |block: f64| enter.enter(block as u64);
     native.set("enter", Function::new(ctx.clone(), on_enter)?)?;
     let send = events.clone();
     let quiet = watch.clone();
@@ -1157,7 +1161,7 @@ async fn a_stop_ends_only_a_turn_of_its_own_block() {
         engine: None,
     };
     let watch = Arc::new(Watch::new(&worker));
-    watch.block.store(1, Ordering::Relaxed);
+    watch.enter(1);
     let mut idle = std::pin::pin!(Turn::new(std::future::pending::<()>(), &watch));
     assert!(
         idle.as_mut()
@@ -1168,7 +1172,7 @@ async fn a_stop_ends_only_a_turn_of_its_own_block() {
         live.insert(1, 3);
     });
     assert!(!watch.is_over());
-    watch.block.store(1, Ordering::Relaxed);
+    watch.enter(1);
     assert!(watch.is_over());
     running.lock().unwrap().remove(&1);
     assert!(!watch.is_over());

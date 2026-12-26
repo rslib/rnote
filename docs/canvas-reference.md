@@ -185,4 +185,4 @@ It has the `path` of the note and each column of the `columns:` line.
 | Blocks that stay ready while out of view | 32, and then the one not seen for the longest time stops |
 
 A block out of view does not draw until you scroll to it.
-A stop or an edit ends a turn at once, so a turn that it cuts can skip its `finally` code.
+A stop or an edit ends a turn at once, so a turn that it cuts can skip its cleanup code.
