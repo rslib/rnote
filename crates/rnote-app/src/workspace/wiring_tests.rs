@@ -45,7 +45,7 @@ pub(crate) struct Dir {
 
 /// A window on a new vault folder whose loaded notes are `notes`, sorted by path.
 pub(crate) fn dir_vault(notes: &[(&str, &str)], cx: &mut TestAppContext) -> Dir {
-    let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+    let root = crate::test_dir().canonicalize().unwrap();
     let path = root.to_str().unwrap().to_string();
     let (vault, _) = setup_at(&path, cx);
     vault.update(cx, |v, _| {
@@ -2582,7 +2582,7 @@ fn closing_a_vault_keeps_the_extension_look_of_another(cx: &mut TestAppContext) 
         page(cx) == Color(0x102030) && bound("a", cx)
     });
 
-    let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
+    let root = crate::test_dir().canonicalize().unwrap();
     write_ext_config(&root, &setup("#405060", "b"));
     let (w, ws) = window_at(root.to_str().unwrap(), cx);
     let vault = ws.read_with(cx, |w, _| w.vault().clone());
@@ -2912,7 +2912,7 @@ fn ext_command_controls_workspace_layout_and_reads_state(cx: &mut TestAppContext
         })
     });
     let state_file = cx.update(|cx| {
-        let states = in_process::program(&d.root, cx).dir.path().join("state");
+        let states = in_process::program(&d.root, cx).dir.join("state");
         let files = std::fs::read_dir(states).unwrap();
         let mut files = files.map(|f| f.unwrap().path());
         files
@@ -2980,7 +2980,9 @@ fn surface_vault(config: &str, cx: &mut TestAppContext) -> Dir {
     let d = dir_vault(&[("A.md", "# A\n")], cx);
     std::fs::create_dir_all(d.root.join(".rnote")).unwrap();
     std::fs::write(d.root.join(".rnote/config.ts"), config).unwrap();
-    d.ws.update(cx, |w, cx| w.reload_extensions(cx));
+    wait(&d, cx, "the connection", |cx| {
+        d.ws.read_with(cx, |w, _| w.ext.script.is_some())
+    });
     d
 }
 
@@ -3329,9 +3331,10 @@ fn extension_pane_handles_input_submit_and_pointer_events(cx: &mut TestAppContex
 #[gpui_kit::test]
 fn extension_slash_inserts_async_text_into_editor(cx: &mut TestAppContext) {
     let d = surface_vault(
-        r#"import { config, slash } from "rnote";
+        r#"import { config, slash, Effect } from "rnote";
         export default config(function* () {
-            yield* slash("sig", (ctx) => `from ${ctx.notePath}`);
+            yield* slash("sig", (ctx) =>
+                Effect.delay(Effect.succeed(`from ${ctx.notePath}`), "100 millis"));
         });"#,
         cx,
     );
@@ -3345,9 +3348,14 @@ fn extension_slash_inserts_async_text_into_editor(cx: &mut TestAppContext) {
     ed.update(cx, |e, cx| e.go_to_byte(e.text().len(), cx));
     let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
     vcx.update(|window, cx| window.focus(&ed.focus_handle(cx), cx));
+    let generation = d.ws.read_with(cx, |w, _| w.ext_gen);
     vcx.simulate_input("/sig");
+    assert_eq!(text(&ed, cx), "# A\n/sig");
     vcx.simulate_keystrokes("enter");
-    wait(&d, cx, "the text", |cx| text(&ed, cx) == "# A\nfrom A.md");
+    wait(&d, cx, "the text", |cx| {
+        assert_eq!(d.ws.read_with(cx, |w, _| w.ext_gen), generation);
+        text(&ed, cx) == "# A\nfrom A.md"
+    });
 }
 
 #[gpui_kit::test]
@@ -3413,7 +3421,7 @@ pub(super) fn fake_engine(
     let refused = Arc::new(AtomicUsize::new(0));
     let count = refused.clone();
     use std::io::{BufRead, Write};
-    let dir = tempfile::tempdir().unwrap().keep();
+    let dir = crate::test_dir();
     let sock = dir.join("s");
     let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
     let root = d.root.clone();
@@ -3669,7 +3677,7 @@ fn a_refresh_keeps_an_unsaved_edit_and_skips_a_note_that_changed(cx: &mut TestAp
 /// A vault with an open paper note, and `source` outside it as the PDF of the paper.
 fn copy_vault(source: &[u8], cx: &mut TestAppContext) -> (Dir, Entity<EditorView>) {
     let d = dir_vault(&[("A.md", PAPER_NOTE)], cx);
-    let outside = tempfile::tempdir().unwrap().keep().join("z.pdf");
+    let outside = crate::test_dir().join("z.pdf");
     std::fs::write(&outside, source).unwrap();
     fake_engine(&d, Some(outside), cx);
     let ed = shown_a(&d, cx);

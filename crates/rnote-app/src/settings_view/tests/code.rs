@@ -100,7 +100,7 @@ fn the_page_shows_the_text_of_each_scope(cx: &mut TestAppContext) {
 fn with_no_vault_and_no_file_it_shows_the_starter(cx: &mut TestAppContext) {
     let _vault = setup(cx);
     cx.update(crate::actions::bind_keys);
-    let own = tempfile::tempdir().unwrap().keep();
+    let own = crate::test_dir();
     cx.update(|cx| {
         cx.set_global(OwnDir(own.clone()));
         cx.set_global(LastPage(Page::Code));

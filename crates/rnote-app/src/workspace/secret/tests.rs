@@ -1146,6 +1146,10 @@ fn only_the_allowed_connection_reads_unsaved_text_without_extending_idle(cx: &mu
     cx.executor().advance_clock(Duration::from_secs(2));
     draw(win, cx);
     assert!(!ws.read_with(cx, |w, _| w.is_unlocked(NOTE)));
+    // The relay never answers the save. Finish recovery before the folder goes away.
+    cx.executor().advance_clock(Duration::from_secs(3));
+    draw(win, cx);
+    recovered(dir.path(), "unsaved one\n\ntwo\n");
 }
 
 #[gpui_kit::test]

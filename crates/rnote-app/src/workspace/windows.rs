@@ -37,7 +37,7 @@ fn setup_in(cx: &mut TestAppContext) -> (Entity<Vault>, PathBuf) {
 
 /// `setup_in` for a vault folder other than `VAULT`.
 pub(crate) fn setup_at(path: &str, cx: &mut TestAppContext) -> (Entity<Vault>, PathBuf) {
-    let data = tempfile::tempdir().unwrap().keep();
+    let data = crate::test_dir();
     let v = cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_global(Look::default());

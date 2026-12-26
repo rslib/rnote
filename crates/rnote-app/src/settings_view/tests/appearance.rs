@@ -646,7 +646,7 @@ fn the_search_finds_colors_fonts_and_sizes(cx: &mut TestAppContext) {
 fn the_page_works_with_no_vault(cx: &mut TestAppContext) {
     let _vault = setup(cx);
     cx.update(crate::actions::bind_keys);
-    let own = tempfile::tempdir().unwrap().keep();
+    let own = crate::test_dir();
     cx.update(|cx| {
         cx.set_global(OwnDir(own.clone()));
         cx.set_global(LastPage(Page::Appearance));

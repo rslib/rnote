@@ -177,11 +177,23 @@ pub fn start(
     dirs: &[PathBuf],
     private: bool,
 ) -> io::Result<Child> {
+    command(program, args, folder, dirs, private)?
+        .process_group(0)
+        .spawn()
+}
+
+fn command(
+    program: &str,
+    args: &[String],
+    folder: &str,
+    dirs: &[PathBuf],
+    private: bool,
+) -> io::Result<Command> {
     let known = VARIABLES
         .iter()
         .filter_map(|name| Some((OsString::from(name), std::env::var_os(name)?)));
-    Command::new(program)
-        .args(args)
+    let mut cmd = Command::new(program);
+    cmd.args(args)
         .current_dir(folder)
         .env_clear()
         .envs(known)
@@ -196,9 +208,8 @@ pub fn start(
         } else {
             Stdio::piped()
         })
-        .process_group(0)
-        .kill_on_drop(true)
-        .spawn()
+        .kill_on_drop(true);
+    Ok(cmd)
 }
 
 /// Kills all processes of the groups.
@@ -352,6 +363,20 @@ pub fn password_command(
     })
 }
 
+#[cfg(not(target_os = "macos"))]
+const GUARD_SHELL: &str = "/bin/sh";
+/// `/bin/sh` can be zsh or dash on a Mac, and `GUARD` does not work in these.
+#[cfg(target_os = "macos")]
+const GUARD_SHELL: &str = "/bin/bash";
+
+/// Leads the group and kills it at the end of its input, which also comes when the app dies.
+#[cfg(not(target_os = "macos"))]
+const GUARD: &str = "read -r line; kill -KILL 0";
+/// A job in a group of its own can repeat the kill, as `kill_groups` does.
+#[cfg(target_os = "macos")]
+const GUARD: &str = "read -r line; set -m; (n=0; \
+    while [ $n -lt 50 ] && kill -KILL -$$ 2>/dev/null; do n=$((n+1)); /bin/sleep 0.002; done) &";
+
 struct Group(Option<u32>);
 
 impl Drop for Group {
@@ -360,11 +385,12 @@ impl Drop for Group {
     }
 }
 
-/// Runs an approved command off the window thread. A cancelled attempt kills the group.
+/// Runs an approved command off the window thread. The end of `stopped` kills the group.
 pub async fn run_password(
     root: &Path,
     trust: &CommandTrust,
     ask: &CommandAsk,
+    stopped: impl Future<Output = ()>,
 ) -> Result<Zeroizing<String>, Reason> {
     check(&ask.program, &ask.args).map_err(|e| e.reason)?;
     let (dirs, program, folder) =
@@ -372,15 +398,45 @@ pub async fn run_password(
     if folder != ask.folder || program != ask.program || !trust.allows(root, &ask.password_key()) {
         return Err(Reason::NotAllowed);
     }
-    let mut child =
-        start(&program, &ask.args, &folder, &dirs, true).map_err(|_| Reason::NotFound)?;
-    let mut group = Group(child.id());
-    let done = output(&program, &mut child, || kill_groups(group.0.take()), true);
-    tokio::time::timeout(PASSWORD_TIME, done)
-        .await
-        .map_err(|_| Reason::TimedOut)?
-        .map(Zeroizing::new)
-        .map_err(|e| e.reason)
+    let mut guard = Command::new(GUARD_SHELL)
+        .args(["-c", GUARD])
+        .env_clear()
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .map_err(|_| Reason::Failed)?;
+    let pid = guard.id().ok_or(Reason::Failed)?;
+    let mut group = Group(Some(pid));
+    let mut child = command(&program, &ask.args, &folder, &dirs, true)
+        .and_then(|mut cmd| cmd.process_group(pid as i32).spawn());
+    let result = match &mut child {
+        Err(_) => Err(Reason::NotFound),
+        Ok(child) => {
+            let done = output(&program, child, || kill_groups(group.0.take()), true);
+            tokio::select! {
+                biased;
+                () = stopped => Err(Reason::NotAllowed),
+                done = tokio::time::timeout(PASSWORD_TIME, done) => match done {
+                    Ok(done) => done.map(Zeroizing::new).map_err(|e| e.reason),
+                    Err(_) => Err(Reason::TimedOut),
+                },
+            }
+        }
+    };
+    drop(group);
+    // The runtime can end after this, and then nobody else takes their exit status.
+    let _ = tokio::time::timeout(DRAIN, async {
+        let _ = guard.wait().await;
+        if let Ok(child) = &mut child {
+            // It can have left the group.
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+        }
+    })
+    .await;
+    result
 }
 
 /// The one private pipe that carries the user's password to the app.
@@ -445,6 +501,39 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(path, "#!/bin/sh\n").unwrap();
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_guard_also_ends_a_program_that_starts_during_the_kill() {
+        async fn crash() {
+            let run = |script, group| {
+                let mut cmd = Command::new(GUARD_SHELL);
+                cmd.args(["-c", script]).env_clear().process_group(group);
+                cmd.stdin(Stdio::piped()).stdout(Stdio::piped());
+                cmd.spawn().unwrap()
+            };
+            let mut guard = run(GUARD, 0);
+            let pid = guard.id().unwrap();
+            let start = "echo up; for n in 1 2 3 4 5; do /bin/sleep 20 & done; wait";
+            let mut child = run(start, pid as i32);
+            let mut out = child.stdout.take().unwrap();
+            out.read_exact(&mut [0; 3]).await.unwrap();
+            drop(guard.stdin.take());
+            let mut rest = Vec::new();
+            let end = out.read_to_end(&mut rest);
+            let end = tokio::time::timeout(Duration::from_secs(10), end).await;
+            kill_groups([pid]);
+            end.expect("nobody is left").unwrap();
+            guard.wait().await.unwrap();
+            child.wait().await.unwrap();
+        }
+        for _ in 0..25 {
+            let mut crashes = tokio::task::JoinSet::new();
+            for _ in 0..8 {
+                crashes.spawn(crash());
+            }
+            crashes.join_all().await;
+        }
     }
 
     #[test]

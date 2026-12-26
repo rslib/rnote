@@ -165,6 +165,7 @@ mod tests {
     #[tokio::test]
     async fn a_password_needs_its_own_answer_for_the_home_folder() {
         use crate::command::{Reason, password_command, run_password};
+        use std::future::pending;
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path().canonicalize().unwrap();
         let vault = home.join("vault");
@@ -176,27 +177,27 @@ mod tests {
         assert_eq!(ask.folder, home.to_str().unwrap());
         trust.allow(&vault, &ask.key()).unwrap();
         assert!(matches!(
-            run_password(&vault, &trust, &ask).await,
+            run_password(&vault, &trust, &ask, pending()).await,
             Err(Reason::NotAllowed)
         ));
         trust.allow(&vault, &ask.password_key()).unwrap();
         assert!(!std::fs::read_to_string(&file).unwrap().contains("pwd"));
         let trust = CommandTrust::new(Some(file));
         assert!(
-            run_password(&vault, &trust, &ask)
+            run_password(&vault, &trust, &ask, pending())
                 .await
                 .is_ok_and(|text| *text == ask.folder)
         );
         let mut changed = ask.clone();
         changed.args.push("more".into());
         assert!(matches!(
-            run_password(&vault, &trust, &changed).await,
+            run_password(&vault, &trust, &changed, pending()).await,
             Err(Reason::NotAllowed)
         ));
         assert!(password_command(&vault, &home, "../op", &[]).is_err());
         trust.revoke(&vault).unwrap();
         assert!(matches!(
-            run_password(&vault, &trust, &ask).await,
+            run_password(&vault, &trust, &ask, pending()).await,
             Err(Reason::NotAllowed)
         ));
         let binary = password_command(
@@ -208,8 +209,39 @@ mod tests {
         .unwrap();
         trust.allow(&vault, &binary.password_key()).unwrap();
         assert!(matches!(
-            run_password(&vault, &trust, &binary).await,
+            run_password(&vault, &trust, &binary, pending()).await,
             Err(Reason::NotText)
         ));
+    }
+
+    #[tokio::test]
+    async fn a_stopped_password_command_leaves_no_process() {
+        use crate::command::{Reason, password_command, run_password};
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().canonicalize().unwrap();
+        let vault = home.join("vault");
+        std::fs::create_dir(&vault).unwrap();
+        let trust = CommandTrust::new(None);
+        let run = "echo $$ $(ps -o pgid= -p $$) > ids.new; mv ids.new ids; sleep 60";
+        let ask = password_command(&vault, &home, "/bin/sh", &["-c".into(), run.into()]).unwrap();
+        trust.allow(&vault, &ask.password_key()).unwrap();
+        let ids = home.join("ids");
+        let stopped = async {
+            while !ids.exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let result = run_password(&vault, &trust, &ask, stopped).await;
+        assert!(matches!(result, Err(Reason::NotAllowed)));
+        let ids = std::fs::read_to_string(&ids).unwrap();
+        let ids: Vec<i32> = ids
+            .split_whitespace()
+            .map(|id| id.parse().unwrap())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        for id in ids {
+            // An ended process that nobody waited for still answers.
+            assert_eq!(unsafe { libc::kill(id, 0) }, -1, "{id} is still there");
+        }
     }
 }

@@ -17,7 +17,7 @@ fn setup(
     Entity<Sidebar>,
     &mut VisualTestContext,
 ) {
-    let data = tempfile::tempdir().unwrap().keep();
+    let data = crate::test_dir();
     cx.update(|cx| {
         gpui_kit::init(cx);
         cx.set_global(Look::default());

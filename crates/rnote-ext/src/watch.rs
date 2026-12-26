@@ -1,5 +1,6 @@
 //! Tells when a script of a vault or of the user changes.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use rnote_client::safe_fs::{GITIGNORE_FILE, RNOTE_DIR};
-use rnote_client::script::{EXT_CONFIG_FILE, ExtError};
+use rnote_client::script::ExtError;
 use tokio::sync::mpsc;
 
 use crate::discover::{
@@ -88,10 +89,11 @@ fn follow(path: &Path, links: &mut Vec<Link>) -> PathBuf {
             .collect()
     };
     let mut rest = parts(path);
+    let most = links.len() + MAX_LINKS;
     let mut at = PathBuf::new();
     while let Some(part) = rest.pop() {
         at.push(&part);
-        if links.len() < MAX_LINKS
+        if links.len() < most
             && let Ok(to) = at.read_link()
         {
             at.pop();
@@ -104,10 +106,18 @@ fn follow(path: &Path, links: &mut Vec<Link>) -> PathBuf {
     real_path(&at)
 }
 
+fn holds_home(dir: &Path, home: Option<&Path>) -> bool {
+    dir.parent().is_none() || home.is_some_and(|home| home.starts_with(dir))
+}
+
 /// macOS tells about each change below a folder, so a watch of the home folder never rests.
 fn is_too_wide(dir: &Path, home: Option<&Path>) -> bool {
-    let is_root = dir.parent().is_none();
-    cfg!(target_os = "macos") && (is_root || home.is_some_and(|home| home.starts_with(dir)))
+    cfg!(target_os = "macos") && holds_home(dir, home)
+}
+
+fn is_hidden(path: &Path) -> bool {
+    let name = path.file_name().and_then(|name| name.to_str());
+    name.is_none_or(|name| name.starts_with('.'))
 }
 
 /// Tells a folder from another one that has its name now.
@@ -139,9 +149,12 @@ struct Folders {
     /// The real path of the user's own folder, which may not be there.
     own: Option<PathBuf>,
     global: Option<(PathBuf, FolderId)>,
-    /// The file that the user's own config is a link to.
-    config: Option<PathBuf>,
-    config_dir: Option<(PathBuf, FolderId)>,
+    targets: BTreeSet<PathBuf>,
+    /// The targets of links that have the name of a script.
+    scripts: BTreeSet<PathBuf>,
+    target_dirs: BTreeMap<PathBuf, FolderId>,
+    /// The targets that are folders of an extension.
+    tools: Vec<(PathBuf, FolderId)>,
     links: Vec<Link>,
 }
 
@@ -150,18 +163,43 @@ impl Folders {
         let rnote = fs::symlink_metadata(vault_root.join(RNOTE_DIR));
         let mut links = Vec::new();
         let global = global_dir.map(|dir| follow(dir, &mut links));
-        let config = global.as_ref().and_then(|dir| {
-            let file = dir.join(EXT_CONFIG_FILE);
-            file.is_symlink().then(|| follow(&file, &mut links))
+        let mut files = Vec::new();
+        if let Some(dir) = &global {
+            for dir in [dir.clone(), dir.join(EXTENSIONS_DIR)] {
+                let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+                files.extend(entries.map(|e| e.path()).filter(|path| !is_hidden(path)));
+            }
+        }
+        files.retain(|file| {
+            let name = file.file_name().and_then(|name| name.to_str());
+            // A folder can be gone for a while, as with another branch of git.
+            let is_loaded = name.is_some_and(is_ext_script_name) || !file.is_file();
+            is_loaded && file.is_symlink()
         });
+        files.sort_unstable();
+        let mut scripts = BTreeSet::new();
+        let mut targets = BTreeSet::new();
+        for file in files {
+            let target = follow(&file, &mut links);
+            let name = file.file_name().and_then(|name| name.to_str());
+            if name.is_some_and(is_ext_script_name) && !target.is_dir() {
+                scripts.insert(target.clone());
+            }
+            targets.insert(target);
+        }
         Self {
             rnote: rnote.ok().and_then(FolderId::new),
             global: global.as_deref().and_then(nearest_dir),
-            config_dir: config
-                .as_deref()
-                .and_then(Path::parent)
-                .and_then(nearest_dir),
-            config,
+            target_dirs: targets
+                .iter()
+                .filter_map(|p| nearest_dir(p.parent()?))
+                .collect(),
+            tools: targets
+                .iter()
+                .filter_map(|p| Some((p.clone(), FolderId::new(fs::metadata(p).ok()?)?)))
+                .collect(),
+            targets,
+            scripts,
             own: global,
             links,
         }
@@ -196,12 +234,14 @@ impl ExtWatcher {
 
         let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<()>(1);
         let (tx, rx) = mpsc::channel::<()>(1);
-        let (links, config) = (folders.links.clone(), folders.config.clone());
+        let (links, targets) = (folders.links.clone(), folders.targets.clone());
+        let tools = folders.tools.clone();
+        let own_extensions = (global_root.as_ref()).map(|dir| real_path(&dir.join(EXTENSIONS_DIR)));
         let lost = Arc::new(AtomicBool::new(false));
         let has_lost = lost.clone();
         let filter_rnote = rnote_root.clone();
         let filter_global = global_root.clone();
-        let mut watcher = notify::recommended_watcher(move |ev: notify::Result<notify::Event>| {
+        let on_event = move |ev: notify::Result<notify::Event>| {
             let Ok(ev) = ev else {
                 return;
             };
@@ -214,18 +254,30 @@ impl ExtWatcher {
                 return;
             }
             if ev.paths.iter().any(|p| {
-                let is_config = config.as_ref() == Some(p);
                 let is_near = links.iter().any(|(link, _)| link.starts_with(p))
-                    || config.as_ref().is_some_and(|config| config.starts_with(p));
-                if is_config || (is_near && is_stale()) {
+                    || targets.iter().any(|target| target.starts_with(p))
+                    || filter_global.as_deref() == p.parent();
+                let is_tool = tools.iter().any(|(tool, _)| tool == p);
+                if (targets.contains(p) && !is_tool) || (is_near && is_stale()) {
+                    return true;
+                }
+                if own_extensions.as_deref() == p.parent() && !is_hidden(p) {
+                    let name = p.file_name().and_then(|name| name.to_str());
+                    return !name.is_some_and(is_ignored_watch_name);
+                }
+                let is_script = |p: &Path| p.ends_with(MANIFEST_FILE) || is_importable(p);
+                if is_script(p) && tools.iter().any(|(tool, _)| p.starts_with(tool)) {
                     return true;
                 }
                 is_relevant_ext_path(p, &filter_rnote, filter_global.as_deref(), &is_stale)
             }) {
                 let _ = raw_tx.try_send(());
             }
-        })
-        .map_err(|e| ExtError::Io(e.to_string()))?;
+        };
+        // Linux would follow a link to the home folder and watch all of it.
+        let config = notify::Config::default().with_follow_symlinks(false);
+        let mut watcher = notify::RecommendedWatcher::new(on_event, config)
+            .map_err(|e| ExtError::Io(e.to_string()))?;
 
         if folders.rnote.is_some() {
             watcher
@@ -247,12 +299,29 @@ impl ExtWatcher {
                 let _ = watcher.watch(global, RecursiveMode::NonRecursive);
             }
         }
-        let config_dir = folders.config_dir.as_ref().map(|(dir, _)| dir.as_path());
-        let config_dir = config_dir.filter(|dir| !is_too_wide(dir, None));
         let home = std::env::var_os("HOME").map(|home| real_path(Path::new(&home)));
+        let tools = folders.tools.iter().map(|(dir, _)| dir);
+        for tool in tools.filter(|dir| !holds_home(dir, home.as_deref())) {
+            if !whole.iter().any(|whole| tool.starts_with(whole)) {
+                let _ = watcher.watch(tool, RecursiveMode::Recursive);
+                whole.push(tool.clone());
+            }
+        }
+        let target_dirs = folders.target_dirs.keys().map(PathBuf::as_path);
+        // Only the home folder can tell that a linked script in it changed or came back.
+        let has_script = |dir: &Path| {
+            let nearest = |path: &PathBuf| nearest_dir(path.parent()?);
+            let mut dirs = folders.scripts.iter().filter_map(nearest);
+            dirs.any(|(near, _)| near == dir)
+        };
+        let target_dirs = target_dirs.filter(|dir| {
+            let is_needed = home.as_deref() == Some(dir) && has_script(dir);
+            is_needed || !is_too_wide(dir, home.as_deref())
+        });
         let parents = folders.links.iter().filter_map(|(link, _)| link.parent());
         let parents = parents.filter(|dir| !is_too_wide(dir, home.as_deref()));
-        for dir in parents.chain(config_dir) {
+        let dirs: BTreeSet<_> = parents.chain(target_dirs).collect();
+        for dir in dirs {
             // A second watch on a folder would take the place of the first.
             if !whole.iter().any(|whole| dir.starts_with(whole)) {
                 let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
@@ -362,7 +431,24 @@ mod tests {
         ] {
             let expected = wide && cfg!(target_os = "macos");
             assert_eq!(is_too_wide(Path::new(dir), home), expected, "{dir}");
+            assert_eq!(holds_home(Path::new(dir), home), wide, "{dir}");
         }
+    }
+
+    #[test]
+    fn the_name_of_the_link_tells_a_script_from_a_folder() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(dir.path()).unwrap();
+        let own = home.join("own");
+        fs::create_dir_all(own.join(EXTENSIONS_DIR)).unwrap();
+        symlink(home.join(".rnoterc"), own.join("config.ts")).unwrap();
+        fs::create_dir(home.join("foo.js")).unwrap();
+        symlink(home.join("foo.js"), own.join("extensions/foo.js")).unwrap();
+        symlink(home.join("gone"), own.join("extensions/kit")).unwrap();
+        let folders = Folders::now(&home.join("vault"), Some(&own));
+        assert_eq!(folders.scripts, BTreeSet::from([home.join(".rnoterc")]));
+        assert!(folders.targets.contains(&home.join("gone")));
     }
 
     #[tokio::test]
@@ -444,6 +530,48 @@ mod tests {
         point(&current, &own);
         fires(&|| point(Path::new("../one"), &current), true).await;
         fires(&|| fs::write(own.join("sub.ts"), "1").unwrap(), false).await;
+        fs::remove_file(&own).unwrap();
+        fs::create_dir_all(own.join("extensions")).unwrap();
+        let tool = own.join("extensions/tool.ts");
+        symlink(at("files/a.ts"), &tool).unwrap();
+        fires(&|| fs::write(at("files/a.ts"), "4").unwrap(), false).await;
+        fires(&|| point(&at("files/b.ts"), &tool), true).await;
+        fires(&|| fs::write(at("files/b.ts"), "5").unwrap(), false).await;
+
+        fs::create_dir_all(at("dev/kit/src")).unwrap();
+        symlink(at("dev/kit"), own.join("extensions/kit")).unwrap();
+        fires(&|| fs::write(at("dev/kit/index.ts"), "1").unwrap(), false).await;
+        fires(&|| fs::write(at("dev/kit/src/a.ts"), "1").unwrap(), false).await;
+        fires(&|| fs::rename(at("dev/kit"), at("dev/off")).unwrap(), true).await;
+        fires(&|| fs::rename(at("dev/off"), at("dev/kit")).unwrap(), true).await;
+        let replace = || {
+            fs::rename(at("dev/kit"), at("dev/old")).unwrap();
+            fs::create_dir(at("dev/kit")).unwrap();
+        };
+        fires(&replace, true).await;
+        fs::rename(own.join("extensions"), at("dev/all")).unwrap();
+        symlink(at("dev/all"), own.join("extensions")).unwrap();
+        fires(&|| fs::write(at("dev/all/more.ts"), "1").unwrap(), false).await;
+        fs::create_dir_all(at("dev/other/src")).unwrap();
+        fires(
+            &|| symlink(at("dev/other"), at("dev/all/other")).unwrap(),
+            true,
+        )
+        .await;
+        fires(
+            &|| fs::rename(at("dev/other"), at("dev/all/moved")).unwrap(),
+            true,
+        )
+        .await;
+        fs::create_dir_all(at("shared/in")).unwrap();
+        fires(&|| symlink(at("shared"), own.join("shared")).unwrap(), true).await;
+        fires(&|| fs::write(at("shared/in/a.ts"), "1").unwrap(), false).await;
+        fs::create_dir_all(at("dev/third")).unwrap();
+        fires(
+            &|| fs::rename(at("dev/third"), at("dev/all/third")).unwrap(),
+            false,
+        )
+        .await;
     }
 
     #[tokio::test]

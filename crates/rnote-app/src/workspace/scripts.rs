@@ -606,7 +606,7 @@ pub(crate) mod in_process {
         pub code: CodeTrust,
         pub commands: CommandTrust,
         /// Holds the home folder and what the scripts save.
-        pub dir: Arc<tempfile::TempDir>,
+        pub dir: PathBuf,
         pub network: Option<TrustStore>,
         pub global_dir: Option<PathBuf>,
         /// Why the engine does not start the program.
@@ -660,7 +660,7 @@ pub(crate) mod in_process {
             Program {
                 code,
                 commands: CommandTrust::default(),
-                dir: Arc::new(tempfile::tempdir().unwrap()),
+                dir: crate::test_dir(),
                 network: None,
                 global_dir: None,
                 refused: Arc::default(),
@@ -700,8 +700,8 @@ pub(crate) mod in_process {
                 code: code.clone(),
                 network: network.clone(),
                 commands: commands.clone(),
-                home: Some(dir.path().into()),
-                state_dir: Some(dir.path().join("state")),
+                home: Some(dir.clone()),
+                state_dir: Some(dir.join("state")),
                 vault: Arc::new(NoVault),
             };
             let (refused, server) = (refused.clone(), server.clone());
