@@ -119,6 +119,29 @@ async fn a_block_sends_its_marks_as_columns() {
 }
 
 #[tokio::test]
+async fn columns_starting_with_a_number_sign_keep_their_values_and_tips() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        r##"canvas.plot(bar([{day: "Mon", "# items": 2}], {x: "day", y: "# items", fill: "#abc"}));"##.into(),
+    );
+    let (seq, plot) = c.plot().await;
+    assert_eq!(num(&plot.marks[0].y), [2.0]);
+    c.rt.tip(
+        1,
+        PlotSpot {
+            seq,
+            mark: 0,
+            row: 0,
+        },
+    );
+    let CanvasEvent::Tip { text, .. } = c.next().await else {
+        panic!("no tip")
+    };
+    assert_eq!(text.as_deref(), Some("day: Mon\n# items: 2"));
+}
+
+#[tokio::test]
 async fn dates_and_missing_values_keep_their_meaning() {
     let mut c = canvas(&[]);
     c.rt.run(
@@ -497,6 +520,27 @@ async fn a_block_that_draws_nothing_says_so() {
 }
 
 #[tokio::test]
+async fn tree_channels_get_the_row_index_for_boxes_and_colors() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        r#"canvas.plot(flamegraph([{}, {}], {
+        path: (_, i) => ["first", "second"][i],
+        value: (_, i) => i + 1,
+        fill: (_, i) => ["red", "blue"][i],
+    }));"#
+            .into(),
+    );
+    let (_, plot) = c.plot().await;
+    let mark = &plot.marks[0];
+    assert_eq!(names(&mark.fill), ["blue", "blue", "red"]);
+    assert_eq!(
+        names(&mark.text),
+        ["all  100.0%", "second  66.7%", "first  33.3%"]
+    );
+}
+
+#[tokio::test]
 async fn partition_gives_boxes_and_keeps_its_tree() {
     let mut c = canvas(&[]);
     c.rt.run(
@@ -586,6 +630,30 @@ async fn a_flamegraph_zooms_to_a_box_and_back_and_keeps_its_colors() {
         },
     );
     assert_eq!(domain(&c.plot().await.1), domain(&plot));
+}
+
+#[tokio::test]
+async fn zoom_shows_thin_rings_and_keeps_their_way_back_out() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        r#"canvas.plot(sunburst([
+        { path: "idle", n: 9994 },
+        { path: "read;copy;bytes", n: 3 },
+        { path: "read;parse", n: 3 },
+    ], { path: "path", value: "n" }));"#
+            .into(),
+    );
+    let (mut seq, mut plot) = c.plot().await;
+    for (name, depth) in [("read", 1.0), ("bytes", 3.0), ("bytes", 2.0)] {
+        let row = row_of(&plot, name);
+        c.rt.click(1, PlotSpot { seq, mark: 0, row });
+        (seq, plot) = c.plot().await;
+        assert_eq!(
+            plot.settings.y.domain,
+            Some(rnote_core::plot::Domain::Range([depth, 4.0]))
+        );
+    }
 }
 
 #[tokio::test]

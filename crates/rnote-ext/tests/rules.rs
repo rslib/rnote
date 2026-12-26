@@ -275,6 +275,8 @@ async fn a_rule_that_fails_is_an_error() {
           yield* deny(yield* (yield* Vault).read("People.md"));
         });
         yield* guard("path:slow", function* () { while (true); });
+        yield* guard("path:empty", () => { throw null; });
+        yield* check("path:flag", () => { throw false; });
         yield* check("path:check", function* () { throw new Error("broken"); });"#,
     )
     .await
@@ -284,6 +286,8 @@ async fn a_rule_that_fails_is_an_error() {
         ("write.md", "a rule cannot write"),
         ("window.md", "rnote/Ui"),
         ("check.md", "broken ("),
+        ("empty.md", "null ("),
+        ("flag.md", "false ("),
         ("slow.md", "timed out"),
     ] {
         let judged = rt

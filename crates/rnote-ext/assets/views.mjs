@@ -15,7 +15,7 @@ const plain = (n) => String(Number(n.toPrecision(6)));
 /** The color name of each box: the one that most of its rows have. */
 function colorsOf(rows, { path, value, fill }) {
   const [pathOf, valueOf, fillOf] = [read(path), read(value), read(fill)];
-  const paths = rows.map((r) => String(pathOf(r) ?? ""));
+  const paths = rows.map((r, i) => String(pathOf(r, i) ?? ""));
   const sign = paths.some((p) => p.includes(";")) ? ";" : "/";
   const boxes = new Map();
   const totals = new Map();
@@ -25,9 +25,9 @@ function colorsOf(rows, { path, value, fill }) {
     box.set(name, (box.get(name) ?? 0) + n);
   };
   rows.forEach((row, i) => {
-    const n = Number(valueOf(row));
+    const n = Number(valueOf(row, i));
     if (!(n > 0) || !Number.isFinite(n)) return;
-    const name = String(fillOf(row) ?? "");
+    const name = String(fillOf(row, i) ?? "");
     totals.set(name, (totals.get(name) ?? 0) + n);
     let id = "";
     add(id, name, n);
@@ -67,7 +67,6 @@ function tree(what, rows, options, draw) {
   const list = rowsOf(what, rows);
   const all = partition(list, { path, value });
   const root = all.find((b) => b.depth === 0);
-  const deep = all.reduce((most, b) => Math.max(most, b.depth), 0);
   const colors = fill === undefined ? branches(all) : colorsOf(list, { path, value, fill });
   const s = state({ view: [0, 1], depth: 0, name: root?.name ?? "" });
   const zoom = (box) => Object.assign(s, { view: [box.x1, box.x2], depth: box.depth, name: box.name });
@@ -79,10 +78,12 @@ function tree(what, rows, options, draw) {
   };
   return {
     state: s,
-    draw: (now) =>
-      root === undefined
-        ? []
-        : draw(partition(list, { path, value, view: now.view }), { now, all, deep, zoom, tip, colors }),
+    draw: (now) => {
+      if (root === undefined) return [];
+      const boxes = partition(list, { path, value, view: now.view });
+      const deep = boxes.reduce((most, b) => Math.max(most, b.depth), 0);
+      return draw(boxes, { now, deep, zoom, tip, colors });
+    },
     color: { domain: colors.names, legend: fill !== undefined },
     ...settings,
   };
@@ -112,7 +113,7 @@ export function flamegraph(rows, options) {
 }
 
 export function sunburst(rows, options) {
-  const draw = (boxes, { now, all, deep, zoom, tip, colors }) => ({
+  const draw = (boxes, { now, deep, zoom, tip, colors }) => ({
     marks: rect(
       boxes.filter((box) => box.depth >= now.depth),
       {
@@ -122,7 +123,7 @@ export function sunburst(rows, options) {
         // The middle goes one ring out.
         onClick: (box) => {
           const isUp = (b) => b.depth === box.depth - 1 && b.x1 <= box.x1 && b.x2 >= box.x2;
-          zoom(box.depth === now.depth ? (all.find(isUp) ?? box) : box);
+          zoom(box.depth === now.depth ? (boxes.find(isUp) ?? box) : box);
         },
       },
     ),
