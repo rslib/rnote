@@ -243,7 +243,11 @@ Numbers sort by size, `status` and `priority` in task order, and empty cells go 
 
 Empty text removes the property.
 A list takes commas between its items.
-A `status` follows the task rules, so `done` stamps `closed` and moves a task with a `repeat`.
+Setting `status` to `done` stamps `closed` with today's date.
+If a repeat rule moves a date forward, rnote keeps the time and time zone and sets `status` back to `todo` instead.
+To change a task status, write one property per line and one plain value for `status`.
+A `closed` that holds a list, a map or text on more than one line stays as it is.
+rnote keeps the last property if removing it would turn the start of the note into front matter.
 rnote writes nothing and says so when the property changed since the table showed it.
 It also refuses a value that one line cannot hold, such as a map or a list item with a comma in it.
 A note that is open gets the edit in its editor, so Cmd+Z works there.

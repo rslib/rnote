@@ -74,6 +74,24 @@ impl Selections {
         Selections { list: out }
     }
 
+    pub(crate) fn snap(&mut self, buf: &crate::Buffer) {
+        let mut changed = false;
+        for s in &mut self.list {
+            let head = buf.caret(s.head);
+            let anchor = if s.is_empty() {
+                head
+            } else {
+                buf.caret(s.anchor)
+            };
+            let ends = (anchor, head);
+            changed |= ends != (s.anchor, s.head);
+            (s.anchor, s.head) = ends;
+        }
+        if changed {
+            *self = Self::new(std::mem::take(&mut self.list));
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.list.len()
     }

@@ -646,6 +646,52 @@ async fn structured_task_and_property_tools_edit_notes() {
         )
         .await;
     assert!(e.starts_with("bad"), "{e}");
+    let structured = "---\nStatus: {reviewer: Alice}\n---\nBody";
+    std::fs::write(root.join("structured.md"), structured).unwrap();
+    for (tool, args) in [
+        (
+            "task_set_status",
+            json!({"path":"structured.md", "status":"done"}),
+        ),
+        (
+            "note_set_property",
+            json!({"path":"structured.md", "key":"STATUS", "value":"done"}),
+        ),
+    ] {
+        let err = a.err(tool, args).await;
+        assert!(err.contains("status"), "{err}");
+        assert_eq!(disk(&root, "structured.md"), structured);
+    }
+    std::fs::write(root.join("mixed.md"), "---\n'Status': todo\n---\nBody").unwrap();
+    a.ok(
+        "note_set_property",
+        json!({"path":"mixed.md", "key":"STATUS", "value":"done"}),
+    )
+    .await;
+    assert!(disk(&root, "mixed.md").starts_with("---\n'Status': done\nclosed: "));
+
+    let dividers = "---\ntag: old\n---\n---\ntitle: body\n---\nMore";
+    std::fs::write(root.join("dividers.md"), dividers).unwrap();
+    let err = a
+        .err(
+            "note_set_property",
+            json!({"path":"dividers.md", "key":"tag"}),
+        )
+        .await;
+    assert!(err.contains("would become front matter"), "{err}");
+    assert_eq!(disk(&root, "dividers.md"), dividers);
+
+    let flow = "---\n{status: todo, project: X}\n---\nBody";
+    std::fs::write(root.join("flow.md"), flow).unwrap();
+    let err = a
+        .err(
+            "task_set_status",
+            json!({"path":"flow.md", "status":"done"}),
+        )
+        .await;
+    assert!(err.contains("one property per line"), "{err}");
+    assert_eq!(disk(&root, "flow.md"), flow);
+
     std::fs::write(root.join("bare.md"), "# Bare\n").unwrap();
     a.ok(
         "task_set_status",

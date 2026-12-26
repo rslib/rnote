@@ -41,9 +41,8 @@ fn class(c: char) -> Class {
 pub fn apply(buf: &Buffer, sel: Selection, motion: Motion, extend: bool) -> Selection {
     let rope = buf.rope();
     // A caller may pass offsets past the end or inside a char; snap them first.
-    let snap = |b: usize| rope.char_to_byte(rope.byte_to_char(b.min(buf.len())));
     let mut sel = sel;
-    (sel.anchor, sel.head) = (snap(sel.anchor), snap(sel.head));
+    (sel.anchor, sel.head) = (buf.caret(sel.anchor), buf.caret(sel.head));
     let head = sel.head;
     let mut goal = None;
     let to = match motion {
@@ -51,11 +50,13 @@ pub fn apply(buf: &Buffer, sel: Selection, motion: Motion, extend: bool) -> Sele
         Motion::CharRight if !extend && !sel.is_empty() => sel.end(),
         Motion::CharLeft => {
             let c = rope.byte_to_char(head);
-            rope.char_to_byte(c.saturating_sub(1))
+            let at = rope.char_to_byte(c.saturating_sub(1));
+            at - usize::from(buf.inside_crlf(at))
         }
         Motion::CharRight => {
             let c = rope.byte_to_char(head);
-            rope.char_to_byte((c + 1).min(rope.len_chars()))
+            let at = rope.char_to_byte((c + 1).min(rope.len_chars()));
+            at + usize::from(buf.inside_crlf(at))
         }
         Motion::WordLeft => word_left(rope, head),
         Motion::WordRight => word_right(rope, head),

@@ -890,11 +890,7 @@ impl EditorView {
     /// Types `text` at byte `offset`, kept inside the text. Each selection stays on the
     /// text it covered, moved by what went in before it.
     pub fn insert_at(&mut self, offset: usize, text: &str, cx: &mut Context<Self>) {
-        let buf = self.editor.buffer();
-        let mut at = offset.min(buf.len());
-        while !buf.is_char_boundary(at) {
-            at -= 1;
-        }
+        let at = self.snap(offset);
         let kept = self.editor.selections().clone();
         self.editor
             .set_selections(Selections::new(vec![Selection::new(at, at)]));
@@ -1952,14 +1948,8 @@ impl EditorView {
         )
     }
 
-    /// `byte` clamped to the text and moved back onto a char boundary.
     fn snap(&self, byte: usize) -> usize {
-        let buf = self.editor.buffer();
-        let mut b = byte.min(buf.len());
-        while !buf.is_char_boundary(b) {
-            b -= 1;
-        }
-        b
+        self.editor.buffer().caret(byte)
     }
 
     fn link_at(&self, byte: usize) -> Option<LinkTarget> {
@@ -2409,24 +2399,9 @@ impl EditorView {
         let old = self.editor.text();
         let (range, new_len) = changed_range(&old, new);
         let inserted = &new[range.start..range.start + new_len];
-        if range.is_empty() && inserted.is_empty() {
-            return None;
-        }
-        let mut sels = self.editor.selections().clone();
-        sels.map_edit(range.clone(), inserted.len());
         self.editor
-            .set_selections(Selections::new(vec![Selection::new(
-                range.start,
-                range.end,
-            )]));
-        let now = self.now(cx);
-        if inserted.is_empty() {
-            self.editor.backspace(now);
-        } else {
-            self.editor.insert(inserted, now);
-        }
-        self.editor.set_selections(sels);
-        Some((range, new_len))
+            .replace(range.clone(), inserted, self.now(cx))
+            .then_some((range, new_len))
     }
 
     /// Forgets the link under the pointer with no word of it, as when the card closed
@@ -2751,7 +2726,10 @@ impl EditorView {
     fn caret_in_prose(&self) -> Option<(usize, usize, usize, String)> {
         let at = self.single_caret()?;
         let (ix, start, text) = self.line_at(at);
-        (at >= self.first_visible_byte() && !self.is_verbatim(ix)).then_some((at, ix, start, text))
+        (at >= self.first_visible_byte()
+            && text.is_char_boundary(at - start)
+            && !self.is_verbatim(ix))
+        .then_some((at, ix, start, text))
     }
 
     /// Replaces `range` with `text` as an undo step of its own and puts the selection on

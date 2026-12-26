@@ -31,6 +31,87 @@ fn a_status_set_keeps_the_task_rules() {
 }
 
 #[test]
+fn status_refuses_a_flow_mapping_without_a_fallback_write() {
+    let op = PropOp::Set(vec![key("status")], text_node("done"));
+    let cell = PropOp::Cell {
+        column: "status".into(),
+        was: "todo".into(),
+        typed: "done".into(),
+    };
+    for yaml in [
+        "{status: todo, project: X}",
+        "# task\r\n{'Status': todo, project: {name: café}, empty: }",
+    ] {
+        let note = format!("\u{feff}---\r\n{yaml}\r\n---\r\nBody");
+        let before = rnote_core::parse_front_matter_tree(&note);
+        assert!(before.len() >= 2);
+        for edit in [&op, &cell] {
+            let err = edit.try_apply(&note, "2026-12-16").unwrap_err();
+            assert!(err.contains("one property per line"), "{err}");
+            let out = edit.apply(&note, "2026-12-16");
+            assert_eq!(out, note);
+            assert_eq!(rnote_core::parse_front_matter_tree(&out), before);
+        }
+    }
+}
+
+#[test]
+fn removing_the_last_property_cannot_hide_the_body() {
+    let op = PropOp::Remove(vec![key("tag")]);
+    let tree = rnote_core::parse_front_matter_tree;
+    for yaml in [
+        "tag: old",
+        "'tag': café # note",
+        "tag: {nested: [x]}",
+        "tag:",
+    ] {
+        let note = format!("\u{feff}---\r\n{yaml}\r\n---\r\n---\r\ntitle: body\r\n---\r\nMore");
+        let err = op.try_apply(&note, "2026-12-16").unwrap_err();
+        assert!(err.contains("would become front matter"), "{err}");
+        assert_eq!(op.apply(&note, "2026-12-16"), note);
+        let two = note.replacen(yaml, &format!("{yaml}\r\nproject: {{name: café}}"), 1);
+        let out = op.try_apply(&two, "2026-12-16").unwrap();
+        assert_eq!(tree(&two).len(), 2);
+        assert_eq!(tree(&out), tree(&two)[1..]);
+        assert_eq!(
+            rnote_core::strip_front_matter(&out),
+            rnote_core::strip_front_matter(&note)
+        );
+    }
+    assert_eq!(
+        op.try_apply("---\ntag: old\n---\nMore", "2026-12-16")
+            .unwrap(),
+        "More"
+    );
+}
+
+#[test]
+fn status_edits_check_all_key_spellings_and_stamp_new_blocks() {
+    let today = "2026-12-16";
+    let add = PropOp::AddEntry(vec![], "status".into(), text_node("done"));
+    let set = PropOp::Set(vec![key("status")], text_node("done"));
+    let expected = "\u{feff}---\r\nstatus: done\r\nclosed: 2026-12-16\r\n---\r\nBody\r\n";
+    for op in [&add, &set] {
+        assert_eq!(op.try_apply("\u{feff}Body\r\n", today).unwrap(), expected);
+    }
+    for yaml in [
+        "Status: {reviewer: Alice}",
+        "'STATUS': [todo]",
+        "status: todo\nStatus: {by: Alice}",
+    ] {
+        let note = format!("---\n{yaml}\n---\nBody");
+        assert!(set.try_apply(&note, today).is_err());
+        assert!(add.try_apply(&note, today).is_err());
+    }
+    let note = "---\n'Status': todo # keep\nClosed: old\n---\nBody";
+    assert!(add.try_apply(note, today).is_err());
+    assert_eq!(
+        set.try_apply(note, today).unwrap(),
+        note.replace("todo", "done").replace("old", today)
+    );
+}
+
+#[test]
 fn each_prop_op_edits_the_tree() {
     let text = "---\ntags: [a]\nmeta:\n  k: v\n---\nbody\n";
     let today = "2026-12-16";

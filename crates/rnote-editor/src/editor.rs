@@ -61,18 +61,8 @@ impl Editor {
     /// This ends the open undo step.
     pub fn set_selections(&mut self, selections: Selections) {
         self.commit();
-        let fix = |o: usize| {
-            let mut o = o.min(self.buffer.len());
-            while !self.buffer.is_char_boundary(o) {
-                o -= 1;
-            }
-            o
-        };
-        let list = selections
-            .iter()
-            .map(|s| Selection::new(fix(s.anchor), fix(s.head)))
-            .collect();
-        self.selections = Selections::new(list);
+        self.selections = selections;
+        self.selections.snap(&self.buffer);
     }
 
     pub fn move_by(&mut self, m: Motion) {
@@ -266,29 +256,14 @@ impl Editor {
         if done.is_empty() {
             return false;
         }
-        self.selections = match after {
-            Some(sel) => {
-                let fix = |o: usize| {
-                    let mut o = o.min(self.buffer.len());
-                    while !self.buffer.is_char_boundary(o) {
-                        o -= 1;
-                    }
-                    o
-                };
-                Selections::new(
-                    sel.iter()
-                        .map(|s| Selection::new(fix(s.anchor), fix(s.head)))
-                        .collect(),
-                )
-            }
-            None => Selections::new(cursors),
-        };
+        self.selections = after.unwrap_or_else(|| Selections::new(cursors));
         self.record(done, before, now);
         true
     }
 
     fn record(&mut self, edits: Vec<Edit>, before: Selections, now: Instant) {
         self.redo.clear();
+        self.selections.snap(&self.buffer);
         let stale = matches!(&self.open, Some((_, last))
             if now.saturating_duration_since(*last) >= GROUP_PAUSE);
         if stale {
@@ -347,6 +322,7 @@ impl Editor {
         }
         let replaces: Vec<Replace> = hunks.into_iter().map(|(o, n)| (o, n.len())).collect();
         remote::map_selections(&mut self.selections, &replaces);
+        self.selections.snap(&self.buffer);
         remote::rebase_stack(&mut self.undo, &replaces, touched, false);
         remote::rebase_stack(&mut self.redo, &replaces, touched, true);
         replaces
@@ -380,6 +356,7 @@ impl Editor {
             let _ = self.buffer.edit(e.at..end, &e.removed);
         }
         self.selections = tx.before.clone();
+        self.selections.snap(&self.buffer);
         self.redo.push(tx);
         true
     }
@@ -394,6 +371,7 @@ impl Editor {
             let _ = self.buffer.edit(e.at..end, &e.inserted);
         }
         self.selections = tx.after.clone();
+        self.selections.snap(&self.buffer);
         self.undo.push(tx);
         true
     }

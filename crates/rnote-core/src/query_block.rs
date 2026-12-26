@@ -651,6 +651,9 @@ pub fn cell_edit(
         }
         PropNode::Scalar(old) => PropNode::Scalar(scalar_like(typed, Some(old))),
         PropNode::List(items) => {
+            if key.eq_ignore_ascii_case("status") && TaskStatus::parse(typed).is_some() {
+                return Err(CellRefusal::Complex);
+            }
             let mut kept = Vec::with_capacity(items.len());
             for item in items {
                 let PropNode::Scalar(scalar) = item else {
@@ -1203,6 +1206,7 @@ limit: 9999
             "sort: year # don't \"lose\" it"
         );
         assert_eq!(set("sort: 'a'' # b' # c", "x", true), "sort: x # c");
+        assert_eq!(set("sort: 'café'' # b' # c", "x", true), "sort: x # c");
         assert_eq!(set("", "a\"b c", true), "sort: 'a\"b c'");
         assert_eq!(set_query_sort("", "a\"b' c", true), None);
         assert_eq!(set_query_sort("", "a \\b", true), None);
@@ -1259,6 +1263,15 @@ limit: 9999
 
     #[test]
     fn a_cell_edit_refuses_what_one_line_of_text_would_damage() {
+        assert_eq!(
+            cell_edit(
+                "---\nStatus: [todo, draft]\n---\n",
+                "status",
+                "todo, draft",
+                "done"
+            ),
+            Err(CellRefusal::Complex)
+        );
         let text = "---\nauthors:\n  - \"Smith, Ann\"\n  - Bo\nmeta:\n  k: v\ndeep: [[a], b]\nlong: |\n  one\n  two\n---\n";
         for (col, _) in parse_front_matter_tree(text) {
             let was = parse_front_matter(text)
