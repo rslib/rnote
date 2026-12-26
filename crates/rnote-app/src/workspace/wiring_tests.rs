@@ -1492,6 +1492,39 @@ fn a_scan_reads_again_only_the_notes_that_changed() {
 }
 
 #[gpui_kit::test]
+fn a_large_vault_forgets_its_notes_only_when_no_table_asks_for_them(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("Index.md", INDEX), ("Plain.md", "text")], cx);
+    std::fs::write(d.root.join("Disk.md"), "---\nstatus: open\n---\n# Disk\n").unwrap();
+    let mut names: Vec<String> = (0..5_000).map(|i| format!("gone/{i}.md")).collect();
+    names.extend(["Disk.md", "Index.md", "Plain.md"].map(String::from));
+    d.vault.update(cx, |v, _| {
+        v.files = Arc::new(names.iter().map(String::as_str).collect());
+        v.tree_rev += 1;
+    });
+    let pass = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_secs(10 * 60));
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        d.ws.read_with(cx, |w, _| w.query.holds_notes())
+    };
+    d.ws.update(cx, |w, cx| w.open_note("Index.md", cx));
+    draw(d.w, cx);
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "Index.md", cx);
+    assert_eq!(paths(&table(&ed, cx)), ["Disk.md"]);
+    assert!(pass(cx) && pass(cx), "the table is on the screen");
+    d.ws.update(cx, |w, cx| w.open_note("Plain.md", cx));
+    draw(d.w, cx);
+    assert!(!pass(cx));
+    d.ws.update(cx, |w, cx| w.open_note("Index.md", cx));
+    draw(d.w, cx);
+    draw(d.w, cx);
+    let ed = editor(&d, 0, "Index.md", cx);
+    assert_eq!(paths(&table(&ed, cx)), ["Disk.md"]);
+}
+
+#[gpui_kit::test]
 fn a_query_block_lists_the_vault_notes_and_a_row_click_opens_the_note(cx: &mut TestAppContext) {
     let one = "---\nstatus: open\n---\n# One\n";
     let two = "---\nstatus: done\n---\n# Two\n";
@@ -6328,6 +6361,14 @@ fn trash_prompts_with_the_file_name_and_cancel_leaves_it_alone(cx: &mut TestAppC
         vcx.run_until_parked();
         assert!(!d.vault.read_with(vcx, |v, _| v.holds_saves(path)));
     }
+    let large = std::fs::File::create(d.root.join("doc.pdf")).unwrap();
+    large.set_len(10 * 1024 * 1024 + 1).unwrap();
+    vcx.update(|window, cx| sidebar.update(cx, |s, cx| s.ask_delete("doc.pdf", window, cx)));
+    vcx.run_until_parked();
+    let (_, detail) = vcx.pending_prompt().unwrap();
+    assert!(detail.contains("only with Finder"), "{detail}");
+    vcx.simulate_prompt_answer("Cancel");
+    vcx.run_until_parked();
     assert_eq!(std::fs::read(d.root.join("sub/A.md")).unwrap(), b"one");
     vcx.update(|window, cx| sidebar.update(cx, |s, cx| s.ask_delete("sub/A.md", window, cx)));
     vcx.run_until_parked();

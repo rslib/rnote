@@ -87,6 +87,8 @@ impl Workspace {
             .child(action("dismiss", p, "Dismiss", move |_, cx| {
                 dismiss
                     .update(cx, |w, cx| {
+                        let password = w.secrets.offered().map(|(_, note)| note.password.clone());
+                        w.secrets.kept.extend(password);
                         w.secrets.offer = None;
                         cx.notify();
                     })

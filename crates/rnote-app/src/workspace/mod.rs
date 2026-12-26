@@ -83,6 +83,7 @@ use layout::{Axis, Dir, Layout, Node, PaneId, Rect};
 use pdfs::PdfEntry;
 pub(crate) use pdfs::{find_highlight, resolve_vault_pdf};
 use props::{PropEdit, PropTree, TitleRename};
+pub(crate) use query::{FileStamp, read_stamped};
 use rnote_client::script::theme::ThemeValues;
 use rnote_client::script::{
     CommandAsk, ConfigHashes, ExtError, ExtManifest, ExtUiCommand, KeyBindingSpec, Script,
@@ -649,11 +650,12 @@ impl Workspace {
     /// The notice line and whether it shows an error.
     pub fn notice(&self, cx: &App) -> Option<(String, bool)> {
         let vault = self.vault.read(cx);
-        if let Some(e) = &vault.error {
-            return Some((e.clone(), true));
-        }
+        // It goes when the move ends, and then the error shows again.
         if let Some(msg) = vault.moving.last() {
             return Some((msg.to_string(), false));
+        }
+        if let Some(e) = &vault.error {
+            return Some((e.clone(), true));
         }
         let n = self.notice.as_ref().or(vault.notice.as_ref())?;
         Some((n.clone(), false))

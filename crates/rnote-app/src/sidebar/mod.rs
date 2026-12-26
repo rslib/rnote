@@ -41,6 +41,8 @@ use rnote_client::script::PanelSide;
 use tree::{Row, RowKind};
 
 const EXT_SECTION_H: f32 = 240.0;
+/// The engine keeps no copy of a larger file that goes to the Trash.
+const LARGE_FILE: u64 = 10 * 1024 * 1024;
 
 /// Which list the sidebar shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -382,7 +384,10 @@ impl Sidebar {
         let path = path.to_string();
         // The note the user is asked about: its hash is known before the prompt
         // shows, so a note put at its path meanwhile stays.
-        let base = self.vault.read(cx).hash_of(&path);
+        let vault = self.vault.read(cx);
+        let base = vault.hash_of(&path);
+        let file = std::path::Path::new(&vault.path).join(&path);
+        let is_large = std::fs::symlink_metadata(file).is_ok_and(|m| m.len() > LARGE_FILE);
         cx.spawn_in(window, async move |this, cx| {
             let base = base.await;
             if base.is_none() {
@@ -397,7 +402,9 @@ impl Sidebar {
                 window.prompt(
                     PromptLevel::Warning,
                     &format!("Move {} to Trash?", tree::file_name(&path)),
-                    Some(if rnote_pdf::is_pdf_path(&path) {
+                    Some(if is_large {
+                        "You can restore the file while it is in Trash, but only with Finder. rnote keeps no copy of a file over 10 MiB."
+                    } else if rnote_pdf::is_pdf_path(&path) {
                         "You can restore the file while it is in Trash. Use Finder or rnote to restore the PDF. rnote restores its highlights while history has them."
                     } else {
                         "You can restore the file while it is in Trash."

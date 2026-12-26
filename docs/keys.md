@@ -293,7 +293,7 @@ The Graph tab of the right panel shows the note and up to 10 notes one link away
 
 The filter field keeps the notes whose path holds the typed text.
 The graph draws at most 300 notes, the most linked ones first.
-It reads the first 64 KiB of at most 5,000 notes that are not open, so a larger vault shows only some of its links.
+It reads the links of each note in the vault, in the first 1 MiB of each file.
 
 ## In a note's history
 

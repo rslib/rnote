@@ -23,11 +23,27 @@ const RESCRIPT_AFTER: Duration = Duration::from_millis(200);
 const RESCRIPT_TRIES: usize = 10;
 
 #[derive(Debug, Clone, thiserror::Error)]
-#[error("{message}")]
+#[error("{}", self.shown())]
 pub struct EngineError {
     /// None when the connection failed after the request went out.
     pub kind: Option<ErrorKind>,
     pub message: String,
+}
+
+impl EngineError {
+    /// The message with no name of its kind in front, for a line that says what failed.
+    fn shown(&self) -> &str {
+        let kinds = [
+            "conflict: ",
+            "io: ",
+            "sqlite: ",
+            "bad request: ",
+            "denied: ",
+            "needs approval: ",
+        ];
+        let kind = kinds.iter().find_map(|k| self.message.strip_prefix(k));
+        kind.unwrap_or(&self.message)
+    }
 }
 
 impl From<CallError> for EngineError {
@@ -442,4 +458,20 @@ fn a_pending_trash_or_rollback_does_not_block_reads_on_the_main_connection() {
             drop(slow);
         }
     });
+}
+
+#[test]
+fn an_engine_error_shows_no_name_of_its_kind() {
+    let shown = |message: &str| {
+        let message = message.into();
+        EngineError {
+            kind: None,
+            message,
+        }
+        .to_string()
+    };
+    assert_eq!(shown("conflict: the note changed"), "the note changed");
+    assert_eq!(shown("io: disk full"), "disk full");
+    assert_eq!(shown("not found: A.md"), "not found: A.md");
+    assert_eq!(shown("a io: b"), "a io: b");
 }

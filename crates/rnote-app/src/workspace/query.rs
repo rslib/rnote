@@ -9,6 +9,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui_kit::{App, Context, Entity, EntityId, SharedString, Task};
 use rnote_core::QueryNote;
@@ -24,6 +25,10 @@ use crate::vault::{NoteBody, PropOp};
 const NOTE_BYTES: u64 = 1024 * 1024;
 /// A scan with more new files takes long enough to tell the reader.
 const SLOW_SCAN: usize = 5_000;
+/// How long the notes of a large vault stay after the last table read them.
+const KEEP_NOTES: Duration = Duration::from_secs(10 * 60);
+/// Long enough for the tables on screen to draw again.
+const DRAW_TIME: Duration = Duration::from_secs(2);
 
 /// If a drawn block read the notes since the last change of `rev`. With none, no save and
 /// no edit starts a scan or a parse.
@@ -52,6 +57,7 @@ pub(super) struct QueryState {
     pending: Option<(Scanned, FileRows, Joined)>,
     /// True while a scan reads many files for the first time.
     reading: bool,
+    unused: Option<Task<()>>,
     /// How many files the last scan went through.
     listed: usize,
     /// The notes of the open editors, with the editor and `edit_gen` each was read at. A
@@ -84,6 +90,11 @@ impl QueryState {
         self.asked.yes.set(false);
     }
 
+    #[cfg(test)]
+    pub(super) fn holds_notes(&self) -> bool {
+        !self.base.notes.is_empty()
+    }
+
     /// Forgets the notes. `rev` goes on, because the blocks keep what they drew by its number.
     pub(super) fn reset(&mut self) {
         *self = QueryState {
@@ -99,16 +110,21 @@ impl QueryState {
 
 /// What tells that a file is as it was: its inode, size and the times of its last changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Stamp((u64, u64), u64, (i64, i64), (i64, i64));
+pub(crate) struct FileStamp((u64, u64), u64, (i64, i64), (i64, i64));
 
-impl Stamp {
-    fn of(meta: &std::fs::Metadata) -> Stamp {
-        Stamp(
+impl FileStamp {
+    fn of(meta: &std::fs::Metadata) -> FileStamp {
+        FileStamp(
             (meta.dev(), meta.ino()),
             meta.size(),
             (meta.mtime(), meta.mtime_nsec()),
             (meta.ctime(), meta.ctime_nsec()),
         )
+    }
+
+    pub(crate) fn at(root: &Path, path: &str) -> Option<FileStamp> {
+        let meta = std::fs::symlink_metadata(root.join(path)).ok()?;
+        Some(FileStamp::of(&meta))
     }
 }
 
@@ -136,7 +152,7 @@ fn with_diffs(list: &QueryNotes, mut notes: usize, diffs: &[Arc<QueryNote>]) -> 
 pub(super) struct Scanned {
     pub notes: QueryNotes,
     /// The file that each note was read from; `None` for a loaded text.
-    stamps: Arc<Vec<Option<Stamp>>>,
+    stamps: Arc<Vec<Option<FileStamp>>>,
 }
 
 impl Scanned {
@@ -170,22 +186,26 @@ impl Scanned {
     }
 
     /// The note of `path` when its file is as this scan read it.
-    fn kept(&self, root: &Path, path: &str) -> Option<(Arc<QueryNote>, Option<Stamp>)> {
+    fn kept(&self, root: &Path, path: &str) -> Option<(Arc<QueryNote>, Option<FileStamp>)> {
         let at = self.find(path)?;
         let was = self.stamps[at]?;
-        let now = Stamp::of(&std::fs::symlink_metadata(root.join(path)).ok()?);
-        (was == now).then(|| (self.notes[at].clone(), Some(was)))
+        (Some(was) == FileStamp::at(root, path)).then(|| (self.notes[at].clone(), Some(was)))
     }
 }
 
-fn read_note(root: &Path, path: &str) -> Option<(Arc<QueryNote>, Option<Stamp>)> {
+/// The first `NOTE_BYTES` of a note and what its file was then.
+pub(crate) fn read_stamped(root: &Path, path: &str) -> Option<(String, FileStamp)> {
     let file = rnote_client::safe_fs::open_in_vault(root, path).ok()?;
     // Taken before the read, so a write during it is seen by the next scan.
-    let stamp = Stamp::of(&file.metadata().ok()?);
+    let stamp = FileStamp::of(&file.metadata().ok()?);
     let mut text = Vec::new();
     file.take(NOTE_BYTES).read_to_end(&mut text).ok()?;
-    let note = QueryNote::read(path, &String::from_utf8_lossy(&text));
-    Some((Arc::new(note), Some(stamp)))
+    Some((String::from_utf8_lossy(&text).into_owned(), stamp))
+}
+
+fn read_note(root: &Path, path: &str) -> Option<(Arc<QueryNote>, Option<FileStamp>)> {
+    let (text, stamp) = read_stamped(root, path)?;
+    Some((Arc::new(QueryNote::read(path, &text)), Some(stamp)))
 }
 
 impl Workspace {
@@ -300,8 +320,40 @@ impl Workspace {
                 this.set_query_base(scan);
                 this.overlay_open_editors(cx);
                 this.redraw_query_blocks(cx);
+                this.drop_unused_notes(cx);
             })
             .ok();
+        }));
+    }
+
+    /// Forgets the notes of a large vault once no table on screen read them for a while.
+    fn drop_unused_notes(&mut self, cx: &mut Context<Self>) {
+        if self.query.listed <= SLOW_SCAN {
+            return;
+        }
+        self.query.unused = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(KEEP_NOTES).await;
+                let asks = this.update(cx, |this, cx| {
+                    this.query.asked.yes.set(false);
+                    this.redraw_query_blocks(cx);
+                });
+                if asks.is_err() {
+                    return;
+                }
+                cx.background_executor().timer(DRAW_TIME).await;
+                let done = this.update(cx, |this, _| {
+                    let q = &mut this.query;
+                    let unused = !q.asked.yes.get() && q.scan.is_none();
+                    if unused {
+                        q.reset();
+                    }
+                    unused
+                });
+                if done.unwrap_or(true) {
+                    return;
+                }
+            }
         }));
     }
 

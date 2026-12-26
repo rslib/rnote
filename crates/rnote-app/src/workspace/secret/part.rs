@@ -127,8 +127,10 @@ impl Workspace {
                         match main {
                             Some(Ok(main)) => w.vault.update(cx, |v, cx| v.typed_main(&main, cx)),
                             Some(Err(rnote_seal::Error::WrongPassphrase)) => {
-                                w.secrets.offer =
-                                    w.secrets.part.as_ref().map(|p| p.note.view.entity_id());
+                                if let Some(part) = &w.secrets.part {
+                                    let id = part.note.view.entity_id();
+                                    w.secrets.offer_move(id, &password);
+                                }
                             }
                             _ => {}
                         }

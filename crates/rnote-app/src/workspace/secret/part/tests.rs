@@ -858,7 +858,26 @@ fn a_part_in_a_plain_note_can_resume_an_interrupted_password_change(cx: &mut Tes
     ask(&d, &parent, 0, cx);
     keys(&d, "first", "enter", cx);
     live(&d, cx);
-    assert!(d.ws.read_with(cx, |w, _| w.secrets.offer.is_some()));
+    let offered =
+        |d: &Dir, cx: &mut TestAppContext| d.ws.read_with(cx, |w, _| w.secrets.offer.is_some());
+    assert!(offered(&d, cx));
+    let reopen = |cx: &mut TestAppContext| {
+        d.ws.update(cx, |w, cx| w.close_part(cx));
+        draw(d.w, cx);
+        ask(&d, &parent, 0, cx);
+        keys(&d, "first", "enter", cx);
+        live(&d, cx);
+    };
+    crate::workspace::wiring_tests::press(
+        "dismiss",
+        &mut gpui_kit::VisualTestContext::from_window(d.w.into(), cx),
+    );
+    reopen(cx);
+    assert!(!offered(&d, cx), "the user dismissed it");
+    d.ws.update(cx, |w, cx| w.lock_windows(cx));
+    draw(d.w, cx);
+    reopen(cx);
+    assert!(offered(&d, cx), "a lock asks again");
     crate::workspace::wiring_tests::press(
         "move-all",
         &mut gpui_kit::VisualTestContext::from_window(d.w.into(), cx),

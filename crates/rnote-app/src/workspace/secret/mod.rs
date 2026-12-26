@@ -25,6 +25,8 @@ pub(super) struct Keys {
     pub(super) card: Option<rnote_core::Hash>,
     restore: Option<(EdKey, SharedString)>,
     offer: Option<EntityId>,
+    /// The passwords whose offer the user dismissed, until a lock.
+    kept: Vec<SecretString>,
     rotation: Option<page::Rotation>,
     panel: Option<EdKey>,
     form: Option<page::Form>,
@@ -57,6 +59,12 @@ pub(crate) struct Session {
 }
 
 impl Keys {
+    /// Offers to move all that `password` opens, unless the user dismissed that before.
+    fn offer_move(&mut self, id: EntityId, password: &SecretString) {
+        let is_kept = |kept: &SecretString| kept.expose_secret() == password.expose_secret();
+        self.offer = (!self.kept.iter().any(is_kept)).then_some(id);
+    }
+
     fn offered(&self) -> Option<(&EdKey, &Open)> {
         let id = self.offer?;
         self.part
@@ -188,6 +196,7 @@ impl Workspace {
         self.drop_peek(cx);
         self.highlights.clear();
         self.secrets.offer = None;
+        self.secrets.kept.clear();
         self.secrets.rotation = None;
         self.secrets.panel = None;
         self.secrets.form = None;
@@ -479,7 +488,7 @@ impl Workspace {
                     }
                 });
                 if matches!(verified, Some(Err(rnote_seal::Error::WrongPassphrase))) {
-                    w.secrets.offer = Some(view.entity_id());
+                    w.secrets.offer_move(view.entity_id(), &password);
                 }
                 w.secrets.open.insert(
                     key.clone(),
