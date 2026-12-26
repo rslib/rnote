@@ -3,14 +3,15 @@
 //! `.rnote-tmp-*` files. Only the matching record can retire a staged file.
 
 use std::collections::BTreeSet;
+use std::io::{self, ErrorKind};
 
 use rnote_core::Hash;
 
-use crate::Result;
 use crate::fsutil;
 use crate::history::{Kind, Record, State};
 use crate::vault;
 use crate::write::Vault;
+use crate::{Error, Result};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Recovered {
@@ -42,38 +43,56 @@ pub(crate) enum Outcome {
     Abort,
 }
 
+fn blocked(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR))
+        || (e.raw_os_error().is_none() && e.kind() == ErrorKind::InvalidInput)
+}
+
 impl Vault {
-    fn at(&self, rel: &str) -> At {
-        match self.exists_exact(rel) {
-            Ok(false) => At::Gone,
-            Ok(true) => match self.read_exact(rel) {
-                Ok(Some(d)) => At::Text(d.hash),
-                _ => At::Unknown,
-            },
-            Err(_) => At::Unknown,
+    fn at(&self, rel: &str) -> Result<At> {
+        match self.read_exact(rel) {
+            Ok(Some(d)) => Ok(At::Text(d.hash)),
+            Ok(None) => Ok(At::Gone),
+            Err(Error::Io(e)) if blocked(&e) => Ok(At::Unknown),
+            Err(e) => Err(e),
         }
+    }
+
+    pub(crate) fn recovery_hash(&self, rel: &str) -> Result<Option<Hash>> {
+        Ok(match self.at(rel)? {
+            At::Text(h) => Some(h),
+            At::Gone | At::Unknown => None,
+        })
     }
 
     // A seal must commit its purge before it can retire the displaced clear text.
     pub(crate) fn settle(&self, r: &mut Record, sealing: bool) -> Result<Outcome> {
         let relocated = self.relocate_stage(r);
-        let at = self.at(&r.path);
+        let at = self.at(&r.path)?;
         let new = r.new.map(At::Text);
         let parent = r.parent.map(At::Text);
-        let dst = r.path2.as_deref().map_or(At::Gone, |p| self.at(p));
-        let held = r.tmp.as_deref().map_or(At::Gone, |p| self.at(p));
+        let dst = r.path2.as_deref().map_or(Ok(At::Gone), |p| self.at(p))?;
+        let held = r.tmp.as_deref().map_or(Ok(At::Gone), |p| self.at(p))?;
         if let Some(tmp) = &r.tmp
-            && held != At::Gone
+            && let At::Text(hash) = held
         {
             self.full(&r.path)?;
             let staged = self.full_any(tmp)?;
-            let stored = || matches!(held, At::Text(h) if self.store.get(&h).is_ok());
+            let stored = || match self.store.get(&hash) {
+                Ok(_) => Ok(true),
+                Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::InvalidData) => {
+                    Ok(false)
+                }
+                Err(e) => Err(e),
+            };
             let waiting = if r.kind == Kind::Write && at == At::Gone {
                 let tmp = staged.with_file_name(format!("{}{}", vault::TMP_PREFIX, r.id));
                 let ready = tmp.with_added_extension("ready");
                 if ready.try_exists()? {
+                    #[cfg(test)]
+                    crate::write_tests::step()?;
                     let to = self.place_staged(&ready, &r.path, 1, None)?;
-                    if sealing && Some(self.at(&to)) == new {
+                    if sealing && Some(self.at(&to)?) == new {
                         r.path = to;
                     }
                 }
@@ -99,18 +118,18 @@ impl Vault {
                 Kind::Write if Some(held) == parent || Some(held) == new => {
                     if Some(at) == new
                         || Some(at) == parent
-                        || ((Some(held) == parent || at == At::Gone) && stored())
+                        || ((Some(held) == parent || at == At::Gone) && stored()?)
                     {
                         retire()?;
                     } else {
                         self.place_staged(&staged, &r.path, 1, None)?;
                     }
                 }
-                Kind::Delete if Some(held) == parent && (at == At::Gone || stored()) => {
+                Kind::Delete if Some(held) == parent && (at == At::Gone || stored()?) => {
                     fsutil::remove_synced(&staged)?;
                     return Ok(Outcome::Done);
                 }
-                Kind::Move if held == dst && matches!(held, At::Text(_)) => {
+                Kind::Move if held == dst => {
                     retire()?;
                     return Ok(Outcome::Done);
                 }
@@ -132,7 +151,12 @@ impl Vault {
                                 retire()?;
                                 return Ok(Outcome::Done);
                             }
-                            Err(_) => {}
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    ErrorKind::AlreadyExists | ErrorKind::NotFound
+                                ) => {}
+                            Err(e) => return Err(e.into()),
                         }
                     }
                     let to = self.restore_staged(&staged, &r.path)?;
@@ -170,17 +194,58 @@ impl Vault {
     /// before its own fsync of the file or the folder.
     fn make_durable(&self, r: &Record) -> Result<()> {
         for p in std::iter::once(&r.path).chain(r.path2.iter()) {
-            let full = self.full_any(p)?;
-            if let Ok(f) = std::fs::File::open(&full) {
-                f.sync_all()?;
+            let full = self.full(p)?;
+            match fsutil::open_in_vault(&self.root, p) {
+                Ok(f) => f.sync_all()?,
+                Err(e) if e.kind() == ErrorKind::NotFound || blocked(&e) => {}
+                Err(e) => return Err(e.into()),
             }
-            if let Some(dir) = full.parent()
-                && dir.is_dir()
-            {
-                fsutil::sync_dir(dir)?;
+            if let Some(dir) = full.parent() {
+                crate::write::seal::sync_kept_dir(dir)?;
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn recover_record(&self, r: &mut Record) -> Result<Outcome> {
+        let outcome = self
+            .settle(r, false)
+            .and_then(|outcome| {
+                if matches!(outcome, Outcome::Done) {
+                    self.make_durable(r)?;
+                }
+                for p in std::iter::once(&r.path).chain(r.path2.iter()) {
+                    if vault::join(&self.root, p).is_some() && !vault::is_ignored(p) {
+                        self.reindex(p)?;
+                    }
+                }
+                Ok(outcome)
+            })
+            .or_else(|e| match e {
+                Error::Io(_) => Err(e),
+                _ => {
+                    eprintln!("rnote-engine: keeping change {}: {e}", r.id);
+                    Ok(Outcome::Keep)
+                }
+            })?;
+        match outcome {
+            Outcome::Done => self.history.set_state(r.id, State::Done)?,
+            Outcome::Drop => self.history.drop_record(r.id)?,
+            Outcome::Keep => {
+                // Save the third text, so the owner can restore any side.
+                match self.read_exact(&r.path) {
+                    Ok(Some(d)) => {
+                        self.snap(&d.bytes)?;
+                    }
+                    Ok(None) => {}
+                    Err(Error::Io(e)) if blocked(&e) => {}
+                    Err(e) => return Err(e),
+                }
+                self.history.set_state(r.id, State::Kept)?;
+            }
+            Outcome::Abort => self.history.set_state(r.id, State::Aborted)?,
+        }
+        Ok(outcome)
     }
 
     /// Runs once at start, before the file watch is handled and before the start passes.
@@ -189,6 +254,7 @@ impl Vault {
         let _w = self.lock();
         let mut rep = Recovered::default();
         let mut claimed = BTreeSet::new();
+        let mut pending_group = false;
         for mut r in self.history.pending()? {
             claimed.insert(format!("{}{}", vault::MOVE_PREFIX, r.id));
             if let Some(tmp) = &r.tmp {
@@ -198,56 +264,35 @@ impl Vault {
                     claimed.insert(format!("{name}.ready"));
                 }
             }
-            if self.awaiting_purge(&r) {
+            let outcome = if self.awaiting_purge(&r) {
+                None
+            } else {
+                match self.recover_record(&mut r) {
+                    Err(Error::Io(e)) => {
+                        eprintln!("rnote-engine: retry change {}: {e}", r.id);
+                        None
+                    }
+                    result => Some(result?),
+                }
+            };
+            let Some(outcome) = outcome else {
+                pending_group |= r.group.is_some();
                 claimed.insert(format!("{}{}", vault::TMP_PREFIX, r.id));
                 claimed.insert(format!("{}{}.ready", vault::TMP_PREFIX, r.id));
                 continue;
-            }
-            let outcome = self
-                .settle(&mut r, false)
-                .and_then(|outcome| {
-                    if matches!(outcome, Outcome::Done) {
-                        self.make_durable(&r)?;
-                    }
-                    for p in std::iter::once(&r.path).chain(r.path2.iter()) {
-                        if vault::join(&self.root, p).is_some() && !vault::is_ignored(p) {
-                            self.reindex(p)?;
-                        }
-                    }
-                    Ok(outcome)
-                })
-                .unwrap_or_else(|e| {
-                    eprintln!("rnote-engine: keeping change {}: {e}", r.id);
-                    Outcome::Keep
-                });
+            };
             match outcome {
-                Outcome::Done => {
-                    self.history.set_state(r.id, State::Done)?;
-                    rep.done.push(r.id);
-                }
-                Outcome::Drop => {
-                    self.history.drop_record(r.id)?;
-                    rep.dropped.push(r.id);
-                }
-                Outcome::Keep => {
-                    // Save the third text, so the owner can restore any side.
-                    if let Ok(Some(d)) = self.read_exact(&r.path)
-                        && let Err(e) = self.snap(&d.bytes)
-                    {
-                        eprintln!("rnote-engine: snapshot of {}: {e}", r.path);
-                    }
-                    self.history.set_state(r.id, State::Kept)?;
-                    rep.kept.push(r.id);
-                }
-                Outcome::Abort => {
-                    self.history.set_state(r.id, State::Aborted)?;
-                    rep.aborted.push(r.id);
-                }
+                Outcome::Done => rep.done.push(r.id),
+                Outcome::Drop => rep.dropped.push(r.id),
+                Outcome::Keep => rep.kept.push(r.id),
+                Outcome::Abort => rep.aborted.push(r.id),
             }
         }
-        let replay = self.recover_renames()?;
-        rep.relinked = replay.relinked;
-        rep.rename_missing = replay.missing;
+        if !pending_group {
+            let replay = self.recover_renames()?;
+            rep.relinked = replay.relinked;
+            rep.rename_missing = replay.missing;
+        }
         let sealing = self.purge_pending();
         for t in vault::named_files(&self.root, |n| {
             !claimed.contains(n)
@@ -258,7 +303,7 @@ impl Vault {
             if name.starts_with(vault::TMP_PREFIX) {
                 match fsutil::remove_synced(&t) {
                     Ok(()) => rep.temp_removed += 1,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) if e.kind() == ErrorKind::NotFound => {}
                     Err(e) => eprintln!("rnote-engine: cannot clean {}: {e}", t.display()),
                 }
             } else if let Ok(rel) = t.strip_prefix(&self.root) {

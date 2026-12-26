@@ -292,7 +292,8 @@ impl Vault {
                 }
                 Ok(m) if !m.is_dir() => return Err(Error::Bad(format!("{rel}: {f} is a file"))),
                 Ok(_) => {}
-                Err(_) => break,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                Err(e) => return Err(e.into()),
             }
         }
         Ok(p)
@@ -483,7 +484,7 @@ impl Vault {
             match fsutil::rename_synced(staged, &self.full(&to)?, true) {
                 Ok(()) => return Ok(to),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-                    if replay.is_some() && self.hash_exact(&to)? == replay {
+                    if replay.is_some() && self.recovery_hash(&to)? == replay {
                         fsutil::remove_synced(staged)?;
                         return Ok(to);
                     }

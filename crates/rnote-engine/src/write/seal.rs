@@ -17,10 +17,18 @@ fn is_armor(bytes: &[u8]) -> bool {
 }
 
 /// Syncs a folder that another program may have removed.
-fn sync_kept_dir(dir: &Path) -> io::Result<()> {
+pub(crate) fn sync_kept_dir(dir: &Path) -> io::Result<()> {
     match sync_dir(dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         r => r,
+    }
+}
+
+fn regular(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(m) => Ok(m.is_file()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
     }
 }
 
@@ -46,12 +54,8 @@ impl Vault {
         if self.hash_exact(path)? != Some(base) || self.clash(&target, None)?.is_some() {
             return Err(conflict(path, "note changed or target exists"));
         }
-        let sealed = if armor.len() as u64 > LARGE_FILE {
-            self.keep(armor.as_bytes())?
-        } else {
-            rnote_core::hash(armor.as_bytes())
-        };
-        let job = self.begin_seal(vec![path.to_owned()], Some(Swap { base, sealed }), None)?;
+        let sealed = self.keep(armor.as_bytes())?;
+        let mut job = self.begin_seal(vec![path.to_owned()], Some(Swap { base, sealed }), None)?;
         let dir = parent(&source);
         let [tmp, moved] = seal_names(sealed).map(|name| dir.join(name));
         let result = (|| -> Result<()> {
@@ -79,11 +83,11 @@ impl Vault {
             step()?;
             Ok(())
         })();
-        if let Err(error) = self.finish_seal(&job, result.is_ok(), false) {
-            if moved.try_exists()? && !source.try_exists()? {
-                self.finish_seal(&job, false, false)?;
+        if let Err(error) = self.finish_seal(&mut job, result.is_ok(), false) {
+            if regular(&moved)? && !regular(&source)? {
+                self.finish_seal(&mut job, false, false)?;
             } else if self.data.join("purging.json").try_exists()?
-                && !moved.try_exists()?
+                && !regular(&moved)?
                 && self.hash_exact(&target)? == Some(sealed)
             {
                 return Ok((sealed, true));
@@ -91,7 +95,7 @@ impl Vault {
             return Err(error);
         }
         if let Err(error) = result
-            && (source.try_exists()? || self.hash_exact(&target)? != Some(sealed))
+            && (regular(&source)? || self.hash_exact(&target)? != Some(sealed))
         {
             return Err(error);
         }
@@ -166,8 +170,8 @@ impl Vault {
             }
         }
         if !paths.is_empty() {
-            let job = self.begin_seal(paths, None, None)?;
-            self.finish_seal(&job, true, false)?;
+            let mut job = self.begin_seal(paths, None, None)?;
+            self.finish_seal(&mut job, true, false)?;
         }
         Ok(kept)
     }
@@ -179,6 +183,11 @@ impl Vault {
         part: Option<Swap>,
     ) -> Result<Job> {
         self.resume_seal()?;
+        for mut r in self.history.pending()? {
+            if paths.contains(&r.path) || r.path2.as_ref().is_some_and(|p| paths.contains(p)) {
+                self.recover_record(&mut r)?;
+            }
+        }
         let mut job = Job {
             paths,
             swap,
@@ -205,15 +214,24 @@ impl Vault {
                 }
             }
         }
+        self.save_seal(&job, false)?;
+        self.purge_later();
+        step()?;
+        Ok(job)
+    }
+
+    fn save_seal(&self, job: &Job, purging: bool) -> Result<()> {
         let tmp = self.data.join("sealing.tmp");
         if tmp.try_exists()? {
             fs::remove_file(&tmp)?;
         }
-        fsutil::write_new(&tmp, &serde_json::to_vec(&job).map_err(io::Error::other)?)?;
-        fsutil::rename_synced(&tmp, &self.data.join("sealing.json"), false)?;
-        self.purge_later();
-        step()?;
-        Ok(job)
+        fsutil::write_new(&tmp, &serde_json::to_vec(job).map_err(io::Error::other)?)?;
+        let marker = if purging {
+            "purging.json"
+        } else {
+            "sealing.json"
+        };
+        Ok(fsutil::rename_synced(&tmp, &self.data.join(marker), false)?)
     }
 
     /// Collects the records and texts of `path`, through its renames, back to its creation.
@@ -303,8 +321,9 @@ impl Vault {
         };
         if let Some(path) = self.moved_seal(&job) {
             job.paths.insert(0, path);
+            self.save_seal(&job, self.data.join("purging.json").try_exists()?)?;
         }
-        self.finish_seal(&job, true, true)?;
+        self.finish_seal(&mut job, true, true)?;
         Ok(job.part.map(|part| (job.paths[0].clone(), part.sealed)))
     }
 
@@ -320,7 +339,7 @@ impl Vault {
             && let Some(p) = names
                 .iter()
                 .map(|n| full.with_file_name(n))
-                .find(|p| p.exists())
+                .find(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_file()))
         {
             return Some(p.strip_prefix(&self.root).ok()?.to_owned());
         }
@@ -358,7 +377,7 @@ impl Vault {
     #[cfg(test)]
     pub(crate) fn finish_live(&self) -> Result<()> {
         let job = fs::read(self.data.join("sealing.json"))?;
-        self.finish_seal(&serde_json::from_slice(&job).unwrap(), true, false)
+        self.finish_seal(&mut serde_json::from_slice(&job).unwrap(), true, false)
     }
 
     /// Finishes a purge that failed. After a write it tries at most once a minute.
@@ -401,43 +420,52 @@ impl Vault {
         self.purge_at.store(at, Ordering::Relaxed);
     }
 
+    fn seal_path(&self, path: &str) -> Result<Option<PathBuf>> {
+        match self.full(path) {
+            Ok(p) => Ok(Some(p)),
+            Err(Error::Denied(_) | Error::Bad(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
     fn finish_note(&self, job: &Job, commit: bool, replay: bool) -> Result<bool> {
         let committed = self.data.join("purging.json");
         let pending = self.data.join("sealing.json");
         let purging = committed.try_exists()?;
-        // A link or a file stands where the folder was, and no file of this job is left.
-        let lost = job.swap.is_some() && self.full(&job.paths[0]).is_err();
+        let source = self.seal_path(&job.paths[0])?;
         if !replay && !purging && self.moved_seal(job).is_some() {
             // The folder moved during the lock. The next try looks for the files.
             return Err(conflict(&job.paths[0], "folder moved while locking"));
         }
-        if lost && !purging {
+        let Some(source) = source else {
+            if purging {
+                if let Some(swap) = &job.swap {
+                    self.keep_displaced_seal(&format!("{}.enc", job.paths[0]), swap.sealed, job)?;
+                }
+                return Ok(true);
+            }
             self.clear_marker()?;
             if !replay && commit {
                 return Err(conflict(&job.paths[0], "note changed while locking"));
             }
             return Ok(false);
-        }
-        if let (Some(Swap { base, sealed }), [path, ..]) = (&job.swap, &job.paths[..])
-            && !lost
-        {
+        };
+        if let (Some(Swap { base, sealed }), [path, ..]) = (&job.swap, &job.paths[..]) {
             let (base, sealed) = (*base, *sealed);
-            let source = self.full(path)?;
             let dir = parent(&source);
             let target = format!("{path}.enc");
             let dest = self.full(&target)?;
             let [tmp_name, moved_name] = seal_names(sealed);
             let tmp = dir.join(&tmp_name);
-            let moved = dir.join(moved_name);
-            let ours = || {
-                fs::symlink_metadata(&tmp).is_ok_and(|m| fsutil::same_file(&m, &dest))
-                    || open_in_vault(dir, &tmp_name)
-                        .and_then(|f| rnote_core::hash_reader(f, &mut [0; 8192]))
-                        .is_ok_and(|h| h == sealed)
+            let moved = dir.join(&moved_name);
+            let ours = || -> io::Result<bool> {
+                Ok(fsutil::same_file(&fs::symlink_metadata(&tmp)?, &dest)
+                    || rnote_core::hash_reader(open_in_vault(dir, &tmp_name)?, &mut [0; 8192])?
+                        == sealed)
             };
             let retire_tmp = || -> Result<()> {
-                if tmp.try_exists()? {
-                    if ours() {
+                if regular(&tmp)? {
+                    if ours()? {
                         fs::remove_file(&tmp)?;
                     } else {
                         self.restore_staged(&tmp, &target)?;
@@ -445,16 +473,15 @@ impl Vault {
                 }
                 Ok(())
             };
-            let staged = moved.try_exists()?;
-            let here = source.try_exists()?;
-            let locked = self.hash_exact(&target)? == Some(sealed);
-            if purging && !locked {
-                self.recover_large_seal(&target, sealed)?;
-            }
+            let staged = regular(&moved)?;
+            let here = regular(&source)?;
+            let locked = self.recovery_hash(&target)? == Some(sealed);
             // Another program took the clear note away, so only the sealed one is left.
             let gone = !purging && !staged && !here;
             let back = if staged {
-                (!purging && (!commit || !locked)) || rnote_core::hash(&fs::read(&moved)?) != base
+                (!purging && (!commit || !locked))
+                    || rnote_core::hash_reader(open_in_vault(dir, &moved_name)?, &mut [0; 8192])?
+                        != base
             } else {
                 !purging && !(gone && locked)
             };
@@ -467,14 +494,14 @@ impl Vault {
                 // After a crash, another text at the old path can be a different note.
                 if locked
                     && !gone
-                    && (!replay || staged || self.hash_exact(path)? == Some(base))
-                    && (!tmp.try_exists()? || ours())
+                    && (!replay || staged || self.recovery_hash(path)? == Some(base))
+                    && (!regular(&tmp)? || ours()?)
                 {
                     #[cfg(test)]
                     if let Some(action) = crate::write_tests::AFTER_CHECK.take() {
                         action(&dest);
                     }
-                    if tmp.try_exists()? {
+                    if regular(&tmp)? {
                         fs::remove_file(&tmp)?;
                     }
                     if let Err(e) = fsutil::rename_synced(&dest, &tmp, true)
@@ -501,8 +528,13 @@ impl Vault {
                 self.drop_collab(&job.paths);
             }
             step()?;
+            #[cfg(test)]
+            if let Some(action) = crate::write_tests::AFTER_CHECK.take() {
+                action(&dest);
+            }
+            self.observe_locked(&target)?;
+            self.keep_displaced_seal(&target, sealed, job)?;
             if !purging {
-                self.observe_locked(&target)?;
                 fsutil::rename_synced(&pending, &committed, false)?;
             }
             step()?;
@@ -514,17 +546,43 @@ impl Vault {
             retire_tmp()?;
             sync_kept_dir(dir)?;
             step()?;
-            if purging {
-                self.observe_locked(&target)?;
-            }
         }
         Ok(true)
+    }
+
+    fn keep_displaced_seal(&self, path: &str, sealed: Hash, job: &Job) -> Result<()> {
+        if self.recovery_hash(path)? == Some(sealed) {
+            return Ok(());
+        }
+        for name in &job.paths {
+            let name = if job.swap.is_some() {
+                Cow::Owned(format!("{name}.enc"))
+            } else {
+                Cow::Borrowed(name.as_str())
+            };
+            let records = self.history.list(Some(&name), usize::MAX)?;
+            for r in records.iter().filter(|r| r.id > job.last) {
+                if r.state == State::Kept && r.new == Some(sealed) {
+                    return self.history.publish();
+                }
+                if job.part.is_some()
+                    && r.state == State::Done
+                    && r.kind == Kind::Write
+                    && r.parent == Some(sealed)
+                    && !job.refers_to_clear_text(r)
+                {
+                    return Ok(());
+                }
+            }
+        }
+        self.recover_large_seal(path, sealed)?;
+        self.history.keep_sealed(path, sealed)
     }
 
     fn recover_large_seal(&self, path: &str, sealed: Hash) -> Result<()> {
         let bytes = self.store.get(&sealed)?;
         if bytes.len() > SNAPSHOT_LIMIT {
-            let path = if parent(&self.full(path)?).is_dir() {
+            let path = if self.seal_path(path)?.is_some_and(|p| parent(&p).is_dir()) {
                 path
             } else {
                 name_of(path)
@@ -541,17 +599,16 @@ impl Vault {
         Ok(())
     }
 
-    fn finish_part(&self, job: &Job, part: &Swap, ids: &mut Vec<i64>) -> Result<bool> {
-        let original = &job.paths[0];
+    fn finish_part(&self, job: &mut Job, part: Swap) -> Result<bool> {
+        let original = job.paths.last().unwrap();
         let records = self.history.list(Some(original), usize::MAX)?;
         let mut record = records
-            .iter()
+            .into_iter()
             .filter(|r| r.id > job.last)
             .min_by_key(|r| r.id)
             .filter(|r| {
                 r.kind == Kind::Write && r.parent == Some(part.base) && r.new == Some(part.sealed)
-            })
-            .cloned();
+            });
         let committed = self.data.join("purging.json");
         let purging = committed.try_exists()?;
         if let Some(r) = &mut record {
@@ -569,26 +626,28 @@ impl Vault {
                     }
                 }
             }
-            ids.push(r.id);
         } else if !purging {
             return Ok(false);
         }
-        let path = record.as_ref().map_or(original, |r| &r.path);
-        if self.hash_exact(path)? != Some(part.sealed)
-            && !records
-                .iter()
-                .any(|r| r.id > job.last && r.state == State::Kept && r.new == Some(part.sealed))
+        if let Some(r) = &record
+            && r.path != *original
+            && r.path != job.paths[0]
         {
-            self.recover_large_seal(path, part.sealed)?;
-            self.history.keep_sealed(path, part.sealed)?;
+            // The stage is the only way to find the folder until this marker is durable.
+            job.paths.insert(0, r.path.clone());
+            self.save_seal(job, purging)?;
         }
+        let path = &job.paths[0];
+        self.keep_displaced_seal(path, part.sealed, job)?;
         if !purging {
-            sync_kept_dir(parent(&self.full(path)?))?;
+            if let Some(full) = self.seal_path(path)? {
+                sync_kept_dir(parent(&full))?;
+            }
             fsutil::rename_synced(&self.data.join("sealing.json"), &committed, false)?;
         }
         if let Some(tmp) = record.and_then(|r| r.tmp)
             && self
-                .hash_exact(&tmp)?
+                .recovery_hash(&tmp)?
                 .is_some_and(|h| h == part.base || h == part.sealed)
         {
             fsutil::remove_synced(&self.full_any(&tmp)?)?;
@@ -596,13 +655,13 @@ impl Vault {
         Ok(true)
     }
 
-    fn finish_seal(&self, job: &Job, commit: bool, replay: bool) -> Result<()> {
+    fn finish_seal(&self, job: &mut Job, commit: bool, replay: bool) -> Result<()> {
         if job.swap.is_some() && !self.finish_note(job, commit, replay)? {
             return Ok(());
         }
         let mut ids = job.ids.clone();
-        if let Some(part) = &job.part
-            && !self.finish_part(job, part, &mut ids)?
+        if let Some(part) = job.part
+            && !self.finish_part(job, part)?
         {
             return self.clear_marker();
         }
@@ -613,13 +672,19 @@ impl Vault {
             self.drop_collab(&job.paths);
         }
         step()?;
-        for path in job.paths.iter().filter(|_| job.swap.is_some()) {
+        for path in job
+            .paths
+            .iter()
+            .filter(|_| job.swap.is_some() || job.part.is_some())
+        {
             // Before a second try, the file watch can record what came after the clear text.
             let next = self.history.list(Some(path), usize::MAX)?;
-            let next = next
-                .into_iter()
-                .filter(|r| r.id > job.last)
-                .min_by_key(|r| r.id);
+            let next = next.into_iter().filter(|r| r.id > job.last);
+            if job.part.is_some() {
+                ids.extend(next.filter(|r| job.refers_to_clear_text(r)).map(|r| r.id));
+                continue;
+            }
+            let next = next.min_by_key(|r| r.id);
             ids.extend(
                 next.filter(|r| r.kind != Kind::Move)
                     .filter(|r| r.parent.is_some_and(|h| job.hashes.contains(&h)))
@@ -686,8 +751,8 @@ impl Vault {
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Job {
+    /// For a lock, the current path comes first and the original path comes last.
     paths: Vec<String>,
-    /// Set when a clear note becomes a sealed one. `paths` starts with where it is now.
     swap: Option<Swap>,
     part: Option<Swap>,
     /// The newest history record when the job began.
@@ -696,7 +761,16 @@ struct Job {
     hashes: Vec<Hash>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize)]
+impl Job {
+    fn refers_to_clear_text(&self, r: &Record) -> bool {
+        r.parent
+            .iter()
+            .chain(&r.new)
+            .any(|h| self.hashes.contains(h))
+    }
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 struct Swap {
     base: Hash,
     sealed: Hash,

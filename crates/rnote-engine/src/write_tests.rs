@@ -429,6 +429,54 @@ fn an_interrupted_large_part_has_a_readable_copy_after_an_outside_delete() {
 }
 
 #[test]
+fn a_lock_keeps_the_armor_when_sync_wins_before_observation() {
+    for delete in [false, true] {
+        for crash in [false, true] {
+            let t = T::new(&[("a.md", "clear"), ("b.md", "other")]);
+            AFTER_CHECK.set(Some(if delete {
+                |path| fs::remove_file(path).unwrap()
+            } else {
+                sync_note
+            }));
+            if crash {
+                crash_at(&t, 8);
+                assert!(t._dir.path().join("data/purging.json").exists());
+            } else {
+                t.v.seal_note("a.md", t.h("a.md"), ARMOR, &Who::app())
+                    .unwrap();
+            }
+            let t = t.reopen();
+            t.v.recover().unwrap();
+            assert!(!t.v.purge_pending());
+            assert!(!t.v.store.has(&hash(b"clear")));
+            assert_eq!(t.path("a.md.enc").exists(), !delete);
+            if !delete {
+                assert_eq!(t.text("a.md.enc"), "synced");
+            }
+            let sealed = hash(ARMOR.as_bytes());
+            let records = t.v.history(Some("a.md.enc"), 10, &Who::app()).unwrap();
+            assert_eq!(
+                records
+                    .iter()
+                    .filter(|r| r.state == State::Kept
+                        && r.new == Some(sealed)
+                        && r.parent.is_none())
+                    .count(),
+                1
+            );
+            assert_eq!(
+                t.v.snapshot(&sealed.to_string(), &Who::app())
+                    .unwrap()
+                    .as_deref(),
+                Some(ARMOR)
+            );
+            t.v.seal_note("b.md", t.h("b.md"), ARMOR, &Who::app())
+                .unwrap();
+        }
+    }
+}
+
+#[test]
 fn an_interrupted_large_lock_keeps_the_armor_after_a_late_delete() {
     let t = T::new(&[("a.md", "clear")]);
     let armor = ARMOR.replacen(
@@ -634,11 +682,39 @@ fn an_interrupted_purge_owns_its_stage_until_it_can_retry() {
     t.v.recover().unwrap();
     assert_eq!(t.v.history.pending().unwrap().len(), 1);
     assert!(t.v.purge_pending());
+    t.v.observe("a.md").unwrap();
     t.v.recover().unwrap();
     assert!(!t.v.purge_pending());
     assert!(!t.v.store.has(&hash(b"private")));
     assert_eq!(t.text("a.md"), "outside");
     assert_eq!(fs::read_dir(&t.v.root).unwrap().count(), 1);
+}
+
+#[test]
+fn a_lock_settles_a_pending_plain_save_before_purging_its_history() {
+    for part in [false, true] {
+        let t = T::new(&[("a.md", "first")]);
+        AFTER_STAGE.set(Some(|_| panic!("simulated crash")));
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            t.v.write("a.md", t.h("a.md"), b"private", &Who::app())
+        }));
+        assert!(crash.is_err());
+        assert_eq!(t.text("a.md"), "private");
+        let base = t.h("a.md");
+        if part {
+            let note = format!("```secret\n{ARMOR}```");
+            t.v.seal_part("a.md", base, &note, &Who::app()).unwrap();
+            t.v.retry_purge(true);
+            assert_eq!(t.text("a.md"), note);
+        } else {
+            t.v.seal_note("a.md", base, ARMOR, &Who::app()).unwrap();
+            assert_eq!(t.text("a.md.enc"), ARMOR);
+        }
+        assert!(t.v.history.pending().unwrap().is_empty());
+        assert!(!t.v.store.has(&hash(b"first")));
+        assert!(!t.v.store.has(&base));
+        assert_eq!(fs::read_dir(&t.v.root).unwrap().count(), 1);
+    }
 }
 
 #[test]
@@ -1026,6 +1102,58 @@ fn a_part_in_a_renamed_folder_never_exposes_its_old_clear_text() {
     assert_eq!(t.text("new/a.md"), note);
     assert_eq!(fs::read_dir(t.path("new")).unwrap().count(), 1);
     assert!(!t.v.store.has(&base));
+}
+
+#[test]
+fn a_part_purge_retry_keeps_one_record_after_its_folder_moves() {
+    let t = T::new(&[("old/a.md", "private")]);
+    let note = format!("```secret\n{ARMOR}```");
+    AFTER_STAGE.set(Some(|_| panic!("simulated crash")));
+    let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        t.v.seal_part("old/a.md", t.h("old/a.md"), &note, &Who::app())
+    }));
+    assert!(crash.is_err());
+    fs::rename(t.path("old"), t.path("new")).unwrap();
+    t.put("new/a.md", "outside");
+    STOP_AT.set(3);
+    ERROR_AT_STEP.set(true);
+    let t = t.reopen();
+    ERROR_AT_STEP.set(false);
+    assert!(t.v.purge_pending());
+    assert!(t.records().iter().any(|r| r.state == State::Kept));
+    fs::rename(t.path("new"), t.path("again")).unwrap();
+    let db = stuck_purge(&t);
+    let t = t.reopen();
+    assert!(t.v.purge_pending());
+    db.execute_batch("DROP TRIGGER stuck").unwrap();
+    let t = t.reopen();
+    t.v.recover().unwrap();
+    let records = t.v.history(None, 100, &Who::app()).unwrap();
+    let kept: Vec<_> = records.iter().filter(|r| r.state == State::Kept).collect();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].path, "new/a.md");
+    assert_eq!(kept[0].new, Some(hash(note.as_bytes())));
+    assert!(!t.v.store.has(&hash(b"private")));
+    assert_eq!(t.text("again/a.md"), "outside");
+}
+
+#[test]
+fn an_edit_with_a_sealed_parent_needs_no_recovered_copy() {
+    let t = T::new(&[("a.md", "private")]);
+    let note = format!("{}\n```secret\n{ARMOR}```", "x".repeat(1024 * 1024));
+    let sealed =
+        t.v.seal_part("a.md", t.h("a.md"), &note, &Who::app())
+            .unwrap();
+    t.v.write("a.md", sealed, b"edited", &Who::app()).unwrap();
+    let t = t.reopen();
+    t.v.recover().unwrap();
+    assert_eq!(fs::read_dir(&t.v.root).unwrap().count(), 1);
+    assert_eq!(t.text("a.md"), "edited");
+    let records = t.v.history(Some("a.md"), 100, &Who::app()).unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].parent, Some(sealed));
+    assert_eq!(records[0].state, State::Done);
+    assert!(!t.v.store.has(&hash(b"private")));
 }
 
 #[test]
@@ -1490,6 +1618,83 @@ fn recovery_restores_a_move_when_the_destination_folder_disappears() {
         t.reopen().v.recover().unwrap(),
         crate::recover::Recovered::default()
     );
+}
+
+#[test]
+fn a_link_at_a_deleted_name_does_not_turn_a_finished_delete_into_a_retry() {
+    let t = T::new(&[("a.md", "old")]);
+    let id = t.pending(Kind::Delete, "a.md", None, Some(t.h("a.md")), None);
+    let stage = format!(".rnote-mv-{id}");
+    t.v.history.set_tmp(id, &stage).unwrap();
+    fs::rename(t.path("a.md"), t.path(&stage)).unwrap();
+    std::os::unix::fs::symlink("a.md", t.path("a.md")).unwrap();
+    let t = t.reopen();
+    assert_eq!(t.v.recover().unwrap().done, [id]);
+    assert!(t.path("a.md").is_symlink());
+    assert!(!t.path(&stage).exists());
+}
+
+#[test]
+fn recovery_retries_a_delete_or_rename_after_a_failed_sync() {
+    for rename in [false, true] {
+        let t = T::new(&[("a.md", "old"), ("ref.md", "[[a]]")]);
+        AFTER_STAGE.set(Some(|_| panic!("simulated crash")));
+        let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if rename {
+                t.v.rename("a.md", "b.md", &Who::app()).map(drop)
+            } else {
+                t.v.delete("a.md", None, &Who::app()).map(drop)
+            }
+        }));
+        assert!(crash.is_err());
+        let t = t.reopen();
+        let id = t.v.history.pending().unwrap()[0].id;
+        FAIL_SYNC.set(true);
+        t.v.recover().unwrap();
+        assert_eq!(t.v.history.get(id).unwrap().unwrap().state, State::Pending);
+        assert_eq!(
+            t.v.history.journal_running().unwrap().len(),
+            usize::from(rename)
+        );
+        let t = t.reopen();
+        assert_eq!(t.v.recover().unwrap().done, [id]);
+        assert!(!t.path("a.md").exists());
+        assert!(!t.path("Recovered.md").exists());
+        if rename {
+            assert_eq!(t.text("b.md"), "old");
+            assert_eq!(t.text("ref.md"), "[[b]]");
+            assert!(t.v.history.journal_running().unwrap().is_empty());
+        }
+    }
+}
+
+#[test]
+fn recovery_keeps_the_only_ready_copy_until_the_next_try() {
+    let t = T::new(&[("a.md", "old")]);
+    let new = "x".repeat(crate::vault::LARGE_FILE as usize + 1);
+    NO_EXCHANGE.set(true);
+    AFTER_STAGE.set(Some(|_| AFTER_LINK.set(Some(|| panic!("simulated crash")))));
+    let crash = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        t.v.write("a.md", t.h("a.md"), new.as_bytes(), &Who::app())
+    }));
+    assert!(crash.is_err());
+    fs::remove_file(t.path("a.md")).unwrap();
+    let t = t.reopen();
+    let id = t.v.history.pending().unwrap()[0].id;
+    let ready = format!(".rnote-tmp-{id}.ready");
+    assert!(!t.v.store.has(&hash(new.as_bytes())));
+    assert!(t.path(&ready).exists());
+    STOP_AT.set(1);
+    ERROR_AT_STEP.set(true);
+    t.v.recover().unwrap();
+    ERROR_AT_STEP.set(false);
+    assert!(t.path(&ready).exists());
+    assert_eq!(t.v.history.get(id).unwrap().unwrap().state, State::Pending);
+    let t = t.reopen();
+    t.v.recover().unwrap();
+    assert_eq!(t.h("a (recovered 1).md"), hash(new.as_bytes()));
+    assert_eq!(fs::read_dir(&t.v.root).unwrap().count(), 1);
+    assert!(t.v.history.pending().unwrap().is_empty());
 }
 
 #[test]
@@ -3543,6 +3748,74 @@ fn a_moved_folder_never_blocks_the_next_lock_and_leaves_no_clear_text() {
                 assert!(t.v.index.file("sub/a.md").unwrap().is_none());
                 assert!(t.v.history.list(Some("sub/a.md"), 9).unwrap().is_empty());
             }
+            t.v.seal_note("b.md", t.h("b.md"), ARMOR, &Who::app())
+                .unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_loop_at_the_old_name_cannot_stop_a_committed_lock() {
+    let t = T::new(&[("a.md", "private")]);
+    crash_at(&t, 8);
+    std::os::unix::fs::symlink("a.md", t.path("a.md")).unwrap();
+    let t = t.reopen();
+    assert!(!t.v.purge_pending());
+    assert!(!t.v.store.has(&hash(b"private")));
+    assert_eq!(t.text("a.md.enc"), ARMOR);
+    assert!(t.path("a.md").is_symlink());
+}
+
+#[test]
+fn a_blocked_path_cannot_stop_a_committed_purge_or_redirect_a_copy() {
+    for part in [true, false] {
+        for obstruction in ["link", "directory", "linked parent", "file parent"] {
+            let t = T::new(&[("sub/a.md", "private"), ("b.md", "other")]);
+            let path = if part { "sub/a.md" } else { "sub/a.md.enc" };
+            let large = "x".repeat(1024 * 1024);
+            let sealed = if part {
+                let note = format!("{large}\n```secret\n{ARMOR}```");
+                t.v.seal_part(path, t.h(path), &note, &Who::app()).unwrap()
+            } else {
+                let db = stuck_purge(&t);
+                let armor = ARMOR.replacen('\n', &format!("\n{large}\n"), 1);
+                let (sealed, pending) =
+                    t.v.seal_note("sub/a.md", t.h("sub/a.md"), &armor, &Who::app())
+                        .unwrap();
+                assert!(pending);
+                db.execute_batch("DROP TRIGGER stuck").unwrap();
+                sealed
+            };
+            fs::remove_file(t.path(path)).unwrap();
+            let outside = t._dir.path().join("outside");
+            fs::create_dir(&outside).unwrap();
+            let other = outside.join("a.md");
+            fs::write(&other, "untouched").unwrap();
+            let parent = obstruction.ends_with("parent");
+            if parent {
+                fs::remove_dir(t.path("sub")).unwrap();
+            }
+            match obstruction {
+                "link" => std::os::unix::fs::symlink(&other, t.path(path)).unwrap(),
+                "directory" => fs::create_dir(t.path(path)).unwrap(),
+                "linked parent" => std::os::unix::fs::symlink(&outside, t.path("sub")).unwrap(),
+                _ => t.put("sub", "blocked"),
+            }
+            let t = t.reopen();
+            t.v.recover().unwrap();
+            assert!(!t.v.purge_pending(), "{obstruction}, part {part}");
+            assert!(!t.v.store.has(&hash(b"private")));
+            assert_eq!(fs::read_to_string(other).unwrap(), "untouched");
+            assert_eq!(fs::read_dir(outside).unwrap().count(), 1);
+            let copy = if part {
+                "a (recovered 1).md"
+            } else {
+                "a.md (recovered 1).enc"
+            };
+            assert_eq!(
+                t.h(&format!("{}{copy}", if parent { "" } else { "sub/" })),
+                sealed
+            );
             t.v.seal_note("b.md", t.h("b.md"), ARMOR, &Who::app())
                 .unwrap();
         }
