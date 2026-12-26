@@ -151,6 +151,7 @@ impl Global for Runs {}
 #[derive(Default)]
 struct Run {
     source: RefCell<source::Source>,
+    own_config: Cell<Option<Hash>>,
     reading: Cell<bool>,
     failed: Cell<bool>,
     blocked: Cell<bool>,

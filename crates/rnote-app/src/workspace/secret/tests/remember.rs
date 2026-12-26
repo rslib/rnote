@@ -909,10 +909,27 @@ fn configured_password_card_guards_clicks_and_refusal_waits_for_retry(cx: &mut T
     assert!(asks(cx));
     cx.executor().advance_clock(Duration::from_millis(600));
     press("command-refuse", cx);
+    let original = d.vault.read_with(cx, |v, _| v.config.clone());
+    d.vault.update(cx, |v, cx| {
+        v.set_config(Default::default(), cx);
+        v.set_config(original.clone(), cx);
+    });
     d.read(cx);
     assert!(!asks(cx) && !d.opened(cx));
     press("password-retry", cx);
     assert!(asks(cx));
+    cx.executor().advance_clock(Duration::from_millis(600));
+    press("command-refuse", cx);
+    d.vault.update(cx, |v, cx| {
+        let mut changed = original;
+        if let Some(rnote_core::config::PasswordSource::Vault { args, .. }) = &mut changed.password
+        {
+            args.push("new".into());
+        }
+        v.set_config(changed, cx);
+    });
+    d.read(cx);
+    assert!(asks(cx), "a changed command asks again");
     cx.executor().advance_clock(Duration::from_millis(600));
     press("command-allow", cx);
     d.read(cx);
@@ -968,6 +985,90 @@ fn configured_password_card_guards_clicks_and_refusal_waits_for_retry(cx: &mut T
     unlock(d.win, &d.ws, "first", cx);
     draw(d.win, cx);
     assert!(d.opened(cx));
+}
+
+#[gpui_kit::test]
+fn a_corrected_own_command_runs_on_the_next_open(cx: &mut TestAppContext) {
+    use crate::engine::ScriptFeed;
+    use rnote_client::script::{ScriptEvent, ScriptState};
+    use rnote_core::config::PasswordSource;
+    for source in [
+        PasswordSource::Command {
+            program: "op".into(),
+        },
+        PasswordSource::Text,
+        PasswordSource::Effect,
+        PasswordSource::Vault {
+            program: "/no/such/program".into(),
+            args: vec![],
+        },
+    ] {
+        let d = Desk::new(cx);
+        let load = |version, text: &[u8], failed, cx: &mut TestAppContext| {
+            let mut state = ScriptState {
+                load: version,
+                failed,
+                ..Default::default()
+            };
+            state.configs.global = Some(rnote_core::hash(text));
+            state.manifest.settings.password = Some(source.clone());
+            let event = ScriptEvent::State(Box::new(state));
+            d.ws.update(cx, |w, cx| {
+                w.on_script(ScriptFeed::Event(Box::new(event)), cx)
+            });
+        };
+        let failed = |cx: &TestAppContext| {
+            d.vault
+                .read_with(cx, |v, _| v.remember.source_failure().is_some())
+        };
+        load(1, b"old", false, cx);
+        d.read(cx);
+        assert!(failed(cx));
+        d.vault
+            .update(cx, |v, cx| v.set_config(Default::default(), cx));
+        load(2, b"old", false, cx);
+        assert!(failed(cx));
+        load(2, b"new", true, cx);
+        assert!(failed(cx));
+        load(3, b"new", false, cx);
+        assert_eq!(
+            failed(cx),
+            matches!(source, PasswordSource::Vault { .. }),
+            "{source:?}"
+        );
+        if !matches!(source, PasswordSource::Vault { .. }) {
+            let owner = d.ws.entity_id();
+            d.vault.update(cx, |v, cx| {
+                v.read_source(owner, CommandTrust::default(), None, cx);
+                assert!(v.remember.source_running());
+            });
+            load(4, b"during the run", false, cx);
+            cx.run_until_parked();
+            assert!(!failed(cx), "{source:?}");
+        }
+        d.read(cx);
+        assert!(failed(cx));
+        // A question about a command of the vault still loads the own config.
+        load(5, b"with a question", true, cx);
+        assert_eq!(failed(cx), matches!(source, PasswordSource::Vault { .. }));
+        d.read(cx);
+        assert!(failed(cx));
+        if matches!(source, PasswordSource::Command { .. }) {
+            d.vault.update(cx, |v, cx| {
+                let mut config = v.config.clone();
+                config.password = Some(PasswordSource::Command {
+                    program: "other".into(),
+                });
+                v.set_config(config, cx);
+            });
+            assert!(!failed(cx));
+            d.read(cx);
+            let why = d
+                .vault
+                .read_with(cx, |v, _| v.remember.source_failure().unwrap().0);
+            assert!(why.starts_with("other"), "{why}");
+        }
+    }
 }
 
 #[gpui_kit::test]

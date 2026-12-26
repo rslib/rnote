@@ -87,7 +87,7 @@ impl Workspace {
             return;
         }
         if !yes {
-            v.remember.cancel_read();
+            v.refuse_source();
             cx.refresh_windows();
             return;
         }

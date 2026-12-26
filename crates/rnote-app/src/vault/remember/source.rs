@@ -13,6 +13,7 @@ pub(super) enum Source {
     Running(EntityId, oneshot::Sender<()>),
     Asking(EntityId, CommandAsk, Hash),
     Stopped,
+    Refused(PasswordSource),
     Failed(String, Option<String>, PasswordSource),
 }
 
@@ -53,13 +54,21 @@ impl Remember {
         }
     }
 
-    /// A source that failed stays failed when it comes back, as after a switch of vaults.
+    /// Keep failures and refusals across a switch of vaults.
     pub(crate) fn change_source(&self, new: Option<&PasswordSource>) {
-        let failed = match &*self.run.source.borrow() {
-            Source::Failed(.., of) => new.is_none_or(|new| new == of),
+        let keep = match &*self.run.source.borrow() {
+            Source::Refused(of) | Source::Failed(.., of) => new.is_none_or(|new| new == of),
             _ => false,
         };
-        if !failed {
+        if !keep {
+            self.reset_source();
+        }
+    }
+
+    pub(crate) fn loaded_config(&self, hash: Option<Hash>) {
+        if self.run.own_config.replace(hash) != hash
+            && matches!(&*self.run.source.borrow(), Source::Failed(.., of) if !matches!(of, PasswordSource::Vault { .. }))
+        {
             self.reset_source();
         }
     }
@@ -95,6 +104,16 @@ impl Remember {
 }
 
 impl Vault {
+    pub(crate) fn refuse_source(&self) {
+        self.remember.cancel_read();
+        if let Some(source) = &self.config.password {
+            self.remember
+                .run
+                .source
+                .replace(Source::Refused(source.clone()));
+        }
+    }
+
     pub(crate) fn read_source(
         &mut self,
         owner: EntityId,
@@ -113,6 +132,7 @@ impl Vault {
         };
         let root = PathBuf::from(&self.path);
         let generation = run.generation.get();
+        let own_config = run.own_config.get();
         let (cancel, stop) = oneshot::channel();
         run.source.replace(Source::Running(owner, cancel));
         let job = cx.background_executor().spawn(async move {
@@ -135,6 +155,13 @@ impl Vault {
                     Outcome::Open(main) => {
                         v.use_remembered(main, cx);
                         Source::Stopped
+                    }
+                    // The own config changed during the run, so the next open tries the new one.
+                    Outcome::Failed(_)
+                        if own_config != run.own_config.get()
+                            && !matches!(source, PasswordSource::Vault { .. }) =>
+                    {
+                        Source::Ready
                     }
                     Outcome::Failed(reason) => {
                         let name = super::source_name(&source);

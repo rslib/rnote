@@ -651,6 +651,37 @@ fn two_quick_saves_write_both_texts(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_code_page_lists_each_theme_problem_in_its_file(cx: &mut TestAppContext) {
+    let calls = "  yield* theme({ light: { page: 'bad page', text: 'bad text' } });\n";
+    let (d, view) = code(calls, COLORS, cx);
+    wait(&d, cx, "both problems", |cx| {
+        view.read_with(cx, |v, _| v.facts.theme_problems.len() == 2)
+    });
+    let (said, error) = state(&view, cx);
+    assert!(
+        error && said.contains("bad page") && said.contains("bad text"),
+        "{said}"
+    );
+    assert_eq!(said.matches("Line 4:").count(), 2);
+    click(d.w, "settings-All vaults", cx);
+    assert_eq!(state(&view, cx), ("No problems.".into(), false));
+}
+
+#[gpui_kit::test]
+fn a_click_on_the_second_problem_goes_to_its_line(cx: &mut TestAppContext) {
+    let calls = "  yield* theme({ light: { page: 'bad page' } });\n  yield* theme({ light: { text: 'bad text' } });\n";
+    let (d, view) = code(calls, "", cx);
+    wait(&d, cx, "both problems", |cx| {
+        view.read_with(cx, |v, _| v.facts.theme_problems.len() == 2)
+    });
+    click(d.w, "code-problem-1", cx);
+    let editor = editor(&view, cx);
+    assert_eq!(editor.read_with(cx, |e, _| e.cursor_position().line), 4);
+    let marked = view.read_with(cx, |v, _| v.code_problem_rows());
+    assert_eq!(marked, [3, 4]);
+}
+
+#[gpui_kit::test]
 fn an_error_goes_away_with_its_line(cx: &mut TestAppContext) {
     let (d, view) = code("  yield* theme({ modes: 1 });\n", "", cx);
     wait(&d, cx, "the error", |cx| state(&view, cx).1);

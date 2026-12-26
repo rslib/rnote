@@ -331,8 +331,19 @@ export function slot(name, combine = (all) => all) {
   const title = ensureName("slot", name);
   ensureFn(`slot(${title}) combine`, combine);
   const id = Symbol(title);
+  // A thrown string has no stack, and the load needs the file that made the slot.
+  const origin = new Error();
   const read = (reg) => {
-    if (!reg.all.has(id)) reg.all.set(id, combine([...(reg.slots.get(id) ?? [])]));
+    if (!reg.all.has(id)) {
+      try {
+        reg.all.set(id, combine([...(reg.slots.get(id) ?? [])]));
+      } catch (err) {
+        if (typeof err !== "string") throw err;
+        const error = new Error(err);
+        error.stack = origin.stack;
+        throw error;
+      }
+    }
     return reg.all.get(id);
   };
   made?.push(read);

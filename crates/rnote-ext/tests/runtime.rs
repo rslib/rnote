@@ -434,6 +434,20 @@ export default config(function* () {
         .unwrap();
     assert_eq!(out, CustomBlockOutput::Text("HELLO".into()));
 
+    for ext in ["TS", "MTS", "TSX"] {
+        let name = format!("typed.{ext}");
+        std::fs::copy(&helper_path, dir.path().join(&name)).unwrap();
+        let config = ok_cfg.replace("helper.ts", &name);
+        rt.reload_from_source(&config, Some(dir.path()))
+            .await
+            .unwrap();
+        let out = rt
+            .eval_block("up", "hello", "a.md", Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(out, CustomBlockOutput::Text("HELLO".into()));
+    }
+
     let escape_cfg = r#"
 import { block, config } from "rnote";
 import { secret } from "../escape.ts";
@@ -2383,6 +2397,14 @@ async fn an_error_never_quotes_a_password_of_the_own_scripts() {
         "{said}"
     );
 
+    let upper = ModuleSource {
+        name: "extensions/Secret.TS".into(),
+        ..module(true, "yield* encryption({ password: hunter2 });")
+    };
+    let said = why(&[upper]).await;
+    assert!(!said.contains("hunter2"), "{said}");
+    assert!(said.contains("global:extensions/Secret.TS:3"), "{said}");
+
     // What rnote itself says about a wrong script.
     let own = module(true, "encryption({ password: cmd('op') });");
     let said = why(&[own]).await;
@@ -2409,6 +2431,27 @@ async fn an_error_never_quotes_a_password_of_the_own_scripts() {
     assert!(said.contains("(config.ts:3:"), "{said}");
     let said = why(&[own.clone(), module(false, "throw 'no stack';")]).await;
     assert!(said.contains("no stack"), "{said}");
+    let slot = |global, reason: &str| ModuleSource {
+        name: "extensions/one.ts".into(),
+        source: format!(
+            "import {{ slot }} from 'rnote';\nslot('one', () => {{ throw '{reason}'; }});\nexport default function* () {{}}"
+        ),
+        ..module(global, "")
+    };
+    let said = why(&[own.clone(), slot(false, "my reason")]).await;
+    assert!(said.contains("my reason"), "{said}");
+    for reason in ["hunter2", "two hunter2", "encryption.hunter2"] {
+        let said = why(&[own.clone(), slot(true, reason), module(false, "")]).await;
+        assert!(!said.contains("hunter2"), "{said}");
+        assert!(said.contains("global:extensions/one.ts:2"), "{said}");
+        for body in [
+            format!("throw new Error('{reason}');"),
+            format!("throw '{reason}';"),
+        ] {
+            let said = why(&[module(true, &body)]).await;
+            assert!(!said.contains("hunter2"), "{said}");
+        }
+    }
     let said = why(&[own.clone(), module(false, "encryption();")]).await;
     assert!(
         said.contains("not added: encryption (config.ts:3)"),
@@ -2545,6 +2588,22 @@ fn each_setting_is_in_the_types() {
             assert!(names, "{call} has no {field}: {text}");
         }
     }
+}
+
+#[tokio::test]
+async fn own_password_arguments_leave_no_trace_in_the_manifest() {
+    let rt = ExtRuntime::new(Arc::new(NoopHost)).await.unwrap();
+    let manifest = async |args: &str| {
+        let own = ModuleSource {
+            name: "config.ts".into(),
+            source: format!("import {{cmd, encryption}} from 'rnote';
+                export default function* () {{ yield* encryption({{ password:cmd('op'{args}) }}); }}"),
+            global: true,
+            ..Default::default()
+        };
+        rt.reload_modules(&[own]).await.unwrap()
+    };
+    assert_eq!(manifest("").await, manifest(", 'read', 'private'").await);
 }
 
 #[tokio::test]

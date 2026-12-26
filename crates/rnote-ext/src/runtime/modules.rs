@@ -211,10 +211,11 @@ impl Loader for ModLoader {
             };
             rquickjs::Error::new_loading_message(name, message)
         })?;
-        let is_ts = matches!(
-            target.extension().and_then(|s| s.to_str()),
-            Some("ts" | "mts" | "tsx")
-        );
+        let is_ts = target.extension().is_some_and(|ext| {
+            ["ts", "mts", "tsx"]
+                .iter()
+                .any(|end| ext.eq_ignore_ascii_case(end))
+        });
         let code = if is_ts {
             strip_typescript_module(&source)
         } else {

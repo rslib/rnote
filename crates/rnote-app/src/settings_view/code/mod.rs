@@ -1,7 +1,7 @@
 //! The Configuration page: the text of `config.ts` in an editor.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -11,8 +11,8 @@ use gpui_kit::component::input::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, EntityId, FocusHandle, Focusable, Global, KeyDownEvent, SharedString,
-    Subscription, Window,
+    App, Context, Entity, EntityId, FocusHandle, Focusable, Global, KeyDownEvent, ScrollHandle,
+    SharedString, Subscription, Window,
 };
 use rnote_client::script::config_edit::STARTER;
 use rnote_client::script::settings::Page;
@@ -54,7 +54,8 @@ struct Buffer {
     area: FocusHandle,
     lexed: Rc<RefCell<Lexed>>,
     skin: Rc<Cell<Skin>>,
-    marks: Rc<Cell<Marks>>,
+    marks: Rc<RefCell<Marks>>,
+    problem_scroll: ScrollHandle,
     /// The text of the file that the typed one starts from. `None` for no file.
     base: Option<String>,
     /// The editor never had the text of a file, so nobody else wrote a part of it. Never true
@@ -78,27 +79,26 @@ struct Buffer {
 }
 
 /// The marked rows, from 0.
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct Marks {
     jump: Option<usize>,
-    problem: Option<usize>,
+    problems: BTreeSet<usize>,
 }
 
-struct MarkedRows(Rc<Cell<Marks>>);
+struct MarkedRows(Rc<RefCell<Marks>>);
 
 impl LineDecorationProvider for MarkedRows {
     fn line_decorations(&self, rows: Range<usize>, cx: &App) -> Vec<LineDecoration> {
         let p = cx.global::<Look>().skin();
-        let marks = self.0.get();
-        let jump = marks.jump.filter(|row| marks.problem != Some(*row));
-        let all = [
-            (marks.problem, tint(p.error, 0.14)),
-            (jump, fill(p.text.over(p.page, 9))),
-        ];
-        let all = all
-            .into_iter()
-            .filter_map(|(row, color)| Some((row?, color)));
-        all.filter(|(row, _)| rows.contains(row))
+        let marks = self.0.borrow();
+        let jump = marks
+            .jump
+            .filter(|row| rows.contains(row) && !marks.problems.contains(row));
+        marks
+            .problems
+            .range(rows)
+            .map(|&row| (row, tint(p.error, 0.14)))
+            .chain(jump.map(|row| (row, fill(p.text.over(p.page, 9)))))
             .map(|(row, color)| LineDecoration::new(row).with_background(color))
             .collect()
     }
@@ -150,7 +150,7 @@ impl Buffer {
         text::install_language(cx);
         let lexed = Rc::new(RefCell::new(Lexed::default()));
         let skin = Rc::new(Cell::new(cx.global::<Look>().skin()));
-        let marks = Rc::new(Cell::new(Marks::default()));
+        let marks = Rc::new(RefCell::new(Marks::default()));
         let colors = (lexed.clone(), skin.clone());
         let highlighter = move |_: &str| {
             let (lexed, skin) = colors.clone();
@@ -187,6 +187,7 @@ impl Buffer {
             lexed,
             skin,
             marks,
+            problem_scroll: ScrollHandle::new(),
             base: file.clone(),
             is_new: file.is_none(),
             dirty: false,
@@ -394,10 +395,7 @@ impl SettingsView {
             && let Some(line) = jump
         {
             let row = line.map(|line| line.saturating_sub(1));
-            buffer.marks.set(Marks {
-                jump: row,
-                ..buffer.marks.get()
-            });
+            buffer.marks.borrow_mut().jump = row;
             buffer.editor.update(cx, |editor, cx| match row {
                 Some(row) => editor.set_cursor_position(Position::new(row as u32, 0), window, cx),
                 None => editor.focus(window, cx),
@@ -438,7 +436,7 @@ impl SettingsView {
         buffer.len = len;
         buffer.changes += 1;
         buffer.refused = None;
-        buffer.marks.set(Marks::default());
+        buffer.marks.replace(Marks::default());
         buffer.dirty = !buffer.is_base(cx);
         let is_old = buffer.conflict && !buffer.dirty;
         self.code.asks = false;
@@ -662,15 +660,17 @@ impl SettingsView {
     }
 
     /// What is wrong with the text of `scope`: the line and the reason.
-    fn code_problem(&self, scope: ConfigScope) -> Option<(Option<usize>, String)> {
-        let buffer = self.code.buffer(scope)?;
+    fn code_problems(&self, scope: ConfigScope) -> Vec<(Option<usize>, String)> {
+        let Some(buffer) = self.code.buffer(scope) else {
+            return Vec::new();
+        };
         if let Some(why) = &buffer.refused {
-            return Some(refusal(why));
+            return vec![refusal(why)];
         }
         // The lines of a load are those of the text that it read.
         let read = self.files.as_ref().map(|f| f.hashes());
         if buffer.dirty || read != Some(self.facts.configs) {
-            return None;
+            return Vec::new();
         }
         let load = self.facts.problem.iter();
         // After a failed load the ones of the theme are about an older text.
@@ -679,26 +679,29 @@ impl SettingsView {
             .theme_problems
             .iter()
             .filter(|_| self.facts.loaded);
-        let mut all = load.chain(theme);
-        let (place, text) = all.find_map(|text| {
-            let place = place_of(text);
-            let is_here = match place {
-                Some((of, _)) => of == scope,
-                None if text.contains("global:config.ts") => scope == ConfigScope::Global,
-                None if text.contains("config.ts") => scope == ConfigScope::Vault,
-                None => true,
-            };
-            is_here.then_some((place, text))
-        })?;
-        let line = place.map(|(_, line)| line);
-        let text = text.trim_start_matches("Extensions did not load: ");
-        let text = text.trim_start_matches("Error: ").lines().next()?;
-        let own = text.trim_start_matches("global:");
-        let at = line
-            .map(|line| format!("config.ts:{line}: "))
-            .unwrap_or_default();
-        let text = own.strip_prefix(&at).unwrap_or(own);
-        Some((line, text.trim_end_matches('.').into()))
+        load.chain(theme)
+            .filter_map(|text| {
+                let place = place_of(text);
+                let is_here = match place {
+                    Some((of, _)) => of == scope,
+                    None if text.contains("global:config.ts") => scope == ConfigScope::Global,
+                    None if text.contains("config.ts") => scope == ConfigScope::Vault,
+                    None => true,
+                };
+                if !is_here {
+                    return None;
+                }
+                let line = place.map(|(_, line)| line);
+                let text = text.trim_start_matches("Extensions did not load: ");
+                let text = text.trim_start_matches("Error: ").lines().next()?;
+                let own = text.trim_start_matches("global:");
+                let at = line
+                    .map(|line| format!("config.ts:{line}: "))
+                    .unwrap_or_default();
+                let text = own.strip_prefix(&at).unwrap_or(own);
+                Some((line, text.trim_end_matches('.').into()))
+            })
+            .collect()
     }
 
     /// The keyboard is in the text or in its find panel.
@@ -775,14 +778,26 @@ impl SettingsView {
     }
 
     pub(super) fn code_state_now(&self) -> (String, bool) {
-        let (text, is_error) = self.code_says(self.code_problem(self.scope));
-        (text.to_string(), is_error)
+        let problems = self.code_problems(self.scope);
+        if problems.is_empty() {
+            return (self.code_says(None).to_string(), false);
+        }
+        let lines = problems
+            .into_iter()
+            .map(|p| self.code_says(Some(p)).to_string());
+        (lines.collect::<Vec<_>>().join("\n"), true)
+    }
+
+    pub(super) fn code_problem_rows(&self) -> Vec<usize> {
+        let buffer = self.code.buffer(self.scope).unwrap();
+        let marks = buffer.marks.borrow();
+        marks.problems.iter().copied().collect()
     }
 
     /// The marked rows: of a link and of an error.
     pub(super) fn code_marks(&self) -> (Option<usize>, Option<usize>) {
-        let marks = self.code.buffer(self.scope).map(|b| b.marks.get());
-        marks.map_or((None, None), |m| (m.jump, m.problem))
+        let marks = self.code.buffer(self.scope).map(|b| b.marks.borrow());
+        marks.map_or((None, None), |m| (m.jump, m.problems.first().copied()))
     }
 
     #[cfg(target_os = "macos")]

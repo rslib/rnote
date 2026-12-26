@@ -570,11 +570,10 @@ fn places(text: &str) -> Vec<&str> {
         // The name of an own file can have a bracket too.
         let own = at.find("global:").map(|own| &at[own..]);
         let at = own.unwrap_or_else(|| at.rsplit_once('(').map_or(at, |(_, at)| at));
-        let ends = [".ts:", ".mts:", ".tsx:", ".js:", ".mjs:"];
-        let ends = ends
-            .iter()
-            .filter_map(|end| Some(at.find(end)? + end.len()));
-        let name = ends.min()?;
+        let (end, _) = at
+            .match_indices(':')
+            .find(|(i, _)| crate::discover::is_importable(Path::new(&at[..*i])))?;
+        let name = end + 1;
         let line = at[name..].bytes().take_while(u8::is_ascii_digit).count();
         Some(&at[..name + line])
     }
@@ -586,6 +585,12 @@ const VAULT_PASSWORD_ERROR: &str = "encryption.password in a vault needs a plain
 /// True for an error that rnote itself makes and that quotes only names of parts and files.
 /// One of `cmd` is not here, because it quotes what the user gave as the program.
 fn is_of_rnote(text: &str) -> bool {
+    let first_frame = text
+        .lines()
+        .find_map(|line| line.trim_start().strip_prefix("at "));
+    if first_frame.is_some_and(|at| at.contains("global:") || at.starts_with("slot (rnote:")) {
+        return false;
+    }
     let starts = [
         "Error: encryption.",
         "Error: not added: ",

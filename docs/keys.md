@@ -704,6 +704,7 @@ rnote runs the command in your home folder and waits up to 60 seconds.
 It checks the result against the existing main password.
 It never sets or changes that password.
 After a lock or a failed try, select **Run op again** or type the password.
+After you correct a failed command in `config.ts`, rnote runs it the next time you open a secret note, unless you locked your notes.
 
 Your own config also accepts an Effect that gives text.
 It can use commands, but cannot read notes, saved state or the network through rnote.

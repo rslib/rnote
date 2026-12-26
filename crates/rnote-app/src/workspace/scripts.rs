@@ -208,6 +208,8 @@ impl Workspace {
             if state.manifest == ExtManifest::default() {
                 self.clear_ext(cx);
             } else {
+                let remember = &self.vault.read(cx).remember;
+                remember.loaded_config(state.configs.global);
                 self.take_manifest(state.manifest, cx);
             }
         }

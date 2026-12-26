@@ -2,7 +2,6 @@
 
 use super::super::SettingsView;
 use super::super::draw::{Tones, boxed, press};
-use super::Marks;
 use crate::theme::{Look, Skin, fill, tint};
 use gpui_kit::component::input::{
     Editor, Enter, Escape, GutterStyle, IndentInline, MoveDown, MoveUp, Paste, Redo, Undo,
@@ -28,8 +27,8 @@ impl SettingsView {
         tones: Tones,
         cx: &mut Context<Self>,
     ) -> Div {
-        let problem = self.code_problem(self.scope);
-        let pane = self.code_pane(problem.as_ref().and_then(|(line, _)| *line), p, cx);
+        let problems = self.code_problems(self.scope);
+        let pane = self.code_pane(&problems, p, cx);
         v_flex()
             .debug_selector(|| "code-page".into())
             .flex_1()
@@ -41,17 +40,22 @@ impl SettingsView {
             })
             .children(self.code_question(p, cx))
             .child(div().relative().flex_1().min_h_0().children(pane))
-            .child(self.code_state(problem, p, cx))
+            .child(self.code_state(problems, p, cx))
             .children(self.code_list(p, tones, cx))
     }
 
-    fn code_pane(&self, problem: Option<usize>, p: Skin, cx: &mut Context<Self>) -> Option<Div> {
+    fn code_pane(
+        &self,
+        problems: &[(Option<usize>, String)],
+        p: Skin,
+        cx: &mut Context<Self>,
+    ) -> Option<Div> {
         let buffer = self.code.buffer(self.scope)?;
         buffer.skin.set(p);
-        buffer.marks.set(Marks {
-            problem: problem.map(|line| line.saturating_sub(1)),
-            ..buffer.marks.get()
-        });
+        buffer.marks.borrow_mut().problems = problems
+            .iter()
+            .filter_map(|(line, _)| line.map(|line| line.saturating_sub(1)))
+            .collect();
         let numbers = GutterStyle::default()
             .with_gap(px(NUMBERS_GAP))
             .with_line_number_color(tint(p.muted, 0.6))
@@ -158,11 +162,11 @@ impl SettingsView {
         Some(bar)
     }
 
-    /// What the page says at the bottom, and if it is an error.
+    /// One line at the bottom of the page.
     pub(in super::super) fn code_says(
         &self,
         problem: Option<(Option<usize>, String)>,
-    ) -> (SharedString, bool) {
+    ) -> SharedString {
         let Some(buffer) = self.code.buffer(self.scope) else {
             return Default::default();
         };
@@ -175,7 +179,7 @@ impl SettingsView {
                 None => "",
             };
             let text = format!("{}{why}{end}{stays}", line.unwrap_or_default());
-            return (text.into(), true);
+            return text.into();
         }
         let text = if self.is_saving() {
             "Saving..."
@@ -192,31 +196,47 @@ impl SettingsView {
         } else {
             "No problems."
         };
-        (text.into(), false)
+        text.into()
     }
 
     fn code_state(
         &self,
-        problem: Option<(Option<usize>, String)>,
+        problems: Vec<(Option<usize>, String)>,
         p: Skin,
         cx: &mut Context<Self>,
     ) -> Div {
-        let line = problem.as_ref().and_then(|(line, _)| *line);
-        let (text, is_error) = self.code_says(problem);
         let scope = self.scope;
-        let says = div()
+        let says = v_flex()
             .id("code-state")
             .debug_selector(|| "code-state".into())
             .flex_1()
-            .min_w_0()
-            .when(is_error, |d| d.text_color(fill(p.error)))
-            .when(!is_error, |d| d.truncate())
-            .child(text);
-        let says = match line {
-            Some(line) => press(says, cx, move |this, window, cx| {
-                this.go_to_code(scope, Some(line), window, cx);
-            }),
-            None => says,
+            .min_w_0();
+        let says = if problems.is_empty() {
+            says.child(div().truncate().child(self.code_says(None)))
+        } else {
+            let rows = problems.into_iter().enumerate().map(|(i, problem)| {
+                let line = problem.0;
+                let row = div()
+                    .id(("code-problem", i))
+                    .debug_selector(move || format!("code-problem-{i}"))
+                    .when(line.is_some(), |row| row.hover(|d| d.underline()))
+                    .flex_none()
+                    .child(self.code_says(Some(problem)));
+                match line {
+                    Some(line) => press(row, cx, move |this, window, cx| {
+                        this.go_to_code(scope, Some(line), window, cx);
+                    }),
+                    None => row,
+                }
+            });
+            says.max_h(px(STATE_H * 4.))
+                .overflow_y_scroll()
+                .when_some(self.code.buffer(scope), |d, buffer| {
+                    d.track_scroll(&buffer.problem_scroll)
+                })
+                .gap(px(4.))
+                .text_color(fill(p.error))
+                .children(rows)
         };
         let quiet = |id: &'static str, text: SharedString, cx: &mut Context<Self>, run: Run| {
             let button = div()

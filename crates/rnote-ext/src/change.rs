@@ -421,12 +421,13 @@ mod tests {
         let p = Place::new(&[("config.ts", OLD)]);
         let read_only = fs::Permissions::from_mode(0o444);
         fs::set_permissions(p.path("config.ts"), read_only).unwrap();
-        // The root user can write it.
-        if File::options()
-            .write(true)
-            .open(p.path("config.ts"))
-            .is_ok()
+        if unsafe { libc::geteuid() } == 0
+            && File::options()
+                .write(true)
+                .open(p.path("config.ts"))
+                .is_ok()
         {
+            eprintln!("Skipping the read-only check because root can write config.ts.");
             return;
         }
         let why = p.change(Some(OLD), NEW).unwrap_err();

@@ -120,7 +120,12 @@ fn global_target(folder: &Path) -> Result<Option<(OwnedFd, String)>, String> {
 /// Replaces the file `name` of `dir`, when it still is what the change starts from.
 pub fn write_config(dir: &OwnedFd, name: &str, change: &ConfigChange) -> Result<(), String> {
     // Some network disks have no locks, and there only the checks are left.
-    let _one = lock_dir(dir);
+    let _one = match lock_dir(dir) {
+        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+            return Err("The config.ts folder is busy. Try again.".into());
+        }
+        lock => lock,
+    };
     check_config_base(dir, name, change).map_err(no_config_write)?;
     // A rename does not look at the permissions of the file that it replaces.
     let flags = libc::O_WRONLY | libc::O_NONBLOCK;
@@ -185,6 +190,29 @@ mod tests {
             is_new: base.is_none(),
             text: text.into(),
         }
+    }
+
+    #[test]
+    fn a_busy_config_folder_stops_the_write_and_keeps_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        write_global_config(folder, &change(None, "old")).unwrap();
+        let held = lock_dir(&File::open(folder).unwrap().into()).unwrap();
+        let write = || write_global_config(folder, &change(Some("old"), "new"));
+        std::thread::scope(|scope| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let _ = tx.send(write());
+            });
+            let result = rx.recv_timeout(std::time::Duration::from_secs(3));
+            drop(held);
+            assert_eq!(
+                result.unwrap(),
+                Err("The config.ts folder is busy. Try again.".into())
+            );
+        });
+        assert_eq!(read_global_config(folder), Ok(Some("old".into())));
+        write().unwrap();
     }
 
     #[test]
