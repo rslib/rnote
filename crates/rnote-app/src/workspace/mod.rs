@@ -714,13 +714,12 @@ impl Workspace {
         }
         for (key, board) in &self.boards {
             let view = board.view.read(cx);
-            if view.is_dirty() || view.is_saving() || view.has_conflict() {
+            if view.is_dirty() || view.has_conflict() {
                 keep.insert(key.1.clone());
             }
         }
         keep.extend(self.embeds.iter().cloned());
         keep.extend(self.pdf_saves.keys().cloned());
-        keep.extend(self.creating_secret(cx));
         keep.extend(self.secrets.drafts(cx).map(|d| d.name));
     }
 
@@ -904,30 +903,12 @@ impl Workspace {
             VaultEvent::Disk { path, text, hash } => self.follow_disk(path, text, hash, cx),
             VaultEvent::Changed(paths) => {
                 for ed in self.eds.open.values() {
-                    let Some(target) = ed.view.read(cx).subpath_target() else {
-                        continue;
-                    };
-                    let vault = self.vault.read(cx);
-                    let key = rnote_core::link_key(target);
-                    let old = self
-                        .completions
-                        .as_ref()
-                        .map(|c| &c.files)
-                        .unwrap_or(&vault.files);
-                    if !paths.iter().any(|p| {
-                        rnote_core::link_matches(&key, p)
-                            || (paths.len() > 1
-                                && !old.prefix_range(0..old.len(), &format!("{p}/")).is_empty())
-                    }) {
-                        continue;
-                    }
-                    let before = crate::vault::resolve_in(old, target);
-                    let now = vault.resolve_link(target);
-                    if before != now || now.as_ref().is_some_and(|p| paths.contains(p)) {
-                        let peek = Self::peek_files(vault, HashMap::new());
-                        ed.view
-                            .update(cx, |view, cx| view.reload_subpaths(peek, cx));
-                    }
+                    ed.view.update(cx, |view, cx| {
+                        let vault = self.vault.read(cx);
+                        if view.check_subpaths(vault, paths) {
+                            view.reload_subpaths(Self::peek_files(vault, HashMap::new()), cx);
+                        }
+                    });
                 }
                 if let Some(all) = &self.ext.blocks.canvases {
                     all.changed(paths.clone());
@@ -2523,7 +2504,7 @@ impl Workspace {
         let before = self.eds.retiring.len() + self.boards.len();
         self.eds.retiring.retain(|ed| ed.view.read(cx).is_dirty());
         self.retain_boards(cx, |k, v| {
-            open.contains(k) || v.is_dirty() || v.is_saving() || v.has_conflict()
+            open.contains(k) || v.is_dirty() || v.has_conflict()
         });
         let waiting = self.closing_sidecars.len();
         self.closing_sidecars
@@ -3031,7 +3012,10 @@ impl Workspace {
                             let peek = self.embed_peek(text, cx);
                             let note_path = path.clone();
                             let pdf = (self.pdf_service.clone(), self.highlight_peek(cx));
-                            ed.update(cx, |e, _| {
+                            ed.update(cx, |e, cx| {
+                                if e.check_subpaths(self.vault.read(cx), &[]) {
+                                    e.reload_subpaths(peek.clone(), cx);
+                                }
                                 e.set_embed_context(Some(root), note_path, Some(peek));
                                 e.set_pdf_embeds(Some(pdf));
                             });

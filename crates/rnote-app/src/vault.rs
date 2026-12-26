@@ -651,7 +651,7 @@ pub struct Vault {
     #[cfg(test)]
     pub(crate) carets: Vec<(Option<String>, Option<usize>)>,
     reads: Reads,
-    /// The notes that a link card read and no window has shown since, oldest first.
+    /// Card reads and new notes waiting for a tab, oldest first.
     peeked: VecDeque<String>,
     cards: Vec<WeakEntity<crate::peek::Peek>>,
     shown: HashSet<String>,
@@ -1960,6 +1960,10 @@ impl Vault {
                     } else {
                         NoteBody::Text(text.into(), hash.into())
                     };
+                    if listed {
+                        v.peeked.retain(|p| p != &path);
+                        v.peeked.push_back(path.clone());
+                    }
                     v.put_body(path.clone(), body, cx);
                     v.refresh_tree(cx);
                     Some(path)

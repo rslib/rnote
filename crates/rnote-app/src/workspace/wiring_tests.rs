@@ -4733,6 +4733,7 @@ fn heading_popup_survives_autosave_and_tracks_target_writes(cx: &mut TestAppCont
         draw(d.w, cx);
         std::fs::write(d.root.join("B.md"), "# After").unwrap();
         if changed == "Moved.md" {
+            d.ws.update(cx, |w, _| w.completions = None);
             std::fs::create_dir(d.root.join("Else")).unwrap();
             std::fs::write(d.root.join("Else/B.md"), "# Other").unwrap();
             std::fs::rename(d.root.join("B.md"), d.root.join(changed)).unwrap();
@@ -4763,7 +4764,29 @@ fn heading_popup_survives_autosave_and_tracks_target_writes(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
-fn a_create_reply_after_close_drops_its_body(cx: &mut TestAppContext) {
+fn new_note_opens_with_its_body_before_the_next_read(cx: &mut TestAppContext) {
+    let d = dir_vault(&[], cx);
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| w.new_note(cx));
+    wait(&d, cx, "the new tab", |cx| {
+        d.ws.read_with(cx, |w, _| w.current() == Some("Untitled.md"))
+    });
+    assert!(d.vault.read_with(
+        cx,
+        |v, _| matches!(v.notes.get("Untitled.md"), Some(NoteBody::Text(t, _)) if t.is_empty())
+    ));
+    draw(d.w, cx);
+    assert_eq!(text(&editor(&d, 0, "Untitled.md", cx), cx), "");
+    d.ws.update(cx, |w, cx| w.close_tab(cx));
+    cx.run_until_parked();
+    assert!(
+        !d.vault
+            .read_with(cx, |v, _| v.notes.contains_key("Untitled.md"))
+    );
+}
+
+#[gpui_kit::test]
+fn a_create_reply_after_close_drops_its_body_at_the_card_limit(cx: &mut TestAppContext) {
     let d = dir_vault(&[], cx);
     fake_engine(&d, None, cx);
     d.ws.update(cx, |w, cx| w.open_note("Late.md", cx));
@@ -4775,9 +4798,50 @@ fn a_create_reply_after_close_drops_its_body(cx: &mut TestAppContext) {
     wait(&d, cx, "the create reply", |cx| {
         d.vault.read_with(cx, |v, _| v.has_note("Late.md"))
     });
+    let sealed = crate::secret::seal("private", &"first".into()).unwrap();
+    d.vault
+        .update(cx, |v, cx| v.create("S.md.enc".into(), sealed.clone(), cx))
+        .detach();
+    wait(&d, cx, "the sealed reply", |cx| {
+        d.vault.read_with(cx, |v, _| v.has_note("S.md.enc"))
+    });
+    d.vault.read_with(cx, |v, _| {
+        assert!(matches!(v.notes.get("Late.md"), Some(NoteBody::Text(t, _)) if &**t == "written"));
+        assert!(matches!(v.notes.get("S.md.enc"), Some(NoteBody::Sealed(t, _)) if **t == sealed));
+    });
+    for i in 0..crate::vault::PEEK_KEEP {
+        cx.update(|cx| cx.new(|cx| Peek::new(d.vault.clone(), &format!("N{i}.md"), cx)));
+    }
     cx.run_until_parked();
-    assert!(
-        !d.vault
-            .read_with(cx, |v, _| v.notes.contains_key("Late.md"))
-    );
+    d.vault.read_with(cx, |v, _| {
+        assert!(!v.notes.contains_key("Late.md"));
+        assert!(!v.notes.contains_key("S.md.enc"));
+    });
+}
+
+#[gpui_kit::test]
+fn heading_popup_follows_a_better_match_after_the_file_list_arrives(cx: &mut TestAppContext) {
+    for path in ["B.md", "A/B.md"] {
+        let d = dir_vault(&[("Else/B.md", "# Old"), ("Home.md", "")], cx);
+        std::fs::create_dir(d.root.join("Else")).unwrap();
+        std::fs::write(d.root.join("Else/B.md"), "# Old").unwrap();
+        d.ws.update(cx, |w, cx| w.open_note("Home.md", cx));
+        draw(d.w, cx);
+        let ed = editor(&d, 0, "Home.md", cx);
+        VisualTestContext::from_window(d.w.into(), cx).simulate_input("[[B#");
+        draw(d.w, cx);
+        std::fs::create_dir_all(d.root.join(path).parent().unwrap()).unwrap();
+        std::fs::write(d.root.join(path), "# New").unwrap();
+        d.vault
+            .update(cx, |_, cx| cx.emit(VaultEvent::Changed(vec![path.into()])));
+        draw(d.w, cx);
+        d.vault.update(cx, |v, cx| {
+            v.files = Arc::new(v.files.with_inserted(path));
+            v.tree_rev += 1;
+            cx.notify();
+        });
+        draw(d.w, cx);
+        cx.simulate_keystrokes(d.w.into(), "enter");
+        assert_eq!(text(&ed, cx), "[[B#New]]", "{path}");
+    }
 }

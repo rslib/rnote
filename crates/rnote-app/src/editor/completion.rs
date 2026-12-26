@@ -195,6 +195,7 @@ fn tag_items(tags: &[String], query: &str) -> Vec<CompletionItem> {
 #[derive(Default)]
 pub(super) struct Subpaths {
     target: String,
+    resolved: Option<String>,
     generation: u64,
     headings: Vec<String>,
     ids: Vec<String>,
@@ -217,8 +218,48 @@ impl Subpaths {
 }
 
 impl EditorView {
-    pub(crate) fn subpath_target(&self) -> Option<&str> {
-        Some(&self.subpaths.as_ref()?.target)
+    pub(crate) fn check_subpaths(
+        &mut self,
+        vault: &crate::vault::Vault,
+        changed: &[String],
+    ) -> bool {
+        let new_list = self.subpath_files.as_ptr() != Arc::as_ptr(&vault.files);
+        if !new_list && changed.is_empty() {
+            return false;
+        }
+        let old = std::mem::replace(&mut self.subpath_files, Arc::downgrade(&vault.files));
+        let Some(s) = &mut self.subpaths else {
+            return false;
+        };
+        if !new_list {
+            if let Some(path) = &s.resolved {
+                return changed.contains(path);
+            }
+            let key = rnote_core::link_key(&s.target);
+            if !changed
+                .iter()
+                .any(|path| rnote_core::link_matches(&key, path))
+            {
+                return false;
+            }
+        }
+        // Resolve only on invalidation so the first read searches the vault once.
+        let now = vault.resolve_link(&s.target);
+        if new_list {
+            if s.resolved.is_none() {
+                let Some(files) = old.upgrade() else {
+                    return true;
+                };
+                s.resolved = crate::vault::resolve_in(&files, &s.target);
+            }
+            if s.resolved != now {
+                return true;
+            }
+        }
+        s.resolved = now;
+        s.resolved
+            .as_ref()
+            .is_some_and(|path| changed.contains(path))
     }
 
     pub(crate) fn reload_subpaths(&mut self, peek: super::PeekNote, cx: &mut Context<Self>) {

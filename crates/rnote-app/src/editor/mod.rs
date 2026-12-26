@@ -310,6 +310,7 @@ pub struct EditorView {
     papers: Rc<[PaperItem]>,
     completion: Option<CompletionState>,
     subpaths: Option<completion::Subpaths>,
+    subpath_files: std::sync::Weak<crate::paths::Paths>,
     /// The names of the `slash` commands.
     ext_slashes: Arc<[String]>,
     /// The pointer is on the text area; gpui keeps the last point after it leaves the window.
@@ -480,6 +481,7 @@ impl EditorView {
             papers: Rc::default(),
             completion: None,
             subpaths: None,
+            subpath_files: Default::default(),
             ext_slashes: Arc::from(Vec::new()),
             pointer_in: false,
             caret_on: true,
@@ -771,7 +773,8 @@ impl EditorView {
 
     /// Drops snapshots even when a hidden tab will not draw again after sealing.
     pub(crate) fn forget_previews(&mut self) {
-        self.clear_subpaths();
+        self.subpaths = None;
+        self.completion = None;
         self.embed.peek = None;
         self.embed_notes.clear();
         self.embed_boards.clear();

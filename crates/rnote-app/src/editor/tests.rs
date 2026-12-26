@@ -4471,6 +4471,10 @@ fn wiki_completion_offers_headings_and_block_ids(cx: &mut TestAppContext) {
     assert_eq!(labels(&view, cx), ["#^p1"]);
     cx.simulate_keystrokes("enter");
     assert!(text(&view, cx).ends_with("[[#^p1]]"));
+    cx.simulate_input("\n[[#");
+    assert_eq!(labels(&view, cx), ["#Alpha", "#Beta Two"]);
+    cx.update(|_, cx| view.update(cx, |v, _| v.forget_previews()));
+    assert!(labels(&view, cx).is_empty());
 }
 
 #[gpui_kit::test]
