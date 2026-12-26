@@ -78,9 +78,11 @@ Each pane keeps its own list for Cmd+[ and Cmd+], up to 50 notes back.
 A note whose tab closed opens again as a preview tab, and a note that no longer exists is skipped.
 The list starts empty at each start.
 
-Cmd+Q waits up to 5 seconds for the edits to save.
-When an edit waits on a conflict or does not save, the app stops the quit once and names the notes.
+Cmd+Q waits up to 5 seconds for edits to save, including PDF highlights from closed tabs and other vaults.
+When an edit waits on a conflict or a save takes too long, the app stops the quit once and names the files.
 A second Cmd+Q quits without them.
+If a PDF highlight save fails while you close a window or quit, the window stays open and shows the reason.
+If you switched vaults, the message appears in the new vault.
 
 Each pane stays at least 480 px wide and 280 px high.
 A split to the right that leaves less room splits down, and a split with no room in either way shows "No room for another split".
@@ -874,8 +876,9 @@ A preview tab has an italic title, and the next note you click in the sidebar ta
 A note that you open with a key, a link or Cmd+K opens in a tab that stays.
 
 "Move tab to new window" is also a command in Cmd+K, for the open tab of the pane with the focus.
-The tab's edits save first, and the new window shows only that note.
-When an edit cannot save, the tab stays and the app shows "Move the tab after its edits are saved."
+The tab's edits save first, including PDF highlights.
+The new window shows only that tab.
+If a save fails, the tab stays in its window and the app tells you why.
 Each window on a vault has its own panes and tabs.
 The next start opens each window that was open at the last quit, with its tabs, splits, sidebar and size.
 The app also saves the windows every 10 seconds, so a crash loses at most the last 10 seconds of them.
@@ -1051,7 +1054,8 @@ A light theme starts on Paper and a dark theme on Tint, until you click one of t
 Drag over a page to highlight it.
 In Text mode the drag selects text, and in Area mode it draws a box around a figure or a region.
 A small card then offers four colors (Yellow, Green, Blue and Red) and an optional one-line comment.
-A color saves the highlight at once, and Save or Enter saves it in Yellow.
+Pick a color to start saving the highlight, or use Save or Enter for Yellow.
+All panes that show the PDF share the latest edits.
 A click elsewhere closes the card, which drops a new selection and keeps an edited comment of a highlight.
 
 | Key or click | Action |
@@ -1063,7 +1067,12 @@ A click elsewhere closes the card, which drops a new selection and keeps an edit
 | Click on Copy Markdown | Copy all highlights of the PDF as Markdown |
 
 The highlights live in a hidden JSON file beside the PDF, `.paper.pdf.highlights.json`, so the file tree and Cmd+K do not show it.
-The app does not save over a highlight file that it cannot read in full, and it says so.
+The app does not save over a highlight file that it cannot read in full.
+If a save fails, each pane shows the highlights from disk again.
+If the file cannot be read, the panes keep the last confirmed highlights.
+If the first read failed, open the PDF again to retry.
+Pending edits follow the PDF when you rename it or move its folder.
+If you delete the PDF, replace it or change its file type, the app tells you which edits it could not save.
 `[[paper.pdf#hl-3f9a1c]]` opens the PDF at highlight `hl-3f9a1c` and marks it; Copy link gives you this link.
 
 The Highlights tab of the right panel lists the highlights of the PDF in page order.
@@ -1078,6 +1087,8 @@ The Highlights tab of the right panel lists the highlights of the PDF in page or
 
 Put `![[paper.pdf#hl-3f9a1c]]` on its own line in a note to show the highlight there.
 A text highlight shows its quote and comment, and an area highlight shows its part of the page.
+Each window can show embedded highlights from up to 32 PDFs at a time.
+To make room for another PDF, close a note that shows one of the others.
 A click on `paper.pdf · p. 3` below it opens the PDF at the highlight.
 
 ## What's next

@@ -827,6 +827,23 @@ fn a_direct_delete_cannot_send_the_hidden_highlights_to_trash() {
 }
 
 #[test]
+fn a_rollback_of_a_create_removes_lone_highlights_and_never_a_later_text() {
+    let side = ".a.pdf.highlights.json";
+    let t = T::new(&[]);
+    let made = t.v.create(side, b"first", &Who::app()).unwrap().record;
+    t.v.rollback(made, &Who::app()).unwrap();
+    assert!(!t._dir.path().join("vault").join(side).exists());
+    assert!(!t._dir.path().join("data/test-trash").join(side).exists());
+    let made = t.v.create(side, b"first", &Who::app()).unwrap().record;
+    t.v.write(side, t.h(side), b"second", &Who::app()).unwrap();
+    assert!(matches!(
+        t.v.rollback(made, &Who::app()),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(t.text(side), "second");
+}
+
+#[test]
 fn a_blocked_pdf_never_breaks_recovery_or_redirects_its_highlights() {
     let side = ".a.pdf.highlights.json";
     let mut t = T::new(&[("a.pdf", "%PDF"), (side, "highlights")]);

@@ -77,6 +77,7 @@ pub enum PdfViewEvent {
     /// The highlights changed: `content` is the whole new sidecar.
     SaveHighlights {
         sidecar_path: String,
+        revision: u64,
         content: String,
     },
 }
@@ -205,8 +206,8 @@ pub struct PdfView {
     dpr: f32,
     mode: HighlightKind,
     highlights: Vec<PdfHighlight>,
-    /// The owner has set the highlights at least once.
-    loaded: bool,
+    /// Zero until the owner gives this view a list.
+    pub(crate) highlight_rev: u64,
     pending_highlight: Option<String>,
     active_highlight: Option<String>,
     page_texts: HashMap<usize, PageText>,
@@ -308,7 +309,7 @@ impl PdfView {
             dpr: 1.0,
             mode: HighlightKind::Text,
             highlights: Vec::new(),
-            loaded: false,
+            highlight_rev: 0,
             pending_highlight: None,
             active_highlight: None,
             page_texts: HashMap::new(),
@@ -370,7 +371,7 @@ impl PdfView {
             _ => None,
         };
         self.highlights = highlights;
-        self.loaded = true;
+        self.highlight_rev += 1;
         let gone = |id: &String| !self.highlights.iter().any(|h| h.id == *id);
         if self.active_highlight.as_ref().is_some_and(gone) {
             self.active_highlight = None;
@@ -403,7 +404,7 @@ impl PdfView {
                 self.active_highlight = Some(id.to_string());
                 self.reveal(page, top, cx);
             }
-            None if !self.loaded => self.pending_highlight = Some(id.to_string()),
+            None if self.highlight_rev == 0 => self.pending_highlight = Some(id.to_string()),
             None => {}
         }
     }
@@ -961,6 +962,7 @@ impl PdfView {
     fn save(&mut self, cx: &mut Context<Self>) {
         cx.emit(PdfViewEvent::SaveHighlights {
             sidecar_path: sidecar_path(&self.rel_path),
+            revision: self.highlight_rev,
             content: serialize_highlights(&self.highlights),
         });
     }
@@ -2120,6 +2122,7 @@ mod tests {
         let Some(PdfViewEvent::SaveHighlights {
             sidecar_path,
             content,
+            ..
         }) = log.borrow().last().cloned()
         else {
             panic!("no save: {:?}", log.borrow());

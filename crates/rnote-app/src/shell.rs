@@ -72,7 +72,7 @@ pub struct Shell {
     /// Settings that closed, until their last write is done.
     leaving: Vec<(Entity<SettingsView>, Subscription)>,
     /// Workspaces of vaults this window left, until their last edits are saved.
-    closing: Vec<Entity<Workspace>>,
+    closing: Vec<(Entity<Workspace>, Subscription)>,
     /// The drafts the last close warned about, and a close is on its way.
     close: Attempt,
     focus: FocusHandle,
@@ -649,6 +649,13 @@ pub fn quit(cx: &mut App) {
     attempt.busy = true;
     let warned = attempt.warned.clone();
     let shells: Vec<WeakEntity<Shell>> = cx.default_global::<Shells>().0.clone();
+    for shell in shells.iter().filter_map(|s| s.upgrade()) {
+        shell.update(cx, |s, cx| {
+            if !s.close.busy {
+                s.clear_pdf_refusals(cx);
+            }
+        });
+    }
     lock_for_quit(&shells, cx);
     cx.spawn(async move |cx| {
         let mut shells = shells;
@@ -774,7 +781,12 @@ fn may_close(me: &WeakEntity<Shell>, window: &mut Window, cx: &mut App) -> bool 
     if shell.read(cx).close.busy {
         return false;
     }
-    shell.update(cx, |s, cx| s.save_settings(window, cx));
+    shell.update(cx, |s, cx| {
+        if !cx.try_global::<QuitAttempt>().is_some_and(|q| q.0.busy) {
+            s.clear_pdf_refusals(cx);
+        }
+        s.save_settings(window, cx);
+    });
     if shell.read(cx).was_refused(cx) {
         return false;
     }
@@ -949,7 +961,16 @@ impl Shell {
 
     /// The workspaces with edits of this window: the open one and the ones it left.
     fn workspaces(&self) -> impl Iterator<Item = &Entity<Workspace>> {
-        self.open.iter().map(|o| &o.workspace).chain(&self.closing)
+        self.open
+            .iter()
+            .map(|o| &o.workspace)
+            .chain(self.closing.iter().map(|(w, _)| w))
+    }
+
+    fn clear_pdf_refusals(&self, cx: &mut App) {
+        for w in self.workspaces() {
+            w.update(cx, |w, _| w.pdf_refusal = None);
+        }
     }
 
     fn flush(&mut self, cx: &mut Context<Self>) {
@@ -1001,9 +1022,9 @@ impl Shell {
         }
     }
 
-    /// A setting was refused after `save_settings`, and the window says why.
     fn was_refused(&self, cx: &App) -> bool {
         self.panes().any(|pane| pane.read(cx).has_failed())
+            || self.workspaces().any(|w| w.read(cx).pdf_refusal.is_some())
     }
 
     /// True while some edit can still reach the disk without the user.
@@ -1058,22 +1079,39 @@ impl Shell {
     ) {
         self.close_settings(window, cx);
         let mut hidden = false;
+        let mut refusal = None;
         if let Some(old) = self.open.take() {
             hidden = old.workspace.read(cx).sidebar_hidden();
             old.workspace.update(cx, |w, cx| {
+                if !self.close.busy && !cx.try_global::<QuitAttempt>().is_some_and(|q| q.0.busy) {
+                    w.pdf_refusal = None;
+                }
                 w.flush_all(cx);
                 w.leave(cx);
             });
-            if old.workspace.read(cx).has_drafts(cx) {
-                self.closing.push(old.workspace);
+            refusal = old.workspace.read(cx).pdf_refusal.clone();
+            if old.workspace.read(cx).has_drafts(cx) || refusal.is_some() {
+                let mut told = refusal.clone();
+                let sub = cx.observe(&old.workspace, move |s, w, cx| {
+                    if !w.read(cx).has_drafts(cx) {
+                        cx.notify();
+                    }
+                    if let Some(msg) = &w.read(cx).pdf_refusal
+                        && told.as_ref() != Some(msg)
+                    {
+                        told = Some(msg.clone());
+                        s.tell(msg.clone(), cx);
+                    }
+                });
+                self.closing.push((old.workspace, sub));
             }
         }
-        let left = self.closing.iter().position(|w| {
+        let left = self.closing.iter().position(|(w, _)| {
             vault::folder_key(&w.read(cx).vault().read(cx).path) == vault::folder_key(&path)
         });
         let workspace = match left {
             Some(i) => {
-                let w = self.closing.remove(i);
+                let (w, _) = self.closing.remove(i);
                 w.update(cx, |w, cx| w.join(cx));
                 w
             }
@@ -1134,6 +1172,9 @@ impl Shell {
             right_panel,
             _subs: vec![title, note, reveal, panel_events],
         });
+        if let Some(msg) = refusal {
+            self.tell(msg, cx);
+        }
         if window.is_window_active() || theme::no_front(cx) {
             let vault = self.vault_root(cx);
             theme::bring_to_front(cx, vault);
@@ -1961,10 +2002,13 @@ fn vault_monogram(path: &Path) -> String {
 
 impl Render for Shell {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.closing.retain(|w| w.read(cx).has_drafts(cx));
         // A close or a quit that waits must still see that a pane was refused.
         let quits = cx.try_global::<QuitAttempt>().is_some_and(|q| q.0.busy);
         let waits = self.close.busy || quits;
+        self.closing.retain(|(w, _)| {
+            let w = w.read(cx);
+            w.has_drafts(cx) || (waits && w.pdf_refusal.is_some())
+        });
         self.leaving.retain(|(pane, _)| {
             let pane = pane.read(cx);
             pane.is_saving() || (waits && pane.has_failed())

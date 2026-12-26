@@ -93,6 +93,22 @@ fn a_save_waits_for_its_answer_and_goes_again_with_what_came_after(cx: &mut Test
     assert!(!view.read_with(cx, |v, _| v.is_dirty()));
 }
 
+#[gpui_kit::test]
+fn a_missing_board_stays_stopped_until_a_move(cx: &mut TestAppContext) {
+    let (view, log) = view_of("{}", cx);
+    view.update(cx, |v, cx| {
+        v.edit_for_test(cx);
+        v.flush(cx);
+        v.save_failed(false, cx);
+    });
+    settle(cx);
+    assert_eq!(log.borrow().len(), 1);
+    assert!(view.read_with(cx, |b, _| b.is_dirty() && !b.is_saving()));
+    view.update(cx, |v, cx| v.resume(cx));
+    settle(cx);
+    assert_eq!(log.borrow().len(), 2);
+}
+
 fn theirs() -> String {
     format!(r#"{{"nodes":[{}]}}"#, shape_node("t", 0.0, 0.0, 5.0, 5.0))
 }
@@ -125,6 +141,35 @@ fn a_conflict_pauses_autosave_and_keeps_the_base(cx: &mut TestAppContext) {
         1,
         "no save while the user has not picked"
     );
+}
+
+#[gpui_kit::test]
+fn a_board_saves_again_once_the_disk_returns_to_its_base(cx: &mut TestAppContext) {
+    let (view, log) = conflicted(cx);
+    view.update(cx, |v, cx| v.disk_changed("{}", "h0", cx));
+    assert!(view.read_with(cx, |v, _| !v.has_conflict() && v.is_saving()));
+    settle(cx);
+    assert_eq!(log.borrow().len(), 2);
+    let BoardViewEvent::Save(text) = &log.borrow()[1] else {
+        panic!("a save")
+    };
+    assert_eq!(view.read_with(cx, |v, _| v.text()), *text);
+}
+
+#[gpui_kit::test]
+fn a_moved_board_can_only_reload_the_conflict_at_its_new_path(cx: &mut TestAppContext) {
+    let (view, log) = conflicted(cx);
+    view.update(cx, |v, cx| {
+        v.resume(cx);
+        assert!(!v.has_conflict());
+        v.disk_changed(r#"{"nodes":[]}"#, "h2", cx);
+        assert!(v.has_conflict());
+        v.reload_disk(cx);
+        assert_eq!(v.base(), "h2");
+        assert_eq!(v.node_count(), 0);
+    });
+    settle(cx);
+    assert_eq!(log.borrow().len(), 1);
 }
 
 #[gpui_kit::test]

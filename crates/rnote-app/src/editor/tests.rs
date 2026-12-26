@@ -5358,6 +5358,38 @@ fn a_cmd_click_on_a_citation_asks_to_open_it(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_changed_pdf_crop_keeps_the_old_image_until_the_new_one_is_ready(cx: &mut TestAppContext) {
+    use super::pdf_embed::{Figure, figure_of};
+
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("doc.pdf");
+    std::fs::write(&file, crate::pdf_view::testing::sample_pdf()).unwrap();
+    let mut found = HighlightEmbed {
+        pdf: "doc.pdf".into(),
+        file,
+        modified: None,
+        highlight: crate::workspace::wiring_tests::highlight("hl-a", 1, "area"),
+    };
+    cx.executor().allow_parking();
+    let (view, cx) = open(cx, "");
+    view.update(cx, |e, _| {
+        e.set_pdf_embeds(Some((PdfService::new(), Rc::new(|_| None))), (0, 0))
+    });
+    let figure = |found: &HighlightEmbed, cx: &mut VisualTestContext| {
+        cx.update(|_, cx| figure_of(&view, found, cx)).unwrap()
+    };
+    assert!(matches!(figure(&found, cx), Figure::Loading));
+    cx.run_until_parked();
+    let Figure::Shown(first) = figure(&found, cx) else {
+        panic!("first image")
+    };
+    found.highlight.page = 2;
+    assert!(matches!(figure(&found, cx), Figure::Shown(pic) if Arc::ptr_eq(&pic, &first)));
+    cx.run_until_parked();
+    assert!(matches!(figure(&found, cx), Figure::Shown(pic) if !Arc::ptr_eq(&pic, &first)));
+}
+
+#[gpui_kit::test]
 fn a_click_on_a_highlight_row_asks_to_open_the_pdf_there(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "\n```highlights\n```\n");
     let (send, mut requests) = tokio::sync::mpsc::unbounded_channel();

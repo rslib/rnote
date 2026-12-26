@@ -918,6 +918,12 @@ impl BoardView {
 
     /// The text of the board file changed on disk.
     pub fn disk_changed(&mut self, text: &str, hash: &str, cx: &mut Context<Self>) {
+        if hash == self.base {
+            if self.has_conflict() {
+                self.resume(cx);
+            }
+            return;
+        }
         if text == self.last_text {
             self.base = hash.to_string();
             return;
@@ -1024,13 +1030,15 @@ impl BoardView {
         cx.notify();
     }
 
-    /// Resumes a stopped save after the board moved to a new path.
+    /// The board moved or its conflict went away.
     pub fn resume(&mut self, cx: &mut Context<Self>) {
-        if self.stopped {
+        if self.stopped || self.has_conflict() {
             self.stopped = false;
-            if self.pending && !self.inflight && self.conflict.is_none() {
+            self.conflict = None;
+            if self.pending && !self.inflight {
                 self.schedule_save(SAVE_PAUSE, cx);
             }
+            cx.notify();
         }
     }
 
@@ -1052,6 +1060,7 @@ impl BoardView {
         self.pending = true;
         if !retry {
             self.stopped = true;
+            self.save_task = None;
         } else if self.conflict.is_none() {
             self.schedule_save(SAVE_RETRY, cx);
         }

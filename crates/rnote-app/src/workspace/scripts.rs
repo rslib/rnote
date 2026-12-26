@@ -93,6 +93,7 @@ impl Workspace {
     pub(super) fn unlink_scripts(&mut self) {
         self.ext.link = None;
         self.ext.script = None;
+        self.ext.pdf_hook = None;
         self.ext.load = None;
         self.ext.down = None;
     }

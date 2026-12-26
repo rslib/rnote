@@ -374,7 +374,7 @@ fn read_body(n: Read) -> (NoteBody, Option<(String, String)>) {
 
 /// How a save ends after the engine refused it and the note was read: a lossy
 /// text never merges.
-fn after_refusal(n: Read) -> Save {
+pub(crate) fn after_refusal(n: Read) -> Save {
     if is_lossy(&n) {
         Save::Lossy(n.text)
     } else {
@@ -1809,6 +1809,12 @@ impl Vault {
                     });
                 }
                 body
+            }
+            Err(e)
+                if rnote_pdf::is_highlights_sidecar(path)
+                    && e.kind != Some(ErrorKind::NotFound) =>
+            {
+                return;
             }
             Err(_) => NoteBody::Gone,
         };
