@@ -332,6 +332,7 @@ impl Workspace {
     /// Forgets the notes of a large vault once no table on screen read them for a while.
     fn drop_unused_notes(&mut self, cx: &mut Context<Self>) {
         if self.query.listed <= SLOW_SCAN {
+            self.query.unused = None;
             return;
         }
         self.query.unused = Some(cx.spawn(async move |this, cx| {

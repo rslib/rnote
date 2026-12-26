@@ -88,7 +88,10 @@ impl Workspace {
                 dismiss
                     .update(cx, |w, cx| {
                         let password = w.secrets.offered().map(|(_, note)| note.password.clone());
-                        w.vault.update(cx, |v, _| v.secrets.kept.extend(password));
+                        w.vault.update(cx, |v, _| {
+                            let hash = password.map(|p| v.secrets.hash_kept(&p));
+                            v.secrets.kept.extend(hash);
+                        });
                         w.secrets.offer = None;
                         cx.notify();
                     })
