@@ -26,6 +26,7 @@ use rnote_client::script::{
 use crate::host::ExtHost;
 use crate::ts::strip_typescript_module;
 use convert::{parse_block_output, parse_optional_typed, parse_ui_node};
+pub(crate) use modules::matches_disk_case;
 pub(crate) use modules::{ModLoader, ModResolver};
 use modules::{is_js_module_name, module_candidates, open_safe_module_file, read_module_handle};
 pub(crate) use polyfills::install_polyfills;
@@ -99,6 +100,17 @@ impl ModuleRoot {
             dir: files.lib.clone(),
             files: Some(files.clone()),
         }
+    }
+
+    /// The path of the file that the import `rel` names, from this root.
+    fn find(&self, rel: &str) -> Option<String> {
+        let found = match &self.files {
+            None => open_safe_module_file(&self.dir, rel).ok()?.0,
+            Some(files) => (module_candidates(rel).ok()?.into_iter())
+                .find(|rel| files.files.contains_key(&self.dir.join(rel)))?,
+        };
+        let parts: Option<Vec<_>> = found.iter().map(|part| part.to_str()).collect();
+        Some(parts?.join("/"))
     }
 
     /// The file that the import `rel` names, and its text.
@@ -333,11 +345,15 @@ impl Generation {
                 .await;
         }
 
+        let roots = Arc::new(roots);
+        let resolver = ModResolver {
+            roots: roots.clone(),
+        };
         let loader = ModLoader {
             roots,
             sdk: vec![(VIRTUAL_EFFECT, EFFECT_BUNDLE), (VIRTUAL_RNOTE, RNOTE_SDK)],
         };
-        runtime.set_loader(ModResolver, loader).await;
+        runtime.set_loader(resolver, loader).await;
 
         let context = AsyncContext::full(&runtime)
             .await
@@ -1002,6 +1018,15 @@ impl ExtRuntime {
 
     /// Evaluates modules in a fresh isolated generation and swaps it in only on success.
     pub async fn reload_modules(&self, modules: &[ModuleSource]) -> Result<ExtManifest, ExtError> {
+        let scripts = modules.iter().find_map(|m| m.files.as_ref());
+        self.reload_with_library(modules, scripts).await
+    }
+
+    pub(crate) async fn reload_with_library(
+        &self,
+        modules: &[ModuleSource],
+        scripts: Option<&Arc<ModuleFiles>>,
+    ) -> Result<ExtManifest, ExtError> {
         let mut roots = HashMap::new();
         let mut prepared = Vec::with_capacity(modules.len());
         for (idx, module) in modules.iter().enumerate() {
@@ -1033,7 +1058,7 @@ impl ExtRuntime {
             prepared.push((mod_name, code, module.global));
         }
 
-        if let Some(files) = modules.iter().find_map(|m| m.files.as_ref()) {
+        if let Some(files) = scripts {
             roots.insert(LIB_ROOT.into(), ModuleRoot::lib(files));
         }
 

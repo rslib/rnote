@@ -271,17 +271,18 @@ async fn a_block_can_reuse_a_name_and_import_from_lib_effect_and_rnote() {
         (
             "radar.ts",
             r#"import { line, state } from "rnote";
-            import { twice } from "./parts/twice";
+            import { twice } from "./parts";
             export default (rows: { y: number }[]) => line(rows, { x: "x", y: (r) => twice(r.y) });
             export const make = () => state({ y: 4 });"#,
         ),
+        ("parts/index.ts", "export { twice } from './twice';"),
         (
             "parts/twice.ts",
             "export const twice = (n: number) => n * 2;",
         ),
         ("bad.ts", "import '../../config';"),
         (
-            "throws.ts",
+            "throws/index.ts",
             "export const f = () => {\n  throw new Error('nope');\n};",
         ),
     ]);
@@ -307,7 +308,10 @@ async fn a_block_can_reuse_a_name_and_import_from_lib_effect_and_rnote() {
     let inner = c.error_of("import 'rnote:sdk';").await;
     assert!(inner.contains("imports are allowed"), "{inner}");
     let lib = c.error_of("import { f } from 'lib/throws';\nf();").await;
-    assert_eq!(lib, "lib/throws line 2: nope");
+    assert_eq!(lib, "lib/throws/index.ts line 2: nope");
+    let twice = "import { f } from 'lib/throws/';\nimport { f as g } from 'lib/throws/index.ts';\n";
+    let block = format!("{twice}throw new Error(`${{f === g}}`);");
+    assert_eq!(c.error_of(&block).await, "line 3: true");
 
     let mut bare = canvas(&[]);
     let e = bare.error_of("import 'lib/radar';").await;

@@ -5,6 +5,7 @@ use std::io::Read;
 #[cfg(unix)]
 use std::os::fd::OwnedFd;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 
 #[cfg(unix)]
 use rnote_client::safe_fs::openat_nofollow;
@@ -23,7 +24,10 @@ const MARKS: &str = "rnote:marks";
 const STATE: &str = "rnote:state";
 const LIB_PREFIX: &str = "lib/";
 
-pub(crate) struct ModResolver;
+/// Names each module by the file that is found, so its own imports start from the right folder.
+pub(crate) struct ModResolver {
+    pub(crate) roots: Arc<HashMap<String, ModuleRoot>>,
+}
 
 impl Resolver for ModResolver {
     fn resolve<'js>(
@@ -72,14 +76,16 @@ impl Resolver for ModResolver {
                     seg => segments.push(seg),
                 }
             }
-            if segments.is_empty() {
-                return Err(rquickjs::Error::new_resolving_message(
-                    base,
-                    name,
-                    "empty relative import path",
-                ));
+            if name.ends_with('/') || name.ends_with("/.") {
+                segments.push("");
             }
-            Ok(format!("{MOD_PREFIX}{root_id}/{}", segments.join("/")))
+            let rel = segments.join("/");
+            // The loader says why a file cannot be read.
+            let found = self.roots.get(root_id).and_then(|root| root.find(&rel));
+            Ok(format!(
+                "{MOD_PREFIX}{root_id}/{}",
+                found.as_deref().unwrap_or(&rel)
+            ))
         } else {
             Err(rquickjs::Error::new_resolving_message(
                 base,
@@ -91,7 +97,7 @@ impl Resolver for ModResolver {
 }
 
 pub(crate) struct ModLoader {
-    pub(crate) roots: HashMap<String, ModuleRoot>,
+    pub(crate) roots: Arc<HashMap<String, ModuleRoot>>,
     /// The name and the code of each module of the app itself.
     pub(crate) sdk: Vec<(&'static str, &'static str)>,
 }
@@ -126,9 +132,15 @@ impl Loader for ModLoader {
             };
             rquickjs::Error::new_loading_message(name, why)
         })?;
-        let (target, source) = root
-            .read(rel)
-            .map_err(|e| rquickjs::Error::new_loading_message(name, e.to_string()))?;
+        let (target, source) = root.read(rel).map_err(|e| {
+            let message = match e {
+                ExtError::NotFound(why) => {
+                    format!("{why} (write each folder and file name as it is on the disk)")
+                }
+                other => other.to_string(),
+            };
+            rquickjs::Error::new_loading_message(name, message)
+        })?;
         let is_ts = matches!(
             target.extension().and_then(|s| s.to_str()),
             Some("ts" | "mts" | "tsx")
@@ -181,20 +193,40 @@ pub(super) fn module_candidates(rel: &str) -> Result<Vec<PathBuf>, ExtError> {
         )));
     }
 
-    let has_module_ext = matches!(
-        rel_path.extension().and_then(|s| s.to_str()),
-        Some("ts" | "mts" | "tsx" | "mjs" | "js")
-    );
-    let mut candidates = vec![rel_path.to_path_buf()];
-    if !has_module_ext {
-        for ext in ["ts", "mts", "mjs", "js"] {
-            let mut name = rel_path.as_os_str().to_os_string();
-            name.push(".");
-            name.push(ext);
-            candidates.push(PathBuf::from(name));
+    let scripts =
+        |base: &Path| ["ts", "mts", "mjs", "js"].map(|ext| base.with_added_extension(ext));
+    let mut candidates = Vec::new();
+    if !rel.is_empty() && !rel.ends_with('/') {
+        candidates.push(rel_path.to_path_buf());
+        if matches!(
+            rel_path.extension().and_then(|s| s.to_str()),
+            Some("ts" | "mts" | "tsx" | "mjs" | "js")
+        ) {
+            return Ok(candidates);
         }
+        candidates.extend(scripts(rel_path));
     }
+    candidates.extend(scripts(&rel_path.join("index")));
     Ok(candidates)
+}
+
+pub(crate) fn matches_disk_case(base_dir: &Path, candidate: &Path) -> Result<bool, ExtError> {
+    let mut dir = base_dir.to_path_buf();
+    for part in candidate {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                let why = format!("failed to list {}: {e}", dir.display());
+                return Err(ExtError::Io(why));
+            }
+        };
+        if !entries.flatten().any(|entry| entry.file_name() == part) {
+            return Ok(false);
+        }
+        dir.push(part);
+    }
+    Ok(true)
 }
 
 pub(super) fn open_safe_module_file(
@@ -238,7 +270,7 @@ pub(super) fn open_safe_module_file(
                             let meta = file
                                 .metadata()
                                 .map_err(|e| ExtError::Io(format!("failed to stat {rel}: {e}")))?;
-                            if meta.is_file() {
+                            if meta.is_file() && matches_disk_case(base_dir, &candidate)? {
                                 return Ok((candidate, file));
                             }
                             missing = true;
@@ -294,7 +326,7 @@ pub(super) fn open_safe_module_file(
                     }
                 }
             }
-            if !exists || !cursor.is_file() {
+            if !exists || !cursor.is_file() || !matches_disk_case(&canonical_base, &candidate)? {
                 continue;
             }
             let canonical = cursor
@@ -308,7 +340,7 @@ pub(super) fn open_safe_module_file(
             let file = std::fs::File::open(&canonical).map_err(|e| {
                 ExtError::Io(format!("failed to open {}: {e}", canonical.display()))
             })?;
-            return Ok((canonical, file));
+            return Ok((candidate, file));
         }
         Err(ExtError::NotFound(format!("module not found: {rel}")))
     }
