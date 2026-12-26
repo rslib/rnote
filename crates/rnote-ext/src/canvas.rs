@@ -315,13 +315,12 @@ impl Worker {
     async fn end_turn<T>(&self, block: u64, result: Result<T, String>) -> Option<T> {
         let engine = self.engine.as_ref()?;
         let watch = &engine.watch;
-        if result.is_err() {
+        // A job of another block takes the blame from here on.
+        if let Err(message) = &result {
+            watch.look(message);
             watch.entered.store(false, Ordering::Relaxed);
         }
         engine.jobs().await;
-        if let Err(message) = &result {
-            watch.look(message);
-        }
         watch.entered.store(false, Ordering::Relaxed);
         match result {
             Ok(v) => Some(v),

@@ -171,7 +171,6 @@ Nothing changes until you press **Keep** in rnote.
 The engine validates paths, split/focus directions, pane IDs and notice lengths before broadcasting.
 While you type a password, rnote refuses requests from agents and scripts that move the keyboard focus or change the window layout and shows a notice.
 `open_tab` also checks the `hide` rules, so an agent cannot open a hidden note in the UI.
-The engine refuses `run_command` for agents.
 
 | Argument | What it does |
 |---|---|
