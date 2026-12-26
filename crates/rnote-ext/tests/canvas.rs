@@ -972,7 +972,7 @@ async fn a_wrong_draw_says_what_to_do() {
             "fill must be a color",
         ),
         (
-            "*draw(box) { while (true) yield shape(box); }",
+            "*draw(box) { const same = shape(box); while (true) yield same; }",
             "too much for one plot",
         ),
     ];
