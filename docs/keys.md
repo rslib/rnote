@@ -78,8 +78,8 @@ Each pane keeps its own list for Cmd+[ and Cmd+], up to 50 notes back.
 A note whose tab closed opens again as a preview tab, and a note that no longer exists is skipped.
 The list starts empty at each start.
 
-Cmd+Q waits up to 5 seconds for the edits to save.
-When an edit waits on a conflict or does not save, the app stops the quit once and names the notes.
+Cmd+Q waits up to 5 seconds for edits to save, including PDF highlights from closed tabs and other vaults.
+When an edit waits on a conflict or a save takes too long, the app stops the quit once and names the files.
 A second Cmd+Q quits without them.
 
 Each pane stays at least 480 px wide and 280 px high.
@@ -1051,7 +1051,8 @@ A light theme starts on Paper and a dark theme on Tint, until you click one of t
 Drag over a page to highlight it.
 In Text mode the drag selects text, and in Area mode it draws a box around a figure or a region.
 A small card then offers four colors (Yellow, Green, Blue and Red) and an optional one-line comment.
-A color saves the highlight at once, and Save or Enter saves it in Yellow.
+Pick a color to start saving the highlight, or use Save or Enter for Yellow.
+All panes that show the PDF share the latest edits.
 A click elsewhere closes the card, which drops a new selection and keeps an edited comment of a highlight.
 
 | Key or click | Action |
@@ -1063,7 +1064,8 @@ A click elsewhere closes the card, which drops a new selection and keeps an edit
 | Click on Copy Markdown | Copy all highlights of the PDF as Markdown |
 
 The highlights live in a hidden JSON file beside the PDF, `.paper.pdf.highlights.json`, so the file tree and Cmd+K do not show it.
-The app does not save over a highlight file that it cannot read in full, and it says so.
+The app does not save over a highlight file that it cannot read in full.
+If a save fails, the app tells you and shows the highlights from disk again in each pane.
 `[[paper.pdf#hl-3f9a1c]]` opens the PDF at highlight `hl-3f9a1c` and marks it; Copy link gives you this link.
 
 The Highlights tab of the right panel lists the highlights of the PDF in page order.

@@ -1,11 +1,14 @@
 //! PDF tabs and the highlights in their sidecar notes.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::SystemTime;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, EntityId, Focusable, SharedString, Subscription, Window,
+    AnyElement, App, Context, Entity, EntityId, Focusable, SharedString, Subscription, Task, Window,
 };
 use rnote_pdf::{OutlineEntry, PdfHighlight, PdfTarget, parse_highlights, sidecar_path};
 
@@ -18,11 +21,79 @@ use crate::vault::{NoteBody, Save, text_hash};
 /// The view of one PDF tab, and its hold on the view's changes and events.
 pub(super) struct PdfEntry {
     pub(super) view: Entity<PdfView>,
-    /// The hash of the sidecar text whose highlights the view has: `Some(None)` with no
-    /// sidecar, `None` before the view got any.
-    pub(super) given: Option<Option<String>>,
+    given: Option<Sidecar>,
     pub(super) _obs: Subscription,
     pub(super) _sub: Subscription,
+}
+
+#[derive(Clone, Default)]
+struct Sidecar {
+    text: SharedString,
+    hash: Option<SharedString>,
+}
+
+impl Sidecar {
+    fn from_text(text: String) -> Self {
+        Self {
+            hash: Some(text_hash(&text).into()),
+            text: text.into(),
+        }
+    }
+}
+
+pub(super) struct PdfSave {
+    owner: EntityId,
+    disk: Sidecar,
+    sent: Sidecar,
+    queued: Option<Sidecar>,
+    reread: bool,
+}
+
+impl PdfSave {
+    fn latest(&self) -> &Sidecar {
+        self.queued.as_ref().unwrap_or(&self.sent)
+    }
+
+    pub(super) fn draft(&self, side: &str, vault: &str) -> super::Draft {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+
+        let mut h = DefaultHasher::new();
+        self.latest().text.hash(&mut h);
+        super::Draft {
+            id: (self.owner, h.finish()),
+            name: format!("{} ({vault})", super::shown_path(side)),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PdfEmbeds {
+    files: Rc<RefCell<HashMap<String, EmbeddedPdf>>>,
+    pub(super) rev: u64,
+}
+
+#[derive(Default)]
+struct EmbeddedPdf {
+    editors: HashSet<EntityId>,
+    read: Option<Task<()>>,
+    data: Option<(PathBuf, Option<SystemTime>, Vec<PdfHighlight>)>,
+}
+
+impl PdfEmbeds {
+    pub(super) fn changed(&mut self, path: &str) {
+        let pdf = super::shown_path(path);
+        if let Some(entry) = self.files.borrow_mut().get_mut(pdf.as_ref()) {
+            entry.read = None;
+            self.rev += 1;
+        }
+    }
+
+    pub(super) fn retain(&self, open: impl Fn(&EntityId) -> bool) {
+        self.files.borrow_mut().retain(|_, entry| {
+            entry.editors.retain(&open);
+            !entry.editors.is_empty()
+        });
+    }
 }
 
 /// Resolves a vault-relative PDF path, rejecting symlinks and escapes outside `root`.
@@ -78,26 +149,73 @@ impl Workspace {
         }
     }
 
-    /// What an editor needs to draw its `![[file.pdf#hl-x]]` embeds: the highlight that
-    /// a target names, read from the vault.
-    pub(super) fn highlight_peek(&self, cx: &App) -> PeekHighlight {
+    pub(super) fn pdf_changed(&mut self, path: &str, cx: &mut Context<Self>) {
+        self.pdf_embeds.changed(path);
+        let Some(pdf) = rnote_pdf::pdf_of_sidecar(path) else {
+            return;
+        };
+        if let Some(save) = self.pdf_saves.get_mut(path) {
+            save.reread = true;
+        } else if matches!(
+            self.vault.read(cx).notes.get(path),
+            None | Some(NoteBody::Loading)
+        ) {
+            for (key, entry) in &mut self.pdfs {
+                if key.1 == pdf {
+                    entry.given = None;
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn highlight_peek(&self, editor: EntityId, cx: &Context<Self>) -> PeekHighlight {
         let vault = self.vault.read(cx);
         let (files, root) = (vault.files.clone(), PathBuf::from(&vault.path));
+        let cache = self.pdf_embeds.files.clone();
+        let (ws, app) = (cx.weak_entity(), cx.to_async());
         Rc::new(move |target| {
-            let target = target.split('|').next().unwrap_or("");
-            let (name, sub) = target.split_once('#')?;
+            let (name, sub) = target.split('|').next()?.split_once('#')?;
             let PdfTarget::Highlight(id) = rnote_pdf::parse_pdf_subpath(sub)? else {
                 return None;
             };
             let pdf = crate::vault::resolve_in(&files, name.trim())
                 .filter(|p| rnote_pdf::is_pdf_path(p))?;
-            let file = resolve_vault_pdf(&root, &pdf).ok()?;
-            let highlight = find_highlight(&root, &pdf, &id)?;
-            let modified = file.metadata().and_then(|m| m.modified()).ok();
+            let mut cache = cache.borrow_mut();
+            let entry = cache.entry(pdf.clone()).or_default();
+            entry.editors.insert(editor);
+            if entry.read.is_none() {
+                let (root, name) = (root.clone(), pdf.clone());
+                let read = app.background_executor().spawn(async move {
+                    let file = resolve_vault_pdf(&root, &name).ok()?;
+                    let text = read_vault_head(&root, &sidecar_path(&name), SIDECAR_MAX_BYTES)?;
+                    let modified = file.metadata().and_then(|m| m.modified()).ok();
+                    Some((file, modified, parse_highlights(&text)))
+                });
+                let (ws, pdf) = (ws.clone(), pdf.clone());
+                entry.read = Some(app.spawn(async move |cx| {
+                    let data = read.await;
+                    ws.update(cx, |w, cx| {
+                        let mut files = w.pdf_embeds.files.borrow_mut();
+                        let Some(entry) = files.get_mut(&pdf) else {
+                            return;
+                        };
+                        if entry.data != data {
+                            entry.data = data;
+                            drop(files);
+                            w.pdf_embeds.rev += 1;
+                            w.redraw_query_blocks(cx);
+                        }
+                    })
+                    .ok();
+                }));
+            }
+            let (file, modified, list) = entry.data.as_ref()?;
+            let highlight = list.iter().find(|h| h.id == id)?.clone();
             Some(HighlightEmbed {
                 pdf,
-                file,
-                modified,
+                file: file.clone(),
+                modified: *modified,
                 highlight,
             })
         })
@@ -135,198 +253,247 @@ impl Workspace {
     /// not the one the view has.
     fn sync_sidecar(&mut self, key: &EdKey, cx: &mut Context<Self>) {
         let side = sidecar_path(&key.1);
-        // While a write is on the way the vault's text is behind the views.
-        if self.pdf_saves.contains_key(&side) {
+        if let Some(save) = self.pdf_saves.get(&side) {
+            self.show_highlights(&key.1, save.latest().clone(), None, cx);
             return;
         }
-        let Some(given) = self.pdfs.get(key).map(|e| e.given.clone()) else {
-            return;
-        };
         let vault = self.vault.read(cx);
-        let found: Option<(SharedString, String)> = match vault.notes.get(&side) {
-            Some(NoteBody::Text(text, hash)) => Some((text.clone(), hash.to_string())),
-            Some(NoteBody::Lossy(_)) => return,
-            Some(NoteBody::Gone) => None,
-            // The file list leaves out dot files, so the disk says if the sidecar is there.
+        let disk = match vault.notes.get(&side) {
+            Some(NoteBody::Text(text, hash)) => Sidecar {
+                text: text.clone(),
+                hash: Some(hash.clone()),
+            },
+            Some(NoteBody::Lossy(text)) => Sidecar::from_text(text.to_string()),
+            Some(NoteBody::Sealed(..)) => return,
+            Some(NoteBody::Gone) => Sidecar::default(),
             body => {
-                let ask = body.is_none();
+                if self.pdfs[key].given.is_some() {
+                    return;
+                }
                 let root = PathBuf::from(&vault.path);
                 if !root.join(&side).is_file() {
-                    None
+                    Sidecar::default()
                 } else {
-                    if ask {
+                    if body.is_none() {
                         self.vault.update(cx, |v, cx| v.load_note(&side, cx));
                     }
-                    if matches!(given, Some(Some(_))) {
+                    let Ok(text) = vault_files::read_in_vault(&root, &side) else {
                         return;
-                    }
-                    // Until the engine answers, a view with no sidecar text shows the disk.
-                    vault_files::read_in_vault(&root, &side).ok().map(|t| {
-                        let hash = text_hash(&t);
-                        (t.into(), hash)
-                    })
+                    };
+                    Sidecar::from_text(text)
                 }
             }
         };
-        let hash = found.as_ref().map(|f| f.1.clone());
-        if given.as_ref() == Some(&hash) {
-            return;
-        }
-        let highlights = found.map_or_else(Vec::new, |(text, _)| parse_highlights(&text));
-        if let Some(entry) = self.pdfs.get_mut(key) {
-            entry.given = Some(hash);
-            entry
-                .view
-                .update(cx, |v, cx| v.set_highlights(highlights, cx));
+        self.show_highlights(&key.1, disk, None, cx);
+    }
+
+    fn show_highlights(
+        &mut self,
+        pdf: &str,
+        list: Sidecar,
+        source: Option<EntityId>,
+        cx: &mut App,
+    ) {
+        let mut parsed = None;
+        for (k, entry) in &mut self.pdfs {
+            if k.1 != pdf
+                || entry
+                    .given
+                    .as_ref()
+                    .is_some_and(|old| old.hash == list.hash)
+            {
+                continue;
+            }
+            if Some(entry.view.entity_id()) != source {
+                let highlights = parsed.get_or_insert_with(|| parse_highlights(&list.text));
+                entry
+                    .view
+                    .update(cx, |v, cx| v.set_highlights(highlights.clone(), cx));
+            }
+            entry.given = Some(list.clone());
         }
     }
 
-    /// Gives every view of the PDF `pdf` the highlights of the sidecar text `text`.
-    fn show_highlights(&self, pdf: &str, text: &str, not: Option<EntityId>, cx: &mut App) {
-        for (k, e) in &self.pdfs {
-            if k.1 == pdf && Some(e.view.entity_id()) != not {
-                let highlights = parse_highlights(text);
-                e.view.update(cx, |v, cx| v.set_highlights(highlights, cx));
+    fn reject_sidecar(
+        &mut self,
+        pdf: &str,
+        side: &str,
+        mut disk: Sidecar,
+        why: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if disk.hash.is_none()
+            && let Ok(text) = vault_files::read_in_vault(&self.vault_root(cx), side)
+        {
+            self.vault
+                .update(cx, |v, _| v.took_save(side, text.clone()));
+            disk = Sidecar::from_text(text);
+        }
+        for (key, entry) in &mut self.pdfs {
+            if key.1 == pdf {
+                entry.given = None;
             }
         }
-    }
-
-    /// Notes that every view of the PDF `pdf` has the sidecar text with `hash`.
-    fn gave(&mut self, pdf: &str, hash: Option<String>) {
-        for (k, e) in &mut self.pdfs {
-            if k.1 == pdf {
-                e.given = Some(hash.clone());
-            }
-        }
+        self.show_highlights(pdf, disk, None, cx);
+        self.vault.update(cx, |v, cx| {
+            v.load_note(side, cx);
+            v.fail(
+                format!("{side} {why}. Your highlight changes were not saved."),
+                cx,
+            );
+        });
     }
 
     fn on_pdf_event(&mut self, view: Entity<PdfView>, ev: &PdfViewEvent, cx: &mut Context<Self>) {
-        let Some(key) = self
-            .pdfs
-            .iter()
-            .find(|(_, e)| e.view == view)
-            .map(|(k, _)| k.clone())
-        else {
+        let Some((key, entry)) = self.pdfs.iter().find(|(_, e)| e.view == view) else {
             return;
         };
+        let pdf = key.1.clone();
         let PdfViewEvent::SaveHighlights {
             sidecar_path: side,
+            revision,
             content,
         } = ev;
-        if let Some(next) = self.pdf_saves.get_mut(side) {
-            *next = Some(content.clone());
+        if *revision != view.read(cx).highlight_rev {
+            self.set_notice(
+                format!("{side} changed. The earlier edit was not saved."),
+                cx,
+            );
+            return;
+        }
+        let Some(given) = entry.given.clone() else {
+            view.update(cx, |v, cx| v.set_highlights(Vec::new(), cx));
+            self.set_notice(
+                format!("{side} has not loaded. The change was not saved."),
+                cx,
+            );
+            return;
+        };
+        let list = Sidecar::from_text(content.clone());
+        if let Some(save) = self.pdf_saves.get_mut(side) {
+            save.queued = Some(list.clone());
         } else {
-            let vault = self.vault.read(cx);
-            let existing = match vault.notes.get(side) {
-                Some(NoteBody::Text(t, _)) => Some(t.to_string()),
-                _ => vault_files::read_in_vault(std::path::Path::new(&vault.path), side).ok(),
-            };
-            if existing
-                .as_deref()
-                .is_some_and(|t| !keeps_all_highlights(t))
+            if matches!(
+                self.vault.read(cx).notes.get(side),
+                Some(NoteBody::Lossy(_))
+            ) || !keeps_all_highlights(&given.text)
             {
-                let msg = format!(
-                    "{side} has highlights that rnote cannot read, so the change was not saved."
+                self.reject_sidecar(
+                    &pdf,
+                    side,
+                    given,
+                    "has highlights that rnote cannot read",
+                    cx,
                 );
-                self.vault.update(cx, |v, cx| v.fail(msg, cx));
                 return;
             }
-            self.report_highlights(&key.1, side, existing.as_deref(), content, cx);
-            let base = self.pdfs.get(&key).and_then(|e| e.given.clone().flatten());
-            self.write_sidecar(&key.1, side.clone(), content.clone(), base, cx);
+            let save = PdfSave {
+                owner: view.entity_id(),
+                disk: given.clone(),
+                sent: list.clone(),
+                queued: None,
+                reread: false,
+            };
+            if !self.write_sidecar(&pdf, side.clone(), save, cx) {
+                return;
+            }
         }
-        // The other panes that show this file change at once.
-        self.show_highlights(&key.1, content, Some(view.entity_id()), cx);
+        self.report_highlights(&pdf, &given.text, content, cx);
+        self.show_highlights(&pdf, list, Some(view.entity_id()), cx);
     }
 
-    /// Writes `content` as the sidecar `side` of the PDF `pdf`: over the text with hash
-    /// `base`, or with no `base` as a new file.
     fn write_sidecar(
         &mut self,
         pdf: &str,
         side: String,
-        content: String,
-        base: Option<String>,
+        save: PdfSave,
         cx: &mut Context<Self>,
-    ) {
+    ) -> bool {
         let vault = self.vault.read(cx);
-        // A file that is there but was never read must not be written over, and before
-        // the engine has opened the vault there is none to make a file in.
-        let refused = vault.holds_saves(&side)
+        let base = &save.disk.hash;
+        if vault.holds_saves(&side)
             || base.is_none()
-                && (std::path::Path::new(&vault.path).join(&side).exists() || vault.name.is_none());
-        if refused {
-            let msg = format!("Cannot save {side}.");
-            self.vault.update(cx, |v, cx| v.fail(msg, cx));
-            return;
+                && (std::path::Path::new(&vault.path).join(&side).exists() || vault.name.is_none())
+        {
+            self.reject_sidecar(pdf, &side, save.disk, "cannot be written", cx);
+            return false;
         }
+        let content = save.sent.text.to_string();
         let reply = match base {
             Some(base) => {
-                let save = vault.save(&side, content.clone(), base);
-                cx.spawn(async move |_, _| Some(save.await))
+                let write = vault.save(&side, content, base.to_string());
+                cx.spawn(async move |_, _| Some(write.await))
             }
             None => {
                 let hash = text_hash(&content);
                 let make = self
                     .vault
-                    .update(cx, |v, cx| v.create(side.clone(), content.clone(), cx));
+                    .update(cx, |v, cx| v.create(side.clone(), content, cx));
                 cx.spawn(async move |_, _| make.await.map(|_| Save::Saved(hash)))
             }
         };
-        self.pdf_saves.insert(side.clone(), None);
+        self.pdf_saves.insert(side.clone(), save);
         let pdf = pdf.to_string();
         cx.spawn(async move |this, cx| {
             let r = reply.await;
-            this.update(cx, |w, cx| w.sidecar_written(&pdf, side, content, r, cx))
+            this.update(cx, |w, cx| w.sidecar_written(&pdf, side, r, cx))
                 .ok();
         })
         .detach();
+        true
     }
 
-    /// The reply of a sidecar write; none when the vault already said why it failed.
     fn sidecar_written(
         &mut self,
         pdf: &str,
         side: String,
-        content: String,
         r: Option<Save>,
         cx: &mut Context<Self>,
     ) {
-        let Some(next) = self.pdf_saves.remove(&side) else {
+        let Some(mut save) = self.pdf_saves.remove(&side) else {
             return;
         };
+        cx.notify();
+        self.pdf_embeds.changed(pdf);
         match r {
             Some(Save::Saved(hash)) => {
-                self.gave(pdf, Some(hash.clone()));
-                self.vault.update(cx, |v, _| v.took_save(&side, content));
-                if let Some(next) = next {
-                    self.write_sidecar(pdf, side, next, Some(hash), cx);
+                save.sent.hash = Some(hash.into());
+                self.vault.update(cx, |v, cx| {
+                    v.took_save(&side, save.sent.text.to_string());
+                    if save.queued.is_none() && save.reread {
+                        v.load_note(&side, cx);
+                    }
+                    cx.notify();
+                });
+                if let Some(next) = save.queued.take() {
+                    save.disk = save.sent;
+                    save.sent = next;
+                    self.write_sidecar(pdf, side, save, cx);
+                } else {
+                    self.show_highlights(pdf, save.sent, None, cx);
                 }
             }
             Some(Save::Conflict(text, hash)) => {
-                self.show_highlights(pdf, &text, None, cx);
-                self.gave(pdf, Some(hash));
+                let disk = Sidecar {
+                    text: text.clone().into(),
+                    hash: Some(hash.into()),
+                };
                 self.vault.update(cx, |v, _| v.took_save(&side, text));
-                self.set_notice(
-                    format!("{side} changed on disk, so the last highlight change was not saved."),
-                    cx,
-                );
+                self.reject_sidecar(pdf, &side, disk, "changed on disk", cx);
             }
             Some(Save::Gone) => {
-                self.gave(pdf, None);
-                self.set_notice(format!("{side} moved or was deleted."), cx);
+                self.vault
+                    .update(cx, |v, _| v.notes.insert(side.clone(), NoteBody::Gone));
+                self.reject_sidecar(pdf, &side, Sidecar::default(), "moved or was deleted", cx);
             }
-            Some(Save::Lossy(_)) => {
-                self.set_notice(
-                    format!("{side} is not valid UTF-8, so it is not saved."),
-                    cx,
-                );
+            Some(Save::Lossy(text)) => {
+                let disk = Sidecar::from_text(text.clone());
+                self.vault.update(cx, |v, cx| v.show_lossy(&side, text, cx));
+                self.reject_sidecar(pdf, &side, disk, "is not valid UTF-8", cx);
             }
-            Some(Save::Failed) => {
-                let msg = format!("Cannot save {side}.");
-                self.vault.update(cx, |v, cx| v.fail(msg, cx));
+            Some(Save::Failed) | None => {
+                self.reject_sidecar(pdf, &side, save.disk, "cannot be written", cx);
             }
-            None => {}
         }
     }
 

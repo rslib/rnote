@@ -45,7 +45,8 @@ pub struct HighlightEmbed {
 /// Gives the highlight that the inside of a `![[...]]` names, when the vault has it.
 pub type PeekHighlight = Rc<dyn Fn(&str) -> Option<HighlightEmbed>>;
 
-type FigureKey = (PathBuf, Option<SystemTime>, usize, [u32; 4], TintMode);
+type FigureKey = (PathBuf, String);
+type Crop = (Option<SystemTime>, usize, [u32; 4], TintMode);
 
 #[derive(Clone)]
 pub(super) enum Figure {
@@ -56,12 +57,12 @@ pub(super) enum Figure {
 
 /// The rendered figures of one editor's area highlight embeds.
 #[derive(Default)]
-pub(super) struct Figures(HashMap<FigureKey, Figure>);
+pub(super) struct Figures(HashMap<FigureKey, (Crop, Figure)>);
 
 impl Figures {
     /// Drops every figure, from the GPU as well.
     pub(super) fn release(&mut self, cx: &mut App) {
-        for (_, figure) in self.0.drain() {
+        for (_, (_, figure)) in self.0.drain() {
             if let Figure::Shown(image) = figure {
                 cx.drop_image(image, None);
             }
@@ -81,20 +82,22 @@ impl EditorView {
             return Figure::Failed;
         };
         let (file, page, tint) = (found.file.clone(), found.highlight.page, card_tint(cx));
-        let key = (
-            file.clone(),
-            found.modified,
-            page,
-            rect.map(f32::to_bits),
-            tint,
-        );
-        if let Some(figure) = self.figures.0.get(&key) {
+        let key = (file.clone(), found.highlight.id.clone());
+        let crop = (found.modified, page, rect.map(f32::to_bits), tint);
+        if let Some((old, figure)) = self.figures.0.get(&key)
+            && *old == crop
+        {
             return figure.clone();
         }
+        let previous = self.figures.0.remove(&key);
         if self.figures.0.len() >= MAX_FIGURES {
             self.figures.release(cx);
         }
-        self.figures.0.insert(key.clone(), Figure::Loading);
+        let shown = match previous {
+            Some((_, Figure::Shown(image))) => Figure::Shown(image),
+            _ => Figure::Loading,
+        };
+        self.figures.0.insert(key.clone(), (crop, shown.clone()));
         cx.spawn(async move |this, cx| {
             let image = cx
                 .background_executor()
@@ -104,7 +107,12 @@ impl EditorView {
                 })
                 .await;
             this.update(cx, |this, cx| {
-                if let Some(slot) = this.figures.0.get_mut(&key) {
+                if let Some((current, slot)) = this.figures.0.get_mut(&key)
+                    && *current == crop
+                {
+                    if let Figure::Shown(old) = slot {
+                        cx.drop_image(old.clone(), None);
+                    }
                     *slot = image.map_or(Figure::Failed, Figure::Shown);
                     cx.notify();
                 }
@@ -112,7 +120,7 @@ impl EditorView {
             .ok();
         })
         .detach();
-        Figure::Loading
+        shown
     }
 }
 

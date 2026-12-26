@@ -6,6 +6,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, Entity, Focusable, Subscription, Window};
 
 use super::editors::EdKey;
+use super::saves::{Route, route};
 use super::vault_files::Stamp;
 use super::{PaneView, Workspace, vault_files};
 use crate::board_view::{BoardContext, BoardView, BoardViewEvent};
@@ -34,6 +35,7 @@ impl Workspace {
                 continue;
             };
             let path = format!("{to}{}", &k.1[from.len()..]);
+            entry.view.update(cx, |b, cx| b.resume(cx));
             if let Some(replaced) = self.boards.insert((k.0, path), entry) {
                 replaced.view.update(cx, |b, cx| b.release_images(cx));
             }
@@ -144,19 +146,29 @@ impl Workspace {
         r: Save,
         cx: &mut Context<Self>,
     ) {
-        match r {
-            Save::Saved(hash) => view.update(cx, |b, cx| b.saved(hash, cx)),
-            Save::Conflict(text, hash) => view.update(cx, |b, cx| b.conflict(&text, &hash, cx)),
-            Save::Failed => {
+        let Some((_, now)) = self.board_key(&view) else {
+            return;
+        };
+        let failed = r == Save::Failed;
+        match route(r, false, now != path) {
+            Route::Saved(hash) => view.update(cx, |b, cx| b.saved(hash, cx)),
+            Route::Merge(text, hash) => view.update(cx, |b, cx| b.conflict(&text, &hash, cx)),
+            Route::Retry => {
                 view.update(cx, |b, cx| b.save_failed(true, cx));
-                self.vault
-                    .update(cx, |v, cx| v.fail(format!("Cannot save {path}."), cx));
+                if failed {
+                    self.vault
+                        .update(cx, |v, cx| v.fail(format!("Cannot save {now}."), cx));
+                }
             }
-            Save::Gone => {
+            Route::Reread => {
+                view.update(cx, |b, cx| b.save_failed(true, cx));
+                self.vault.update(cx, |v, cx| v.read_note(&now, true, cx));
+            }
+            Route::Gone | Route::Stop => {
                 view.update(cx, |b, cx| b.save_failed(false, cx));
                 self.set_notice(format!("{path} moved or was deleted."), cx);
             }
-            Save::Lossy(_) => {
+            Route::Lossy(_) => {
                 view.update(cx, |b, cx| b.save_failed(false, cx));
                 self.set_notice(
                     format!("{path} is not valid UTF-8, so it is not saved."),

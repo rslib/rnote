@@ -287,7 +287,8 @@ impl Workspace {
 
     /// True while some edit is not on disk.
     pub fn has_drafts(&self, cx: &App) -> bool {
-        self.secrets.dirty(cx)
+        !self.pdf_saves.is_empty()
+            || self.secrets.dirty(cx)
             || self
                 .eds
                 .open
@@ -299,7 +300,8 @@ impl Workspace {
 
     /// True while some edit can still reach the disk without the user.
     pub fn saving(&self, cx: &App) -> bool {
-        self.secrets.dirty(cx)
+        !self.pdf_saves.is_empty()
+            || self.secrets.dirty(cx)
             || self
                 .eds
                 .open
@@ -338,6 +340,14 @@ impl Workspace {
                     name: format!("{} ({vault})", k.1),
                 }
             });
-        notes.chain(boards).chain(self.secrets.drafts(cx)).collect()
+        let pdfs = self
+            .pdf_saves
+            .iter()
+            .map(|(side, save)| save.draft(side, &vault));
+        notes
+            .chain(boards)
+            .chain(pdfs)
+            .chain(self.secrets.drafts(cx))
+            .collect()
     }
 }

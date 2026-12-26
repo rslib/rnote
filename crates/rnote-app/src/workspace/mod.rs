@@ -255,9 +255,10 @@ pub struct Workspace {
     /// The PDF view of each `.pdf` tab that has been shown, over one shared service.
     pdfs: HashMap<EdKey, PdfEntry>,
     pdf_service: PdfService,
+    pdf_embeds: pdfs::PdfEmbeds,
     /// The highlight sidecar writes on the way, by sidecar path, each with the newest
     /// text asked for meanwhile.
-    pdf_saves: HashMap<String, Option<String>>,
+    pdf_saves: HashMap<String, pdfs::PdfSave>,
     closing_sidecars: Vec<String>,
     /// The graph view of each pane whose `@graph` tab has been shown.
     graphs: HashMap<PaneId, GraphEntry>,
@@ -398,8 +399,6 @@ struct ExtState {
     theme_seq: u64,
     /// What the last notice about the theme of this load said.
     theme_problems: Vec<String>,
-    /// The ids of the highlights last seen in each sidecar.
-    highlights: HashMap<String, HashSet<String>>,
 }
 
 /// The first `max_bytes` of the note `rel` of the vault `root`, or `None` when it cannot be
@@ -541,6 +540,7 @@ impl Workspace {
             boards: HashMap::new(),
             pdfs: HashMap::new(),
             pdf_service: PdfService::new(),
+            pdf_embeds: Default::default(),
             pdf_saves: HashMap::new(),
             closing_sidecars: Vec::new(),
             graphs: HashMap::new(),
@@ -871,16 +871,6 @@ impl Workspace {
                         self.rekey_secrets(from, to, cx);
                         self.rekey_boards(from, to, cx);
                         self.drop_pdfs(from, cx);
-                        let dir = format!("{to}/");
-                        let moved: Vec<_> = self
-                            .boards
-                            .iter()
-                            .filter(|(k, _)| k.1 == *to || k.1.starts_with(&dir))
-                            .map(|(_, b)| b.view.clone())
-                            .collect();
-                        for view in moved {
-                            view.update(cx, |b, cx| b.resume(cx));
-                        }
                     }
                     PathChange::Deleted(gone) => {
                         self.drop_pdfs(gone, cx);
@@ -911,6 +901,9 @@ impl Workspace {
                             view.reload_subpaths(Self::peek_files(vault, HashMap::new()), cx);
                         }
                     });
+                }
+                for path in paths {
+                    self.pdf_changed(path, cx);
                 }
                 if let Some(all) = &self.ext.blocks.canvases {
                     all.changed(paths.clone());
@@ -2040,16 +2033,21 @@ impl Workspace {
         .detach();
     }
 
-    /// Fires `pdf.highlighted` for each highlight of the sidecar text `content` that was
-    /// not there before; `before` is the sidecar's text when none was seen yet.
     fn report_highlights(
         &mut self,
         pdf: &str,
-        side: &str,
-        before: Option<&str>,
+        before: &str,
         content: &str,
         cx: &mut Context<Self>,
     ) {
+        if !self
+            .ext_manifest
+            .hooks
+            .iter()
+            .any(|h| h == "pdf.highlighted")
+        {
+            return;
+        }
         let entries = |text: &str| -> Vec<(String, Value)> {
             let doc: Value = serde_json::from_str(text).unwrap_or_default();
             let list = doc["highlights"].as_array().cloned().unwrap_or_default();
@@ -2057,15 +2055,9 @@ impl Workspace {
                 .filter_map(|h| Some((h["id"].as_str()?.to_string(), h)))
                 .collect()
         };
-        let seen = self.ext.highlights.remove(side).unwrap_or_else(|| {
-            let old = before.map(entries).unwrap_or_default();
-            old.into_iter().map(|(id, _)| id).collect()
-        });
-        let now = entries(content);
-        let ids = now.iter().map(|(id, _)| id.clone()).collect();
-        self.ext.highlights.insert(side.to_string(), ids);
-        for (id, highlight) in now {
-            if !seen.contains(&id) {
+        let mut seen: HashSet<_> = entries(before).into_iter().map(|(id, _)| id).collect();
+        for (id, highlight) in entries(content) {
+            if seen.insert(id) {
                 let payload = json!({ "pdf": pdf, "highlight": highlight });
                 self.emit_hook("pdf.highlighted", payload, cx);
             }
@@ -3017,13 +3009,17 @@ impl Workspace {
                             let root = std::path::PathBuf::from(&self.vault.read(cx).path);
                             let peek = self.embed_peek(text, cx);
                             let note_path = path.clone();
-                            let pdf = (self.pdf_service.clone(), self.highlight_peek(cx));
+                            let pdf = (
+                                self.pdf_service.clone(),
+                                self.highlight_peek(ed.entity_id(), cx),
+                            );
+                            let pdf_rev = (self.vault.read(cx).tree_rev, self.pdf_embeds.rev);
                             ed.update(cx, |e, cx| {
                                 if e.check_subpaths(self.vault.read(cx), &[]) {
                                     e.reload_subpaths(peek.clone(), cx);
                                 }
                                 e.set_embed_context(Some(root), note_path, Some(peek));
-                                e.set_pdf_embeds(Some(pdf));
+                                e.set_pdf_embeds(Some(pdf), pdf_rev);
                             });
                             let back = self.vault.update(cx, |v, cx| v.backlinks(path, cx));
                             let head_title = (!first_is_title).then(|| {
@@ -3444,6 +3440,7 @@ impl Render for Workspace {
         self.sync_surfaces(&open, cx);
         let eds = &self.eds;
         let is_open = |id: &EntityId| eds.open.values().any(|ed| ed.view.entity_id() == *id);
+        self.pdf_embeds.retain(is_open);
         self.collab.retain(|id, _| is_open(id));
         self.checks.retain(|id, _| is_open(id));
         self.props_cache
