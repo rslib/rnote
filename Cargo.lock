@@ -7471,6 +7471,7 @@ dependencies = [
  "rnote-seal",
  "serde",
  "serde_json",
+ "simplecss",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",

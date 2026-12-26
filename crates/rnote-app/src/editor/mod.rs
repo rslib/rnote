@@ -25,6 +25,7 @@ mod pdf_embed;
 pub(crate) mod previews;
 mod save;
 mod style;
+mod svg;
 mod table;
 #[cfg(test)]
 mod tests;
