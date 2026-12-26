@@ -44,6 +44,7 @@ gpui_kit::actions!(
         OpenTasks,
         OpenGraph,
         OpenHistory,
+        OpenPages,
         ApplyHeldEdit,
         ToggleSidebar,
         ToggleVaultRail,

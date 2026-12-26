@@ -11,8 +11,6 @@ use crate::sidebar::{recent, tree};
 use crate::style::{MEDIUM, SEARCH_FILL, TITLE_LINE};
 use crate::theme::{Color, Skin, fill, tint};
 
-pub const HISTORY_PREFIX: &str = "@history/";
-
 /// The most cells of the LCS table; a larger change shows as one removed and one
 /// added block.
 const DIFF_CELLS_MAX: usize = 250_000;
@@ -29,26 +27,6 @@ const GUTTER_W: f32 = 40.0;
 /// The green of added lines, from the UI rules' ink set.
 const ADDED: Color = Color(0x1F7A63);
 const LINE_TINT: f32 = 0.10;
-
-pub fn is_history_tab(path: &str) -> bool {
-    note_path_of(path).is_some()
-}
-
-/// The tab path of the history of `note_path`.
-pub fn history_path(note_path: &str) -> String {
-    format!("{HISTORY_PREFIX}{note_path}")
-}
-
-/// The note whose history the tab `tab_path` shows.
-pub fn note_path_of(tab_path: &str) -> Option<&str> {
-    tab_path
-        .strip_prefix(HISTORY_PREFIX)
-        .filter(|p| !p.is_empty())
-}
-
-pub fn tab_label(path: &str) -> Option<String> {
-    note_path_of(path).map(|n| format!("History \u{b7} {}", tree::title(n)))
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffKind {
@@ -644,18 +622,6 @@ mod tests {
             .filter(|l| l.kind != skip)
             .map(|l| l.text.as_str())
             .collect()
-    }
-
-    #[test]
-    fn a_history_path_round_trips() {
-        let tab = history_path("Docs/C.md");
-        assert_eq!(tab, "@history/Docs/C.md");
-        assert!(is_history_tab(&tab));
-        assert_eq!(note_path_of(&tab), Some("Docs/C.md"));
-        for other in ["Docs/C.md", "@tasks/today", "@history/", "a/@history/b.md"] {
-            assert!(!is_history_tab(other), "{other}");
-            assert_eq!(note_path_of(other), None, "{other}");
-        }
     }
 
     #[test]

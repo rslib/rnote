@@ -219,6 +219,7 @@ impl Workspace {
         for ((_, path), note) in std::mem::take(&mut self.secrets.open) {
             self.finish_closed(path, note, cx);
         }
+        self.lock_pages(cx);
         self.focus_note = true;
         cx.notify();
     }
@@ -293,6 +294,7 @@ impl Workspace {
                 self.finish_closed(key.1, note, cx);
             }
         }
+        self.lock_pages(cx);
     }
 
     pub(super) fn require_click(&mut self) {
@@ -317,7 +319,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if history_view::is_history_tab(&key.1) {
+        if NoteTab::History.note(&key.1).is_some() {
             return self.restore_secret(key, password, cx);
         }
         if !automatic {
@@ -576,7 +578,7 @@ impl Workspace {
     fn password_prompt(&mut self, key: &EdKey, window: &mut Window, cx: &mut Context<Self>) {
         let remembered = self.vault.read(cx).config.password.is_none()
             && self.vault.read(cx).remember.can_read()
-            && !history_view::is_history_tab(&key.1);
+            && NoteTab::History.note(&key.1).is_none();
         const USUAL: [&str; 2] = ["Password", "Press Return, or type the password"];
         let placeholder = USUAL[usize::from(remembered)];
         if !self.secrets.prompts.contains_key(key) {
@@ -744,6 +746,12 @@ pub(crate) fn lock_icon(open: bool, p: Skin) -> gpui_kit::Div {
 }
 
 impl Workspace {
+    /// The editor of the secret note `path` when it is unlocked.
+    pub(super) fn secret_editor(&self, path: &str) -> Option<Entity<EditorView>> {
+        let mut open = self.secrets.open.iter();
+        open.find(|(k, _)| k.1 == path).map(|(_, n)| n.view.clone())
+    }
+
     pub(crate) fn is_unlocked(&self, path: &str) -> bool {
         self.secrets.open.keys().any(|k| k.1 == path)
     }
@@ -788,7 +796,7 @@ impl Workspace {
         armor: SharedString,
         cx: &mut Context<Self>,
     ) {
-        let key = (pane, history_view::history_path(note));
+        let key = (pane, NoteTab::History.path(note));
         self.start_idle(cx);
         self.secrets.prompts.remove(&key);
         self.secrets.restore = Some((key, armor));
@@ -816,7 +824,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let key = (v.id, history_view::history_path(note));
+        let key = (v.id, NoteTab::History.path(note));
         self.secrets.restore.as_ref().filter(|(k, _)| k == &key)?;
         self.password_prompt(&key, window, cx);
         if !self.saving_secret(note, cx)
@@ -838,7 +846,7 @@ impl Workspace {
         let Some((_, armor)) = self.secrets.restore.as_ref().filter(|(k, _)| k == &key) else {
             return;
         };
-        let Some(path) = history_view::note_path_of(&key.1).map(str::to_string) else {
+        let Some(path) = NoteTab::History.note(&key.1).map(str::to_string) else {
             return;
         };
         let Some(prompt) = self

@@ -9,6 +9,7 @@ mod editors;
 mod file_rows;
 mod history;
 pub mod layout;
+mod pages;
 mod papers;
 mod pdfs;
 mod props;
@@ -53,6 +54,7 @@ use crate::editor::{EditorEvent, EditorStyle, EditorView, NoteChoice, PeekNote};
 use crate::ext_surface::is_ext_pane_tab;
 use crate::graph_view::{GraphView, GraphViewEvent, is_graph_tab};
 use crate::history_view::{self, DiffKind, DiffLine};
+use crate::note_tabs::{self, NoteTab};
 use crate::note_view::{self, StartAction, TitleHead};
 use crate::panel::{PanelEvent, RightPanel};
 use crate::peek::{EDITOR_PEEK, Peek, card_place, peeker};
@@ -256,6 +258,7 @@ pub struct Workspace {
     boards: HashMap<EdKey, BoardEntry>,
     /// The PDF view of each `.pdf` tab that has been shown, over one shared service.
     pdfs: HashMap<EdKey, PdfEntry>,
+    pages: pages::PagesTabs,
     pdf_service: PdfService,
     pdf_embeds: pdfs::PdfEmbeds,
     /// The highlight sidecar writes on the way, by sidecar path, each with the newest
@@ -280,6 +283,9 @@ pub struct Workspace {
     /// A notice about what this window did; the vault's notices show in every window.
     notice: Option<String>,
     notice_task: Option<Task<()>>,
+    /// The pane with the notice and the questions of the window. They stay there while one
+    /// shows, as a click in another pane must not move what is under the mouse.
+    lines_in: Option<PaneId>,
     /// The card of the note a link under the pointer names, and where the pointer is.
     peek: Option<(Entity<Peek>, Point<Pixels>)>,
     embeds: HashSet<String>,
@@ -552,6 +558,7 @@ impl Workspace {
             eds: Editors::default(),
             boards: HashMap::new(),
             pdfs: HashMap::new(),
+            pages: Default::default(),
             pdf_service: PdfService::new(),
             pdf_embeds: Default::default(),
             pdf_saves: HashMap::new(),
@@ -572,6 +579,7 @@ impl Workspace {
             handed: HashSet::new(),
             notice: None,
             notice_task: None,
+            lines_in: None,
             peek: None,
             embeds: HashSet::new(),
             peek_task: None,
@@ -719,7 +727,7 @@ impl Workspace {
 
     pub(crate) fn keep_bodies(&self, keep: &mut HashSet<String>, cx: &App) {
         for path in self.layout.paths() {
-            let note = history_view::note_path_of(path).unwrap_or(path);
+            let note = note_tabs::note_of(path);
             keep.insert(note.to_string());
             if rnote_pdf::is_pdf_path(note) {
                 keep.insert(rnote_pdf::sidecar_path(note));
@@ -813,7 +821,7 @@ impl Workspace {
         let note = self
             .layout
             .current()
-            .filter(|p| is_note_path(p) && !is_ext_pane_tab(p))
+            .filter(|p| is_note_path(p) && !is_ext_pane_tab(p) && !note_tabs::is_note_tab(p))
             .map(str::to_string);
         let panes: Vec<Value> = self
             .layout
@@ -868,13 +876,17 @@ impl Workspace {
                     PathChange::Moved(from, to) => {
                         self.history.rename(from, to);
                         self.layout.rename_path(from, to);
-                        let tab = |p: &str| history_view::history_path(p);
-                        self.history.rename(&tab(from), &tab(to));
-                        self.layout.rename_path(&tab(from), &tab(to));
+                        for tab in NoteTab::ALL {
+                            self.history.rename(&tab.path(from), &tab.path(to));
+                            self.layout.rename_path(&tab.path(from), &tab.path(to));
+                        }
                     }
                     PathChange::Deleted(path) => {
                         self.history.remove(path);
                         self.layout.remove_path(path);
+                        let pages = NoteTab::Pages.path(path);
+                        self.history.remove(&pages);
+                        self.layout.remove_path(&pages);
                     }
                 }
                 self.history.track(&self.layout);
@@ -887,6 +899,7 @@ impl Workspace {
                     PathChange::Moved(from, to) => {
                         self.rekey_secrets(from, to, cx);
                         self.rekey_boards(from, to, cx);
+                        self.rekey_pages(from, to, cx);
                         self.drop_pdfs(from, cx);
                     }
                     PathChange::Deleted(gone) => {
@@ -1016,7 +1029,7 @@ impl Workspace {
     /// selected, or with none the newest.
     pub fn open_history(&mut self, note: &str, pick: Option<i64>, cx: &mut Context<Self>) {
         self.diffs.entry(note.to_string()).or_default().pick = pick;
-        self.open_note(&history_view::history_path(note), cx);
+        self.open_note(&NoteTab::History.path(note), cx);
     }
 
     #[cfg(test)]
@@ -1026,8 +1039,11 @@ impl Workspace {
 
     /// Cmd+K, Open Note History: the history of the focused pane's note.
     pub fn open_current_history(&mut self, cx: &mut Context<Self>) {
-        match self.layout.current().map(str::to_string) {
-            Some(p) if history_view::is_history_tab(&p) => {}
+        let current = self.layout.current();
+        if current.is_some_and(|p| NoteTab::History.note(p).is_some()) {
+            return;
+        }
+        match current.map(|p| note_tabs::note_of(p).to_string()) {
             Some(p) if is_note_path(&p) || rnote_core::is_sealed_path(&p) => {
                 self.open_history(&p, None, cx)
             }
@@ -1537,21 +1553,25 @@ impl Workspace {
     /// Splits the focused pane: side by side or stacked, whichever keeps each pane
     /// at least 480 by 280 px. With no room it shows a notice and returns false.
     pub fn split(&mut self, axis: Axis, cx: &mut Context<Self>) -> bool {
-        let done = match self.area {
-            Some(PaneArea { w, h }) => self.layout.split_in(axis, w, h).is_some(),
-            // No frame has drawn yet, so the pane size is not known.
-            None => {
-                self.layout.split(axis);
-                true
-            }
-        };
-        if !done {
+        if !self.split_room(axis) {
             self.set_notice("No room for another split".into(), cx);
             return false;
         }
         self.focus_note = true;
         self.layout_changed(cx);
         true
+    }
+
+    /// Splits the focused pane when it has room.
+    fn split_room(&mut self, axis: Axis) -> bool {
+        match self.area {
+            Some(PaneArea { w, h }) => self.layout.split_in(axis, w, h).is_some(),
+            // No frame has drawn yet, so the pane size is not known.
+            None => {
+                self.layout.split(axis);
+                true
+            }
+        }
     }
 
     /// The tab `path` of pane `pane` is the preview a split started with.
@@ -1695,7 +1715,7 @@ impl Workspace {
         let note = self.layout.current().filter(|p| {
             *p != secret::NEW
                 && *p != secret::CHANGE
-                && !history_view::is_history_tab(p)
+                && !note_tabs::is_note_tab(p)
                 && !is_graph_tab(p)
                 && !is_ext_pane_tab(p)
         });
@@ -2538,6 +2558,7 @@ impl Workspace {
         {
             self.vault.update(cx, |v, cx| v.trim_later(cx));
         }
+        self.pages.sweep(open, cx);
         let gone_pdfs: Vec<EdKey> = self
             .pdfs
             .keys()
@@ -2569,7 +2590,7 @@ impl Workspace {
             .enumerate()
             .map(|(i, path)| {
                 let name = self.ext_pane_title(path).unwrap_or_else(|| {
-                    history_view::tab_label(path).unwrap_or_else(|| {
+                    note_tabs::tab_label(path).unwrap_or_else(|| {
                         crate::tasks_view::tab_label(path)
                             .or_else(|| crate::graph_view::tab_label(path))
                             .unwrap_or_else(|| sidebar::tree::title(path))
@@ -2614,7 +2635,10 @@ impl Workspace {
                         path == secret::NEW
                             || path == secret::CHANGE
                             || rnote_core::is_sealed_path(path),
-                        |d| d.child(lock_icon(self.is_unlocked(path), p).mr(px(6.))),
+                        |d| {
+                            let note = NoteTab::Pages.note(path).unwrap_or(path);
+                            d.child(lock_icon(self.is_unlocked(note), p).mr(px(6.)))
+                        },
                     )
                     .child(
                         div()
@@ -2760,6 +2784,7 @@ impl Workspace {
             .items_center()
             .bg(fill(p.popup))
             .text_color(if error { fill(p.error) } else { fill(p.muted) })
+            .debug_selector(|| "notice".into())
             .child(div().flex_1().min_w_0().truncate().child(text))
             .into_any_element()
     }
@@ -2982,12 +3007,10 @@ impl Workspace {
             let quick_add = self.quick_add_input(window, cx);
             let look = cx.global::<Look>();
             crate::tasks_view::render(kind, &tasks, &today, look, page, actions, &quick_add)
-        } else if let Some(note) = v
-            .tabs
-            .get(v.active)
-            .and_then(|t| history_view::note_path_of(t))
-        {
+        } else if let Some(note) = v.tabs.get(v.active).and_then(|t| NoteTab::History.note(t)) {
             self.history_page(v, note, f, window, cx)
+        } else if let Some(note) = v.tabs.get(v.active).and_then(|t| NoteTab::Pages.note(t)) {
+            self.pages_pane(v, note, window, cx)
         } else if let Some(path) = v
             .tabs
             .get(v.active)
@@ -3164,13 +3187,14 @@ impl Workspace {
                     .get(k)
                     .is_some_and(|ed| ed.view.read(cx).needs_attention())
         });
-        let notice = if v.focused { self.notice(cx) } else { None };
+        let has_lines = self.lines_in == Some(id);
+        let notice = if has_lines { self.notice(cx) } else { None };
         let strip = f.split.then(|| self.strip(Some(v), f, cx));
         let problems = v.tabs.get(v.active).filter(|_| editable).and_then(|path| {
             let ed = self.eds.open.get(&(id, path.clone()))?;
             self.problem_strip(ed.view.entity_id(), p, page.text_x)
         });
-        let (prompt, code) = if v.focused {
+        let (prompt, code) = if has_lines {
             (
                 self.prompt_line(p, page.text_x, cx),
                 self.code_line(p, page.text_x, cx),
@@ -3178,6 +3202,9 @@ impl Workspace {
         } else {
             (None, None)
         };
+        if has_lines && notice.is_none() && prompt.is_none() && code.is_none() {
+            self.lines_in = None;
+        }
         // From the top down, as each one needs to know what is over it.
         let lines = [
             stuck.is_some(),
@@ -3488,7 +3515,7 @@ impl Render for Workspace {
             .retain(|p| open.iter().any(|(_, path)| path == p));
         self.diffs.retain(|note, _| {
             open.iter()
-                .any(|(_, path)| history_view::note_path_of(path) == Some(note))
+                .any(|(_, path)| NoteTab::History.note(path) == Some(note))
         });
         self.collapsed_props
             .retain(|p, _| open.iter().any(|(_, path)| path == p));
@@ -3506,6 +3533,11 @@ impl Render for Workspace {
         // The cards of the page must know what is over them.
         let reader = self.reader_card(p, cx);
         let command = self.command_card(p, cx);
+        let drawn = layout::rects_of(&root);
+        let lines_in = self
+            .lines_in
+            .filter(|id| drawn.iter().any(|(d, _)| d == id));
+        self.lines_in = lines_in.or(Some(self.layout.focused));
         let previous = std::mem::take(&mut self.embeds);
         let body = match lone {
             Some(v) => self.pane(v, &f, window, cx),

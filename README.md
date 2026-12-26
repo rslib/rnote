@@ -17,7 +17,7 @@ On Debian or Ubuntu:
 sudo apt-get install pkg-config libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libxcb1-dev libfontconfig-dev libfreetype-dev libvulkan1
 ```
 
-Then build the app, the engine and the MCP server:
+Then build the engine, the MCP server, the app and the program that makes PDFs:
 
 ```bash
 git clone https://github.com/rslib/rnote
@@ -25,10 +25,12 @@ cd rnote
 cargo install --locked --path crates/rnote-engine
 cargo install --locked --path crates/rnote-mcp
 cargo install --locked --path crates/rnote-app
+cargo install --locked --path crates/rnote-pages
 ```
 
-The binaries `rnote`, `rnote-engine` and `rnote-mcp` go to `~/.cargo/bin`.
+The binaries `rnote`, `rnote-engine`, `rnote-mcp` and `rnote-pages` go to `~/.cargo/bin`.
 `rnote` and `rnote-mcp` start `rnote-engine` from the same folder when no engine runs.
+`rnote` starts `rnote-pages` when you [make a PDF of a note](docs/pages.md).
 
 ## Quickstart
 

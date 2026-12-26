@@ -1,0 +1,26 @@
+[package]
+name = "rnote-pages"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["typst"]
+# The program that lays out the pages. The app needs only the library.
+typst = ["dep:comemo", "dep:typst", "dep:typst-kit", "dep:typst-layout", "dep:typst-pdf"]
+
+[[bin]]
+name = "rnote-pages"
+required-features = ["typst"]
+
+[dependencies]
+comemo = { version = "0.5.1", optional = true }
+comrak = { version = "1.4.0", default-features = false }
+rnote-core = { version = "0.1.0", path = "../rnote-core" }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+typst = { version = "0.15.1", optional = true }
+typst-kit = { version = "0.15.1", default-features = false, features = ["embedded-fonts", "scan-fonts"], optional = true }
+typst-layout = { version = "0.15.1", optional = true }
+typst-pdf = { version = "0.15.1", optional = true }

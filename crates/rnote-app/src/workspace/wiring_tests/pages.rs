@@ -1,0 +1,302 @@
+use super::*;
+use crate::pages_view::PagesView;
+use crate::pages_view::tests::STOPS;
+use crate::vault::{PathChange, VaultEvent};
+use rnote_pages::{Look as PageLook, Paper};
+
+const TAB: &str = "@pages/A.md";
+const NOTE: &str = "# One\n\nfirst\n\nsecond\n\nthird\n";
+
+fn open(notes: &[(&str, &str)], cx: &mut TestAppContext) -> Dir {
+    let d = dir_vault(notes, cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let action = Box::new(crate::actions::OpenPages);
+    cx.update_window(d.w.into(), |_, window, cx| {
+        window.dispatch_action(action, cx)
+    })
+    .unwrap();
+    settle(&d, cx);
+    d
+}
+
+fn view(d: &Dir, cx: &mut TestAppContext) -> Option<Entity<PagesView>> {
+    d.ws.read_with(cx, |w, _| w.pages_of("A.md"))
+}
+
+/// Waits for the pages of the note as it is now.
+fn settle(d: &Dir, cx: &mut TestAppContext) {
+    wait(d, cx, "the pages", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(400));
+        view(d, cx).is_some_and(|v| v.read_with(cx, |v, _| v.is_settled()))
+    });
+    draw(d.w, cx);
+}
+
+fn source(d: &Dir, cx: &mut TestAppContext) -> String {
+    let view = view(d, cx).unwrap();
+    view.read_with(cx, |v, cx| v.job(cx).source)
+}
+
+fn click(what: &'static str, d: &Dir, cx: &mut TestAppContext) {
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    press(what, &mut vcx);
+    cx.run_until_parked();
+    draw(d.w, cx);
+}
+
+fn shows(what: &'static str, d: &Dir, cx: &mut TestAppContext) -> bool {
+    draw(d.w, cx);
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    vcx.debug_bounds(what).is_some()
+}
+
+fn tabs(d: &Dir, cx: &mut TestAppContext) -> Vec<Vec<String>> {
+    d.ws.read_with(cx, |w, _| {
+        w.layout.panes.iter().map(|p| p.tabs.clone()).collect()
+    })
+}
+
+#[gpui_kit::test]
+fn the_pages_open_beside_the_note_and_follow_its_edits(cx: &mut TestAppContext) {
+    let d = open(&[("A.md", NOTE)], cx);
+    assert_eq!(tabs(&d, cx), [vec!["A.md"], vec![TAB]]);
+    d.ws.read_with(cx, |w, _| assert_eq!(w.current(), Some("A.md")));
+    assert!(shows("pages-page-1", &d, cx) && shows("pages-page-2", &d, cx));
+    let pages = view(&d, cx).unwrap();
+    wait(&d, cx, "the pictures of the pages", |cx| {
+        pages.read_with(cx, |v, _| v.images() == 2)
+    });
+
+    let ed = editor(&d, 0, "A.md", cx);
+    ed.update(cx, |e, cx| e.go_to_line(4, cx));
+    ed.update(cx, |e, cx| e.insert("new words, ", cx));
+    settle(&d, cx);
+    assert!(source(&d, cx).contains("new words"), "it is not saved yet");
+    d.ws.update(cx, |w, cx| w.open_current_pages(cx));
+    draw(d.w, cx);
+    d.ws.read_with(cx, |w, _| assert_eq!(w.current(), Some(TAB)));
+    assert_eq!(tabs(&d, cx), [vec!["A.md"], vec![TAB]], "there is one tab");
+}
+
+#[gpui_kit::test]
+fn a_click_on_a_page_goes_to_its_line_and_the_mark_follows_the_caret(cx: &mut TestAppContext) {
+    let d = open(&[("A.md", NOTE)], cx);
+    let mark = |cx: &mut TestAppContext| {
+        draw(d.w, cx);
+        let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+        vcx.debug_bounds("pages-mark").unwrap().center()
+    };
+    let ed = editor(&d, 0, "A.md", cx);
+    let line = |cx: &mut TestAppContext| ed.read_with(cx, |e, _| e.caret_line());
+    ed.update(cx, |e, cx| e.go_to_line(6, cx));
+    let third = mark(cx);
+    ed.update(cx, |e, cx| e.go_to_line(2, cx));
+    let first = mark(cx);
+    assert!(first.y < third.y);
+
+    let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+    vcx.simulate_click(third, Modifiers::default());
+    assert_eq!(line(cx), 6);
+    d.ws.read_with(cx, |w, _| assert_eq!(w.current(), Some("A.md")));
+    assert_eq!(mark(cx), third);
+}
+
+#[gpui_kit::test]
+fn hide_note_gives_the_pages_the_room_and_a_click_brings_the_note_back(cx: &mut TestAppContext) {
+    let d = open(&[("A.md", NOTE)], cx);
+    click("pages-note", &d, cx);
+    assert_eq!(tabs(&d, cx), [vec![TAB]]);
+    settle(&d, cx);
+    let one = view(&d, cx).unwrap();
+    click("pages-note", &d, cx);
+    assert_eq!(tabs(&d, cx), [vec!["A.md"], vec![TAB]]);
+    d.ws.read_with(cx, |w, _| assert_eq!(w.current(), Some("A.md")));
+    assert!(view(&d, cx).unwrap() == one, "the pages stay as they are");
+}
+
+#[gpui_kit::test]
+fn the_look_and_the_paper_are_kept(cx: &mut TestAppContext) {
+    let d = open(&[("A.md", NOTE)], cx);
+    click("pages-Clean", &d, cx);
+    assert!(!shows("pages-setup-card", &d, cx));
+    click("pages-setup", &d, cx);
+    click("pages-A5", &d, cx);
+    click("pages-numbers-Hide", &d, cx);
+    assert!(shows("pages-setup-card", &d, cx));
+    click("pages-setup", &d, cx);
+    assert!(!shows("pages-setup-card", &d, cx), "the button closes it");
+    let setup = d.vault.read_with(cx, |v, _| v.state.pages.clone());
+    let kept = serde_json::to_string(&setup).unwrap();
+    let kept: rnote_pages::Setup = serde_json::from_str(&kept).unwrap();
+    assert_eq!((kept.look, kept.paper), (PageLook::Clean, Paper::A5));
+    assert!(!kept.page_numbers);
+    settle(&d, cx);
+    assert!(source(&d, cx).contains("paper: \"a5\""));
+}
+
+#[gpui_kit::test]
+fn export_writes_the_pdf_and_takes_no_other_file(cx: &mut TestAppContext) {
+    let d = open(&[("A.md", NOTE)], cx);
+    let out = d.root.join("out");
+    std::fs::create_dir(&out).unwrap();
+    std::fs::write(out.join("taken.pdf"), "mine").unwrap();
+    let mut save = |name: &str| {
+        click("pages-export", &d, cx);
+        cx.simulate_new_path_selection(|_| Some(out.join(name)));
+        let last = std::cell::Cell::new(false);
+        wait(&d, cx, "the file", |cx| {
+            cx.executor().advance_clock(Duration::from_millis(400));
+            last.replace(shows("pages-say", &d, cx))
+        });
+        shows("pages-reveal", &d, cx)
+    };
+    assert!(save("A.pdf"));
+    assert!(save("v1.2"));
+    assert!(!save("taken"));
+    assert!(!save("none/A.pdf"), "there is no such folder");
+    let read = |name: &str| std::fs::read(out.join(name)).unwrap();
+    assert!(read("A.pdf").starts_with(b"%PDF"));
+    assert!(read("v1.2.pdf").starts_with(b"%PDF"));
+    assert_eq!(read("taken.pdf"), b"mine");
+}
+
+#[gpui_kit::test]
+fn a_program_that_stops_leaves_the_last_pages(cx: &mut TestAppContext) {
+    let d = open(&[("A.md", NOTE)], cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    ed.update(cx, |e, cx| e.insert(STOPS, cx));
+    settle(&d, cx);
+    assert!(shows("pages-say", &d, cx) && shows("pages-page-1", &d, cx));
+    let undo = Box::new(gpui_kit::component::input::Undo);
+    cx.update_window(d.w.into(), |_, window, cx| {
+        window.focus(&ed.focus_handle(cx), cx);
+        window.draw(cx).clear(cx);
+        window.dispatch_action(undo, cx);
+    })
+    .unwrap();
+    assert_eq!(text(&ed, cx), NOTE);
+    settle(&d, cx);
+    assert!(!shows("pages-say", &d, cx));
+}
+
+#[gpui_kit::test]
+fn the_tab_goes_with_its_note(cx: &mut TestAppContext) {
+    let d = open(&[("A.md", NOTE), ("B.md", B)], cx);
+    d.ws.update(cx, |w, cx| w.open_note("B.md", cx));
+    let pages = view(&d, cx).unwrap();
+    d.vault.update(cx, |_, cx| {
+        let moved = PathChange::Moved("A.md".into(), "New.md".into());
+        cx.emit(VaultEvent::Path(moved));
+    });
+    draw(d.w, cx);
+    let after = [vec!["New.md", "B.md"], vec!["@pages/New.md"]];
+    assert_eq!(tabs(&d, cx), after);
+    let same = d.ws.read_with(cx, |w, _| w.pages_of("New.md"));
+    assert!(same.is_some_and(|view| view == pages), "it keeps its place");
+    d.vault.update(cx, |_, cx| {
+        cx.emit(VaultEvent::Path(PathChange::Deleted("New.md".into())));
+    });
+    draw(d.w, cx);
+    assert_eq!(tabs(&d, cx), [vec!["B.md"]]);
+}
+
+#[gpui_kit::test]
+fn a_plot_is_on_the_page_once_it_may_run(cx: &mut TestAppContext) {
+    let global = tempfile::tempdir().unwrap();
+    let d = dir_vault(&[("A.md", &canvas_note(ONE_BAR))], cx);
+    answer_with(&d, CodeTrust::default(), global.path(), cx);
+    d.ws.update(cx, |w, cx| {
+        w.open_note("A.md", cx);
+        w.open_current_pages(cx);
+    });
+    wait(&d, cx, "the question", |cx| faces(&d, cx) == ["asks"]);
+    settle(&d, cx);
+    assert!(
+        source(&d, cx).contains("canvas.plot"),
+        "it shows its source"
+    );
+    click("pages-failed", &d, cx);
+    let ed = editor(&d, 0, "A.md", cx);
+    assert_eq!(ed.read_with(cx, |e, _| e.caret_line()), 1);
+
+    d.ws.update(cx, |w, cx| w.allow_vault_code(true, cx));
+    wait(&d, cx, "the plot", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(400));
+        faces(&d, cx) == ["drawn"]
+    });
+    let svg = |cx: &mut TestAppContext| {
+        settle(&d, cx);
+        let view = view(&d, cx).unwrap();
+        let files = view.read_with(cx, |v, cx| v.job(cx).files);
+        files.first().map(|f| String::from_utf8(f.clone()).unwrap())
+    };
+    let mut book = None;
+    wait(&d, cx, "its picture", |cx| {
+        book = svg(cx);
+        book.is_some()
+    });
+    assert!(!book.unwrap().contains("Helvetica"));
+    click("pages-Clean", &d, cx);
+    let clean = svg(cx).unwrap();
+    assert!(clean.contains("Helvetica"));
+
+    d.ws.update(cx, |w, _| w.ext.code_read = false);
+    click("pages-Two columns", &d, cx);
+    let narrow = svg(cx).unwrap();
+    let width = |svg: &str| svg.split("width=").nth(1).unwrap()[..5].to_string();
+    assert_ne!(width(&clean), width(&narrow), "a layout needs no scripts");
+}
+
+#[gpui_kit::test]
+fn export_waits_for_a_block_but_not_forever(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", &canvas_note("yield* Effect.never;"))], cx);
+    cx.executor().allow_parking();
+    d.ws.update(cx, |w, cx| {
+        w.open_note("A.md", cx);
+        w.open_current_pages(cx);
+    });
+    let mut has_pages = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_millis(400));
+        draw(d.w, cx);
+        let view = view(&d, cx);
+        view.is_some_and(|v| v.read_with(cx, |v, _| v.has_pages()))
+    };
+    wait(&d, cx, "pages with no plot", &mut has_pages);
+    click("pages-export", &d, cx);
+    let out = d.root.join("A.pdf");
+    cx.simulate_new_path_selection(|_| Some(out.clone()));
+    for _ in 0..20 {
+        has_pages(cx);
+    }
+    assert!(shows("pages-say", &d, cx) && !out.exists());
+    cx.executor().advance_clock(Duration::from_secs(60));
+    cx.run_until_parked();
+    let say = view(&d, cx).unwrap().read_with(cx, |v, _| v.export_error());
+    assert!(say.unwrap().contains("takes too long"));
+    assert!(!out.exists());
+}
+
+#[gpui_kit::test]
+fn a_notice_stays_in_its_pane_while_that_pane_is_drawn(cx: &mut TestAppContext) {
+    let d = open(&[("A.md", NOTE)], cx);
+    let left = |cx: &mut TestAppContext| {
+        draw(d.w, cx);
+        let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+        vcx.debug_bounds("notice").map(|b| b.origin.x)
+    };
+    d.ws.update(cx, |w, cx| w.set_notice("Hello".into(), cx));
+    let before = left(cx).unwrap();
+    let pages = d.ws.update(cx, |w, cx| {
+        w.open_current_pages(cx);
+        w.layout.focused
+    });
+    assert_eq!(left(cx), Some(before));
+
+    let note = d.ws.read_with(cx, |w, _| w.lines_in).unwrap();
+    assert_ne!(note, pages);
+    let vcx = VisualTestContext::from_window(d.w.into(), cx);
+    vcx.simulate_resize(gpui_kit::size(px(400.), px(300.)));
+    assert!(left(cx).is_some(), "only the pages are drawn now");
+    assert_eq!(d.ws.read_with(cx, |w, _| w.lines_in), Some(pages));
+}

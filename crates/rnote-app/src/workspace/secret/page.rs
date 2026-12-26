@@ -295,7 +295,7 @@ impl Workspace {
             PromptState::Saving => (Some("Wait for the note to save first."), None),
             _ => (None, None),
         };
-        let note = history_view::note_path_of(&key.1);
+        let note = NoteTab::History.note(&key.1);
         let restoring = note.is_some();
         let vault = self.vault.read(cx);
         let source = vault

@@ -1,4 +1,4 @@
-//! `--shot <one|end|tasks|menu|split|split3|moved|start> <vault>`: opens the vault in a
+//! `--shot <one|end|tasks|menu|split|split3|moved|pages|start> <vault>`: opens the vault in a
 //! window that never takes the keyboard and sets a layout for a screenshot. `one` opens
 //! the first note of `RNOTE_SHOT_NOTES` (a comma list of vault paths) with its folders
 //! open, `end` scrolls it to its last lines, `tasks` to its `## Plan` heading and `menu`
@@ -57,6 +57,8 @@ pub enum Layout {
     /// The card of a linked note, as after a Cmd+hover on the link.
     Peek,
     Moved,
+    /// The note with its pages next to it.
+    Pages,
     Start,
 }
 
@@ -73,6 +75,7 @@ impl Layout {
             "split3" => Some(Layout::Split3),
             "narrow" => Some(Layout::Narrow),
             "peek" => Some(Layout::Peek),
+            "pages" => Some(Layout::Pages),
             "start" => Some(Layout::Start),
             _ => None,
         }
@@ -158,9 +161,12 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
             wait().await;
         }
         let shown: Vec<String> = match layout {
-            Layout::One | Layout::End | Layout::Tasks | Layout::Menu | Layout::Peek => {
-                notes.into_iter().take(1).collect()
-            }
+            Layout::One
+            | Layout::End
+            | Layout::Tasks
+            | Layout::Menu
+            | Layout::Peek
+            | Layout::Pages => notes.into_iter().take(1).collect(),
             Layout::Split | Layout::Moved | Layout::Preview | Layout::Narrow => {
                 notes.into_iter().take(2).collect()
             }
@@ -221,6 +227,9 @@ pub fn start(vault: Entity<Vault>, workspace: Entity<Workspace>, cx: &mut App) {
                 let at = point(px(PEEK_AT.0), px(PEEK_AT.1));
                 workspace.update(cx, |w, cx| w.hover_link(Some((PEEK_LINK.into(), at)), cx));
             }),
+            Layout::Pages => {
+                cx.update(|cx| workspace.update(cx, |w, cx| w.open_current_pages(cx)));
+            }
             Layout::End => {
                 cx.update(|cx| workspace.update(cx, |w, cx| w.scroll_near_end(END_LINES, cx)));
             }
@@ -319,6 +328,7 @@ mod tests {
         assert_eq!(Layout::parse("moved"), Some(Layout::Moved));
         assert_eq!(Layout::parse("start"), Some(Layout::Start));
         assert_eq!(Layout::parse("narrow"), Some(Layout::Narrow));
+        assert_eq!(Layout::parse("pages"), Some(Layout::Pages));
         assert_eq!(Layout::parse("peek"), Some(Layout::Peek));
         assert_eq!(Layout::parse("two"), None);
         assert_eq!(size_from(Some("1280x820")), Some((1280.0, 820.0)));

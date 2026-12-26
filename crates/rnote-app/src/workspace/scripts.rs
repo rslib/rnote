@@ -518,8 +518,9 @@ impl Workspace {
     }
 
     pub(super) fn on_canvas_ask(&mut self, ask: CanvasAsk, cx: &mut Context<Self>) {
-        // The first read of the scripts asks for each block again.
-        if self.ext.left || !self.ext.code_read {
+        // The first read of the scripts asks for each block again, but not for its layout.
+        let is_layout = matches!(ask, CanvasAsk::Layout(_));
+        if self.ext.left || (!self.ext.code_read && !is_layout) {
             return;
         }
         let Some(all) = self.ext.blocks.canvases.clone() else {

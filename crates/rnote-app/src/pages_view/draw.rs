@@ -1,0 +1,423 @@
+use gpui_kit::component::{h_flex, v_flex};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, Context, CursorStyle, Div, MouseButton, MouseDownEvent, ObjectFit, Pixels, Render,
+    ScrollEvent, SharedString, Stateful, Window, canvas, deferred, div, img, px, white,
+};
+use rnote_pages::{Look as PageLook, Paper};
+
+use super::{DESK_PAD, Doc, Export, PAGE_GAP, PagesEvent, PagesView};
+use crate::settings_view::{Tones, boxed, segment, segments};
+use crate::theme::{Look, Skin, fill, window_font};
+
+const BAR_H: f32 = 44.0;
+const FOOT_H: f32 = 32.0;
+const PAD: f32 = 14.0;
+/// The bar beside the line of the caret, in pt.
+const MARK_W: f32 = 2.0;
+const MARK_H: f32 = 12.0;
+/// From the text to that bar, in pt.
+const MARK_GAP: f32 = 10.0;
+
+const LOOKS: [(PageLook, &str); 3] = [
+    (PageLook::Book, "Book"),
+    (PageLook::Clean, "Clean"),
+    (PageLook::Columns, "Two columns"),
+];
+const PAPERS: [(Paper, &str); 4] = [
+    (Paper::A4, "A4"),
+    (Paper::Letter, "Letter"),
+    (Paper::Legal, "Legal"),
+    (Paper::A5, "A5"),
+];
+
+impl PagesView {
+    fn button(
+        &self,
+        id: &'static str,
+        text: &'static str,
+        p: Skin,
+        cx: &mut Context<Self>,
+        run: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        let button = div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .flex_none()
+            .tab_stop(true)
+            .focusable()
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| run(this, cx)));
+        boxed(button, &SharedString::new_static(text), p).h(px(28.))
+    }
+
+    /// Words that act on a click.
+    fn link(
+        &self,
+        id: &'static str,
+        text: impl Into<SharedString>,
+        p: Skin,
+        cx: &mut Context<Self>,
+        run: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .debug_selector(move || id.into())
+            .flex_none()
+            .tab_stop(true)
+            .focusable()
+            .cursor_pointer()
+            .text_color(fill(p.text))
+            .hover(|d| d.underline())
+            .focus_visible(|d| d.underline())
+            .on_click(cx.listener(move |this, _, _, cx| run(this, cx)))
+            .child(text.into())
+    }
+
+    fn bar(&self, p: Skin, tones: Tones, cx: &mut Context<Self>) -> Div {
+        let setup = self.live.as_ref().map(|l| l.setup.clone());
+        let setup = setup.unwrap_or_default();
+        let looks = LOOKS.map(|(look, name)| {
+            segment(name, move || format!("pages-{name}"), setup.look == look, p)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.change_setup(|s| s.look = look, cx);
+                }))
+        });
+        let export = self.button("pages-export", "Export", p, cx, |this, cx| {
+            this.export(false, cx)
+        });
+        h_flex()
+            .relative()
+            .flex_none()
+            .w_full()
+            .min_h(px(BAR_H))
+            .flex_wrap()
+            .py(px(7.))
+            .px(px(PAD))
+            .gap(px(8.))
+            .items_center()
+            .border_b_1()
+            .border_color(fill(p.line))
+            .child(segments(p, tones).children(looks))
+            .child(div().flex_1())
+            .child(
+                self.button("pages-setup", "Page setup", p, cx, |this, cx| {
+                    this.setup_open = !this.setup_open;
+                    cx.notify();
+                })
+                .when(self.setup_open, |d| d.border_color(fill(p.muted))),
+            )
+            .child(export.bg(fill(p.text)).text_color(fill(p.page)))
+            .children(self.setup_open.then(|| self.setup_card(p, tones, cx)))
+    }
+
+    fn setup_card(&self, p: Skin, tones: Tones, cx: &mut Context<Self>) -> AnyElement {
+        let setup = self.live.as_ref().map(|l| l.setup.clone());
+        let setup = setup.unwrap_or_default();
+        let papers = PAPERS.map(|(paper, name)| {
+            segment(
+                name,
+                move || format!("pages-{name}"),
+                setup.paper == paper,
+                p,
+            )
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.change_setup(|s| s.paper = paper, cx);
+            }))
+        });
+        let numbers = [(true, "Show"), (false, "Hide")].map(|(on, name)| {
+            let is_on = setup.page_numbers == on;
+            segment(name, move || format!("pages-numbers-{name}"), is_on, p)
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.change_setup(|s| s.page_numbers = on, cx);
+                }))
+        });
+        let row = |name: &'static str, control: Div| {
+            h_flex()
+                .gap(px(18.))
+                .items_center()
+                .justify_between()
+                .child(div().text_color(fill(p.muted)).child(name))
+                .child(control)
+        };
+        let card = v_flex()
+            .id("pages-setup-card")
+            .debug_selector(|| "pages-setup-card".into())
+            .absolute()
+            .top(px(BAR_H - 2.))
+            .right(px(PAD))
+            .p(px(PAD))
+            .gap(px(10.))
+            .rounded(px(p.sizes.corner(9.)))
+            .border_1()
+            .border_color(fill(p.line))
+            .bg(fill(p.popup))
+            .shadow_md()
+            .occlude()
+            .text_size(px(p.sizes.ui(13.)))
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                this.setup_open = false;
+                cx.notify();
+                // The press can be on the button, which must not open it again.
+                cx.stop_propagation();
+            }))
+            .child(row("Paper", segments(p, tones).children(papers)))
+            .child(row("Page numbers", segments(p, tones).children(numbers)));
+        deferred(card).into_any_element()
+    }
+
+    /// A line under the bar that waits for an answer.
+    fn question(&self, p: Skin, cx: &mut Context<Self>) -> Option<Div> {
+        (self.export == Export::Asks).then(|| {
+            h_flex()
+                .flex_none()
+                .flex_wrap()
+                .px(px(PAD))
+                .py(px(7.))
+                .gap(px(10.))
+                .items_center()
+                .bg(fill(p.popup))
+                .border_b_1()
+                .border_color(fill(p.line))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(180.))
+                        .child("This note is secret. The PDF is not encrypted."),
+                )
+                .child(self.button("pages-cancel", "Cancel", p, cx, |this, cx| {
+                    this.export = Export::None;
+                    cx.notify();
+                }))
+                .child(
+                    self.button("pages-export-anyway", "Export anyway", p, cx, |this, cx| {
+                        this.export(true, cx);
+                    }),
+                )
+        })
+    }
+
+    fn page(&self, i: usize, zoom: f32, p: Skin, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let laid = self.laid.as_ref()?;
+        let size = laid.pages.get(i)?;
+        let mark = self.caret.and_then(|line| self.mark_of(line));
+        let mark = mark.filter(|m| m.page == i).map(|m| {
+            div()
+                .debug_selector(|| "pages-mark".into())
+                .absolute()
+                .left(px((self.left_of(m) - MARK_GAP) * zoom))
+                .top(px((m.y - MARK_W) * zoom))
+                .w(px(MARK_W * zoom))
+                .h(px(MARK_H * zoom))
+                .rounded_full()
+                .bg(fill(p.accent))
+        });
+        let bounds = self.bounds.clone();
+        let measure = canvas(
+            move |b, _, _| {
+                bounds.borrow_mut().insert(i, b);
+            },
+            |_, _, _, _| {},
+        );
+        let image = self.images.get(&i).map(|(_, image)| {
+            let image = img(image.clone()).size_full();
+            image.object_fit(ObjectFit::Fill)
+        });
+        Some(
+            div()
+                .id(("pages-page", i))
+                .debug_selector(move || format!("pages-page-{}", i + 1))
+                .relative()
+                .flex_none()
+                .w(px(size.width * zoom))
+                .h(px(size.height * zoom))
+                .bg(white())
+                .shadow_sm()
+                .cursor(CursorStyle::PointingHand)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, e: &MouseDownEvent, _, cx| {
+                        let zoom = this.zoom();
+                        let origin = this.bounds.borrow().get(&i).map(|b| b.origin);
+                        let Some(at) = origin.map(|o| e.position - o) else {
+                            return;
+                        };
+                        let pt = |v: Pixels| v.as_f32() / zoom;
+                        if let Some(line) = this.line_at(i, [pt(at.x), pt(at.y)]) {
+                            cx.emit(PagesEvent::GoTo(line));
+                        }
+                        cx.stop_propagation();
+                    }),
+                )
+                .children(image)
+                .children(mark)
+                .child(measure.absolute().top_0().left_0().size_full()),
+        )
+    }
+
+    fn desk(&self, tops: &[f32], p: Skin, tones: Tones, cx: &mut Context<Self>) -> AnyElement {
+        let zoom = self.zoom();
+        let heights = self.laid.iter().flat_map(|l| &l.pages);
+        let heights: Vec<f32> = heights.map(|page| page.height * zoom).collect();
+        let (top, height) = (self.view_top(), self.view_height());
+        let is_near =
+            |&i: &usize| tops[i] + heights[i] > top - height && tops[i] < top + 2.0 * height;
+        let near: Vec<usize> = (0..tops.len()).filter(is_near).collect();
+        let first = near.first().map_or(0.0, |&i| tops[i]);
+        let end = tops.last().zip(heights.last());
+        let end = end.map_or(0.0, |(top, height)| top + height + DESK_PAD);
+        let pages = near.iter().filter_map(|&i| self.page(i, zoom, p, cx));
+        let pages: Vec<_> = pages.collect();
+        div()
+            .id("pages-desk")
+            .debug_selector(|| "pages-desk".into())
+            .flex_1()
+            .min_h_0()
+            .bg(fill(tones.on))
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .on_scroll(cx.listener(|_, _: &ScrollEvent, _, cx| cx.notify()))
+            .child(
+                v_flex()
+                    .w_full()
+                    .h(px(end))
+                    .pt(px(first))
+                    .gap(px(PAGE_GAP))
+                    .items_center()
+                    .children(pages),
+            )
+            .into_any_element()
+    }
+
+    fn foot(&self, tops: &[f32], p: Skin, cx: &mut Context<Self>) -> Div {
+        let count = tops.len();
+        let at = match count {
+            0 => String::new(),
+            _ => format!("Page {} of {count}", self.page_in_view(tops) + 1),
+        };
+        let failed = self.laid.as_ref().map_or(0, |l| l.failed.len());
+        let failed = (failed > 0).then(|| {
+            let text = match failed {
+                1 => "1 part is not drawn".to_string(),
+                n => format!("{n} parts are not drawn"),
+            };
+            self.link("pages-failed", text, p, cx, |this, cx| {
+                this.go_to_failed(cx)
+            })
+        });
+        let say = |text: SharedString| {
+            div()
+                .min_w_0()
+                .truncate()
+                .debug_selector(|| "pages-say".into())
+                .child(text)
+        };
+        let export = match &self.export {
+            Export::None | Export::Asks => None,
+            Export::Saves => Some(say("Saving...".into())),
+            Export::Failed(e) => Some(say(e.clone()).text_color(fill(p.error))),
+            Export::Saved(file) => {
+                let name = file.file_name().unwrap_or_default().to_string_lossy();
+                let shown = file.clone();
+                let link = self.link("pages-reveal", "Show in Finder", p, cx, move |_, cx| {
+                    cx.reveal_path(&shown);
+                });
+                let saved = h_flex().gap(px(8.)).min_w_0();
+                Some(saved.child(say(format!("Saved {name}").into())).child(link))
+            }
+        };
+        let error = self.error.clone().filter(|_| count > 0);
+        let error = error.map(|e| say(e).text_color(fill(p.error)));
+        let is_beside = self.live.as_ref().is_some_and(|l| l.is_beside);
+        // The pages of a secret note go away with its tab.
+        let note = (!is_beside || !self.is_secret).then(|| {
+            let text = if is_beside { "Hide note" } else { "Show note" };
+            self.link("pages-note", text, p, cx, move |_, cx| {
+                cx.emit(PagesEvent::ShowNote(!is_beside));
+            })
+        });
+        h_flex()
+            .flex_none()
+            .w_full()
+            .h(px(FOOT_H))
+            .px(px(PAD))
+            .gap(px(PAD))
+            .items_center()
+            .border_t_1()
+            .border_color(fill(p.line))
+            .text_size(px(p.sizes.ui(12.)))
+            .text_color(fill(p.muted))
+            .child(
+                div()
+                    .flex_none()
+                    .debug_selector(|| "pages-count".into())
+                    .child(at),
+            )
+            .children(failed)
+            .children(error)
+            .children(export)
+            .child(div().flex_1())
+            .children(note)
+    }
+
+    fn message(&self, text: SharedString, p: Skin) -> Div {
+        v_flex()
+            .debug_selector(|| "pages-message".into())
+            .flex_1()
+            .items_center()
+            .justify_center()
+            .gap(px(12.))
+            .p(px(DESK_PAD))
+            .text_color(fill(p.muted))
+            .child(text)
+    }
+}
+
+impl Render for PagesView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let look = cx.global::<Look>();
+        let (p, tones) = (look.skin(), Tones::new(look.skin(), look.is_dark()));
+        self.dpr = window.scale_factor();
+        let root = v_flex()
+            .id("rnote-pages")
+            .size_full()
+            .overflow_hidden()
+            .bg(fill(p.page))
+            .track_focus(&self.focus)
+            .key_context("Pages")
+            .font_family(window_font(cx))
+            .text_size(px(p.sizes.ui(13.)))
+            .text_color(fill(p.text));
+        match self.live.as_ref().map(|l| &l.doc) {
+            Some(Doc::Locked) => {
+                let open = self.button("pages-unlock", "Open the note", p, cx, |_, cx| {
+                    cx.emit(PagesEvent::ShowNote(true));
+                });
+                let text = "The pages show when the note is unlocked.";
+                return root.child(self.message(text.into(), p).child(open));
+            }
+            Some(Doc::None(why)) => {
+                let why = why.clone();
+                return root.child(self.message(why, p));
+            }
+            _ => {}
+        }
+        let tops = self.tops();
+        self.follow_caret(&tops);
+        self.draw_pages(&tops, cx);
+        let body = match &self.error {
+            _ if self.laid.is_some() => self.desk(&tops, p, tones, cx),
+            Some(e) => self.message(e.clone(), p).into_any_element(),
+            None => self
+                .message("Making the pages...".into(), p)
+                .into_any_element(),
+        };
+        root.child(self.bar(p, tones, cx))
+            .children(self.question(p, cx))
+            .child(body)
+            .child(self.foot(&tops, p, cx))
+    }
+}

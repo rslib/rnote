@@ -19,6 +19,7 @@ use rnote_core::{
 use crate::engine::{Engine, EngineError, Feed, NoteText as Read, Opened, Renamed, Watch, Written};
 use crate::graph_view::is_graph_tab;
 use crate::history_view;
+use crate::note_tabs::{is_note_tab, note_of};
 use crate::note_view::{self, Backlink};
 use crate::paths::{NoteList, Paths};
 use crate::sidebar::{recent, tree};
@@ -945,7 +946,7 @@ impl Vault {
         };
         v.recover_password(cx);
         for p in v.state.layout.paths() {
-            let p = history_view::note_path_of(p).unwrap_or(p);
+            let p = note_of(p);
             if !crate::tasks_view::is_tasks_tab(p) && !is_graph_tab(p) {
                 v.notes.insert(p.to_string(), NoteBody::Loading);
             }
@@ -1865,7 +1866,7 @@ impl Vault {
             return;
         }
         // A history tab needs the note's text for its diffs.
-        let path = history_view::note_path_of(path).unwrap_or(path);
+        let path = note_of(path);
         if !self.notes.contains_key(path) {
             self.put_body(path.to_string(), NoteBody::Loading, cx);
         }
@@ -2015,9 +2016,9 @@ impl Vault {
             self.refresh_tasks(cx);
             return;
         }
-        self.shown
-            .insert(history_view::note_path_of(path).unwrap_or(path).to_string());
-        if let Some(note) = history_view::note_path_of(path) {
+        self.shown.insert(note_of(path).to_string());
+        if is_note_tab(path) {
+            let note = note_of(path);
             self.peeked.retain(|p| p != note);
             // Opening the tab again retries a failed read.
             if let Some(h) = self.histories.get_mut(note) {
@@ -2835,7 +2836,7 @@ impl Vault {
     /// stale. New rows notify the vault.
     pub fn backlinks(&mut self, path: &str, cx: &mut Context<Self>) -> Vec<Backlink> {
         // The right panel asks for the focused tab, which may be no file.
-        if history_view::is_history_tab(path) || is_graph_tab(path) {
+        if is_note_tab(path) || is_graph_tab(path) {
             return Vec::new();
         }
         let b = self.backlinks.entry(path.to_string()).or_default();

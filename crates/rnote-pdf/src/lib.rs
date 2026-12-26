@@ -915,6 +915,21 @@ fn render_region(
     })
 }
 
+/// Draws one page, from 1, of a PDF that is in memory.
+pub fn render_from_bytes(
+    bytes: &[u8],
+    page: usize,
+    scale: f32,
+    tint: TintMode,
+) -> Result<RenderedPage, String> {
+    let doc = open_pdf_bytes(bytes)?;
+    let pdf_page = load_page_1based(&doc, page)?;
+    let bounds = pdf_page
+        .bounds()
+        .map_err(|e| format!("failed to bound page {page}: {e}"))?;
+    render_region(&pdf_page, bounds, scale, tint)
+}
+
 fn handle_render_page(
     docs: &mut Vec<CachedDoc>,
     path: &Path,
@@ -1160,6 +1175,17 @@ mod tests {
 
     fn build_test_pdf(pages: &[TestPageSpec<'_>]) -> Vec<u8> {
         build_pdf_with_outline(pages, &[])
+    }
+
+    #[test]
+    fn a_pdf_in_memory_is_drawn() {
+        let page = |text| TestPageSpec { text, rotate: None };
+        let pdf = build_pdf_with_outline(&[page("a"), page("b")], &[]);
+        let drawn = |page| render_from_bytes(&pdf, page, 2.0, TintMode::Paper);
+        let one = drawn(1).unwrap();
+        assert!(one.bgra.chunks(4).any(|px| px[0] < 128), "it has text");
+        assert_ne!(one.bgra, drawn(2).unwrap().bgra);
+        assert!(drawn(3).is_err());
     }
 
     #[test]

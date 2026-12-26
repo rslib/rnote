@@ -318,7 +318,7 @@ impl RightPanel {
             .current()
             .filter(|p| {
                 !crate::tasks_view::is_tasks_tab(p)
-                    && !crate::history_view::is_history_tab(p)
+                    && !crate::note_tabs::is_note_tab(p)
                     && !crate::graph_view::is_graph_tab(p)
                     && !crate::ext_surface::is_ext_pane_tab(p)
                     && !rnote_core::is_board_path(p)

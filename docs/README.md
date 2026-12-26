@@ -14,6 +14,7 @@ Pick the thing you want to do.
 | [Live tables](tables.md) | Lists of notes and files that you edit in place, also as lanes |
 | [Whiteboards](boards.md) | Cards, shapes, arrows and pen strokes on an endless page |
 | [PDFs and highlights](pdf.md) | Read, search and mark a PDF |
+| [Make a PDF of a note](pages.md) | Pages beside the note, three looks and Export |
 | [Cite papers](papers.md) | `.bib` files and a note for each paper |
 | [Draw a plot in a note](canvas.md) | Charts in TypeScript, with [all marks and settings](canvas-reference.md) |
 | [Get a deleted file back](trash.md) | Trash, Recent and the highlights of a PDF |

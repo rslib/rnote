@@ -23,6 +23,7 @@ resvg = { version = "0.49.0", default-features = false, features = ["text", "sys
 rnote-client = { version = "0.1.0", path = "../rnote-client" }
 rnote-core = { version = "0.1.0", path = "../rnote-core" }
 rnote-editor = { version = "0.1.0", path = "../rnote-editor" }
+rnote-pages = { version = "0.1.0", path = "../rnote-pages", default-features = false }
 rnote-pdf = { version = "0.1.0", path = "../rnote-pdf", features = ["system-fonts"] }
 rnote-seal = { version = "0.1.0", path = "../rnote-seal" }
 serde = { version = "1.0.230", features = ["derive", "rc"] }

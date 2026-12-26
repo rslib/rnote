@@ -3,7 +3,7 @@ use super::*;
 impl Workspace {
     pub(in crate::workspace) fn try_remembered(&mut self, path: &str, cx: &mut Context<Self>) {
         if !rnote_core::is_sealed_path(path)
-            || history_view::is_history_tab(path)
+            || note_tabs::is_note_tab(path)
             || self.expire_secrets(cx)
         {
             return;
@@ -126,7 +126,7 @@ impl Workspace {
     /// The next click opens the note of this pane with no password.
     pub(in crate::workspace) fn opens_alone(&self, v: &PaneView, cx: &App) -> bool {
         let shown = v.tabs.get(v.active);
-        shown.is_some_and(|p| rnote_core::is_sealed_path(p) && !history_view::is_history_tab(p))
+        shown.is_some_and(|p| rnote_core::is_sealed_path(p) && !note_tabs::is_note_tab(p))
             && self.vault.read(cx).can_open_alone()
     }
 
