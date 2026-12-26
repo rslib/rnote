@@ -1810,6 +1810,12 @@ impl Vault {
                 }
                 body
             }
+            Err(e)
+                if rnote_pdf::is_highlights_sidecar(path)
+                    && e.kind != Some(ErrorKind::NotFound) =>
+            {
+                return;
+            }
             Err(_) => NoteBody::Gone,
         };
         if let NoteBody::Text(text, hash) | NoteBody::Sealed(text, hash) = &body

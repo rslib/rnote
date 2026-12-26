@@ -102,6 +102,15 @@ impl Workspace {
 
     fn note_state(&self, key: &EdKey, cx: &App) -> Option<(bool, bool)> {
         self.move_target(Some(key.clone()))?;
+        if rnote_pdf::is_pdf_path(&key.1) {
+            if self.moving.get(key) == Some(&true) {
+                return None;
+            }
+            let saving = self
+                .pdf_saves
+                .contains_key(&rnote_pdf::sidecar_path(&key.1));
+            return Some((saving, saving));
+        }
         if let Some(note) = self.secrets.open.get(key) {
             let e = note.view.read(cx);
             return Some((

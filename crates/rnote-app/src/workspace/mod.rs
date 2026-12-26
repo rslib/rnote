@@ -260,6 +260,7 @@ pub struct Workspace {
     /// text asked for meanwhile.
     pdf_saves: HashMap<String, pdfs::PdfSave>,
     closing_sidecars: Vec<String>,
+    pub(crate) pdf_refusal: Option<String>,
     /// The graph view of each pane whose `@graph` tab has been shown.
     graphs: HashMap<PaneId, GraphEntry>,
     /// A note and 0-based line to put the caret on when its editor next shows focused.
@@ -269,8 +270,8 @@ pub struct Workspace {
     smoke_edit: bool,
     /// Editors whose save waits for an own rename or delete to land.
     held: Vec<Entity<EditorView>>,
-    /// Tabs on their way to a new window.
-    moving: HashSet<EdKey>,
+    /// Tabs on their way to a new window and whether their save was refused.
+    moving: HashMap<EdKey, bool>,
     /// Moving tabs whose new window is open, so that window keeps them for the session.
     handed: HashSet<EdKey>,
     /// A notice about what this window did; the vault's notices show in every window.
@@ -458,6 +459,12 @@ impl Workspace {
                 this.link_scripts(false, cx);
             }
             this.release_held(cx);
+            if !this.pdf_saves.is_empty() {
+                let ws = cx.weak_entity();
+                cx.defer(move |cx| {
+                    ws.update(cx, |w, cx| w.release_pdf_saves(cx)).ok();
+                });
+            }
             cx.notify();
         });
         let events = cx.subscribe(&vault, Self::on_vault_event);
@@ -543,6 +550,7 @@ impl Workspace {
             pdf_embeds: Default::default(),
             pdf_saves: HashMap::new(),
             closing_sidecars: Vec::new(),
+            pdf_refusal: None,
             graphs: HashMap::new(),
             jump: None,
             pending_caret: HashMap::new(),
@@ -553,7 +561,7 @@ impl Workspace {
             ext_gen: 0,
             smoke_edit: false,
             held: Vec::new(),
-            moving: HashSet::new(),
+            moving: HashMap::new(),
             handed: HashSet::new(),
             notice: None,
             notice_task: None,
@@ -862,6 +870,7 @@ impl Workspace {
                     }
                 }
                 self.history.track(&self.layout);
+                self.follow_pdf_saves(change, cx);
                 // A save that found no note goes again once a move says where the note went.
                 for view in self.eds.follow(vec![change.clone()]) {
                     view.update(cx, |e, cx| e.resume(cx));
@@ -1703,7 +1712,11 @@ impl Workspace {
     /// its key. None when that tab is not open or already moving.
     pub fn begin_move(&mut self, tab: Option<EdKey>) -> Option<EdKey> {
         let key = self.move_target(tab)?;
-        self.moving.insert(key.clone()).then_some(key)
+        if self.moving.contains_key(&key) {
+            return None;
+        }
+        self.moving.insert(key.clone(), false);
+        Some(key)
     }
 
     /// The new window of moving tab `key` is open and shows it.

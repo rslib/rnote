@@ -1092,6 +1092,66 @@ fn a_window_that_did_not_open_is_named_in_the_first_one(cx: &mut TestAppContext)
     );
 }
 
+fn conflicting_pdf(cx: &mut TestAppContext) -> crate::workspace::wiring_tests::Dir {
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine, highlight};
+    let side = rnote_pdf::sidecar_path("doc.pdf");
+    let before = rnote_pdf::serialize_highlights(&[highlight("hl-1", 1, "first")]);
+    let d = dir_vault(&[(&side, &before)], cx);
+    std::fs::write(d.root.join(side), r#"{"highlights":[]}"#).unwrap();
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(d.w, cx);
+    let view = d.ws.read_with(cx, |w, _| w.active_pdf().unwrap());
+    view.update(cx, |v, cx| v.delete_highlight("hl-1", cx));
+    assert!(d.ws.read_with(cx, |w, cx| w.saving(cx)));
+    d
+}
+
+#[gpui_kit::test]
+fn a_pdf_conflict_stops_only_the_current_close_or_quit(cx: &mut TestAppContext) {
+    for quitting in [false, true] {
+        let d = conflicting_pdf(cx);
+        if quitting {
+            cx.update(quit);
+        } else {
+            assert!(!VisualTestContext::from_window(d.w.into(), cx).simulate_close());
+        }
+        crate::workspace::wiring_tests::wait(&d, cx, "the refused save", |cx| {
+            !d.ws.read_with(cx, |w, cx| w.saving(cx))
+        });
+        cx.executor().advance_clock(SAVE_POLL);
+        cx.run_until_parked();
+        d.w.read_with(cx, |s, cx| {
+            assert!(!s.close.busy);
+            assert!(!cx.try_global::<QuitAttempt>().is_some_and(|q| q.0.busy));
+            assert!(d.ws.read(cx).notice(cx).unwrap().0.contains("not saved"));
+        })
+        .unwrap();
+        assert!(VisualTestContext::from_window(d.w.into(), cx).simulate_close());
+    }
+}
+
+#[gpui_kit::test]
+fn a_pdf_conflict_after_a_switch_reaches_the_open_window(cx: &mut TestAppContext) {
+    let d = conflicting_pdf(cx);
+    let other = crate::test_dir().to_string_lossy().into_owned();
+    let vault = cx.new(|cx| crate::vault::Vault::bare(other.clone(), cx));
+    cx.update(|cx| crate::vault::share(&vault, cx));
+    d.w.update(cx, |s, window, cx| s.open_vault(other, None, window, cx))
+        .unwrap();
+    crate::workspace::wiring_tests::wait(&d, cx, "the old vault", |cx| {
+        d.w.read_with(cx, |s, _| s.closing.is_empty()).unwrap()
+    });
+    d.w.read_with(cx, |s, cx| {
+        let message = s.workspace().unwrap().read(cx).notice(cx).unwrap().0;
+        assert!(
+            message.contains("doc.pdf") && message.contains("not saved"),
+            "{message}"
+        );
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn a_close_that_waits_on_an_edit_keeps_the_session(cx: &mut TestAppContext) {
     let _vault = setup(cx);

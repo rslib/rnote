@@ -81,6 +81,8 @@ The list starts empty at each start.
 Cmd+Q waits up to 5 seconds for edits to save, including PDF highlights from closed tabs and other vaults.
 When an edit waits on a conflict or a save takes too long, the app stops the quit once and names the files.
 A second Cmd+Q quits without them.
+If a PDF highlight save fails while you close a window or quit, the window stays open and shows the reason.
+If you switched vaults, the message appears in the new vault.
 
 Each pane stays at least 480 px wide and 280 px high.
 A split to the right that leaves less room splits down, and a split with no room in either way shows "No room for another split".
@@ -874,8 +876,9 @@ A preview tab has an italic title, and the next note you click in the sidebar ta
 A note that you open with a key, a link or Cmd+K opens in a tab that stays.
 
 "Move tab to new window" is also a command in Cmd+K, for the open tab of the pane with the focus.
-The tab's edits save first, and the new window shows only that note.
-When an edit cannot save, the tab stays and the app shows "Move the tab after its edits are saved."
+The tab's edits save first, including PDF highlights.
+The new window shows only that tab.
+If a save fails, the tab stays in its window and the app tells you why.
 Each window on a vault has its own panes and tabs.
 The next start opens each window that was open at the last quit, with its tabs, splits, sidebar and size.
 The app also saves the windows every 10 seconds, so a crash loses at most the last 10 seconds of them.
@@ -1065,7 +1068,10 @@ A click elsewhere closes the card, which drops a new selection and keeps an edit
 
 The highlights live in a hidden JSON file beside the PDF, `.paper.pdf.highlights.json`, so the file tree and Cmd+K do not show it.
 The app does not save over a highlight file that it cannot read in full.
-If a save fails, the app tells you and shows the highlights from disk again in each pane.
+If a save fails, each pane shows the highlights from disk again.
+If the file cannot be read, the panes keep the last confirmed highlights.
+Pending edits follow the PDF when you rename it or move its folder.
+Deleting the PDF cancels the pending edits and the app tells you which file did not save.
 `[[paper.pdf#hl-3f9a1c]]` opens the PDF at highlight `hl-3f9a1c` and marks it; Copy link gives you this link.
 
 The Highlights tab of the right panel lists the highlights of the PDF in page order.

@@ -743,6 +743,44 @@ fn a_kept_delete_releases_saves_and_rereads_the_live_note(cx: &mut gpui_kit::Tes
 }
 
 #[gpui_kit::test]
+fn a_failed_write_and_read_keep_the_last_pdf_list(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::draw;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine, highlight, wait};
+
+    let side = rnote_pdf::sidecar_path("doc.pdf");
+    let list = [highlight("hl-1", 1, "confirmed")];
+    let text = rnote_pdf::serialize_highlights(&list);
+    let d = dir_vault(&[(&side, &text)], cx);
+    std::fs::write(d.root.join(&side), &text).unwrap();
+    std::fs::write(d.root.join("offline"), "").unwrap();
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| sync(v));
+    d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(d.w, cx);
+    let view = d.ws.read_with(cx, |w, _| w.active_pdf().unwrap());
+    let reads = d.vault.read_with(cx, |v, _| v.reads.last);
+    view.update(cx, |v, cx| v.delete_highlight("hl-1", cx));
+    wait(&d, cx, "the failed read", |cx| {
+        !d.ws.read_with(cx, |w, cx| w.saving(cx))
+            && d.vault.read_with(cx, |v, _| {
+                v.reads.last > reads && !v.reads.open.contains_key(&side)
+            })
+    });
+    draw(d.w, cx);
+    view.read_with(cx, |v, _| assert_eq!(v.highlights(), list));
+
+    std::fs::remove_file(d.root.join("offline")).unwrap();
+    std::fs::remove_file(d.root.join(&side)).unwrap();
+    d.vault.update(cx, |v, cx| v.load_note(&side, cx));
+    wait(&d, cx, "a real missing file", |cx| {
+        d.vault
+            .read_with(cx, |v, _| v.notes.get(&side) == Some(&NoteBody::Gone))
+    });
+    draw(d.w, cx);
+    assert!(view.read_with(cx, |v, _| v.highlights().is_empty()));
+}
+
+#[gpui_kit::test]
 fn every_window_sees_a_rename_and_an_outside_edit(cx: &mut gpui_kit::TestAppContext) {
     use crate::workspace::windows::{draw, editor_text, setup, window};
     let vault = setup(cx);

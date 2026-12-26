@@ -919,6 +919,9 @@ impl BoardView {
     /// The text of the board file changed on disk.
     pub fn disk_changed(&mut self, text: &str, hash: &str, cx: &mut Context<Self>) {
         if hash == self.base {
+            if self.has_conflict() {
+                self.resume(cx);
+            }
             return;
         }
         if text == self.last_text {
@@ -1027,7 +1030,7 @@ impl BoardView {
         cx.notify();
     }
 
-    /// Resumes a stopped save after the board moved to a new path.
+    /// The board moved or its conflict went away.
     pub fn resume(&mut self, cx: &mut Context<Self>) {
         if self.stopped || self.has_conflict() {
             self.stopped = false;

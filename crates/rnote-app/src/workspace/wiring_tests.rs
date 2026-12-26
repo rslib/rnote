@@ -1856,6 +1856,139 @@ fn a_late_event_from_an_older_list_cannot_erase_a_new_highlight(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
+fn a_queued_pdf_edit_follows_a_move_before_or_after_the_reply(cx: &mut TestAppContext) {
+    for (first, reply_first) in [(false, false), (false, true), (true, false), (true, true)] {
+        let d = if first {
+            pdf_vault(cx)
+        } else {
+            noted_pdf_vault(cx)
+        };
+        fake_engine(&d, None, cx);
+        d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+        draw(d.w, cx);
+        let view = pdf_view(&d, cx);
+        let next = "next.pdf";
+        let side = rnote_pdf::sidecar_path(next);
+        if !first {
+            std::fs::rename(d.root.join(DOC_SIDE), d.root.join(&side)).unwrap();
+        }
+        cx.update(|cx| add_highlight(&view, "hl-first", cx));
+        cx.update(|cx| add_highlight(&view, "hl-next", cx));
+        std::fs::rename(d.root.join("doc.pdf"), d.root.join(next)).unwrap();
+        if reply_first {
+            let marker = "barrier.md";
+            std::fs::write(d.root.join(marker), "ok").unwrap();
+            d.vault.update(cx, |v, cx| {
+                crate::vault::tests::sync(v);
+                v.load_note(marker, cx);
+            });
+            wait(&d, cx, "the old request", |cx| {
+                d.vault.read_with(cx, |v, _| {
+                    matches!(v.notes.get(marker), Some(NoteBody::Text(..)))
+                })
+            });
+        }
+        d.vault.update(cx, |v, cx| {
+            v.on_change(
+                crate::vault::tests::change(1, "move", "doc.pdf", Some(next)),
+                true,
+                cx,
+            );
+        });
+        let moved = d.ws.update(cx, |w, cx| w.pdf_view(&(0, next.into()), cx));
+        let mut expected = if first { vec![] } else { vec!["on disk"] };
+        expected.extend(["hl-first", "hl-next"]);
+        assert_eq!(
+            comments(&moved, cx),
+            expected,
+            "first {first}, reply first {reply_first}"
+        );
+        wait(&d, cx, "save at the new name", |cx| {
+            !d.ws.read_with(cx, |w, cx| w.has_drafts(cx))
+        });
+        assert!(!d.root.join(DOC_SIDE).exists());
+        assert_eq!(comments(&moved, cx), expected);
+        let saved = std::fs::read_to_string(d.root.join(side)).unwrap();
+        assert_eq!(
+            rnote_pdf::parse_highlights(&saved),
+            moved.read_with(cx, |v, _| v.highlights().to_vec())
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn a_pdf_create_waits_for_a_rename_and_requires_its_pdf(cx: &mut TestAppContext) {
+    let d = pdf_vault(cx);
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(d.w, cx);
+    let view = pdf_view(&d, cx);
+    d.vault.update(cx, |v, cx| {
+        crate::vault::tests::sync(v);
+        v.rename_note("doc.pdf", "new.pdf", cx);
+    });
+    cx.update(|cx| add_highlight(&view, "hl-held", cx));
+    wait(&d, cx, "the physical rename", |_| {
+        d.root.join("new.pdf").exists()
+    });
+    assert!(d.ws.read_with(cx, |w, cx| w.saving(cx)));
+    assert!(!d.root.join(DOC_SIDE).exists());
+    d.vault.update(cx, |v, cx| {
+        v.on_change(
+            crate::vault::tests::change(1, "move", "doc.pdf", Some("new.pdf")),
+            true,
+            cx,
+        );
+    });
+    let side = d.root.join(rnote_pdf::sidecar_path("new.pdf"));
+    wait(&d, cx, "the held create", |cx| {
+        !d.ws.read_with(cx, |w, cx| w.saving(cx))
+    });
+    assert!(side.exists(), "{:?}", notice(&d, cx));
+    assert_eq!(
+        rnote_pdf::parse_highlights(&std::fs::read_to_string(side).unwrap())[0].id,
+        "hl-held"
+    );
+
+    d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(d.w, cx);
+    let absent = pdf_view(&d, cx);
+    cx.update(|cx| add_highlight(&absent, "hl-absent", cx));
+    assert!(!d.ws.read_with(cx, |w, cx| w.saving(cx)));
+    assert!(!d.root.join(DOC_SIDE).exists());
+    assert!(notice(&d, cx).unwrap().contains("not saved"));
+}
+
+#[gpui_kit::test]
+fn deleting_a_pdf_cancels_the_queue_and_removes_a_late_create(cx: &mut TestAppContext) {
+    let d = pdf_vault(cx);
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(d.w, cx);
+    let view = pdf_view(&d, cx);
+    cx.update(|cx| add_highlight(&view, "hl-first", cx));
+    cx.update(|cx| add_highlight(&view, "hl-next", cx));
+    std::fs::remove_file(d.root.join("doc.pdf")).unwrap();
+    d.vault.update(cx, |v, cx| {
+        v.on_change(
+            crate::vault::tests::change(1, "delete", "doc.pdf", None),
+            true,
+            cx,
+        )
+    });
+    assert!(!d.ws.read_with(cx, |w, cx| w.has_drafts(cx)));
+    assert!(notice(&d, cx).unwrap().contains("not saved"));
+    wait(&d, cx, "the guarded delete", |_| {
+        d.root.join("removed").exists()
+    });
+    assert!(!d.root.join(DOC_SIDE).exists());
+    assert!(!d.vault.read_with(cx, |v, _| matches!(
+        v.notes.get(DOC_SIDE),
+        Some(NoteBody::Text(..))
+    )));
+}
+
+#[gpui_kit::test]
 fn random_pdf_edits_and_splits_keep_all_saved_highlights(cx: &mut TestAppContext) {
     use rand::{Rng, SeedableRng, rngs::StdRng};
 
@@ -1865,11 +1998,18 @@ fn random_pdf_edits_and_splits_keep_all_saved_highlights(cx: &mut TestAppContext
     let d = dir_vault(&[(DOC_SIDE, &initial)], cx);
     let path = d.root.join(DOC_SIDE);
     std::fs::write(&path, initial).unwrap();
+    let pdf = d.root.join("doc.pdf");
+    std::fs::write(&pdf, crate::pdf_view::testing::sample_pdf()).unwrap();
+    d.vault
+        .update(cx, |v, _| v.files = Arc::new(["doc.pdf"].iter().collect()));
+    let (other, second) = window_at(d.root.to_str().unwrap(), cx);
+    second.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(other, cx);
     fake_engine(&d, None, cx);
     d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
     draw(d.w, cx);
     for step in 0..320 {
-        match rng.random_range(0..10) {
+        match rng.random_range(0..14) {
             0..=2 => {
                 let id = format!("hl-{}", step + 2);
                 let view = d.ws.read_with(cx, |w, _| w.active_pdf().unwrap());
@@ -1903,6 +2043,131 @@ fn random_pdf_edits_and_splits_keep_all_saved_highlights(cx: &mut TestAppContext
                     expected
                 );
                 let view = d.ws.read_with(cx, |w, _| w.active_pdf().unwrap());
+                if event >= 10 {
+                    draw(other, cx);
+                    let other_view = second.read_with(cx, |w, _| w.active_pdf().unwrap());
+                    let id = format!("hl-race-{step}");
+                    let edit = if event == 13 { &other_view } else { &view };
+                    cx.update(|cx| add_highlight(edit, &id, cx));
+                    expected.push(highlight(&id, 1, &id));
+                    let sent = rnote_pdf::serialize_highlights(&expected);
+                    let queued = format!("hl-queued-{step}");
+                    cx.update(|cx| add_highlight(edit, &queued, cx));
+                    for _ in 0..500 {
+                        if std::fs::read_to_string(&path).unwrap() == sent {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), sent);
+                    let change = |c: PathChange, cx: &mut TestAppContext| {
+                        d.vault.update(cx, |v, cx| {
+                            match &c {
+                                PathChange::Moved(from, to) => {
+                                    let side = |p: &str| {
+                                        rnote_pdf::sidecar_path(&if p.ends_with(".pdf") {
+                                            p.to_string()
+                                        } else {
+                                            format!("{p}/doc.pdf")
+                                        })
+                                    };
+                                    if let Some(body) = v.notes.remove(&side(from)) {
+                                        v.notes.insert(side(to), body);
+                                    }
+                                }
+                                PathChange::Deleted(_) => {
+                                    v.notes.remove(DOC_SIDE);
+                                }
+                            }
+                            cx.emit(VaultEvent::Path(c));
+                            cx.notify();
+                        });
+                    };
+                    match event {
+                        10 => {
+                            let from = d.root.join("old");
+                            let to = d.root.join("new");
+                            std::fs::create_dir_all(&from).unwrap();
+                            std::fs::rename(&pdf, from.join("doc.pdf")).unwrap();
+                            std::fs::rename(&path, from.join(DOC_SIDE)).unwrap();
+                            change(
+                                PathChange::Moved("doc.pdf".into(), "old/doc.pdf".into()),
+                                cx,
+                            );
+                            std::fs::rename(&from, &to).unwrap();
+                            change(PathChange::Moved("old".into(), "new".into()), cx);
+                            assert!(d.ws.read_with(cx, |w, _| {
+                                w.pdf_saves.contains_key(&format!("new/{DOC_SIDE}"))
+                            }));
+                            expected.push(highlight(&queued, 1, &queued));
+                            wait(&d, cx, "the moved queue", |cx| {
+                                !d.ws.read_with(cx, |w, cx| w.saving(cx))
+                            });
+                            std::fs::rename(to.join("doc.pdf"), &pdf).unwrap();
+                            std::fs::rename(to.join(DOC_SIDE), &path).unwrap();
+                            std::fs::remove_dir(to).unwrap();
+                            change(
+                                PathChange::Moved("new/doc.pdf".into(), "doc.pdf".into()),
+                                cx,
+                            );
+                        }
+                        11 => {
+                            std::fs::remove_file(&pdf).unwrap();
+                            std::fs::remove_file(&path).unwrap();
+                            change(PathChange::Deleted("doc.pdf".into()), cx);
+                            cx.run_until_parked();
+                            assert!(!path.exists());
+                            assert!(notice(&d, cx).unwrap().contains("not saved"));
+                            std::fs::write(&pdf, crate::pdf_view::testing::sample_pdf()).unwrap();
+                            std::fs::write(&path, &sent).unwrap();
+                            for ws in [&d.ws, &second] {
+                                ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+                            }
+                        }
+                        12 => {
+                            let outside = format!("hl-outside-{step}");
+                            expected.push(highlight(&outside, 1, &outside));
+                            let new = rnote_pdf::serialize_highlights(&expected);
+                            std::fs::write(&path, &new).unwrap();
+                            d.vault.update(cx, |v, cx| {
+                                v.took_save(DOC_SIDE, new);
+                                cx.emit(VaultEvent::Changed(vec![DOC_SIDE.into()]));
+                            });
+                        }
+                        _ => expected.push(highlight(&queued, 1, &queued)),
+                    }
+                    wait(&d, cx, "both queues", |cx| {
+                        [&d.ws, &second]
+                            .iter()
+                            .all(|w| !w.read_with(cx, |w, cx| w.saving(cx)))
+                    });
+                    assert_eq!(
+                        rnote_pdf::parse_highlights(&std::fs::read_to_string(&path).unwrap()),
+                        expected,
+                        "event {event}"
+                    );
+                    if event == 11 {
+                        d.vault.update(cx, |v, cx| {
+                            v.took_save(DOC_SIDE, sent);
+                            cx.notify();
+                        });
+                    }
+                    draw(d.w, cx);
+                    draw(other, cx);
+                    for ws in [&d.ws, &second] {
+                        ws.read_with(cx, |w, cx| {
+                            assert!(!w.pdfs.is_empty());
+                            for entry in w.pdfs.values() {
+                                assert_eq!(
+                                    entry.view.read(cx).highlights(),
+                                    expected,
+                                    "step {step} event {event}"
+                                );
+                            }
+                        });
+                    }
+                    continue;
+                }
                 if event == 7 {
                     let engine = d.vault.update(cx, |v, _| v.name.take());
                     cx.update(|cx| add_highlight(&view, "hl-failed", cx));
@@ -1950,12 +2215,56 @@ fn random_pdf_edits_and_splits_keep_all_saved_highlights(cx: &mut TestAppContext
     });
     let disk = rnote_pdf::parse_highlights(&std::fs::read_to_string(path).unwrap());
     assert_eq!(disk, expected);
+    draw(other, cx);
+    second.read_with(cx, |w, cx| {
+        assert_eq!(w.active_pdf().unwrap().read(cx).highlights(), disk)
+    });
     d.ws.read_with(cx, |w, cx| {
         assert!(!w.pdfs.is_empty());
         for entry in w.pdfs.values() {
             assert_eq!(entry.view.read(cx).highlights(), disk);
         }
     });
+}
+
+#[gpui_kit::test]
+fn a_late_pdf_conflict_cannot_replace_another_windows_newer_list(cx: &mut TestAppContext) {
+    let d = noted_pdf_vault(cx);
+    fake_engine(&d, None, cx);
+    let (win, second) = window_at(d.root.to_str().unwrap(), cx);
+    for ws in [&d.ws, &second] {
+        ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    }
+    draw(d.w, cx);
+    draw(win, cx);
+    let path = d.root.join(DOC_SIDE);
+    let hold = d.root.join("hold-conflict");
+    std::fs::write(&hold, "").unwrap();
+    std::fs::write(&path, doc_highlight("older conflict")).unwrap();
+    let view = second.read_with(cx, |w, _| w.active_pdf().unwrap());
+    view.update(cx, |v, cx| v.delete_highlight("hl-1", cx));
+    wait(&d, cx, "the conflict read", |_| {
+        d.root.join("read-conflict").exists()
+    });
+    let newest = doc_highlight("latest");
+    std::fs::write(&path, &newest).unwrap();
+    d.vault.update(cx, |v, cx| {
+        v.took_save(DOC_SIDE, newest.clone());
+        cx.notify();
+    });
+    draw(d.w, cx);
+    assert_eq!(comments(&pdf_view(&d, cx), cx), ["latest"]);
+    std::fs::remove_file(hold).unwrap();
+    wait(&d, cx, "the late conflict", |cx| {
+        !second.read_with(cx, |w, cx| w.saving(cx))
+    });
+    draw(win, cx);
+    assert_eq!(comments(&view, cx), ["latest"]);
+    assert_eq!(comments(&pdf_view(&d, cx), cx), ["latest"]);
+    assert_eq!(
+        d.vault.read_with(cx, |v, _| v.notes[DOC_SIDE].clone()),
+        NoteBody::Text(newest.clone().into(), text_hash(&newest).into())
+    );
 }
 
 #[gpui_kit::test]
@@ -2052,6 +2361,53 @@ fn a_pdf_draft_survives_the_last_tab_and_a_vault_switch(cx: &mut TestAppContext)
         std::fs::read_to_string(d.root.join(DOC_SIDE)).unwrap(),
         doc_highlight("queued")
     );
+}
+
+#[gpui_kit::test]
+fn moving_a_pdf_tab_waits_for_the_last_write_and_stops_on_a_conflict(cx: &mut TestAppContext) {
+    for conflict in [true, false] {
+        let d = noted_pdf_vault(cx);
+        fake_engine(&d, None, cx);
+        d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+        draw(d.w, cx);
+        let view = pdf_view(&d, cx);
+        if conflict {
+            std::fs::write(d.root.join(DOC_SIDE), doc_highlight("other")).unwrap();
+        }
+        for comment in ["sent", "queued"] {
+            view.update(cx, |v, cx| {
+                v.set_highlight_comment("hl-1", Some(comment.into()), cx)
+            });
+        }
+        d.w.update(cx, |_, window, cx| {
+            crate::shell::move_tab_to_window(d.ws.clone(), None, window, cx);
+            assert_eq!(
+                d.ws.read(cx).tab_state(&(0, "doc.pdf".into()), cx),
+                Some((true, true))
+            );
+            assert_eq!(d.vault.read(cx).windows().count(), 1);
+        })
+        .unwrap();
+        wait(&d, cx, "the PDF tab move", |cx| {
+            cx.executor().advance_clock(Duration::from_millis(50));
+            d.ws.read_with(cx, |w, _| w.moving.is_empty())
+        });
+        assert_eq!(
+            d.vault.read_with(cx, |v, _| v.windows().count()),
+            if conflict { 1 } else { 2 }
+        );
+        assert_eq!(
+            d.ws.read_with(cx, |w, _| w.current() == Some("doc.pdf")),
+            conflict
+        );
+        assert_eq!(
+            std::fs::read_to_string(d.root.join(DOC_SIDE)).unwrap(),
+            doc_highlight(if conflict { "other" } else { "queued" })
+        );
+        if conflict {
+            assert!(notice(&d, cx).unwrap().contains("not saved"));
+        }
+    }
 }
 
 #[gpui_kit::test]
@@ -2163,6 +2519,45 @@ fn a_pdf_conflict_replaces_both_pending_lists_with_the_disk(cx: &mut TestAppCont
     });
     assert_eq!(comments(&view, cx), ["external"]);
     assert!(notice(&d, cx).unwrap().contains("not saved"));
+}
+
+#[gpui_kit::test]
+fn a_pdf_refusal_names_the_cause_and_leaves_room_for_a_quit_warning(cx: &mut TestAppContext) {
+    for reason in ["changed on disk", "deleted", "UTF-8", "refused"] {
+        let d = if reason == "refused" {
+            pdf_vault(cx)
+        } else {
+            noted_pdf_vault(cx)
+        };
+        fake_engine(&d, None, cx);
+        d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+        draw(d.w, cx);
+        let view = pdf_view(&d, cx);
+        match reason {
+            "deleted" => std::fs::remove_file(d.root.join(DOC_SIDE)).unwrap(),
+            "changed on disk" => {
+                std::fs::write(d.root.join(DOC_SIDE), doc_highlight("new")).unwrap()
+            }
+            "UTF-8" => d.vault.update(cx, |v, cx| {
+                v.show_lossy(DOC_SIDE, doc_highlight("lossy"), cx)
+            }),
+            _ => std::fs::write(d.root.join("offline"), "").unwrap(),
+        }
+        cx.update(|cx| add_highlight(&view, "hl-extra", cx));
+        wait(&d, cx, "the refusal", |cx| {
+            !d.ws.read_with(cx, |w, cx| w.saving(cx))
+        });
+        let why = notice(&d, cx).unwrap();
+        assert!(why.contains(reason) && why.contains("not saved"), "{why}");
+        if reason != "refused" {
+            assert!(d.vault.read_with(cx, |v, _| v.error.is_none()), "{reason}");
+            d.ws.update(cx, |w, cx| w.set_notice("Press Cmd+Q again".into(), cx));
+            assert_eq!(notice(&d, cx).as_deref(), Some("Press Cmd+Q again"));
+            cx.executor().advance_clock(crate::vault::NOTICE_FOR);
+            cx.run_until_parked();
+            assert_eq!(notice(&d, cx), None);
+        }
+    }
 }
 
 #[gpui_kit::test]
@@ -3965,7 +4360,7 @@ fn extension_var_and_attachments_dir_resolve_from_runtime(cx: &mut TestAppContex
 /// An engine that reads and writes the files of `root` and names `pdf` as the PDF of every
 /// paper. A read of a path with `raced` in it changes the file after it. Gives the count of
 /// the calls that it refused as unknown, such as `backlinks`.
-pub(super) fn fake_engine(
+pub(crate) fn fake_engine(
     d: &Dir,
     pdf: Option<PathBuf>,
     cx: &mut TestAppContext,
@@ -4001,8 +4396,15 @@ fn serve_files(
                 Ok(json!({"hash": text_hash(&text)}))
             };
             let reply: Result<serde_json::Value, serde_json::Value> = match arg("op").as_str() {
+                "read" | "write" | "create" if root.join("offline").exists() => fail("io"),
                 "read" => match disk {
                     Some(text) => {
+                        if arg("path") == DOC_SIDE && root.join("hold-conflict").exists() {
+                            std::fs::write(root.join("read-conflict"), "").unwrap();
+                            while root.join("hold-conflict").exists() {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                        }
                         let go = root.join(format!("go-{}", arg("path")));
                         while arg("path").contains("held") && !go.exists() {
                             std::thread::sleep(Duration::from_millis(5));
@@ -4027,6 +4429,7 @@ fn serve_files(
                 }
                 "delete" if disk.as_ref().is_some_and(|t| text_hash(t) == arg("base")) => {
                     std::fs::rename(&path, root.join("test-moved")).unwrap();
+                    std::fs::write(root.join("removed"), "").unwrap();
                     Ok(json!({"record": 1}))
                 }
                 "rollback" if req["change"] == 1 => {

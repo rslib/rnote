@@ -1,22 +1,24 @@
 //! PDF tabs and the highlights in their sidecar notes.
 
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::time::SystemTime;
 
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, Entity, EntityId, Focusable, SharedString, Subscription, Task, Window,
 };
+use rnote_client::proto::Op;
 use rnote_pdf::{OutlineEntry, PdfHighlight, PdfTarget, parse_highlights, sidecar_path};
 
 use super::editors::EdKey;
 use super::{PaneView, SIDECAR_MAX_BYTES, Workspace, read_vault_head, vault_files};
 use crate::editor::{HighlightEmbed, PeekHighlight};
+use crate::engine::{Renamed, Written};
 use crate::pdf_view::{PdfView, PdfViewEvent};
-use crate::vault::{NoteBody, Save, text_hash};
+use crate::vault::{NoteBody, PathChange, Save, Vault, followed, text_hash};
 
 /// The view of one PDF tab, and its hold on the view's changes and events.
 pub(super) struct PdfEntry {
@@ -47,6 +49,12 @@ pub(super) struct PdfSave {
     sent: Sidecar,
     queued: Option<Sidecar>,
     reread: bool,
+    held: Option<HeldPdf>,
+}
+
+enum HeldPdf {
+    Send,
+    Reply(String, Result<Save, String>),
 }
 
 impl PdfSave {
@@ -69,12 +77,14 @@ impl PdfSave {
 #[derive(Default)]
 pub(super) struct PdfEmbeds {
     files: Rc<RefCell<HashMap<String, EmbeddedPdf>>>,
+    frame: Rc<Cell<u64>>,
     pub(super) rev: u64,
 }
 
 #[derive(Default)]
 struct EmbeddedPdf {
-    editors: HashSet<EntityId>,
+    editors: Vec<(EntityId, Weak<()>)>,
+    used: u64,
     read: Option<Task<()>>,
     data: Option<(PathBuf, Option<SystemTime>, Vec<PdfHighlight>)>,
 }
@@ -89,8 +99,11 @@ impl PdfEmbeds {
     }
 
     pub(super) fn retain(&self, open: impl Fn(&EntityId) -> bool) {
+        self.frame.set(self.frame.get() + 1);
         self.files.borrow_mut().retain(|_, entry| {
-            entry.editors.retain(&open);
+            entry
+                .editors
+                .retain(|(id, link)| open(id) && link.strong_count() != 0);
             !entry.editors.is_empty()
         });
     }
@@ -131,11 +144,38 @@ pub(super) fn keeps_all_highlights(text: &str) -> bool {
     text.trim().is_empty() || rnote_pdf::parse_highlights_strict(text).is_ok()
 }
 
+fn discard_create(vault: &Entity<Vault>, side: String, hash: String, cx: &mut App) {
+    let v = vault.read(cx);
+    let root = std::path::Path::new(&v.path);
+    if root.join(super::shown_path(&side).as_ref()).exists() || !root.join(&side).exists() {
+        return;
+    }
+    let remove = v.call::<serde_json::Value>(Op::Delete {
+        path: side.clone(),
+        base: Some(hash),
+        reason: None,
+    });
+    let vault = vault.clone();
+    cx.spawn(async move |cx| {
+        if let Err(e) = remove.await {
+            vault.update(cx, |v, cx| v.fail(format!("Cannot remove {side}: {e}"), cx));
+        }
+    })
+    .detach();
+}
+
 impl Workspace {
     /// Forgets the PDF views of `path`, or of a file under the folder `path`; releases
     /// their GPU textures so closing or moving a PDF never leaks images.
     pub(super) fn drop_pdfs(&mut self, path: &str, cx: &mut Context<Self>) {
         let dir = format!("{path}/");
+        let mut cache = self.pdf_embeds.files.borrow_mut();
+        let before = cache.len();
+        cache.retain(|p, _| p != path && !p.starts_with(&dir));
+        if cache.len() != before {
+            self.pdf_embeds.rev += 1;
+        }
+        drop(cache);
         let gone: Vec<EdKey> = self
             .pdfs
             .keys()
@@ -145,6 +185,60 @@ impl Workspace {
         for k in gone {
             if let Some(entry) = self.pdfs.remove(&k) {
                 entry.view.update(cx, |v, cx| v.release_images(cx));
+            }
+        }
+    }
+
+    pub(super) fn follow_pdf_saves(&mut self, change: &PathChange, cx: &mut Context<Self>) {
+        for (side, save) in std::mem::take(&mut self.pdf_saves) {
+            let pdf = super::shown_path(&side);
+            if let Some(next) = followed(&pdf, std::slice::from_ref(change))
+                && rnote_pdf::is_pdf_path(&next)
+            {
+                self.pdf_saves.insert(sidecar_path(&next), save);
+            } else {
+                if save.disk.hash.is_none()
+                    && let Some(HeldPdf::Reply(at, Ok(Save::Saved(hash)))) = save.held
+                {
+                    discard_create(&self.vault, at, hash, cx);
+                }
+                let msg = format!("{pdf} was deleted. Your highlight changes were not saved.");
+                self.pdf_refusal = Some(msg.clone());
+                self.set_notice(msg, cx);
+            }
+        }
+        self.release_pdf_saves(cx);
+    }
+
+    pub(super) fn release_pdf_saves(&mut self, cx: &mut Context<Self>) {
+        let vault = self.vault.read(cx);
+        let ready: Vec<_> = self
+            .pdf_saves
+            .iter()
+            .filter_map(|(side, save)| {
+                let held = save.held.as_ref()?;
+                let pdf = super::shown_path(side);
+                if vault.holds_saves(&pdf) || vault.holds_saves(side) {
+                    return None;
+                }
+                if let HeldPdf::Reply(old, _) = held
+                    && old == side
+                    && !std::path::Path::new(&vault.path)
+                        .join(pdf.as_ref())
+                        .is_file()
+                {
+                    return None;
+                }
+                Some(side.clone())
+            })
+            .collect();
+        for side in ready {
+            let mut save = self.pdf_saves.remove(&side).unwrap();
+            match save.held.take().unwrap() {
+                HeldPdf::Send => {
+                    self.write_sidecar(&super::shown_path(&side), side.clone(), save, cx);
+                }
+                HeldPdf::Reply(old, reply) => self.sidecar_written(old, side, save, reply, cx),
             }
         }
     }
@@ -173,6 +267,8 @@ impl Workspace {
         let vault = self.vault.read(cx);
         let (files, root) = (vault.files.clone(), PathBuf::from(&vault.path));
         let cache = self.pdf_embeds.files.clone();
+        let frame = self.pdf_embeds.frame.clone();
+        let link = Rc::new(());
         let (ws, app) = (cx.weak_entity(), cx.to_async());
         Rc::new(move |target| {
             let (name, sub) = target.split('|').next()?.split_once('#')?;
@@ -182,8 +278,20 @@ impl Workspace {
             let pdf = crate::vault::resolve_in(&files, name.trim())
                 .filter(|p| rnote_pdf::is_pdf_path(p))?;
             let mut cache = cache.borrow_mut();
+            if cache.len() >= super::EMBEDS_MAX && !cache.contains_key(&pdf) {
+                let oldest = cache
+                    .iter()
+                    .filter(|(_, entry)| entry.used < frame.get())
+                    .min_by_key(|(_, entry)| entry.used)
+                    .map(|(path, _)| path.clone())?;
+                cache.remove(&oldest);
+            }
             let entry = cache.entry(pdf.clone()).or_default();
-            entry.editors.insert(editor);
+            entry.used = frame.get();
+            let owner = Rc::downgrade(&link);
+            if !entry.editors.iter().any(|(_, old)| old.ptr_eq(&owner)) {
+                entry.editors.push((editor, owner));
+            }
             if entry.read.is_none() {
                 let (root, name) = (root.clone(), pdf.clone());
                 let read = app.background_executor().spawn(async move {
@@ -320,6 +428,7 @@ impl Workspace {
         side: &str,
         mut disk: Sidecar,
         why: &str,
+        persistent: bool,
         cx: &mut Context<Self>,
     ) {
         if disk.hash.is_none()
@@ -335,13 +444,19 @@ impl Workspace {
             }
         }
         self.show_highlights(pdf, disk, None, cx);
-        self.vault.update(cx, |v, cx| {
-            v.load_note(side, cx);
-            v.fail(
-                format!("{side} {why}. Your highlight changes were not saved."),
-                cx,
-            );
-        });
+        let message = format!("{side} {why}. Your highlight changes were not saved.");
+        self.pdf_refusal = Some(message.clone());
+        for (key, refused) in &mut self.moving {
+            if key.1 == pdf {
+                *refused = true;
+            }
+        }
+        self.vault.update(cx, |v, cx| v.load_note(side, cx));
+        if persistent {
+            self.vault.update(cx, |v, cx| v.fail(message, cx));
+        } else {
+            self.set_notice(message, cx);
+        }
     }
 
     fn on_pdf_event(&mut self, view: Entity<PdfView>, ev: &PdfViewEvent, cx: &mut Context<Self>) {
@@ -373,16 +488,18 @@ impl Workspace {
         if let Some(save) = self.pdf_saves.get_mut(side) {
             save.queued = Some(list.clone());
         } else {
-            if matches!(
-                self.vault.read(cx).notes.get(side),
-                Some(NoteBody::Lossy(_))
-            ) || !keeps_all_highlights(&given.text)
-            {
+            if let Some(NoteBody::Lossy(text)) = self.vault.read(cx).notes.get(side) {
+                let disk = Sidecar::from_text(text.to_string());
+                self.reject_sidecar(&pdf, side, disk, "is not valid UTF-8", false, cx);
+                return;
+            }
+            if !keeps_all_highlights(&given.text) {
                 self.reject_sidecar(
                     &pdf,
                     side,
                     given,
                     "has highlights that rnote cannot read",
+                    true,
                     cx,
                 );
                 return;
@@ -393,6 +510,7 @@ impl Workspace {
                 sent: list.clone(),
                 queued: None,
                 reread: false,
+                held: None,
             };
             if !self.write_sidecar(&pdf, side.clone(), save, cx) {
                 return;
@@ -406,57 +524,132 @@ impl Workspace {
         &mut self,
         pdf: &str,
         side: String,
-        save: PdfSave,
+        mut save: PdfSave,
         cx: &mut Context<Self>,
     ) -> bool {
         let vault = self.vault.read(cx);
-        let base = &save.disk.hash;
-        if vault.holds_saves(&side)
-            || base.is_none()
-                && (std::path::Path::new(&vault.path).join(&side).exists() || vault.name.is_none())
-        {
-            self.reject_sidecar(pdf, &side, save.disk, "cannot be written", cx);
-            return false;
+        if vault.holds_saves(pdf) || vault.holds_saves(&side) {
+            save.held = Some(HeldPdf::Send);
+            self.pdf_saves.insert(side, save);
+            return true;
         }
         let content = save.sent.text.to_string();
-        let reply = match base {
+        let reply = match &save.disk.hash {
             Some(base) => {
                 let write = vault.save(&side, content, base.to_string());
-                cx.spawn(async move |_, _| Some(write.await))
+                cx.spawn(async move |_, _| Ok(write.await))
             }
             None => {
-                let hash = text_hash(&content);
-                let make = self
-                    .vault
-                    .update(cx, |v, cx| v.create(side.clone(), content, cx));
-                cx.spawn(async move |_, _| make.await.map(|_| Save::Saved(hash)))
+                let root = std::path::Path::new(&vault.path);
+                if root.join(&side).exists() || !root.join(pdf).is_file() || vault.name.is_none() {
+                    self.reject_sidecar(pdf, &side, save.disk, "cannot be written", true, cx);
+                    return false;
+                }
+                let make = vault.call::<Written>(Op::Create {
+                    path: side.clone(),
+                    text: content,
+                    reason: None,
+                });
+                cx.spawn(async move |_, _| {
+                    make.await
+                        .map(|w| w.hash.map_or(Save::Failed, Save::Saved))
+                        .map_err(|e| format!("cannot be created: {e}"))
+                })
             }
         };
+        self.await_sidecar(side, save, reply, cx);
+        true
+    }
+
+    fn await_sidecar(
+        &mut self,
+        side: String,
+        save: PdfSave,
+        reply: Task<Result<Save, String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let owner = save.owner;
+        let create = save.disk.hash.is_none();
         self.pdf_saves.insert(side.clone(), save);
-        let pdf = pdf.to_string();
+        let vault = self.vault.clone();
         cx.spawn(async move |this, cx| {
-            let r = reply.await;
-            this.update(cx, |w, cx| w.sidecar_written(&pdf, side, r, cx))
+            let result = reply.await;
+            let now = this
+                .read_with(cx, |w, _| {
+                    w.pdf_saves
+                        .iter()
+                        .find(|(_, s)| s.owner == owner)
+                        .map(|(side, _)| side.clone())
+                })
+                .ok()
+                .flatten();
+            if let Some(now) = now {
+                this.update(cx, |w, cx| {
+                    let save = w.pdf_saves.remove(&now).unwrap();
+                    w.sidecar_written(side, now, save, result, cx);
+                })
                 .ok();
+            } else if create && let Ok(Save::Saved(hash)) = result {
+                cx.update(|cx| discard_create(&vault, side, hash, cx));
+            }
         })
         .detach();
-        true
     }
 
     fn sidecar_written(
         &mut self,
-        pdf: &str,
+        old: String,
         side: String,
-        r: Option<Save>,
+        mut save: PdfSave,
+        reply: Result<Save, String>,
         cx: &mut Context<Self>,
     ) {
-        let Some(mut save) = self.pdf_saves.remove(&side) else {
+        let pdf = super::shown_path(&side).into_owned();
+        let pdf = pdf.as_str();
+        let vault = self.vault.read(cx);
+        let root = std::path::Path::new(&vault.path);
+        if vault.holds_saves(pdf)
+            || vault.holds_saves(&side)
+            || (old == side && vault.has_note(pdf) && !root.join(pdf).is_file())
+        {
+            save.held = Some(HeldPdf::Reply(old, reply));
+            self.pdf_saves.insert(side, save);
             return;
-        };
+        }
+        if old != side {
+            if let Ok(Save::Saved(hash)) = &reply {
+                if save.disk.hash.is_none()
+                    && root.join(&old).is_file()
+                    && !root.join(&side).exists()
+                    && !root.join(super::shown_path(&old).as_ref()).exists()
+                {
+                    let moved = vault.call::<Renamed>(Op::Rename {
+                        from: old,
+                        to: side.clone(),
+                        reason: None,
+                    });
+                    let hash = hash.clone();
+                    let reply = cx.spawn(async move |_, _| {
+                        moved
+                            .await
+                            .map(|_| Save::Saved(hash))
+                            .map_err(|e| format!("cannot be moved: {e}"))
+                    });
+                    self.await_sidecar(side, save, reply, cx);
+                    return;
+                }
+            } else {
+                if let Some(latest) = save.queued.take() {
+                    save.sent = latest;
+                }
+                self.write_sidecar(pdf, side, save, cx);
+                return;
+            }
+        }
         cx.notify();
         self.pdf_embeds.changed(pdf);
-        match r {
-            Some(Save::Saved(hash)) => {
+        match reply {
+            Ok(Save::Saved(hash)) => {
                 save.sent.hash = Some(hash.into());
                 self.vault.update(cx, |v, cx| {
                     v.took_save(&side, save.sent.text.to_string());
@@ -473,26 +666,47 @@ impl Workspace {
                     self.show_highlights(pdf, save.sent, None, cx);
                 }
             }
-            Some(Save::Conflict(text, hash)) => {
-                let disk = Sidecar {
-                    text: text.clone().into(),
-                    hash: Some(hash.into()),
+            Ok(Save::Conflict(text, hash)) => {
+                let disk = match self.vault.read(cx).notes.get(&side) {
+                    Some(NoteBody::Text(now, base)) if Some(base) != save.disk.hash.as_ref() => {
+                        Sidecar {
+                            text: now.clone(),
+                            hash: Some(base.clone()),
+                        }
+                    }
+                    Some(NoteBody::Lossy(now)) => Sidecar::from_text(now.to_string()),
+                    Some(NoteBody::Gone) => Sidecar::default(),
+                    _ => {
+                        self.vault
+                            .update(cx, |v, _| v.took_save(&side, text.clone()));
+                        Sidecar {
+                            text: text.into(),
+                            hash: Some(hash.into()),
+                        }
+                    }
                 };
-                self.vault.update(cx, |v, _| v.took_save(&side, text));
-                self.reject_sidecar(pdf, &side, disk, "changed on disk", cx);
+                self.reject_sidecar(pdf, &side, disk, "changed on disk", false, cx);
             }
-            Some(Save::Gone) => {
+            Ok(Save::Gone) => {
                 self.vault
                     .update(cx, |v, _| v.notes.insert(side.clone(), NoteBody::Gone));
-                self.reject_sidecar(pdf, &side, Sidecar::default(), "moved or was deleted", cx);
+                self.reject_sidecar(
+                    pdf,
+                    &side,
+                    Sidecar::default(),
+                    "moved or was deleted",
+                    false,
+                    cx,
+                );
             }
-            Some(Save::Lossy(text)) => {
+            Ok(Save::Lossy(text)) => {
                 let disk = Sidecar::from_text(text.clone());
                 self.vault.update(cx, |v, cx| v.show_lossy(&side, text, cx));
-                self.reject_sidecar(pdf, &side, disk, "is not valid UTF-8", cx);
+                self.reject_sidecar(pdf, &side, disk, "is not valid UTF-8", false, cx);
             }
-            Some(Save::Failed) | None => {
-                self.reject_sidecar(pdf, &side, save.disk, "cannot be written", cx);
+            Err(why) => self.reject_sidecar(pdf, &side, save.disk, &why, true, cx),
+            Ok(Save::Failed) => {
+                self.reject_sidecar(pdf, &side, save.disk, "cannot be written", true, cx);
             }
         }
     }
@@ -558,4 +772,44 @@ impl Workspace {
             view.update(cx, |v, cx| v.jump_to_highlight(id, cx));
         }
     }
+}
+
+#[cfg(test)]
+#[gpui_kit::test]
+fn pdf_embeds_drop_a_folder_and_bound_the_files_kept(cx: &mut gpui_kit::TestAppContext) {
+    use super::windows::draw;
+    use super::wiring_tests::dir_vault;
+    use crate::vault::VaultEvent;
+    let d = dir_vault(&[("A.md", "body")], cx);
+    let names: Vec<_> = (0..super::EMBEDS_MAX + 4)
+        .map(|n| format!("a/{n}.pdf"))
+        .collect();
+    d.vault.update(cx, |v, _| {
+        v.files = std::sync::Arc::new(names.iter().map(String::as_str).collect())
+    });
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(d.w, cx);
+    let (cache, peek) = d.ws.update(cx, |w, cx| {
+        let ed = w.eds.open.values().next().unwrap().view.entity_id();
+        (w.pdf_embeds.files.clone(), w.highlight_peek(ed, cx))
+    });
+    for change in [
+        PathChange::Moved("a".into(), "b".into()),
+        PathChange::Deleted("a".into()),
+    ] {
+        peek("a/0.pdf#hl-1");
+        assert_eq!(cache.borrow().len(), 1);
+        d.vault
+            .update(cx, |_, cx| cx.emit(VaultEvent::Path(change)));
+        assert!(cache.borrow().is_empty());
+    }
+    for name in names {
+        peek(&format!("{name}#hl-1"));
+    }
+    assert_eq!(cache.borrow().len(), super::EMBEDS_MAX);
+    cx.run_until_parked();
+    drop(peek);
+    d.ws.update(cx, |_, cx| cx.notify());
+    draw(d.w, cx);
+    assert!(cache.borrow().is_empty());
 }

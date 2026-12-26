@@ -144,6 +144,19 @@ fn a_conflict_pauses_autosave_and_keeps_the_base(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_board_saves_again_once_the_disk_returns_to_its_base(cx: &mut TestAppContext) {
+    let (view, log) = conflicted(cx);
+    view.update(cx, |v, cx| v.disk_changed("{}", "h0", cx));
+    assert!(view.read_with(cx, |v, _| !v.has_conflict() && v.is_saving()));
+    settle(cx);
+    assert_eq!(log.borrow().len(), 2);
+    let BoardViewEvent::Save(text) = &log.borrow()[1] else {
+        panic!("a save")
+    };
+    assert_eq!(view.read_with(cx, |v, _| v.text()), *text);
+}
+
+#[gpui_kit::test]
 fn a_moved_board_can_only_reload_the_conflict_at_its_new_path(cx: &mut TestAppContext) {
     let (view, log) = conflicted(cx);
     view.update(cx, |v, cx| {
