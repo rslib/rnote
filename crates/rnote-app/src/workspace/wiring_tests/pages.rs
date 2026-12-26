@@ -270,3 +270,27 @@ fn export_waits_for_a_block_but_not_forever(cx: &mut TestAppContext) {
     assert!(say.unwrap().contains("takes too long"));
     assert!(!out.exists());
 }
+
+#[gpui_kit::test]
+fn a_notice_stays_in_its_pane_while_that_pane_is_drawn(cx: &mut TestAppContext) {
+    let d = open(&[("A.md", NOTE)], cx);
+    let left = |cx: &mut TestAppContext| {
+        draw(d.w, cx);
+        let mut vcx = VisualTestContext::from_window(d.w.into(), cx);
+        vcx.debug_bounds("notice").map(|b| b.origin.x)
+    };
+    d.ws.update(cx, |w, cx| w.set_notice("Hello".into(), cx));
+    let before = left(cx).unwrap();
+    let pages = d.ws.update(cx, |w, cx| {
+        w.open_current_pages(cx);
+        w.layout.focused
+    });
+    assert_eq!(left(cx), Some(before));
+
+    let note = d.ws.read_with(cx, |w, _| w.lines_in).unwrap();
+    assert_ne!(note, pages);
+    let vcx = VisualTestContext::from_window(d.w.into(), cx);
+    vcx.simulate_resize(gpui_kit::size(px(400.), px(300.)));
+    assert!(left(cx).is_some(), "only the pages are drawn now");
+    assert_eq!(d.ws.read_with(cx, |w, _| w.lines_in), Some(pages));
+}

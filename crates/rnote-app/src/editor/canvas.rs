@@ -854,6 +854,11 @@ impl CanvasBlock {
         picture.flatten()
     }
 
+    /// False once it was dropped.
+    pub fn is_there(&self) -> bool {
+        self.all.with(self.id, |_| ()).is_some()
+    }
+
     /// Keeps the block running, as one in view does.
     pub fn see(&self) {
         self.all.inner.borrow_mut().see(self.id);

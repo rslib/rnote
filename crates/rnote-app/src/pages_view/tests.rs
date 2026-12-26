@@ -44,7 +44,7 @@ impl PagesView {
     /// What the program gets for the note as it is now.
     pub fn job(&self, cx: &App) -> Job {
         let known = self.parts.iter();
-        let known = known.map(|(ask, part)| (ask.clone(), part.answer.clone()));
+        let known = known.map(|(ask, part)| ((**ask).clone(), part.answer.clone()));
         gather::job(&self.sources(cx).unwrap(), &known.collect()).job
     }
 

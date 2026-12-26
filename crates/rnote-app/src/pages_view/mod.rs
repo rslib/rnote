@@ -200,7 +200,7 @@ pub struct PagesView {
     focus: FocusHandle,
     printer: Arc<Printer>,
     live: Option<Live>,
-    parts: HashMap<Ask, Part>,
+    parts: HashMap<Arc<Ask>, Part>,
     /// The version of the parts that the pages must have.
     parts_rev: u64,
     /// A part changed after `parts_rev`.
@@ -382,7 +382,7 @@ impl PagesView {
     /// Looks for news of each part. The pages take them at once when `now`, or when a part
     /// did not show before, and else not more often than [`BLOCK_PAUSE`].
     fn look_at_parts(&mut self, now: bool, cx: &mut Context<Self>) {
-        let asks: Vec<Ask> = self.parts.keys().cloned().collect();
+        let asks: Vec<Arc<Ask>> = self.parts.keys().cloned().collect();
         let mut is_urgent = now;
         for ask in asks {
             match self.look_at(ask) {
@@ -417,12 +417,12 @@ impl PagesView {
     }
 
     /// Looks for a new answer to `ask`.
-    fn look_at(&mut self, ask: Ask) -> Found {
+    fn look_at(&mut self, ask: Arc<Ask>) -> Found {
         let Some(live) = &self.live else {
             return Found::Same;
         };
         let mut canvas = None;
-        let (token, answer): (Token, Box<dyn Fn() -> Answer>) = match &ask {
+        let (token, answer): (Token, Box<dyn Fn() -> Answer>) = match &*ask {
             Ask::Notes => {
                 let data = (live.query)();
                 let answer = Answer::Notes(data.notes);
@@ -463,11 +463,14 @@ impl PagesView {
                 source,
                 script,
             } => {
+                // The note has the same block, and can have a newer script in it by now.
+                let own = self.parts.get(&ask).and_then(|p| p.canvas.clone());
+                let own = own.filter(CanvasBlock::is_there);
                 let paper = live.blocks.canvases.as_ref().map(|all| {
-                    let block = match script {
+                    let block = own.unwrap_or_else(|| match script {
                         Some(script) => all.get_view(note, source, script.clone()),
                         None => all.get(note, source),
-                    };
+                    });
                     block.see();
                     // A pt is 4/3 px.
                     let width = (live.setup.text_width() / 0.75).round();
@@ -612,17 +615,17 @@ impl PagesView {
 
     fn next_job(&self, cx: &App) -> Option<(Sources, HashMap<Ask, Answer>, Stamp)> {
         let known = self.parts.iter();
-        let known = known.map(|(ask, part)| (ask.clone(), part.answer.clone()));
+        let known = known.map(|(ask, part)| ((**ask).clone(), part.answer.clone()));
         Some((self.sources(cx)?, known.collect(), self.wanted.clone()?))
     }
 
     /// Looks for the answers of `asks` and forgets the others. True when one of them is new.
     fn learn(&mut self, asks: Vec<Ask>, cx: &mut Context<Self>) -> bool {
-        self.parts.retain(|ask, _| asks.contains(ask));
+        self.parts.retain(|ask, _| asks.contains(&**ask));
         let mut is_new = false;
         for ask in asks {
             if !self.parts.contains_key(&ask) {
-                self.look_at(ask);
+                self.look_at(Arc::new(ask));
                 is_new = true;
             }
         }

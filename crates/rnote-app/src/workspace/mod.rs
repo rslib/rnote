@@ -2784,6 +2784,7 @@ impl Workspace {
             .items_center()
             .bg(fill(p.popup))
             .text_color(if error { fill(p.error) } else { fill(p.muted) })
+            .debug_selector(|| "notice".into())
             .child(div().flex_1().min_w_0().truncate().child(text))
             .into_any_element()
     }
@@ -3532,7 +3533,10 @@ impl Render for Workspace {
         // The cards of the page must know what is over them.
         let reader = self.reader_card(p, cx);
         let command = self.command_card(p, cx);
-        let lines_in = self.lines_in.filter(|id| panes.iter().any(|v| v.id == *id));
+        let drawn = layout::rects_of(&root);
+        let lines_in = self
+            .lines_in
+            .filter(|id| drawn.iter().any(|(d, _)| d == id));
         self.lines_in = lines_in.or(Some(self.layout.focused));
         let previous = std::mem::take(&mut self.embeds);
         let body = match lone {
