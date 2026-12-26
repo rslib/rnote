@@ -774,9 +774,18 @@ impl CanvasBlock {
                 cx.stop_propagation();
             })
             .child("Run");
-        let mut height = Approval::text_height(p.sizes.ui(18.), Some(source));
+        let line = p.sizes.ui(18.);
+        let mut height = Approval::text_height(line, Some(source));
         if let Some(h) = st.height {
-            height = height.min((h - ASK_SPACE).max(0.));
+            height = height.min(h - ASK_SPACE);
+        }
+        // Nobody may run a script that they cannot read.
+        if height < Approval::text_height(line, Some("")) {
+            return boxed(frame, st)
+                .debug_selector(|| "canvas-small".into())
+                .items_center()
+                .child("Make this card taller or zoom in to read the script before it runs")
+                .into_any_element();
         }
         boxed(frame, st)
             .h(px(height + ASK_SPACE))

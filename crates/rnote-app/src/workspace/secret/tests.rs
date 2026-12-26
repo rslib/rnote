@@ -161,6 +161,28 @@ fn agents_and_scripts_leave_the_keyboard_in_a_password_field(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn a_note_that_the_user_opens_takes_the_keyboard_from_a_password_field(cx: &mut TestAppContext) {
+    let (_dir, win, ws) = desk(cx);
+    let input = ws.read_with(cx, |w, _| {
+        w.secrets.prompts.values().next().unwrap().input.clone()
+    });
+    gpui_kit::VisualTestContext::from_window(win.into(), cx).simulate_input("first");
+    ws.update(cx, |w, cx| {
+        w.vault.update(cx, |v, _| {
+            v.notes
+                .insert("b.md".into(), NoteBody::Text("plain".into(), "base".into()));
+        });
+        w.open_note("b.md", cx)
+    });
+    draw(win, cx);
+    draw(win, cx);
+    gpui_kit::VisualTestContext::from_window(win.into(), cx).simulate_input("x");
+    assert_eq!(input.read_with(cx, |i, _| i.value().to_string()), "first");
+    let ed = ws.read_with(cx, |w, _| w.focused_editor().unwrap());
+    assert!(ed.read_with(cx, |e, _| e.text().contains('x')));
+}
+
+#[gpui_kit::test]
 fn a_locked_page_rejects_wrong_password_and_late_results(cx: &mut TestAppContext) {
     let (_dir, win, ws) = desk(cx);
     let vault = ws.read_with(cx, |w, _| w.vault.clone());

@@ -35,7 +35,8 @@ pub(super) struct Keys {
     make: Option<make::Make>,
     reopening: Option<make::Reopen>,
     closing_parts: HashMap<EntityId, part::Live>,
-    passwords: Vec<gpui_kit::WeakFocusHandle>,
+    /// Each password field and the tab that it is on.
+    passwords: Vec<(gpui_kit::WeakFocusHandle, EdKey)>,
     prompts: HashMap<EdKey, Prompt>,
     wait_for_click: HashSet<EdKey>,
     open: HashMap<EdKey, Open>,
@@ -510,30 +511,49 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<InputState> {
+        self.password_input_at(self.current_key(), placeholder, window, cx)
+    }
+
+    fn current_key(&self) -> EdKey {
+        let path = self.layout.current().unwrap_or_default();
+        (self.layout.focused, path.into())
+    }
+
+    fn password_input_at(
+        &mut self,
+        key: EdKey,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
                 .placeholder(placeholder)
         });
         let fields = &mut self.secrets.passwords;
-        fields.retain(|f| f.upgrade().is_some());
-        fields.push(input.focus_handle(cx).downgrade());
+        fields.retain(|(f, _)| f.upgrade().is_some());
+        fields.push((input.focus_handle(cx).downgrade(), key));
         input
     }
 
     pub(super) fn typing_password(&self, cx: &mut App) -> bool {
         !self.secrets.passwords.is_empty()
             && cx
-                .with_window(self.id, |window, _| self.password_focused(window))
+                .with_window(self.id, |window, _| self.password_tab(window).is_some())
                 .unwrap_or(true)
     }
 
+    fn password_tab(&self, window: &Window) -> Option<&EdKey> {
+        let mut fields = self.secrets.passwords.iter();
+        fields
+            .find(|(f, _)| f.upgrade().is_some_and(|f| f.is_focused(window)))
+            .map(|(_, key)| key)
+    }
+
+    /// True while the user types a password on the page that shows.
     pub(super) fn password_focused(&self, window: &Window) -> bool {
-        self.secrets
-            .passwords
-            .iter()
-            .filter_map(|f| f.upgrade())
-            .any(|f| f.is_focused(window))
+        self.password_tab(window) == Some(&self.current_key())
     }
 
     fn password_prompt(&mut self, key: &EdKey, window: &mut Window, cx: &mut Context<Self>) {
@@ -543,7 +563,7 @@ impl Workspace {
         const USUAL: [&str; 2] = ["Password", "Press Return, or type the password"];
         let placeholder = USUAL[usize::from(remembered)];
         if !self.secrets.prompts.contains_key(key) {
-            let input = self.password_input(placeholder, window, cx);
+            let input = self.password_input_at(key.clone(), placeholder, window, cx);
             let at = key.clone();
             let submit = cx.subscribe_in(
                 &input,

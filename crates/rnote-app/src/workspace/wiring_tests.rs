@@ -5431,6 +5431,25 @@ fn a_short_script_uses_one_line_and_large_text_keeps_run_in_view(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn a_board_card_too_low_for_one_line_of_the_script_has_no_run(cx: &mut TestAppContext) {
+    let global = tempfile::tempdir().unwrap();
+    let board = serde_json::json!({ "version": 1, "nodes": [{
+        "id": "b1", "x": 40, "y": 80, "w": 320, "h": 70,
+        "type": "block", "lang": "canvas", "source": "x",
+    }] });
+    let d = dir_vault(&[("C.rboard", &board.to_string())], cx);
+    answer_with(&d, CodeTrust::default(), global.path(), cx);
+    d.ws.update(cx, |w, cx| w.open_note("C.rboard", cx));
+    wait(&d, cx, "the question", |cx| {
+        faces(&d, cx).last().is_some_and(|s| s == "asks")
+    });
+    draw(d.w, cx);
+    let mut v = VisualTestContext::from_window(d.w.into(), cx);
+    assert!(v.debug_bounds("canvas-small").is_some());
+    assert!(v.debug_bounds("canvas-run").is_none());
+}
+
+#[gpui_kit::test]
 fn a_canvas_block_runs_after_run_and_after_the_users_own_edits_only(cx: &mut TestAppContext) {
     let global = tempfile::tempdir().unwrap();
     let script = format!("{}{}", "// line\u{200b}\n".repeat(11), ONE_BAR);

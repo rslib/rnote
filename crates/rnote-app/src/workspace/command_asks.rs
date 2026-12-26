@@ -125,39 +125,58 @@ pub(super) fn seen(text: &str) -> String {
     escaped(text, false)
 }
 
+/// A `\` is doubled only where it could look like the start of a code.
 pub(crate) fn escaped(text: &str, multiline: bool) -> String {
+    let coded = |c: char| is_coded(c) && !(multiline && matches!(c, '\n' | '\t'));
     let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars();
-    while let Some(c) = chars.next() {
-        let rest = chars.as_str();
-        let is_odd_space = c.is_whitespace() && c != ' ';
-        if multiline && c == '\r' && rest.starts_with('\n') {
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if c == '\\' {
+            let after = rest.trim_start_matches('\\');
+            let run = &rest[..rest.len() - after.len()];
+            let line_end = multiline && after.starts_with("\r\n");
+            let like_code = after.starts_with("u{")
+                || !multiline && after.starts_with(['n', 'r', 't'])
+                || !line_end && after.starts_with(coded);
+            out.push_str(run);
+            if like_code {
+                out.push_str(run);
+            }
+            rest = after;
             continue;
-        } else if multiline && c == '\t' {
-            out.push_str("    ");
-        } else if multiline && c == '\n' {
-            out.push(c);
-        } else if (c == '\\' && rest.starts_with("u{"))
-            || rnote_client::is_hidden_char(c)
-            || is_odd_space
-        {
-            out.extend(c.escape_default());
-        } else {
-            out.push(c);
+        }
+        rest = &rest[c.len_utf8()..];
+        match c {
+            '\r' if multiline && rest.starts_with('\n') => {}
+            '\r' if multiline => out.extend(c.escape_unicode()),
+            '\t' if multiline => out.push_str("    "),
+            c if coded(c) => out.extend(c.escape_default()),
+            c => out.push(c),
         }
     }
     out
 }
 
+fn is_coded(c: char) -> bool {
+    rnote_client::is_hidden_char(c) || c.is_whitespace() && c != ' '
+}
+
 /// The command with quotes, so the end of each argument is clear.
 fn command_text(ask: &CommandAsk) -> String {
     let is_plain = |c: char| c.is_ascii_alphanumeric() || "_-+./:=@%,".contains(c);
-    let quoted = |text: &String| match !text.is_empty() && text.chars().all(is_plain) {
-        true => text.clone(),
-        false => {
-            let text = seen(&text.replace('\t', "    ")).replace('"', "\\\"");
-            format!("\"{text}\"")
+    let quoted = |text: &String| {
+        if !text.is_empty() && text.chars().all(is_plain) {
+            return text.clone();
         }
+        let mut out = String::from('"');
+        for c in text.chars() {
+            if matches!(c, '"' | '\\') || is_coded(c) {
+                out.extend(c.escape_default());
+            } else {
+                out.push(c);
+            }
+        }
+        out + "\""
     };
     let parts: Vec<_> = [&ask.program].into_iter().chain(&ask.args).collect();
     parts.into_iter().map(quoted).collect::<Vec<_>>().join(" ")
@@ -353,7 +372,35 @@ mod tests {
 
     #[test]
     fn a_script_shows_a_lone_return_and_keeps_line_ends() {
-        assert_eq!(escaped("a\r\nx\ry", true), "a\nx\\ry");
+        assert_eq!(escaped("a\r\nx\ry", true), "a\nx\\u{d}y");
+    }
+
+    #[test]
+    fn two_texts_never_look_the_same() {
+        let parts = [
+            "\\", "n", "r", "t", "u{202e}", "\n", "\r", "\t", "\u{202e}", "\"", " ",
+        ];
+        let mut texts = vec![String::new()];
+        for _ in 0..4 {
+            let longer = texts
+                .iter()
+                .flat_map(|t| parts.iter().map(move |p| format!("{t}{p}")));
+            texts = longer.chain(texts.iter().cloned()).collect();
+            texts.sort();
+            texts.dedup();
+        }
+        let shown = |show: &dyn Fn(&str) -> String| {
+            let all: std::collections::HashSet<_> = texts.iter().map(|t| show(t)).collect();
+            all.len()
+        };
+        assert_eq!(shown(&seen), texts.len());
+        assert_eq!(shown(&|t| command_text(&ask("sh", &[t]))), texts.len());
+        // A tab shows as spaces and a line end has one look, both on purpose.
+        let of = |t: &str| escaped(t, true);
+        let plain = |t: &str| t.replace("\r\n", "\n").replace('\t', "    ");
+        let sources: std::collections::HashSet<_> = texts.iter().map(|t| plain(t)).collect();
+        assert_eq!(shown(&of), sources.len());
+        assert_eq!(of(r"\frac \rho \nabla"), r"\frac \rho \nabla");
     }
 
     #[test]
@@ -372,7 +419,7 @@ mod tests {
         assert_eq!(command_text(&git), "/usr/bin/git status --short");
         assert_eq!(
             command_text(&ask("show", &["\\frac\tx"])),
-            r#"show "\frac    x""#
+            r#"show "\\frac\tx""#
         );
         let odd = ask(
             "/a b",

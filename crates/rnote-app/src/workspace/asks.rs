@@ -12,6 +12,8 @@ use crate::vault::offer_title;
 /// The most changed lines a suggestion previews, and characters of one.
 const PREVIEW_LINES: usize = 4;
 const PREVIEW_CHARS: usize = 200;
+/// A longer change in one line can reach past the edge of the card.
+const CHANGE_CHARS: usize = 48;
 /// The most problems of a note that show at once.
 const SHOWN_PROBLEMS: usize = 3;
 /// How long the typing must rest before the checks run.
@@ -106,26 +108,36 @@ pub(super) struct Away {
 pub(super) struct Preview {
     lines: Rc<[DiffLine]>,
     more: usize,
+    /// A changed line has more changes than its start shows.
+    cut: bool,
 }
 
 pub(super) fn preview(before: &str, after: &str) -> Preview {
     let mut lines = crate::history_view::line_steps(before, after);
     lines.retain(|l| l.kind != DiffKind::Context);
-    let same = |a: &str, b: &str| {
-        let pairs = a.chars().zip(b.chars());
-        pairs.take_while(|(a, b)| a == b).count()
-    };
+    fn same(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+        a.zip(b).take_while(|(a, b)| a == b).count()
+    }
+    let mut cut = false;
     let shown = lines
         .iter()
         .take(PREVIEW_LINES)
         .map(|l| {
             let others = lines.iter().filter(|o| o.kind != l.kind);
-            let same = others.map(|o| same(l.text, o.text)).max().unwrap_or(0);
+            let nearest = others
+                .map(|o| (same(l.text.chars(), o.text.chars()), o.text))
+                .max_by_key(|(same, _)| *same);
+            let (head, other) = nearest.unwrap_or_default();
+            if head > 0 {
+                let tail = same(l.text.chars().rev(), other.chars().rev());
+                cut |= l.text.chars().count().saturating_sub(head + tail) > CHANGE_CHARS;
+            }
             // Keep the first difference near the left edge even in a narrow pane.
-            let skip = if same > 48 { same - 12 } else { 0 };
+            let skip = if head > 48 { head - 12 } else { 0 };
             let start = if skip > 0 { "..." } else { "" };
             let part: String = l.text.chars().skip(skip).take(PREVIEW_CHARS + 1).collect();
-            let mut text = format!("{start}{}", escaped(&part, true));
+            let only_tabs = nearest.is_some() && escaped(l.text, true) == escaped(other, true);
+            let mut text = format!("{start}{}", escaped(&part, !only_tabs));
             if text.chars().nth(PREVIEW_CHARS).is_some() {
                 text.truncate(text.char_indices().nth(PREVIEW_CHARS - 3).unwrap().0);
                 text.push_str("...");
@@ -141,6 +153,7 @@ pub(super) fn preview(before: &str, after: &str) -> Preview {
     Preview {
         lines: shown,
         more: lines.len().saturating_sub(PREVIEW_LINES),
+        cut,
     }
 }
 
@@ -459,6 +472,7 @@ impl Workspace {
             {
                 Some("rnote cannot show this change here.".to_string())
             }
+            0 if preview.cut => Some("and more in a long line".to_string()),
             0 => None,
             1 => Some("and 1 more changed line".to_string()),
             n => Some(format!("and {n} more changed lines")),
@@ -617,6 +631,10 @@ mod tests {
         for line in preview(&two("old"), &two("new")).lines.iter() {
             assert!(line.text.contains("old") || line.text.contains("new"));
         }
+        let ends = preview(&long("old"), &long("new").replace("xx", "xy"));
+        assert!(ends.cut && !card.cut, "a second change far to the right");
+        let tabs = preview("a\tb", "a    b");
+        assert_ne!(tabs.lines[0].text, tabs.lines[1].text);
         let short = preview("The little brown bird", "The little brown dog");
         assert_eq!(short.lines[0].text, "The little brown bird");
         for (line, word) in card.lines.iter().zip(["old", "new"]) {
