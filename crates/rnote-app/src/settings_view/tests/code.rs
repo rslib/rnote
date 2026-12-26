@@ -651,6 +651,35 @@ fn a_save_back_to_the_original_text_survives_close(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn two_refused_saves_after_undo_follow_the_new_file(cx: &mut TestAppContext) {
+    let (d, view) = code("", "", cx);
+    let original = config(&d);
+    caret_after(&d, &view, "(function* () {\n", cx);
+    typed(d.w, "// mine\n", cx);
+    write_config(&d.root.join(".rnote"), COLORS);
+    let external = config(&d);
+    d.w.update(cx, |_, window, cx| {
+        let editor = view.read(cx).code_editor().unwrap();
+        view.update(cx, |v, cx| v.save_code(true, window, cx));
+        editor.update(cx, |e, cx| e.replace_all(original, window, cx));
+    })
+    .unwrap();
+    d.w.update(cx, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.save_code(true, window, cx);
+            assert_eq!(v.edits.len(), 2);
+        });
+    })
+    .unwrap();
+    written_or_refused(&d, &view, cx);
+    draw(d.w, cx);
+    assert_eq!(config(&d), external);
+    assert_eq!(text(&view, cx), external);
+    assert!(!shows(d.w, "code-conflict", cx));
+    assert!(view.read_with(cx, |v, _| v.unsaved_code().next().is_none()));
+}
+
+#[gpui_kit::test]
 fn two_quick_saves_write_both_texts(cx: &mut TestAppContext) {
     let (d, view) = code("", "", cx);
     caret_after(&d, &view, "(function* () {\n", cx);

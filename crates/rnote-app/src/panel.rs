@@ -818,7 +818,7 @@ impl RightPanel {
         };
         let action = |id: &'static str, label: &'static str| {
             div()
-                .id((id, i))
+                .id(id)
                 .debug_selector(move || format!("{id}-{i}"))
                 .cursor_pointer()
                 .hover(move |d| d.text_color(fill(p.text)))
@@ -852,7 +852,7 @@ impl RightPanel {
         let comment = match editor {
             Some(input) => Some(
                 div()
-                    .id(("panel-highlight-field", i))
+                    .id("panel-highlight-field")
                     .debug_selector(move || format!("panel-highlight-field-{i}"))
                     .w_full()
                     .border_b_1()
@@ -873,7 +873,7 @@ impl RightPanel {
             ),
             None => h.comment.map(|c| {
                 div()
-                    .id(("panel-highlight-comment", i))
+                    .id("panel-highlight-comment")
                     .debug_selector(move || format!("panel-highlight-comment-{i}"))
                     .italic()
                     .line_clamp(3)
@@ -914,7 +914,7 @@ impl RightPanel {
             );
         let id = h.id;
         div()
-            .id((SharedString::from(format!("panel-highlight-{id}")), i))
+            .id(SharedString::from(format!("panel-highlight-{id}")))
             .debug_selector(move || format!("panel-highlight-{i}"))
             .w_full()
             .py(px(HIGHLIGHT_GAP))
@@ -1042,7 +1042,7 @@ impl RightPanel {
         if more > 0 {
             let shown: HashSet<&str> = graph.nodes[..=GRAPH_SHOWN]
                 .iter()
-                .map(|n| n.path.as_str())
+                .map(|n| n.path.as_ref())
                 .collect();
             back.retain(|b| shown.contains(b.as_str()));
             out.retain(|o| shown.contains(o.as_str()));
@@ -1070,7 +1070,7 @@ impl RightPanel {
                 node.cursor(CursorStyle::Arrow).into_any_element()
             } else {
                 node.on_click(cx.listener(move |_, _, _, cx| {
-                    cx.emit(RightPanelEvent::OpenLink(n.path.clone()));
+                    cx.emit(RightPanelEvent::OpenLink(n.path.to_string()));
                 }))
                 .into_any_element()
             });
@@ -1164,7 +1164,7 @@ fn panel_row(
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let (prefix, index) = id;
     div()
-        .id((SharedString::from(format!("{prefix}-{target}")), index))
+        .id(SharedString::from(format!("{prefix}-{target}")))
         .debug_selector(move || format!("{prefix}-{index}"))
         .w_full()
         .pl(px(indent))
@@ -1606,6 +1606,20 @@ Also [[Other#^block]] and [[#Local]] and [[Note#Heading|Ignored dup]].
             !events
                 .borrow()
                 .contains(&RightPanelEvent::SearchTag("a".into()))
+        );
+
+        events.borrow_mut().clear();
+        let moved = vcx.debug_bounds("panel-tag-1").unwrap().center();
+        vcx.simulate_mouse_down(moved, gpui_kit::MouseButton::Left, Modifiers::none());
+        f.panel.update(&mut vcx, |p, cx| {
+            p.apply_tags(p.tags_gen, Ok(vec![row("z")]), cx)
+        });
+        redraw(&mut vcx);
+        vcx.simulate_mouse_up(at, gpui_kit::MouseButton::Left, Modifiers::none());
+        assert!(
+            events
+                .borrow()
+                .contains(&RightPanelEvent::SearchTag("z".into()))
         );
     }
 

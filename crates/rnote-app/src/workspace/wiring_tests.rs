@@ -821,7 +821,7 @@ fn a_board_tab_shows_a_board_view_and_follows_the_disk(cx: &mut TestAppContext) 
     assert_eq!(d.ws.read_with(cx, |w, _| w.boards.len()), 0);
 }
 
-fn open_board(d: &Dir, cx: &mut TestAppContext) -> Entity<crate::board_view::BoardView> {
+pub(crate) fn open_board(d: &Dir, cx: &mut TestAppContext) -> Entity<crate::board_view::BoardView> {
     d.ws.update(cx, |w, cx| w.open_note("arch.rboard", cx));
     draw(d.w, cx);
     d.ws.read_with(cx, |w, _| {
@@ -1187,7 +1187,7 @@ fn the_graph_tab_reads_links_from_disk_opens_a_clicked_node_and_filters(cx: &mut
         d.ws.read_with(cx, |w, cx| {
             let view = &w.graphs.values().next().expect("a graph view").view;
             let g = view.read(cx).graph();
-            let paths: Vec<String> = g.nodes.iter().map(|n| n.path.clone()).collect();
+            let paths: Vec<String> = g.nodes.iter().map(|n| n.path.to_string()).collect();
             (paths, g.edges.len(), view.read(cx).zoom())
         })
     };
@@ -1227,6 +1227,7 @@ fn the_graph_tab_reads_links_from_disk_opens_a_clicked_node_and_filters(cx: &mut
     vcx.simulate_click(at, gpui_kit::Modifiers::none());
     graph(cx);
     VisualTestContext::from_window(d.w.into(), cx).simulate_input("sub/");
+    cx.executor().advance_clock(crate::finder::SEARCH_PAUSE);
     assert_eq!(graph(cx).0, ["Sub/B.md"]);
 }
 

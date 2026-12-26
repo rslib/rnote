@@ -390,7 +390,7 @@ impl SettingsView {
                         "Undone".into()
                     }
                     EditKind::Code { text, id, .. } => {
-                        self.wrote_code(edit.scope, id, Ok(text), cx);
+                        self.wrote_code(edit.scope, id, Ok(text), window, cx);
                         format!("Saved in {}", self.place(edit.scope))
                     }
                 };
@@ -420,7 +420,7 @@ impl SettingsView {
                         changes: edit.changes,
                     }),
                     EditKind::Code { id, .. } => {
-                        self.wrote_code(edit.scope, id, Err(why), cx);
+                        self.wrote_code(edit.scope, id, Err(why), window, cx);
                         self.end_close(window, cx);
                         return self.read(false, window, cx);
                     }

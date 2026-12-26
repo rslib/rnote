@@ -15,7 +15,7 @@ thread_local! { static SEALED_CHECKS: std::cell::Cell<usize> = const { std::cell
 
 pub(super) struct Form {
     pub(super) setup: bool,
-    sealed: Option<(u64, bool)>,
+    sealed: Option<(Arc<crate::paths::Paths>, bool)>,
     check: Option<String>,
     score: zxcvbn::Score,
     own: bool,
@@ -473,14 +473,17 @@ impl Workspace {
         if form.setup
             && !panel
             && !changing
-            && form.sealed.is_none_or(|(rev, _)| rev != vault.tree_rev)
+            && form
+                .sealed
+                .as_ref()
+                .is_none_or(|(files, _)| !Arc::ptr_eq(files, &vault.files))
         {
             let sealed = vault.files.iter().any(|path| {
                 #[cfg(test)]
                 SEALED_CHECKS.set(SEALED_CHECKS.get() + 1);
                 rnote_core::is_sealed_path(path)
             });
-            form.sealed = Some((vault.tree_rev, sealed));
+            form.sealed = Some((vault.files.clone(), sealed));
         }
         let form = self.secrets.form.as_ref().unwrap();
         if v.focused && self.focus_note {

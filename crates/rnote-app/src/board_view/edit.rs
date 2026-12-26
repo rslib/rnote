@@ -168,6 +168,7 @@ fn group_children(board: &Board, id: &str, group: Option<&BoardNode>) -> HashSet
             continue;
         };
         let (x0, y0, x1, y1) = norm(n.x, n.y, n.w, n.h);
+        // A group counts as inside only when its whole box fits.
         let inside = if is_group(n) {
             x0 >= gx0 && y0 >= gy0 && x1 <= gx1 && y1 <= gy1
         } else {
@@ -195,6 +196,9 @@ pub(super) fn move_node(board: &mut Board, id: &str, to: [f32; 2], with: &HashSe
     let Some(n) = board.nodes.iter().find(|n| n.id == id) else {
         return false;
     };
+    if to == [n.x, n.y] {
+        return false;
+    }
     let (dx, dy) = (to[0] - n.x, to[1] - n.y);
     for n in board
         .nodes
@@ -224,17 +228,20 @@ pub(super) fn set_item_origin(board: &mut Board, sel: &BoardSel, to: [f32; 2]) -
             .strokes
             .iter_mut()
             .find(|s| s.id == *id)
-            .map(|s| {
+            .is_some_and(|s| {
                 let Some(first) = s.points.first().copied() else {
-                    return;
+                    return false;
                 };
+                if first == to {
+                    return false;
+                }
                 let (dx, dy) = (to[0] - first[0], to[1] - first[1]);
                 for p in &mut s.points {
                     p[0] += dx;
                     p[1] += dy;
                 }
-            })
-            .is_some(),
+                true
+            }),
     }
 }
 
@@ -302,11 +309,12 @@ pub(super) fn resize_item(board: &mut Board, sel: &BoardSel, w: f32, h: f32) -> 
     let Some(n) = board.nodes.iter_mut().find(|n| n.id == *id) else {
         return false;
     };
+    let before = (n.w, n.h);
     let min = match shape_of(n) {
         Some(s) if is_line(s) => {
             n.w = w;
             n.h = h;
-            return true;
+            return before != (w, h);
         }
         Some(_) => SHAPE_MIN,
         None => NODE_MIN,
@@ -319,7 +327,7 @@ pub(super) fn resize_item(board: &mut Board, sel: &BoardSel, w: f32, h: f32) -> 
     }
     n.w = w.max(min.0);
     n.h = h.max(min.1);
-    true
+    before != (n.w, n.h)
 }
 
 pub(super) fn style_of<'a>(board: &'a Board, sel: &BoardSel) -> Option<&'a BoardStyle> {

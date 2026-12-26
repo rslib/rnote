@@ -503,6 +503,7 @@ impl SettingsView {
         scope: ConfigScope,
         id: (EntityId, u64),
         done: Result<String, String>,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let is_shown = self.shows_code() && self.scope == scope;
@@ -532,6 +533,7 @@ impl SettingsView {
                 }
                 buffer.dirty = !buffer.is_base(cx);
                 if !buffer.dirty {
+                    self.show_code(window, cx);
                     return;
                 }
                 if buffer.id() == id {

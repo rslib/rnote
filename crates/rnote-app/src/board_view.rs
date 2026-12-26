@@ -907,14 +907,13 @@ impl BoardView {
 
     /// True while an edit is unsaved, or an inline/color field holds text not yet in the board.
     pub fn is_dirty(&self) -> bool {
+        self.has_board_edits()
+            || matches!(&self.drag, Some(Drag::Pen { points }) if points.len() >= 2)
+    }
+
+    fn has_board_edits(&self) -> bool {
         self.pending
             || self.inflight
-            || match &self.drag {
-                Some(Drag::Move { moved, .. } | Drag::Resize { moved, .. }) => *moved,
-                Some(Drag::Pen { points }) => points.len() >= 2,
-                Some(Drag::Draw { .. } | Drag::Connect { .. }) => true,
-                _ => false,
-            }
             || self.edit.as_ref().is_some_and(|e| e.dirty)
             || self
                 .colors
@@ -948,7 +947,7 @@ impl BoardView {
             self.base = hash.to_string();
             return;
         }
-        if self.is_dirty() || self.has_conflict() {
+        if self.has_board_edits() || self.has_conflict() {
             self.hold(text, hash, cx);
             return;
         }
@@ -963,15 +962,8 @@ impl BoardView {
             Ok(b) => {
                 self.board = b;
                 self.error = None;
-                if self
-                    .selected
-                    .as_ref()
-                    .is_some_and(|s| !sel_exists(&self.board, s))
-                {
-                    self.selected = None;
-                }
+                self.board_replaced();
                 self.edit = None;
-                self.drag = None;
                 if let Some(c) = self.colors.as_mut() {
                     c.stroke.typed = false;
                     c.fill.typed = false;
@@ -982,6 +974,19 @@ impl BoardView {
             Err(e) => self.error = Some(e),
         }
         self.last_text = text.to_string();
+    }
+
+    fn board_replaced(&mut self) {
+        if matches!(self.drag, Some(Drag::Move { .. } | Drag::Resize { .. })) {
+            self.drag = None;
+        }
+        if self
+            .selected
+            .as_ref()
+            .is_some_and(|s| !sel_exists(&self.board, s))
+        {
+            self.selected = None;
+        }
     }
 
     /// Keeps `before`, the board as it was ahead of an edit, as one undo step.
@@ -1013,13 +1018,7 @@ impl BoardView {
             return;
         };
         to.push(std::mem::replace(&mut self.board, board));
-        if self
-            .selected
-            .as_ref()
-            .is_some_and(|s| !sel_exists(&self.board, s))
-        {
-            self.selected = None;
-        }
+        self.board_replaced();
         self.mark_dirty(cx);
     }
 
@@ -1618,6 +1617,7 @@ impl BoardView {
     }
 
     fn on_mouse_down(&mut self, e: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.finish_drag(None, cx);
         window.focus(&self.focus, cx);
         if self.error.is_some() {
             return;
@@ -1734,6 +1734,7 @@ impl BoardView {
             Some(Drag::Move { moved: false, .. } | Drag::Resize { moved: false, .. })
         );
         let before = unmoved.then(|| self.board.clone());
+        let mut changed = false;
         match self.drag.as_mut() {
             Some(Drag::Pan { mouse, pan }) => {
                 self.pan = [pan[0] + local[0] - mouse[0], pan[1] + local[1] - mouse[1]];
@@ -1749,16 +1750,17 @@ impl BoardView {
                 let crossed =
                     (at[0] - start[0]).abs() * zoom + (at[1] - start[1]).abs() * zoom > 1.0;
                 if *moved || crossed {
-                    let done = match sel {
+                    changed = match sel {
                         BoardSel::Node(id) => move_node(&mut self.board, id, to, with),
                         _ => set_item_origin(&mut self.board, sel, to),
                     };
-                    *moved |= done;
+                    *moved |= changed;
                 }
             }
             Some(Drag::Resize { sel, moved }) => {
                 if let Some([x0, y0]) = handle_anchor(&self.board, sel) {
-                    *moved |= resize_item(&mut self.board, sel, at[0] - x0, at[1] - y0);
+                    changed = resize_item(&mut self.board, sel, at[0] - x0, at[1] - y0);
+                    *moved |= changed;
                 }
             }
             Some(Drag::Draw { cur, .. } | Drag::Connect { cur, .. }) => *cur = at,
@@ -1772,16 +1774,14 @@ impl BoardView {
             }
             None => return,
         }
-        let moved = matches!(
-            self.drag,
-            Some(Drag::Move { moved: true, .. } | Drag::Resize { moved: true, .. })
-        );
-        if let Some(before) = before
-            && moved
-        {
-            self.remember(before);
+        if changed {
+            if let Some(before) = before {
+                self.remember(before);
+            }
+            self.mark_dirty(cx);
+        } else {
+            cx.notify();
         }
-        cx.notify();
     }
 
     fn on_mouse_up(&mut self, e: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1792,14 +1792,8 @@ impl BoardView {
         let Some(drag) = self.drag.take() else {
             return;
         };
-        match drag {
-            Drag::Pan { .. } => {}
-            Drag::Move { moved, .. } | Drag::Resize { moved, .. } => {
-                if moved {
-                    self.mark_dirty(cx);
-                }
-            }
-            Drag::Pen { points } => {
+        match (drag, release) {
+            (Drag::Pen { points }, _) if points.len() >= 2 => {
                 let mut made = None;
                 if self.record(|b| {
                     made = add_stroke(b, points);
@@ -1809,21 +1803,15 @@ impl BoardView {
                     self.mark_dirty(cx);
                 }
             }
-            Drag::Draw { tool, start, cur } => {
+            (Drag::Draw { tool, start, cur }, Some((_, window))) => {
                 if let Some(BoardSel::Node(id)) = self.finish_draw(tool, start, cur, cx)
                     && tool == BoardTool::Text
-                    && let Some((_, window)) = release
                 {
                     self.begin_edit(&id, window, cx);
                 }
             }
-            Drag::Connect { from, cur } => {
-                let to = node_at(
-                    &self.board,
-                    release.map_or(cur, |(at, _)| at),
-                    HIT_SLOP_PX / self.zoom,
-                )
-                .map(|n| n.id.clone());
+            (Drag::Connect { from, .. }, Some((at, _))) => {
+                let to = node_at(&self.board, at, HIT_SLOP_PX / self.zoom).map(|n| n.id.clone());
                 let mut made = None;
                 if let Some(to) = to
                     && self.record(|b| {
@@ -1836,6 +1824,7 @@ impl BoardView {
                     self.mark_dirty(cx);
                 }
             }
+            _ => {}
         }
         cx.notify();
     }
@@ -1954,6 +1943,7 @@ impl BoardView {
             }
             ("backspace" | "delete", _) => self.delete_selected(cx),
             ("escape", _) => {
+                self.drag = None;
                 self.selected = None;
                 self.tool = BoardTool::Select;
                 cx.notify();

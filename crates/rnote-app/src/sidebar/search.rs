@@ -351,10 +351,8 @@ impl Sidebar {
         for (gi, g) in groups.into_iter().enumerate() {
             let path = g.path.clone();
             let head = v_flex()
-                .id((
-                    gpui_kit::SharedString::from(format!("search-note-{path}")),
-                    gi,
-                ))
+                .id(gpui_kit::SharedString::from(format!("search-note-{path}")))
+                .debug_selector(move || format!("search-note-{gi}"))
                 .px(px(SIDEBAR_PAD_X))
                 .pt(px(8.0))
                 .pb(px(2.0))
