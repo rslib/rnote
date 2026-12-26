@@ -2699,7 +2699,7 @@ impl Vault {
             this.update(cx, |v, cx| {
                 v.move_failed(&[], &e, cx);
                 let message = match (e.kind, applying) {
-                    (None, true) => "Could not check whether the suggestion was applied. Look at the file tree.".into(),
+                    (None, true) => "Could not check whether the suggestion was applied. Look at the note and the file tree.".into(),
                     (None, false) => "Could not check whether the suggestion was dismissed. Check the suggestions.".into(),
                     (Some(_), true) => format!("Cannot apply the suggestion: {e}"),
                     (Some(_), false) => format!("Cannot dismiss the suggestion: {e}"),
@@ -3034,7 +3034,7 @@ impl Vault {
                 if let Err(e) = r {
                     v.move_failed(&held, &e, cx);
                     let message = if e.kind.is_none() {
-                        "Could not check whether the change was undone. Look at the file tree."
+                        "Could not check whether the change was undone. Look at the note and the file tree."
                             .into()
                     } else {
                         format!("Cannot {verb}: {e}")

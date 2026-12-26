@@ -979,7 +979,7 @@ fn a_lost_accept_suggestion_reply_replays_the_change(cx: &mut gpui_kit::TestAppC
         assert!(v.files.contains("B.md") && !v.files.contains("A.md"));
         assert_eq!(
             v.error.as_deref(),
-            Some("Could not check whether the suggestion was applied. Look at the file tree.")
+            Some("Could not check whether the suggestion was applied. Look at the note and the file tree.")
         );
     });
 }
@@ -1181,7 +1181,8 @@ fn a_lost_recent_undo_reply_warns_in_the_notice(cx: &mut gpui_kit::TestAppContex
     assert_eq!(
         d.ws.read_with(cx, |w, cx| w.notice(cx)),
         Some((
-            "Could not check whether the change was undone. Look at the file tree.".into(),
+            "Could not check whether the change was undone. Look at the note and the file tree."
+                .into(),
             false
         ))
     );
@@ -1204,7 +1205,7 @@ fn a_lost_reply_of_a_rename_rollback_reads_the_history_before_the_next_move(
     assert!(d.vault.read_with(cx, |v, _| v.holds_saves("A.md")));
     assert_eq!(
         d.vault.read_with(cx, |v, _| v.error.clone()).as_deref(),
-        Some("Could not check whether the change was undone. Look at the file tree.")
+        Some("Could not check whether the change was undone. Look at the note and the file tree.")
     );
 }
 
