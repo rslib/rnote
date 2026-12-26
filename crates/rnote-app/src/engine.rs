@@ -193,7 +193,13 @@ impl Engine {
         .then(|| self.moves.clone());
         let waits = matches!(
             op,
-            Op::Write { .. } | Op::Create { .. } | Op::Rename { .. } | Op::RejectSuggestion { .. }
+            Op::Write { .. }
+                | Op::Create { .. }
+                | Op::Rename { .. }
+                | Op::RejectSuggestion { .. }
+                | Op::SealNote { .. }
+                | Op::SealPart { .. }
+                | Op::PurgeVersions { .. }
         );
         let client = if moving.is_some() || (waits && Arc::strong_count(&self.moves) > 1) {
             Arc::new(Mutex::new(None))
@@ -398,6 +404,17 @@ fn a_pending_trash_or_rollback_does_not_block_reads_on_the_main_connection() {
                     reason: None,
                 },
                 Op::RejectSuggestion { id: 3 },
+                Op::SealNote {
+                    path: "e.md".into(),
+                    base: "h0".into(),
+                    armor: String::new().into(),
+                },
+                Op::SealPart {
+                    path: "f.md".into(),
+                    base: "h0".into(),
+                    text: String::new().into(),
+                },
+                Op::PurgeVersions { notes: vec![] },
             ] {
                 let call = engine.call::<serde_json::Value>(Some("first"), op);
                 let (socket, _) = tokio::time::timeout(Duration::from_secs(1), listener.accept())

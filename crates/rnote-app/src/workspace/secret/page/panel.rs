@@ -236,7 +236,7 @@ impl Workspace {
                 div()
                     .text_size(px(p.sizes.ui(12.)))
                     .text_color(fill(p.muted))
-                    .child("Old copies in git and backups stay readable."),
+                    .child("Old copies in Trash, git and backups stay readable."),
             )
             .when(!f.busy, |d| {
                 d.child(action("cancel", p, "Cancel", move |_, cx| {

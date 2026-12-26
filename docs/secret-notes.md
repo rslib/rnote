@@ -183,5 +183,5 @@ If a save fails on lock or close, or outside edits conflict, the app saves an en
   On Linux, clipboard managers can save copied passwords and secret text because rnote cannot set the KDE password hint.
   Other programs on your account can read the screen or memory and can delete files.
 - Anyone with a copy can try to guess a weak password.
-  Old copies in backups and Git keep their original protection.
+  Old copies in Trash, backups and Git keep their original protection.
   If you use Git, add `*.enc -merge` to `.gitattributes` to prevent automatic text merges.
