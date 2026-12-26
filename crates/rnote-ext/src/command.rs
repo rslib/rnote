@@ -344,14 +344,17 @@ impl Commands {
         };
         if let (Some(part), Some(found)) = (ask.load, &found) {
             let is_late = matches!(&done, Err(e) if e.reason == Reason::TimedOut);
+            let is_old = is_late && lock(&self.kept).yeses != yeses;
             let keeps = match end {
+                // The user said yes since then, so the next load tries it again.
+                End::Whole | End::Stopped if is_old => false,
                 // The next load tries a command again that did not have its time.
                 End::Whole if is_late && !found.had_time => {
                     found.started && !lock(&self.kept).tried.insert(found.key)
                 }
                 End::Whole => true,
                 // It can have written a script, and to run it again would load the scripts forever.
-                End::Stopped => found.started && lock(&self.kept).yeses == yeses,
+                End::Stopped => found.started,
                 End::Refused => false,
             };
             if keeps {
