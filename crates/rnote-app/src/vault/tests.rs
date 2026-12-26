@@ -444,6 +444,20 @@ fn a_lost_rename_does_not_hide_the_delete_of_its_destination() {
 }
 
 #[test]
+fn an_undo_that_stopped_halfway_holds_its_path_until_the_replay() {
+    let mut holds = Holds::default();
+    let held = holds.hold("B.md");
+    let e = EngineError {
+        kind: Some(ErrorKind::Io),
+        message: "io: Could not undo B.md. Could not restore A.md".into(),
+    };
+    holds.refused(&held, &e);
+    assert!(holds.holds("B.md"));
+    assert!(holds.replayed());
+    assert!(!holds.holds("B.md"));
+}
+
+#[test]
 fn every_lost_hold_follows_a_move_during_replay() {
     let mut h = Holds::default();
     for path in ["A.md", "B.md"] {
@@ -926,6 +940,11 @@ fn tree_undo_omits_database_and_rule_error_prefixes() {
             ErrorKind::NeedsApproval,
             "needs approval: ask first",
             "ask first",
+        ),
+        (
+            ErrorKind::NotFound,
+            "not found: the vault folder is missing",
+            "The vault folder is missing.",
         ),
     ] {
         let e = EngineError {

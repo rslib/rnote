@@ -263,12 +263,13 @@ impl Holds {
         }
     }
 
+    /// Ends the hold when nothing moved. `outcome_unknown` keeps it until the next catch-up.
     fn refused(&mut self, held: &Arc<str>, e: &EngineError) {
         let Some(i) = self.0.iter().position(|h| Arc::ptr_eq(&h.path, held)) else {
             return;
         };
         // A kept delete also sends a record. Only that record ends the hold.
-        if e.kind.is_none() {
+        if outcome_unknown(e) {
             self.0[i].lost_reply = true;
         } else if e.kind != Some(ErrorKind::Io) || !e.message.ends_with(history_view::UNVERIFIED) {
             self.0.remove(i);
@@ -433,6 +434,19 @@ fn delete_error(path: &str, e: &EngineError) -> String {
     }
 }
 
+/// True when files may have moved: the reply was lost, or the engine undid only a part.
+fn outcome_unknown(e: &EngineError) -> bool {
+    e.kind.is_none()
+        || ["Could not restore ", "Could not check "]
+            .iter()
+            .any(|part| e.message.contains(part))
+}
+
+/// True when the same undo can still work later.
+fn may_undo_later(e: &EngineError) -> bool {
+    e.kind == Some(ErrorKind::Io) || e.message.contains("the vault folder is missing")
+}
+
 fn undo_rename_error(e: &EngineError) -> String {
     let why = match e.kind {
         None => {
@@ -441,6 +455,7 @@ fn undo_rename_error(e: &EngineError) -> String {
         Some(ErrorKind::Conflict) => {
             "The note was renamed again, a file changed or the rename was already undone."
         }
+        Some(ErrorKind::NotFound) if may_undo_later(e) => "The vault folder is missing.",
         Some(ErrorKind::NotFound) => "It is no longer in the history.",
         _ => &e.message,
     };
@@ -1032,7 +1047,7 @@ impl Vault {
         for hold in held {
             self.holds.refused(hold, e);
         }
-        if e.kind.is_none() {
+        if outcome_unknown(e) {
             if let Some((_, lagged)) = &mut self.catching {
                 *lagged = true;
             } else {
@@ -2435,7 +2450,7 @@ impl Vault {
                 }
                 Err(e) => {
                     v.move_failed(&[held], &e, cx);
-                    if e.kind == Some(ErrorKind::Io) && v.undo.is_none() && v.rename_rev == rev {
+                    if may_undo_later(&e) && v.undo.is_none() && v.rename_rev == rev {
                         v.undo = Some(u);
                     }
                     v.fail(undo_rename_error(&e), cx)
