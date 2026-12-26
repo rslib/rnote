@@ -3316,9 +3316,8 @@ fn labels(view: &Entity<EditorView>, cx: &mut VisualTestContext) -> Vec<String> 
 }
 
 fn offer(view: &Entity<EditorView>, cx: &mut VisualTestContext) {
-    let notes: Rc<[String]> = ["Alpha.md", "Beta.md", "notes/Gamma.md", "notes/Alpine.md"]
-        .map(String::from)
-        .into();
+    let notes =
+        NoteChoice::list(["Alpha.md", "Beta.md", "notes/Gamma.md", "notes/Alpine.md"].into_iter());
     let tags: Rc<[String]> = ["rust", "python", "rustacean"].map(String::from).into();
     cx.update(|_, cx| view.update(cx, |v, _| v.set_completions(notes, tags)));
 }
@@ -4118,7 +4117,7 @@ fn a_note_embed_shows_its_first_lines_and_a_click_opens_the_note(cx: &mut TestAp
     let (view, cx) = open(cx, "x\n![[Other]]\nafter");
     let log = events(&view, cx);
     let peek: PeekNote =
-        Rc::new(|t| (t == "Other").then(|| "---\nk: 1\n---\n# Other\n\nl1\nl2".to_string()));
+        Arc::new(|t| (t == "Other").then(|| "---\nk: 1\n---\n# Other\n\nl1\nl2".to_string()));
     cx.update(|_, cx| {
         view.update(cx, |v, cx| {
             v.set_embed_context(None, "n.md".into(), Some(peek));
@@ -4161,7 +4160,7 @@ fn a_board_embed_shows_a_miniature_and_a_click_opens_the_board(cx: &mut TestAppC
     let (view, cx) = open(cx, "x\n![[arch.rboard]]\n![[bad.rboard]]\nafter");
     let log = events(&view, cx);
     let json = r#"{"nodes":[{"id":"a","type":"text","text":"hi","x":0,"y":0,"w":100,"h":50}]}"#;
-    let peek: PeekNote = Rc::new(move |t| match t {
+    let peek: PeekNote = std::sync::Arc::new(move |t| match t {
         "arch.rboard" => Some(json.to_string()),
         "bad.rboard" => Some("not json".to_string()),
         _ => None,
@@ -4448,7 +4447,7 @@ fn a_click_on_a_heading_or_block_link_keeps_the_subpath(cx: &mut TestAppContext)
 }
 
 fn peek_of(note: &'static str) -> PeekNote {
-    Rc::new(move |t: &str| (t == "Other").then(|| note.to_string()))
+    Arc::new(move |t: &str| (t == "Other").then(|| note.to_string()))
 }
 
 #[gpui_kit::test]
@@ -6132,4 +6131,124 @@ fn word_edits_move_the_parts_as_a_full_parse_does() {
         }
     }
     assert!(quick > 1000 && kept > 200, "{quick} {kept}");
+}
+
+#[gpui_kit::test]
+fn one_fence_scan_per_edit_covers_completion_front_matter_and_layout(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "plain");
+    for (s, fenced) in [("x", false), ("\n```\n", true), ("\n```\n", false)] {
+        layout::FENCE_SCANS.set(0);
+        cx.update(|_, cx| view.update(cx, |v, cx| v.insert(s, cx)));
+        draw(cx);
+        cx.update(|_, cx| {
+            let v = view.read(cx);
+            assert!(!v.can_hide_front_matter());
+            assert_eq!(v.caret_in_prose().is_none(), fenced);
+        });
+        assert_eq!(layout::FENCE_SCANS.get(), 1);
+    }
+}
+
+#[gpui_kit::test]
+fn subpath_completion_reads_once_per_target_and_drops_late_replies(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let (view, cx) = open(cx, "");
+    let reads = Arc::new(AtomicUsize::new(0));
+    let calls = reads.clone();
+    cx.update(|_, cx| {
+        view.update(cx, |v, _| {
+            v.set_embed_context(
+                None,
+                "x.md".into(),
+                Some(Arc::new(move |target| {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Some(format!("# Alpha {target}\n\nline ^id\n"))
+                })),
+            )
+        })
+    });
+    cx.simulate_input("[[Other#alp");
+    draw(cx);
+    assert_eq!(labels(&view, cx), ["Other#Alpha Other"]);
+    assert_eq!(reads.load(Ordering::Relaxed), 1);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.clear_subpaths();
+            v.set_embed_context(None, "x.md".into(), Some(peek_of("# Alphabet")));
+            v.insert("h", cx);
+        })
+    });
+    draw(cx);
+    assert_eq!(labels(&view, cx), ["Other#Alphabet"]);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_embed_context(
+                None,
+                "x.md".into(),
+                Some(Arc::new(|_| Some("line ^id".into()))),
+            );
+            v.insert("]] [[Next#", cx);
+            assert!(v.completion.is_none());
+            v.insert("]] [[Last#^", cx);
+        })
+    });
+    draw(cx);
+    assert_eq!(labels(&view, cx), ["Last#^id"]);
+    cx.update(|_, cx| view.update(cx, |v, cx| v.insert("]] [[More#", cx)));
+    cx.simulate_keystrokes("escape");
+    draw(cx);
+    assert!(labels(&view, cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_wiki_pick_opens_the_chosen_row_without_rescanning_titles(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    let mut paths = vec![
+        "A/Plan.md".to_string(),
+        "B/Plan.MD".to_string(),
+        "C/Map.rboard".to_string(),
+        "D/Plan.md.md".to_string(),
+    ];
+    paths.extend((0..4996).map(|n| format!("X/{n}.md")));
+    let files = paths.iter().collect();
+    let notes = NoteChoice::list(paths.iter().map(String::as_str));
+    cx.update(|_, cx| view.update(cx, |v, _| v.set_completions(notes, Rc::default())));
+    TITLES.set(0);
+    cx.simulate_input("[[");
+    let visits = TITLES.get();
+    let inserts: Vec<_> = cx.update(|_, cx| {
+        view.read(cx)
+            .completion
+            .as_ref()
+            .unwrap()
+            .items
+            .iter()
+            .map(|i| i.insert.clone())
+            .collect()
+    });
+    assert_eq!(inserts.len(), COMPLETION_MAX);
+    assert!(visits <= 2 * COMPLETION_MAX, "{visits} title lookups");
+    for (insert, path) in inserts.iter().zip(paths) {
+        let parsed = rnote_core::parse(insert);
+        assert_eq!(
+            crate::vault::resolve_in(&files, &parsed.links[0].target),
+            Some(path),
+            "{insert}"
+        );
+    }
+    cx.simulate_keystrokes("down enter");
+    assert_eq!(text(&view, cx), "[[B/Plan]]");
+}
+
+#[gpui_kit::test]
+fn unrepresentable_wiki_paths_take_no_places_from_valid_choices(cx: &mut TestAppContext) {
+    let (view, cx) = open(cx, "");
+    let mut paths: Vec<_> = (0..COMPLETION_MAX).map(|i| format!("bad#{i}.md")).collect();
+    paths.extend(["Folder/Good.MD".into(), "Folder/Good.md".into()]);
+    let notes = NoteChoice::list(paths.iter().map(String::as_str));
+    cx.update(|_, cx| view.update(cx, |v, _| v.set_completions(notes, Rc::default())));
+    cx.simulate_input("[[");
+    assert_eq!(labels(&view, cx), ["Good"]);
+    cx.simulate_keystrokes("enter");
+    assert_eq!(text(&view, cx), "[[Good]]");
 }

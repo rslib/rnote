@@ -4674,3 +4674,18 @@ fn secret_setup_by_keyboard_creates_and_opens_the_note(cx: &mut TestAppContext) 
     let written = std::fs::read_to_string(d.root.join("Diary.md.enc")).unwrap();
     assert!(rnote_seal::open(&written, &pass.into()).is_ok_and(|t| t.is_empty()));
 }
+
+#[test]
+fn suggestion_preview_only_copies_the_first_four_changed_lines() {
+    let same = "unchanged\n".repeat(5000);
+    let before = format!("{same}a\nb\nc");
+    let after = format!("{same}x\ny\nz");
+    let expected: Vec<_> = history_view::line_diff(&before, &after)
+        .into_iter()
+        .filter(|l| l.kind != DiffKind::Context)
+        .take(4)
+        .collect();
+    history_view::OWNED_LINES.set(0);
+    assert_eq!(asks::preview(&before, &after), expected);
+    assert_eq!(history_view::OWNED_LINES.get(), 4);
+}

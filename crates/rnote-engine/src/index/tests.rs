@@ -484,3 +484,54 @@ fn an_index_from_before_citations_is_built_again() {
     assert!(index.file("a.md").unwrap().is_none());
     assert!(index.cited_by("k").unwrap().is_empty());
 }
+
+#[test]
+fn folder_lists_match_the_scan_in_path_order_and_seek_the_prefix() {
+    let f = Fixture::new(&[]);
+    let folders = ["a", "a0", "a.", "a/b", "é", "é/0", "é0"];
+    let mut seed = 9_u64;
+    let updates = (0..500)
+        .map(|n| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let dir = folders[(seed >> 32) as usize % folders.len()];
+            Update::prepare(
+                &format!("{dir}/{n}.md"),
+                FileMeta {
+                    size: 1,
+                    mtime_ns: 0,
+                },
+                b"x",
+            )
+        })
+        .collect();
+    f.index.apply(updates).unwrap();
+    for folder in folders.into_iter().chain(["", "/", "/a/", "a/1.md"]) {
+        let expected = f
+            .index
+            .read(|db| {
+                Ok(db
+                    .prepare(
+                        "SELECT id, path, size, mtime_ns, hash FROM files
+                WHERE ?1 = '' OR substr(path, 1, length(?1) + 1) = ?1 || '/' ORDER BY path",
+                    )?
+                    .query_map([folder.trim_matches('/')], row_of)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?)
+            })
+            .unwrap();
+        assert_eq!(f.index.list(folder).unwrap(), expected);
+    }
+    let plan: String = f
+        .index
+        .read(|db| {
+            Ok(
+                db.query_row(&format!("EXPLAIN QUERY PLAN {LIST_FOLDER}"), ["a"], |r| {
+                    r.get(3)
+                })?,
+            )
+        })
+        .unwrap();
+    assert!(
+        plan.contains("SEARCH files") && plan.contains("path>? AND path<?"),
+        "{plan}"
+    );
+}

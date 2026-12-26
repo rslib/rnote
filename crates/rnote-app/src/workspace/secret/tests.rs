@@ -71,9 +71,22 @@ fn unlock(
     .unwrap();
 }
 
+// The bare test vault has no engine to answer the new read.
+fn reload_sealed(vault: &Entity<Vault>, sealed: NoteBody, cx: &mut TestAppContext) {
+    vault.update(cx, |v, cx| {
+        assert!(matches!(
+            v.notes.insert(NOTE.into(), sealed),
+            Some(NoteBody::Loading)
+        ));
+        cx.notify();
+    });
+}
+
 #[gpui_kit::test]
 fn a_locked_page_rejects_wrong_password_and_late_results(cx: &mut TestAppContext) {
     let (_dir, win, ws) = desk(cx);
+    let vault = ws.read_with(cx, |w, _| w.vault.clone());
+    let sealed = vault.read_with(cx, |v, _| v.notes[NOTE].clone());
     unlock(win, &ws, "wrong", cx);
     draw(win, cx);
     ws.read_with(cx, |w, _| {
@@ -94,6 +107,7 @@ fn a_locked_page_rejects_wrong_password_and_late_results(cx: &mut TestAppContext
     draw(win, cx);
     ws.read_with(cx, |w, _| assert!(w.secrets.open.is_empty()));
     ws.update(cx, |w, cx| w.open_note(NOTE, cx));
+    reload_sealed(&vault, sealed, cx);
     draw(win, cx);
     unlock(win, &ws, "first", cx);
     ws.update(cx, |w, cx| {
@@ -1044,6 +1058,7 @@ fn agent_card_waits_for_unlock_and_stop_revokes_access(cx: &mut TestAppContext) 
     use gpui_kit::VisualTestContext;
     let (_dir, win, ws) = desk(cx);
     let vault = ws.read_with(cx, |w, _| w.vault.clone());
+    let sealed = vault.read_with(cx, |v, _| v.notes[NOTE].clone());
     ws.update(cx, |w, cx| w.close_tab(cx));
     draw(win, cx);
     let focus = win.update(cx, |_, w, cx| w.focused(cx)).unwrap();
@@ -1057,6 +1072,8 @@ fn agent_card_waits_for_unlock_and_stop_revokes_access(cx: &mut TestAppContext) 
         "secret-unlock",
         &mut VisualTestContext::from_window(win.into(), cx),
     );
+    reload_sealed(&vault, sealed, cx);
+    draw(win, cx);
     unlock(win, &ws, "first", cx);
     draw(win, cx);
     let vcx = &mut VisualTestContext::from_window(win.into(), cx);

@@ -394,7 +394,7 @@ async function restoreStates() {
 }
 
 /** With `tell` asks the windows to draw the states that changed. Then it saves them. */
-async function settle(native, tell) {
+async function settle(native, tell, judges) {
   const now = states.map((s) => SubscriptionRef.getUnsafe(s.ref));
   if (tell && states.some((s, i) => s.told !== now[i])) {
     states.forEach((s, i) => (s.told = now[i]));
@@ -408,12 +408,14 @@ async function settle(native, tell) {
     s.saved = value;
     try {
       await native().storageSet(`state:${s.save}`, value);
+      s.refused = null;
     } catch (err) {
       // The next call tries again, and only the first one says so.
       s.saved = null;
-      if (s.refused === value) continue;
+      if (judges || s.refused === value) continue;
       s.refused = value;
-      failed ??= new Error(`the state "${s.save}" was not saved: ${err?.message ?? err}`);
+      const message = `the state "${s.save}" was not saved: ${err?.message ?? err}`;
+      failed = failed ? `${failed}\n${message}` : message;
     }
   }
   return failed;
@@ -819,12 +821,15 @@ async function runEffect(eff, timeoutMs, { native = nativeBridge, services, tell
   if (typeof timeoutMs === "number" && timeoutMs > 0) {
     runnable = runnable.pipe(Effect.timeout(Duration.millis(timeoutMs)));
   }
+  let problem;
   try {
     return await Effect.runPromise(runnable);
+  } catch (err) {
+    problem = String(err?.message ?? err);
+    throw err;
   } finally {
-    const failed = await settle(native, tell);
-    // What a rule says counts more than a value that was not saved.
-    if (failed && !judges) throw failed;
+    const failed = await settle(native, tell, judges);
+    if (failed) throw new Error(problem ? `${problem}\n${failed}` : failed);
   }
 }
 

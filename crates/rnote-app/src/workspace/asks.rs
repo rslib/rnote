@@ -97,10 +97,11 @@ pub(super) struct Away {
 
 /// The first lines that differ.
 pub(super) fn preview(before: &str, after: &str) -> Vec<DiffLine> {
-    crate::history_view::line_diff(before, after)
+    crate::history_view::line_steps(before, after)
         .into_iter()
         .filter(|l| l.kind != DiffKind::Context)
         .take(PREVIEW_LINES)
+        .map(DiffLine::into_owned)
         .collect()
 }
 

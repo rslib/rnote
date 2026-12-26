@@ -91,15 +91,30 @@ impl<'a> Lines<'a> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static OWNED_LINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+impl DiffLine<&str> {
+    pub fn into_owned(self) -> DiffLine {
+        #[cfg(test)]
+        OWNED_LINES.set(OWNED_LINES.get() + 1);
+        DiffLine {
+            kind: self.kind,
+            old: self.old,
+            new: self.new,
+            text: self.text.to_string(),
+        }
+    }
+}
+
 /// The line diff from `before` to `after`. Line endings are not compared.
 pub fn line_diff(before: &str, after: &str) -> Vec<DiffLine> {
-    let own = |l: DiffLine<&str>| DiffLine {
-        kind: l.kind,
-        old: l.old,
-        new: l.new,
-        text: l.text.to_string(),
-    };
-    line_steps(before, after).into_iter().map(own).collect()
+    line_steps(before, after)
+        .into_iter()
+        .map(DiffLine::into_owned)
+        .collect()
 }
 
 /// [`line_diff`] with the text of each line still in its side.

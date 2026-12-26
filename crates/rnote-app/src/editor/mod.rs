@@ -29,7 +29,7 @@ mod table;
 #[cfg(test)]
 mod tests;
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::PathBuf;
@@ -58,6 +58,7 @@ use crate::style::{
 use crate::theme::{self, Look, Skin};
 use blocks::{CalloutKind, EmbedKind};
 pub use commands::{Format, PastePlain};
+pub(crate) use completion::NoteChoice;
 use completion::{CompletionItem, CompletionState};
 use custom_blocks::{BlockCache, BlockConfig, BlockContext, BlockRegistry, RenderedBlock};
 use find::Find;
@@ -258,7 +259,7 @@ pub struct QueryData {
 }
 
 /// Gives the text of the note that a link target names, when it is loaded.
-pub type PeekNote = Rc<dyn Fn(&str) -> Option<String>>;
+pub type PeekNote = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// Builds a part of the page that scrolls with the text, such as the title or the backlinks.
 pub type Decor = Rc<dyn Fn(&mut Window, &mut App) -> AnyElement>;
@@ -304,10 +305,11 @@ pub struct EditorView {
     /// Cmd is held over a wiki or external link.
     link_hot: bool,
     /// The note paths and the tags that completion offers.
-    notes: Rc<[String]>,
+    notes: Rc<[NoteChoice]>,
     tags: Rc<[String]>,
     papers: Rc<[PaperItem]>,
     completion: Option<CompletionState>,
+    subpaths: Option<completion::Subpaths>,
     /// The names of the `slash` commands.
     ext_slashes: Arc<[String]>,
     /// The pointer is on the text area; gpui keeps the last point after it leaves the window.
@@ -316,6 +318,8 @@ pub struct EditorView {
     blink_epoch: u64,
     blink_task: Option<Task<()>>,
     edit_gen: u64,
+    #[cfg(test)]
+    pub text_copies: std::cell::Cell<usize>,
     base: String,
     base_text: Buffer,
     /// The text of the save on the way.
@@ -357,7 +361,7 @@ pub struct EditorView {
     /// The editor or its find field has the keyboard, as of the last layout.
     active: bool,
     /// The line ranges that draw as typed; None after the text changed.
-    verbatim: Option<Vec<Range<usize>>>,
+    verbatim: OnceCell<Vec<Range<usize>>>,
     /// The line ranges of `$$` blocks; None after the text changed.
     math: Option<Vec<Range<usize>>>,
     /// The headings (from line 0) whose lines under them are folded away.
@@ -433,6 +437,7 @@ impl EditorView {
                 this.blink_task = None;
                 this.caret_on = true;
                 this.completion = None;
+                this.subpaths = None;
                 cx.notify();
             }),
             // gpui ends no hover when the window goes to the back, and the pointer may go
@@ -474,12 +479,15 @@ impl EditorView {
             tags: Rc::from(Vec::new()),
             papers: Rc::default(),
             completion: None,
+            subpaths: None,
             ext_slashes: Arc::from(Vec::new()),
             pointer_in: false,
             caret_on: true,
             blink_epoch: 0,
             blink_task: None,
             edit_gen: 0,
+            #[cfg(test)]
+            text_copies: Default::default(),
             base,
             base_text,
             in_flight: None,
@@ -505,7 +513,7 @@ impl EditorView {
             find_focus: None,
             find_open: false,
             active: false,
-            verbatim: None,
+            verbatim: OnceCell::new(),
             math: None,
             folded_headings: HashSet::new(),
             folded_lines: 0,
@@ -546,6 +554,8 @@ impl EditorView {
 
     /// The whole text.
     pub fn text(&self) -> String {
+        #[cfg(test)]
+        self.text_copies.set(self.text_copies.get() + 1);
         self.editor.text()
     }
 
@@ -665,10 +675,7 @@ impl EditorView {
 
     fn front_matter_end_line(&self) -> usize {
         let buf = self.editor.buffer();
-        let verbatim = match &self.verbatim {
-            Some(v) => std::borrow::Cow::Borrowed(v.as_slice()),
-            None => std::borrow::Cow::Owned(layout::verbatim_lines(buf)),
-        };
+        let verbatim = self.verbatim_or_scan();
         let Some(first) = verbatim.first() else {
             return 0;
         };
@@ -751,6 +758,7 @@ impl EditorView {
     ) {
         if self.embed.root != vault_root || self.embed.note_path != note_path {
             self.embed_images.clear();
+            self.clear_subpaths();
         }
         self.embed = EmbedContext {
             root: vault_root,
@@ -787,6 +795,9 @@ impl EditorView {
     /// Sets where `highlights` blocks read, at the vault revision `rev`. The next frame
     /// draws them.
     pub fn set_highlights(&mut self, highlights: Highlights, rev: u64) {
+        if self.highlights.as_ref().is_some_and(|(_, old)| *old != rev) {
+            self.clear_subpaths();
+        }
         self.highlights = Some((highlights, rev));
     }
 
@@ -1023,7 +1034,7 @@ impl EditorView {
     fn text_changed(&mut self) {
         self.edit_gen = self.edit_gen.wrapping_add(1);
         self.frame.stale = true;
-        self.verbatim = None;
+        self.verbatim.take();
         self.math = None;
         self.folds = None;
         if self.editor.buffer().line_count() != self.folded_lines {
@@ -1358,10 +1369,7 @@ impl EditorView {
 
     /// The lines of the code fence or front matter that holds line `ix`.
     fn verbatim_range(&self, ix: usize) -> Option<Range<usize>> {
-        let v = match &self.verbatim {
-            Some(v) => std::borrow::Cow::Borrowed(v.as_slice()),
-            None => std::borrow::Cow::Owned(layout::verbatim_lines(self.editor.buffer())),
-        };
+        let v = self.verbatim_or_scan();
         let i = v.partition_point(|r| r.end <= ix);
         v.get(i).filter(|r| r.start <= ix).cloned()
     }
@@ -1501,17 +1509,16 @@ impl EditorView {
             heads.sort_unstable();
             folds.extend(
                 heads.into_iter().filter_map(|h| {
-                    blocks::heading_fold_range(&lines, h, &verbatim).map(|r| (h, r))
+                    blocks::heading_fold_range(&lines, h, verbatim).map(|r| (h, r))
                 }),
             );
         }
         self.folds = Some(folds);
     }
 
-    fn verbatim_or_scan(&self) -> Vec<Range<usize>> {
+    fn verbatim_or_scan(&self) -> &[Range<usize>] {
         self.verbatim
-            .clone()
-            .unwrap_or_else(|| layout::verbatim_lines(self.editor.buffer()))
+            .get_or_init(|| layout::verbatim_lines(self.editor.buffer()))
     }
 
     /// True when a fold hides line `ix`.
@@ -1580,7 +1587,7 @@ impl EditorView {
         let text = self.editor.text();
         let lines: Vec<&str> = text.split('\n').collect();
         let verbatim = self.verbatim_or_scan();
-        if let Some(range) = blocks::heading_fold_range(&lines, heading_line, &verbatim) {
+        if let Some(range) = blocks::heading_fold_range(&lines, heading_line, verbatim) {
             self.fold(heading_line, range, cx);
         }
     }
@@ -1621,7 +1628,7 @@ impl EditorView {
             if self.folded_headings.contains(&ix) {
                 return None;
             }
-            blocks::heading_fold_range(&lines, ix, &verbatim).map(|r| (ix, r))
+            blocks::heading_fold_range(&lines, ix, verbatim).map(|r| (ix, r))
         });
         if let Some((h, range)) = found {
             self.fold(h, range, cx);
@@ -1693,11 +1700,10 @@ impl EditorView {
                     .find_focus
                     .as_ref()
                     .is_some_and(|f| f.is_focused(window)));
-        if self.verbatim.is_none() {
-            self.verbatim = Some(layout::verbatim_lines(self.editor.buffer()));
+        if self.math.is_none() {
             self.part_lines.clear();
             if !self.inside_part
-                && self.verbatim.iter().flatten().any(|r| {
+                && self.verbatim_or_scan().iter().any(|r| {
                     self.line_text(r.start)
                         .trim_start()
                         .starts_with("```secret")
@@ -1708,12 +1714,7 @@ impl EditorView {
                         .insert(self.editor.buffer().byte_to_line(range.start), range);
                 }
             }
-        }
-        if self.math.is_none() {
-            let math = layout::math_lines(
-                self.editor.buffer(),
-                self.verbatim.as_deref().unwrap_or_default(),
-            );
+            let math = layout::math_lines(self.editor.buffer(), self.verbatim_or_scan());
             self.math = Some(math);
         }
         self.ensure_folds();
@@ -2150,7 +2151,7 @@ impl EditorView {
         self.clear_edited_marks(edits);
         self.clamp_selections();
         self.reveal_caret();
-        self.refresh_completion(true);
+        self.refresh_completion(true, cx);
         self.dirty = true;
         self.fails = 0;
         self.retry_task = None;
@@ -2165,7 +2166,7 @@ impl EditorView {
     fn after_move(&mut self, cx: &mut Context<Self>) {
         self.skip_parts();
         self.reveal_caret();
-        self.refresh_completion(false);
+        self.refresh_completion(false, cx);
         self.upstream = false;
         self.autoscroll = true;
         self.reset_blink(cx);
@@ -2673,10 +2674,16 @@ pub(crate) fn subpath_key(heading: &str) -> String {
     subpath_text(heading).to_lowercase()
 }
 
+#[cfg(test)]
+thread_local! {
+    static TITLES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// The last path part of `path`, without `.md`.
 fn note_title(path: &str) -> &str {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name.strip_suffix(".md").unwrap_or(name)
+    #[cfg(test)]
+    TITLES.set(TITLES.get() + 1);
+    rnote_core::name_key(rnote_core::strip_md(path))
 }
 
 fn paint_task(t: &TaskBox, line: Point<Pixels>, muted: Hsla, paper: Hsla, window: &mut Window) {
@@ -2820,7 +2827,12 @@ impl Render for EditorView {
             } else {
                 CursorStyle::IBeam
             })
-            .on_key_down(cx.listener(Self::on_key))
+            .on_key_down(cx.listener(|this, e: &gpui_kit::KeyDownEvent, window, cx| {
+                if e.keystroke.key == "escape" {
+                    this.subpaths = None;
+                }
+                this.on_key(e, window, cx);
+            }))
             .on_drop(
                 cx.listener(|_, paths: &gpui_kit::ExternalPaths, _window, cx| {
                     if !paths.paths().is_empty() {
