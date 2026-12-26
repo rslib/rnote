@@ -72,7 +72,7 @@ It tells you when it cannot show a board change.
 
 Cmd+K also lists "Open pane: <title>" for each `pane` of the extensions, and "Toggle Bottom Panel" when an extension has a bottom panel.
 Cmd+K also lists "Toggle Vault Rail" to show or hide the slim vault rail on the left (it shows automatically when 2 or more vaults exist).
-Some commands are only in Cmd+K and in no menu, such as Insert Template, Encrypt note, Refresh paper notes and Copy paper's PDF into the vault.
+Some commands of Cmd+K are in no menu, such as Insert Template, Encrypt note, Refresh paper notes and Copy paper's PDF into the vault.
 
 Each pane keeps its own list for Cmd+[ and Cmd+], up to 50 notes back.
 A note whose tab closed opens again as a preview tab, and a note that no longer exists is skipped.

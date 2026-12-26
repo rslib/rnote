@@ -90,7 +90,7 @@ It makes these files again when they are gone, but it keeps your changes to `tsc
 
 ## When scripts load again
 
-The app watches those folders and loads the scripts again when the text of one changes, also of a file that your own scripts import.
+The app watches the folders of extensions and configs, and loads the scripts again when the text of one changes, also of a file that your own scripts import.
 Cmd+K, Reload extensions forces a full reload including imports.
 A load that fails shows why and keeps what was loaded before.
 Agents can do nothing in the vault until a load works again, because [the rules for agents](rules.md) are in the config too.

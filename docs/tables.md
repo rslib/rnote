@@ -149,7 +149,7 @@ columns: preview, title, status, modified
 
 Hidden files never show.
 A file has the columns `type`, `size` and `modified`, which are read-only, and so is `about`.
-The column `preview` draws a small picture of an image or of the first page of a PDF, but not on a whiteboard.
+The column `preview` draws a small picture of an image or of the first page of a PDF, but not in lanes or on a whiteboard.
 A click on the picture, title or path opens the file.
 
 The other cells of a file come from its file note, a note that links the file and has `about: file` in its properties.
