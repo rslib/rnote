@@ -386,6 +386,10 @@ fn main() -> ExitCode {
     if std::env::args().nth(1).as_deref() == Some("bots") {
         return bots(&std::env::args().skip(2).collect::<Vec<_>>());
     }
+    if std::env::args().nth(1).as_deref() == Some(editor::svg::HELPER) {
+        editor::svg::run_helper();
+        return ExitCode::SUCCESS;
+    }
     let start = Instant::now();
     #[cfg(feature = "dhat")]
     if let Ok(mut h) = HEAP.lock() {

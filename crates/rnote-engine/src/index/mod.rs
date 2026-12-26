@@ -473,6 +473,8 @@ impl Index {
             }
             if let Some(p) = &u.note {
                 write_note(&tx, id, &u.path, p)?;
+            } else if existed.is_some() && is_note(&u.path) {
+                clear_note(&tx, id)?;
             }
         }
         reresolve(&tx, &new_names)?;

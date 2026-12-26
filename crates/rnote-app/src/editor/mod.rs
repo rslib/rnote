@@ -22,9 +22,10 @@ mod overlays;
 pub mod papers;
 mod parts;
 mod pdf_embed;
-mod previews;
+pub(crate) mod previews;
 mod save;
 mod style;
+pub(crate) mod svg;
 mod table;
 #[cfg(test)]
 mod tests;

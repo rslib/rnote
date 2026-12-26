@@ -78,6 +78,7 @@ impl Peek {
         }
         match self.vault.read(cx).notes.get(&self.path) {
             Some(NoteBody::Text(t, _) | NoteBody::Lossy(t)) => opening(t),
+            Some(NoteBody::Unreadable(message)) => message.to_string(),
             Some(NoteBody::Gone) => "This note is gone.".into(),
             _ => "Loading".into(),
         }

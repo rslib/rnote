@@ -2151,12 +2151,7 @@ impl Workspace {
             let body = match loaded.get(&path) {
                 Some(b) => Cow::Borrowed(b.as_ref()),
                 None => {
-                    let small = std::fs::metadata(root.join(&path))
-                        .is_ok_and(|m| m.len() <= PEEK_READ as u64);
-                    if !small {
-                        return None;
-                    }
-                    Cow::Owned(vault_files::read_in_vault(&root, &path).ok()?)
+                    Cow::Owned(vault_files::read_in_vault(&root, &path, PEEK_READ as u64).ok()?)
                 }
             };
             // A board is JSON, so a cut one never parses.
@@ -2794,7 +2789,11 @@ impl Workspace {
                 .items_center()
                 .justify_center()
                 .p(px(24.0))
-                .child(gpui::img(abs).max_w_full().max_h_full())
+                .child(
+                    crate::editor::previews::vault_image(abs)
+                        .max_w_full()
+                        .max_h_full(),
+                )
                 .into_any_element()
         } else {
             div()

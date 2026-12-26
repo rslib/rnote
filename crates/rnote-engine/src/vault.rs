@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
@@ -73,12 +74,12 @@ pub fn has_text_history(rel: &str) -> bool {
     is_text(rel) || is_sealed(rel)
 }
 
-/// The largest sealed file that is read. A bigger `.enc` file is not a note.
-pub const MAX_SEALED: u64 = 24 << 20;
+pub use rnote_client::safe_fs::MAX_SEALED;
+pub(crate) use rnote_client::safe_fs::{read_limit, read_limited};
 
 /// True when the index and the history read the bytes of `rel`.
 pub fn reads_bytes(rel: &str, size: u64) -> bool {
-    is_text(rel) || (is_sealed(rel) && size <= MAX_SEALED)
+    has_text_history(rel) && size <= read_limit(rel)
 }
 
 /// Text that may be edited in parts and passed to rules.
@@ -184,8 +185,6 @@ impl Vault {
     }
 
     fn index_pdf_row(&self, row: &FileRow, stop: &AtomicBool) -> Result<bool> {
-        use std::io::Read;
-
         let Ok(file) = open_in_vault(&self.root, &row.path) else {
             return Ok(false);
         };

@@ -60,7 +60,7 @@ impl Workspace {
         };
         let purge = f.purge;
         if old.is_none() && v.has_note(&path) {
-            f.error = Some("That name is in use.");
+            f.error = Some("That name is in use.".into());
             cx.notify();
             return;
         }
@@ -142,14 +142,15 @@ impl Workspace {
                     Ok(Some(x)) => x,
                     Ok(None) => {
                         form.setup = true;
-                        form.error =
-                            Some("Set up the main password again. The check file is damaged.");
+                        form.error = Some(
+                            "Set up the main password again. The check file is damaged.".into(),
+                        );
                         form.busy = false;
                         cx.notify();
                         return None;
                     }
                     Err(msg) => {
-                        form.error = Some(msg);
+                        form.error = Some(msg.into());
                         form.busy = false;
                         cx.notify();
                         return None;
@@ -220,7 +221,7 @@ impl Workspace {
                     Ok(p) => p,
                     Err(msg) => {
                         f.busy = false;
-                        f.error = Some(msg);
+                        f.error = Some(msg.into());
                         cx.notify();
                         return;
                     }

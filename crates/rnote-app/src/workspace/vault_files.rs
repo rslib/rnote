@@ -150,16 +150,27 @@ fn inside(root: &Path, p: &Path) -> Option<PathBuf> {
     canon.starts_with(&canon_root).then_some(canon)
 }
 
-/// Reads the file `rel` of the vault `root` when it is really inside the vault, so a
-/// symlink cannot lead out of it.
-pub fn read_in_vault(root: &Path, rel: &str) -> io::Result<String> {
-    match inside(root, &root.join(rel)) {
-        Some(p) => std::fs::read_to_string(p),
-        None => Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "the file is outside the vault",
-        )),
-    }
+pub fn read_text(file: File, limit: u64) -> io::Result<String> {
+    let bytes = rnote_client::safe_fs::read_limited(&file, limit)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::FileTooLarge, "file too large"))?;
+    String::from_utf8(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+pub fn read_in_vault(root: &Path, rel: &str, limit: u64) -> io::Result<String> {
+    let file = rnote_client::safe_fs::open_in_vault(root, rel).or_else(|err| {
+        if !through_symlink(root, rel) {
+            return Err(err);
+        }
+        let root = root.canonicalize()?;
+        let target = inside(&root, &root.join(rel)).ok_or(io::ErrorKind::PermissionDenied)?;
+        let rel = target
+            .strip_prefix(&root)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        rnote_client::safe_fs::open_in_vault(&root, rel)
+    })?;
+    read_text(file, limit)
 }
 
 /// Some folder on the way to `rel` in the vault is a symlink.
@@ -392,7 +403,13 @@ pub fn daily_template_file(root: &Path, cfg: &VaultConfig) -> Option<PathBuf> {
 
 /// The text of the daily template, when `cfg.daily_template` names a file that reads.
 pub fn daily_template_source(root: &Path, cfg: &VaultConfig) -> Option<String> {
-    std::fs::read_to_string(daily_template_file(root, cfg)?).ok()
+    let file = daily_template_file(root, cfg)?;
+    read_in_vault(
+        root,
+        file.strip_prefix(root).ok()?.to_str()?,
+        rnote_client::safe_fs::MAX_TEXT,
+    )
+    .ok()
 }
 
 /// A daily note that is not made yet.
@@ -791,7 +808,7 @@ mod tests {
         };
         assert_eq!(daily_template_file(vault.path(), &cfg), None);
         assert!(template_files(vault.path(), &cfg).is_empty());
-        assert!(read_in_vault(vault.path(), "templates/day.md").is_err());
+        assert!(read_in_vault(vault.path(), "templates/day.md", 1024).is_err());
     }
 
     #[test]
@@ -811,6 +828,45 @@ mod tests {
         assert_eq!(daily_path(&cfg, &at()), None);
         cfg.daily_format = "".into();
         assert_eq!(daily_path(&cfg, &at()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_template_link_inside_the_vault_keeps_the_read_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::create_dir(root.join("templates")).unwrap();
+        std::fs::write(root.join("note.md"), "inside").unwrap();
+        std::os::unix::fs::symlink("../note.md", root.join("templates/day.md")).unwrap();
+        let cfg = VaultConfig {
+            daily_template: Some("day.md".into()),
+            ..Default::default()
+        };
+        assert_eq!(daily_template_source(root, &cfg).as_deref(), Some("inside"));
+        assert_eq!(
+            read_in_vault(root, "templates/day.md", 6).unwrap(),
+            "inside"
+        );
+        assert_eq!(
+            read_in_vault(root, "templates/day.md", 5)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::FileTooLarge
+        );
+    }
+
+    #[test]
+    fn an_oversized_daily_template_is_unavailable() {
+        let d = tempfile::tempdir().unwrap();
+        File::create(d.path().join("day.md"))
+            .unwrap()
+            .set_len((64 << 20) + 1)
+            .unwrap();
+        let cfg = VaultConfig {
+            daily_template: Some("day.md".into()),
+            ..Default::default()
+        };
+        assert!(daily_template_source(d.path(), &cfg).is_none());
     }
 
     #[test]

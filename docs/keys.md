@@ -865,6 +865,8 @@ In backlinks, the Files tree and Recent, the pointer on a note for 600 ms shows 
 | Cmd+L | Insert a link to the selected note at the caret |
 | Escape | Close the finder |
 
+rnote lists text files over 64 MiB by name only and cannot open them as notes or search their text.
+
 A query that starts with `>` lists only the commands.
 Cmd+L inserts `[[name]]` when the name finds only that note, else `[[folder/name]]`.
 

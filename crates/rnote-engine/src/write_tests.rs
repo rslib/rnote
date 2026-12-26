@@ -2881,6 +2881,38 @@ fn crash_in_a_rename_finishes_once_at_start() {
 }
 
 #[test]
+fn a_rename_ends_when_a_linking_note_grew_too_large() {
+    let t = T::new(&[("old.md", "o"), ("ref.md", "[[old]]")]);
+    let group = t.v.history.new_group().unwrap();
+    let note = JournalNote {
+        path: "ref.md".into(),
+        before: t.h("ref.md"),
+        after: t.v.snap(b"[[new]]").unwrap(),
+    };
+    t.v.history
+        .journal_begin(&Journal {
+            group,
+            old: "old.md".into(),
+            new: "new.md".into(),
+            highlights: None,
+            notes: vec![note],
+            state: JournalState::Running,
+        })
+        .unwrap();
+    t.v.do_move("old.md", "new.md", None, Some(group), &Who::app())
+        .unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(t.path("ref.md"))
+        .unwrap()
+        .set_len((64 << 20) + 1)
+        .unwrap();
+    let t = t.reopen();
+    assert!(t.v.recover().unwrap().relinked.is_empty());
+    assert!(t.v.history.journal_running().unwrap().is_empty());
+}
+
+#[test]
 fn a_rename_that_waits_for_the_disk_holds_back_no_other() {
     use std::os::unix::fs::PermissionsExt;
     let t = T::new(&[
@@ -4789,6 +4821,109 @@ fn sealed_large_saves_roll_back_without_a_snapshot() {
 }
 
 #[test]
+fn oversized_text_is_listed_without_content_on_each_index_path() {
+    let t = T::new(&[]);
+    let path = "large.md";
+    let limit = 64 << 20;
+    assert!(crate::vault::reads_bytes(path, limit));
+    assert!(!crate::vault::reads_bytes(path, limit + 1));
+    let file = fs::File::create(t.path(path)).unwrap();
+    file.set_len(limit + 1).unwrap();
+    let listed = || {
+        let row = t.v.index.file(path).unwrap().unwrap();
+        assert_eq!(row.hash, rnote_core::Hash([0; 32]));
+        assert_eq!(row.size, limit + 1);
+        assert!(t.v.index.outlinks(path).unwrap().is_empty());
+        assert!(
+            t.v.index
+                .search(&t.v.root, "oldbody", 10)
+                .unwrap()
+                .is_empty()
+        );
+    };
+    t.v.pass_quick().unwrap();
+    listed();
+    stale_index(&t, path, b"[[old]]", &file.metadata().unwrap());
+    t.v.pass_quick().unwrap();
+    listed();
+    t.put(path, "oldbody [[old]]");
+    t.v.observe(path).unwrap();
+    assert_eq!(t.v.index.outlinks(path).unwrap().len(), 1);
+    assert_eq!(t.v.index.search(&t.v.root, "oldbody", 10).unwrap().len(), 1);
+    assert_ne!(
+        t.v.index.file(path).unwrap().unwrap().hash,
+        rnote_core::Hash([0; 32])
+    );
+    file.set_len(limit + 1).unwrap();
+    let change = t.v.observe(path).unwrap().expect("notify open tabs");
+    let record = t.v.history.get(change).unwrap().unwrap();
+    assert_eq!(record.kind, Kind::Write);
+    assert!(record.new.is_none());
+    listed();
+    t.v.reindex(path).unwrap();
+    listed();
+    file.set_len(5).unwrap();
+    let change = t.v.observe(path).unwrap().expect("reload open tabs");
+    assert_eq!(t.v.history.get(change).unwrap().unwrap().kind, Kind::Write);
+}
+
+#[test]
+fn recovery_keeps_an_oversized_replacement_after_an_interrupted_delete() {
+    let t = T::new(&[("note.md", "old")]);
+    let id = t.pending(Kind::Delete, "note.md", None, Some(hash(b"old")), None);
+    let file = fs::File::create(t.path("note.md")).unwrap();
+    let size = (64 << 20) + 1;
+    file.set_len(size).unwrap();
+    assert_eq!(t.v.recover().unwrap().kept, [id]);
+    assert_eq!(file.metadata().unwrap().len(), size);
+    assert_eq!(
+        t.v.index.file("note.md").unwrap().unwrap().hash,
+        Hash([0; 32])
+    );
+}
+
+#[test]
+fn oversized_files_refuse_reads_but_agents_can_rename_and_delete_them() {
+    let t = T::new(&[]);
+    let size = (64 << 20) + 1;
+    rule(&t, |change| {
+        assert!(change.before.as_ref().unwrap().text.is_none());
+        assert!(change.after.as_ref().is_none_or(|file| file.text.is_none()));
+        Verdict {
+            allowed: true,
+            ..Default::default()
+        }
+    });
+    for path in ["movie.bin", "large.md"] {
+        let file = fs::File::create(t.path(path)).unwrap();
+        file.set_len(size).unwrap();
+        for who in [agent(), Who::app()] {
+            assert!(matches!(t.v.read(path, &who), Err(Error::Bad(why)) if why.contains("64 MiB")));
+        }
+        let to = format!("moved-{path}");
+        let moved = t.v.rename(path, &to, &agent()).unwrap();
+        assert_eq!(fs::metadata(t.path(&to)).unwrap().len(), size);
+        if path == "large.md" {
+            t.v.rollback(moved.record, &agent()).unwrap();
+            assert_eq!(fs::metadata(t.path(path)).unwrap().len(), size);
+            t.v.rename(path, &to, &agent()).unwrap();
+        }
+        assert!(matches!(
+            t.v.delete(&to, Some(hash(b"stale")), &agent()),
+            Err(Error::Conflict(_))
+        ));
+        t.v.delete(&to, None, &agent()).unwrap();
+        assert!(!t.path(&to).exists());
+        assert_eq!(
+            fs::metadata(t._dir.path().join("data/test-trash").join(&to))
+                .unwrap()
+                .len(),
+            size
+        );
+    }
+}
+
+#[test]
 fn a_huge_sealed_file_is_listed_and_never_read() {
     let t = T::new(&[]);
     let path = "backup.tar.enc";
@@ -4797,7 +4932,9 @@ fn a_huge_sealed_file_is_listed_and_never_read() {
     assert_eq!(t.v.observe(path).unwrap(), None);
     let row = t.v.index.file(path).unwrap().unwrap();
     assert_eq!(row.hash, rnote_core::Hash([0; 32]));
-    assert!(matches!(t.v.read(path, &Who::app()), Err(Error::Bad(_))));
+    assert!(
+        matches!(t.v.read(path, &Who::app()), Err(Error::Bad(reason)) if reason == "rnote cannot open this file.")
+    );
     huge.set_len(5).unwrap();
     assert!(t.v.observe(path).unwrap().is_some());
     huge.set_len(crate::vault::MAX_SEALED + 1).unwrap();

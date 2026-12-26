@@ -275,7 +275,8 @@ impl Workspace {
     }
 
     fn read_template(&mut self, path: &str, cx: &mut Context<Self>) -> Option<String> {
-        let read = vault_files::read_in_vault(&self.vault_root(cx), path);
+        let read =
+            vault_files::read_in_vault(&self.vault_root(cx), path, rnote_client::safe_fs::MAX_TEXT);
         read.inspect_err(|e| self.set_notice(format!("Cannot read {path}: {e}"), cx))
             .ok()
     }

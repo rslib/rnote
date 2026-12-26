@@ -649,6 +649,7 @@ pub enum NoteBody {
     Sealed(SharedString, SharedString),
     /// The note holds bytes that are not valid UTF-8: shown read-only, never saved.
     Lossy(SharedString),
+    Unreadable(SharedString),
     Gone,
 }
 
@@ -1917,6 +1918,9 @@ impl Vault {
                     });
                 }
                 body
+            }
+            Err(e) if e.kind == Some(ErrorKind::Bad) && !rnote_core::is_sealed_path(path) => {
+                NoteBody::Unreadable(e.message.into())
             }
             Err(e)
                 if rnote_pdf::is_highlights_sidecar(path)

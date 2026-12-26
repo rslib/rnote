@@ -2650,7 +2650,9 @@ impl BoardView {
             return self.pdf_el(pdf_caption(base, sub, missing), face, z, p);
         }
         if let Some(abs) = self.image_path(path) {
-            return div().size_full().child(img(abs).w_full().h_full());
+            return div()
+                .size_full()
+                .child(crate::editor::previews::vault_image(abs).w_full().h_full());
         }
         let name = path.rsplit('/').next().unwrap_or(path).to_string();
         v_flex()

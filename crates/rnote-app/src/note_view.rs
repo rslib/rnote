@@ -980,11 +980,14 @@ fn backlinks(back: &[Backlink], p: Skin, open: &OpenNote, peek: &PeekFn) -> AnyE
 /// scrolls the head and the foot with the text.
 pub fn render(body: &NoteBody, p: Skin, page: Page, editor: Option<AnyElement>) -> AnyElement {
     let content = match (body, editor) {
-        (NoteBody::Gone, _) => div()
+        (NoteBody::Gone | NoteBody::Unreadable(_), _) => div()
             .pt(px(PAGE_TOP))
             .text_size(px(p.sizes.ui_size))
             .text_color(fill(p.muted))
-            .child("This note is gone.")
+            .child(match body {
+                NoteBody::Unreadable(message) => message.clone(),
+                _ => "This note is gone.".into(),
+            })
             .into_any_element(),
         (NoteBody::Lossy(text), _) => v_flex()
             .id("lossy")

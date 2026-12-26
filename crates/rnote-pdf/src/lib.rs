@@ -8,8 +8,9 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::UNIX_EPOCH;
 
+use mupdf::pdf::{PdfDocument, PdfObject};
 use mupdf::text_page::{SearchHitResponse, TextBlockType};
-use mupdf::{Colorspace, Device, Document, IRect, Matrix, Outline, Pixmap, Rect, TextPageFlags};
+use mupdf::{Colorspace, Device, Document, IRect, Matrix, Pixmap, Rect, TextPageFlags};
 
 pub use cache::{DEFAULT_CACHE_BYTES, PdfCacheKey, PdfPageCache};
 pub use highlights::{
@@ -587,25 +588,137 @@ fn load_page_1based(doc: &Document, page: usize) -> Result<mupdf::Page, String> 
         .map_err(|e| format!("failed to load page {page}: {e}"))
 }
 
-fn flatten_outline(
-    items: &[Outline],
-    depth: usize,
-    page_count: usize,
-    out: &mut Vec<OutlineEntry>,
-) {
-    for item in items {
-        let page = item
-            .dest
-            .and_then(|d| usize::try_from(d.loc.page_number).ok())
-            .filter(|&idx| idx < page_count)
-            .map(|idx| idx + 1);
-        out.push(OutlineEntry {
-            title: item.title.clone(),
-            page,
-            depth,
-        });
-        flatten_outline(&item.down, depth + 1, page_count, out);
+// MuPDF stops at a legacy Dests dictionary even when the key is only in Names.
+fn tree_place(doc: &PdfDocument, name: &[u8]) -> Option<PdfObject> {
+    let root = doc.catalog().ok()?;
+    root.get_dict("Dests").ok()??;
+    let mut node = root.get_dict("Names").ok()??.get_dict("Dests").ok()??;
+    for _ in 0..64 {
+        if let Some(names) = node.get_dict("Names").ok()? {
+            for i in (0..i32::try_from(names.len().ok()?).ok()?).step_by(2) {
+                if names.get_array(i).ok()??.as_string().ok()?.as_bytes() == name {
+                    return names.get_array(i + 1).ok()?;
+                }
+            }
+            return None;
+        }
+        let kids = node.get_dict("Kids").ok()??;
+        node = kids.array_iter().ok()?.find_map(|kid| {
+            let kid = kid.ok()?;
+            let bounds = kid.get_dict("Limits").ok()??;
+            let first = bounds.get_array(0).ok()??.as_string().ok()?;
+            let last = bounds.get_array(1).ok()??.as_string().ok()?;
+            (first.as_bytes() <= name && name <= last.as_bytes()).then_some(kid)
+        })?;
     }
+    None
+}
+
+fn outline_page(doc: &PdfDocument, item: &PdfObject) -> Option<usize> {
+    let dest = item.get_dict("Dest").ok()?.or_else(|| {
+        let action = item.get_dict("A").ok()??;
+        if action.get_dict("S").ok()??.as_name().ok()? != b"GoTo" {
+            return None;
+        }
+        action.get_dict("D").ok()?
+    })?;
+    // MuPDF converts URI targets to text, which changes raw names in a Dests dictionary.
+    let dest = if dest.is_name().ok()?
+        && let Some(places) = doc.catalog().ok()?.get_dict("Dests").ok()?
+        && let Some(place) = places.get_dict(dest.try_clone().ok()?).ok()?
+    {
+        place
+    } else {
+        dest
+    };
+    let dest = if dest.is_name().ok()? || dest.is_string().ok()? {
+        let name = if dest.is_name().ok()? {
+            dest.as_name().ok()?
+        } else {
+            dest.as_string().ok()?.into_bytes()
+        };
+        let mut escaped = String::new();
+        for &byte in &name {
+            if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
+                escaped.push(char::from(byte));
+            } else {
+                use std::fmt::Write as _;
+                write!(escaped, "%{byte:02X}").ok()?;
+            }
+        }
+        if let Some(link) = doc
+            .resolve_link(&format!("#nameddest={escaped}"))
+            .ok()
+            .flatten()
+        {
+            return usize::try_from(link.loc.page_number).ok()?.checked_add(1);
+        }
+        tree_place(doc, &name)?
+    } else {
+        dest
+    };
+    let dest = if dest.is_dict().ok()? {
+        dest.get_dict("D").ok()??
+    } else {
+        dest
+    };
+    let page = dest.get_array(0).ok()??;
+    let page = if page.is_int().ok()? {
+        page.as_int().ok()?
+    } else {
+        doc.lookup_page_number(&page).ok()?
+    };
+    usize::try_from(page).ok()?.checked_add(1)
+}
+
+fn read_outline(doc: &Document, page_count: usize) -> Vec<OutlineEntry> {
+    const MAX_LEVELS: usize = 64;
+    const MAX_ENTRIES: usize = 20_000;
+    let mut out = Vec::new();
+    let Ok(pdf) = PdfDocument::try_from(doc.clone()) else {
+        return out;
+    };
+    let mut first = pdf.trailer().ok();
+    for key in ["Root", "Outlines", "First"] {
+        first = first.and_then(|obj| obj.get_dict(key).ok().flatten());
+    }
+    let mut pending = Vec::new();
+    if let Some(first) = first {
+        pending.push((first, 0));
+    }
+    let mut seen = std::collections::HashSet::new();
+    while let Some((item, depth)) = pending.pop() {
+        if !item.is_dict().unwrap_or(false) {
+            continue;
+        }
+        if let Ok(id) = item.as_indirect()
+            && id > 0
+            && !seen.insert(id)
+        {
+            continue;
+        }
+        let title = item
+            .get_dict("Title")
+            .ok()
+            .flatten()
+            .and_then(|obj| obj.as_string().ok())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Untitled".into());
+        let page = outline_page(&pdf, &item).filter(|&n| n <= page_count);
+        out.push(OutlineEntry { title, page, depth });
+        if out.len() == MAX_ENTRIES {
+            break;
+        }
+        if let Ok(Some(next)) = item.get_dict("Next") {
+            pending.push((next, depth));
+        }
+        if depth + 1 < MAX_LEVELS
+            && let Ok(Some(child)) = item.get_dict("First")
+        {
+            pending.push((child, depth + 1));
+        }
+    }
+    out
 }
 
 fn meta_of_doc(doc: &Document, mtime_ns: i64) -> Result<PdfMeta, String> {
@@ -628,10 +741,7 @@ fn meta_of_doc(doc: &Document, mtime_ns: i64) -> Result<PdfMeta, String> {
         page_sizes.push([bounds.width().max(0.0), bounds.height().max(0.0)]);
     }
 
-    let mut outline = Vec::new();
-    if let Ok(raw_outline) = doc.outlines() {
-        flatten_outline(&raw_outline, 0, count, &mut outline);
-    }
+    let outline = read_outline(doc, count);
 
     Ok(PdfMeta {
         page_count: count,
@@ -1049,6 +1159,103 @@ mod tests {
     }
 
     fn build_test_pdf(pages: &[TestPageSpec<'_>]) -> Vec<u8> {
+        build_pdf_with_outline(pages, &[])
+    }
+
+    #[test]
+    fn outline_keeps_a_page_when_the_title_is_missing() {
+        let pdf = build_pdf_with_outline(
+            &[TestPageSpec {
+                text: "a",
+                rotate: None,
+            }],
+            &[
+                "/Dest [4 0 R /Fit] /Next 8 0 R".into(),
+                "/Title (Second) /A << /S /GoTo /D [4 0 R /Fit] >>".into(),
+            ],
+        );
+        let entries = meta_from_bytes(&pdf).unwrap().outline;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].page, Some(1));
+        assert_eq!(entries[0].title, "Untitled");
+        assert_eq!(entries[1].title, "Second");
+        assert_eq!(entries[1].page, Some(1));
+    }
+
+    #[test]
+    fn outline_keeps_the_first_64_levels_and_later_siblings() {
+        let mut items: Vec<_> = (7..=72)
+            .map(|id| format!("/Title (Item) /First {} 0 R", id + 1))
+            .collect();
+        items[0].push_str(" /Next 74 0 R");
+        items.push("/Title (Last child)".into());
+        items.push("/Title (Sibling)".into());
+        let pdf = build_pdf_with_outline(
+            &[TestPageSpec {
+                text: "a",
+                rotate: None,
+            }],
+            &items,
+        );
+        let entries = meta_from_bytes(&pdf).unwrap().outline;
+        assert_eq!(entries.len(), 65);
+        assert_eq!(entries[63].depth, 63);
+        assert_eq!(entries[64].title, "Sibling");
+        assert_eq!(entries[64].depth, 0);
+    }
+
+    #[test]
+    fn outline_skips_non_dictionary_entries_and_reads_utf16() {
+        let pdf = build_pdf_with_outline(
+            &[TestPageSpec {
+                text: "a",
+                rotate: None,
+            }],
+            &["/Title <FEFF004100DF> /First 42 /Next null".into()],
+        );
+        let entries = meta_from_bytes(&pdf).unwrap().outline;
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].title, "A\u{df}");
+    }
+
+    #[test]
+    fn outline_resolves_named_places_as_bytes_not_query_parameters() {
+        let pdf = build_pdf_with_outline(
+            &[TestPageSpec {
+                text: "a",
+                rotate: None,
+            }],
+            &[
+                "/Title (Place) /Dest (named) /Next 8 0 R".into(),
+                "/Title (Place) /Dest (page=2) /Next 9 0 R".into(),
+                "/Title (Place) /Dest /raw#FF /Next 10 0 R".into(),
+                "/Title (Tree) /Dest /tree".into(),
+            ],
+        );
+        let entries = meta_from_bytes(&pdf).unwrap().outline;
+        assert_eq!(
+            entries.iter().map(|e| e.page).collect::<Vec<_>>(),
+            [Some(1); 4]
+        );
+    }
+
+    #[test]
+    fn outline_stops_at_20000_entries() {
+        let mut items: Vec<_> = (7..20007)
+            .map(|id| format!("/Title (Item) /Next {} 0 R", id + 1))
+            .collect();
+        items.push("/Title (Last)".into());
+        let pdf = build_pdf_with_outline(
+            &[TestPageSpec {
+                text: "a",
+                rotate: None,
+            }],
+            &items,
+        );
+        assert_eq!(meta_from_bytes(&pdf).unwrap().outline.len(), 20000);
+    }
+
+    fn build_pdf_with_outline(pages: &[TestPageSpec<'_>], items: &[String]) -> Vec<u8> {
         let mut out = Vec::new();
         out.extend_from_slice(b"%PDF-1.4\n");
 
@@ -1070,7 +1277,19 @@ mod tests {
             kids.push_str(&format!("{page_id} 0 R"));
         }
 
-        push_obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        if items.is_empty() {
+            push_obj(1, "<< /Type /Catalog /Pages 2 0 R >>");
+        } else {
+            assert_eq!(page_count, 1);
+            push_obj(
+                1,
+                "<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R /Dests << /named [4 0 R /Fit] /page#3D2 [4 0 R /Fit] /raw#FF [4 0 R /Fit] >> /Names << /Dests << /Names [(tree) [4 0 R /Fit]] >> >> >>",
+            );
+            push_obj(6, "<< /Type /Outlines /First 7 0 R >>");
+            for (index, item) in items.iter().enumerate() {
+                push_obj(7 + index, &format!("<< {item} >>"));
+            }
+        }
         push_obj(
             2,
             &format!("<< /Type /Pages /Kids [{kids}] /Count {page_count} >>"),

@@ -2783,6 +2783,63 @@ fn a_pdf_refusal_names_the_cause_and_leaves_room_for_a_quit_warning(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn a_sidecar_that_grew_too_large_is_hidden_and_stays_as_it_is(cx: &mut TestAppContext) {
+    let d = noted_pdf_vault(cx);
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(d.w, cx);
+    let view = pdf_view(&d, cx);
+    let large = format!("{}{}", doc_highlight("new"), " ".repeat(SIDECAR_MAX_BYTES));
+    std::fs::write(d.root.join(DOC_SIDE), &large).unwrap();
+    for why in ["changed on disk", "is too large"] {
+        cx.update(|cx| add_highlight(&view, "hl-extra", cx));
+        wait(&d, cx, why, |cx| {
+            notice(&d, cx).is_some_and(|n| n.contains(why))
+                && !d.ws.read_with(cx, |w, cx| w.saving(cx))
+        });
+        assert!(comments(&view, cx).is_empty());
+    }
+    assert!(std::fs::read_to_string(d.root.join(DOC_SIDE)).unwrap() == large);
+}
+
+#[gpui_kit::test]
+fn a_sidecar_that_grew_too_large_before_its_first_read_is_hidden(cx: &mut TestAppContext) {
+    let d = noted_pdf_vault(cx);
+    d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(d.w, cx);
+    let view = pdf_view(&d, cx);
+    assert_eq!(comments(&view, cx), ["on disk"]);
+    d.vault.update(cx, |v, _| {
+        v.notes.insert(DOC_SIDE.into(), NoteBody::Loading);
+    });
+    let large = " ".repeat(SIDECAR_MAX_BYTES + 1);
+    std::fs::write(d.root.join(DOC_SIDE), large).unwrap();
+    d.ws.update(cx, |w, cx| w.pdf_changed(DOC_SIDE, cx));
+    draw(d.w, cx);
+    assert!(comments(&view, cx).is_empty());
+}
+
+#[gpui_kit::test]
+fn an_edit_that_makes_the_sidecar_too_large_is_refused(cx: &mut TestAppContext) {
+    let d = pdf_vault(cx);
+    let comment = "x".repeat(SIDECAR_MAX_BYTES - doc_highlight("x").len() + 1);
+    let full = doc_highlight(&comment);
+    assert_eq!(full.len(), SIDECAR_MAX_BYTES);
+    std::fs::write(d.root.join(DOC_SIDE), &full).unwrap();
+    fake_engine(&d, None, cx);
+    d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(d.w, cx);
+    let view = pdf_view(&d, cx);
+    cx.update(|cx| add_highlight(&view, "hl-extra", cx));
+    draw(d.w, cx);
+    let msg = notice(&d, cx).unwrap();
+    assert!(msg.contains("would be too large"), "{msg}");
+    assert!(!d.ws.read_with(cx, |w, cx| w.saving(cx)));
+    assert!(comments(&view, cx) == [comment], "the old list stays");
+    assert!(std::fs::read_to_string(d.root.join(DOC_SIDE)).unwrap() == full);
+}
+
+#[gpui_kit::test]
 fn a_highlight_change_that_cannot_be_written_says_so(cx: &mut TestAppContext) {
     let d = noted_pdf_vault(cx);
     save_changed(&d, cx);
@@ -2796,6 +2853,51 @@ fn a_highlight_change_that_cannot_be_written_says_so(cx: &mut TestAppContext) {
         doc_highlight("on disk"),
         "the file is as it was"
     );
+}
+
+#[gpui_kit::test]
+fn an_oversized_board_stops_before_import(cx: &mut TestAppContext) {
+    let d = dir_vault(&[], cx);
+    let file = d.root.join("big.canvas");
+    std::fs::File::create(&file)
+        .unwrap()
+        .set_len((64 << 20) + 1)
+        .unwrap();
+    d.ws.update(cx, |w, cx| w.import_board(file, cx));
+    wait(&d, cx, "board import", |cx| notice(&d, cx).is_some());
+    let msg = notice(&d, cx).unwrap();
+    assert!(msg.contains("too large"), "{msg}");
+}
+
+#[gpui_kit::test]
+fn an_oversized_sidecar_is_neither_shown_nor_overwritten(cx: &mut TestAppContext) {
+    let d = pdf_vault(cx);
+    let text = format!(
+        "{}{}",
+        doc_highlight("large"),
+        " ".repeat(SIDECAR_MAX_BYTES)
+    );
+    std::fs::write(d.root.join(DOC_SIDE), &text).unwrap();
+    save_changed(&d, cx);
+    let msg = notice(&d, cx).unwrap();
+    assert!(msg.contains("is too large"), "{msg}");
+    assert!(comments(&pdf_view(&d, cx), cx).is_empty());
+    assert_eq!(
+        std::fs::read_to_string(d.root.join(DOC_SIDE)).unwrap(),
+        text
+    );
+}
+
+#[gpui_kit::test]
+fn an_unreadable_sidecar_stays_unread(cx: &mut TestAppContext) {
+    let d = noted_pdf_vault(cx);
+    d.vault.update(cx, |v, _| {
+        v.notes
+            .insert(DOC_SIDE.into(), NoteBody::Unreadable("error".into()));
+    });
+    d.ws.update(cx, |w, cx| w.open_note("doc.pdf", cx));
+    draw(d.w, cx);
+    assert!(comments(&pdf_view(&d, cx), cx).is_empty());
 }
 
 #[gpui_kit::test]

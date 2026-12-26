@@ -7462,6 +7462,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "oo7",
  "rand 0.9.5",
+ "resvg",
  "rnote-client",
  "rnote-core",
  "rnote-editor",

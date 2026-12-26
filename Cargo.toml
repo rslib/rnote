@@ -21,3 +21,16 @@ codegen-units = 1
 # Keep passphrase saves responsive in debug builds too.
 [profile.dev.package.scrypt]
 opt-level = 3
+
+# Drawing a deep SVG took over 1 s in a debug build, and over the 5 s limit on a busy CI machine.
+[profile.dev.package.resvg]
+opt-level = 3
+
+[profile.dev.package.usvg]
+opt-level = 3
+
+[profile.dev.package.tiny-skia]
+opt-level = 3
+
+[profile.dev.package.tiny-skia-path]
+opt-level = 3

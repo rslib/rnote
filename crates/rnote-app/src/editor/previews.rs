@@ -1,25 +1,31 @@
-//! The small pictures of the `preview` column of query tables: an image, or the first page
-//! of a PDF. A worker makes each one, so a frame never reads a file.
+//! Vault pictures and query table previews. Workers read and draw the files.
 
 use std::collections::HashMap;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use gpui_kit::{App, Context, RenderImage};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    App, Asset, Context, ImageCacheError, Img, RenderImage, StyledImage, SvgRenderer, Window, div,
+    img,
+};
+use image::{DynamicImage, Frame, ImageDecoder, ImageFormat, ImageReader};
 use rnote_core::{FileKind, QueryFile, QueryRow};
 use rnote_pdf::{PdfService, TintMode};
 
 use super::EditorView;
 use super::blocks::resolve_vault_image;
+use super::svg::svg_frame;
 use crate::board_view::card_tint;
 use crate::pdf_view::render_image;
 use crate::workspace::resolve_vault_pdf;
 
 /// The longest side of a picture in image pixels, two for each point of its row.
-const SIDE: u32 = 96;
+pub(super) const SIDE: u32 = 96;
 /// The scale of a PDF page: the smallest that the PDF workers draw.
 const PAGE_SCALE: f32 = 0.25;
-/// The most bytes a decoder may take, so a huge image cannot fill the memory.
+/// The largest canvas of an animation or image embedded in an SVG.
 const DECODE_BYTES: u64 = 256 << 20;
 /// More pictures than one screen holds.
 const MAX_PREVIEWS: usize = 64;
@@ -30,8 +36,7 @@ const MAX_BUSY: usize = 2;
 pub enum Preview {
     Loading,
     Shown(Arc<RenderImage>),
-    /// An SVG file, which has no pixels to make small.
-    Vector(PathBuf),
+    Missing(String),
     /// The file has no picture, or it cannot be read.
     None,
 }
@@ -87,26 +92,92 @@ impl Previews {
     }
 }
 
-fn image_preview(file: &Path) -> Result<Arc<RenderImage>, String> {
-    let mut reader = image::ImageReader::open(file)
-        .and_then(|r| r.with_guessed_format())
-        .map_err(|e| e.to_string())?;
-    let mut limits = image::Limits::default();
-    limits.max_alloc = Some(DECODE_BYTES);
-    reader.limits(limits);
-    let small = reader
-        .decode()
-        .map_err(|e| e.to_string())?
-        .thumbnail(SIDE, SIDE);
-    let mut pixels = small.into_rgba8();
-    // `RenderImage` keeps BGRA in a buffer that is named RGBA.
+pub(super) type Picture = Result<Arc<RenderImage>, ImageCacheError>;
+
+struct VaultImage;
+
+impl Asset for VaultImage {
+    type Source = PathBuf;
+    type Output = Picture;
+
+    fn load(path: PathBuf, cx: &mut App) -> impl Future<Output = Picture> + Send + 'static {
+        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(MAX_BUSY);
+        let renderer = cx.svg_renderer();
+        async move {
+            let _slot = SLOTS.acquire().await.unwrap();
+            image_preview(&path, &renderer, DECODE_BYTES, false)
+        }
+    }
+}
+
+pub(crate) fn vault_image(path: PathBuf) -> Img {
+    let name = path
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    img(move |window: &mut Window, cx: &mut App| window.use_asset::<VaultImage>(&path, cx))
+        .with_fallback(move || div().truncate().child(name.clone()).into_any_element())
+}
+
+pub(super) fn too_large() -> ImageCacheError {
+    ImageCacheError::Asset("Picture exceeds the decode limit".into())
+}
+
+fn check_canvas((width, height): (u32, u32), limit: u64) -> Result<(), ImageCacheError> {
+    if width == 0 || height == 0 || u64::from(width) * u64::from(height) > limit / 4 {
+        return Err(too_large());
+    }
+    Ok(())
+}
+
+fn image_preview(file: &Path, renderer: &SvgRenderer, limit: u64, small: bool) -> Picture {
+    let reader = BufReader::new(std::fs::File::open(file)?);
+    let mut reader = ImageReader::new(reader).with_guessed_format()?;
+    let Some(format) = reader.format() else {
+        return svg_frame(reader.into_inner(), renderer, small);
+    };
+    let still = image::Limits::default().max_alloc.unwrap_or(u64::MAX);
+    match format {
+        ImageFormat::WebP => {
+            let decoder = image::codecs::webp::WebPDecoder::new(reader.into_inner())?;
+            let budget = if decoder.has_animation() {
+                limit
+            } else {
+                still
+            };
+            still_frame(decoder, budget, small)
+        }
+        ImageFormat::Gif => {
+            let mut limits = image::Limits::default();
+            limits.max_alloc = Some(limit);
+            reader.limits(limits);
+            still_frame(reader.into_decoder()?, limit, small)
+        }
+        _ => still_frame(reader.into_decoder()?, still, small),
+    }
+}
+
+fn still_frame(mut decoder: impl ImageDecoder, budget: u64, small: bool) -> Picture {
+    check_canvas(decoder.dimensions(), budget)?;
+    if decoder.total_bytes() > budget {
+        return Err(too_large());
+    }
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    if small {
+        image = image.thumbnail(SIDE, SIDE);
+    }
+    let mut pixels = image.into_rgba8();
     for pixel in pixels.pixels_mut() {
         pixel.0.swap(0, 2);
     }
-    Ok(Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])))
+    Ok(Arc::new(RenderImage::new(vec![Frame::new(pixels)])))
 }
 
 fn make(
+    renderer: &SvgRenderer,
     root: &Path,
     path: &str,
     kind: FileKind,
@@ -116,22 +187,16 @@ fn make(
     let image = match kind {
         FileKind::Image => {
             let file = resolve_vault_image(root, "", path)?;
-            if file
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("svg"))
-            {
-                return Some(Preview::Vector(file));
-            }
-            image_preview(&file)
+            image_preview(&file, renderer, DECODE_BYTES, true).ok()?
         }
         FileKind::Pdf => {
             let file = resolve_vault_pdf(root, path).ok()?;
             let page = pdf?.render_page(&file, 1, PAGE_SCALE, tint).ok()?;
-            render_image(&page)
+            render_image(&page).ok()?
         }
         _ => return None,
     };
-    image.ok().map(Preview::Shown)
+    Some(Preview::Shown(image))
 }
 
 impl EditorView {
@@ -187,17 +252,23 @@ impl EditorView {
             .made
             .insert(key.clone(), (Preview::Loading, frame));
         let pdf = self.pdf.as_ref().map(|(service, _)| service.clone());
+        let renderer = cx.svg_renderer();
         let (root, kind): (PathBuf, FileKind) = (root.into(), file.kind);
         cx.spawn(async move |this, cx| {
             let path = key.path.clone();
             let made = cx
                 .background_executor()
-                .spawn(async move { make(&root, &path, kind, pdf.as_ref(), key.tint) })
+                .spawn(async move { make(&renderer, &root, &path, kind, pdf.as_ref(), key.tint) })
                 .await;
             this.update(cx, |this, cx| {
                 this.previews.busy -= 1;
                 if let Some((slot, _)) = this.previews.made.get_mut(&key) {
-                    *slot = made.unwrap_or(Preview::None);
+                    *slot = made.unwrap_or_else(|| match kind {
+                        FileKind::Image => {
+                            Preview::Missing(key.path.rsplit('/').next().unwrap_or_default().into())
+                        }
+                        _ => Preview::None,
+                    });
                 }
                 cx.notify();
             })
@@ -212,6 +283,191 @@ impl EditorView {
 mod tests {
     use super::*;
 
+    fn image_preview(file: &Path, limit: u64, small: bool) -> Picture {
+        super::image_preview(file, &SvgRenderer::new(Arc::new(())), limit, small)
+    }
+
+    const SQUARE: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><rect width="2" height="2" fill="blue"/></svg>"#;
+
+    #[gpui_kit::test]
+    fn windows_share_a_loaded_picture_by_path(cx: &mut gpui_kit::TestAppContext) {
+        struct Pane(PathBuf);
+        impl Render for Pane {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .flex()
+                    .items_start()
+                    .child(vault_image(self.0.clone()).debug_selector(|| "picture".into()))
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("blue.png");
+        image::RgbaImage::new(21, 17).save(&file).unwrap();
+        for _ in 0..2 {
+            let (_, window) = cx.add_window_view(|_, _| Pane(file.clone()));
+            window.run_until_parked();
+            window.update(|window, cx| window.draw(cx).clear(cx));
+            assert_eq!(
+                window.debug_bounds("picture").unwrap().size.width,
+                gpui_kit::px(21.)
+            );
+            image::RgbaImage::new(11, 17).save(&file).unwrap();
+        }
+    }
+
+    #[gpui_kit::test]
+    fn svg_draws_double_the_pixels_at_its_own_size(cx: &mut gpui_kit::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("square.svg");
+        std::fs::write(&file, SQUARE).unwrap();
+        let shown = image_preview(&file, DECODE_BYTES, false).unwrap();
+        let pixels = shown.size(0);
+        assert_eq!((pixels.width.0, pixels.height.0), (4, 4));
+        let space = gpui_kit::AvailableSpace::min_size();
+        cx.add_empty_window()
+            .draw(Default::default(), space, |window, cx| {
+                let size = img(shown)
+                    .into_any_element()
+                    .layout_as_root(space, window, cx);
+                assert_eq!(
+                    (size.width, size.height),
+                    (gpui_kit::px(2.), gpui_kit::px(2.))
+                );
+                div()
+            });
+    }
+
+    #[test]
+    fn svg_keeps_the_renderer_size_cap_and_font_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("text.svg");
+        let text = r#"<svg xmlns="http://www.w3.org/2000/svg" width="6000" height="32"><text x="1" y="21" font-family="system-ui">Note &#x1f340;</text></svg>"#;
+        std::fs::write(&file, text).unwrap();
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let expected = renderer.render_single_frame(text.as_bytes(), 1.).unwrap();
+        let shown = super::image_preview(&file, &renderer, DECODE_BYTES, false).unwrap();
+        assert_eq!(shown.size(0).width.0, 8192);
+        assert!(shown.as_bytes(0) == expected.as_bytes(0));
+    }
+
+    #[test]
+    fn svg_uses_the_contents_even_with_the_wrong_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("square.png");
+        std::fs::write(&file, SQUARE).unwrap();
+        assert!(image_preview(&file, DECODE_BYTES, false).is_ok());
+    }
+
+    #[test]
+    fn svg_refuses_over_16_mib_of_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("square.svg");
+        std::fs::write(&file, format!("{SQUARE}{}", " ".repeat(16 << 20))).unwrap();
+        assert!(image_preview(&file, DECODE_BYTES, false).is_err());
+    }
+
+    #[test]
+    fn svg_draws_an_embedded_picture_each_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("image.svg");
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255]))
+            .write_to(&mut png, ImageFormat::Png)
+            .unwrap();
+        let data: String = png
+            .into_inner()
+            .iter()
+            .map(|b| format!("%{b:02X}"))
+            .collect();
+        std::fs::write(&file, format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="2" height="2">
+            <image width="2" height="2" xlink:href="data:image/png,{data}"/>
+        </svg>"#)).unwrap();
+        let shown = image_preview(&file, 64, false).unwrap();
+        assert_eq!(shown.as_bytes(0).unwrap()[3], 255);
+        std::fs::write(&file, format!(r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="4" height="2">
+            <defs><image id="i" width="2" height="2" xlink:href="data:image/png,{data}"/></defs>
+            <use xlink:href="#i"/><use xlink:href="#i" x="2"/>
+        </svg>"##)).unwrap();
+        let shown = image_preview(&file, 64, false).unwrap();
+        assert_eq!(shown.as_bytes(0).unwrap()[31], 255);
+    }
+
+    #[test]
+    fn still_photos_keep_the_decoder_default_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["photo.jpg", "still.webp"] {
+            let file = dir.path().join(name);
+            image::RgbImage::new(8, 8).save(&file).unwrap();
+            assert!(image_preview(&file, 255, false).is_ok(), "{name}");
+        }
+    }
+
+    #[test]
+    fn svg_uses_its_own_drawing_and_ignores_external_pictures() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let external = root.join("outside.png");
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([255, 0, 0, 255]))
+            .save(&external)
+            .unwrap();
+        std::fs::write(root.join("line.svg"), format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="2" height="2">
+            <rect width="2" height="2" fill="blue"/>
+            <image width="2" height="2" xlink:href="{}"/>
+        </svg>"#, external.display())).unwrap();
+        let Some(Preview::Shown(shown)) = make(
+            &SvgRenderer::new(Arc::new(())),
+            root,
+            "line.svg",
+            FileKind::Image,
+            None,
+            TintMode::Paper,
+        ) else {
+            panic!("SVG was not drawn on the worker");
+        };
+        assert_eq!(&shown.as_bytes(0).unwrap()[..4], [255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn gif_reads_only_the_first_frame_within_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("small.gif");
+        let mut gif = image::codecs::gif::GifEncoder::new(std::fs::File::create(&path).unwrap());
+        for _ in 0..4 {
+            gif.encode_frame(image::Frame::new(image::RgbaImage::new(8, 8)))
+                .unwrap();
+        }
+        drop(gif);
+        for small in [false, true] {
+            assert_eq!(image_preview(&path, 1023, small).unwrap().frame_count(), 1);
+            assert!(image_preview(&path, 255, small).is_err());
+        }
+    }
+
+    #[test]
+    fn webp_reads_only_the_first_frame_within_the_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("small.webp");
+        let mut still = Vec::new();
+        image::codecs::webp::WebPEncoder::new_lossless(&mut still)
+            .encode(&[0; 12], 2, 2, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8X\x0a\0\0\0\x02\0\0\0\x07\0\0\x07\0\0".to_vec();
+        webp.extend_from_slice(b"ANIM\x06\0\0\0\0\0\0\0\0\0");
+        for _ in 0..2 {
+            webp.extend_from_slice(b"ANMF");
+            webp.extend_from_slice(&((still.len() + 4) as u32).to_le_bytes());
+            webp.extend_from_slice(b"\0\0\0\0\0\0\x01\0\0\x01\0\0\x10\0\0\0");
+            webp.extend_from_slice(&still[12..]);
+        }
+        let size = (webp.len() - 8) as u32;
+        webp[4..8].copy_from_slice(&size.to_le_bytes());
+        std::fs::write(&path, webp).unwrap();
+        for small in [false, true] {
+            assert_eq!(image_preview(&path, 511, small).unwrap().frame_count(), 1);
+            assert!(image_preview(&path, 255, small).is_err());
+        }
+    }
+
     #[test]
     fn a_picture_is_small_and_a_broken_or_outside_file_has_none() {
         let dir = tempfile::tempdir().unwrap();
@@ -220,18 +476,41 @@ mod tests {
             .save(root.join("wide.png"))
             .unwrap();
         std::fs::write(root.join("broken.png"), "not a picture").unwrap();
-        std::fs::write(root.join("line.svg"), "<svg/>").unwrap();
-        let get = |path: &str| make(root, path, FileKind::Image, None, TintMode::Paper);
+        std::fs::write(
+            root.join("line.svg"),
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>"#,
+        )
+        .unwrap();
+        let get = |path: &str| {
+            make(
+                &SvgRenderer::new(Arc::new(())),
+                root,
+                path,
+                FileKind::Image,
+                None,
+                TintMode::Paper,
+            )
+        };
         let Some(Preview::Shown(shown)) = get("wide.png") else {
             panic!("no picture");
         };
         let size = shown.size(0);
         assert_eq!((size.width.0, size.height.0), (96, 48));
         assert_eq!(&shown.as_bytes(0).unwrap()[..4], [0, 0, 255, 255]);
-        assert!(matches!(get("line.svg"), Some(Preview::Vector(_))));
+        assert!(matches!(get("line.svg"), Some(Preview::Shown(_))));
         assert!(get("broken.png").is_none());
         assert!(get("../wide.png").is_none());
-        assert!(make(root, "a.pdf", FileKind::Pdf, None, TintMode::Paper).is_none());
+        assert!(
+            make(
+                &SvgRenderer::new(Arc::new(())),
+                root,
+                "a.pdf",
+                FileKind::Pdf,
+                None,
+                TintMode::Paper
+            )
+            .is_none()
+        );
     }
 
     #[gpui_kit::test]

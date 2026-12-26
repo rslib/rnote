@@ -2,7 +2,6 @@
 //! text files the quick pass did not touch. Both send each change through
 //! `Vault::observe`, the same path the file watch uses.
 
-use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rayon::prelude::*;
@@ -10,11 +9,15 @@ use rayon::prelude::*;
 use crate::Result;
 use crate::fsutil::open_in_vault;
 use crate::index::{FileRow, Update};
-use crate::vault::{self, Entry, FileMeta, LARGE_FILE};
+use crate::vault::{self, Entry, LARGE_FILE};
 use crate::write::Vault;
 
 /// The read buffer of each hash pass worker, reused for every file it hashes.
 const HASH_BUF: usize = 64 * 1024;
+
+pub(crate) fn hash_file(file: impl std::io::Read) -> std::io::Result<rnote_core::Hash> {
+    rnote_core::hash_reader(file, &mut [0; HASH_BUF])
+}
 
 /// Files parsed per index transaction on a first open.
 const COLD_CHUNK: usize = 2048;
@@ -44,7 +47,11 @@ impl Vault {
                 changed.push(e.path);
             }
             match entries.next_if(|e| e.path == row.path) {
-                Some(e) if e.meta.size == row.size && e.meta.mtime_ns == row.mtime_ns => {}
+                Some(e)
+                    if e.meta.size == row.size
+                        && e.meta.mtime_ns == row.mtime_ns
+                        && (row.hash == rnote_core::Hash([0; 32])
+                            || vault::reads_bytes(&row.path, row.size)) => {}
                 Some(e) => changed.push(e.path),
                 None => changed.push(row.path),
             }
@@ -112,9 +119,12 @@ impl Vault {
     /// rollback of this note's first outside edit, so it is logged and not raised.
     fn save_first_copy(&self, p: &str, h: &rnote_core::Hash) {
         let _guard = self.lock();
-        let mut bytes = Vec::new();
-        let read = open_in_vault(&self.root, p).and_then(|mut f| f.read_to_end(&mut bytes));
-        if read.is_err() || rnote_core::hash(&bytes) != *h {
+        let Ok(Some(bytes)) =
+            open_in_vault(&self.root, p).and_then(|f| vault::read_limited(&f, LARGE_FILE))
+        else {
+            return;
+        };
+        if rnote_core::hash(&bytes) != *h {
             return;
         }
         match self.store.put_lazy(&bytes) {
@@ -133,13 +143,10 @@ impl Vault {
             let prepared: Vec<(Update, Option<crate::store::PreparedLazy>)> = chunk
                 .par_iter()
                 .filter_map(|e| {
-                    let mut f = open_in_vault(&self.root, &e.path).ok()?;
-                    let meta = FileMeta::of(&f.metadata().ok()?);
-                    if !vault::reads_bytes(&e.path, meta.size) {
+                    let (meta, bytes) = self.read_for_index(&e.path).ok()??;
+                    let Some(bytes) = bytes else {
                         return Some((Update::attachment(&e.path, meta), None));
-                    }
-                    let mut bytes = Vec::new();
-                    f.read_to_end(&mut bytes).ok()?;
+                    };
                     // The first copy comes from the bytes the index sees, so an
                     // outside edit made before the hash pass ends still rolls back.
                     let packed = if meta.size <= LARGE_FILE {

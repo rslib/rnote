@@ -292,9 +292,9 @@ impl Workspace {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let read = cx
-            .background_executor()
-            .spawn(async move { std::fs::read_to_string(&file) });
+        let read = cx.background_executor().spawn(async move {
+            vault_files::read_text(std::fs::File::open(file)?, rnote_client::safe_fs::MAX_TEXT)
+        });
         cx.spawn(async move |this, cx| {
             let src = read.await;
             this.update(cx, |w, cx| w.finish_import(name, src, cx)).ok();
