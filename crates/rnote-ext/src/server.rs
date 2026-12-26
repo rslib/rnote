@@ -74,6 +74,8 @@ pub struct Server {
 }
 
 struct Window {
+    revoked: Arc<Notify>,
+    refresh: Arc<Notify>,
     send: mpsc::Sender<FromScript>,
     note: Option<String>,
     state: Value,
@@ -83,6 +85,10 @@ struct Window {
 
 impl Window {
     fn tell(&self, command: ExtUiCommand) -> Result<(), ExtError> {
+        if command == ExtUiCommand::Refresh {
+            self.refresh.notify_one();
+            return Ok(());
+        }
         self.send
             .try_send(FromScript::Ui(command))
             .map_err(|err| match err {
@@ -578,7 +584,11 @@ impl Shared {
         let (read, mut write) = stream.into_split();
         let (send, mut lines) = mpsc::channel(WINDOW_QUEUE);
         let id = self.next.fetch_add(1, Ordering::Relaxed);
+        let revoked = Arc::new(Notify::new());
+        let refresh = Arc::new(Notify::new());
         let window = Window {
+            revoked: revoked.clone(),
+            refresh: refresh.clone(),
             send: send.clone(),
             note: None,
             state: Value::Null,
@@ -590,8 +600,22 @@ impl Shared {
         let mut tasks = JoinSet::new();
         tasks.spawn(async move {
             let mut buf = Vec::new();
-            while let Some(line) = lines.recv().await {
-                if write_line(&mut write, &mut buf, &line).await.is_err() {
+            loop {
+                let line = tokio::select! {
+                    biased;
+                    _ = revoked.notified() => FromScript::Revoked,
+                    _ = refresh.notified() => FromScript::Ui(ExtUiCommand::Refresh),
+                    line = lines.recv() => match line {
+                        Some(line) => line,
+                        None => break,
+                    }
+                };
+                let written = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    write_line(&mut write, &mut buf, &line),
+                )
+                .await;
+                if !matches!(written, Ok(Ok(()))) {
                     break;
                 }
             }
@@ -603,7 +627,11 @@ impl Shared {
         loop {
             // The tasks that ended free their answers.
             while tasks.try_join_next().is_some() {}
-            match read_line(&mut read, &mut line).await {
+            let next = tokio::select! {
+                _ = send.closed() => break,
+                next = read_line(&mut read, &mut line) => next,
+            };
+            match next {
                 Ok(Some(ToScript::Call { id: call_id, call })) => {
                     let (shared, send) = (self.clone(), send.clone());
                     tasks.spawn(WINDOW.scope(id, async move {
@@ -619,9 +647,11 @@ impl Shared {
                 Ok(Some(ToScript::ChangeConfig { id, change })) => {
                     let (shared, send) = (self.clone(), send.clone());
                     // A window that closes must not stop it halfway.
-                    tokio::task::spawn_blocking(move || {
-                        let result = shared.change_config(&change);
-                        let _ = send.blocking_send(FromScript::Answer { id, result });
+                    let answer = tokio::task::spawn_blocking(move || shared.change_config(&change));
+                    tasks.spawn(async move {
+                        if let Ok(result) = answer.await {
+                            let _ = send.send(FromScript::Answer { id, result }).await;
+                        }
                     });
                 }
                 Ok(Some(ToScript::Window { note, state })) => {
@@ -631,18 +661,15 @@ impl Shared {
                 }
                 Ok(Some(ToScript::Trust { revoked })) => {
                     self.refuse().await;
+                    let _ = self.asks.send(Ask::Trust);
                     if revoked {
                         self.commands.stop();
-                        let others: Vec<_> = lock(&self.windows)
-                            .iter()
-                            .filter(|(of, _)| **of != id)
-                            .map(|(_, other)| other.send.clone())
-                            .collect();
-                        for other in others {
-                            let _ = other.send(FromScript::Revoked).await;
+                        for (&other, window) in lock(&self.windows).iter() {
+                            if other != id {
+                                window.revoked.notify_one();
+                            }
                         }
                     }
-                    let _ = self.asks.send(Ask::Trust);
                 }
                 Ok(Some(ToScript::Reload { fresh })) => {
                     let _ = self.asks.send(Ask::Reload { fresh });
@@ -708,9 +735,10 @@ impl Shared {
                 && !failed
             {
                 eprintln!("rnote-engine script: {e}");
-                let _ = self.tell_all(ExtUiCommand::Notice(e.to_string()));
+                failed = self.tell_all(ExtUiCommand::Notice(e.to_string())).is_ok();
+            } else if done.is_ok() {
+                failed = false;
             }
-            failed = done.is_err();
             tokio::time::sleep(every.time).await;
         }
     }
@@ -755,12 +783,14 @@ impl Shared {
         };
         // The save of the owner is done, so nobody waits for this answer.
         if of_owner {
-            let failed = result.is_err();
-            let told = self.stamp_failed.swap(failed, Ordering::Relaxed);
-            if let Err(e) = &result
-                && !told
-            {
-                let _ = self.tell_all(ExtUiCommand::Notice(e.to_string()));
+            if let Err(e) = &result {
+                if !self.stamp_failed.load(Ordering::Relaxed)
+                    && self.tell_all(ExtUiCommand::Notice(e.to_string())).is_ok()
+                {
+                    self.stamp_failed.store(true, Ordering::Relaxed);
+                }
+            } else {
+                self.stamp_failed.store(false, Ordering::Relaxed);
             }
         }
         result
@@ -888,7 +918,7 @@ impl Canvas {
     }
 
     fn start(&mut self, run: u64, tasks: &mut JoinSet<()>) -> Result<CanvasRuntime, ExtError> {
-        let (events, mut happened) = mpsc::unbounded_channel();
+        let (events, mut happened) = mpsc::channel(WINDOW_QUEUE);
         let files = lock(&self.shared.loaded).files.clone().map(|f| f.0);
         let rt = CanvasRuntime::start(self.shared.host(Some(self.window)), files, events)?;
         let send = self.send.clone();
@@ -1073,8 +1103,7 @@ mod tests {
         assert!(asked.is_empty());
     }
 
-    #[tokio::test]
-    async fn a_full_window_queue_refuses_only_the_next_script_message() {
+    fn test_server() -> (tempfile::TempDir, Server) {
         let dir = tempfile::tempdir().unwrap();
         let server = Server::start(ServerConfig {
             root: dir.path().into(),
@@ -1086,20 +1115,65 @@ mod tests {
             state_dir: None,
             vault: Arc::new(crate::vault::EngineVault::new("test".into())),
         });
+        (dir, server)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_window_that_never_reads_is_disconnected() {
+        let (_dir, server) = test_server();
+        let (stream, _stuck) = UnixStream::pair().unwrap();
+        stream.writable().await.unwrap();
+        while stream.try_write(&[0; 65536]).is_ok() {}
+        let shared = server.shared.clone();
+        let task = tokio::spawn(shared.clone().serve(stream));
+        tokio::task::yield_now().await;
+        assert_eq!(lock(&shared.windows).len(), 1);
+        shared.tell_all(ExtUiCommand::Refresh).unwrap();
+        tokio::time::timeout(Duration::from_secs(20), task)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(lock(&shared.windows).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_full_window_queue_refuses_only_the_next_script_message() {
+        let (_dir, server) = test_server();
         let (send, mut lines) = mpsc::channel(WINDOW_QUEUE);
         lock(&server.shared.windows).insert(
-            1,
+            0,
             Window {
+                revoked: Arc::default(),
+                refresh: Arc::default(),
                 send,
                 note: None,
                 state: Value::Null,
                 refused: vec![],
             },
         );
-        let host = server.shared.host(Some(1));
+        let host = server.shared.host(Some(0));
         for _ in 0..WINDOW_QUEUE {
             host.ui_notice(1, "first".into()).await.unwrap();
         }
+        server.shared.tell_all(ExtUiCommand::Refresh).unwrap();
+        let refresh = lock(&server.shared.windows)[&0].refresh.clone();
+        tokio::time::timeout(Duration::from_secs(1), refresh.notified())
+            .await
+            .unwrap();
+        let revoked = lock(&server.shared.windows)[&0].revoked.clone();
+        let (stream, caller) = UnixStream::pair().unwrap();
+        server.serve(stream);
+        let (_, mut write) = caller.into_split();
+        write_line(
+            &mut write,
+            &mut Vec::new(),
+            &ToScript::Trust { revoked: true },
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), revoked.notified())
+            .await
+            .unwrap();
         let why = host.ui_notice(1, "next".into()).await.unwrap_err();
         assert!(why.to_string().contains("full"));
         assert_eq!(

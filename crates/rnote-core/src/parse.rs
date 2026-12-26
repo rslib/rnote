@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 use comrak::nodes::{AstNode, NodeValue, Sourcepos};
@@ -327,69 +327,182 @@ pub(crate) fn load_yaml(body: &str) -> Result<Vec<Yaml<'_>>, &'static str> {
     if body.len() > 256 * 1024 {
         return Err("Cannot read properties. Front matter exceeds 256 KB.");
     }
-    // Saphyr recurses before it hands the document to the loader.
-    let mut columns = Vec::new();
+    // Saphyr's public loader descends into collections before it returns any nodes.
+    let mut columns: Vec<(usize, bool)> = Vec::new();
     let mut flow = 0usize;
-    for line in body.split(['\r', '\n']) {
-        let mut rest = line.trim_start_matches([' ', '\t', '\u{feff}']);
-        if rest.is_empty() || rest.starts_with('#') {
-            continue;
-        }
-        if let Some(doc) = rest.strip_prefix("---") {
-            rest = doc.trim_start();
-        }
-        let indent = line.len() - rest.len();
-        while columns.last().is_some_and(|&col| col >= indent) {
-            columns.pop();
-        }
-        while let Some(next) = rest.strip_prefix(['-', '?', ':'])
-            && (next.is_empty() || next.starts_with([' ', '\t']))
-        {
-            columns.push(line.len() - rest.len());
-            if columns.len() > 64 {
-                return Err(DEPTH);
-            }
-            rest = next.trim_start_matches([' ', '\t']);
-        }
-        if rest.contains(':') {
-            columns.push(line.len() - rest.len());
-        }
-        if columns.len() > 64 {
-            return Err(DEPTH);
-        }
-        let mut quoted = None;
-        let mut bytes = rest.bytes();
-        while let Some(b) = bytes.next() {
-            if let Some(quote) = quoted {
-                if b == quote {
-                    quoted = None;
-                } else if quote == b'"' && b == b'\\' {
-                    bytes.next();
-                }
-                continue;
-            }
-            match b {
-                b'"' | b'\'' => quoted = Some(b),
-                b'[' | b'{' => flow += 1,
-                b']' | b'}' => flow = flow.saturating_sub(1),
-                _ => continue,
-            }
-            if flow > 64 {
-                return Err(DEPTH);
+    let mut quoted = None;
+    let mut block = None;
+    let mut anchors = HashMap::new();
+    struct Anchor<'a> {
+        name: &'a str,
+        base: usize,
+        flow: usize,
+        start: usize,
+        before: usize,
+        depth: usize,
+        peak: usize,
+    }
+    impl<'a> Anchor<'a> {
+        fn finish(
+            open: &mut Vec<Self>,
+            anchors: &mut HashMap<&'a str, (usize, usize)>,
+            at: usize,
+            copied: usize,
+        ) {
+            let a = open.pop().unwrap();
+            anchors.insert(a.name, (at - a.start + copied - a.before, a.peak - a.depth));
+            if let Some(parent) = open.last_mut() {
+                parent.peak = parent.peak.max(a.peak);
             }
         }
     }
-    // A single anchor cannot contain itself. With several, each alias can double the result.
-    let anchors = body.matches('&').count();
-    if anchors > 0 {
-        let aliases = body.matches('*').count();
-        let copies = if anchors == 1 {
-            1 + aliases
-        } else {
-            1usize.checked_shl(aliases as u32).unwrap_or(usize::MAX)
-        };
-        if aliases > 0 && body.len().saturating_mul(copies) > 1024 * 1024 {
-            return Err("Cannot read properties. YAML alias expansion can exceed 1 MB.");
+    let mut open: Vec<Anchor> = Vec::new();
+    let mut count = 0;
+    let mut copied = 0;
+    let mut offset = 0;
+    for line in body.split(['\r', '\n']) {
+        let start = offset;
+        offset += line.len() + 1;
+        let rest = line.trim_start_matches([' ', '\t', '\u{feff}']);
+        let indent = line.len() - rest.len();
+        if rest.is_empty() || block.is_some_and(|base| indent > base) {
+            continue;
+        }
+        block = None;
+        if quoted.is_none() && rest.starts_with('#') {
+            continue;
+        }
+        let mut key = indent;
+        let mut token = true;
+        if quoted.is_none() && flow == 0 {
+            let dash = rest
+                .strip_prefix('-')
+                .is_some_and(|s| s.is_empty() || s.starts_with([' ', '\t']));
+            while let Some(&(col, seq)) = columns.last() {
+                if col < indent || (col == indent && !seq && dash) {
+                    break;
+                }
+                columns.pop();
+            }
+            while let Some(a) = open.last() {
+                if indent > a.base
+                    || (indent == a.base
+                        && dash
+                        && a.depth == columns.len()
+                        && columns.last() == Some(&(a.base, false)))
+                {
+                    break;
+                }
+                Anchor::finish(&mut open, &mut anchors, start, copied);
+            }
+        }
+        let mut chars = line
+            .char_indices()
+            .skip_while(|(i, _)| *i < indent)
+            .peekable();
+        while let Some((i, c)) = chars.next() {
+            if let Some(q) = quoted {
+                if c == q {
+                    if q == '\'' && chars.next_if(|&(_, next)| next == q).is_some() {
+                        continue;
+                    }
+                    quoted = None;
+                    token = false;
+                } else if q == '"' && c == '\\' {
+                    chars.next();
+                }
+                continue;
+            }
+            let after = &line[i + c.len_utf8()..];
+            let separated = after.is_empty() || after.starts_with([' ', '\t']);
+            match c {
+                ' ' | '\t' => continue,
+                '#' if i == 0 || line[..i].ends_with([' ', '\t']) => break,
+                '"' | '\'' if token => quoted = Some(c),
+                '|' | '>' if token && flow == 0 => {
+                    block = Some(columns.last().map_or(indent, |&(col, _)| col));
+                    break;
+                }
+                '-' if i == indent && (rest == "---" || rest.starts_with("--- ")) => {
+                    chars.next();
+                    chars.next();
+                }
+                '-' | '?' | ':' if token && separated && flow == 0 => {
+                    columns.push((i, c == '-'));
+                    key = i + 1 + after.len() - after.trim_start_matches([' ', '\t']).len();
+                }
+                ':' if separated || flow > 0 && after.starts_with(['[', '{', '"', '\'']) => {
+                    if flow == 0 && columns.last().is_none_or(|&(col, _)| col < key) {
+                        columns.push((key, false));
+                    }
+                    token = true;
+                }
+                '[' | '{' if token || flow > 0 => {
+                    flow += 1;
+                    token = true;
+                }
+                ',' | ']' | '}' if flow > 0 => {
+                    while let Some(a) = open.last() {
+                        if a.flow < flow {
+                            break;
+                        }
+                        Anchor::finish(&mut open, &mut anchors, start + i, copied);
+                    }
+                    if c != ',' {
+                        flow -= 1;
+                    }
+                    token = c == ',';
+                }
+                '!' | '&' | '*' if token => {
+                    let end = after
+                        .find([' ', '\t', ',', '[', ']', '{', '}'])
+                        .unwrap_or(after.len());
+                    let name = &after[..end];
+                    while chars.next_if(|&(j, _)| j < i + 1 + end).is_some() {}
+                    if c == '&' && !name.is_empty() {
+                        count += 1;
+                        if count * body.len() > 16 * 1024 * 1024 {
+                            return Err("Cannot read properties. Use fewer YAML anchors.");
+                        }
+                        let base = columns.last().map_or(indent, |&(col, _)| col);
+                        let depth = columns.len() + flow;
+                        open.push(Anchor {
+                            name,
+                            base,
+                            flow,
+                            start: start + i,
+                            before: copied,
+                            depth,
+                            peak: depth,
+                        });
+                    } else if c == '*' {
+                        if let Some(&(size, height)) = anchors.get(name) {
+                            let depth = columns.len() + flow + height;
+                            if depth > 64 {
+                                return Err(DEPTH);
+                            }
+                            if let Some(a) = open.last_mut() {
+                                a.peak = a.peak.max(depth);
+                            }
+                            copied += size;
+                            if copied > 1024 * 1024 {
+                                return Err(
+                                    "Cannot read properties. A YAML alias copies too much text. Use fewer repeated values.",
+                                );
+                            }
+                        }
+                        token = false;
+                    }
+                }
+                _ => token = false,
+            }
+            let depth = columns.len() + flow;
+            if depth > 64 {
+                return Err(DEPTH);
+            }
+            if let Some(a) = open.last_mut() {
+                a.peak = a.peak.max(depth);
+            }
         }
     }
     let docs = Yaml::load_from_str(body).map_err(|_| INVALID_YAML)?;

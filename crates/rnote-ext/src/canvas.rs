@@ -68,7 +68,7 @@ impl CanvasRuntime {
     pub fn start(
         host: Arc<dyn ExtHost>,
         files: Option<Arc<ModuleFiles>>,
-        events: mpsc::UnboundedSender<CanvasEvent>,
+        events: mpsc::Sender<CanvasEvent>,
     ) -> Result<Self, ExtError> {
         let (send, commands) = mpsc::unbounded_channel();
         let tokio = tokio::runtime::Builder::new_current_thread()
@@ -143,7 +143,7 @@ struct Block {
 struct Worker {
     host: Arc<dyn ExtHost>,
     files: Option<Arc<ModuleFiles>>,
-    events: mpsc::UnboundedSender<CanvasEvent>,
+    events: mpsc::Sender<CanvasEvent>,
     blocks: BTreeMap<u64, Block>,
     engine: Option<Engine>,
 }
@@ -178,7 +178,7 @@ impl Worker {
     }
 
     fn send(&self, event: CanvasEvent) {
-        let _ = self.events.send(event);
+        send_event(&self.events, event);
     }
 
     async fn on_command(&mut self, command: Command) {
@@ -753,10 +753,32 @@ impl Engine {
     }
 }
 
+// Only the canvas thread waits here. Its receiver runs on the server's runtime.
+fn send_event(events: &mpsc::Sender<CanvasEvent>, event: CanvasEvent) {
+    let Err(mpsc::error::TrySendError::Full(event)) = events.try_send(event) else {
+        return;
+    };
+    struct Resume(std::thread::Thread);
+    impl Wake for Resume {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(Arc::new(Resume(std::thread::current())));
+    let mut send = std::pin::pin!(events.send(event));
+    while send
+        .as_mut()
+        .poll(&mut Context::from_waker(&waker))
+        .is_pending()
+    {
+        std::thread::park();
+    }
+}
+
 fn install_canvas<'js>(
     ctx: &Ctx<'js>,
     watch: Arc<Watch>,
-    events: mpsc::UnboundedSender<CanvasEvent>,
+    events: mpsc::Sender<CanvasEvent>,
 ) -> rquickjs::Result<()> {
     let native = Object::new(ctx.clone())?;
     native.set("maxMarks", MAX_PLOT_MARKS)?;
@@ -770,7 +792,7 @@ fn install_canvas<'js>(
     let send = events.clone();
     let on_quiet = move |block: f64| {
         let block = block as u64;
-        let _ = send.send(CanvasEvent::Quiet { block });
+        send_event(&send, CanvasEvent::Quiet { block });
     };
     native.set("quiet", Function::new(ctx.clone(), on_quiet)?)?;
     let send = events.clone();
@@ -779,7 +801,7 @@ fn install_canvas<'js>(
         if watch.fault() == Fault::None {
             let block = block as u64;
             let message = locate(&message, &stack, block);
-            let _ = send.send(CanvasEvent::Error { block, message });
+            send_event(&send, CanvasEvent::Error { block, message });
         }
     };
     native.set("error", Function::new(ctx.clone(), on_error)?)?;
@@ -788,11 +810,14 @@ fn install_canvas<'js>(
             ReadError::Js(e) => e,
             ReadError::Plot(text) => Exception::throw_type(&ctx, &text),
         })?;
-        let _ = events.send(CanvasEvent::Plot {
-            block: block as u64,
-            seq,
-            plot,
-        });
+        send_event(
+            &events,
+            CanvasEvent::Plot {
+                block: block as u64,
+                seq,
+                plot,
+            },
+        );
         Ok::<_, rquickjs::Error>(())
     };
     native.set("plot", Function::new(ctx.clone(), on_plot)?)?;
@@ -809,26 +834,12 @@ pub(crate) fn make_tree<'js>(
     if values.len() > MAX_PLOT_NUMBERS {
         return Err(Exception::throw_range(&ctx, "the tree has too many values"));
     }
-    // Tree stores the full path of every parent as well as the leaf.
-    let sign = if paths.iter().any(|p| p.contains(';')) {
-        ';'
-    } else {
-        '/'
-    };
-    let mut bytes = 0;
-    for path in &paths {
-        for end in path.match_indices(sign).map(|(i, _)| i).chain([path.len()]) {
-            bytes += end + size_of::<rnote_core::plot::TreeBox>();
-            if bytes > MAX_PLOT_BYTES {
-                return Err(Exception::throw_range(&ctx, "the tree has too much text"));
-            }
-        }
-    }
     let values = values
         .iter::<f64>()
         .take(paths.len())
         .collect::<rquickjs::Result<Vec<_>>>()?;
-    let tree = Tree::new(paths.iter().map(String::as_str).zip(values));
+    let tree = Tree::try_new(paths.iter().map(String::as_str).zip(values), MAX_PLOT_BYTES)
+        .ok_or_else(|| Exception::throw_range(&ctx, "the tree has too much text"))?;
     Function::new(ctx, move |ctx: Ctx<'js>, from: f64, to: f64| {
         let boxes = Array::new(ctx.clone())?;
         for (i, b) in tree.boxes([from, to]).enumerate() {

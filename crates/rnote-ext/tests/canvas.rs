@@ -9,16 +9,16 @@ use rnote_core::plot::{Column, Form, MarkKind, Paint, Plot, PlotLook, Scene, lay
 use rnote_ext::{
     CanvasEvent, CanvasRuntime, DrawAsk, ExtRuntime, ModuleFiles, ModuleSource, NoopHost, PlotSpot,
 };
-use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
+use tokio::sync::mpsc::{Receiver, channel};
 
 struct Canvas {
     rt: CanvasRuntime,
-    events: UnboundedReceiver<CanvasEvent>,
+    events: Receiver<CanvasEvent>,
     host: Arc<MockHost>,
 }
 
 fn canvas(lib: &[(&str, &str)]) -> Canvas {
-    let (send, events) = unbounded_channel();
+    let (send, events) = channel(64);
     let host = Arc::new(MockHost::default());
     let files = (!lib.is_empty()).then(|| Arc::new(files(lib)));
     let rt = CanvasRuntime::start(host.clone(), files, send).unwrap();
@@ -87,6 +87,24 @@ const sales = [
   { month: "Feb", team: "B", sold: 5 },
 ];
 "#;
+
+#[tokio::test]
+async fn a_full_canvas_channel_keeps_the_next_error_until_the_window_reads() {
+    let (send, mut events) = channel(1);
+    send.try_send(CanvasEvent::Quiet { block: 0 }).unwrap();
+    let rt = CanvasRuntime::start(Arc::new(MockHost::default()), None, send).unwrap();
+    for block in 1..=3 {
+        rt.run(block, "a".repeat(257 * 1024));
+    }
+    drop(rt);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        assert_eq!(events.recv().await, Some(CanvasEvent::Quiet { block: 0 }));
+        for expected in 1..=3 {
+            assert!(matches!(events.recv().await, Some(CanvasEvent::Error { block, .. }) if block == expected));
+        }
+        assert_eq!(events.recv().await, None);
+    }).await.unwrap();
+}
 
 #[tokio::test]
 async fn a_block_sends_its_marks_as_columns() {
@@ -1139,6 +1157,22 @@ async fn shapes_that_go_around_the_checks_of_the_script_are_an_error() {
         assert!(c.rt.draw(ask(seq, &scene)).await.is_none(), "{numbers}");
         assert_eq!(c.error().await, "draw gave wrong shapes", "{numbers}");
     }
+}
+
+#[tokio::test]
+async fn a_flame_graph_counts_shared_frames_only_once() {
+    let mut c = canvas(&[]);
+    c.rt.run(
+        1,
+        "const rows = Array(20000).fill({path:'main;loop;process;read;buffer;copy',n:1});
+        const all = partition(rows, {path:'path', value:'n'});
+        canvas.plot(rect(all, {text:'name',fill:'depth'}));"
+            .into(),
+    );
+    assert_eq!(
+        names(&c.plot().await.1.marks[0].text).last().unwrap(),
+        "copy"
+    );
 }
 
 #[tokio::test]

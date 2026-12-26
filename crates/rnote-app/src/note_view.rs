@@ -377,7 +377,8 @@ pub fn head(
                     PropsHead::Error(reason) => Some(
                         div()
                             .mb(px(TITLE_GAP))
-                            .text_color(fill(p.text))
+                            .text_size(px(p.sizes.small()))
+                            .text_color(fill(p.muted))
                             .child(*reason)
                             .into_any_element(),
                     ),

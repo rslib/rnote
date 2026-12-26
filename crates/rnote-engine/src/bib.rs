@@ -59,13 +59,15 @@ fn parse(text: &str) -> BibFile {
     let mut keys = HashMap::new();
     let mut refs = Vec::new();
     let mut standalone = Vec::new();
-    let mut remaining = MAX_EXPANSION;
+    let mut remaining = BIB_MAX as usize;
+    let mut aliases = Vec::new();
     let (mut line, mut at) = (1, 0);
     raw.entries.retain_mut(|entry| {
         line += text[at..entry.span.start].matches('\n').count();
         at = entry.span.start;
         let key = entry.v.key.v;
-        let mut budget = remaining;
+        let limit = remaining.min(MAX_EXPANSION);
+        let mut budget = limit;
         let checked = check_entry(entry, &strings, &mut budget);
         let paper = match checked {
             Ok(paper) => paper,
@@ -79,28 +81,52 @@ fn parse(text: &str) -> BibFile {
         if let Ok(key) = paper.get_as::<String>("\0crossref") {
             links.push(key);
         }
-        if keys.contains_key(key) || ids.iter().any(|id| keys.contains_key(id)) {
+        if keys.contains_key(key) {
             out.problems
                 .push((line, format!("{key} is in the file twice")));
             return false;
         }
-        let bytes = entry.span.len() + (remaining - budget);
-        remaining = budget;
+        let bytes = entry.span.len() + (limit - budget);
+        remaining -= limit - budget;
         keys.insert(key.to_string(), refs.len());
-        for id in ids {
-            keys.insert(id, refs.len());
-        }
+        aliases.push(ids);
         standalone.push((line, entry_of(&paper)));
         refs.push((bytes, links));
         true
     });
-    let mut costs = vec![None; refs.len()];
+    // Never let an alternate name replace a key in biblatex's lookup table.
+    let mut replacements = HashMap::new();
+    for (i, mut ids) in aliases.into_iter().enumerate() {
+        if ids.iter().any(|id| keys.contains_key(id)) {
+            ids.retain(|id| !keys.contains_key(id) && !id.contains(',') && id.trim() == id);
+            let text = biblatex::Chunk::Normal(ids.join(",")).to_biblatex_string(false);
+            replacements.insert(i, text);
+        }
+        for id in ids {
+            keys.insert(id, i);
+        }
+    }
+    for (i, text) in &replacements {
+        raw.entries[*i].v.fields.retain_mut(|pair| {
+            if pair.key.v.eq_ignore_ascii_case("ids") {
+                if text.is_empty() {
+                    return false;
+                }
+                pair.value.v = vec![Spanned::new(
+                    RawChunk::Normal(text),
+                    pair.value.span.clone(),
+                )];
+            }
+            true
+        });
+    }
     let mut papers = standalone.into_iter().enumerate();
     let mut has_links = false;
     let mut inherited = BIB_MAX as usize;
     raw.entries.retain(|entry| {
         let (i, (line, paper)) = papers.next().unwrap();
-        if let Some((bytes, _)) = link_cost(i, &keys, &refs, &mut costs, 0)
+        let mut visits = 4096;
+        if let Some(bytes) = link_cost(i, &keys, &refs, &mut visits, 0)
             && let Some(left) = inherited.checked_sub(bytes)
         {
             inherited = left;
@@ -110,7 +136,7 @@ fn parse(text: &str) -> BibFile {
             let key = entry.v.key.v;
             out.problems.push((
                 line,
-                format!("{key}: crossref or xdata loop, depth over 32 or too much shared text"),
+                format!("{key}: Check for circular links or shorten the list of shared fields."),
             ));
             return false;
         }
@@ -119,9 +145,11 @@ fn parse(text: &str) -> BibFile {
     if has_links {
         match Bibliography::from_raw(raw) {
             Ok(bib) => out.entries = bib.iter().map(entry_of).collect(),
-            Err(err) => out
-                .problems
-                .push((0, format!("Cannot inherit shared fields. {}", err.kind))),
+            Err(_) => out.problems.push((
+                0,
+                "Papers loaded without shared fields. Check the dates and links between entries."
+                    .into(),
+            )),
         }
     }
     out.problems.sort_by_key(|p| p.0);
@@ -207,10 +235,39 @@ fn check_entry<'a>(
             let mut chunks = Vec::new();
             if !expand(&pair.value.v, strings, 0, budget, &mut chunks) {
                 return Err(
-                    "@string loop or expansion beyond 32 levels, 4096 parts or 1 MB".into(),
+                    "Check for circular @string references or shorten the repeated text.".into(),
                 );
             }
             pair.value.v = chunks;
+        }
+        let mut parts = pair.value.v.len();
+        for chunk in &pair.value.v {
+            let RawChunk::Normal(text) = chunk.v else {
+                continue;
+            };
+            let mut depth = 0usize;
+            let mut bytes = text.bytes();
+            while let Some(byte) = bytes.next() {
+                match byte {
+                    b'\\' => {
+                        bytes.next();
+                        continue;
+                    }
+                    b'{' => {
+                        depth += 1;
+                        if depth > 64 {
+                            return Err("Use at most 64 levels of braces in a field.".into());
+                        }
+                    }
+                    b'}' => depth = depth.saturating_sub(1),
+                    b'$' => (),
+                    _ => continue,
+                }
+                parts += 1;
+                if parts > MAX_PARTS {
+                    return Err("Use fewer braces or math symbols in this field.".into());
+                }
+            }
         }
     }
     // Decode the exact keys as biblatex does, without following them yet.
@@ -237,29 +294,23 @@ fn link_cost(
     i: usize,
     keys: &HashMap<String, usize>,
     refs: &[(usize, Vec<String>)],
-    costs: &mut [Option<(usize, usize)>],
+    visits: &mut usize,
     depth: usize,
-) -> Option<(usize, usize)> {
+) -> Option<usize> {
     if depth > MAX_LINKS {
         return None;
     }
-    if let Some((bytes, height)) = costs[i] {
-        return (height + depth <= MAX_LINKS).then_some((bytes, height));
-    }
+    *visits = visits.checked_sub(1)?;
     let mut bytes = 0;
-    let mut height = 0;
     for name in &refs[i].1 {
         if let Some(&j) = keys.get(name) {
-            let (size, levels) = link_cost(j, keys, refs, costs, depth + 1)?;
-            bytes += size + refs[j].0;
+            bytes += link_cost(j, keys, refs, visits, depth + 1)? + refs[j].0;
             if bytes > MAX_EXPANSION {
                 return None;
             }
-            height = height.max(levels + 1);
         }
     }
-    costs[i] = Some((bytes, height));
-    costs[i]
+    Some(bytes)
 }
 
 struct Chunk<'a> {
@@ -551,12 +602,77 @@ mod tests {
     }
 
     #[test]
+    fn latex_depth_stops_at_64_but_escaped_braces_are_text() {
+        for depth in [65, 10000] {
+            let b = parse(&format!(
+                "@book{{bad,title={{{}x{}}}}}\n@book{{ok,title=\"{}{}\"}}",
+                "\\a{".repeat(depth),
+                "}".repeat(depth),
+                "\\{".repeat(100),
+                "\\}".repeat(100)
+            ));
+            assert_eq!(keys(&b), ["ok"]);
+            assert!(b.problems[0].1.contains("64"));
+        }
+    }
+
+    #[test]
+    fn a_field_limits_groups_and_math_but_keeps_normal_abstracts() {
+        for mark in ["{a}", "$x$"] {
+            let b = parse(&format!(
+                "@book{{bad,title={{{}}}}}\n@book{{ok,title={{{}}}}}",
+                mark.repeat(2500),
+                mark.repeat(500)
+            ));
+            assert_eq!(keys(&b), ["ok"]);
+        }
+    }
+
+    #[test]
+    fn a_large_export_can_use_the_same_venue_for_each_entry() {
+        let mut file = format!(
+            "@string{{venue = {{{}}}}}\n",
+            "Annual Conference on Data Science ".repeat(3)
+        );
+        for i in 0..11000 {
+            file.push_str(&format!("@article{{paper{i},journal=venue}}\n"));
+        }
+        let b = parse(&file);
+        assert_eq!(b.entries.len(), 11000);
+        assert!(b.problems.is_empty());
+    }
+
+    #[test]
+    fn repeated_xdata_links_count_each_visit() {
+        let mut file = String::from("@xdata{x0,year={1994}}\n");
+        for i in 1..=15 {
+            let j = i - 1;
+            file.push_str(&format!("@xdata{{x{i},xdata={{x{j},x{j}}}}}\n"));
+        }
+        let b = parse(&file);
+        assert!(keys(&b).contains(&"x1"));
+        assert!(!keys(&b).contains(&"x13"));
+    }
+
+    #[test]
+    fn a_real_key_wins_over_an_alternate_id() {
+        let b = parse(
+            "@book{a,ids={b,old},year=1997} @book{b,ids={a,old},year=1998} @book{c,crossref={b}} @book{d,crossref={old}}",
+        );
+        assert_eq!(keys(&b), ["a", "b", "c", "d"]);
+        assert!(b.problems.is_empty());
+        assert_eq!(b.entries[2].paper.year, "1998");
+        assert_eq!(b.entries[3].paper.year, "1997");
+    }
+
+    #[test]
     fn a_bad_inherited_date_keeps_the_other_papers() {
         let b = parse(
             "@book{parent, year={invalid}}\n@book{child, crossref={parent}}\n@book{ok, title={Good}}",
         );
         assert!(keys(&b).contains(&"ok"));
         assert!(!b.problems.is_empty());
+        assert!(b.problems[0].1.contains("Check"), "{:?}", b.problems);
     }
 
     #[test]

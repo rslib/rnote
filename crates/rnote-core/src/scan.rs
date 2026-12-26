@@ -97,8 +97,7 @@ struct CodeSpans {
 }
 
 impl CodeSpans {
-    /// The end of a code span whose opening run of `run` backticks ends at `from`.
-    /// A span may cross line ends but not a blank line, which ends the paragraph.
+    /// A code span can cross a line end but stops at a blank line.
     fn close(&mut self, b: &[u8], from: usize, run: usize) -> Option<usize> {
         if from <= self.scanned {
             let ends = self.ends.get_mut(&run)?;
@@ -181,8 +180,7 @@ pub fn split_alias(inner: &str) -> Option<(&str, &str)> {
 mod tests {
     use super::*;
 
-    /// The end of a code span whose opening run of `run` backticks ends at `from`.
-    /// A span may cross line ends but not a blank line, which ends the paragraph.
+    /// A code span can cross a line end but stops at a blank line.
     fn close_code_span(b: &[u8], from: usize, run: usize) -> Option<usize> {
         let mut j = from;
         while j < b.len() {
@@ -300,6 +298,18 @@ mod tests {
             alias,
             embed,
         })
+    }
+
+    #[test]
+    fn two_megabytes_of_unclosed_backticks_finish_in_seconds() {
+        let mut text = String::new();
+        for n in 1..=2048 {
+            text.push_str(&"\x60".repeat(n));
+            text.push(' ');
+        }
+        let start = std::time::Instant::now();
+        assert_eq!(inline_links(&text, &[]), (vec![], vec![]));
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

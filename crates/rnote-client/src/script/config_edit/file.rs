@@ -738,6 +738,7 @@ impl<'a> File<'a> {
     fn read_props(&self, open: usize, depth: usize) -> Option<Vec<Prop>> {
         let close = self.pair[open];
         let mut props: Vec<Prop> = Vec::new();
+        let mut names = HashSet::new();
         let mut i = open + 1;
         while i < close {
             let key = match self.kind(i)? {
@@ -746,7 +747,7 @@ impl<'a> File<'a> {
                 _ => return None,
             };
             // A dot would make two paths the same, and `__proto__` is no field.
-            if key == "__proto__" || key.contains('.') || props.iter().any(|p| p.key == key) {
+            if key == "__proto__" || key.contains('.') || !names.insert(key.clone()) {
                 return None;
             }
             let node = if self.is(i + 1, ":") && i + 2 < close && !self.is(i + 2, ",") {
@@ -821,13 +822,17 @@ impl<'a> File<'a> {
                 return Some((spec.first, why));
             }
         }
+        let mut checked = HashSet::new();
         for import in imports {
             let star = (import.first..import.last).find(|i| self.is(*i, "*"));
             let Some(all) = star.map(|star| self.text(star + 2)) else {
                 continue;
             };
-            for i in import.last..self.tokens.len() {
-                let is_use = self.is_word(i) && self.is(i, all) && !self.is(i - 1, ".");
+            if !checked.insert(all) {
+                continue;
+            }
+            for &i in self.words.get(all).into_iter().flatten() {
+                let is_use = i >= import.last && !self.is(i - 1, ".");
                 let elsewhere = matches!(self.text(i + 1), "." | "?.") && !self.is(i + 2, name);
                 if is_use && !elsewhere {
                     let why = format!(
@@ -948,22 +953,27 @@ impl<'a> File<'a> {
                 ));
             }
         }
+        let mut inside = open;
         for i in open + 1..close {
-            if !self.is_word(i) || !matches!(self.text(i), "return" | "throw") {
+            if i < inside || !self.is_word(i) || !matches!(self.text(i), "return" | "throw") {
                 continue;
             }
             let is_name = matches!(self.text(i - 1), "." | "?.") || self.is(i + 1, ":");
+            if is_name {
+                continue;
+            }
             let mut around = self.parent[i];
             while around != open && !self.is_function_brace(around) {
                 around = self.parent[around];
             }
-            if !is_name && around == open {
+            if around == open {
                 return refuse(format!(
                     "Line {} can end the config early with `{}`, so rnote cannot change this file.",
                     self.line(i),
                     self.text(i)
                 ));
             }
+            inside = self.pair[around];
         }
         Ok((open, close))
     }

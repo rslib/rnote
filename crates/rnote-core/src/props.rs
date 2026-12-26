@@ -443,7 +443,9 @@ fn first_line_comment(entry: &str) -> Option<&str> {
     // A `#` inside quotes leaves text before it that does not parse.
     line.match_indices([' ', '\t'])
         .map(|(i, _)| line.split_at(i + 1))
-        .find(|(before, rest)| rest.starts_with('#') && load_yaml(before).is_ok())
+        .filter(|(_, rest)| rest.starts_with('#'))
+        .take(64)
+        .find(|(before, _)| load_yaml(before).is_ok())
         .map(|(_, comment)| comment.trim_end())
 }
 
@@ -995,6 +997,117 @@ mod tests {
         assert!(set(block, &[("a", None), ("b", None)]).is_err());
         assert!(set("---\na: [\n---\nBody\n", &[("a", text("b"))]).is_err());
         assert!(set("Body\n", &[(" ", text("c"))]).is_err());
+    }
+
+    #[test]
+    fn punctuation_in_normal_yaml_is_not_a_repeated_value() {
+        let text = format!(
+            "---\nurl: https://example.org/?a=1&b=2\nname: \"A & B\"\ntitle: '***bold***'\nbody: |\n  {}\n# {}\n---\n",
+            "&a *a ".repeat(80),
+            "****".repeat(80)
+        );
+        assert_eq!(try_front_matter_tree(&text).unwrap().len(), 4);
+    }
+
+    #[test]
+    fn only_collections_count_as_yaml_levels() {
+        let text = format!(
+            "---\na: 'first\n  {}'\nb: [O'Reilly] # Book\nc: [O'Reilly] # {}\nd: \"- - - -\"\n---\n",
+            "[".repeat(80),
+            "[".repeat(90)
+        );
+        assert_eq!(try_front_matter_tree(&text).unwrap().len(), 4);
+        let text = format!("---\na: {}x{}\n---\n", "[".repeat(64), "]".repeat(64));
+        assert!(try_front_matter_tree(&text).unwrap_err().contains("64"));
+        let text = format!("---\na: [a', {}x{}]\n---\n", "[".repeat(64), "]".repeat(64));
+        assert!(try_front_matter_tree(&text).unwrap_err().contains("64"));
+        let list = (0..31)
+            .map(|n| format!("{}- key:\n", "  ".repeat(n)))
+            .collect::<String>();
+        assert!(try_front_matter_tree(&format!("---\na:\n{list}---\n")).is_ok());
+        let nested = (0..40)
+            .map(|n| format!("{}- a{n}:\n", "  ".repeat(n)))
+            .collect::<String>();
+        assert!(
+            try_front_matter_tree(&format!("---\na:\n{nested}---\n"))
+                .unwrap_err()
+                .contains("64")
+        );
+    }
+
+    #[test]
+    fn nesting_also_counts_levels_inside_an_alias() {
+        let mut body = String::from("---\na0: &x0 [data]\n");
+        for i in 1..300 {
+            body.push_str(&format!("a{i}: &x{i} [*x{}]\n", i - 1));
+        }
+        body.push_str("---\n");
+        assert!(try_front_matter_tree(&body).unwrap_err().contains("64"));
+    }
+
+    #[test]
+    fn an_anchor_on_a_list_item_ends_before_its_sibling() {
+        let text = format!(
+            "---\nitems:\n- &long {}\n{}---\n",
+            "x".repeat(80000),
+            "- *long\n".repeat(30)
+        );
+        assert!(matches!(try_front_matter_tree(&text),Err(why) if why.contains("alias")));
+    }
+
+    #[test]
+    fn inline_aliases_cannot_repeat_a_large_string() {
+        let text = format!(
+            "---\na: [&long {}, {}]\n---\n",
+            "x".repeat(80000),
+            "*long, ".repeat(30)
+        );
+        assert!(try_front_matter_tree(&text).unwrap_err().contains("alias"));
+        let text = format!(
+            "---\na: &long {}\nb: [{}]\n---\n",
+            "x".repeat(80000),
+            "{k: *long}, ".repeat(30)
+        );
+        assert!(try_front_matter_tree(&text).unwrap_err().contains("alias"));
+    }
+
+    #[test]
+    fn repeated_aliases_charge_the_text_they_copy() {
+        let mut body = String::from("---\na0: &x0 [data]\n");
+        for i in 1..40 {
+            let prev = i - 1;
+            body.push_str(&format!("a{i}: &x{i} [*x{prev}, *x{prev}]\n"));
+        }
+        body.push_str("---\n");
+        assert!(try_front_matter_tree(&body).unwrap_err().contains("alias"));
+        let text = format!(
+            "---\na: &a [one]\nb: &b [two]\nc: [{}]\nd: {}\n---\n",
+            "*a, *b,".repeat(500),
+            "x".repeat(80000)
+        );
+        assert!(try_front_matter_tree(&text).is_ok());
+    }
+
+    #[test]
+    fn unused_anchors_have_a_memory_limit() {
+        let body: String = (0..2000)
+            .map(|i| format!("key{i}: &anchor{i} text\n"))
+            .collect();
+        assert!(try_front_matter_tree(&format!("---\n{body}---\n")).is_err());
+    }
+
+    #[test]
+    fn a_block_or_comment_cannot_add_open_brackets_to_later_lines() {
+        for prefix in ["a: |\n  ", "a: >\n  ", "a: x # "] {
+            let text = format!("---\n{prefix}{}\nnext: [one]\n---\n", "[".repeat(80));
+            assert_eq!(try_front_matter_tree(&text).unwrap().len(), 2);
+        }
+    }
+
+    #[test]
+    fn comment_search_stops_after_64_candidates() {
+        let entry = format!("title: \"{}\" # last", " #".repeat(64));
+        assert_eq!(first_line_comment(&entry), None);
     }
 
     #[test]
