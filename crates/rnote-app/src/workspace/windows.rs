@@ -1475,15 +1475,17 @@ fn the_sidecar_body_stays_until_the_last_pdf_save_ends(cx: &mut TestAppContext) 
     vault.update(cx, |v, _| v.took_save(&side, "{}".into()));
     ws.update(cx, |w, cx| {
         w.open_note("file.pdf", cx);
-        w.pdf_saves.insert(side.clone(), None);
+        let save = super::pdfs::PdfSave::waiting(cx.entity_id());
+        w.pdf_saves.insert(side.clone(), save);
         w.close_tab(cx);
     });
     draw(win, cx);
     assert!(vault.read_with(cx, |v, _| v.notes.contains_key(&side)));
     ws.update(cx, |w, cx| {
         w.pdf_saves.remove(&side);
+        let save = super::pdfs::PdfSave::waiting(cx.entity_id());
         w.pdf_saves
-            .insert(rnote_pdf::sidecar_path("other.pdf"), None);
+            .insert(rnote_pdf::sidecar_path("other.pdf"), save);
         cx.notify();
     });
     draw(win, cx);

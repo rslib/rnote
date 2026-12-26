@@ -1,6 +1,6 @@
 //! PDF tabs and the highlights in their sidecar notes.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::{Rc, Weak};
@@ -52,6 +52,8 @@ pub(super) struct PdfSave {
     queued: Option<Sidecar>,
     reread: bool,
     held: Option<HeldPdf>,
+    /// The change record of the create, when the last write made the file.
+    made: Rc<Cell<Option<i64>>>,
 }
 
 enum HeldPdf {
@@ -60,6 +62,21 @@ enum HeldPdf {
 }
 
 impl PdfSave {
+    #[cfg(test)]
+    pub(super) fn waiting(owner: EntityId) -> Self {
+        Self {
+            owner,
+            write: 0,
+            moved: false,
+            disk: Sidecar::from_text(String::new()),
+            sent: Sidecar::from_text(String::new()),
+            queued: None,
+            reread: false,
+            held: None,
+            made: Rc::default(),
+        }
+    }
+
     fn latest(&self) -> &Sidecar {
         self.queued.as_ref().unwrap_or(&self.sent)
     }
@@ -163,17 +180,15 @@ fn waits_for_path(vault: &Vault, side: &str, written_here: bool) -> bool {
                 .is_file())
 }
 
-fn discard_create(vault: &Entity<Vault>, side: String, hash: String, cx: &mut App) {
+/// Rolls back the create `made` of `side` when its PDF is gone. The engine refuses it once the
+/// file has a later change.
+fn discard_create(vault: &Entity<Vault>, side: String, made: i64, cx: &mut App) -> Task<()> {
     let v = vault.read(cx);
     let root = std::path::Path::new(&v.path);
     if root.join(super::shown_path(&side).as_ref()).exists() || !root.join(&side).exists() {
-        return;
+        return Task::ready(());
     }
-    let remove = v.call::<serde_json::Value>(Op::Delete {
-        path: side.clone(),
-        base: Some(hash),
-        reason: None,
-    });
+    let remove = v.call::<serde_json::Value>(Op::Rollback { change: made });
     let vault = vault.clone();
     cx.spawn(async move |cx| {
         if let Err(e) = remove.await
@@ -182,7 +197,6 @@ fn discard_create(vault: &Entity<Vault>, side: String, hash: String, cx: &mut Ap
             vault.update(cx, |v, cx| v.fail(format!("Cannot remove {side}: {e}"), cx));
         }
     })
-    .detach();
 }
 
 impl Workspace {
@@ -231,10 +245,10 @@ impl Workspace {
             } else {
                 (save, format!("{pdf} was deleted"))
             };
-            if lost.disk.hash.is_none()
-                && let Some(HeldPdf::Reply(at, Ok(Save::Saved(hash)))) = lost.held
+            if let Some(HeldPdf::Reply(at, Ok(Save::Saved(_)))) = lost.held
+                && let Some(made) = lost.made.get()
             {
-                discard_create(&self.vault, at, hash, cx);
+                discard_create(&self.vault, at, made, cx).detach();
             }
             let msg = format!("{why}. Your highlight changes were not saved.");
             self.pdf_refusal = Some(msg.clone());
@@ -537,6 +551,7 @@ impl Workspace {
                 queued: None,
                 reread: false,
                 held: None,
+                made: Rc::default(),
             };
             if !self.write_sidecar(&pdf, side.clone(), save, cx) {
                 return;
@@ -560,6 +575,8 @@ impl Workspace {
             return true;
         }
         let content = save.sent.text.to_string();
+        save.made = Rc::default();
+        let made = save.made.clone();
         let reply = match &save.disk.hash {
             Some(base) => {
                 let write = vault.save(&side, content, base.to_string());
@@ -581,7 +598,10 @@ impl Workspace {
                 });
                 cx.spawn(async move |_, _| {
                     make.await
-                        .map(|w| w.hash.map_or(Save::Failed, Save::Saved))
+                        .map(|w| {
+                            made.set(w.record);
+                            w.hash.map_or(Save::Failed, Save::Saved)
+                        })
                         .map_err(|e| format!("cannot be created: {e}"))
                 })
             }
@@ -601,7 +621,7 @@ impl Workspace {
         let write = self.pdf_write;
         save.write = write;
         save.moved = false;
-        let create = save.disk.hash.is_none();
+        let made = save.made.clone();
         self.pdf_saves.insert(side.clone(), save);
         let vault = self.vault.clone();
         cx.spawn(async move |this, cx| {
@@ -621,8 +641,8 @@ impl Workspace {
                     w.sidecar_written(side, now, save, result, cx);
                 })
                 .ok();
-            } else if create && let Ok(Save::Saved(hash)) = result {
-                cx.update(|cx| discard_create(&vault, side, hash, cx));
+            } else if let (Ok(Save::Saved(_)), Some(made)) = (result, made.get()) {
+                cx.update(|cx| discard_create(&vault, side, made, cx).detach());
             }
         })
         .detach();
@@ -655,7 +675,7 @@ impl Workspace {
             return;
         };
         let path = side.clone();
-        let created = save.disk.hash.is_none();
+        let made = save.made.get();
         let reply = cx.spawn(async move |_, cx| {
             let failure = match rename {
                 Some(move_file) => move_file.await.err(),
@@ -666,9 +686,10 @@ impl Workspace {
             });
             let result = read.await;
             let landed = result.as_ref().is_ok_and(|n| n.hash == hash);
-            // An older file at the old path can be the only copy.
-            if old != path && (created || landed) {
-                cx.update(|cx| discard_create(&vault, old, hash.clone(), cx));
+            if old != path
+                && let Some(made) = made
+            {
+                cx.update(|cx| discard_create(&vault, old, made, cx).detach());
             }
             match result {
                 Ok(_) if landed => Ok(Save::Saved(hash)),
@@ -839,39 +860,23 @@ impl Workspace {
 
 #[cfg(test)]
 #[gpui_kit::test]
-fn a_guarded_cleanup_only_reports_a_real_delete_error(cx: &mut gpui_kit::TestAppContext) {
+fn a_cleanup_only_reports_a_real_rollback_error(cx: &mut gpui_kit::TestAppContext) {
     use super::wiring_tests::{dir_vault, fake_engine, wait};
 
-    for kind in ["not_found", "conflict", "io"] {
+    for kind in ["not_found", "conflict", "denied", "io"] {
         let d = dir_vault(&[], cx);
         fake_engine(&d, None, cx);
         let side = sidecar_path("doc.pdf");
         std::fs::write(d.root.join(&side), "ours").unwrap();
-        std::fs::write(d.root.join("delete-error"), kind).unwrap();
-        cx.update(|cx| discard_create(&d.vault, side.clone(), text_hash("ours"), cx));
-        wait(&d, cx, "the delete", |_| {
-            d.root.join("delete-reply").exists()
-        });
-        d.vault.update(cx, |v, cx| {
-            crate::vault::tests::sync(v);
-            v.load_note("delete-error", cx);
-        });
-        wait(&d, cx, "the next read", |cx| {
-            d.vault.read_with(cx, |v, _| {
-                matches!(v.notes.get("delete-error"), Some(NoteBody::Text(..)))
-            })
-        });
+        std::fs::write(d.root.join("rollback-error"), kind).unwrap();
+        let undo = cx.update(|cx| discard_create(&d.vault, side.clone(), 2, cx));
+        wait(&d, cx, "the rollback", |_| undo.is_ready());
+        assert!(d.root.join("rollback-reply").exists());
         assert_eq!(
             d.vault.read_with(cx, |v, _| v.error.is_some()),
-            kind == "io",
+            matches!(kind, "denied" | "io"),
             "{kind}"
         );
-        if kind == "conflict" {
-            assert_eq!(
-                std::fs::read_to_string(d.root.join(&side)).unwrap(),
-                "other"
-            );
-        }
     }
 }
 

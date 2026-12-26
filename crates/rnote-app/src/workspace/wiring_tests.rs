@@ -1886,17 +1886,7 @@ fn a_queued_pdf_edit_follows_a_move_before_or_after_the_reply(cx: &mut TestAppCo
         cx.update(|cx| add_highlight(&view, "hl-next", cx));
         std::fs::rename(d.root.join("doc.pdf"), d.root.join(next)).unwrap();
         if reply_first {
-            let marker = "barrier.md";
-            std::fs::write(d.root.join(marker), "ok").unwrap();
-            d.vault.update(cx, |v, cx| {
-                crate::vault::tests::sync(v);
-                v.load_note(marker, cx);
-            });
-            wait(&d, cx, "the old request", |cx| {
-                d.vault.read_with(cx, |v, _| {
-                    matches!(v.notes.get(marker), Some(NoteBody::Text(..)))
-                })
-            });
+            answered_so_far(&d, cx);
         }
         d.vault.update(cx, |v, cx| {
             v.on_change(
@@ -2009,16 +1999,7 @@ fn a_missing_pdf_leaves_the_queue_when_the_file_list_catches_up(cx: &mut TestApp
     std::fs::remove_file(d.root.join("doc.pdf")).unwrap();
     std::fs::remove_file(d.root.join(DOC_SIDE)).unwrap();
     cx.update(|cx| add_highlight(&view, "hl-first", cx));
-    std::fs::write(d.root.join("barrier.md"), "ok").unwrap();
-    d.vault.update(cx, |v, cx| {
-        crate::vault::tests::sync(v);
-        v.load_note("barrier.md", cx);
-    });
-    wait(&d, cx, "the reply", |cx| {
-        d.vault.read_with(cx, |v, _| {
-            matches!(v.notes.get("barrier.md"), Some(NoteBody::Text(..)))
-        })
-    });
+    answered_so_far(&d, cx);
     assert!(d.ws.read_with(cx, |w, cx| w.saving(cx)));
     d.vault.update(cx, |v, cx| {
         v.files = Arc::new(v.files.with_removed("doc.pdf").unwrap());
@@ -4600,18 +4581,31 @@ fn extension_var_and_attachments_dir_resolve_from_runtime(cx: &mut TestAppContex
 /// An engine that reads and writes the files of `root` and names `pdf` as the PDF of every
 /// paper. A read of a path with `raced` in it changes the file after it. Gives the count of
 /// the calls that it refused as unknown, such as `backlinks`.
+/// The record of the first create in a fake engine.
+const FIRST_CREATE: usize = 100;
+
+/// Waits until the engine answered each request sent so far.
+fn answered_so_far(d: &Dir, cx: &mut TestAppContext) {
+    let read = d.vault.update(cx, |v, _| {
+        crate::vault::tests::sync(v);
+        v.call::<serde_json::Value>(rnote_client::proto::Op::Read {
+            path: "none.md".into(),
+        })
+    });
+    let done = Rc::new(std::cell::Cell::new(false));
+    let end = done.clone();
+    cx.spawn(async move |_| {
+        read.await.unwrap_err();
+        end.set(true);
+    })
+    .detach();
+    wait(d, cx, "the replies", |_| done.get());
+    cx.run_until_parked();
+}
+
 pub(crate) fn fake_engine(
     d: &Dir,
     pdf: Option<PathBuf>,
-    cx: &mut TestAppContext,
-) -> Arc<AtomicUsize> {
-    serve_files(d, pdf, 0, cx)
-}
-
-fn serve_files(
-    d: &Dir,
-    pdf: Option<PathBuf>,
-    extra: usize,
     cx: &mut TestAppContext,
 ) -> Arc<AtomicUsize> {
     let refused = Arc::new(AtomicUsize::new(0));
@@ -4621,6 +4615,7 @@ fn serve_files(
     let sock = dir.join("s");
     let listener = std::os::unix::net::UnixListener::bind(&sock).unwrap();
     let root = d.root.clone();
+    let creates = Arc::new(std::sync::Mutex::new(Vec::<(String, String)>::new()));
     let serve = move |stream: std::os::unix::net::UnixStream| {
         let mut out = stream.try_clone().unwrap();
         for line in std::io::BufReader::new(stream).lines() {
@@ -4667,26 +4662,38 @@ fn serve_files(
                     std::fs::write(root.join("purged.json"), req["notes"].to_string()).unwrap();
                     Ok(json!({"kept": []}))
                 }
-                "delete" if root.join("delete-error").exists() => {
-                    let kind = std::fs::read_to_string(root.join("delete-error")).unwrap();
-                    if kind == "not_found" {
-                        std::fs::remove_file(&path).unwrap();
-                    } else if kind == "conflict" {
-                        std::fs::write(&path, "other").unwrap();
-                    }
-                    std::fs::write(root.join("delete-reply"), "").unwrap();
-                    fail(&kind)
-                }
+                "delete" if rnote_pdf::is_highlights_sidecar(&arg("path")) => fail("denied"),
                 "delete" if disk.as_ref().is_some_and(|t| text_hash(t) == arg("base")) => {
                     std::fs::rename(&path, root.join("test-moved")).unwrap();
-                    std::fs::write(root.join("removed"), "").unwrap();
                     Ok(json!({"record": 1}))
                 }
                 "rollback" if req["change"] == 1 => {
                     std::fs::rename(root.join("test-moved"), root.join("Diary.md.enc")).unwrap();
                     Ok(json!([2]))
                 }
-                "create" if disk.is_none() => written(arg("text")),
+                "rollback" if root.join("rollback-error").exists() => {
+                    let kind = std::fs::read_to_string(root.join("rollback-error")).unwrap();
+                    std::fs::write(root.join("rollback-reply"), "").unwrap();
+                    fail(&kind)
+                }
+                "rollback" => {
+                    let made = req["change"].as_u64().unwrap() as usize - FIRST_CREATE;
+                    let (path, hash) = creates.lock().unwrap()[made].clone();
+                    let path = root.join(path);
+                    if std::fs::read_to_string(&path).is_ok_and(|t| text_hash(&t) == hash) {
+                        std::fs::remove_file(&path).unwrap();
+                        std::fs::write(root.join("removed"), "").unwrap();
+                        Ok(json!([2]))
+                    } else {
+                        fail("conflict")
+                    }
+                }
+                "create" if disk.is_none() => written(arg("text")).map(|mut reply| {
+                    let mut creates = creates.lock().unwrap();
+                    reply["record"] = json!(FIRST_CREATE + creates.len());
+                    creates.push((arg("path"), text_hash(&arg("text"))));
+                    reply
+                }),
                 "write" if std::fs::remove_file(root.join("gone-once")).is_ok() => {
                     fail("not_found")
                 }
@@ -4742,10 +4749,9 @@ fn serve_files(
         }
     };
     std::thread::spawn(move || {
-        for _ in 0..=extra {
-            let (stream, _) = listener.accept().unwrap();
+        for stream in listener.incoming() {
             let serve = serve.clone();
-            std::thread::spawn(move || serve(stream));
+            std::thread::spawn(move || serve(stream.unwrap()));
         }
     });
     let engine = Arc::new(crate::engine::Engine::connected_to(&sock));
@@ -5835,7 +5841,7 @@ fn secret_typing_and_lock_send_only_armor_with_the_original_password(cx: &mut Te
 #[gpui_kit::test]
 fn trash_prompts_with_the_file_name_and_cancel_leaves_it_alone(cx: &mut TestAppContext) {
     let d = dir_vault(&[("sub/A.md", "one"), ("doc.pdf", "pdf")], cx);
-    serve_files(&d, None, 1, cx);
+    fake_engine(&d, None, cx);
     d.vault.update(cx, |v, _| crate::vault::tests::sync(v));
     std::fs::create_dir(d.root.join("sub")).unwrap();
     std::fs::write(d.root.join("sub/A.md"), "one").unwrap();
@@ -5902,7 +5908,7 @@ fn undo_delete_restores_a_secret_without_loading_a_snapshot_or_unlocking(cx: &mu
     let d = dir_vault(&[], cx);
     let armor = crate::secret::seal("private", &"password".into()).unwrap();
     std::fs::write(d.root.join("test-moved"), &armor).unwrap();
-    serve_files(&d, None, 1, cx);
+    fake_engine(&d, None, cx);
     let hash = text_hash(&armor);
     let mut gone = crate::vault::tests::change(1, "delete", path, None);
     gone.parent = Some(hash.clone());

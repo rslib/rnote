@@ -768,16 +768,17 @@ fn reopening_a_pdf_retries_a_failed_read_once_per_open(cx: &mut gpui_kit::TestAp
             draw(d.w, cx);
         }
         assert_eq!(d.vault.read_with(cx, |v, _| v.reads.last), first + attempt);
+        let read = d.vault.read_with(
+            cx,
+            |v, _| matches!(&v.notes[&side], NoteBody::Text(t, _) if t.as_ref() == text),
+        );
+        assert_eq!(read, attempt == 2);
         d.ws.update(cx, |w, cx| w.close_tab(cx));
         draw(d.w, cx);
         if attempt == 1 {
             std::fs::remove_file(d.root.join("offline")).unwrap();
         }
     }
-    assert!(d.vault.read_with(
-        cx,
-        |v, _| matches!(&v.notes[&side], NoteBody::Text(t, _) if t.as_ref() == text)
-    ));
 }
 
 #[gpui_kit::test]
