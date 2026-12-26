@@ -38,20 +38,7 @@ pub(super) fn apply_status(
     status: TaskStatus,
     today: &str,
 ) -> Result<Option<String>, String> {
-    let tree = rnote_core::parse_front_matter_tree(text);
-    if let Some((_, node)) = tree.iter().find(|(k, _)| k == "status")
-        && !matches!(node, PropNode::Scalar(_))
-    {
-        return Err(bad("status is not a scalar property"));
-    }
-    let next = rnote_core::set_front_matter_status(text, status, today)
-        .or_else(|| {
-            let key = [PropStep::Key("status".into())];
-            let node = PropNode::Scalar(PropScalar::Text(status.as_str().into()));
-            let with = rnote_core::set_prop_at(text, &key, node);
-            rnote_core::set_front_matter_status(&with, status, today)
-        })
-        .ok_or_else(|| bad("the front matter of this note cannot be edited"))?;
+    let next = rnote_core::set_front_matter_status(text, status, today).map_err(bad)?;
     if next == text {
         Ok(None)
     } else {
@@ -76,6 +63,11 @@ pub(super) fn edit_property(
     if key.trim().is_empty() {
         return Err(bad("key is empty"));
     }
+    if key.eq_ignore_ascii_case("status")
+        && let Some(st) = value.and_then(Value::as_str).and_then(TaskStatus::parse)
+    {
+        return apply_status(text, st, &local_today());
+    }
     let path = [PropStep::Key(key.to_string())];
     let tree = rnote_core::parse_front_matter_tree(text);
     let current = tree.iter().find(|(k, _)| k == key).map(|(_, n)| n);
@@ -83,18 +75,13 @@ pub(super) fn edit_property(
         if current.is_none() {
             return Ok(None);
         }
-        let new = rnote_core::remove_prop_at(text, &path);
+        let new = rnote_core::remove_prop_at(text, &path).map_err(bad)?;
         return if new == text {
             Err(bad("the property could not be removed"))
         } else {
             Ok(Some(new))
         };
     };
-    if key == "status"
-        && let Some(st) = value.as_str().and_then(TaskStatus::parse)
-    {
-        return apply_status(text, st, &local_today());
-    }
     let node = prop_node(value);
     if current == Some(&node) {
         return Ok(None);

@@ -109,7 +109,6 @@ pub fn set_props(text: &str, mut props: Vec<(String, Option<PropNode>)>) -> Resu
     let mut text = text.to_string();
     for (key, value) in props {
         let now = parse_front_matter_tree(&text);
-        let last = value.is_none() && now.len() == 1;
         let now = now.into_iter().find(|(k, _)| *k == key).map(|(_, v)| v);
         if now == value {
             continue;
@@ -117,16 +116,10 @@ pub fn set_props(text: &str, mut props: Vec<(String, Option<PropNode>)>) -> Resu
         let path = [PropStep::Key(key.clone())];
         let new = match value {
             Some(value) => set_prop_at(&text, &path, value),
-            None => remove_prop_at(&text, &path),
+            None => remove_prop_at(&text, &path)?,
         };
         if new == text {
             return Err(format!("the front matter cannot take \"{key}\""));
-        }
-        // The block goes with its last property, and the body must not become the new one.
-        if last && extract_front_matter(&new).is_some() {
-            return Err(format!(
-                "\"{key}\" is the last property, and the text below it would become front matter"
-            ));
         }
         text = new;
     }
@@ -134,18 +127,23 @@ pub fn set_props(text: &str, mut props: Vec<(String, Option<PropNode>)>) -> Resu
 }
 
 /// Removes the key or list item at `path`. Drops the `---` block when the
-/// root mapping becomes empty.
-pub fn remove_prop_at(text: &str, path: &[PropStep]) -> String {
+/// root mapping becomes empty unless that would hide part of the note.
+pub fn remove_prop_at(text: &str, path: &[PropStep]) -> Result<String, &'static str> {
     let Some(PropStep::Key(root_key)) = path.first() else {
-        return text.to_string();
+        return Ok(text.to_string());
     };
     let OpenFrontMatter::Editable(mut doc) = FrontMatterDoc::open(text) else {
-        return text.to_string();
+        return Ok(text.to_string());
     };
     if !remove_in_map(&mut doc.entries, path) {
-        return text.to_string();
+        return Ok(text.to_string());
     }
-    doc.render_spliced(root_key)
+    if doc.entries.is_empty() && extract_front_matter(doc.rest).is_some() {
+        return Err(
+            "Cannot remove the last property. The text below it would become front matter.",
+        );
+    }
+    Ok(doc.render_spliced(root_key))
 }
 
 /// Appends `item` to the [`PropNode::List`] at `path`.
@@ -469,7 +467,7 @@ fn top_level_entry_spans(body: &str) -> Vec<(String, std::ops::Range<usize>)> {
     spans
 }
 
-fn load_editable_map(body: &str) -> Option<Vec<(String, PropNode)>> {
+pub(crate) fn load_editable_map(body: &str) -> Option<Vec<(String, PropNode)>> {
     if body.trim().is_empty() {
         return Some(Vec::new());
     }
@@ -490,7 +488,7 @@ fn load_editable_map(body: &str) -> Option<Vec<(String, PropNode)>> {
     Some(yaml_to_prop_map(doc))
 }
 
-fn prepend_front_matter(text: &str, entries: &[(String, PropNode)]) -> String {
+pub(crate) fn prepend_front_matter(text: &str, entries: &[(String, PropNode)]) -> String {
     let has_bom = text.starts_with('\u{feff}');
     let s = text.strip_prefix('\u{feff}').unwrap_or(text);
     let nl = if s.contains("\r\n") { "\r\n" } else { "\n" };
@@ -1107,7 +1105,8 @@ Body
             )
         );
 
-        let rm_item = remove_prop_at(&pushed, &[PropStep::Key("tags".into()), PropStep::Index(0)]);
+        let rm_item =
+            remove_prop_at(&pushed, &[PropStep::Key("tags".into()), PropStep::Index(0)]).unwrap();
         assert_eq!(
             parse_front_matter_tree(&rm_item)[0],
             ("tags".into(), PropNode::List(vec![p_text("b")]))
@@ -1116,7 +1115,8 @@ Body
         let rm_nested = remove_prop_at(
             &rm_item,
             &[PropStep::Key("meta".into()), PropStep::Key("one".into())],
-        );
+        )
+        .unwrap();
         assert_eq!(
             parse_front_matter_tree(&rm_nested)[1],
             (
@@ -1125,8 +1125,8 @@ Body
             )
         );
 
-        let rm_meta = remove_prop_at(&rm_nested, &[PropStep::Key("meta".into())]);
-        let dropped = remove_prop_at(&rm_meta, &[PropStep::Key("tags".into())]);
+        let rm_meta = remove_prop_at(&rm_nested, &[PropStep::Key("meta".into())]).unwrap();
+        let dropped = remove_prop_at(&rm_meta, &[PropStep::Key("tags".into())]).unwrap();
         assert_eq!(dropped, "Body\n");
     }
 
@@ -1327,7 +1327,7 @@ Body
         );
 
         let one = "\u{feff}---\r\nstatus: todo\r\n---\r\nBody\r\n";
-        let dropped = remove_prop_at(one, &[PropStep::Key("status".into())]);
+        let dropped = remove_prop_at(one, &[PropStep::Key("status".into())]).unwrap();
         assert_eq!(dropped, "\u{feff}Body\r\n");
     }
 }

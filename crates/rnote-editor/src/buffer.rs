@@ -76,6 +76,18 @@ impl Buffer {
         &self.rope
     }
 
+    pub(crate) fn inside_crlf(&self, byte: usize) -> bool {
+        byte > 0 && self.rope.get_byte(byte) == Some(b'\n') && self.rope.byte(byte - 1) == b'\r'
+    }
+
+    /// Clamps a caret to the preceding boundary of a character or CRLF pair.
+    pub fn caret(&self, byte: usize) -> usize {
+        let at = self
+            .rope
+            .char_to_byte(self.rope.byte_to_char(byte.min(self.len())));
+        at - usize::from(self.inside_crlf(at))
+    }
+
     pub fn is_char_boundary(&self, byte: usize) -> bool {
         byte <= self.len() && self.rope.char_to_byte(self.rope.byte_to_char(byte)) == byte
     }

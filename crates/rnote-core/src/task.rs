@@ -215,32 +215,11 @@ pub struct TaskItem {
 /// Extracts all checkbox lines with an inline `(due YYYY-MM-DD)` or `(sched YYYY-MM-DD)`
 /// marker, skipping YAML front matter and fenced code blocks.
 pub fn parse_task_items(text: &str) -> Vec<TaskItem> {
-    let body = strip_front_matter(text);
-    let prefix_lines = text[..text.len() - body.len()]
-        .bytes()
-        .filter(|&b| b == b'\n')
-        .count();
     let mut out = Vec::new();
-    let mut fence: Option<(u8, usize)> = None;
-    for (idx, raw) in body.lines().enumerate() {
-        let line_no = prefix_lines + idx + 1;
-        let trimmed = raw.trim_start_matches([' ', '\t']);
-        if let Some((ch, len)) = fence {
-            let run = trimmed.bytes().take_while(|&b| b == ch).count();
-            if run >= len && trimmed[run..].trim().is_empty() {
-                fence = None;
-            }
-            continue;
-        }
-        if let Some(first) = trimmed.bytes().next()
-            && (first == b'`' || first == b'~')
-        {
-            let run = trimmed.bytes().take_while(|&b| b == first).count();
-            if run >= 3 && (first == b'~' || !trimmed[run..].contains('`')) {
-                fence = Some((first, run));
-                continue;
-            }
-        }
+    for (line_no, _, raw) in task_lines(text, usize::MAX) {
+        let trimmed = raw
+            .trim_end_matches(['\r', '\n'])
+            .trim_start_matches([' ', '\t']);
         let Some((done, rest)) = strip_checkbox(trimmed) else {
             continue;
         };
@@ -256,6 +235,42 @@ pub fn parse_task_items(text: &str) -> Vec<TaskItem> {
         }
     }
     out
+}
+
+fn task_lines(text: &str, through: usize) -> impl Iterator<Item = (usize, usize, &str)> {
+    let body = strip_front_matter(text);
+    let prefix_lines = text[..text.len() - body.len()]
+        .bytes()
+        .filter(|&b| b == b'\n')
+        .count();
+    let mut pos = text.len() - body.len();
+    let mut fence: Option<(u8, usize)> = None;
+    body.split_inclusive('\n')
+        .take(through.saturating_sub(prefix_lines))
+        .enumerate()
+        .filter_map(move |(idx, raw)| {
+            let start = pos;
+            pos += raw.len();
+            let line_no = prefix_lines + idx + 1;
+            let trimmed = raw.trim_start_matches([' ', '\t']);
+            if let Some((ch, len)) = fence {
+                let run = trimmed.bytes().take_while(|&b| b == ch).count();
+                if run >= len && trimmed[run..].trim().is_empty() {
+                    fence = None;
+                }
+                return None;
+            }
+            if let Some(first) = trimmed.bytes().next()
+                && (first == b'`' || first == b'~')
+            {
+                let run = trimmed.bytes().take_while(|&b| b == first).count();
+                if run >= 3 && (first == b'~' || !trimmed[run..].contains('`')) {
+                    fence = Some((first, run));
+                    return None;
+                }
+            }
+            Some((line_no, start, raw))
+        })
 }
 
 fn strip_checkbox(trimmed: &str) -> Option<(bool, &str)> {
@@ -332,7 +347,7 @@ pub(crate) fn split_yaml_comment(val: &str) -> (&str, &str) {
                 escaped = false;
                 continue;
             }
-            let doubled = first == b'\'' && trimmed[i..].starts_with("''");
+            let doubled = first == b'\'' && trimmed.as_bytes()[i..].starts_with(b"''");
             if doubled || (first == b'"' && b == b'\\') {
                 escaped = true;
             } else if b == first {
@@ -344,7 +359,7 @@ pub(crate) fn split_yaml_comment(val: &str) -> (&str, &str) {
     if let Some(idx) = trimmed.find(" #") {
         (trimmed[..idx].trim_end(), &trimmed[idx..])
     } else if trimmed.starts_with('#') {
-        ("", trimmed)
+        ("", val)
     } else {
         (trimmed, "")
     }
@@ -417,10 +432,6 @@ fn kv_parts<'a>(line: &'a str, key: &str) -> Option<(&'a str, &'a str, &'a str)>
     Some((raw_k, val, comment))
 }
 
-fn is_nested_continuation(next: &str) -> bool {
-    next.starts_with([' ', '\t']) || next == "-" || next.starts_with("- ")
-}
-
 /// Reads the current `TaskStatus` from a note's YAML front matter, if present and valid.
 pub fn front_matter_status(text: &str) -> Option<TaskStatus> {
     let props = crate::parse::parse_front_matter(text);
@@ -439,43 +450,48 @@ pub fn front_matter_status(text: &str) -> Option<TaskStatus> {
 /// with a valid `repeat` rule and at least one valid date (`scheduled`, `deadline`,
 /// or `due`), advances those dates and resets `status` to `todo`; otherwise stamps
 /// or removes `closed`. Preserves inline `# comments` and quoted keys.
-pub fn set_front_matter_status(text: &str, new_status: TaskStatus, today: &str) -> Option<String> {
-    let has_bom = text.starts_with('\u{feff}');
-    let s = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let first_end = s.find('\n')?;
-    if s[..first_end].trim_end_matches(['\r', ' ', '\t']) != "---" {
-        return None;
+pub fn set_front_matter_status(
+    text: &str,
+    new_status: TaskStatus,
+    today: &str,
+) -> Result<String, &'static str> {
+    let refusal = "Cannot change status safely. Write the front matter with one property per line.";
+    let with_block;
+    let (text, fm_body) = match crate::parse::extract_front_matter(text) {
+        Some((body, _)) => (text, body),
+        None => {
+            with_block = crate::props::prepend_front_matter(text, &[]);
+            (with_block.as_str(), "")
+        }
+    };
+    let entries = crate::props::load_editable_map(fm_body).ok_or(refusal)?;
+    for (key, value) in &entries {
+        if (key.eq_ignore_ascii_case("closed") || key.eq_ignore_ascii_case("status"))
+            && !matches!(value, crate::PropNode::Scalar(_))
+        {
+            return Err("Cannot change status. Move lists or maps out of status and closed first.");
+        }
     }
-    let nl = if s[..first_end].ends_with('\r') {
+    let start = text.find('\n').ok_or(refusal)? + 1;
+    let nl = if text[..start].ends_with("\r\n") {
         "\r\n"
     } else {
         "\n"
     };
-    let after_open = &s[first_end + 1..];
-    let mut close_start = None;
-    let mut close_end = None;
-    let mut pos = 0;
-    for line in after_open.split_inclusive('\n') {
-        if line.trim_end_matches(['\r', '\n', ' ', '\t']) == "---" {
-            close_start = Some(pos);
-            close_end = Some(pos + line.len());
-            break;
-        }
-        pos += line.len();
-    }
-    let (close_start, close_end) = match (close_start, close_end) {
-        (Some(a), Some(b)) => (a, b),
-        _ if after_open[pos..].trim_end_matches(['\r', ' ', '\t']) == "---" => {
-            (pos, after_open.len())
-        }
-        _ => return None,
-    };
-
-    let fm_body = &after_open[..close_start];
     let mut lines: Vec<String> = fm_body
         .lines()
         .map(|l| l.trim_end_matches('\r').to_string())
         .collect();
+
+    for key in ["status", "closed"] {
+        let parsed = entries
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+            .count();
+        if parsed != lines.iter().filter(|l| kv_parts(l, key).is_some()).count() {
+            return Err(refusal);
+        }
+    }
 
     let repeat = lines
         .iter()
@@ -488,13 +504,12 @@ pub fn set_front_matter_status(text: &str, new_status: TaskStatus, today: &str) 
     {
         for key in ["scheduled", "deadline", "due"] {
             for line in &mut lines {
-                if let Some((raw_k, val, comment)) = kv_parts(line, key) {
-                    let clean = val.trim_matches(['"', '\'']);
-                    let date_part = clean.get(..10).unwrap_or(clean);
-                    if let Some(next) = rep.advance(date_part, today) {
-                        *line = format!("{raw_k}: {next}{comment}");
-                        advanced_any = true;
-                    }
+                if let Some((_, val, _)) = kv_parts(line, key)
+                    && let Some(date) = normalize_ymd(val.trim_matches(['"', '\'']))
+                    && let Some(next) = rep.advance(&date, today)
+                {
+                    *line = line.replacen(&date, &next, 1);
+                    advanced_any = true;
                 }
             }
         }
@@ -519,56 +534,42 @@ pub fn set_front_matter_status(text: &str, new_status: TaskStatus, today: &str) 
 
     if effective_status.is_closed() {
         let mut replaced_closed = false;
-        let mut has_nested_closed = false;
-        for i in 0..lines.len() {
-            if let Some((raw_k, _, comment)) = kv_parts(&lines[i], "closed") {
-                if lines
-                    .get(i + 1)
-                    .is_some_and(|next| is_nested_continuation(next))
-                {
-                    has_nested_closed = true;
-                    continue;
-                }
-                lines[i] = format!("{raw_k}: {today}{comment}");
+        for line in &mut lines {
+            if let Some((raw_k, _, comment)) = kv_parts(line, "closed") {
+                *line = format!("{raw_k}: {today}{comment}");
                 replaced_closed = true;
             }
         }
-        if !replaced_closed && !has_nested_closed {
+        if !replaced_closed {
             lines.push(format!("closed: {today}"));
         }
     } else {
-        // Only remove scalar `closed:` lines; leave any nested block untouched.
-        let mut i = 0;
-        while i < lines.len() {
-            let remove = kv_parts(&lines[i], "closed").is_some()
-                && !lines
-                    .get(i + 1)
-                    .is_some_and(|next| is_nested_continuation(next));
-            if remove {
-                lines.remove(i);
-            } else {
-                i += 1;
-            }
-        }
+        lines.retain(|line| kv_parts(line, "closed").is_none());
     }
 
     let mut out = String::with_capacity(text.len() + 32);
-    if has_bom {
-        out.push('\u{feff}');
-    }
-    out.push_str(&s[..first_end + 1]);
+    out.push_str(&text[..start]);
     for l in &lines {
         out.push_str(l);
         out.push_str(nl);
     }
-    out.push_str(&after_open[close_start..close_end]);
-    out.push_str(&after_open[close_end..]);
-    Some(out)
+    out.push_str(&text[start + fm_body.len()..]);
+    if front_matter_status(&out) != Some(effective_status) {
+        return Err(refusal);
+    }
+    Ok(out)
 }
 
 /// Toggles `- [ ]` <-> `- [x]` on a 1-based line number, returning the updated text.
 pub fn toggle_checkbox_line(text: &str, line_1based: usize) -> Option<String> {
-    toggle_checkbox_inner(text, line_1based, None)
+    let mut pos = 0;
+    for (idx, seg) in text.split_inclusive('\n').enumerate() {
+        if idx + 1 == line_1based {
+            return replace_checkbox_in_segment(text, pos, seg, None);
+        }
+        pos += seg.len();
+    }
+    None
 }
 
 /// Toggles `- [ ]` <-> `- [x]` on `line_1based` only when its cleaned checkbox text
@@ -580,37 +581,16 @@ pub fn toggle_checkbox_line_matching(
     expected_scheduled: Option<&str>,
     expected_deadline: Option<&str>,
 ) -> Option<String> {
-    toggle_checkbox_inner(
+    let (_, pos, seg) = task_lines(text, line_1based).find(|(line, _, _)| *line == line_1based)?;
+    replace_checkbox_in_segment(
         text,
-        line_1based,
+        pos,
+        seg,
         Some((expected_text, expected_scheduled, expected_deadline)),
     )
 }
 
 type ExpectedItem<'a> = (&'a str, Option<&'a str>, Option<&'a str>);
-
-fn toggle_checkbox_inner(
-    text: &str,
-    line_1based: usize,
-    expected: Option<ExpectedItem<'_>>,
-) -> Option<String> {
-    if line_1based == 0 {
-        return None;
-    }
-    let mut pos = 0;
-    let mut cur = 1;
-    for seg in text.split_inclusive('\n') {
-        if cur == line_1based {
-            return replace_checkbox_in_segment(text, pos, seg, expected);
-        }
-        pos += seg.len();
-        cur += 1;
-    }
-    if cur == line_1based && pos < text.len() {
-        return replace_checkbox_in_segment(text, pos, &text[pos..], expected);
-    }
-    None
-}
 
 fn replace_checkbox_in_segment(
     text: &str,
@@ -807,6 +787,101 @@ mod tests {
         assert_eq!(items[1].text, "Prep slides");
         assert_eq!(items[1].scheduled.as_deref(), Some("2026-12-15"));
         assert_eq!(items[1].deadline.as_deref(), Some("2026-12-16"));
+    }
+
+    #[test]
+    fn quoted_unicode_values_survive_status_edits() {
+        for repeat in ["'journée'", "'l''été # matin'", "''", ""] {
+            let note = format!(
+                "\u{feff}---\r\n'Status': todo # active\r\nrepeat: {repeat}\r\nproject: {{name: café}}\r\n---\r\nBody"
+            );
+            let next =
+                set_front_matter_status(&note, TaskStatus::InProgress, "2026-12-16").unwrap();
+            assert_eq!(next, note.replace("todo", "in-progress"));
+            let tree = crate::props::parse_front_matter_tree;
+            assert_eq!(tree(&next).len(), 3);
+            assert_eq!(tree(&next)[1..], tree(&note)[1..]);
+        }
+    }
+
+    #[test]
+    fn repeat_changes_only_the_date_prefix() {
+        for value in [
+            "\"2026-12-20T09:30-06:00\"",
+            "2026-12-20",
+            "'2026-12-20T09:30Z'",
+            "2026-12-20T09:30+02:00",
+        ] {
+            let note =
+                format!("---\nstatus: todo\nrepeat: +1d\n'scheduled':   {value} # time\n---\nBody");
+            let next = set_front_matter_status(&note, TaskStatus::Done, "2026-12-20").unwrap();
+            assert_eq!(next, note.replace("2026-12-20", "2026-12-21"));
+        }
+        for value in ["2026-12-201", "'2026-02-30T10:00Z'"] {
+            let note = format!("---\nstatus: todo\nrepeat: +1d\ndue: {value}\n---\nBody");
+            let next = set_front_matter_status(&note, TaskStatus::Done, "2026-12-20").unwrap();
+            assert!(next.contains(&format!("due: {value}\n")));
+            assert_eq!(front_matter_status(&next), Some(TaskStatus::Done));
+        }
+    }
+
+    #[test]
+    fn status_refuses_to_overwrite_structured_closed_values() {
+        let tree = crate::props::parse_front_matter_tree;
+        for closed in [
+            "closed: {by: Alice, ticket: 42}",
+            "'Closed': [café, x] # keep",
+            "\"CLOSED\":\r\n  by: Alice",
+            "closed:\r\n- ticket",
+        ] {
+            let note = format!(
+                "\u{feff}---\r\nstatus: todo\r\nempty:\r\nproject: {{name: café}}\r\n{closed}\r\n---\r\nBody"
+            );
+            let before = tree(&note);
+            assert_eq!(before.len(), 4);
+            for status in [TaskStatus::InProgress, TaskStatus::Done] {
+                let err = set_front_matter_status(&note, status, "2026-12-20").unwrap_err();
+                assert!(err.contains("closed"), "{err}");
+                assert_eq!(tree(&note), before);
+            }
+        }
+        let note =
+            "---\nStatus: todo\n'Closed': # stamp\n  # keep\nproject: {name: café}\n---\nBody";
+        let next = set_front_matter_status(note, TaskStatus::Done, "2026-12-20").unwrap();
+        assert!(next.contains("'Closed': 2026-12-20 # stamp\n  # keep"));
+        assert_eq!(tree(&next)[2..], tree(note)[2..]);
+        let open = set_front_matter_status(&next, TaskStatus::Todo, "2026-12-20").unwrap();
+        assert_eq!(tree(&open)[1..], tree(note)[2..]);
+    }
+
+    #[test]
+    fn stale_clicks_skip_examples_and_front_matter_just_as_the_reader_does() {
+        let item = "- [ ] call (due 2026-12-20)";
+        let toggle = |note: &str, line| {
+            toggle_checkbox_line_matching(note, line, "call", None, Some("2026-12-20"))
+        };
+        for (open, close) in [("~~~", "~~~"), (" ```rust", "```"), ("\u{feff}---", "---")] {
+            let note = format!("{open}\r\n{item}\r\n{close}\r\n  {item}");
+            let tasks = parse_task_items(&note);
+            assert_eq!(tasks.len(), 1);
+            assert_eq!(tasks[0].line, 4);
+            assert!(toggle(&note, 2).is_none());
+            assert!(toggle_checkbox_line(&note, 2).is_some());
+            assert_eq!(
+                toggle(&note, 4).unwrap(),
+                format!("{open}\r\n{item}\r\n{close}\r\n  - [x] call (due 2026-12-20)")
+            );
+        }
+        assert!(toggle(&format!("~~~~\n~~~\n{item}"), 3).is_none());
+        assert!(toggle(item, 0).is_none());
+        assert!(toggle(item, 2).is_none());
+    }
+
+    #[test]
+    fn status_cannot_add_a_second_key_when_the_first_uses_yaml_escapes() {
+        let note = "---\n\"Sta\\u0074us\": todo\nproject: {status: draft}\n---\nBody";
+        assert_eq!(front_matter_status(note), Some(TaskStatus::Todo));
+        assert!(set_front_matter_status(note, TaskStatus::Done, "2026-12-20").is_err());
     }
 
     #[test]

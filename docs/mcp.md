@@ -53,9 +53,14 @@ Each takes an optional `reason` for the history.
 | Tool | What it does |
 |---|---|
 | `tasks_list` | Returns `{ notes, items }`: task notes and dated checkbox items. `status` and `assignee` filter the notes, ignoring case. `include_done: false` leaves out done and canceled notes and checked items. |
-| `task_set_status` | Sets `status` to `backlog`, `todo`, `in-progress`, `done` or `canceled`. It stamps `closed` for done and canceled, removes `closed` otherwise, and moves the dates of a `repeat` task forward when it is done. `today` (`YYYY-MM-DD`) defaults to the local date. YAML comments stay. |
-| `task_toggle_item` | Checks or unchecks one checkbox. Pass the `line` and `expected_text` that `tasks_list` returned, plus its `scheduled` and `deadline` when it has them. A line that no longer holds that item is an error. |
+| `task_set_status` | Sets `status` to `backlog`, `todo`, `in-progress`, `done` or `canceled`. It stamps `closed` for done and canceled and removes it for open tasks. If completing a repeating task moves a date forward, the task returns to `todo` and keeps its time and time zone. `today` (`YYYY-MM-DD`) defaults to the local date. YAML comments stay. |
+| `task_toggle_item` | Checks or unchecks one checkbox. Pass the `line` and `expected_text` that `tasks_list` returned, plus its `scheduled` and `deadline` when it has them. The tool refuses a stale item or a line inside front matter or a code fence. |
 | `note_set_property` | Sets one top-level front matter key to a string, number, bool, list or map, or removes it when `value` is left out or null. Setting `status` to a task status follows the rules of `task_set_status`. |
+
+Status edits match `status` and `closed` without regard to case and keep the spelling of each key.
+Write one property per line and use a single value for each of these two keys.
+If the whole block is a map in braces or either key holds a list or map, the tool returns an error and leaves the file unchanged.
+The tool also refuses to remove the last property if that would turn note text into front matter.
 
 ## Review tools
 

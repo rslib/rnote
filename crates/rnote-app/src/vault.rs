@@ -464,8 +464,7 @@ impl PropOp {
         }
     }
 
-    /// `text` after the edit, or `text` itself when the edit changes nothing. The error
-    /// says why a cell edit would lose something.
+    /// Gives the updated text or the reason the edit is unsafe.
     pub fn try_apply(&self, text: &str, today: &str) -> Result<String, &'static str> {
         let (column, was, typed) = match self {
             PropOp::Cell { column, was, typed } => (column, was, typed),
@@ -474,7 +473,36 @@ impl PropOp {
                     .iter()
                     .try_fold(text.to_string(), |text, op| op.try_apply(&text, today));
             }
-            _ => return Ok(self.apply(text, today)),
+            PropOp::Set(path, node) => {
+                if let ([PropStep::Key(key)], PropNode::Scalar(PropScalar::Text(s))) =
+                    (path.as_slice(), node)
+                    && key.eq_ignore_ascii_case("status")
+                    && let Some(st) = rnote_core::TaskStatus::parse(s)
+                {
+                    return rnote_core::set_front_matter_status(text, st, today);
+                }
+                return Ok(rnote_core::set_prop_at(text, path, node.clone()));
+            }
+            PropOp::Remove(path) => return rnote_core::remove_prop_at(text, path),
+            PropOp::PushItem(path, item) => {
+                return Ok(rnote_core::push_list_item(text, path, item.clone()));
+            }
+            PropOp::AddEntry(path, key, node) => {
+                if path.is_empty()
+                    && key.eq_ignore_ascii_case("status")
+                    && let PropNode::Scalar(PropScalar::Text(s)) = node
+                    && let Some(st) = rnote_core::TaskStatus::parse(s)
+                {
+                    if rnote_core::parse_front_matter_tree(text)
+                        .iter()
+                        .any(|(k, _)| k.eq_ignore_ascii_case(key))
+                    {
+                        return Err("This note already has a status. Edit that property instead.");
+                    }
+                    return rnote_core::set_front_matter_status(text, st, today);
+                }
+                return Ok(rnote_core::add_map_entry(text, path, key, node.clone()));
+            }
         };
         let edit = rnote_core::cell_edit(text, column, was, typed).map_err(|e| match e {
             CellRefusal::Changed => "The note changed since the table showed it",
@@ -488,48 +516,17 @@ impl PropOp {
             Some(node) => PropOp::Set(path, node),
             None => PropOp::Remove(path),
         };
-        let updated = op.apply(text, today);
+        let updated = op.try_apply(text, today)?;
         if updated == text {
             return Err("Cannot edit the front matter of this note");
         }
         Ok(updated)
     }
 
-    /// [`Self::try_apply`] that leaves `text` as it is on an error. A task `status` goes
-    /// through the task rules so `repeat` and `closed` stay in step.
-    pub fn apply(&self, text: &str, today: &str) -> String {
-        match self {
-            PropOp::Cell { .. } | PropOp::All(_) => self
-                .try_apply(text, today)
-                .unwrap_or_else(|_| text.to_string()),
-            PropOp::Set(path, node) => {
-                if let ([PropStep::Key(key)], PropNode::Scalar(PropScalar::Text(s))) =
-                    (path.as_slice(), node)
-                    && key.eq_ignore_ascii_case("status")
-                    && let Some(st) = rnote_core::TaskStatus::parse(s.trim())
-                    && let Some(updated) = rnote_core::set_front_matter_status(text, st, today)
-                {
-                    return updated;
-                }
-                rnote_core::set_prop_at(text, path, node.clone())
-            }
-            PropOp::Remove(path) => rnote_core::remove_prop_at(text, path),
-            PropOp::PushItem(path, item) => rnote_core::push_list_item(text, path, item.clone()),
-            PropOp::AddEntry(path, key, node) => {
-                if path.is_empty()
-                    && key.eq_ignore_ascii_case("status")
-                    && let PropNode::Scalar(PropScalar::Text(s)) = node
-                    && let Some(st) = rnote_core::TaskStatus::parse(s.trim())
-                    && !rnote_core::parse_front_matter_tree(text)
-                        .iter()
-                        .any(|(k, _)| k.eq_ignore_ascii_case(key))
-                    && let Some(updated) = rnote_core::set_front_matter_status(text, st, today)
-                {
-                    return updated;
-                }
-                rnote_core::add_map_entry(text, path, key, node.clone())
-            }
-        }
+    #[cfg(test)]
+    fn apply(&self, text: &str, today: &str) -> String {
+        self.try_apply(text, today)
+            .unwrap_or_else(|_| text.to_string())
     }
 }
 
@@ -1120,9 +1117,12 @@ impl Vault {
                 return;
             };
             let next = current.next_cycle();
-            let Some(updated) = rnote_core::set_front_matter_status(&note.text, next, &today)
-            else {
-                return;
+            let updated = match rnote_core::set_front_matter_status(&note.text, next, &today) {
+                Ok(updated) => updated,
+                Err(why) => {
+                    let _ = this.update(cx, |v, cx| v.fail(why.into(), cx));
+                    return;
+                }
             };
             let write = this
                 .update(cx, |v, _| {

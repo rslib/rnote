@@ -65,6 +65,51 @@ fn newline_splits_the_line() {
 }
 
 #[test]
+fn crlf_moves_and_deletes_as_one_character() {
+    let now = Instant::now();
+    for sep in ["\r\n", "\n", "\r"] {
+        let text = format!("é{sep}b\r\nc");
+        let mut e = editor(&text, 2);
+        e.move_by(Motion::CharRight);
+        assert_eq!(heads(&e), [2 + sep.len()]);
+        e.move_by(Motion::CharLeft);
+        assert_eq!(heads(&e), [2]);
+        e.move_by(Motion::WordRight);
+        assert_eq!(heads(&e), [3 + sep.len()]);
+        e.move_by(Motion::WordLeft);
+        e.extend_by(Motion::CharLeft);
+        assert_eq!(e.copy(), sep);
+        e.move_by(Motion::CharRight);
+        assert!(e.backspace(now));
+        assert_eq!(e.text(), "éb\r\nc");
+        let mut e = editor(&text, 2);
+        assert!(e.delete_forward(now));
+        assert_eq!(e.text(), "éb\r\nc");
+    }
+}
+
+#[test]
+fn crlf_cannot_be_split_by_typing_at_a_selection_endpoint() {
+    for sel in [
+        Selection::cursor(2),
+        Selection::new(0, 2),
+        Selection::new(2, 0),
+    ] {
+        let mut e = Editor::new("a\r\nb\r\nc");
+        e.set_selections(Selections::new(vec![sel]));
+        e.insert("!", Instant::now());
+        assert_eq!(
+            e.text(),
+            if sel.is_empty() {
+                "a!\r\nb\r\nc"
+            } else {
+                "!\r\nb\r\nc"
+            }
+        );
+    }
+}
+
+#[test]
 fn backspace_removes_one_char() {
     let t0 = Instant::now();
     let mut e = editor("na\u{ed}ve", 4);

@@ -2751,6 +2751,44 @@ fn a_press_on_a_box_in_the_same_batch_as_enter_does_nothing() {
 }
 
 #[test]
+fn crlf_caret_stays_in_prose_when_typing_across_lines() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "a\r\nb\r\nc");
+    cx.simulate_keystrokes("right right");
+    assert_eq!(head(&view, cx), 3);
+    cx.simulate_keystrokes("left");
+    assert_eq!(head(&view, cx), 1);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_selections(Selections::new(vec![Selection::cursor(2)]), cx);
+            assert!(v.caret_in_prose().is_some());
+        })
+    });
+    cx.simulate_input("x");
+    assert_eq!(text(&view, cx), "ax\r\nb\r\nc");
+}
+
+#[test]
+fn crlf_clicks_snap_but_exact_replacements_can_change_line_endings() {
+    let mut cx = text_cx();
+    let (view, cx) = open(&mut cx, "a\r\nb\r\nc");
+    let end = spot(&view, 1, cx);
+    press(cx, end, Modifiers::none(), 1);
+    assert_eq!(head(&view, cx), 1);
+    cx.update(|_, cx| {
+        view.update(cx, |v, cx| {
+            v.set_text("a\nb\r\nc", cx);
+            assert_eq!(v.text(), "a\nb\r\nc");
+            assert_eq!(v.snap(4), 3);
+            v.set_selections(Selections::new(vec![Selection::cursor(3)]), cx);
+            v.insert_at(4, "!", cx);
+            assert_eq!(v.text(), "a\nb!\r\nc");
+            assert_eq!(v.caret(), 4);
+        });
+    });
+}
+
+#[test]
 fn undo_and_redo_of_a_toggle_keep_the_caret() {
     let mut cx = text_cx();
     let (view, cx) = open(&mut cx, "xy\n- [X] buy");
