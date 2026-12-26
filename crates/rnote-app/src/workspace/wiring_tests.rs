@@ -3654,9 +3654,11 @@ fn saves_and_new_highlights_run_their_hooks(cx: &mut TestAppContext) {
             const ui = yield* Ui;
             yield* ui.notice("saved " + e.path);
         });
+        const marked = [];
         yield* on("pdf.highlighted", function* (e) {
             const ui = yield* Ui;
-            yield* ui.notice("marked " + e.pdf + " " + e.highlight.id);
+            marked.push(e.highlight.id);
+            yield* ui.notice("marked " + e.pdf + " " + marked.join(" "));
         });"#,
         cx,
     );
@@ -3667,11 +3669,30 @@ fn saves_and_new_highlights_run_their_hooks(cx: &mut TestAppContext) {
     wait(&d, cx, "note.saved", |cx| {
         notice(&d, cx).as_deref() == Some("saved A.md")
     });
-    let one = r#"{"version":1,"highlights":[{"id":"hl-1"}]}"#;
-    let two = r#"{"version":1,"highlights":[{"id":"hl-1"},{"id":"hl-2"}]}"#;
-    d.ws.update(cx, |w, cx| w.report_highlights("d.pdf", one, two, cx));
+    let file = |ids: &[&str]| {
+        let row = |id| serde_json::json!({"id": id, "page": 1, "kind": "text", "color": "yellow", "rects": [[0.1, 0.1, 0.2, 0.03]], "quote": "q", "comment": ""});
+        let rows: Vec<_> = ids.iter().map(row).collect();
+        serde_json::json!({"version": 1, "highlights": rows}).to_string()
+    };
+    // The repeated id gets its own one in the next save.
+    let (one, two) = (
+        file(&["hl-1", "hl-1"]),
+        file(&["hl-1", "hl-000000", "hl-2"]),
+    );
+    assert_eq!(rnote_pdf::parse_highlights(&one)[1].id, "hl-000000");
+    d.ws.update(cx, |w, cx| w.report_highlights("d.pdf", &one, &two, cx));
     wait(&d, cx, "pdf.highlighted", |cx| {
         notice(&d, cx).as_deref() == Some("marked d.pdf hl-2")
+    });
+    // The same for a row that a hand edit copied after the first save.
+    let (one, two) = (
+        file(&["hl-1", "hl-000000", "hl-2", "hl-2"]),
+        file(&["hl-1", "hl-000000", "hl-2", "hl-000001", "hl-3"]),
+    );
+    assert_eq!(rnote_pdf::parse_highlights(&one)[3].id, "hl-000001");
+    d.ws.update(cx, |w, cx| w.report_highlights("d.pdf", &one, &two, cx));
+    wait(&d, cx, "the second mark", |cx| {
+        notice(&d, cx).as_deref() == Some("marked d.pdf hl-2 hl-3")
     });
 }
 

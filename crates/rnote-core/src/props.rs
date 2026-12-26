@@ -137,8 +137,12 @@ pub fn remove_prop_at(text: &str, path: &[PropStep]) -> Result<String, &'static 
     let Some(PropStep::Key(root_key)) = path.first() else {
         return Ok(text.to_string());
     };
-    let OpenFrontMatter::Editable(mut doc) = FrontMatterDoc::open(text) else {
-        return Ok(text.to_string());
+    let mut doc = match FrontMatterDoc::open(text) {
+        OpenFrontMatter::Editable(doc) => doc,
+        OpenFrontMatter::Missing => return Ok(text.to_string()),
+        OpenFrontMatter::Uneditable => {
+            return Err("Cannot edit the front matter of this note");
+        }
     };
     if !remove_in_map(&mut doc.entries, path) {
         return Ok(text.to_string());

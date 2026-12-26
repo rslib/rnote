@@ -743,12 +743,12 @@ const judgeOne = (rule, arg) =>
     const failed = yield* toEffect(rule.run, arg).pipe(
       Effect.provideContext(services),
       Effect.as(null),
-      Effect.catchCause((cause) => Effect.succeed(Cause.squash(cause))),
+      Effect.catchCause((cause) => Effect.succeed({ error: Cause.squash(cause) })),
     );
     const lost = [...unsaid].map((part) => `${part.kind} (${part.at})`).join(", ");
     if (said.length > 0) return said;
     if (lost) throw new Error(`write yield* before ${lost}`);
-    if (failed) throw new Error(`${failed.message ?? failed} (${rule.at})`);
+    if (failed) throw new Error(`${failed.error?.message ?? failed.error} (${rule.at})`);
     return said;
   }).pipe(Effect.ensuring(Effect.sync(() => (unsaid = null))));
 

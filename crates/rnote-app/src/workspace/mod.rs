@@ -2084,7 +2084,12 @@ impl Workspace {
                 .filter_map(|h| Some((h["id"].as_str()?.to_string(), h)))
                 .collect()
         };
-        let mut seen: HashSet<_> = entries(before).into_iter().map(|(id, _)| id).collect();
+        let raw = entries(before).into_iter().map(|(id, _)| id);
+        // The next save writes new ids for repeated ones, and those are not new highlights.
+        let read = rnote_pdf::parse_highlights(before)
+            .into_iter()
+            .map(|h| h.id);
+        let mut seen: HashSet<_> = read.chain(raw).collect();
         for (id, highlight) in entries(content) {
             if seen.insert(id) {
                 let payload = json!({ "pdf": pdf, "highlight": highlight });

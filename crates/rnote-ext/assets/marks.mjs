@@ -13,7 +13,8 @@ const NOT_CHANNELS = new Set(["opacity", "tip", "onClick", "place", "draw"]);
 const FADES = ["bar", "rect", "dot"];
 const COLOR = /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6}|text|muted|line|page)$/;
 
-export const isColor = (v) => typeof v === "string" && v.startsWith("#");
+export const isColor = (name, v) =>
+  (name === "fill" || name === "stroke") && typeof v === "string" && v.startsWith("#");
 
 function needColor(what, v) {
   if (typeof v !== "string" || !COLOR.test(v)) {
@@ -120,12 +121,11 @@ function mark(kind, rows, options) {
       if (name !== "fill" || !FADES.includes(kind)) {
         throw new TypeError(`${kind}: ${name} can not be a gradient. The fill of a bar, rect or dot can`);
       }
-      if (!isColor(value.from)) checkColumn(`${kind}.${name}`, list, value.from);
+      if (!isColor(name, value.from)) checkColumn(`${kind}.${name}`, list, value.from);
     } else if (name === "onClick" || name === "draw" || (name === "tip" && typeof value !== "string")) {
       if (typeof value !== "function") throw new TypeError(`${kind}: ${name} must be a function`);
     } else if (!NOT_CHANNELS.has(name) || name === "tip") {
-      const color = (name === "fill" || name === "stroke") && isColor(value);
-      if (!color) checkColumn(`${kind}.${name}`, list, value);
+      if (!isColor(name, value)) checkColumn(`${kind}.${name}`, list, value);
     }
   }
   return Object.freeze({ kind, rows: list, options: Object.freeze(o) });
@@ -199,8 +199,8 @@ export function partition(rows, options) {
   if (!tree) {
     const [p, v] = [read(path), read(value)];
     tree = globalThis.__rnote_native.tree(
-      list.map((r) => String(p(r) ?? "")),
-      list.map((r) => Number(v(r))),
+      list.map((r, i) => String(p(r, i) ?? "")),
+      list.map((r, i) => Number(v(r, i))),
     );
     if (key !== null) kept.trees.set(key, tree);
   }

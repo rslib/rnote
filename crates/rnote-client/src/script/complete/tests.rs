@@ -168,6 +168,12 @@ fn the_fields_of_a_call_show_once() {
 
 #[test]
 fn the_values_of_a_field_show() {
+    let src = "theme({ textFont: 'Ro' })";
+    let at_font = src.find("Ro").unwrap() + 2;
+    let fonts = ["Rock 'n' Roll One"];
+    let found = complete(src, &lex(src), at_font, &fonts).unwrap();
+    let edit = take(src, &found.range, &found.items[0]);
+    assert_eq!(edit.text, "\"Rock 'n' Roll One\"");
     let mode = body("yield* theme({ mode: \"|\" });");
     assert_eq!(labels(&mode), ["system", "light", "dark"]);
     assert!(taken(&mode, "dark").contains("theme({ mode: \"dark\"| })"));

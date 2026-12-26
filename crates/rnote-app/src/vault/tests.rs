@@ -123,6 +123,10 @@ fn property_edits_report_refusals_but_accept_equivalent_input() {
     ] {
         assert!(edit.try_apply(note, today).is_err(), "{edit:?}");
     }
+    for text in ["---\ntitle: old\n---\n", "body\n"] {
+        let gone = PropOp::Remove(vec![key("tags")]);
+        assert_eq!(gone.try_apply(text, today).unwrap(), text);
+    }
     let twice = PropOp::AddEntry(vec![], "title".into(), text_node("new"));
     let err = twice
         .try_apply("---\ntitle: old\n---\n", today)

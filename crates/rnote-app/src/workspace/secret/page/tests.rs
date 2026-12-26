@@ -335,6 +335,34 @@ fn secret_page_pictures() {
 }
 
 #[gpui_kit::test]
+fn switching_back_from_a_suggestion_hides_the_main_password(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::draw;
+    use crate::workspace::wiring_tests::{dir_vault, press};
+    let d = dir_vault(&[], cx);
+    MainPassword::setup(&d.root, "main".into()).unwrap();
+    d.vault
+        .update(cx, |v, _| v.config.lock_after_ms = Some(300000));
+    d.ws.update(cx, |w, cx| w.new_secret(cx));
+    draw(d.w, cx);
+    let mut view = gpui_kit::VisualTestContext::from_window(d.w.into(), cx);
+    press("own", &mut view);
+    press("suggest", &mut view);
+    d.ws.read_with(&view, |w, cx| {
+        let f = w.secrets.form.as_ref().unwrap();
+        assert!(f.own && !f.pass.read(cx).value().is_empty());
+    });
+    press("main", &mut view);
+    d.ws.read_with(cx, |w, cx| {
+        let f = w.secrets.form.as_ref().unwrap();
+        assert!(!f.own);
+        for field in [&f.pass, &f.again] {
+            assert!(field.read(cx).context_menu_capabilities().is_masked());
+            assert!(field.read(cx).value().is_empty());
+        }
+    });
+}
+
+#[gpui_kit::test]
 fn damaged_hints_allow_setup_and_creation_with_an_own_password(cx: &mut gpui_kit::TestAppContext) {
     use crate::workspace::windows::draw;
     use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};

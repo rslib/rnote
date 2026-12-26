@@ -408,7 +408,11 @@ impl<'a> Place<'a> {
         let quote = self.quote.unwrap_or('"');
         let text = |text: &str, kind: &str, help: &str| {
             let mut item = Item::new(text, kind, help);
-            let text = format!("{quote}{text}{quote}");
+            let text = if text.contains([quote, '\\', '\n', '\r', '\u{2028}', '\u{2029}']) {
+                config_edit::literal(&text.into())
+            } else {
+                format!("{quote}{text}{quote}")
+            };
             item.insert(text.clone(), text.len());
             item
         };

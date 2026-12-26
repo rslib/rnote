@@ -475,10 +475,12 @@ impl ThemeValues {
         let mut gone = Vec::new();
         for font in &mut self.fonts {
             if let Some(name) = font.take_if(|name| !has(name)) {
-                gone.push(format!("The font {name} is not on this device"));
+                let warning = format!("The font {name} is not on this device");
+                if !gone.contains(&warning) {
+                    gone.push(warning);
+                }
             }
         }
-        gone.dedup();
         gone
     }
 

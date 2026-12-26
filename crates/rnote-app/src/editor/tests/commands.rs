@@ -107,12 +107,20 @@ fn a_plain_paste_takes_only_the_text(cx: &mut TestAppContext) {
 fn the_edit_menu_works_on_what_has_the_keyboard(cx: &mut TestAppContext) {
     let (view, cx) = open(cx, "alpha beta");
     cx.update(|_, cx| gpui_kit::init(cx));
+    let can_copy = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            [&Copy as &dyn Action, &Cut].map(|a| window.is_action_available(a, cx))
+        })
+    };
+    assert_eq!(can_copy(cx), [false; 2]);
     run(SelectAll, cx);
+    assert_eq!(can_copy(cx), [true; 2]);
     run(Copy, cx);
     let clip = |cx: &mut VisualTestContext| cx.read_from_clipboard().and_then(|c| c.text());
     assert_eq!(clip(cx).as_deref(), Some("alpha beta"));
     run(Cut, cx);
     assert_eq!(text(&view, cx), "");
+    assert_eq!(can_copy(cx), [false; 2]);
     run(Undo, cx);
     assert_eq!(text(&view, cx), "alpha beta");
     run(Redo, cx);

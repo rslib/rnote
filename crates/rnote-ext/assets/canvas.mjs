@@ -130,10 +130,10 @@ function flatten(value, out) {
 }
 
 /** One value per row, as numbers or as places in a list of names. */
-function column(rows, channel) {
+function column(rows, name, channel) {
   const n = rows.length;
   if (typeof channel === "number") return { num: new Float64Array(n).fill(channel), time: false };
-  if (marks.isColor(channel)) return { names: [channel], index: new Uint32Array(n) };
+  if (marks.isColor(name, channel)) return { names: [channel], index: new Uint32Array(n) };
   const get = marks.read(channel);
   const values = new Array(n);
   let words = false;
@@ -191,7 +191,7 @@ function encode({ kind, rows, options }) {
     out.fade = { to: options.fill.to, angle: options.fill.angle };
   }
   for (const name of CHANNELS) {
-    if (options[name] !== undefined) out[name] = column(rows, channelOf(options[name]));
+    if (options[name] !== undefined) out[name] = column(rows, name, channelOf(options[name]));
   }
   return out;
 }
@@ -474,7 +474,7 @@ globalThis.__rnote_canvas_api = {
       return tip === null || tip === undefined ? null : plain(tip);
     }
     const names = CHANNELS.map((c) => channelOf(options[c])).filter(
-      (c) => typeof c === "string" && !marks.isColor(c),
+      (c, i) => typeof c === "string" && !marks.isColor(CHANNELS[i], c),
     );
     const lines = [...new Set(names)].map((c) => `${c}: ${plain(rows[row]?.[c])}`);
     return lines.length > 0 ? lines.join("\n") : null;
