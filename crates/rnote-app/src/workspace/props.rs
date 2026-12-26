@@ -260,6 +260,7 @@ impl Workspace {
     /// Writes a table cell to the note at `path`. An open note goes through its editor, so
     /// an unsaved edit survives and undo works.
     pub(super) fn set_cell(&mut self, path: &str, op: PropOp, cx: &mut Context<Self>) {
+        self.vault.update(cx, |v, _| v.error = None);
         if !is_note_path(path) {
             self.set_file_cell(path, op, cx);
             return;

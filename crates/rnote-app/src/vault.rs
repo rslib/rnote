@@ -1245,6 +1245,7 @@ impl Vault {
         expected_deadline: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        self.error = None;
         let path = path.to_string();
         let expected = expected_text.to_string();
         let expected_sched = expected_scheduled.map(str::to_string);

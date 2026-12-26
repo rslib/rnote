@@ -2,6 +2,7 @@
 //! matter status updates. Pure functions with no I/O.
 
 use crate::parse::strip_front_matter;
+use crate::{PropNode, PropScalar};
 
 /// Linear's five workflow categories with plain default names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -356,8 +357,8 @@ pub(crate) fn split_yaml_comment(val: &str) -> (&str, &str) {
         }
         return (trimmed, "");
     }
-    let gap = trimmed.as_bytes().windows(2);
-    if let Some(idx) = gap.into_iter().position(|w| matches!(w, b" #" | b"\t#")) {
+    let mut pairs = trimmed.as_bytes().windows(2);
+    if let Some(idx) = pairs.position(|w| matches!(w, b" #" | b"\t#")) {
         (trimmed[..idx].trim_end(), &trimmed[idx..])
     } else if trimmed.starts_with('#') {
         ("", val)
@@ -451,7 +452,7 @@ pub fn front_matter_status(text: &str) -> Option<TaskStatus> {
 /// with a valid `repeat` rule and at least one valid date (`scheduled`, `deadline`,
 /// or `due`), advances those dates and resets `status` to `todo`; otherwise stamps
 /// or removes `closed`. Preserves inline `# comments` and quoted keys, and a `closed`
-/// that holds more than one plain value.
+/// that holds a list, a map or text on more than one line.
 pub fn set_front_matter_status(
     text: &str,
     new_status: TaskStatus,
@@ -498,8 +499,7 @@ pub fn set_front_matter_status(
         let line = lines.iter().find(|l| kv_parts(l, key).is_some());
         line.is_none_or(|line| {
             load(line).is_some_and(|own| {
-                matches!(own.as_slice(), [(_, crate::PropNode::Scalar(_))])
-                    && entries.contains(&own[0])
+                matches!(own.as_slice(), [(_, PropNode::Scalar(_))]) && entries.contains(&own[0])
             })
         })
     };
@@ -508,10 +508,12 @@ pub fn set_front_matter_status(
     }
     let edits_closed = fits_its_line("closed");
 
-    let repeat = lines
-        .iter()
-        .find_map(|l| kv_parts(l, "repeat"))
-        .and_then(|(_, v, _)| Repeater::parse(v.trim_matches(['"', '\''])));
+    let repeat = entries.iter().find_map(|(key, value)| match value {
+        PropNode::Scalar(PropScalar::Text(v)) if key.eq_ignore_ascii_case("repeat") => {
+            Repeater::parse(v)
+        }
+        _ => None,
+    });
 
     let mut advanced_any = false;
     if let Some(rep) = repeat
@@ -547,9 +549,7 @@ pub fn set_front_matter_status(
         lines.insert(0, format!("status: {}", effective_status.as_str()));
     }
 
-    if !edits_closed {
-        // Its text is the user's own.
-    } else if effective_status.is_closed() {
+    if edits_closed && effective_status.is_closed() {
         let mut replaced_closed = false;
         for line in &mut lines {
             if let Some((raw_k, _, comment)) = kv_parts(line, "closed") {
@@ -560,7 +560,7 @@ pub fn set_front_matter_status(
         if !replaced_closed {
             lines.push(format!("closed: {today}"));
         }
-    } else {
+    } else if edits_closed {
         lines.retain(|line| kv_parts(line, "closed").is_none());
     }
 
@@ -571,7 +571,7 @@ pub fn set_front_matter_status(
         out.push_str(nl);
     }
     out.push_str(&text[start + fm_body.len()..]);
-    let kept = |map: Vec<(String, crate::PropNode)>| {
+    let kept = |map: Vec<(String, PropNode)>| {
         let is_edited = |key: &str| {
             key.eq_ignore_ascii_case("status")
                 || edits_closed && key.eq_ignore_ascii_case("closed")

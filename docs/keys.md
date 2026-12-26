@@ -229,7 +229,7 @@ A list takes commas between its items.
 Setting `status` to `done` stamps `closed` with today's date.
 If a repeat rule moves a date forward, rnote keeps the time and time zone and sets `status` back to `todo` instead.
 To change a task status, write one property per line and one plain value for `status`.
-A `closed` that holds a list, a map or longer text stays as it is.
+A `closed` that holds a list, a map or text on more than one line stays as it is.
 rnote keeps the last property if removing it would turn the start of the note into front matter.
 rnote writes nothing and says so when the property changed since the table showed it.
 It also refuses a value that one line cannot hold, such as a map or a list item with a comma in it.
