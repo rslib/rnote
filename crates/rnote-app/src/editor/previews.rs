@@ -132,7 +132,13 @@ fn check_canvas((width, height): (u32, u32), limit: u64) -> Result<(), ImageCach
     Ok(())
 }
 
-fn svg_frame(reader: impl Read, renderer: &SvgRenderer, limit: u64, small: bool) -> Picture {
+fn svg_frame(
+    reader: impl Read,
+    renderer: &SvgRenderer,
+    limit: u64,
+    small: bool,
+    svg_bytes: u64,
+) -> Picture {
     static FONTS: std::sync::LazyLock<Arc<usvg::fontdb::Database>> =
         std::sync::LazyLock::new(|| {
             let mut db = usvg::fontdb::Database::new();
@@ -140,8 +146,8 @@ fn svg_frame(reader: impl Read, renderer: &SvgRenderer, limit: u64, small: bool)
             Arc::new(db)
         });
     let mut source = String::new();
-    reader.take(SVG_BYTES + 1).read_to_string(&mut source)?;
-    if source.len() as u64 > SVG_BYTES {
+    reader.take(svg_bytes + 1).read_to_string(&mut source)?;
+    if source.len() as u64 > svg_bytes {
         return Err(too_large());
     }
     let mut options = usvg::Options {
@@ -153,37 +159,62 @@ fn svg_frame(reader: impl Read, renderer: &SvgRenderer, limit: u64, small: bool)
     options.font_resolver.select_font =
         Box::new(move |font, db| select(font, db).or_else(|| db.faces().next().map(|f| f.id)));
     let resolve = usvg::ImageHrefResolver::default_data_resolver();
+    let left = std::sync::Mutex::new((limit, svg_bytes));
     options.image_href_resolver.resolve_data = Box::new(move |mime, data, opts| {
         let reader = ImageReader::new(Cursor::new(data.as_slice()))
             .with_guessed_format()
             .ok()?;
-        if reader.format().is_some() {
-            check_canvas(reader.into_dimensions().ok()?, limit).ok()?;
-        } else if !matches!(mime, "image/svg+xml" | "text/plain") || data.starts_with(&[0x1f, 0x8b])
         {
-            return None;
+            let mut left = left.lock().ok()?;
+            if reader.format().is_some() {
+                let (w, h) = reader.into_dimensions().ok()?;
+                check_canvas((w, h), left.0).ok()?;
+                left.0 -= u64::from(w) * u64::from(h) * 4;
+            } else if !matches!(mime, "image/svg+xml" | "text/plain")
+                || data.starts_with(&[0x1f, 0x8b])
+            {
+                return None;
+            }
+            left.1 = left.1.checked_sub((data.len() as u64).div_ceil(3) * 4)?;
         }
         resolve(mime, data, opts)
     });
     let tree = usvg::Tree::from_str(&source, &options)?;
-    let clean = tree.to_string(&usvg::WriteOptions {
-        preserve_text: true,
-        ..Default::default()
-    });
-    let scale = if small {
-        let size = tree.size();
-        SIDE as f32 / (2. * size.width().max(size.height()))
+    let size = tree.size();
+    // The writer drops grouped text in clips. Only image-free XML may bypass it.
+    let clean = if !tree.clip_paths().is_empty()
+        && usvg::roxmltree::Document::parse(&source).is_ok_and(|doc| {
+            !doc.descendants()
+                .any(|n| matches!(n.tag_name().name(), "image" | "feImage"))
+        }) {
+        source
     } else {
-        1.
+        drop(source);
+        tree.to_string(&usvg::WriteOptions {
+            preserve_text: true,
+            ..Default::default()
+        })
     };
-    Ok(renderer.render_single_frame(clean.as_bytes(), scale)?)
+    drop(tree);
+    if clean.len() as u64 > svg_bytes {
+        return Err(too_large());
+    }
+    let parsed = renderer.parse_svg(clean.as_bytes())?;
+    drop(clean);
+    if small {
+        let scale = SIDE as f32 / size.width().max(size.height());
+        let side = |n: f32| gpui_kit::DevicePixels((n * scale).round().max(1.) as i32);
+        let pixels = gpui_kit::size(side(size.width()), side(size.height()));
+        return Ok(renderer.render_parsed(&parsed, gpui_kit::SvgSize::ExactSize(pixels))?);
+    }
+    Ok(renderer.render_parsed(&parsed, 1.)?)
 }
 
 fn image_preview(file: &Path, renderer: &SvgRenderer, limit: u64, small: bool) -> Picture {
     let reader = BufReader::new(std::fs::File::open(file)?);
     let mut reader = ImageReader::new(reader).with_guessed_format()?;
     let Some(format) = reader.format() else {
-        return svg_frame(reader.into_inner(), renderer, limit, small);
+        return svg_frame(reader.into_inner(), renderer, limit, small, SVG_BYTES);
     };
     let still = image::Limits::default().max_alloc.unwrap_or(u64::MAX);
     match format {
@@ -415,6 +446,46 @@ mod tests {
     }
 
     #[test]
+    fn svg_keeps_transformed_text_in_a_clip() {
+        let text = br##"<svg xmlns="http://www.w3.org/2000/svg" width="60" height="40">
+        <clipPath id="letters"><text transform="translate(2 22)" font-size="20">Hi</text></clipPath>
+        <rect width="60" height="40" clip-path="url(#letters)"/></svg>"##;
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let expected = renderer.render_single_frame(text, 1.).unwrap();
+        assert!(expected.as_bytes(0).unwrap().iter().any(|&b| b != 0));
+        let image = svg_frame(&text[..], &renderer, DECODE_BYTES, false, SVG_BYTES).unwrap();
+        assert!(image.as_bytes(0) == expected.as_bytes(0));
+    }
+
+    #[test]
+    fn svg_thumbnail_keeps_the_short_side() {
+        let text = br#"<svg xmlns="http://www.w3.org/2000/svg" width="10000" height="50"/>"#;
+        let renderer = SvgRenderer::new(Arc::new(()));
+        let image = svg_frame(&text[..], &renderer, DECODE_BYTES, true, SVG_BYTES).unwrap();
+        assert_eq!((image.size(0).width.0, image.size(0).height.0), (96, 1));
+    }
+
+    #[test]
+    fn svg_bounds_the_expanded_drawing() {
+        let svg = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="10" height="10">
+            <defs><rect id="box" width="10" height="10"/></defs>{}</svg>"##,
+            r##"<use xlink:href="#box"/>"##.repeat(32)
+        );
+        let renderer = SvgRenderer::new(Arc::new(()));
+        assert!(
+            svg_frame(
+                svg.as_bytes(),
+                &renderer,
+                DECODE_BYTES,
+                false,
+                svg.len() as u64
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn svg_ignores_embedded_pixels_over_the_limit() {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("image.svg");
@@ -438,6 +509,18 @@ mod tests {
         };
         assert_eq!(alpha(64), 255);
         assert_eq!(alpha(63), 0);
+        std::fs::write(&file, format!(r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="4" height="2">
+            <defs><image id="i" width="2" height="2" xlink:href="data:image/png,{data}"/></defs>
+            <use xlink:href="#i"/><use xlink:href="#i" x="2"/>
+        </svg>"##)).unwrap();
+        let last = |limit| {
+            image_preview(&file, limit, false)
+                .unwrap()
+                .as_bytes(0)
+                .unwrap()[31]
+        };
+        assert_eq!(last(128), 255);
+        assert_eq!(last(127), 0);
     }
 
     #[test]

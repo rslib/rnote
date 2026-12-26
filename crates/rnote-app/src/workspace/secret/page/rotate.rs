@@ -4,33 +4,54 @@ use crate::workspace::secret::convert::{
     OTHER_PASSWORD, PART_PASSWORD, PARTLY_CHANGED, SAME_PASSWORD,
 };
 
-/// Leaves out each clear note that has no secret part.
+const TOO_LARGE: &str = "This note is too large to change its password.";
+
+// Check sizes before installation. Only the second scan needs the contents.
 pub(super) fn with_secrets(
     root: &std::path::Path,
-    paths: Vec<String>,
-) -> Result<Vec<String>, &'static str> {
-    use rnote_client::safe_fs::{MAX_SEALED, MAX_TEXT, open_in_vault};
+    paths: &crate::paths::Paths,
+    check_only: bool,
+) -> (Vec<String>, Vec<String>) {
+    use rnote_client::safe_fs::{MAX_TEXT, open_in_vault, read_limit};
     let mut found = Vec::new();
-    for path in paths {
-        if rnote_core::is_sealed_path(&path) {
-            if open_in_vault(root, &path)
+    let mut large = Vec::new();
+    for path in paths.iter() {
+        let sealed = rnote_core::is_sealed_path(path);
+        if !sealed && !is_note_path(path) {
+            continue;
+        }
+        if sealed || check_only {
+            if open_in_vault(root, path)
                 .and_then(|f| f.metadata())
-                .is_ok_and(|m| m.len() > MAX_SEALED)
+                .is_ok_and(|m| m.len() > read_limit(path))
             {
-                return Err("A secret note is too large. Move it out of the vault and try again.");
+                if sealed
+                    && read_vault_head(root, path, 512)
+                        .is_some_and(|s| !s.trim_start().starts_with(AGE_HEADER))
+                {
+                    continue;
+                }
+                large.push(path.to_owned());
+                if check_only {
+                    break;
+                }
+                continue;
             }
         } else {
-            match vault_files::read_in_vault(root, &path, MAX_TEXT) {
+            match vault_files::read_in_vault(root, path, MAX_TEXT) {
                 Ok(text) if rnote_core::secret_parts(&text).is_empty() => continue,
                 Err(e) if e.kind() == std::io::ErrorKind::FileTooLarge => {
-                    return Err("A note is too large. Move it out of the vault and try again.");
+                    large.push(path.to_owned());
+                    continue;
                 }
                 _ => {}
             }
         }
-        found.push(path);
+        if !check_only {
+            found.push(path.to_owned());
+        }
     }
-    Ok(found)
+    (found, large)
 }
 
 #[derive(Default)]
@@ -147,7 +168,7 @@ impl Workspace {
                     .text_color(fill(p.muted))
                     .child(warning),
             )
-            .when_some(f.error, |d, msg| {
+            .when_some(f.error.clone(), |d, msg| {
                 d.child(div().mb(px(12.)).text_color(fill(p.error)).child(msg))
             })
             .child(
@@ -244,12 +265,12 @@ impl Workspace {
             return;
         }
         if v.secrets.changing {
-            f.error = Some("Another window is changing the password.");
+            f.error = Some("Another window is changing the password.".into());
             cx.notify();
             return;
         }
         if !v.fresh || !v.live {
-            f.error = Some("rnote still reads the vault. Try again in a moment.");
+            f.error = Some("rnote still reads the vault. Try again in a moment.".into());
             cx.notify();
             return;
         }
@@ -285,7 +306,7 @@ impl Workspace {
                         .is_some_and(|f| f.name.entity_id() == id)
             };
             let started = std::cell::Cell::new(false);
-            let result: Result<(), &'static str> = async {
+            let result: Result<(), SharedString> = async {
                 let verify = root.clone();
 
                 let before = cx
@@ -297,24 +318,24 @@ impl Workspace {
                     vault.update(cx, |v, cx| v.typed_main(&before, cx));
                 }
                 if old.expose_secret() == new.expose_secret() {
-                    return Err("Choose a different main password.");
+                    return Err("Choose a different main password.".into());
                 }
                 let save = vault.update(cx, |v, cx| v.save_before_lock(None, cx));
                 save.await?;
-                let paths = vault.read_with(cx, |v, _| {
-                    v.files
-                        .iter()
-                        .filter(|p| rnote_core::is_sealed_path(p) || is_note_path(p))
-                        .map(str::to_owned)
-                        .collect::<Vec<_>>()
-                });
+                let files = vault.read_with(cx, |v, _| v.files.clone());
                 let folder = root.clone();
-                let paths = cx
+                let (_, large) = cx
                     .background_executor()
-                    .spawn(async move { with_secrets(&folder, paths) })
-                    .await?;
+                    .spawn(async move { with_secrets(&folder, &files, true) })
+                    .await;
+                if let Some(path) = large.first() {
+                    return Err(format!(
+                        "{path} is too large. Move it out of the vault and try again."
+                    )
+                    .into());
+                }
                 if !this.read_with(cx, |w, _| active(w)).unwrap_or(false) {
-                    return Err(closed);
+                    return Err(closed.into());
                 }
                 let folder = root.clone();
                 let (main, hint_failed) = cx
@@ -339,22 +360,31 @@ impl Workspace {
                 }
                 started.set(true);
                 if lifetime.upgrade().is_none() {
-                    return Err(closed);
+                    return Err(closed.into());
                 }
-                vault.update(cx, |v, cx| {
+                let files = vault.update(cx, |v, cx| {
                     v.secrets.main = Some(main.clone());
                     if hint_failed {
                         v.set_notice("Could not save the hint.".into(), cx);
                     }
                     cx.refresh_windows();
+                    v.files.clone()
                 });
+                let folder = root.clone();
+                let (paths, large) = cx
+                    .background_executor()
+                    .spawn(async move { with_secrets(&folder, &files, false) })
+                    .await;
                 let mut changed = Vec::new();
-                let mut can_purge = true;
+                let mut can_purge = large.is_empty();
                 this.update(cx, |w, cx| {
                     if active(w)
                         && let Some(r) = &mut w.secrets.rotation
                     {
-                        r.total = paths.len();
+                        r.total = paths.len() + large.len();
+                        r.done = large.len();
+                        r.skipped
+                            .extend(large.into_iter().map(|path| (path, TOO_LARGE)));
                         cx.notify();
                     }
                 })
@@ -421,7 +451,7 @@ impl Workspace {
                     .map_err(|_| closed)?;
                 }
                 if !this.read_with(cx, |w, _| active(w)).unwrap_or(false) {
-                    return Err(closed);
+                    return Err(closed.into());
                 }
                 if can_purge && !changed.is_empty() {
                     vault.update(cx, |v, cx| v.purge(changed, cx)).await;
@@ -432,11 +462,11 @@ impl Workspace {
             if lifetime.upgrade().is_some() {
                 vault.update(cx, |v, _| v.secrets.changing = false);
             }
-            if let Err(reason) = result
+            if let Err(reason) = &result
                 && started.get()
                 && !this.read_with(cx, |w, _| active(w)).unwrap_or(false)
             {
-                vault.update(cx, |v, cx| v.set_notice(reason.into(), cx));
+                vault.update(cx, |v, cx| v.set_notice(reason.to_string(), cx));
             }
             this.update(cx, |w, cx| {
                 if active(w)
@@ -444,8 +474,8 @@ impl Workspace {
                     && let Some(r) = &mut w.secrets.rotation
                 {
                     f.busy = false;
-                    f.error = result.err();
                     r.finished = result.is_ok();
+                    f.error = result.err();
                     if r.finished {
                         r.moving = None;
                     }

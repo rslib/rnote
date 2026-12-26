@@ -552,17 +552,90 @@ fn an_oversized_note_stops_the_password_change_before_install(cx: &mut gpui_kit:
     submit_change(&d, "old", "cedar-orbit-biscuit-meadow", cx);
     assert!(old.current(&d.root).is_some());
     let error =
-        d.ws.read_with(cx, |w, _| w.secrets.form.as_ref().unwrap().error);
-    assert!(error.unwrap().contains("too large"));
-    std::fs::File::create(d.root.join("sealed.md.enc"))
+        d.ws.read_with(cx, |w, _| w.secrets.form.as_ref().unwrap().error.clone());
+    let error = error.unwrap();
+    assert!(
+        error.contains("too large") && error.contains("big.md"),
+        "{error}"
+    );
+    let sealed = d.root.join("sealed.md.enc");
+    std::fs::write(&sealed, seal("note", &"old".into()).unwrap()).unwrap();
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&sealed)
         .unwrap()
         .set_len((24 << 20) + 1)
         .unwrap();
+    d.vault.update(cx, |v, _| {
+        v.files = std::sync::Arc::new(["sealed.md.enc"].into_iter().collect())
+    });
+    submit_change(&d, "old", "cedar-orbit-biscuit-meadow", cx);
+    let error = d.ws.read_with(cx, |w, _| {
+        w.secrets.form.as_ref().unwrap().error.clone().unwrap()
+    });
     assert!(
-        rotate::with_secrets(&d.root, vec!["sealed.md.enc".into()])
-            .unwrap_err()
-            .contains("too large")
+        error.contains("too large") && error.contains("sealed.md.enc"),
+        "{error}"
     );
+    assert!(old.current(&d.root).is_some());
+}
+
+#[test]
+fn a_large_backup_is_not_a_secret_note() {
+    let d = tempfile::tempdir().unwrap();
+    let name = "backup.tar.enc";
+    std::fs::File::create(d.path().join(name))
+        .unwrap()
+        .set_len(30 << 20)
+        .unwrap();
+    let files = [name].into_iter().collect();
+    for check_only in [true, false] {
+        assert_eq!(
+            rotate::with_secrets(d.path(), &files, check_only),
+            (vec![], vec![])
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn change_main_includes_files_synced_during_install(cx: &mut gpui_kit::TestAppContext) {
+    use crate::workspace::windows::draw;
+    use crate::workspace::wiring_tests::{dir_vault, fake_engine, wait};
+    let d = dir_vault(&[], cx);
+    let old = MainPassword::setup(&d.root, "old".into()).unwrap();
+    let pass = "cedar-orbit-biscuit-meadow";
+    let file = d.root.join("new.md.enc");
+    std::fs::write(&file, seal("new", &"old".into()).unwrap()).unwrap();
+    std::fs::File::create(d.root.join("big.md"))
+        .unwrap()
+        .set_len((64 << 20) + 1)
+        .unwrap();
+    fake_engine(&d, None, cx);
+    d.vault.update(cx, |v, _| {
+        (v.fresh, v.live) = (true, true);
+        v.config.lock_after_ms = Some(300000);
+    });
+    d.ws.update(cx, |w, cx| w.change_main(cx));
+    draw(d.w, cx);
+    fill_change(&d, "old", pass, cx);
+    d.ws.update(cx, |w, cx| w.create_secret(cx));
+    while old.current(&d.root).is_some() {
+        assert!(cx.executor().tick());
+    }
+    d.vault.update(cx, |v, _| {
+        v.files = std::sync::Arc::new(["big.md", "new.md.enc"].into_iter().collect())
+    });
+    wait(&d, cx, "the second scan", |cx| {
+        d.ws.read_with(cx, |w, _| !w.secrets.form.as_ref().unwrap().busy)
+    });
+    let text = std::fs::read_to_string(file).unwrap();
+    assert_eq!(*rnote_seal::open(&text, &pass.into()).unwrap(), "new");
+    d.ws.read_with(cx, |w, _| {
+        let r = w.secrets.rotation.as_ref().unwrap();
+        assert_eq!((r.total, r.done, r.changed), (2, 2, 1));
+        assert!(matches!(&r.skipped[..], [(name, reason)] if name == "big.md" && reason.contains("too large")));
+    });
+    assert!(!d.root.join("purged.json").exists());
 }
 
 #[gpui_kit::test]
@@ -956,7 +1029,7 @@ fn lock_panel_saves_edits_and_reopens_with_an_own_password(cx: &mut gpui_kit::Te
             assert!(
                 w.secrets.form.as_ref().is_none_or(|f| f.error.is_none()),
                 "{:?}",
-                w.secrets.form.as_ref().and_then(|f| f.error)
+                w.secrets.form.as_ref().and_then(|f| f.error.clone())
             );
             w.is_unlocked("A.md.enc")
         })
@@ -1074,11 +1147,12 @@ fn a_change_counts_only_notes_with_something_secret() {
     let armor = seal("text", &"old".into()).unwrap();
     std::fs::write(d.path().join("plain.md"), "```secret\nnot armor\n```").unwrap();
     std::fs::write(d.path().join("part.md"), format!("```secret\n{armor}```")).unwrap();
-    let all = ["plain.md", "part.md", "whole.md.enc", "gone.md"].map(String::from);
-    assert_eq!(
-        rotate::with_secrets(d.path(), all.to_vec()).unwrap(),
-        ["part.md", "whole.md.enc", "gone.md"]
-    );
+    let all = ["plain.md", "part.md", "whole.md.enc", "gone.md"]
+        .into_iter()
+        .collect();
+    let (found, large) = rotate::with_secrets(d.path(), &all, false);
+    assert!(large.is_empty());
+    assert_eq!(found, ["part.md", "whole.md.enc", "gone.md"]);
 }
 
 #[gpui_kit::test]

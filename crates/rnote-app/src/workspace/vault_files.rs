@@ -157,7 +157,20 @@ pub fn read_text(file: File, limit: u64) -> io::Result<String> {
 }
 
 pub fn read_in_vault(root: &Path, rel: &str, limit: u64) -> io::Result<String> {
-    read_text(rnote_client::safe_fs::open_in_vault(root, rel)?, limit)
+    let file = rnote_client::safe_fs::open_in_vault(root, rel).or_else(|err| {
+        if !through_symlink(root, rel) {
+            return Err(err);
+        }
+        let root = root.canonicalize()?;
+        let target = inside(&root, &root.join(rel)).ok_or(io::ErrorKind::PermissionDenied)?;
+        let rel = target
+            .strip_prefix(&root)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        rnote_client::safe_fs::open_in_vault(&root, rel)
+    })?;
+    read_text(file, limit)
 }
 
 /// Some folder on the way to `rel` in the vault is a symlink.
@@ -815,6 +828,31 @@ mod tests {
         assert_eq!(daily_path(&cfg, &at()), None);
         cfg.daily_format = "".into();
         assert_eq!(daily_path(&cfg, &at()), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_template_link_inside_the_vault_keeps_the_read_limit() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        std::fs::create_dir(root.join("templates")).unwrap();
+        std::fs::write(root.join("note.md"), "inside").unwrap();
+        std::os::unix::fs::symlink("../note.md", root.join("templates/day.md")).unwrap();
+        let cfg = VaultConfig {
+            daily_template: Some("day.md".into()),
+            ..Default::default()
+        };
+        assert_eq!(daily_template_source(root, &cfg).as_deref(), Some("inside"));
+        assert_eq!(
+            read_in_vault(root, "templates/day.md", 6).unwrap(),
+            "inside"
+        );
+        assert_eq!(
+            read_in_vault(root, "templates/day.md", 5)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::FileTooLarge
+        );
     }
 
     #[test]

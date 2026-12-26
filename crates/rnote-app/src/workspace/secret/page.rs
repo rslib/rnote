@@ -10,6 +10,8 @@ use crate::style::TITLE_LINE;
 use gpui_kit::{Div, FontWeight};
 use rnote_core::config::PasswordSource;
 
+const AGE_HEADER: &str = "-----BEGIN AGE ENCRYPTED FILE-----";
+
 #[cfg(test)]
 thread_local! { static SEALED_CHECKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
@@ -27,7 +29,7 @@ pub(super) struct Form {
     hint: Entity<InputState>,
     hint_open: bool,
     busy: bool,
-    error: Option<&'static str>,
+    error: Option<SharedString>,
     _events: Vec<Subscription>,
 }
 
@@ -449,8 +451,7 @@ impl Workspace {
             };
             let setup = changing
                 || check.as_deref().is_none_or(|s| {
-                    !s.trim_start()
-                        .starts_with("-----BEGIN AGE ENCRYPTED FILE-----")
+                    !s.trim_start().starts_with(AGE_HEADER)
                         || !s.trim_end().ends_with("-----END AGE ENCRYPTED FILE-----")
                 });
             let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
@@ -827,7 +828,7 @@ impl Workspace {
             return self.panel_footer(body, p, main, cx);
         }
         body = body
-            .when_some(form.error, |d, msg| {
+            .when_some(form.error.clone(), |d, msg| {
                 d.child(div().text_color(fill(p.error)).mb(px(12.)).child(msg))
             })
             .child(

@@ -588,6 +588,32 @@ fn load_page_1based(doc: &Document, page: usize) -> Result<mupdf::Page, String> 
         .map_err(|e| format!("failed to load page {page}: {e}"))
 }
 
+// MuPDF stops at a legacy Dests dictionary even when the key is only in Names.
+fn tree_place(doc: &PdfDocument, name: &[u8]) -> Option<PdfObject> {
+    let root = doc.catalog().ok()?;
+    root.get_dict("Dests").ok()??;
+    let mut node = root.get_dict("Names").ok()??.get_dict("Dests").ok()??;
+    for _ in 0..64 {
+        if let Some(names) = node.get_dict("Names").ok()? {
+            for i in (0..i32::try_from(names.len().ok()?).ok()?).step_by(2) {
+                if names.get_array(i).ok()??.as_string().ok()?.as_bytes() == name {
+                    return names.get_array(i + 1).ok()?;
+                }
+            }
+            return None;
+        }
+        let kids = node.get_dict("Kids").ok()??;
+        node = kids.array_iter().ok()?.find_map(|kid| {
+            let kid = kid.ok()?;
+            let bounds = kid.get_dict("Limits").ok()??;
+            let first = bounds.get_array(0).ok()??.as_string().ok()?;
+            let last = bounds.get_array(1).ok()??.as_string().ok()?;
+            (first.as_bytes() <= name && name <= last.as_bytes()).then_some(kid)
+        })?;
+    }
+    None
+}
+
 fn outline_page(doc: &PdfDocument, item: &PdfObject) -> Option<usize> {
     let dest = item.get_dict("Dest").ok()?.or_else(|| {
         let action = item.get_dict("A").ok()??;
@@ -598,38 +624,21 @@ fn outline_page(doc: &PdfDocument, item: &PdfObject) -> Option<usize> {
     })?;
     // MuPDF converts URI targets to text, which changes raw names in a Dests dictionary.
     let dest = if dest.is_name().ok()?
-        && let Some(places) = doc
-            .trailer()
-            .ok()?
-            .get_dict("Root")
-            .ok()??
-            .get_dict("Dests")
-            .ok()?
+        && let Some(places) = doc.catalog().ok()?.get_dict("Dests").ok()?
+        && let Some(place) = places.get_dict(dest.try_clone().ok()?).ok()?
     {
-        let place = places.get_dict(dest).ok()??;
-        if place.is_dict().ok()? {
-            place.get_dict("D").ok()??
-        } else {
-            place
-        }
+        place
     } else {
         dest
     };
-    let page = if dest.is_array().ok()? {
-        let page = dest.get_array(0).ok()??;
-        if page.is_int().ok()? {
-            page.as_int().ok()?
-        } else {
-            doc.lookup_page_number(&page).ok()?
-        }
-    } else {
+    let dest = if dest.is_name().ok()? || dest.is_string().ok()? {
         let name = if dest.is_name().ok()? {
             dest.as_name().ok()?
         } else {
             dest.as_string().ok()?.into_bytes()
         };
         let mut escaped = String::new();
-        for byte in name {
+        for &byte in &name {
             if byte.is_ascii_alphanumeric() || b"-_.~".contains(&byte) {
                 escaped.push(char::from(byte));
             } else {
@@ -637,12 +646,27 @@ fn outline_page(doc: &PdfDocument, item: &PdfObject) -> Option<usize> {
                 write!(escaped, "%{byte:02X}").ok()?;
             }
         }
-        doc.resolve_link(&format!("#nameddest={escaped}"))
-            .ok()??
-            .loc
-            .page_number
-            .try_into()
-            .ok()?
+        if let Some(link) = doc
+            .resolve_link(&format!("#nameddest={escaped}"))
+            .ok()
+            .flatten()
+        {
+            return usize::try_from(link.loc.page_number).ok()?.checked_add(1);
+        }
+        tree_place(doc, &name)?
+    } else {
+        dest
+    };
+    let dest = if dest.is_dict().ok()? {
+        dest.get_dict("D").ok()??
+    } else {
+        dest
+    };
+    let page = dest.get_array(0).ok()??;
+    let page = if page.is_int().ok()? {
+        page.as_int().ok()?
+    } else {
+        doc.lookup_page_number(&page).ok()?
     };
     usize::try_from(page).ok()?.checked_add(1)
 }
@@ -1204,13 +1228,14 @@ mod tests {
             &[
                 "/Title (Place) /Dest (named) /Next 8 0 R".into(),
                 "/Title (Place) /Dest (page=2) /Next 9 0 R".into(),
-                "/Title (Place) /Dest /raw#FF".into(),
+                "/Title (Place) /Dest /raw#FF /Next 10 0 R".into(),
+                "/Title (Tree) /Dest /tree".into(),
             ],
         );
         let entries = meta_from_bytes(&pdf).unwrap().outline;
         assert_eq!(
             entries.iter().map(|e| e.page).collect::<Vec<_>>(),
-            [Some(1); 3]
+            [Some(1); 4]
         );
     }
 
@@ -1258,7 +1283,7 @@ mod tests {
             assert_eq!(page_count, 1);
             push_obj(
                 1,
-                "<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R /Dests << /named [4 0 R /Fit] /page#3D2 [4 0 R /Fit] /raw#FF [4 0 R /Fit] >> >>",
+                "<< /Type /Catalog /Pages 2 0 R /Outlines 6 0 R /Dests << /named [4 0 R /Fit] /page#3D2 [4 0 R /Fit] /raw#FF [4 0 R /Fit] >> /Names << /Dests << /Names [(tree) [4 0 R /Fit]] >> >> >>",
             );
             push_obj(6, "<< /Type /Outlines /First 7 0 R >>");
             for (index, item) in items.iter().enumerate() {

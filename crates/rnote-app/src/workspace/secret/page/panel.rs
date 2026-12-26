@@ -157,7 +157,7 @@ impl Workspace {
         let me = cx.weak_entity();
         let close = me.clone();
         let esc = me.clone();
-        if let Some(error) = f.error {
+        if let Some(error) = f.error.clone() {
             body = body.child(div().text_color(fill(p.error)).child(error));
         }
         let secret = self.current().is_some_and(rnote_core::is_sealed_path);
