@@ -36,7 +36,7 @@ impl Workspace {
             return;
         };
         let generation = parent.read(cx).edit_gen();
-        let (Some(spot), Some((_, path))) = (
+        let (Some(spot), Some(key)) = (
             Spot::new(&text, at, part.armor, generation),
             self.part_key(&parent),
         ) else {
@@ -46,11 +46,8 @@ impl Workspace {
         self.close_other_parts(cx);
         self.dismiss_part_prompt(cx);
         self.start_idle(cx);
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder("Password")
-        });
+        let path = key.1.clone();
+        let input = self.password_input_at(key, "Password", window, cx);
         let submit = cx.subscribe_in(&input, window, |w, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 w.unlock_part(window, cx);

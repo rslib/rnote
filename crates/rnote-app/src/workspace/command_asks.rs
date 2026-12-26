@@ -12,7 +12,9 @@ use crate::style::home_short;
 /// The card tells the length of a command that can be longer than its box, also in a
 /// narrow window with large text.
 const LONG: usize = 60;
-const SHOWN_LINES: f32 = 4.;
+const SHOWN_LINES: usize = 4;
+const TEXT_PAD: f32 = 7.;
+const TEXT_SPACE: f32 = 2. * (TEXT_PAD + 1.);
 
 /// The commands that the user refused since the app started, by the root of the vault.
 #[derive(Default)]
@@ -38,38 +40,143 @@ impl Workspace {
     }
 }
 
-type Placed = Cell<Option<(Bounds<Pixels>, Instant)>>;
+#[derive(Clone)]
+pub(crate) struct Approval {
+    pub(crate) key: rnote_core::Hash,
+    since: Rc<Cell<Option<Instant>>>,
+}
 
-/// The card that shows now.
-pub(super) struct Shown {
-    ask: CommandAsk,
-    password: bool,
-    /// Where its buttons are, and since when. A click must not hit a card that just moved.
-    placed: Rc<Placed>,
+impl Approval {
+    pub(crate) fn new(key: rnote_core::Hash) -> Self {
+        Self {
+            key,
+            since: Rc::default(),
+        }
+    }
+
+    pub(crate) fn settled(&self, cx: &App) -> bool {
+        self.since.get().is_some_and(|since| settled(since, cx))
+    }
+
+    pub(crate) fn buttons(&self) -> gpui_kit::Div {
+        let shown = self.since.clone();
+        let key = SharedString::from(self.key.to_string());
+        h_flex().on_children_prepainted(move |all, window, cx| {
+            if all.is_empty() {
+                return;
+            };
+            // A moved button or a different question starts the wait again.
+            window.with_global_id(key.clone().into(), |id, window| {
+                window.with_element_state(id, |last: Option<(Vec<Bounds<Pixels>>, Instant)>, _| {
+                    let since = last
+                        .filter(|(old, _)| *old == all)
+                        .map_or_else(|| cx.background_executor().now(), |(_, since)| since);
+                    shown.set(Some(since));
+                    ((), (all, since))
+                })
+            });
+        })
+    }
+
+    pub(crate) fn text_height(line: f32, source: Option<&str>) -> f32 {
+        let rows = source.map_or(SHOWN_LINES, |s| s.lines().take(SHOWN_LINES).count().max(1));
+        line * rows as f32 + TEXT_SPACE
+    }
+
+    pub(crate) fn text(&self, text: String, p: Skin, height: f32) -> impl IntoElement {
+        let line = p.sizes.ui(18.);
+        let tall = Rc::new(Cell::new(false));
+        let measured = tall.clone();
+        let on_page = readable(ColorName::Text, p.text, p.page);
+        div()
+            .on_children_prepainted(move |children, _, _| {
+                measured.set(
+                    children
+                        .first()
+                        .is_some_and(|b| b.size.height > px(height - TEXT_SPACE)),
+                );
+            })
+            .id(SharedString::from(self.key.to_string()))
+            .debug_selector(|| "command-text".into())
+            .w_full()
+            .max_h(px(height))
+            .overflow_scroll()
+            .on_scroll(move |_, _, cx| {
+                if tall.get() {
+                    cx.stop_propagation();
+                }
+            })
+            .px(px(10.))
+            .py(px(TEXT_PAD))
+            .rounded(px(p.sizes.corner(7.)))
+            .border_1()
+            .border_color(fill(p.line))
+            .bg(fill(p.page))
+            .text_color(fill(on_page))
+            .font_family(FontName::Code.default_name())
+            .text_size(px(p.sizes.ui(12.)))
+            .line_height(px(line))
+            .child(text)
+    }
 }
 
 /// `text` with a code for each letter that nobody sees.
-fn seen(text: &str) -> String {
+pub(super) fn seen(text: &str) -> String {
+    escaped(text, false)
+}
+
+/// A `\` is doubled only where it could look like the start of a code.
+pub(crate) fn escaped(text: &str, multiline: bool) -> String {
+    let coded = |c: char| is_coded(c) && !(multiline && matches!(c, '\n' | '\t'));
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        let is_odd_space = c.is_whitespace() && c != ' ';
-        match rnote_client::is_hidden_char(c) || is_odd_space {
-            true => out.extend(c.escape_default()),
-            false => out.push(c),
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if c == '\\' {
+            let after = rest.trim_start_matches('\\');
+            let run = &rest[..rest.len() - after.len()];
+            let line_end = multiline && after.starts_with("\r\n");
+            let like_code = after.starts_with("u{")
+                || !multiline && after.starts_with(['n', 'r', 't'])
+                || !line_end && after.starts_with(coded);
+            out.push_str(run);
+            if like_code {
+                out.push_str(run);
+            }
+            rest = after;
+            continue;
+        }
+        rest = &rest[c.len_utf8()..];
+        match c {
+            '\r' if multiline && rest.starts_with('\n') => {}
+            '\r' if multiline => out.extend(c.escape_unicode()),
+            '\t' if multiline => out.push_str("    "),
+            c if coded(c) => out.extend(c.escape_default()),
+            c => out.push(c),
         }
     }
     out
 }
 
+fn is_coded(c: char) -> bool {
+    rnote_client::is_hidden_char(c) || c.is_whitespace() && c != ' '
+}
+
 /// The command with quotes, so the end of each argument is clear.
 fn command_text(ask: &CommandAsk) -> String {
     let is_plain = |c: char| c.is_ascii_alphanumeric() || "_-+./:=@%,".contains(c);
-    let quoted = |text: &String| match !text.is_empty() && text.chars().all(is_plain) {
-        true => text.clone(),
-        false => {
-            let text = text.replace('\\', "\\\\").replace('"', "\\\"");
-            format!("\"{}\"", seen(&text))
+    let quoted = |text: &String| {
+        if !text.is_empty() && text.chars().all(is_plain) {
+            return text.clone();
         }
+        let mut out = String::from('"');
+        for c in text.chars() {
+            if matches!(c, '"' | '\\') || is_coded(c) {
+                out.extend(c.escape_default());
+            } else {
+                out.push(c);
+            }
+        }
+        out + "\""
     };
     let parts: Vec<_> = [&ask.program].into_iter().chain(&ask.args).collect();
     parts.into_iter().map(quoted).collect::<Vec<_>>().join(" ")
@@ -103,22 +210,10 @@ fn terms(ask: &CommandAsk, length: usize, home: Option<&str>, password: bool) ->
 
 impl Workspace {
     pub(super) fn command_card(&mut self, p: Skin, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let last = self.ext.command_card.take();
+        self.ext.shown_command = None;
         let source = self.vault.read(cx).remember.source_ask();
         let password = source.is_some();
         let ask = source.or_else(|| self.ext.command.clone())?;
-        let placed = match last {
-            Some(last) if last.password == password && last.ask == ask => last.placed,
-            _ => Rc::default(),
-        };
-        self.ext.command_card = Some(Shown {
-            password,
-            ask: ask.clone(),
-            placed: placed.clone(),
-        });
-        let (for_yes, for_no) = (placed.clone(), placed.clone());
-        let is_settled =
-            |at: &Placed, cx: &App| at.get().is_some_and(|(_, since)| settled(since, cx));
         let text = command_text(&ask);
         let home = std::env::var("HOME").ok();
         let terms = terms(&ask, text.chars().count(), home.as_deref(), password);
@@ -128,30 +223,15 @@ impl Workspace {
         } else {
             ask.key()
         };
-        let id = SharedString::from(key.to_string());
+        self.ext.shown_command = Some(key);
+        let card = Approval::new(key);
+        let (for_yes, for_no) = (card.clone(), card.clone());
         let refused = ask.clone();
-        let line = p.sizes.ui(18.);
         // A theme of the vault must not hide what the user agrees to, so the fonts are fixed too.
         let on_page = readable(ColorName::Text, p.text, p.page);
         let on_popup = readable(ColorName::Text, p.text, p.popup);
         let muted = readable(ColorName::Muted, p.muted, p.popup);
-        let command = div()
-            .id(id)
-            .debug_selector(|| "command-text".into())
-            .w_full()
-            .max_h(px(line * SHOWN_LINES + 16.))
-            .overflow_y_scroll()
-            .px(px(10.))
-            .py(px(7.))
-            .rounded(px(p.sizes.corner(7.)))
-            .border_1()
-            .border_color(fill(p.line))
-            .bg(fill(p.page))
-            .text_color(fill(on_page))
-            .font_family(FontName::Code.default_name())
-            .text_size(px(p.sizes.ui(12.)))
-            .line_height(px(line))
-            .child(text);
+        let command = card.text(text, p, Approval::text_height(p.sizes.ui(18.), None));
         let allow = div()
             .id("command-allow")
             .debug_selector(|| "command-allow".into())
@@ -169,7 +249,7 @@ impl Workspace {
             .hover(move |d| d.border_color(fill(p.muted)))
             .child("Always allow this command")
             .on_click(cx.listener(move |w, _, _, cx| {
-                if is_settled(&for_yes, cx) {
+                if for_yes.settled(cx) {
                     if password {
                         w.answer_password(&ask, true, cx);
                     } else {
@@ -190,7 +270,7 @@ impl Workspace {
                 "Don't run"
             })
             .on_click(cx.listener(move |w, _, _, cx| {
-                if is_settled(&for_no, cx) {
+                if for_no.settled(cx) {
                     if password {
                         w.answer_password(&refused, false, cx);
                     } else {
@@ -222,15 +302,7 @@ impl Workspace {
                     .child(terms),
             )
             .child(
-                h_flex()
-                    .on_children_prepainted(move |all, _, cx| {
-                        let Some(at) = all.first().copied() else {
-                            return;
-                        };
-                        if placed.get().is_none_or(|(old, _)| old != at) {
-                            placed.set(Some((at, cx.background_executor().now())));
-                        }
-                    })
+                card.buttons()
                     .mt(px(3.))
                     .flex_wrap()
                     .gap(px(BANNER_GAP))
@@ -299,9 +371,56 @@ mod tests {
     }
 
     #[test]
+    fn a_script_shows_a_lone_return_and_keeps_line_ends() {
+        assert_eq!(escaped("a\r\nx\ry", true), "a\nx\\u{d}y");
+    }
+
+    #[test]
+    fn two_texts_never_look_the_same() {
+        let parts = [
+            "\\", "n", "r", "t", "u{202e}", "\n", "\r", "\t", "\u{202e}", "\"", " ",
+        ];
+        let mut texts = vec![String::new()];
+        for _ in 0..4 {
+            let longer = texts
+                .iter()
+                .flat_map(|t| parts.iter().map(move |p| format!("{t}{p}")));
+            texts = longer.chain(texts.iter().cloned()).collect();
+            texts.sort();
+            texts.dedup();
+        }
+        let shown = |show: &dyn Fn(&str) -> String| {
+            let all: std::collections::HashSet<_> = texts.iter().map(|t| show(t)).collect();
+            all.len()
+        };
+        assert_eq!(shown(&seen), texts.len());
+        assert_eq!(shown(&|t| command_text(&ask("sh", &[t]))), texts.len());
+        // A tab shows as spaces and a line end has one look, both on purpose.
+        let of = |t: &str| escaped(t, true);
+        let plain = |t: &str| t.replace("\r\n", "\n").replace('\t', "    ");
+        let sources: std::collections::HashSet<_> = texts.iter().map(|t| plain(t)).collect();
+        assert_eq!(shown(&of), sources.len());
+        assert_eq!(of(r"\frac \rho \nabla"), r"\frac \rho \nabla");
+    }
+
+    #[test]
     fn the_card_shows_where_each_argument_ends_and_hides_no_letter() {
+        assert_ne!(seen(r"\u{202e}"), seen("\u{202e}"));
+        let lines = "x\n".repeat(11);
+        let source = format!("{lines}\tlast\u{200b}");
+        assert_eq!(seen("\tlast\u{200b}"), "\\tlast\\u{200b}");
+        assert_eq!(
+            escaped(&source, true),
+            format!("{lines}    last\\u{{200b}}")
+        );
+        assert_eq!(seen(r"\frac"), r"\frac");
+
         let git = ask("/usr/bin/git", &["status", "--short"]);
         assert_eq!(command_text(&git), "/usr/bin/git status --short");
+        assert_eq!(
+            command_text(&ask("show", &["\\frac\tx"])),
+            r#"show "\\frac\tx""#
+        );
         let odd = ask(
             "/a b",
             &["", "a \"b\" \\u{202e}", "x\ny\u{202e}\u{a0}z", "a;b"],

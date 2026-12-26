@@ -176,6 +176,7 @@ impl Workspace {
                 self.ext.script = None;
                 self.ext.load = None;
                 self.ext.waiting_code = None;
+                self.ext.code_card = None;
                 self.clear_ext(cx);
                 let problem = format!("Scripts do not run: {why}");
                 self.set_notice(problem.clone(), cx);
@@ -201,6 +202,10 @@ impl Workspace {
         }
         if self.ext.waiting_code != state.waiting {
             self.ext.waiting_code = state.waiting;
+            self.ext.code_card = None;
+            if state.code.is_some() && state.waiting.is_none() {
+                self.ext.reviewed_code = None;
+            }
             cx.notify();
         }
         self.take_command(state.command, cx);
@@ -346,14 +351,58 @@ impl Workspace {
         self.ext.waiting_code.is_some()
     }
 
-    /// Runs the vault's scripts as they are now; with `always`, also after they change.
+    pub(super) fn review_vault_code(
+        &mut self,
+        code: rnote_core::Hash,
+        cx: &mut Context<Self>,
+    ) -> Option<PathBuf> {
+        if self.ext.waiting_code != Some(code) {
+            return None;
+        }
+        self.ext.reviewed_code = Some(code);
+        cx.notify();
+        Some(self.vault_root(cx).join(".rnote"))
+    }
+
     pub fn allow_vault_code(&mut self, always: bool, cx: &mut Context<Self>) {
+        if let Some(code) = self.ext.waiting_code {
+            self.answer_vault_code(code, always, cx);
+        } else if always {
+            let saved = self.ext.code_trust.allow_always(&self.vault_root(cx));
+            self.after_code_answer(saved, "This vault's scripts may run.", false, cx);
+        }
+    }
+
+    pub(super) fn answer_vault_code(
+        &mut self,
+        code: rnote_core::Hash,
+        always: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.ext.waiting_code != Some(code)
+            || self.ext.reviewed_code.is_some_and(|hash| hash != code)
+        {
+            self.set_notice("The scripts changed. Review them again.".into(), cx);
+            return;
+        }
+        if !self
+            .ext
+            .code_card
+            .as_ref()
+            .is_some_and(|card| card.key == code && card.settled(cx))
+        {
+            self.set_notice(
+                "Wait for the scripts question to show for half a second.".into(),
+                cx,
+            );
+            return;
+        }
         let root = self.vault_root(cx);
         let trust = &self.ext.code_trust;
-        let saved = match self.ext.waiting_code {
-            _ if always => trust.allow_always(&root),
-            Some(code) => trust.allow(&root, &code),
-            None => return,
+        let saved = if always {
+            trust.allow_always(&root)
+        } else {
+            trust.allow(&root, &code)
         };
         self.after_code_answer(saved, "This vault's scripts may run.", false, cx);
     }
@@ -476,9 +525,9 @@ impl Workspace {
         let Some(all) = self.ext.blocks.canvases.clone() else {
             return;
         };
-        let (id, allow) = match ask {
-            CanvasAsk::Open(id) => (id, false),
-            CanvasAsk::Allow(id) => (id, true),
+        let (id, shown) = match ask {
+            CanvasAsk::Open(id) => (id, None),
+            CanvasAsk::Allow(id, hash) => (id, Some(hash)),
             CanvasAsk::Layout(job) => {
                 let work = cx.background_executor().clone();
                 cx.spawn(async move |this, cx| {
@@ -500,7 +549,7 @@ impl Workspace {
                 return;
             }
         };
-        let Some((note_path, source)) = all.block(id) else {
+        let Some((note_path, source)) = all.block(id, shown) else {
             return;
         };
         if let Some(NoteBody::Text(text, _)) = self.vault.read(cx).notes.get(&note_path) {
@@ -514,6 +563,7 @@ impl Workspace {
             return;
         };
         let needed = all.needed(&source);
+        let allow = shown.is_some();
         let stops = self.ext.canvas_stops;
         let epoch = trust.epoch();
         let check = cx.background_executor().spawn(async move {
@@ -537,6 +587,9 @@ impl Workspace {
                 }
                 if let Err(e) = saved {
                     w.set_notice(format!("Could not save the answer: {e}"), cx);
+                }
+                if allow && all.block(id, shown).is_none() {
+                    return;
                 }
                 if !ok {
                     all.wait_for_user(id);

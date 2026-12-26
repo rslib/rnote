@@ -5,12 +5,15 @@ use gpui_kit::{Div, Stateful};
 use rnote_client::proto::{SettingsOutcome, Suggestion};
 use rnote_client::script::theme::FontName;
 
+use super::command_asks::seen;
 use super::*;
 use crate::vault::offer_title;
 
 /// The most changed lines a suggestion previews, and characters of one.
 const PREVIEW_LINES: usize = 4;
 const PREVIEW_CHARS: usize = 200;
+/// A longer change in one line can reach past the edge of the card.
+const CHANGE_CHARS: usize = 48;
 /// The most problems of a note that show at once.
 const SHOWN_PROBLEMS: usize = 3;
 /// How long the typing must rest before the checks run.
@@ -37,7 +40,11 @@ pub(super) struct Offered {
 
 /// The other lines over the cards that show now, and the command that asks. A card moves when
 /// one of them goes.
-pub(super) type Over = ([bool; 4], Option<Instant>, Option<rnote_core::Hash>);
+pub(super) type Over = (
+    [bool; 4],
+    Option<rnote_core::Hash>,
+    Option<rnote_core::Hash>,
+);
 
 /// Stays the same when an agent changes what it suggested.
 #[derive(Clone, PartialEq)]
@@ -69,6 +76,7 @@ struct Place {
 pub(super) struct Asked {
     place: Place,
     id: u64,
+    preview: Preview,
     since: Since,
 }
 
@@ -92,17 +100,65 @@ pub(super) struct Away {
     /// The suggestion and the vault's margin revision it came from.
     key: (u64, (u64, u64)),
     who: Who,
-    preview: Vec<DiffLine>,
+    preview: Preview,
 }
 
 /// The first lines that differ.
-pub(super) fn preview(before: &str, after: &str) -> Vec<DiffLine> {
-    crate::history_view::line_steps(before, after)
-        .into_iter()
-        .filter(|l| l.kind != DiffKind::Context)
+#[derive(Clone, Default, PartialEq)]
+pub(super) struct Preview {
+    lines: Rc<[DiffLine]>,
+    more: usize,
+    /// A changed line has more changes than its start shows.
+    cut: bool,
+}
+
+pub(super) fn preview(before: &str, after: &str) -> Preview {
+    let mut lines = crate::history_view::line_steps(before, after);
+    lines.retain(|l| l.kind != DiffKind::Context);
+    fn same(a: impl Iterator<Item = char>, b: impl Iterator<Item = char>) -> usize {
+        a.zip(b).take_while(|(a, b)| a == b).count()
+    }
+    let mut cut = false;
+    let shown = lines
+        .iter()
         .take(PREVIEW_LINES)
-        .map(DiffLine::into_owned)
-        .collect()
+        .map(|l| {
+            let others = || lines.iter().filter(|o| o.kind != l.kind);
+            let nearest = others()
+                .map(|o| (same(l.text.chars(), o.text.chars()), o.text))
+                .max_by_key(|(same, _)| *same);
+            let (head, other) = nearest.unwrap_or_default();
+            // Keep the first difference near the left edge even in a narrow pane.
+            let skip = if head > 48 { head - 12 } else { 0 };
+            let start = if skip > 0 { "..." } else { "" };
+            let part: String = l.text.chars().skip(skip).take(PREVIEW_CHARS + 1).collect();
+            let spaced = escaped(l.text, true);
+            let only_tabs = others().any(|o| escaped(o.text, true) == spaced);
+            if nearest.is_some() {
+                let tail = same(l.text.chars().rev(), other.chars().rev());
+                let changed = l.text.chars().count().saturating_sub(head + tail);
+                let changed: String = l.text.chars().skip(head).take(changed).collect();
+                cut |= escaped(&changed, !only_tabs).chars().count() > CHANGE_CHARS;
+            }
+            let mut text = format!("{start}{}", escaped(&part, !only_tabs));
+            if text.chars().nth(PREVIEW_CHARS).is_some() {
+                text.truncate(text.char_indices().nth(PREVIEW_CHARS - 3).unwrap().0);
+                text.push_str("...");
+                cut |= nearest.is_none();
+            }
+            DiffLine {
+                text,
+                kind: l.kind,
+                old: l.old,
+                new: l.new,
+            }
+        })
+        .collect();
+    Preview {
+        lines: shown,
+        more: lines.len().saturating_sub(PREVIEW_LINES),
+        cut,
+    }
 }
 
 /// What the agent wants, for the page of the note itself or, with `named`, for any page.
@@ -110,8 +166,8 @@ fn asked(s: &Suggestion, named: bool) -> String {
     let agent = sidebar::agent_name(s.agent.strip_prefix("agent:").unwrap_or(&s.agent));
     let pdf = rnote_pdf::pdf_of_sidecar(&s.path);
     let note = match &pdf {
-        Some(pdf) => format!("the highlights of {pdf}"),
-        None if named => s.path.clone(),
+        Some(pdf) => format!("the highlights of {}", seen(pdf)),
+        None if named => seen(&s.path),
         None => "this note".into(),
     };
     match &s.act {
@@ -120,7 +176,7 @@ fn asked(s: &Suggestion, named: bool) -> String {
         SuggestedAct::Edit if named => format!("{agent} suggested an edit of {note}"),
         SuggestedAct::Edit => format!("{agent} suggested an edit"),
         SuggestedAct::Create => format!("{agent} asks to create {note}"),
-        SuggestedAct::Rename { to } => format!("{agent} asks to rename {note} to {to}"),
+        SuggestedAct::Rename { to } => format!("{agent} asks to rename {note} to {}", seen(to)),
         SuggestedAct::Delete => format!("{agent} asks to move {note} to Trash"),
     }
 }
@@ -130,22 +186,63 @@ struct Card<'a> {
     s: &'a Suggestion,
     count: usize,
     named: bool,
-    preview: &'a [DiffLine],
+    preview: &'a Preview,
     since: Since,
 }
 
 impl Workspace {
+    /// Cmd+Option+J applies the change on the focused note's card.
+    pub fn apply_held_suggestion(&mut self, cx: &mut Context<Self>) {
+        let Some(card) = self.asked.get(&(self.layout.focused, false)) else {
+            self.set_notice("No suggestion on this page.".into(), cx);
+            return;
+        };
+        let id = card.id;
+        if !settled(card.since.change, cx) {
+            self.set_notice(
+                "Wait until the suggestion has shown for half a second.".into(),
+                cx,
+            );
+        } else if let Some(path) = self.layout.current()
+            && self
+                .vault
+                .read(cx)
+                .suggestions_for(path)
+                .first()
+                .is_some_and(|s| s.id == id)
+        {
+            self.vault.update(cx, |v, cx| v.accept_suggestion(id, cx));
+        } else {
+            self.set_notice("The suggestion changed. Check the card again.".into(), cx);
+        }
+    }
+
     /// Since when the card of the note change `id` shows at `place`.
-    fn asked_since(&mut self, card: (PaneId, bool), id: u64, place: Place, cx: &App) -> Since {
+    fn asked_since(
+        &mut self,
+        card: (PaneId, bool),
+        id: u64,
+        place: Place,
+        preview: Preview,
+        cx: &App,
+    ) -> Since {
         let now = cx.background_executor().now();
         let last = self.asked.get(&card).filter(|last| last.place == place);
         let since = Since {
             change: last
-                .filter(|last| last.id == id)
+                .filter(|last| last.id == id && last.preview == preview)
                 .map_or(now, |last| last.since.change),
             place: last.map_or(now, |last| last.since.place),
         };
-        self.asked.insert(card, Asked { place, id, since });
+        self.asked.insert(
+            card,
+            Asked {
+                place,
+                id,
+                preview,
+                since,
+            },
+        );
         since
     }
 
@@ -171,16 +268,17 @@ impl Workspace {
             offer: focused && self.offer.is_some(),
             away: away.map(|away| away.who.clone()),
         };
-        let since = self.asked_since((pane, false), id, place, cx);
         let ed = self.eds.open.get(&(pane, path.to_string()))?;
-        let preview = &self.collab.get(&ed.view.entity_id())?.preview;
+        let editor = ed.view.entity_id();
+        let preview = self.collab.get(&editor)?.preview.clone();
+        let since = self.asked_since((pane, false), id, place, preview.clone(), cx);
         let pending = self.vault.read(cx).suggestions_for(path);
         let card = Card {
             pane,
             s: pending.first()?,
             count: pending.len(),
             named: false,
-            preview,
+            preview: &preview,
             since,
         };
         Some(self.card(card, p, text_x, None))
@@ -213,7 +311,7 @@ impl Workspace {
         };
         let (s, key) = (s.clone(), (s.id, vault.margin_rev()));
         if self.away.as_ref().is_none_or(|a| a.key != key) {
-            let mut lines = Vec::new();
+            let mut lines = Preview::default();
             if is_note_path(&s.path) {
                 match s.act {
                     SuggestedAct::Create => lines = preview("", &s.text),
@@ -242,7 +340,13 @@ impl Workspace {
             offer: self.offer.is_some(),
             away: None,
         };
-        let since = self.asked_since((pane, true), s.id, place, cx);
+        let since = self.asked_since(
+            (pane, true),
+            s.id,
+            place,
+            self.away.as_ref()?.preview.clone(),
+            cx,
+        );
         let card = Card {
             pane,
             s: &s,
@@ -352,12 +456,12 @@ impl Workspace {
                             .text_color(fill(p.agent))
                             .child(asked(s, named)),
                     )
-                    .children(s.reason.clone().map(|r| {
+                    .children(s.reason.as_ref().map(|r| {
                         div()
                             .min_w_0()
                             .truncate()
                             .text_color(fill(p.muted))
-                            .child(r)
+                            .child(seen(r))
                     })),
             )
             .when(count > 1, |d| {
@@ -366,25 +470,43 @@ impl Workspace {
             .children(open)
             .child(decide("Accept", since.change, Vault::accept_suggestion))
             .child(decide("Dismiss", since.place, Vault::reject_suggestion));
-        let lines = preview.iter().map(|l| {
+        let rest = match preview.more {
+            _ if preview.lines.is_empty()
+                && matches!(s.act, SuggestedAct::Edit | SuggestedAct::Create) =>
+            {
+                Some("rnote cannot show this change here.".to_string())
+            }
+            0 if preview.cut => Some("and more in a long line".to_string()),
+            0 => None,
+            n => {
+                let s = if n == 1 { "" } else { "s" };
+                let cut = if preview.cut {
+                    " and more in a long line"
+                } else {
+                    ""
+                };
+                Some(format!("and {n} more changed line{s}{cut}"))
+            }
+        };
+        let lines = preview.lines.iter().map(|l| {
             let (mark, ink) = match l.kind {
                 DiffKind::Removed => ('-', p.muted),
                 _ => ('+', p.text),
             };
-            let text: String = l.text.chars().take(PREVIEW_CHARS).collect();
             div()
                 .w_full()
                 .truncate()
                 .text_color(fill(ink))
-                .child(format!("{mark} {text}"))
+                .child(format!("{mark} {}", l.text))
         });
         // As the engine has it: every question is for one bot, which did not ask for the change.
         let bot = s.why.first().and_then(|ask| ask.to.as_ref());
         let bot = bot.filter(|b| **b != s.agent && s.why.iter().all(|a| a.to.as_ref() == Some(b)));
         let why = s.why.iter().map(|ask| {
+            let text = seen(&ask.text);
             let text = match bot {
-                Some(bot) => format!("{} ({} may answer)", ask.text, sidebar::agent_name(bot)),
-                None => ask.text.clone(),
+                Some(bot) => format!("{} ({} may answer)", text, sidebar::agent_name(bot)),
+                None => text,
             };
             div().w_full().child(text)
         });
@@ -404,7 +526,8 @@ impl Workspace {
                     // Not the code font of the theme, which an agent can suggest.
                     .font_family(FontName::Code.default_name())
                     .text_size(px(p.sizes.small()))
-                    .children(lines),
+                    .children(lines)
+                    .children(rest.map(|text| div().debug_selector(|| text.clone()).child(text))),
             )
             .into_any_element()
     }
@@ -511,6 +634,91 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_preview_copies_only_the_lines_it_shows() {
+        let same = "unchanged\n".repeat(5000);
+        crate::history_view::OWNED_LINES.set(0);
+        let card = preview(&format!("{same}a\nb\nc"), &format!("{same}x\ny\nz"));
+        assert_eq!(crate::history_view::OWNED_LINES.get(), 0);
+        let texts: Vec<_> = card.lines.iter().map(|l| l.text.as_str()).collect();
+        assert_eq!((texts, card.more), (vec!["a", "b", "c", "x"], 2));
+    }
+
+    #[test]
+    fn a_preview_shows_a_late_change_between_the_two_cut_ends() {
+        let long = |word: &str| format!("{}{}\t{}", "é".repeat(320), word, "x".repeat(300));
+        let card = preview(&long("old"), &long("new"));
+        assert_eq!(card.lines.len(), 2);
+        let two = |word: &str| format!("{}\n{}", long(word), long(word).replace('é', "a"));
+        for line in preview(&two("old"), &two("new")).lines.iter() {
+            assert!(line.text.contains("old") || line.text.contains("new"));
+        }
+        let ends = preview(&long("old"), &long("new").replace("xx", "xy"));
+        assert!(ends.cut && !card.cut, "a second change far to the right");
+        assert!(preview("", &"new ".repeat(80)).cut, "a long new line");
+        let coded = format!("a{}end", "\u{200b}".repeat(30));
+        assert!(preview("a", &coded).cut, "the codes push the end out");
+        let both = format!("x{}", long("new").replace("xx", "xy"));
+        assert!(preview(&long("old"), &both).cut, "the start differs too");
+        for (before, after) in [("a\tb", "a    b"), ("\ta\n\tb", "    a\n    b")] {
+            let tabs = preview(before, after);
+            for (i, line) in tabs.lines.iter().enumerate() {
+                let others = tabs.lines.iter().skip(i + 1);
+                assert!(others.clone().all(|o| o.text != line.text), "{before:?}");
+            }
+        }
+        let short = preview("The little brown bird", "The little brown dog");
+        assert_eq!(short.lines[0].text, "The little brown bird");
+        for (line, word) in card.lines.iter().zip(["old", "new"]) {
+            assert!(line.text.starts_with("...") && line.text.ends_with("..."));
+            assert!(line.text.contains(&format!("{word}    ")));
+            assert!(line.text.chars().count() <= PREVIEW_CHARS);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_change_of_preview_or_password_card_restarts_the_wait(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::windows::draw;
+        use super::super::wiring_tests::{dir_vault, suggestions};
+        let d = dir_vault(&[("A.md", "one\n")], cx);
+        d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+        d.vault.update(cx, |v, cx| {
+            v.on_event(suggestions("A.md", &[(1, false, "two")]), cx)
+        });
+        draw(d.w, cx);
+        let ready = |cx: &gpui_kit::TestAppContext| {
+            d.ws.read_with(cx, |w, cx| {
+                settled(w.asked[&(w.layout.focused, false)].since.change, cx)
+            })
+        };
+        cx.executor().advance_clock(SETTLE);
+        assert!(ready(cx));
+        let ed = d.ws.read_with(cx, |w, _| w.focused_editor().unwrap());
+        ed.update(cx, |e, cx| e.insert("new", cx));
+        draw(d.w, cx);
+        assert!(!ready(cx), "changed lines");
+        cx.executor().advance_clock(SETTLE);
+        assert!(ready(cx));
+        crate::secret::MainPassword::setup(&d.root, "first".into()).unwrap();
+        d.vault.update(cx, |v, _| {
+            v.config.password = Some(rnote_core::config::PasswordSource::Vault {
+                program: "/bin/echo".into(),
+                args: vec!["first".into()],
+            })
+        });
+        d.ws.update(cx, |w, cx| w.retry_password(cx));
+        draw(d.w, cx);
+        let ask = d
+            .vault
+            .read_with(cx, |v, _| v.remember.source_ask().unwrap());
+        assert!(!ready(cx), "password question appeared");
+        cx.executor().advance_clock(SETTLE);
+        assert!(ready(cx));
+        d.ws.update(cx, |w, cx| w.answer_password(&ask, false, cx));
+        draw(d.w, cx);
+        assert!(!ready(cx), "password question went away");
+    }
+
+    #[test]
     fn a_card_says_what_the_agent_asks_for() {
         let ask = |act, path: &str, held| Suggestion {
             id: 1,
@@ -540,6 +748,17 @@ mod tests {
                 ask(SuggestedAct::Create, "a.md", false),
                 true,
                 "codex asks to create a.md",
+            ),
+            (
+                ask(
+                    SuggestedAct::Rename {
+                        to: "x\u{202e}y".into(),
+                    },
+                    "a\u{200b}.md",
+                    false,
+                ),
+                true,
+                r"codex asks to rename a\u{200b}.md to x\u{202e}y",
             ),
             (
                 ask(to(), "a.md", false),

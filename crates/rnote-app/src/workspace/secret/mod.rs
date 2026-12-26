@@ -22,8 +22,7 @@ mod tests;
 
 #[derive(Default)]
 pub(super) struct Keys {
-    /// The agent card that this window shows, whether it says "Allow", and since when.
-    card: Option<(String, bool, std::time::Instant)>,
+    pub(super) card: Option<rnote_core::Hash>,
     restore: Option<(EdKey, SharedString)>,
     offer: Option<EntityId>,
     rotation: Option<page::Rotation>,
@@ -36,6 +35,8 @@ pub(super) struct Keys {
     make: Option<make::Make>,
     reopening: Option<make::Reopen>,
     closing_parts: HashMap<EntityId, part::Live>,
+    /// Each password field and the tab that it is on.
+    passwords: Vec<(gpui_kit::WeakFocusHandle, EdKey)>,
     prompts: HashMap<EdKey, Prompt>,
     wait_for_click: HashSet<EdKey>,
     open: HashMap<EdKey, Open>,
@@ -63,11 +64,6 @@ impl Keys {
             .map(|part| (&part.key, &part.note))
             .chain(&self.open)
             .find(|(_, note)| note.view.entity_id() == id)
-    }
-
-    /// Since when the card for a reader shows as it is.
-    pub(super) fn reader_since(&self) -> Option<std::time::Instant> {
-        self.card.as_ref().map(|(_, _, since)| *since)
     }
 
     pub(super) fn view(&self, key: &EdKey) -> Option<Entity<EditorView>> {
@@ -509,18 +505,65 @@ impl Workspace {
         .detach();
     }
 
+    pub(crate) fn password_input(
+        &mut self,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        self.password_input_at(self.current_key(), placeholder, window, cx)
+    }
+
+    fn current_key(&self) -> EdKey {
+        let path = self.layout.current().unwrap_or_default();
+        (self.layout.focused, path.into())
+    }
+
+    fn password_input_at(
+        &mut self,
+        key: EdKey,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(placeholder)
+        });
+        let fields = &mut self.secrets.passwords;
+        fields.retain(|(f, _)| f.upgrade().is_some());
+        fields.push((input.focus_handle(cx).downgrade(), key));
+        input
+    }
+
+    pub(super) fn typing_password(&self, cx: &mut App) -> bool {
+        !self.secrets.passwords.is_empty()
+            && cx
+                .with_window(self.id, |window, _| self.password_tab(window).is_some())
+                .unwrap_or(true)
+    }
+
+    fn password_tab(&self, window: &Window) -> Option<&EdKey> {
+        let mut fields = self.secrets.passwords.iter();
+        fields
+            .find(|(f, _)| f.upgrade().is_some_and(|f| f.is_focused(window)))
+            .map(|(_, key)| key)
+    }
+
+    /// True while the user types a password on the page that shows.
+    pub(super) fn password_focused(&self, window: &Window) -> bool {
+        self.password_tab(window) == Some(&self.current_key())
+    }
+
     fn password_prompt(&mut self, key: &EdKey, window: &mut Window, cx: &mut Context<Self>) {
         let remembered = self.vault.read(cx).config.password.is_none()
             && self.vault.read(cx).remember.can_read()
             && !history_view::is_history_tab(&key.1);
         const USUAL: [&str; 2] = ["Password", "Press Return, or type the password"];
         let placeholder = USUAL[usize::from(remembered)];
-        let prompt = self.secrets.prompts.entry(key.clone()).or_insert_with(|| {
-            let input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .masked(true)
-                    .placeholder(placeholder)
-            });
+        if !self.secrets.prompts.contains_key(key) {
+            let input = self.password_input_at(key.clone(), placeholder, window, cx);
             let at = key.clone();
             let submit = cx.subscribe_in(
                 &input,
@@ -535,12 +578,16 @@ impl Workspace {
                     }
                 },
             );
-            Prompt {
-                input,
-                _submit: submit,
-                state: PromptState::Locked,
-            }
-        });
+            self.secrets.prompts.insert(
+                key.clone(),
+                Prompt {
+                    input,
+                    _submit: submit,
+                    state: PromptState::Locked,
+                },
+            );
+        }
+        let prompt = &self.secrets.prompts[key];
         let input = prompt.input.read(cx).presentation();
         let shown = input.placeholder().as_str();
         if matches!(prompt.state, PromptState::Locked)
@@ -695,7 +742,8 @@ impl Workspace {
             .chain(self.secrets.closing_parts.values_mut())
             .map(|p| &mut p.key.1)
             .chain(self.secrets.part_prompt.iter_mut().map(|a| &mut a.path))
-            .chain(self.secrets.reopening.iter_mut().map(|r| &mut r.key.1));
+            .chain(self.secrets.reopening.iter_mut().map(|r| &mut r.key.1))
+            .chain(self.secrets.passwords.iter_mut().map(|(_, key)| &mut key.1));
         for path in paths {
             if let Some(next) = layout::renamed(path, from, to) {
                 *path = next;

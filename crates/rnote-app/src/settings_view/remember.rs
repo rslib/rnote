@@ -115,11 +115,9 @@ impl SettingsView {
                     vault.update(cx, |v, cx| v.save_password(Some(main), cx));
                     return;
                 }
-                workspace.update(cx, Workspace::start_idle);
-                let input = cx.new(|cx| {
-                    InputState::new(window, cx)
-                        .masked(true)
-                        .placeholder("Main password")
+                let input = workspace.update(cx, |w, cx| {
+                    w.start_idle(cx);
+                    w.password_input("Main password", window, cx)
                 });
                 let submit =
                     cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {

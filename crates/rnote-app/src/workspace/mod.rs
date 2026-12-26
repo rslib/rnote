@@ -103,6 +103,7 @@ pub use vault_files::ensure_config;
 use vault_files::{LinkJump, Stamp};
 
 pub(crate) use asks::settled;
+pub(crate) use command_asks::{Approval, escaped};
 pub(crate) use secret::{Session, bare, lock_icon};
 
 /// What one pane needs to draw, copied out of the vault.
@@ -363,11 +364,13 @@ struct ExtState {
     code_trust: CodeTrust,
     /// The version of the vault's scripts that waits for the user's answer.
     waiting_code: Option<rnote_core::Hash>,
+    code_card: Option<Approval>,
+    reviewed_code: Option<rnote_core::Hash>,
     /// Which commands the scripts may run.
     command_trust: CommandTrust,
     /// The command that waits for the user's answer.
     command: Option<CommandAsk>,
-    command_card: Option<command_asks::Shown>,
+    shown_command: Option<rnote_core::Hash>,
     /// The note and the panes that the window shows, as the scripts know them.
     note: Option<String>,
     panes: Value,
@@ -1027,17 +1030,6 @@ impl Workspace {
                 self.open_history(&p, None, cx)
             }
             _ => self.set_notice("Open a note to see its history.".into(), cx),
-        }
-    }
-
-    /// Cmd+Option+J: applies the oldest pending suggestion of the focused note.
-    pub fn apply_held_suggestion(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.layout.current() else {
-            return;
-        };
-        let first = self.vault.read(cx).suggestions_for(path).first();
-        if let Some(id) = first.map(|s| s.id) {
-            self.vault.update(cx, |v, cx| v.accept_suggestion(id, cx));
         }
     }
 
@@ -1792,11 +1784,19 @@ impl Workspace {
     }
 
     /// The question about the vault's scripts, until the user answers it.
-    fn code_line(&self, p: Skin, text_x: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.ext.waiting_code?;
+    fn code_line(&mut self, p: Skin, text_x: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.ext.code_card = self.ext.waiting_code.map(Approval::new);
+        let card = self.ext.code_card.as_ref()?;
+        let code = card.key;
+        let message = if self.ext.reviewed_code.is_some_and(|hash| hash != code) {
+            "The scripts changed. Review them again."
+        } else {
+            "This vault has scripts that can read and change its notes."
+        };
         let button = |id: &'static str| {
             div()
                 .id(id)
+                .debug_selector(|| id.into())
                 .flex_none()
                 .text_color(fill(p.text))
                 .font_weight(MEDIUM)
@@ -1805,7 +1805,7 @@ impl Workspace {
                 .child(id)
         };
         Some(
-            h_flex()
+            card.buttons()
                 .id("vault-code")
                 .w_full()
                 .flex_none()
@@ -1816,23 +1816,20 @@ impl Workspace {
                 .items_center()
                 .bg(fill(p.popup))
                 .text_color(fill(p.muted))
+                .child(div().flex_1().min_w_0().child(message))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child("This vault has scripts that can read and change its notes."),
+                    button("Review").on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(path) = this.review_vault_code(code, cx) {
+                            cx.reveal_path(&path);
+                        }
+                    })),
                 )
-                .child(button("Review").on_click(cx.listener(|this, _, _, cx| {
-                    cx.reveal_path(&this.vault_root(cx).join(".rnote"));
-                })))
-                .child(
-                    button("Allow")
-                        .on_click(cx.listener(|this, _, _, cx| this.allow_vault_code(false, cx))),
-                )
-                .child(
-                    button("Always allow this vault")
-                        .on_click(cx.listener(|this, _, _, cx| this.allow_vault_code(true, cx))),
-                )
+                .child(button("Allow").on_click(
+                    cx.listener(move |this, _, _, cx| this.answer_vault_code(code, false, cx)),
+                ))
+                .child(button("Always allow this vault").on_click(
+                    cx.listener(move |this, _, _, cx| this.answer_vault_code(code, true, cx)),
+                ))
                 .into_any_element(),
         )
     }
@@ -3120,6 +3117,7 @@ impl Workspace {
                                 && self.editing_prop.is_none()
                                 && self.prompt_bar.is_none()
                                 && !self.task_input_focused(window, cx)
+                                && !self.password_focused(window)
                             {
                                 window.focus(&ed.focus_handle(cx), cx);
                                 self.focus_note = false;
@@ -3183,8 +3181,7 @@ impl Workspace {
             code.is_some(),
             prompt.is_some(),
         ];
-        let command = self.ext.command.as_ref().map(CommandAsk::key);
-        let over = (lines, self.secrets.reader_since(), command);
+        let over = (lines, self.secrets.card, self.ext.shown_command);
         let offer = (v.focused).then(|| self.offer_strip(id, over, p, page.text_x, cx));
         let away = (v.focused).then(|| self.away_strip(id, over, p, page.text_x, cx));
         let path = v.tabs.get(v.active).filter(|_| editable);
@@ -3412,11 +3409,11 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.expire_secrets(cx);
         self.show_to_scripts();
-        if let Some(all) = &self.ext.blocks.canvases {
-            all.next_frame();
-        }
         let look = cx.global::<Look>();
         let p = look.skin();
+        if let Some(all) = &self.ext.blocks.canvases {
+            all.next_frame(p);
+        }
         let style = EditorStyle::new(look);
         let window_w = (window.viewport_size().width.as_f32() - self.left_inset).max(0.0);
         let view_h = window.viewport_size().height;
@@ -3517,6 +3514,7 @@ impl Render for Workspace {
             && self.editing_prop.is_none()
             && self.prompt_bar.is_none()
             && !self.task_input_focused(window, cx)
+            && !self.password_focused(window)
         {
             window.focus(&self.focus, cx);
             self.focus_note = false;

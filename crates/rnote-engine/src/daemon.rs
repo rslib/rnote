@@ -612,6 +612,8 @@ fn validate_split(split: Option<&str>) -> Result<()> {
     }
 }
 
+const MAX_NOTICE_BYTES: usize = 1024;
+
 fn validate_ui_action(v: &Vault, w: &Who, action: &UiAction) -> Result<()> {
     match action {
         UiAction::OpenTab { path, split } => {
@@ -664,7 +666,10 @@ fn validate_ui_action(v: &Vault, w: &Who, action: &UiAction) -> Result<()> {
             }
         }
         UiAction::Notice { message } => {
-            if message.is_empty() || message.len() > 1024 || message.chars().any(char::is_control) {
+            if message.is_empty()
+                || message.len() > MAX_NOTICE_BYTES
+                || message.chars().any(char::is_control)
+            {
                 return Err(Error::Bad("invalid notice message".into()));
             }
         }
@@ -922,6 +927,14 @@ fn run_op(v: &Vault, agent: Option<String>, op: Op, out: &mut Vec<u8>) -> Result
             validate_ui_action(v, &w, &action)?;
             if let UiAction::ReloadExtensions { by_agent } = &mut action {
                 *by_agent |= matches!(w.writer, Writer::Agent(_));
+            }
+            if let (UiAction::Notice { message }, Some(agent)) = (&mut action, w.agent_name()) {
+                message.retain(|c| !rnote_client::is_hidden_char(c));
+                message.insert_str(0, &format!("Agent {}: ", rnote_client::agent_label(agent)));
+                if message.len() > MAX_NOTICE_BYTES {
+                    message.truncate(message.floor_char_boundary(MAX_NOTICE_BYTES - 3));
+                    message.push_str("...");
+                }
             }
             let delivered = v
                 .collab_events

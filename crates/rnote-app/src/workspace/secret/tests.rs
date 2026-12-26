@@ -83,6 +83,106 @@ fn reload_sealed(vault: &Entity<Vault>, sealed: NoteBody, cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn a_pending_focus_request_leaves_the_password_field_alone(cx: &mut TestAppContext) {
+    let (_dir, win, ws) = desk(cx);
+    ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    draw(win, cx);
+    let field = win
+        .update(cx, |_, window, cx| {
+            ws.update(cx, |w, cx| {
+                let field = w.password_input("Password", window, cx);
+                window.focus(&field.focus_handle(cx), cx);
+                w.focus_note = true;
+                cx.notify();
+                field
+            })
+        })
+        .unwrap();
+    draw(win, cx);
+    assert!(
+        win.update(cx, |_, w, cx| field.focus_handle(cx).is_focused(w))
+            .unwrap()
+    );
+}
+
+#[gpui_kit::test]
+fn agents_and_scripts_leave_the_keyboard_in_a_password_field(cx: &mut TestAppContext) {
+    let (_dir, win, ws) = desk(cx);
+    let input = ws.read_with(cx, |w, _| {
+        w.secrets.prompts.values().next().unwrap().input.clone()
+    });
+    gpui_kit::VisualTestContext::from_window(win.into(), cx).simulate_input("first");
+    ws.update(cx, |w, cx| {
+        w.on_ui_action(
+            UiAction::OpenTab {
+                path: "a.md".into(),
+                split: Some("right".into()),
+            },
+            cx,
+        );
+        assert!(
+            w.notice
+                .as_deref()
+                .is_some_and(|s| s.contains("password") && s.contains("a.md"))
+        );
+        w.on_ext_command(ExtUiCommand::OpenNote("b.md".into()), cx);
+        assert!(w.notice.as_deref().unwrap().contains("b.md"));
+        w.on_ext_command(
+            ExtUiCommand::Workspace(WorkspaceAction::CloseTab { path: None }),
+            cx,
+        );
+        w.on_ui_action(
+            UiAction::Notice {
+                message: "Hello".into(),
+            },
+            cx,
+        );
+        assert_eq!(w.notice.as_deref(), Some("Hello"));
+        w.on_ext_command(ExtUiCommand::Notice("Done".into()), cx);
+        assert_eq!(w.notice.as_deref(), Some("Done"));
+        w.focus_note = true;
+    });
+    draw(win, cx);
+    gpui_kit::VisualTestContext::from_window(win.into(), cx).simulate_input("second");
+    ws.read_with(cx, |w, cx| {
+        assert_eq!(w.layout.panes.len(), 1);
+        assert_eq!(w.current(), Some(NOTE));
+        assert_eq!(input.read(cx).value().as_str(), "firstsecond");
+    });
+    win.update(cx, |_, window, cx| {
+        window.focus(&ws.read(cx).focus.clone(), cx)
+    })
+    .unwrap();
+    draw(win, cx);
+    ws.update(cx, |w, cx| {
+        w.on_ext_command(ExtUiCommand::OpenNote("b.md".into()), cx)
+    });
+    ws.read_with(cx, |w, _| assert_eq!(w.current(), Some("b.md")));
+}
+
+#[gpui_kit::test]
+fn a_note_that_the_user_opens_takes_the_keyboard_from_a_password_field(cx: &mut TestAppContext) {
+    let (_dir, win, ws) = desk(cx);
+    let input = ws.read_with(cx, |w, _| {
+        w.secrets.prompts.values().next().unwrap().input.clone()
+    });
+    gpui_kit::VisualTestContext::from_window(win.into(), cx).simulate_input("first");
+    ws.update(cx, |w, cx| {
+        w.vault.update(cx, |v, _| {
+            v.notes
+                .insert("b.md".into(), NoteBody::Text("plain".into(), "base".into()));
+        });
+        w.open_note("b.md", cx)
+    });
+    draw(win, cx);
+    draw(win, cx);
+    gpui_kit::VisualTestContext::from_window(win.into(), cx).simulate_input("x");
+    assert_eq!(input.read_with(cx, |i, _| i.value().to_string()), "first");
+    let ed = ws.read_with(cx, |w, _| w.focused_editor().unwrap());
+    assert!(ed.read_with(cx, |e, _| e.text().contains('x')));
+}
+
+#[gpui_kit::test]
 fn a_locked_page_rejects_wrong_password_and_late_results(cx: &mut TestAppContext) {
     let (_dir, win, ws) = desk(cx);
     let vault = ws.read_with(cx, |w, _| w.vault.clone());
@@ -1050,6 +1150,43 @@ fn ask(vault: &Entity<Vault>, conn: u64, cx: &mut TestAppContext) {
             cx,
         )
     });
+}
+
+#[gpui_kit::test]
+fn a_reader_must_wait_again_when_the_buttons_move(cx: &mut TestAppContext) {
+    use crate::workspace::wiring_tests::press;
+    use gpui_kit::VisualTestContext;
+    let (_dir, win, ws) = desk(cx);
+    let vault = ws.read_with(cx, |w, _| w.vault.clone());
+    vault.update(cx, |v, cx| {
+        v.on_event(
+            rnote_client::proto::Event::SecretRead {
+                id: "reader".into(),
+                conn: 1,
+                agent: "clau\u{200b}de".into(),
+                keyed: true,
+                path: "Diary\u{202e}.md.enc".into(),
+            },
+            cx,
+        )
+    });
+    draw(win, cx);
+    let mut v = VisualTestContext::from_window(win.into(), cx);
+    assert!(
+        v.debug_bounds(r"clau\u{200b}de wants to read Diary\u{202e}.")
+            .is_some()
+    );
+    let before = v.debug_bounds("secret-no").unwrap();
+    v.executor().advance_clock(Duration::from_millis(500));
+    v.simulate_resize(gpui_kit::size(px(1130.), px(810.)));
+    draw(win, cx);
+    let mut v = VisualTestContext::from_window(win.into(), cx);
+    assert_ne!(before, v.debug_bounds("secret-no").unwrap());
+    press("secret-no", &mut v);
+    assert!(v.debug_bounds("secret-no").is_some());
+    v.executor().advance_clock(Duration::from_millis(500));
+    press("secret-no", &mut v);
+    assert!(v.debug_bounds("secret-no").is_none());
 }
 
 #[gpui_kit::test]

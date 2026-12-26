@@ -169,6 +169,7 @@ Nothing changes until you press **Keep** in rnote.
 `workspace_control` sends a live UI command to app windows subscribed to the vault and returns `{ ok, delivered }`.
 `delivered` is the number of active subscribers that got the event.
 The engine validates paths, split/focus directions, pane IDs and notice lengths before broadcasting.
+While you type a password, rnote refuses requests from agents and scripts that move the keyboard focus or change the window layout and shows a notice.
 `open_tab` also checks the `hide` rules, so an agent cannot open a hidden note in the UI.
 
 | Argument | What it does |
@@ -186,6 +187,7 @@ The engine validates paths, split/focus directions, pane IDs and notice lengths 
 Another MCP client takes the same command and arguments.
 When you leave out `--agent`, `rnote-mcp` uses `RNOTE_AGENT`, then the name that the client gives itself.
 A name that has a key works only with the key in `RNOTE_KEY`.
+`--vault` sets only a default and lets the agent name another registered vault in a call.
 When you leave out `--vault`, each tool call must name a vault.
 
 ## Edge cases

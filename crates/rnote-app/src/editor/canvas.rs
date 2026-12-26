@@ -22,16 +22,16 @@ use super::custom_blocks::{
     BlockStyle, CELL_PAD, ERROR_H, EditSource, LOADING, ROW_H, empty_row, wrap,
 };
 use crate::theme::{Skin, fill, tint, window_font};
+use crate::workspace::{Approval, escaped};
 
 /// The most blocks that stay when none of the rest is in view.
 const MAX_BLOCKS: usize = 32;
 /// The most sizes of one plot that stay laid out, such as for two panes.
 const MAX_SCENES: usize = 4;
-/// The lines of the source that a block shows while it waits for the user.
-const ASK_LINES: usize = 10;
 const ERROR_LINES: usize = 4;
 const LINE_H: f32 = 18.0;
 const PAD: f32 = 8.0;
+const ASK_SPACE: f32 = ROW_H + 3.0 * PAD + 2.0;
 const TIP_GAP: f32 = 12.0;
 const TIP_PAD: f32 = 6.0;
 const TIP_LINES: usize = 12;
@@ -65,7 +65,7 @@ pub enum CanvasAsk {
     /// Runs the block if the user allows its source.
     Open(u64),
     /// The user pressed Run.
-    Allow(u64),
+    Allow(u64, Hash),
     Layout(LayoutJob),
 }
 
@@ -209,6 +209,7 @@ struct Inner {
     runtime: Option<CanvasRuntime>,
     next: u64,
     frame: u64,
+    line_height: f32,
     /// The source before the user's first edit of a block, by the hash of each version since.
     /// Such a version runs when that source may run.
     edited: HashMap<Hash, Hash>,
@@ -357,8 +358,9 @@ impl Canvases {
     }
 
     /// Starts a frame of the window. Blocks that the frame before did not draw are out of view.
-    pub fn next_frame(&self) {
+    pub fn next_frame(&self, p: Skin) {
         let mut inner = self.inner.borrow_mut();
+        inner.line_height = p.sizes.ui(18.);
         let inner = &mut *inner;
         let last = inner.frame;
         inner.frame += 1;
@@ -382,11 +384,19 @@ impl Canvases {
 
     /// The note and the source of a block. The source is `None` for the view of a query,
     /// whose script is rnote's own and a file of `lib` that has its own question.
-    pub fn block(&self, id: u64) -> Option<(String, Option<Rc<str>>)> {
+    pub fn block(&self, id: u64, shown: Option<Hash>) -> Option<(String, Option<Rc<str>>)> {
         self.with(id, |b| {
+            if let Some(hash) = shown
+                && (!b.shown
+                    || b.face != Face::Asks
+                    || b.view.is_some()
+                    || source_hash(&b.source) != hash)
+            {
+                return None;
+            }
             let own = b.view.is_none().then(|| b.source.clone());
-            (b.note_path.clone(), own)
-        })
+            Some((b.note_path.clone(), own))
+        })?
     }
 
     pub fn uses_lib(&self, id: u64) -> bool {
@@ -680,12 +690,10 @@ impl CanvasBlock {
 
     /// The px it takes, with `cols` chars in a line of an error.
     pub fn height(&self, cols: usize) -> f32 {
+        let line = self.all.inner.borrow().line_height;
         let height = self.all.with(self.id, |b| match (&b.face, &b.drawn) {
             (Face::Plot, Some(d)) => d.plot.height(),
-            (Face::Asks, _) => {
-                let lines = b.source.trim().lines().count().min(ASK_LINES);
-                lines as f32 * LINE_H + ROW_H + 3.0 * PAD
-            }
+            (Face::Asks, _) => Approval::text_height(line, Some(&b.source)) + ASK_SPACE,
             (Face::Quiet, _) => ROW_H,
             (Face::Error(e), _) => {
                 let (lines, _) = wrap(e, cols, ERROR_LINES);
@@ -744,14 +752,9 @@ impl CanvasBlock {
         source: &str,
         st: &BlockStyle,
     ) -> AnyElement {
-        let lines = source.trim().lines().take(ASK_LINES).map(|l| {
-            let l = l.to_string();
-            div()
-                .h(px(LINE_H))
-                .line_height(px(LINE_H))
-                .truncate()
-                .child(l)
-        });
+        let card = Approval::new(source_hash(source));
+        let text = escaped(source, true);
+        let clicked = card.clone();
         let (all, id) = (self.all.clone(), self.id);
         let p = st.p;
         let run = div()
@@ -765,22 +768,35 @@ impl CanvasBlock {
             .cursor_pointer()
             .hover(move |d| d.bg(tint(p.text, 0.06)))
             .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                all.ask(CanvasAsk::Allow(id));
+                if clicked.settled(cx) {
+                    all.ask(CanvasAsk::Allow(id, clicked.key));
+                }
                 cx.stop_propagation();
             })
             .child("Run");
+        let line = p.sizes.ui(18.);
+        let mut height = Approval::text_height(line, Some(source));
+        if let Some(h) = st.height {
+            height = height.min(h - ASK_SPACE);
+        }
+        // Nobody may run a script that they cannot read.
+        if height < Approval::text_height(line, Some("")) {
+            return boxed(frame, st)
+                .debug_selector(|| "canvas-small".into())
+                .items_center()
+                .child("Make this card taller or zoom in to read the script before it runs")
+                .into_any_element();
+        }
         boxed(frame, st)
+            .h(px(height + ASK_SPACE))
+            .debug_selector(|| "canvas-question".into())
             .flex_col()
             .py(px(PAD))
             .gap(px(PAD))
+            .child(card.text(text, p, height))
             .child(
-                div()
-                    .font_family(st.mono.clone())
-                    .overflow_hidden()
-                    .children(lines),
-            )
-            .child(
-                div()
+                card.buttons()
+                    .flex_none()
                     .h(px(ROW_H))
                     .flex()
                     .items_center()

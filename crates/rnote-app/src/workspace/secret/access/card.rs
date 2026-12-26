@@ -1,6 +1,6 @@
 use super::*;
 use crate::sidebar::agent_name;
-use crate::workspace::asks::settled;
+use crate::workspace::command_asks::{Approval, seen};
 
 impl Workspace {
     fn reader_editor(&self, path: &str) -> Option<(PaneId, EntityId)> {
@@ -37,7 +37,7 @@ impl Workspace {
         p: Skin,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let last = self.secrets.card.take();
+        self.secrets.card = None;
         let vault = self.vault.read(cx);
         let card = vault.secrets.access.waiting.front()?;
         let open = self.is_unlocked(&card.reader.path);
@@ -49,17 +49,22 @@ impl Workspace {
         {
             return None;
         }
-        let now = cx.background_executor().now();
         let reader = &card.reader;
-        let name = agent_name(&reader.agent);
+        let name = seen(&reader.agent.chars().take(32).collect::<String>());
+        let name = if name.trim().is_empty() {
+            "Unknown agent"
+        } else {
+            name.trim()
+        };
         let key = if reader.keyed { "" } else { " (no key)" };
         let note = rnote_core::strip_md(rnote_core::strip_enc(&reader.path));
-        let note = sidebar::plain(note);
-        let shown = match last {
-            Some((id, was, since)) if id == card.id && was == open => since,
-            _ => now,
-        };
-        self.secrets.card = Some((card.id.clone(), open, shown));
+        let note = seen(note);
+        let shown = Approval::new(rnote_core::hash(
+            format!("reader:{open}:{}", card.id).as_bytes(),
+        ));
+        self.secrets.card = Some(shown.key);
+        let yes = shown.clone();
+        let title = format!("{name}{key} wants to read {note}.");
         let (selector, action) = if open {
             ("secret-allow", "Allow until it locks")
         } else {
@@ -69,7 +74,7 @@ impl Workspace {
         let no = card.id.clone();
         let path = reader.path.clone();
         Some(
-            h_flex()
+            shown.buttons()
                 .w_full()
                 .flex_none()
                 .px(px(TAB_PAD))
@@ -86,7 +91,8 @@ impl Workspace {
                         .child(
                             div()
                                 .font_weight(MEDIUM)
-                                .child(format!("{name}{key} wants to read {note}.")),
+                                .debug_selector(|| title.clone())
+                                .child(title),
                         )
                         .child(div().text_color(fill(p.muted)).line_height(px(p.sizes.ui(18.))).child(
                             "It can send the text to its AI service. rnote cannot take it back.",
@@ -99,7 +105,7 @@ impl Workspace {
                         .flex_none()
                         .cursor_pointer()
                         .on_click(cx.listener(move |w, _, _, cx| {
-                            if !settled(shown, cx) {
+                            if !yes.settled(cx) {
                                 return;
                             }
                             if open {
@@ -127,7 +133,7 @@ impl Workspace {
                         .hover(move |d| d.text_color(fill(p.text)))
                         .child("No")
                         .on_click(cx.listener(move |w, _, _, cx| {
-                            if !settled(shown, cx) {
+                            if !shown.settled(cx) {
                                 return;
                             }
                             w.vault.update(cx, |v, cx| {
