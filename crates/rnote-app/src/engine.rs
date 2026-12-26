@@ -154,7 +154,7 @@ async fn open_scripts(vault: &str, again: bool) -> Opening {
     let op = Op::Script { again };
     match engine.call_as::<ScriptReply>(Some(vault), None, &op).await {
         Ok(reply) => Ok(Script::connect(&reply.socket).await),
-        Err(CallError::Engine(e)) => Err(e.message),
+        Err(e @ CallError::Engine(_)) => Err(EngineError::from(e).to_string()),
         Err(CallError::Unsent(e) | CallError::Io(e)) => Ok(Err(e)),
     }
 }

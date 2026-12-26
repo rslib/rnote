@@ -409,7 +409,7 @@ impl Finder {
                 Ok(v) => serde_json::from_value::<NoteText>(v)
                     .map(|n| n.text)
                     .map_err(|e| e.to_string()),
-                Err(e) => Err(e.message),
+                Err(e) => Err(e.to_string()),
             };
             this.update(cx, |this, cx| {
                 if let Some(p) = this.preview.as_mut().filter(|p| p.path == path) {

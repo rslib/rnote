@@ -874,6 +874,8 @@ fn a_part_in_a_plain_note_can_resume_an_interrupted_password_change(cx: &mut Tes
     );
     reopen(cx);
     assert!(!offered(&d, cx), "the user dismissed it");
+    d.ws.update(cx, |w, cx| w.close_part(cx));
+    assert!(d.vault.read_with(cx, |v, cx| v.can_lock(cx)));
     d.ws.update(cx, |w, cx| w.lock_windows(cx));
     draw(d.w, cx);
     reopen(cx);

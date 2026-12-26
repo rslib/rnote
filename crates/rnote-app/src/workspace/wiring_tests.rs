@@ -1501,25 +1501,36 @@ fn a_large_vault_forgets_its_notes_only_when_no_table_asks_for_them(cx: &mut Tes
         v.files = Arc::new(names.iter().map(String::as_str).collect());
         v.tree_rev += 1;
     });
-    let pass = |cx: &mut TestAppContext| {
-        cx.executor().advance_clock(Duration::from_secs(10 * 60));
+    let look = |cx: &mut TestAppContext| {
+        cx.executor().advance_clock(Duration::from_secs(5 * 60));
         cx.run_until_parked();
         cx.executor().advance_clock(Duration::from_secs(2));
         cx.run_until_parked();
-        d.ws.read_with(cx, |w, _| w.query.holds_notes())
     };
-    d.ws.update(cx, |w, cx| w.open_note("Index.md", cx));
-    draw(d.w, cx);
-    draw(d.w, cx);
+    let open = |path: &str, cx: &mut TestAppContext| {
+        d.ws.update(cx, |w, cx| w.open_note(path, cx));
+        draw(d.w, cx);
+        draw(d.w, cx);
+    };
+    open("Index.md", cx);
     let ed = editor(&d, 0, "Index.md", cx);
     assert_eq!(paths(&table(&ed, cx)), ["Disk.md"]);
-    assert!(pass(cx) && pass(cx), "the table is on the screen");
-    d.ws.update(cx, |w, cx| w.open_note("Plain.md", cx));
-    draw(d.w, cx);
-    assert!(!pass(cx));
-    d.ws.update(cx, |w, cx| w.open_note("Index.md", cx));
-    draw(d.w, cx);
-    draw(d.w, cx);
+    let held = d.ws.read_with(cx, |w, _| w.query.first_note()).unwrap();
+    for _ in 0..3 {
+        look(cx);
+    }
+    assert!(held.upgrade().is_some(), "the table is on the screen");
+    open("Plain.md", cx);
+    look(cx);
+    assert!(held.upgrade().is_some(), "the table was just closed");
+    open("Index.md", cx);
+    look(cx);
+    open("Plain.md", cx);
+    look(cx);
+    assert!(held.upgrade().is_some(), "one look with a table between");
+    look(cx);
+    assert!(held.upgrade().is_none(), "the hidden tab holds no notes");
+    open("Index.md", cx);
     let ed = editor(&d, 0, "Index.md", cx);
     assert_eq!(paths(&table(&ed, cx)), ["Disk.md"]);
 }

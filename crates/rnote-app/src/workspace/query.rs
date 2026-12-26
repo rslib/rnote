@@ -25,8 +25,9 @@ use crate::vault::{NoteBody, PropOp};
 const NOTE_BYTES: u64 = 1024 * 1024;
 /// A scan with more new files takes long enough to tell the reader.
 const SLOW_SCAN: usize = 5_000;
-/// How long the notes of a large vault stay after the last table read them.
-const KEEP_NOTES: Duration = Duration::from_secs(10 * 60);
+/// The time between two looks for a table that reads the notes of a large vault. They go
+/// after two looks in a row with none.
+const LOOK_AGAIN: Duration = Duration::from_secs(5 * 60);
 /// Long enough for the tables on screen to draw again.
 const DRAW_TIME: Duration = Duration::from_secs(2);
 
@@ -58,6 +59,8 @@ pub(super) struct QueryState {
     /// True while a scan reads many files for the first time.
     reading: bool,
     unused: Option<Task<()>>,
+    /// If the window drew since the last look. A covered window draws no frame.
+    drawn: bool,
     /// How many files the last scan went through.
     listed: usize,
     /// The notes of the open editors, with the editor and `edit_gen` each was read at. A
@@ -91,8 +94,8 @@ impl QueryState {
     }
 
     #[cfg(test)]
-    pub(super) fn holds_notes(&self) -> bool {
-        !self.base.notes.is_empty()
+    pub(super) fn first_note(&self) -> Option<std::sync::Weak<QueryNote>> {
+        self.base.notes.first().map(Arc::downgrade)
     }
 
     /// Forgets the notes. `rev` goes on, because the blocks keep what they drew by its number.
@@ -214,6 +217,7 @@ impl Workspace {
     /// notes; until it ends the blocks read the notes of the last scan, with the text of the
     /// open editors over them.
     pub(super) fn query_provider(&mut self, cx: &mut Context<Self>) -> QueryProvider {
+        self.query.drawn = true;
         if self.query_shown() {
             let key = self.query_key(cx);
             if self.query.key != Some(key) && self.query.scan.is_none() {
@@ -332,29 +336,45 @@ impl Workspace {
             return;
         }
         self.query.unused = Some(cx.spawn(async move |this, cx| {
+            let mut unused = false;
             loop {
-                cx.background_executor().timer(KEEP_NOTES).await;
-                let asks = this.update(cx, |this, cx| {
+                cx.background_executor().timer(LOOK_AGAIN).await;
+                let looked = this.update(cx, |this, cx| {
                     this.query.asked.yes.set(false);
+                    this.query.drawn = false;
                     this.redraw_query_blocks(cx);
                 });
-                if asks.is_err() {
+                if looked.is_err() {
                     return;
                 }
                 cx.background_executor().timer(DRAW_TIME).await;
-                let done = this.update(cx, |this, _| {
-                    let q = &mut this.query;
-                    let unused = !q.asked.yes.get() && q.scan.is_none();
-                    if unused {
-                        q.reset();
+                let done = this.update(cx, |this, cx| {
+                    let q = &this.query;
+                    let none = q.drawn && !q.asked.yes.get() && q.scan.is_none();
+                    let done = none && unused;
+                    unused = none;
+                    if done {
+                        this.drop_notes(cx);
                     }
-                    unused
+                    done
                 });
                 if done.unwrap_or(true) {
                     return;
                 }
             }
         }));
+    }
+
+    /// Forgets the notes, also where a hidden tab would hold them until it draws again.
+    fn drop_notes(&mut self, cx: &mut Context<Self>) {
+        self.query.reset();
+        for view in self.editor_views() {
+            view.update(cx, |e, _| e.set_query_provider(None));
+        }
+        for board in self.boards.values() {
+            board.view.update(cx, |b, _| b.forget_query());
+        }
+        cx.notify();
     }
 
     pub(super) fn redraw_query_blocks(&self, cx: &mut Context<Self>) {

@@ -1111,17 +1111,28 @@ mod tests {
     #[gpui_kit::test]
     fn a_change_during_a_graph_scan_waits_for_its_end(cx: &mut gpui_kit::TestAppContext) {
         let (view, cx) = open_graph(cx);
-        view.update(cx, |v, cx| {
-            let (vault, before) = (v.vault.clone(), v.key);
-            v.scanning = Some(cx.spawn(async |_, _| std::future::pending().await));
-            vault.update(cx, |vault, _| {
-                vault.took_save("A.md", "[[B]] [[A]]".into());
+        let vault = view.read_with(cx, |v, _| v.vault.clone());
+        let save = |text: &str, cx: &mut gpui_kit::VisualTestContext| {
+            vault.update(cx, |v, cx| {
+                v.took_save("A.md", text.into());
+                cx.notify();
             });
+        };
+        view.update(cx, |v, cx| {
+            v.key = None;
             v.refresh(cx);
-            assert_eq!(v.key, before);
-            v.scanning = None;
+            assert!(v.scanning.is_some());
+        });
+        let first = view.read_with(cx, |v, _| v.key);
+        save("[[B]]", cx);
+        view.update(cx, |v, cx| {
             v.refresh(cx);
-            assert_ne!(v.key, before);
+            assert_eq!(v.key, first);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_ne!(v.key, first);
+            assert_eq!(v.links.edges.len(), 1);
         });
     }
 

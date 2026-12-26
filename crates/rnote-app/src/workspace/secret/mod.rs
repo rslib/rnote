@@ -25,8 +25,6 @@ pub(super) struct Keys {
     pub(super) card: Option<rnote_core::Hash>,
     restore: Option<(EdKey, SharedString)>,
     offer: Option<EntityId>,
-    /// The passwords whose offer the user dismissed, until a lock.
-    kept: Vec<SecretString>,
     rotation: Option<page::Rotation>,
     panel: Option<EdKey>,
     form: Option<page::Form>,
@@ -56,15 +54,11 @@ pub(crate) struct Session {
     lifetime: Rc<()>,
     main: Option<MainPassword>,
     own: HashMap<String, SecretString>,
+    /// The passwords whose offer to move the user dismissed.
+    kept: Vec<SecretString>,
 }
 
 impl Keys {
-    /// Offers to move all that `password` opens, unless the user dismissed that before.
-    fn offer_move(&mut self, id: EntityId, password: &SecretString) {
-        let is_kept = |kept: &SecretString| kept.expose_secret() == password.expose_secret();
-        self.offer = (!self.kept.iter().any(is_kept)).then_some(id);
-    }
-
     fn offered(&self) -> Option<(&EdKey, &Open)> {
         let id = self.offer?;
         self.part
@@ -188,6 +182,13 @@ impl Workspace {
         self.close_secrets(cx);
     }
 
+    /// Offers to move all that `password` opens, unless the user dismissed that before.
+    fn offer_move(&mut self, id: EntityId, password: &SecretString, cx: &App) {
+        let kept = &self.vault.read(cx).secrets.kept;
+        let is_kept = |p: &SecretString| p.expose_secret() == password.expose_secret();
+        self.secrets.offer = (!kept.iter().any(is_kept)).then_some(id);
+    }
+
     fn close_secrets(&mut self, cx: &mut Context<Self>) {
         self.vault.update(cx, |v, cx| {
             v.secrets.leave(self.id);
@@ -196,7 +197,6 @@ impl Workspace {
         self.drop_peek(cx);
         self.highlights.clear();
         self.secrets.offer = None;
-        self.secrets.kept.clear();
         self.secrets.rotation = None;
         self.secrets.panel = None;
         self.secrets.form = None;
@@ -488,7 +488,7 @@ impl Workspace {
                     }
                 });
                 if matches!(verified, Some(Err(rnote_seal::Error::WrongPassphrase))) {
-                    w.secrets.offer_move(view.entity_id(), &password);
+                    w.offer_move(view.entity_id(), &password, cx);
                 }
                 w.secrets.open.insert(
                     key.clone(),

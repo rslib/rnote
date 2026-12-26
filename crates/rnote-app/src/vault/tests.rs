@@ -1532,7 +1532,7 @@ fn an_oversized_note_keeps_the_read_error(cx: &mut gpui_kit::TestAppContext) {
         let id = v.reads.start(path, false);
         let error = EngineError {
             kind: Some(rnote_client::proto::ErrorKind::Bad),
-            message: "This file exceeds 64 MiB.".into(),
+            message: "bad request: This file exceeds 64 MiB.".into(),
         };
         v.read_done(path, id, Err(error.clone()), cx);
         assert_eq!(

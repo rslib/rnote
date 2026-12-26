@@ -129,7 +129,7 @@ impl Workspace {
                             Some(Err(rnote_seal::Error::WrongPassphrase)) => {
                                 if let Some(part) = &w.secrets.part {
                                     let id = part.note.view.entity_id();
-                                    w.secrets.offer_move(id, &password);
+                                    w.offer_move(id, &password, cx);
                                 }
                             }
                             _ => {}

@@ -835,6 +835,11 @@ impl BoardView {
         self.ctx = ctx;
     }
 
+    /// Lets go of the vault's notes until the next frame gives them again.
+    pub(crate) fn forget_query(&mut self) {
+        self.ctx.query = None;
+    }
+
     /// Drops snapshots even when a hidden board will not draw again after sealing.
     pub(crate) fn forget_previews(&mut self) {
         self.ctx.peek = None;
