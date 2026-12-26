@@ -161,6 +161,10 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let steps = matches!(action, TableAction::Commit { .. });
+        if !steps {
+            self.tables.made = None;
+        }
         if action == TableAction::Cancel {
             self.tables.open = None;
             self.tables.naming = None;
@@ -176,7 +180,7 @@ impl EditorView {
         // Read before the cell closes, so its row is still there.
         let table = self.table_at(fence_start);
         self.commit_cell(cx);
-        if !matches!(action, TableAction::Commit { .. }) {
+        if !steps {
             self.tables.made = None;
         }
         let Some(table) = table else {
@@ -378,11 +382,17 @@ impl EditorView {
             page: table.page,
             paths: table.rows.iter().map(|row| row.path.clone()).collect(),
             sort: Vec::new(),
+            around: [None, None],
         };
         if let Some(query) = &self.query {
             let data = query();
             let rows = held.rows(&data.notes);
             held.sort = rows.iter().map(|n| n.cell(&table.sort.0)).collect();
+            let spec = parse_query_spec(&self.table_source(table));
+            let found = query_matches(&spec, &data.notes);
+            let shown = table.page.rows(found.len());
+            let path = |i: usize| found.get(i).map(|note| note.path.clone());
+            held.around = [shown.start.checked_sub(1).and_then(path), path(shown.end)];
         }
         Rc::new(held)
     }
@@ -467,7 +477,8 @@ impl EditorView {
             if !name.is_empty() {
                 let row = naming.row;
                 // The new row can be on another page.
-                self.tables.made = new_note_path(&row, &name).map(|path| (naming.source, path));
+                let path = new_note_path(&row, &name).filter(|path| row.fits(path));
+                self.tables.made = path.map(|path| (naming.source, path));
                 cx.emit(EditorEvent::NewRow { row, name });
             }
         }
@@ -544,13 +555,19 @@ impl EditorView {
             let edits = |column: &String| is_property_column(column, note.file.is_some());
             !shown.contains_key(note.path.as_str()) && table.columns.iter().any(edits)
         };
+        let beside = |side: usize| {
+            let path = table.held.as_ref()?.around[side].as_ref()?;
+            found.iter().position(|note| note.path == *path)
+        };
         // The row itself can be gone, and then its place is that of the closest one behind.
         let next = if forward {
-            let from = at[..=row].iter().rev().flatten().next();
-            found[from.map_or(first, |i| i + 1)..].iter().find(new)
+            let from = at[..=row].iter().rev().flatten().next().map(|i| i + 1);
+            let from = from.or_else(|| beside(1)).unwrap_or(first);
+            found[from..].iter().find(new)
         } else {
-            let to = at[row..].iter().flatten().next();
-            found[..to.copied().unwrap_or(first)].iter().rfind(new)
+            let to = at[row..].iter().flatten().next().copied();
+            let to = to.or_else(|| Some(beside(0)? + 1)).unwrap_or(first);
+            found[..to].iter().rfind(new)
         };
         next.map(|note| note.path.clone())
     }

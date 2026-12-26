@@ -9,6 +9,7 @@ use std::time::UNIX_EPOCH;
 use gpui_kit::{Context, Task};
 use rnote_core::{FileKind, QueryFile, QueryNote, Resolution, link_key, link_matches, name_key};
 
+use super::query::Joined;
 use super::{Workspace, is_note_path};
 use crate::editor::QueryNotes;
 use crate::paths::Paths;
@@ -89,9 +90,9 @@ impl FileRows {
 
     /// `notes` and after them each file with the properties of its file note, the first by
     /// path. The map names the file note of each file that has one.
-    pub fn join(&self, notes: QueryNotes) -> (QueryNotes, HashMap<String, String>) {
+    pub fn join(&self, notes: QueryNotes) -> Joined {
         if self.rows.is_empty() {
-            return (notes, HashMap::new());
+            return (notes, Arc::default());
         }
         let mut holders: HashMap<String, &QueryNote> = HashMap::new();
         for note in notes.iter().filter(|n| !n.holds.is_empty()) {
@@ -117,7 +118,7 @@ impl FileRows {
             .into_iter()
             .map(|(file, note)| (file, note.path.clone()))
             .collect();
-        (Arc::new(all), by_file)
+        (Arc::new(all), Arc::new(by_file))
     }
 }
 
@@ -253,7 +254,7 @@ mod tests {
             [("a.pdf", None), ("b.png", None), ("in/a.pdf", Some("read"))]
         );
         assert_eq!(all[3].file.as_ref().unwrap().size, 4);
-        assert_eq!(by_file, [("in/a.pdf".into(), "n.md".into())].into());
+        assert_eq!(*by_file, [("in/a.pdf".into(), "n.md".into())].into());
 
         let shadowed: Paths = ["a.pdf.md", "in/a.pdf", "b.png"].into_iter().collect();
         let rows = FileRows::scan(root, &shadowed);
@@ -261,7 +262,7 @@ mod tests {
             "n.md",
             "---\nabout: file\n---\n[[a.pdf]] [[b.png]]",
         )]));
-        assert_eq!(by_file, [("b.png".into(), "n.md".into())].into());
+        assert_eq!(*by_file, [("b.png".into(), "n.md".into())].into());
     }
 
     #[test]

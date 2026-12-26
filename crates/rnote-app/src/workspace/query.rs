@@ -49,7 +49,7 @@ pub(super) struct QueryState {
     wake: Option<Task<()>>,
     /// The notes of the last scan; before the first scan ends, the loaded notes.
     base: Scanned,
-    pending: Option<(Scanned, FileRows)>,
+    pending: Option<(Scanned, FileRows, Joined)>,
     /// True while a scan reads many files for the first time.
     reading: bool,
     /// How many files the last scan went through.
@@ -64,8 +64,10 @@ pub(super) struct QueryState {
     /// The live notes that differ from `base`.
     diffs: Vec<Arc<QueryNote>>,
     files: FileRows,
+    /// What `files` gives for `base`, made by the scan.
+    joined: Joined,
     /// The file note of each file that has one, by the path of the file.
-    file_notes: HashMap<String, String>,
+    file_notes: Arc<HashMap<String, String>>,
     /// The file notes that an edit looked up or made, until a scan that started later ends.
     pub(super) found: HashMap<String, String>,
     /// The edits of files whose file note is looked up or made, by the path of the file.
@@ -97,17 +99,36 @@ impl QueryState {
 
 /// What tells that a file is as it was: its inode, size and the times of its last changes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct Stamp(u64, u64, (i64, i64), (i64, i64));
+pub(super) struct Stamp((u64, u64), u64, (i64, i64), (i64, i64));
 
 impl Stamp {
     fn of(meta: &std::fs::Metadata) -> Stamp {
         Stamp(
-            meta.ino(),
+            (meta.dev(), meta.ino()),
             meta.size(),
             (meta.mtime(), meta.mtime_nsec()),
             (meta.ctime(), meta.ctime_nsec()),
         )
     }
+}
+
+/// The notes and after them the files with the properties of their file notes, and the file
+/// note of each file that has one.
+pub(super) type Joined = (QueryNotes, Arc<HashMap<String, String>>);
+
+/// `list` with `diffs` over its first `notes` rows, which are sorted by path.
+fn with_diffs(list: &QueryNotes, mut notes: usize, diffs: &[Arc<QueryNote>]) -> QueryNotes {
+    let mut all = list.to_vec();
+    for note in diffs {
+        match all[..notes].binary_search_by(|n| n.path.cmp(&note.path)) {
+            Ok(at) => all[at] = note.clone(),
+            Err(at) => {
+                all.insert(at, note.clone());
+                notes += 1;
+            }
+        }
+    }
+    Arc::new(all)
 }
 
 /// The notes of a scan, sorted by path.
@@ -251,6 +272,7 @@ impl Workspace {
                 stamps: Arc::new(vec![None; first.len()]),
                 notes: Arc::new(first),
             };
+            self.query.joined = (self.query.base.notes.clone(), Arc::default());
             self.query.merged = self.query.base.notes.clone();
             self.query.new_rev();
         }
@@ -265,15 +287,17 @@ impl Workspace {
         let last = self.query.base.clone();
         let read = cx.background_executor().spawn(async move {
             let rows = FileRows::scan(&root, &files);
-            (last.next(&root, &files, &loaded), rows)
+            let notes = last.next(&root, &files, &loaded);
+            let joined = rows.join(notes.notes.clone());
+            (notes, rows, joined)
         });
         self.query.scan = Some(cx.spawn(async move |this, cx| {
-            let (notes, files) = read.await;
+            let scan = read.await;
             this.update(cx, |this, cx| {
                 this.query.scan = None;
                 this.query.listed = listed;
                 this.query.found.retain(|file, _| !found.contains(file));
-                this.set_query_base(notes, files);
+                this.set_query_base(scan);
                 this.overlay_open_editors(cx);
                 this.redraw_query_blocks(cx);
             })
@@ -288,9 +312,9 @@ impl Workspace {
         cx.notify();
     }
 
-    fn set_query_base(&mut self, notes: Scanned, files: FileRows) {
+    fn set_query_base(&mut self, scan: (Scanned, FileRows, Joined)) {
         let q = &mut self.query;
-        q.pending = Some((notes, files));
+        q.pending = Some(scan);
         q.stamp = None;
     }
 
@@ -335,7 +359,7 @@ impl Workspace {
         }
         let scanned = q.pending.is_some();
         if let Some(scan) = q.pending.take() {
-            (q.base, q.files) = scan;
+            (q.base, q.files, q.joined) = scan;
             q.reading = false;
         }
         let mut diffs = Vec::new();
@@ -352,20 +376,21 @@ impl Workspace {
         if !scanned && diffs == q.diffs {
             return false;
         }
-        let notes = if diffs.is_empty() {
-            q.base.notes.clone()
+        let was = |d: &Arc<QueryNote>| q.base.find(&d.path).map(|i| &q.base.notes[i]);
+        let holds =
+            |d: &Arc<QueryNote>| !d.holds.is_empty() || was(d).is_some_and(|n| !n.holds.is_empty());
+        (q.merged, q.file_notes) = if diffs.is_empty() {
+            q.joined.clone()
+        } else if diffs.iter().any(holds) {
+            q.files
+                .join(with_diffs(&q.base.notes, q.base.notes.len(), &diffs))
         } else {
-            let mut all: Vec<_> = q
-                .base
-                .notes
-                .iter()
-                .filter(|n| !diffs.iter().any(|d| d.path == n.path))
-                .cloned()
-                .collect();
-            all.extend(diffs.iter().cloned());
-            Arc::new(all)
+            let (all, file_notes) = &q.joined;
+            (
+                with_diffs(all, q.base.notes.len(), &diffs),
+                file_notes.clone(),
+            )
         };
-        (q.merged, q.file_notes) = q.files.join(notes);
         q.diffs = diffs;
         q.new_rev();
         true
@@ -445,13 +470,12 @@ fn live_queries_only_publish_the_current_revision_without_copying_on_edit(
         assert!(!w.query.live.contains_key(&key));
         let displayed = w.query.merged.clone();
         let rev = w.query.rev;
-        w.set_query_base(
-            Scanned {
-                notes: Arc::new(vec![Arc::new(QueryNote::read("A.md", "# Saved\n#saved"))]),
-                stamps: Arc::new(vec![None]),
-            },
-            FileRows::default(),
-        );
+        let saved = Scanned {
+            notes: Arc::new(vec![Arc::new(QueryNote::read("A.md", "# Saved\n#saved"))]),
+            stamps: Arc::new(vec![None]),
+        };
+        let joined = (saved.notes.clone(), Arc::default());
+        w.set_query_base((saved, FileRows::default(), joined));
         w.overlay_open_editors(cx);
         assert_eq!(w.query.merged, displayed);
         assert_eq!(w.query.rev, rev);
