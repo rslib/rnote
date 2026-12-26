@@ -569,6 +569,22 @@ async fn an_endless_script_ends_and_the_others_run_again() {
 }
 
 #[tokio::test]
+async fn an_endless_first_block_lets_the_later_ones_run_again() {
+    let mut c = canvas(&[]);
+    c.rt.run(1, "yield* Effect.sleep(100); while (true) {}".into());
+    c.rt.run(
+        2,
+        "canvas.plot(dot([{ x: 1, y: 1 }], { x: 'x', y: 'y' }));".into(),
+    );
+    assert!(matches!(c.next().await, CanvasEvent::Plot { block: 2, .. }));
+    assert!(matches!(
+        c.next().await,
+        CanvasEvent::Error { block: 1, .. }
+    ));
+    assert!(matches!(c.next().await, CanvasEvent::Plot { block: 2, .. }));
+}
+
+#[tokio::test]
 async fn a_script_that_takes_all_the_memory_ends_and_the_others_run_again() {
     let mut c = canvas(&[]);
     let good = "canvas.plot(dot([{ x: 1, y: 1 }], { x: 'x', y: 'y' }));";

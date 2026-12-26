@@ -315,6 +315,9 @@ impl Worker {
     async fn end_turn<T>(&self, block: u64, result: Result<T, String>) -> Option<T> {
         let engine = self.engine.as_ref()?;
         let watch = &engine.watch;
+        if result.is_err() {
+            watch.entered.store(false, Ordering::Relaxed);
+        }
         engine.jobs().await;
         if let Err(message) = &result {
             watch.look(message);
@@ -398,7 +401,7 @@ impl Worker {
         for block in blocks {
             self.start(block).await;
             let engine = self.engine.as_ref();
-            if engine.is_none_or(|e| e.watch.fault() != Fault::None) {
+            if engine.is_some_and(|e| e.watch.fault() != Fault::None) {
                 return;
             }
         }
