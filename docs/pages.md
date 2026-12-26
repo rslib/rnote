@@ -36,12 +36,12 @@ Press Cmd+Shift+P in a note, pick a look and click **Export**.
 | `[[Other note]]` | Its words |
 | `![[Other note]]` | The text of that note |
 | A plot or a Mermaid diagram | A sharp drawing in the colors of paper |
-| A `query` table | Its rows, up to 500 when it has no `limit` |
-| A `query` with lanes | A table with one column for each lane |
+| A `query` table | Its rows, up to 500 |
+| A `query` with lanes | A table with one column for each lane, up to 500 cards in each |
 | A `secret` block | The words "A secret part" |
 | `<div style="page-break-after: always"></div>` | A new page, or a new column in **Two columns** |
 
-## When a part shows its source
+## When a part is not drawn
 
 A part that rnote cannot draw shows its Markdown, and the rest of the note stays as it is.
 The line under the pages counts these parts, and a click on it goes to the next one.
@@ -49,10 +49,11 @@ The line under the pages counts these parts, and a click on it goes to the next 
 | Part | Why |
 |---|---|
 | A script block | It waits for **Run** in the note, or it has an error |
-| A formula | It has a LaTeX command that rnote does not know |
+| A `typst` block | It has an error |
 | HTML | Only a few tags have a meaning on paper, such as `<sub>` and `<br>` |
 
 A picture or a note that is not there shows as "Not shown" with its name.
+A LaTeX command that rnote does not know shows as its name in the formula.
 
 ## A secret note
 

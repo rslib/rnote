@@ -8,7 +8,8 @@ The app starts it with the first pages tab and ends it with the last one.
 - Typst is fast enough to lay out the note again after each edit, and it runs with no browser and no TeX.
 - The program gets no path and no network.
   A picture comes as bytes and has a number for a name, so a `typst` block cannot read a file.
-- A note that takes more than a minute, or that stops the program, costs only its own pages.
+- A note that takes more than 30 seconds, or that stops the program, costs only its own pages.
+  The other pages of the window wait for it, as they share one program.
 - A part that Typst refuses shows its Markdown, and the layout runs again with the rest.
 - Each secret note has a program of its own, which ends with its pages.
 
