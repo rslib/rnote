@@ -53,6 +53,7 @@ The line under the pages counts these parts, and a click on it goes to the next 
 | HTML | Only a few tags have a meaning on paper, such as `<sub>` and `<br>` |
 
 A picture or a note that is not there shows as "Not shown" with its name.
+The pages take at most 200 notes in notes, three deep, and 256 MB of pictures, and the next one also shows as "Not shown".
 A LaTeX command that rnote does not know shows as its name in the formula.
 
 ## A secret note

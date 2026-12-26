@@ -34,7 +34,7 @@
 // A formula that is wider than the text gets smaller.
 #show math.equation.where(block: true): it => layout(room => {
   let wide = measure(it).width
-  if wide > room.width { align(center, scale(room.width / wide * 100%, reflow: true, box(width: wide, it))) } else { it }
+  if wide > room.width and room.width > 0pt { align(center, scale(room.width / wide * 100%, reflow: true, box(width: wide, it))) } else { it }
 })
 #show table: set par(leading: 0.5em, justify: false)
 #set list(marker: text(fill: muted)[•], indent: 0.2em, body-indent: 0.7em)
@@ -88,7 +88,7 @@
 // `dot` is what a point of its own width is on paper.
 #let fit(name, dot, width, alt, room) = {
   let size = measure(image(name))
-  if size.width <= 0pt or size.height <= 0pt { return }
+  if size.width <= 0pt or size.height <= 0pt or room <= 0pt { return }
   let wide = calc.min(room, if width == none { size.width * dot } else { width * 0.75pt })
   let high = size.height * (wide / size.width)
   image(name, alt: alt, width: wide * calc.min(1, look.tall / high))

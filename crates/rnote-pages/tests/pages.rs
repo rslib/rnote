@@ -322,4 +322,18 @@ fn styles_of_html_nest_and_lose_no_words() {
 fn a_comment_stays_out_of_the_source_of_a_part() {
     assert!(!book("a %%hidden%% b").source.contains("hidden"));
     assert!(!book("%%\nhidden\n%%\n\nb").source.contains("hidden"));
+    let beside = book("![](broken.png) %%hidden%%\n\nwords ![[dot.svg|300]] %%hidden%%");
+    assert!(!beside.source.contains("hidden"));
+    assert!(beside.source.contains("source(\"![](broken.png)\")"));
+    assert!(beside.source.contains("source(\"![[dot.svg|300]]\")"));
+}
+
+#[test]
+fn a_formula_in_a_footnote_leaves_the_marks_in_order() {
+    let words = "words\n\n".repeat(10);
+    let text = format!("a[^1]\n\n{words}[^1]: b\n\n    $$x^2$$\n");
+    let job = book(&text);
+    let pages = Program::start().lay_out(&job);
+    assert_eq!(pages.error, None);
+    assert!(pages.marks.is_sorted_by_key(|m| m.line));
 }

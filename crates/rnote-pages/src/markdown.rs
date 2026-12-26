@@ -16,7 +16,7 @@ use crate::wire::{Item, Job};
 const PRELUDE: &str = include_str!("prelude.typ");
 /// Notes in notes.
 const MAX_EMBEDS: usize = 3;
-/// What one job takes: notes in notes, bytes of source, and bytes of pictures. Past them,
+/// What one job takes: links to notes in notes, bytes of source, and bytes of pictures. Past them,
 /// a part that comes from another file does not show.
 const MAX_ALL_EMBEDS: usize = 200;
 const MAX_SOURCE: usize = 16 << 20;
@@ -756,6 +756,9 @@ impl Writer<'_> {
         let place = self.places.last().map_or("", String::as_str);
         let drawn = if lang.is_empty() {
             Drawn::Code
+        } else if self.out.len() >= MAX_SOURCE {
+            self.failed.push(line);
+            Drawn::Quiet("Not shown".into())
         } else {
             self.parts.fence(place, lang, code)
         };
@@ -813,9 +816,13 @@ impl Writer<'_> {
 
     fn display_math(&mut self, line: usize, latex: &str) {
         let latex = latex.trim();
+        let mark = match self.in_footnote {
+            true => String::new(),
+            false => format!("#mark({line}); "),
+        };
         self.item(line, None, latex, |w| {
             // The mark is in the equation, which can go to the next page.
-            let _ = write!(w.out, "$ #mark({line}); {} $", math(latex));
+            let _ = write!(w.out, "$ {mark}{} $", math(latex));
         });
     }
 
@@ -895,14 +902,22 @@ impl Writer<'_> {
                 Some(bytes) => Embed::Picture(bytes),
                 None => Embed::Missing,
             },
-            None => self.parts.embed(&key.0, &target),
+            None => {
+                let found = self.parts.embed(&key.0, &target);
+                self.embeds += usize::from(!matches!(found, Embed::Picture(_)));
+                found
+            }
         };
         let width = picture_width(&words);
         match embed {
             Embed::Picture(bytes) => {
                 let file = known.unwrap_or_else(|| self.file(bytes));
                 self.found.insert(key, file);
-                let source = doc.source(node);
+                let source = match is_image {
+                    true => format!("![{words}]({target})"),
+                    false if words == target => format!("![[{target}]]"),
+                    false => format!("![[{target}|{words}]]"),
+                };
                 let alt = if width.is_some() || words == target {
                     words.rsplit_once('|').map_or("", |(alt, _)| alt)
                 } else {
@@ -914,7 +929,6 @@ impl Writer<'_> {
                 if self.places.len() >= MAX_EMBEDS || self.places.contains(&place) {
                     return self.missing(line, &target);
                 }
-                self.embeds += 1;
                 self.places.push(place);
                 let styles = std::mem::take(&mut self.styles);
                 let _ = write!(self.out, "#embedded({})[", quoted(&title));
