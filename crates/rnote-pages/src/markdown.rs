@@ -904,7 +904,7 @@ impl Writer<'_> {
             },
             None => {
                 let found = self.parts.embed(&key.0, &target);
-                self.embeds += usize::from(!matches!(found, Embed::Picture(_)));
+                self.embeds += usize::from(matches!(found, Embed::Note { .. }));
                 found
             }
         };
