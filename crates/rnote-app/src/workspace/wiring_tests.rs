@@ -3827,6 +3827,47 @@ fn a_vault_takes_its_first_script_and_forgets_its_last_one(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn the_scripts_must_match_the_card_before_allow(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "a")], cx);
+    let global = tempfile::tempdir().unwrap();
+    write_ext_config(&d.root, STAMP);
+    let trust = CodeTrust::default();
+    answer_with(&d, trust.clone(), global.path(), cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    wait(&d, cx, "the question", |cx| {
+        d.ws.read_with(cx, |w, _| w.code_waits())
+    });
+    draw(d.w, cx);
+    cx.executor().advance_clock(Duration::from_millis(499));
+    let old = d.ws.read_with(cx, |w, _| w.ext.waiting_code.unwrap());
+    d.ws.update(cx, |w, cx| w.allow_vault_code(false, cx));
+    assert!(!trust.allows(&d.root, &old));
+    cx.executor().advance_clock(Duration::from_millis(1));
+    let path = d.ws.update(cx, |w, cx| w.review_vault_code(old, cx));
+    assert_eq!(path, Some(d.root.join(".rnote")));
+    write_ext_config(&d.root, "yield* daily({dir: 'New'});");
+    d.ws.update(cx, |w, cx| w.reload_extensions(cx));
+    wait(&d, cx, "the changed scripts", |cx| {
+        d.ws.read_with(cx, |w, _| w.ext.waiting_code.is_some_and(|h| h != old))
+    });
+    draw(d.w, cx);
+    cx.executor().advance_clock(Duration::from_millis(500));
+    click_on("Allow", &d, cx);
+    click_on("Always allow this vault", &d, cx);
+    let new = d.ws.read_with(cx, |w, _| w.ext.waiting_code.unwrap());
+    assert!(!trust.allows(&d.root, &new));
+    d.ws.update(cx, |w, cx| {
+        assert!(w.review_vault_code(new, cx).is_some());
+        w.answer_vault_code(old, true, cx);
+    });
+    assert!(!trust.always_allows(&d.root));
+    draw(d.w, cx);
+    cx.executor().advance_clock(Duration::from_millis(500));
+    click_on("Allow", &d, cx);
+    assert!(trust.allows(&d.root, &new));
+}
+
+#[gpui_kit::test]
 fn vault_scripts_wait_for_the_answer_and_ask_again_after_a_change(cx: &mut TestAppContext) {
     cx.executor().allow_parking();
     let d = dir_vault(&[("A.md", "# A\n")], cx);
@@ -3857,6 +3898,8 @@ fn vault_scripts_wait_for_the_answer_and_ask_again_after_a_change(cx: &mut TestA
     wait(&d, cx, "only my own script", |cx| both(cx, true, &["mine"]));
     assert!(!d.root.join(".rnote/rnote.d.ts").exists());
 
+    draw(d.w, cx);
+    cx.executor().advance_clock(Duration::from_millis(500));
     d.ws.update(cx, |w, cx| w.allow_vault_code(false, cx));
     wait(&d, cx, "both scripts", |cx| {
         both(cx, false, &["mine", "one"])
@@ -3866,6 +3909,8 @@ fn vault_scripts_wait_for_the_answer_and_ask_again_after_a_change(cx: &mut TestA
     d.ws.update(cx, |w, cx| w.reload_extensions(cx));
     wait(&d, cx, "the question again", |cx| both(cx, true, &["mine"]));
 
+    draw(d.w, cx);
+    cx.executor().advance_clock(Duration::from_millis(500));
     cx.update_window(d.w.into(), |_, window, cx| {
         window.dispatch_action(Box::new(crate::actions::AllowVaultCode), cx);
     })
@@ -4924,25 +4969,26 @@ fn a_refresh_keeps_an_unsaved_edit_and_skips_a_note_that_changed(cx: &mut TestAp
 }
 
 /// A vault with an open paper note, and `source` outside it as the PDF of the paper.
-fn copy_vault(source: &[u8], cx: &mut TestAppContext) -> (Dir, Entity<EditorView>) {
+fn copy_vault(source: &[u8], cx: &mut TestAppContext) -> (Dir, Entity<EditorView>, PathBuf) {
     let d = dir_vault(&[("A.md", PAPER_NOTE)], cx);
     let outside = crate::test_dir().join("z.pdf");
     std::fs::write(&outside, source).unwrap();
-    fake_engine(&d, Some(outside), cx);
+    fake_engine(&d, Some(outside.clone()), cx);
     let ed = shown_a(&d, cx);
-    (d, ed)
+    (d, ed, outside)
 }
 
 #[gpui_kit::test]
 fn a_paper_pdf_is_copied_once_and_linked_once(cx: &mut TestAppContext) {
-    let (d, ed) = copy_vault(b"%PDF-1.7 body", cx);
+    let (d, ed, source) = copy_vault(b"%PDF-1.7 body", cx);
+    let expected = format!("Copied the PDF from {} to papers/k.pdf.", source.display());
     for _ in 0..2 {
         d.ws.update(cx, |w, cx| {
             w.set_notice(String::new(), cx);
             w.copy_paper_pdf(cx);
         });
         wait(&d, cx, "the copy", |cx| {
-            notice(&d, cx).as_deref() == Some("Copied the PDF to papers/k.pdf.")
+            notice(&d, cx).as_deref() == Some(expected.as_str())
         });
     }
     assert_eq!(files_in(&d.root.join("papers")), ["k.pdf"]);
@@ -4951,7 +4997,7 @@ fn a_paper_pdf_is_copied_once_and_linked_once(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn a_file_that_is_no_pdf_is_not_copied(cx: &mut TestAppContext) {
-    let (d, ed) = copy_vault(b"<html>", cx);
+    let (d, ed, _) = copy_vault(b"<html>", cx);
     d.ws.update(cx, |w, cx| w.copy_paper_pdf(cx));
     wait(&d, cx, "the refusal", |cx| {
         notice(&d, cx).as_deref() == Some("Cannot copy the PDF of \"k\": the file is not a PDF")
@@ -5264,14 +5310,51 @@ fn canvas_note(script: &str) -> String {
 const ONE_BAR: &str = r#"canvas.plot(bar([{ a: "p", b: 1 }], { x: "a", y: "b" }));"#;
 
 #[gpui_kit::test]
+fn run_cannot_approve_another_or_a_closed_canvas(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", &canvas_note(ONE_BAR))], cx);
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let all = Canvases::new(tx);
+    all.get("A.md", ONE_BAR);
+    let CanvasAsk::Open(id) = rx.try_recv().unwrap() else {
+        panic!("no block")
+    };
+    all.wait_for_user(id);
+    let trust = CodeTrust::default();
+    d.ws.update(cx, |w, cx| {
+        w.ext.blocks.canvases = Some(all.clone());
+        w.ext.code_trust = trust.clone();
+        w.ext.code_read = true;
+        w.on_canvas_ask(CanvasAsk::Allow(id, source_hash("other")), cx);
+    });
+    cx.run_until_parked();
+    assert!(!trust.allows(&d.root, &source_hash(ONE_BAR)));
+    all.next_frame();
+    all.next_frame();
+    d.ws.update(cx, |w, cx| {
+        w.on_canvas_ask(CanvasAsk::Allow(id, source_hash(ONE_BAR)), cx);
+    });
+    cx.run_until_parked();
+    assert!(!trust.allows(&d.root, &source_hash(ONE_BAR)));
+}
+
+#[gpui_kit::test]
 fn a_canvas_block_runs_after_run_and_after_the_users_own_edits_only(cx: &mut TestAppContext) {
     let global = tempfile::tempdir().unwrap();
-    let note = canvas_note(ONE_BAR);
+    let script = format!("{}{}", "// line\u{200b}\n".repeat(11), ONE_BAR);
+    let note = canvas_note(&script);
     let d = dir_vault(&[("A.md", &note)], cx);
     let trust = CodeTrust::default();
-    answer_with(&d, trust, global.path(), cx);
+    answer_with(&d, trust.clone(), global.path(), cx);
     d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
     wait(&d, cx, "the question", |cx| faces(&d, cx) == ["asks"]);
+    draw(d.w, cx);
+    cx.executor().advance_clock(Duration::from_millis(499));
+    click_on("canvas-run", &d, cx);
+    cx.run_until_parked();
+    assert!(!trust.allows(&d.root, &source_hash(&script)));
+    let mut v = VisualTestContext::from_window(d.w.into(), cx);
+    assert!(v.debug_bounds("command-text").is_some());
+    cx.executor().advance_clock(Duration::from_millis(1));
     click_on("canvas-run", &d, cx);
     wait(&d, cx, "the plot", |cx| faces(&d, cx) == ["drawn"]);
     assert_eq!(heights(&d, cx), [1.0]);
@@ -5467,6 +5550,8 @@ fn a_view_of_a_query_draws_the_rows_with_a_function_of_lib(cx: &mut TestAppConte
             .iter()
             .any(|f| f.contains("allow this vault's scripts first"))
     });
+    draw(d.w, cx);
+    cx.executor().advance_clock(Duration::from_millis(500));
     d.ws.update(cx, |w, cx| w.allow_vault_code(false, cx));
     wait(&d, cx, "the plot of the rows", |cx| {
         faces(&d, cx) == ["drawn"]
@@ -5737,6 +5822,24 @@ fn an_untold_answer_stays_when_its_window_closes(cx: &mut TestAppContext) {
         ws2.read(cx).ext.untold
     });
     assert_eq!(untold, Some(true));
+}
+
+#[gpui_kit::test]
+fn a_card_counts_the_rest_and_warns_when_it_cannot_show_a_board(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "one\n")], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    event(
+        &d,
+        suggestions("A.md", &[(1, false, "one\n2\n3\n4\n5\n6\n7")]),
+        cx,
+    );
+    event(&d, suggestions("b.rboard", &[(2, false, "{}")]), cx);
+    let mut w = VisualTestContext::from_window(d.w.into(), cx);
+    assert!(w.debug_bounds("and 2 more changed lines").is_some());
+    assert!(
+        w.debug_bounds("rnote cannot show this change here.")
+            .is_some()
+    );
 }
 
 #[gpui_kit::test]

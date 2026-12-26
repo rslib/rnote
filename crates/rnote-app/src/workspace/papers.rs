@@ -9,6 +9,7 @@ use rnote_client::proto::PapersReply;
 use rnote_core::{Paper, PropNode, PropScalar, add_pdf_link, paper_file_stem};
 use rnote_pdf::{PdfHighlight, is_pdf_path, parse_highlights, sidecar_path};
 
+use super::command_asks;
 use super::vault_files::store_pdf;
 use super::{SIDECAR_MAX_BYTES, Workspace, read_vault_head};
 use crate::editor::EditorView;
@@ -229,12 +230,14 @@ impl Workspace {
                 Ok(None) => Err(format!("The .bib entry of \"{key}\" names no PDF.")),
                 Ok(Some(source)) => cx
                     .background_executor()
-                    .spawn(async move { store_pdf(&root, &target, Path::new(&source)) })
+                    .spawn(async move {
+                        store_pdf(&root, &target, Path::new(&source)).map(|path| (source, path))
+                    })
                     .await
                     .map_err(|e| format!("Cannot copy the PDF of \"{key}\": {e}")),
             };
             this.update(cx, |w, cx| match copied {
-                Ok(path) => w.link_pdf(&view, &path, cx),
+                Ok((source, path)) => w.link_pdf(&view, &source, &path, cx),
                 Err(msg) => w.set_notice(msg, cx),
             })
             .ok();
@@ -242,14 +245,25 @@ impl Workspace {
         .detach();
     }
 
-    fn link_pdf(&mut self, view: &Entity<EditorView>, pdf: &str, cx: &mut Context<Self>) {
+    fn link_pdf(
+        &mut self,
+        view: &Entity<EditorView>,
+        source: &str,
+        pdf: &str,
+        cx: &mut Context<Self>,
+    ) {
         self.vault.update(cx, |v, cx| v.added_file(pdf, cx));
-        self.set_notice(format!("Copied the PDF to {pdf}."), cx);
+        let copied = format!(
+            "Copied the PDF from {} to {}",
+            command_asks::seen(source),
+            command_asks::seen(pdf)
+        );
         if self.ed_of(view).is_none_or(|ed| ed.orphan) || view.read(cx).needs_attention() {
-            let msg = format!("Copied the PDF to {pdf}, but could not link it in the note.");
+            let msg = format!("{copied}, but could not link it in the note.");
             self.set_notice(msg, cx);
             return;
         }
+        self.set_notice(format!("{copied}."), cx);
         let text = view.read(cx).text();
         let vault = self.vault.read(cx);
         let linked = rnote_core::parse(&text)

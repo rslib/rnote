@@ -70,7 +70,12 @@ fn hear_answers(d: &Dir, cx: &mut TestAppContext) -> Answers {
                 json!({ "id": ask["id"], "ok": {} })
             } else if let Some("reject_suggestion" | "accept_suggestion") = ask["op"].as_str() {
                 let op = ask["op"].as_str().unwrap().into();
-                heard.lock().unwrap().push((0, op));
+                let id = if op == "accept_suggestion" {
+                    ask["suggestion"].as_u64().unwrap()
+                } else {
+                    0
+                };
+                heard.lock().unwrap().push((id, op));
                 json!({ "id": ask["id"], "ok": {} })
             } else {
                 json!({ "id": ask["id"], "error": { "kind": "bad", "message": "no" } })
@@ -506,6 +511,28 @@ fn ask(d: &Dir, id: u64, path: &str, cx: &mut TestAppContext) {
 fn workspace(d: &Dir, cx: &TestAppContext) -> Entity<crate::workspace::Workspace> {
     d.w.read_with(cx, |s, _| s.workspace().unwrap().clone())
         .unwrap()
+}
+
+#[gpui_kit::test]
+fn the_key_accepts_only_the_change_shown_for_half_a_second(cx: &mut TestAppContext) {
+    let (d, _) = open_look("", "", cx);
+    let answers = hear_answers(&d, cx);
+    keys(d.w, "escape", cx);
+    let ws = workspace(&d, cx);
+    d.vault.update(cx, |v, _| {
+        let body = NoteBody::Text("open\n".into(), text_hash("open\n").into());
+        v.notes.insert("Open.md".into(), body);
+    });
+    ws.update(cx, |w, cx| w.open_note("Open.md", cx));
+    ask(&d, 1, "Open.md", cx);
+    settle(&d, cx);
+    ask(&d, 2, "Open.md", cx);
+    cx.executor().advance_clock(Duration::from_millis(499));
+    ws.update(cx, |w, cx| w.apply_held_suggestion(cx));
+    ask(&d, 3, "Open.md", cx);
+    settle(&d, cx);
+    ws.update(cx, |w, cx| w.apply_held_suggestion(cx));
+    answered(&d, &answers, &[(3, "accept_suggestion")], cx);
 }
 
 #[gpui_kit::test]

@@ -5,6 +5,7 @@ use gpui_kit::{Div, Stateful};
 use rnote_client::proto::{SettingsOutcome, Suggestion};
 use rnote_client::script::theme::FontName;
 
+use super::command_asks::seen;
 use super::*;
 use crate::vault::offer_title;
 
@@ -92,17 +93,25 @@ pub(super) struct Away {
     /// The suggestion and the vault's margin revision it came from.
     key: (u64, (u64, u64)),
     who: Who,
-    preview: Vec<DiffLine>,
+    preview: Preview,
 }
 
 /// The first lines that differ.
-pub(super) fn preview(before: &str, after: &str) -> Vec<DiffLine> {
-    crate::history_view::line_steps(before, after)
+#[derive(Default)]
+pub(super) struct Preview {
+    lines: Vec<DiffLine>,
+    more: usize,
+}
+
+pub(super) fn preview(before: &str, after: &str) -> Preview {
+    let mut changes = crate::history_view::line_steps(before, after)
         .into_iter()
-        .filter(|l| l.kind != DiffKind::Context)
-        .take(PREVIEW_LINES)
-        .map(DiffLine::into_owned)
-        .collect()
+        .filter(|l| l.kind != DiffKind::Context);
+    let lines = changes.by_ref().take(PREVIEW_LINES).map(DiffLine::into_owned).collect();
+    Preview {
+        lines,
+        more: changes.count(),
+    }
 }
 
 /// What the agent wants, for the page of the note itself or, with `named`, for any page.
@@ -110,8 +119,8 @@ fn asked(s: &Suggestion, named: bool) -> String {
     let agent = sidebar::agent_name(s.agent.strip_prefix("agent:").unwrap_or(&s.agent));
     let pdf = rnote_pdf::pdf_of_sidecar(&s.path);
     let note = match &pdf {
-        Some(pdf) => format!("the highlights of {pdf}"),
-        None if named => s.path.clone(),
+        Some(pdf) => format!("the highlights of {}", seen(pdf)),
+        None if named => seen(&s.path),
         None => "this note".into(),
     };
     match &s.act {
@@ -120,7 +129,7 @@ fn asked(s: &Suggestion, named: bool) -> String {
         SuggestedAct::Edit if named => format!("{agent} suggested an edit of {note}"),
         SuggestedAct::Edit => format!("{agent} suggested an edit"),
         SuggestedAct::Create => format!("{agent} asks to create {note}"),
-        SuggestedAct::Rename { to } => format!("{agent} asks to rename {note} to {to}"),
+        SuggestedAct::Rename { to } => format!("{agent} asks to rename {note} to {}", seen(to)),
         SuggestedAct::Delete => format!("{agent} asks to move {note} to Trash"),
     }
 }
@@ -130,11 +139,30 @@ struct Card<'a> {
     s: &'a Suggestion,
     count: usize,
     named: bool,
-    preview: &'a [DiffLine],
+    preview: &'a Preview,
     since: Since,
 }
 
 impl Workspace {
+    /// Cmd+Option+J applies the change on the focused note's card.
+    pub fn apply_held_suggestion(&mut self, cx: &mut Context<Self>) {
+        let Some(card) = self.asked.get(&(self.layout.focused, false)) else {
+            return;
+        };
+        let id = card.id;
+        if settled(card.since.change, cx)
+            && let Some(path) = self.layout.current()
+            && self
+                .vault
+                .read(cx)
+                .suggestions_for(path)
+                .first()
+                .is_some_and(|s| s.id == id)
+        {
+            self.vault.update(cx, |v, cx| v.accept_suggestion(id, cx));
+        }
+    }
+
     /// Since when the card of the note change `id` shows at `place`.
     fn asked_since(&mut self, card: (PaneId, bool), id: u64, place: Place, cx: &App) -> Since {
         let now = cx.background_executor().now();
@@ -171,9 +199,10 @@ impl Workspace {
             offer: focused && self.offer.is_some(),
             away: away.map(|away| away.who.clone()),
         };
-        let since = self.asked_since((pane, false), id, place, cx);
         let ed = self.eds.open.get(&(pane, path.to_string()))?;
-        let preview = &self.collab.get(&ed.view.entity_id())?.preview;
+        let editor = ed.view.entity_id();
+        let since = self.asked_since((pane, false), id, place, cx);
+        let preview = &self.collab.get(&editor)?.preview;
         let pending = self.vault.read(cx).suggestions_for(path);
         let card = Card {
             pane,
@@ -213,7 +242,7 @@ impl Workspace {
         };
         let (s, key) = (s.clone(), (s.id, vault.margin_rev()));
         if self.away.as_ref().is_none_or(|a| a.key != key) {
-            let mut lines = Vec::new();
+            let mut lines = Preview::default();
             if is_note_path(&s.path) {
                 match s.act {
                     SuggestedAct::Create => lines = preview("", &s.text),
@@ -352,12 +381,12 @@ impl Workspace {
                             .text_color(fill(p.agent))
                             .child(asked(s, named)),
                     )
-                    .children(s.reason.clone().map(|r| {
+                    .children(s.reason.as_ref().map(|r| {
                         div()
                             .min_w_0()
                             .truncate()
                             .text_color(fill(p.muted))
-                            .child(r)
+                            .child(seen(r))
                     })),
             )
             .when(count > 1, |d| {
@@ -366,7 +395,17 @@ impl Workspace {
             .children(open)
             .child(decide("Accept", since.change, Vault::accept_suggestion))
             .child(decide("Dismiss", since.place, Vault::reject_suggestion));
-        let lines = preview.iter().map(|l| {
+        let rest = match preview.more {
+            _ if !is_note_path(&s.path)
+                && matches!(s.act, SuggestedAct::Edit | SuggestedAct::Create) =>
+            {
+                Some("rnote cannot show this change here.".to_string())
+            }
+            0 => None,
+            1 => Some("and 1 more changed line".to_string()),
+            n => Some(format!("and {n} more changed lines")),
+        };
+        let lines = preview.lines.iter().map(|l| {
             let (mark, ink) = match l.kind {
                 DiffKind::Removed => ('-', p.muted),
                 _ => ('+', p.text),
@@ -376,15 +415,16 @@ impl Workspace {
                 .w_full()
                 .truncate()
                 .text_color(fill(ink))
-                .child(format!("{mark} {text}"))
+                .child(format!("{mark} {}", seen(&text)))
         });
         // As the engine has it: every question is for one bot, which did not ask for the change.
         let bot = s.why.first().and_then(|ask| ask.to.as_ref());
         let bot = bot.filter(|b| **b != s.agent && s.why.iter().all(|a| a.to.as_ref() == Some(b)));
         let why = s.why.iter().map(|ask| {
+            let text = seen(&ask.text);
             let text = match bot {
-                Some(bot) => format!("{} ({} may answer)", ask.text, sidebar::agent_name(bot)),
-                None => ask.text.clone(),
+                Some(bot) => format!("{} ({} may answer)", text, sidebar::agent_name(bot)),
+                None => text,
             };
             div().w_full().child(text)
         });
@@ -404,7 +444,8 @@ impl Workspace {
                     // Not the code font of the theme, which an agent can suggest.
                     .font_family(FontName::Code.default_name())
                     .text_size(px(p.sizes.small()))
-                    .children(lines),
+                    .children(lines)
+                    .children(rest.map(|text| div().debug_selector(|| text.clone()).child(text))),
             )
             .into_any_element()
     }
@@ -540,6 +581,17 @@ mod tests {
                 ask(SuggestedAct::Create, "a.md", false),
                 true,
                 "codex asks to create a.md",
+            ),
+            (
+                ask(
+                    SuggestedAct::Rename {
+                        to: "x\u{202e}y".into(),
+                    },
+                    "a\u{200b}.md",
+                    false,
+                ),
+                true,
+                r"codex asks to rename a\u{200b}.md to x\u{202e}y",
             ),
             (
                 ask(to(), "a.md", false),

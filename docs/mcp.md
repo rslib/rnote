@@ -186,6 +186,7 @@ The engine validates paths, split/focus directions, pane IDs and notice lengths 
 Another MCP client takes the same command and arguments.
 When you leave out `--agent`, `rnote-mcp` uses `RNOTE_AGENT`, then the name that the client gives itself.
 A name that has a key works only with the key in `RNOTE_KEY`.
+`--vault` sets only a default and lets the agent name another registered vault in a call.
 When you leave out `--vault`, each tool call must name a vault.
 
 ## Edge cases

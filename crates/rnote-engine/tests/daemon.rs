@@ -1673,6 +1673,42 @@ async fn ui_command_broadcasts_and_enforces_rules_and_validation() {
         }
     };
 
+    let notice = || Op::UiCommand {
+        action: UiAction::Notice {
+            message: "Look here".into(),
+        },
+    };
+    call(&mut agent_conn, vault, Some("bot"), notice()).await;
+    assert_eq!(
+        next_ui(&mut sub).await,
+        UiAction::Notice {
+            message: "Agent bot: Look here".into()
+        }
+    );
+    call(&mut c, vault, None, notice()).await;
+    assert_eq!(
+        next_ui(&mut sub).await,
+        UiAction::Notice {
+            message: "Look here".into()
+        }
+    );
+
+    let long = UiAction::Notice {
+        message: "\u{e9}".repeat(512),
+    };
+    call(
+        &mut agent_conn,
+        vault,
+        Some("bot"),
+        Op::UiCommand { action: long },
+    )
+    .await;
+    let UiAction::Notice { message } = next_ui(&mut sub).await else {
+        panic!("no notice")
+    };
+    assert!(message.starts_with("Agent bot: ") && message.ends_with("..."));
+    assert!(message.len() <= 1024);
+
     // An agent cannot say that the user asks for it.
     let asks = || Op::UiCommand {
         action: UiAction::ReloadExtensions { by_agent: false },

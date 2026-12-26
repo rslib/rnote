@@ -736,6 +736,8 @@ fn scripts_that_wait_are_said_once_and_run_only_after_an_answer(cx: &mut TestApp
     assert!(pane(d.w, cx).is_none(), "the question is over the note");
     assert!(waits(cx) && !trust.always_allows(&d.root));
 
+    draw(d.w, cx);
+    cx.executor().advance_clock(Duration::from_millis(500));
     d.ws.update(cx, |w, cx| w.allow_vault_code(true, cx));
     wait(&d, cx, "the scripts", |cx| !waits(cx));
     let view = open_pane(d.w, cx);

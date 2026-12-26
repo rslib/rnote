@@ -19,7 +19,7 @@ pub(super) struct Collab {
     /// The note, the vault's margin revision and the editor's edit count it came from.
     pub(super) key: (String, (u64, u64), u64),
     /// The first changed lines of the oldest suggestion.
-    pub(super) preview: Vec<DiffLine>,
+    pub(super) preview: asks::Preview,
     pub(super) changed: Changed,
 }
 
@@ -42,7 +42,7 @@ fn collab_of(
     path: &str,
     ed: &EditorView,
     known: Option<&Changed>,
-) -> (Vec<MarginMark>, Vec<DiffLine>, Changed) {
+) -> (Vec<MarginMark>, asks::Preview, Changed) {
     let mut changed = Changed::new();
     let mark = |(line, end_line), name: &str, kind, change_id| {
         let author = name.strip_prefix("agent:").unwrap_or(name);
@@ -66,7 +66,7 @@ fn collab_of(
     let pending = vault.suggestions_for(path);
     let mut edits = vault.unseen_edits(path).peekable();
     if pending.is_empty() && edits.peek().is_none() {
-        return (marks, Vec::new(), changed);
+        return (marks, asks::Preview::default(), changed);
     }
     let text = ed.text();
     for s in pending.iter().filter(|s| s.held) {
@@ -93,7 +93,7 @@ fn collab_of(
     let preview = pending
         .first()
         .filter(|s| s.act == SuggestedAct::Edit)
-        .map_or_else(Vec::new, |s| asks::preview(&text, &s.text));
+        .map_or_else(asks::Preview::default, |s| asks::preview(&text, &s.text));
     (marks, preview, changed)
 }
 

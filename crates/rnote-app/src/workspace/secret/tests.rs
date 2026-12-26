@@ -83,6 +83,51 @@ fn reload_sealed(vault: &Entity<Vault>, sealed: NoteBody, cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn agents_and_scripts_leave_the_keyboard_in_a_password_field(cx: &mut TestAppContext) {
+    let (_dir, win, ws) = desk(cx);
+    let input = ws.read_with(cx, |w, _| {
+        w.secrets.prompts.values().next().unwrap().input.clone()
+    });
+    gpui_kit::VisualTestContext::from_window(win.into(), cx).simulate_input("first");
+    ws.update(cx, |w, cx| {
+        w.on_ui_action(
+            UiAction::OpenTab {
+                path: "a.md".into(),
+                split: Some("right".into()),
+            },
+            cx,
+        );
+        w.on_ext_command(ExtUiCommand::OpenNote("b.md".into()), cx);
+        w.on_ext_command(
+            ExtUiCommand::Workspace(WorkspaceAction::CloseTab { path: None }),
+            cx,
+        );
+        w.on_ui_action(
+            UiAction::Notice {
+                message: "Hello".into(),
+            },
+            cx,
+        );
+    });
+    draw(win, cx);
+    gpui_kit::VisualTestContext::from_window(win.into(), cx).simulate_input("second");
+    ws.read_with(cx, |w, cx| {
+        assert_eq!(w.layout.panes.len(), 1);
+        assert_eq!(w.current(), Some(NOTE));
+        assert_eq!(input.read(cx).value().as_str(), "firstsecond");
+    });
+    win.update(cx, |_, window, cx| {
+        window.focus(&ws.read(cx).focus.clone(), cx)
+    })
+    .unwrap();
+    draw(win, cx);
+    ws.update(cx, |w, cx| {
+        w.on_ext_command(ExtUiCommand::OpenNote("b.md".into()), cx)
+    });
+    ws.read_with(cx, |w, _| assert_eq!(w.current(), Some("b.md")));
+}
+
+#[gpui_kit::test]
 fn a_locked_page_rejects_wrong_password_and_late_results(cx: &mut TestAppContext) {
     let (_dir, win, ws) = desk(cx);
     let vault = ws.read_with(cx, |w, _| w.vault.clone());

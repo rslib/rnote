@@ -62,7 +62,7 @@ impl Surfaces {
 
 impl Workspace {
     pub(super) fn on_ext_command(&mut self, command: ExtUiCommand, cx: &mut Context<Self>) {
-        if self.ext.left {
+        if self.ext.left || self.typing_password(cx) {
             return;
         }
         match command {

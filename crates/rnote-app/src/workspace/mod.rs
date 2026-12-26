@@ -103,6 +103,7 @@ pub use vault_files::ensure_config;
 use vault_files::{LinkJump, Stamp};
 
 pub(crate) use asks::settled;
+pub(crate) use command_asks::{Approval, escaped};
 pub(crate) use secret::{Session, bare, lock_icon};
 
 /// What one pane needs to draw, copied out of the vault.
@@ -363,11 +364,12 @@ struct ExtState {
     code_trust: CodeTrust,
     /// The version of the vault's scripts that waits for the user's answer.
     waiting_code: Option<rnote_core::Hash>,
+    code_card: Option<Approval>,
+    reviewed_code: Option<rnote_core::Hash>,
     /// Which commands the scripts may run.
     command_trust: CommandTrust,
     /// The command that waits for the user's answer.
     command: Option<CommandAsk>,
-    command_card: Option<command_asks::Shown>,
     /// The note and the panes that the window shows, as the scripts know them.
     note: Option<String>,
     panes: Value,
@@ -931,6 +933,9 @@ impl Workspace {
     }
 
     fn on_ui_action(&mut self, action: UiAction, cx: &mut Context<Self>) {
+        if self.typing_password(cx) {
+            return;
+        }
         let action = match action {
             UiAction::OpenTab { path, split } => WorkspaceAction::OpenTab { path, split },
             UiAction::CloseTab { path } => WorkspaceAction::CloseTab { path },
@@ -1027,17 +1032,6 @@ impl Workspace {
                 self.open_history(&p, None, cx)
             }
             _ => self.set_notice("Open a note to see its history.".into(), cx),
-        }
-    }
-
-    /// Cmd+Option+J: applies the oldest pending suggestion of the focused note.
-    pub fn apply_held_suggestion(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.layout.current() else {
-            return;
-        };
-        let first = self.vault.read(cx).suggestions_for(path).first();
-        if let Some(id) = first.map(|s| s.id) {
-            self.vault.update(cx, |v, cx| v.accept_suggestion(id, cx));
         }
     }
 
@@ -1792,11 +1786,19 @@ impl Workspace {
     }
 
     /// The question about the vault's scripts, until the user answers it.
-    fn code_line(&self, p: Skin, text_x: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
-        self.ext.waiting_code?;
+    fn code_line(&mut self, p: Skin, text_x: f32, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.ext.code_card = self.ext.waiting_code.map(Approval::new);
+        let card = self.ext.code_card.as_ref()?;
+        let code = card.key;
+        let message = if self.ext.reviewed_code.is_some_and(|hash| hash != code) {
+            "The scripts changed. Review them again."
+        } else {
+            "This vault has scripts that can read and change its notes."
+        };
         let button = |id: &'static str| {
             div()
                 .id(id)
+                .debug_selector(|| id.into())
                 .flex_none()
                 .text_color(fill(p.text))
                 .font_weight(MEDIUM)
@@ -1805,7 +1807,7 @@ impl Workspace {
                 .child(id)
         };
         Some(
-            h_flex()
+            card.buttons()
                 .id("vault-code")
                 .w_full()
                 .flex_none()
@@ -1816,23 +1818,20 @@ impl Workspace {
                 .items_center()
                 .bg(fill(p.popup))
                 .text_color(fill(p.muted))
+                .child(div().flex_1().min_w_0().child(message))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child("This vault has scripts that can read and change its notes."),
+                    button("Review").on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(path) = this.review_vault_code(code, cx) {
+                            cx.reveal_path(&path);
+                        }
+                    })),
                 )
-                .child(button("Review").on_click(cx.listener(|this, _, _, cx| {
-                    cx.reveal_path(&this.vault_root(cx).join(".rnote"));
-                })))
-                .child(
-                    button("Allow")
-                        .on_click(cx.listener(|this, _, _, cx| this.allow_vault_code(false, cx))),
-                )
-                .child(
-                    button("Always allow this vault")
-                        .on_click(cx.listener(|this, _, _, cx| this.allow_vault_code(true, cx))),
-                )
+                .child(button("Allow").on_click(
+                    cx.listener(move |this, _, _, cx| this.answer_vault_code(code, false, cx)),
+                ))
+                .child(button("Always allow this vault").on_click(
+                    cx.listener(move |this, _, _, cx| this.answer_vault_code(code, true, cx)),
+                ))
                 .into_any_element(),
         )
     }

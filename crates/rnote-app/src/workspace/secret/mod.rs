@@ -36,6 +36,7 @@ pub(super) struct Keys {
     make: Option<make::Make>,
     reopening: Option<make::Reopen>,
     closing_parts: HashMap<EntityId, part::Live>,
+    passwords: Vec<gpui_kit::WeakFocusHandle>,
     prompts: HashMap<EdKey, Prompt>,
     wait_for_click: HashSet<EdKey>,
     open: HashMap<EdKey, Open>,
@@ -509,18 +510,44 @@ impl Workspace {
         .detach();
     }
 
+    pub(crate) fn password_input(
+        &mut self,
+        placeholder: &'static str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(placeholder)
+        });
+        let fields = &mut self.secrets.passwords;
+        fields.retain(|f| f.upgrade().is_some());
+        fields.push(input.focus_handle(cx).downgrade());
+        input
+    }
+
+    pub(super) fn typing_password(&self, cx: &mut App) -> bool {
+        let mut fields = self
+            .secrets
+            .passwords
+            .iter()
+            .filter_map(|f| f.upgrade())
+            .peekable();
+        fields.peek().is_some()
+            && cx
+                .with_window(self.id, |window, _| fields.any(|f| f.is_focused(window)))
+                .unwrap_or(true)
+    }
+
     fn password_prompt(&mut self, key: &EdKey, window: &mut Window, cx: &mut Context<Self>) {
         let remembered = self.vault.read(cx).config.password.is_none()
             && self.vault.read(cx).remember.can_read()
             && !history_view::is_history_tab(&key.1);
         const USUAL: [&str; 2] = ["Password", "Press Return, or type the password"];
         let placeholder = USUAL[usize::from(remembered)];
-        let prompt = self.secrets.prompts.entry(key.clone()).or_insert_with(|| {
-            let input = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .masked(true)
-                    .placeholder(placeholder)
-            });
+        if !self.secrets.prompts.contains_key(key) {
+            let input = self.password_input(placeholder, window, cx);
             let at = key.clone();
             let submit = cx.subscribe_in(
                 &input,
@@ -535,12 +562,16 @@ impl Workspace {
                     }
                 },
             );
-            Prompt {
-                input,
-                _submit: submit,
-                state: PromptState::Locked,
-            }
-        });
+            self.secrets.prompts.insert(
+                key.clone(),
+                Prompt {
+                    input,
+                    _submit: submit,
+                    state: PromptState::Locked,
+                },
+            );
+        }
+        let prompt = &self.secrets.prompts[key];
         let input = prompt.input.read(cx).presentation();
         let shown = input.placeholder().as_str();
         if matches!(prompt.state, PromptState::Locked)

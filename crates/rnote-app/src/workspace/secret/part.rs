@@ -46,11 +46,7 @@ impl Workspace {
         self.close_other_parts(cx);
         self.dismiss_part_prompt(cx);
         self.start_idle(cx);
-        let input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder("Password")
-        });
+        let input = self.password_input("Password", window, cx);
         let submit = cx.subscribe_in(&input, window, |w, _, ev: &InputEvent, window, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) {
                 w.unlock_part(window, cx);

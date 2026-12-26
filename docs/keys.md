@@ -37,7 +37,7 @@ To open a vault folder named `ctl`, run `rnote ./ctl`.
 | Cmd+Option+2 | Give the keyboard to the note |
 | Cmd+Option+3 | Show the right panel and give it the keyboard |
 | Cmd+Option+T | Open today's daily note, made from the daily template when it is not there |
-| Cmd+Option+J | Apply the oldest pending agent suggestion of the note |
+| Cmd+Option+J | Apply the suggestion on the focused note after its card has shown the same change for half a second |
 | Cmd+Option+G | Open Graph View: the notes of the vault and their links, in a tab |
 | Cmd+N | Make a new note, `Untitled.md` |
 | Cmd+K, New secret note | [Make a secret note](secret-notes.md) when enabled. Use Tab to move, Enter to submit and Escape to cancel. |
@@ -66,6 +66,10 @@ To open a vault folder named `ctl`, run `rnote ./ctl`.
 | Cmd+Option+H | Hide the other apps |
 | Cmd+K, Open Config | Open `.rnote/config.ts` on the [Configuration page](#the-configuration-page) |
 | Cmd+Q | Quit after the open edits save |
+
+The suggestion card shows up to four changed lines and counts the rest.
+It tells you when it cannot show a board change.
+**Accept** applies the whole change.
 
 Cmd+K also lists "Open pane: <title>" for each `pane` of the extensions, and "Toggle Bottom Panel" when an extension has a bottom panel.
 Cmd+K also lists "Toggle Vault Rail" to show or hide the slim vault rail on the left (it shows automatically when 2 or more vaults exist).
@@ -794,6 +798,9 @@ A bar over the note says "This vault has scripts that can read and change its no
 | Review | Shows the `.rnote` folder in Finder |
 | Allow | Runs the scripts as they are now, and asks again after a script changes |
 | Always allow this vault | Runs them now and after each change, for a vault whose scripts you write |
+
+If the scripts change after **Review**, click **Review** again to see the new files.
+Both allow buttons wait half a second after the bar appears or changes.
 
 Cmd+K, Stop trusting this vault's scripts takes every answer back and stops the scripts at once.
 A `config.ts` asks too, also when it has settings only, and the vault has the default settings until you allow it.

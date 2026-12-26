@@ -416,19 +416,19 @@ impl Workspace {
                         || !s.trim_end().ends_with("-----END AGE ENCRYPTED FILE-----")
                 });
             let name = cx.new(|cx| InputState::new(window, cx).placeholder("Name"));
-            let pass = cx.new(|cx| {
-                InputState::new(window, cx)
-                    .masked(true)
-                    .placeholder(if setup || main {
-                        "4 random words are strong"
-                    } else {
-                        "Main password"
-                    })
-            });
-            let again = cx.new(|cx| InputState::new(window, cx).masked(true));
+            let pass = self.password_input(
+                if setup || main {
+                    "4 random words are strong"
+                } else {
+                    "Main password"
+                },
+                window,
+                cx,
+            );
+            let again = self.password_input("", window, cx);
             let hint = cx
                 .new(|cx| InputState::new(window, cx).placeholder("Something only you understand"));
-            let old = cx.new(|cx| InputState::new(window, cx).masked(true));
+            let old = self.password_input("", window, cx);
             let events = [&name, &pass, &again, &hint, &old]
                 .into_iter()
                 .map(|i| {

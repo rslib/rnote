@@ -26,7 +26,10 @@ Point at a bar to see its values.
 
 - A vault that is open in rnote.
 - For a block that you did not write in rnote, a click on **Run**.
-  A script can read and change your notes, so rnote shows the source and asks first.
+  A script can read and change your notes.
+  Scroll through the full source before you click **Run**.
+  rnote shows hidden characters as escape codes.
+  **Run** works only after the same script and button have stayed in place for half a second.
   Text that you type or paste into a new block runs with no question.
 
 ## Steps
