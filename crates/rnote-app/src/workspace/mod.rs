@@ -370,6 +370,7 @@ struct ExtState {
     command_trust: CommandTrust,
     /// The command that waits for the user's answer.
     command: Option<CommandAsk>,
+    shown_command: Option<rnote_core::Hash>,
     /// The note and the panes that the window shows, as the scripts know them.
     note: Option<String>,
     panes: Value,
@@ -933,9 +934,6 @@ impl Workspace {
     }
 
     fn on_ui_action(&mut self, action: UiAction, cx: &mut Context<Self>) {
-        if self.typing_password(cx) {
-            return;
-        }
         let action = match action {
             UiAction::OpenTab { path, split } => WorkspaceAction::OpenTab { path, split },
             UiAction::CloseTab { path } => WorkspaceAction::CloseTab { path },
@@ -3116,6 +3114,7 @@ impl Workspace {
                                 && self.editing_prop.is_none()
                                 && self.prompt_bar.is_none()
                                 && !self.task_input_focused(window, cx)
+                                && !self.password_focused(window)
                             {
                                 window.focus(&ed.focus_handle(cx), cx);
                                 self.focus_note = false;
@@ -3179,8 +3178,7 @@ impl Workspace {
             code.is_some(),
             prompt.is_some(),
         ];
-        let command = self.ext.command.as_ref().map(CommandAsk::key);
-        let over = (lines, self.secrets.reader_since(), command);
+        let over = (lines, self.secrets.card, self.ext.shown_command);
         let offer = (v.focused).then(|| self.offer_strip(id, over, p, page.text_x, cx));
         let away = (v.focused).then(|| self.away_strip(id, over, p, page.text_x, cx));
         let path = v.tabs.get(v.active).filter(|_| editable);
@@ -3408,11 +3406,11 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.expire_secrets(cx);
         self.show_to_scripts();
-        if let Some(all) = &self.ext.blocks.canvases {
-            all.next_frame();
-        }
         let look = cx.global::<Look>();
         let p = look.skin();
+        if let Some(all) = &self.ext.blocks.canvases {
+            all.next_frame(p);
+        }
         let style = EditorStyle::new(look);
         let window_w = (window.viewport_size().width.as_f32() - self.left_inset).max(0.0);
         let view_h = window.viewport_size().height;
@@ -3513,6 +3511,7 @@ impl Render for Workspace {
             && self.editing_prop.is_none()
             && self.prompt_bar.is_none()
             && !self.task_input_focused(window, cx)
+            && !self.password_focused(window)
         {
             window.focus(&self.focus, cx);
             self.focus_note = false;

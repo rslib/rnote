@@ -1693,6 +1693,24 @@ async fn ui_command_broadcasts_and_enforces_rules_and_validation() {
         }
     );
 
+    let mut other = Client::connect_to(&e.sock).await.unwrap();
+    let action = UiAction::Notice {
+        message: "Look\u{202e} here".into(),
+    };
+    call(
+        &mut other,
+        vault,
+        Some("b\u{200b}ot"),
+        Op::UiCommand { action },
+    )
+    .await;
+    assert_eq!(
+        next_ui(&mut sub).await,
+        UiAction::Notice {
+            message: "Agent bot: Look here".into()
+        }
+    );
+
     let long = UiAction::Notice {
         message: "\u{e9}".repeat(512),
     };

@@ -12,7 +12,9 @@ use crate::style::home_short;
 /// The card tells the length of a command that can be longer than its box, also in a
 /// narrow window with large text.
 const LONG: usize = 60;
-const SHOWN_LINES: f32 = 4.;
+const SHOWN_LINES: usize = 4;
+const TEXT_PAD: f32 = 7.;
+const TEXT_SPACE: f32 = 2. * (TEXT_PAD + 1.);
 
 /// The commands that the user refused since the app started, by the root of the vault.
 #[derive(Default)]
@@ -76,21 +78,36 @@ impl Approval {
         })
     }
 
-    pub(crate) fn text_height(line: f32) -> f32 {
-        line * SHOWN_LINES + 16.
+    pub(crate) fn text_height(line: f32, source: Option<&str>) -> f32 {
+        let rows = source.map_or(SHOWN_LINES, |s| s.lines().take(SHOWN_LINES).count().max(1));
+        line * rows as f32 + TEXT_SPACE
     }
 
-    pub(crate) fn text(&self, text: String, p: Skin) -> impl IntoElement {
+    pub(crate) fn text(&self, text: String, p: Skin, height: f32) -> impl IntoElement {
         let line = p.sizes.ui(18.);
+        let tall = Rc::new(Cell::new(false));
+        let measured = tall.clone();
         let on_page = readable(ColorName::Text, p.text, p.page);
         div()
+            .on_children_prepainted(move |children, _, _| {
+                measured.set(
+                    children
+                        .first()
+                        .is_some_and(|b| b.size.height > px(height - TEXT_SPACE)),
+                );
+            })
             .id(SharedString::from(self.key.to_string()))
             .debug_selector(|| "command-text".into())
             .w_full()
-            .max_h(px(Self::text_height(line)))
+            .max_h(px(height))
             .overflow_scroll()
+            .on_scroll(move |_, _, cx| {
+                if tall.get() {
+                    cx.stop_propagation();
+                }
+            })
             .px(px(10.))
-            .py(px(7.))
+            .py(px(TEXT_PAD))
             .rounded(px(p.sizes.corner(7.)))
             .border_1()
             .border_color(fill(p.line))
@@ -110,11 +127,20 @@ pub(super) fn seen(text: &str) -> String {
 
 pub(crate) fn escaped(text: &str, multiline: bool) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        let rest = chars.as_str();
         let is_odd_space = c.is_whitespace() && c != ' ';
-        if multiline && c == '\n' {
+        if multiline && c == '\r' && rest.starts_with('\n') {
+            continue;
+        } else if multiline && c == '\t' {
+            out.push_str("    ");
+        } else if multiline && c == '\n' {
             out.push(c);
-        } else if c == '\\' || rnote_client::is_hidden_char(c) || is_odd_space {
+        } else if (c == '\\' && rest.starts_with("u{"))
+            || rnote_client::is_hidden_char(c)
+            || is_odd_space
+        {
             out.extend(c.escape_default());
         } else {
             out.push(c);
@@ -129,7 +155,7 @@ fn command_text(ask: &CommandAsk) -> String {
     let quoted = |text: &String| match !text.is_empty() && text.chars().all(is_plain) {
         true => text.clone(),
         false => {
-            let text = seen(text).replace('"', "\\\"");
+            let text = seen(&text.replace('\t', "    ")).replace('"', "\\\"");
             format!("\"{text}\"")
         }
     };
@@ -165,6 +191,7 @@ fn terms(ask: &CommandAsk, length: usize, home: Option<&str>, password: bool) ->
 
 impl Workspace {
     pub(super) fn command_card(&mut self, p: Skin, cx: &mut Context<Self>) -> Option<AnyElement> {
+        self.ext.shown_command = None;
         let source = self.vault.read(cx).remember.source_ask();
         let password = source.is_some();
         let ask = source.or_else(|| self.ext.command.clone())?;
@@ -177,6 +204,7 @@ impl Workspace {
         } else {
             ask.key()
         };
+        self.ext.shown_command = Some(key);
         let card = Approval::new(key);
         let (for_yes, for_no) = (card.clone(), card.clone());
         let refused = ask.clone();
@@ -184,7 +212,7 @@ impl Workspace {
         let on_page = readable(ColorName::Text, p.text, p.page);
         let on_popup = readable(ColorName::Text, p.text, p.popup);
         let muted = readable(ColorName::Muted, p.muted, p.popup);
-        let command = card.text(text, p);
+        let command = card.text(text, p, Approval::text_height(p.sizes.ui(18.), None));
         let allow = div()
             .id("command-allow")
             .debug_selector(|| "command-allow".into())
@@ -324,13 +352,28 @@ mod tests {
     }
 
     #[test]
+    fn a_script_shows_a_lone_return_and_keeps_line_ends() {
+        assert_eq!(escaped("a\r\nx\ry", true), "a\nx\\ry");
+    }
+
+    #[test]
     fn the_card_shows_where_each_argument_ends_and_hides_no_letter() {
         assert_ne!(seen(r"\u{202e}"), seen("\u{202e}"));
         let lines = "x\n".repeat(11);
         let source = format!("{lines}\tlast\u{200b}");
-        assert_eq!(escaped(&source, true), format!("{lines}\\tlast\\u{{200b}}"));
+        assert_eq!(seen("\tlast\u{200b}"), "\\tlast\\u{200b}");
+        assert_eq!(
+            escaped(&source, true),
+            format!("{lines}    last\\u{{200b}}")
+        );
+        assert_eq!(seen(r"\frac"), r"\frac");
+
         let git = ask("/usr/bin/git", &["status", "--short"]);
         assert_eq!(command_text(&git), "/usr/bin/git status --short");
+        assert_eq!(
+            command_text(&ask("show", &["\\frac\tx"])),
+            r#"show "\frac    x""#
+        );
         let odd = ask(
             "/a b",
             &["", "a \"b\" \\u{202e}", "x\ny\u{202e}\u{a0}z", "a;b"],

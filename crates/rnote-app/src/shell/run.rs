@@ -68,7 +68,7 @@ impl Shell {
             When::File => current.is_some_and(|p| v.files.contains(p)),
             When::Editor => note && w.focused_editor().is_some(),
             When::History => note || sealed,
-            When::Suggestion => current.is_some_and(|p| !v.suggestions_for(p).is_empty()),
+            When::Suggestion => note && current.is_some_and(|p| !v.suggestions_for(p).is_empty()),
             When::Back => w.can_walk(Walk::Back),
             When::Forward => w.can_walk(Walk::Forward),
             When::Encryption => encrypts,
@@ -302,14 +302,11 @@ impl Shell {
                     this.restore_focus(window, cx);
                 }),
             )
-            .on_command(
-                &can,
-                cx.listener(|this, _: &ApplyHeldEdit, window, cx| {
-                    this.show_notes(window, cx);
-                    this.with_workspace(cx, |w, cx| w.apply_held_suggestion(cx));
-                    this.restore_focus(window, cx);
-                }),
-            )
+            .on_action(cx.listener(|this, _: &ApplyHeldEdit, window, cx| {
+                this.show_notes(window, cx);
+                this.with_workspace(cx, |w, cx| w.apply_held_suggestion(cx));
+                this.restore_focus(window, cx);
+            }))
             .on_command(
                 &can,
                 cx.listener(|this, _: &ToggleSidebar, window, cx| {

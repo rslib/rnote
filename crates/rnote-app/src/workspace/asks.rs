@@ -38,7 +38,11 @@ pub(super) struct Offered {
 
 /// The other lines over the cards that show now, and the command that asks. A card moves when
 /// one of them goes.
-pub(super) type Over = ([bool; 4], Option<Instant>, Option<rnote_core::Hash>);
+pub(super) type Over = (
+    [bool; 4],
+    Option<rnote_core::Hash>,
+    Option<rnote_core::Hash>,
+);
 
 /// Stays the same when an agent changes what it suggested.
 #[derive(Clone, PartialEq)]
@@ -70,6 +74,7 @@ struct Place {
 pub(super) struct Asked {
     place: Place,
     id: u64,
+    preview: Preview,
     since: Since,
 }
 
@@ -97,20 +102,45 @@ pub(super) struct Away {
 }
 
 /// The first lines that differ.
-#[derive(Default)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct Preview {
-    lines: Vec<DiffLine>,
+    lines: Rc<[DiffLine]>,
     more: usize,
 }
 
 pub(super) fn preview(before: &str, after: &str) -> Preview {
-    let mut changes = crate::history_view::line_steps(before, after)
-        .into_iter()
-        .filter(|l| l.kind != DiffKind::Context);
-    let lines = changes.by_ref().take(PREVIEW_LINES).map(DiffLine::into_owned).collect();
+    let mut lines = crate::history_view::line_steps(before, after);
+    lines.retain(|l| l.kind != DiffKind::Context);
+    let same = |a: &str, b: &str| {
+        let pairs = a.chars().zip(b.chars());
+        pairs.take_while(|(a, b)| a == b).count()
+    };
+    let shown = lines
+        .iter()
+        .take(PREVIEW_LINES)
+        .map(|l| {
+            let others = lines.iter().filter(|o| o.kind != l.kind);
+            let same = others.map(|o| same(l.text, o.text)).max().unwrap_or(0);
+            // Keep the first difference near the left edge even in a narrow pane.
+            let skip = if same > 48 { same - 12 } else { 0 };
+            let start = if skip > 0 { "..." } else { "" };
+            let part: String = l.text.chars().skip(skip).take(PREVIEW_CHARS + 1).collect();
+            let mut text = format!("{start}{}", escaped(&part, true));
+            if text.chars().nth(PREVIEW_CHARS).is_some() {
+                text.truncate(text.char_indices().nth(PREVIEW_CHARS - 3).unwrap().0);
+                text.push_str("...");
+            }
+            DiffLine {
+                text,
+                kind: l.kind,
+                old: l.old,
+                new: l.new,
+            }
+        })
+        .collect();
     Preview {
-        lines,
-        more: changes.count(),
+        lines: shown,
+        more: lines.len().saturating_sub(PREVIEW_LINES),
     }
 }
 
@@ -147,11 +177,16 @@ impl Workspace {
     /// Cmd+Option+J applies the change on the focused note's card.
     pub fn apply_held_suggestion(&mut self, cx: &mut Context<Self>) {
         let Some(card) = self.asked.get(&(self.layout.focused, false)) else {
+            self.set_notice("No suggestion on this page.".into(), cx);
             return;
         };
         let id = card.id;
-        if settled(card.since.change, cx)
-            && let Some(path) = self.layout.current()
+        if !settled(card.since.change, cx) {
+            self.set_notice(
+                "Wait until the suggestion has shown for half a second.".into(),
+                cx,
+            );
+        } else if let Some(path) = self.layout.current()
             && self
                 .vault
                 .read(cx)
@@ -160,20 +195,37 @@ impl Workspace {
                 .is_some_and(|s| s.id == id)
         {
             self.vault.update(cx, |v, cx| v.accept_suggestion(id, cx));
+        } else {
+            self.set_notice("The suggestion changed. Check the card again.".into(), cx);
         }
     }
 
     /// Since when the card of the note change `id` shows at `place`.
-    fn asked_since(&mut self, card: (PaneId, bool), id: u64, place: Place, cx: &App) -> Since {
+    fn asked_since(
+        &mut self,
+        card: (PaneId, bool),
+        id: u64,
+        place: Place,
+        preview: Preview,
+        cx: &App,
+    ) -> Since {
         let now = cx.background_executor().now();
         let last = self.asked.get(&card).filter(|last| last.place == place);
         let since = Since {
             change: last
-                .filter(|last| last.id == id)
+                .filter(|last| last.id == id && last.preview == preview)
                 .map_or(now, |last| last.since.change),
             place: last.map_or(now, |last| last.since.place),
         };
-        self.asked.insert(card, Asked { place, id, since });
+        self.asked.insert(
+            card,
+            Asked {
+                place,
+                id,
+                preview,
+                since,
+            },
+        );
         since
     }
 
@@ -201,15 +253,15 @@ impl Workspace {
         };
         let ed = self.eds.open.get(&(pane, path.to_string()))?;
         let editor = ed.view.entity_id();
-        let since = self.asked_since((pane, false), id, place, cx);
-        let preview = &self.collab.get(&editor)?.preview;
+        let preview = self.collab.get(&editor)?.preview.clone();
+        let since = self.asked_since((pane, false), id, place, preview.clone(), cx);
         let pending = self.vault.read(cx).suggestions_for(path);
         let card = Card {
             pane,
             s: pending.first()?,
             count: pending.len(),
             named: false,
-            preview,
+            preview: &preview,
             since,
         };
         Some(self.card(card, p, text_x, None))
@@ -271,7 +323,13 @@ impl Workspace {
             offer: self.offer.is_some(),
             away: None,
         };
-        let since = self.asked_since((pane, true), s.id, place, cx);
+        let since = self.asked_since(
+            (pane, true),
+            s.id,
+            place,
+            self.away.as_ref()?.preview.clone(),
+            cx,
+        );
         let card = Card {
             pane,
             s: &s,
@@ -396,7 +454,7 @@ impl Workspace {
             .child(decide("Accept", since.change, Vault::accept_suggestion))
             .child(decide("Dismiss", since.place, Vault::reject_suggestion));
         let rest = match preview.more {
-            _ if !is_note_path(&s.path)
+            _ if preview.lines.is_empty()
                 && matches!(s.act, SuggestedAct::Edit | SuggestedAct::Create) =>
             {
                 Some("rnote cannot show this change here.".to_string())
@@ -410,12 +468,11 @@ impl Workspace {
                 DiffKind::Removed => ('-', p.muted),
                 _ => ('+', p.text),
             };
-            let text: String = l.text.chars().take(PREVIEW_CHARS).collect();
             div()
                 .w_full()
                 .truncate()
                 .text_color(fill(ink))
-                .child(format!("{mark} {}", seen(&text)))
+                .child(format!("{mark} {}", l.text))
         });
         // As the engine has it: every question is for one bot, which did not ask for the change.
         let bot = s.why.first().and_then(|ask| ask.to.as_ref());
@@ -550,6 +607,67 @@ fn link(label: &'static str, pane: PaneId, p: Skin) -> Stateful<Div> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_preview_shows_a_late_change_between_the_two_cut_ends() {
+        let long = |word: &str| format!("{}{}\t{}", "é".repeat(320), word, "x".repeat(300));
+        let card = preview(&long("old"), &long("new"));
+        assert_eq!(card.lines.len(), 2);
+        let two = |word: &str| format!("{}\n{}", long(word), long(word).replace('é', "a"));
+        for line in preview(&two("old"), &two("new")).lines.iter() {
+            assert!(line.text.contains("old") || line.text.contains("new"));
+        }
+        let short = preview("The little brown bird", "The little brown dog");
+        assert_eq!(short.lines[0].text, "The little brown bird");
+        for (line, word) in card.lines.iter().zip(["old", "new"]) {
+            assert!(line.text.starts_with("...") && line.text.ends_with("..."));
+            assert!(line.text.contains(&format!("{word}    ")));
+            assert!(line.text.chars().count() <= PREVIEW_CHARS);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn a_change_of_preview_or_password_card_restarts_the_wait(cx: &mut gpui_kit::TestAppContext) {
+        use super::super::windows::draw;
+        use super::super::wiring_tests::{dir_vault, suggestions};
+        let d = dir_vault(&[("A.md", "one\n")], cx);
+        d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+        d.vault.update(cx, |v, cx| {
+            v.on_event(suggestions("A.md", &[(1, false, "two")]), cx)
+        });
+        draw(d.w, cx);
+        let ready = |cx: &gpui_kit::TestAppContext| {
+            d.ws.read_with(cx, |w, cx| {
+                settled(w.asked[&(w.layout.focused, false)].since.change, cx)
+            })
+        };
+        cx.executor().advance_clock(SETTLE);
+        assert!(ready(cx));
+        let ed = d.ws.read_with(cx, |w, _| w.focused_editor().unwrap());
+        ed.update(cx, |e, cx| e.insert("new", cx));
+        draw(d.w, cx);
+        assert!(!ready(cx), "changed lines");
+        cx.executor().advance_clock(SETTLE);
+        assert!(ready(cx));
+        crate::secret::MainPassword::setup(&d.root, "first".into()).unwrap();
+        d.vault.update(cx, |v, _| {
+            v.config.password = Some(rnote_core::config::PasswordSource::Vault {
+                program: "/bin/echo".into(),
+                args: vec!["first".into()],
+            })
+        });
+        d.ws.update(cx, |w, cx| w.retry_password(cx));
+        draw(d.w, cx);
+        let ask = d
+            .vault
+            .read_with(cx, |v, _| v.remember.source_ask().unwrap());
+        assert!(!ready(cx), "password question appeared");
+        cx.executor().advance_clock(SETTLE);
+        assert!(ready(cx));
+        d.ws.update(cx, |w, cx| w.answer_password(&ask, false, cx));
+        draw(d.w, cx);
+        assert!(!ready(cx), "password question went away");
+    }
 
     #[test]
     fn a_card_says_what_the_agent_asks_for() {

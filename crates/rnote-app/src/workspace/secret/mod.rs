@@ -22,8 +22,7 @@ mod tests;
 
 #[derive(Default)]
 pub(super) struct Keys {
-    /// The agent card that this window shows, whether it says "Allow", and since when.
-    card: Option<(String, bool, std::time::Instant)>,
+    pub(super) card: Option<rnote_core::Hash>,
     restore: Option<(EdKey, SharedString)>,
     offer: Option<EntityId>,
     rotation: Option<page::Rotation>,
@@ -64,11 +63,6 @@ impl Keys {
             .map(|part| (&part.key, &part.note))
             .chain(&self.open)
             .find(|(_, note)| note.view.entity_id() == id)
-    }
-
-    /// Since when the card for a reader shows as it is.
-    pub(super) fn reader_since(&self) -> Option<std::time::Instant> {
-        self.card.as_ref().map(|(_, _, since)| *since)
     }
 
     pub(super) fn view(&self, key: &EdKey) -> Option<Entity<EditorView>> {
@@ -528,16 +522,18 @@ impl Workspace {
     }
 
     pub(super) fn typing_password(&self, cx: &mut App) -> bool {
-        let mut fields = self
-            .secrets
+        !self.secrets.passwords.is_empty()
+            && cx
+                .with_window(self.id, |window, _| self.password_focused(window))
+                .unwrap_or(true)
+    }
+
+    pub(super) fn password_focused(&self, window: &Window) -> bool {
+        self.secrets
             .passwords
             .iter()
             .filter_map(|f| f.upgrade())
-            .peekable();
-        fields.peek().is_some()
-            && cx
-                .with_window(self.id, |window, _| fields.any(|f| f.is_focused(window)))
-                .unwrap_or(true)
+            .any(|f| f.is_focused(window))
     }
 
     fn password_prompt(&mut self, key: &EdKey, window: &mut Window, cx: &mut Context<Self>) {

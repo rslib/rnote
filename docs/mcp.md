@@ -169,6 +169,7 @@ Nothing changes until you press **Keep** in rnote.
 `workspace_control` sends a live UI command to app windows subscribed to the vault and returns `{ ok, delivered }`.
 `delivered` is the number of active subscribers that got the event.
 The engine validates paths, split/focus directions, pane IDs and notice lengths before broadcasting.
+While you type a password, rnote refuses requests from agents and scripts that move the keyboard focus or change the window layout and shows a notice.
 `open_tab` also checks the `hide` rules, so an agent cannot open a hidden note in the UI.
 
 | Argument | What it does |

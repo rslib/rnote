@@ -62,7 +62,25 @@ impl Surfaces {
 
 impl Workspace {
     pub(super) fn on_ext_command(&mut self, command: ExtUiCommand, cx: &mut Context<Self>) {
-        if self.ext.left || self.typing_password(cx) {
+        if self.ext.left {
+            return;
+        }
+        if matches!(
+            command,
+            ExtUiCommand::OpenNote(_) | ExtUiCommand::Workspace(_)
+        ) && self.typing_password(cx)
+        {
+            let action = match &command {
+                ExtUiCommand::OpenNote(path)
+                | ExtUiCommand::Workspace(WorkspaceAction::OpenTab { path, .. }) => {
+                    format!("open {}", super::command_asks::seen(path))
+                }
+                _ => "change the window layout".into(),
+            };
+            self.set_notice(
+                format!("A password field has the keyboard, so rnote did not {action}."),
+                cx,
+            );
             return;
         }
         match command {

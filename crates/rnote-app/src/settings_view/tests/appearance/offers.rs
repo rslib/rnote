@@ -529,6 +529,9 @@ fn the_key_accepts_only_the_change_shown_for_half_a_second(cx: &mut TestAppConte
     ask(&d, 2, "Open.md", cx);
     cx.executor().advance_clock(Duration::from_millis(499));
     ws.update(cx, |w, cx| w.apply_held_suggestion(cx));
+    assert!(ws.read_with(cx, |w, cx| {
+        w.notice(cx).is_some_and(|n| n.0.contains("Wait"))
+    }));
     ask(&d, 3, "Open.md", cx);
     settle(&d, cx);
     ws.update(cx, |w, cx| w.apply_held_suggestion(cx));

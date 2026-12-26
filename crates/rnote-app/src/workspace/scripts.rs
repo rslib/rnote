@@ -365,8 +365,11 @@ impl Workspace {
     }
 
     pub fn allow_vault_code(&mut self, always: bool, cx: &mut Context<Self>) {
-        if let Some(card) = &self.ext.code_card {
-            self.answer_vault_code(card.key, always, cx);
+        if let Some(code) = self.ext.waiting_code {
+            self.answer_vault_code(code, always, cx);
+        } else if always {
+            let saved = self.ext.code_trust.allow_always(&self.vault_root(cx));
+            self.after_code_answer(saved, "This vault's scripts may run.", false, cx);
         }
     }
 
@@ -378,12 +381,20 @@ impl Workspace {
     ) {
         if self.ext.waiting_code != Some(code)
             || self.ext.reviewed_code.is_some_and(|hash| hash != code)
-            || !self
-                .ext
-                .code_card
-                .as_ref()
-                .is_some_and(|card| card.key == code && card.settled(cx))
         {
+            self.set_notice("The scripts changed. Review them again.".into(), cx);
+            return;
+        }
+        if !self
+            .ext
+            .code_card
+            .as_ref()
+            .is_some_and(|card| card.key == code && card.settled(cx))
+        {
+            self.set_notice(
+                "Wait for the scripts question to show for half a second.".into(),
+                cx,
+            );
             return;
         }
         let root = self.vault_root(cx);

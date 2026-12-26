@@ -662,7 +662,7 @@ fn presence(line: usize) -> Event {
     }
 }
 
-fn suggestions(path: &str, list: &[(u64, bool, &str)]) -> Event {
+pub(crate) fn suggestions(path: &str, list: &[(u64, bool, &str)]) -> Event {
     Event::Suggestions {
         path: path.into(),
         suggestions: list
@@ -3827,6 +3827,32 @@ fn a_vault_takes_its_first_script_and_forgets_its_last_one(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn always_allow_explains_an_unseen_question(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "a")], cx);
+    let trust = CodeTrust::default();
+    d.ws.update(cx, |w, cx| {
+        w.ext.code_trust = trust.clone();
+        w.ext.waiting_code = Some(rnote_core::hash(b"new"));
+        w.ext.code_card = None;
+        w.allow_vault_code(true, cx);
+        assert!(w.notice.as_deref().is_some_and(|s| s.contains("Wait")));
+        assert!(!trust.always_allows(&d.root));
+    });
+}
+
+#[gpui_kit::test]
+fn always_allow_saves_when_no_script_waits(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "a")], cx);
+    let trust = CodeTrust::default();
+    d.ws.update(cx, |w, cx| {
+        w.ext.code_trust = trust.clone();
+        assert!(w.ext.waiting_code.is_none());
+        w.allow_vault_code(true, cx);
+        assert!(trust.always_allows(&d.root));
+    });
+}
+
+#[gpui_kit::test]
 fn the_scripts_must_match_the_card_before_allow(cx: &mut TestAppContext) {
     let d = dir_vault(&[("A.md", "a")], cx);
     let global = tempfile::tempdir().unwrap();
@@ -3842,6 +3868,7 @@ fn the_scripts_must_match_the_card_before_allow(cx: &mut TestAppContext) {
     let old = d.ws.read_with(cx, |w, _| w.ext.waiting_code.unwrap());
     d.ws.update(cx, |w, cx| w.allow_vault_code(false, cx));
     assert!(!trust.allows(&d.root, &old));
+    assert!(notice(&d, cx).is_some_and(|s| s.contains("Wait")));
     cx.executor().advance_clock(Duration::from_millis(1));
     let path = d.ws.update(cx, |w, cx| w.review_vault_code(old, cx));
     assert_eq!(path, Some(d.root.join(".rnote")));
@@ -3854,6 +3881,7 @@ fn the_scripts_must_match_the_card_before_allow(cx: &mut TestAppContext) {
     cx.executor().advance_clock(Duration::from_millis(500));
     click_on("Allow", &d, cx);
     click_on("Always allow this vault", &d, cx);
+    assert!(notice(&d, cx).is_some_and(|s| s.contains("changed")));
     let new = d.ws.read_with(cx, |w, _| w.ext.waiting_code.unwrap());
     assert!(!trust.allows(&d.root, &new));
     d.ws.update(cx, |w, cx| {
@@ -5328,13 +5356,78 @@ fn run_cannot_approve_another_or_a_closed_canvas(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert!(!trust.allows(&d.root, &source_hash(ONE_BAR)));
-    all.next_frame();
-    all.next_frame();
+    all.next_frame(Skin::default());
+    all.next_frame(Skin::default());
     d.ws.update(cx, |w, cx| {
         w.on_canvas_ask(CanvasAsk::Allow(id, source_hash(ONE_BAR)), cx);
     });
     cx.run_until_parked();
     assert!(!trust.allows(&d.root, &source_hash(ONE_BAR)));
+}
+
+#[gpui_kit::test]
+fn the_wheel_scrolls_only_a_tall_script_and_otherwise_the_page(cx: &mut TestAppContext) {
+    use gpui_kit::{ScrollDelta, ScrollEvent, point};
+    let global = tempfile::tempdir().unwrap();
+    let note = |lines| {
+        format!(
+            "{}\n{}",
+            canvas_note(&"// x\n".repeat(lines)),
+            "text\n".repeat(100)
+        )
+    };
+    let d = dir_vault(&[("A.md", &note(10)), ("B.md", &note(1))], cx);
+    answer_with(&d, CodeTrust::default(), global.path(), cx);
+    for (path, tall) in [("A.md", true), ("B.md", false)] {
+        d.ws.update(cx, |w, cx| w.open_note(path, cx));
+        wait(&d, cx, "the question", |cx| {
+            faces(&d, cx).last().is_some_and(|s| s == "asks")
+        });
+        draw(d.w, cx);
+        let ed = editor(&d, 0, path, cx);
+        let mut v = VisualTestContext::from_window(d.w.into(), cx);
+        let position = v.debug_bounds("command-text").unwrap().center();
+        v.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(0.), px(-300.))),
+            ..Default::default()
+        });
+        draw(d.w, cx);
+        assert_eq!(ed.read_with(cx, |e, _| e.top_line() == 0), tall, "{path}");
+    }
+}
+
+#[gpui_kit::test]
+fn a_short_script_uses_one_line_and_large_text_keeps_run_in_view(cx: &mut TestAppContext) {
+    let global = tempfile::tempdir().unwrap();
+    let board = serde_json::json!({ "version": 1, "nodes": [{
+        "id": "b1", "x": 40, "y": 80, "w": 320, "h": 96,
+        "type": "block", "lang": "canvas", "source": "x",
+    }] });
+    let d = dir_vault(
+        &[
+            ("A.md", &canvas_note("x")),
+            ("B.md", &canvas_note("1\n2\n3\n4\n5")),
+            ("C.rboard", &board.to_string()),
+        ],
+        cx,
+    );
+    answer_with(&d, CodeTrust::default(), global.path(), cx);
+    cx.update(|cx| cx.global_mut::<Look>().sizes.ui_size = 16.);
+    for (path, lines) in [("B.md", 4.), ("A.md", 1.), ("C.rboard", 1.)] {
+        d.ws.update(cx, |w, cx| w.open_note(path, cx));
+        wait(&d, cx, "the question", |cx| {
+            faces(&d, cx).last().is_some_and(|s| s == "asks")
+        });
+        draw(d.w, cx);
+        let mut v = VisualTestContext::from_window(d.w.into(), cx);
+        let frame = v.debug_bounds("canvas-question").unwrap();
+        let run = v.debug_bounds("canvas-run").unwrap();
+        let text = v.debug_bounds("command-text").unwrap();
+        assert_eq!(frame.size.height, px(50. + 16. + 21. * lines), "{path}");
+        assert_eq!(text.size.height, px(16. + 21. * lines));
+        assert!(run.bottom() < frame.bottom() && run.top() > text.bottom());
+    }
 }
 
 #[gpui_kit::test]
@@ -5822,6 +5915,18 @@ fn an_untold_answer_stays_when_its_window_closes(cx: &mut TestAppContext) {
         ws2.read(cx).ext.untold
     });
     assert_eq!(untold, Some(true));
+}
+
+#[gpui_kit::test]
+fn an_edit_that_only_changes_line_ends_explains_the_empty_preview(cx: &mut TestAppContext) {
+    let d = dir_vault(&[("A.md", "one\n")], cx);
+    d.ws.update(cx, |w, cx| w.open_note("A.md", cx));
+    event(&d, suggestions("A.md", &[(1, false, "one\r\n")]), cx);
+    let mut v = VisualTestContext::from_window(d.w.into(), cx);
+    assert!(
+        v.debug_bounds("rnote cannot show this change here.")
+            .is_some()
+    );
 }
 
 #[gpui_kit::test]

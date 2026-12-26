@@ -31,6 +31,7 @@ const MAX_SCENES: usize = 4;
 const ERROR_LINES: usize = 4;
 const LINE_H: f32 = 18.0;
 const PAD: f32 = 8.0;
+const ASK_SPACE: f32 = ROW_H + 3.0 * PAD + 2.0;
 const TIP_GAP: f32 = 12.0;
 const TIP_PAD: f32 = 6.0;
 const TIP_LINES: usize = 12;
@@ -208,6 +209,7 @@ struct Inner {
     runtime: Option<CanvasRuntime>,
     next: u64,
     frame: u64,
+    line_height: f32,
     /// The source before the user's first edit of a block, by the hash of each version since.
     /// Such a version runs when that source may run.
     edited: HashMap<Hash, Hash>,
@@ -356,8 +358,9 @@ impl Canvases {
     }
 
     /// Starts a frame of the window. Blocks that the frame before did not draw are out of view.
-    pub fn next_frame(&self) {
+    pub fn next_frame(&self, p: Skin) {
         let mut inner = self.inner.borrow_mut();
+        inner.line_height = p.sizes.ui(18.);
         let inner = &mut *inner;
         let last = inner.frame;
         inner.frame += 1;
@@ -687,9 +690,10 @@ impl CanvasBlock {
 
     /// The px it takes, with `cols` chars in a line of an error.
     pub fn height(&self, cols: usize) -> f32 {
+        let line = self.all.inner.borrow().line_height;
         let height = self.all.with(self.id, |b| match (&b.face, &b.drawn) {
             (Face::Plot, Some(d)) => d.plot.height(),
-            (Face::Asks, _) => Approval::text_height(LINE_H) + ROW_H + 3.0 * PAD + 2.0,
+            (Face::Asks, _) => Approval::text_height(line, Some(&b.source)) + ASK_SPACE,
             (Face::Quiet, _) => ROW_H,
             (Face::Error(e), _) => {
                 let (lines, _) = wrap(e, cols, ERROR_LINES);
@@ -770,11 +774,17 @@ impl CanvasBlock {
                 cx.stop_propagation();
             })
             .child("Run");
+        let mut height = Approval::text_height(p.sizes.ui(18.), Some(source));
+        if let Some(h) = st.height {
+            height = height.min((h - ASK_SPACE).max(0.));
+        }
         boxed(frame, st)
+            .h(px(height + ASK_SPACE))
+            .debug_selector(|| "canvas-question".into())
             .flex_col()
             .py(px(PAD))
             .gap(px(PAD))
-            .child(card.text(text, p))
+            .child(card.text(text, p, height))
             .child(
                 card.buttons()
                     .flex_none()

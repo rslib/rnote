@@ -437,6 +437,10 @@ impl BlockRenderer for CanvasRenderer {
     }
 
     fn render(&self, _: &str, source: &str, ctx: &BlockContext) -> RenderedBlock {
+        // Match MAX_SOURCE_BYTES in the script runtime before asking about the source.
+        if source.len() > 256 * 1024 {
+            return RenderedBlock::Error("This script is over 256 KB.".into());
+        }
         match &ctx.canvases {
             Some(all) => RenderedBlock::Canvas(all.get(&ctx.note_path, source)),
             None => RenderedBlock::Quiet(LOADING),
@@ -1823,6 +1827,26 @@ mod tests {
         assert!(!r.uses_vault("mermaid", &names), "a built-in wins");
         let mut c = BlockCache::default();
         assert!(c.get(&r, "rust", "fn x() {}", &ctx(&[], 0)).is_none());
+    }
+
+    #[test]
+    fn a_canvas_larger_than_the_runtime_limit_never_asks_to_run() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let ctx = BlockContext {
+            canvases: Some(canvas::Canvases::new(tx)),
+            ..Default::default()
+        };
+        let mut source = "x".repeat(256 * 1024);
+        assert!(matches!(
+            CanvasRenderer.render("canvas", &source, &ctx),
+            RenderedBlock::Canvas(_)
+        ));
+        assert!(rx.try_recv().is_ok());
+        source.push('x');
+        assert!(
+            matches!(CanvasRenderer.render("canvas", &source, &ctx), RenderedBlock::Error(e) if e.contains("256"))
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

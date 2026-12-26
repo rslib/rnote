@@ -47,6 +47,31 @@ fn open(notes: &[&str], cx: &mut TestAppContext) -> (WindowHandle<Shell>, Entity
 }
 
 #[gpui_kit::test]
+fn the_suggestion_key_explains_an_empty_page_and_the_menu_skips_a_board(cx: &mut TestAppContext) {
+    let (win, ws) = open(&["A.md"], cx);
+    cx.simulate_keystrokes(win.into(), "cmd-alt-j");
+    draw(win, cx);
+    assert!(ws.read_with(cx, |w, cx| {
+        w.notice(cx).is_some_and(|n| n.0.contains("suggestion"))
+    }));
+    ws.update(cx, |w, cx| {
+        w.open_note("b.rboard", cx);
+        w.vault().clone().update(cx, |v, cx| {
+            v.on_event(
+                crate::workspace::wiring_tests::suggestions("b.rboard", &[(1, false, "{}")]),
+                cx,
+            )
+        });
+    });
+    draw(win, cx);
+    assert_eq!(current(&ws, cx).as_deref(), Some("b.rboard"));
+    assert!(
+        !win.update(cx, |s, _, cx| s.can(When::Suggestion, cx))
+            .unwrap()
+    );
+}
+
+#[gpui_kit::test]
 fn an_item_is_gray_while_it_has_nothing_to_do(cx: &mut TestAppContext) {
     let (win, ws) = open(&["A.md"], cx);
     for action in [&Undo as &dyn Action, &Redo, &GoBack, &GoForward, &NextTab] {
