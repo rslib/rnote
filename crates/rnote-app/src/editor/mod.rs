@@ -763,7 +763,9 @@ impl EditorView {
 
     /// Drops snapshots even when a hidden tab will not draw again after sealing.
     pub(crate) fn forget_previews(&mut self) {
-        self.set_embed_context(None, String::new(), None);
+        self.embed.peek = None;
+        self.embed_notes.clear();
+        self.embed_boards.clear();
         self.query = None;
         self.block_cache = BlockCache::default();
         self.frame.overlays.clear();

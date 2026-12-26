@@ -4087,14 +4087,23 @@ fn an_image_embed_takes_room_under_its_line(cx: &mut TestAppContext) {
         px(0.0),
         "a missing file draws no room"
     );
-    let image = overlays(&view, cx).into_iter().find_map(|o| match o {
-        Overlay::Embed {
-            block: EmbedBlock::Image(p),
-            ..
-        } => Some(p),
-        _ => None,
-    });
-    assert!(image.is_some_and(|p| p.ends_with("pic.png")));
+    for forgets in [false, true] {
+        if forgets {
+            view.update(cx, |v, cx| {
+                v.forget_previews();
+                cx.notify();
+            });
+            draw(cx);
+        }
+        let image = overlays(&view, cx).into_iter().find_map(|o| match o {
+            Overlay::Embed {
+                block: EmbedBlock::Image(p),
+                ..
+            } => Some(p),
+            _ => None,
+        });
+        assert!(image.is_some_and(|p| p.ends_with("pic.png")));
+    }
 
     go_to(&view, 1, cx);
     assert_eq!(

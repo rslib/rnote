@@ -835,6 +835,16 @@ fn a_table_in_a_part_fills_and_follows_the_vault(cx: &mut TestAppContext) {
         d.ws.read_with(cx, |w, _| w.query.rev) > before,
         "a drawn table never comes back"
     );
+
+    d.ws.update(cx, |w, cx| w.open_note("One.md", cx));
+    draw(d.w, cx);
+    let table = |cx: &mut TestAppContext| view.read_with(cx, |e, _| e.query_table_in_view());
+    assert!(table(cx).is_some());
+    d.vault.update(cx, |v, cx| {
+        v.finish_conversion("Two.md", "armor".into(), cx)
+    });
+    draw(d.w, cx);
+    assert!(table(cx).is_none(), "a hidden part keeps the old table");
 }
 
 #[gpui_kit::test]

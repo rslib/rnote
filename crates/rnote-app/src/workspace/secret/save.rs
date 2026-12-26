@@ -469,9 +469,12 @@ impl Workspace {
                         .background_executor()
                         .spawn(async move {
                             // One that is written stays, because it can be the only copy.
-                            let path = before.filter(|p| root.join(p).exists()).or_else(|| {
-                                vault_files::store_unique(&root, &dir, &name, copy.as_bytes()).ok()
-                            });
+                            let path = before
+                                .filter(|p| root.join(p).try_exists().unwrap_or(true))
+                                .or_else(|| {
+                                    vault_files::store_unique(&root, &dir, &name, copy.as_bytes())
+                                        .ok()
+                                });
                             let synced = (path.as_deref())
                                 .is_some_and(|p| vault_files::sync_parent(&root, p).is_ok());
                             (path, synced)
@@ -483,7 +486,7 @@ impl Workspace {
                     }
                     if this
                         .update(cx, |w, cx| {
-                            let why = "Cannot write the encrypted copy. Trying again.";
+                            let why = "Cannot finish the encrypted copy. Trying again.";
                             w.set_notice(why.into(), cx);
                         })
                         .is_err()
